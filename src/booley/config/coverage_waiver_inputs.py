@@ -29,7 +29,7 @@ APPROVAL_RECORD_FIELDS = frozenset(
 )
 REQUIRED_APPROVAL_RECORD_FIELDS = APPROVAL_RECORD_FIELDS - {"proof"}
 PROOF_FIELDS = frozenset({"kind", "reference", "sha256"})
-# ADR 0066: a human review argument is as valid a proof record as a formal one.
+# A human review argument is as valid a proof record as a formal one.
 PROOF_KINDS = frozenset({"formal", "review"})
 _ANCHORS = frozenset({"rtl_repository", "project_data_repository"})
 
@@ -40,6 +40,8 @@ class CoverageWaiverConfig:
 
     anchor: Literal["rtl_repository", "project_data_repository"]
     directory: str
+    #: Which waiver file format the Project reads (``coverage-waivers-v2``).
+    per_point_entries: bool = False
 
 
 def parse_coverage_waiver_config(config: Mapping[str, object]) -> CoverageWaiverConfig | None:

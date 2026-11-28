@@ -7,7 +7,7 @@ from collections.abc import Collection, Container, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, cast
 
 from booley.config.coverage_waiver_inputs import (
     APPROVAL_DOCUMENT_FIELDS,
@@ -34,6 +34,11 @@ from booley.flows.sim.coverage_record import (
     DurableTargetIdentity,
     decode_coverage_point_id,
 )
+from booley.flows.sim.coverage_waiver_entries import (
+    WaiverEntry,
+    parse_waiver_entries,
+    source_lines_sha256,
+)
 from booley.flows.sim.coverage_waiver_files import (
     SecureFile,
     SecureFileScan,
@@ -44,7 +49,9 @@ from booley.flows.sim.coverage_waiver_files import (
 from booley.runtime.timefmt import parse_timestamp, rfc3339_from_epoch
 
 _SET_SCHEMA = "booley.approved-waiver-set/v1"
+_ENTRY_SET_SCHEMA = "booley.waiver-entry-set/v1"
 WAIVER_DIRECTORY_ABSENT_CODE = "COV_WAIVER_DIRECTORY_ABSENT"
+WAIVER_ENTRY_STALE_CODE = "COV_WAIVER_ENTRY_STALE"
 
 
 @dataclass(frozen=True)
@@ -69,12 +76,15 @@ def _error(code: str, pointer: str, message: str) -> CoverageFinding:
 
 @dataclass(frozen=True)
 class ApprovedWaiver:
-    """One validated exact Target-and-point exclusion."""
+    """One validated exact point exclusion.
 
-    target: DurableTargetIdentity
+    A per-point entry has no id, and no Target when it applies in every Target.
+    """
+
+    target: DurableTargetIdentity | None
     point_id: str
     reason: str
-    waiver_id: str
+    waiver_id: str | None
     waiver_file: str
     waiver_fingerprint: str
     provenance: Mapping[str, FrozenJson]
@@ -83,10 +93,11 @@ class ApprovedWaiver:
 
 @dataclass(frozen=True)
 class ApprovedWaiverMatch:
-    """All applicable waivers, or findings and no waivers."""
+    """The waivers to apply, the findings that block, and the warnings about stale entries."""
 
     waivers: tuple[ApprovedWaiver, ...]
     findings: tuple[CoverageFinding, ...]
+    warnings: tuple[CoverageFinding, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -101,6 +112,24 @@ class ApprovedWaiverSet:
     def match(self, coverage_record: CoverageRecord) -> ApprovedWaiverMatch:
         """Resolve applicable exact matches transactionally for one Coverage Record."""
         return _match_coverage_record(self.waivers, coverage_record)
+
+
+@dataclass(frozen=True)
+class WaiverEntrySet:
+    """Immutable project-wide per-point waiver entries and the RTL bytes they mirror."""
+
+    configuration: Mapping[str, FrozenJson]
+    digest: str
+    entries: tuple[WaiverEntry, ...]
+    sources: Mapping[str, bytes | None]
+    advisories: tuple[CoverageFinding, ...] = ()
+
+    def match(self, coverage_record: CoverageRecord) -> ApprovedWaiverMatch:
+        """Apply every current entry; warn about each stale one and ignore it."""
+        return _match_entries(self, coverage_record)
+
+
+WaiverSet = ApprovedWaiverSet | WaiverEntrySet
 
 
 WaivablePointProblem = Literal["missing", "ambiguous", "source", "ineligible"]
@@ -594,7 +623,7 @@ def _duplicate_findings(
 ) -> tuple[CoverageFinding, ...]:
     findings: list[CoverageFinding] = []
     waivers = [waiver for _, items in loaded for waiver in items]
-    seen_ids: set[tuple[str, str]] = set()
+    seen_ids: set[tuple[str, str | None]] = set()
     for waiver in waivers:
         key = (waiver.waiver_file, waiver.waiver_id)
         if key in seen_ids:
@@ -625,7 +654,7 @@ def _load_enabled_set(
     config: CoverageWaiverConfig,
     roots: CoverageRepositoryRoots,
     known_targets: Collection[DurableTargetIdentity],
-) -> ApprovedWaiverSet:
+) -> WaiverSet:
     approval_root = getattr(roots, config.anchor)
     try:
         with (
@@ -638,6 +667,8 @@ def _load_enabled_set(
                 if error.kind != "missing":
                     raise
                 return _absent_directory_set(config)
+            if config.per_point_entries:
+                return _load_entry_set(config, scan, rtl_tree, known_targets)
             return _load_scanned_set(config, scan, approval_tree, rtl_tree, known_targets)
     except SecurePathError as error:
         raise CoverageWaiverValidationError((_configured_directory_finding(error),)) from error
@@ -684,7 +715,7 @@ def _approved_waiver_set(
     waivers = tuple(
         sorted(
             (waiver for _, file_waivers in loaded for waiver in file_waivers),
-            key=lambda item: (str(item.target), item.point_id, item.waiver_id),
+            key=lambda item: (str(item.target), item.point_id, str(item.waiver_id)),
         )
     )
     configuration = {"anchor": config.anchor, "directory": config.directory}
@@ -736,6 +767,99 @@ def _load_scanned_set(
     return _approved_waiver_set(config, loaded)
 
 
+def _stale_entry(entry: WaiverEntry, target: str, why: str) -> CoverageFinding:
+    return CoverageFinding(
+        "warning",
+        WAIVER_ENTRY_STALE_CODE,
+        f"/approved_waivers/{entry.waiver_file}#{entry.point_id}",
+        f"stale coverage waiver in {entry.waiver_file}: point {entry.point_id}, "
+        f"Target {target}: {why}.",
+    )
+
+
+def _parse_entry_files(scan: SecureFileScan) -> list[tuple[str, bytes, tuple[WaiverEntry, ...]]]:
+    """Every ``.toml`` file's path, bytes and entries; other files are not read."""
+    findings = [
+        _scan_problem_finding(problem)
+        for problem in scan.problems
+        if problem.entry_kind == "directory" or problem.relative_path.endswith(".toml")
+    ]
+    if findings:
+        raise CoverageWaiverValidationError(tuple(findings))
+    parsed: list[tuple[str, bytes, tuple[WaiverEntry, ...]]] = []
+    for file in scan.files:
+        if not file.relative_path.endswith(".toml"):
+            continue
+        entries, file_findings = parse_waiver_entries(file.raw, file.relative_path)
+        findings.extend(file_findings)
+        parsed.append((file.relative_path, file.raw, entries))
+    if findings:
+        raise CoverageWaiverValidationError(tuple(findings))
+    return parsed
+
+
+def _read_sources(
+    rtl_tree: SecureTree, entries: Sequence[WaiverEntry]
+) -> Mapping[str, bytes | None]:
+    sources: dict[str, bytes | None] = {}
+    for source in sorted({entry.source for entry in entries}):
+        try:
+            sources[source] = rtl_tree.read_file(source)
+        except SecurePathError:
+            sources[source] = None
+    return MappingProxyType(sources)
+
+
+def _entry_projection(entry: WaiverEntry) -> dict[str, str | None]:
+    return {
+        "point_id": entry.point_id,
+        "target": entry.target,
+        "reason": entry.reason,
+        "justification": entry.justification,
+        "source_lines_sha256": entry.source_lines_sha256,
+    }
+
+
+def _load_entry_set(
+    config: CoverageWaiverConfig,
+    scan: SecureFileScan,
+    rtl_tree: SecureTree,
+    known_targets: Collection[DurableTargetIdentity],
+) -> WaiverEntrySet:
+    parsed = _parse_entry_files(scan)
+    known = frozenset(str(target) for target in known_targets)
+    entries: list[WaiverEntry] = []
+    advisories: list[CoverageFinding] = []
+    for _, _, file_entries in parsed:
+        for entry in file_entries:
+            if entry.target is None or entry.target in known:
+                entries.append(entry)
+            else:
+                advisories.append(
+                    _stale_entry(entry, entry.target, "Target is not a known Target")
+                )
+    configuration = {"anchor": config.anchor, "directory": config.directory}
+    projection = {
+        "schema": _ENTRY_SET_SCHEMA,
+        "config": configuration,
+        "files": [
+            {
+                "path": path,
+                "file_sha256": content_digest(raw),
+                "entries": [_entry_projection(entry) for entry in file_entries],
+            }
+            for path, raw, file_entries in parsed
+        ],
+    }
+    return WaiverEntrySet(
+        configuration=freeze_coverage_mapping(configuration),
+        digest=content_digest(WAIVER_SET_JSON.encode(projection)),
+        entries=tuple(entries),
+        sources=_read_sources(rtl_tree, entries),
+        advisories=tuple(advisories),
+    )
+
+
 def discover_approved_waiver_inputs(
     config: CoverageWaiverConfig | None, roots: CoverageRepositoryRoots
 ) -> tuple[Path, ...]:
@@ -754,7 +878,7 @@ def load_approved_waiver_set(
     config: CoverageWaiverConfig | None,
     roots: CoverageRepositoryRoots,
     known_targets: Collection[DurableTargetIdentity],
-) -> ApprovedWaiverSet:
+) -> WaiverSet:
     """Load the immutable project-wide approved waiver set."""
     if config is None:
         projection = {"schema": _SET_SCHEMA, "config": {"enabled": False}, "files": []}
@@ -794,13 +918,17 @@ def _match_finding(
     return _error(code, f"/approved_waivers/{waiver.waiver_file}#{waiver.waiver_id}", message)
 
 
+def _normalized(coverage_record: CoverageRecord) -> bool:
+    return coverage_record.normalization.get("status") in {
+        "complete",
+        "complete_with_unknown_records",
+    }
+
+
 def _match_coverage_record(
     waivers: tuple[ApprovedWaiver, ...], coverage_record: CoverageRecord
 ) -> ApprovedWaiverMatch:
-    if coverage_record.normalization.get("status") not in {
-        "complete",
-        "complete_with_unknown_records",
-    }:
+    if not _normalized(coverage_record):
         return ApprovedWaiverMatch(waivers=(), findings=())
     applicable = [item for item in waivers if str(item.target) == coverage_record.target.identity]
     findings = tuple(
@@ -811,3 +939,81 @@ def _match_coverage_record(
     if findings:
         return ApprovedWaiverMatch(waivers=(), findings=findings)
     return ApprovedWaiverMatch(waivers=tuple(applicable), findings=())
+
+
+_ENTRY_STALE_REASONS: Mapping[WaivablePointProblem, str] = {
+    "missing": "point is not in this Target's Coverage Record",
+    "ambiguous": "point id matches more than one point",
+    "source": "point belongs to another RTL file",
+    "ineligible": "point is not scorable",
+}
+
+
+def _entry_stale_reason(
+    entry: WaiverEntry,
+    points: Sequence[CoveragePoint],
+    raw: bytes | None,
+    collected_sha256: str | None,
+) -> str | None:
+    """Why *entry* must not waive the points with its id, or None when it is current.
+
+    *raw* is the mirrored RTL file as loaded and *collected_sha256* the digest
+    the Coverage Record was collected from.
+    """
+    problem = waivable_point_problem(points, {entry.source})
+    if problem is not None:
+        return _ENTRY_STALE_REASONS[problem]
+    if raw is None or content_digest(raw) != collected_sha256:
+        return "RTL source is not available as collected"
+    if source_lines_sha256(raw, entry.start_line, entry.end_line) != entry.source_lines_sha256:
+        return "source lines changed"
+    return None
+
+
+def _entry_waiver(entry: WaiverEntry) -> ApprovedWaiver:
+    provenance = {
+        "waiver_file": entry.waiver_file,
+        "point_id": entry.point_id,
+        "target": entry.target,
+        "reason": entry.reason,
+        "justification": entry.justification,
+    }
+    return ApprovedWaiver(
+        target=None if entry.target is None else DurableTargetIdentity(entry.target),
+        point_id=entry.point_id,
+        reason=entry.reason,
+        waiver_id=None,
+        waiver_file=entry.waiver_file,
+        waiver_fingerprint=entry.waiver_fingerprint,
+        provenance=freeze_coverage_mapping(provenance),
+        source=entry.source,
+    )
+
+
+def _match_entries(
+    entry_set: WaiverEntrySet, coverage_record: CoverageRecord
+) -> ApprovedWaiverMatch:
+    if not _normalized(coverage_record):
+        return ApprovedWaiverMatch(waivers=(), findings=())
+    identity = coverage_record.target.identity
+    points: dict[str, list[CoveragePoint]] = {}
+    for point in coverage_record.points:
+        points.setdefault(point.id, []).append(point)
+    closure = cast(Sequence[Mapping[str, str]], coverage_record.source_closure.get("rtl", ()))
+    collected = {item["path"]: item["sha256"] for item in closure}
+    waivers: dict[str, ApprovedWaiver] = {}
+    warnings: list[CoverageFinding] = []
+    applicable = [item for item in entry_set.entries if item.target in (None, identity)]
+    # Targeted entries first: the targeted one is the one recorded for a point.
+    for entry in sorted(applicable, key=lambda item: item.target is None):
+        matches = points.get(entry.point_id, [])
+        if not matches and entry.target is None:
+            continue
+        why = _entry_stale_reason(
+            entry, matches, entry_set.sources[entry.source], collected.get(entry.source)
+        )
+        if why is None:
+            waivers.setdefault(entry.point_id, _entry_waiver(entry))
+        else:
+            warnings.append(_stale_entry(entry, identity, why))
+    return ApprovedWaiverMatch(tuple(waivers.values()), (), tuple(warnings))

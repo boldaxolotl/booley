@@ -32,7 +32,7 @@ from fnmatch import fnmatchcase
 # and their state records are working state, so a Ticket worktree never carries
 # a stale board copy and closing a Ticket leaves the checkout clean. Only
 # ``tickets/history/`` (Closed Tickets) stays tracked. ``tickets/waiver-candidates/``
-# (ADR 0066) holds per-Ticket Waiver Candidates, disposable until approval.
+# (ADR 0097) holds per-Ticket Waiver Candidates, disposable until approval.
 #
 # ``__pycache__/`` + ``*.pyc``: Project-authored Python lifecycle hooks may
 # still run in ``.booley/hooks/``. The managed Git policy bundle is

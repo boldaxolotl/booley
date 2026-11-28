@@ -1,7 +1,7 @@
 """Coverage Analyst for one exact, persisted native Coverage Record.
 
 The model only reads evidence. Deterministic code screens its Waiver
-Candidates (ADR 0066); nothing is recorded.
+Candidates (ADR 0097); nothing is recorded.
 """
 
 from __future__ import annotations

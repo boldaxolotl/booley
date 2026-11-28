@@ -487,7 +487,7 @@ def _candidate_screen(item, point, rtl, sources) -> tuple[str, str]:
             "Verified sources and supporting evidence are required for human review",
         )
     if item["reason"] == "unreachable" and sum(point.hits_by_run.values()) > 0:
-        # ADR 0066: a human review proof is written at approval, so a model
+        # A human review proof is written at approval, so a model
         # proof reference is optional; observed hits still contradict the claim.
         return "investigate", "Unreachability is contradicted by observed hits"
     return ("ready_for_human_review", "A human must accept or reject this candidate")

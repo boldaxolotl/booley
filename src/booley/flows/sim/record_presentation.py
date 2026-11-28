@@ -15,7 +15,7 @@ from booley.flows.sim.coverage_json import FrozenJson
 from booley.flows.sim.coverage_policy import coverage_metrics
 from booley.flows.sim.coverage_record import CoverageRecord, CoverageRollup
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome
-from booley.flows.sim.coverage_waivers import WAIVER_DIRECTORY_ABSENT_CODE
+from booley.flows.sim.coverage_waivers import WAIVER_DIRECTORY_ABSENT_CODE, WAIVER_ENTRY_STALE_CODE
 from booley.flows.sim.record.test_run_files import TestRunFiles, simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import ROW_LIMIT as TEST_RUN_ROW_LIMIT
 from booley.flows.sim.record.test_run_report import (
@@ -188,6 +188,18 @@ def _absent_waiver_directory_lines(coverage_record: CoverageRecord) -> list[str]
     ]
 
 
+def _stale_waiver_lines(coverage_record: CoverageRecord) -> list[str]:
+    stale = [
+        finding.message
+        for finding in coverage_record.findings
+        if finding.code == WAIVER_ENTRY_STALE_CODE
+    ]
+    lines = [f"  warning: {message}" for message in stale[:3]]
+    if len(stale) > 3:
+        lines.append(f"  {len(stale) - 3} more stale coverage waivers; see coverage.json")
+    return lines
+
+
 def _resolved_coverage_records(
     outcomes: Sequence[SimulationRecordOutcome],
 ) -> dict[str, CoverageRecord]:
@@ -323,6 +335,7 @@ def _simulation_record_report_blocks(
         if getattr(outcome, "coverage_reference", None) is not None:
             suffix.extend(_waiver_block_hint_lines(coverage_record))
             suffix.extend(_absent_waiver_directory_lines(coverage_record))
+            suffix.extend(_stale_waiver_lines(coverage_record))
             suffix.extend(source_gap_report_lines(coverage_record))
         blocks.append((report_lines, suffix))
     return blocks
