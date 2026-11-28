@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from argparse import ArgumentParser
+import sys
 
 import pytest
 
-from booley.feedback import cli as feedback_cli
 from booley.feedback.findings import Finding, append, read_log
 from booley.harness import booley
 from booley.presentation import colors
@@ -37,19 +36,19 @@ def _log(project, *findings: Finding) -> None:
         append(finding, project / ".booley")
 
 
-def _run_list(project, capsys, *flags: str) -> tuple[str, str]:
-    """Run ``booley feedback list`` and return what it wrote to stdout and stderr."""
-    parser = ArgumentParser()
-    feedback_cli.add_subparser(parser.add_subparsers(dest="command"))
-    args = parser.parse_args(["feedback", "list", *flags])
-    capsys.readouterr()
-    assert booley._cmd_feedback(args, project) == 0
-    captured = capsys.readouterr()
-    return captured.out, captured.err
+@pytest.fixture
+def run_list(project, capsys, monkeypatch):
+    """Run ``booley -C <project> feedback list <flags>``; return what it wrote."""
 
+    def run(*flags: str):
+        monkeypatch.setattr(
+            sys, "argv", ["booley", "-C", str(project), "feedback", "list", *flags]
+        )
+        capsys.readouterr()
+        assert booley.main() == 0
+        return capsys.readouterr()
 
-def _list(project, capsys, *flags: str) -> str:
-    return _run_list(project, capsys, *flags)[0]
+    return run
 
 
 def _mixed_log(project) -> None:
@@ -65,10 +64,10 @@ def _mixed_log(project) -> None:
     )
 
 
-def test_list_renders_an_aligned_table_with_words_not_emoji(project, capsys):
+def test_list_renders_an_aligned_table_with_words_not_emoji(project, run_list):
     _mixed_log(project)
 
-    out = _list(project, capsys)
+    out = run_list().out
 
     lines = out.splitlines()
     assert lines[:7] == [
@@ -90,29 +89,7 @@ def test_list_renders_an_aligned_table_with_words_not_emoji(project, capsys):
     assert "|" not in out
 
 
-def test_list_spells_bug_severity_in_plain_text(project, capsys):
-    _log(
-        project,
-        Finding(title="a", severity="blocker", bucket="project"),
-        Finding(title="b", severity="workaround", bucket="project"),
-        Finding(title="c", severity="note", bucket="project"),
-        Finding(title="d", kind="friction", bucket="project"),
-    )
-
-    out = _list(project, capsys)
-
-    # Kind is the second column: indent 2 + ID 3 + gap 3 = offset 8, width 16.
-    rows = out.splitlines()[2:6]
-    assert [row[8:24].strip() for row in rows] == [
-        "bug (blocker)",
-        "bug (workaround)",
-        "bug (note)",
-        "friction",
-    ]
-    assert "\x1b[" not in out
-
-
-def test_list_colors_bug_kind_by_severity_and_strips_to_plain(project, capsys, monkeypatch):
+def test_list_colors_bug_kind_by_severity_and_strips_to_plain(project, run_list, monkeypatch):
     _log(
         project,
         Finding(title="a", severity="blocker", bucket="project"),
@@ -120,10 +97,10 @@ def test_list_colors_bug_kind_by_severity_and_strips_to_plain(project, capsys, m
         Finding(title="c", severity="note", bucket="project"),
         Finding(title="d", kind="friction", bucket="booley"),
     )
-    plain = _list(project, capsys)
+    plain = run_list().out
 
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-    colored = _list(project, capsys)
+    colored = run_list().out
 
     assert "\x1b[31mbug (blocker)\x1b[0m" in colored
     assert "\x1b[38;5;208mbug (workaround)\x1b[0m" in colored
@@ -179,24 +156,24 @@ _JSON_GOLDEN = """[
 """
 
 
-def test_list_json_is_byte_identical(project, capsys):
+def test_list_json_is_byte_identical(project, run_list):
     _log(
         project,
         Finding(title="boom", severity="blocker", bucket="booley"),
         Finding(title="doctor was clean", kind="win"),
     )
 
-    assert _list(project, capsys, "--json") == _JSON_GOLDEN
+    assert run_list("--json").out == _JSON_GOLDEN
 
 
-def test_list_keeps_one_row_per_entry_for_control_characters_in_user_text(project, capsys):
+def test_list_keeps_one_row_per_entry_for_control_characters_in_user_text(project, run_list):
     _log(
         project,
         Finding(title="two\nlines\tand \x1b[31mred", bucket="project"),
         Finding(title="after", bucket="project", filed="a\nb"),
     )
 
-    out = _list(project, capsys)
+    out = run_list().out
 
     rows = out.splitlines()[2:4]
     assert rows[0].endswith("two lines and red")
@@ -204,11 +181,11 @@ def test_list_keeps_one_row_per_entry_for_control_characters_in_user_text(projec
     assert "\x1b[" not in out
 
 
-def test_list_filters_by_kind_and_bucket_but_totals_count_the_whole_log(project, capsys):
+def test_list_filters_by_kind_and_bucket_but_totals_count_the_whole_log(project, run_list):
     _mixed_log(project)
 
-    by_kind = _list(project, capsys, "--kind", "win")
-    by_bucket = _list(project, capsys, "--bucket", "project")
+    by_kind = run_list("--kind", "win").out
+    by_bucket = run_list("--bucket", "project").out
 
     assert [line.split()[0] for line in by_kind.splitlines()[2:3]] == ["F-4"]
     assert "F-1" not in by_kind
@@ -220,20 +197,20 @@ def test_list_filters_by_kind_and_bucket_but_totals_count_the_whole_log(project,
         )
 
 
-def test_list_says_nothing_is_logged_for_an_empty_log(project, capsys):
-    out = _list(project, capsys)
+def test_list_says_nothing_is_logged_for_an_empty_log(run_list):
+    out = run_list().out
 
     assert out.startswith("Nothing logged yet (")
     assert "ID" not in out
 
 
-def test_list_warns_on_stderr_about_unparseable_lines(project, capsys):
+def test_list_warns_on_stderr_about_unparseable_lines(project, run_list):
     _log(project, Finding(title="boom", bucket="booley"))
     log_path = read_log(project / ".booley").path
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write("{not json\n")
 
-    out, err = _run_list(project, capsys)
+    captured = run_list()
 
-    assert "boom" in out
-    assert "1 unparseable line(s) skipped" in err
+    assert "boom" in captured.out
+    assert "1 unparseable line(s) skipped" in captured.err
