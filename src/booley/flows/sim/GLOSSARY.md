@@ -37,11 +37,6 @@ Record; it becomes part of the Approved Waiver Set only when a human approves
 it.
 _Avoid_: approved waiver, automatic exclusion, pending waiver
 
-**Provisional Coverage Verdict**:
-A Coverage Criterion evaluation that also counts a Coverage Record's Waiver
-Candidates; it informs human waiver decisions but never satisfies the Criterion.
-_Avoid_: soft pass, pending verdict
-
 **Coverage Analyst**:
 A Specialist that explains one Coverage Record and may propose Waiver
 Candidates; its model only reads evidence.

@@ -7,10 +7,9 @@ an unreachable Coverage Point during a Ticket meant a round trip: block, a
 human writes approval files, return-to-draft, re-seal, requeue, recollect.
 The human already reviews the Ticket, so the waiver decision now belongs in
 that review. The Coverage Analyst records its screened Waiver Candidates for
-the Ticket; a Coverage Criterion met only by counting them sends the Ticket
-to review instead of blocking it; and the human accepts or rejects each
-candidate when approving. Accepted candidates become Approved Waivers in the
-same change as the RTL they justify.
+the Ticket, and the human accepts or rejects each candidate when approving.
+Accepted candidates become Approved Waivers in the same change as the RTL they
+justify.
 
 ## Decisions
 
@@ -38,13 +37,6 @@ same change as the RTL they justify.
   a candidate is promotable only if it comes from the Campaign behind the
   review verdict and its source still matches the approved Ticket head. The
   review shows stale candidates but does not offer them.
-- **Two verdicts.** Gated evaluation computes a strict verdict (Approved
-  Waiver Set only), which alone satisfies a Criterion, and a Provisional
-  Coverage Verdict (Approved Waiver Set plus candidates). The Developer sees
-  both and finishes once every mandatory Criterion is met at least
-  provisionally. A Ticket met only provisionally goes to `review`. When the
-  strict verdict already passes, candidates are listed as not needed and are
-  not offered.
 - **Approval.** Decisions are per candidate. The triage skill presents each
   one and asks the human; it then runs
   `booley board approve --accept-waivers ... --reject-waivers ...`, which is

@@ -11,6 +11,8 @@ from booley.flows.sim.coverage_policy import (
     ApprovedWaiverSet,
     CoverageCriterion,
     CoverageThreshold,
+    StoredEvaluationError,
+    criterion_from_evaluation,
     evaluate_coverage_record,
 )
 from booley.flows.sim.coverage_record import (
@@ -213,6 +215,30 @@ def test_criterion_without_unique_v1_metrics_is_rejected_at_construction(
     thresholds = tuple(CoverageThreshold(metric, Fraction(50)) for metric in metrics)
     with pytest.raises(ValueError, match="unique V1 metrics"):
         CoverageCriterion(_TARGET, thresholds, None)
+
+
+@pytest.mark.parametrize("minimum", [Fraction(100), Fraction(3333, 100), Fraction(875, 10)])
+def test_criterion_round_trips_through_the_persisted_strict_evaluation(minimum: Fraction) -> None:
+    criterion = _criterion(minimum)
+    evaluated = evaluate_coverage_record(_coverage_record(), criterion, _empty_waivers())
+
+    assert criterion_from_evaluation(evaluated) == criterion
+
+
+def test_rebuild_rejects_a_malformed_stored_threshold() -> None:
+    evaluated = evaluate_coverage_record(_coverage_record(), _criterion(), _empty_waivers())
+    stored = {**evaluated.evaluation, "thresholds": {"line": 150}}
+    corrupt = replace(evaluated, evaluation=MappingProxyType(stored))
+
+    with pytest.raises(StoredEvaluationError, match=r"threshold is malformed.*finite numbers"):
+        criterion_from_evaluation(corrupt)
+
+
+def test_criterion_cannot_be_rebuilt_from_an_unscored_evaluation() -> None:
+    unscored = replace(_coverage_record(), evaluation=MappingProxyType({"status": "blocked"}))
+
+    with pytest.raises(StoredEvaluationError, match="no scored"):
+        criterion_from_evaluation(unscored)
 
 
 def test_scorer_never_passes_an_empty_threshold_set() -> None:
