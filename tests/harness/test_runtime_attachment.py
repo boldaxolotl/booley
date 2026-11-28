@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -404,7 +405,7 @@ def test_lost_execution_names_its_cause(
 ) -> None:
     after, tail, exit_code, cause, facts = _LOSSES[case]
     started_id = "c" * 64
-    # The Project's Sandbox once the command has been lost; the command ran in `session-name`.
+    # The command ran in `started_id`; this sets up the Project's Sandbox as found after the loss.
     name = docker.add_headless_session(project, running=after != "stopped")
     if after == "same":
         del docker.containers["session-name"]
@@ -418,23 +419,24 @@ def test_lost_execution_names_its_cause(
     )
     interrupt = signal.getsignal(signal.SIGINT)
     inspecting: list[object] = []
-    if cause == "recovery_timeout":  # hold the inspection to see its Ctrl-C handler
-        docker.pause_after("ps")
 
-        def observe() -> None:
-            docker.wait_until_paused()
-            inspecting.append(signal.getsignal(signal.SIGINT))
-            docker.resume()
+    def observe() -> None:
+        docker.wait_until_paused()
+        inspecting.append(signal.getsignal(signal.SIGINT))
+        docker.resume()
 
-        threading.Thread(target=observe, daemon=True).start()
     script = (
         "import os,signal,time\nfrom booley.runtime import execution_records as r\n"
         "paths = r.execution_paths(os.environ[r.RUNTIME_EXECUTION_ENV])\n"
     ) + tail
 
-    result = runtime_attachment.run_command(
-        project, started_id, [sys.executable, "-c", script], tty=False, sandbox_name="lost-box"
-    )
+    with ThreadPoolExecutor(1) as observer:  # joins the observer on every exit
+        if cause == "recovery_timeout":  # hold the inspection to see its Ctrl-C handler
+            docker.pause_after("ps")
+            observer.submit(observe)
+        result = runtime_attachment.run_command(
+            project, started_id, [sys.executable, "-c", script], tty=False, sandbox_name="lost-box"
+        )
 
     assert (result.exit_code, result.terminal_cause) == (exit_code, cause)
     [message] = [record.getMessage() for record in caplog.records]
