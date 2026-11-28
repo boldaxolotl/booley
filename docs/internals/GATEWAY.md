@@ -27,8 +27,7 @@ Declare `[agent.auth] codex = "gateway"` in `booley.toml`.
   command that exists there. Prefer it to a static token: a short-lived token
   limits what a Claude process started before the first start hook can see.
 - The values come from the launching shell, like an API key. A
-  `booley session` start refuses, naming the variable, when that shell
-  lacks it.
+  `booley session` start refuses when that shell lacks one.
 - A changed URL or static token behaves like a changed API key: Doctor fails
   with "active Sandbox differs from current host issuance" until the Sandbox is
   reissued.

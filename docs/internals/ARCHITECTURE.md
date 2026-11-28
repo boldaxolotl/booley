@@ -96,10 +96,10 @@ timing, and waveform stack, so most Projects need nothing installed; the
 packaged EDA tools are listed in
 [SUPPORTED-EDA-TOOLS.md](../user/SUPPORTED-EDA-TOOLS.md). The container runs
 as the non-root `agent` user with the Project Root and Booley Directory
-mounted in. It stops only on `booley session down` or when the idle reaper
-finds no open T3 Code page and no terminal session in it and no Booley
-activity for the last `[sandbox] idle_timeout_seconds` in the host
-`config.toml` (default 2 hours).
+mounted in. It stops on `booley session down`, or when the idle reaper finds
+no open T3 Code page and no terminal session in it and no Booley activity
+for the last `[sandbox] idle_timeout_seconds` in the host `config.toml`
+(default 2 hours).
 Setup and image customization are in [SETUP.md](../user/SETUP.md) and
 [SANDBOX.md](../user/SANDBOX.md#custom-sandbox-image).
 
@@ -140,8 +140,8 @@ and queues until then.
 
 One container also suits T3 Code, which runs in it and holds every thread
 of the Project in one app. Every thread shares one MCP server, one EDA
-stack, and one Sandbox configuration; the server routes each call to the
-checkout of the thread that made it
+stack, and one Sandbox configuration; the MCP server routes a call that
+names no `work_dir` to the calling thread's checkout
 ([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)), so another
 parallel session is just another thread. The cost is that every worktree
 in the container shares one trust domain.
@@ -151,7 +151,7 @@ in the container shares one trust domain.
 `booley session up` starts the Sandbox and T3 Code in it, and prints a
 link that pairs a browser. The browser reaches T3 Code through the T3 Code
 relay, which Booley runs on the host's loopback. A Developer Agent session
-runs as a T3 Code thread, which T3 Code places in its own worktree
+runs as a T3 Code thread, which can have its own worktree
 ([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)). See
 [SETUP.md](../user/SETUP.md) for the lifecycle and
 [USAGE.md](../user/USAGE.md#developer-agent-sessions) for daily use.
@@ -171,16 +171,17 @@ Jobs. The design is in
 
 ### Why T3 Code
 
-T3 Code is built around supervising agents, which is where
+T3 Code is Booley's user interface because it is built around supervising
+agents, where
 [ADR 0083](../adr/0083-position-booley-as-an-agentic-development-environment.md)
-puts an ADE's work: it holds Developer Agent sessions as threads, runs
-Claude Code and Codex threads side by side, and gives each thread a terminal.
-It already gives a thread its own worktree and removes it with the last
-thread that uses it, so Booley only prepares each new worktree instead of
-keeping a second owner ([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)).
-And T3 Code already lists threads, so Booley adds only what T3 Code lacks:
-the Dashboard of Jobs, shown in T3 Code's preview panel without a fork, as
-decided in
+directs an ADE's UI work. It holds Developer Agent sessions as threads and
+gives each thread a terminal. It already gives a thread a worktree and
+removes it with the last thread that uses it, so Booley only prepares each
+new worktree; a second owner would disagree with T3 Code about names,
+location, and removal
+([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)). And T3 Code already
+lists threads, so Booley adds only its Dashboard of Jobs, which T3 Code's
+preview panel shows without a fork, as decided in
 [ADR 0093](../adr/0093-show-jobs-per-worktree-in-the-t3-code-preview-panel.md).
 
 ## The MCP server
