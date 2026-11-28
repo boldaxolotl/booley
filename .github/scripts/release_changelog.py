@@ -335,6 +335,15 @@ def validate(
         )
 
 
+def extract(root: Path, target: str) -> str:
+    """Return the ``target`` entry body of a changelog that satisfies its contract.
+
+    Fragments pending for a later release are not looked at.
+    """
+    _validate_contract(root)
+    return release_entry(root.read_bytes().decode("utf-8"), target).body
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
@@ -355,9 +364,9 @@ def _parser() -> argparse.ArgumentParser:
     validate_parser = commands.add_parser("validate", help="validate the changelog contract")
     validate_parser.add_argument("--target")
     validate_parser.add_argument("--notes-file", type=Path)
-    extract = commands.add_parser("extract", help="extract one release body verbatim")
-    extract.add_argument("--target", required=True)
-    extract.add_argument("--output", type=Path)
+    extractor = commands.add_parser("extract", help="extract one release body verbatim")
+    extractor.add_argument("--target", required=True)
+    extractor.add_argument("--output", type=Path)
     return parser
 
 
@@ -382,8 +391,7 @@ def main() -> int:
             return _run_cut(args)
         else:
             # A published release's notes stay readable while new fragments are pending.
-            _validate_contract(args.root)
-            body = release_entry(args.root.read_bytes().decode("utf-8"), args.target).body
+            body = extract(args.root, args.target)
             if args.output is None:
                 sys.stdout.write(body)
             else:
