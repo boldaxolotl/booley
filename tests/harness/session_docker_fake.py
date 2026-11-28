@@ -9,7 +9,6 @@ import itertools
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -31,9 +30,6 @@ from booley.runtime import (
     session_runtime,
     worktree_mount_repair,
 )
-from tests.docker_cli_guard_plugin import allow_docker_cli
-
-_SRC_ROOT = Path(__file__).parents[2] / "src"
 
 
 def completed(
@@ -454,40 +450,6 @@ def serve_standalone_probe(
     # The probe's `docker exec` is the one `session down` call that bypasses `_run`.
     monkeypatch.setattr(sandbox_stop_warning, "run_captured_bounded", run_probe)
     return probed
-
-
-def install_sandbox_exec(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, booley_dir: Path, *, protocol: bool = True
-) -> None:
-    """Put a `docker` on PATH whose `exec` runs the in-Sandbox `python3` command here.
-
-    It applies the `-e` pairs, points `PYTHONPATH` at `src/` and sets `BOOLEY_DIR`. With
-    *protocol* false it runs only `python3 -I` commands (the cwd and Standalone Job
-    probes) and exits 127 for the execution supervisor, a Sandbox without an execution
-    protocol. Linux only: the shim has a shebang and the Sandbox processes read `/proc`.
-    Installing it lets the test start `docker`: see `tests/docker_cli_guard_plugin.py`.
-    """
-    allow_docker_cli()
-    guard = "" if protocol else "if args[start+1]!='-I':sys.exit(127)\n"
-    binary = tmp_path / "docker"
-    binary.write_text(
-        "#!/usr/bin/python3\n"
-        "import os,sys\n"
-        "args=sys.argv[1:]\n"
-        "for index,arg in enumerate(args):\n"
-        " if arg=='-e':\n"
-        "  key,value=args[index+1].split('=',1)\n"
-        "  os.environ[key]=value\n"
-        "start=args.index('python3')\n"
-        f"{guard}"
-        "os.execvp(args[start],args[start:])\n",
-        encoding="utf-8",
-    )
-    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("PYTHONPATH", f"{_SRC_ROOT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
-    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    booley_dir_module.reset_cache()
 
 
 def run_cli(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:

@@ -74,11 +74,12 @@ def _container_document(name: str, record: _State) -> _State:
     return {
         "Id": record.get("Id", name),
         "Name": f"/{name}",
+        "Created": "2026-01-01T00:00:00Z",
         "Image": record["Image"],
         "Config": {"Labels": record.get("Labels", {})},
         "Mounts": record.get("Mounts", []),
         **inspect,
-        "State": {**inspect.get("State", {}), **running},
+        "State": {"StartedAt": "2026-01-01T00:00:01Z", **inspect.get("State", {}), **running},
         "NetworkSettings": {"Networks": {net: {} for net in record.get("Networks", [])}},
     }
 
@@ -225,12 +226,27 @@ def _pairs(args: list[str], flag: str) -> dict[str, str]:
     return dict(a.split("=", 1) for p, a in itertools.pairwise(args) if p == flag)
 
 
+_RUN_FLAGS = {"-d", "--detach", "--rm", "--init", "-i", "-t"}  # `run` options without a value
+
+
 def _run(state: _State, args: list[str]) -> _Result:
-    key = _find(state["images"], args[-1])
+    """``run [OPTIONS] IMAGE [COMMAND...]``: a running container of a stored image."""
+    at = 1
+    while args[at].startswith("-"):
+        at += 1 if args[at] in _RUN_FLAGS or "=" in args[at] else 2
+    key = _find(state["images"], args[at])
     if key is None:
-        return 1, "", f"Unable to find image {args[-1]!r} locally\n"
+        return 1, "", f"Unable to find image {args[at]!r} locally\n"
     networks = [args[at + 1] for at, word in enumerate(args) if word == "--network"]
     record = {"Image": _id(state["images"][key]), "Labels": _pairs(args, "--label")}
+    mounts = [
+        dict(w.partition("=")[::2] for w in a.split(","))
+        for p, a in itertools.pairwise(args)
+        if p == "--mount"
+    ]
+    record["Mounts"] = [
+        {"Type": m["type"], "Source": m["source"], "Destination": m["target"]} for m in mounts
+    ]
     state["containers"][args[args.index("--name") + 1]] = record | {"Networks": networks}
     return 0, "", ""
 
@@ -374,18 +390,20 @@ def _remove_volume(state: _State, args: list[str]) -> _Result:
 
 
 def _exec(state: _State, args: list[str]) -> _Result:
-    """``exec [-i] [-e KEY=VALUE]... <container> python3 ...``, run here by this interpreter.
+    """``exec [OPTIONS] <container> python3 ...``, run here by this interpreter.
 
-    The command sees this program's environment plus the ``-e`` pairs; a container has
-    no other command.
+    The options are ``-i``, ``-e KEY=VALUE``, ``--workdir DIR`` and ``--user NAME``. The
+    command sees this program's environment plus the ``-e`` pairs and starts in the
+    ``--workdir`` folder; ``--user`` is ignored. A container has no other command.
     """
-    environment, at = dict(os.environ), 1
-    while args[at] in {"-i", "-e"}:
+    environment, folder, at = dict(os.environ), None, 1
+    while args[at] in {"-i", "-e", "--user", "--workdir"}:
         if args[at] == "-e":
             key, _, value = args[at + 1].partition("=")
             environment[key] = value
-            at += 1
-        at += 1
+        elif args[at] == "--workdir":
+            folder = args[at + 1]
+        at += 1 if args[at] == "-i" else 2
     reference, command = args[at], args[at + 1 :]
     if reference.startswith("-"):
         return 2, "", f"fake docker: unsupported exec option: {reference}\n"
@@ -400,6 +418,7 @@ def _exec(state: _State, args: list[str]) -> _Result:
     done = subprocess.run(
         [sys.executable, *command[1:]],
         env=environment,
+        cwd=folder,
         capture_output=True,
         text=True,
         timeout=60,  # only stops a hang of a command whose caller was killed
@@ -657,10 +676,6 @@ class FakeDocker:
             "Mounts": [{"Type": "bind", "Destination": "/work", "Source": canonical}],
             "Running": running,
             "Networks": list(networks),
-            "Inspect": {
-                "Created": "2026-01-01T00:00:00Z",
-                "State": {"StartedAt": "2026-01-01T00:00:01Z"},
-            },
         }
         return name
 
@@ -715,8 +730,9 @@ def install_fake_docker(
     "Files"}``, ``Files`` being container path -> text) makes the fake store-backed: calls no
     reply covers are served from the state like Docker serves them, and a command the state
     does not model exits 2. The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``,
-    ``build``, ``ps``, ``run``, ``rm``, ``start``, ``stop``, ``exec`` of a ``python3``
-    command (run here by this interpreter), container
+    ``build``, ``ps``, ``run`` (options, image, command), ``rm``, ``start``, ``stop``,
+    ``exec`` (``-i``, ``-e``, ``--user``, ``--workdir``) of a ``python3`` command (run here
+    by this interpreter), container
     ``inspect``/``ls``/``create``/``cp``/``rm``, network
     ``create``/``rm``/``connect``/``inspect``/``ls``, volume ``ls``/``rm`` and ``system df``.
     ``after_build`` (reference -> fields, ``"<output>"``
