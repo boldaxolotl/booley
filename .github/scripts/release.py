@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Set Booley's release version, check its surfaces and update the demo pins.
+"""Set Booley's release version, check its surfaces and move the demo pins.
 
 ``set-version --target X.Y.Z`` rewrites the version text on every surface.
 ``check-sync --target X.Y.Z`` reports each surface that does not hold the target and,
 with ``--notes-file``, also validates the changelog against those release notes.
 ``update-demo-pins --commit SHA`` rewrites every Booley pin of the demo commit.
 These three commands do not need the network.
-``repin-demo --target X.Y.Z`` pins the demo repository's Sandbox Image to that
-release by digest and, only with ``--push``, pushes a branch and opens a pull
-request (see ``release_demo``). Exit status 0 on success, 2 on any failure.
+``repin-demo --target X.Y.Z`` commits, in a temporary clone of the demo
+repository, a pin of its Sandbox Image to that release by digest; only with
+``--push`` does it push that branch and open a pull request (see
+``release_demo``). Exit status 0 on success, 2 on any failure.
 """
 
 from __future__ import annotations

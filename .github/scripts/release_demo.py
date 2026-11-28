@@ -5,10 +5,12 @@ the tools it runs need; this module only hands the environment on to them:
 
 * ``GH_TOKEN`` with write access to the demo repository, for ``gh`` and, through
   the Git credential helper, ``git push``;
-* Booley's confidential vocabulary key (``BOOLEY_LEAK_GUARD_KEY_B64`` or a key
-  directory), for the pull request text scan;
-* the demo guard's vocabulary (``BOOLEY_LEAK_GUARD_CONFIG_B64``) and an identity
-  allowlist that admits the commit identity.
+* Booley's confidential vocabulary key (``BOOLEY_LEAK_GUARD_KEY_B64``, or the key
+  directory ``BOOLEY_LEAK_GUARD_KEY_DIR``), for the pull request text scan;
+* the demo guard's vocabulary (``BOOLEY_LEAK_GUARD_CONFIG_B64`` or the file
+  ``BOOLEY_LEAK_GUARD_CONFIG``) and an allowlist that admits the commit identity
+  (``BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS``, or the vocabulary's own). The demo guard
+  sees only these three variables, ``PATH`` and ``HOME``.
 
 ``gh``, ``git`` and ``docker`` come from ``PATH``. Docker reads the registry only;
 those calls have no timeout of their own, so the caller bounds the whole run.
@@ -44,7 +46,7 @@ _DEMO_IMAGE = re.compile(
     re.escape(IMAGE_REPOSITORY)
     + r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]*(?:@sha256:[0-9a-f]{64})?|@sha256:[0-9a-f]{64})"
 )
-# All of the environment that the demo repository's own code sees: no token, no Booley key.
+# All of the environment that the demo repository's own code sees: no token or Booley key.
 _DEMO_GUARD_ENV = (
     "PATH",
     "HOME",
@@ -289,7 +291,8 @@ def repin_demo(repo: Path, version: str, identity: Identity, *, push: bool) -> l
     Without *push* nothing remote is written. The demo's default branch is never
     written.
     """
-    parse_stable_version(version)
+    with _step("check the version"):
+        parse_stable_version(version)
     repo = repo.resolve()
     with _step("check the GitHub Release"):
         require_release(version)
@@ -315,8 +318,9 @@ def repin_demo(repo: Path, version: str, identity: Identity, *, push: bool) -> l
             with _step("open the pull request"):
                 url = _open_pull_request(repo, change, title_file, body_file)
         except RepinError as exc:
+            # The request may exist: gh can time out or lose the URL after creating it.
             raise RepinError(
-                f"{exc}\ndelete the pushed branch {change.branch} from "
-                f"{DEMO_REPOSITORY} before running again"
+                f"{exc}\nif no pull request was opened for {change.branch}, delete that "
+                f"branch from {DEMO_REPOSITORY} before running again"
             ) from exc
     return [*report, f"pull_request={url}"]

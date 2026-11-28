@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
+from tests.conftest import add_git_command_config
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import commit_files, git, repository
 from tests.path_tool_fake import PathToolFake
@@ -288,7 +289,7 @@ import json, os, subprocess, sys
 
 args, records = sys.argv[1:], sys.stdin.read()
 found = subprocess.run(
-    ["git", "-C", args[1], "cat-file", "-e", records.split()[1]], check=False
+    ["git", "-C", args[1], "cat-file", "-e", records.split()[1]], check=False, timeout=60
 ).returncode == 0
 entry = {{"args": args, "records": records, "env": sorted(os.environ), "found": found}}
 with open({log!r}, "a", encoding="utf-8") as handle:
@@ -377,9 +378,7 @@ def _demo(
     commit_files(remote, {_DEVCONTAINER: _devcontainer(image), _DEMO_GUARD: stub})
     # Only the fixture remote is reachable: any other URL needs a refused protocol.
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{remote.as_posix()}.insteadOf")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", _DEMO_URL)
+    add_git_command_config(monkeypatch, f"url.{remote.as_posix()}.insteadOf", _DEMO_URL)
     gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
     if release:
         gh.answer("api", stdout=json.dumps({"tag_name": "v1.2.3"}))
@@ -465,6 +464,10 @@ def test_repin_demo_without_push_writes_nothing_remote(
         pytest.param({"image_tag": False}, "resolve the Sandbox Image", id="missing-image-tag"),
         pytest.param({"image": _PINNED}, "rewrite the image", id="already-pinned"),
         pytest.param({"image": "ghcr.io/other/image:1"}, "rewrite the image", id="foreign-image"),
+        pytest.param(
+            {"image": _TAG_PIN.replace("/", "\\/")}, "rewrite the image", id="escaped-image"
+        ),
+        pytest.param({}, "commit", id="rewritten-line-endings"),
         pytest.param({"guard_code": 1}, "scan the commit", id="demo-guard"),
         pytest.param(
             {"term": "booley-sandbox-riscv"}, "scan the pull request text", id="booley-guard"
@@ -488,6 +491,12 @@ def test_repin_demo_failure_writes_nothing_remote(
         (demo.remote / _DEVCONTAINER).rename(demo.remote / "elsewhere.json")
         (demo.remote / _DEVCONTAINER).symlink_to("../elsewhere.json")
         commit_files(demo.remote, {})
+    if request.node.callspec.id == "rewritten-line-endings":
+        # The demo's own attribute makes ``git add`` rewrite every CRLF line. It is added
+        # alone, so the committed devcontainer keeps CRLF.
+        (demo.remote / ".gitattributes").write_bytes(b"*.json text eol=lf\n")
+        git(demo.remote, "add", "--", ".gitattributes")
+        git(demo.remote, "commit", "-q", "-m", "attributes")
     before = _refs(demo)
 
     result = _repin(demo, "--push")
@@ -508,10 +517,19 @@ def test_repin_demo_names_the_pushed_branch_when_the_pull_request_fails(
     result = _repin(demo, "--push")
 
     assert "repin demo failed at open the pull request: " in result.stderr, result.stderr
-    assert f"delete the pushed branch {_BRANCH}" in result.stderr, result.stderr
+    assert f"opened for {_BRANCH}, delete that branch" in result.stderr, result.stderr
     assert result.returncode == 2
     assert _blob(demo.remote, _BRANCH) == _devcontainer(_PINNED).encode()
     assert git(demo.remote, "rev-parse", "main") == main
+
+
+def test_repin_demo_refuses_a_malformed_version_first(tmp_path: Path) -> None:
+    identity = ("--git-name", "Release Bot", "--git-email", "bot@example.invalid")
+
+    result = _release("--repo", str(tmp_path), "repin-demo", "--target", "1.2", *identity)
+
+    assert "repin demo failed at check the version: " in result.stderr, result.stderr
+    assert result.returncode == 2
 
 
 _CONTRACT = ".github/contracts/picorv32-demo.toml"
