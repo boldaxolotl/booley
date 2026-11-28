@@ -799,6 +799,14 @@ def test_unknown_flow_name_lists_available_flows(flow_main, capsys, name):
     assert "\x1b[" not in streams.err  # colour follows stdout; the stderr listing is plain
 
 
+def test_legacy_flow_name_reaches_the_canonical_flow(flow_main, capsys):
+    """`booley flow simulate` still runs `sim`; its help shows without a run."""
+    with pytest.raises(SystemExit) as done:
+        flow_main.run("flow", "simulate", "--help")
+    assert done.value.code == 0
+    assert capsys.readouterr().out.startswith("usage: booley flow sim ")
+
+
 def test_unloadable_flow_errors_without_running(flow_main, capsys):
     assert flow_main.run("flow", "unloadable") == 2
     assert "could not load endpoint 'unloadable'" in capsys.readouterr().err
@@ -848,7 +856,7 @@ def session_main(host_main, tmp_path, monkeypatch):
 def test_session_start_failure_is_one_error_line(
     session_main, monkeypatch, capsys, command, failure
 ):
-    """At the cap (#728) or on lock contention (#785): exit 2, one line, no `Sandbox ready`."""
+    """At the cap (#728) or on a runtime failure (#785): exit 2, one line, no `Sandbox ready`."""
     from booley.runtime import session_runtime
 
     def fail(*_args, **_kwargs):
@@ -972,6 +980,7 @@ def test_project_independent_commands_run_in_a_source_checkout(
     """Independent commands never discover or refuse a Project (#1107)."""
     monkeypatch.chdir(_source_checkout(tmp_path / "source"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    # A discovery that these commands swallow or skip leaves no trace in their output.
     monkeypatch.setattr(tlr, "find_project_root", _no_project_discovery)
     assert host_main(*argv) == 0
 
@@ -1014,6 +1023,7 @@ def test_cheat_lists_custom_endpoints_only_from_a_project(
         def discover():
             raise failure
 
+        # No portable on-disk layout makes discovery itself fail this way.
         monkeypatch.setattr(tlr, "find_project_root", discover)
     assert host_main("cheat", "--all") == 0
     assert ("custom_sentinel" in capsys.readouterr().out) is (layout == "project")
@@ -1178,11 +1188,3 @@ def test_auth_token_stdin_outside_a_project_stores_and_explains_pickup(
     assert auth_token.token_path().read_text().strip() == "sk-ant-oat01-synthetic-cli"
     assert " ".join(capsys.readouterr().out.split()).count(UNKNOWN_SANDBOX_STEPS) == 1
     assert not (tmp_path / ".booley").exists(), "outside auth must not initialize"
-
-
-def test_legacy_flow_name_reaches_the_canonical_flow(flow_main, capsys):
-    """`booley flow simulate` still runs `sim`; its help shows without a run."""
-    with pytest.raises(SystemExit) as done:
-        flow_main.run("flow", "simulate", "--help")
-    assert done.value.code == 0
-    assert capsys.readouterr().out.startswith("usage: booley flow sim ")
