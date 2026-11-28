@@ -8,6 +8,7 @@ import io
 import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -28,6 +29,8 @@ from booley.runtime import (
     session_runtime,
     worktree_mount_repair,
 )
+
+_LABEL_FIELD = re.compile(r'\{\{\.Label "([^"]+)"\}\}')
 
 
 def completed(
@@ -77,6 +80,19 @@ def container_inspect_output(state: dict[str, Any], template: str | None) -> str
     return json.dumps(labels)
 
 
+def _shown_name(key: str, state: dict) -> str:
+    """The name Docker reports: the state's ``Name``, else the key it is stored under."""
+    return str(state.get("Name") or f"/{key}").removeprefix("/")
+
+
+def _ps_row(template: str, key: str, state: dict) -> str:
+    """One `docker ps --format` *template* line for the container stored under *key*."""
+    labels = state["Config"]["Labels"]
+    row = template.replace("{{.ID}}", str(state.get("Id") or key))
+    row = row.replace("{{.Names}}", _shown_name(key, state))
+    return _LABEL_FIELD.sub(lambda field: labels.get(field.group(1), ""), row)
+
+
 class SandboxDocker:
     """Serve the Docker verbs of the Sandbox checks and of `session up`, from memory.
 
@@ -87,7 +103,7 @@ class SandboxDocker:
     stores *created* (a copy) under the new name, or a minimal running state; `exec`
     answers *exec_reply*. *missing* makes every call raise like an absent CLI, and
     *on_call* observes each argv before it is answered. *uncaptured* lists the calls
-    whose output stays on the caller's terminal.
+    whose output stays on the caller's terminal; *options* keeps each call's keyword arguments.
     """
 
     def __init__(self) -> None:
@@ -96,6 +112,7 @@ class SandboxDocker:
         self.images: dict[str, dict] = {}
         self.calls: list[list[str]] = []
         self.uncaptured: list[list[str]] = []
+        self.options: list[dict[str, object]] = []
         self.removed: list[str] = []
         self.rm_attempts: list[list[str]] = []
         self.failing: set[str] = set()
@@ -115,7 +132,9 @@ class SandboxDocker:
 
     def find(self, key: str) -> str | None:
         for name, state in self.containers.items():
-            if key == name or (isinstance(state, dict) and state.get("Id") == key):
+            if key == name or (
+                isinstance(state, dict) and key in (state.get("Id"), _shown_name(name, state))
+            ):
                 return name
         return None
 
@@ -125,6 +144,7 @@ class SandboxDocker:
         if self.on_call is not None:
             self.on_call(argv)
         self.calls.append(argv)
+        self.options.append(kwargs)
         if kwargs.get("capture") is False:
             self.uncaptured.append(argv)
         for prefix, reply in self.scripted:
@@ -149,29 +169,20 @@ class SandboxDocker:
         filters = [
             args[i + 1].removeprefix("label=") for i, a in enumerate(args) if a == "--filter"
         ]
+        template = args[args.index("--format") + 1] if "--format" in args else "{{.Names}}"
         rows = []
-        for name, state in self.containers.items():
+        for key, state in self.containers.items():
             if not isinstance(state, dict) or not (
-                {"-a", "-aq"} & set(args) or state["State"].get("Running") is True
+                {"-a", "-aq"} & set(args) or state["State"].get("Running") is not False
             ):
                 continue
             labels = state["Config"]["Labels"]
-            if not all(labels.get(k) == v for k, v in (f.split("=", 1) for f in filters)):
+            if not all(
+                labels.get(k) == v if v else k in labels
+                for k, _, v in (f.partition("=") for f in filters)
+            ):
                 continue
-            if "--no-trunc" in args:
-                rows.append(
-                    "\t".join(
-                        [
-                            state["Id"],
-                            name,
-                            labels.get("devcontainer.local_folder", ""),
-                            labels.get("booley.project-id", ""),
-                            labels.get("booley.role", ""),
-                        ]
-                    )
-                )
-            else:
-                rows.append(name)
+            rows.append(_ps_row(template, key, state))
         return subprocess.CompletedProcess(argv, 0, "".join(f"{row}\n" for row in rows), "")
 
     def _image(self, argv: list[str], args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -255,7 +266,10 @@ class SandboxDocker:
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def _rename(self, argv: list[str], args: list[str]) -> subprocess.CompletedProcess[str]:
-        self.containers[args[1]] = self.containers.pop(args[0])
+        state = self.containers.pop(self.find(args[0]) or args[0])
+        if isinstance(state, dict) and "Name" in state:
+            state["Name"] = f"/{args[1]}"
+        self.containers[args[1]] = state
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def _exec(self, argv: list[str], args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -390,6 +404,25 @@ def attach_commands(
 
     monkeypatch.setattr(runtime_attachment, "run_command", run_command)
     return attached
+
+
+def capture_sandbox_executions(
+    monkeypatch: pytest.MonkeyPatch, *, exit_code: int = 0
+) -> list[SimpleNamespace]:
+    """Stand in for the supervised `docker exec` launch; record each run it was asked for.
+
+    Everything `run_command` does before it runs for real. The launch and supervision are
+    covered by `test_runtime_attachment.py` on Linux with real processes.
+    """
+    runs: list[SimpleNamespace] = []
+
+    def run(driver: Any, _execution_id: str, argv: list[str]) -> object:
+        # Private: the real run writes its execution records here, and this stand-in replaces it.
+        runs.append(SimpleNamespace(project_data=driver._project_data, argv=argv))
+        return runtime_attachment.ExecutionResult(exit_code, "terminal", True, "complete")
+
+    monkeypatch.setattr(runtime_attachment.SupervisedExecutionDriver, "run", run)
+    return runs
 
 
 def isolate_session_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
