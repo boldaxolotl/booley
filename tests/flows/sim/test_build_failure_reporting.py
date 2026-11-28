@@ -11,7 +11,7 @@ import io
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -20,10 +20,12 @@ from types import SimpleNamespace
 import pytest
 
 import booley.flows.sim.build as build_module
+from booley.core.file_lock import acquire_file_lock
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.adapter_transport import AdapterResult, AdapterTestResult
 from booley.flows.sim.build import classify_build_outcome
-from booley.flows.sim.execution import SimulationOptions
+from booley.flows.sim.build_session import SimulationBuildSlotError, simulation_build_slot
+from booley.flows.sim.execution import SimulationOptions, engine
 from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.execution.engine import SimulationExecution
 from booley.flows.sim.record.codec import MAX_DETAIL_BYTES, canonical_json_bytes
@@ -64,6 +66,7 @@ from tests.flows.sim.test_execution_engine import (
 )
 from tests.flows.sim.test_verilator_coverage_execution import (
     _build_coverage,
+    _built_coverage,
     _execution_fixture,
     _run_request,
 )
@@ -82,6 +85,15 @@ HOSTILE_BUILD_OUTPUT = (
     + "y" * 10_000
     + "\nBOOLEY_BUILD_STAGE token=abc123 rc=137\n"
 )
+
+
+@contextmanager
+def _held_lease(slot: Path) -> Iterator[None]:
+    """Hold a build slot as another Job would."""
+    slot.mkdir(parents=True, exist_ok=True)
+    with (slot / "lease.lock").open("a+", encoding="utf-8") as holder:
+        acquire_file_lock(holder)
+        yield
 
 
 def _long_output() -> str:
@@ -404,17 +416,13 @@ def _failed_coverage_build(
     execution._options = SimulationOptions(build_timeout_ms=600_000)
     original = execution._invoke
 
-    def invoke(command, *, timeout):
+    def invoke(command, *, timeout, cwd=None):
         if "BOOLEY_BUILD_STAGE" in command[-1]:
             return build_stage(command[-1])
         return original(command, timeout=timeout)
 
     execution._invoke = invoke
     return _build_coverage(execution, target)
-
-
-def _timed_out_coverage_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: str):
-    return _failed_coverage_build(tmp_path, monkeypatch, lambda _script: _timed_out_result(stdout))
 
 
 def test_coverage_build_failure_names_project_paths(
@@ -479,7 +487,7 @@ def test_coverage_relay_and_run_output_name_project_paths(
     original = execution._invoke
     sink = TerminalProgress("sim", "t", tmp_path / "progress", stream=io.StringIO())
 
-    def invoke(command, *, timeout):
+    def invoke(command, *, timeout, cwd=None):
         if "BOOLEY_BUILD_STAGE" in command[-1]:
             sink.begin_command()
             sink.observe("stdout", f"{detail}\n".encode())
@@ -487,8 +495,8 @@ def test_coverage_relay_and_run_output_name_project_paths(
         return original(command, timeout=timeout)
 
     execution._invoke = invoke
-    with sink.installed():
-        assert _build_coverage(execution, target).success
+    with sink.installed(), _built_coverage(execution, target) as built:
+        assert built.success
         result = execution.run(_run_request(target, raw_path))
 
     assert "rtl/counter.sv:1:8: mismatch" in result.output
@@ -497,16 +505,86 @@ def test_coverage_relay_and_run_output_name_project_paths(
     assert raw not in sink.stream.getvalue()
 
 
-def test_coverage_build_timeout_is_infrastructure_with_reason_first(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _tokenless(text: str) -> str:
+    return re.sub(r"token=[0-9a-f]+", "token=T", text)
+
+
+def _canned_build_stage(case: str, script: str) -> SubprocessResult:
+    if case == "timeout":
+        return _timed_out_result("z" * 2_000 + f"\n{LAST_LINE}\n")
+    token = re.search(r"token=([0-9a-f]+)", script)
+    assert token is not None
+    stdout = f"%Error: rtl/counter.sv:1:8: bad\nBOOLEY_BUILD_STAGE token={token[1]} rc=1\n"
+    return SubprocessResult(returncode=1, stdout=stdout)
+
+
+def _edit_sources_during_setup(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Change a compile input after the group snapshots it, so ``compile`` refuses."""
+    real_prepare = engine.prepare_simulation_build
+
+    def prepare(*args, **kwargs):
+        prepared = real_prepare(*args, **kwargs)
+        source = project / "rtl" / "counter.sv"
+        source.write_text(f"module counter; // {kwargs['build_root']}\nendmodule\n")
+        return prepared
+
+    monkeypatch.setattr(engine, "prepare_simulation_build", prepare)
+
+
+@pytest.mark.parametrize("case", ["compile-error", "timeout", "busy-slot", "changed-input"])
+def test_coverage_build_failure_matches_the_plain_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    build = _timed_out_coverage_build(tmp_path, monkeypatch, "z" * 2_000 + f"\n{LAST_LINE}\n")
+    execution, target, _raw, _captured = _execution_fixture(tmp_path, monkeypatch)
+    execution._options = SimulationOptions(build_timeout_ms=1000)
+    canned = execution._invoke
+
+    def invoke(command, *, timeout, cwd=None):
+        if "BOOLEY_BUILD_STAGE" in command[-1] and case in ("compile-error", "timeout"):
+            return _canned_build_stage(case, command[-1])
+        return canned(command, timeout=timeout)
+
+    execution._invoke = invoke
+    if case == "changed-input":
+        _edit_sources_during_setup(tmp_path, monkeypatch)
+    handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
+    plain = SimulationExecution(invoke=invoke, options=execution._options)
+    plain_slot, coverage_slot = (simulation_build_slot(handle, v) for v in ("", "coverage"))
+
+    def plain_build():
+        with plain.ordinary_group(handle, ()) as group:
+            assert not group.compile().passed
+            return group.finish_build_failure()
+
+    if case == "busy-slot":
+        with _held_lease(plain_slot), pytest.raises(SimulationBuildSlotError) as refused:
+            plain_build()
+        with _held_lease(coverage_slot):
+            build = _build_coverage(execution, target)
+    elif case == "changed-input":
+        with pytest.raises(SimulationBuildSlotError) as refused:
+            plain_build()
+        build = _build_coverage(execution, target)
+    else:
+        outcome = plain_build()
+        build = _build_coverage(execution, target)
 
     assert build.success is False
-    assert build.infrastructure_error is True
-    assert build.reason == TIMEOUT_REASON
-    assert build.output.splitlines()[0] == TIMEOUT_REASON
-    assert len(build.output) < 1_000
+    if case in ("busy-slot", "changed-input"):
+        # The plain run raises this text with no design verdict.
+        message = str(refused.value).replace(str(plain_slot), str(coverage_slot))
+        assert (build.output, build.infrastructure_error) == (message, True)
+        assert ("busy for 1s" if case == "busy-slot" else "changed during setup") in message
+        return
+    failure = outcome.infrastructure_failure
+    assert build.infrastructure_error is (failure is not None) is (case == "timeout")
+    if failure is None:
+        assert _tokenless(build.output) == _tokenless(outcome.tests[0].error_tail)
+        assert build.reason == ""
+    else:
+        assert (build.output, build.reason) == (failure.detail, failure.message)
+        assert build.output.splitlines()[0] == build.reason
+        assert len(build.output) < 1_000
 
 
 @pytest.mark.parametrize(

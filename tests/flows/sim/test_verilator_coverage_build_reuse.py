@@ -25,7 +25,9 @@ from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import build_reuse
 from booley.flows.sim.build_session import simulation_build_slot
+from booley.flows.sim.execution import engine as engine_module
 from booley.flows.sim.execution.contract import SimulationOptions
+from booley.flows.sim.execution.engine import SimulationExecution
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     VERILATOR_COVERAGE_INSTRUMENTATION,
@@ -47,7 +49,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 _ADAPTER_MODULE = "booley.flows.sim.backends.verilator"
-_HIT = "verified Simulation build reuse (hit)"
+_HIT = "verified Simulation build reuse"
 _PLAIN = SimulationBuildVariant(trace=False, coverage=True)
 _TRACED = SimulationBuildVariant(trace=True, coverage=True)
 
@@ -182,8 +184,9 @@ def test_unchanged_coverage_target_reuses_its_verified_image(coverage_env: Path)
     assert any(key.endswith("inc/defs.svh") for key in closure)
     assert any(key.endswith("dpi/helper.cpp") for key in closure)
 
-    second = _build(execution, coverage_env)
-    run = execution.run(_run_request(coverage_env))
+    with execution.retaining_build_lease():
+        second = _build(execution, coverage_env)
+        run = execution.run(_run_request(coverage_env))
 
     assert _HIT in second.output
     assert invoker.builds == 1
@@ -195,16 +198,34 @@ def test_unchanged_coverage_target_reuses_its_verified_image(coverage_env: Path)
     assert len(invoker.launches) == 1 and "IMAGE=OLD" in invoker.launches[0]
 
 
-def test_coverage_variants_each_reuse_their_own_slot(coverage_env: Path) -> None:
+def _build_plain(project: Path, invoker: _Invoker) -> bool:
+    """Build the Target without coverage; return whether it reused a build."""
+    execution = SimulationExecution(invoke=invoker, options=SimulationOptions())
+    with execution.ordinary_group(_handle(project), ()) as group:
+        build = group.compile()
+    assert build.passed, build.output
+    return build.reason == _HIT
+
+
+def test_coverage_variants_each_reuse_their_own_slot(
+    coverage_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     invoker = _Invoker(coverage_env)
     execution = _execution(coverage_env, invoker)
     sequence = (_PLAIN, _TRACED, _PLAIN, _TRACED)
     results, roots = [], []
+    units: list[str] = []
+    monkeypatch.setattr(engine_module, "announce_unit", lambda unit, **_: units.append(unit))
     for variant in sequence:
         results.append(_build(execution, coverage_env, variant))
         roots.append(execution.authenticated_image()[0])
+        if len(results) == 2:
+            # A plain build of the Target shares no slot with either coverage build.
+            assert _build_plain(coverage_env, invoker) is False
 
-    assert invoker.builds == 2
+    assert invoker.builds == 3
+    assert units.count("verified build reuse") == 2
+    assert not [unit for unit in units if unit.startswith("coverage: ")]
     assert [_HIT in result.output for result in results] == [False, False, True, True]
     assert roots[2] == roots[0] and roots[3] == roots[1]
     handle = _handle(coverage_env)
@@ -234,9 +255,10 @@ def test_coverage_source_edit_rebuilds_and_never_launches_old_image(
     old_root = execution.authenticated_image()[0]
     engine._edit_keeping_mtime(coverage_env / name, text)
 
-    rebuilt = _build(execution, coverage_env)
-    new_root, artifacts = execution.authenticated_image()
-    run = execution.run(_run_request(coverage_env))
+    with execution.retaining_build_lease():
+        rebuilt = _build(execution, coverage_env)
+        new_root, artifacts = execution.authenticated_image()
+        run = execution.run(_run_request(coverage_env))
 
     assert _HIT not in rebuilt.output
     assert invoker.builds == 2
@@ -281,9 +303,10 @@ def test_isolated_coverage_source_edit_rebuilds_and_never_launches_old_image(
         coverage_env / "rtl" / "tb.sv", '`include "defs.svh"\nmodule tb; // NEW\nendmodule\n'
     )
 
-    rebuilt = _build(execution, coverage_env, variant)
-    new_root, artifacts = execution.authenticated_image()
-    run = execution.run(_run_request(coverage_env))
+    with execution.retaining_build_lease():
+        rebuilt = _build(execution, coverage_env, variant)
+        new_root, artifacts = execution.authenticated_image()
+        run = execution.run(_run_request(coverage_env))
 
     assert _HIT not in rebuilt.output
     assert invoker.builds == 2

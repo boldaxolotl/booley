@@ -51,7 +51,7 @@ from booley.flows.sim.execution.engine import (
     SimulationExecution,
     simulation_target_environment,
 )
-from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
+from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
 from booley.flows.sim.live_progress import attempt_scope, end_phase
 from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record_files import document_digest
@@ -671,7 +671,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         self, request, build_directory, run_cwd, ready: _ReadyLaunch
     ) -> SimulationResult:
         build_result, bundle, group = ready.build
-        handle, names, options = ready.simulation
+        handle, names, _ = ready.simulation
         workload, access, run_directory, started = ready.policy
         declarations = cast(tuple[dict[str, str], ...], workload["runtime_inputs"])
         faults.fault_point("before:runtime_inputs")
@@ -692,7 +692,6 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
                 handle,
                 group,
                 names,
-                options,
                 run_cwd,
                 bindings,
                 access,
@@ -728,7 +727,6 @@ def _immutable_hook_failure(
     handle,
     group,
     names,
-    options,
     run_cwd,
     bindings,
     access,
@@ -736,24 +734,20 @@ def _immutable_hook_failure(
 ) -> SimulationResult | None:
     if access != "immutable":
         return None
-    surface = project_compile_surface(group.compile_surface)
-    pre_sim = _run_hook(
+    pre_sim = run_immutable_pre_sim(
         handle,
-        group.build_root,
-        names,
-        options,
-        run_cwd,
-        False,
-        commands=frozen_pre_sim_commands(request.manifest),
+        test_names=names,
         test_runs=work_item_test_runs(request.work_item),
+        build_root=group.build_root,
+        eda_tool=cast(str, getattr(handle, "eda_tool", "")),
+        run_cwd=str(run_cwd) if run_cwd is not None else None,
+        simulator_environment=simulation_target_environment(handle),
+        commands=frozen_pre_sim_commands(request.manifest),
         resource_flags=frozen_resource_flags(request.manifest),
+        publish=functools.partial(publish_pre_sim_firing, request),
+        guard=functools.partial(_compile_surface_guard, group.compile_surface),
+        run=run_pre_sim_commands,
     )
-    if pre_sim is not None:
-        publish_pre_sim_firing(request, pre_sim)
-    if project_compile_surface(group.compile_surface) != surface:
-        raise SimulationRecordIntegrityError(
-            "Project compile inputs changed during immutable Pre-Sim Commands"
-        )
     if pre_sim is None or pre_sim.status == "passed":
         return None
     if pre_sim.status == "spawn_error":
@@ -768,6 +762,19 @@ def _immutable_hook_failure(
         pre_sim.detail,
         time.monotonic() - started,
     )
+
+
+def _compile_surface_guard(surface) -> Callable[[], None]:
+    """Snapshot the compile inputs an immutable firing must leave unchanged."""
+    before = project_compile_surface(surface)
+
+    def check() -> None:
+        if project_compile_surface(surface) != before:
+            raise SimulationRecordIntegrityError(
+                "Project compile inputs changed during immutable Pre-Sim Commands"
+            )
+
+    return check
 
 
 def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt, RunDirectory]:

@@ -111,6 +111,18 @@ class SimulationArtifactEvidence:
 
 
 @dataclass(frozen=True)
+class CoverageBuildVariant:
+    """Build an ordinary group instrumented for Verilator-native coverage.
+
+    *slot* is the build slot (``coverage`` or ``trace-coverage``), so a coverage
+    build and a plain build of one Target never reuse each other's.
+    """
+
+    slot: str
+    instrumentation: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class SimulationInfrastructureFailure:
     """An expected execution failure that produced no design verdict."""
 
@@ -200,6 +212,7 @@ class SimulationPreview:
 
 
 __all__ = [
+    "CoverageBuildVariant",
     "DefaultSelection",
     "InvalidSimulationRequestError",
     "NamedTests",

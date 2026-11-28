@@ -1032,6 +1032,39 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
     assert progress["pending_targets"] == []
 
 
+def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evaluates(
+    tmp_path, monkeypatch
+):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.record.store import SimulationRecordStore
+    from booley.flows.sim.verilator_coverage import SimulationBuildResult
+
+    # The texts a coverage build recorded before it went through the ordinary group.
+    old = (
+        "%Error: coverage: build/elaboration failed\n"
+        "Project compile inputs changed during coverage preparation"
+    )
+
+    class Stored(NativeExecution):
+        def build(self, request):
+            return SimulationBuildResult(False, old)
+
+    data = _coverage_project(tmp_path, monkeypatch)
+    result = _coverage(tmp_path, Stored())
+
+    invocation = data.parent / "reports/sim/1/targets/sim_0"
+    loaded = read_coverage_record(invocation / "coverage.json")
+    store = SimulationRecordStore(invocation / "record")
+    assert store.scan().interrupted == ()
+    assert loaded.coverage_record.target.selector == "sim_0"
+    assert result.exit_code == 2
+    assert "COV_COVERAGE_BUILD_FAILED" in result.outcome.report_text
+    assert result.outcome.detail["records"]["sim_0"]["grade"] == "fail"
+    assert loaded.coverage_record.evaluation["status"] == "not_requested"
+    diagnostics = loaded.coverage_record.collection["diagnostics"]
+    assert [item["message"].endswith(old) for item in diagnostics] == [True]
+
+
 def _prepare_coverage_origin(tmp_path, monkeypatch, *, skipped=()):
     """Create the two-test coverage Project shared by the interruption fixtures."""
     _pin_revision(monkeypatch, "a" * 40)
@@ -1732,33 +1765,34 @@ def test_owned_coverage_sink_crash_preserves_actual_hook_before_adapter_launch(
         _InjectedProcessDeath,
     )
     from tests.flows.sim.test_verilator_coverage_execution import (
-        _build_coverage,
+        _built_coverage,
         _execution_fixture,
         _run_request,
     )
 
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    request = _owned_coverage_hook_request(tmp_path)
-    assert target.identity == "acme:demo:counter:1#sim"
-    monkeypatch.setattr(
-        "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
-        lambda _root: ("echo owned-hook",),
-    )
-    crash = _CrashOnce(f"{side}:pre_sim_evidence")
-    execution.set_pre_sim_evidence_sink(
-        # The crash boundary is inside the executor's hook sink, below the public execution.
-        lambda evidence: _publish_hook(request, evidence, 1)
-    )
-    with inject_faults(crash), pytest.raises(_InjectedProcessDeath):
-        execution.run(_run_request(target, raw_path))
-    assert crash.tripped
-    assert "run_script" not in captured
-    firings = collect_pre_sim_firings(request.store.manifest_path)
-    assert len(firings) == int(side == "after")
-    assert all(f.document["stdout_tail"] == "owned-hook\n" for f in firings)
-    assert all(f.document["returncode"] == 0 for f in firings)
-    assert not list(request.store.root.glob("work-items/*/result.json"))
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        request = _owned_coverage_hook_request(tmp_path)
+        assert target.identity == "acme:demo:counter:1#sim"
+        monkeypatch.setattr(
+            "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
+            lambda _root: ("echo owned-hook",),
+        )
+        crash = _CrashOnce(f"{side}:pre_sim_evidence")
+        execution.set_pre_sim_evidence_sink(
+            # The crash boundary is inside the executor's hook sink, below the public execution.
+            lambda evidence: _publish_hook(request, evidence, 1)
+        )
+        with inject_faults(crash), pytest.raises(_InjectedProcessDeath):
+            execution.run(_run_request(target, raw_path))
+        assert crash.tripped
+        assert "run_script" not in captured
+        firings = collect_pre_sim_firings(request.store.manifest_path)
+        assert len(firings) == int(side == "after")
+        assert all(f.document["stdout_tail"] == "owned-hook\n" for f in firings)
+        assert all(f.document["returncode"] == 0 for f in firings)
+        assert not list(request.store.root.glob("work-items/*/result.json"))
 
 
 def test_coverage_next_stage_keeps_returned_target_and_coverage_flag(tmp_path: Path) -> None:
