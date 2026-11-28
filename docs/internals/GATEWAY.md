@@ -25,12 +25,10 @@ Declare `[agent.auth] codex = "gateway"` in `booley.toml`.
   Sandbox.
 - `BOOLEY_GATEWAY_TOKEN_COMMAND` runs inside the Sandbox, so it must name a
   command that exists there. Prefer it to a static token: a short-lived token
-  limits what a Claude panel opened before the first start hook can see.
-- The values come from the launching shell, like an API key. A headless
-  `booley session` start refuses, naming the variable, when that shell lacks
-  it. VS Code resolves `localEnv` from its own process, so start it from a
-  shell that exports the variables. `booley session enter` into a VS Code-opened
-  Sandbox does not carry them.
+  limits what a Claude process started before the first start hook can see.
+- The values come from the launching shell, like an API key. A
+  `booley session` start refuses, naming the variable, when that shell
+  lacks it.
 - A changed URL or static token behaves like a changed API key: Doctor fails
   with "active Sandbox differs from current host issuance" until the Sandbox is
   reissued.
