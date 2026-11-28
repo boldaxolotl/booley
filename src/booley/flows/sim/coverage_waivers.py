@@ -103,18 +103,17 @@ class ApprovedWaiverSet:
         return _match_coverage_record(self.waivers, coverage_record)
 
 
-WaivablePointProblem = Literal["missing", "ambiguous", "source", "ineligible", "hit"]
+WaivablePointProblem = Literal["missing", "ambiguous", "source", "ineligible"]
 
 
 def waivable_point_problem(
-    matches: Sequence[CoveragePoint], sources: Container[str], *, zero_hits: bool = False
+    matches: Sequence[CoveragePoint], sources: Container[str]
 ) -> WaivablePointProblem | None:
     """Why the points sharing one requested id cannot be waived, or None.
 
     *matches* are the Coverage Record points with the requested id. *sources* is the
-    accepted RTL sources: one named source for an approval or a Waiver
-    Candidate, the Coverage Record's whole RTL closure for Coverage Analysis.
-    *zero_hits* also rejects a point with observed hits.
+    accepted RTL sources: one named source for an approval, the Coverage
+    Record's whole RTL closure for Coverage Analysis.
     """
     if not matches:
         return "missing"
@@ -125,8 +124,6 @@ def waivable_point_problem(
         return "source"
     if point.disposition.get("kind") != "eligible":
         return "ineligible"
-    if zero_hits and sum(point.hits_by_run.values()) > 0:
-        return "hit"
     return None
 
 
@@ -772,7 +769,6 @@ def load_approved_waiver_set(
     return _load_enabled_set(config, roots, known_targets)
 
 
-# Matching never passes zero_hits, so "hit" cannot occur here.
 _MATCH_FINDINGS: Mapping[WaivablePointProblem, tuple[str, str]] = {
     "missing": ("COV_WAIVER_POINT_STALE", "Approval no longer matches a point."),
     "ambiguous": ("COV_WAIVER_MATCH_AMBIGUOUS", "Approval matches multiple points."),
