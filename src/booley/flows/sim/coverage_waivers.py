@@ -777,18 +777,15 @@ def _stale_entry(entry: WaiverEntry, target: str, why: str) -> CoverageFinding:
     )
 
 
-def _entry_scan_finding(problem: SecurePathProblem) -> CoverageFinding:
-    finding = _scan_problem_finding(problem)
-    return replace(finding, message=f"{problem.relative_path}: {finding.message}")
-
-
 def _parse_entry_files(scan: SecureFileScan) -> list[tuple[str, bytes, tuple[WaiverEntry, ...]]]:
     """Every ``.toml`` file's path, bytes and entries; other files are not parsed."""
-    findings = [
-        _entry_scan_finding(problem)
-        for problem in scan.problems
-        if problem.entry_kind == "directory" or problem.relative_path.endswith(".toml")
-    ]
+    findings: list[CoverageFinding] = []
+    for problem in scan.problems:
+        if problem.entry_kind == "directory" or problem.relative_path.endswith(".toml"):
+            finding = _scan_problem_finding(problem)
+            findings.append(
+                replace(finding, message=f"{problem.relative_path}: {finding.message}")
+            )
     if findings:
         raise CoverageWaiverValidationError(tuple(findings))
     parsed: list[tuple[str, bytes, tuple[WaiverEntry, ...]]] = []
@@ -815,16 +812,6 @@ def _read_sources(
     return MappingProxyType(sources)
 
 
-def _entry_projection(entry: WaiverEntry) -> dict[str, str | None]:
-    return {
-        "point_id": entry.point_id,
-        "target": entry.target,
-        "reason": entry.reason,
-        "justification": entry.justification,
-        "source_lines_sha256": entry.source_lines_sha256,
-    }
-
-
 def _load_entry_set(
     config: CoverageWaiverConfig,
     scan: SecureFileScan,
@@ -847,14 +834,7 @@ def _load_entry_set(
     projection = {
         "schema": _ENTRY_SET_SCHEMA,
         "config": configuration,
-        "files": [
-            {
-                "path": path,
-                "file_sha256": content_digest(raw),
-                "entries": [_entry_projection(entry) for entry in file_entries],
-            }
-            for path, raw, file_entries in parsed
-        ],
+        "files": [{"path": path, "file_sha256": content_digest(raw)} for path, raw, _ in parsed],
     }
     return WaiverEntrySet(
         configuration=freeze_coverage_mapping(configuration),

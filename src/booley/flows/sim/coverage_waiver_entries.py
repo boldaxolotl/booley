@@ -75,33 +75,17 @@ def _value_findings(
     record: Mapping[str, object], waiver_file: str, pointer: str
 ) -> list[CoverageFinding]:
     findings: list[CoverageFinding] = []
+
+    def reject(code: str, field: str, message: str) -> None:
+        findings.append(_error(waiver_file, code, f"{pointer}/{field}", message))
+
     if decode_coverage_point_id(record["point_id"]) is None:
-        findings.append(
-            _error(
-                waiver_file,
-                "COV_WAIVER_BINDING_NOT_EXACT",
-                f"{pointer}/point_id",
-                "Exact cp1 point id required.",
-            )
-        )
+        reject("COV_WAIVER_BINDING_NOT_EXACT", "point_id", "Exact cp1 point id required.")
     if record["reason"] not in ("excluded", "unreachable"):
-        findings.append(
-            _error(
-                waiver_file,
-                "COV_WAIVER_REASON_INVALID",
-                f"{pointer}/reason",
-                "Reason must be excluded or unreachable.",
-            )
-        )
+        reject("COV_WAIVER_REASON_INVALID", "reason", "Reason must be excluded or unreachable.")
     if not is_sha256(record["source_lines_sha256"]):
-        findings.append(
-            _error(
-                waiver_file,
-                "COV_WAIVER_LINES_DIGEST_INVALID",
-                f"{pointer}/source_lines_sha256",
-                "Source-line digest must be sha256: and lowercase hex.",
-            )
-        )
+        message = "Source-line digest must be sha256: and lowercase hex."
+        reject("COV_WAIVER_LINES_DIGEST_INVALID", "source_lines_sha256", message)
     return findings
 
 

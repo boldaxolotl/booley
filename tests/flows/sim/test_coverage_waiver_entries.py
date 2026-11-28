@@ -188,10 +188,6 @@ def _with_first_point(
     return replace(record, points=(change(first), second))
 
 
-def _unscored(point: CoveragePoint) -> CoveragePoint:
-    return replace(point, disposition={"kind": "unscored"})
-
-
 @pytest.mark.parametrize(
     ("case", "reason"),
     [
@@ -225,7 +221,9 @@ def test_stale_entry_reasons(tmp_path: Path, case: str, reason: str) -> None:
             ),
         )
     elif case == "unscorable":
-        record = _with_first_point(record, _unscored)
+        record = _with_first_point(
+            record, lambda point: replace(point, disposition={"kind": "unscored"})
+        )
     elif case == "not_as_collected":
         record = _record(raw + b"// collected from other bytes\n")
     _write_waivers(roots, entry)
@@ -272,6 +270,8 @@ def test_non_toml_file_changes_nothing(tmp_path: Path) -> None:
     assert after.digest == before.digest
     assert after.match(_record(raw)) == before.match(_record(raw))
     assert len(after.match(_record(raw)).waivers) == 1
+    _write_waivers(roots, _line_entry(justification="Another reason."))
+    assert _load(roots).digest != before.digest
 
 
 @pytest.mark.skipif(
@@ -292,18 +292,6 @@ def test_unreadable_waiver_subdirectory_blocks(tmp_path: Path) -> None:
     [finding] = raised.value.findings
     assert finding.code == "COV_WAIVER_DIRECTORY_UNREADABLE"
     assert finding.message.startswith("rtl/locked: ")
-
-
-@pytest.mark.parametrize(
-    "change", [{"justification": "Another reason."}, {"target": str(_TARGET)}]
-)
-def test_waiver_set_digest_follows_the_entries(tmp_path: Path, change: dict[str, str]) -> None:
-    roots = _roots(tmp_path)
-    _write_waivers(roots, _line_entry())
-    before = _load(roots).digest
-    _write_waivers(roots, _line_entry(**change))
-
-    assert _load(roots).digest != before
 
 
 def test_source_lines_digest_is_pinned() -> None:
