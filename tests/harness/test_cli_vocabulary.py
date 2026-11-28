@@ -184,20 +184,18 @@ def test_detached_endpoint_inventory():
         assert_controls(parser, timeout=True)
 
 
+SELECTORS = "multiple Project selectors are not supported"
+
+
 @pytest.mark.parametrize(
     "argv, diagnostic",
     [
-        *(
-            (argv, "multiple Project selectors are not supported")
-            for argv in (
-                ["-C", ".", "targets", "-C", "../b"],
-                ["targets", "-C", ".", "-C", "../b"],
-                ["session", "-C", ".", "down", "-p", "../b"],
-                ["doctor", "--project-root", ".", "--project", "../b"],
-                ["flow", "-C", ".", "lint", "-C", "../b"],
-                ["flow", "lint", "--project=.", "--work-dir", "../b"],
-            )
-        ),
+        (["-C", ".", "targets", "-C", "../b"], SELECTORS),
+        (["targets", "-C", ".", "-C", "../b"], SELECTORS),
+        (["session", "-C", ".", "down", "-p", "../b"], SELECTORS),
+        (["doctor", "--project-root", ".", "--project", "../b"], SELECTORS),
+        (["flow", "-C", ".", "lint", "-C", "../b"], SELECTORS),
+        (["flow", "lint", "--project=.", "--work-dir", "../b"], SELECTORS),
         (["-C", ".", "bootstrap"], "--project is unsupported for bootstrap"),
         (["-C", ".", "run"], "`booley run` is not available"),
         (["-C", ".", "board"], "`booley board` is not available"),

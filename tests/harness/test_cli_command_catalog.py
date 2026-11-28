@@ -140,35 +140,20 @@ def test_cli_reference_has_the_same_public_inventory() -> None:
 
 
 # The boundary audited by ADR 0028.
-COMMAND_LOCATION_TABLE = [
-    ("dashboard", "Sandbox"),
-    ("flow", "Sandbox"),
-    ("specialist", "Sandbox"),
-    ("measure", "Sandbox"),
-    ("review", "Sandbox"),
-    ("worktree", "Sandbox"),
-    ("cheat", "either"),
-    ("coverage", "either"),
-    ("doctor", "either"),
-    ("help", "either"),
-    ("feedback", "either"),
-    ("cleanup", "either"),
-    ("upgrade", "either"),
-    ("resources", "either"),
-    ("targets", "either"),
-    ("init", "either"),
-    ("auth", "host"),
-    ("bootstrap", "host"),
-    ("eda", "host"),
-    ("projects", "host"),
-    ("session", "host"),
-]
+COMMAND_LOCATION_TABLE = {
+    "Sandbox": "dashboard flow specialist measure review worktree",
+    "either": "cheat coverage doctor help feedback cleanup upgrade resources targets init",
+    "host": "auth bootstrap eda projects session",
+}
 
 
 def test_command_locations_enforce_the_audited_boundary(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for command, location in COMMAND_LOCATION_TABLE:
+    table = [
+        (name, loc) for loc, names in COMMAND_LOCATION_TABLE.items() for name in names.split()
+    ]
+    for command, location in table:
         for inside in (False, True):
             place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
             monkeypatch.setattr("sys.argv", ["booley", command])  # the refusal names it

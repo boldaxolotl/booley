@@ -10,13 +10,18 @@ from booley.harness import booley as cli
 from tests.harness.booley_cli_support import run_booley
 
 
+@pytest.fixture(autouse=True)
+def plain_argparse(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Python 3.14 argparse colours usage and errors by itself; pin plain output.
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.delenv("PYTHON_COLORS", raising=False)
+
+
 def _words(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *route: str
 ) -> tuple[set[str], set[str]]:
     """The advertised and registered commands below *route*, from argparse's own refusal."""
-    # Python 3.14 argparse colours its errors by itself; pin plain output.
-    monkeypatch.setenv("NO_COLOR", "1")
-    monkeypatch.delenv("FORCE_COLOR", raising=False)
     assert run_booley(monkeypatch, *route, "no-such-command") == 2
     err = capsys.readouterr().err
     found = re.search(r"argument \{(.*?)\}: invalid choice: .*?\(choose from (.*?)\)", err)
@@ -57,9 +62,5 @@ def test_top_level_usage_is_short(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The command listing replaces the choices list in the usage line."""
-    # Python 3.14 argparse colours `usage:` by itself; pin plain output.
-    monkeypatch.setenv("NO_COLOR", "1")
-    monkeypatch.delenv("FORCE_COLOR", raising=False)
-    monkeypatch.delenv("PYTHON_COLORS", raising=False)
     assert run_booley(monkeypatch, "--help") == 0
     assert capsys.readouterr().out.startswith("usage: booley [options] <command> [args]\n")
