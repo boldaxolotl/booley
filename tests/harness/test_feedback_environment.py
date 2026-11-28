@@ -40,7 +40,7 @@ def test_resolve_feedback_environment_validates_deep(tmp_path, content, expected
     [(["report"], True), (["export", "--all"], True), (["list"], False)],
     ids=["report", "export", "list"],
 )
-def test_feedback_report_renders_real_doctor_stamp(tmp_path, monkeypatch, argv, renders):
+def test_only_rendering_commands_read_the_doctor_stamp(tmp_path, monkeypatch, argv, renders):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     project = tmp_path / "project"
     booley_dir = project / ".booley"

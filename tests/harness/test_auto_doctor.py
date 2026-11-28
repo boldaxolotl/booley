@@ -23,6 +23,7 @@ from booley.runtime.booley_dir import reset_cache, resolve_booley_dir
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import runtime_setup
+from tests.harness.process_fake import record_module_launches
 
 
 @pytest.fixture(autouse=True)
@@ -264,11 +265,13 @@ def test_changed_summary_is_consumed_once_per_channel(tmp_path: Path):
     assert json.loads(announcements.read_text())["ntfy"] == report["finding_hash"]
 
 
-def test_launch_skips_when_current(tmp_path: Path):
+def test_launch_skips_when_current(tmp_path: Path, monkeypatch):
     _project(tmp_path)
     _publish(tmp_path)
+    launches = record_module_launches(monkeypatch, "booley.harness.auto_doctor")
 
     assert auto_doctor.launch(tmp_path) == "current"
+    assert launches == []
 
 
 def test_launch_starts_detached_worker_when_due(tmp_path: Path, monkeypatch):

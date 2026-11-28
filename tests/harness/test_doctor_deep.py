@@ -26,9 +26,9 @@ from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.git_command_fake import GitCommandFake
-from tests.harness.doctor_host_support import answer_doctor_commands
-from tests.harness.doctor_run_support import run_doctor, runtime_setup
+from tests.harness.doctor_run_support import run_doctor, runtime_setup, script_flow
 from tests.sandbox_venue_fake import place
+from tests.sharing_error_support import hold_replaces
 
 IMAGE = "sha256:" + "a" * 64
 OTHER_IMAGE = "sha256:" + "b" * 64
@@ -312,9 +312,11 @@ def test_cancelled_run_leaves_matching_historical_success_current(tmp_path, monk
     def interrupt(_argv, _env):
         raise KeyboardInterrupt
 
-    answer_doctor_commands(monkeypatch, interrupt)
+    # Only the deep phase runs a Flow for real, so Ctrl-C lands during the deep checks.
+    launches = script_flow(monkeypatch, "sim", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        run_doctor(tmp_path, deep=True, record_clean=True)
+        run_doctor(tmp_path, deep=True, record_clean=True, skip_agent_checks=True)
+    assert launches
     assert stamp.read_bytes() == before
     assert doctor.observe_deep_status(tmp_path).current
 
@@ -348,14 +350,7 @@ def test_storage_failure_does_not_claim_new_current_evidence(
     path = deep.deep_stamp_path(booley_dir)
     before = path.read_bytes() if saved else None
     previous = deep.load_deep_record(booley_dir)
-    real_replace = Path.replace
-
-    def replace_all_but_the_deep_stamp(source, target):
-        if Path(target).name == deep.DEEP_STAMP_FILENAME:
-            raise OSError("publication failed")
-        return real_replace(source, target)
-
-    monkeypatch.setattr(Path, "replace", replace_all_but_the_deep_stamp)
+    hold_replaces(monkeypatch, {path: 1000})  # only the deep stamp cannot be published
     if not clean:
         attempt.findings = (DiagnosticFinding(Severity.FAIL, "design failure"),)
     result = run_doctor(tmp_path, deep=True, record_clean=True)
@@ -423,6 +418,7 @@ def test_host_currency_reads_identity_inside_the_selected_sandbox(
 ):
     assert deep.record_deep_attempt(booley_dir, _record(version="validated"))
     place(monkeypatch, RuntimeLocation.HOST)
+    # The host's own version differs, so only the probed Sandbox version can match.
     monkeypatch.setattr(booley, "__version__", "host-new")
 
     def resolve(_workspace):
@@ -430,7 +426,8 @@ def test_host_currency_reads_identity_inside_the_selected_sandbox(
             raise selected
         return selected
 
-    # The Session's container lookup runs through Docker; the test picks the outcome.
+    # Booley's Session lookup stays replaced: staging each outcome would need a whole fake
+    # Session on Docker, and the Session's own tests cover the lookup.
     monkeypatch.setattr(doctor.session_runtime, "resolve_running_sandbox", resolve)
     route_bounded_capture_through_subprocess_run(monkeypatch, doctor)
     fake = GitCommandFake.install(monkeypatch)
@@ -459,6 +456,7 @@ def test_inside_identity_is_the_live_version_and_issued_image(
 ):
     assert deep.record_deep_attempt(booley_dir, _record(version="validated"))
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    # The installed version is the input; a test cannot reinstall Booley.
     monkeypatch.setattr(booley, "__version__", version)
     if image is None:
         monkeypatch.delenv(IMAGE_ENV, raising=False)
