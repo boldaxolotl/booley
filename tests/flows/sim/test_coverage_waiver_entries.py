@@ -22,12 +22,7 @@ from booley.flows.sim.coverage_waivers import (
 )
 from tests.flows.sim.test_coverage_flow import _coverage, _coverage_project, _SplitMetricsExecution
 from tests.flows.sim.test_coverage_policy import _TARGET
-from tests.flows.sim.test_coverage_record import (
-    _BRANCH_POINT_ID,
-    _FSM_POINT_ID,
-    _POINT_ID,
-    _TESTBENCH_POINT_ID,
-)
+from tests.flows.sim.test_coverage_record import _BRANCH_POINT_ID, _POINT_ID, _TESTBENCH_POINT_ID
 from tests.flows.sim.test_coverage_waivers import _CONFIG, _coverage_record, _criterion, _roots
 
 _OTHER_TARGET = DurableTargetIdentity("acme:demo:counter:1.0#sim_other")
@@ -279,6 +274,38 @@ def test_non_toml_file_changes_nothing(tmp_path: Path) -> None:
     assert len(after.match(_record(raw)).waivers) == 1
 
 
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a directory mode that denies reading"
+)
+def test_unreadable_waiver_subdirectory_blocks(tmp_path: Path) -> None:
+    roots = _roots(tmp_path)
+    locked = _write_waivers(roots, _line_entry()).parent / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+
+    try:
+        with pytest.raises(CoverageWaiverValidationError) as raised:
+            _load(roots)
+    finally:
+        locked.chmod(0o700)
+
+    [finding] = raised.value.findings
+    assert finding.code == "COV_WAIVER_DIRECTORY_UNREADABLE"
+    assert finding.message.startswith("rtl/locked: ")
+
+
+@pytest.mark.parametrize(
+    "change", [{"justification": "Another reason."}, {"target": str(_TARGET)}]
+)
+def test_waiver_set_digest_follows_the_entries(tmp_path: Path, change: dict[str, str]) -> None:
+    roots = _roots(tmp_path)
+    _write_waivers(roots, _line_entry())
+    before = _load(roots).digest
+    _write_waivers(roots, _line_entry(**change))
+
+    assert _load(roots).digest != before
+
+
 def test_source_lines_digest_is_pinned() -> None:
     """The persisted digest format of ADR 0097: lines without terminators, joined by LF."""
     from booley.flows.sim.coverage_waiver_entries import source_lines_sha256
@@ -337,10 +364,13 @@ def test_flag_on_entries_waive_and_stale_entries_only_warn(
     points = {point.identity.metric: point.id for point in _published(tmp_path / "raw")[1].points}
     gone = [
         _entry(point_id, lines[0], target=_FLOW_TARGET)
-        for point_id in (_POINT_ID, _BRANCH_POINT_ID, _FSM_POINT_ID)
+        for point_id in (_POINT_ID, _BRANCH_POINT_ID)
     ]
     stale = _entry(points["branch"], b"other text", target=_FLOW_TARGET)
-    waiver_file.write_bytes(_document(_entry(points["line"], lines[0]), stale, *gone).encode())
+    unknown = _entry(points["line"], lines[0], target="acme:demo:counter:1#gone")
+    waiver_file.write_bytes(
+        _document(_entry(points["line"], lines[0]), stale, *gone, unknown).encode()
+    )
 
     result = run("waived")
 
@@ -362,7 +392,8 @@ def test_flag_on_entries_waive_and_stale_entries_only_warn(
     assert points["branch"] in warnings[0]
     assert "source lines changed" in warnings[0]
     assert all("not in this Target's Coverage Record" in line for line in warnings[1:])
-    assert "1 more stale coverage waivers; see coverage.json" in report
+    assert "1 more stale coverage waiver; see coverage.json" in report
+    assert any("not a known Target" in item for item in _stale_messages(record))
     # Every published file: the Coverage Record, its point store, and the reports.
     files = [item for item in (tmp_path / "waived").rglob("*") if item.is_file()]
     contents = [

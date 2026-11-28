@@ -783,7 +783,7 @@ def _entry_scan_finding(problem: SecurePathProblem) -> CoverageFinding:
 
 
 def _parse_entry_files(scan: SecureFileScan) -> list[tuple[str, bytes, tuple[WaiverEntry, ...]]]:
-    """Every ``.toml`` file's path, bytes and entries; other files are not read."""
+    """Every ``.toml`` file's path, bytes and entries; other files are not parsed."""
     findings = [
         _entry_scan_finding(problem)
         for problem in scan.problems

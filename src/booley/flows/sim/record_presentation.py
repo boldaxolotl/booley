@@ -200,7 +200,8 @@ def _stale_waiver_lines(coverage_record: CoverageRecord) -> list[str]:
     ]
     lines = [f"  warning: {message}" for message in stale[:3]]
     if len(stale) > 3:
-        lines.append(f"  {len(stale) - 3} more stale coverage waivers; see coverage.json")
+        noun = "waiver" if len(stale) == 4 else "waivers"
+        lines.append(f"  {len(stale) - 3} more stale coverage {noun}; see coverage.json")
     return lines
 
 
