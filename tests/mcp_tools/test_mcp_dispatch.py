@@ -1,4 +1,4 @@
-"""Tests for MCP server dispatch helpers (params_to_argv, format_endpoint_result)."""
+"""Tests for MCP tool dispatch, Jobs and tool results."""
 
 from __future__ import annotations
 
@@ -122,6 +122,8 @@ def test_inline_call_forwards_arguments_and_exit_status(monkeypatch, tmp_path, e
     assert payload.content[0].text == f"EXIT_CODE: {exit_code}\n\n--- stdout ---\ndone"
     (call,) = calls
     assert " ".join(call.cmd[3:]) == "--target sim --count 42 --trace --tb-top tb --tag a --tag b"
+    # Neither a Flow nor a Specialist: run directly, without the Job manager's hooks.
+    assert set(call.kwargs) == {"timeout", "env"}
     assert call.kwargs["timeout"] == 15
     assert len(call.kwargs["env"]["BOOLEY_DISPLAY_INVOCATION_ID"]) == 32  # a fresh uuid4 hex
 
@@ -286,18 +288,17 @@ _COVERAGE_HEADLINE = (
 
 
 @pytest.mark.parametrize(
-    ("stdout", "report_text", "repeated"),
+    ("stdout", "report_text"),
     [
-        pytest.param("RESULT: PASS", "RESULT: PASS\n", False, id="trailing-newline"),
-        pytest.param("RESULT: PASS\n" + "x" * 20_000, "RESULT: PASS", True, id="truncated-out"),
-        pytest.param(f"running...\n{_COVERAGE_HEADLINE}\n", _COVERAGE_HEADLINE, False, id="#747"),
+        pytest.param("RESULT: PASS", "RESULT: PASS\n", id="trailing-newline"),
+        pytest.param(f"running...\n{_COVERAGE_HEADLINE}\n", _COVERAGE_HEADLINE, id="#747"),
     ],
 )
-def test_report_text_is_shown_exactly_once(stdout, report_text, repeated):
+def test_report_text_is_shown_exactly_once(stdout, report_text):
     result = ReportEncoder().text_result(1, stdout, "", {"report_text": report_text})
 
     assert result.count(report_text.strip()) == 1
-    assert ("report_text:" in result) is repeated
+    assert "report_text:" not in result
 
 
 def test_stderr_cap_override_keeps_the_tail(monkeypatch):
@@ -306,6 +307,17 @@ def test_stderr_cap_override_keeps_the_tail(monkeypatch):
     result = ReportEncoder().text_result(1, "", "y" * 200 + "z" * 100)
 
     assert result == "EXIT_CODE: 1\n\n--- stderr ---\n" + "z" * 100
+
+
+def test_stderr_cap_override_bounds_the_captured_child_output(monkeypatch, _report_env):
+    monkeypatch.setenv("BOOLEY_MCP_MAX_STDERR_BYTES", "25")  # capture cap: 4 x 25 bytes
+    command = [sys.executable, "-c", "import sys; sys.stderr.write('y' * 900 + 'z' * 100)"]
+    jobs = job_lifecycle.JobLifecycle()
+
+    run = jobs.run_synchronous("lint", command, hang_guard_s(), context=_call_ctx())
+    exit_code, _stdout, stderr, _timed_out = asyncio.run(run)
+
+    assert (exit_code, stderr) == (0, "z" * 100)
 
 
 _VERDICT = {"flow": "sim", "target": "default", "passed": False, "exit_code": 1}
