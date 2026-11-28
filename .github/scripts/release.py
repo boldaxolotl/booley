@@ -26,15 +26,18 @@ sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
 import release_changelog
 
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.boundary import as_str
 from booley.runtime.changelog import ChangelogError, parse_stable_version
 
 # POSIX extended and Python syntax alike, so ``git grep`` and the surface share it.
 _URL_HEAD = r"raw\.githubusercontent\.com/boldaxolotl/booley/v"
 _URL_TAIL = r"/crates/bwave/schema/bwave\.json"
 _NUMBER = r"[0-9]+\.[0-9]+\.[0-9]+"
-_SCHEMA_URL = re.compile(f"{_URL_HEAD}(?P<version>{_NUMBER}){_URL_TAIL}")
+# Hosts treat owner and repository names without regard to case.
+_SCHEMA_URL = re.compile(f"{_URL_HEAD}(?P<version>{_NUMBER}){_URL_TAIL}", re.IGNORECASE)
 # Files that must carry the schema URL; any other tracked carrier is discovered.
 _SCHEMA_URL_FILES = ("crates/bwave/src/output.rs", "crates/bwave/schema/bwave.json")
+_CARGO_TOML = "crates/bwave/Cargo.toml"
 _CARGO_LOCK = "crates/bwave/Cargo.lock"
 
 
@@ -58,8 +61,8 @@ class Surface(NamedTuple):
         """Every version this surface holds in ``text``."""
         if self.reader is None:
             return [match.group("version") for match in self.pattern.finditer(text)]
-        value = self.reader(text)
-        return [value] if isinstance(value, str) else []
+        value = as_str(self.reader(text))
+        return [] if value is None else [value]
 
     def set_to(self, text: str, version: str) -> str:
         """Return ``text`` with only the version spans replaced."""
@@ -71,8 +74,15 @@ class Surface(NamedTuple):
         return text
 
 
+def _parse_toml(text: str, path: str) -> dict[str, Any]:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ReleaseError(f"{path}: not valid TOML ({exc})") from exc
+
+
 def _package_version(text: str) -> object:
-    return tomllib.loads(text).get("package", {}).get("version")
+    return _parse_toml(text, _CARGO_TOML).get("package", {}).get("version")
 
 
 def _local_bwave(document: dict[str, Any]) -> list[dict[str, Any]]:
@@ -85,7 +95,7 @@ def _local_bwave(document: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _locked_version(text: str) -> object:
-    packages = _local_bwave(tomllib.loads(text))
+    packages = _local_bwave(_parse_toml(text, _CARGO_LOCK))
     return packages[0].get("version") if packages else None
 
 
@@ -93,10 +103,11 @@ _FIXED_SURFACES = (
     Surface("VERSION", "VERSION", re.compile(r"\A(?P<version>[^\r\n]+)")),
     Surface(
         "bwave package version",
-        "crates/bwave/Cargo.toml",
+        _CARGO_TOML,
         # The first ``version`` line before the table after ``[package]``.
         re.compile(
-            r'^\[package\][^\n]*\n(?:(?!\[)[^\n]*\n)*?version = "(?P<version>[^"]*)"', re.MULTILINE
+            r'^\[package\][^\n]*\n(?:(?![ \t]*\[)[^\n]*\n)*?version = "(?P<version>[^"]*)"',
+            re.MULTILINE,
         ),
         _package_version,
     ),
@@ -116,7 +127,7 @@ _FIXED_SURFACES = (
 
 def _schema_url_files(repo: Path) -> list[str]:
     """Tracked files carrying a tag-pinned schema URL; release history is excluded."""
-    command = ["git", "-C", str(repo), "grep", "-l", "-z", "-I", "-E"]
+    command = ["git", "-C", str(repo), "grep", "-l", "-z", "-I", "-i", "-E"]
     command += [f"{_URL_HEAD}{_NUMBER}{_URL_TAIL}", "--", "."]
     command += [":(exclude)CHANGELOG.md", ":(exclude)changelog.d"]
     try:
@@ -145,11 +156,11 @@ def _read(path: Path) -> str:
 
 def _require_only_bwave_changes(before: str, after: str, target: str) -> None:
     """Refuse a lockfile edit that changes anything but the local ``bwave`` version."""
-    original = tomllib.loads(before)
+    original = _parse_toml(before, _CARGO_LOCK)
     expected = copy.deepcopy(original)
     for package in _local_bwave(expected):
         package["version"] = target
-    updated = tomllib.loads(after)
+    updated = _parse_toml(after, _CARGO_LOCK)
     if updated == expected:
         return
     packages = zip(
@@ -240,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
             return _check_sync(args.repo, args.target, args.notes_file)
         for path in set_version(args.repo, args.target):
             print(f"set {path}")
-    except (ChangelogError, ReleaseError, OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+    except (ChangelogError, ReleaseError, OSError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0

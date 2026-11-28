@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,10 +17,10 @@ _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 _NOTES = "\n- Fixed a thing.\n"
 
 
-def _url(version: str) -> str:
+def _url(version: str, repository_name: str = "booley") -> str:
     # Built here so that this module is never itself a carrier of a tag-pinned URL.
     return (
-        "https://raw.githubusercontent.com/boldaxolotl/booley/"
+        f"https://raw.githubusercontent.com/boldaxolotl/{repository_name}/"
         f"v{version}/crates/bwave/schema/bwave.json"
     )
 
@@ -40,7 +41,8 @@ def _tree(version: str) -> dict[str, str]:
         ),
         "crates/bwave/src/output.rs": f'const SCHEMA: &str =\n    "{_url(version)}";\n',
         "crates/bwave/schema/bwave.json": f'{{\n  "$id": "{_url(version)}"\n}}\n',
-        "docs/reference.md": f"Schema: <{_url(version)}>\n",
+        # Found by discovery only, whatever the case of the repository name.
+        "docs/reference.md": f"Schema: <{_url(version, 'Booley')}>\n",
         "THIRD_PARTY_NOTICES.md": (
             "The dependency versions below describe the lockfile at\n"
             f"Booley {version}. Where a crate offers a choice of licenses.\n"
@@ -107,16 +109,26 @@ def test_check_sync_names_the_disagreeing_surface(tmp_path: Path, label: str, na
     assert result.returncode == 2
 
 
-def test_set_version_refuses_a_lockfile_change_to_a_dependency(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("entry", "refusal"),
+    [
+        (
+            f'[[package]]\nname = "bwave"\nversion = "1.2.2"\nsource = "{_REGISTRY}"\n',
+            f"bwave 1.2.2 ({_REGISTRY})",
+        ),
+        ('[[patch.unused]]\nname = "bwave"\nversion = "1.2.2"\n', "content outside [[package]]"),
+    ],
+)
+def test_set_version_refuses_a_lockfile_change_to_a_dependency(
+    tmp_path: Path, entry: str, refusal: str
+) -> None:
     files = _tree("1.2.2")
-    files["crates/bwave/Cargo.lock"] += (
-        f'\n[[package]]\nname = "bwave"\nversion = "1.2.2"\nsource = "{_REGISTRY}"\n'
-    )
+    files["crates/bwave/Cargo.lock"] += f"\n{entry}"
     repo = _commit(tmp_path, files)
 
     result = _run(repo, "set-version", "1.2.3")
 
-    assert f"bwave 1.2.2 ({_REGISTRY})" in result.stderr, result.stderr
+    assert refusal in result.stderr, result.stderr
     assert result.returncode == 2
     assert _contents(repo, files) == _encoded(files)
 
@@ -156,6 +168,13 @@ def test_set_version_refuses_a_target_not_above_version(
             "THIRD_PARTY_NOTICES.md",
             "The dependency versions below describe the current lockfile.\n",
         ),
+        (
+            # The inherited version must not make the edit run into a dependency table.
+            "bwave package version",
+            "crates/bwave/Cargo.toml",
+            '[package]\nname = "bwave"\nversion.workspace = true\n'
+            '  [dependencies.memchr]\nversion = "1.2.3"\n',
+        ),
     ],
 )
 def test_a_surface_without_its_version_is_refused(
@@ -173,6 +192,49 @@ def test_a_surface_without_its_version_is_refused(
     assert f"{label} ({name}) holds no version" in result.stderr, result.stderr
     assert result.returncode == 2
     assert _contents(repo, files) == _encoded(files)
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a directory that refuses writes"
+)
+def test_set_version_can_be_rerun_after_a_failed_write(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _tree("1.2.2"))
+    locked = repo / "crates/bwave/schema"
+    locked.chmod(0o500)
+    try:
+        failed = _run(repo, "set-version", "1.2.3")
+    finally:
+        locked.chmod(0o700)
+
+    assert failed.returncode == 2, failed.stderr
+    assert (repo / "VERSION").read_bytes() == b"1.2.2\n"
+    rerun = _run(repo, "set-version", "1.2.3")
+    assert rerun.returncode == 0, rerun.stderr
+    assert _contents(repo, _tree("1.2.3")) == _encoded(_tree("1.2.3"))
+
+
+@pytest.mark.parametrize("name", ["crates/bwave/Cargo.toml", "crates/bwave/Cargo.lock"])
+def test_check_sync_names_the_file_it_cannot_parse(tmp_path: Path, name: str) -> None:
+    repo = _commit(tmp_path, {**_tree("1.2.3"), name: "<<<<<<< HEAD\n"})
+
+    result = _run(repo, "check-sync", "1.2.3")
+
+    assert f"{name}: not valid TOML" in result.stderr, result.stderr
+    assert result.returncode == 2
+
+
+def test_check_sync_refuses_when_it_cannot_search_for_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Not a Git repository: discovery must fail, not report that nothing else carries a URL.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    plain = tmp_path / "plain"
+    plain.mkdir()
+
+    result = _run(plain, "check-sync", "1.2.3")
+
+    assert "cannot search for B-Wave schema URLs" in result.stderr, result.stderr
+    assert result.returncode == 2
 
 
 def test_check_sync_passes_on_this_repository() -> None:
