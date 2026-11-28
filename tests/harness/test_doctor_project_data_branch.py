@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -250,6 +252,69 @@ def test_common_state_in_worktree_ignores_tracked_paths_in_paired_checkout(tmp_p
     )
     assert "job-handles" in warning.message
     assert "goalsets" not in warning.message and "docker" not in warning.message
+
+
+@pytest.mark.parametrize(
+    "stray",
+    ["runtime/stray.json", None, "coverage-waivers/w.toml"],
+    ids=["unclassified", "classified-only", "waiver-directory"],
+)
+def test_unclassified_path_in_worktree_booley_directory_warns(tmp_path, monkeypatch, stray):
+    worktree = _linked_worktree(tmp_path, versioned=False, paired=False)
+    booley_dir = worktree / ".booley"
+    _plant(booley_dir / "cores" / "ip.core")
+    with (booley_dir / "booley.toml").open("a", encoding="utf-8") as config:
+        # The Snapshot copies this directory, so it is classified.
+        config.write('[coverage.waivers]\nanchor = "project_data_repository"\n')
+        config.write('directory = "coverage-waivers"\n')
+    if stray:
+        # runtime/ is gitignored: Git's exclusions do not hide a missing row.
+        _plant(booley_dir / stray)
+
+    result = _doctor(monkeypatch, worktree)
+
+    warnings = _warnings(result, "project-data.unclassified-path")
+    passed = _messages(result, "pass", "has a Booley Directory classification")
+    if stray == "runtime/stray.json":
+        [warning] = warnings
+        assert warning.subject == stray
+        assert str(booley_dir / stray) in warning.message
+        assert "Snapshot" in warning.message and "Common Booley State" in warning.message
+        assert passed == []
+    else:
+        assert warnings == []
+        assert passed == [f"every path in {booley_dir} has a Booley Directory classification"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a file name that is not UTF-8")
+def test_unclassified_name_that_is_not_utf8_is_escaped(tmp_path, monkeypatch):
+    root, booley_dir = _repositories(tmp_path, "main")
+    _plant(booley_dir / os.fsdecode(b"stray\xff"))
+
+    [warning] = _warnings(_doctor(monkeypatch, root), "project-data.unclassified-path")
+
+    assert warning.subject == "stray\\udcff"
+    assert "stray\\udcff" in warning.message.encode("utf-8").decode("utf-8")
+
+
+def test_unlistable_booley_directory_skips_the_classification_check(tmp_path, monkeypatch):
+    root, booley_dir = _repositories(tmp_path, "main")
+    # runtime/ is an unclassified container, so the walk has to list it.
+    (booley_dir / "runtime").mkdir(exist_ok=True)
+    scandir = os.scandir
+
+    def denied(path="."):
+        if Path(path) == booley_dir / "runtime":
+            raise PermissionError("access denied")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", denied)
+
+    result = _doctor(monkeypatch, root)
+
+    [skipped] = _messages(result, "skip", "Booley Directory classification check")
+    assert "access denied" in skipped
+    assert findings(result, "project-data.unclassified-path") == []
 
 
 def _git_failure(stderr):

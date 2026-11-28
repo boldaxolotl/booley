@@ -1382,12 +1382,9 @@ def test_doctor_warns_about_leftover_interactive_logs_and_keeps_them(
 ):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    main_dir = tmp_path / "main-booley"
-    leftover = main_dir / ".interactive_logs"
+    leftover = booley_dir / ".interactive_logs"
     (leftover / "s1").mkdir(parents=True)
     (leftover / "s1" / "a.log").write_bytes(b"old session\n")
-    # A temp project has no separate main checkout; the check derives it from git metadata.
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", lambda _root: main_dir)
 
     doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
 
@@ -1399,6 +1396,7 @@ def test_doctor_warns_about_leftover_interactive_logs_and_keeps_them(
     )
     assert f"{leftover} holds session logs from an earlier Booley version" in output
     assert f"delete it: `{command}`" in output
+    assert f"every path in {booley_dir} has a Booley Directory classification" in output
     assert (leftover / "s1" / "a.log").read_bytes() == b"old session\n"
 
 
