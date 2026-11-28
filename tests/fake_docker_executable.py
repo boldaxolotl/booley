@@ -85,9 +85,13 @@ def _container_document(name: str, record: _State) -> _State:
 
 def _container_answers(name: str, value: Any, _template: str | None) -> dict[str | None, str]:
     record = _record(value)
-    document = json.dumps(_container_document(name, record))
+    document = _container_document(name, record)
     image = record["Image"]
-    return {"{{.Image}}": image, "{{json .Image}}": json.dumps(image), "{{json .}}": document}
+    answers: dict[str | None, str] = {
+        None: json.dumps([document]),
+        "{{json .}}": json.dumps(document),
+    }
+    return answers | {"{{.Image}}": image, "{{json .Image}}": json.dumps(image)}
 
 
 def _image_answers(_key: str, value: Any, template: str | None) -> dict[str | None, str]:
@@ -338,6 +342,37 @@ def _remove_volume(state: _State, args: list[str]) -> _Result:
     return 0, name + state["eol"], ""
 
 
+def _exec(state: _State, args: list[str]) -> _Result:
+    """``exec [-i] [-e KEY=VALUE]... <container> python3 ...``, run here by this interpreter.
+
+    The command sees this program's environment plus the ``-e`` pairs; a container has
+    no other command.
+    """
+    environment, at = dict(os.environ), 1
+    while args[at] in {"-i", "-e"}:
+        if args[at] == "-e":
+            key, _, value = args[at + 1].partition("=")
+            environment[key] = value
+            at += 1
+        at += 1
+    reference, command = args[at], args[at + 1 :]
+    name = _container(state["containers"], reference)
+    if name is None:
+        return 1, "", f"Error response from daemon: No such container: {reference}\n"
+    if not _record(state["containers"][name]).get("Running", True):
+        return 1, "", f"Error response from daemon: container {reference} is not running\n"
+    if command[:1] != ["python3"]:
+        return 2, "", f"fake docker: unsupported exec command: {shlex.join(command)}\n"
+    done = subprocess.run(
+        [sys.executable, *command[1:]],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done.returncode, done.stdout, done.stderr
+
+
 def _disk_usage(state: _State, args: list[str]) -> _Result:
     """``system df --verbose --format '{{json .}}'``, as far as the volume sizes."""
     volumes = [{"Name": name, "Size": "1GB"} for name in state["volumes"]]
@@ -363,6 +398,7 @@ _VERBS = {
     ("build",): _build,
     ("pull",): _pull,
     ("ps",): _list_processes,
+    ("exec",): _exec,
     ("run",): _run,
     ("rm",): _change_container,
     ("start",): _change_container,
@@ -561,6 +597,35 @@ class FakeDocker:
     def resume(self) -> None:
         (self.path.parent / "resumed").touch()
 
+    def add_headless_session(
+        self, root: Path, *, running: bool = True, networks: tuple[str, ...] = ()
+    ) -> str:
+        """Add the headless Session `session up` starts for *root*; return its name.
+
+        Its labels and `/work` bind carry the canonical root, so it stays identified
+        after the Project directory is deleted.
+        """
+        from booley.core.project_identity import project_label_id
+        from booley.runtime.session_runtime import session_container_name
+
+        name, canonical = session_container_name(root), str(root.resolve())
+        self.containers[name] = {
+            "Id": f"id-{name}",
+            "Image": "sha256:session",
+            "Labels": {
+                "booley.role": "interactive",
+                "booley.project-id": project_label_id(canonical),
+            },
+            "Mounts": [{"Type": "bind", "Destination": "/work", "Source": canonical}],
+            "Running": running,
+            "Networks": list(networks),
+            "Inspect": {
+                "Created": "2026-01-01T00:00:00Z",
+                "State": {"StartedAt": "2026-01-01T00:00:01Z"},
+            },
+        }
+        return name
+
     def runner(self, args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         """The injected-runner front end, for production code that takes a Docker runner."""
         if not self.path.exists():
@@ -612,7 +677,8 @@ def install_fake_docker(
     "Size"}``) makes the fake store-backed: calls no reply covers are served from the
     state like Docker serves them, and a command the state does not model exits 2.
     The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``, ``build``, ``ps``,
-    container ``inspect``/``ls``/``run``/``rm``/``start``/``stop``, network ``create``/``rm``/
+    container ``inspect``/``ls``/``run``/``rm``/``start``/``stop``, ``exec`` of a ``python3``
+    command (run here by this interpreter), network ``create``/``rm``/
     ``connect``/``inspect``/``ls``, volume ``ls``/``rm`` and ``system df``.
     ``after_build`` (reference -> fields, ``"<output>"``
     for the built image) edits images once after the next build; after a call holding the

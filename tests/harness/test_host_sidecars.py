@@ -18,16 +18,10 @@ from booley.core import docker_cli
 from booley.harness import bootstrap
 from booley.harness import host_sidecars as sidecars
 from booley.harness.host_sidecars import plan_image_builds
-from booley.runtime import session_runtime
 from booley.runtime.docker_capacity import SKIP_PREFLIGHT_ENV
 from booley.runtime.image_lifecycle import Intent
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
-from tests.harness.session_docker_fake import (
-    headless_session_entry,
-    route_session_commands,
-    run_cli,
-    serve_sandbox_docker,
-)
+from tests.harness.session_docker_fake import isolate_session_cli, run_cli
 
 _POLICY = SandboxHostPolicy(600, 2, ("example.com",))
 _UNPROXIED = SandboxHostPolicy(egress="unproxied")
@@ -140,21 +134,6 @@ def _add_session(
         networks=networks,
         State=state,
         Mounts=[bind] if workspace else [],
-    )
-
-
-def _add_headless_session(
-    docker: FakeDocker, name: str, root: Path, *, networks: tuple[str, ...] = ()
-) -> None:
-    """Add a headless Sandbox whose Project is identified by its `/work` bind."""
-    entry = headless_session_entry(name, root)
-    _add_container(
-        docker,
-        name,
-        labels=entry["Config"]["Labels"],
-        networks=networks,
-        Id=entry["Id"],
-        Inspect=entry,  # full identity, so Session admission accepts it as a Sandbox
     )
 
 
@@ -430,7 +409,7 @@ def test_active_sessions_block_stale_replacement(
     # The folder label names the Project; the conflicting `/work` bind must not override it.
     _add_session(docker, "booley-session-vscode", workspace="/projects/elsewhere")
     root = tmp_path / "proj"
-    _add_headless_session(docker, "booley-session-headless", root)
+    headless = docker.add_headless_session(root)
 
     result = sidecars.reconcile_sidecars(_POLICY, Intent.ENSURE)
 
@@ -440,9 +419,7 @@ def test_active_sessions_block_stale_replacement(
         "booley-session-vscode (Project /projects/a; "
         "close its VS Code window or stop it with Dev Containers)"
     ) in detail
-    assert (
-        f"booley-session-headless (Project {root}; run `booley session down --project {root}`)"
-    ) in detail
+    assert (f"{headless} (Project {root}; run `booley session down --project {root}`)") in detail
     assert "/projects/elsewhere" not in detail
     assert not any(call[0] == "rm" or call[:2] == ["network", "rm"] for call in docker.calls)
 
@@ -791,10 +768,9 @@ def test_image_reconciliation_reports_capacity_refusal_without_building(
     assert not any(call[0] == "build" for call in docker.calls)
 
 
-def test_docker_cli_failure_is_reported_on_every_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    serve_sandbox_docker(monkeypatch).missing = True
-
-    result = sidecars.inspect_sidecars(SandboxHostPolicy())
+def test_docker_cli_failure_is_reported_on_every_row(docker: FakeDocker) -> None:
+    with docker.absent():
+        result = sidecars.inspect_sidecars(SandboxHostPolicy())
 
     assert [(row.resource, row.state) for row in result.findings] == [
         (resource, _ERROR) for resource in _SIDECAR_RESOURCES
@@ -1032,14 +1008,10 @@ def test_bootstrap_replaces_proxy_after_deleted_project_session_down(
     _leftover_egress(docker, reaper=False)
     root = tmp_path / "gone"
     root.mkdir()
-    name = session_runtime.session_container_name(root)
-    _add_headless_session(docker, name, root, networks=(_NETWORK,))
+    name = docker.add_headless_session(root, networks=(_NETWORK,))
     shutil.rmtree(root)
-
-    def run(argv, **kwargs):
-        return docker.runner(argv[1:], kwargs.get("timeout", 30))
-
-    route_session_commands(monkeypatch, tmp_path, run, docker.containers)
+    isolate_session_cli(monkeypatch, tmp_path)
+    docker.answer("exec", "python3", stdout='{"running": [], "unreadable": []}')  # no Job
 
     blocked = sidecars.reconcile_sidecars(_UNPROXIED, Intent.ENSURE)
 

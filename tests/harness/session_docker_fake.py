@@ -1,4 +1,4 @@
-"""Stateful fake of the Docker CLI boundary for headless Sessions whose Project directory may be gone."""
+"""In-memory Docker CLI fakes of the Session tests that #5515 has not yet moved onto the shared fake."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Container
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -81,61 +81,6 @@ def container_inspect_output(state: dict[str, Any], template: str | None) -> str
     if template.startswith("{{json (index "):
         return json.dumps(labels.get(template.split('"')[1]))
     return json.dumps(labels)
-
-
-class SessionDockerFake:
-    """Serve the `docker` argv `session down` and the hint builders issue."""
-
-    def __init__(self) -> None:
-        self.containers: dict[str, dict[str, Any]] = {}
-        self.calls: list[list[str]] = []
-        self.removed: list[str] = []
-        self.stopped: list[str] = []
-        self.probed: list[tuple[list[str], dict[str, Any]]] = []
-
-    def add_session(self, name: str, root: Path) -> None:
-        self.containers[name] = headless_session_entry(name, root)
-
-    def _find(self, key: str) -> str | None:
-        for name, entry in self.containers.items():
-            if key in {name, entry["Id"]}:
-                return name
-        return None
-
-    def run(self, argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        self.calls.append(list(argv))
-        args = argv[1:]
-        if args[0] == "ps":
-            return self._ps(args)
-        if args[:2] == ["container", "inspect"]:
-            name = self._find(args[2])
-            if name is None:
-                return completed(1, stderr="No such container")
-            return completed(stdout=json.dumps(self.containers[name]))
-        if args[0] == "stop":
-            self.stopped.append(args[1])
-            return completed()
-        if args[:2] == ["rm", "-f"]:
-            name = self._find(args[2])
-            if name is not None:
-                self.removed.append(name)
-                del self.containers[name]
-            return completed()
-        raise AssertionError(f"unexpected docker call: {argv}")
-
-    def _ps(self, args: list[str]) -> subprocess.CompletedProcess[str]:
-        rows = []
-        for name, entry in sorted(self.containers.items()):
-            labels = entry["Config"]["Labels"]
-            if "-a" in args:
-                continue  # headless Sessions carry no VS Code folder label
-            if "--no-trunc" in args:
-                rows.append(
-                    f"{entry['Id']}\t{name}\t\t{labels['booley.project-id']}\t{labels['booley.role']}"
-                )
-            elif entry["State"]["Running"]:
-                rows.append(f"{entry['Id']}\t{name}")
-        return completed(stdout="".join(f"{row}\n" for row in rows))
 
 
 class SandboxDocker:
@@ -487,28 +432,6 @@ def docker_runner(
 ) -> Callable[[list[str], int], subprocess.CompletedProcess[str]]:
     """Serve admission's ``docker_cli.Runner`` from a full-argv Session fake."""
     return lambda args, timeout: run(["docker", *args], timeout=timeout)
-
-
-def route_session_commands(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    run: Callable[..., subprocess.CompletedProcess[str]],
-    existing: Container[str],
-    *,
-    probe: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
-) -> list[tuple[list[str], dict[str, Any]]]:
-    """Send every Docker call `booley session down` makes to *run*.
-
-    Also isolates host state under *tmp_path* and skips the host-only and host-install
-    gates. *probe* answers the argv of the Standalone Job probe's `docker exec` (default:
-    no running Job); returns the `(argv, kwargs)` of each probe call.
-    """
-    isolate_session_cli(monkeypatch, tmp_path)
-    # `_run` is the Session's one Docker CLI runner and no public entry takes a runner.
-    monkeypatch.setattr(session_runtime, "_run", run)
-    monkeypatch.setattr(host_docker, "container_exists", lambda name: name in existing)
-    monkeypatch.setattr(host_docker, "network_exists", lambda _name: False)
-    return serve_standalone_probe(monkeypatch, probe)
 
 
 def serve_standalone_probe(
