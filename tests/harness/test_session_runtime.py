@@ -3458,7 +3458,7 @@ def test_docker_run_carries_literal_identity_and_cleanup_hooks(tmp_path):
                 "Sandbox spec egress mode 'proxy' differs from host [sandbox] egress = 'unproxied'"
             ),
             r"egress = 'unproxied'.*run `booley session refresh` on the host$",
-            ("--seed",),
+            ("--seed", "Rebuild Container"),
             id="headless-egress",
         ),
         pytest.param(
@@ -3621,8 +3621,7 @@ def project_sandbox_resolution(workspace, monkeypatch):
     monkeypatch.setattr(
         session_admission, "running_project_sandboxes", real_running_project_sandboxes
     )
-    # Private: tests here and in four importing modules edit `fixture.spec` after setup,
-    # and no public entry takes a spec.
+    # Private: tests edit `fixture.spec` after setup, and no public entry takes a spec.
     monkeypatch.setattr(sr, "_load_spec", lambda _: spec)
     # The host issuance store and its stamp lie outside these entry points.
     validate = Mock(return_value=issuance)
@@ -4130,9 +4129,6 @@ def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=Fa
     return root, linked
 
 
-_linked_cli = run_cli
-
-
 def test_ctrl_c_while_session_enter_prepares_the_sandbox_prints_one_line(
     tmp_path, monkeypatch, capsys
 ):
@@ -4147,7 +4143,7 @@ def test_ctrl_c_while_session_enter_prepares_the_sandbox_prints_one_line(
     monkeypatch.setattr(sr, "_select_or_start_project_runtime", interrupted)
 
     with pytest.raises(KeyboardInterrupt) as raised:
-        _linked_cli(monkeypatch, ["session", "enter", "--", "true"])
+        run_cli(monkeypatch, ["session", "enter", "--", "true"])
 
     assert type(raised.value) is KeyboardInterrupt
     assert capsys.readouterr().err.splitlines()[-1:] == ["interrupted; session enter cancelled"]
@@ -4181,7 +4177,7 @@ def test_session_enter_from_booley_worktree_uses_owner_and_worktree_cwd(
     monkeypatch.chdir(child)
     calls = attach_commands(monkeypatch)
     command = ["printf", "%s", "a b;$HOME"] if mode == "command" else ["/bin/bash", "-l"]
-    result = _linked_cli(
+    result = run_cli(
         monkeypatch, ["session", "enter", *(["--", *command] if mode == "command" else [])]
     )
     container = "id-" + sr.session_container_name(root)
@@ -4210,7 +4206,7 @@ def test_session_lifecycle_from_user_worktree_uses_owner(tmp_path, monkeypatch, 
     argv = ["session"] + (
         [] if action == "default" else ["up", "--rebuild"] if action == "up-rebuild" else [action]
     )
-    _linked_cli(monkeypatch, argv)
+    run_cli(monkeypatch, argv)
     assert observations == [root], "session lifecycle must use the owning Project"
 
 
@@ -4220,7 +4216,7 @@ def test_session_enter_selected_worktree_ignores_unrelated_cwd(tmp_path, monkeyp
     (linked / ".booley").mkdir()
     monkeypatch.chdir(tmp_path)
     calls = attach_commands(monkeypatch)
-    _linked_cli(monkeypatch, ["-C", str(linked), "session", "enter", "--", "pwd"])
+    run_cli(monkeypatch, ["-C", str(linked), "session", "enter", "--", "pwd"])
     assert [(r, kw.get("cwd")) for r, _, _, kw in calls] == [
         (root, "/work/.booley/worktrees/goal")
     ], "explicit worktree selection must control session cwd"
@@ -4231,7 +4227,7 @@ def test_enter_passes_worktree_cwd_to_docker_exec(tmp_path, monkeypatch):
     docker = _linked_sandbox(monkeypatch, root)
     (linked / ".booley").mkdir()
     runs = capture_sandbox_executions(monkeypatch, exit_code=7)
-    assert _linked_cli(monkeypatch, ["session", "enter", "--", "printf", "a b;$HOME"]) == 7
+    assert run_cli(monkeypatch, ["session", "enter", "--", "printf", "a b;$HOME"]) == 7
     container = "id-" + sr.session_container_name(root)
     cwd = "/work/.booley/worktrees/goal"
     argv = runs[0].argv
@@ -4256,7 +4252,7 @@ def test_external_worktree_enter_refuses_before_runtime(tmp_path, monkeypatch, c
     root, _linked = _linked_project(tmp_path, monkeypatch, external=True)
     docker = _linked_sandbox(monkeypatch, root)
     calls = attach_commands(monkeypatch)
-    result = _linked_cli(
+    result = run_cli(
         monkeypatch, ["session", "enter", *(["--", "pwd"] if mode == "command" else [])]
     )
     text = capsys.readouterr().err
@@ -4281,7 +4277,7 @@ def test_linked_worktree_prepare_refuses_before_validation(
     prepared: list[Path] = []
     # The CLI routing is under test; `prepare` itself needs the VS Code topology.
     monkeypatch.setattr(sr, "prepare", lambda path: prepared.append(path) or "prepared")
-    result = _linked_cli(
+    result = run_cli(
         monkeypatch, ["session", "prepare", *(["--project", str(project)] if project else [])]
     )
     if selection == "root":
@@ -4298,7 +4294,7 @@ def test_main_project_subdirectory_retains_work_start(tmp_path, monkeypatch):
     child.mkdir()
     monkeypatch.chdir(child)
     calls = attach_commands(monkeypatch)
-    assert _linked_cli(monkeypatch, ["session", "enter", "--", "pwd"]) == 0
+    assert run_cli(monkeypatch, ["session", "enter", "--", "pwd"]) == 0
     assert calls[0][0] == root
     assert calls[0][3].get("cwd") is None
 
@@ -4328,7 +4324,7 @@ def test_session_owner_selection_routes(tmp_path, monkeypatch, capsys, route):
     else:
         flag = "-p" if route == "leaf-short" else "--project-root"
         argv = ["session", "down", flag, str(linked)]
-    assert _linked_cli(monkeypatch, argv) == 0
+    assert run_cli(monkeypatch, argv) == 0
     if "validate" in argv:
         assert capsys.readouterr().out.strip() == "current-spec"
     else:

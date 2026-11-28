@@ -421,7 +421,9 @@ def capture_sandbox_executions(
         runs.append(SimpleNamespace(project_data=driver._project_data, argv=argv))
         return runtime_attachment.ExecutionResult(exit_code, "terminal", True, "complete")
 
-    monkeypatch.setattr(runtime_attachment.SupervisedExecutionDriver, "run", run)
+    monkeypatch.setattr(
+        runtime_attachment.SupervisedExecutionDriver, "run", run
+    )  # boundary: supervised docker exec
     return runs
 
 
