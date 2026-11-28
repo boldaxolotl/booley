@@ -259,6 +259,9 @@ def test_check_sync_with_notes_fails_when_notes_differ(tmp_path: Path) -> None:
     assert matching.returncode == 0, matching.stderr
 
 
+_NEEDS_REFUSED_WRITES = pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a directory that refuses writes"
+)
 _FRAGMENT = "changelog.d/10.fix.md"
 _PREPARED_NOTES = "\n### Bug fixes\n\n- Prepared.\n\n"
 
@@ -296,11 +299,18 @@ def test_prepare_sets_every_surface_cuts_the_entry_and_writes_the_notes(tmp_path
 def test_prepare_dry_run_prints_the_result_and_writes_nothing(tmp_path: Path) -> None:
     repo = _commit(tmp_path, _unprepared())
     before = _snapshot(repo)
+    # Every bytecode file the child writes, its checkout's included, lands under here.
+    cache = tmp_path / "pycache"
+    env = {**os.environ, "PYTHONPYCACHEPREFIX": str(cache)}
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
 
-    result = _run(repo, "prepare", "1.2.4", "--dry-run")
+    argv = [sys.executable, str(_SCRIPT), "--repo", str(repo), "prepare"]
+    result = run_bounded_child([*argv, "--target", "1.2.4", "--dry-run"], env=env)
 
     assert result.returncode == 0, result.stderr
     assert _snapshot(repo) == before
+    checkout = cache / _REPOSITORY.relative_to(_REPOSITORY.anchor)  # the prefix mirrors paths
+    assert not list(checkout.rglob("*.pyc"))
     assert result.stdout.splitlines()[0] == "version 1.2.4"
     assert "-1.2.3\n+1.2.4\n" in result.stdout, result.stdout
     assert "+## 1.2.4 - " in result.stdout, result.stdout
@@ -357,6 +367,12 @@ def test_prepare_dry_run_marks_a_missing_final_newline(tmp_path: Path) -> None:
             id="notes-in-a-retired-layout",
         ),
         pytest.param(
+            {},
+            "repo/CHANGELOG.md",
+            ["prepare step 'extract' failed", "reads or writes"],
+            id="notes-over-a-release-file",
+        ),
+        pytest.param(
             {"THIRD_PARTY_NOTICES.md": None},
             None,  # a dry run
             ["prepare step 'copy' failed"],
@@ -381,9 +397,7 @@ def test_prepare_failure_names_its_step_and_writes_nothing(
     assert not (tmp_path / "notes.md").exists()
 
 
-@pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0, reason="needs a directory that refuses writes"
-)
+@_NEEDS_REFUSED_WRITES
 def test_prepare_failure_after_cut_says_the_tree_is_partly_prepared(tmp_path: Path) -> None:
     repo = _commit(tmp_path, _unprepared())
     locked = repo / "crates/bwave/schema"
@@ -396,3 +410,35 @@ def test_prepare_failure_after_cut_says_the_tree_is_partly_prepared(tmp_path: Pa
     assert "prepare step 'set-version' failed" in result.stderr, result.stderr
     assert "is partly prepared" in result.stderr, result.stderr
     assert result.returncode == 2
+
+
+@_NEEDS_REFUSED_WRITES
+def test_prepare_refuses_an_unwritable_notes_directory_before_writing(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _unprepared())
+    before = _snapshot(repo)
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+
+    result = _run(repo, "prepare", "1.2.4", "--notes-file", str(locked / "notes.md"))
+
+    assert "prepare step 'extract' failed" in result.stderr, result.stderr
+    assert "is not writable" in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _snapshot(repo) == before
+
+
+@_NEEDS_REFUSED_WRITES
+def test_prepare_dry_run_failure_says_the_working_tree_was_not_changed(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _unprepared())
+    before = _snapshot(repo)
+    fragments = repo / "changelog.d"
+    fragments.chmod(0o500)  # the copy keeps the mode, so the cut cannot delete its fragment
+    try:
+        result = _run(repo, "prepare", "1.2.4", "--dry-run")
+    finally:
+        fragments.chmod(0o700)
+
+    assert "prepare step 'cut' failed" in result.stderr, result.stderr
+    assert f"{repo} was not changed, restore nothing there" in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _snapshot(repo) == before
