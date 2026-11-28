@@ -45,8 +45,9 @@ def docker(monkeypatch, tmp_path_factory) -> FakeDocker:
 
 def _hide_docker(monkeypatch, docker: FakeDocker) -> None:
     """Leave Git, and no ``docker``, on ``PATH``."""
-    git_program = Path(shutil.which("git") or "git")
-    folder = git_program.parent
+    git_program = shutil.which("git")
+    assert git_program
+    folder = Path(git_program).parent
     if shutil.which("docker", path=str(folder)):
         if os.name == "nt":
             pytest.skip("Git and Docker share a PATH folder")

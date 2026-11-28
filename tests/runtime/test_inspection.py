@@ -565,7 +565,7 @@ def test_host_inspection_resolves_project_sandbox(
 
 def test_inspection_selects_drift_remedy_once(tmp_path, monkeypatch):
     remedy = Mock(return_value="run `booley session refresh` on the host")
-    # The test counts how often the remedy is chosen, not what it says.
+    # The public report shows the remedy text, not how often it was chosen.
     monkeypatch.setattr(session_runtime, "sandbox_remedy", remedy)
     # No devcontainer.json: the configuration warns and the issuance fails, both with the remedy.
     request = inspection.RuntimeInspectionRequest(tmp_path, "booley-sandbox", None)
@@ -645,7 +645,7 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case, owne
             raise session_runtime.SessionError("docker unavailable")
         return {"vscode": Attachment.VSCODE, "headless": Attachment.HEADLESS}.get(owner)
 
-    # Owner classification is tested in test_session_runtime.py; this checks each owner's fix.
+    # Each owner needs its own live Docker state; test_session_runtime.py covers that lookup.
     monkeypatch.setattr(session_runtime, "sandbox_attachment", attachment)
 
     (failure,) = [i for i in _live_issuance(live_sandbox).findings if "relay" in i.message]

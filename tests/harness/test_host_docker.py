@@ -244,8 +244,9 @@ def test_issued_image_comparison_follows_provenance(
     assert compare("rebuilt") is image_identity.Status.MISMATCH
     assert compare("missing") is image_identity.Status.UNKNOWN
     assert compare(managed) is image_identity.Status.UNKNOWN
-    assert docker.calls, "the comparisons never reached Docker"
+    assert ["image", "inspect", managed, "--format", "{{json .}}"] in docker.calls
     docker.forget_calls()
+    monkeypatch.setenv("PATH", str(docker.path.parent))  # record any bare `docker` call
     old = idk.compare_issued_image("old-tag", "external", project_root=tmp_path)
     assert old.status is image_identity.Status.MISMATCH
     assert docker.calls == []
