@@ -99,6 +99,7 @@ def test_a_linked_worktree_copy_is_not_read(
     run_bounded_child(["git", "-C", str(main), "worktree", "add", "-q", str(worktree)], check=True)
     (worktree / ".booley").mkdir(exist_ok=True)
     (worktree / ".booley" / "booley.toml").write_bytes(JOBS.encode())
+    place(monkeypatch, RuntimeLocation.HOST)
 
     assert _run(worktree, monkeypatch, "resources") == 0
     assert "retired" not in capsys.readouterr().err
