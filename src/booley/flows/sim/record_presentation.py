@@ -15,7 +15,8 @@ from booley.flows.sim.coverage_json import FrozenJson
 from booley.flows.sim.coverage_policy import coverage_metrics
 from booley.flows.sim.coverage_record import CoverageRecord, CoverageRollup
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome
-from booley.flows.sim.coverage_waivers import WAIVER_DIRECTORY_ABSENT_CODE
+from booley.flows.sim.coverage_waiver_entries import UNCONVERTED_CODE
+from booley.flows.sim.coverage_waivers import WAIVER_DIRECTORY_ABSENT_CODE, WAIVER_ENTRY_STALE_CODE
 from booley.flows.sim.record.test_run_files import TestRunFiles, simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import ROW_LIMIT as TEST_RUN_ROW_LIMIT
 from booley.flows.sim.record.test_run_report import (
@@ -167,17 +168,20 @@ def _waiver_block_hint_lines(coverage_record: CoverageRecord) -> list[str]:
     evaluation = coverage_record.evaluation
     if evaluation["status"] != "blocked":
         return []
-    diagnostics = cast(tuple[FrozenJson, ...], evaluation["diagnostics"])
-    if any(
-        str(item.get("code", "")).startswith("COV_WAIVER_")
-        for item in diagnostics
+    diagnostics = [
+        item
+        for item in cast(tuple[FrozenJson, ...], evaluation["diagnostics"])
         if isinstance(item, Mapping)
-    ):
-        return [
-            "  approved coverage waivers are invalid; fix them or rerun with "
-            "--no-waivers for raw coverage"
-        ]
-    return []
+    ]
+    if not any(str(item.get("code", "")).startswith("COV_WAIVER_") for item in diagnostics):
+        return []
+    # Only this message names the file to convert and the command that converts it.
+    unconverted = [item for item in diagnostics if item.get("code") == UNCONVERTED_CODE]
+    return [
+        "  approved coverage waivers are invalid; fix them or rerun with "
+        "--no-waivers for raw coverage",
+        *(f"  {item['message']}" for item in unconverted[:1]),
+    ]
 
 
 def _absent_waiver_directory_lines(coverage_record: CoverageRecord) -> list[str]:
@@ -186,6 +190,19 @@ def _absent_waiver_directory_lines(coverage_record: CoverageRecord) -> list[str]
         for finding in coverage_record.findings
         if finding.code == WAIVER_DIRECTORY_ABSENT_CODE
     ]
+
+
+def _stale_waiver_lines(coverage_record: CoverageRecord) -> list[str]:
+    stale = [
+        finding.message
+        for finding in coverage_record.findings
+        if finding.code == WAIVER_ENTRY_STALE_CODE
+    ]
+    lines = [f"  warning: {message}" for message in stale[:3]]
+    if len(stale) > 3:
+        noun = "waiver" if len(stale) == 4 else "waivers"
+        lines.append(f"  {len(stale) - 3} more stale coverage {noun}; see coverage.json")
+    return lines
 
 
 def _resolved_coverage_records(
@@ -323,6 +340,7 @@ def _simulation_record_report_blocks(
         if getattr(outcome, "coverage_reference", None) is not None:
             suffix.extend(_waiver_block_hint_lines(coverage_record))
             suffix.extend(_absent_waiver_directory_lines(coverage_record))
+            suffix.extend(_stale_waiver_lines(coverage_record))
             suffix.extend(source_gap_report_lines(coverage_record))
         blocks.append((report_lines, suffix))
     return blocks
