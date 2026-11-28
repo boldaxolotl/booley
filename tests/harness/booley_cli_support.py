@@ -69,6 +69,7 @@ def record_dispatch(
         monkeypatch.setitem(cli._EARLY_COMMANDS, command, record)
     # The host-install gate compares this process with the host's recorded canonical wheel
     # installation, which a source checkout under test never is.
-    # boundary: host installation record
-    monkeypatch.setattr(cli, "_host_install_authority_error", lambda _command: None)
+    monkeypatch.setattr(  # boundary: host installation record
+        cli, "_host_install_authority_error", lambda _command: None
+    )
     return calls

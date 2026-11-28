@@ -36,7 +36,7 @@ def _proxies() -> list[str | None]:
     return [os.environ.get(var) for var in _PROXY_VARS]
 
 
-def test_unproxied_command_and_agents_inherit_no_proxy(sandbox_project, monkeypatch):
+def test_unproxied_mode_writes_no_proxy(sandbox_project, monkeypatch):
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
     assert run_booley(monkeypatch, "resources") == 0
     assert _proxies() == [""] * 4

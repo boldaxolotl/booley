@@ -26,6 +26,7 @@ from booley.harness.endpoint_help import tail_project_selections
 from booley.mcp.base import McpTool
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.registry import discover_mcp_tools
+from booley.runtime.booley_dir import resolve_booley_dir
 from booley.runtime.project_discovery import discover_project_root
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.reviewer import ReviewerSpecialist
@@ -209,7 +210,8 @@ def test_project_conflicts_and_exclusions(projects, argv, diagnostic, monkeypatc
 def test_discovery_precedence_and_literal_aliases(projects, monkeypatch):
     a, b = projects
     monkeypatch.setenv("RTL_PROJECT_ROOT", str(a))
-    assert resolve_selection(b / "rtl") == b
+    resolve_booley_dir(start=a)  # warms the cache that a selection must drop
+    assert resolve_booley_dir(start=resolve_selection(b / "rtl")) == b / ".booley"
     assert resolve_selection(b / "rtl", legacy=True) == b / "rtl"
     assert discover_project_root(b / "rtl") == a
 
@@ -384,7 +386,7 @@ def test_plugin_controls(projects):
     assert args.project == "short" and args.timeout == "long"
     for refuses in (projection.parse_args, endpoint.parse_args):
         with pytest.raises(SystemExit):
-            refuses(["-C", "x"])
+            refuses(["-C", str(projects[1])])
     normalize_endpoint_args(args)
     projected = human_endpoint_parser(endpoint, project=projects[1])
     with pytest.raises(SystemExit):
@@ -402,7 +404,7 @@ def test_independent_operations_ignore_selection(projects, monkeypatch, operatio
 @pytest.mark.parametrize("route", ["targets", "cheat", "init"])
 def test_invalid_selection_fails_before_handler(projects, monkeypatch, route):
     place(monkeypatch, RuntimeLocation.HOST)
-    calls = record_dispatch(monkeypatch, route)
+    calls = record_dispatch(monkeypatch, *{route} - {"targets"})  # targets runs for real
     flags = ["--all"] if route == "cheat" else []
     assert run_booley(monkeypatch, route, "-C", "missing", *flags) == 2
     assert run_booley(monkeypatch, route, "-C", ".git/HEAD", *flags) == 2

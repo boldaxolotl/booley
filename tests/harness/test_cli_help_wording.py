@@ -79,6 +79,7 @@ def test_help_command_matches_help_flag_without_project(
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
 
     # No Project here, so any Project selection exits 2; a proxy restore shows below.
+    monkeypatch.delenv("BOOLEY_EGRESS", raising=False)
     for name in _PROXY_VARS:
         monkeypatch.setenv(name, "")
     outputs = []
@@ -238,7 +239,7 @@ def test_help_from_the_booley_entry_point(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The wording reaches a person who types the command inside a Project."""
-    for name in ("RTL_PROJECT_ROOT", "BOOLEY_DIR", INVOCATION_ORIGIN_ENV):
+    for name in ("RTL_PROJECT_ROOT", "BOOLEY_DIR", "BOOLEY_EGRESS", INVOCATION_ORIGIN_ENV):
         monkeypatch.delenv(name, raising=False)
     # Executing instead of printing help would write the proxy variables and a Job record.
     for name in _PROXY_VARS:
@@ -247,7 +248,6 @@ def test_help_from_the_booley_entry_point(
     (tmp_path / ".booley").mkdir()
     monkeypatch.chdir(tmp_path)
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
-    monkeypatch.setattr("sys.argv", [*command.split(), *prefix, flag])
 
     with pytest.raises(SystemExit) as baseline_exit:
         ENDPOINTS[command].main([flag])
