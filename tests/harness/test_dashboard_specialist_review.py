@@ -85,9 +85,7 @@ def test_a_missing_credential_warns_a_visitor_and_refuses_a_host(
     assert refusal in facts.refusal and bool(facts.refusal) == bool(refusal)
 
 
-def test_timeout_line_shows_the_timeout_the_run_uses_including_a_raised_minimum(
-    checkout, empty_home
-):
+def test_timeout_line_shows_a_raised_minimum(checkout, empty_home):
     write_config(checkout, "")
     assert (
         "Timeout: 10m 00s per model call (raised to the Specialist's minimum;"

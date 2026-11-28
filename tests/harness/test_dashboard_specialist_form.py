@@ -1,6 +1,7 @@
 """The reviewer's hand-made Run form (#3816): its focuses, rows, command words and drift guard.
 
-Pure model tests; the argument check is tested in ``test_dashboard_run_specialist.py``.
+Pure model tests. The argument check is tested in ``test_dashboard_specialist_review.py`` and
+``test_dashboard_web_run.py``, its parse error in ``test_dashboard_run_specialist.py``.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from booley.harness.dashboard.specialist_form import (
 )
 from booley.mcp.registry import discover_mcp_inventory
 from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
-from booley.specialists.reviewer import ReviewerSpecialist
+from booley.specialists.reviewer import RTL_FOCUSES, ReviewerSpecialist
 
 # Every value the form can hold, the More section open.
 FULLEST = {
@@ -85,9 +86,13 @@ def option_strings(parser: argparse.ArgumentParser) -> set[str]:
 
 def test_focus_choices_follow_the_category():
     form = ReviewerForm()
-    tb_focus = next(field for field in form.fields({"category": "tb"}) if field.dest == "focus")
-    assert tb_focus.choices == ("quality",)
-    # A focus the category lacks is dropped; one it has is kept.
+    choices = {
+        category: next(f.choices for f in form.fields({"category": category}) if f.dest == "focus")
+        for category in ("rtl", "tb")
+    }
+    assert choices == {"rtl": RTL_FOCUSES, "tb": ("quality",)}
+    # A lone focus replaces one the category lacks; one it has is kept.
+    assert form.changed({"category": "tb", "focus": "bugs"})["focus"] == "quality"
     assert form.changed({"category": "rtl", "focus": "quality"})["focus"] == ""
     assert form.changed({"category": "rtl", "focus": "bugs"})["focus"] == "bugs"
 
@@ -97,6 +102,7 @@ def test_spec_path_row_shows_only_for_the_spec_focus():
     values = {"category": "rtl", "focus": "bugs", "spec": "docs/spec.md", "scope": "a.v"}
     rows = ["category", "focus", "scope", "instruction", "more"]
     assert [field.dest for field in form.fields(values)] == rows
+    assert "spec" in [field.dest for field in form.fields({**values, "focus": "spec"})]
     # A stale prefill never reaches another focus's command.
     assert form.argv(values) == ("--category", "rtl", "--focus", "bugs", "--scope", "a.v")
 

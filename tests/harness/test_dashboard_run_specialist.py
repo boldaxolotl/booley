@@ -34,7 +34,7 @@ def empty_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return home
 
 
-def test_specialist_check_parses_like_the_shell(capsys):
+def test_specialist_check_rejects_an_invalid_choice_like_the_shell(capsys):
     with pytest.raises(SystemExit) as exit_info:
         launch.main(["specialist", "reviewer", "--", "--category", "x"])
     assert exit_info.value.code == 2
