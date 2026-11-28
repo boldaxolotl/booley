@@ -262,8 +262,7 @@ def update_demo_pins(repo: Path, commit: str) -> list[str]:
         originals[pin.path] = _read(repo / pin.path)
         updated[pin.path] = pin.set_to(originals[pin.path], commit, held="demo commit")
     changed = [path for path in updated if updated[path] != originals[path]]
-    for path in changed:
-        atomic_replace_bytes(repo / path, updated[path].encode("utf-8"), keep_mode=True)
+    _write_updates(repo, {path: updated[path] for path in changed})
     return changed
 
 
