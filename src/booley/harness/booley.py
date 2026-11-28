@@ -2140,20 +2140,13 @@ _HOST_ONLY_COMMANDS = frozenset(
 )
 
 
-def _effective_command(args: argparse.Namespace) -> str | None:
-    """Return the command supplied by CLI normalization, if any."""
-    return str(args.command) if args.command else None
-
-
-def _enforce_runtime_location(command: str | None) -> None:
+def _enforce_runtime_location(command: str) -> None:
     """Refuse a command invoked on the wrong side of the container boundary.
 
     One chokepoint before runtime setup (ADR 0028): Project validation may
     reject explicit Project-bound commands first. The venue refusal names
     the fix and precedes runtime mutation.
     """
-    if command is None:
-        return
     error: str | None = None
     location = COMMAND_LOCATIONS.get(command)
     if location is CommandLocation.SESSION_RUNTIME:
@@ -2372,8 +2365,7 @@ def _host_session_selection(
 def _dispatch_main() -> int:
     """Parse CLI, handle early exits, and dispatch the selected command."""
     args = _parse_cli()
-    command = _effective_command(args)
-    assert command is not None, "CLI normalization always supplies a command"
+    command: str = args.command  # CLI normalization always supplies one
 
     if deleted_root := _deleted_session_down_root(command, args):
         # A deleted Project has no checkout to discover or guard; INDEPENDENT skips
