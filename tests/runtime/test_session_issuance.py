@@ -1776,7 +1776,10 @@ provisioning = "host"
         encoding="utf-8",
     )
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr("booley.eda.provisioning.configuration.sys.platform", "linux")
+    # Only the host provisioning check sees Linux: the fake `docker` needs the real
+    # platform to be found on Windows.
+    linux = SimpleNamespace(platform="linux")
+    monkeypatch.setattr("booley.eda.provisioning.configuration.sys", linux)
     monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
     monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
     requested: list[bool] = []
