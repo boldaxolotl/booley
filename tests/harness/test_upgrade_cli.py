@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from booley.harness import incontainer_register, upgrade_cli, upgrade_review
-from booley.harness.booley import _build_parser
 from booley.runtime import sandbox_apply
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
@@ -23,40 +22,58 @@ def _project(tmp_path: Path) -> Path:
     return booley_dir
 
 
-def test_upgrade_status_json_is_scriptable(tmp_path: Path, monkeypatch, capsys) -> None:
+def _upgrade(project_root: Path, *argv: str) -> int:
+    """Run ``booley upgrade <argv>`` through the subcommand's own parser and runner."""
+    parser = argparse.ArgumentParser()
+    upgrade_cli.add_subparser(parser.add_subparsers(dest="command"))
+    return upgrade_cli.run(parser.parse_args(["upgrade", *argv]), project_root)
+
+
+@pytest.mark.parametrize("stamp", [None, "1.0.0"])
+def test_upgrade_status_observes_without_failing(tmp_path: Path, monkeypatch, capsys, stamp):
     booley_dir = _project(tmp_path)
+    if stamp:
+        (booley_dir / "runtime" / "doctor_stamp.json").write_text(
+            json.dumps({"booley_version": stamp}), encoding="utf-8"
+        )
     monkeypatch.setattr("booley.__version__", "1.2.3")
-    args = _build_parser().parse_args(["upgrade", "status", "--json"])
 
-    assert upgrade_cli.run(args, tmp_path) == 0
+    assert _upgrade(tmp_path, "status", "--json") == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["condition"] == "current"
-    assert payload["reviewed_through"] == "1.2.3"
+    assert payload["condition"] == ("pending" if stamp else "current")
     assert Path(payload["state_path"]) == upgrade_review.state_path(booley_dir)
+    assert _upgrade(tmp_path, "status") == 0
+    assert capsys.readouterr().out == (
+        "Booley version changed from 1.0.0 to 1.2.3. Invoke /booley-heal.\n"
+        if stamp
+        else "Booley release review current through 1.2.3.\n"
+    )
 
 
+@pytest.mark.parametrize("json_output", [False, True])
 def test_upgrade_acknowledge_reports_compare_and_swap_error(
-    tmp_path: Path, monkeypatch, capsys
+    tmp_path: Path, monkeypatch, capsys, json_output
 ) -> None:
     _project(tmp_path)
     monkeypatch.setattr("booley.__version__", "1.2.3")
-    args = _build_parser().parse_args(
-        ["upgrade", "acknowledge", "--expected-target", "1.2.3", "--json"]
+
+    assert (
+        _upgrade(
+            tmp_path,
+            "acknowledge",
+            "--expected-target",
+            "1.2.3",
+            *(["--json"] if json_output else []),
+        )
+        == 2
     )
-
-    assert upgrade_cli.run(args, tmp_path) == 2
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["acknowledged"] is False
-    assert "does not exist" in payload["error"]
-
-
-def test_upgrade_acknowledge_human_error_uses_stderr(tmp_path: Path, monkeypatch, capsys) -> None:
-    _project(tmp_path)
-    monkeypatch.setattr("booley.__version__", "1.2.3")
-    args = _build_parser().parse_args(["upgrade", "acknowledge", "--expected-target", "1.2.3"])
-
-    assert upgrade_cli.run(args, tmp_path) == 2
-    assert "ERROR:" in capsys.readouterr().err
+    output = capsys.readouterr()
+    if json_output:
+        payload = json.loads(output.out)
+        assert payload["acknowledged"] is False
+        assert "does not exist" in payload["error"]
+    else:
+        assert output.err.startswith("ERROR: upgrade review state does not exist")
 
 
 def test_unknown_upgrade_command_is_rejected(tmp_path: Path, capsys) -> None:
@@ -64,20 +81,6 @@ def test_unknown_upgrade_command_is_rejected(tmp_path: Path, capsys) -> None:
 
     assert upgrade_cli.run(argparse.Namespace(upgrade_command="mystery"), tmp_path) == 2
     assert "unknown upgrade subcommand" in capsys.readouterr().err
-
-
-def test_pending_status_is_observation_not_command_failure(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    booley_dir = _project(tmp_path)
-    (booley_dir / "runtime" / "doctor_stamp.json").write_text(
-        json.dumps({"booley_version": "1.0.0"}), encoding="utf-8"
-    )
-    monkeypatch.setattr("booley.__version__", "1.2.3")
-    args = _build_parser().parse_args(["upgrade", "status", "--json"])
-
-    assert upgrade_cli.run(args, tmp_path) == 0
-    assert json.loads(capsys.readouterr().out)["condition"] == "pending"
 
 
 def test_human_status_rendering_covers_actionable_conditions(
@@ -148,15 +151,6 @@ def test_status_presentation_centralizes_doctor_check_ids(
     assert presentation.action is not None
 
 
-def test_human_status_command_uses_renderer(tmp_path: Path, monkeypatch, capsys) -> None:
-    _project(tmp_path)
-    monkeypatch.setattr("booley.__version__", "1.2.3")
-    args = _build_parser().parse_args(["upgrade", "status"])
-
-    assert upgrade_cli.run(args, tmp_path) == 0
-    assert "current through 1.2.3" in capsys.readouterr().out
-
-
 @pytest.mark.parametrize("json_output", [False, True])
 def test_acknowledge_first_and_repeat_contract(tmp_path, monkeypatch, capsys, json_output):
     from tests.harness.test_upgrade_review import _changelog
@@ -166,14 +160,11 @@ def test_acknowledge_first_and_repeat_contract(tmp_path, monkeypatch, capsys, js
     monkeypatch.setattr(upgrade_review, "changelog_path", lambda: _changelog(tmp_path))
     upgrade_review.observe(booley_dir, current_version="1.0.0")
     upgrade_review.observe(booley_dir, current_version="2.0.0")
-    args = _build_parser().parse_args(
-        ["upgrade", "acknowledge", "--expected-target", "2.0.0"]
-        + (["--json"] if json_output else [])
-    )
-    assert upgrade_cli.run(args, tmp_path) == 0
+    args = ["acknowledge", "--expected-target", "2.0.0"] + (["--json"] if json_output else [])
+    assert _upgrade(tmp_path, *args) == 0
     first = capsys.readouterr().out
     before = upgrade_review.state_path(booley_dir).read_bytes()
-    assert upgrade_cli.run(args, tmp_path) == 0
+    assert _upgrade(tmp_path, *args) == 0
     repeated = capsys.readouterr().out
     assert upgrade_review.state_path(booley_dir).read_bytes() == before
     if json_output:
@@ -183,7 +174,7 @@ def test_acknowledge_first_and_repeat_contract(tmp_path, monkeypatch, capsys, js
         assert "already current" not in first
         assert "already current through 2.0.0" in repeated
     upgrade_review.observe(booley_dir, current_version="3.0.0")
-    assert upgrade_cli.run(args, tmp_path) == 2
+    assert _upgrade(tmp_path, *args) == 2
     output = capsys.readouterr()
     assert "pending target changed" in (output.out if json_output else output.err)
 
@@ -206,9 +197,7 @@ def test_acknowledge_from_worktree_clears_main_review(
     monkeypatch.setattr(upgrade_review, "changelog_path", lambda: changelog)
     assert upgrade_review.observe(common).condition is upgrade_review.ReviewCondition.PENDING
     reset_cache()
-    args = _build_parser().parse_args(["upgrade", "acknowledge", "--expected-target", "1.2.3"])
-
-    assert upgrade_cli.run(args, worktree) == 0
+    assert _upgrade(worktree, "acknowledge", "--expected-target", "1.2.3") == 0
 
     reset_cache()
     assert incontainer_register.observe_upgrade(main) == "current"

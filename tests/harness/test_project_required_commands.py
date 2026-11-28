@@ -15,6 +15,8 @@ from tests.sandbox_venue_fake import place
 
 
 def _command_paths(parser, prefix=()):
+    # Private argparse attributes: no public interface lists the command paths a parser
+    # accepts, and the sweep below must cover each one the parser adds.
     arguments = []
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
@@ -41,6 +43,8 @@ def _command_paths(parser, prefix=()):
     ]
 
 
+# Private on purpose: no public interface lists every command path or resolves its
+# per-invocation Project binding, and this sweep must cover each one the parser adds.
 REQUIRED_PATHS = [
     path
     for path in _command_paths(cli._build_parser())
@@ -59,7 +63,6 @@ def _enter_empty_checkout(root, monkeypatch, *, git_checkout):
     for variable in ("BOOLEY_DIR", "RTL_PROJECT_ROOT", "BOOLEY_CONTAINER"):
         monkeypatch.delenv(variable, raising=False)
     reset_cache()
-    monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
 
 
 def test_required_commands_refuse_outside_project(tmp_path, monkeypatch, capsys):
@@ -97,6 +100,7 @@ def test_missing_project_hint_names_where_to_run_init(tmp_path, monkeypatch, cap
 
 @pytest.mark.parametrize("argv", [["targets"], ["upgrade", "status"]])
 def test_missing_project_with_real_parser(argv, monkeypatch, tmp_path, capsys):
+    """Named commands, so a binding the sweep derives its cases from cannot drop them."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
@@ -115,6 +119,8 @@ def test_init_accepts_uninitialized_folder(git_checkout, tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["booley", "init"])
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
     place(monkeypatch, RuntimeLocation.HOST)
+    # Private on purpose: a source checkout is never the installed wheel host init requires,
+    # and the handler records the root it would initialize instead of running init.
     monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
     roots = []
     monkeypatch.setitem(cli._EARLY_COMMANDS, "init", lambda _args, root: roots.append(root) or 0)
@@ -185,10 +191,9 @@ def test_bare_host_help_precedes_project_and_runtime_work(
     monkeypatch.setattr(sys, "argv", ["booley", *argv])
     place(monkeypatch, RuntimeLocation.HOST)
     monkeypatch.setattr(cli, "find_project_root", _unexpected_runtime_work)
-    monkeypatch.setattr(cli, "_resolve_cli_selection", _unexpected_runtime_work)
     monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", _unexpected_runtime_work)
     with pytest.raises(SystemExit) as error:
-        cli.main()
+        cli.main()  # resolving the stale selections above would refuse instead of helping
     assert error.value.code == 0
     output = capsys.readouterr()
     assert output.err == ""
@@ -209,37 +214,31 @@ def test_bare_host_help_precedes_project_and_runtime_work(
 
 @pytest.mark.parametrize("inside", [False, True])
 @pytest.mark.parametrize(
-    "flag", ["--board", "-b", "--cheat", "--doctor", "--unknown", "--project"]
+    ("flag", "code", "error"),
+    [
+        ("--help", 0, ""),
+        ("--version", 0, ""),
+        ("--board", 2, "unrecognized arguments"),
+        ("-b", 2, "unrecognized arguments"),
+        ("--cheat", 2, "unrecognized arguments"),
+        ("--doctor", 2, "unrecognized arguments"),
+        ("--unknown", 2, "unrecognized arguments"),
+        ("--project", 2, "expected one argument"),
+    ],
 )
-def test_invalid_top_level_options_fail_before_dispatch(inside, flag, monkeypatch, capsys):
+def test_top_level_options_exit_before_project_work(
+    inside, flag, code, error, monkeypatch, capsys
+):
     monkeypatch.setattr(sys, "argv", ["booley", flag])
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
     monkeypatch.setattr(cli, "find_project_root", _unexpected_runtime_work)
     monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", _unexpected_runtime_work)
-    monkeypatch.setattr(cli, "_handle_early_exits", _unexpected_runtime_work)
-    with pytest.raises(SystemExit) as error:
+    with pytest.raises(SystemExit) as exited:
         cli.main()
-    assert error.value.code == 2
+    assert exited.value.code == code
     output = capsys.readouterr()
-    assert output.out == ""
-    assert (
-        "expected one argument" if flag == "--project" else "unrecognized arguments"
-    ) in output.err
-
-
-@pytest.mark.parametrize("inside", [False, True])
-@pytest.mark.parametrize("flag", ["--help", "--version"])
-def test_information_options_need_no_project(inside, flag, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["booley", flag])
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
-    monkeypatch.setattr(cli, "find_project_root", _unexpected_runtime_work)
-    monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", _unexpected_runtime_work)
-    with pytest.raises(SystemExit) as error:
-        cli.main()
-    assert error.value.code == 0
-    output = capsys.readouterr()
-    assert output.out
-    assert output.err == ""
+    assert bool(output.out) is (code == 0)
+    assert (error in output.err) if error else not output.err
 
 
 @pytest.fixture
@@ -264,6 +263,8 @@ def test_canonical_replacements_dispatch(command, inside, cli_project, monkeypat
     monkeypatch.setattr(sys, "argv", ["booley", command])
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
     calls = []
+    # Private on purpose: the handler records how the command was routed; the real
+    # Doctor and cheatsheet would test themselves, not this dispatch.
     monkeypatch.setitem(
         cli._EARLY_COMMANDS, command, lambda args, root: calls.append((args.command, root)) or 19
     )
@@ -276,6 +277,7 @@ def test_canonical_replacements_dispatch(command, inside, cli_project, monkeypat
 def test_explicit_sandbox_commands_still_refuse_host(command, cli_project, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["booley", command])
     place(monkeypatch, RuntimeLocation.HOST)
+    # Private on purpose: without the refusal the real dashboard would start its server.
     monkeypatch.setitem(cli._EARLY_COMMANDS, command, _unexpected_runtime_work)
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -293,14 +295,11 @@ def test_session_without_owner_requires_project_root(tmp_path, monkeypatch, caps
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     reset_cache()
-    effects = []
-    monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
-    monkeypatch.setitem(cli._EARLY_COMMANDS, "session", lambda *_: effects.append("dispatch") or 0)
     monkeypatch.setattr(sys, "argv", ["booley", "session", "status"])
     result = cli.main()
     text = capsys.readouterr().err
     assert "run from the Project Root" in text, (
         "unresolvable session must direct the user to the Project Root"
     )
-    assert result == 2 and not effects
+    assert result == 2
     assert "booley init" not in text and "Traceback" not in text

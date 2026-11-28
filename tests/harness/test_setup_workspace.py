@@ -20,37 +20,19 @@ def _select_worktree_state(tmp_path: Path, monkeypatch):
     reset_cache()
 
 
-def _init_git_repository(repository: Path) -> None:
-    repository.mkdir()
-    _git(repository, "init")
-    _git(repository, "config", "user.name", "Test User")
-    _git(repository, "config", "user.email", "test@example.com")
-
-
-def _submodule_project(tmp_path: Path) -> tuple[Path, Path]:
-    dependency = tmp_path / "dependency"
-    _init_git_repository(dependency)
-    (dependency / "dep.txt").write_text("dependency\n", encoding="utf-8")
-    _git(dependency, "add", "dep.txt")
-    _git(dependency, "commit", "-m", "dependency")
+def _project(tmp_path: Path, booley_toml: str = "[submodules]\npaths = []\n") -> tuple[Path, Path]:
+    """Return a committed Project Root and its Booley Directory holding *booley_toml*."""
     project_root = tmp_path / "repo"
-    _init_git_repository(project_root)
-    added = _git(
-        project_root,
-        "-c",
-        "protocol.file.allow=always",
-        "submodule",
-        "add",
-        str(dependency),
-        "vendor/ip core",
-    )
-    assert added.returncode == 0, added.stderr
-    _git(project_root, "commit", "-am", "add submodule")
+    project_root.mkdir()
+    _git(project_root, "init")
+    _git(project_root, "config", "user.name", "Test User")
+    _git(project_root, "config", "user.email", "test@example.com")
+    (project_root / "README.md").write_text("hello\n", encoding="utf-8")
+    _git(project_root, "add", "README.md")
+    _git(project_root, "commit", "-m", "init")
     project_data = project_root / ".booley"
     project_data.mkdir()
-    (project_data / "booley.toml").write_text(
-        '[submodules]\npaths = ["vendor/ip core"]\n', encoding="utf-8"
-    )
+    (project_data / "booley.toml").write_text(booley_toml, encoding="utf-8")
     return project_root, project_data
 
 
@@ -73,74 +55,53 @@ def _create_and_set_up(project_root: Path, name: str) -> subprocess.CompletedPro
 
 
 class TestWorktreeSetup:
-    def test_git_identity_comes_from_booley_toml(self, tmp_path: Path):
-        project_root, project_data = _submodule_project(tmp_path)
-        (project_data / "booley.toml").write_text(
-            '[submodules]\npaths = ["vendor/ip core"]\n\n'
-            '[agent.git]\nname = "Expected Developer"\n'
-            'email = "developer-identity.invalid"\n',
-            encoding="utf-8",
-        )
-
-        _git(project_root, "config", "user.name", "Human")
-        _git(project_root, "config", "user.email", "human@example.invalid")
-        result = _create_and_set_up(project_root, "configured-identity")
-        assert _git(project_root, "config", "user.name").stdout.strip() == "Human"
-        assert _git(project_root, "config", "user.email").stdout.strip() == "human@example.invalid"
-
-        assert result.returncode == 0, result.stderr
-        worktree = project_data / "worktrees" / "configured-identity"
-        assert _git(worktree, "config", "user.name").stdout.strip() == "Expected Developer"
-        assert _git(worktree, "config", "user.email").stdout.strip() == (
-            "developer-identity.invalid"
-        )
-
-    def test_git_identity_does_not_fall_back_to_pipeline_toml(self, tmp_path: Path):
-        project_root, project_data = _submodule_project(tmp_path)
-        (project_data / "booley.toml").unlink()
-        (project_data / "pipeline.toml").write_text(
-            '[submodules]\npaths = ["vendor/ip core"]\n\n'
-            '[agent.git]\nname = "Legacy Alias"\nemail = "legacy-identity.invalid"\n',
-            encoding="utf-8",
-        )
-
-        result = _create_and_set_up(project_root, "no-legacy-identity")
-
-        assert result.returncode == 0, result.stderr
-        worktree = project_data / "worktrees" / "no-legacy-identity"
-        assert _git(worktree, "config", "user.name").stdout.strip() == "Dev"
-        assert _git(worktree, "config", "user.email").stdout.strip() == "dev@localhost"
-
     @pytest.mark.timeout(120)  # Windows CI: 37.4 s including fixtures; retain 3x headroom.
-    def test_invalid_git_identity_fails_worktree_creation(self, tmp_path: Path):
-        project_root, project_data = _submodule_project(tmp_path)
-        (project_data / "booley.toml").write_text(
-            '[submodules]\npaths = ["vendor/ip core"]\n\n[agent.git]\nname = 42\n',
-            encoding="utf-8",
-        )
-
+    @pytest.mark.parametrize(
+        ("file", "identity", "expected"),
+        [
+            pytest.param(
+                "booley.toml",
+                'name = "Expected Developer"\nemail = "developer-identity.invalid"\n',
+                ("Expected Developer", "developer-identity.invalid"),
+                id="booley-toml",
+            ),
+            pytest.param(
+                "pipeline.toml",
+                'name = "Legacy Alias"\nemail = "legacy-identity.invalid"\n',
+                ("Dev", "dev@localhost"),
+                id="no-pipeline-toml-fallback",
+            ),
+            pytest.param("booley.toml", "name = 42\n", None, id="invalid"),
+        ],
+    )
+    def test_worktree_git_identity_comes_from_booley_toml(
+        self, tmp_path: Path, file, identity, expected
+    ):
         from booley.runtime.worktree_setup import WorktreeSetupError
 
-        with pytest.raises(WorktreeSetupError, match=r"\[agent.git\] name must be a string"):
-            _create_and_set_up(project_root, "invalid-identity")
+        project_root, project_data = _project(tmp_path)
+        (project_data / "booley.toml").unlink()
+        (project_data / file).write_text(f"[agent.git]\n{identity}", encoding="utf-8")
+        if expected is None:
+            with pytest.raises(WorktreeSetupError, match=r"\[agent.git\] name must be a string"):
+                _create_and_set_up(project_root, "identity")
+            return
+
+        assert _create_and_set_up(project_root, "identity").returncode == 0
+        worktree = project_data / "worktrees" / "identity"
+        assert (
+            _git(worktree, "config", "user.name").stdout.strip(),
+            _git(worktree, "config", "user.email").stdout.strip(),
+        ) == expected
+        # The Project Root keeps the human's identity.
+        assert _git(project_root, "config", "user.name").stdout.strip() == "Test User"
 
     @pytest.mark.timeout(120)
     def test_handles_parent_core_worktree_from_docker(self, tmp_path: Path):
         """Host setup must survive a parent config polluted with /work."""
         from booley.runtime.worktree_setup import mark_fusesoc_ignore
 
-        project_root = tmp_path / "repo"
-        project_root.mkdir()
-        _git(project_root, "init")
-        _git(project_root, "config", "user.name", "Test User")
-        _git(project_root, "config", "user.email", "test@example.com")
-        (project_root / "README.md").write_text("hello\n", encoding="utf-8")
-        _git(project_root, "add", "README.md")
-        _git(project_root, "commit", "-m", "init")
-
-        project_data = project_root / ".booley"
-        project_data.mkdir()
-        (project_data / "booley.toml").write_text("[submodules]\npaths = []\n", encoding="utf-8")
+        project_root, project_data = _project(tmp_path)
         (project_root / "FUSESOC_IGNORE").write_text("quarantine\n", encoding="utf-8")
 
         # Sandboxed runs use /work as the work tree. If that value leaks into
@@ -177,10 +138,10 @@ class TestWorktreeSetup:
         from booley.core.file_lock import LockTimeoutError, nonblocking_file_lock
         from booley.runtime import worktree_setup
 
-        project_root, project_data = _submodule_project(tmp_path)
+        project_root, project_data = _project(tmp_path)
         assert _add_worktree(project_root, "locked").returncode == 0
         worktree = project_data / "worktrees" / "locked"
-        # The bound is the only way to observe the wait deterministically.
+        # Private on purpose: the bound is the only way to observe the wait deterministically.
         monkeypatch.setattr(worktree_setup, "_PARENT_LOCK_TIMEOUT_S", 0.2)
         lock = project_data / "worktrees" / ".locks" / "_parent_git.lock"
         lock.parent.mkdir(parents=True)
@@ -198,7 +159,7 @@ class TestWorktreeSetup:
     def test_relative_worktree_policy_refuses_an_absolute_pointer(self, tmp_path: Path):
         from booley.runtime.worktree_setup import WorktreeSetupError, configure_worktree_git
 
-        project_root, project_data = _submodule_project(tmp_path)
+        project_root, project_data = _project(tmp_path)
         assert _add_worktree(project_root, "absolute").returncode == 0
         worktree = project_data / "worktrees" / "absolute"
         git_dir = _git(worktree, "rev-parse", "--absolute-git-dir").stdout.strip()

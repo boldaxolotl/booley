@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 import tomllib
-from pathlib import Path
 from types import ModuleType
 
 import pytest
 
-from booley.runtime.mcp_config import _warning_preference, generate_codex_config
+from booley.runtime.mcp_config import generate_codex_config
 from tests.codex_config_support import tomlkit_copy
 from tests.subprocess_budget import run_bounded_child
 
@@ -21,19 +19,14 @@ INSTALL_ERROR = r"installation.*tomlkit>=0\.15\.2.*TOML1\.1"
 USER_SOURCES = (" ", "broken=[", f"{WARNING_KEY}=false\n")
 
 
-def _tomlkit_copy(monkeypatch, version):
-    """Install a copy of the real tomlkit that reports ``version`` (parsing still works)."""
-    monkeypatch.setitem(sys.modules, "tomlkit", tomlkit_copy(version))
-
-
 def _break_tomlkit(monkeypatch, failure):
     """Make the editor unusable the way an incompatible installation would."""
     if failure == "missing":
         monkeypatch.setitem(sys.modules, "tomlkit", None)
     elif failure == "broken":
         monkeypatch.setitem(sys.modules, "tomlkit", ModuleType("tomlkit"))  # no __version__
-    else:
-        _tomlkit_copy(monkeypatch, "0.13.2")
+    else:  # a copy of the real tomlkit that reports an old version (parsing still works)
+        monkeypatch.setitem(sys.modules, "tomlkit", tomlkit_copy("0.13.2"))
 
 
 @pytest.mark.parametrize("failure", ["missing", "broken", "too-old"])
@@ -51,8 +44,9 @@ def test_codex_parser_installation_failure_is_not_scratch_repair(monkeypatch, ca
 
 @pytest.mark.parametrize("version", ["0.15.2", "0.16.0rc1", "1.0.0.dev3"])
 def test_codex_editor_accepts_suffixed_versions(monkeypatch, version):
-    _tomlkit_copy(monkeypatch, version)
-    assert _warning_preference(f"{WARNING_KEY}=false\n") is False
+    monkeypatch.setitem(sys.modules, "tomlkit", tomlkit_copy(version))
+    generated = generate_codex_config(existing_config=f"{WARNING_KEY}=false\n")
+    assert tomllib.loads(generated)[WARNING_KEY] is False
 
 
 def test_blocked_tomlkit_does_not_break_booley_import_graph_or_claude_route(tmp_path):
@@ -97,53 +91,34 @@ else:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _private_codex_destination(tmp_path, monkeypatch, kind):
-    from booley.runtime import _codex_backend as cb
+def _text_only_destination(tmp_path, monkeypatch):
+    """Return a writer of the text-only Codex config and the destination it regenerates."""
     from booley.runtime.agent_backend import AgentCallParams
     from booley.runtime.text_only_agent import prepare_codex_text_only
 
-    monkeypatch.setattr(cb, "_NESTED_HOMES", {})
-    # Nested homes are created under the system temp directory.
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path / "ambient"))
-    if kind == "text-only":
-        original = tmp_path / "original"
-        original.mkdir()
-        (original / "models_cache.json").write_text('{"models":[{"slug":"chosen"}]}')
-        params = AgentCallParams(
-            prompt="Explain",
-            model="chosen",
-            cwd=tmp_path,
-            text_only=True,
-            nested_mcp_tools=["lint"],
-        )
+    original = tmp_path / "original"
+    original.mkdir()
+    (original / "models_cache.json").write_text('{"models":[{"slug":"chosen"}]}')
+    params = AgentCallParams(
+        prompt="Explain", model="chosen", cwd=tmp_path, text_only=True, nested_mcp_tools=["lint"]
+    )
 
-        def create():
-            _, env = prepare_codex_text_only(
-                ["codex", "exec", "-"], params, {"CODEX_HOME": str(original)}
-            )
-            return Path(env["CODEX_HOME"])
-    else:
-        writer = cb._ensure_nested_codex_home
+    def create():
+        prepare_codex_text_only(["codex", "exec", "-"], params, {"CODEX_HOME": str(original)})
 
-        def create():
-            return Path(writer("test", ["lint"])) / ".codex"
-
-    return create, create() / "config.toml"
+    create()
+    return create, tmp_path / ".text-only-codex" / "config.toml"
 
 
-@pytest.mark.parametrize("kind", ["nested", "text-only"])
 @pytest.mark.parametrize("failure", ["missing", "broken", "too-old", "nonbool"])
-def test_private_writer_invalid_or_incompatible_config_preserves_destination(
-    tmp_path, monkeypatch, caplog, kind, failure
+def test_writer_invalid_or_incompatible_config_preserves_destination(
+    tmp_path, monkeypatch, caplog, failure
 ):
-    from booley.runtime import _codex_backend as cb
-
-    create, config = _private_codex_destination(tmp_path, monkeypatch, kind)
+    create, config = _text_only_destination(tmp_path, monkeypatch)
     value = b'"invalid"' if failure == "nonbool" else b"false"
     source = WARNING_KEY.encode() + b"=" + value + b"\nfeatures={\n mcp_2026_07_28=true,\n}\n"
     config.write_bytes(source)
-    cb._NESTED_HOMES.clear()
     if failure == "nonbool":
         error_type, message = ValueError, "boolean"
     else:
@@ -155,88 +130,70 @@ def test_private_writer_invalid_or_incompatible_config_preserves_destination(
     assert "malformed" not in caplog.text
 
 
-class TestGenerateCodexConfig:
-    def test_default_all_mcp_tools(self):
-        config = generate_codex_config()
-        parsed = tomllib.loads(config)
-        assert "[mcp_servers.booley]" in config
-        assert 'command = "python"' in config
-        assert 'args = ["-m", "booley.mcp.server"]' in config
-        assert "enabled_mcp_tools" not in config
-        assert parsed["features"]["mcp_2026_07_28"] is True
-        assert parsed["suppress_unstable_features_warning"] is True
-        assert parsed["mcp_servers"]["booley"]["env"]["CODEX_MCP_PROTOCOL_VERSION"] == "2026-07-28"
+_PROXY_VARIABLES = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+)
+# Codex replaces the MCP child's environment, so the child gets exactly this baseline.
+_BASELINE_ENV = {
+    "PATH": "/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin",
+    "HOME": "/home/agent",
+    "PYTHONUSERBASE": "/home/agent/.local",
+    "BOOLEY_MCP_NESTED": "1",
+    "CODEX_MCP_PROTOCOL_VERSION": "2026-07-28",
+}
 
-    def test_baseline_env_always_present(self):
-        """PATH and HOME must always be present so the MCP server can start."""
-        config = generate_codex_config()
-        assert "PATH = " in config
-        assert 'HOME = "/home/agent"' in config
-        assert "PYTHONUSERBASE = " in config
 
-    def test_session_runtime_path_is_preserved(self, monkeypatch):
-        """Image/project tools must remain visible after Codex replaces env."""
-        runtime_path = "/opt/riscv/bin:/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin"
-        monkeypatch.setenv("PATH", runtime_path)
+@pytest.mark.parametrize(
+    ("environment", "arguments", "expected"),
+    [
+        pytest.param({}, {}, {}, id="baseline"),
+        pytest.param(
+            {"PATH": "/opt/riscv/bin:/usr/bin"}, {}, {"PATH": "/opt/riscv/bin:/usr/bin"}, id="path"
+        ),
+        pytest.param(
+            {"HTTPS_PROXY": "http://booley-proxy:8080", "NO_PROXY": "localhost"},
+            {},
+            {"HTTPS_PROXY": "http://booley-proxy:8080", "NO_PROXY": "localhost"},
+            id="proxy",
+        ),
+        pytest.param(
+            {},
+            {"enabled_mcp_tools": ["mutation", "reviewer"]},
+            {"BOOLEY_MCP_TOOLS": "mutation,reviewer"},
+            id="allowlist",
+        ),
+        pytest.param(
+            {}, {"enabled_mcp_tools": []}, {"BOOLEY_MCP_TOOLS": ""}, id="empty-allowlist"
+        ),
+        pytest.param(
+            {},
+            {"extra_env": {"BOOLEY_SLUG": "test", "HOME": "/custom"}},
+            {"BOOLEY_SLUG": "test", "HOME": "/custom"},
+            id="extra-env",
+        ),
+    ],
+)
+def test_generated_config_starts_the_booley_server_with_its_whole_environment(
+    monkeypatch, environment, arguments, expected
+):
+    monkeypatch.setenv("PATH", "")
+    for variable in _PROXY_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+    for variable, value in environment.items():
+        monkeypatch.setenv(variable, value)
 
-        config = generate_codex_config()
+    parsed = tomllib.loads(generate_codex_config(**arguments))
 
-        assert f'PATH = "{runtime_path}"' in config
-
-    def test_empty_parent_path_uses_safe_baseline(self, monkeypatch):
-        monkeypatch.setenv("PATH", "")
-
-        config = generate_codex_config()
-
-        assert 'PATH = "/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin"' in config
-
-    def test_enabled_mcp_tools_exposed_via_env(self):
-        config = generate_codex_config(enabled_mcp_tools=["mutation", "reviewer"])
-        assert "[mcp_servers.booley]" in config
-        assert "enabled_mcp_tools" not in config
-        assert 'BOOLEY_MCP_TOOLS = "mutation,reviewer"' in config
-
-    def test_empty_enabled_mcp_tools_exposes_empty_allowlist(self):
-        config = generate_codex_config(enabled_mcp_tools=[])
-        assert "[mcp_servers.booley]" in config
-        assert "enabled_mcp_tools" not in config
-        assert 'BOOLEY_MCP_TOOLS = ""' in config
-
-    def test_extra_env_merged_with_baseline(self):
-        config = generate_codex_config(extra_env={"BOOLEY_SLUG": "test"})
-        assert 'BOOLEY_SLUG = "test"' in config
-        # Baseline vars still present
-        assert 'HOME = "/home/agent"' in config
-        assert "PATH = " in config
-
-    def test_extra_env_overrides_baseline(self):
-        """Caller-provided env wins over baseline defaults."""
-        config = generate_codex_config(extra_env={"HOME": "/custom"})
-        assert 'HOME = "/custom"' in config
-
-    def test_proxy_env_forwarded_when_set(self, monkeypatch):
-        """The sandbox's egress proxy must survive Codex's env replacement,
-        or every nested agent under the MCP server loses network access."""
-        monkeypatch.setenv("HTTPS_PROXY", "http://booley-proxy:8080")
-        monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
-        config = generate_codex_config()
-        assert 'HTTPS_PROXY = "http://booley-proxy:8080"' in config
-        assert 'NO_PROXY = "localhost,127.0.0.1"' in config
-
-    def test_proxy_env_absent_when_unset(self, monkeypatch):
-        """Unset (or empty) forwarded vars must not emit empty entries."""
-        for var in (
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ):
-            monkeypatch.delenv(var, raising=False)
-        config = generate_codex_config()
-        assert "PROXY" not in config
-        assert "proxy" not in config
+    assert parsed[WARNING_KEY] is True
+    assert parsed["features"]["mcp_2026_07_28"] is True
+    server = parsed["mcp_servers"]["booley"]
+    assert (server["command"], server["args"]) == ("python", ["-m", "booley.mcp.server"])
+    assert server["env"] == {**_BASELINE_ENV, **expected}
 
 
 @pytest.mark.parametrize("value", ['"bad"', "1", "[]", "{}"])
@@ -268,22 +225,15 @@ PREFERENCE_CASES = {
 }
 
 
-@pytest.mark.parametrize("kind", ["nested", "text-only"])
 @pytest.mark.parametrize("case", PREFERENCE_CASES)
-def test_private_generators_keep_root_warning_preference(
-    tmp_path, monkeypatch, caplog, kind, case
-):
-    from booley.runtime import _codex_backend as cb
-
-    create, config = _private_codex_destination(tmp_path, monkeypatch, kind)
+def test_writer_keeps_root_warning_preference(tmp_path, monkeypatch, caplog, case):
+    create, config = _text_only_destination(tmp_path, monkeypatch)
     source, expected = PREFERENCE_CASES[case]
     config.write_bytes(source.encode())
-    cb._NESTED_HOMES.clear()
     create()
     generated = config.read_bytes()
     assert tomllib.loads(generated.decode())[WARNING_KEY] is expected
     # Regenerating from the result is a fixed point.
-    cb._NESTED_HOMES.clear()
     create()
     assert config.read_bytes() == generated
     assert "malformed" not in caplog.text

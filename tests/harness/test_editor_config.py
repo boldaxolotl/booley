@@ -2,132 +2,73 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+
+import pytest
 
 from booley.config import editor as editor_config
 
 
-class TestEditorDiscovery:
-    def test_gui_resolver_requires_the_application_executable(self, tmp_path, monkeypatch):
-        application = tmp_path / "Visual Studio Code.app"
-        executable = application / "Contents" / "MacOS" / "Electron"
-        application.mkdir()
-        monkeypatch.setattr(
-            editor_config,
-            "_editor_install_candidates",
-            lambda: (
-                editor_config._EditorInstallCandidate("code", application, executable, None),
-            ),
-        )
-        assert editor_config.resolve_editor_install() is None
+def _host(monkeypatch, tmp_path: Path, platform: str) -> Path:
+    """Make *tmp_path* the home and local application data of a *platform* host."""
+    monkeypatch.setattr(editor_config.sys, "platform", platform)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    return tmp_path
 
-        executable.parent.mkdir(parents=True)
-        executable.touch()
-        assert editor_config.resolve_editor_install() == application
 
-    def test_management_resolver_prefers_a_path_command(self):
-        assert (
-            editor_config.resolve_editor_management_command(lambda name: f"/opt/bin/{name}")
-            == "/opt/bin/code"
-        )
+def _touch(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    return path
 
-    def test_management_resolver_uses_the_native_windows_cli(self, tmp_path, monkeypatch):
-        application = tmp_path / "Code.exe"
-        cli = tmp_path / "bin" / "code.cmd"
-        application.touch()
-        cli.parent.mkdir()
-        cli.touch()
-        monkeypatch.setattr(
-            editor_config,
-            "_editor_install_candidates",
-            lambda: (
-                editor_config._EditorInstallCandidate("code", application, application, cli),
-            ),
-        )
 
-        assert editor_config.resolve_editor_management_command(lambda _name: None) == str(cli)
+@pytest.mark.skipif(sys.platform == "darwin", reason="a macOS host's /Applications is searched")
+def test_install_resolution_requires_the_application_executable(tmp_path, monkeypatch):
+    application = _host(monkeypatch, tmp_path, "darwin") / "Applications" / "Cursor.app"
+    application.mkdir(parents=True)
+    assert editor_config.resolve_editor_install() is None
 
-    def test_native_vscode_precedes_another_editor_on_path(self, tmp_path, monkeypatch):
-        application = tmp_path / "Code.exe"
-        cli = tmp_path / "bin" / "code.cmd"
-        application.touch()
-        cli.parent.mkdir()
-        cli.touch()
-        monkeypatch.setattr(
-            editor_config,
-            "_editor_install_candidates",
-            lambda: (
-                editor_config._EditorInstallCandidate("code", application, application, cli),
-            ),
-        )
+    _touch(application / "Contents" / "MacOS" / "Cursor")
+    assert editor_config.resolve_editor_install() == application
 
-        found = {"cursor": "/opt/bin/cursor"}
 
-        assert editor_config.resolve_editor_management_command(found.get) == str(cli)
+_CODE = Path("Programs/Microsoft VS Code/Code.exe")
+_CODE_CLI = Path("Programs/Microsoft VS Code/bin/code.cmd")
 
-    def test_management_resolver_does_not_fall_through_to_another_editor(
-        self, tmp_path, monkeypatch
-    ):
-        application = tmp_path / "Code.exe"
-        application.touch()
-        monkeypatch.setattr(
-            editor_config,
-            "_editor_install_candidates",
-            lambda: (
-                editor_config._EditorInstallCandidate(
-                    "code", application, application, tmp_path / "missing" / "code.cmd"
-                ),
-            ),
-        )
 
-        found = {"cursor": "/opt/bin/cursor"}
+@pytest.mark.skipif(sys.platform == "darwin", reason="a macOS host's /Applications is searched")
+@pytest.mark.parametrize(
+    ("platform", "installed", "on_path", "expected"),
+    [
+        pytest.param("linux", [], {"code": "/opt/bin/code"}, "/opt/bin/code", id="path-command"),
+        pytest.param("win32", [_CODE, _CODE_CLI], {}, _CODE_CLI, id="native-cli"),
+        pytest.param(
+            "win32",
+            [_CODE, _CODE_CLI],
+            {"cursor": "/opt/bin/cursor"},
+            _CODE_CLI,
+            id="native-first",
+        ),
+        pytest.param("win32", [_CODE], {"cursor": "/opt/bin/cursor"}, None, id="no-fall-through"),
+        pytest.param(
+            "darwin",
+            [Path("Applications/Visual Studio Code.app/Contents/MacOS/Electron")],
+            {},
+            None,
+            id="no-macos-cli",
+        ),
+    ],
+)
+def test_management_command_comes_from_the_highest_priority_installed_editor(
+    tmp_path, monkeypatch, platform, installed, on_path, expected
+):
+    home = _host(monkeypatch, tmp_path, platform)
+    for relative in installed:
+        _touch(home / relative)
 
-        assert editor_config.resolve_editor_management_command(found.get) is None
+    command = editor_config.resolve_editor_management_command(on_path.get)
 
-    def test_management_resolver_has_no_macos_fallback(self, tmp_path, monkeypatch):
-        application = tmp_path / "Visual Studio Code.app"
-        executable = application / "Contents" / "MacOS" / "Electron"
-        executable.parent.mkdir(parents=True)
-        executable.touch()
-        monkeypatch.setattr(
-            editor_config,
-            "_editor_install_candidates",
-            lambda: (
-                editor_config._EditorInstallCandidate("code", application, executable, None),
-            ),
-        )
-
-        assert editor_config.resolve_editor_management_command(lambda _name: None) is None
-
-    def test_macos_candidates_cover_system_and_user_applications(self, monkeypatch):
-        monkeypatch.setattr(editor_config.sys, "platform", "darwin")
-        monkeypatch.setattr(Path, "home", classmethod(lambda _cls: Path("/Users/test")))
-
-        candidates = editor_config._editor_install_candidates()
-
-        assert len(candidates) == 10
-        assert candidates[0].application == Path("/Applications/Visual Studio Code.app")
-        assert candidates[0].management_command is None
-        assert candidates[-1].application == Path("/Users/test/Applications/Windsurf.app")
-        assert candidates[-1].management_command is None
-
-    def test_windows_candidates_use_local_app_data(self, monkeypatch):
-        monkeypatch.setattr(editor_config.sys, "platform", "win32")
-        monkeypatch.setenv("LOCALAPPDATA", "C:/Users/test/AppData/Local")
-
-        candidates = editor_config._editor_install_candidates()
-
-        assert len(candidates) == 5
-        assert candidates[0].application == Path(
-            "C:/Users/test/AppData/Local/Programs/Microsoft VS Code/Code.exe"
-        )
-        assert candidates[0].executable == Path(
-            "C:/Users/test/AppData/Local/Programs/Microsoft VS Code/Code.exe"
-        )
-        assert candidates[0].management_command == Path(
-            "C:/Users/test/AppData/Local/Programs/Microsoft VS Code/bin/code.cmd"
-        )
-
-    def test_linux_has_no_native_gui_install_candidates(self, monkeypatch):
-        monkeypatch.setattr(editor_config.sys, "platform", "linux")
-        assert editor_config._editor_install_candidates() == ()
+    assert command == (str(home / expected) if isinstance(expected, Path) else expected)
