@@ -300,6 +300,7 @@ def test_review_survives_transient_sharing_errors_and_reports_lasting_ones(
     else:  # an old Doctor stamp bootstraps the review before any state exists
         path = booley_dir / "runtime" / "doctor_stamp.json"
         path.write_text(json.dumps({"booley_version": "1.2.3"}), encoding="utf-8")
+    before = path.read_bytes()
     attempts = hold_opens(monkeypatch, {path: holds})
 
     status = upgrade_review.observe(booley_dir, current_version="1.4.0", now=_NOW)
@@ -312,7 +313,10 @@ def test_review_survives_transient_sharing_errors_and_reports_lasting_ones(
             "1.4.0",
             _NOW,
         )
-    else:  # never rebaselined at the running version
+    else:  # reported, and never rebaselined at the running version
+        assert str(path) in str(status.diagnostic)
+        monkeypatch.undo()
+        assert path.read_bytes() == before
         assert upgrade_review.state_path(booley_dir).exists() is (held == "state")
 
 

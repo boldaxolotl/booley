@@ -55,7 +55,7 @@ def _create_and_set_up(project_root: Path, name: str) -> subprocess.CompletedPro
 
 
 class TestWorktreeSetup:
-    @pytest.mark.timeout(120)  # Windows CI: 37.4 s including fixtures; retain 3x headroom.
+    @pytest.mark.timeout(120)  # Windows CI: slow Git; 37.4 s on a heavier fixture.
     @pytest.mark.parametrize(
         ("file", "identity", "expected"),
         [

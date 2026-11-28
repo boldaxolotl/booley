@@ -231,6 +231,7 @@ def test_top_level_options_exit_before_project_work(
 ):
     monkeypatch.setattr(sys, "argv", ["booley", flag])
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
+    # Tripwires: no output shows that the parser exits before project or runtime work.
     monkeypatch.setattr(cli, "find_project_root", _unexpected_runtime_work)
     monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", _unexpected_runtime_work)
     with pytest.raises(SystemExit) as exited:

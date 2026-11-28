@@ -138,6 +138,12 @@ _PROXY_VARIABLES = (
     "NO_PROXY",
     "no_proxy",
 )
+_PROXY_ENV = {
+    "HTTPS_PROXY": "http://booley-proxy:8080",
+    "https_proxy": "http://booley-proxy:8080",
+    "NO_PROXY": "localhost",
+    "no_proxy": "localhost",
+}
 # Codex replaces the MCP child's environment, so the child gets exactly this baseline.
 _BASELINE_ENV = {
     "PATH": "/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin",
@@ -155,12 +161,8 @@ _BASELINE_ENV = {
         pytest.param(
             {"PATH": "/opt/riscv/bin:/usr/bin"}, {}, {"PATH": "/opt/riscv/bin:/usr/bin"}, id="path"
         ),
-        pytest.param(
-            {"HTTPS_PROXY": "http://booley-proxy:8080", "NO_PROXY": "localhost"},
-            {},
-            {"HTTPS_PROXY": "http://booley-proxy:8080", "NO_PROXY": "localhost"},
-            id="proxy",
-        ),
+        # Windows variable names ignore case, so both spellings are set and expected.
+        pytest.param(_PROXY_ENV, {}, _PROXY_ENV, id="proxy"),
         pytest.param(
             {},
             {"enabled_mcp_tools": ["mutation", "reviewer"]},
@@ -192,6 +194,7 @@ def test_generated_config_starts_the_booley_server_with_its_whole_environment(
     assert parsed[WARNING_KEY] is True
     assert parsed["features"]["mcp_2026_07_28"] is True
     server = parsed["mcp_servers"]["booley"]
+    assert set(server) == {"command", "args", "tool_timeout_sec", "env"}
     assert (server["command"], server["args"]) == ("python", ["-m", "booley.mcp.server"])
     assert server["env"] == {**_BASELINE_ENV, **expected}
 

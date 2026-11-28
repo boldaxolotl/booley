@@ -35,6 +35,19 @@ def test_install_resolution_requires_the_application_executable(tmp_path, monkey
     assert editor_config.resolve_editor_install() == application
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="a macOS host's /Applications is searched")
+def test_system_applications_precede_user_applications(tmp_path, monkeypatch):
+    home = _host(monkeypatch, tmp_path, "darwin")
+    _touch(home / "Applications/Cursor.app/Contents/MacOS/Cursor")
+    application = Path("/Applications/Cursor.app")
+    executable = application / "Contents" / "MacOS" / "Cursor"
+    is_file = Path.is_file
+    # A test cannot install under the real /Applications, so the filesystem answers for it.
+    monkeypatch.setattr(Path, "is_file", lambda path: path == executable or is_file(path))
+
+    assert editor_config.resolve_editor_install() == application
+
+
 _CODE = Path("Programs/Microsoft VS Code/Code.exe")
 _CODE_CLI = Path("Programs/Microsoft VS Code/bin/code.cmd")
 
