@@ -84,7 +84,7 @@ CHANGELOG).
   transition note saying so.
 - Earlier ADRs keep their wording as historical records. This mapping applies
   to every earlier ADR, not only the three that carry a note: ADRs 0058
-  (simulation adapter seam), 0063, 0066, 0075, 0086 and 0087 (admit jobs) also
+  (simulation adapter seam), 0063, 0075, 0086 and 0087 (admit jobs) also
   use the old words.
 - Interrupted runs and stored coverage from 0.4.x cannot be resumed or loaded
   after the contract rename; users rerun them.

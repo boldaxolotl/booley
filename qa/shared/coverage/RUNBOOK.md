@@ -469,8 +469,8 @@ Candidate cases request the matching disposition:
 - Observed-hit uses a covered eligible point and the same nonempty proof
   reference as the positive unreachable control.
 - Unreachable and missing-proof use an unhit eligible point; both screen
-  `ready_for_human_review` and stay `not_approved` (ADR 0066: a candidate
-  needs no proof reference). Missing-source first applies the source-stale
+  `ready_for_human_review` and stay `not_approved` (a candidate needs no
+  proof reference). Missing-source first applies the source-stale
   fixture.
 - Missing-evidence uses an empty evidence string; invalid-reason uses the
   literal `invalid`; duplicate repeats the exact same delivered candidate.
