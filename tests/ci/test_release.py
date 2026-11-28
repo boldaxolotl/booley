@@ -257,3 +257,142 @@ def test_check_sync_with_notes_fails_when_notes_differ(tmp_path: Path) -> None:
     notes.write_bytes(_NOTES.encode())
     matching = _run(repo, "check-sync", "1.2.3", "--notes-file", str(notes))
     assert matching.returncode == 0, matching.stderr
+
+
+_FRAGMENT = "changelog.d/10.fix.md"
+_PREPARED_NOTES = "\n### Bug fixes\n\n- Prepared.\n\n"
+
+
+def _unprepared() -> dict[str, str]:
+    """A release tree at 1.2.3 with one fragment waiting for the cut."""
+    return {**_tree("1.2.3"), _FRAGMENT: "- Prepared.\n"}
+
+
+def _snapshot(repo: Path) -> dict[str, bytes]:
+    """Every file under *repo*, ``.git`` included."""
+    return {
+        path.relative_to(repo).as_posix(): path.read_bytes()
+        for path in repo.rglob("*")
+        if path.is_file()
+    }
+
+
+def test_prepare_sets_every_surface_cuts_the_entry_and_writes_the_notes(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _unprepared())
+    notes = tmp_path / "out/notes.md"
+
+    result = _run(repo, "prepare", "1.2.4", "--notes-file", str(notes))
+
+    assert result.returncode == 0, result.stderr
+    surfaces = _tree("1.2.4")
+    del surfaces["CHANGELOG.md"]
+    assert _contents(repo, surfaces) == _encoded(surfaces)
+    assert not (repo / _FRAGMENT).exists()
+    assert notes.read_bytes() == _PREPARED_NOTES.encode()
+    checked = _run(repo, "check-sync", "1.2.4", "--notes-file", str(notes))
+    assert checked.returncode == 0, checked.stderr
+
+
+def test_prepare_dry_run_prints_the_result_and_writes_nothing(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _unprepared())
+    before = _snapshot(repo)
+
+    result = _run(repo, "prepare", "1.2.4", "--dry-run")
+
+    assert result.returncode == 0, result.stderr
+    assert _snapshot(repo) == before
+    assert result.stdout.splitlines()[0] == "version 1.2.4"
+    assert "-1.2.3\n+1.2.4\n" in result.stdout, result.stdout
+    assert "+## 1.2.4 - " in result.stdout, result.stdout
+    assert "--- a/changelog.d/10.fix.md\n+++ /dev/null\n" in result.stdout, result.stdout
+    assert result.stdout.endswith(f"notes:\n{_PREPARED_NOTES}"), result.stdout
+
+
+def test_prepare_dry_run_marks_a_missing_final_newline(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, {**_tree("1.2.3"), _FRAGMENT: "- Prepared."})
+
+    result = _run(repo, "prepare", "1.2.4", "--dry-run")
+
+    assert result.returncode == 0, result.stderr
+    assert "-- Prepared.\n\\ No newline at end of file\n" in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize(
+    ("changes", "notes", "expected"),
+    [
+        pytest.param(
+            {_FRAGMENT: None},
+            "notes.md",
+            ["prepare step 'cut' failed: no changelog fragments selected for 1.2.4"],
+            id="no-fragment",
+        ),
+        pytest.param(
+            {"changelog.d/10.md": "- Unnamed kind.\n"},
+            "notes.md",
+            ["prepare step 'cut' failed", "missing kind"],
+            id="malformed-fragment",
+        ),
+        pytest.param(
+            {"THIRD_PARTY_NOTICES.md": "The current lockfile.\n"},
+            "notes.md",
+            ["prepare step 'set-version' failed", "holds no version"],
+            id="surface-without-version",
+        ),
+        pytest.param(
+            {}, "repo/changelog.d", ["prepare step 'extract' failed"], id="notes-is-a-directory"
+        ),
+        pytest.param(
+            {}, "repo/VERSION/notes.md", ["prepare step 'extract' failed"], id="notes-under-a-file"
+        ),
+        pytest.param(
+            {},
+            "repo/changelog.d/notes.md",
+            ["prepare step 'extract' failed"],
+            id="notes-among-fragments",
+        ),
+        pytest.param(
+            {},
+            ".booley/project/notes.md",
+            ["prepare step 'extract' failed"],
+            id="notes-in-a-retired-layout",
+        ),
+        pytest.param(
+            {"THIRD_PARTY_NOTICES.md": None},
+            None,  # a dry run
+            ["prepare step 'copy' failed"],
+            id="dry-run-copy",
+        ),
+    ],
+)
+def test_prepare_failure_names_its_step_and_writes_nothing(
+    tmp_path: Path, changes: dict[str, str | None], notes: str | None, expected: list[str]
+) -> None:
+    merged: dict[str, str | None] = {**_unprepared(), **changes}
+    repo = _commit(tmp_path, {name: text for name, text in merged.items() if text is not None})
+    before = _snapshot(repo)
+    output = ["--dry-run"] if notes is None else ["--notes-file", str(tmp_path / notes)]
+
+    result = _run(repo, "prepare", "1.2.4", *output)
+
+    for text in expected:
+        assert text in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _snapshot(repo) == before
+    assert not (tmp_path / "notes.md").exists()
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a directory that refuses writes"
+)
+def test_prepare_failure_after_cut_says_the_tree_is_partly_prepared(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _unprepared())
+    locked = repo / "crates/bwave/schema"
+    locked.chmod(0o500)
+    try:
+        result = _run(repo, "prepare", "1.2.4", "--notes-file", str(tmp_path / "notes.md"))
+    finally:
+        locked.chmod(0o700)
+
+    assert "prepare step 'set-version' failed" in result.stderr, result.stderr
+    assert "is partly prepared" in result.stderr, result.stderr
+    assert result.returncode == 2
