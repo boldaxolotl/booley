@@ -1,37 +1,49 @@
 #!/usr/bin/env python3
-"""Set Booley's release version, check its surfaces and move the demo pins.
+"""Prepare Booley's release tree, set its version, check its surfaces and move the demo pins.
 
+``prepare --target X.Y.Z --notes-file PATH`` cuts the changelog entry, sets the version,
+writes the entry's release notes to PATH and checks the result; with ``--dry-run`` in
+place of ``--notes-file`` it does so on a scratch copy and prints the version, the diff
+and the notes. A failure names its step.
 ``set-version --target X.Y.Z`` rewrites the version text on every surface.
 ``check-sync --target X.Y.Z`` reports each surface that does not hold the target and,
 with ``--notes-file``, also validates the changelog against those release notes.
 ``update-demo-pins --commit SHA`` rewrites every Booley pin of the demo commit.
-These three commands do not need the network.
 ``repin-demo --target X.Y.Z`` commits, in a temporary clone of the demo
 repository, a pin of its Sandbox Image to that release by digest; only with
 ``--push`` does it push that branch and open a pull request (see
-``release_demo``). Exit status 0 on success, 2 on any failure.
+``release_demo``). No other command needs the network. Exit status 0 on success,
+2 on any failure.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import difflib
+import io
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
+# A dry run writes nothing in the checkout, not even the bytecode of these imports.
+sys.dont_write_bytecode = True
 
 import release_changelog
 import release_demo
 
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.booley_layout import BooleyLayoutError, reject_retired_path
 from booley.core.boundary import as_str
 from booley.runtime.changelog import ChangelogError, parse_stable_version
 
@@ -201,6 +213,29 @@ def _require_only_bwave_changes(before: str, after: str, target: str) -> None:
     )
 
 
+def _version_updates(repo: Path, target: str, surfaces: list[Surface]) -> dict[str, str]:
+    """Check ``target`` and return the new text of every file it changes, ``VERSION`` last."""
+    version = parse_stable_version(target)
+    current = parse_stable_version(_read(repo / "VERSION").strip())
+    if version <= current:
+        raise ReleaseError(f"target {version} is not greater than VERSION {current}")
+    originals: dict[str, str] = {}
+    updated: dict[str, str] = {}
+    for surface in surfaces:
+        if surface.path not in originals:
+            originals[surface.path] = updated[surface.path] = _read(repo / surface.path)
+        updated[surface.path] = surface.set_to(updated[surface.path], target)
+    _require_only_bwave_changes(originals[_CARGO_LOCK], updated[_CARGO_LOCK], target)
+    changed = [path for path in updated if updated[path] != originals[path]]
+    changed.sort(key=lambda path: path == "VERSION")
+    return {path: updated[path] for path in changed}
+
+
+def _write_updates(repo: Path, updates: dict[str, str]) -> None:
+    for path, text in updates.items():
+        atomic_replace_bytes(repo / path, text.encode("utf-8"), keep_mode=True)
+
+
 def set_version(repo: Path, target: str) -> list[str]:
     """Set every surface to ``target`` and return the paths written.
 
@@ -208,22 +243,9 @@ def set_version(repo: Path, target: str) -> list[str]:
     is written last: after a failed write it still names the old release, so the same
     command can be run again.
     """
-    version = parse_stable_version(target)
-    current = parse_stable_version(_read(repo / "VERSION").strip())
-    if version <= current:
-        raise ReleaseError(f"target {version} is not greater than VERSION {current}")
-    originals: dict[str, str] = {}
-    updated: dict[str, str] = {}
-    for surface in _surfaces(repo):
-        if surface.path not in originals:
-            originals[surface.path] = updated[surface.path] = _read(repo / surface.path)
-        updated[surface.path] = surface.set_to(updated[surface.path], target)
-    _require_only_bwave_changes(originals[_CARGO_LOCK], updated[_CARGO_LOCK], target)
-    changed = [path for path in updated if updated[path] != originals[path]]
-    changed.sort(key=lambda path: path == "VERSION")
-    for path in changed:
-        atomic_replace_bytes(repo / path, updated[path].encode("utf-8"), keep_mode=True)
-    return changed
+    updates = _version_updates(repo, target, _surfaces(repo))
+    _write_updates(repo, updates)
+    return list(updates)
 
 
 def update_demo_pins(repo: Path, commit: str) -> list[str]:
@@ -245,10 +267,10 @@ def update_demo_pins(repo: Path, commit: str) -> list[str]:
     return changed
 
 
-def disagreements(repo: Path, target: str) -> list[str]:
+def disagreements(repo: Path, target: str, surfaces: list[Surface]) -> list[str]:
     """Describe every surface that does not hold exactly ``target``."""
     problems: list[str] = []
-    for surface in _surfaces(repo):
+    for surface in surfaces:
         values = surface.holds(_read(repo / surface.path))
         if not values or any(value != target for value in values):
             held = ", ".join(values) or "nothing"
@@ -258,12 +280,137 @@ def disagreements(repo: Path, target: str) -> list[str]:
 
 def _check_sync(repo: Path, target: str, notes_file: Path | None) -> int:
     parse_stable_version(target)
-    problems = disagreements(repo, target)
+    problems = disagreements(repo, target, _surfaces(repo))
     for problem in problems:
         print(problem, file=sys.stderr)
     if notes_file is not None:
         release_changelog.validate(repo / "CHANGELOG.md", target=target, notes_file=notes_file)
     return 2 if problems else 0
+
+
+@contextlib.contextmanager
+def _step(name: str, after_failure: str = "") -> Iterator[None]:
+    """Name the prepare step in any failure raised inside the block."""
+    try:
+        yield
+    except (BooleyLayoutError, OSError, ValueError) as exc:
+        raise ReleaseError(f"prepare step {name!r} failed: {exc}{after_failure}") from exc
+
+
+def _check_notes_destination(repo: Path, notes_file: Path, surfaces: list[Surface]) -> None:
+    """Refuse, before any write, a notes path that cannot or must not be written."""
+    reject_retired_path(notes_file.absolute())
+    destination = notes_file.resolve()
+    if destination.is_dir():
+        raise ReleaseError(f"notes file {notes_file} is a directory")
+    ancestor = next((path for path in destination.parents if path.exists()), None)
+    if ancestor is None or not ancestor.is_dir():
+        raise ReleaseError(f"notes file {notes_file} has no directory it can be created in")
+    if not os.access(ancestor, os.W_OK | os.X_OK):
+        raise ReleaseError(f"notes file {notes_file}: directory {ancestor} is not writable")
+    names = ["VERSION", "CHANGELOG.md", *(surface.path for surface in surfaces)]
+    own = {(repo / name).resolve() for name in names}
+    if destination in own or destination.is_relative_to((repo / "changelog.d").resolve()):
+        raise ReleaseError(f"notes file {notes_file} is a file that prepare reads or writes")
+
+
+def _restore_advice(repo: Path) -> str:
+    return (
+        f"; {repo} is partly prepared: restore CHANGELOG.md, changelog.d and the version "
+        "surfaces from Git before preparing again (a used fragment that was never "
+        "committed is lost)"
+    )
+
+
+def prepare(
+    repo: Path, target: str, notes_file: Path, surfaces: list[Surface], partly: str
+) -> list[str]:
+    """Prepare ``repo`` for the ``target`` release and report each file touched.
+
+    The version surfaces and the notes destination are checked first, then ``cut`` runs
+    its own checks before its first write, so a failed check changes nothing. A failure
+    after the cut leaves the tree partly prepared, and the error ends with ``partly``;
+    a filesystem error inside ``cut`` carries ``cut``'s own restore advice.
+    """
+    changelog = repo / "CHANGELOG.md"
+    with _step("set-version"):
+        updates = _version_updates(repo, target, surfaces)
+    with _step("extract"):
+        _check_notes_destination(repo, notes_file, surfaces)
+    with _step("cut"):
+        used = release_changelog.cut(changelog, target=target)
+        if not used:
+            raise ReleaseError(f"no changelog fragments selected for {target}")
+    with _step("set-version", partly):
+        _write_updates(repo, updates)
+    with _step("extract", partly):
+        body = release_changelog.extract(changelog, target)
+        atomic_replace_bytes(notes_file, body.encode("utf-8"), mode=None)
+    with _step("check-sync", partly):
+        problems = disagreements(repo, target, surfaces)
+        if problems:
+            raise ReleaseError("; ".join(problems))
+    with _step("validate", partly):
+        release_changelog.validate(changelog, target=target, notes_file=notes_file)
+    return [
+        *(f"cut {path}" for path in used),
+        *(f"set {path}" for path in updates),
+        f"notes {notes_file}",
+    ]
+
+
+def _copy_release_files(repo: Path, tree: Path, surfaces: list[Surface]) -> list[str]:
+    """Copy every file ``prepare`` reads or writes into ``tree``; return their paths."""
+    for name in {"VERSION", "CHANGELOG.md", *(surface.path for surface in surfaces)}:
+        (tree / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo / name, tree / name)
+    if (repo / "changelog.d").exists():
+        shutil.copytree(repo / "changelog.d", tree / "changelog.d")
+    return sorted(path.relative_to(tree).as_posix() for path in tree.rglob("*") if path.is_file())
+
+
+def _diff(repo: Path, tree: Path, names: list[str]) -> Iterator[bytes]:
+    """The unified diff from each of ``names`` in ``repo`` to its state in ``tree``."""
+    for name in names:
+        before = (repo / name).read_bytes()
+        after = (tree / name).read_bytes() if (tree / name).exists() else None
+        if before == after:
+            continue
+        label = os.fsencode(name)
+        lines = difflib.diff_bytes(
+            difflib.unified_diff,
+            io.BytesIO(before).readlines(),
+            io.BytesIO(after or b"").readlines(),
+            b"a/" + label,
+            b"/dev/null" if after is None else b"b/" + label,
+        )
+        for line in lines:
+            yield line if line.endswith(b"\n") else line + b"\n\\ No newline at end of file\n"
+
+
+def _dry_run(repo: Path, target: str) -> None:
+    """Prepare a scratch copy of ``repo``'s release files and print what would change."""
+    with _step("set-version"):
+        surfaces = _surfaces(repo)  # the copy is not a Git repository to search
+    # A leftover scratch file (held open on Windows) must not fail a finished dry run.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
+        tree = Path(scratch) / "tree"
+        notes_file = Path(scratch) / "notes.md"
+        try:
+            with _step("copy"):
+                names = _copy_release_files(repo, tree, surfaces)
+            # No restore advice: only the scratch copy is ever partly prepared.
+            prepare(tree, target, notes_file, surfaces, partly="")
+            # Bytes, so no console encoding or newline translation can alter the report.
+            with _step("report"):
+                output = [f"version {target}\n".encode(), *_diff(repo, tree, names)]
+                output += [b"notes:\n", notes_file.read_bytes()]
+        except ReleaseError as exc:
+            # A cause raised by ``cut`` may still advise restoring files from Git.
+            raise ReleaseError(
+                f"{exc} (dry run on a scratch copy: {repo} was not changed, restore nothing there)"
+            ) from exc
+    sys.stdout.buffer.write(b"".join(output))
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -274,6 +421,13 @@ def _parser() -> argparse.ArgumentParser:
         "--repo", type=Path, default=REPOSITORY_ROOT, metavar="DIR", help="repository directory"
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    preparer = commands.add_parser("prepare", help="prepare the release tree for --target")
+    preparer.add_argument("--target", required=True)
+    output = preparer.add_mutually_exclusive_group(required=True)
+    output.add_argument("--notes-file", type=Path, help="where to write the release notes")
+    output.add_argument(
+        "--dry-run", action="store_true", help="print the diff and notes; change no file"
+    )
     setter = commands.add_parser("set-version", help="set every surface to --target")
     setter.add_argument("--target", required=True)
     checker = commands.add_parser("check-sync", help="check every surface holds --target")
@@ -314,13 +468,27 @@ def _write_command(args: argparse.Namespace) -> list[str]:
     return [f"set {path}" for path in set_version(args.repo, args.target)]
 
 
+def _run_prepare(args: argparse.Namespace) -> None:
+    if args.dry_run:
+        _dry_run(args.repo, args.target)
+        return
+    with _step("set-version"):
+        surfaces = _surfaces(args.repo)
+    partly = _restore_advice(args.repo)
+    for line in prepare(args.repo, args.target, args.notes_file, surfaces, partly):
+        print(line)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "check-sync":
             return _check_sync(args.repo, args.target, args.notes_file)
-        for line in _write_command(args):
-            print(line)
+        if args.command == "prepare":
+            _run_prepare(args)
+        else:
+            for line in _write_command(args):
+                print(line)
     except (ChangelogError, ReleaseError, release_demo.RepinError, OSError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

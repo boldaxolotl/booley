@@ -74,11 +74,12 @@ def _container_document(name: str, record: _State) -> _State:
     return {
         "Id": record.get("Id", name),
         "Name": f"/{name}",
+        "Created": "2026-01-01T00:00:00Z",
         "Image": record["Image"],
         "Config": {"Labels": record.get("Labels", {})},
         "Mounts": record.get("Mounts", []),
         **inspect,
-        "State": {**inspect.get("State", {}), **running},
+        "State": {"StartedAt": "2026-01-01T00:00:01Z", **inspect.get("State", {}), **running},
         "NetworkSettings": {"Networks": {net: {} for net in record.get("Networks", [])}},
     }
 
@@ -91,7 +92,9 @@ def _container_answers(name: str, value: Any, _template: str | None) -> dict[str
         None: json.dumps([document]),
         "{{json .}}": json.dumps(document),
     }
-    return answers | {"{{.Image}}": image, "{{json .Image}}": json.dumps(image)}
+    labels = json.dumps(document["Config"].get("Labels", {}))
+    answers |= {"{{.Image}}": image, "{{json .Image}}": json.dumps(image)}
+    return answers | {"{{json .Config.Labels}}": labels}
 
 
 def _image_answers(_key: str, value: Any, template: str | None) -> dict[str | None, str]:
@@ -225,12 +228,27 @@ def _pairs(args: list[str], flag: str) -> dict[str, str]:
     return dict(a.split("=", 1) for p, a in itertools.pairwise(args) if p == flag)
 
 
+_RUN_FLAGS = {"-d", "--detach", "--rm", "--init", "-i", "-t"}  # `run` options without a value
+
+
 def _run(state: _State, args: list[str]) -> _Result:
-    key = _find(state["images"], args[-1])
+    """``run [OPTIONS] IMAGE [COMMAND...]``: a running container of a stored image."""
+    at = 1
+    while args[at].startswith("-"):
+        at += 1 if args[at] in _RUN_FLAGS or "=" in args[at] else 2
+    key = _find(state["images"], args[at])
     if key is None:
-        return 1, "", f"Unable to find image {args[-1]!r} locally\n"
+        return 1, "", f"Unable to find image {args[at]!r} locally\n"
     networks = [args[at + 1] for at, word in enumerate(args) if word == "--network"]
     record = {"Image": _id(state["images"][key]), "Labels": _pairs(args, "--label")}
+    mounts = [
+        dict(w.partition("=")[::2] for w in a.split(","))
+        for p, a in itertools.pairwise(args)
+        if p == "--mount"
+    ]
+    record["Mounts"] = [
+        {"Type": m["type"], "Source": m["source"], "Destination": m["target"]} for m in mounts
+    ]
     state["containers"][args[args.index("--name") + 1]] = record | {"Networks": networks}
     return 0, "", ""
 
@@ -301,6 +319,8 @@ def _network_command(state: _State, args: list[str]) -> _Result:
         state["containers"][args[-1]] = container
     else:
         record = _network(networks[name])
+        if "{{.Internal}}" in args:
+            return 0, json.dumps(record.get("Internal", False)) + "\n", ""
         attached = {
             f"id-{n}": {"Name": n}
             for n, value in state["containers"].items()
@@ -374,18 +394,20 @@ def _remove_volume(state: _State, args: list[str]) -> _Result:
 
 
 def _exec(state: _State, args: list[str]) -> _Result:
-    """``exec [-i] [-e KEY=VALUE]... <container> python3 ...``, run here by this interpreter.
+    """``exec [OPTIONS] <container> python3 ...``, run here by this interpreter.
 
-    The command sees this program's environment plus the ``-e`` pairs; a container has
-    no other command.
+    The options are ``-i``, ``-e KEY=VALUE``, ``--workdir DIR`` and ``--user NAME``. The
+    command sees this program's environment plus the ``-e`` pairs and starts in the
+    ``--workdir`` folder; ``--user`` is ignored. A container has no other command.
     """
-    environment, at = dict(os.environ), 1
-    while args[at] in {"-i", "-e"}:
+    environment, folder, at = dict(os.environ), None, 1
+    while args[at] in {"-i", "-e", "--user", "--workdir"}:
         if args[at] == "-e":
             key, _, value = args[at + 1].partition("=")
             environment[key] = value
-            at += 1
-        at += 1
+        elif args[at] == "--workdir":
+            folder = args[at + 1]
+        at += 1 if args[at] == "-i" else 2
     reference, command = args[at], args[at + 1 :]
     if reference.startswith("-"):
         return 2, "", f"fake docker: unsupported exec option: {reference}\n"
@@ -400,6 +422,7 @@ def _exec(state: _State, args: list[str]) -> _Result:
     done = subprocess.run(
         [sys.executable, *command[1:]],
         env=environment,
+        cwd=folder,
         capture_output=True,
         text=True,
         timeout=60,  # only stops a hang of a command whose caller was killed
@@ -657,12 +680,21 @@ class FakeDocker:
             "Mounts": [{"Type": "bind", "Destination": "/work", "Source": canonical}],
             "Running": running,
             "Networks": list(networks),
-            "Inspect": {
-                "Created": "2026-01-01T00:00:00Z",
-                "State": {"StartedAt": "2026-01-01T00:00:01Z"},
-            },
         }
         return name
+
+    def route_run_docker(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Serve the host Docker helpers from :meth:`runner`, so ``raise_on`` reaches them.
+
+        Only for a failure no program can show in time.
+        """
+        from booley.runtime import host_docker
+
+        monkeypatch.setattr(  # boundary: runs the Docker CLI; its 30 s deadline cannot elapse here
+            host_docker,
+            "_run_docker",
+            lambda args, *, timeout=30, executable="docker": self.runner(args, timeout),
+        )
 
     def runner(self, args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         """The injected-runner front end, for production code that takes a Docker runner."""
@@ -676,17 +708,22 @@ class FakeDocker:
 
 
 def _find_launcher_as_posix_does(monkeypatch: pytest.MonkeyPatch, launcher: Path) -> None:
-    """Let a bare ``docker`` reach *launcher*: Windows process creation finds only ``.exe``."""
+    """Let a bare ``docker``, or *launcher*'s own path, reach the fake program.
+
+    Windows process creation finds only ``.exe``.
+    """
     real = subprocess.Popen
 
     class Popen(real):
         def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
-            if isinstance(args, list) and args[:1] == ["docker"] and not kwargs.get("executable"):
-                env = kwargs.get("env")
-                path = (os.environ if env is None else env).get("PATH", "")
-                found = _which("docker", path=path)
-                if found is None:
-                    raise FileNotFoundError(2, "No such file or directory", "docker")
+            if isinstance(args, list) and args and not kwargs.get("executable"):
+                found = str(args[0])
+                if found == "docker":
+                    env = kwargs.get("env")
+                    path = (os.environ if env is None else env).get("PATH", "")
+                    found = _which("docker", path=path)
+                    if found is None:
+                        raise FileNotFoundError(2, "No such file or directory", "docker")
                 # str: a test may patch normcase with a function that refuses a Path.
                 if os.path.normcase(found) == os.path.normcase(str(launcher)):
                     args = [*_program(launcher.parent), *args[1:]]
@@ -715,10 +752,12 @@ def install_fake_docker(
     "Files"}``, ``Files`` being container path -> text) makes the fake store-backed: calls no
     reply covers are served from the state like Docker serves them, and a command the state
     does not model exits 2. The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``,
-    ``build``, ``ps``, ``run``, ``rm``, ``start``, ``stop``, ``exec`` of a ``python3``
-    command (run here by this interpreter), container
-    ``inspect``/``ls``/``create``/``cp``/``rm``, network
-    ``create``/``rm``/``connect``/``inspect``/``ls``, volume ``ls``/``rm`` and ``system df``.
+    ``build``, ``ps``, ``run`` (options, image, command), ``rm``, ``start``, ``stop``,
+    ``exec`` (``-i``, ``-e``, ``--user``, ``--workdir``) of a ``python3`` command (run here
+    by this interpreter), container
+    ``inspect`` (``{{json .Config.Labels}}`` too)/``ls``/``create``/``cp``/``rm``, network
+    ``create``/``rm``/``connect``/``inspect`` (``{{.Internal}}`` too)/``ls``, volume ``ls``/``rm``
+    and ``system df``.
     ``after_build`` (reference -> fields, ``"<output>"``
     for the built image) edits images once after the next build; after a call holding the
     ``remove_after`` words the program deletes itself, so later calls find no Docker CLI.
