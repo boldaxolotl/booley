@@ -228,7 +228,7 @@ class _TimedOutCoverageExecution(_MixedCoverageExecution):
     def run(self, request: Any) -> SimulationRunResult:
         result = super().run(request)
         if request.test.name == "wrap":
-            return SimulationRunResult("timeout", termination="timeout")
+            return SimulationRunResult("timeout", termination="timeout", cycles=self.cycles)
         return result
 
 
@@ -255,10 +255,12 @@ def test_coverage_run_returns_coverage_percents_with_simulation_metrics(
 ) -> None:
     from booley.flows.sim.metrics import simulation_flow_metrics
 
-    outcome = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution())
+    outcome = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution(cycles=40))
 
     values = simulation_flow_metrics(outcome)
 
+    observed = [(row["test_run"], row["cycle_count"]) for row in outcome.observations]
+    assert observed == [("reset@1", 40), ("wrap@1", 40)]
     assert values.plain == {
         "tests_failed": 0,
         "tests_total": 2,
@@ -269,7 +271,7 @@ def test_coverage_run_returns_coverage_percents_with_simulation_metrics(
         "toggle_coverage": 200 / 3,
         "cover_property_coverage": 20.0,
     }
-    assert values.per_test == {}  # a coverage run observes no Cycle Count
+    assert values.per_test == {}  # the coverage table declares no Cycle Count
 
 
 def test_coverage_run_with_timed_out_test_keeps_simulation_metrics(
@@ -277,10 +279,12 @@ def test_coverage_run_with_timed_out_test_keeps_simulation_metrics(
 ) -> None:
     from booley.flows.sim.metrics import simulation_flow_metrics
 
-    outcome = _coverage_outcome(tmp_path, monkeypatch, _TimedOutCoverageExecution())
+    outcome = _coverage_outcome(tmp_path, monkeypatch, _TimedOutCoverageExecution(cycles=40))
 
     values = simulation_flow_metrics(outcome)
 
+    observed = [(row["test_run"], row["cycle_count"]) for row in outcome.observations]
+    assert observed == [("reset@1", 40), ("wrap@1", None)]
     # Collection fails after a timeout: no coverage value, but the failing test is a value.
     assert values.plain == {"tests_failed": 1, "tests_total": 2}
     assert values.counted_items == {"tests_failed": ["wrap@1: coverage simulation timeout"]}

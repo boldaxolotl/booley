@@ -38,8 +38,9 @@ from tests.flows.sim.test_coverage_invocation import project
 class NativeExecution:
     """Only the external simulator/native-merge port is substituted."""
 
-    def __init__(self, *, verdict="pass", hits=2, missing=False):
+    def __init__(self, *, verdict="pass", hits=2, missing=False, cycles=None):
         self.verdict, self.hits, self.missing = verdict, hits, missing
+        self.cycles = cycles
         self.runs = []
         self.build_root = Path(tempfile.mkdtemp(prefix="booley-coverage-test-"))
         self.executable = self.build_root / "simv"
@@ -75,7 +76,7 @@ class NativeExecution:
         if not self.missing:
             request.raw_path.parent.mkdir(parents=True, exist_ok=True)
             request.raw_path.write_text(self.payload(self.hits))
-        return SimulationRunResult(self.verdict)
+        return SimulationRunResult(self.verdict, cycles=self.cycles)
 
     def command(self, request):
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -122,7 +123,7 @@ def run_target(plan, execution, **options):
 
 def test_ungated_target_persists_valid_coverage_record_and_independent_simulation(tmp_path: Path):
     plan = target_plan(project(tmp_path), tmp_path)
-    execution = NativeExecution()
+    execution = NativeExecution(cycles=42)
     outcome = run_target(plan, execution)
     assert outcome.exit_code == 0
     assert len(execution.runs) == 2
@@ -139,6 +140,8 @@ def test_ungated_target_persists_valid_coverage_record_and_independent_simulatio
     assert coverage_record.points[0].hits_by_run == {"run:001:reset@1": 2, "run:002:wrap@1": 2}
     simulation = coverage_mapping_document(outcome.detail)
     assert simulation["passed"] is True
+    assert [run.attributes["cycle_count"] for run in coverage_record.runs] == [42, 42]
+    assert [row["cycle_count"] for row in simulation["tests"]] == [42, 42]
     assert simulation["coverage_record"] == "coverage.json"
     assert "coverage_campaign" not in simulation
     assert "source_rollups" not in simulation
