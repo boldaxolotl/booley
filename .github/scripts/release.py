@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Set Booley's release version and check that every version surface agrees.
+"""Set Booley's release version, check its surfaces and update the demo pins.
 
 ``set-version --target X.Y.Z`` rewrites the version text on every surface.
 ``check-sync --target X.Y.Z`` reports each surface that does not hold the target and,
 with ``--notes-file``, also validates the changelog against those release notes.
-Neither command needs the network. Exit status 0 on success, 2 on any failure.
+``update-demo-pins --commit SHA`` rewrites every Booley pin of the demo commit.
+These three commands do not need the network.
+``repin-demo --target X.Y.Z`` pins the demo repository's Sandbox Image to that
+release by digest and, only with ``--push``, pushes a branch and opens a pull
+request (see ``release_demo``). Exit status 0 on success, 2 on any failure.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
 
 import release_changelog
+import release_demo
 
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.boundary import as_str
@@ -42,11 +47,11 @@ _CARGO_LOCK = "crates/bwave/Cargo.lock"
 
 
 class ReleaseError(ValueError):
-    """The repository cannot be set to, or does not agree on, a release version."""
+    """The repository cannot be set to, or does not agree on, a release version or pin."""
 
 
 class Surface(NamedTuple):
-    """One place that holds the release version.
+    """One place that holds the release version, or a pin of the demo commit.
 
     ``pattern`` has a ``version`` group marking the text that setting replaces.
     ``reader`` reads the value of a structured file instead of the pattern.
@@ -64,11 +69,11 @@ class Surface(NamedTuple):
         value = as_str(self.reader(text))
         return [] if value is None else [value]
 
-    def set_to(self, text: str, version: str) -> str:
+    def set_to(self, text: str, version: str, held: str = "version") -> str:
         """Return ``text`` with only the version spans replaced."""
         spans = [match.span("version") for match in self.pattern.finditer(text)]
         if not spans:
-            raise ReleaseError(f"{self.label} ({self.path}) holds no version")
+            raise ReleaseError(f"{self.label} ({self.path}) holds no {held}")
         for start, end in reversed(spans):
             text = f"{text[:start]}{version}{text[end:]}"
         return text
@@ -121,6 +126,21 @@ _FIXED_SURFACES = (
         "third-party notices release label",
         "THIRD_PARTY_NOTICES.md",
         re.compile(rf"lockfile at\s+Booley (?P<version>{_NUMBER})"),
+    ),
+)
+
+
+# Booley's pins of the demo commit; the ``version`` group is the commit.
+DEMO_PINS = (
+    Surface(
+        "demo CI contract project_ref",
+        ".github/contracts/picorv32-demo.toml",
+        re.compile(r'^project_ref = "(?P<version>[0-9a-f]{40})"(?=\r?$)', re.MULTILINE),
+    ),
+    Surface(
+        "QA mission Project pin",
+        "qa/missions/picorv32/MISSION.md",
+        re.compile(r"booley-prj-picorv32 @\s+`(?P<version>[0-9a-f]{40})`"),
     ),
 )
 
@@ -205,6 +225,25 @@ def set_version(repo: Path, target: str) -> list[str]:
     return changed
 
 
+def update_demo_pins(repo: Path, commit: str) -> list[str]:
+    """Point every demo pin at ``commit`` and return the paths written.
+
+    Both pins are found before the first write. The check is of the commit's form
+    only: nothing asks the demo repository whether it exists.
+    """
+    if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        raise ReleaseError(f"demo commit {commit!r} is not 40 lowercase hex digits")
+    updated: dict[str, str] = {}
+    originals: dict[str, str] = {}
+    for pin in DEMO_PINS:
+        originals[pin.path] = _read(repo / pin.path)
+        updated[pin.path] = pin.set_to(originals[pin.path], commit, held="demo commit")
+    changed = [path for path in updated if updated[path] != originals[path]]
+    for path in changed:
+        atomic_replace_bytes(repo / path, updated[path].encode("utf-8"), keep_mode=True)
+    return changed
+
+
 def disagreements(repo: Path, target: str) -> list[str]:
     """Describe every surface that does not hold exactly ``target``."""
     problems: list[str] = []
@@ -241,7 +280,37 @@ def _parser() -> argparse.ArgumentParser:
     checker.add_argument(
         "--notes-file", type=Path, help="release notes the changelog entry must equal"
     )
+    pins = commands.add_parser("update-demo-pins", help="set every demo pin to --commit")
+    pins.add_argument("--commit", required=True, help="full demo commit SHA")
+    _add_repin_parser(commands)
     return parser
+
+
+def _add_repin_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    repin = commands.add_parser(
+        "repin-demo",
+        help="pin the demo's Sandbox Image to release --target by digest",
+        description=release_demo.__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    repin.add_argument("--target", required=True)
+    repin.add_argument("--git-name", required=True, help="commit author and committer name")
+    repin.add_argument("--git-email", required=True, help="commit author and committer email")
+    repin.add_argument(
+        "--push",
+        action="store_true",
+        help="push the branch and open the pull request; without it nothing remote is written",
+    )
+
+
+def _write_command(args: argparse.Namespace) -> list[str]:
+    """Run a command that changes something and return the lines it reports."""
+    if args.command == "repin-demo":
+        identity = release_demo.Identity(args.git_name, args.git_email)
+        return release_demo.repin_demo(args.repo, args.target, identity, push=args.push)
+    if args.command == "update-demo-pins":
+        return [f"set {path}" for path in update_demo_pins(args.repo, args.commit)]
+    return [f"set {path}" for path in set_version(args.repo, args.target)]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -249,9 +318,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "check-sync":
             return _check_sync(args.repo, args.target, args.notes_file)
-        for path in set_version(args.repo, args.target):
-            print(f"set {path}")
-    except (ChangelogError, ReleaseError, OSError, UnicodeError) as exc:
+        for line in _write_command(args):
+            print(line)
+    except (ChangelogError, ReleaseError, release_demo.RepinError, OSError, UnicodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0
