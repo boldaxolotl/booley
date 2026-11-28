@@ -13,6 +13,7 @@ from booley.eda.provisioning import authority
 from booley.harness import eda_view
 from booley.harness.eda_grants import COORDINATOR
 from booley.presentation import colors
+from tests import eda_grant_support
 
 # A share path is absolute on Linux and on Windows, and long enough to be cut in a table.
 _LONG_SOURCE = "//nas/Xilinx/" + "a" * 50
@@ -23,9 +24,9 @@ _INSTALLATION_TABLE = [
     "  vivado_2025_2   vivado   2025.2    linux-x86_64   //nas/Xilinx/" + "a" * 34 + "…",
 ]
 _LICENSE_TABLE = [
-    "  Name   Kind             Server     Host ID        lmgrd port   Vendor port",
-    "  ────   ──────────────   ────────   ────────────   ──────────   ───────────",
-    "  site   xilinx-flexnet   10.0.0.1   0123456789ab   2100         2101",
+    "  Name   Kind             Server      Host ID        lmgrd port   Vendor port",
+    "  ────   ──────────────   ─────────   ────────────   ──────────   ───────────",
+    "  site   xilinx-flexnet   192.0.2.1   license-host   27000        27001",
 ]
 _INSTALLATION_SHOW = [
     "EDA installation vivado_2025_2",
@@ -38,10 +39,10 @@ _INSTALLATION_SHOW = [
 _LICENSE_SHOW = [
     "License Profile site",
     "  kind           xilinx-flexnet",
-    "  server ipv4    10.0.0.1",
-    "  server hostid  0123456789ab",
-    "  lmgrd port     2100",
-    "  vendor port    2101",
+    "  server ipv4    192.0.2.1",
+    "  server hostid  license-host",
+    "  lmgrd port     27000",
+    "  vendor port    27001",
 ]
 _SHOW_LABELS = {
     "installation": ("kind", "source", "version", "architecture", "policy revision"),
@@ -56,13 +57,7 @@ def _plain_colors(monkeypatch):
 
 def _register() -> None:
     """Store one License Profile and one installation in the real EDA authority registry."""
-    authority.register_license(
-        "site",
-        server_ipv4="10.0.0.1",
-        server_hostid="0123456789ab",
-        lmgrd_port=2100,
-        vendor_port=2101,
-    )
+    eda_grant_support.register_license("site")
     # Registering an installation inspects a real Vivado release, whose fake runs on
     # Linux x86-64 only, so the record goes into the stored registry directly.
     path = authority.state_path()
@@ -138,11 +133,11 @@ _INSTALLATION_JSON = f"""{{
 """
 _LICENSE_JSON = """{
   "kind": "xilinx-flexnet",
-  "lmgrd_port": 2100,
+  "lmgrd_port": 27000,
   "name": "site",
-  "server_hostid": "0123456789ab",
-  "server_ipv4": "10.0.0.1",
-  "vendor_port": 2101
+  "server_hostid": "license-host",
+  "server_ipv4": "192.0.2.1",
+  "vendor_port": 27001
 }
 """
 _INSTALLATION_LIST_JSON = f"""[
@@ -159,11 +154,11 @@ _INSTALLATION_LIST_JSON = f"""[
 _LICENSE_LIST_JSON = """[
   {
     "kind": "xilinx-flexnet",
-    "lmgrd_port": 2100,
+    "lmgrd_port": 27000,
     "name": "site",
-    "server_hostid": "0123456789ab",
-    "server_ipv4": "10.0.0.1",
-    "vendor_port": 2101
+    "server_hostid": "license-host",
+    "server_ipv4": "192.0.2.1",
+    "vendor_port": 27001
   }
 ]
 """

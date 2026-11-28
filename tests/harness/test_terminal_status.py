@@ -63,6 +63,7 @@ def test_check_id_is_dimmed_and_ends_at_the_capped_terminal_width(
     tty, columns, expected_width, monkeypatch
 ):
     """Off a TTY a row ends at the fixed cap, so captured output never depends on the terminal."""
+    # No public entry point sets colour support: it is probed once, at import.
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
     monkeypatch.setattr(sys, "stdout", io.StringIO())
     monkeypatch.setattr(sys.stdout, "isatty", lambda: tty)
