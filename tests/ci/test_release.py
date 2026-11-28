@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import pytest
-from tests.git_support import commit_files, repository
-from tests.subprocess_budget import run_bounded_child
+from tests.conftest import add_git_command_config
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.git_support import commit_files, git, repository
+from tests.path_tool_fake import PathToolFake
+from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+
+from booley.dev_support.demo_contract_codec import load_contract
 
 _REPOSITORY = Path(__file__).resolve().parents[2]
 _SCRIPT = _REPOSITORY / ".github/scripts/release.py"
@@ -257,6 +266,364 @@ def test_check_sync_with_notes_fails_when_notes_differ(tmp_path: Path) -> None:
     notes.write_bytes(_NOTES.encode())
     matching = _run(repo, "check-sync", "1.2.3", "--notes-file", str(notes))
     assert matching.returncode == 0, matching.stderr
+
+
+_DEMO_URL = "https://github.com/boldaxolotl/booley-prj-picorv32.git"
+_IMAGE = "ghcr.io/boldaxolotl/booley-sandbox-riscv"
+_INDEX = "sha256:" + "a" * 64
+_PLATFORM_MANIFEST = "sha256:" + "c" * 64
+_PINNED = f"{_IMAGE}:1.2.3@{_INDEX}"
+_TAG_PIN = f"{_IMAGE}:0.5.1"
+_DIGEST_PIN = f"{_IMAGE}@sha256:" + "b" * 64
+_DEVCONTAINER = ".devcontainer/devcontainer.json"
+_DEMO_GUARD = ".github/scripts/confidential_content_guard.py"
+_BRANCH = "repin/booley-1.2.3"
+_PR_URL = "https://github.com/boldaxolotl/booley-prj-picorv32/pull/7"
+_RELEASE_CALL = ["api", "--method", "GET", "repos/boldaxolotl/booley/releases/tags/v1.2.3"]
+_TOOLS_BY_NAME = pytest.mark.skipif(
+    os.name == "nt",
+    reason="the tool runs gh and docker by name, so Windows finds no .cmd launcher",
+)
+# Stands for the demo repository's own guard: logs what it was given and exits as told.
+_GUARD_STUB = """\
+import json, os, subprocess, sys
+
+args, records = sys.argv[1:], sys.stdin.read()
+found = subprocess.run(
+    ["git", "-C", args[1], "cat-file", "-e", records.split()[1]], check=False, timeout=60
+).returncode == 0
+entry = {{"args": args, "records": records, "env": sorted(os.environ), "found": found}}
+with open({log!r}, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(entry) + "\\n")
+raise SystemExit({code})
+"""
+
+
+def _devcontainer(image: str) -> str:
+    """CRLF, irregular spacing and a nested ``image`` key that must stay as it is."""
+    return (
+        '{\r\n  "name":   "demo",\r\n'
+        f'  "customizations": {{"image": "{_IMAGE}:0.0.1"}},\r\n'
+        f'  "image" :\t"{image}"\r\n}}\r\n'
+    )
+
+
+class _Demo(NamedTuple):
+    booley: Path
+    remote: Path
+    guard_log: Path
+    gh: PathToolFake
+    docker: FakeDocker
+
+
+def _registry(missing: bool) -> dict[str, tuple[int, str]]:
+    if missing:
+        return {"buildx imagetools inspect": (1, f"ERROR: {_IMAGE}:1.2.3: not found")}
+    manifest = "application/vnd.oci.image.manifest.v1+json"
+    index = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "digest": _INDEX,
+        "manifests": [
+            {
+                "mediaType": manifest,
+                "digest": _PLATFORM_MANIFEST,
+                "platform": {"os": "linux", "architecture": "amd64"},
+            }
+        ],
+    }
+    config = {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": _INDEX}
+    raw = {"schemaVersion": 2, "mediaType": manifest, "config": config}
+    labels = {"org.opencontainers.image.version": "1.2.3"}
+    image = {"os": "linux", "architecture": "amd64", "config": {"Labels": labels}}
+    return {
+        "buildx imagetools inspect {{json .Manifest}}": (0, json.dumps(index)),
+        "buildx imagetools inspect --raw": (0, json.dumps(raw)),
+        "buildx imagetools inspect {{json .Image}}": (0, json.dumps(image)),
+    }
+
+
+def _sealed_booley(tmp_path: Path, term: str) -> Path:
+    """A Booley repository whose real guard refuses *term*."""
+    repo = repository(tmp_path / "booley")
+    (repo / ".github").mkdir()
+    config = f'[guard]\nallowed_authors = ["A <a@example.invalid>"]\nwords = ["{term}"]\n'
+    (repo / ".git/booley-leak-guard.toml").write_bytes(config.encode())
+    guard = str(_REPOSITORY / ".github/scripts/confidential_content_guard.py")
+    run_bounded_child([sys.executable, guard, "--repo", str(repo), "seal-config"], check=True)
+    return repo
+
+
+def _demo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    image: str = _TAG_PIN,
+    guard_code: int = 0,
+    term: str = "zzqx-forbidden-codename",
+    release: bool = True,
+    image_tag: bool = True,
+    pr_code: int = 0,
+) -> _Demo:
+    """A demo repository, a Booley repository, and fakes of ``gh`` and ``docker``."""
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("BOOLEY_LEAK_GUARD_CONFIG", raising=False)
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(tmp_path / "keys"))
+    booley = _sealed_booley(tmp_path, term)
+    remote = repository(tmp_path / "demo")
+    log = tmp_path / "demo-guard.jsonl"
+    stub = _GUARD_STUB.format(log=str(log), code=guard_code)
+    commit_files(remote, {_DEVCONTAINER: _devcontainer(image), _DEMO_GUARD: stub})
+    # Only the fixture remote is reachable: any other URL needs a refused protocol.
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    add_git_command_config(monkeypatch, f"url.{remote.as_posix()}.insteadOf", _DEMO_URL)
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    if release:
+        gh.answer("api", stdout=json.dumps({"tag_name": "v1.2.3"}))
+    else:
+        gh.answer("api", stderr="gh: Not Found (HTTP 404)\n", returncode=1)
+    gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code)
+    docker = install_fake_docker(tmp_path / "docker", monkeypatch, _registry(not image_tag))
+    return _Demo(booley, remote, log, gh, docker)
+
+
+def _repin(demo: _Demo, *extra: str) -> subprocess.CompletedProcess[str]:
+    identity = ("--git-name", "Release Bot", "--git-email", "bot@example.invalid")
+    return _release(
+        "--repo", str(demo.booley), "repin-demo", "--target", "1.2.3", *identity, *extra
+    )
+
+
+def _refs(demo: _Demo) -> str:
+    return git(demo.remote, "for-each-ref", "--format=%(refname) %(objectname)")
+
+
+def _blob(repo: Path, revision: str) -> bytes:
+    command = ["git", "-C", str(repo), "cat-file", "blob", f"{revision}:{_DEVCONTAINER}"]
+    return subprocess.run(
+        command, capture_output=True, check=True, timeout=SUBPROCESS_TIMEOUT_S
+    ).stdout
+
+
+@_TOOLS_BY_NAME
+@pytest.mark.parametrize("image", [_TAG_PIN, _DIGEST_PIN], ids=["tag", "digest"])
+def test_repin_demo_pins_only_the_image_by_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image: str
+) -> None:
+    demo = _demo(tmp_path, monkeypatch, image=image)
+    main = git(demo.remote, "rev-parse", "main")
+    monkeypatch.setenv("GH_TOKEN", "token")
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", "key")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Somebody Else")
+
+    result = _repin(demo, "--push")
+
+    assert result.returncode == 0, result.stderr
+    assert _blob(demo.remote, _BRANCH) == _devcontainer(_PINNED).encode()
+    assert git(demo.remote, "diff", "--name-only", "main", _BRANCH) == _DEVCONTAINER
+    author = git(demo.remote, "log", "-1", "--format=%an <%ae>|%cn <%ce>", _BRANCH)
+    assert author == "|".join(["Release Bot <bot@example.invalid>"] * 2)
+    assert git(demo.remote, "rev-parse", "main") == main
+    head = git(demo.remote, "rev-parse", _BRANCH)
+    scan = json.loads(demo.guard_log.read_text(encoding="utf-8"))
+    assert scan["args"][2:] == ["pre-push"]
+    assert scan["records"] == f"refs/heads/{_BRANCH} {head} refs/heads/main {main}\n"
+    assert scan["found"]
+    assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64"} & set(scan["env"])
+    (created,) = [call.args for call in demo.gh.calls() if call.args[0] == "pr"]
+    assert created[:2] == ["pr", "create"]
+    assert created[created.index("--repo") + 1] == "boldaxolotl/booley-prj-picorv32"
+    assert created[created.index("--head") + 1] == _BRANCH
+    assert f"pull_request={_PR_URL}" in result.stdout.splitlines()
+
+
+@_TOOLS_BY_NAME
+def test_repin_demo_without_push_writes_nothing_remote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    demo = _demo(tmp_path, monkeypatch)
+    before = _refs(demo)
+
+    result = _repin(demo)
+
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert {f"old_image={_TAG_PIN}", f"new_image={_PINNED}", "push=skipped"} <= set(lines)
+    assert _refs(demo) == before
+    assert [call.args for call in demo.gh.calls()] == [_RELEASE_CALL]
+    assert all(call[:3] == ["buildx", "imagetools", "inspect"] for call in demo.docker.calls)
+
+
+def _unchanged(remote: Path) -> None:
+    pass
+
+
+def _existing_branch(remote: Path) -> None:
+    # At the base commit, where a plain push would fast-forward it.
+    git(remote, "branch", _BRANCH)
+
+
+def _symlink_devcontainer(remote: Path) -> None:
+    (remote / _DEVCONTAINER).rename(remote / "elsewhere.json")
+    (remote / _DEVCONTAINER).symlink_to("../elsewhere.json")
+    commit_files(remote, {})
+
+
+def _rewrite_line_endings(remote: Path) -> None:
+    # The demo's own attribute makes ``git add`` rewrite every CRLF line. It is added
+    # alone, so the committed devcontainer keeps CRLF.
+    (remote / ".gitattributes").write_bytes(b"*.json text eol=lf\n")
+    git(remote, "add", "--", ".gitattributes")
+    git(remote, "commit", "-q", "-m", "attributes")
+
+
+@_TOOLS_BY_NAME
+@pytest.mark.parametrize(
+    ("setup", "change", "step"),
+    [
+        pytest.param(
+            {"release": False}, _unchanged, "check the GitHub Release", id="missing-release"
+        ),
+        pytest.param(
+            {"image_tag": False}, _unchanged, "resolve the Sandbox Image", id="missing-image-tag"
+        ),
+        pytest.param({"image": _PINNED}, _unchanged, "rewrite the image", id="already-pinned"),
+        pytest.param(
+            {"image": "ghcr.io/other/image:1"}, _unchanged, "rewrite the image", id="foreign-image"
+        ),
+        pytest.param(
+            {"image": _TAG_PIN.replace("/", "\\/")},
+            _unchanged,
+            "rewrite the image",
+            id="escaped-image",
+        ),
+        pytest.param({}, _rewrite_line_endings, "commit", id="rewritten-line-endings"),
+        pytest.param({"guard_code": 1}, _unchanged, "scan the commit", id="demo-guard"),
+        pytest.param(
+            {"term": "booley-sandbox-riscv"},
+            _unchanged,
+            "scan the pull request text",
+            id="booley-guard",
+        ),
+        pytest.param({}, _existing_branch, "clone the demo", id="existing-branch"),
+        pytest.param({}, _symlink_devcontainer, "rewrite the image", id="symlinked-devcontainer"),
+    ],
+)
+def test_repin_demo_failure_writes_nothing_remote(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setup: dict[str, Any],
+    change: Callable[[Path], None],
+    step: str,
+) -> None:
+    demo = _demo(tmp_path, monkeypatch, **setup)
+    change(demo.remote)
+    before = _refs(demo)
+
+    result = _repin(demo, "--push")
+
+    assert f"repin demo failed at {step}: " in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _refs(demo) == before
+    assert not [call for call in demo.gh.calls() if call.args[0] == "pr"]
+
+
+@_TOOLS_BY_NAME
+def test_repin_demo_names_the_pushed_branch_when_the_pull_request_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    demo = _demo(tmp_path, monkeypatch, pr_code=1)
+    main = git(demo.remote, "rev-parse", "main")
+
+    result = _repin(demo, "--push")
+
+    assert "repin demo failed at open the pull request: " in result.stderr, result.stderr
+    assert f"opened for {_BRANCH}, delete that branch" in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _blob(demo.remote, _BRANCH) == _devcontainer(_PINNED).encode()
+    assert git(demo.remote, "rev-parse", "main") == main
+
+
+def test_repin_demo_refuses_a_malformed_version_first(tmp_path: Path) -> None:
+    identity = ("--git-name", "Release Bot", "--git-email", "bot@example.invalid")
+
+    result = _release("--repo", str(tmp_path), "repin-demo", "--target", "1.2", *identity)
+
+    assert "repin demo failed at check the version: " in result.stderr, result.stderr
+    assert result.returncode == 2
+
+
+_CONTRACT = ".github/contracts/picorv32-demo.toml"
+_MISSION = "qa/missions/picorv32/MISSION.md"
+_NEW_COMMIT = "d" * 40
+
+
+def _pins(commit: str) -> dict[str, str]:
+    """Both files that pin the demo commit, beside upstream commits that must stay."""
+    return {
+        _CONTRACT: f'upstream_ref = "{"a" * 40}"\nproject_ref = "{commit}"\nschema = 3\n',
+        _MISSION: (
+            f"- Upstream RTL: https://github.com/YosysHQ/picorv32 @\n  `{'b' * 40}`.\n"
+            "- Booley Directory: https://github.com/boldaxolotl/booley-prj-picorv32 @\n"
+            f"  `{commit}`, cloned as `.booley`.\n"
+        ),
+    }
+
+
+def _update_pins(repo: Path, commit: str) -> subprocess.CompletedProcess[str]:
+    return _release("--repo", str(repo), "update-demo-pins", "--commit", commit)
+
+
+def test_update_demo_pins_rewrites_both_pins_and_nothing_else(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _pins("c" * 40))
+
+    result = _update_pins(repo, _NEW_COMMIT)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [f"set {_CONTRACT}", f"set {_MISSION}"]
+    assert _contents(repo, _pins(_NEW_COMMIT)) == _encoded(_pins(_NEW_COMMIT))
+
+
+@pytest.mark.parametrize(
+    ("missing", "commit", "refusal"),
+    [
+        pytest.param(
+            _CONTRACT, _NEW_COMMIT, f"demo CI contract project_ref ({_CONTRACT})", id="contract"
+        ),
+        pytest.param(_MISSION, _NEW_COMMIT, f"QA mission Project pin ({_MISSION})", id="mission"),
+        pytest.param(None, "D" * 40, f"demo commit '{'D' * 40}'", id="malformed-commit"),
+    ],
+)
+def test_update_demo_pins_names_a_pin_it_cannot_find(
+    tmp_path: Path, missing: str | None, commit: str, refusal: str
+) -> None:
+    files = _pins("c" * 40)
+    if missing is not None:
+        files[missing] = files[missing].replace("c" * 40, "main")
+    repo = _commit(tmp_path, files)
+
+    result = _update_pins(repo, commit)
+
+    assert refusal in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _contents(repo, files) == _encoded(files)
+
+
+def test_update_demo_pins_finds_the_repository_pins(tmp_path: Path) -> None:
+    for name in (_CONTRACT, _MISSION):
+        copy = tmp_path / name
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes((_REPOSITORY / name).read_bytes())
+    before = load_contract(tmp_path / _CONTRACT)
+
+    result = _update_pins(tmp_path, _NEW_COMMIT)
+
+    assert result.returncode == 0, result.stderr
+    assert load_contract(tmp_path / _CONTRACT) == replace(before, project_ref=_NEW_COMMIT)
+    assert (tmp_path / _MISSION).read_text(encoding="utf-8").count(_NEW_COMMIT) == 1
 
 
 _NEEDS_REFUSED_WRITES = pytest.mark.skipif(
