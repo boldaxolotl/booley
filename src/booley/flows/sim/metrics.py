@@ -51,8 +51,8 @@ def _declarations(tier: CostTier, *, coverage: bool) -> tuple[MetricDeclaration,
     """The simulation metrics at *tier*; a coverage run adds the five coverage percentages.
 
     The shared names are written once so a coverage run cannot drift from a plain
-    one. A coverage run observes no Cycle Count (every coverage observation carries
-    ``cycle_count=None``), so ``cycle_count`` is declared for the plain run only.
+    one. A coverage run observes Cycle Counts too, but only the plain ``sim`` table
+    declares ``cycle_count``; the ``coverage`` table does not evaluate them.
     """
     shared = (
         MetricDeclaration(
@@ -174,9 +174,9 @@ def simulation_flow_metrics(outcome: SimulationRecordOutcome) -> FlowMetricValue
 
     ``tests_failed`` counts every Test Run that did not pass (failed, timed out,
     crashed, not run or inconclusive).
-    ``cycle_count`` is keyed by Test Run name and only for a Test Run that passed with
-    a count. A coverage run adds the five coverage percentages, omitted when the
-    coverage collection did not complete (a failing test is still a value).
+    For a plain run, ``cycle_count`` is keyed by Test Run name and only for a Test Run
+    that passed with a count. A coverage run adds the five coverage percentages, omitted
+    when the coverage collection did not complete (a failing test is still a value).
     A collector failure or a blocked coverage evaluation raises instead. ``counted_items``
     names the first failing Test Runs, each with one line of its reason.
 

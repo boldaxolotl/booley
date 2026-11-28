@@ -43,6 +43,7 @@ _REMOVED_MODULES = (
     "booley.flows.review_scope",
     "booley.flows.sim.coverage_waiver_promotion",
     "booley.flows.sim.waiver_candidates",
+    "booley.flows.sim.coverage_provisional",
     "booley.specialists.coverage_candidate_recording",
     "booley.runtime.job_wait",
     "booley.dev_support.criteria_reference",

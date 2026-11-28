@@ -25,8 +25,7 @@ from .coverage_json import (
     content_digest,
     freeze_coverage_mapping,
 )
-from .coverage_policy import score_thresholds
-from .coverage_provisional import ProvisionalCoverageError, criterion_from_evaluation
+from .coverage_policy import StoredEvaluationError, criterion_from_evaluation, score_thresholds
 from .coverage_record import (
     EVALUATION_MISMATCH,
     CoverageRecord,
@@ -341,7 +340,7 @@ def decode_coverage_record(
         return coverage_record
     try:
         criterion = criterion_from_evaluation(coverage_record)
-    except ProvisionalCoverageError as exc:
+    except StoredEvaluationError as exc:
         raise CoverageRecordValidationError((EVALUATION_MISMATCH,)) from exc
     score = score_thresholds(coverage_record.rollups, criterion.thresholds)
     if score.empty:

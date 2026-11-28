@@ -248,6 +248,37 @@ def _change_container(state: _State, args: list[str]) -> _Result:
     return 0, args[-1] + "\n", ""
 
 
+def _create_container(state: _State, args: list[str]) -> _Result:
+    """``container create``: a stopped container holding the image's ``Files``."""
+    key = _find(state["images"], args[-1])
+    if key is None:
+        return 1, "", f"Error: No such image: {args[-1]}\n"
+    image = state["images"][key]
+    state["counter"] += 1
+    name = f"inert-{state['counter']}"
+    files = {} if isinstance(image, str) else image.get("Files", {})
+    state["containers"][name] = {"Image": _id(image), "Running": False, "Files": files}
+    return 0, name + "\n", ""
+
+
+def _copy_out(state: _State, args: list[str]) -> _Result:
+    """``container cp <container>:<path> <destination>``: out of a container only."""
+    reference, _, source = args[-2].partition(":")
+    name = _container(state["containers"], reference)
+    if name is None:
+        return 1, "", f"Error: No such container: {reference}\n"
+    files = _record(state["containers"][name]).get("Files", {})
+    if source not in files:
+        missing = f"Could not find the file {source} in container {reference}"
+        return 1, "", f"Error response from daemon: {missing}\n"
+    Path(args[-1]).write_bytes(files[source].encode("utf-8"))
+    return 0, "", ""
+
+
+def _remove_container(state: _State, args: list[str]) -> _Result:
+    return _change_container(state, args[1:])
+
+
 def _network_command(state: _State, args: list[str]) -> _Result:
     """``network create``, ``rm``, ``connect`` and ``inspect``."""
     verb, networks = args[1], state["networks"]
@@ -388,6 +419,9 @@ _VERBS = {
     ("container", "inspect"): _inspect,
     ("image", "ls"): _list_images,
     ("container", "ls"): _list_named,
+    ("container", "create"): _create_container,
+    ("container", "cp"): _copy_out,
+    ("container", "rm"): _remove_container,
     ("volume", "ls"): _list_named,
     ("network", "ls"): _list_named,
     ("image", "tag"): _tag,
@@ -677,13 +711,14 @@ def install_fake_docker(
     stdout on code 0, else stderr. Most words win. Without ``images``, a call no reply
     covers exits 0 with no output.
 
-    ``images`` (reference or ID -> image ID, or ``{"Id", "Labels", "Layers", "Env",
-    "Size"}``) makes the fake store-backed: calls no reply covers are served from the
-    state like Docker serves them, and a command the state does not model exits 2.
-    The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``, ``build``, ``ps``,
-    container ``inspect``/``ls``/``run``/``rm``/``start``/``stop``, ``exec`` of a ``python3``
-    command (run here by this interpreter), network ``create``/``rm``/
-    ``connect``/``inspect``/``ls``, volume ``ls``/``rm`` and ``system df``.
+    ``images`` (reference or ID -> image ID, or ``{"Id", "Labels", "Layers", "Env", "Size",
+    "Files"}``, ``Files`` being container path -> text) makes the fake store-backed: calls no
+    reply covers are served from the state like Docker serves them, and a command the state
+    does not model exits 2. The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``,
+    ``build``, ``ps``, ``run``, ``rm``, ``start``, ``stop``, ``exec`` of a ``python3``
+    command (run here by this interpreter), container
+    ``inspect``/``ls``/``create``/``cp``/``rm``, network
+    ``create``/``rm``/``connect``/``inspect``/``ls``, volume ``ls``/``rm`` and ``system df``.
     ``after_build`` (reference -> fields, ``"<output>"``
     for the built image) edits images once after the next build; after a call holding the
     ``remove_after`` words the program deletes itself, so later calls find no Docker CLI.

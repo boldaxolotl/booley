@@ -44,6 +44,7 @@ project_sandbox_resolution = resolution_fixtures.project_sandbox_resolution
 workspace = resolution_fixtures.workspace
 issued = issuance_fixtures.issued
 issued_preview = issuance_fixtures.issued_preview
+docker = issuance_fixtures.docker
 trusted_validator = issuance_fixtures.trusted_validator
 
 OLD_IMAGE = "sha256:old"
