@@ -365,6 +365,7 @@ def _exec(state: _State, args: list[str]) -> _Result:
         return 1, "", f"Error response from daemon: container {reference} is not running\n"
     if command[:1] != ["python3"]:
         return 2, "", f"fake docker: unsupported exec command: {shlex.join(command)}\n"
+    # Kept on run: the fake is a stdlib-only program and cannot import the shared helper.
     done = subprocess.run(
         [sys.executable, *command[1:]],
         env=environment,
