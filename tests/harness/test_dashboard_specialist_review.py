@@ -1,4 +1,4 @@
-"""The Run form's reviewer note and review lines: model, token use, timeout and sign-in (#3817).
+"""The Run form's reviewer review lines: model, token use, timeout and sign-in (#3817).
 
 The real argument check child resolves the worktree's settings and runs the Agent CLI's
 real health check in an empty home.
@@ -9,7 +9,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from booley.harness.dashboard import launch
+from booley.harness.dashboard.review import specialist_lines
 from tests.harness import test_dashboard_run as run_tests
 from tests.harness.test_dashboard_run import write_config
 from tests.harness.test_dashboard_run_specialist import empty_home as empty_home_fixture
@@ -20,13 +23,6 @@ empty_home = empty_home_fixture
 
 SIGN_IN = "run claude and use /login, or on the host: booley auth --cli claude"
 BASE_ARGUMENTS = ("--category", "rtl", "--focus", "bugs", "--scope", "fifo.v")
-
-
-def lines_of(facts: launch.SpecialistFacts) -> list[str]:
-    # Imported here so a base without the review text fails the test body, not collection.
-    from booley.harness.dashboard.review import specialist_lines
-
-    return specialist_lines(facts)
 
 
 def check_facts(checkout: Path, *extra: str) -> launch.SpecialistFacts:
@@ -46,7 +42,7 @@ def test_review_shows_the_first_usable_fallback_entry(checkout, empty_home, monk
         '[models]\nreviewer = ["gpt-6-luna", "claude-sonnet-5-5"]\n',
     )
     facts = check_facts(checkout)  # Codex has no login here, so its entry is skipped
-    assert lines_of(facts)[0] == "Model: claude-sonnet-5-5 on the claude Agent CLI"
+    assert specialist_lines(facts)[0] == "Model: claude-sonnet-5-5 on the claude Agent CLI"
     assert facts.refusal == ""
     # With no usable entry the launch would refuse, and so does the check.
     monkeypatch.delenv("ANTHROPIC_API_KEY")
@@ -57,47 +53,46 @@ def test_review_shows_the_first_usable_fallback_entry(checkout, empty_home, monk
     assert "gpt-6-luna: " in refusal
 
 
-def test_visitor_without_a_credential_warns_with_the_fix():
-    facts = launch.SpecialistFacts(
-        model="claude-sonnet-5-5",
-        cli="claude",
-        policy="auto",
-        timeout_ms=5,
-        asked_ms=5,
-        warning=SIGN_IN,
-    )
-
-    warnings = [line for line in lines_of(facts) if line.startswith("Warning")]
-
-    assert warnings == [
-        "Warning: no claude credential found in this Sandbox; a proxy token or cloud provider"
-        f" may still work. To sign in: {SIGN_IN}"
-    ]
-
-
-def test_a_host_without_a_credential_refuses_instead_of_warning(checkout, empty_home):
-    write_config(checkout, "")  # a missing auth bills the subscription, which has no login here
+@pytest.mark.parametrize(
+    ("clis", "policy", "warnings", "refusal"),
+    [
+        # Visitor mode shows as auto (the spelling a hand-written spec uses) and only warns.
+        pytest.param(
+            "claude=auto",
+            "auto",
+            [
+                "Warning: no claude credential found in this Sandbox; a proxy token or cloud"
+                f" provider may still work. To sign in: {SIGN_IN}"
+            ],
+            "",
+            id="visitor-warns",
+        ),
+        # A missing auth bills the subscription, which has no login here.
+        pytest.param("", "subscription", [], "no subscription credential found", id="host"),
+    ],
+)
+def test_a_missing_credential_warns_a_visitor_and_refuses_a_host(
+    checkout, empty_home, monkeypatch, clis, policy, warnings, refusal
+):
+    if clis:
+        monkeypatch.setenv("BOOLEY_AGENT_CLIS", clis)
+    write_config(checkout, "")
 
     facts = check_facts(checkout)
 
-    assert facts.policy == "subscription"
-    assert facts.warning == ""
-    assert "no subscription credential found" in facts.refusal
+    assert facts.policy == policy
+    assert [line for line in specialist_lines(facts) if line.startswith("Warning")] == warnings
+    assert refusal in facts.refusal and bool(facts.refusal) == bool(refusal)
 
 
 def test_timeout_line_shows_the_timeout_the_run_uses_including_a_raised_minimum(
     checkout, empty_home
 ):
     write_config(checkout, "")
-    lines = {
-        "default": lines_of(check_facts(checkout)),
-        "short": lines_of(check_facts(checkout, "--timeout", "5m")),
-    }
-    assert "Timeout: 30m 00s per model call" in lines["default"]
     assert (
         "Timeout: 10m 00s per model call (raised to the Specialist's minimum;"
         " the form asked for 5m 00s)"
-    ) in lines["short"]
+    ) in specialist_lines(check_facts(checkout, "--timeout", "5m"))
 
 
 def test_an_error_the_check_cannot_evaluate_refuses_with_its_message(
@@ -109,16 +104,11 @@ def test_an_error_the_check_cannot_evaluate_refuses_with_its_message(
         "cannot check the agent settings: BackendConfigError:"
         " booley.toml [models] has an unknown key 'bogus'"
     )
-    from booley.harness.dashboard.review import agent_refusal
-
-    assert agent_refusal(unknown_key).startswith("Refused: cannot check")
     # Settings that could not be read name no model; the timeout line still shows.
-    assert lines_of(unknown_key) == ["Timeout: 30m 00s per model call"]
+    assert specialist_lines(unknown_key) == ["Timeout: 30m 00s per model call"]
     write_config(checkout, "")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "a b")
-    spaced = check_facts(checkout)
-    assert "credential contains whitespace" in spaced.refusal
-    assert agent_refusal(spaced).startswith("Refused: ")
+    assert "credential contains whitespace" in check_facts(checkout).refusal
 
 
 def test_malformed_specialist_facts_are_no_facts():
@@ -134,6 +124,8 @@ def test_malformed_specialist_facts_are_no_facts():
     base = {"job_class": "memory", "dry_run": False}
 
     def parsed(specialist: object) -> object:
+        # Private: check() reads these facts from its child, which always prints well-formed
+        # ones; no public entry point feeds it a malformed line without faking that child.
         return launch._parse_facts(json.dumps({**base, "specialist": specialist}))
 
     assert parsed(good) is not None

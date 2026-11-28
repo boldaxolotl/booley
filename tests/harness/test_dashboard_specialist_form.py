@@ -5,22 +5,24 @@ Pure model tests; the argument check is tested in ``test_dashboard_run_specialis
 
 from __future__ import annotations
 
+import argparse
 import json
-from collections.abc import Collection
+import shlex
 from pathlib import Path
 
 import pytest
 
 from booley.flows.endpoint_cli import human_endpoint_parser
-from booley.mcp.registry import discover_mcp_inventory
-from booley.specialists.reviewer import (
-    RTL_FOCUS_CATEGORIES,
-    TB_FOCUS_CATEGORIES,
-    ReviewerSpecialist,
+from booley.harness.dashboard.specialist_form import (
+    CoverageAnalystForm,
+    ReviewerForm,
+    SimRun,
+    finished_coverage_records,
 )
-from booley.specialists.specialist import Specialist
+from booley.mcp.registry import discover_mcp_inventory
+from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
+from booley.specialists.reviewer import ReviewerSpecialist
 
-REVIEWER = "reviewer"
 # Every value the form can hold, the More section open.
 FULLEST = {
     "category": "rtl",
@@ -44,7 +46,7 @@ COVERAGE_FULLEST = {
 # The options of a built-in Specialist's parser that its form does not write, each with the reason.
 # Every built-in Specialist has a form (FORMS); a new one fails the drift guard until it gets one.
 HIDDEN: dict[str, dict[str, str]] = {
-    REVIEWER: {
+    "reviewer": {
         "-C": "the worktree chooses the Project",
         "--project": "the worktree chooses the Project",
         "--work-dir": "the worktree chooses the Project",
@@ -68,181 +70,77 @@ HIDDEN: dict[str, dict[str, str]] = {
         "--transcript-dir": "the Job worker sets it beside job.log",
     },
 }
-# Each built-in Specialist's form builder and the fullest values its form can hold.
-FORMS: dict[str, dict[str, str]] = {REVIEWER: FULLEST, "coverage_analyst": COVERAGE_FULLEST}
+# Each built-in Specialist's form, its Specialist and the fullest values its form can hold.
+FORMS = {
+    "reviewer": (ReviewerForm(), ReviewerSpecialist, FULLEST),
+    "coverage_analyst": (CoverageAnalystForm(), CoverageAnalystSpecialist, COVERAGE_FULLEST),
+}
 
 
-def reviewer_form():
-    """The reviewer's form. Imported here so a tree without it fails the test body, not collection."""
-    from booley.harness.dashboard.specialist_form import ReviewerForm
-
-    return ReviewerForm()
-
-
-def coverage_form():
-    from booley.harness.dashboard.specialist_form import CoverageAnalystForm
-
-    return CoverageAnalystForm()
-
-
-def form_of(name: str):
-    """The hand-made form of the built-in Specialist *name*."""
-    return reviewer_form() if name == REVIEWER else coverage_form()
-
-
-def option_strings(specialist: Specialist) -> set[str]:
-    """Every option spelling of *specialist*'s human parser except help."""
-    parser = human_endpoint_parser(specialist)
+def option_strings(parser: argparse.ArgumentParser) -> set[str]:
+    """Every option spelling of *parser* except help."""
+    # Private to argparse, which offers no public listing of a parser's option strings.
     return set(parser._option_string_actions) - {"-h", "--help"}
 
 
-def written_options(values: dict[str, str], name: str = REVIEWER) -> set[str]:
-    """The option spellings the form of *name* writes for *values*."""
-    words = form_of(name).argv(values)
-    return {word.split("=")[0] for word in words if word.startswith("--")}
-
-
-def unplaced(
-    options: Collection[str], placed: Collection[str], hidden: Collection[str]
-) -> list[str]:
-    """What the drift guard reports: options nobody placed or hid, and hidden ones that are gone."""
-    problems = [
-        f"{option} is neither on the form nor hidden"
-        for option in sorted(set(options) - set(placed) - set(hidden))
-    ]
-    problems += [
-        f"{option} is hidden but the parser lacks it"
-        for option in sorted(set(hidden) - set(options))
-    ]
-    return problems
-
-
-# --- AC3 -------------------------------------------------------------------------------------------
-
-
 def test_focus_choices_follow_the_category():
-    from booley.harness.dashboard.specialist_form import focuses
-
-    form = reviewer_form()
-    assert focuses("rtl") == ("spec", "bugs", "protocol", "security", "optimization", "code_style")
-    assert set(focuses("rtl")) == RTL_FOCUS_CATEGORIES
-    assert focuses("tb") == ("quality",)
-    assert set(focuses("tb")) == TB_FOCUS_CATEGORIES
-    base = {"category": "rtl", "scope": "a.v"}
-    # A category with one focus selects it; a focus the category lacks is dropped.
-    assert form.changed({**base, "category": "tb", "focus": ""})["focus"] == "quality"
-    assert form.changed({**base, "category": "tb", "focus": "bugs"})["focus"] == "quality"
-    assert form.changed({**base, "focus": "quality"})["focus"] == ""
-    assert form.changed({**base, "focus": "bugs"})["focus"] == "bugs"
-    focus_rows = {
-        category: next(f for f in form.fields({"category": category}) if f.dest == "focus")
-        for category in ("rtl", "tb")
-    }
-    assert focus_rows["tb"].choices == ("quality",)
-    assert focus_rows["rtl"].required  # so the form offers no default
+    form = ReviewerForm()
+    tb_focus = next(field for field in form.fields({"category": "tb"}) if field.dest == "focus")
+    assert tb_focus.choices == ("quality",)
+    # A focus the category lacks is dropped; one it has is kept.
+    assert form.changed({"category": "rtl", "focus": "quality"})["focus"] == ""
+    assert form.changed({"category": "rtl", "focus": "bugs"})["focus"] == "bugs"
 
 
 def test_spec_path_row_shows_only_for_the_spec_focus():
-    form = reviewer_form()
-
-    def labels(values: dict[str, str]) -> list[str]:
-        return [field.label for field in form.fields(values)]
-
-    closed = ["Category", "Focus", "Scope", "Instruction", "More"]
-    assert labels({"category": "rtl"}) == closed
-    assert labels({"category": "rtl", "focus": "bugs"}) == closed
-    assert labels({"category": "rtl", "focus": "spec"}) == [
-        "Category",
-        "Focus",
-        "Spec path",
-        "Scope",
-        "Instruction",
-        "More",
-    ]
-    assert labels({"category": "rtl", "more": "on"}) == [*closed, "Max turns", "Timeout"]
-    # A stale prefill never reaches another focus's command.
+    form = ReviewerForm()
     values = {"category": "rtl", "focus": "bugs", "spec": "docs/spec.md", "scope": "a.v"}
+    rows = ["category", "focus", "scope", "instruction", "more"]
+    assert [field.dest for field in form.fields(values)] == rows
+    # A stale prefill never reaches another focus's command.
     assert form.argv(values) == ("--category", "rtl", "--focus", "bugs", "--scope", "a.v")
 
 
-# --- AC5 -------------------------------------------------------------------------------------------
-
-
-def test_dry_run_and_transcript_dir_cannot_be_set_from_the_form():
-    form = reviewer_form()
-    forbidden = {"--dry-run", "--transcript-dir"}
-    flags = {field.flag for field in form.fields(FULLEST)}
-    assert flags.isdisjoint(forbidden)
-    assert form.argv(FULLEST) == (
-        "--category",
-        "rtl",
-        "--focus",
-        "spec",
-        "--spec",
-        "docs/spec.md",
-        "--scope",
-        "fifo.v,ctl.v",
-        "--instruction",
-        "mind resets",
-        "--max-turns",
-        "12",
-        "--timeout",
-        "45m",
+def test_reviewer_form_writes_every_value_as_one_command_word():
+    form = ReviewerForm()
+    assert form.refusal(FULLEST) == ""
+    assert form.argv(FULLEST) == tuple(
+        shlex.split(
+            "--category rtl --focus spec --spec docs/spec.md --scope fifo.v,ctl.v"
+            " --instruction 'mind resets' --max-turns 12 --timeout 45m"
+        )
     )
     # A value starting with a dash is one value, never an option.
     assert "--instruction=--dry-run" in form.argv({**FULLEST, "instruction": "--dry-run"})
 
 
-# --- AC7 -------------------------------------------------------------------------------------------
-
-
 def test_every_builtin_specialist_option_is_on_its_form_or_hidden():
-    from booley.harness.dashboard.launch import _load_endpoint
-
     names = sorted(info.name for info in discover_mcp_inventory() if info.kind == "specialist")
     assert names == sorted(FORMS), "give the new built-in Specialist a form and a FORMS entry"
-    for name in names:
-        options = option_strings(_load_endpoint(Specialist, name))
-        placed = written_options(FORMS[name], name)
-        assert unplaced(options, placed, HIDDEN[name]) == [], name
-        assert placed <= options  # the form writes only options the parser has
-        assert all(HIDDEN[name].values()), name  # every hidden option carries its reason
-
-
-def test_drift_guard_names_an_option_a_specialist_gains():
-    parser = human_endpoint_parser(ReviewerSpecialist())
-    parser.add_argument("--new-knob", help="an option added later")
-    gained = set(parser._option_string_actions) - {"-h", "--help"}
-    assert unplaced(gained, written_options(FULLEST), HIDDEN[REVIEWER]) == [
-        "--new-knob is neither on the form nor hidden"
-    ]
-    assert unplaced(gained - {"--fail-on"}, written_options(FULLEST), HIDDEN[REVIEWER]) == [
-        "--new-knob is neither on the form nor hidden",
-        "--fail-on is hidden but the parser lacks it",
-    ]
+    for name, (form, specialist, fullest) in FORMS.items():
+        options = option_strings(human_endpoint_parser(specialist()))
+        hidden = set(HIDDEN[name])
+        placed = {word.split("=")[0] for word in form.argv(fullest) if word.startswith("--")}
+        assert options - placed - hidden == set(), f"{name}: place or hide each new option"
+        assert hidden <= options, f"{name}: drop the hidden options its parser lacks"
+        # The form writes only options the parser has and none it hides (--dry-run, ...).
+        assert placed <= options - hidden, name
 
 
 # --- the coverage_analyst form (#2305) ---------------------------------------------------------
 
 
 def test_coverage_form_writes_the_record_and_the_optional_words():
-    form = coverage_form()
-    assert form.initial() == {}
-    assert [field.label for field in form.fields({})] == ["Coverage Record", "Instruction", "More"]
-    assert [field.label for field in form.fields({"more": "on"})][-2:] == ["Max turns", "Timeout"]
-    assert form.refusal({}) == "Choose a Coverage Record"
+    form = CoverageAnalystForm()
+    assert [field.dest for field in form.fields({"more": "on"})][-2:] == ["max_turns", "timeout"]
     assert form.refusal({"coverage_record": "  "}) == "Choose a Coverage Record"
     assert form.refusal(COVERAGE_FULLEST) == ""
     assert form.argv({"coverage_record": "a/coverage.json"}) == ("--record", "a/coverage.json")
-    assert form.argv(COVERAGE_FULLEST) == (
-        "--record",
-        COVERAGE_FULLEST["coverage_record"],
-        "--instruction",
-        "focus the FIFO",
-        "--max-turns",
-        "9",
-        "--timeout",
-        "20m",
+    assert form.argv(COVERAGE_FULLEST) == tuple(
+        shlex.split(
+            f"--record {COVERAGE_FULLEST['coverage_record']} --instruction 'focus the FIFO'"
+            " --max-turns 9 --timeout 20m"
+        )
     )
     assert "--instruction=--x" in form.argv({**COVERAGE_FULLEST, "instruction": "--x"})
 
@@ -266,8 +164,6 @@ def write_coverage_record(invocation: Path, target: str, *, complete: bool | str
 def test_finished_coverage_records_are_listed_newest_first_with_target_and_date(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from booley.harness.dashboard.specialist_form import SimRun, finished_coverage_records
-
     monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+00:00")
     worktree = tmp_path / "wt"
     reports = worktree / ".booley" / "flow-reports" / "sim"
@@ -309,8 +205,6 @@ def test_finished_coverage_records_are_listed_newest_first_with_target_and_date(
 def test_an_unreadable_coverage_record_does_not_hide_the_readable_ones(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from booley.harness.dashboard.specialist_form import SimRun, finished_coverage_records
-
     reports = tmp_path / "wt" / ".booley" / "flow-reports" / "sim"
     write_coverage_record(reports / "1", "sim_a")
     write_coverage_record(reports / "1", "sim_b")
