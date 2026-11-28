@@ -10,10 +10,10 @@ from typing import Any, ClassVar
 import pytest
 
 from booley.harness import booley as cli
-from booley.harness.endpoint_help import _parse_help, _parser_copy, _ParserSyntaxError
 from booley.mcp.base import McpTool
 from booley.mcp.registry import McpToolInfo
 from booley.runtime.booley_dir import reset_cache
+from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
@@ -26,11 +26,8 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
     for name in ("BOOLEY_DIR", "RTL_PROJECT_ROOT", "BOOLEY_CONTAINER"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # a Sandbox case writes no proxy
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(cli, "_invoke_endpoint", lambda *_a, **_k: pytest.fail("execution"))
-    monkeypatch.setattr(
-        cli.runtime_context, "ensure_proxy_env", lambda: pytest.fail("proxy restoration")
-    )
     return tmp_path
 
 
@@ -81,15 +78,29 @@ class Custom(McpTool):
 
 
 def register_custom(monkeypatch: pytest.MonkeyPatch, endpoint_type: type[McpTool]) -> None:
+    # Discovery loads Project-local Flows only from files; these classes close over each
+    # test's own call log, so the test hands its class to dispatch directly.
     info = McpToolInfo(name="custom", path="custom.py", description="Custom", kind="flow")
     monkeypatch.setattr(cli, "_discover_project_mcp_tools", lambda _root: [info])
     monkeypatch.setattr(cli, "_load_mcp_tool_class", lambda _info: endpoint_type)
 
 
+class Strict(Custom):
+    """An unseen string default that fails conversion: the inert help probe must not convert it."""
+
+    def _add_args(self, parser):
+        super()._add_args(parser)
+        parser.add_argument("--value", type=self.reject, default="sandbox-only")
+
+    @staticmethod
+    def reject(value: str) -> str:
+        raise argparse.ArgumentTypeError(value)
+
+
 def test_literal_help_after_separator_cannot_bypass_host_guard(
     project: Path, monkeypatch: pytest.MonkeyPatch, cli_exit
 ) -> None:
-    register_custom(monkeypatch, Custom)
+    register_custom(monkeypatch, Strict)
     # Argparse and the dispatcher each consume one leading separator.
     # The final separator belongs to the custom parser's literal payload.
     captured = cli_exit(["booley", "flow", "custom", "--", "--", "--", "--help"], code=2)
@@ -97,19 +108,17 @@ def test_literal_help_after_separator_cannot_bypass_host_guard(
     assert "runs inside the Booley Sandbox" in captured.err
 
 
-def assert_number_error(captured):
+@pytest.mark.parametrize("nested", [False, True])
+def test_parser_error_is_reported_once(
+    project: Path, monkeypatch: pytest.MonkeyPatch, cli_exit, nested: bool
+) -> None:
+    register_custom(monkeypatch, Nested if nested else Custom)
+    route = ["nested"] if nested else []
+    captured = cli_exit(["booley", "flow", "custom", *route, "--number", "bad", "--help"], code=2)
     assert captured.out == ""
     assert captured.err.count("usage:") == 1
     assert "invalid int value" in captured.err
     assert "runs inside" not in captured.err
-
-
-def test_parser_error_is_reported_once(
-    project: Path, monkeypatch: pytest.MonkeyPatch, cli_exit
-) -> None:
-    register_custom(monkeypatch, Custom)
-    captured = cli_exit(["booley", "flow", "custom", "--number", "bad", "--help"], code=2)
-    assert_number_error(captured)
 
 
 @pytest.mark.parametrize("exit_code", [0, 2, 7])
@@ -192,6 +201,8 @@ def test_help_named_option_is_not_a_help_action(
         def _parser(self):
             if self._cli_parser is None:
                 self._cli_parser = argparse.ArgumentParser(add_help=False)
+                # Dropping argparse's own -h means building the parser here; no public
+                # endpoint hook re-adds the shared options to it.
                 self._add_common_args()
                 self._add_args(self._cli_parser)
             return self._cli_parser
@@ -219,14 +230,11 @@ def hinted_endpoint(endpoint_type, calls, *, nested):
     class Hinted(endpoint_type):
         def _add_args(self, parser):
             super()._add_args(parser)
-            if nested:
-                commands = next(
-                    action
-                    for action in parser._actions
-                    if isinstance(action, argparse._SubParsersAction)
-                )
-                parser = commands.choices["nested"]
-            parser.add_argument("--hint", action=Hint, nargs=0)
+            (self.nested_parser if nested else parser).add_argument("--hint", action=Hint, nargs=0)
+
+        def _run(self):
+            calls.append("run")
+            return EndpointOutcome(exit_code=0)
 
     return Hinted
 
@@ -236,29 +244,11 @@ def test_help_looking_data_is_parsed_once_in_sandbox(
 ) -> None:
     calls = []
 
-    Hinted = hinted_endpoint(Custom, calls, nested=False)
-
-    def invoke(endpoint, argv, args, **_kwargs):
-        endpoint.parse_args(argv)
-        return 0
-
-    register_custom(monkeypatch, Hinted)
+    register_custom(monkeypatch, hinted_endpoint(Custom, calls, nested=False))
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", lambda: False)
-    monkeypatch.setattr(cli, "_invoke_endpoint", invoke)
     monkeypatch.setattr("sys.argv", ["booley", "flow", "custom", "--hint"])
     assert cli.main() == 0
-    assert calls == ["hint"]
-
-
-def test_inert_probe_skips_conversion_of_unseen_string_defaults() -> None:
-    def reject(value: str) -> str:
-        raise argparse.ArgumentTypeError(value)
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--value", type=reject, default="sandbox-only")
-    assert _parse_help(_parser_copy(parser, inert=True), [])[0] is None
-    assert isinstance(_parse_help(_parser_copy(parser, inert=False), [])[0], _ParserSyntaxError)
+    assert calls == ["hint", "run"]
 
 
 def test_missing_project_error_precedes_host_venue_error(
@@ -279,8 +269,8 @@ def test_missing_project_error_precedes_host_venue_error(
 class Nested(Custom):
     def _add_args(self, parser):
         commands = parser.add_subparsers(dest="operation")
-        nested = commands.add_parser("nested", aliases=["n"])
-        nested.add_argument("--number", type=int)
+        self.nested_parser = commands.add_parser("nested", aliases=["n"])
+        self.nested_parser.add_argument("--number", type=int)
 
 
 @pytest.mark.parametrize("name", ["nested", "n"])
@@ -294,24 +284,12 @@ def test_nested_help_uses_the_dispatched_parser(
     assert captured.err == ""
 
 
-def test_nested_syntax_error_is_reported_once(
-    project: Path, monkeypatch: pytest.MonkeyPatch, cli_exit
-) -> None:
-    register_custom(monkeypatch, Nested)
-    captured = cli_exit(
-        ["booley", "flow", "custom", "nested", "--number", "bad", "--help"], code=2
-    )
-    assert_number_error(captured)
-
-
 def test_nested_custom_action_runs_once_before_help(
     project: Path, monkeypatch: pytest.MonkeyPatch, cli_exit
 ) -> None:
     calls = []
 
-    Hinted = hinted_endpoint(Nested, calls, nested=True)
-
-    register_custom(monkeypatch, Hinted)
+    register_custom(monkeypatch, hinted_endpoint(Nested, calls, nested=True))
     captured = cli_exit(["booley", "flow", "custom", "nested", "--hint", "--help"], code=0)
     assert captured.err == ""
     assert calls == ["hint"]
@@ -357,6 +335,8 @@ def feature_endpoint(feature, nested):
                 parser.add_argument("--expand", action=Expand, nargs=0)
             else:
                 parser.conflict_handler = "resolve"
+                # argparse checks conflicts on the options group, which copied the old handler;
+                # it has no public setter for it.
                 parser._optionals.conflict_handler = "resolve"
                 parser.add_argument("--replace-help", action=ReplaceHelp, nargs=0)
 
