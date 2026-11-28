@@ -123,10 +123,10 @@ class WindowsJobFake:
         return subprocess.CompletedProcess(command, self.taskkill_returncode)
 
     def _OpenProcess(self, _access: int, _inherit: bool, pid: int) -> int:  # noqa: N802
-        if pid in self.gone:
-            self.error = _ERROR_INVALID_PARAMETER
-            return 0
-        return 0 if self.fail == "open" else _PROCESS_HANDLE_BASE + pid
+        if pid not in self.gone and self.fail != "open":
+            return _PROCESS_HANDLE_BASE + pid
+        self.error = _ERROR_INVALID_PARAMETER if pid in self.gone else _ERROR_ACCESS_DENIED
+        return 0
 
     def _CloseHandle(self, handle: int) -> bool:  # noqa: N802
         self.events.append(f"close {handle}")

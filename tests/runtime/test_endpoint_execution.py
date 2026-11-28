@@ -270,6 +270,7 @@ def test_unarmed_job_oom_kill_names_the_kill_and_no_retry() -> None:
 def test_requeued_job_that_passes_keeps_todays_text() -> None:
     def survived_kill() -> EndpointOutcome:
         note_job_oom_kill()  # a command was killed, yet the Job succeeded
+        assert not job_stopped_after_oom()  # attempt 2 is never armed: later commands run
         return _final_success()
 
     for second in (_final_success, survived_kill):
@@ -398,8 +399,8 @@ def _run_command_job(
     def command(code: str) -> Callable[[], EndpointOutcome]:
         def attempt() -> EndpointOutcome:
             runs.append(code)
-            # private (_execute_local): the only command runner that notes a Job's OOM kill;
-            # a Flow's public run needs a full Target.
+            # private (_execute_local): the generic Flow command runner, which notes a Job's OOM
+            # kill; a Flow's public run needs a full Target.
             result = flow._execute_local([sys.executable, "-c", code])
             return EndpointOutcome(
                 exit_code=EXIT_ERROR if result.returncode else EXIT_SUCCESS, report_text="verdict"

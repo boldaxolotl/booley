@@ -237,7 +237,7 @@ class TestJobOomRankingLifecycle:
             return real_observe(job_class)
 
         with jobs.ranking(token):
-            monkeypatch.setattr(jobs.store, "observe", flaky)
+            monkeypatch.setattr(jobs.store, "observe", flaky)  # fails one pass after admission
             wait_for(lambda: not failures, failure="no pass hit the failure")
             jobs.proc.values[tool] = 0
             wait_for(lambda: jobs.proc.values[tool] == 1000, failure="the pass was not retried")
@@ -252,7 +252,7 @@ class TestJobOomRankingLifecycle:
             raise OSError("unreadable slots directory")
 
         if obstacle == "unreadable-slots":
-            monkeypatch.setattr(jobs.store, "observe", unreadable)
+            monkeypatch.setattr(jobs.store, "observe", unreadable)  # only after admission
         elif obstacle == "lowest-level":
             jobs.proc.values[101] = oom_priority.LOWEST_COORDINATOR_ADJ
         with jobs.ranking(token):

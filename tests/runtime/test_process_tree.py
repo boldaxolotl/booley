@@ -7,7 +7,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from collections.abc import Iterator
 
 import pytest
@@ -28,7 +27,7 @@ from booley.runtime import process_tree
 )
 def test_proc_stat_parent_pid(stat: str, ppid: int | None) -> None:
     # private (_parse_ppid): descendant_pids reads only the live /proc, whose kernel-written stat
-    # lines cannot be made malformed or given a planted comm.
+    # lines are never malformed; the paren-in-comm row shares the table.
     assert process_tree._parse_ppid(stat) == ppid
 
 
@@ -48,7 +47,6 @@ def _child_with_grandchild(*, own_session: bool) -> Iterator[tuple[int, int]]:
     try:
         assert proc.stdout is not None
         grandchild = int(proc.stdout.readline().strip())
-        time.sleep(0.2)
         yield proc.pid, grandchild
     finally:
         if grandchild is not None:
