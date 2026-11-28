@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -456,47 +457,70 @@ def test_repin_demo_without_push_writes_nothing_remote(
     assert all(call[:3] == ["buildx", "imagetools", "inspect"] for call in demo.docker.calls)
 
 
+def _unchanged(remote: Path) -> None:
+    pass
+
+
+def _existing_branch(remote: Path) -> None:
+    # At the base commit, where a plain push would fast-forward it.
+    git(remote, "branch", _BRANCH)
+
+
+def _symlink_devcontainer(remote: Path) -> None:
+    (remote / _DEVCONTAINER).rename(remote / "elsewhere.json")
+    (remote / _DEVCONTAINER).symlink_to("../elsewhere.json")
+    commit_files(remote, {})
+
+
+def _rewrite_line_endings(remote: Path) -> None:
+    # The demo's own attribute makes ``git add`` rewrite every CRLF line. It is added
+    # alone, so the committed devcontainer keeps CRLF.
+    (remote / ".gitattributes").write_bytes(b"*.json text eol=lf\n")
+    git(remote, "add", "--", ".gitattributes")
+    git(remote, "commit", "-q", "-m", "attributes")
+
+
 @_TOOLS_BY_NAME
 @pytest.mark.parametrize(
-    ("setup", "step"),
+    ("setup", "change", "step"),
     [
-        pytest.param({"release": False}, "check the GitHub Release", id="missing-release"),
-        pytest.param({"image_tag": False}, "resolve the Sandbox Image", id="missing-image-tag"),
-        pytest.param({"image": _PINNED}, "rewrite the image", id="already-pinned"),
-        pytest.param({"image": "ghcr.io/other/image:1"}, "rewrite the image", id="foreign-image"),
         pytest.param(
-            {"image": _TAG_PIN.replace("/", "\\/")}, "rewrite the image", id="escaped-image"
+            {"release": False}, _unchanged, "check the GitHub Release", id="missing-release"
         ),
-        pytest.param({}, "commit", id="rewritten-line-endings"),
-        pytest.param({"guard_code": 1}, "scan the commit", id="demo-guard"),
         pytest.param(
-            {"term": "booley-sandbox-riscv"}, "scan the pull request text", id="booley-guard"
+            {"image_tag": False}, _unchanged, "resolve the Sandbox Image", id="missing-image-tag"
         ),
-        pytest.param({}, "clone the demo", id="existing-branch"),
-        pytest.param({}, "rewrite the image", id="symlinked-devcontainer"),
+        pytest.param({"image": _PINNED}, _unchanged, "rewrite the image", id="already-pinned"),
+        pytest.param(
+            {"image": "ghcr.io/other/image:1"}, _unchanged, "rewrite the image", id="foreign-image"
+        ),
+        pytest.param(
+            {"image": _TAG_PIN.replace("/", "\\/")},
+            _unchanged,
+            "rewrite the image",
+            id="escaped-image",
+        ),
+        pytest.param({}, _rewrite_line_endings, "commit", id="rewritten-line-endings"),
+        pytest.param({"guard_code": 1}, _unchanged, "scan the commit", id="demo-guard"),
+        pytest.param(
+            {"term": "booley-sandbox-riscv"},
+            _unchanged,
+            "scan the pull request text",
+            id="booley-guard",
+        ),
+        pytest.param({}, _existing_branch, "clone the demo", id="existing-branch"),
+        pytest.param({}, _symlink_devcontainer, "rewrite the image", id="symlinked-devcontainer"),
     ],
 )
 def test_repin_demo_failure_writes_nothing_remote(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    request: pytest.FixtureRequest,
     setup: dict[str, Any],
+    change: Callable[[Path], None],
     step: str,
 ) -> None:
     demo = _demo(tmp_path, monkeypatch, **setup)
-    if request.node.callspec.id == "existing-branch":
-        # At the base commit, where a plain push would fast-forward it.
-        git(demo.remote, "branch", _BRANCH)
-    if request.node.callspec.id == "symlinked-devcontainer":
-        (demo.remote / _DEVCONTAINER).rename(demo.remote / "elsewhere.json")
-        (demo.remote / _DEVCONTAINER).symlink_to("../elsewhere.json")
-        commit_files(demo.remote, {})
-    if request.node.callspec.id == "rewritten-line-endings":
-        # The demo's own attribute makes ``git add`` rewrite every CRLF line. It is added
-        # alone, so the committed devcontainer keeps CRLF.
-        (demo.remote / ".gitattributes").write_bytes(b"*.json text eol=lf\n")
-        git(demo.remote, "add", "--", ".gitattributes")
-        git(demo.remote, "commit", "-q", "-m", "attributes")
+    change(demo.remote)
     before = _refs(demo)
 
     result = _repin(demo, "--push")
