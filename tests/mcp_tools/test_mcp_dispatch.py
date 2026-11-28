@@ -13,9 +13,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from booley.mcp import catalog, endpoint_process, job_lifecycle, job_results, report_encoding
+from booley.mcp import catalog, endpoint_process, job_lifecycle, job_results
+from booley.mcp.report_encoding import ReportEncoder
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
+from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project
 from tests.runtime.test_sandbox_layout import project_alias
 from tests.time_budget import hang_guard_s, scaled
@@ -34,18 +36,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 try:
     from booley.mcp import server as mcp_server
     from booley.mcp.server import (
-        _available_report_endpoints,
         _dispatch_async_job,
         _dispatch_cancel,
         _dispatch_poll,
         _dispatch_report,
-        _format_mcp_tool_result,
-        _format_report_card,
         _job_phase,
         _JobManager,
         _latest_report,
-        _params_to_argv,
-        _validate_work_dir,
     )
 except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
@@ -58,268 +55,6 @@ from booley.runtime import job_slots
 def _call_ctx() -> CallContext:
     """Call context of an argument-free tool call in the current environment."""
     return resolve_call_context({})
-
-
-class TestValidateWorkDir:
-    """Fail-closed gate for the agent-facing work_dir argument: only the
-    session workspace itself or the root of a linked git worktree passes."""
-
-    def test_absent_is_valid(self):
-        assert _validate_work_dir(None) is None
-
-    def test_cwd_spelled_explicitly_is_valid(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        assert _validate_work_dir(str(tmp_path)) is None
-
-    def test_linked_worktree_root_is_valid(self, tmp_path):
-        wt = tmp_path / "wt"
-        wt.mkdir()
-        # A linked worktree marks its root with a .git *file* (gitdir pointer).
-        (wt / ".git").write_text("gitdir: /repo/.git/worktrees/wt\n", encoding="utf-8")
-        assert _validate_work_dir(str(wt)) is None
-
-    def test_relative_path_resolves_against_cwd(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        wt = tmp_path / "wt"
-        wt.mkdir()
-        (wt / ".git").write_text("gitdir: /repo/.git/worktrees/wt\n", encoding="utf-8")
-        assert _validate_work_dir("wt") is None
-
-    def test_missing_dir_rejected_with_guidance(self, tmp_path):
-        err = _validate_work_dir(str(tmp_path / "nope"))
-        assert err is not None and "does not exist" in err
-        assert "T3 Code" in err and "booley worktree" not in err
-
-    def test_plain_dir_without_git_pointer_rejected(self, tmp_path):
-        plain = tmp_path / "plain"
-        plain.mkdir()
-        err = _validate_work_dir(str(plain))
-        assert err is not None and "linked git worktree" in err
-
-    def test_main_repo_clone_rejected(self, tmp_path):
-        # A full clone has a .git *directory* — not a linked worktree, and not
-        # the session workspace, so it is refused.
-        clone = tmp_path / "clone"
-        (clone / ".git").mkdir(parents=True)
-        err = _validate_work_dir(str(clone))
-        assert err is not None and "linked git worktree" in err
-
-
-class TestParamsToArgv:
-    def test_simple_string(self):
-        argv = _params_to_argv({"target": "sim"})
-        assert argv == ["--target", "sim"]
-
-    def test_integer(self):
-        argv = _params_to_argv({"count": 42})
-        assert argv == ["--count", "42"]
-
-    def test_bool_true(self):
-        argv = _params_to_argv({"trace": True})
-        assert argv == ["--trace"]
-
-    def test_bool_false_omitted(self):
-        argv = _params_to_argv({"trace": False})
-        assert argv == []
-
-    def test_list(self):
-        argv = _params_to_argv({"tag": ["a", "b"]})
-        assert argv == ["--tag", "a", "--tag", "b"]
-
-    def test_underscore_to_hyphen(self):
-        argv = _params_to_argv({"tb_top": "tb"})
-        assert argv == ["--tb-top", "tb"]
-
-    def test_empty_params(self):
-        assert _params_to_argv({}) == []
-
-
-class TestExitDisposition:
-    def test_invalid_work_dir_is_mcp_error(self, tmp_path):
-        import asyncio
-
-        definition = {"module": "lint", "is_flow": True, "default_timeout": 60}
-
-        result = asyncio.run(
-            mcp_server._dispatch_booley_mcp_tool(
-                "lint", {"work_dir": str(tmp_path / "missing")}, definition, {}, MagicMock()
-            )
-        )
-
-        assert isinstance(result, mcp_server.McpDispatchResult)
-        assert result.is_error is True
-        assert "does not exist" in _text(result)
-
-    def test_invalid_flow_timeout_is_mcp_error(self, monkeypatch):
-        import asyncio
-
-        monkeypatch.setattr(
-            mcp_server,
-            "_mcp_tool_timeout_seconds",
-            MagicMock(side_effect=ValueError("bad timeout")),
-        )
-        definition = {"module": "lint", "is_flow": True, "default_timeout": 60}
-
-        result = asyncio.run(
-            mcp_server._dispatch_booley_mcp_tool("lint", {}, definition, {}, MagicMock())
-        )
-
-        assert isinstance(result, mcp_server.McpDispatchResult)
-        assert result.is_error is True
-        assert "invalid Flow timeout: bad timeout" in _text(result)
-
-    @pytest.mark.parametrize(("exit_code", "is_error"), [(0, False), (1, True), (2, True)])
-    def test_inline_exit_code_sets_mcp_error(self, exit_code, is_error, monkeypatch):
-        import asyncio
-
-        monkeypatch.setattr(
-            mcp_server,
-            "_run_inline_endpoint",
-            AsyncMock(return_value=(exit_code, "done", "", False)),
-        )
-        monkeypatch.setattr(mcp_server, "_try_read_report", lambda: None)
-        definition = {
-            "module": "lint",
-            "is_flow": True,
-            "default_timeout": 60,
-            "schema": {"type": "object", "properties": {"target": {"type": "string"}}},
-        }
-
-        result = asyncio.run(
-            mcp_server._dispatch_booley_mcp_tool(
-                "lint", {"target": "lint_demo"}, definition, {}, MagicMock()
-            )
-        )
-
-        assert isinstance(result, mcp_server.McpDispatchResult) is is_error
-        assert f"EXIT_CODE: {exit_code}" in _text(result)
-
-
-class TestFormatMcpToolResult:
-    def test_success_with_stdout(self):
-        result = _format_mcp_tool_result(0, "all tests passed\n", "")
-        assert "EXIT_CODE: 0" in result
-        assert "all tests passed" in result
-
-    def test_failure_with_stderr(self):
-        result = _format_mcp_tool_result(1, "", "Error: file not found\n")
-        assert "EXIT_CODE: 1" in result
-        assert "Error: file not found" in result
-
-    def test_with_report(self):
-        report = {"status": "pass", "summary": "3/3 tests pass", "errors": []}
-        result = _format_mcp_tool_result(0, "ok", "", report)
-        assert "--- report ---" in result
-        assert "status: pass" in result
-        assert "summary: 3/3 tests pass" in result
-
-    def test_short_stdout_not_truncated(self):
-        short_stdout = "x" * 5_000
-        result = _format_mcp_tool_result(0, short_stdout, "")
-        assert "truncated" not in result
-
-    def test_long_stdout_truncated(self):
-        long_stdout = "x" * 15_000
-        result = _format_mcp_tool_result(0, long_stdout, "")
-        assert "truncated" in result
-
-    def test_empty_outputs(self):
-        result = _format_mcp_tool_result(0, "", "")
-        assert result == "EXIT_CODE: 0"
-
-    def test_requeued_job_result_shows_only_the_final_attempts_output(self):
-        # A Job requeued after an OOM kill prints a marker line between the killed
-        # attempt's output and the final attempt's; the agent reads from the marker on.
-        marker = (
-            "[requeue] requeued after out-of-memory; the output above is from the killed attempt"
-        )
-        stdout = f"attempt 1 verdict\n{marker}\nattempt 2 verdict\n"
-        result = _format_mcp_tool_result(0, stdout, "")
-        assert marker in result
-        assert "attempt 2 verdict" in result
-        assert "attempt 1 verdict" not in result
-        # Contrast: without the marker all of the stdout is shown.
-        plain = _format_mcp_tool_result(0, "attempt 1 verdict\nattempt 2 verdict\n", "")
-        assert "attempt 1 verdict" in plain and "attempt 2 verdict" in plain
-
-    def test_report_text_duplicated_in_stdout_is_deduped(self):
-        # Heavy endpoints print report_text to stdout AND return it in report.json;
-        # when the stdout copy survives truncation, the report copy is skipped.
-        report_text = "RESULT: PASS (3/3 targets)\nsee build/report.html"
-        stdout = f"compiling...\nrunning...\n{report_text}\n"
-        report = {"status": "pass", "summary": "3/3", "report_text": report_text}
-        result = _format_mcp_tool_result(0, stdout, "", report)
-        assert result.count("RESULT: PASS (3/3 targets)") == 1
-        assert "report_text:" not in result
-        # The other report keys still render.
-        assert "--- report ---" in result
-        assert "status: pass" in result
-        assert "summary: 3/3" in result
-
-    def test_report_text_truncated_out_of_stdout_is_kept(self):
-        # If truncation cut the report_text out of the shown stdout, the
-        # containment check must fail so the summary survives in the report
-        # section — exactly when it is needed.
-        report_text = "RESULT: PASS (3/3 targets)"
-        stdout = report_text + "\n" + "x" * 20_000  # tail-cap eats the front
-        report = {"status": "pass", "report_text": report_text}
-        result = _format_mcp_tool_result(0, stdout, "", report)
-        assert "truncated" in result
-        assert f"report_text: {report_text}" in result
-
-    def test_report_text_trailing_newline_still_dedupes(self):
-        # Whitespace-stripped comparison: a trailing newline on either side
-        # must not defeat the containment check.
-        report = {"status": "pass", "report_text": "RESULT: PASS\n"}
-        result = _format_mcp_tool_result(0, "RESULT: PASS", "", report)
-        assert "report_text:" not in result
-        assert "status: pass" in result
-
-    def test_coverage_headline_is_exposed_exactly_once(self):
-        headline = (
-            "sim_custom: simulation PASS · coverage collection COMPLETE · "
-            "evaluation FAIL (branch: observed 1/2 points; displayed 50%; minimum 80%) "
-            "(Simulation Record record-123)"
-        )
-        report = {"status": "fail", "report_text": headline}
-
-        result = _format_mcp_tool_result(1, f"running...\n{headline}\n", "", report)
-
-        assert result.count(headline) == 1
-        assert "report_text:" not in result
-
-
-class TestOutputCapEnvKnobs:
-    """BOOLEY_MCP_MAX_STDOUT_BYTES / BOOLEY_MCP_MAX_STDERR_BYTES overrides."""
-
-    def test_stdout_cap_override_applies(self, monkeypatch):
-        monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", "100")
-        result = _format_mcp_tool_result(0, "x" * 300, "")
-        assert "truncated: at least 200 earlier bytes dropped, showing last 100 bytes" in result
-
-    def test_stderr_cap_override_applies(self, monkeypatch):
-        monkeypatch.setenv("BOOLEY_MCP_MAX_STDERR_BYTES", "100")
-        result = _format_mcp_tool_result(1, "", "z" * 300)
-        # stderr has no truncation banner; only the 100-byte tail is shown.
-        assert result.count("z") == 100
-
-    def test_stream_ring_buffer_derives_from_stdout_cap(self, monkeypatch):
-        monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", "100")
-        monkeypatch.setenv("BOOLEY_MCP_MAX_STDERR_BYTES", "25")
-        assert endpoint_process._stdout_cap_bytes() == 400  # 4x resolved formatter cap
-        assert endpoint_process._stderr_cap_bytes() == 100
-
-    def test_defaults_without_env(self, monkeypatch):
-        monkeypatch.delenv("BOOLEY_MCP_MAX_STDOUT_BYTES", raising=False)
-        monkeypatch.delenv("BOOLEY_MCP_MAX_STDERR_BYTES", raising=False)
-        assert report_encoding._max_stdout_bytes() == 12_000
-        assert report_encoding._max_stderr_bytes() == 4_000
-
-    def test_invalid_and_nonpositive_values_fall_back(self, monkeypatch):
-        monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", "not-a-number")
-        monkeypatch.setenv("BOOLEY_MCP_MAX_STDERR_BYTES", "0")
-        assert report_encoding._max_stdout_bytes() == 12_000
-        assert report_encoding._max_stderr_bytes() == 4_000
 
 
 def _seed_report(tmp_path: Path, endpoint: str, report: dict) -> Path:
@@ -348,154 +83,402 @@ def _report_env(tmp_path: Path, monkeypatch):
     return tmp_path
 
 
-class TestReportFetch:
-    """Out-of-band report retrieval (recover a run after a client timeout)."""
+# PID the fake Job child reports: above Linux PID_MAX_LIMIT, so no live process owns it.
+_FAKE_CHILD_PID = 4_194_305
+_STRUCTURED_LIMIT = 64 * 1024  # the structuredContent budget, in JSON bytes
+_BIG = "x" * (70 * 1024)  # report text past that budget
 
-    def test_latest_report_by_endpoint(self, _report_env):
-        _seed_report(
-            _report_env, "sim", {"flow": "sim", "passed": True, "report_text": "RESULT: PASS"}
-        )
-        report = _latest_report("sim")
-        assert report is not None
-        assert report["flow"] == "sim"
-        assert report["report_text"] == "RESULT: PASS"
+# A project-defined endpoint: not memory-admitted, so a call runs it inline.
+_INLINE_TOOL = {
+    "name": "probe",
+    "module": "probe",
+    "description": "Inline endpoint",
+    "default_timeout": 15,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "target": {"type": "string"},
+            "count": {"type": "integer"},
+            "trace": {"type": "boolean"},
+            "waves": {"type": "boolean"},
+            "tag": {"type": "array", "items": {"type": "string"}},
+            "tb_top": {"type": "string"},
+            "work_dir": {"type": "string"},
+        },
+    },
+}
 
-    def test_latest_report_missing_endpoint_returns_none(self, _report_env):
-        _seed_report(_report_env, "sim", {"flow": "sim"})
-        assert _latest_report("lint") is None
 
-    def test_inline_endpoint_publishes_running_job_record(self, _report_env, monkeypatch):
-        import asyncio
-        import os
+@pytest.mark.parametrize("exit_code", [0, 1, 2])
+def test_inline_call_forwards_arguments_and_exit_status(monkeypatch, tmp_path, exit_code):
+    """Any nonzero exit is an MCP error (#734)."""
+    calls = mcp_runner_fake.install(monkeypatch, (exit_code, "done", "", False))
+    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
+    arguments = {"target": "sim", "count": 42, "trace": True, "waves": False, "tb_top": "tb"}
 
-        async def scenario():
-            started = asyncio.Event()
-            release = asyncio.Event()
+    payload = mcp_runner_fake.call(app, "probe", {**arguments, "tag": ["a", "b"]})
 
-            async def run(_cmd, *, on_first_active, **_kwargs):
-                on_first_active()
-                started.set()
-                await release.wait()
-                return 0, "ok", "", False
+    assert payload.is_error is (exit_code != 0)
+    assert payload.content[0].text == f"EXIT_CODE: {exit_code}\n\n--- stdout ---\ndone"
+    (call,) = calls
+    assert " ".join(call.cmd[3:]) == "--target sim --count 42 --trace --tb-top tb --tag a --tag b"
+    assert call.kwargs["timeout"] == 15
+    assert len(call.kwargs["env"]["BOOLEY_DISPLAY_INVOCATION_ID"]) == 32  # a fresh uuid4 hex
 
-            mcp_runner_fake.install(monkeypatch, run, pid=os.getpid())
-            jobs = _JobManager(_FakeLifetime())
-            task = asyncio.create_task(
-                jobs.run_synchronous("lint", ["lint"], 60, context=_call_ctx())
-            )
-            await started.wait()
-            active = jobrec.list_records(session_jobs_dir())
-            release.set()
-            await task
-            remaining = jobrec.list_records(session_jobs_dir())
-            return active, remaining
 
-        active, remaining = asyncio.run(scenario())
-        assert len(active) == 1
-        assert active[0].endpoint == "lint"
-        assert active[0].status == jobrec.STATUS_RUNNING
-        assert remaining == []
+@pytest.mark.parametrize(
+    ("work_dir", "refusal"),
+    [
+        pytest.param("{root}", None, id="session-workspace"),
+        pytest.param("main/.booley/worktrees/s1", None, id="relative-linked-worktree"),
+        pytest.param("{root}/missing", "does not exist", id="missing"),
+        pytest.param("{root}/main/.booley", "not the root of a linked git worktree", id="plain"),
+        pytest.param("{root}/main", "not the root of a linked git worktree", id="main-clone"),
+    ],
+)
+def test_work_dir_must_be_the_workspace_or_a_linked_worktree_root(
+    monkeypatch, tmp_path, work_dir, refusal
+):
+    """Report fetch refuses the same work_dir a run refuses (#1321)."""
+    isolate_git(tmp_path, monkeypatch)
+    snapshot(main_project(tmp_path))
+    calls = mcp_runner_fake.install(monkeypatch)
+    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
+    arguments = {"work_dir": work_dir.format(root=tmp_path)}
 
-    def test_visible_inline_endpoint_delegates_to_job_manager(self):
-        import asyncio
+    run = mcp_runner_fake.call(app, "probe", arguments)
+    fetch = mcp_runner_fake.call(app, "booley_report", arguments)
 
-        jobs = _JobManager(_FakeLifetime())
-        jobs.run_synchronous = AsyncMock(return_value=(0, "ok", "", False))
-        context = _call_ctx()
+    assert run.is_error is fetch.is_error is (refusal is not None)
+    if refusal is None:
+        assert len(calls) == 1
+    else:
+        assert refusal in run.content[0].text and refusal in fetch.content[0].text
+        assert calls == []
 
-        result = asyncio.run(
-            mcp_server._run_inline_endpoint(
-                "lint", ["lint"], 60, jobs, context=context, publish_activity=True
-            )
-        )
 
-        assert result == (0, "ok", "", False)
-        jobs.run_synchronous.assert_awaited_once_with("lint", ["lint"], 60, context=context)
+def test_flow_timeout_error_is_refused_before_spawn(monkeypatch, tmp_path):
+    """A budget the planner rejects is an MCP error result, not a protocol error (#734)."""
+    calls = mcp_runner_fake.install(monkeypatch)
+    tool = {**_INLINE_TOOL, "default_timeout": "soon"}  # the planner raises ValueError
+    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[tool])
 
-    def test_administrative_inline_endpoint_runs_the_subprocess_under_the_given_invocation_id(
-        self, monkeypatch
-    ):
-        import asyncio
+    payload = mcp_runner_fake.call(app, "probe", {})
 
-        calls = mcp_runner_fake.install(monkeypatch, (124, "", "timeout", True))
+    assert payload.is_error
+    assert payload.content[0].text.startswith("ERROR: invalid Flow timeout:")
+    assert calls == []
 
-        result = asyncio.run(
-            mcp_server._run_inline_endpoint(
-                "submit_run_report",
-                ["report"],
-                15,
-                _JobManager(_FakeLifetime()),
-                context=_call_ctx(),
-                publish_activity=False,
-                invocation_id="given-id",
-            )
-        )
 
-        assert result == (124, "", "timeout", True)
-        (call,) = calls
-        assert call.kwargs["timeout"] == 15
-        assert call.kwargs["env"]["BOOLEY_DISPLAY_INVOCATION_ID"] == "given-id"
+def test_inline_flow_publishes_a_running_job_record(monkeypatch, tmp_path):
+    started, gate = asyncio.Event(), asyncio.Event()
+    mcp_runner_fake.install(monkeypatch, pid=os.getpid(), started=started, gate=gate)
+    flow = {**_INLINE_TOOL, "is_flow": True}
+    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[flow])
 
-    def test_latest_report_no_reports_dir(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
-        monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path))
-        assert _latest_report("sim") is None
+    async def scenario():
+        task = asyncio.create_task(app.call_tool("probe", {}))
+        await asyncio.wait_for(started.wait(), hang_guard_s())
+        active = jobrec.list_records(session_jobs_dir())
+        gate.set()
+        await task
+        return active, jobrec.list_records(session_jobs_dir())
 
-    def test_available_report_endpoints(self, _report_env):
-        _seed_report(_report_env, "sim", {"flow": "sim"})
-        _seed_report(_report_env, "lint", {"flow": "lint"})
-        assert _available_report_endpoints() == ["lint", "sim"]
+    active, remaining = asyncio.run(scenario())
+    assert [(rec.endpoint, rec.status) for rec in active] == [("probe", jobrec.STATUS_RUNNING)]
+    assert remaining == []
 
-    def test_format_report_card_with_body(self):
-        card = _format_report_card(
+
+_SIM_CARD = "```text\nflow: sim\ntarget: lite\npassed: False\n```\n--- report ---\nRESULT: FAIL"
+_SIM_REPORT = {"flow": "sim", "target": "lite", "passed": False, "report_text": "RESULT: FAIL"}
+
+
+@pytest.mark.parametrize(
+    ("seeded", "arguments", "card"),
+    [
+        pytest.param(True, {"endpoint": "sim"}, _SIM_CARD, id="endpoint"),
+        pytest.param(True, {"endpoint": "   "}, _SIM_CARD, id="blank-endpoint-is-latest"),
+        pytest.param(
+            True,
+            {"endpoint": "fpga"},
+            "No completed run report found for endpoint 'fpga'. Reports on disk: lint, sim.",
+            id="other-endpoint",
+        ),
+        pytest.param(
+            False,
+            {},
+            "No completed run report found. No endpoint reports have been written in this run yet.",
+            id="no-reports",
+        ),
+    ],
+)
+def test_report_tool_fetches_the_latest_report(monkeypatch, tmp_path, seeded, arguments, card):
+    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+    if seeded:
+        lint = _seed_report(tmp_path / "runtime", "lint", {"flow": "lint"})
+        os.utime(lint / "lint" / "1" / "report.json", (0, 0))  # older than the sim report
+        _seed_report(tmp_path / "runtime", "sim", _SIM_REPORT)
+
+    payload = mcp_runner_fake.call(app, "booley_report", arguments)
+
+    assert payload.content[0].text == card
+    found = card == _SIM_CARD
+    assert payload.structured_content == (
+        {"reports": [_SIM_REPORT], "passed": False} if found else None
+    )
+
+
+def test_report_tool_is_hidden_outside_the_allowlist(monkeypatch):
+    monkeypatch.delenv("BOOLEY_MCP_DEVELOPER_AGENT", raising=False)
+    monkeypatch.setenv("BOOLEY_MCP_TOOLS", "sim")
+    assert catalog.report_visible(catalog.Exposure.from_mapping(os.environ)) is False
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "exit_code", "fresh"),
+    [
+        pytest.param("sim", {"target": "x"}, 0, True, id="fresh-report-attaches"),
+        pytest.param("sim", {"target": "x"}, 0, False, id="stale-report-stays-text-only"),
+        pytest.param("reviewer", {}, 1, True, id="specialist-exit-1"),
+        pytest.param("reviewer", {}, 2, False, id="specialist-exit-2"),
+    ],
+)
+def test_job_result_attaches_only_its_own_report(
+    monkeypatch, tmp_path, tool, arguments, exit_code, fresh
+):
+    """A report predating the Job must not vouch for it; a nonzero exit is an MCP error (#734)."""
+
+    async def child(cmd, *, env, **_kwargs):
+        stamp = {"run_id": env["BOOLEY_RUN_ID"]} if fresh else {"timestamp": _utc_stamp(-3600)}
+        _seed_report(tmp_path / "runtime", tool, {"flow": tool, "passed": True, **stamp})
+        return (exit_code, "CHILD OUT", "", False)
+
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
+    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+
+    payload = mcp_runner_fake.call(app, tool, arguments)
+
+    assert payload.is_error is (exit_code != 0)
+    assert payload.content[0].text.startswith(f"EXIT_CODE: {exit_code}")
+    assert "CHILD OUT" in payload.content[0].text
+    structured = payload.structured_content
+    assert (structured is not None and structured["passed"]) is fresh
+
+
+def test_requeued_job_result_shows_only_the_final_attempts_output():
+    # A Job requeued after an OOM kill prints a marker line between the killed
+    # attempt's output and the final attempt's; the agent reads from the marker on.
+    marker = "[requeue] requeued after out-of-memory; the output above is from the killed attempt"
+
+    result = ReportEncoder().text_result(
+        0, f"attempt 1 verdict\n{marker}\nattempt 2 verdict\n", ""
+    )
+
+    assert result == f"EXIT_CODE: 0\n\n--- stdout ---\n{marker}\nattempt 2 verdict\n"
+
+
+_COVERAGE_HEADLINE = (
+    "sim_custom: simulation PASS · coverage collection COMPLETE · "
+    "evaluation FAIL (branch: observed 1/2 points; displayed 50%; minimum 80%) "
+    "(Simulation Record record-123)"
+)
+
+
+@pytest.mark.parametrize(
+    ("stdout", "report_text", "repeated"),
+    [
+        pytest.param("RESULT: PASS", "RESULT: PASS\n", False, id="trailing-newline"),
+        pytest.param("RESULT: PASS\n" + "x" * 20_000, "RESULT: PASS", True, id="truncated-out"),
+        pytest.param(f"running...\n{_COVERAGE_HEADLINE}\n", _COVERAGE_HEADLINE, False, id="#747"),
+    ],
+)
+def test_report_text_is_shown_exactly_once(stdout, report_text, repeated):
+    result = ReportEncoder().text_result(1, stdout, "", {"report_text": report_text})
+
+    assert result.count(report_text.strip()) == 1
+    assert ("report_text:" in result) is repeated
+
+
+def test_stderr_cap_override_keeps_the_tail(monkeypatch):
+    monkeypatch.setenv("BOOLEY_MCP_MAX_STDERR_BYTES", "100")
+
+    result = ReportEncoder().text_result(1, "", "y" * 200 + "z" * 100)
+
+    assert result == "EXIT_CODE: 1\n\n--- stderr ---\n" + "z" * 100
+
+
+_VERDICT = {"flow": "sim", "target": "default", "passed": False, "exit_code": 1}
+_LOG = {"log": "a/run.log"}
+
+
+@pytest.mark.parametrize(
+    ("fields", "rescued"),
+    [
+        pytest.param({}, {}, id="no-artifacts"),
+        pytest.param({"artifacts": _LOG}, {"artifacts": _LOG}, id="top-level"),
+        pytest.param({"detail": {"artifacts": _LOG}}, {"artifacts": _LOG}, id="detail"),
+        pytest.param(
             {
-                "flow": "sim",
-                "target": "lite",
-                "passed": False,
-                "report_text": "RESULT: FAIL (0/1 targets)",
+                "detail": {
+                    "targets": ["lite"],
+                    "per_clock": {"clk": {"mhz": 250.0}},
+                    "lite": {"artifacts": _LOG},
+                }
             },
-            "sim",
-        )
-        assert "flow: sim" in card
-        assert "target: lite" in card
-        assert "--- report ---" in card
-        assert "RESULT: FAIL" in card
+            {"artifacts": {"lite": _LOG}},
+            id="per-target-detail",
+        ),
+        pytest.param(
+            {"implementation": {"artifacts": _LOG, "results": "malformed aggregate"}},
+            {"artifacts": _LOG, "implementation": {"artifacts": _LOG}},
+            id="implementation",
+        ),
+        pytest.param({"detail": "not-a-dict", "artifacts": ["log"]}, {}, id="malformed"),
+    ],
+)
+def test_oversized_report_keeps_the_verdict_and_artifact_pointers(fields, rescued):
+    """Truncation hits the big, noisy runs: the pointers are the agent's way to the log."""
+    payload = ReportEncoder().structured_report({**_VERDICT, **fields, "report_text": _BIG})
 
-    def test_format_report_card_not_found_hints_available(self, _report_env):
-        _seed_report(_report_env, "sim", {"flow": "sim"})
-        card = _format_report_card(None, "lint")
-        assert "No completed run report found" in card
-        assert "sim" in card  # hint lists what IS on disk
+    assert payload == {"reports": [], "truncated": True, **_VERDICT, **rescued}
 
-    def test_dispatch_report_reads_endpoint_arg(self, _report_env):
-        _seed_report(_report_env, "sim", {"flow": "sim", "report_text": "RESULT: PASS"})
-        out = _dispatch_report({"endpoint": "sim"})
-        blocks = out[0] if isinstance(out, tuple) else out
-        assert len(blocks) == 1
-        assert "RESULT: PASS" in blocks[0].text
 
-    def test_dispatch_report_refuses_invalid_work_dir(self, _report_env):
-        out = _dispatch_report({"work_dir": 42})
-        assert isinstance(out, mcp_server.McpDispatchResult)
-        assert out.is_error
-        assert "work_dir" in out.value[0].text
+def test_oversized_aggregate_keeps_qor_and_drops_diagnostics():
+    board = {
+        "schema_version": 1,
+        "identity": {"flow": "fpga", "target": "board"},
+        "status": {"grade": "fail", "passed": False, "diagnostic_excerpt": "large log"},
+        "metrics": {"lut_count": 123, "wns_ns": -0.2},
+        "recipe": {"fingerprint": "abc", "snapshot": {"large": "value"}},
+        "comparison": {"baseline": {"metrics": {"lut_count": 100}, "recipe": {"snapshot": {}}}},
+        "artifacts": {"log": "reports/fpga/1/targets/board/run.log"},
+    }
+    implementation = {"schema_version": 1, "targets": ["board"], "results": {"board": board}}
+    report = {"flow": "fpga", "exit_code": 1, "detail": {"implementation": implementation}}
 
-    def test_dispatch_report_blank_endpoint_is_global(self, _report_env):
-        _seed_report(_report_env, "sim", {"flow": "sim"})
-        # Blank string is treated as "no filter" (most recent across all endpoints).
-        out = _dispatch_report({"endpoint": "   "})
-        blocks = out[0] if isinstance(out, tuple) else out
-        assert "flow: sim" in blocks[0].text
+    payload = ReportEncoder().structured_report({**report, "report_text": _BIG})
 
-    def test_report_mcp_tool_visible_developer_agent(self, monkeypatch):
-        monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-        monkeypatch.delenv("BOOLEY_MCP_TOOLS", raising=False)
-        assert catalog.report_visible(catalog.Exposure.from_mapping(os.environ)) is True
+    result = payload["implementation"]["results"]["board"]
+    assert result["metrics"] == {"lut_count": 123, "wns_ns": -0.2}
+    assert "diagnostic_excerpt" not in result["status"]
+    assert "snapshot" not in result["recipe"]
+    assert "recipe" not in result["comparison"]["baseline"]
+    assert payload["artifacts"] == {"board": {"log": "reports/fpga/1/targets/board/run.log"}}
 
-    def test_report_mcp_tool_def_hidden_when_not_visible(self, monkeypatch):
-        monkeypatch.delenv("BOOLEY_MCP_DEVELOPER_AGENT", raising=False)
-        monkeypatch.setenv("BOOLEY_MCP_TOOLS", "sim")  # explicit allowlist
-        assert catalog.report_visible(catalog.Exposure.from_mapping(os.environ)) is False
+
+def test_implementation_budget_truncates_targets_deterministically():
+    results = {
+        f"target_{index:03d}": {
+            "identity": {"flow": "synth", "target": f"target_{index:03d}"},
+            "status": {"grade": "pass", "passed": True},
+            "metrics": {"area_kge": float(index)},
+            "conditions": {"diagnostic": "y" * 2_000},
+            "artifacts": {"report": f"reports/synth/1/targets/{index}.json"},
+        }
+        for index in range(100)
+    }
+    implementation = {"schema_version": 1, "targets": list(results), "results": results}
+
+    payload = ReportEncoder().structured_report({"detail": {"implementation": implementation}})
+
+    kept = payload["implementation"]["results"]
+    assert len(json.dumps(payload).encode("utf-8")) <= _STRUCTURED_LIMIT
+    assert kept["target_000"]["metrics"] == {"area_kge": 0.0}
+    assert payload["implementation"]["omitted_targets"][-1] == "target_099"
+
+
+def test_single_oversized_target_retains_scalar_qor():
+    per_clock = {f"clock_{index}": {"wns_ns": -0.1, "detail": "x" * 2_000} for index in range(100)}
+    asic = {
+        "identity": {"flow": "synth", "target": "asic"},
+        "status": {"grade": "pass", "passed": True},
+        "metrics": {"area_kge": 12.5, "wns_ns": 0.2},
+        "comparison": {"baseline": {"metrics": {"area_kge": 10.0, "per_clock": per_clock}}},
+        "artifacts": {"report": "reports/synth/1/targets/asic.json"},
+    }
+    implementation = {"schema_version": 1, "targets": ["asic"], "results": {"asic": asic}}
+
+    payload = ReportEncoder().structured_report({"detail": {"implementation": implementation}})
+
+    assert len(json.dumps(payload).encode("utf-8")) <= _STRUCTURED_LIMIT
+    result = payload["implementation"]["results"]["asic"]
+    assert result["metrics"] == {"area_kge": 12.5, "wns_ns": 0.2}
+    assert result["comparison"]["baseline"]["metrics"] == {"area_kge": 10.0}
+    assert payload["artifacts"]["asic"]["report"].endswith("asic.json")
+
+
+def test_direct_target_drops_per_clock_before_minimizing():
+    per_clock = {f"clock-{index}": {"detail": "x" * 2_000} for index in range(100)}
+    implementation = {
+        "schema_version": 1,
+        "identity": {"flow": "synth", "target": "asic"},
+        "status": {"grade": "pass", "passed": True},
+        "metrics": {"area_kge": 12.5, "per_clock": per_clock},
+        "conditions": {"diagnostic": "x" * (70 * 1_024)},
+        "comparison": {"baseline": {"metrics": {"per_clock": per_clock}}},
+    }
+
+    payload = ReportEncoder().structured_report({"implementation": implementation})
+
+    compact = payload["implementation"]
+    assert compact["metrics"] == {"area_kge": 12.5}
+    assert compact["omitted_fields"] == [
+        "metrics.per_clock",
+        "comparison.baseline.metrics.per_clock",
+    ]
+    assert len(json.dumps(payload).encode("utf-8")) <= _STRUCTURED_LIMIT
+
+
+def test_minimum_target_projection_bounds_every_nested_shape():
+    long_key = "k" * 250
+    long_value = "v" * 2_000
+    metrics = {f"metric-{index}": index for index in range(70)}
+    implementation = {
+        "schema_version": 1,
+        "identity": {
+            long_key: long_value,
+            "none": None,
+            "flag": True,
+            "count": 3,
+            "ratio": 1.5,
+            "nested": {"not": "a scalar"},
+        },
+        "status": "malformed",
+        "recipe": {},
+        "cache": {},
+        "metrics": {**metrics, "ignored": [], "per_clock": {"clk": {"wns_ns": 0.1}}},
+        "conditions": {"diagnostic": "x" * (70 * 1_024)},  # over budget after compaction
+        "artifacts": {"report": {"path": long_value, "size": 10}, "scalar": "artifact.json"},
+        "comparison": {
+            "requested_ref": "main",
+            "basis_valid": False,
+            "basis_errors": [long_value] * 12,
+            "deltas": {"area": {"current": 12.5, "baseline": 10.0}},
+            "baseline": {
+                "status": {"grade": "pass"},
+                "cache": {"cached": True},
+                "artifacts": {"log": {"path": "baseline.log"}},
+                "metrics": {"area_kge": 10.0},
+            },
+        },
+    }
+
+    payload = ReportEncoder().structured_report({"implementation": implementation})
+
+    minimum = payload["implementation"]
+    assert minimum["identity"]["k" * 200] == "v" * 1_000
+    assert "nested" not in minimum["identity"]
+    assert len(minimum["metrics"]) == 64
+    assert minimum["status"] == {}
+    assert minimum["conditions"] == {"diagnostic": "x" * 1_000}
+    assert minimum["artifacts"]["scalar"] == "artifact.json"
+    comparison = minimum["comparison"]
+    assert len(comparison["basis_errors"]) == 10
+    assert comparison["deltas"] == {"area": {"current": 12.5, "baseline": 10.0}}
+    assert comparison["baseline"]["artifacts"] == {"log": {"path": "baseline.log"}}
+    assert comparison["baseline"]["metrics"] == {"area_kge": 10.0}
+    assert minimum["omitted_fields"] == ["metrics.per_clock"]
 
 
 def _oversized_warning_summary(total_warnings: int = 40) -> dict[str, object]:
@@ -512,465 +495,63 @@ def _oversized_warning_summary(total_warnings: int = 40) -> dict[str, object]:
     }
 
 
-class TestStructuredContent:
-    """structuredContent attachment via the SDK's (blocks, dict) tuple return.
-
-    Additive and best-effort: the text card the agent already parses stays
-    byte-identical, the structured dict rides alongside; any failure to
-    build it degrades to text-only, never an error.
-    """
-
-    def test_dispatch_report_returns_tuple_with_structured(self, _report_env):
-        _seed_report(_report_env, "sim", {"flow": "sim", "passed": True, "exit_code": 0})
-        out = _dispatch_report({"endpoint": "sim"})
-        assert isinstance(out, tuple)
-        blocks, structured = out
-        assert structured["passed"] is True
-        assert structured["reports"][0]["flow"] == "sim"
-        # Text card is byte-identical to the plain (pre-structured) rendering.
-        assert blocks[0].text == _format_report_card(_latest_report("sim"), "sim")
-
-    def test_dispatch_report_without_report_stays_text_only(self, _report_env):
-        out = _dispatch_report({"endpoint": "lint"})  # nothing seeded for lint
-        assert isinstance(out, list)
-        assert "No completed run report found" in out[0].text
-
-    def test_oversized_report_reduced_to_scalar_verdict(self):
-        big = {
-            "flow": "sim",
-            "target": "default",
-            "passed": False,
-            "exit_code": 1,
-            "report_text": "x" * (70 * 1024),  # past the 64KB attach cap
-        }
-        payload = mcp_server._structured_from_report(big)
-        assert payload == {
-            "reports": [],
-            "truncated": True,
-            "flow": "sim",
-            "target": "default",
-            "exit_code": 1,
-            "passed": False,
-        }
-
-    def test_oversized_report_keeps_the_artifact_pointers(self):
-        """Truncation must not strip the paths.
-
-        It fires on exactly the big, noisy runs where the agent most needs to
-        open the log; keeping the verdict and dropping the pointers leaves it
-        with a bare FAIL and nowhere to go. The block is a few hundred bytes.
-        """
-        big = {
-            "flow": "sim",
-            "target": "default",
-            "passed": False,
-            "exit_code": 1,
-            "artifacts": {"log": "build/run.log"},
-            "report_text": "x" * (70 * 1024),
-        }
-        payload = mcp_server._structured_from_report(big)
-        assert payload["truncated"] is True
-        assert payload["reports"] == []
-        assert payload["artifacts"] == {"log": "build/run.log"}
-
-    def test_oversized_report_finds_artifacts_nested_in_detail(self):
-        """The flat report the MCP layer usually reads carries the block under
-        ``detail`` (that is where ``base.write_report`` puts a endpoint's detail)."""
-        big = {
-            "flow": "lint",
-            "exit_code": 1,
-            "detail": {"artifacts": {"report": "reports/lint/1/lint_report.json"}},
-            "report_text": "x" * (70 * 1024),
-        }
-        payload = mcp_server._structured_from_report(big)
-        assert payload["artifacts"] == {"report": "reports/lint/1/lint_report.json"}
-
-    def test_oversized_report_finds_artifacts_nested_one_level_in_detail(self):
-        """A multi-target endpoint keys its detail by target and hangs the block
-        off each entry (asic_synthesize's aggregate shape). Without the
-        one-level scan the rescue found nothing for exactly the endpoints whose
-        reports grow big enough to be truncated."""
-        big = {
-            "flow": "synth",
-            "exit_code": 1,
-            "detail": {
-                "targets": ["lite", "heavy"],
-                "lite": {"passed": True, "artifacts": {"log": "a/run.log"}},
-                "heavy": {"passed": False, "artifacts": {"log": "b/run.log"}},
-            },
-            "report_text": "x" * (70 * 1024),
-        }
-        payload = mcp_server._structured_from_report(big)
-        assert payload["artifacts"] == {
-            "lite": {"log": "a/run.log"},
-            "heavy": {"log": "b/run.log"},
-        }
-
-    def test_oversized_implementation_report_keeps_qor_and_nested_artifacts(self):
-        big = {
-            "flow": "fpga",
-            "exit_code": 1,
-            "detail": {
-                "implementation": {
-                    "schema_version": 1,
-                    "targets": ["board"],
-                    "grade": "fail",
-                    "passed": False,
-                    "results": {
-                        "board": {
-                            "schema_version": 1,
-                            "identity": {"flow": "fpga", "target": "board"},
-                            "status": {"grade": "fail", "passed": False},
-                            "metrics": {"lut_count": 123, "wns_ns": -0.2},
-                            "artifacts": {"log": "reports/fpga/1/targets/board/run.log"},
-                        }
-                    },
-                }
-            },
-            "report_text": "x" * (70 * 1024),
-        }
-
-        payload = mcp_server._structured_from_report(big)
-
-        assert payload["implementation"]["results"]["board"]["metrics"] == {
-            "lut_count": 123,
-            "wns_ns": -0.2,
-        }
-        assert payload["artifacts"] == {"board": {"log": "reports/fpga/1/targets/board/run.log"}}
-
-    def test_implementation_budget_truncates_targets_deterministically(self):
-        results = {
-            f"target_{index:03d}": {
-                "identity": {"flow": "synth", "target": f"target_{index:03d}"},
-                "status": {"grade": "pass", "passed": True},
-                "metrics": {"area_kge": float(index)},
-                "conditions": {"diagnostic": "y" * 2_000},
-                "artifacts": {"report": f"reports/synth/1/targets/{index}.json"},
-            }
-            for index in range(100)
-        }
-        big = {
-            "flow": "synth",
-            "exit_code": 0,
-            "detail": {
-                "implementation": {
-                    "schema_version": 1,
-                    "targets": list(results),
-                    "grade": "pass",
-                    "passed": True,
-                    "results": results,
-                }
-            },
-        }
-
-        payload = mcp_server._structured_from_report(big)
-
-        encoded = json.dumps(payload).encode("utf-8")
-        kept = payload["implementation"]["results"]
-        assert len(encoded) <= report_encoding._MAX_STRUCTURED_REPORT_BYTES
-        assert "target_000" in kept
-        assert payload["implementation"]["omitted_targets"][-1] == "target_099"
-        assert kept["target_000"]["metrics"] == {"area_kge": 0.0}
-
-    def test_single_oversized_target_retains_scalar_qor(self):
-        per_clock = {
-            f"clock_{index}": {"wns_ns": -0.1, "detail": "x" * 2_000} for index in range(100)
-        }
-        big = {
-            "detail": {
-                "implementation": {
-                    "schema_version": 1,
-                    "targets": ["asic"],
-                    "grade": "pass",
-                    "passed": True,
-                    "results": {
-                        "asic": {
-                            "identity": {"flow": "synth", "target": "asic"},
-                            "status": {"grade": "pass", "passed": True},
-                            "metrics": {"area_kge": 12.5, "wns_ns": 0.2},
-                            "comparison": {
-                                "baseline": {"metrics": {"area_kge": 10.0, "per_clock": per_clock}}
-                            },
-                            "artifacts": {"report": "reports/synth/1/targets/asic.json"},
-                        }
-                    },
+def test_warning_reduction_keeps_counts_conditions_and_log_pointer():
+    warning_summary = _oversized_warning_summary()
+    implementation = {
+        "schema_version": 1,
+        "identity": {"flow": "synth", "target": "asic"},
+        "status": {"grade": "fail", "passed": False},
+        "metrics": {"area_kge": 12.5},
+        "conditions": {
+            "has_critical": True,
+            "comb_loops": 16,
+            "multi_driven": 24,
+            "warning_summary": warning_summary,
+        },
+        "comparison": {
+            "baseline": {
+                "conditions": {
+                    "has_critical": False,
+                    "warning_summary": {**warning_summary, "total_warnings": 2},
                 }
             }
-        }
+        },
+        "artifacts": {"log": "reports/synth/1/targets/asic/run.log"},
+    }
 
-        payload = mcp_server._structured_from_report(big)
+    payload = ReportEncoder().structured_report(
+        {"flow": "synth", "implementation": implementation}
+    )
 
-        assert (
-            len(json.dumps(payload).encode("utf-8"))
-            <= report_encoding._MAX_STRUCTURED_REPORT_BYTES
-        )
-        result = payload["implementation"]["results"]["asic"]
-        assert result["metrics"] == {"area_kge": 12.5, "wns_ns": 0.2}
-        assert result["comparison"]["baseline"]["metrics"] == {"area_kge": 10.0}
-        assert payload["artifacts"]["asic"]["report"].endswith("asic.json")
+    result = payload["implementation"]
+    assert result["conditions"]["comb_loops"] == 16
+    assert result["conditions"]["multi_driven"] == 24
+    assert result["conditions"]["warning_summary"]["total_warnings"] == 40
+    assert "representatives" not in result["conditions"]["warning_summary"]
+    baseline = result["comparison"]["baseline"]
+    assert baseline["conditions"]["warning_summary"]["total_warnings"] == 2
+    assert result["artifacts"]["log"].endswith("run.log")
+    assert len(json.dumps(payload).encode("utf-8")) <= _STRUCTURED_LIMIT
 
-    def test_artifact_omission_metadata_is_itself_bounded(self):
-        artifacts = {
-            f"artifact-{index:04d}-{'x' * 100}": {"log": "run.log"} for index in range(2_000)
-        }
-        big = {"artifacts": artifacts, "report_text": "x" * (70 * 1_024)}
 
-        payload = mcp_server._structured_from_report(big)
+def test_artifact_omission_metadata_is_itself_bounded():
+    artifacts = {f"artifact-{index:04d}-{'x' * 100}": {"log": "run.log"} for index in range(2_000)}
 
-        assert (
-            len(json.dumps(payload).encode("utf-8"))
-            <= report_encoding._MAX_STRUCTURED_REPORT_BYTES
-        )
-        omitted = payload["omitted_artifact_entries"]
-        assert omitted["count"] > 0
-        assert len(omitted["sample"]) <= 10
+    payload = ReportEncoder().structured_report({"artifacts": artifacts, "report_text": _BIG})
 
-    def test_report_artifacts_ignores_nested_entries_without_a_block(self):
-        """``detail`` holds plenty of non-artifact dicts (per_clock, evidence,
-        complexity); none of them may leak into the rescue payload."""
-        report = {
-            "detail": {
-                "per_clock": {"clk": {"fmax_mhz": 250.0}},
-                "lite": {"artifacts": {"log": "a/run.log"}},
-            }
-        }
-        assert report_encoding._report_artifacts(report) == {"lite": {"log": "a/run.log"}}
+    assert len(json.dumps(payload).encode("utf-8")) <= _STRUCTURED_LIMIT
+    omitted = payload["omitted_artifact_entries"]
+    assert omitted["count"] > 0
+    assert len(omitted["sample"]) <= 10
 
-    def test_direct_implementation_artifacts_are_recovered(self):
-        report = {
-            "implementation": {
-                "artifacts": {"report": "reports/synth.json"},
-                "results": "malformed aggregate",
-            }
-        }
 
-        assert report_encoding._report_artifacts(report) == {"report": "reports/synth.json"}
+def test_final_budget_guard_keeps_only_the_verdict():
+    # A field the fallback always copies (flow) stays over budget after every reduction.
+    report = {"flow": "f" * (70 * 1_024), "passed": False, "artifacts": {"log": "run.log"}}
 
-    def test_compaction_removes_unbounded_target_diagnostics(self):
-        implementation = {
-            "schema_version": 1,
-            "identity": {"flow": "synth", "target": "asic"},
-            "status": {"grade": "pass", "passed": True, "diagnostic_excerpt": "large log"},
-            "metrics": {"area_kge": 12.5},
-            "recipe": {"fingerprint": "abc", "snapshot": {"large": "value"}},
-            "comparison": {
-                "baseline": {
-                    "metrics": {"area_kge": 10.0},
-                    "recipe": {"snapshot": {"large": "baseline"}},
-                }
-            },
-        }
+    payload = ReportEncoder().structured_report(report)
 
-        compact = report_encoding._compact_implementation(implementation)
-
-        assert "diagnostic_excerpt" not in compact["status"]
-        assert "snapshot" not in compact["recipe"]
-        assert "recipe" not in compact["comparison"]["baseline"]
-        assert compact["metrics"] == {"area_kge": 12.5}
-
-    def test_minimum_target_projection_bounds_every_nested_shape(self):
-        long_key = "k" * 250
-        long_value = "v" * 2_000
-        value = {
-            "schema_version": 1,
-            "identity": {
-                long_key: long_value,
-                "none": None,
-                "flag": True,
-                "count": 3,
-                "ratio": 1.5,
-                "nested": {"not": "a scalar"},
-            },
-            "status": "malformed",
-            "recipe": {},
-            "cache": {},
-            "metrics": {**{f"metric-{index}": index for index in range(70)}, "ignored": []},
-            "artifacts": {"report": {"path": long_value, "size": 10}, "scalar": "artifact.json"},
-            "comparison": {
-                "requested_ref": "main",
-                "basis_valid": False,
-                "basis_errors": [long_value] * 12,
-                "deltas": {"area": {"current": 12.5, "baseline": 10.0}},
-                "baseline": {
-                    "status": {"grade": "pass"},
-                    "cache": {"cached": True},
-                    "artifacts": {"log": {"path": "baseline.log"}},
-                    "metrics": {"area_kge": 10.0},
-                },
-            },
-            "omitted_fields": ["metrics.per_clock"],
-        }
-
-        minimum = report_encoding._minimum_target_implementation(value)
-
-        bounded_key = "k" * 200
-        assert minimum["identity"][bounded_key] == "v" * 1_000
-        assert len(minimum["metrics"]) == 64
-        assert minimum["status"] == {}
-        assert minimum["artifacts"]["scalar"] == "artifact.json"
-        assert len(minimum["comparison"]["basis_errors"]) == 10
-        assert minimum["comparison"]["baseline"]["metrics"] == {"area_kge": 10.0}
-        assert minimum["omitted_fields"] == ["metrics.per_clock"]
-
-    def test_direct_target_budget_drops_per_clock_before_minimizing(self):
-        per_clock = {f"clock-{index}": {"detail": "x" * 2_000} for index in range(100)}
-        implementation = {
-            "schema_version": 1,
-            "identity": {"flow": "synth", "target": "asic"},
-            "status": {"grade": "pass", "passed": True},
-            "metrics": {"area_kge": 12.5, "per_clock": per_clock},
-            "conditions": {"diagnostic": "x" * (70 * 1_024)},
-            "comparison": {"baseline": {"metrics": {"per_clock": per_clock}}},
-        }
-        payload = {"reports": [], "truncated": True}
-
-        report_encoding._fit_implementation_payload(payload, implementation)
-
-        compact = payload["implementation"]
-        assert compact["metrics"] == {"area_kge": 12.5}
-        assert compact["omitted_fields"] == [
-            "metrics.per_clock",
-            "comparison.baseline.metrics.per_clock",
-        ]
-        assert len(json.dumps(payload).encode("utf-8")) <= (
-            report_encoding._MAX_STRUCTURED_REPORT_BYTES
-        )
-
-    def test_warning_reduction_keeps_counts_conditions_and_log_pointer(self):
-        warning_summary = _oversized_warning_summary()
-        implementation = {
-            "schema_version": 1,
-            "identity": {"flow": "synth", "target": "asic"},
-            "status": {"grade": "fail", "passed": False},
-            "metrics": {"area_kge": 12.5},
-            "conditions": {
-                "has_critical": True,
-                "comb_loops": 16,
-                "multi_driven": 24,
-                "warning_summary": warning_summary,
-            },
-            "comparison": {
-                "baseline": {
-                    "conditions": {
-                        "has_critical": False,
-                        "warning_summary": {**warning_summary, "total_warnings": 2},
-                    }
-                }
-            },
-            "artifacts": {"log": "reports/synth/1/targets/asic/run.log"},
-        }
-        payload = {"reports": [], "truncated": True}
-
-        report_encoding._fit_implementation_payload(payload, implementation)
-
-        result = payload["implementation"]
-        assert result["conditions"]["comb_loops"] == 16
-        assert result["conditions"]["multi_driven"] == 24
-        assert result["conditions"]["warning_summary"]["total_warnings"] == 40
-        assert "representatives" not in result["conditions"]["warning_summary"]
-        baseline = result["comparison"]["baseline"]
-        assert baseline["conditions"]["warning_summary"]["total_warnings"] == 2
-        assert result["artifacts"]["log"].endswith("run.log")
-        assert len(json.dumps(payload).encode("utf-8")) <= (
-            report_encoding._MAX_STRUCTURED_REPORT_BYTES
-        )
-
-    def test_final_budget_guard_has_a_constant_size_last_resort(self):
-        payload = {
-            "reports": [],
-            "truncated": True,
-            "passed": False,
-            "artifacts": {"huge": {"path": "a" * (70 * 1_024)}},
-            "implementation": {"diagnostic": "b" * (70 * 1_024)},
-            "unexpected": "c" * (70 * 1_024),
-        }
-
-        report_encoding._enforce_structured_budget(payload)
-
-        assert payload == {"reports": [], "truncated": True, "passed": False}
-
-    def test_oversized_report_without_artifacts_omits_the_key(self):
-        big = {"flow": "sim", "exit_code": 1, "report_text": "x" * (70 * 1024)}
-        payload = mcp_server._structured_from_report(big)
-        assert "artifacts" not in payload
-
-    def test_report_artifacts_survives_a_malformed_report(self):
-        """Runs on an already-oversized payload — an exception here would cost
-        the agent the text card too."""
-        assert report_encoding._report_artifacts({"detail": "not-a-dict"}) == {}
-        assert report_encoding._report_artifacts({"artifacts": ["not", "a", "dict"]}) == {}
-        assert report_encoding._report_artifacts({}) == {}
-
-    def test_unserializable_report_degrades_to_text_only(self):
-        content = [mcp_server.TextContent(type="text", text="CARD")]
-        out = mcp_server._with_structured_report(content, {"flow": object()})
-        assert out is content  # untouched list — never raises, never a tuple
-
-    def test_none_and_empty_reports_attach_nothing(self):
-        assert mcp_server._structured_from_report(None) is None
-        assert mcp_server._structured_from_report({}) is None
-
-    def test_job_result_attaches_run_id_fresh_report(self, _report_env, monkeypatch):
-        # The fake child stamps its report with BOOLEY_RUN_ID like a real
-        # endpoint run — identity freshness, no time-window race in the test.
-        async def _run(cmd, *, env, **_kwargs):
-            _seed_report(
-                _report_env, "sim", {"flow": "sim", "passed": True, "run_id": env["BOOLEY_RUN_ID"]}
-            )
-            return (0, "SIM OK", "", False)
-
-        mcp_runner_fake.install(monkeypatch, _run, pid=4242)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", hang_guard_s)
-
-        async def scenario():
-            jobs = _JobManager(_FakeLifetime())
-            return await _dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())
-
-        import asyncio
-
-        out = asyncio.run(scenario())
-        assert isinstance(out, tuple)
-        assert out[1]["passed"] is True
-        assert out[1]["reports"][0]["run_id"]
-        # Same text card as before structured attachment existed.
-        assert "EXIT_CODE: 0" in _text(out)
-        assert "SIM OK" in _text(out)
-
-    def test_job_result_with_stale_report_stays_text_only(self, _report_env, monkeypatch):
-        # A report predating the job (no run_id, old timestamp) is not fresh:
-        # the structured verdict must vouch for THIS run, so nothing attaches.
-        _seed_report(
-            _report_env, "sim", {"flow": "sim", "passed": True, "timestamp": _utc_stamp(-3600)}
-        )
-
-        mcp_runner_fake.install(monkeypatch, (0, "SIM OK", "", False), pid=4242)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", hang_guard_s)
-
-        async def scenario():
-            jobs = _JobManager(_FakeLifetime())
-            return await _dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())
-
-        import asyncio
-
-        out = asyncio.run(scenario())
-        assert isinstance(out, list)
-
-    @pytest.mark.parametrize("exit_code", [1, 2])
-    def test_specialist_job_nonzero_exit_is_mcp_error(self, exit_code, _report_env, monkeypatch):
-        answer = (exit_code, "specialist failed", "", False)
-        mcp_runner_fake.install(monkeypatch, answer, pid=4242)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", hang_guard_s)
-
-        async def scenario():
-            jobs = _JobManager(_FakeLifetime())
-            return await _dispatch_async_job("reviewer", ["c"], 60, jobs, context=_call_ctx())
-
-        import asyncio
-
-        result = asyncio.run(scenario())
-        assert isinstance(result, mcp_server.McpDispatchResult)
-        assert result.is_error is True
-        assert f"EXIT_CODE: {exit_code}" in _text(result)
+    assert payload == {"reports": [], "truncated": True, "passed": False}
 
 
 class _FakeLifetime:
