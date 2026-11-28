@@ -46,6 +46,7 @@ from booley.flows.sim.build_session import (
 )
 from booley.flows.sim.config import (
     DEFAULT_SIM_BUILD_TIMEOUT_MS,
+    resolve_cycle_sentinels,
     resolve_pre_sim_build_access,
     resolve_pre_sim_commands,
 )
@@ -68,6 +69,7 @@ from booley.flows.sim.execution.contract import (
     pre_sim_failure_message,
 )
 from booley.flows.sim.execution.engine import (
+    cycle_observation,
     history_test_names,
     launch_environment,
     prepare_simulation_work,
@@ -508,7 +510,8 @@ class VerilatorCoverageExecution:
                     attempt_token=transport.attempt_token,
                     source_bytes=self._source_bytes,
                 )
-            result = _simulation_run_result(executed, request.test.name)
+            sentinels = tuple(resolve_cycle_sentinels(self._handle.project_root))
+            result = _simulation_run_result(executed, request.test.name, sentinels)
             result = replace(result, output=self._project_paths.project_text(result.output))
             commands.judge(result.verdict == "pass")
         return replace(result, pre_sim=pre_sim)
@@ -871,7 +874,9 @@ def _image_identity(root: Path, paths: tuple[Path, ...]) -> tuple[tuple[str, int
         raise SimulationBuildSlotError(f"cannot verify coverage image: {exc}") from exc
 
 
-def _simulation_run_result(attempt: AdapterAttemptOutcome, test_name: str) -> SimulationRunResult:
+def _simulation_run_result(
+    attempt: AdapterAttemptOutcome, test_name: str, cycle_sentinels: tuple[str, ...]
+) -> SimulationRunResult:
     process = attempt.process
     output = process.stdout + ("\n" + process.stderr if process.stderr else "")
     cleanup = attempt.error_kind == "cleanup" and attempt.result is not None
@@ -882,6 +887,7 @@ def _simulation_run_result(attempt: AdapterAttemptOutcome, test_name: str) -> Si
     detail = attempt.result.detail or output
     if cleanup:
         detail += f"\nartifact_persistence: {attempt.error or attempt.cleanup_error}"
+    _, cycles = cycle_observation(output, test_name, cycle_sentinels)
     return SimulationRunResult(
         _adapter_verdict(attempt.result, test_name),
         detail,
@@ -889,6 +895,7 @@ def _simulation_run_result(attempt: AdapterAttemptOutcome, test_name: str) -> Si
         termination=test.termination,
         failure_kind=test.failure_kind,
         simulator_returncode=attempt.result.simulator_returncode,
+        cycles=cycles,
         diagnostics=(
             CoverageFinding(
                 "warning",

@@ -985,6 +985,33 @@ def test_batch_timeout_preserves_authoritative_per_test_verdict(
     assert result.verdict == verdict
 
 
+@pytest.mark.parametrize(
+    ("output", "sentinel", "cycles"),
+    [
+        ("[SIM_CYCLES] wrap 42", "", 42),
+        ("[SIM_CYCLES] 7", "", 7),
+        ("[SIM_CYCLES] wrap nope", "", None),
+        ("", "", None),
+        ("CoreMark completed in: wrap 12", "CoreMark completed in:", 12),
+    ],
+    ids=["named", "unnamed", "malformed", "missing", "configured-sentinel"],
+)
+def test_coverage_run_reads_the_cycle_count_as_a_plain_run_does(
+    tmp_path: Path, monkeypatch, output: str, sentinel: str, cycles: int | None
+) -> None:
+    if sentinel:
+        data = tmp_path / ".booley"
+        data.mkdir()
+        config = f'[flows.sim]\ncycle_sentinels = ["{sentinel}"]\n'
+        (data / "booley.toml").write_text(config, encoding="utf-8")
+    execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    assert _build_coverage(execution, target).success
+    stdout = f"[SIM_RESULT] PASSED\n{output}\n"
+    captured["process"] = SubprocessResult(returncode=0, stdout=stdout)
+
+    assert execution.run(_run_request(target, raw_path)).cycles == cycles
+
+
 @pytest.mark.parametrize("process_timeout", [False, True])
 def test_missing_per_test_evidence_is_rejected_without_losing_process_timeout(
     tmp_path: Path, monkeypatch, process_timeout: bool
@@ -994,12 +1021,15 @@ def test_missing_per_test_evidence_is_rejected_without_losing_process_timeout(
     captured["result"] = AdapterResult(
         passed=False, inconclusive=True, sva_errors=0, tests=("wrap",), failure_kind="inconclusive"
     )
-    captured["process"] = SubprocessResult(returncode=1, timed_out=process_timeout)
+    captured["process"] = SubprocessResult(
+        returncode=1, stdout="[SIM_CYCLES] wrap 42\n", timed_out=process_timeout
+    )
 
     result = execution.run(_run_request(target, raw_path))
 
     assert result.verdict == ("timeout" if process_timeout else "inconclusive")
     assert "omits required per-test verdicts" in result.output
+    assert result.cycles is None
 
 
 @pytest.mark.parametrize(

@@ -1775,7 +1775,7 @@ def _test_outcomes(
             if process.returncode < 0
             else _adapter_verdict(adapter)
         )
-        cycle_status, cycles = _cycle_observation(output, name, attempt.cycle_sentinels)
+        cycle_status, cycles = cycle_observation(output, name, attempt.cycle_sentinels)
         results.append(
             _test_outcome(
                 attempt,
@@ -2071,7 +2071,7 @@ def _with_trace_diagnosis(adapter: AdapterResult, clause: str) -> AdapterResult:
     return replace(adapter, detail=adapter.detail + clause, test_results=tests)
 
 
-def _cycle_observation(
+def cycle_observation(
     output: str, name: str, configured_sentinels: tuple[str, ...]
 ) -> tuple[str, int | None]:
     """Classify the Cycle Count records of *output* for test *name*.
