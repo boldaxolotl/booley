@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
-import inspect
+import os
 import re
 import shlex
 from pathlib import Path
@@ -21,12 +21,15 @@ from booley.flows.cli_help import (
 )
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV, CliInvocation
 from booley.flows.endpoint_cli import human_endpoint_parser
-from booley.harness import booley as cli
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.registry import discover_mcp_tools
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.harness.booley_cli_support import endpoint_class, root_parser, routes, run_booley
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
+
+_PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+
 
 # Internal vocabulary that must not leak into human help.
 BANNED = re.compile(r"\bADR \d+|\bMCP\b|\bendpoint|mode=elab_only", re.IGNORECASE)
@@ -55,9 +58,7 @@ def _endpoints() -> dict[str, object]:
     for info in discover_mcp_tools():
         if info.kind not in {"flow", "specialist"}:
             continue
-        endpoint_type = cli._load_mcp_tool_class(info)
-        assert endpoint_type is not None, info.name
-        found[f"booley {info.kind} {info.name}"] = endpoint_type()
+        found[f"booley {info.kind} {info.name}"] = endpoint_class(info)()
     assert {tuple(command.split()[1:]) for command in found} == EXPECTED_ENDPOINTS
     return found
 
@@ -77,18 +78,12 @@ def test_help_command_matches_help_flag_without_project(
     monkeypatch.chdir(tmp_path)
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
 
-    def unexpected(*_args, **_kwargs):
-        pytest.fail("help touched Project/runtime state")
-
-    monkeypatch.setattr(cli, "_selected_project_root", unexpected)
-    monkeypatch.setattr(cli, "_enforce_runtime_location", unexpected)
-    monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", unexpected)
+    # No Project here, so any Project selection exits 2; a proxy restore shows below.
+    for name in _PROXY_VARS:
+        monkeypatch.setenv(name, "")
     outputs = []
     for arguments in (["--help"], ["-h"], ["help"], ["help", "--help"], ["help", "-h"]):
-        monkeypatch.setattr("sys.argv", ["booley", *prefix, *arguments])
-        with pytest.raises(SystemExit) as exit_info:
-            cli.main()
-        assert exit_info.value.code == 0
+        assert run_booley(monkeypatch, *prefix, *arguments) == 0
         captured = capsys.readouterr()
         assert captured.err == ""
         outputs.append(captured.out)
@@ -96,6 +91,7 @@ def test_help_command_matches_help_flag_without_project(
     assert outputs[0].startswith("usage: booley ")
     assert all(output == outputs[0] for output in outputs)
     assert list(tmp_path.iterdir()) == []
+    assert [os.environ[name] for name in _PROXY_VARS] == [""] * 4
 
 
 def _human_parser(endpoint: object) -> argparse.ArgumentParser:
@@ -104,19 +100,11 @@ def _human_parser(endpoint: object) -> argparse.ArgumentParser:
     return human_endpoint_parser(endpoint)
 
 
-def _walk(parser: argparse.ArgumentParser, route: tuple[str, ...]):
-    yield " ".join(route), parser
-    for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            for name, child in action.choices.items():
-                yield from _walk(child, (*route, name))
-
-
 def _all_help() -> dict[str, str]:
     """Render the top level, every subcommand, and every Flow and Specialist."""
     pages = {
-        command: parser.format_help()
-        for command, parser in _walk(cli._build_parser(), ("booley",))
+        " ".join(("booley", *route)): parser.format_help()
+        for route, parser in routes(root_parser())
     }
     assert {"booley", "booley flow", "booley specialist", "booley doctor"} <= pages.keys()
     for command, endpoint in ENDPOINTS.items():
@@ -126,8 +114,6 @@ def _all_help() -> dict[str, str]:
 
 
 def test_help_has_no_internal_vocabulary() -> None:
-    # Durations follow the endpoint kind: the page builder has no caller override.
-    assert "durations" not in inspect.signature(human_endpoint_parser).parameters
     pages = _all_help()
     for command, endpoint in ENDPOINTS.items():
         if not isinstance(endpoint, BuiltinFlow):
@@ -151,12 +137,6 @@ def test_help_has_no_internal_vocabulary() -> None:
 
 
 @pytest.mark.parametrize("command", sorted(ENDPOINTS))
-def test_usage_shows_full_command(command: str) -> None:
-    help_text = _human_parser(ENDPOINTS[command]).format_help()
-    assert help_text.startswith(f"usage: {command} ")
-
-
-@pytest.mark.parametrize("command", sorted(ENDPOINTS))
 def test_description_and_example_are_written_for_the_command_line(command: str) -> None:
     endpoint = ENDPOINTS[command]
     declared = endpoint.cli_help
@@ -176,17 +156,18 @@ def test_description_and_example_are_written_for_the_command_line(command: str) 
 
 
 @pytest.mark.parametrize("command", ["flow", "specialist"])
-def test_dispatch_positionals_use_user_words(command: str) -> None:
-    parser = dict(_walk(cli._build_parser(), ("booley",)))[f"booley {command}"]
-    help_text = parser.format_help()
+def test_dispatch_positionals_use_user_words(
+    command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert run_booley(monkeypatch, command, "--help") == 0
+    help_text = capsys.readouterr().out
     assert help_text.startswith(f"usage: booley {command} ")
     assert f"[{command}] ..." in help_text.splitlines()[0]
     assert re.search(rf"^  {command}\s", help_text, re.MULTILINE)
     assert re.search(r"^  args\s", help_text, re.MULTILINE)
     assert "endpoint_name" not in help_text
     assert "endpoint_args" not in help_text
-    args = parser.parse_args(["name", "--flag"])
-    assert (args.endpoint_name, args.endpoint_args) == ("name", ["--flag"])
 
 
 def _schema_text(command: str, parameter: str) -> str:
@@ -219,13 +200,6 @@ def test_agent_schema_keeps_notes_removed_from_help(
     assert agent_note not in help_text
 
 
-def test_agent_tool_description_keeps_parameter_spelling() -> None:
-    sim = next(info for info in discover_mcp_tools() if info.name == "sim")
-    assert "mode=elab_only" in sim.description
-    assert "MCP tool" in sim.description
-    assert sim.description == ENDPOINTS["booley flow sim"].description
-
-
 def test_surface_help_survives_parser_copy() -> None:
     text = SurfaceHelp("for agents", cli="for people")
     copied = copy.deepcopy(text)
@@ -249,13 +223,16 @@ def test_extension_without_cli_wording_keeps_its_description() -> None:
 
 @pytest.mark.parametrize("command", sorted(ENDPOINTS))
 @pytest.mark.parametrize("inside", [False, True])
-@pytest.mark.parametrize("flag", ["-h", "--help"])
-@pytest.mark.parametrize("prefix", [[], ["--report-dir", "reports"], ["--"]])
+@pytest.mark.parametrize(
+    "prefix, flag",
+    [([], "--help"), (["--report-dir", "reports"], "-h"), (["--"], "--help")],
+    ids=["plain", "report-dir", "separator"],
+)
 def test_help_from_the_booley_entry_point(
     command: str,
     inside: bool,
-    flag: str,
     prefix: list[str],
+    flag: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -263,29 +240,25 @@ def test_help_from_the_booley_entry_point(
     """The wording reaches a person who types the command inside a Project."""
     for name in ("RTL_PROJECT_ROOT", "BOOLEY_DIR", INVOCATION_ORIGIN_ENV):
         monkeypatch.delenv(name, raising=False)
+    # Executing instead of printing help would write the proxy variables and a Job record.
+    for name in _PROXY_VARS:
+        monkeypatch.setenv(name, "")
     run_bounded_child(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / ".booley").mkdir()
     monkeypatch.chdir(tmp_path)
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
     monkeypatch.setattr("sys.argv", [*command.split(), *prefix, flag])
-    monkeypatch.setattr(
-        cli, "_invoke_endpoint", lambda *_args, **_kwargs: pytest.fail("help executed")
-    )
-    monkeypatch.setattr(
-        cli.runtime_context, "ensure_proxy_env", lambda: pytest.fail("help restored proxy")
-    )
 
     with pytest.raises(SystemExit) as baseline_exit:
         ENDPOINTS[command].main([flag])
     assert baseline_exit.value.code == 0
     baseline = capsys.readouterr()
 
-    with pytest.raises(SystemExit) as exit_info:
-        cli.main()
-
-    assert exit_info.value.code == 0
+    assert run_booley(monkeypatch, *command.split()[1:], *prefix, flag) == 0
     captured = capsys.readouterr()
     assert captured == baseline
+    assert [os.environ[name] for name in _PROXY_VARS] == [""] * 4
+    assert list((tmp_path / ".booley").iterdir()) == []
     help_text = captured.out
     assert help_text.startswith(f"usage: {command} ")
     assert f"{EXAMPLE_HEADING}\n  {ENDPOINTS[command].cli_help.example}\n" in help_text

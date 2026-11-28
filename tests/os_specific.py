@@ -236,7 +236,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/harness/test_checkout_flow.py",
     "tests/harness/test_checkout_flow_inputs.py",
     "tests/harness/test_cli_help_wording.py",
-    "tests/harness/test_cli_retired_goals_section.py",
     "tests/harness/test_cli_retired_jobs_keys.py",
     "tests/harness/test_cli_startup_imports.py",
     "tests/harness/test_cli_vocabulary.py",
