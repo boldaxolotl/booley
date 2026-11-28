@@ -57,6 +57,22 @@ class ValidatedResumeManifest:
     def sha256(self) -> str:
         return self.candidate.sha256
 
+    @property
+    def record_directory(self) -> Path:
+        """The record directory a resume continues in place."""
+        return self.path.parent
+
+    @property
+    def origin_invocation(self) -> Path:
+        """The invocation directory whose lock a resume of this record holds."""
+        return _origin_invocation(self.path)
+
+    @property
+    def report_root(self) -> Path:
+        """The report root the origin invocation was numbered under."""
+        # <root>/sim/<N>
+        return self.origin_invocation.parent.parent
+
 
 def validate_resume_manifest(
     manifest_path: Path, *, project_root: Path
