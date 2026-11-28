@@ -11,12 +11,8 @@ from unittest.mock import Mock
 import pytest
 from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _isolate_runtime_files, _issued_runtime_state, _Rec
-from tests.docker_cli_guard import (
-    route_bounded_captures_through_subprocess_run,
-    route_docker_helper_through_subprocess_run,
-)
+from tests.fake_docker_executable import install_fake_docker
 from tests.harness import test_session_runtime as resolution_fixtures
-from tests.harness.session_docker_fake import SandboxDocker, completed, route_docker_commands
 from tests.sandbox_venue_fake import place
 from tests.sharing_error_support import hold_opens
 from tests.subprocess_budget import run_bounded_child
@@ -40,13 +36,6 @@ from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import Attachment
-
-
-@pytest.fixture(autouse=True)
-def _docker_helper_uses_subprocess_run(monkeypatch):
-    """This module fakes the Docker CLI and Git through ``subprocess.run``."""
-    route_docker_helper_through_subprocess_run(monkeypatch)
-    route_bounded_captures_through_subprocess_run(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -90,19 +79,32 @@ def test_host_doctor_rejects_unissued_session_spec(tmp_path) -> None:
 
 
 @pytest.fixture
-def live_sandbox(tmp_path, monkeypatch):
+def docker(tmp_path, monkeypatch):
+    return install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})
+
+
+@pytest.fixture
+def live_sandbox(tmp_path, monkeypatch, docker):
     """A running, issued Sandbox `runtime-1` served by the shared Docker fake."""
     issuance, spec, labels, state = _issued_runtime_state(tmp_path)
     _write_spec(tmp_path, spec)
     # The issuance validator needs a Booley-issued spec; the stub hands back the issuance.
     monkeypatch.setattr(runtime_spec, "validate", lambda *_args: issuance)
-    docker = route_docker_commands(monkeypatch, SandboxDocker())
     labels["booley.role"] = "interactive"  # the inventory lists Sandboxes by this label
     state.update({"Id": "id-runtime-1", "Name": "/runtime-1", "State": {"Running": True}})
-    docker.containers["runtime-1"] = state
     return SimpleNamespace(
         docker=docker, issuance=issuance, spec=spec, labels=labels, state=state, root=tmp_path
     )
+
+
+def _live_issuance(live):
+    """Publish the Sandbox document as it now stands, then inspect the issuance."""
+    state = live.state
+    record = {"Image": state["Image"], "Labels": state["Config"]["Labels"]}
+    live.docker.containers["runtime-1"] = record
+    template = ("{{json", ".}}")  # the whole document, as given: it may lack ``State``
+    live.docker.answer("container", "inspect", "runtime-1", *template, stdout=json.dumps(state))
+    return _issuance(live.root)
 
 
 @pytest.mark.parametrize(
@@ -128,7 +130,7 @@ def live_sandbox(tmp_path, monkeypatch):
 )
 def test_host_doctor_rejects_full_live_runtime_state_drift(live_sandbox, drift, mutate) -> None:
     mutate(live_sandbox.state)
-    failures = _messages(_issuance(live_sandbox.root), "fail")
+    failures = _messages(_live_issuance(live_sandbox), "fail")
     assert "live Sandbox state differs from current host issuance" in failures, drift
 
 
@@ -148,14 +150,14 @@ def test_host_doctor_names_rebuild_repair_for_running_old_vscode(live_sandbox) -
         {"Destination": target, "Source": str(root / ".booley"), "Type": "bind", "RW": True}
         for target in ("/booley", "/work/.booley")
     ]
-    fixes = [item.fix for item in _issuance(root).findings if item.severity == "fail"]
+    fixes = [item.fix for item in _live_issuance(live_sandbox).findings if item.severity == "fail"]
     assert any(
         fix.startswith("for VS Code Sandbox(s) 'runtime-1', on the host run `booley init`, then ")
         and "Dev Containers: Rebuild Container" in fix
         and "stop" not in fix
         for fix in fixes
     )
-    inventory = next(argv for argv in live_sandbox.docker.calls if argv[1:3] == ["ps", "-aq"])
+    inventory = next(argv for argv in live_sandbox.docker.calls if argv[:2] == ["ps", "-aq"])
     assert inventory[-2:] == ["--format", "{{.Names}}"]
 
 
@@ -176,7 +178,7 @@ def test_host_doctor_accepts_vscode_managed_runtime_state(live_sandbox) -> None:
             },
         ]
     )
-    report = _issuance(live_sandbox.root)
+    report = _live_issuance(live_sandbox)
     assert not _messages(report, "fail")
     assert any("state matches" in message for message in _messages(report, "pass"))
 
@@ -198,19 +200,18 @@ def test_in_runtime_doctor_does_not_require_vivado_for_disabled_fpga(
 
 
 @pytest.fixture
-def retained_docker(tmp_path, monkeypatch):
+def retained_docker(docker):
     """Docker lists the Project's own state volume, an orphan volume and keeper images."""
-    docker = route_docker_commands(monkeypatch, SandboxDocker())
 
     def listing(volumes: list[str] | None, images: list[str] | str):
         if volumes is None:
-            docker.script(("volume", "ls"), completed(1, stderr="daemon unavailable"))
+            docker.answer("volume", "ls", code=1, stderr="daemon unavailable")
         else:
-            docker.script(("volume", "ls"), completed(stdout="".join(f"{v}\n" for v in volumes)))
+            docker.answer("volume", "ls", stdout="".join(f"{v}\n" for v in volumes))
         if isinstance(images, str):
-            docker.script(("image", "ls"), completed(1, stderr=images))
+            docker.answer("image", "ls", code=1, stderr=images)
         else:
-            docker.script(("image", "ls"), completed(stdout="".join(f"{i}\n" for i in images)))
+            docker.answer("image", "ls", stdout="".join(f"{i}\n" for i in images))
 
     return listing
 
@@ -331,12 +332,15 @@ _CUSTOM_IMAGE = "openc910-booley-sandbox:latest"
 _OLD_ID = "sha256:" + "a" * 64
 
 
-def test_image_comparison_uses_shared_dispatch(tmp_path, monkeypatch):
+def test_image_comparison_uses_shared_dispatch(tmp_path, monkeypatch, docker):
     dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE, image=_OLD_ID))
-    docker = route_docker_commands(monkeypatch, SandboxDocker(), executable="custom-docker")
-    rec = _configuration(tmp_path, monkeypatch, image="configured", docker_exe="custom-docker")
-    assert docker.calls, "the comparison never reached Docker"
-    assert {argv[0] for argv in docker.calls} == {"custom-docker"}
+    # No bare `docker` can be found: every recorded call went through the named executable.
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    rec = _configuration(tmp_path, monkeypatch, image="configured", docker_exe=str(docker.path))
+    inspected = [
+        ["image", "inspect", i, "--format", "{{json .}}"] for i in (_OLD_ID, "configured")
+    ]
+    assert docker.calls == inspected
     assert not any(level == "warn" for level, _ in rec.events)
 
 
@@ -509,12 +513,11 @@ def test_missing_spec_warns_run_init(tmp_path, monkeypatch):
     assert any("no .devcontainer" in m for _, m in rec.events)
 
 
-def _resolved_issuance(fixture, workspace, monkeypatch):
+def _resolved_issuance(fixture, workspace):
     """Inspect the host issuance the shared Project Sandbox resolution fixture describes."""
     # The fixture's issuance is a bare namespace; the public path also reads its image.
     fixture.issuance.image = fixture.spec["image"]
     _write_spec(workspace, fixture.spec)
-    route_docker_commands(monkeypatch, SandboxDocker())
     return _issuance_for(workspace, fixture.spec["image"])
 
 
@@ -547,11 +550,11 @@ def _duplicate_editor(fixture) -> None:
     ],
 )
 def test_host_inspection_resolves_project_sandbox(
-    workspace, project_sandbox_resolution, monkeypatch, change, expected
+    workspace, project_sandbox_resolution, docker, change, expected
 ):
     fixture = project_sandbox_resolution
     change(fixture)
-    messages = _messages(_resolved_issuance(fixture, workspace, monkeypatch), "fail")
+    messages = _messages(_resolved_issuance(fixture, workspace), "fail")
     if expected is None:
         assert not any(
             "multiple running" in m or "differs" in m or "identity" in m for m in messages
@@ -562,6 +565,7 @@ def test_host_inspection_resolves_project_sandbox(
 
 def test_inspection_selects_drift_remedy_once(tmp_path, monkeypatch):
     remedy = Mock(return_value="run `booley session refresh` on the host")
+    # The test counts how often the remedy is chosen, not what it says.
     monkeypatch.setattr(session_runtime, "sandbox_remedy", remedy)
     # No devcontainer.json: the configuration warns and the issuance fails, both with the remedy.
     request = inspection.RuntimeInspectionRequest(tmp_path, "booley-sandbox", None)
@@ -634,14 +638,15 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case, owne
 
     monkeypatch.setattr(inspection, "validate_relay", differs)
     if case == "differs":
-        docker.networks.add(resources_for_session(str(root.resolve())).private_network)
+        docker.networks[resources_for_session(str(root.resolve())).private_network] = {}
 
     def attachment(_root):
         if owner == "docker-down":
             raise session_runtime.SessionError("docker unavailable")
         return {"vscode": Attachment.VSCODE, "headless": Attachment.HEADLESS}.get(owner)
 
+    # Owner classification is tested in test_session_runtime.py; this checks each owner's fix.
     monkeypatch.setattr(session_runtime, "sandbox_attachment", attachment)
 
-    (failure,) = [item for item in _issuance(root).findings if "relay" in item.message]
+    (failure,) = [i for i in _live_issuance(live_sandbox).findings if "relay" in i.message]
     assert failure.fix == expected

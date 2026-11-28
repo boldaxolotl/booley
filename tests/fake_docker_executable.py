@@ -91,7 +91,9 @@ def _container_answers(name: str, value: Any, _template: str | None) -> dict[str
         None: json.dumps([document]),
         "{{json .}}": json.dumps(document),
     }
-    return answers | {"{{.Image}}": image, "{{json .Image}}": json.dumps(image)}
+    labels = json.dumps(document["Config"].get("Labels", {}))
+    answers |= {"{{.Image}}": image, "{{json .Image}}": json.dumps(image)}
+    return answers | {"{{json .Config.Labels}}": labels}
 
 
 def _image_answers(_key: str, value: Any, template: str | None) -> dict[str | None, str]:
@@ -301,6 +303,8 @@ def _network_command(state: _State, args: list[str]) -> _Result:
         state["containers"][args[-1]] = container
     else:
         record = _network(networks[name])
+        if "{{.Internal}}" in args:
+            return 0, json.dumps(record.get("Internal", False)) + "\n", ""
         attached = {
             f"id-{n}": {"Name": n}
             for n, value in state["containers"].items()
@@ -664,6 +668,19 @@ class FakeDocker:
         }
         return name
 
+    def route_run_docker(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Serve the host Docker helpers from :meth:`runner`, so ``raise_on`` reaches them.
+
+        Only for a failure no program can show in time.
+        """
+        from booley.runtime import host_docker
+
+        monkeypatch.setattr(  # boundary: runs the Docker CLI; its 30 s deadline cannot elapse here
+            host_docker,
+            "_run_docker",
+            lambda args, *, timeout=30, executable="docker": self.runner(args, timeout),
+        )
+
     def runner(self, args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         """The injected-runner front end, for production code that takes a Docker runner."""
         if not self.path.exists():
@@ -676,17 +693,22 @@ class FakeDocker:
 
 
 def _find_launcher_as_posix_does(monkeypatch: pytest.MonkeyPatch, launcher: Path) -> None:
-    """Let a bare ``docker`` reach *launcher*: Windows process creation finds only ``.exe``."""
+    """Let a bare ``docker``, or *launcher*'s own path, reach the fake program.
+
+    Windows process creation finds only ``.exe``.
+    """
     real = subprocess.Popen
 
     class Popen(real):
         def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
-            if isinstance(args, list) and args[:1] == ["docker"] and not kwargs.get("executable"):
-                env = kwargs.get("env")
-                path = (os.environ if env is None else env).get("PATH", "")
-                found = _which("docker", path=path)
-                if found is None:
-                    raise FileNotFoundError(2, "No such file or directory", "docker")
+            if isinstance(args, list) and args and not kwargs.get("executable"):
+                found = str(args[0])
+                if found == "docker":
+                    env = kwargs.get("env")
+                    path = (os.environ if env is None else env).get("PATH", "")
+                    found = _which("docker", path=path)
+                    if found is None:
+                        raise FileNotFoundError(2, "No such file or directory", "docker")
                 # str: a test may patch normcase with a function that refuses a Path.
                 if os.path.normcase(found) == os.path.normcase(str(launcher)):
                     args = [*_program(launcher.parent), *args[1:]]
@@ -717,7 +739,7 @@ def install_fake_docker(
     does not model exits 2. The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``,
     ``build``, ``ps``, ``run``, ``rm``, ``start``, ``stop``, ``exec`` of a ``python3``
     command (run here by this interpreter), container
-    ``inspect``/``ls``/``create``/``cp``/``rm``, network
+    ``inspect``/``ls``/``create``/``cp``/``rm`` (labels included), network
     ``create``/``rm``/``connect``/``inspect``/``ls``, volume ``ls``/``rm`` and ``system df``.
     ``after_build`` (reference -> fields, ``"<output>"``
     for the built image) edits images once after the next build; after a call holding the
