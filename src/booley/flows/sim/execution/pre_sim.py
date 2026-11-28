@@ -10,7 +10,6 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from booley.core.file_lock import active_child_lease_fd
-from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.eda_failures import find_missing_executable
 from booley.flows.job_resources import (
     JobResourceMonitor,
@@ -93,43 +92,21 @@ def run_pre_sim_commands(
 
 
 def run_immutable_pre_sim(
-    handle: TargetHandle,
+    fire: Callable[..., PreSimEvidence | None],
     *,
-    test_names: tuple[str, ...],
-    test_runs: tuple[TestRun, ...],
-    build_root: Path,
-    eda_tool: str,
-    run_cwd: str | None,
-    simulator_environment: Mapping[str, str],
-    commands: tuple[str, ...],
-    resource_flags: tuple[str, ...],
     publish: Callable[[PreSimEvidence], object],
     guard: Callable[[], Callable[[], None]],
-    run: Callable[..., PreSimEvidence | None] | None = None,
 ) -> PreSimEvidence | None:
     """Fire Pre-Sim Commands once under immutable build access.
 
-    The build root is not exposed. *guard* snapshots the state the firing must
-    not change and returns the check, which raises when it did. *publish*
+    *fire* is the caller's :func:`run_pre_sim_commands` call, left to be told
+    that the build root is not exposed. *guard* snapshots the state the firing
+    must not change and returns the check, which raises when it did. *publish*
     receives a firing that ran, before the check. The check also runs when
-    there are no commands, so it refuses protected state that is already bad.
-    *run* replaces :func:`run_pre_sim_commands` as the firing.
+    nothing fired, so it refuses protected state that is already bad.
     """
     check = guard()
-    evidence = (run or run_pre_sim_commands)(
-        handle,
-        test_names=test_names,
-        build_root=build_root,
-        eda_tool=eda_tool,
-        timeout_s=DEFAULT_TIMEOUT_S,
-        simulator_environment=simulator_environment,
-        commands=commands,
-        run_cwd=run_cwd,
-        working_directory=handle.project_root,
-        expose_build_root=False,
-        test_runs=test_runs,
-        resource_flags=resource_flags,
-    )
+    evidence = fire(expose_build_root=False)
     if evidence is not None:
         publish(evidence)
     check()

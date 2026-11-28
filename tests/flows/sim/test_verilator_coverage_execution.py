@@ -598,7 +598,7 @@ def test_pre_sim_failure_skips_the_coverage_adapter(
     with _built_coverage(execution, target) as built:
         assert built.success
         monkeypatch.setattr(
-            "booley.flows.sim.execution.pre_sim.run_pre_sim_commands",
+            "booley.flows.sim.verilator_coverage_execution.run_pre_sim_commands",
             lambda *_args, **_kwargs: PreSimEvidence(
                 ("prepare",), ("wrap",), status, 0.1, "staging failed"
             ),

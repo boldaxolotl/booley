@@ -63,7 +63,7 @@ from booley.flows.sim.execution.engine import (
     target_test_plan,
 )
 from booley.flows.sim.execution.freshness import ArtifactStamp, snapshot_artifact
-from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim
+from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage, prepare_attempt_log
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import announce_unit
@@ -323,16 +323,22 @@ class VerilatorCoverageExecution:
         fired: list[PreSimEvidence],
     ) -> PreSimEvidence | None:
         """Fire once for this Test Run under the coverage guard, keeping any evidence."""
-        return run_immutable_pre_sim(
+        fire = functools.partial(
+            run_pre_sim_commands,
             self._handle,
             test_names=(request.test.name,),
             test_runs=work.test_runs,
             build_root=evidence_root,
             eda_tool=prepared.eda_tool,
-            run_cwd=work.run_cwd,
+            timeout_s=DEFAULT_TIMEOUT_S,
             simulator_environment=simulation_target_environment(self._handle),
             commands=self._commands(),
+            run_cwd=work.run_cwd,
+            working_directory=self._handle.project_root,
             resource_flags=sim_resource_flags(coverage=True, trace=work.trace),
+        )
+        return run_immutable_pre_sim(
+            fire,
             publish=functools.partial(self._publish_pre_sim, fired),
             guard=functools.partial(
                 _coverage_pre_sim_guard, self._handle, prepared, request, self._artifact_paths

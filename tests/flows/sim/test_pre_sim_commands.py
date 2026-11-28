@@ -5,7 +5,6 @@ from __future__ import annotations
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -239,23 +238,23 @@ def test_immutable_step_coverage_guard_changes_only_coverage_firings(
     )
     published: list[PreSimEvidence] = []
 
-    def fire(guard: Callable[[], Callable[[], None]]) -> PreSimEvidence | None:
-        return run_immutable_pre_sim(
+    step = partial(
+        run_immutable_pre_sim,
+        partial(
+            run_pre_sim_commands,
             handle,
             test_names=("wrap",),
-            test_runs=(),
             build_root=tmp_path / "evidence",
             eda_tool="verilator",
-            run_cwd=None,
-            simulator_environment={},
+            timeout_s=hang_guard_s(),
             commands=(f"echo changed >> {shlex.quote(core.as_posix())}",),
             resource_flags=(),
-            publish=published.append,
-            guard=guard,
-        )
+        ),
+        publish=published.append,
+    )
 
     with _built_coverage(execution, target):
-        plain = fire(partial(serial_execution._compile_surface_guard, surface))
+        plain = step(guard=partial(serial_execution._compile_surface_guard, surface))
         coverage_guard = partial(
             verilator_coverage_execution._coverage_pre_sim_guard,
             handle,
@@ -264,7 +263,7 @@ def test_immutable_step_coverage_guard_changes_only_coverage_firings(
             execution._artifact_paths,
         )
         with pytest.raises(SimulationBuildSlotError, match="Project compile inputs changed"):
-            fire(coverage_guard)
+            step(guard=coverage_guard)
 
     assert plain is not None and plain.status == "passed"
     assert [evidence.status for evidence in published] == ["passed", "passed"]

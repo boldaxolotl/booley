@@ -671,7 +671,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         self, request, build_directory, run_cwd, ready: _ReadyLaunch
     ) -> SimulationResult:
         build_result, bundle, group = ready.build
-        handle, names, _ = ready.simulation
+        handle, names, options = ready.simulation
         workload, access, run_directory, started = ready.policy
         declarations = cast(tuple[dict[str, str], ...], workload["runtime_inputs"])
         faults.fault_point("before:runtime_inputs")
@@ -692,6 +692,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
                 handle,
                 group,
                 names,
+                options,
                 run_cwd,
                 bindings,
                 access,
@@ -727,6 +728,7 @@ def _immutable_hook_failure(
     handle,
     group,
     names,
+    options,
     run_cwd,
     bindings,
     access,
@@ -734,19 +736,21 @@ def _immutable_hook_failure(
 ) -> SimulationResult | None:
     if access != "immutable":
         return None
-    pre_sim = run_immutable_pre_sim(
+    fire = functools.partial(
+        _run_hook,
         handle,
-        test_names=names,
-        test_runs=work_item_test_runs(request.work_item),
-        build_root=group.build_root,
-        eda_tool=cast(str, getattr(handle, "eda_tool", "")),
-        run_cwd=str(run_cwd) if run_cwd is not None else None,
-        simulator_environment=simulation_target_environment(handle),
+        group.build_root,
+        names,
+        options,
+        run_cwd,
         commands=frozen_pre_sim_commands(request.manifest),
+        test_runs=work_item_test_runs(request.work_item),
         resource_flags=frozen_resource_flags(request.manifest),
+    )
+    pre_sim = run_immutable_pre_sim(
+        fire,
         publish=functools.partial(publish_pre_sim_firing, request),
         guard=functools.partial(_compile_surface_guard, group.compile_surface),
-        run=run_pre_sim_commands,
     )
     if pre_sim is None or pre_sim.status == "passed":
         return None
