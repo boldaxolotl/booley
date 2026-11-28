@@ -12,6 +12,12 @@ import pytest
 from tests.conftest import require_symlinks
 from tests.subprocess_budget import run_bounded_child
 
+from booley.runtime.commit_export import (
+    CommitExport,
+    CommitExportError,
+    SubmoduleDrift,
+    export_commit,
+)
 from booley.runtime.pinned_history import raw_git
 from booley.targets.catalog import TargetCatalog
 
@@ -92,13 +98,19 @@ def listing(root: Path) -> set[str]:
     }
 
 
+def assert_refused(repo: Path, head: str, destination: Path, match: str) -> None:
+    """The export raises *match* and leaves no destination behind."""
+    with pytest.raises(CommitExportError, match=match):
+        export_commit(repo, head, destination)
+    assert not destination.exists()
+
+
 @pytest.fixture(autouse=True)
 def no_ambient_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
 
 
 def test_export_holds_exactly_the_commits_tracked_files(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import CommitExport, export_commit
 
     require_symlinks(tmp_path)
     repo = new_repository(tmp_path / "repo")
@@ -144,7 +156,6 @@ def test_export_holds_exactly_the_commits_tracked_files(tmp_path: Path) -> None:
 def test_export_applies_only_committed_attributes(
     tmp_path: Path, attributes: str, expected: dict[str, bytes]
 ) -> None:
-    from booley.runtime.commit_export import export_commit
 
     repo = new_repository(tmp_path / "repo")
     if attributes:
@@ -172,7 +183,6 @@ def test_export_applies_only_committed_attributes(
 def test_destination_inside_working_tree_or_booley_directory_is_refused(
     tmp_path: Path, place: str
 ) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     write(repo / "a.v", "x")
@@ -193,7 +203,6 @@ def test_destination_inside_working_tree_or_booley_directory_is_refused(
 
 
 def test_exported_booley_directory_outside_export_is_refused(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     write(repo / "a.v", "x")
@@ -202,10 +211,7 @@ def test_exported_booley_directory_outside_export_is_refused(tmp_path: Path) -> 
     # The live tree no longer says so: only the committed file does.
     (repo / "booley.toml").unlink()
 
-    with pytest.raises(CommitExportError, match="live directory"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert not (tmp_path / "out").exists()
+    assert_refused(repo, head, tmp_path / "out", "live directory")
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".out.")] == []
 
 
@@ -226,7 +232,6 @@ def make_submodule(tmp_path: Path) -> tuple[Path, Path, str, str]:
 
 
 def test_submodule_exported_at_gitlink_and_drift_reported(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import SubmoduleDrift, export_commit
 
     parent, _, sub_pin, deep_pin = make_submodule(tmp_path)
     head = commit_all(parent)
@@ -250,7 +255,6 @@ def test_submodule_exported_at_gitlink_and_drift_reported(tmp_path: Path) -> Non
 
 @pytest.mark.parametrize("state", ["uninitialized", "object-absent"])
 def test_missing_submodule_objects_name_the_path(tmp_path: Path, state: str) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     write(repo / "top.v", "x")
@@ -260,10 +264,7 @@ def test_missing_submodule_objects_name_the_path(tmp_path: Path, state: str) -> 
     add_gitlink(repo, "libs/core")
     head = commit_all(repo, staged_only=True)
 
-    with pytest.raises(CommitExportError, match=r"submodule objects missing for libs/core"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert not (tmp_path / "out").exists()
+    assert_refused(repo, head, tmp_path / "out", r"submodule objects missing for libs/core")
 
 
 def make_versioned_booley_directory(tmp_path: Path, layout: str) -> tuple[Path, Path]:
@@ -296,7 +297,6 @@ def make_versioned_booley_directory(tmp_path: Path, layout: str) -> tuple[Path, 
 def test_versioned_booley_directory_exported_at_committed_head(
     tmp_path: Path, layout: str
 ) -> None:
-    from booley.runtime.commit_export import export_commit
 
     checkout, booley = make_versioned_booley_directory(tmp_path, layout)
     head = git(checkout, "rev-parse", "HEAD")
@@ -316,7 +316,6 @@ def test_versioned_booley_directory_exported_at_committed_head(
 def test_filesystem_failure_is_a_commit_export_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     write(repo / "a.v", "x")
@@ -327,14 +326,10 @@ def test_filesystem_failure_is_a_commit_export_error(
 
     monkeypatch.setattr("booley.runtime.commit_export.materialize_tree", fail)
 
-    with pytest.raises(CommitExportError, match="read-only destination"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert not (tmp_path / "out").exists()
+    assert_refused(repo, head, tmp_path / "out", "read-only destination")
 
 
 def test_committed_symlink_cannot_redirect_the_booley_directory(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     require_symlinks(tmp_path)
     victim = tmp_path / "victim"
@@ -349,16 +344,13 @@ def test_committed_symlink_cannot_redirect_the_booley_directory(tmp_path: Path) 
     (repo / ".booley.live").rename(repo / ".booley-moved")
     (repo / ".booley-moved").rename(repo / ".booley")
 
-    with pytest.raises(CommitExportError, match="symlink"):
-        export_commit(repo, head, tmp_path / "out")
+    assert_refused(repo, head, tmp_path / "out", "symlink")
 
     assert listing(victim) == {"live.core"}
     assert (victim / "live.core").read_text() == "uncommitted live work\n"
-    assert not (tmp_path / "out").exists()
 
 
 def test_booley_directory_gitlink_is_not_recursed_into(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import export_commit
 
     repo = new_repository(tmp_path / "repo")
     write(repo / "rtl.v", "x")
@@ -377,7 +369,6 @@ def test_booley_directory_gitlink_is_not_recursed_into(tmp_path: Path) -> None:
 def test_versioned_booley_directory_ignores_ambient_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime.commit_export import export_commit
 
     foreign = new_repository(tmp_path / "foreign")
     write(foreign / "foreign.txt", "foreign\n")
@@ -404,7 +395,6 @@ def test_versioned_booley_directory_ignores_ambient_selection(
 def test_filter_and_encoding_attributes_refused(
     tmp_path: Path, attributes: str, path: str
 ) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     # Index entries directly: `git add` itself would run the (absent) filter or re-encode.
@@ -412,10 +402,7 @@ def test_filter_and_encoding_attributes_refused(
     add_index_entry(repo, "100644", path, "payload\n")
     head = commit_all(repo, staged_only=True)
 
-    with pytest.raises(CommitExportError, match=rf"{re.escape(path)}.*Git LFS"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert not (tmp_path / "out").exists()
+    assert_refused(repo, head, tmp_path / "out", rf"{re.escape(path)}.*Git LFS")
 
 
 @pytest.mark.parametrize(
@@ -424,22 +411,17 @@ def test_filter_and_encoding_attributes_refused(
     ids=["same-name", "file-vs-directory", "parent-directories", "unicode-normalization"],
 )
 def test_case_colliding_paths_refused(tmp_path: Path, paths: tuple[str, str]) -> None:
-    from booley.runtime.commit_export import CommitExportError, export_commit
 
     repo = new_repository(tmp_path / "repo")
     for path in paths:
         add_index_entry(repo, "100644", path, f"{path}\n")
     head = commit_all(repo, staged_only=True)
 
-    with pytest.raises(CommitExportError, match="case-colliding"):
-        export_commit(repo, head, tmp_path / "out")
-
-    assert not (tmp_path / "out").exists()
+    assert_refused(repo, head, tmp_path / "out", "case-colliding")
 
 
 @pytest.mark.timeout(120)
 def test_export_streams_each_file_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from booley.runtime.commit_export import export_commit
 
     repo = new_repository(tmp_path / "repo")
     blobs = {f"big{i}.bin": os.urandom(2 * 1024 * 1024) for i in range(8)}
@@ -470,7 +452,6 @@ def test_export_streams_each_file_once(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_untracked_live_core_is_not_an_exported_target(tmp_path: Path) -> None:
-    from booley.runtime.commit_export import export_commit
 
     repo = new_repository(tmp_path / "repo")
     write(repo / ".gitignore", ".booley/\n")

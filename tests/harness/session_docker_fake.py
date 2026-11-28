@@ -8,7 +8,6 @@ import io
 import itertools
 import json
 import os
-import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -23,7 +22,6 @@ from booley.harness import booley as cli
 from booley.harness import incontainer_register, sandbox_stop_warning
 from booley.runtime import booley_dir as booley_dir_module
 from booley.runtime import (
-    booley_dir_migration,
     host_docker,
     incontainer_setup,
     runtime_attachment,
@@ -369,25 +367,6 @@ def run_registrar_on_post_start(
     return runs
 
 
-def route_docker_commands(
-    monkeypatch: pytest.MonkeyPatch, docker: SandboxDocker, *, executable: str = "docker"
-) -> SandboxDocker:
-    """Answer every *executable* argv that reaches ``subprocess.run`` from *docker*; run others for real.
-
-    Pairs with the routing fixtures of ``tests/docker_cli_guard.py``, which send each
-    host-side Docker capture through ``subprocess.run``.
-    """
-    real_run = subprocess.run
-
-    def run(argv: Any, *args: Any, **kwargs: Any) -> Any:
-        if isinstance(argv, list) and argv and argv[0] == executable:
-            return docker.run(argv, **kwargs)
-        return real_run(argv, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", run)
-    return docker
-
-
 def attach_commands(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -456,24 +435,3 @@ def run_cli(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
     """Run `booley <argv>` in-process and return its exit code."""
     monkeypatch.setattr(sys, "argv", ["booley", *argv])
     return cli.main()
-
-
-def serve_migration_docker(monkeypatch: pytest.MonkeyPatch) -> SandboxDocker:
-    """Answer the Booley Directory migration's Docker inventory from a new fake.
-
-    The fake's ``missing`` also hides ``docker`` from command lookup.
-    """
-    docker = SandboxDocker()
-    which = shutil.which
-
-    def lookup(name: str, *args: Any, **kwargs: Any) -> str | None:
-        if name == "docker":
-            return None if docker.missing else "docker"
-        return which(name, *args, **kwargs)
-
-    # The migration's two Docker seams: command lookup and its bounded capture.
-    monkeypatch.setattr(shutil, "which", lookup)
-    monkeypatch.setattr(
-        booley_dir_migration, "run_captured_bounded", lambda argv, **_kw: docker.run(argv)
-    )
-    return docker
