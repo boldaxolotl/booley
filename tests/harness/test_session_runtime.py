@@ -1327,16 +1327,30 @@ class TestUp:
         if running:
             assert not any(call[1] == "run" for call in calls)
 
+    @pytest.mark.parametrize("running", [True, False], ids=["running", "stopped-container"])
     def test_rebuild_parks_old_container_until_replacement_succeeds(
-        self, workspace: Path, up_docker: SandboxDocker
+        self, workspace: Path, attached: SimpleNamespace, running: bool
     ) -> None:
+        up_docker = attached.docker
         name = sr.session_container_name(workspace)
         backup = f"{name}-pre-refresh"
-        up_docker.containers[name] = _sandbox_state(workspace, running=False)
+        up_docker.containers[name] = _sandbox_state(workspace, running=running)
 
-        sr.up(workspace, rebuild=True)
+        sr.ensure(
+            workspace,
+            rebuild=True,
+            ui=False,
+            before_stop=lambda sandbox: up_docker.calls.append(["warn", sandbox.name]),
+        )
 
         verbs = [call for call in _mutations(up_docker) if call[1] != "exec"]
+        warned = [call for call in up_docker.calls if call[0] == "warn"]
+        assert warned == ([["warn", name]] if running else [])
+        if running:
+            assert verbs.pop(0) == ["docker", "stop", name]
+            assert up_docker.calls.index(["warn", name]) < up_docker.calls.index(
+                ["docker", "stop", name]
+            )
         assert verbs[0] == ["docker", "rename", name, backup]
         assert verbs[1][:2] == ["docker", "run"]
         assert verbs[2:] == [["docker", "rm", "-f", backup]]
@@ -4855,7 +4869,7 @@ def test_require_only_canonical_sandbox(workspace, monkeypatch):
             with pytest.raises(sr.SessionError, match="not this Project's canonical"):
                 sr.require_only_canonical_sandbox(workspace)
         else:
-            assert sr.require_only_canonical_sandbox(workspace) is None, label
+            assert sr.require_only_canonical_sandbox(workspace) is selected, label
 
 
 def _prepare_refresh_start(wired, monkeypatch, *, licensed: bool):

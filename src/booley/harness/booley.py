@@ -1342,7 +1342,10 @@ def _session_up(args: argparse.Namespace, project_root: Path) -> int:
     _report_upgrade_before_session(project_root)
     startup_due_reason = health.due_reason(project_root)
     result = sr.ensure(
-        project_root, rebuild=getattr(args, "rebuild", False), ui=not getattr(args, "no_ui", False)
+        project_root,
+        rebuild=getattr(args, "rebuild", False),
+        ui=not getattr(args, "no_ui", False),
+        before_stop=_warn_standalone_jobs,
     )
     name = result.name
     if result.vscode:
@@ -1417,7 +1420,7 @@ def _session_refresh(args: argparse.Namespace, project_root: Path) -> int:
     configure_progress_output()
 
     verbose = getattr(args, "verbose", False)
-    result = refresh(project_root, verbose=verbose)
+    result = refresh(project_root, verbose=verbose, before_stop=_warn_standalone_jobs)
     _report_session_health(project_root, startup_due_reason=health.due_reason(project_root))
     print(result.message)
     return 0

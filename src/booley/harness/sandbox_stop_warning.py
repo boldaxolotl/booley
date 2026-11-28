@@ -1,4 +1,6 @@
-"""Warn, before ``booley session down`` stops a Sandbox, about Standalone Jobs it will kill.
+"""Warn, before a Sandbox is stopped, about Standalone Jobs that will be killed.
+
+``booley session down``, ``session up --rebuild`` and a replacing ``session refresh`` use it.
 
 A Standalone Job (a ``booley flow`` / ``booley specialist`` run typed in a Sandbox shell)
 dies with its Sandbox. Only the Sandbox can say which of its Job records are still live: the
@@ -6,7 +8,7 @@ PIDs and the PID namespace are the Sandbox's, and the records live under the Boo
 the Sandbox itself mounts (``$BOOLEY_DIR``). So one ``docker exec`` runs a stdlib-only probe
 that lists the live running records; this module formats them for the host user.
 
-The check never blocks: when it cannot read the records it says so and ``session down``
+The check never blocks: when it cannot read the records it says so and the command
 proceeds.
 """
 

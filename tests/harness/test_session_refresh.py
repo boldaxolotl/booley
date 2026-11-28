@@ -222,7 +222,12 @@ def test_changed_image_replaces_running_sandbox(host: _Host) -> None:
     image = _image()
     images = _images(host, image)
 
-    result = session_refresh.refresh(host.project, images, verbose=True)
+    result = session_refresh.refresh(
+        host.project,
+        images,
+        verbose=True,
+        before_stop=lambda sandbox: host.events.append(f"warn {sandbox.container_id}"),
+    )
 
     assert result == session_refresh.RefreshResult(image, "replaced", "old-id", "new-id")
     assert result.message == "replaced old-id → new-id"
@@ -233,6 +238,7 @@ def test_changed_image_replaces_running_sandbox(host: _Host) -> None:
         "prepare_spec",
         "reissue",
         "check",
+        "warn old-id",
         "remove_predecessor",
         "remove_relay",
         "start",
@@ -252,7 +258,11 @@ def test_rerun_after_success_is_kept_without_docker_mutation(host: _Host) -> Non
 
     # The rerun finds the graph unchanged and the spec current: nothing to replace.
     stable = _image(graph_changed=False)
-    second = session_refresh.refresh(host.project, _images(host, stable, spec_current=True))
+    hook = Mock()
+    second = session_refresh.refresh(
+        host.project, _images(host, stable, spec_current=True), before_stop=hook
+    )
+    hook.assert_not_called()
 
     assert second == session_refresh.RefreshResult(stable, "kept", "new-id", "new-id")
     assert second.message == "kept: already current"
@@ -639,9 +649,10 @@ def test_harness_refresh_reinitializes_project_after_replacement(
     reinitialize = Mock(return_value=[])
     monkeypatch.setattr(init_cmd, "reinitialize_project", reinitialize)
 
-    assert harness_refresh.refresh(tmp_path, verbose=True) is outcome
+    hook = Mock()
+    assert harness_refresh.refresh(tmp_path, verbose=True, before_stop=hook) is outcome
 
-    assert refresh.call_args.kwargs == {"verbose": True}
+    assert refresh.call_args.kwargs == {"verbose": True, "before_stop": hook}
     # The Git version comes from the new Sandbox Image, probed after the replacement.
     assert docker.calls == [["run", "--rm", NEW_IMAGE, "git", "--version"]]
     reinitialize.assert_called_once_with(tmp_path, init_cmd.ProjectFacts((2, 50, 0)))
