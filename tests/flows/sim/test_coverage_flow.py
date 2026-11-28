@@ -1166,6 +1166,7 @@ def test_requeued_resume_attempt_keeps_the_origin_lock_it_already_holds(tmp_path
     # origin lock; no Flow input repeats it within one attempt.
     lock = flow._lock_simulation_record_resume_origin
     first = lock(validated, None)
+    flow.begin_requeued_attempt()
     second = lock(validated, None)
 
     assert (first, second) == (None, None)
