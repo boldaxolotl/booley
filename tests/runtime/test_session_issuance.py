@@ -1454,12 +1454,17 @@ _REAL_IMAGE_LOOKUPS = {
 }
 
 
+def _use_real_image_lookups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the ``issued`` fixtures' constant stand-ins, so Docker answers the lookups."""
+    for name, real in _REAL_IMAGE_LOOKUPS.items():
+        monkeypatch.setattr(runtime_spec, name, real)
+
+
 def _fail_keeper_lookup(
     docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, stamp: runtime_spec.Issuance
 ) -> None:
     """Let the runtime image resolve through Docker but the keeper lookup fail."""
-    for name, real in _REAL_IMAGE_LOOKUPS.items():
-        monkeypatch.setattr(runtime_spec, name, real)
+    _use_real_image_lookups(monkeypatch)
     docker.images = {stamp.image: stamp.image_id, stamp.image_id: stamp.image_id}
     error = "Cannot connect to the Docker daemon"
     docker.answer("image", "inspect", stamp.keeper_image, code=1, stderr=error)
@@ -1529,8 +1534,7 @@ def test_reissuance_moves_keeper_to_new_immutable_image(
     _project, _spec, _path, stamp = issued
     old_id = "sha256:" + "a" * 64
     new_id = "sha256:" + "b" * 64
-    for name, real in _REAL_IMAGE_LOOKUPS.items():
-        monkeypatch.setattr(runtime_spec, name, real)
+    _use_real_image_lookups(monkeypatch)
     docker.images = {stamp.keeper_image: old_id, old_id: old_id, new_id: new_id}
     docker.forget_calls()
 
@@ -1543,8 +1547,7 @@ def test_reissuance_moves_keeper_to_new_immutable_image(
 
 def test_reissuance_rejects_unverifiable_keeper(issued, docker: FakeDocker, monkeypatch) -> None:
     _project, _spec, _path, stamp = issued
-    for name, real in _REAL_IMAGE_LOOKUPS.items():
-        monkeypatch.setattr(runtime_spec, name, real)
+    _use_real_image_lookups(monkeypatch)
     answers = [(1, "", "Error: No such image"), (0, '"sha256:other"\n', "")]
     docker.answer_in_turn("image", "inspect", stamp.keeper_image, answers=answers)
 
@@ -2535,6 +2538,9 @@ def test_image_contract_is_inspected_without_starting_candidate_code(docker: Fak
     create = calls[0]
     assert create[:2] == ["container", "create"]
     assert {"--network", "none", "--read-only", "--cap-drop", "ALL"}.issubset(create)
+    # Image libraries are symlinks: every copy must follow them.
+    copies = [call for call in calls if call[:2] == ["container", "cp"]]
+    assert [call[2] for call in copies] == ["-L"] * len(files)
     assert calls[-1][:3] == ["container", "rm", "-f"]
 
 

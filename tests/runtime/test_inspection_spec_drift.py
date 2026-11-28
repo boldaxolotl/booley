@@ -72,10 +72,10 @@ def project(
     )
     monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
     place(monkeypatch, RuntimeLocation.HOST)
-    # ... no Sandbox is running (the one lookup the remedy chain and the active-Sandbox
-    # inspection share) ...
+    # No Sandbox is running (the one lookup the remedy chain and the active-Sandbox
+    # inspection share).
     monkeypatch.setattr(session_runtime, "resolve_running_sandbox", lambda *_args, **_kwargs: None)
-    # ... and there is no Sandbox container to reconcile.
+    # There is no Sandbox container to reconcile.
     monkeypatch.setattr(
         session_runtime,
         "plan_stopped_headless_runtime_reconciliation",

@@ -642,12 +642,13 @@ def install_fake_docker(
     stdout on code 0, else stderr. Most words win. Without ``images``, a call no reply
     covers exits 0 with no output.
 
-    ``images`` (reference or ID -> image ID, or ``{"Id", "Labels", "Layers", "Env",
-    "Size", "Files"}``, ``Files`` being container path -> text) makes the fake store-backed: calls no reply covers are served from the
-    state like Docker serves them, and a command the state does not model exits 2.
-    The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``, ``build``, ``ps``,
-    container ``inspect``/``ls``/``create``/``cp``/``rm``, ``run``/``rm``/``start``/``stop``, network ``create``/``rm``/
-    ``connect``/``inspect``/``ls``, volume ``ls``/``rm`` and ``system df``.
+    ``images`` (reference or ID -> image ID, or ``{"Id", "Labels", "Layers", "Env", "Size",
+    "Files"}``, ``Files`` being container path -> text) makes the fake store-backed: calls no
+    reply covers are served from the state like Docker serves them, and a command the state
+    does not model exits 2. The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``,
+    ``build``, ``ps``, ``run``, ``rm``, ``start``, ``stop``, container
+    ``inspect``/``ls``/``create``/``cp``/``rm``, network
+    ``create``/``rm``/``connect``/``inspect``/``ls``, volume ``ls``/``rm`` and ``system df``.
     ``after_build`` (reference -> fields, ``"<output>"``
     for the built image) edits images once after the next build; after a call holding the
     ``remove_after`` words the program deletes itself, so later calls find no Docker CLI.
