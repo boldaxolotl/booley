@@ -7,6 +7,7 @@ import logging
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from tests.time_budget import hang_guard_s, scaled
@@ -14,22 +15,20 @@ from tests.windows_job_fake import JOB, FakeLeader, WindowsJobFake
 
 from booley.runtime import process_group
 
-
-def _install_posix_process_apis(monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
-    """Install POSIX-only seams even when this test suite runs on Windows."""
-    sigterm = 15
-    sigkill = 9
-    monkeypatch.setattr(process_group.signal, "SIGTERM", sigterm, raising=False)
-    monkeypatch.setattr(process_group.signal, "SIGKILL", sigkill, raising=False)
-    return sigterm, sigkill
+_SIGTERM, _SIGKILL, _GROUP = 15, 9, 417
 
 
-def test_group_identity_is_captured_from_spawn_not_rediscovered() -> None:
-    process = type("Process", (), {"pid": 417})()
-
-    group = process_group.capture_process_group(process)
-
-    assert group == process_group.ProcessGroup(417)
+@pytest.fixture
+def killpg_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """A POSIX host, even on Windows, whose ``os.killpg`` records ``(group, signal)``."""
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(process_group.signal, "SIGTERM", _SIGTERM, raising=False)
+    monkeypatch.setattr(process_group.signal, "SIGKILL", _SIGKILL, raising=False)
+    monkeypatch.setattr(process_group.sys, "platform", "linux")
+    monkeypatch.setattr(
+        process_group.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)), raising=False
+    )
+    return calls
 
 
 def test_windows_spawn_uses_new_process_group() -> None:
@@ -147,44 +146,37 @@ def test_a_windows_child_that_cannot_be_resumed_is_killed(
 
 
 def test_force_signal_uses_captured_group_after_direct_child_exit(
-    monkeypatch: pytest.MonkeyPatch,
+    killpg_calls: list[tuple[int, int]],
 ) -> None:
     process = type("Process", (), {"pid": 999, "returncode": 0, "kill": lambda self: None})()
-    calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(process_group.sys, "platform", "linux")
-    monkeypatch.setattr(process_group.signal, "SIGKILL", 9, raising=False)
-    monkeypatch.setattr(
-        process_group.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)), raising=False
-    )
 
-    process_group.force_async_process_group_now(process, process_group.ProcessGroup(417))
+    process_group.force_async_process_group_now(process, process_group.ProcessGroup(_GROUP))
 
-    assert calls == [(417, 9)]
+    assert killpg_calls == [(_GROUP, _SIGKILL)]
 
 
 def test_uncertain_posix_group_liveness_is_treated_as_alive(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, killpg_calls: list[tuple[int, int]]
 ) -> None:
-    sigterm, sigkill = _install_posix_process_apis(monkeypatch)
     process = type("Process", (), {"poll": lambda self: 0})()
-    calls: list[tuple[int, int]] = []
 
     def killpg(pgid: int, sig: int) -> None:
-        calls.append((pgid, sig))
+        killpg_calls.append((pgid, sig))
         if sig == 0:
             raise PermissionError
 
     monkeypatch.setattr(process_group.os, "killpg", killpg, raising=False)
 
     process_group.terminate_process_group(
-        process, process_group.ProcessGroup(417), is_windows=False
+        process, process_group.ProcessGroup(_GROUP), is_windows=False
     )
 
-    assert calls == [(417, sigterm), (417, 0), (417, sigkill)]
+    assert killpg_calls == [(_GROUP, _SIGTERM), (_GROUP, 0), (_GROUP, _SIGKILL)]
 
 
-def test_sync_timeout_forces_group_and_reaps_direct_child(monkeypatch: pytest.MonkeyPatch) -> None:
-    sigterm, sigkill = _install_posix_process_apis(monkeypatch)
+def test_sync_timeout_forces_group_and_reaps_direct_child(
+    killpg_calls: list[tuple[int, int]],
+) -> None:
 
     class Process:
         def __init__(self) -> None:
@@ -199,26 +191,20 @@ def test_sync_timeout_forces_group_and_reaps_direct_child(monkeypatch: pytest.Mo
                 raise subprocess.TimeoutExpired("leader", timeout)
             return 0
 
-    calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(
-        process_group.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)), raising=False
-    )
     process = Process()
 
     process_group.terminate_process_group(
-        process, process_group.ProcessGroup(417), grace_seconds=0.25, is_windows=False
+        process, process_group.ProcessGroup(_GROUP), grace_seconds=0.25, is_windows=False
     )
 
     assert process.waits == [0.25, 5]
-    assert calls == [(417, sigterm), (417, 0), (417, sigkill)]
+    assert killpg_calls == [(_GROUP, _SIGTERM), (_GROUP, 0), (_GROUP, _SIGKILL)]
 
 
 @pytest.mark.asyncio
 async def test_async_graceful_termination_uses_captured_group(
-    monkeypatch: pytest.MonkeyPatch,
+    killpg_calls: list[tuple[int, int]],
 ) -> None:
-    sigterm, sigkill = _install_posix_process_apis(monkeypatch)
-
     class Process:
         pid = 999
         returncode = None
@@ -227,22 +213,21 @@ async def test_async_graceful_termination_uses_captured_group(
             self.returncode = 0
             return 0
 
-    calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(process_group.sys, "platform", "linux")
-    monkeypatch.setattr(
-        process_group.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)), raising=False
+    await process_group.terminate_async_process_group(
+        Process(), process_group.ProcessGroup(_GROUP)
     )
 
-    await process_group.terminate_async_process_group(Process(), process_group.ProcessGroup(417))
-
-    assert calls == [(417, sigterm), (417, 0), (417, sigkill)]
+    assert killpg_calls == [(_GROUP, _SIGTERM), (_GROUP, 0), (_GROUP, _SIGKILL)]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
-@pytest.mark.asyncio
-async def test_async_termination_kills_descendant_after_leader_exits(tmp_path) -> None:
-    ready = tmp_path / "ready"
-    survived = tmp_path / "survived"
+async def _tree_with_sigterm_ignoring_grandchild(
+    tmp_path: Path, *, leader_waits: bool
+) -> tuple[asyncio.subprocess.Process, process_group.ProcessGroup, Path]:
+    """A group whose grandchild ignores SIGTERM and writes the returned file unless killed.
+
+    The leader keeps running when *leader_waits*, else it exits at once.
+    """
+    ready, survived = tmp_path / "ready", tmp_path / "survived"
     grandchild = (
         "import pathlib, signal, time; "
         "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
@@ -250,19 +235,32 @@ async def test_async_termination_kills_descendant_after_leader_exits(tmp_path) -
         f"time.sleep({scaled(1)}); "
         f"pathlib.Path({str(survived)!r}).write_text('survived')"
     )
+    wait = "; time.sleep(30)" if leader_waits else ""
     leader = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
-        f"import subprocess, time; subprocess.Popen({[sys.executable, '-c', grandchild]!r}); time.sleep(30)",
+        f"import subprocess, time; subprocess.Popen({[sys.executable, '-c', grandchild]!r}){wait}",
         **process_group.new_group_kwargs(),
     )
     group = process_group.capture_process_group(leader)
-    try:
-        deadline = time.monotonic() + hang_guard_s()
-        while not ready.exists() and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
-        assert ready.exists(), "grandchild never started"
+    if not leader_waits:
+        await leader.wait()
+    deadline = time.monotonic() + hang_guard_s()
+    while not ready.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    if not ready.exists():
+        await process_group.terminate_adopted_process_group(group, grace_seconds=0)
+        raise AssertionError("grandchild never started")
+    return leader, group, survived
 
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
+@pytest.mark.asyncio
+async def test_async_termination_kills_descendant_after_leader_exits(tmp_path: Path) -> None:
+    leader, group, survived = await _tree_with_sigterm_ignoring_grandchild(
+        tmp_path, leader_waits=True
+    )
+    try:
         await process_group.terminate_async_process_group(leader, group, grace_seconds=scaled(0.1))
         await asyncio.sleep(scaled(1.1))
 
@@ -273,30 +271,13 @@ async def test_async_termination_kills_descendant_after_leader_exits(tmp_path) -
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
 @pytest.mark.asyncio
-async def test_adopted_group_termination_kills_descendant_after_leader_exit(tmp_path) -> None:
-    ready = tmp_path / "adopted-ready"
-    survived = tmp_path / "adopted-survived"
-    grandchild = (
-        "import pathlib, signal, time; "
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-        f"pathlib.Path({str(ready)!r}).write_text('ready'); "
-        f"time.sleep({scaled(1)}); "
-        f"pathlib.Path({str(survived)!r}).write_text('survived')"
+async def test_adopted_group_termination_kills_descendant_after_leader_exit(
+    tmp_path: Path,
+) -> None:
+    _leader, group, survived = await _tree_with_sigterm_ignoring_grandchild(
+        tmp_path, leader_waits=False
     )
-    leader = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        f"import subprocess; subprocess.Popen({[sys.executable, '-c', grandchild]!r})",
-        **process_group.new_group_kwargs(),
-    )
-    group = process_group.capture_process_group(leader)
-    await leader.wait()
     try:
-        deadline = time.monotonic() + hang_guard_s()
-        while not ready.exists() and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
-        assert ready.exists(), "adopted grandchild never started"
-
         await process_group.terminate_adopted_process_group(group, grace_seconds=scaled(0.1))
         await asyncio.sleep(scaled(1.1))
 
@@ -307,20 +288,27 @@ async def test_adopted_group_termination_kills_descendant_after_leader_exit(tmp_
 
 @pytest.mark.asyncio
 async def test_adopted_group_termination_escalates_by_group_identity(
-    monkeypatch: pytest.MonkeyPatch,
+    killpg_calls: list[tuple[int, int]],
 ) -> None:
-    sigterm, sigkill = _install_posix_process_apis(monkeypatch)
-    calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(process_group.sys, "platform", "linux")
-    monkeypatch.setattr(
-        process_group.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)), raising=False
-    )
-
     await process_group.terminate_adopted_process_group(
-        process_group.ProcessGroup(417), grace_seconds=0
+        process_group.ProcessGroup(_GROUP), grace_seconds=0
     )
 
-    assert calls == [(417, sigterm), (417, 0), (417, 0), (417, sigkill)]
+    assert killpg_calls == [(_GROUP, _SIGTERM), (_GROUP, 0), (_GROUP, 0), (_GROUP, _SIGKILL)]
+
+
+class _TaskkillProcess:
+    def __init__(self, returncode: int = 0) -> None:
+        self.returncode = returncode
+        self.killed = False
+        self.waits = 0
+
+    async def wait(self) -> int:
+        self.waits += 1
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
 
 
 @pytest.mark.asyncio
@@ -329,19 +317,15 @@ async def test_windows_taskkill_failure_still_escalates_to_force(
 ) -> None:
     commands: list[tuple[str, ...]] = []
 
-    class TaskkillProcess:
-        async def wait(self) -> int:
-            return 255
-
     async def create_taskkill(*command, **_kwargs):
         commands.append(command)
-        return TaskkillProcess()
+        return _TaskkillProcess(255)
 
     leader = type("Process", (), {"returncode": 0})()
     monkeypatch.setattr(process_group.sys, "platform", "win32")
     monkeypatch.setattr(process_group.asyncio, "create_subprocess_exec", create_taskkill)
 
-    await process_group.terminate_async_process_group(leader, process_group.ProcessGroup(417))
+    await process_group.terminate_async_process_group(leader, process_group.ProcessGroup(_GROUP))
 
     assert commands == [("taskkill", "/T", "/PID", "417"), ("taskkill", "/F", "/T", "/PID", "417")]
 
@@ -350,24 +334,11 @@ async def test_windows_taskkill_failure_still_escalates_to_force(
 async def test_windows_hung_taskkill_is_stopped_and_reaped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class TaskkillProcess:
-        def __init__(self) -> None:
-            self.killed = False
-            self.waits = 0
-
-        async def wait(self) -> int:
-            self.waits += 1
-            return 0
-
-        def kill(self) -> None:
-            self.killed = True
-
-    killers: list[TaskkillProcess] = []
+    killers: list[_TaskkillProcess] = []
 
     async def create_taskkill(*_args, **_kwargs):
-        killer = TaskkillProcess()
-        killers.append(killer)
-        return killer
+        killers.append(_TaskkillProcess())
+        return killers[-1]
 
     async def bounded_wait(awaitable, *, timeout):
         if timeout == 10:
@@ -380,7 +351,7 @@ async def test_windows_hung_taskkill_is_stopped_and_reaped(
     monkeypatch.setattr(process_group.asyncio, "create_subprocess_exec", create_taskkill)
     monkeypatch.setattr(process_group.asyncio, "wait_for", bounded_wait)
 
-    await process_group.terminate_async_process_group(leader, process_group.ProcessGroup(417))
+    await process_group.terminate_async_process_group(leader, process_group.ProcessGroup(_GROUP))
 
     assert len(killers) == 2
     assert all(killer.killed for killer in killers)

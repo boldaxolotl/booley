@@ -74,22 +74,14 @@ def test_sweep_never_removes_unowned_or_live_entries(tmp_path, monkeypatch, case
     survivor = entry
     if case == "malformed-json":
         marker.write_text("{not json", encoding="utf-8")
-    elif case == "wrong-kind":
-        marker.write_text(json.dumps({"kind": "other", "version": 1, "owner": dead_owner}))
-    elif case == "wrong-version":
-        marker.write_text(json.dumps({"kind": owned_scratch.MARKER_KIND, "version": 2}))
-    elif case == "oversized":
-        padding = "x" * owned_scratch.MAX_MARKER_BYTES
-        marker.write_text(
-            json.dumps(
-                {
-                    "kind": owned_scratch.MARKER_KIND,
-                    "version": 1,
-                    "owner": dead_owner,
-                    "p": padding,
-                }
-            )
-        )
+    elif case in ("wrong-kind", "wrong-version", "oversized"):
+        valid = {"kind": owned_scratch.MARKER_KIND, "version": 1, "owner": dead_owner}
+        broken = {
+            "wrong-kind": {"kind": "other"},
+            "wrong-version": {"version": 2},
+            "oversized": {"p": "x" * owned_scratch.MAX_MARKER_BYTES},
+        }
+        marker.write_text(json.dumps(valid | broken[case]))
     elif case == "bad-owner":
         write_marker(entry, {"pid": "not-a-pid"})
     elif case == "marker-is-directory":

@@ -33,11 +33,10 @@ from booley.runtime.execution_records import (
     read_json,
     write_attachment_heartbeat,
 )
-from booley.runtime.execution_recovery import (
-    _ExecutionProcesses,
-    _matches_execution,
-    recover_execution,
-)
+
+# private (_matches_execution): the /proc scan hard-codes /proc, so no public entry point can be
+# given an unreadable entry.
+from booley.runtime.execution_recovery import _matches_execution, recover_execution
 from booley.runtime.pid import (
     DEAD,
     RUNNING,
@@ -49,7 +48,6 @@ from booley.runtime.pid import (
 from booley.runtime.supervised_execution import SupervisedProcessSet
 
 _PROCESS_TIMEOUT_SECONDS = hang_guard_s()
-_RECOVERY_TIMEOUT_SECONDS = hang_guard_s()
 
 
 def _marked_execution_identities(execution_id: ExecutionId) -> set[ProcessIdentity]:
@@ -89,22 +87,12 @@ def _ready_execution_members(
     return leader, descendant
 
 
-def _wait_for_stopped(identities: set[ProcessIdentity]) -> None:
-    wait_for(
-        lambda: all(
-            observe_process(identity).state not in {RUNNING, UNKNOWN} for identity in identities
-        ),
-        failure="execution members did not stop before cleanup timeout",
-        timeout_s=_PROCESS_TIMEOUT_SECONDS,
-    )
-
-
 def _recover_while_observing_terminal_order(
     execution_id: ExecutionId, paths: ExecutionPaths, descendant: ProcessIdentity
 ) -> tuple[bool, bool]:
     executor = ThreadPoolExecutor(max_workers=1)
     recovery = executor.submit(recover_execution, execution_id)
-    deadline = time.monotonic() + _RECOVERY_TIMEOUT_SECONDS
+    deadline = time.monotonic() + _PROCESS_TIMEOUT_SECONDS
     terminal_while_running = False
     try:
         while not recovery.done() and time.monotonic() < deadline:
@@ -138,7 +126,10 @@ def _cleanup_identities(
         if observe_process(identity).state is RUNNING:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.kill(identity.pid, signal.SIGKILL)
-    _wait_for_stopped(identities)
+    wait_for(
+        lambda: all(observe_process(i).state not in {RUNNING, UNKNOWN} for i in identities),
+        failure="execution members did not stop before cleanup timeout",
+    )
 
 
 def _cleanup_execution(
@@ -152,12 +143,6 @@ def _cleanup_execution(
             _cleanup_identities(execution_id, paths, known_identities)
         finally:
             reset_cache()
-
-
-def _kill_and_reap(supervisor: subprocess.Popen[str]) -> None:
-    if supervisor.poll() is None:
-        supervisor.kill()
-    supervisor.wait(timeout=_PROCESS_TIMEOUT_SECONDS)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="execution recovery scans Linux /proc")
@@ -200,18 +185,29 @@ def test_recovers_execution_after_supervisor_is_killed(
         assert observe_process(descendant).state not in {RUNNING, UNKNOWN}
         terminal = read_json(paths.record)
         assert terminal is not None
-        assert terminal["state"] == "terminal"
-        assert terminal["tree_terminal"] is True
+        assert (terminal["state"], terminal["tree_terminal"]) == ("terminal", True)
         assert terminal["terminal_cause"] == "orphan_recovered"
     finally:
         try:
-            _kill_and_reap(supervisor)
+            supervisor.kill()  # does nothing once the test has reaped it
+            supervisor.wait(timeout=_PROCESS_TIMEOUT_SECONDS)
         finally:
             _cleanup_execution(execution_id, paths, known_identities)
 
 
-def _publish_waiting_lane(booley_dir: Path, *, context_execution_id: str | None = None):
-    """A waiting parallel-lane record with its context sidecar; returns ``(id, paths)``."""
+@pytest.mark.parametrize(
+    ("context_id", "leftover_entry", "accepted"),
+    [
+        pytest.param(None, False, True, id="no-entry"),
+        pytest.param(None, True, True, id="leftover-entry"),
+        pytest.param("b" * 32, False, False, id="mismatched-context"),
+    ],
+)
+def test_recovery_accepts_only_a_matching_lane_context(
+    tmp_path: Path, context_id: str | None, leftover_entry: bool, accepted: bool
+) -> None:
+    """A lane needs no Project child entry; a Booley 0.3.0 one that does not bind is ignored."""
+    booley_dir = tmp_path / ".booley"
     # Unique: recovery signals every host process carrying this ID (xdist workers too).
     execution_id = ExecutionId(uuid.uuid4().hex)
     paths = execution_paths(execution_id, booley_dir=booley_dir)
@@ -219,7 +215,7 @@ def _publish_waiting_lane(booley_dir: Path, *, context_execution_id: str | None 
         paths.context,
         {
             "$schema": "booley.supervised-child-context/v2",
-            "child_execution_id": context_execution_id or str(execution_id),
+            "child_execution_id": context_id or str(execution_id),
             "parent_execution_id": "a" * 32,
             "simulation_record_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
             "manifest_sha256": "sha256:" + "1" * 64,
@@ -228,51 +224,21 @@ def _publish_waiting_lane(booley_dir: Path, *, context_execution_id: str | None 
             "attempt_ordinal": 1,
         },
     )
-    atomic_write_json(
-        paths.record,
-        {
-            "schema_version": 1,
-            "state": "waiting",
-            "runtime_identity": None,
-            "supervisor": None,
-            "leader": None,
-            "exit_code": None,
-            "tree_terminal": False,
-            "terminal_cause": None,
-            "updated_at": "2026-10-25T00:00:00Z",
-        },
-    )
-    return execution_id, paths
+    atomic_write_json(paths.record, _waiting_record())
+    if leftover_entry:
+        entries = booley_dir / ".runtime" / "campaign-child-executions" / "entries"
+        entries.mkdir(parents=True)
+        (entries / f"{execution_id}.json").write_text("{}", encoding="utf-8")
 
-
-def test_recovery_accepts_lane_context_without_child_entry(tmp_path: Path) -> None:
-    """A parallel Simulation Record lane has a context sidecar and no Project child entry."""
-    booley_dir = tmp_path / ".booley"
-    execution_id, paths = _publish_waiting_lane(booley_dir)
-
-    assert recover_execution(execution_id, booley_dir=booley_dir) is True
+    assert recover_execution(execution_id, booley_dir=booley_dir) is accepted
 
     record = read_json(paths.record)
     assert record is not None
-    assert record["state"] == "terminal" and record["tree_terminal"] is True
+    assert record["tree_terminal"] is accepted
+    assert record["state"] == ("terminal" if accepted else "waiting")
 
 
-def test_recovery_accepts_a_valid_lane_context_despite_a_leftover_project_child_entry(
-    tmp_path: Path,
-) -> None:
-    """A Booley 0.3.0 entry that does not bind the context is ignored, not trusted."""
-    booley_dir = tmp_path / ".booley"
-    execution_id, paths = _publish_waiting_lane(booley_dir)
-    entries = booley_dir / ".runtime" / "campaign-child-executions" / "entries"
-    entries.mkdir(parents=True)
-    (entries / f"{execution_id}.json").write_text("{}", encoding="utf-8")
-
-    assert recover_execution(execution_id, booley_dir=booley_dir) is True
-
-    record = read_json(paths.record)
-    assert record is not None and record["tree_terminal"] is True
-
-
+@pytest.mark.skipif(sys.platform == "darwin", reason="the recovery scan needs /proc")
 @pytest.mark.parametrize("tree_terminal", [True, False])
 def test_recovery_keeps_a_terminal_record_written_before_supervisor_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tree_terminal: bool
@@ -283,16 +249,7 @@ def test_recovery_keeps_a_terminal_record_written_before_supervisor_exit(
     paths = execution_paths(execution_id, booley_dir=booley_dir)
     supervisor = capture_process_identity(os.getpid())
     assert supervisor is not None
-    running = {
-        "schema_version": 1,
-        "state": "running",
-        "supervisor": supervisor.to_payload(),
-        "leader": None,
-        "exit_code": None,
-        "tree_terminal": False,
-        "terminal_cause": None,
-        "updated_at": "2026-10-25T00:00:00Z",
-    }
+    running = _waiting_record() | {"state": "running", "supervisor": supervisor.to_payload()}
     paths.record.parent.mkdir(parents=True)
     atomic_write_json(paths.record, running)
 
@@ -303,10 +260,8 @@ def test_recovery_keeps_a_terminal_record_written_before_supervisor_exit(
         )
         return SimpleNamespace(state=DEAD)
 
+    # Stays patched: it is the only hook between recovery's record read and its supervisor read.
     monkeypatch.setattr(execution_recovery, "observe_process", supervisor_finishes_then_reads_dead)
-    monkeypatch.setattr(
-        execution_recovery, "_scan_execution", lambda _id: _ExecutionProcesses((), True)
-    )
 
     assert recover_execution(execution_id, booley_dir=booley_dir) is tree_terminal
 
@@ -314,16 +269,6 @@ def test_recovery_keeps_a_terminal_record_written_before_supervisor_exit(
     assert record is not None
     assert (record["state"], record["exit_code"]) == ("terminal", 0)
     assert record["terminal_cause"] is None
-
-
-def test_recovery_refuses_a_mismatched_lane_context(tmp_path: Path) -> None:
-    booley_dir = tmp_path / ".booley"
-    execution_id, paths = _publish_waiting_lane(booley_dir, context_execution_id="b" * 32)
-
-    assert recover_execution(execution_id, booley_dir=booley_dir) is False
-
-    record = read_json(paths.record)
-    assert record is not None and record["state"] == "waiting"
 
 
 def test_import_does_not_require_sigkill() -> None:
@@ -347,29 +292,19 @@ def test_import_does_not_require_sigkill() -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_unreadable_kernel_thread_cannot_match_execution(tmp_path: Path) -> None:
-    proc = tmp_path / "2"
+@pytest.mark.parametrize(
+    ("pid", "stat"),
+    [
+        pytest.param(2, "2 (kworker/0:0) S 0 0 0 0 0 2097152\n", id="kernel-thread"),
+        pytest.param(321, "321 (host-agent) S 1 1 1 0 0 0\n", id="unreadable-process"),
+        pytest.param(654, "malformed\n", id="malformed-stat"),
+    ],
+)
+def test_unreadable_proc_entry_cannot_match_execution(tmp_path: Path, pid: int, stat: str) -> None:
+    proc = tmp_path / str(pid)
     proc.mkdir()
-    (proc / "environ").mkdir()
-    (proc / "stat").write_text("2 (kworker/0:0) S 0 0 0 0 0 2097152\n", encoding="utf-8")
-
-    assert _matches_execution(proc, b"BOOLEY_RUNTIME_EXECUTION_ID=") is False
-
-
-def test_unreadable_proc_entry_does_not_block_marker_scan(tmp_path: Path) -> None:
-    proc = tmp_path / "321"
-    proc.mkdir()
-    (proc / "environ").mkdir()
-    (proc / "stat").write_text("321 (host-agent) S 1 1 1 0 0 0\n", encoding="utf-8")
-
-    assert _matches_execution(proc, b"BOOLEY_RUNTIME_EXECUTION_ID=") is False
-
-
-def test_unreadable_proc_entry_with_malformed_stat_does_not_match(tmp_path: Path) -> None:
-    proc = tmp_path / "654"
-    proc.mkdir()
-    (proc / "environ").mkdir()
-    (proc / "stat").write_text("malformed\n", encoding="utf-8")
+    (proc / "environ").mkdir()  # reading it fails, as for another user's process
+    (proc / "stat").write_text(stat, encoding="utf-8")
 
     assert _matches_execution(proc, b"BOOLEY_RUNTIME_EXECUTION_ID=") is False
 
