@@ -8,17 +8,14 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from booley.runtime import execution_records, job_slots, runtime_attachment
 from booley.runtime.pid import RUNNING, UNKNOWN, ProcessIdentity, observe_process
-from tests.harness.session_docker_fake import (
-    headless_session_entry,
-    install_sandbox_exec,
-    serve_sandbox_docker,
-)
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sharing_error_support import hold_opens
 from tests.time_budget import hang_guard_s
 
@@ -28,11 +25,17 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A Project root whose Sandbox `docker exec` runs on this host."""
+def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
+    return install_fake_docker(tmp_path / "docker", monkeypatch, {}, images={})
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> Path:
+    """A Project root whose Sandbox `session-name` runs `docker exec` on this host."""
+    docker.containers["session-name"] = {"Image": "sha256:session"}
     root = tmp_path / "project"
     (root / ".booley").mkdir(parents=True)
-    install_sandbox_exec(tmp_path, monkeypatch, root / ".booley")
+    monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))  # the Sandbox's `/booley`
     return root
 
 
@@ -263,20 +266,22 @@ def test_sigint_after_promotion_allows_repeated_slot_cleanup(
     assert store.reap(job_slots.CLASS_MEMORY) == []
 
 
-def test_missing_container_protocol_fails_fast_with_actionable_message(
-    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
-) -> None:
-    install_sandbox_exec(tmp_path, monkeypatch, project / ".booley", protocol=False)
+_NO_SUPERVISOR = ("exec", "booley.runtime.execution_supervisor")  # a Sandbox without the protocol
 
-    result = runtime_attachment.run_command(project, "stale-session", ["true"], tty=False)
+
+def test_missing_container_protocol_fails_fast_with_actionable_message(
+    project: Path, docker: FakeDocker, caplog
+) -> None:
+    docker.answer(*_NO_SUPERVISOR, code=127)
+    name = docker.add_headless_session(project)
+
+    result = runtime_attachment.run_command(project, name, ["true"], tty=False)
 
     assert result.exit_code == 125
     assert result.terminal_cause == "protocol_unavailable"
     assert [record.getMessage() for record in caplog.records] == [
-        (
-            "Sandbox execution protocol is unavailable or incompatible; restore Docker "
-            "connectivity and inspect Sandbox ownership on the host before repair"
-        )
+        "Sandbox execution protocol is unavailable or incompatible; "
+        "run `booley session refresh` on the host"
     ]
 
 
@@ -303,10 +308,10 @@ def test_protocol_version_mismatch_fails_closed(
 
 
 def test_cwd_disappearing_at_startup_is_not_reported_as_image_defect(
-    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+    project: Path, docker: FakeDocker, tmp_path: Path, caplog
 ) -> None:
-    install_sandbox_exec(tmp_path, monkeypatch, project / ".booley", protocol=False)
-    runtime_attachment.run_command(project, "immutable-id", ["pwd"], tty=False, cwd=str(tmp_path))
+    docker.answer(*_NO_SUPERVISOR, code=127)
+    runtime_attachment.run_command(project, "session-name", ["pwd"], tty=False, cwd=str(tmp_path))
     assert f"selected directory {str(tmp_path)!r}" in caplog.text
     assert "published image" not in caplog.text
 
@@ -392,34 +397,50 @@ _LOSSES = {
 
 @pytest.mark.parametrize("case", list(_LOSSES))
 def test_lost_execution_names_its_cause(
-    project: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
+    project: Path,
+    docker: FakeDocker,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
 ) -> None:
     after, tail, exit_code, cause, facts = _LOSSES[case]
-    docker = serve_sandbox_docker(monkeypatch)
-    entry = docker.containers["lost-box"] = headless_session_entry("lost-box", project)
-    started_id = entry["Id"] = "c" * 64
-    # What the Project's Sandbox looks like once the command has been lost.
-    entry["State"]["Running"] = after != "stopped"
-    if after == "replaced":
-        entry["Id"] = "d" * 64
-    docker.failing = {"ps"} if after == "unknown" else set()
+    started_id = "c" * 64
+    # The command ran in `started_id`; this sets up the Project's Sandbox as found after the loss.
+    name = docker.add_headless_session(project, running=after != "stopped")
+    if after == "same":
+        del docker.containers["session-name"]
+        docker.containers[name] = docker.containers[name] | {"Id": started_id}
+    else:
+        docker.containers["session-name"] = {"Id": started_id, "Image": "sha256:session"}
+    if after == "unknown":
+        docker.answer("ps", code=1, stderr="Cannot connect to the Docker daemon")
     monkeypatch.setattr(  # boundary: the recovery deadline (clock); no setting shortens the 12 s
         runtime_attachment, "_RECOVERY_LIMIT_SECONDS", 0.5
     )
     interrupt = signal.getsignal(signal.SIGINT)
     inspecting: list[object] = []
-    docker.on_call = lambda _argv: inspecting.append(signal.getsignal(signal.SIGINT))
+
+    def observe() -> None:
+        docker.wait_until_paused()
+        inspecting.append(signal.getsignal(signal.SIGINT))
+        docker.resume()
+
     script = (
         "import os,signal,time\nfrom booley.runtime import execution_records as r\n"
         "paths = r.execution_paths(os.environ[r.RUNTIME_EXECUTION_ENV])\n"
     ) + tail
 
-    result = runtime_attachment.run_command(
-        project, started_id, [sys.executable, "-c", script], tty=False, sandbox_name="lost-box"
-    )
+    with ThreadPoolExecutor(1) as observer:  # joins the observer on every exit
+        if cause == "recovery_timeout":  # hold the inspection to see its Ctrl-C handler
+            docker.pause_after("ps")
+            observer.submit(observe)
+        result = runtime_attachment.run_command(
+            project, started_id, [sys.executable, "-c", script], tty=False, sandbox_name="lost-box"
+        )
 
     assert (result.exit_code, result.terminal_cause) == (exit_code, cause)
     [message] = [record.getMessage() for record in caplog.records]
     assert all(fact in message for fact in ["'lost-box'", *facts]), message
     # A hung inspection after the loss must stay interruptible by Ctrl-C.
-    assert set(inspecting) == ({interrupt} if cause == "recovery_timeout" else set())
+    assert inspecting == ([interrupt] if cause == "recovery_timeout" else [])
+    assert [call[0] for call in docker.calls].count("ps") == len(inspecting)

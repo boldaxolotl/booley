@@ -6,7 +6,6 @@ primitives, so a rerun after a failed step sees the state the failure left behin
 
 from __future__ import annotations
 
-import copy
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -32,16 +31,12 @@ from booley.runtime.image_lifecycle import (
 )
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import Attachment
-from tests.fake_docker_executable import install_fake_docker
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import repository
-from tests.harness import test_session_runtime as resolution_fixtures
-from tests.harness.session_docker_fake import SandboxDocker, serve_sandbox_docker
 from tests.runtime import test_session_issuance as issuance_fixtures
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED, VSCODE_SEED
 from tests.sandbox_venue_fake import place
 
-project_sandbox_resolution = resolution_fixtures.project_sandbox_resolution
-workspace = resolution_fixtures.workspace
 issued = issuance_fixtures.issued
 issued_preview = issuance_fixtures.issued_preview
 docker = issuance_fixtures.docker
@@ -79,6 +74,7 @@ class _Host:
     """Stateful fake of the Docker and host state that refresh's ``sr`` primitives act on."""
 
     project: Path
+    docker: FakeDocker
     events: list[str] = field(default_factory=list)
     running: session_admission.Sandbox | None = None
     container_image: str | None = None
@@ -92,7 +88,6 @@ class _Host:
     break_lookup_after_start: bool = False
     lookup_broken: bool = False
     vscode_appears_after_removal: bool = False
-    docker: SandboxDocker = field(default_factory=SandboxDocker)
     original_start: Callable[..., str] = sr.start_refreshed_sandbox
 
     @property
@@ -179,12 +174,14 @@ class _Host:
 
 
 @pytest.fixture
-def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Host:
+def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> _Host:
     """A stateful fake host over the shared Docker fake; real lifecycle lock and guards."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     project = tmp_path / "project"
     project.mkdir(exist_ok=True)
-    fake = _Host(project, docker=serve_sandbox_docker(monkeypatch))
+    fake = _Host(project, docker)
+    # The tests prove refresh orchestration (step order, messages, rerun convergence) above these
+    # primitives; the Session runtime and Session Issuance tests cover their Docker calls.
     monkeypatch.setattr(session_admission, "has_pending_claim", fake.has_pending_claim)
     monkeypatch.setattr(sr, "resolve_running_sandbox", fake.resolve_running_sandbox)
     monkeypatch.setattr(sr.idk, "container_exists", fake.container_exists)
@@ -393,8 +390,7 @@ def test_start_failure_keeps_reissued_spec_for_session_up(
     assert runtime_spec.stamp_path(project).exists()
     assert sr.validate(project)
     assert sr.status(project) == "absent"
-    host.docker.networks.add(dc.EGRESS_NETWORK)
-    host.docker.images[prepared.spec["image"]] = {"Id": stamp.image_id}
+    host.docker.networks[dc.EGRESS_NETWORK] = {}
     assert sr.up(project) == sr.session_container_name(project)
     assert sr.session_container_name(project) in host.docker.containers
 
@@ -425,14 +421,9 @@ def test_interruption_after_reissue_keeps_old_sandbox_then_rerun_replaces(host: 
 def test_missing_or_withdrawn_stamp_refreshes(
     project_local_booley_dir, issued_preview, host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.eda.provisioning.licensing import flexnet_docker
-
     project, prepared, _path, stamp = issued_preview
     host.project = project
     host.run_old_sandbox()
-    monkeypatch.setattr(
-        flexnet_docker, "cleanup_project_resources_for_identity", lambda _r, **_kwargs: ()
-    )
     root = str(project.resolve())
 
     for case in ("no stamp", "withdrawn by an EDA Grant change"):
@@ -592,11 +583,17 @@ def test_refresh_refuses_external_image_with_owner_steps(
 ) -> None:
     from booley.runtime.image_lifecycle import ImageRole
 
-    host.run_old_sandbox()
+    if owner is Attachment.HEADLESS:
+        host.run_old_sandbox()
+    else:  # a stopped VS Code Sandbox: Dev Containers labels its folder
+        name = host.docker.add_headless_session(host.project, running=False)
+        record = host.docker.containers.pop(name)
+        record["Labels"]["devcontainer.local_folder"] = str(host.project)
+        host.docker.containers["vscode-box"] = record
     plan = SimpleNamespace(nodes=(SimpleNamespace(role=ImageRole.EXTERNAL),))
+    # Not Docker: the host image plan and issuance files; the refusal text is logic above them.
     monkeypatch.setattr(init_cmd.image_lifecycle, "plan", lambda *_args: plan)
     monkeypatch.setattr(sr, "image_is_managed", lambda _root: False)
-    monkeypatch.setattr(sr, "sandbox_attachment", lambda _root: owner)
     place(monkeypatch, RuntimeLocation.HOST)
     monkeypatch.setattr(runtime_spec, "load_issued_snapshot", lambda _root: object())
 
@@ -606,7 +603,8 @@ def test_refresh_refuses_external_image_with_owner_steps(
     assert str(caught.value) == (
         "the selected Sandbox Image cannot use managed refresh: it is externally managed; " + steps
     )
-    assert host.mutations() == [] and host.docker.calls == []
+    assert host.mutations() == []
+    assert {call[0] for call in host.docker.calls} <= {"ps", "container"}
 
 
 def test_vscode_appearing_during_start_is_reported_untouched(
@@ -649,23 +647,24 @@ def test_harness_refresh_reinitializes_project_after_replacement(
 
 
 @pytest.mark.parametrize("problem", ["duplicate", "unknown"])
-def test_refresh_project_sandbox_resolution_refuses_ambiguous_inventory(
-    workspace, project_sandbox_resolution, problem
-):
-    fixture = project_sandbox_resolution
+def test_refresh_refuses_ambiguous_project_inventory(
+    tmp_path: Path, docker: FakeDocker, problem: str
+) -> None:
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    editor = docker.containers.pop(docker.add_headless_session(workspace)) | {"Id": "a" * 64}
+    editor["Labels"]["devcontainer.local_folder"] = str(workspace)  # VS Code's Sandbox
     if problem == "duplicate":
-        second = copy.deepcopy(fixture.state)
-        second["Id"], second["Name"] = "b" * 64, "/headless"
-        second["Config"]["Labels"].pop("devcontainer.local_folder")
-        fixture.documents[second["Id"]] = second
+        docker.add_headless_session(workspace)
     else:
-        fixture.state["Config"]["Labels"].pop("booley.project-id")
+        del editor["Labels"]["booley.project-id"]
+    docker.containers["editor"] = editor
     images = Mock(spec=session_refresh.RuntimeImageOperations)
     cause = "multiple running Sandboxes" if problem == "duplicate" else "identity disagrees"
     with pytest.raises(sr.SessionError, match=cause):
         session_refresh.refresh(workspace, images)
     assert images.method_calls == []
-    assert all(call[1] in ("ps", "container") for call in fixture.calls)
+    assert {call[0] for call in docker.calls} <= {"ps", "container"}
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -679,7 +678,7 @@ def test_image_gc_deferral_does_not_block_completed_refresh(
             raise image_lifecycle.ImageLifecycleError("inventory unavailable")
         return ("immutable image retained by another Project",)
 
-    # The real cleanup inventories images with `docker image ls`, which no shared fake serves.
+    # Retained and deferred outcomes need owned-image records from a real image build.
     monkeypatch.setattr(image_lifecycle, "cleanup_owned_images", cleanup)
     host.run_old_sandbox()
     result = session_refresh.refresh(host.project, _images(host, _image()))
