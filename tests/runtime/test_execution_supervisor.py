@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,34 @@ def _unique_execution_id() -> ExecutionId:
     return ExecutionId(uuid.uuid4().hex)
 
 
+@dataclass(frozen=True)
+class _Execution:
+    booley_dir: Path
+    id: ExecutionId
+    paths: ExecutionPaths
+
+
+@pytest.fixture
+def execution(tmp_path: Path) -> _Execution:
+    """A fresh execution whose Attachment has beaten once."""
+    booley_dir = tmp_path / ".booley"
+    booley_dir.mkdir()
+    execution_id = _unique_execution_id()
+    paths = execution_paths(execution_id, booley_dir=booley_dir)
+    write_attachment_heartbeat(paths, generation=1)
+    return _Execution(booley_dir, execution_id, paths)
+
+
+def _supervisor_argv(
+    execution_id: ExecutionId,
+    command: list[str],
+    *options: str,
+    entry: tuple[str, ...] = ("-m", "booley.runtime.execution_supervisor"),
+) -> list[str]:
+    run = [sys.executable, *entry, "run", "--execution-id", execution_id]
+    return [*run, *options, "--", *command]
+
+
 def _heartbeat_generations(path: Path) -> list[int]:
     if not path.exists():
         return []
@@ -84,49 +113,28 @@ def _start_supervisor_with_test_heartbeat(
     )
     # Kept on Popen: the test waits on the supervisor itself.
     return subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            bootstrap,
-            "run",
-            "--execution-id",
+        _supervisor_argv(
             execution_id,
+            command,
             "--grace-seconds",
             str(grace_seconds),
             "--attachment-timeout-seconds",
             str(2 * hang_guard_s()),
-            "--",
-            *command,
-        ],
+            entry=("-c", bootstrap),
+        ),
         env=runtime_env(booley_dir),
         text=True,
     )
 
 
-def _run_command(tmp_path: Path, command: list[str], *, path: str | None = None):
-    data = tmp_path / ".booley"
-    data.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=data)
-    write_attachment_heartbeat(paths, generation=1)
-    env = runtime_env(data)
+def _run_command(execution: _Execution, command: list[str], *, path: str | None = None):
+    env = runtime_env(execution.booley_dir)
     if path is not None:
         env["PATH"] = path
     result = run_bounded_child(
-        [
-            sys.executable,
-            "-m",
-            "booley.runtime.execution_supervisor",
-            "run",
-            "--execution-id",
-            execution_id,
-            "--",
-            *command,
-        ],
-        env=env,
-        timeout=2 * hang_guard_s(),
+        _supervisor_argv(execution.id, command), env=env, timeout=2 * hang_guard_s()
     )
-    return result, read_json(paths.record)
+    return result, read_json(execution.paths.record)
 
 
 @pytest.mark.parametrize(
@@ -137,7 +145,9 @@ def _run_command(tmp_path: Path, command: list[str], *, path: str | None = None)
         pytest.param("permission", 126, "permission denied", id="permission-denied"),
     ],
 )
-def test_spawn_failure_is_terminal(tmp_path: Path, kind, exit_code, diagnostic) -> None:
+def test_spawn_failure_is_terminal(
+    tmp_path: Path, execution: _Execution, kind, exit_code, diagnostic
+) -> None:
     executable = "booley-test-missing-command-1572"
     if kind != "name":
         executable = str(tmp_path / "command")
@@ -145,31 +155,20 @@ def test_spawn_failure_is_terminal(tmp_path: Path, kind, exit_code, diagnostic) 
         Path(executable).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         Path(executable).chmod(0o644)
 
-    result, payload = _run_command(tmp_path, [executable, "private-argument"], path=str(tmp_path))
+    result, payload = _run_command(execution, [executable, "private-argument"], path=str(tmp_path))
 
     assert result.returncode == exit_code
     assert result.stderr == f"{diagnostic}: {executable}\n"
     assert result.stdout == ""
     assert payload["schema_version"] == PROTOCOL_VERSION
-    assert payload["state"] == "terminal"
-    assert payload["exit_code"] == exit_code
-    assert payload["tree_terminal"] is True
+    assert (payload["state"], payload["exit_code"], payload["tree_terminal"]) == (
+        "terminal",
+        exit_code,
+        True,
+    )
     assert payload["leader"] is None
     assert payload["supervisor"]
     assert payload["terminal_cause"] == "spawn_error"
-
-
-def test_signal_exit_status_is_preserved(tmp_path: Path) -> None:
-    script = "import os,signal; os.kill(os.getpid(), signal.SIGTERM)"
-
-    result, payload = _run_command(tmp_path, [sys.executable, "-c", script])
-
-    assert result.returncode == 143
-    assert result.stderr == ""
-    assert result.stdout == ""
-    assert payload["exit_code"] == 143
-    assert payload["state"] == "terminal"
-    assert payload["tree_terminal"] is True
 
 
 def test_force_cancellation_is_monotonic(tmp_path: Path) -> None:
@@ -181,66 +180,35 @@ def test_force_cancellation_is_monotonic(tmp_path: Path) -> None:
     assert read_json(paths.cancel)["force"] is True
 
 
-def test_cancellation_before_start_never_launches_the_command(tmp_path: Path) -> None:
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
+@pytest.mark.parametrize(
+    "request_cancel",
+    [
+        pytest.param(
+            lambda paths: request_cancellation(paths, signum=signal.SIGINT), id="requested"
+        ),
+        # A boolean protocol signal must not become signal 1.
+        pytest.param(
+            lambda paths: atomic_write_json(
+                paths.cancel, {"force": False, "reason": "cancelled", "signum": True}
+            ),
+            id="boolean-signal",
+        ),
+    ],
+)
+def test_cancellation_before_start_never_launches_the_command(
+    tmp_path: Path, execution: _Execution, request_cancel
+) -> None:
     marker = tmp_path / "command-started"
-    write_attachment_heartbeat(paths, generation=1)
-    request_cancellation(paths, signum=signal.SIGINT)
+    request_cancel(execution.paths)
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "booley.runtime.execution_supervisor",
-            "run",
-            "--execution-id",
-            execution_id,
-            "--",
-            sys.executable,
-            "-c",
-            f"open({str(marker)!r}, 'w').close()",
-        ],
-        check=False,
-        env=runtime_env(booley_dir),
+    result, payload = _run_command(
+        execution, [sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"]
     )
 
     assert result.returncode == 130
     assert not marker.exists()
-    payload = read_json(paths.record)
-    assert payload["state"] == "terminal"
-    assert payload["tree_terminal"] is True
+    assert (payload["state"], payload["tree_terminal"]) == ("terminal", True)
     assert payload["leader"] is None
-
-
-def test_boolean_protocol_signal_does_not_become_signal_one(tmp_path: Path) -> None:
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
-    write_attachment_heartbeat(paths, generation=1)
-    atomic_write_json(paths.cancel, {"force": False, "reason": "cancelled", "signum": True})
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "booley.runtime.execution_supervisor",
-            "run",
-            "--execution-id",
-            execution_id,
-            "--",
-            sys.executable,
-            "-c",
-            "raise SystemExit(99)",
-        ],
-        check=False,
-        env=runtime_env(booley_dir),
-    )
-
-    assert result.returncode == 130
 
 
 def _non_zombie_alive(pid: int) -> bool:
@@ -251,13 +219,11 @@ def _non_zombie_alive(pid: int) -> bool:
     return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
-def test_cancellation_reaps_descendant_that_created_a_new_session(tmp_path: Path) -> None:
+def test_cancellation_reaps_descendant_that_created_a_new_session(
+    tmp_path: Path, execution: _Execution
+) -> None:
     """Cancellation remains scoped and complete across a descendant's setsid()."""
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
-    write_attachment_heartbeat(paths, generation=1)
+    booley_dir, execution_id, paths = execution.booley_dir, execution.id, execution.paths
     descendant_pid_file = tmp_path / "descendant.pid"
     # Kept on Popen: the test cancels and waits on the supervisor itself.
     supervisor = start_supervisor_with_detached_descendant(
@@ -293,9 +259,11 @@ def test_cancellation_reaps_descendant_that_created_a_new_session(tmp_path: Path
             failure="detached descendant did not stop",
         )
         payload = json.loads(paths.record.read_text(encoding="utf-8"))
-        assert payload["state"] == "terminal"
-        assert payload["exit_code"] == 130
-        assert payload["tree_terminal"] is True
+        assert (payload["state"], payload["exit_code"], payload["tree_terminal"]) == (
+            "terminal",
+            130,
+            True,
+        )
     finally:
         if supervisor.poll() is None:
             supervisor.kill()
@@ -305,13 +273,11 @@ def test_cancellation_reaps_descendant_that_created_a_new_session(tmp_path: Path
             os.killpg(descendant_pid, signal.SIGKILL)
 
 
-def test_supervisor_refreshes_reaper_heartbeat_until_normal_exit(tmp_path: Path) -> None:
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
+def test_supervisor_refreshes_reaper_heartbeat_until_normal_exit(
+    tmp_path: Path, execution: _Execution
+) -> None:
+    booley_dir, execution_id, paths = execution.booley_dir, execution.id, execution.paths
     heartbeat_path = tmp_path / "reaper-heartbeat"
-    write_attachment_heartbeat(paths, generation=1)
     supervisor = _start_supervisor_with_test_heartbeat(
         booley_dir,
         execution_id,
@@ -325,24 +291,24 @@ def test_supervisor_refreshes_reaper_heartbeat_until_normal_exit(tmp_path: Path)
         )
         assert supervisor.wait(timeout=hang_guard_s()) == 7
         payload = read_json(paths.record)
-        assert payload["state"] == "terminal"
-        assert payload["exit_code"] == 7
-        assert payload["tree_terminal"] is True
+        assert (payload["state"], payload["exit_code"], payload["tree_terminal"]) == (
+            "terminal",
+            7,
+            True,
+        )
     finally:
         if supervisor.poll() is None:
             supervisor.kill()
         supervisor.wait(timeout=hang_guard_s())
 
 
-def test_supervisor_refreshes_reaper_heartbeat_during_cancellation(tmp_path: Path) -> None:
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
+def test_supervisor_refreshes_reaper_heartbeat_during_cancellation(
+    tmp_path: Path, execution: _Execution
+) -> None:
+    booley_dir, execution_id, paths = execution.booley_dir, execution.id, execution.paths
     heartbeat_path = tmp_path / "reaper-heartbeat"
     child_starting = tmp_path / "child-starting"
     child_ready = tmp_path / "child-ready"
-    write_attachment_heartbeat(paths, generation=1)
     command = [
         sys.executable,
         "-c",
@@ -368,42 +334,29 @@ def test_supervisor_refreshes_reaper_heartbeat_during_cancellation(tmp_path: Pat
         after_cancel = len(_heartbeat_generations(heartbeat_path))
         assert after_cancel > before_cancel
         payload = read_json(paths.record)
-        assert payload["state"] == "terminal"
-        assert payload["tree_terminal"] is True
+        assert (payload["state"], payload["tree_terminal"]) == ("terminal", True)
     finally:
         if supervisor.poll() is None:
             supervisor.kill()
         supervisor.wait(timeout=hang_guard_s())
 
 
-def test_attachment_heartbeat_expiry_cancels_execution(tmp_path: Path) -> None:
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
-    write_attachment_heartbeat(paths, generation=1)
+def test_attachment_heartbeat_expiry_cancels_execution(execution: _Execution) -> None:
     # Kept on Popen: the test waits on the supervisor itself.
     supervisor = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "booley.runtime.execution_supervisor",
-            "run",
-            "--execution-id",
-            execution_id,
+        _supervisor_argv(
+            execution.id,
+            ["sleep", "120"],
             "--grace-seconds",
             "0.1",
             "--attachment-timeout-seconds",
             str(scaled(0.1)),
-            "--",
-            "sleep",
-            "120",
-        ],
-        env=runtime_env(booley_dir),
+        ),
+        env=runtime_env(execution.booley_dir),
     )
     try:
         assert supervisor.wait(timeout=hang_guard_s()) == 130
-        payload = json.loads(paths.record.read_text(encoding="utf-8"))
+        payload = json.loads(execution.paths.record.read_text(encoding="utf-8"))
         assert payload["state"] == "terminal"
         assert payload["terminal_cause"] == "attachment_expired"
         assert payload["tree_terminal"] is True
@@ -413,40 +366,21 @@ def test_attachment_heartbeat_expiry_cancels_execution(tmp_path: Path) -> None:
         supervisor.wait(timeout=hang_guard_s())
 
 
-def test_tty_child_owns_the_foreground_process_group(tmp_path: Path) -> None:
-    if sys.platform != "linux":
-        return
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
-    write_attachment_heartbeat(paths, generation=1)
+def test_tty_child_owns_the_foreground_process_group(execution: _Execution) -> None:
     child_check = (
         "import os,sys; sys.exit(0 if os.isatty(0) and os.tcgetpgrp(0) == os.getpgrp() else 9)"
     )
-    argv = [
-        sys.executable,
-        "-m",
-        "booley.runtime.execution_supervisor",
-        "run",
-        "--execution-id",
-        execution_id,
-        "--tty",
-        "--",
-        sys.executable,
-        "-c",
-        child_check,
-    ]
+    argv = _supervisor_argv(execution.id, [sys.executable, "-c", child_check], "--tty")
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve(sys.executable, argv, runtime_env(booley_dir))
+        os.execve(sys.executable, argv, runtime_env(execution.booley_dir))
     try:
         _waited, status = os.waitpid(pid, 0)
     finally:
         os.close(fd)
 
     assert os.waitstatus_to_exitcode(status) == 0
-    payload = json.loads(paths.record.read_text(encoding="utf-8"))
+    payload = json.loads(execution.paths.record.read_text(encoding="utf-8"))
     assert payload["tree_terminal"] is True
 
 
@@ -494,28 +428,32 @@ while os.path.exists(f"/proc/{{grandchild}}"):
 """
 
 
-def test_running_command_sees_orphaned_grandchild_reaped(tmp_path: Path) -> None:
-    """An adopted orphan is reaped while the command runs, not only after it ends."""
-    script = _ORPHAN_THEN_WAIT_PREFIX.format(orphan_lifetime=0.2, deadline_s=hang_guard_s())
-
-    result, payload = _run_command(tmp_path, [sys.executable, "-c", script])
-
-    assert result.returncode == 0
-    assert payload["exit_code"] == 0
-    assert payload["tree_terminal"] is True
-
-
-def test_signal_exit_status_survives_orphan_reaping(tmp_path: Path) -> None:
-    """In-loop reaping of orphans never collects the direct child behind Popen."""
-    script = _ORPHAN_THEN_WAIT_PREFIX.format(orphan_lifetime=0, deadline_s=hang_guard_s()) + (
-        "import signal\nos.kill(os.getpid(), signal.SIGTERM)\n"
+@pytest.mark.parametrize(
+    ("orphan_lifetime", "suffix", "exit_code"),
+    [
+        # An adopted orphan is reaped while the command runs, not only after it ends.
+        pytest.param(0.2, "", 0, id="reaped-while-running"),
+        # A signal exit keeps its status: reaping never collects the direct child behind Popen.
+        pytest.param(
+            0, "import signal\nos.kill(os.getpid(), signal.SIGTERM)\n", 143, id="signal-status"
+        ),
+    ],
+)
+def test_orphan_reaping_while_the_command_runs(
+    execution: _Execution, orphan_lifetime: float, suffix: str, exit_code: int
+) -> None:
+    script = _ORPHAN_THEN_WAIT_PREFIX.format(
+        orphan_lifetime=orphan_lifetime, deadline_s=hang_guard_s()
     )
 
-    result, payload = _run_command(tmp_path, [sys.executable, "-c", script])
+    result, payload = _run_command(execution, [sys.executable, "-c", script + suffix])
 
-    assert result.returncode == 143
-    assert payload["exit_code"] == 143
-    assert payload["tree_terminal"] is True
+    assert (result.returncode, result.stdout, result.stderr) == (exit_code, "", "")
+    assert (payload["state"], payload["exit_code"], payload["tree_terminal"]) == (
+        "terminal",
+        exit_code,
+        True,
+    )
 
 
 def test_orphan_reaping_leaves_uncollected_direct_child(tmp_path: Path) -> None:
@@ -548,13 +486,10 @@ def test_orphan_reaping_leaves_uncollected_direct_child(tmp_path: Path) -> None:
     assert result.stdout.split() == ["Z", "3"]
 
 
-def test_orphan_exiting_after_direct_child_is_reaped_by_end(tmp_path: Path) -> None:
+def test_orphan_exiting_after_direct_child_is_reaped_by_end(
+    tmp_path: Path, execution: _Execution
+) -> None:
     """An orphan that is still a zombie when the direct child is collected is reaped."""
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
-    write_attachment_heartbeat(paths, generation=1)
     grandchild_file = tmp_path / "grandchild.pid"
     marker = tmp_path / "ordered"
     # A middle process forks the grandchild and exits, so the supervisor adopts it.
@@ -596,30 +531,22 @@ def test_orphan_exiting_after_direct_child_is_reaped_by_end(tmp_path: Path) -> N
         "raise SystemExit(supervisor.main())\n"
     )
     result = run_bounded_child(
-        [
-            sys.executable,
-            "-c",
-            bootstrap,
-            "run",
-            "--execution-id",
-            execution_id,
+        _supervisor_argv(
+            execution.id,
+            [sys.executable, "-c", command_script],
             "--grace-seconds",
             "0.25",
-            "--",
-            sys.executable,
-            "-c",
-            command_script,
-        ],
-        env=runtime_env(booley_dir),
+            entry=("-c", bootstrap),
+        ),
+        env=runtime_env(execution.booley_dir),
         timeout=2 * hang_guard_s(),
     )
 
-    payload = read_json(paths.record)
+    payload = read_json(execution.paths.record)
     assert marker.exists(), "never reached direct child and orphan both zombie"
     assert result.returncode == 0, result.stderr
     assert payload["exit_code"] == 0
-    assert payload["state"] == "terminal"
-    assert payload["tree_terminal"] is True
+    assert (payload["state"], payload["tree_terminal"]) == ("terminal", True)
     assert not Path(f"/proc/{int(grandchild_file.read_text())}").exists()
 
 
@@ -754,31 +681,23 @@ def _beat(paths: ExecutionPaths, ready: threading.Event) -> None:
 @pytest.mark.parametrize(
     "ending", ["exited", "cancelled", "force_cancelled", "attachment_expired"]
 )
-def test_released_worker_outlives_the_attachment(tmp_path: Path, ending: str) -> None:
+def test_released_worker_outlives_the_attachment(
+    tmp_path: Path, execution: _Execution, ending: str
+) -> None:
     """A detached worker and its adopted grandchild survive; every other descendant ends."""
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
-    write_attachment_heartbeat(paths, generation=1)
+    booley_dir, execution_id, paths = execution.booley_dir, execution.id, execution.paths
     expired = ending == "attachment_expired"
     command = _write_scenario(tmp_path, exit_after_ready=ending == "exited")
     # Kept on Popen: the test cancels and waits on the supervisor itself.
     supervisor = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "booley.runtime.execution_supervisor",
-            "run",
-            "--execution-id",
+        _supervisor_argv(
             execution_id,
+            command,
             "--grace-seconds",
             str(scaled(0.1)),
             "--attachment-timeout-seconds",
             str(scaled(1.0) if expired else 2 * hang_guard_s()),
-            "--",
-            *command,
-        ],
+        ),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -821,8 +740,7 @@ def test_released_worker_outlives_the_attachment(tmp_path: Path, ending: str) ->
             "terminal_cause",
             "updated_at",
         }
-        assert record["state"] == "terminal"
-        assert record["tree_terminal"] is True
+        assert (record["state"], record["tree_terminal"]) == ("terminal", True)
         assert record["exit_code"] == expected
     finally:
         ready.set()
@@ -835,28 +753,16 @@ def test_released_worker_outlives_the_attachment(tmp_path: Path, ending: str) ->
                 os.kill(pid, signal.SIGKILL)
 
 
-def test_unrecordable_release_token_starts_no_worker(tmp_path: Path) -> None:
+def test_unrecordable_release_token_starts_no_worker(
+    tmp_path: Path, execution: _Execution
+) -> None:
     """A release token that cannot be recorded makes the spawn raise before any worker starts."""
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    execution_id = _unique_execution_id()
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
-    write_attachment_heartbeat(paths, generation=1)
-    (paths.root / "release-tokens").mkdir()
+    (execution.paths.root / "release-tokens").mkdir()
     command = _write_scenario(tmp_path, exit_after_ready=True)
 
     result = run_bounded_child(
-        [
-            sys.executable,
-            "-m",
-            "booley.runtime.execution_supervisor",
-            "run",
-            "--execution-id",
-            execution_id,
-            "--",
-            *command,
-        ],
-        env=runtime_env(booley_dir, execution_id),
+        _supervisor_argv(execution.id, command),
+        env=runtime_env(execution.booley_dir, execution.id),
         timeout=2 * hang_guard_s(),
     )
 
