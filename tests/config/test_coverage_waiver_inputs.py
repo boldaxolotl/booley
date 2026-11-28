@@ -114,6 +114,6 @@ def _proof_of_kind(kind: str) -> dict[str, object]:
 
 
 def test_proof_references_accept_review_proof_and_reject_unknown_kinds() -> None:
-    """ADR 0066: `review` proofs are first-class; any other kind stays invalid."""
+    """`review` proofs are first-class; any other kind stays invalid."""
     assert proof_references(_proof_of_kind("review")) == ("proofs/counter.md",)
     assert proof_references(_proof_of_kind("hunch")) == ()

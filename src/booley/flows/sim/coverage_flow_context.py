@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 
 from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
+from booley.config.feature_flags import feature_enabled, readable_features
 from booley.config.project_config import load_test_configuration_field
 from booley.core.boundary import require_dict
 from booley.core.config_paths import resolve_toml
@@ -26,6 +28,8 @@ def coverage_project_context(root: Path) -> CoverageProjectContext:
         )
     require_dict(config.get("coverage", {}), field="coverage")
     waivers = parse_coverage_waiver_config(config)
+    if waivers is not None and feature_enabled("coverage-waivers-v2", readable_features(root)):
+        waivers = replace(waivers, per_point_entries=True)
     return CoverageProjectContext(
         root,
         data,

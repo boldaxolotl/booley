@@ -43,6 +43,11 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "booley flow sim and the sim MCP tool: remove the deprecated no-op --verbose",
         5735,
     ),
+    FeatureFlag(
+        "coverage-waivers-v2",
+        "booley flow sim --coverage: per-point waiver entries; a stale entry costs only itself",
+        3605,
+    ),
 )
 
 
