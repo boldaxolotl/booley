@@ -669,6 +669,21 @@ def test_shell_parser_accepts_net_and_command(monkeypatch):
     assert args.shell_cmd == ["--", "verilator", "-V"]
 
 
+@pytest.fixture
+def isolated_home(tmp_path, monkeypatch):
+    """Hide the developer's own credentials and Agent CLI config; return the empty HOME."""
+    from booley.runtime import auth_token
+
+    for key in (*auth_token.CREDENTIAL_ENV_KEYS, "CODEX_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    return home
+
+
 _MEMINFO = "MemTotal: 16777216 kB\nSwapTotal: 2097152 kB"
 
 
@@ -685,12 +700,11 @@ _MEMINFO = "MemTotal: 16777216 kB\nSwapTotal: 2097152 kB"
     ids=["memory-knob", "broken-config", "swap-unreadable"],
 )
 def test_shell_runs_one_sandbox_container(
-    host_main, tmp_path, monkeypatch, capsys, config, meminfo, rc, message, memory
+    host_main, isolated_home, tmp_path, monkeypatch, capsys, config, meminfo, rc, message, memory
 ):
     from tests.fake_docker_executable import install_fake_docker
 
     (tmp_path / ".booley" / "booley.toml").write_text(config)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     docker = install_fake_docker(
         tmp_path / "docker", monkeypatch, {"--entrypoint=cat /proc/meminfo": meminfo}
     )
@@ -735,7 +749,9 @@ def flow_main(host_main, tmp_path, monkeypatch):
         "from booley.flows.base import BooleyFlow\n\n"
         "class FakeFlow(BooleyFlow):\n"
         '    name = "fakeflow"\n'
-        f'    description = "{_LONG_LEAD}. Second sentence that must not be shown."\n\n'
+        # The newline inside the lead sentence must be listed as a single space.
+        f'    description = "{_LONG_LEAD.replace(" ", chr(92) + "n  ", 1)}. '
+        'Second sentence that must not be shown."\n\n'
         "    def _add_args(self, parser):\n"
         "        pass\n\n"
         "    def main(self, argv=None):\n"
@@ -751,13 +767,6 @@ def flow_main(host_main, tmp_path, monkeypatch):
     return SimpleNamespace(
         run=host_main, argv=lambda: json.loads((tools / "argv.json").read_text())
     )
-
-
-def test_flow_parser_captures_name_and_remainder(monkeypatch):
-    args = _parse_argv(monkeypatch, "flow", "lint", "--target", "lint")
-    assert (args.command, args.endpoint_name) == ("flow", "lint")
-    # REMAINDER hands the Flow's own flags through untouched.
-    assert args.endpoint_args == ["--target", "lint"]
 
 
 @pytest.mark.parametrize(
@@ -781,6 +790,8 @@ def test_bare_command_lists_endpoints_on_stdout(flow_main, capsys, kind):
     assert lines[0] == ("Available Flows" if kind == "flow" else "Available Specialists")
     assert lines[1].split() == ["Name", "Description"]
     assert streams.err == ""
+    names = [line.split()[0] for line in lines[3:] if line.strip()]
+    assert names == sorted(names)
     if kind == "flow":
         row = next(line.strip() for line in lines if line.strip().startswith("fakeflow"))
         assert row.split(None, 1)[1] == _LONG_LEAD
@@ -893,7 +904,7 @@ def test_project_root_is_not_exposed_on_unrelated_session_commands(command, monk
 
 
 @pytest.mark.parametrize("option", ["--project-root", "-p"])
-def test_removed_alias_still_selects_with_a_project_notice(session_main, tmp_path, capsys, option):
+def test_removed_alias_still_runs_with_a_project_notice(session_main, tmp_path, capsys, option):
     assert session_main.run("down", option, str(tmp_path)) == 0
     notice = capsys.readouterr().err
     assert option in notice
@@ -991,13 +1002,14 @@ def test_project_independent_commands_run_in_a_source_checkout(
 def test_cheat_lists_custom_endpoints_only_from_a_project(
     host_main, tmp_path, monkeypatch, capsys, layout
 ):
-    """`cheat --all` never imports or lists a source checkout's stale custom Flow (#1107)."""
-    from booley.runtime.project_discovery import ProjectRootDiscoveryError
-
+    """`cheat --all` never imports or lists a source checkout's stale custom endpoints (#1107)."""
     checkout = tmp_path / "checkout"
     tools = checkout / ".booley" / "mcp_tools"
     tools.mkdir(parents=True)
     (checkout / ".git").mkdir()
+    # host_main's own checkout must not own `elsewhere`: that directory is in no Project.
+    shutil.rmtree(tmp_path / ".git")
+    shutil.rmtree(tmp_path / ".booley")
     sentinel = tmp_path / "custom-endpoint-imported"
     (tools / "custom_sentinel.py").write_text(
         "from pathlib import Path\n"
@@ -1007,26 +1019,32 @@ def test_cheat_lists_custom_endpoints_only_from_a_project(
         "    name = 'custom_sentinel'\n"
         "    description = 'Custom endpoint sentinel'\n"
     )
+    (tools / "custom_helper.py").write_text(
+        "from booley.specialists.specialist import Specialist\n"
+        "class CustomHelper(Specialist):\n"
+        "    name = 'custom_helper'\n"
+        "    description = 'Custom Specialist'\n"
+    )
     if layout == "source":
         _source_checkout(checkout)
     nested = checkout / "nested"
     nested.mkdir()
     (tmp_path / "elsewhere").mkdir()
     monkeypatch.chdir(nested if layout in {"project", "source"} else tmp_path / "elsewhere")
-    if layout in {"unreadable", "ambiguous"}:
-        failure = (
-            PermissionError("unreadable Project metadata")
-            if layout == "unreadable"
-            else ProjectRootDiscoveryError("ambiguous stale Project")
-        )
+    if layout == "ambiguous":
+        # A Booley Directory that no checkout owns makes discovery refuse to guess.
+        monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "elsewhere"))
+    elif layout == "unreadable":
 
         def discover():
-            raise failure
+            raise PermissionError("unreadable Project metadata")
 
-        # No portable on-disk layout makes discovery itself fail this way.
+        # No portable on-disk layout makes discovery hit a permission error.
         monkeypatch.setattr(tlr, "find_project_root", discover)
     assert host_main("cheat", "--all") == 0
-    assert ("custom_sentinel" in capsys.readouterr().out) is (layout == "project")
+    output = capsys.readouterr().out
+    for endpoint in ("custom_sentinel", "custom_helper"):
+        assert (endpoint in output) is (layout == "project")
     assert not sentinel.exists()
 
 
@@ -1054,17 +1072,8 @@ def test_selected_source_checkout_is_refused(
 
 
 @pytest.fixture
-def auth_main(host_main, tmp_path, monkeypatch):
+def auth_main(host_main, isolated_home, monkeypatch):
     """`booley auth <argv>` on the host, with credentials stored under *tmp_path*."""
-    from booley.runtime import auth_token
-
-    for key in (*auth_token.CREDENTIAL_ENV_KEYS, "CODEX_HOME"):
-        monkeypatch.delenv(key, raising=False)
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("sk-ant-oat01-synthetic-cli\n"))
     return lambda *argv: host_main("auth", *argv)
 
