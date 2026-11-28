@@ -356,6 +356,8 @@ def _exec(state: _State, args: list[str]) -> _Result:
             at += 1
         at += 1
     reference, command = args[at], args[at + 1 :]
+    if reference.startswith("-"):
+        return 2, "", f"fake docker: unsupported exec option: {reference}\n"
     name = _container(state["containers"], reference)
     if name is None:
         return 1, "", f"Error response from daemon: No such container: {reference}\n"
@@ -368,6 +370,7 @@ def _exec(state: _State, args: list[str]) -> _Result:
         env=environment,
         capture_output=True,
         text=True,
+        timeout=60,  # only stops a hang of a command whose caller was killed
         check=False,
     )
     return done.returncode, done.stdout, done.stderr

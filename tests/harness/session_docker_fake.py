@@ -1,4 +1,4 @@
-"""In-memory Docker CLI fakes of the Session tests that #5515 has not yet moved onto the shared fake."""
+"""Session test support, and the Docker CLI fakes #5515 has not yet moved onto the shared fake."""
 
 from __future__ import annotations
 

@@ -18,6 +18,7 @@ from booley.runtime import job_records, session_admission
 from booley.runtime.pid import capture_process_identity
 from tests.fake_docker_executable import install_fake_docker
 from tests.harness.session_docker_fake import isolate_session_cli, run_cli
+from tests.time_budget import scaled
 
 linux_only = pytest.mark.skipif(
     not sys.platform.startswith("linux"),
@@ -67,6 +68,7 @@ class _SessionDown:
         self.root = tmp_path / "project"
         self.booley_dir = self.root / ".booley"
         self.booley_dir.mkdir(parents=True)
+        # The warnings name each Job's run time, so the wall clock is fixed.
         monkeypatch.setattr(sandbox_stop_warning, "wall_clock", lambda: NOW)
         monkeypatch.chdir(self.root)
         monkeypatch.setenv("BOOLEY_DIR", str(self.booley_dir))
@@ -193,7 +195,8 @@ def test_session_down_completes_after_the_probe_times_out(
 ) -> None:
     # Private: the probe's 15 s bound is a module constant no caller sets; the test needs
     # it to expire while the shared fake holds the probe's `docker exec`.
-    monkeypatch.setattr(sandbox_stop_warning, "_PROBE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(sandbox_stop_warning, "_PROBE_TIMEOUT_S", scaled(0.5))
+    session_down.answer()  # no probe process runs inside that bound
     session_down.docker.pause_after("exec")
 
     err = session_down()
