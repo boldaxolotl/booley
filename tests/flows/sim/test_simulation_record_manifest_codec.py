@@ -305,6 +305,22 @@ def test_resume_validation_discards_a_staged_link_of_the_manifest(
     assert not staged.exists()
 
 
+def test_validated_resume_manifest_names_its_record_origin_and_report_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
+    record = tmp_path / "reports/sim/7/targets/sim/record"
+    published = SimulationRecordStore(record)
+    published.publish_manifest(manifest)
+    _stub_resume_target(monkeypatch, manifest)
+
+    validated = validate_resume_manifest(published.manifest_path, project_root=tmp_path)
+
+    assert validated.record_directory == record
+    assert validated.origin_invocation == tmp_path / "reports/sim/7"
+    assert validated.report_root == tmp_path / "reports"
+
+
 @pytest.mark.parametrize("spelling", ["lexical", "physical", "below"])
 def test_resume_reads_through_the_booley_dir_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
