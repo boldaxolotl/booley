@@ -6,10 +6,12 @@ import itertools
 import json
 import os
 import sys
-import time
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from tests.execution_test_support import wait_for
 from tests.oom_priority_support import FakeProc, oom_priority
 from tests.subprocess_budget import run_bounded_child
 from tests.test_job_slots import FakeWorld, make_store
@@ -22,135 +24,112 @@ BUDGET_MB = 10_000.0
 CLAIM = job_slots.MemoryClaim(budget_mb=BUDGET_MB, reservation_mb=100.0)
 
 
-@pytest.fixture
-def world() -> FakeWorld:
-    return FakeWorld()
+@dataclass
+class _Jobs:
+    """Memory claims in one slot store, over a fake ``/proc``."""
+
+    store: job_slots.SlotStore
+    world: FakeWorld
+    proc: FakeProc
+
+    def claim(self, pid: int, **options: object) -> job_slots.SlotToken:
+        """A memory claim under *pid*, after everything admitted so far."""
+        options.setdefault("memory", CLAIM)
+        options.setdefault("role", job_slots.ROLE_BACKGROUND)
+        return self.store.acquire(job_slots.CLASS_MEMORY, pid=pid, **options)  # type: ignore[arg-type]
+
+    def admit(
+        self, pid: int, *, role: str = job_slots.ROLE_BACKGROUND, add_process: bool = True
+    ) -> tuple[job_slots.SlotToken, int]:
+        """Admit a memory Job whose coordinator is *pid*; returns its claim and its one tool."""
+        self.world.alive[pid] = ["coordinator"]
+        token = self.claim(pid, role=role)
+        if not add_process:
+            return token, -1
+        self.proc.add(pid, parent=1, value=0)
+        return token, self.proc.add(pid + 1000, parent=pid)
+
+    def ranking(self, token: job_slots.SlotToken) -> oom_priority.JobOomRanking:
+        return oom_priority.JobOomRanking(self.store, token, self.proc)  # type: ignore[arg-type]
+
+    def rank(self, token: job_slots.SlotToken) -> None:
+        self.ranking(token).apply()
 
 
 @pytest.fixture
-def store(tmp_path: Path, world: FakeWorld) -> job_slots.SlotStore:
-    return make_store(tmp_path / "slots", world)
+def jobs(tmp_path: Path) -> _Jobs:
+    world, proc = FakeWorld(), FakeProc()
+    proc.add(1, value=0)  # the Developer Agent, at the container default
+    return _Jobs(make_store(tmp_path / "slots", world), world, proc)
 
 
-@pytest.fixture
-def proc() -> FakeProc:
-    fake = FakeProc()
-    fake.add(1, value=0)  # the Developer Agent, at the container default
-    return fake
-
-
-def _admit(
-    store: job_slots.SlotStore,
-    world: FakeWorld,
-    proc: FakeProc,
-    pid: int,
-    *,
-    role: str = job_slots.ROLE_BACKGROUND,
-    add_process: bool = True,
-) -> tuple[job_slots.SlotToken, int]:
-    """Admit a memory Job whose coordinator is *pid*; returns its claim and its one tool."""
-    world.alive[pid] = ["coordinator"]
-    token = store.acquire(job_slots.CLASS_MEMORY, pid=pid, role=role, memory=CLAIM)
-    if not add_process:
-        return token, -1
-    proc.add(pid, parent=1, value=0)
-    return token, proc.add(pid + 1000, parent=pid)
-
-
-def _rank(store: job_slots.SlotStore, token: job_slots.SlotToken, proc: FakeProc) -> None:
-    oom_priority.JobOomRanking(store, token, proc).apply()  # type: ignore[arg-type]
-
-
-def test_later_admitted_job_ranks_above_the_earlier_and_both_above_the_agent(
-    store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-) -> None:
+def test_later_admitted_job_ranks_above_the_earlier_and_both_above_the_agent(jobs: _Jobs) -> None:
     # A background claim is admitted first, then an interactive one: entry-name
     # order (priority first) disagrees with admission order.
-    older, older_tool = _admit(store, world, proc, 101, role=job_slots.ROLE_BACKGROUND)
-    newer, newer_tool = _admit(store, world, proc, 102, role=job_slots.ROLE_INTERACTIVE)
+    older, older_tool = jobs.admit(101, role=job_slots.ROLE_BACKGROUND)
+    newer, newer_tool = jobs.admit(102, role=job_slots.ROLE_INTERACTIVE)
 
-    _rank(store, older, proc)
-    _rank(store, newer, proc)
+    jobs.rank(older)
+    jobs.rank(newer)
 
-    assert proc.values[newer_tool] == 1000
-    assert proc.values[102] == 1000 - oom_priority.COORDINATOR_GAP
-    assert proc.values[older_tool] == 500
-    assert proc.values[101] == 500 - oom_priority.COORDINATOR_GAP
-    assert proc.values[1] == 0
-    assert (
-        proc.values[newer_tool]
-        > proc.values[102]
-        > proc.values[older_tool]
-        > proc.values[101]
-        > proc.values[1]
-    )
+    values = jobs.proc.values
+    assert values[newer_tool] == 1000
+    assert values[102] == 1000 - oom_priority.COORDINATOR_GAP
+    assert values[older_tool] == 500
+    assert values[101] == 500 - oom_priority.COORDINATOR_GAP
+    assert values[1] == 0
+    assert values[newer_tool] > values[102] > values[older_tool] > values[101] > values[1]
 
 
-def test_ranking_holds_after_many_jobs_start_and_finish(
-    store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-) -> None:
+def test_ranking_holds_after_many_jobs_start_and_finish(jobs: _Jobs) -> None:
     live: list[tuple[job_slots.SlotToken, int]] = []
     for pid in range(101, 131):
-        live.append(_admit(store, world, proc, pid))
+        live.append(jobs.admit(pid))
         if len(live) > 3:  # the oldest finishes while the next two still run
             finished, _tool = live.pop(0)
-            store.release(finished)
+            jobs.store.release(finished)
         for token, _tool in live:
-            _rank(store, token, proc)
-        levels = [proc.values[tool] for _token, tool in live]  # oldest first
+            jobs.rank(token)
+        levels = [jobs.proc.values[tool] for _token, tool in live]  # oldest first
         assert levels[-1] == 1000
         assert levels == sorted(levels)
         assert len(set(levels)) == len(levels)
-        assert min(levels) > proc.values[1] == 0
+        assert min(levels) > jobs.proc.values[1] == 0
 
 
 def test_a_mutation_tool_ranks_at_its_own_claims_level_under_a_coordinator(
-    store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc, monkeypatch: pytest.MonkeyPatch
+    jobs: _Jobs, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    proc = jobs.proc
     monkeypatch.setattr("booley.runtime.oom_priority.PROC", proc)
     # The coordinator's zero companion claim is admitted first, then another Flow.
-    world.alive[101] = ["coordinator"]
-    coordinator = store.acquire(
-        job_slots.CLASS_MEMORY,
-        pid=101,
-        role=job_slots.ROLE_BACKGROUND,
-        memory=job_slots.MemoryClaim(budget_mb=BUDGET_MB, reservation_mb=0.0, companion=True),
+    jobs.world.alive[101] = ["coordinator"]
+    coordinator = jobs.claim(
+        101, memory=job_slots.MemoryClaim(budget_mb=BUDGET_MB, reservation_mb=0.0, companion=True)
     )
     proc.add(101, parent=1, value=0)
-    _admit(store, world, proc, 102)
+    jobs.admit(102)
 
-    with oom_priority.job_oom_priority(store, coordinator):
+    with oom_priority.job_oom_priority(jobs.store, coordinator):
         assert proc.writes == []  # the coordinator's own tree is not ranked at its level
         # A mutation build claim in the coordinator's PID, newer than both.
-        build = _item_claim(store, 101)
+        build = jobs.claim(101)
         tool = proc.add(2001, parent=101)
-        with oom_priority.job_oom_priority(store, build):
+        with oom_priority.job_oom_priority(jobs.store, build):
             assert proc.values[tool] == 1000
             assert proc.values[101] == 1000 - oom_priority.COORDINATOR_GAP
 
 
-class _ItemProcesses:
+def _registered(root: int) -> SimpleNamespace:
     """The registered command PIDs of one running work item."""
-
-    def __init__(self, *pids: int) -> None:
-        self._pids = pids
-
-    def pids(self) -> tuple[int, ...]:
-        return self._pids
+    return SimpleNamespace(pids=lambda: (root,))
 
 
-def _item_claim(store: job_slots.SlotStore, flow_pid: int) -> job_slots.SlotToken:
-    """A Simulation Record work item's claim: under the Flow's PID, after everything admitted so far."""
-    return store.acquire(
-        job_slots.CLASS_MEMORY, pid=flow_pid, role=job_slots.ROLE_BACKGROUND, memory=CLAIM
-    )
-
-
-def test_work_items_rank_by_their_own_admission_order(
-    store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-) -> None:
-    flow, flow_tool = _admit(store, world, proc, 101)
-    older_item, newer_item = _item_claim(store, 101), _item_claim(store, 101)
+def test_work_items_rank_by_their_own_admission_order(jobs: _Jobs) -> None:
+    proc = jobs.proc
+    flow, flow_tool = jobs.admit(101)
+    # A Simulation Record work item's claim is under the Flow's PID.
+    older_item, newer_item = jobs.claim(101), jobs.claim(101)
     # Each item's adapter process has a simulator child; the Flow has a tool of its own.
     older_root = proc.add(201, parent=101)
     older_sim = proc.add(202, parent=older_root)
@@ -158,10 +137,10 @@ def test_work_items_rank_by_their_own_admission_order(
     newer_sim = proc.add(302, parent=newer_root)
 
     with (
-        oom_priority.work_item_processes(older_item.lease_id, _ItemProcesses(older_root)),
-        oom_priority.work_item_processes(newer_item.lease_id, _ItemProcesses(newer_root)),
+        oom_priority.work_item_processes(older_item.lease_id, _registered(older_root)),
+        oom_priority.work_item_processes(newer_item.lease_id, _registered(newer_root)),
     ):
-        _rank(store, flow, proc)
+        jobs.rank(flow)
 
     assert (proc.values[newer_root], proc.values[newer_sim]) == (1000, 1000)
     assert (proc.values[older_root], proc.values[older_sim]) == (500, 500)
@@ -170,121 +149,86 @@ def test_work_items_rank_by_their_own_admission_order(
     assert proc.values[1] == 0
 
 
-def test_other_jobs_count_each_simulation_record_item_as_newer(
-    store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-) -> None:
-    flow, flow_tool = _admit(store, world, proc, 101)
-    other, other_tool = _admit(store, world, proc, 102)
-    _item_claim(store, 101)
-    _item_claim(store, 101)
+def test_other_jobs_count_each_simulation_record_item_as_newer(jobs: _Jobs) -> None:
+    flow, flow_tool = jobs.admit(101)
+    other, other_tool = jobs.admit(102)
+    jobs.claim(101)
+    jobs.claim(101)
 
-    _rank(store, flow, proc)
-    _rank(store, other, proc)
+    jobs.rank(flow)
+    jobs.rank(other)
 
-    assert proc.values[other_tool] == 450  # two items were admitted after it
-    assert proc.values[flow_tool] == 400  # the other Job and both items are newer
+    assert jobs.proc.values[other_tool] == 450  # two items were admitted after it
+    assert jobs.proc.values[flow_tool] == 400  # the other Job and both items are newer
 
 
-def test_an_unregistered_item_leaves_its_processes_at_the_flow_level(
-    store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-) -> None:
-    flow, flow_tool = _admit(store, world, proc, 101)
-    item = _item_claim(store, 101)
-    root = proc.add(201, parent=101)
+def test_an_unregistered_item_leaves_its_processes_at_the_flow_level(jobs: _Jobs) -> None:
+    values = jobs.proc.values
+    flow, flow_tool = jobs.admit(101)
+    item = jobs.claim(101)
+    root = jobs.proc.add(201, parent=101)
 
-    _rank(store, flow, proc)  # the item never registered its commands
-    assert proc.values[root] == proc.values[flow_tool] == 500
+    jobs.rank(flow)  # the item never registered its commands
+    assert values[root] == values[flow_tool] == 500
 
-    with oom_priority.work_item_processes(item.lease_id, _ItemProcesses(root)):
-        _rank(store, flow, proc)
-        assert proc.values[root] == 1000
+    with oom_priority.work_item_processes(item.lease_id, _registered(root)):
+        jobs.rank(flow)
+        assert values[root] == 1000
     # Once it ends the registry forgets it: its processes fall back to the Flow's level.
-    proc.values[root] = 0
-    _rank(store, flow, proc)
-    assert proc.values[root] == 500
+    values[root] = 0
+    jobs.rank(flow)
+    assert values[root] == 500
 
 
-def test_a_nested_job_ranks_its_own_tree_and_restores_what_it_inherited(
-    store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-) -> None:
-    outer, outer_tool = _admit(store, world, proc, 101)
-    inner, _unused = _admit(store, world, proc, 102, add_process=False)
-    _rank(store, outer, proc)
+def test_a_nested_job_ranks_its_own_tree_and_restores_what_it_inherited(jobs: _Jobs) -> None:
+    proc = jobs.proc
+    outer, outer_tool = jobs.admit(101)
+    inner, _unused = jobs.admit(102, add_process=False)
+    jobs.rank(outer)
     # A Custom Flow command ran a ``booley`` endpoint: its coordinator forked from
     # the outer Job's tool and inherited that Job's level.
     proc.add(102, parent=outer_tool)
     nested_tool = proc.add(103, parent=102)
     assert proc.values[102] == proc.values[outer_tool] == 500
 
-    with oom_priority.JobOomRanking(store, inner, proc):  # type: ignore[arg-type]
+    with jobs.ranking(inner):
         assert proc.values[nested_tool] == 1000
         assert proc.values[102] == 1000 - oom_priority.COORDINATOR_GAP
-        _rank(store, outer, proc)  # the outer Job leaves the nested subtree alone
+        jobs.rank(outer)  # the outer Job leaves the nested subtree alone
         assert proc.values[outer_tool] == 500
         assert proc.values[nested_tool] == 1000
 
     assert proc.values[102] == 500  # back to what it inherited
 
 
-def test_apply_without_the_claim_writes_nothing(
-    store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-) -> None:
-    token, _tool = _admit(store, world, proc, 101)
-    store.release(token)
+def test_apply_without_the_claim_writes_nothing(jobs: _Jobs) -> None:
+    token, _tool = jobs.admit(101)
+    jobs.store.release(token)
 
-    _rank(store, token, proc)
+    jobs.rank(token)
 
-    assert proc.writes == []
-
-
-def test_admission_ordinals_follow_admission_and_are_stored(
-    store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-) -> None:
-    first, _ = _admit(store, world, proc, 101, role=job_slots.ROLE_BACKGROUND)
-    second, _ = _admit(store, world, proc, 102, role=job_slots.ROLE_INTERACTIVE)
-
-    holders, _waiters = store.observe(job_slots.CLASS_MEMORY)
-
-    assert (first.admitted, second.admitted) == (1, 2)
-    assert sorted(holder.admitted for holder in holders) == [1, 2]
-    store.release(first)
-    store.release(second)
-    third, _ = _admit(store, world, proc, 103)
-    assert third.admitted == 1  # ordinals only order Jobs that overlap
+    assert jobs.proc.writes == []
 
 
 class TestJobOomRankingLifecycle:
     def test_ranks_while_held_and_restores_the_coordinator_after(
-        self,
-        store: job_slots.SlotStore,
-        world: FakeWorld,
-        proc: FakeProc,
-        monkeypatch: pytest.MonkeyPatch,
+        self, jobs: _Jobs, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr("booley.runtime.oom_priority.RANK_INTERVAL_SECONDS", 0.01)
-        token, tool = _admit(store, world, proc, 101)
-        late_tool = -1
+        values = jobs.proc.values
+        token, tool = jobs.admit(101)
 
-        with oom_priority.JobOomRanking(store, token, proc):  # type: ignore[arg-type]
-            assert proc.values[101] == 1000 - oom_priority.COORDINATOR_GAP
-            late_tool = proc.add(5000, parent=tool, value=3)
-            deadline = time.monotonic() + hang_guard_s()
-            while proc.values[late_tool] != 1000 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert proc.values[late_tool] == 1000
+        with jobs.ranking(token):
+            assert values[101] == 1000 - oom_priority.COORDINATOR_GAP
+            late_tool = jobs.proc.add(5000, parent=tool, value=3)
+            wait_for(lambda: values[late_tool] == 1000, failure="a late tool was not ranked")
 
-        assert proc.values[101] == 0
+        assert values[101] == 0
 
-    def test_a_failed_pass_is_retried(
-        self,
-        store: job_slots.SlotStore,
-        world: FakeWorld,
-        proc: FakeProc,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
+    def test_a_failed_pass_is_retried(self, jobs: _Jobs, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("booley.runtime.oom_priority.RANK_INTERVAL_SECONDS", 0.01)
-        token, tool = _admit(store, world, proc, 101)
-        real_observe = store.observe
+        token, tool = jobs.admit(101)
+        real_observe = jobs.store.observe
         failures = [OSError("unreadable slots directory")]
 
         def flaky(job_class: str):
@@ -292,98 +236,60 @@ class TestJobOomRankingLifecycle:
                 raise failures.pop()
             return real_observe(job_class)
 
-        with oom_priority.JobOomRanking(store, token, proc):  # type: ignore[arg-type]
-            monkeypatch.setattr(store, "observe", flaky)
-            deadline = time.monotonic() + hang_guard_s()
-            while failures and time.monotonic() < deadline:
-                time.sleep(0.01)  # a pass has hit the failure
-            assert failures == []
-            proc.values[tool] = 0
-            while proc.values[tool] != 1000 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert proc.values[tool] == 1000
+        with jobs.ranking(token):
+            monkeypatch.setattr(jobs.store, "observe", flaky)
+            wait_for(lambda: not failures, failure="no pass hit the failure")
+            jobs.proc.values[tool] = 0
+            wait_for(lambda: jobs.proc.values[tool] == 1000, failure="the pass was not retried")
 
-    def test_unreadable_slots_leave_the_job_unranked(
-        self,
-        store: job_slots.SlotStore,
-        world: FakeWorld,
-        proc: FakeProc,
-        monkeypatch: pytest.MonkeyPatch,
+    @pytest.mark.parametrize("obstacle", ["unreadable-slots", "no-proc-entry", "lowest-level"])
+    def test_a_job_that_cannot_be_ranked_is_left_alone(
+        self, jobs: _Jobs, monkeypatch: pytest.MonkeyPatch, obstacle: str
     ) -> None:
-        token, tool = _admit(store, world, proc, 101)
+        token, tool = jobs.admit(101, add_process=obstacle != "no-proc-entry")
 
         def unreadable(job_class: str):
             raise OSError("unreadable slots directory")
 
-        monkeypatch.setattr(store, "observe", unreadable)
-        with oom_priority.JobOomRanking(store, token, proc):  # type: ignore[arg-type]
+        if obstacle == "unreadable-slots":
+            monkeypatch.setattr(jobs.store, "observe", unreadable)
+        elif obstacle == "lowest-level":
+            jobs.proc.values[101] = oom_priority.LOWEST_COORDINATOR_ADJ
+        with jobs.ranking(token):
             pass
 
-        assert proc.writes == []
-        assert proc.values[tool] == 0
+        assert jobs.proc.writes == []
+        assert jobs.proc.values.get(tool, 0) == 0
 
     def test_no_thread_to_be_had_restores_the_coordinator(
-        self,
-        store: job_slots.SlotStore,
-        world: FakeWorld,
-        proc: FakeProc,
-        monkeypatch: pytest.MonkeyPatch,
+        self, jobs: _Jobs, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        token, _tool = _admit(store, world, proc, 101)
+        token, _tool = jobs.admit(101)
 
         def refuse(*_args: object, **_kwargs: object) -> None:
             raise RuntimeError("can't start new thread")
 
         monkeypatch.setattr("threading.Thread.start", refuse)
-        with oom_priority.JobOomRanking(store, token, proc):  # type: ignore[arg-type]
-            assert proc.values[101] == 0
+        with jobs.ranking(token):
+            assert jobs.proc.values[101] == 0
 
-    def test_a_pass_after_the_exit_writes_nothing(
-        self, store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-    ) -> None:
-        token, tool = _admit(store, world, proc, 101)
-        ranking = oom_priority.JobOomRanking(store, token, proc)  # type: ignore[arg-type]
-        ranking._stop.set()
+    def test_a_pass_after_the_exit_writes_nothing(self, jobs: _Jobs) -> None:
+        token, tool = jobs.admit(101)
+        ranking = jobs.ranking(token)
+        with ranking:
+            pass
+        jobs.proc.values[tool] = 0
+        jobs.proc.writes.clear()
 
         ranking.apply()
 
-        assert proc.writes == []
-        assert proc.values[tool] == 0
+        assert jobs.proc.writes == []
 
-    def test_a_process_without_proc_is_left_alone(
-        self, store: job_slots.SlotStore, world: FakeWorld
-    ) -> None:
-        world.alive[101] = ["coordinator"]
-        token = store.acquire(job_slots.CLASS_MEMORY, pid=101, memory=CLAIM)
-        proc = FakeProc()  # no /proc: nothing can be read
-
-        with oom_priority.JobOomRanking(store, token, proc):  # type: ignore[arg-type]
-            pass
-
-        assert proc.writes == []
-
-    def test_a_coordinator_already_at_the_lowest_level_is_left_alone(
-        self, store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-    ) -> None:
-        token, tool = _admit(store, world, proc, 101)
-        proc.values[101] = oom_priority.LOWEST_COORDINATOR_ADJ
-
-        with oom_priority.JobOomRanking(store, token, proc):  # type: ignore[arg-type]
-            pass
-
-        assert proc.writes == []
-        assert proc.values[tool] == 0
-
-    def test_a_missing_store_or_token_is_not_ranked(
-        self, store: job_slots.SlotStore, world: FakeWorld, proc: FakeProc
-    ) -> None:
-        holder, _tool = _admit(store, world, proc, 101)
-        assert not isinstance(
-            oom_priority.job_oom_priority(store, None), oom_priority.JobOomRanking
-        )
-        assert not isinstance(
-            oom_priority.job_oom_priority(None, holder), oom_priority.JobOomRanking
-        )
+    def test_a_missing_store_or_token_is_not_ranked(self, jobs: _Jobs) -> None:
+        holder, _tool = jobs.admit(101)
+        ranked = oom_priority.JobOomRanking
+        assert not isinstance(oom_priority.job_oom_priority(jobs.store, None), ranked)
+        assert not isinstance(oom_priority.job_oom_priority(None, holder), ranked)
 
 
 class TestProcOom:

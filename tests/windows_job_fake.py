@@ -1,10 +1,10 @@
-"""A fake of the Windows Job Object API (kernel32, ntdll) and ``taskkill``."""
+"""A fake of the Windows Job Object and process API (kernel32, ntdll) and ``taskkill``."""
 
 from __future__ import annotations
 
 import ctypes
 import subprocess
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 import pytest
@@ -16,6 +16,8 @@ JOB = 7
 _PROCESS_HANDLE_BASE = 1000
 _ERROR_MORE_DATA = 234
 _ERROR_ACCESS_DENIED = 5
+_ERROR_INVALID_PARAMETER = 87
+_STILL_ACTIVE = 259
 _ACCOUNTING, _PROCESS_ID_LIST = 1, 3
 
 
@@ -55,7 +57,10 @@ class WindowsJobFake:
 
     *fail* names the call that fails: ``open``, ``create``, ``assign``, ``resume``,
     ``query``, ``terminate``, or ``truncate`` (a PID list reported as incomplete).
-    *on_request* runs during each graceful ``taskkill``.
+    *on_request* runs during each graceful ``taskkill``. *exit_codes* and *created*
+    (creation FILETIME ticks) answer the process queries per PID (default: still
+    active, 0), and opening a PID in *gone* fails as no such process. All three
+    stay mutable on the instance.
     """
 
     def __init__(
@@ -66,7 +71,14 @@ class WindowsJobFake:
         fail: str | None = None,
         taskkill_returncode: int = 0,
         on_request: Callable[[WindowsJobFake], None] | None = None,
+        exit_codes: Mapping[int, int] | None = None,
+        created: Mapping[int, int] | None = None,
+        gone: Iterable[int] = (),
     ) -> None:
+        self.exit_codes = dict(exit_codes or {})
+        self.created = dict(created or {})
+        self.gone = set(gone)
+        self.error = _ERROR_MORE_DATA if fail == "truncate" else _ERROR_ACCESS_DENIED
         self.members = list(members)
         self.outsiders = set(outsiders)
         self.fail = fail
@@ -90,14 +102,15 @@ class WindowsJobFake:
             "IsProcessInJob",
             "QueryInformationJobObject",
             "TerminateJobObject",
+            "GetExitCodeProcess",
+            "GetProcessTimes",
         ):
             setattr(kernel32, name, _Call(getattr(fake, f"_{name}")))
         ntdll = type("Ntdll", (), {})()
         ntdll.NtResumeProcess = _Call(fake._resume)
         libraries = {"kernel32": kernel32, "ntdll": ntdll}
-        error = _ERROR_MORE_DATA if fake.fail == "truncate" else _ERROR_ACCESS_DENIED
         monkeypatch.setattr(ctypes, "WinDLL", lambda name, **_: libraries[name], raising=False)
-        monkeypatch.setattr(ctypes, "get_last_error", lambda: error, raising=False)
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: fake.error, raising=False)
         # boundary: ``taskkill`` is a Windows program.
         monkeypatch.setattr(process_group.subprocess, "run", fake._taskkill)
         use_sys_platform(monkeypatch, windows=True)
@@ -110,6 +123,9 @@ class WindowsJobFake:
         return subprocess.CompletedProcess(command, self.taskkill_returncode)
 
     def _OpenProcess(self, _access: int, _inherit: bool, pid: int) -> int:  # noqa: N802
+        if pid in self.gone:
+            self.error = _ERROR_INVALID_PARAMETER
+            return 0
         return 0 if self.fail == "open" else _PROCESS_HANDLE_BASE + pid
 
     def _CloseHandle(self, handle: int) -> bool:  # noqa: N802
@@ -150,4 +166,15 @@ class WindowsJobFake:
         if self.fail == "terminate":
             return False
         self.members.clear()
+        return True
+
+    # ``_obj`` below is ctypes' own attribute of a ``byref`` argument, not a Booley name.
+    def _GetExitCodeProcess(self, handle: int, code: Any) -> bool:  # noqa: N802
+        code._obj.value = self.exit_codes.get(handle - _PROCESS_HANDLE_BASE, _STILL_ACTIVE)
+        return True
+
+    def _GetProcessTimes(self, handle: int, created: Any, *_times: Any) -> bool:  # noqa: N802
+        ticks = self.created.get(handle - _PROCESS_HANDLE_BASE, 0)
+        created._obj.dwLowDateTime = ticks & 0xFFFFFFFF
+        created._obj.dwHighDateTime = ticks >> 32
         return True

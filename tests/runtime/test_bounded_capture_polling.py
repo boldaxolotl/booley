@@ -92,6 +92,8 @@ class _FakeReader:
 
 def test_interrupt_before_communicate_starts_closes_both_pipes() -> None:
     """No reader thread owns the pipes yet, so the helper closes them (no leak)."""
+    # private (_close_unowned_pipes): an interrupt before ``communicate`` starts cannot be timed
+    # through run_captured_bounded without patching ``subprocess``.
     proc = subprocess.Popen(_sleep_argv(0), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         platform_paths._close_unowned_pipes(proc)
@@ -104,6 +106,7 @@ def test_interrupt_before_communicate_starts_closes_both_pipes() -> None:
 
 def test_pipe_with_a_live_reader_thread_is_left_to_that_thread() -> None:
     """Closing a buffered pipe a live reader is blocked on would block."""
+    # private (_close_unowned_pipes): the reader threads exist only in Windows ``communicate``.
     proc = subprocess.Popen(_sleep_argv(0), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     owned, finished = _FakePipe(), _FakePipe()
     real_stdout, real_stderr = proc.stdout, proc.stderr
