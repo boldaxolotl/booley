@@ -93,6 +93,7 @@ def _is_table_assignment(node: ast.stmt) -> bool:
         return False
     for target in targets:
         root = target.value if isinstance(target, ast.Subscript) else target
+        # This rule reads the dispatch table's source; no running command exposes the table.
         if isinstance(root, ast.Name) and root.id == "_EARLY_COMMANDS":
             return True
     return False
@@ -268,6 +269,8 @@ def test_lazy_dispatch_reaches_real_handler(monkeypatch, tmp_path):
         monkeypatch.setattr(module, attribute, recorder)
         args = cli.argparse.Namespace(command=command)
 
+        # The lazy wrapper is the unit: `main()` would also need a Project, the venue and
+        # the host-install gate.
         code = cli._EARLY_COMMANDS[command](args, tmp_path)
 
         assert code == 37, command
