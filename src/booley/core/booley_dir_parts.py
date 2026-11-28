@@ -10,9 +10,9 @@ Patterns in :data:`BOOLEY_DIR_PATHS` are ``/``-separated and relative to the
 Booley Directory. A trailing ``/`` covers the directory and everything below it;
 otherwise a pattern names exactly that path. ``*`` matches within one segment.
 The pattern with the most segments wins, so ``runtime/doctor/`` (Common) and
-``runtime/doctor/core-resolve/`` (Source-tied) coexist. Container directories (``.runtime``,
-``runtime``, ``tmp``) are not state themselves: only their listed children are
-classified, so a new child must be added to the table explicitly.
+``runtime/doctor/core-resolve/`` (Source-tied) coexist. Container directories
+(``.runtime``, ``runtime``, ``tmp``) are not state themselves: only their listed
+children are classified, so a new child must be added to the table explicitly.
 
 Stdlib-only.
 """
@@ -309,8 +309,9 @@ def iter_booley_dir(
     Paths are ``/``-separated and relative to *root*; ``None`` marks an entry no
     table row covers. A real directory is entered only when a deeper table row
     gives part of it another class (``runtime/doctor/`` holds
-    ``runtime/doctor/core-resolve/``) or when it is an unclassified container (``runtime/``); a classified subtree is
-    never walked. Symlinks are leaves. Entries come in sorted order.
+    ``runtime/doctor/core-resolve/``) or when it is an unclassified container
+    (``runtime/``); a classified subtree is never walked. Symlinks are leaves.
+    Entries come in sorted order.
 
     Raises:
         OSError: *root* or a walked directory cannot be listed.
