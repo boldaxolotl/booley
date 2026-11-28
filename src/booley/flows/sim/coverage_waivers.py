@@ -777,10 +777,15 @@ def _stale_entry(entry: WaiverEntry, target: str, why: str) -> CoverageFinding:
     )
 
 
+def _entry_scan_finding(problem: SecurePathProblem) -> CoverageFinding:
+    finding = _scan_problem_finding(problem)
+    return replace(finding, message=f"{problem.relative_path}: {finding.message}")
+
+
 def _parse_entry_files(scan: SecureFileScan) -> list[tuple[str, bytes, tuple[WaiverEntry, ...]]]:
     """Every ``.toml`` file's path, bytes and entries; other files are not read."""
     findings = [
-        _scan_problem_finding(problem)
+        _entry_scan_finding(problem)
         for problem in scan.problems
         if problem.entry_kind == "directory" or problem.relative_path.endswith(".toml")
     ]

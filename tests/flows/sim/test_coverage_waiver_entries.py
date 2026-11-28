@@ -360,6 +360,8 @@ def test_flag_on_entries_waive_and_stale_entries_only_warn(
     warnings = [line for line in report.splitlines() if line.startswith("  warning: ")]
     assert len(warnings) == 3
     assert points["branch"] in warnings[0]
+    assert "source lines changed" in warnings[0]
+    assert all("not in this Target's Coverage Record" in line for line in warnings[1:])
     assert "1 more stale coverage waivers; see coverage.json" in report
     # Every published file: the Coverage Record, its point store, and the reports.
     files = [item for item in (tmp_path / "waived").rglob("*") if item.is_file()]
@@ -442,8 +444,7 @@ def test_file_level_error_blocks_with_exit_2(
     assert evaluation["status"] == "blocked"
     [diagnostic] = [item for item in evaluation["diagnostics"] if item["code"] == code]
     assert diagnostic["pointer"].startswith(f"/files/{_WAIVER_FILE}")
-    if case != "unreadable":
-        assert diagnostic["message"].startswith(_WAIVER_FILE)
+    assert diagnostic["message"].startswith(_WAIVER_FILE)
 
 
 def test_current_format_file_names_the_converter(
@@ -458,3 +459,4 @@ def test_current_format_file_names_the_converter(
     [diagnostic] = _published(tmp_path / "reports")[1].evaluation["diagnostics"]
     assert diagnostic["code"] == "COV_WAIVER_FORMAT_UNCONVERTED"
     assert "booley coverage convert-waivers" in diagnostic["message"]
+    assert f"  {diagnostic['message']}" in result.outcome.report_text.splitlines()
