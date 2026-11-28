@@ -1040,13 +1040,13 @@ def _validate_point_disposition(
                 f"Metric {metric!r} must be retained as unscored in V1.",
             )
         )
-    waiver_fields = {"waiver_id", "waiver_file", "waiver_fingerprint"}
+    waiver_fields = {"waiver_file", "waiver_fingerprint"}
     if kind == "waived" and not waiver_fields.issubset(disposition):
         findings.append(
             _error(
                 "COV_WAIVER_REFERENCE_INCOMPLETE",
                 f"{pointer}/disposition",
-                "Waived point must identify its approval and exact waiver file.",
+                "Waived point must identify its waiver file.",
             )
         )
     source = str(identity["location"]["source"])

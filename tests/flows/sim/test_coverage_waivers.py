@@ -527,7 +527,7 @@ def test_valid_unreachable_proof_is_authenticated_and_retained(tmp_path: Path) -
 def test_unreachable_review_proof_is_accepted_and_unknown_kinds_are_not(
     tmp_path: Path, kind: str, accepted: bool
 ) -> None:
-    """ADR 0066: a review proof file authorizes `unreachable` like a formal one."""
+    """A review proof file authorizes `unreachable` like a formal one."""
     roots = _roots(tmp_path)
     waiver_file = _write_valid_approval(roots)
     proof = roots.project_data_repository / "coverage-waivers" / "proofs" / "counter.md"
