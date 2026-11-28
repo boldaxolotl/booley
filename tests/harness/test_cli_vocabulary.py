@@ -240,6 +240,8 @@ def _lint_nope(tail):
 def test_real_handlers_run_in_the_selected_checkout(projects, monkeypatch, capsys, argv):
     a, b = projects
     write_core(b / "rtl")
+    # Dispatch refuses retired config, so guarding the unselected checkout fails the run.
+    (a / ".booley/booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     code = run_booley(monkeypatch, *argv)
     captured = capsys.readouterr()
