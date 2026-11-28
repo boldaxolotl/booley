@@ -9,8 +9,8 @@ these terms.
 Patterns in :data:`BOOLEY_DIR_PATHS` are ``/``-separated and relative to the
 Booley Directory. A trailing ``/`` covers the directory and everything below it;
 otherwise a pattern names exactly that path. ``*`` matches within one segment.
-The pattern with the most segments wins, so ``goals/`` (Common) and
-``goals/history/`` (Checkout) coexist. Container directories (``.runtime``,
+The pattern with the most segments wins, so ``runtime/doctor/`` (Common) and
+``runtime/doctor/core-resolve/`` (Source-tied) coexist. Container directories (``.runtime``,
 ``runtime``, ``tmp``) are not state themselves: only their listed children are
 classified, so a new child must be added to the table explicitly.
 
@@ -60,16 +60,23 @@ _SOURCE_TIED = BooleyDirClass.SOURCE_TIED
 # them are not the Main Booley Directory's own.
 LINKED_WORKTREE_DIRECTORIES: tuple[str, ...] = ("worktrees/", "t3-worktrees/", ".baseline-wt-*/")
 
+# Names under the Booley Directory that an earlier version wrote. Code that still
+# recognises such leftovers reads them from here.
+RETIRED_GOALS_DIR = "goals"
+RETIRED_GOALSETS_DIR = "goalsets"
+RETIRED_TICKETS_DIR = "tickets"
+RETIRED_TICKET_HISTORY_DIR = f"{RETIRED_TICKETS_DIR}/history"
+RETIRED_MUTATION_SCRATCH_DIR = "mutation_tester"  # A child of ``.runtime/``.
+
 # Every Checkout row says whether it is versioned with the RTL (copied into a
 # Snapshot) or tied to one checkout's sources (never copied). ADR 0082 appendix rows first, then paths other Booley modules write (see the
 # runtime/, mcp/, doctor and setup writers).
-BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
+LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
     {
         # Checkout: versioned with the RTL.
         "booley.toml": _VERSIONED,
         "tests.toml": _VERSIONED,
         "metrics.toml": _VERSIONED,
-        "criteria.toml": _VERSIONED,
         "doctor-waivers.toml": _VERSIONED,
         "configs.toml": _VERSIONED,
         "cores/": _VERSIONED,
@@ -79,8 +86,6 @@ BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "selftest/": _VERSIONED,
         "AGENTS.md": _VERSIONED,
         "FUSESOC_IGNORE": _VERSIONED,
-        "goals/history/": _VERSIONED,
-        "tickets/history/": _VERSIONED,
         # Checkout: tied to one checkout's sources.
         "tmp/doctor/": _SOURCE_TIED,
         "runtime/doctor/core-resolve/": _SOURCE_TIED,
@@ -107,9 +112,6 @@ BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         ".runtime/simulation-run-locks/": _SOURCE_TIED,
         ".runtime/flow-console/": _SOURCE_TIED,
         ".runtime/mutation/": _SOURCE_TIED,
-        # The retired Specialist's scratch tree: the next mutation run deletes it, but an
-        # upgraded checkout may still hold one, and a Snapshot must classify it.
-        ".runtime/mutation_tester/": _SOURCE_TIED,
         ".runtime/flow-reports/": _SOURCE_TIED,
         ".runtime/mcp-tool-reports/": _SOURCE_TIED,
         ".runtime/prompts/": _SOURCE_TIED,
@@ -118,7 +120,6 @@ BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "tmp/fusesoc-isolated-cores/": _SOURCE_TIED,
         "tmp/core-projection-publication/": _SOURCE_TIED,
         # Common: ADR rows.
-        "goals/": _COMMON,
         "runtime/jobs/": _COMMON,
         "runtime/job-handles/": _COMMON,
         "job_logs/": _COMMON,
@@ -137,8 +138,6 @@ BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "reviewer-evidence/": _COMMON,
         "reviewer-state/": _COMMON,
         "handoffs/": _COMMON,
-        "tickets/": _COMMON,
-        "goalsets/": _COMMON,
         "docker/": _COMMON,
         # Common, written by other Booley modules.
         "runtime/upgrade_review.lock": _COMMON,
@@ -162,6 +161,27 @@ BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "logs/": _COMMON,
         "human-logs/": _COMMON,  # Markdown copies of .runtime/transcripts/
     }
+)
+
+# Retired leftovers: paths an earlier version wrote. They are not current Booley
+# Directory parts, but an upgraded Project may still hold them, so each keeps its
+# old class and Snapshot and Doctor treat the leftovers as before. A mutation run
+# removes the retired Specialist's scratch tree.
+RETIRED_LEFTOVER_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
+    {
+        "criteria.toml": _VERSIONED,
+        f"{RETIRED_GOALS_DIR}/": _COMMON,
+        f"{RETIRED_GOALS_DIR}/history/": _VERSIONED,
+        f"{RETIRED_GOALSETS_DIR}/": _COMMON,
+        f"{RETIRED_TICKETS_DIR}/": _COMMON,
+        f"{RETIRED_TICKET_HISTORY_DIR}/": _VERSIONED,
+        f".runtime/{RETIRED_MUTATION_SCRATCH_DIR}/": _SOURCE_TIED,
+    }
+)
+
+# The rows every lookup reads: current parts and retired leftovers.
+BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
+    {**LIVE_BOOLEY_DIR_PATHS, **RETIRED_LEFTOVER_PATHS}
 )
 
 
@@ -288,8 +308,8 @@ def iter_booley_dir(
 
     Paths are ``/``-separated and relative to *root*; ``None`` marks an entry no
     table row covers. A real directory is entered only when a deeper table row
-    gives part of it another class (``goals/`` holds ``goals/history/``) or when
-    it is an unclassified container (``runtime/``); a classified subtree is
+    gives part of it another class (``runtime/doctor/`` holds
+    ``runtime/doctor/core-resolve/``) or when it is an unclassified container (``runtime/``); a classified subtree is
     never walked. Symlinks are leaves. Entries come in sorted order.
 
     Raises:

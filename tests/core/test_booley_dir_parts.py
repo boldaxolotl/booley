@@ -33,6 +33,12 @@ import pytest
         ("runtime/.doctor_stamp.json.1234.tmp", "common"),
         (".booley.toml.ab12cd.tmp", "versioned"),
         (".gitignore.ab12cd.tmp", "versioned"),
+        # Retired leftovers keep the class an earlier version gave them.
+        ("criteria.toml", "versioned"),
+        ("tickets/board/t.md", "common"),
+        ("tickets/history/t.md", "versioned"),
+        ("goalsets/g.md", "common"),
+        (".runtime/mutation_tester/x", "source-tied"),
     ],
 )
 def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
@@ -47,6 +53,41 @@ def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
     assert booley_dir_class(path) is BooleyDirClass(expected)
     part = BooleyDirPart.COMMON if expected == "common" else BooleyDirPart.CHECKOUT
     assert booley_dir_part(path) is part
+
+
+def test_retired_paths_are_leftovers_outside_the_live_table():
+    from booley.core.booley_dir_parts import (
+        BOOLEY_DIR_PATHS,
+        LIVE_BOOLEY_DIR_PATHS,
+        RETIRED_GOALS_DIR,
+        RETIRED_GOALSETS_DIR,
+        RETIRED_LEFTOVER_PATHS,
+        RETIRED_MUTATION_SCRATCH_DIR,
+        RETIRED_TICKET_HISTORY_DIR,
+        RETIRED_TICKETS_DIR,
+    )
+
+    retired = {
+        "goals/",
+        "goals/history/",
+        "goalsets/",
+        "criteria.toml",
+        "tickets/",
+        "tickets/history/",
+        ".runtime/mutation_tester/",
+    }
+    assert set(RETIRED_LEFTOVER_PATHS) == retired
+    assert retired.isdisjoint(LIVE_BOOLEY_DIR_PATHS)
+    assert BOOLEY_DIR_PATHS == {**LIVE_BOOLEY_DIR_PATHS, **RETIRED_LEFTOVER_PATHS}
+    # The names the remaining readers use are on the leftover list.
+    for directory in (
+        RETIRED_GOALS_DIR,
+        RETIRED_GOALSETS_DIR,
+        RETIRED_TICKETS_DIR,
+        RETIRED_TICKET_HISTORY_DIR,
+        f".runtime/{RETIRED_MUTATION_SCRATCH_DIR}",
+    ):
+        assert f"{directory}/" in RETIRED_LEFTOVER_PATHS
 
 
 def test_unclassified_path_is_rejected():
@@ -120,11 +161,24 @@ def test_copy_snapshot_names_every_unclassified_path_without_git(
     source = tmp_path / "data"
     (source / "eval_tmp").mkdir(parents=True)
     (source / "eval_tmp" / "x").write_text("x\n", encoding="utf-8")
+    copied_leftovers = {"goals/history/H1.md", "tickets/history/t.md", "criteria.toml"}
+    leftovers = copied_leftovers | {
+        "goals/G1/record.json",
+        "tickets/board/t.md",
+        "goalsets/g.md",
+        ".runtime/mutation_tester/x",
+    }
+    for relative in leftovers:
+        (source / relative).parent.mkdir(parents=True, exist_ok=True)
+        (source / relative).write_text("x\n", encoding="utf-8")
     no_tools = tmp_path / "no-tools"
     no_tools.mkdir()
     monkeypatch.setenv("PATH", str(no_tools))
 
+    # No Snapshot line for a leftover.
     assert copy_snapshot(source, tmp_path / "copy") == ["eval_tmp"]
+    assert {name for name in leftovers if (tmp_path / "copy" / name).is_file()} == copied_leftovers
+    assert all((source / name).is_file() for name in leftovers)
 
 
 def test_a_configured_directory_never_reclassifies_booley_state(tmp_path: Path) -> None:

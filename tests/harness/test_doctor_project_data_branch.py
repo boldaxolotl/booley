@@ -196,6 +196,12 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch):
     planted = worktree / ".booley" / "runtime" / "job-handles" / "a"
     _plant(planted)
     _plant(worktree / ".booley" / "measurements" / ("a" * 40) / "r.json")
+    leftovers = [
+        worktree / ".booley" / "goals" / "G1" / "record.json",
+        worktree / ".booley" / "tickets" / "history" / "t.md",
+    ]
+    for leftover in leftovers:
+        _plant(leftover)
     # A main checkout full of Common state is where that state belongs.
     _plant(root / ".booley" / "runtime" / "job-handles" / "main")
     _plant(root / ".booley" / "findings.jsonl")
@@ -207,8 +213,12 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch):
     assert "runtime/job-handles" in warning.message
     assert "measurements" in warning.message
     assert "findings.jsonl" not in warning.message
+    # Retired leftovers: Common ones are reported, versioned ones are not.
+    assert "goals" in warning.message
+    assert "tickets/history" not in warning.message
     assert "git worktree remove" in warning.fix
     assert planted.is_file()  # Doctor reports; it never deletes.
+    assert all(leftover.is_file() for leftover in leftovers)
     assert _messages(result, "pass", "Common Booley State") == []
 
 

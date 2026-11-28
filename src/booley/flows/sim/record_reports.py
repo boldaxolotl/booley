@@ -10,12 +10,8 @@ from urllib.parse import quote
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.booley_dir_links import is_booley_dir_entry
-from booley.core.booley_layout import (
-    DOCTOR_TMP_DIR,
-    GOALS_DIR_NAME,
-    JOB_LOGS_DIR_NAME,
-    BooleyLayoutError,
-)
+from booley.core.booley_dir_parts import RETIRED_GOALS_DIR
+from booley.core.booley_layout import DOCTOR_TMP_DIR, JOB_LOGS_DIR_NAME, BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.flows.sim import faults
 from booley.runtime.file_lock import nonblocking_file_lock
@@ -64,7 +60,7 @@ def simulation_booley_dir(project_root: Path) -> Path | None:
 
 # Booley Directory children whose ``<id>/.runtime`` holds Flow reports for agent runs:
 # in-Sandbox MCP sessions and the Goal Record directories an earlier version left behind.
-_RUNTIME_OWNER_DIRS = frozenset({JOB_LOGS_DIR_NAME, GOALS_DIR_NAME})
+_RUNTIME_OWNER_DIRS = frozenset({JOB_LOGS_DIR_NAME, RETIRED_GOALS_DIR})
 
 
 def invocation_booley_dir(root: Path) -> Path | None:
