@@ -9,9 +9,9 @@ from typing import Any, ClassVar
 
 import pytest
 
+from booley.flows.endpoint_cli import add_common_args
 from booley.harness import booley as cli
 from booley.mcp.base import McpTool
-from booley.mcp.registry import McpToolInfo
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
@@ -78,11 +78,19 @@ class Custom(McpTool):
 
 
 def register_custom(monkeypatch: pytest.MonkeyPatch, endpoint_type: type[McpTool]) -> None:
-    # Discovery loads Project-local Flows only from files; these classes close over each
-    # test's own call log, so the test hands its class to dispatch directly.
-    info = McpToolInfo(name="custom", path="custom.py", description="Custom", kind="flow")
-    monkeypatch.setattr(cli, "_discover_project_mcp_tools", lambda _root: [info])
-    monkeypatch.setattr(cli, "_load_mcp_tool_class", lambda _info: endpoint_type)
+    """Add the Project Flow ``custom``: a file that loads the test's *endpoint_type*.
+
+    Discovery reads the class statement without importing it; loading takes the first
+    matching class of the module, which is the imported one.
+    """
+    monkeypatch.setitem(globals(), "registered", endpoint_type)
+    tools = Path(".booley", "mcp_tools")  # the ``project`` fixture is the cwd
+    tools.mkdir()
+    (tools / "custom.py").write_text(
+        f"from {__name__} import registered as BooleyFlow\n\n\n"
+        'class Entry(BooleyFlow):\n    name = "custom"\n    description = "Custom Flow"\n',
+        encoding="utf-8",
+    )
 
 
 class Strict(Custom):
@@ -201,9 +209,13 @@ def test_help_named_option_is_not_a_help_action(
         def _parser(self):
             if self._cli_parser is None:
                 self._cli_parser = argparse.ArgumentParser(add_help=False)
-                # Dropping argparse's own -h means building the parser here; no public
-                # endpoint hook re-adds the shared options to it.
-                self._add_common_args()
+                add_common_args(
+                    self._cli_parser,
+                    target_required=self.target_required,
+                    accepts_target=self.accepts_target,
+                    target_help=self.target_help,
+                    target_metavar=self.target_metavar,
+                )
                 self._add_args(self._cli_parser)
             return self._cli_parser
 

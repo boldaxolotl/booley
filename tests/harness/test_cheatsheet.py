@@ -102,6 +102,7 @@ class TestCheatCommand:
         assert "error:" in cheat(*flags, code=2).err
 
     def test_no_flags_matches_explicit_list(self, cheat, monkeypatch):
+        # The packaged cheatsheet has no public override: this proves the index never reads it.
         monkeypatch.setattr(tlr, "cheatsheet_path", lambda: pytest.fail("index read cheatsheet"))
         default_out = cheat().out
         assert default_out == cheat("--list").out
@@ -258,6 +259,7 @@ class TestCheatCommand:
         assert "booley cheat --commands --project-files" in usage
 
     def test_missing_cheatsheet_is_reported(self, cheat, monkeypatch):
+        # The packaged cheatsheet has no public override, so a broken install needs this.
         monkeypatch.setattr(tlr, "cheatsheet_path", lambda: Path("/nonexistent/cheat.md"))
         assert "cheatsheet not found" in cheat("--all", code=1).err
 

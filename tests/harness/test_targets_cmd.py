@@ -115,8 +115,8 @@ def _cells(line: str) -> list[str]:
 def _run(project: Path, *argv: str) -> int:
     """``booley -C <project> targets <argv>`` through ``main()``; output goes to stdout.
 
-    The environment is restored afterwards: in a Sandbox the CLI would otherwise write the
-    default proxy into ``os.environ`` for the rest of the worker.
+    ``BOOLEY_EGRESS=unproxied`` stops the CLI writing the Sandbox proxy into ``os.environ``;
+    ``patch.dict`` restores the environment afterwards.
     """
     argv = ["booley", "-C", str(project), "targets", *argv]
     with (
@@ -265,7 +265,8 @@ class TestTargetsListing:
     def test_for_is_declared_not_abbreviated(self, project: Path, capsys):
         with pytest.raises(SystemExit):
             _run(project, "--help")
-        assert "--for, --for-flow FLOW" in capsys.readouterr().out
+        # argparse before 3.13 repeats the metavar after each spelling.
+        assert re.search(r"--for( FLOW)?, --for-flow FLOW", capsys.readouterr().out)
 
     def test_for_rejects_specialist(self, project: Path, capsys):
         assert _run(project, "--for", "reviewer") == 2
@@ -316,6 +317,7 @@ class TestTargetsDetail:
             raise fusesoc_registry.TargetResolutionError("no fusesoc")
 
         place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+        # `booley targets <name>` takes no injected runner, so FuseSoC fails here.
         monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", failing_resolve)
 
     def test_detail_renders_cheap_half_when_fusesoc_missing(
