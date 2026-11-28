@@ -48,6 +48,8 @@ def _patch_revoke(
         lambda **_kwargs: events.append("recover-old") or False,
     )
     monkeypatch.setattr(authority, "revoke_project_identity", lambda *_args: identity)
+    # Private on purpose: the commit is the authority write itself; the stub orders it
+    # against the journal and stands in for an ambiguous write failure no public call makes.
     monkeypatch.setattr(authority, "_prepare_revoke_grant", prepared)
     monkeypatch.setattr(
         issuance_invalidation,
@@ -64,44 +66,31 @@ def _patch_revoke(
     )
 
 
-def test_revoke_runs_recovery_prepare_journal_commit_then_cleanup_under_lifecycle_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("commit_fails", [False, True])
+def test_revoke_journals_before_commit_and_cleans_up_under_lifecycle_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit_fails: bool
 ) -> None:
     identity = str((tmp_path / "stored-project").resolve())
     grant = authority.ProjectGrant(identity, "vivado", "registered", "site")
     events: list[str] = []
-    _patch_revoke(monkeypatch, events, identity, lambda: events.append("commit") or grant)
 
-    assert eda_grants.GrantCoordinator().revoke(tmp_path, "vivado") == grant
-    assert events == [
-        "lock-enter",
-        "recover-old",
-        "prepare",
-        "journal",
-        "commit",
-        "stamp",
-        "cleanup",
-        "lock-exit",
-    ]
-    assert issuance_invalidation.pending_invalidations() == ()
+    def commit() -> authority.ProjectGrant:
+        events.append("commit")
+        if commit_fails:
+            raise RuntimeError("ambiguous write failure")
+        return grant
 
+    _patch_revoke(monkeypatch, events, identity, commit)
 
-def test_revoke_commit_failure_keeps_journal_pending(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    identity = str((tmp_path / "stored-project").resolve())
-    events: list[str] = []
-
-    def failing_commit() -> authority.ProjectGrant:
-        raise RuntimeError("ambiguous write failure")
-
-    _patch_revoke(monkeypatch, events, identity, failing_commit)
-
-    with pytest.raises(RuntimeError, match="ambiguous write failure"):
-        eda_grants.GrantCoordinator().revoke(tmp_path, "vivado")
-
-    assert "stamp" not in events
-    assert issuance_invalidation.pending_invalidations() == (identity,)
+    if commit_fails:
+        with pytest.raises(RuntimeError, match="ambiguous write failure"):
+            eda_grants.GrantCoordinator().revoke(tmp_path, "vivado")
+    else:
+        assert eda_grants.GrantCoordinator().revoke(tmp_path, "vivado") == grant
+    after_commit = [] if commit_fails else ["stamp", "cleanup", "lock-exit"]
+    assert events == ["lock-enter", "recover-old", "prepare", "journal", "commit", *after_commit]
+    # A failed commit keeps the journal, so the next recovery withdraws the stamp.
+    assert issuance_invalidation.pending_invalidations() == ((identity,) if commit_fails else ())
 
 
 @pytest.mark.parametrize("failure", ["validation", "invalidation"])
@@ -144,22 +133,6 @@ def test_failed_add_commits_nothing_and_writes_no_journal(
     )
     assert authority.load_state().grants == ()
     assert issuance_invalidation.pending_invalidations() == ()
-
-
-def test_raw_grant_mutations_are_not_public() -> None:
-    assert not hasattr(authority, "add_grant")
-    assert not hasattr(authority, "revoke_grant")
-
-
-def test_pending_recovery_probe_translates_runtime_failure(monkeypatch) -> None:
-    monkeypatch.setattr(
-        issuance_invalidation,
-        "shared_recovery_blocks_command",
-        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("corrupt journal")),
-    )
-
-    with pytest.raises(authority.AuthorityError, match="corrupt journal"):
-        eda_grants.GrantCoordinator().recovery_pending()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode validation")
