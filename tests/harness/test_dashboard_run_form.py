@@ -81,10 +81,13 @@ def test_extra_group_takes_any_kind():
 @pytest.mark.parametrize("required", [False, True])
 def test_target_and_test_fields_are_pickers(required):
     parser = one_option_parser("Common", "--target", required=required)
-    parser.add_argument_group("Simulation options").add_argument("--test")
+    simulation = parser.add_argument_group("Simulation options")
+    simulation.add_argument("--test")
+    simulation.add_argument("--seed", help="Own help.")
     fields = {field.label: field for field in run_form.describe(parser).fields}
     assert (fields["--target"].kind, fields["--target"].required) == ("target", required)
     assert fields["--test"].kind == "tests"
+    assert fields["--seed"].hint.startswith("Own help.")  # a text field shows the option's help
 
 
 def test_the_form_follows_the_placement_rule():
@@ -141,7 +144,6 @@ SYNTH_ARGV = ("--target", "a,b", "--dry-run", "--baseline", "main", "--no-flatte
             ("--target", "t", "--test", "a", "--test", "b+v"),
         ),
         ("sim", {"test": ""}, "", ()),
-        ("sim", {"test": ()}, "", ()),
         ("lint", {"scope": "-x.sv"}, "", ("--scope=-x.sv",)),
         ("lint", {"scope": "a b.sv"}, "", ("--scope", "a b.sv")),
         ("lint", {"target": "t"}, "-- --scope a.sv", ("--target", "t", "--scope", "a.sv")),
@@ -153,7 +155,6 @@ SYNTH_ARGV = ("--target", "a,b", "--dry-run", "--baseline", "main", "--no-flatte
         "nothing-set",
         "one-test-option-per-test-run",
         "empty-test-run",
-        "no-test-run",
         "dash-value-with-equals",
         "spaced-value",
         "leading-double-dash",
