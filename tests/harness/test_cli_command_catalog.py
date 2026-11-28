@@ -213,22 +213,16 @@ def test_gated_command_exists_only_while_its_flag_is_on(
     feature_flags.register("test-flag")
 
     assert not re.search(r"^  cheat\s", _run_cli(monkeypatch, capsys, "--help"), re.M)
-    monkeypatch.setattr("sys.argv", ["booley", "cheat", "--list"])
-    with pytest.raises(SystemExit) as gated:
-        cli.main()
-    assert gated.value.code == 2
+    assert run_booley(monkeypatch, "cheat", "--list") == 2
     gated_err = capsys.readouterr().err
-    monkeypatch.setattr("sys.argv", ["booley", "no-such-command"])
-    with pytest.raises(SystemExit):
-        cli.main()
+    assert run_booley(monkeypatch, "no-such-command") == 2
     unknown_err = capsys.readouterr().err
     assert "invalid choice: 'cheat'" in gated_err
     assert "invalid choice: 'no-such-command'" in unknown_err
 
     feature_flags.enable(booley_dir, "test-flag")
     assert re.search(r"^  cheat\s", _run_cli(monkeypatch, capsys, "--help"), re.M)
-    monkeypatch.setattr("sys.argv", ["booley", "cheat", "--list"])
-    assert cli.main() == 0
+    assert run_booley(monkeypatch, "cheat", "--list") == 0
     assert capsys.readouterr().out.strip()
 
 
@@ -250,10 +244,7 @@ def test_dispatch_refuses_a_gated_command_the_selected_project_keeps_off(
     # The ambient Project enables the flag, so parsing accepts `targets`; the
     # selected Project keeps it off, so dispatch must refuse it.
     monkeypatch.chdir(on_root)
-    monkeypatch.setattr("sys.argv", ["booley", "-C", str(off_root), "targets"])
-    with pytest.raises(SystemExit) as refused:
-        cli.main()
-    assert refused.value.code == 2
+    assert run_booley(monkeypatch, "-C", str(off_root), "targets") == 2
     assert "invalid choice: 'targets'" in capsys.readouterr().err
 
 
@@ -278,12 +269,8 @@ def test_sim_verbose_follows_the_selected_projects_removal_flag(
         endpoint = ["flow", "sim", *argv]
         words = [*endpoint, *selector] if tail else [*selector, *endpoint]
         monkeypatch.chdir(cwd)
-        monkeypatch.setattr("sys.argv", ["booley", *words])
         reset_cache()
-        try:
-            code: object = cli.main()
-        except SystemExit as stopped:
-            code = stopped.code
+        code = run_booley(monkeypatch, *words)
         captured = capsys.readouterr()
         return code, captured.out, captured.err
 
