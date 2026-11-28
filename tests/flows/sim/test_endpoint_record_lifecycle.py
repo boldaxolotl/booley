@@ -1353,7 +1353,7 @@ def test_simulation_record_kinds_refuse_without_admission(tmp_path: Path, kind: 
             manifest_sha256="sha256:x", completed=("a",), interrupted=(), pending=("b",)
         )
         planning = OrdinarySimulationRecordPlanning((), {})
-        validated = SimpleNamespace(path=tmp_path / "manifest.json")
+        validated = SimpleNamespace(path=tmp_path / "manifest.json", record_directory=tmp_path)
         result = flow._execute_simulation_record(
             None, flow._resume_simulation_record_run(validated, recovery, planning)
         )
@@ -1446,6 +1446,35 @@ def _kind_request(tmp_path, monkeypatch, kind):
             )
             flow = SimulateFlow()
     return flow, request, manifest
+
+
+def test_resume_holds_its_origin_lock_through_final_publication(tmp_path, monkeypatch):
+    from booley.flows.sim.record import SimulationRecord
+    from booley.flows.sim.record.resume import validate_resume_manifest
+    from booley.runtime.file_lock import LockContentionError
+
+    flow, request, manifest = _kind_request(tmp_path, monkeypatch, "resume")
+    validated = validate_resume_manifest(manifest, project_root=request.work_dir)
+    replace = Path.replace
+    checked = []
+
+    def check_lock(path, destination):
+        if destination.name == "report.json":
+            with (
+                pytest.raises(LockContentionError),
+                SimulationRecord().resume_origin_lock(validated),
+            ):
+                raise AssertionError("the origin lock must be held")
+            checked.append(True)
+        return replace(path, destination)
+
+    monkeypatch.setattr(Path, "replace", check_lock)
+    result = flow.execute(request)
+
+    assert result.exit_code == 0, result.outcome.report_text
+    assert checked == [True]
+    with SimulationRecord().resume_origin_lock(validated):
+        pass
 
 
 def _faulty_kind_run(tmp_path, monkeypatch, kind, fault):

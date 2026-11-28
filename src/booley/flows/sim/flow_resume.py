@@ -73,7 +73,7 @@ class SimulationRecordResumeMixin:
     if TYPE_CHECKING:
         # Host members SimulateFlow provides; Pyright checks them against the host.
         publication_resources: ExitStack[bool | None]
-        _held_resume_origins: set[Path]
+        _resume_origin_locked: bool
         endpoint_kind: str
         _args: SimRequest
         _target_handles: dict[str, TargetHandle]
@@ -183,8 +183,7 @@ class SimulationRecordResumeMixin:
 
     def _recorded_report_dir_option(self, validated: ValidatedResumeManifest) -> str:
         """`` --report-dir <root>`` unless a run without it would use the record's root."""
-        # <root>/sim/<N>/targets/<target>/record/manifest.json
-        root = validated.path.parents[3].parent.parent
+        root = validated.report_root
         try:
             if (
                 root.resolve()
@@ -318,7 +317,7 @@ class SimulationRecordResumeMixin:
                 Path(self.args.work_dir),
                 self.args.report_dir,
                 self._simulation_record_policy(),
-                record_directory=validated.path.parent,
+                record_directory=validated.record_directory,
             )
             if (refusal := _resume_run_cwd_refusal(request, status)) is not None:
                 return refusal
@@ -348,7 +347,7 @@ class SimulationRecordResumeMixin:
     ) -> _SimulationRecordRun:
         """The ordinary run into the record's own directory, behind its origin lock."""
         ordinary = self._ordinary_simulation_record_run(
-            planning, record_directory=validated.path.parent
+            planning, record_directory=validated.record_directory
         )
 
         def start(
@@ -383,25 +382,23 @@ class SimulationRecordResumeMixin:
     def _lock_simulation_record_resume_origin(
         self, validated: ValidatedResumeManifest, observed: SimulationRecordRecoveryStatus
     ) -> EndpointOutcome | None:
-        from .record_reports import simulation_record_invocation_lock
-
-        # The destination lock is already held; also retain the resumed origin. A Job's
-        # requeued attempt resumes the same origin, whose lock this process already holds
-        # until the Job ends: locking it again would refuse our own lock.
-        origin = validated.path.parents[3]
-        if origin not in self._held_resume_origins:
-            try:
-                self.publication_resources.enter_context(
-                    simulation_record_invocation_lock(origin, booley_dir=validated.booley_dir)
-                )
-            except (OSError, ValueError) as exc:
-                return EndpointOutcome(
-                    exit_code=EXIT_ERROR,
-                    report_text=f"Simulation Record resume origin is busy: {exc}",
-                    detail=_simulation_record_recovery_detail(observed),
-                    refused=True,
-                )
-            self._held_resume_origins.add(origin)
+        # The destination lock is already held; also hold the resumed origin until final
+        # publication ends. A Job's requeued attempt resumes the same origin, whose lock this
+        # invocation already holds: locking it again would refuse our own lock.
+        if self._resume_origin_locked:
+            return None
+        try:
+            self.publication_resources.enter_context(
+                SimulationRecord().resume_origin_lock(validated)
+            )
+        except (OSError, ValueError) as exc:
+            return EndpointOutcome(
+                exit_code=EXIT_ERROR,
+                report_text=f"Simulation Record resume origin is busy: {exc}",
+                detail=_simulation_record_recovery_detail(observed),
+                refused=True,
+            )
+        self._resume_origin_locked = True
         return None
 
     def _simulation_record_resume_failure(

@@ -192,8 +192,8 @@ class SimulateFlow(
         self._simulation_record_outcomes: tuple[Any, ...] = ()
         # Targets whose projection could not be published, with the error: they stay pending.
         self._projection_failures: list[tuple[SimulationRecordOutcome, Exception]] = []
-        # Resumed origins this invocation's `publication_resources` already lock (see flow_resume).
-        self._held_resume_origins: set[Path] = set()
+        # Whether `publication_resources` already lock the resumed origin (see flow_resume).
+        self._resume_origin_locked = False
 
     def begin_invocation(self) -> None:
         """Start this invocation's Test Run decisions afresh.

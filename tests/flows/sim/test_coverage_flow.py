@@ -1125,32 +1125,42 @@ def _interrupt_coverage_publication(tmp_path, monkeypatch):
 
 
 def test_resume_reports_busy_origin_lock(tmp_path, monkeypatch):
-    from booley.flows.sim.record_reports import simulation_record_invocation_lock
     from tests.flows.sim.test_simulation_record_resume_diagnostics import (
         _interrupted_simulation_record,
     )
+    from tests.lifecycle_lock_support import held_lifecycle_lock
 
     reports, manifest, _executions = _interrupted_simulation_record(tmp_path, monkeypatch)
     fail_budget(monkeypatch)
 
-    with simulation_record_invocation_lock(reports / "sim/1"):
+    # Another process holds the lock file of invocation 1.
+    with held_lifecycle_lock(reports / "sim/.invocation-1.lock"):
         result = _coverage(tmp_path, resume_from=manifest)
 
     assert result.exit_code == 2
-    assert "resume origin is busy" in result.outcome.report_text
-    assert "memory_admission_warning" not in result.outcome.detail
+    assert result.outcome.report_text.startswith("Simulation Record resume origin is busy: ")
+    detail = result.outcome.detail
+    assert {"manifest_sha256", "completed", "interrupted", "pending"} <= set(detail)
+    assert detail["interrupted"]
+    assert "memory_admission_warning" not in detail
 
 
-def test_requeued_resume_attempt_keeps_the_origin_lock_it_already_holds(tmp_path, monkeypatch):
+def test_requeued_resume_attempt_keeps_the_origin_lock_it_already_holds(tmp_path):
     """The OOM requeue resumes the same origin again: this process must not refuse its own lock."""
-    from types import SimpleNamespace
+    from booley.flows.sim.record.codec import (
+        canonical_json_bytes,
+        decode_simulation_record_manifest,
+    )
+    from booley.flows.sim.record.resume import ValidatedManifestNode, ValidatedResumeManifest
+    from booley.runtime.file_lock import LockContentionError
+    from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
 
     origin = tmp_path / "sim/1"
-    validated = SimpleNamespace(
-        path=origin / "targets/sim_0/record/manifest.json", booley_dir=None
-    )
-    flow = SimulateFlow()
     origin.mkdir(parents=True)
+    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
+    path = origin / "targets/sim_0/record/manifest.json"
+    validated = ValidatedResumeManifest(ValidatedManifestNode(path, manifest, "sha256:x"), ())
+    flow = SimulateFlow()
 
     # The Job runner's OOM requeue repeats this call on the Flow object that already holds the
     # origin lock; no Flow input repeats it within one attempt.
@@ -1159,7 +1169,11 @@ def test_requeued_resume_attempt_keeps_the_origin_lock_it_already_holds(tmp_path
     second = lock(validated, None)
 
     assert (first, second) == (None, None)
+    with pytest.raises(LockContentionError), SimulationRecord().resume_origin_lock(validated):
+        raise AssertionError("the origin lock must be held")
     flow.publication_resources.close()
+    with SimulationRecord().resume_origin_lock(validated):
+        pass
 
 
 def _simulation_record_bytes(root):
