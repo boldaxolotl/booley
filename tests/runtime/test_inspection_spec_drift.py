@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from tests.docker_host_support import fake_docker_host
+from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import install_trusted_validator, stub_keeper
+from tests.session_issuance_support import install_trusted_validator, sandbox_image
 
 from booley.audit.diagnostic_results import DiagnosticFinding, Findings
 from booley.config.agent import RetiredAuthError
@@ -61,11 +63,15 @@ def project(
         login.parent.mkdir(parents=True, exist_ok=True)
         login.write_text(json.dumps(body), encoding="utf-8")
     validator = install_trusted_validator(tmp_path, monkeypatch)
-    monkeypatch.setenv("PATH", str(validator.parent))
+    # The image's Booley Directory layout probe reports the plain directory form.
+    docker = install_fake_docker(
+        tmp_path / "docker-bin",
+        monkeypatch,
+        {"run --rm --entrypoint=python3": (0, "directory")},
+        images={image: sandbox_image(image) for image in (_IMAGE_A, _IMAGE_B)},
+    )
+    monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
     place(monkeypatch, RuntimeLocation.HOST)
-    stub_keeper(monkeypatch)
-    # No Docker: the image's Booley Directory layout probe reports the plain directory form.
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image_id: False)
     # ... no Sandbox is running (the one lookup the remedy chain and the active-Sandbox
     # inspection share) ...
     monkeypatch.setattr(session_runtime, "resolve_running_sandbox", lambda *_args, **_kwargs: None)
@@ -75,18 +81,12 @@ def project(
         "plan_stopped_headless_runtime_reconciliation",
         lambda *_args, **_kwargs: session_runtime.StoppedHeadlessRuntimePlan(),
     )
-    # An immutable ID resolves to itself, a keeper tag to what it was last tagged with,
-    # and any other image reference to B.
-    tags: dict[str, str] = {}
-    monkeypatch.setattr(
-        inspection.idk, "tag_image", lambda image_id, tag: tags.__setitem__(tag, image_id)
-    )
+    # An immutable ID resolves to itself and any other image reference to B.
     monkeypatch.setattr(
         runtime_spec,
         "_resolve_image_id",
-        lambda image: image if image.startswith("sha256:") else tags.get(image, _IMAGE_B),
+        lambda image: image if image.startswith("sha256:") else _IMAGE_B,
     )
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", tags.get)
     root = tmp_path / "project"
     (root / ".booley").mkdir(parents=True)
     return root
