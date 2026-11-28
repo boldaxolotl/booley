@@ -286,15 +286,18 @@ def test_unclassified_path_in_worktree_booley_directory_warns(tmp_path, monkeypa
         assert passed == [f"every path in {booley_dir} has a Booley Directory classification"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="needs a file name that is not UTF-8")
-def test_unclassified_name_that_is_not_utf8_is_escaped(tmp_path, monkeypatch):
+@pytest.mark.skipif(sys.platform != "linux", reason="needs file names only Linux takes")
+@pytest.mark.parametrize(
+    ("name", "subject"), [(b"stray\xff", "stray\\udcff"), (b" ", "' '")], ids=["not-utf8", "blank"]
+)
+def test_unprintable_unclassified_name_is_escaped(tmp_path, monkeypatch, name, subject):
     root, booley_dir = _repositories(tmp_path, "main")
-    _plant(booley_dir / os.fsdecode(b"stray\xff"))
+    _plant(booley_dir / os.fsdecode(name))
 
     [warning] = _warnings(_doctor(monkeypatch, root), "project-data.unclassified-path")
 
-    assert warning.subject == "stray\\udcff"
-    assert "stray\\udcff" in warning.message.encode("utf-8").decode("utf-8")
+    assert warning.subject == subject
+    assert subject.strip("'") in warning.message.encode("utf-8").decode("utf-8")
 
 
 def test_unlistable_booley_directory_skips_the_classification_check(tmp_path, monkeypatch):

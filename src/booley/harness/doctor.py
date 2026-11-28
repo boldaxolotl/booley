@@ -3771,7 +3771,9 @@ def _check_unclassified_paths(booley_dir: Path, common_dir: Path, reporter: _Rep
     )
     unclassified = [path for path in named if path not in reported]
     for path in unclassified:
-        _warning_sink(reporter.warn_, "project-data.unclassified-path", subject=_printable(path))(
+        # A warning subject must not be blank, and a file name can be.
+        subject = _printable(path) if path.strip() else repr(path)
+        _warning_sink(reporter.warn_, "project-data.unclassified-path", subject=subject)(
             f"{_printable(str(booley_dir / path))} has no Booley Directory classification: "
             "a Snapshot does not copy it, and it is not protected as Common Booley State",
             "move it out of the Booley Directory if you put it there; if Booley wrote it, "
