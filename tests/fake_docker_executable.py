@@ -739,8 +739,9 @@ def install_fake_docker(
     does not model exits 2. The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``,
     ``build``, ``ps``, ``run``, ``rm``, ``start``, ``stop``, ``exec`` of a ``python3``
     command (run here by this interpreter), container
-    ``inspect``/``ls``/``create``/``cp``/``rm`` (labels included), network
-    ``create``/``rm``/``connect``/``inspect``/``ls``, volume ``ls``/``rm`` and ``system df``.
+    ``inspect`` (``{{json .Config.Labels}}`` too)/``ls``/``create``/``cp``/``rm``, network
+    ``create``/``rm``/``connect``/``inspect`` (``{{.Internal}}`` too)/``ls``, volume ``ls``/``rm``
+    and ``system df``.
     ``after_build`` (reference -> fields, ``"<output>"``
     for the built image) edits images once after the next build; after a call holding the
     ``remove_after`` words the program deletes itself, so later calls find no Docker CLI.
