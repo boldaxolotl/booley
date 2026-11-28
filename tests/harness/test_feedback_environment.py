@@ -1,66 +1,46 @@
 """Harness composition of Feedback's optional Doctor observation."""
 
-from argparse import ArgumentParser, Namespace
+from argparse import ArgumentParser
 
 import pytest
 
 from booley.feedback import cli as feedback_cli
-from booley.feedback import storage as feedback_storage
 from booley.feedback.findings import Finding, append
 from booley.harness import booley, feedback_environment
 from booley.runtime import booley_dir as booley_dir_mod
 from booley.runtime import doctor_stamp
+from tests.sharing_error_support import hold_opens
 
 
 @pytest.mark.parametrize(
-    ("stamp", "expected"),
+    ("content", "expected"),
     [
-        ({"deep": True}, True),
-        ({"deep": False}, False),
-        ({"deep": 1}, None),
-        ({"deep": "yes"}, None),
-        ({}, None),
+        ('{"deep": true}', True),
+        ('{"deep": false}', False),
+        ('{"deep": 1}', None),
+        ('{"deep": "yes"}', None),
+        ("{}", None),
+        ("not json", None),
         (None, None),
     ],
 )
-def test_resolve_feedback_environment_validates_deep(monkeypatch, tmp_path, stamp, expected):
-    monkeypatch.setattr(feedback_environment.doctor_stamp, "load_stamp", lambda _path: stamp)
+def test_resolve_feedback_environment_validates_deep(tmp_path, content, expected):
+    path = doctor_stamp.stamp_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
 
     env = feedback_environment.resolve_feedback_environment(tmp_path)
 
     assert env.doctor_deep_clean is expected
 
 
-def test_resolve_feedback_environment_is_fail_soft_for_corrupt_stamp(tmp_path):
-    path = doctor_stamp.stamp_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    path.write_text("not json", encoding="utf-8")
-    assert feedback_environment.resolve_feedback_environment(tmp_path).doctor_deep_clean is None
-
-
-def test_feedback_dispatch_reads_stamp_only_for_rendering_commands(monkeypatch, tmp_path):
-    environment = object()
-    reads: list[object] = []
-    monkeypatch.setattr(feedback_storage, "feedback_storage_dir", lambda _root: tmp_path / "state")
-    monkeypatch.setattr(
-        feedback_environment,
-        "resolve_feedback_environment",
-        lambda path: reads.append(path) or environment,
-    )
-    monkeypatch.setattr(
-        booley.feedback_cli, "run", lambda _args, _root, *, env, list_view: int(env is None)
-    )
-
-    for command, reads_stamp in (("report", True), ("export", True), ("list", False)):
-        reads.clear()
-
-        result = booley._cmd_feedback(Namespace(feedback_command=command), tmp_path)
-
-        assert bool(reads) is reads_stamp, command
-        assert result == int(not reads_stamp), command
-
-
-def test_feedback_report_renders_real_doctor_stamp(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "argv,renders",
+    [(["report"], True), (["export", "--all"], True), (["list"], False)],
+    ids=["report", "export", "list"],
+)
+def test_feedback_report_renders_real_doctor_stamp(tmp_path, monkeypatch, argv, renders):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     project = tmp_path / "project"
     booley_dir = project / ".booley"
@@ -70,37 +50,35 @@ def test_feedback_report_renders_real_doctor_stamp(tmp_path, monkeypatch):
     assert doctor_stamp.record_clean_run(booley_dir, project, deep=True) is not None
     parser = ArgumentParser()
     feedback_cli.add_subparser(parser.add_subparsers(dest="command"))
-    args = parser.parse_args(["feedback", "report"])
+    args = parser.parse_args(["feedback", *argv])
+    stamp = doctor_stamp.stamp_path(booley_dir)
+    opens = hold_opens(monkeypatch, {stamp: 0})  # nothing held: only counts the stamp's opens
 
     booley_dir_mod.reset_cache()
     try:
+        # private: ``main()`` reaches it only after the host-install and proxy gates, which a
+        # test would have to replace.
         assert booley._cmd_feedback(args, project) == 0
     finally:
         booley_dir_mod.reset_cache()
 
-    report = (booley_dir / "SETUP-REPORT.md").read_text(encoding="utf-8")
-    assert "| doctor --deep clean | yes |" in report
+    assert bool(opens[stamp]) is renders
+    if argv == ["report"]:
+        report = (booley_dir / "SETUP-REPORT.md").read_text(encoding="utf-8")
+        assert "| doctor --deep clean | yes |" in report
 
 
-def _record_deep_stamp(tmp_path):
+@pytest.mark.parametrize("held,expected", [(1, True), (1000, None)], ids=["transient", "lasting"])
+def test_feedback_environment_is_fail_soft_for_a_held_stamp(tmp_path, monkeypatch, held, expected):
     booley_dir = tmp_path / ".booley"
     doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=True)
-    return booley_dir, doctor_stamp.stamp_path(booley_dir)
+    path = doctor_stamp.stamp_path(booley_dir)
+    attempts = hold_opens(monkeypatch, {path: held})
 
-
-def test_feedback_environment_survives_transient_stamp_sharing_error(tmp_path, monkeypatch):
-    from tests.sharing_error_support import hold_opens
-
-    booley_dir, path = _record_deep_stamp(tmp_path)
-    attempts = hold_opens(monkeypatch, {path: 1})
-    assert feedback_environment.resolve_feedback_environment(booley_dir).doctor_deep_clean is True
-    assert attempts[path] == 2
-
-
-def test_feedback_environment_is_fail_soft_for_lasting_stamp_sharing_error(tmp_path, monkeypatch):
-    from tests.sharing_error_support import hold_opens
-
-    booley_dir, path = _record_deep_stamp(tmp_path)
-    attempts = hold_opens(monkeypatch, {path: 1000})
-    assert feedback_environment.resolve_feedback_environment(booley_dir).doctor_deep_clean is None
-    assert attempts[path] > 1
+    assert (
+        feedback_environment.resolve_feedback_environment(booley_dir).doctor_deep_clean is expected
+    )
+    if held == 1:
+        assert attempts[path] == 2
+    else:
+        assert attempts[path] > 1

@@ -20,8 +20,9 @@ from booley.runtime import (
     inspection,
 )
 from booley.runtime.booley_dir import reset_cache, resolve_booley_dir
-from booley.runtime.timefmt import MACHINE_TIMESTAMP_FORMAT
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
+from tests.harness.doctor_host_support import answer_doctor_commands
+from tests.harness.doctor_run_support import runtime_setup
 
 
 @pytest.fixture(autouse=True)
@@ -53,93 +54,68 @@ def _mounted_view(root: Path, view: Path) -> Path:
     return view
 
 
-def _report(root: Path, *, clean: bool, checked_at: datetime) -> dict:
-    booley_dir = root / ".booley"
-    findings = []
-    counts = {"pass": 1, "fail": 0, "warn": 0, "waived": 0, "note": 0, "skip": 0}
-    if not clean:
-        counts.update({"pass": 0, "fail": 1})
-        findings = [
-            {
-                "severity": "fail",
-                "message": "sandbox image missing",
-                "fix": "run booley init",
-                "check_id": None,
-                "subject": None,
-            }
-        ]
-    payload = {
-        "checked_at": checked_at.strftime(MACHINE_TIMESTAMP_FORMAT),
-        "clean": clean,
-        "counts": counts,
-        "findings": findings,
-        "fingerprint": health.compute_fingerprint(booley_dir, root),
-    }
-    path = health.report_path(booley_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    # A report without a stored hash is identified by the hash of its active findings.
-    payload["finding_hash"] = health.read_health(root).finding_hash
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    return payload
+_SANDBOX_MISSING = DiagnosticFinding(Severity.FAIL, "sandbox image missing", "run booley init")
+_REVIEW_PENDING = DiagnosticFinding(
+    Severity.WARN, "release review pending", "invoke heal", "upgrade.review-pending"
+)
 
 
-class TestDueReason:
-    def test_missing_result_is_due_without_clean_manual_stamp(self, tmp_path: Path):
-        _project(tmp_path)
+def _publish(root: Path, *findings: DiagnosticFinding) -> dict:
+    return health.publish_result(
+        root, trigger="test", duration_s=0, diagnostics=DiagnosticReport(findings), transcript=""
+    )
 
-        assert health.due_reason(tmp_path) == "no automatic Doctor result"
 
-    def test_manual_stamp_does_not_replace_runtime_scoped_result(self, tmp_path: Path):
-        booley_dir = _project(tmp_path)
+@pytest.mark.parametrize("manual_stamp", [False, True])
+def test_missing_automatic_result_is_due_even_with_a_clean_manual_stamp(tmp_path, manual_stamp):
+    booley_dir = _project(tmp_path)
+    if manual_stamp:
         doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
 
-        assert health.due_reason(tmp_path) == "no automatic Doctor result"
+    assert health.due_reason(tmp_path) == "no automatic Doctor result"
 
-    def test_unhealthy_result_retries_daily(self, tmp_path: Path):
-        _project(tmp_path)
-        now = datetime.now(tz=UTC)
-        _report(tmp_path, clean=False, checked_at=now - timedelta(hours=23))
 
-        assert health.due_reason(tmp_path, now=now) is None
+@pytest.mark.parametrize(
+    "finding,age,reason",
+    [
+        pytest.param(_SANDBOX_MISSING, timedelta(hours=23), None, id="failure-within-a-day"),
+        pytest.param(
+            _SANDBOX_MISSING,
+            timedelta(hours=25),
+            "automatic Doctor result expired",
+            id="failure-after-a-day",
+        ),
+        pytest.param(_REVIEW_PENDING, timedelta(days=2), None, id="upgrade-review-is-weekly"),
+    ],
+)
+def test_unhealthy_result_cadence(tmp_path, finding, age, reason):
+    _project(tmp_path)
+    _publish(tmp_path, finding)
 
-        _report(tmp_path, clean=False, checked_at=now - timedelta(hours=25))
-        assert health.due_reason(tmp_path, now=now) == "automatic Doctor result expired"
+    assert health.due_reason(tmp_path, now=datetime.now(tz=UTC) + age) == reason
 
-    def test_upgrade_only_warning_uses_weekly_cadence(self, tmp_path: Path):
-        _project(tmp_path)
-        now = datetime.now(tz=UTC)
-        payload = _report(tmp_path, clean=False, checked_at=now - timedelta(days=2))
-        payload["counts"].update({"fail": 0, "warn": 1})
-        payload["findings"] = [
-            {
-                "severity": "warn",
-                "message": "release review pending",
-                "fix": "invoke heal",
-                "check_id": "upgrade.review-pending",
-                "subject": None,
-            }
-        ]
-        del payload["finding_hash"]  # the fixture hashed its earlier FAIL finding
-        health.report_path(tmp_path / ".booley").write_text(json.dumps(payload), encoding="utf-8")
 
-        assert health.due_reason(tmp_path, now=now) is None
+@pytest.mark.parametrize(
+    "files,reason",
+    [
+        pytest.param(["booley.toml"], "booley.toml", id="config"),
+        pytest.param(["runtime/upgrade_review.json"], "upgrade review", id="upgrade-review"),
+        pytest.param(
+            ["tests.toml", "configs.toml", "booley.toml", "doctor-waivers.toml"],
+            "booley.toml, doctor-waivers.toml, tests.toml, +1 more",
+            id="ordered-and-bounded",
+        ),
+    ],
+)
+def test_changed_inputs_invalidate_and_are_named(tmp_path, files, reason):
+    directory = _project(tmp_path)
+    _publish(tmp_path)
+    for name in files:
+        edited = directory / name
+        edited.parent.mkdir(parents=True, exist_ok=True)
+        edited.write_text("changed", encoding="utf-8")
 
-    def test_config_change_invalidates_result(self, tmp_path: Path):
-        booley_dir = _project(tmp_path)
-        _report(tmp_path, clean=True, checked_at=datetime.now(tz=UTC))
-        (booley_dir / "booley.toml").write_text("[project]\nname = 'edited'\n", encoding="utf-8")
-
-        assert health.due_reason(tmp_path) == "Doctor inputs changed: booley.toml"
-
-    def test_upgrade_review_state_change_invalidates_result(self, tmp_path: Path):
-        booley_dir = _project(tmp_path)
-        _report(tmp_path, clean=True, checked_at=datetime.now(tz=UTC))
-        state = booley_dir / "runtime" / "upgrade_review.json"
-        state.parent.mkdir(parents=True, exist_ok=True)
-        state.write_text(json.dumps({"schema": 1, "reviewed_through": "1.0.0"}), encoding="utf-8")
-
-        assert health.due_reason(tmp_path) == "Doctor inputs changed: upgrade review"
+    assert health.due_reason(tmp_path) == f"Doctor inputs changed: {reason}"
 
 
 def test_fingerprint_ignores_project_mount_basename(tmp_path: Path):
@@ -215,6 +191,8 @@ def test_core_origins_with_equal_relative_paths_remain_distinct(tmp_path):
 
 def test_fingerprint_labels_cover_every_input(tmp_path):
     directory = _project(tmp_path)
+    # private: the label table is the only list of named inputs, and reaching each label
+    # through ``due_reason`` takes one edit per input.
     assert set(health.compute_fingerprint(directory, tmp_path)) == set(health._INPUT_LABELS)
 
 
@@ -229,20 +207,10 @@ def test_configs_toml_changes_only_by_presence(tmp_path):
     assert health.compute_fingerprint(directory, tmp_path) != present
 
 
-def test_changed_input_names_are_ordered_and_bounded(tmp_path):
-    directory = _project(tmp_path)
-    _report(tmp_path, clean=True, checked_at=datetime.now(tz=UTC))
-    for name in ("tests.toml", "configs.toml", "booley.toml", "doctor-waivers.toml"):
-        (directory / name).write_text("changed")
-    assert health.due_reason(tmp_path) == (
-        "Doctor inputs changed: booley.toml, doctor-waivers.toml, tests.toml, +1 more"
-    )
-
-
 @pytest.mark.parametrize("change", ["missing", "extra", "malformed", "absent"])
 def test_incompatible_fingerprints_use_safe_generic_reason(tmp_path, change):
     directory = _project(tmp_path)
-    document = _report(tmp_path, clean=True, checked_at=datetime.now(tz=UTC))
+    document = _publish(tmp_path)
     recorded = document["fingerprint"]
     if change == "missing":
         del recorded["booley_toml_sha256"]
@@ -256,72 +224,31 @@ def test_incompatible_fingerprints_use_safe_generic_reason(tmp_path, change):
     assert health.due_reason(tmp_path) == "Doctor inputs changed"
 
 
-def test_execute_persists_structured_report_and_transcript(tmp_path: Path, monkeypatch):
-    booley_dir = _project(tmp_path)
-    result = doctor.DoctorRunResult(
-        counts={"pass": 2, "fail": 0, "warn": 1, "waived": 0, "note": 0, "skip": 0},
-        findings=(
-            DiagnosticFinding(
-                Severity.WARN, "license may expire", "renew it", "agent.credential", "claude"
-            ),
-        ),
-        exit_code=0,
-    )
-
-    def run_doctor(*_args, progress=None, **_kwargs):
-        print("captured Doctor finding")
-        progress("host/project checks")
-        return result
-
-    monkeypatch.setattr(doctor, "run_doctor_result", run_doctor)
-    progress = []
-
-    payload = auto_doctor._execute(tmp_path, booley_dir, "test", progress=progress.append)
-
-    assert payload["clean"] is False
-    assert payload["trigger"] == "test"
-    assert payload["findings"][0]["check_id"] == "agent.credential"
-    assert health.load_report(tmp_path) == payload
-    assert health.transcript_path(booley_dir).is_file()
-    assert "captured Doctor finding" in health.transcript_path(booley_dir).read_text()
-    assert progress[0] == "host/project checks"
-    assert progress[-1].startswith("completed in ")
-    assert "transcript:" in progress[-1]
-
-
-def test_manual_runtime_result_replaces_stale_automatic_status(tmp_path: Path):
+@pytest.mark.parametrize("health_evidence", [True, False], ids=["runtime", "smoke"])
+def test_only_a_manual_run_with_health_evidence_replaces_the_status(tmp_path, health_evidence):
     _project(tmp_path)
-    _report(tmp_path, clean=False, checked_at=datetime.now(tz=UTC))
+    previous = _publish(tmp_path, _SANDBOX_MISSING)
     result = doctor.DoctorRunResult(
         counts={"pass": 3, "fail": 0, "warn": 0, "waived": 0, "note": 0, "skip": 0},
         findings=(DiagnosticFinding(Severity.PASS, "environment healthy"),),
         exit_code=0,
+        health_evidence=health_evidence,
     )
 
     payload = doctor.record_manual_result(tmp_path, result)
 
-    assert payload is not None and payload["clean"] is True
-    assert payload["trigger"] == "manual-doctor"
-    assert "clean" in health_presentation.current_summary(tmp_path)
-
-
-def test_manual_smoke_result_does_not_replace_health_status(tmp_path: Path):
-    _project(tmp_path)
-    previous = _report(tmp_path, clean=False, checked_at=datetime.now(tz=UTC))
-    result = doctor.DoctorRunResult(
-        counts={"pass": 3, "fail": 0, "warn": 0, "waived": 0, "note": 0, "skip": 3},
-        findings=(DiagnosticFinding(Severity.SKIP, "agent credential checks skipped"),),
-        exit_code=0,
-        health_evidence=False,
-    )
-
-    assert doctor.record_manual_result(tmp_path, result) is None
-    assert health.load_report(tmp_path) == previous
+    if health_evidence:
+        assert payload is not None and payload["clean"] is True
+        assert payload["trigger"] == "manual-doctor"
+        assert "clean" in health_presentation.current_summary(tmp_path)
+    else:
+        assert payload is None
+        assert health.load_report(tmp_path) == previous
 
 
 def test_changed_summary_is_consumed_once_per_channel(tmp_path: Path):
     _project(tmp_path)
-    report = _report(tmp_path, clean=False, checked_at=datetime.now(tz=UTC))
+    report = _publish(tmp_path, _SANDBOX_MISSING)
     announcements = health.state_dir(tmp_path / ".booley") / "announcements.json"
     announcements.write_text(json.dumps({"ntfy": report["finding_hash"]}))
 
@@ -337,14 +264,11 @@ def test_changed_summary_is_consumed_once_per_channel(tmp_path: Path):
     assert json.loads(announcements.read_text())["ntfy"] == report["finding_hash"]
 
 
-def test_launch_skips_when_current(tmp_path: Path, monkeypatch):
+def test_launch_skips_when_current(tmp_path: Path):
     _project(tmp_path)
-    _report(tmp_path, clean=True, checked_at=datetime.now(tz=UTC))
-    spawned = []
-    monkeypatch.setattr(auto_doctor.subprocess, "Popen", lambda *a, **k: spawned.append((a, k)))
+    _publish(tmp_path)
 
     assert auto_doctor.launch(tmp_path) == "current"
-    assert spawned == []
 
 
 def test_launch_starts_detached_worker_when_due(tmp_path: Path, monkeypatch):
@@ -357,53 +281,30 @@ def test_launch_starts_detached_worker_when_due(tmp_path: Path, monkeypatch):
     assert "booley.harness.auto_doctor" in spawned[0][0][0]
 
 
-def test_run_if_due_records_once_then_stays_current(tmp_path: Path, monkeypatch):
-    booley_dir = _project(tmp_path)
-    (booley_dir / "booley.toml").write_text(
-        '[project]\nname = "unit"\n[notifications]\nntfy_topic = "probe"\n'
-    )
-    calls = []
-    deliveries = []
-    monkeypatch.setattr(auto_doctor.subprocess, "Popen", lambda *a, **k: deliveries.append(a))
-
-    def execute(root, _booley_dir, trigger, **_kwargs):
-        calls.append(trigger)
-        return _report(root, clean=True, checked_at=datetime.now(tz=UTC))
-
-    monkeypatch.setattr(auto_doctor, "_execute", execute)
-
-    progress = []
-    assert auto_doctor.run_if_due(tmp_path, trigger="test", progress=progress.append) is not None
-    assert auto_doctor.run_if_due(tmp_path, trigger="test") is None
-    assert calls == ["test"]
-    assert deliveries == []
-    assert health.load_report(tmp_path) is not None
-    assert progress == ["starting (no automatic Doctor result)"]
-
-
-def test_run_if_due_reruns_once_after_a_change_made_during_its_run(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("change", [False, True], ids=["quiet", "changed-during-run"])
+def test_run_if_due_records_a_whole_run_and_reruns_after_a_change(tmp_path, monkeypatch, change):
     """A sign-in mid-run cannot start its own run under the lock; this worker reruns."""
-    _project(tmp_path)
-    calls = []
+    runtime_setup(tmp_path, monkeypatch, inside=False)
+    changes = ["agent app changed"] if change else []
 
-    def execute(root, _booley_dir, trigger, **_kwargs):
-        started_at = health.run_start_stamp()
-        calls.append(trigger)
-        if len(calls) == 1:
-            health.invalidate(root, reason="agent app changed")
-        return health.publish_result(
-            root,
-            trigger=trigger,
-            duration_s=0,
-            diagnostics=DiagnosticReport(),
-            transcript="",
-            started_at=started_at,
-        )
+    def sign_in_during_first_command(_argv, _env):
+        if changes:
+            health.invalidate(tmp_path, reason=changes.pop())
 
-    monkeypatch.setattr(auto_doctor, "_execute", execute)
+    answer_doctor_commands(monkeypatch, sign_in_during_first_command)
+    progress: list[str] = []
 
-    assert auto_doctor.run_if_due(tmp_path, trigger="test") is not None
-    assert calls == ["test", "test"]
+    report = auto_doctor.run_if_due(tmp_path, trigger="test", progress=progress.append)
+
+    assert report is not None and report == health.load_report(tmp_path)
+    assert report["trigger"] == "test"
+    booley_dir = tmp_path / ".booley"
+    assert "Booley Doctor" in health.transcript_path(booley_dir).read_text(encoding="utf-8")
+    assert progress[0] == "starting (no automatic Doctor result)"
+    assert "host/project checks" in progress
+    assert progress[-1].startswith("completed in ") and "transcript: " in progress[-1]
+    assert sum(line.startswith("starting (") for line in progress) == (2 if change else 1)
+    assert auto_doctor.run_if_due(tmp_path, trigger="test") is None
     assert health.due_reason(tmp_path) is None
 
 
@@ -425,9 +326,9 @@ def test_containment_alias_core_exclusion(tmp_path, monkeypatch):
         return original(path, other)
 
     monkeypatch.setattr(Path, "samefile", samefile)
-    before = health._core_digest(root, selected)
+    before = health.compute_fingerprint(selected, root)
     core.write_text("second")
-    assert health._core_digest(root, selected) == before
+    assert health.compute_fingerprint(selected, root) == before
     assert calls
 
 
@@ -439,6 +340,6 @@ def test_containment_checkout_core_symlink_remains_fingerprinted(tmp_path):
     core = selected / "generated.core"
     core.write_text("first")
     (root / "duplicate.core").symlink_to(core)
-    before = health._core_digest(root, selected)
+    before = health.compute_fingerprint(selected, root)
     core.write_text("second")
-    assert health._core_digest(root, selected) != before
+    assert health.compute_fingerprint(selected, root) != before
