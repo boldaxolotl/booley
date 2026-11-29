@@ -433,6 +433,31 @@ async def test_claude_model_refusal_is_terminal_and_actionable(
     sleep.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_claude_unscoped_api_key_names_the_workspace_variable(tmp_path, monkeypatch):
+    attempts = replay_sdk_stream(
+        monkeypatch,
+        _refusal_error(
+            'API Error: 400 {"type":"error","error":{"type":"invalid_request_error",'
+            '"message":"This API key is not scoped to a workspace, so this request '
+            'must include the anthropic-workspace-id header"}}'
+        ),
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr(anyio, "sleep", sleep)
+
+    with pytest.raises(AgentProviderError) as raised:
+        await ClaudeSDKBackend(auth_mode="visitor").call(
+            AgentCallParams(prompt="work", model=_MODEL, cwd=tmp_path)
+        )
+
+    assert raised.value.provider == "claude"
+    assert "ANTHROPIC_WORKSPACE_ID" in str(raised.value)
+    assert "booley session refresh" in str(raised.value)
+    assert len(attempts) == 1
+    sleep.assert_not_awaited()
+
+
 # ===========================================================================
 # Codex backend: a replayed run per classification case
 # ===========================================================================

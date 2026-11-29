@@ -174,11 +174,7 @@ Where each credential comes from:
   rate limit, Booley waits and retries a Specialist call if the limit resets
   soon; if the reset is too far off, the call stops with a usage-limit error.
   A Codex call stops and must be invoked again after the limit resets.
-- **API key:** you pay per token. If Claude reports that your API key is not
-  scoped to a workspace, also export your workspace id as
-  `ANTHROPIC_WORKSPACE_ID`, run `booley session refresh`, and keep it exported
-  for `booley session up`. Booley then sends it with every Claude request in the
-  Sandbox.
+- **API key:** you pay per token.
 
 **For long runs, run `booley auth`.** The normal login renews itself
 periodically, and a renewal can sign out every running Developer Agent or
