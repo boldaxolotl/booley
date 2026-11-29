@@ -68,6 +68,7 @@ def _inspected(user: str | None) -> str:
 _SANDBOX = "ghcr.io/example/sandbox@sha256:amd64"
 _INDEX = "ghcr.io/example/riscv@sha256:index"
 _CHILD = "ghcr.io/example/riscv@sha256:runtime"
+_PLAIN = "ghcr.io/example/plain@sha256:plain"
 _AMD64 = {"os": "linux", "architecture": "amd64"}
 _SERVER = {"Version": "29.1", "Components": [{"Name": "containerd", "Version": "v2.3"}]}
 _ENGINE = {
@@ -79,14 +80,15 @@ _ENGINE = {
 
 
 _SANDBOX_LAYERS = [("sha256:base", 10), ("sha256:base", 10), ("sha256:app", 20)]
-# Registry answers: a verbose list for the sandbox, an OCI index and its child for riscv.
+# Registry answers: a verbose list, an OCI index with a bare child manifest, a wrapped entry.
 _MANIFESTS = {
     _SANDBOX: [
         _verbose("arm64", "OCIManifest", [("sha256:arm", 30)]),
         _verbose("amd64", "OCIManifest", _SANDBOX_LAYERS),
     ],
     _INDEX: {"manifests": [{"digest": "sha256:runtime", "platform": _AMD64}]},
-    _CHILD: _verbose("amd64", "SchemaV2Manifest", [("sha256:riscv", 42)]),
+    _CHILD: {"layers": [{"digest": "sha256:riscv", "size": 42}]},
+    _PLAIN: _verbose("amd64", "SchemaV2Manifest", [("sha256:plain", 7)]),
 }
 
 
@@ -100,7 +102,10 @@ def _engine_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "image inspect": (0, _inspected("agent")),
         "image inspect root-empty": (0, _inspected("")),
         "image inspect root-unset": (0, _inspected(None)),
-        "history": (0, '{"Size":"100"}\n{"Size":"23"}'),
+        "history --no-trunc --human=false --format {{json .}}": (
+            0,
+            '{"Size":"100"}\n{"Size":"23"}',
+        ),
         "run --entrypoint sh": (0, "25\t/usr/bin\n100\t/\n60\t/usr\n30\t/opt"),
     }
     install_fake_docker(tmp_path / "bin", monkeypatch, replies)
@@ -116,13 +121,10 @@ def test_main_reports_measured_registry_runtime_and_local_images(
     )
     report_path, summary = tmp_path / "report.json", tmp_path / "summary.md"
     arguments = ["--registry-image", f"sandbox={_SANDBOX}", "--registry-image", f"riscv={_INDEX}"]
+    arguments += ["--registry-image", f"plain={_PLAIN}"]
     arguments += ["--runtime-image", "proxy=proxy-image", "--limits", str(limits)]
-    arguments += [
-        "--local-image",
-        "root-empty=root-empty",
-        "--local-image",
-        "root-unset=root-unset",
-    ]
+    arguments += ["--local-image", "root-empty=root-empty"]
+    arguments += ["--local-image", "root-unset=root-unset"]
     arguments += ["--json", str(report_path), "--markdown", str(summary)]
     monkeypatch.setattr(sys, "argv", ["image_size_report.py", *arguments])
 
@@ -140,6 +142,7 @@ def test_main_reports_measured_registry_runtime_and_local_images(
     assert (registry["compressed_layer_count"], registry["unique_compressed_blob_count"]) == (3, 2)
     assert rows["riscv"]["registry"]["platform_manifest_digest"] == "sha256:runtime"
     assert rows["riscv"]["registry"]["layers"] == [{"digest": "sha256:riscv", "bytes": 42}]
+    assert rows["plain"]["registry"]["layers"] == [{"digest": "sha256:plain", "bytes": 7}]
     sandbox = rows["sandbox"]
     assert sandbox["docker_local_size_bytes"] == 123
     assert sandbox["history_layer_bytes"] == [100, 23]
@@ -265,7 +268,7 @@ def test_runtime_measurement_skips_registry_only_limit() -> None:
 
 
 def test_committed_size_limits_bound_both_runtime_images_below_baseline() -> None:
-    # `_load_size_limits`: only `main` reaches it, and only after measuring real images
+    # `_load_size_limits`: `main` reaches the committed values only in a report on measured images
     limits = image_size_report._load_size_limits(LIMITS)
     baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
 

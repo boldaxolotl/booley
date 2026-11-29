@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
-from tests.time_budget import scaled
+from tests.time_budget import hang_guard_s, scaled
 
 from booley.runtime import dockerfile_syntax
 
@@ -347,7 +347,7 @@ def test_layer_audit_accepts_group_carried_by_one_layer() -> None:
 
 
 def test_layer_audit_names_zstd_when_it_cannot_decode(monkeypatch: pytest.MonkeyPatch) -> None:
-    # boundary: the test interpreter has compression.zstd and no input removes it
+    # boundary: interpreter; it has compression.zstd and no input of the audit removes it
     monkeypatch.setattr(image_contract, "_zstd", None)
     layer = b"\x28\xb5\x2f\xfd" + b"\0" * 64
 
@@ -362,9 +362,10 @@ def test_layer_audit_names_zstd_when_it_cannot_decode(monkeypatch: pytest.Monkey
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="validate runs on Linux CI")
 _PASSING = {"errors": [], "hard_links": [], "absent_paths": [], "probes": []}
 # Runs the container's ``python3 -c`` argument on the contract fed on stdin.
-_RUN_PROBE = """import subprocess, sys
+_RUN_PROBE = f"""import subprocess, sys
 done = subprocess.run(
-    [sys.executable, "-c", args[args.index("-c") + 1]], input=text, capture_output=True, text=True
+    [sys.executable, "-c", args[args.index("-c") + 1]],
+    input=text, capture_output=True, text=True, timeout={hang_guard_s()},
 )
 stdout, stderr, returncode = done.stdout, done.stderr, done.returncode
 """
@@ -499,12 +500,12 @@ def test_validate_fails_on_a_failed_docker_save(
         message = "no such image"
     elif failure == "hung":
         save, message = "import time\ntime.sleep(60)\n", "deadline"
-        # boundary: the 900 s bound cannot elapse in a test and no input of validate sets it
+        # boundary: clock; no test can wait 900 s and no input of validate sets the bound
         monkeypatch.setattr(image_contract, "_DOCKER_SAVE_DEADLINE_SECONDS", scaled(1))
     else:
         save = _save_answer(tmp_path, _archive(_LINKED), "os.close(1)\ntime.sleep(60)\n")
         message = "did not exit"
-        # boundary: the 60 s bound cannot elapse in a test and no input of validate sets it
+        # boundary: clock; no test can wait 60 s and no input of validate sets the bound
         monkeypatch.setattr(image_contract, "_DOCKER_SAVE_EXIT_GRACE_SECONDS", scaled(1))
     _docker(tmp_path, monkeypatch, save=save)
     contract = _contract(tmp_path, GROUP)

@@ -398,7 +398,7 @@ def test_cli_promoted_reports_the_final_image(
 ) -> None:
     path = _dockerfile(tmp_path, _TOOLING + _FINAL)
     key = tooling_key(path)
-    final = riscv_tooling.final_image(key)
+    final = f"{_DEFAULT_REPOSITORY}:riscv-tooling-{key}"
     served = {final: _labelled(key), _CANDIDATE: _labelled(key) | {"index": "c" * 64}}
     _registry(tmp_path, monkeypatch, served)
 
