@@ -39,6 +39,8 @@ from booley.measurement.run_store import MeasurementStore
 from booley.measurement.verdicts import FlowFailed, FlowValues, evaluate_table
 from booley.runtime import job_records
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.flows.sim.test_coverage_record import _POINT_ID
+from tests.flows.sim.test_coverage_waiver_entries import _document, _entry
 from tests.harness.test_checkout_flow import git
 from tests.measurement.metrics_project_support import EXAMPLE_METRICS, write_metrics_project
 from tests.sandbox_venue_fake import place
@@ -649,7 +651,7 @@ def test_the_waiver_section_never_changes_the_exit_code(
     git(project, "commit", "-q", "-m", "base")
     git(project, "checkout", "-q", "-b", "feature")
     (project / "waivers").mkdir()
-    waiver = 'schema = "booley.coverage-waivers/v2"\n[[waiver]]\n'
+    waiver = _document(_entry(_POINT_ID, b"x"))
     (project / "waivers" / "top.sv.toml").write_bytes(waiver.encode())
     git(project, "add", "waivers")
     git(project, "commit", "-q", "-m", "waive")
@@ -667,6 +669,8 @@ def test_the_waiver_section_never_changes_the_exit_code(
         ]
         assert verdicts == ["met" if code == 0 else "unmet"]
         assert ("coverage waivers added" in document["view"]["amber"]) is enabled
+        added = document["view"].get("waiver_diff", {}).get("added", [])
+        assert [entry["point_id"] for entry in added] == ([_POINT_ID] if enabled else [])
         assert ("waiver_diff" in document["view"]) is enabled
 
 

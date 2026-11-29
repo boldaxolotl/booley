@@ -33,7 +33,10 @@ _BASE = "base commit"
 _MEASURED = "measured commit"
 _INCOMPLETE = "approval records are incomplete"
 _FILE_MODES = (b"100644", b"100755")
+_TREE_MODE = b"040000"
 _GITLINK_MODE = b"160000"
+# RecursionError: TOML nested deeper than the parser reaches.
+_UNREADABLE = (ValueError, FileCommitError, RecursionError)
 
 
 @dataclass(frozen=True)
@@ -89,9 +92,6 @@ class _NotComparedError(Exception):
     """A side needs a Base commit and there is none."""
 
 
-# --- finding each side's waiver directory -------------------------------------------------
-
-
 def _sides(
     repository: Path, keyed: KeyedCommit, base: str | None, rules: RulesDiff
 ) -> tuple[_Side, _Side] | None:
@@ -123,20 +123,31 @@ def _configuration(side: _Side) -> tuple[CoverageWaiverConfig | None, PurePosixP
             if raw is not None:
                 config = tomllib.loads(raw.decode("utf-8"))
                 return parse_coverage_waiver_config(config), place
-    except (ValueError, FileCommitError) as exc:
+    except _UNREADABLE as exc:
         raise _UnreadableError(name, str(exc)) from exc
     return None, place
 
 
-def _locate(repository: Path, commit: str, path: PurePosixPath) -> _Location:
-    """*path* of *commit*, inside the initialized submodule checkouts on the way."""
+def _locate(repository: Path, commit: str, path: PurePosixPath) -> _Location | None:
+    """The directory *path* of *commit*, inside the initialized submodule checkouts.
+
+    None means the commit has no such path.
+
+    Raises:
+        ValueError: the path, or one of its parents, is not a directory.
+        FileCommitError: Git cannot list it.
+    """
     parts = path.parts
     inner = 0  # the first part inside the current repository
     for end in range(1, len(parts) + 1):
         prefix = "/".join(parts[inner:end])
         fields = raw_git(repository, "ls-tree", "-z", commit, "--", prefix).split(maxsplit=3)
-        if fields[:1] != [_GITLINK_MODE]:
+        if not fields:
+            return None
+        if fields[0] == _TREE_MODE:
             continue
+        if fields[0] != _GITLINK_MODE:
+            raise ValueError("not a directory")
         repository, commit, inner = repository / prefix, fields[2].decode("ascii"), end
         if not (repository / ".git").exists() or not has_commit(repository, commit):
             return _Location(repository, commit, "/".join(parts[end:]), objects=False)
@@ -144,7 +155,7 @@ def _locate(repository: Path, commit: str, path: PurePosixPath) -> _Location:
 
 
 def _directory(repository: Path, side: _Side) -> tuple[_Location, str] | None:
-    """The side's waiver directory and its configured name; None when it has no waivers."""
+    """The side's waiver directory and its configured name; None when it has none."""
     config, place = _configuration(side)
     if config is None:
         return None
@@ -156,9 +167,10 @@ def _directory(repository: Path, side: _Side) -> tuple[_Location, str] | None:
     else:
         holder, commit, path = side.repository, side.commit, place / path
     try:
-        return _locate(holder, commit, path), path.as_posix()
-    except FileCommitError as exc:
+        location = _locate(holder, commit, path)
+    except _UNREADABLE as exc:
         raise _UnreadableError(path.as_posix(), str(exc)) from exc
+    return None if location is None else (location, path.as_posix())
 
 
 def _rows(directory: tuple[_Location, str] | None) -> dict[bytes, bytes]:
@@ -170,15 +182,8 @@ def _rows(directory: tuple[_Location, str] | None) -> dict[bytes, bytes]:
         raise _UnreadableError(
             name, "submodule objects missing; run git submodule update --init and measure again"
         )
-    spec = f"{location.commit}:{location.path}"
     try:
-        kind = raw_git(location.repository, "cat-file", "-t", spec).strip()
-    except FileCommitError:
-        return {}  # the commit has no such directory
-    if kind != b"tree":
-        raise _UnreadableError(name, "not a directory")
-    try:
-        rows = tree_rows(location.repository, spec)
+        rows = tree_rows(location.repository, f"{location.commit}:{location.path}")
     except FileCommitError as exc:
         raise _UnreadableError(name, str(exc)) from exc
     return {
@@ -187,8 +192,6 @@ def _rows(directory: tuple[_Location, str] | None) -> dict[bytes, bytes]:
         if file.endswith(b".toml") or row.startswith(_GITLINK_MODE)
     }
 
-
-# --- reading the entries of one file ------------------------------------------------------
 
 # An entry with its source-line digest; an approval record (v1) has none.
 _Entry = tuple[WaiverChange, str | None]
@@ -242,9 +245,6 @@ def _entries(location: _Location, name: str, row: bytes | None, *, is_base: bool
     ]
 
 
-# --- comparing ----------------------------------------------------------------------------
-
-
 def _missing_from(entries: list[_Entry], others: list[_Entry]) -> list[WaiverChange]:
     """The *entries* that no entry of *others* equals; an absent digest equals any."""
     return [
@@ -287,7 +287,7 @@ def _compare_files(
                 continue
             try:
                 read.append(_entries(directory[0], name, row, is_base=label == _BASE))
-            except (ValueError, FileCommitError) as exc:
+            except _UNREADABLE as exc:
                 problems.setdefault(name, []).append(f"{label}: {exc}")
         if len(read) == len(sides):
             added.extend(_missing_from(read[1], read[0]))

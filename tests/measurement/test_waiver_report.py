@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 from booley.measurement.report import markdown_report, terminal_report
 from booley.measurement.run_store import MeasurementStore, StoredRun
 from booley.measurement.run_view import run_view
+from booley.runtime.pinned_history import FileCommitError
 from tests.flows.sim.test_coverage_record import _BRANCH_POINT_ID, _POINT_ID
 from tests.flows.sim.test_coverage_waiver_entries import _document, _entry
 from tests.measurement.test_base_run import build_run
@@ -38,6 +40,7 @@ _TARGET = "acme:demo:counter:1.0#sim"
 _WHY = "Reserved behavior is intentionally excluded."
 _ONE = _entry(_POINT_ID, b"x")
 _TWO = _entry(_BRANCH_POINT_ID, b"y")
+_NESTED = "x = " + "[" * 2000 + "0" + "]" * 2000  # too deep for the TOML parser
 
 
 def _line(verb: str, point: str, scope: str = "all Targets", why: str = _WHY) -> str:
@@ -135,10 +138,11 @@ _CASES = {
 }
 
 
-@pytest.mark.parametrize("case", [*_CASES, "measured-unreadable", "base-unreadable"])
+@pytest.mark.parametrize("case", [*_CASES, "measured-unreadable", "base-unreadable", "nested"])
 def test_waivers_are_compared_by_entry_identity(tmp_path: Path, case: str) -> None:
     unreadable = {
         "measured-unreadable": (_document(_ONE), "not toml [", "measured commit: "),
+        "nested": (_document(_ONE), _NESTED, "measured commit: maximum recursion depth"),
         "base-unreadable": (
             _records(_ONE, _INCOMPLETE),
             _document(_entry(_POINT_ID, b"x", target=_TARGET)),
@@ -172,13 +176,16 @@ def test_no_section_without_a_waiver_configuration_or_a_base(tmp_path: Path) -> 
     assert _view(lone, git(lone, "rev-parse", "HEAD"))["view"]["waiver_diff"] is None
 
 
-@pytest.mark.parametrize("case", ["config", "file-as-directory", "symlink", "booley-dir"])
+@pytest.mark.parametrize(
+    "case", ["config", "nested-config", "file-as-directory", "symlink", "booley-dir"]
+)
 def test_waiver_inputs_that_cannot_be_read_turn_the_header_amber(
     tmp_path: Path, case: str
 ) -> None:
     invalid = _RTL_CONFIG.replace("rtl_repository", "nowhere")
     outside = {"booley.toml": '[project]\ndir = "../out"\n'} if case == "booley-dir" else {}
-    repo = _repository(tmp_path / "repo", invalid if case == "config" else _RTL_CONFIG, outside)
+    configs = {"config": invalid, "nested-config": _NESTED}
+    repo = _repository(tmp_path / "repo", configs.get(case, _RTL_CONFIG), outside)
     (repo / "booley.toml").unlink(missing_ok=True)
     write(repo / ".booley" / "booley.toml", _RTL_CONFIG)
     if case == "file-as-directory":
@@ -195,10 +202,54 @@ def test_waiver_inputs_that_cannot_be_read_turn_the_header_amber(
         "file-as-directory": ("waivers", "measured commit: not a directory"),
         "symlink": (_FILE, "measured commit: not a regular file"),
         "booley-dir": ("booley.toml", "base commit: Booley Directory"),
+        "nested-config": (".booley/booley.toml", "base commit: maximum recursion depth"),
     }[case]
     assert view["view"]["waiver_diff"]["unreadable"][0]["file"] == named
     assert view["view"]["waiver_diff"]["unreadable"][0]["problem"].startswith(why)
     assert "coverage waivers added" in view["view"]["amber"]
+
+
+@pytest.mark.parametrize("mode", ["100644", "120000"], ids=["file", "symlink"])
+def test_a_replaced_parent_of_the_waiver_directory_is_unreadable(
+    tmp_path: Path, mode: str
+) -> None:
+    config = _RTL_CONFIG.replace('"waivers"', '"cfg/waivers"')
+    repo = _repository(tmp_path / "repo", config, {f"cfg/{_PATH}": _document(_ONE)})
+    git(repo, "rm", "-q", "-r", "cfg")
+    add_index_entry(repo, mode, "cfg", "elsewhere")
+
+    view = _view(repo, commit_all(repo, "replace", staged_only=True))
+
+    assert _shown(view) == [
+        "1 added, 0 removed",
+        "added `cfg/waivers`: unknown content, measured commit: not a directory",
+    ]
+    assert view["view"]["amber"] == ["coverage waivers added"]
+
+
+@pytest.mark.parametrize("reading", ["raw_git", "tree_rows"])
+def test_a_waiver_directory_git_cannot_list_is_unreadable_not_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reading: str
+) -> None:
+    repo = _repository(tmp_path / "repo", _RTL_CONFIG, {_PATH: _document(_ONE)})
+    write(repo / _PATH, _document(_ONE, _TWO))
+    head = commit_all(repo, "waive")
+    module = import_module("booley.measurement.waiver_diff")
+    original = getattr(module, reading)
+
+    def failing(repository: Path, *args: str) -> Any:
+        if any(head in arg for arg in args):
+            raise FileCommitError("git timed out")
+        return original(repository, *args)
+
+    monkeypatch.setattr(module, reading, failing)
+
+    view = _view(repo, head)
+
+    assert _shown(view) == [
+        "1 added, 0 removed",
+        "added `waivers`: unknown content, measured commit: git timed out",
+    ]
 
 
 def test_waivers_of_an_in_tree_booley_directory_anchor(tmp_path: Path) -> None:
