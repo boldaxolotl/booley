@@ -277,6 +277,13 @@ def test_unclassified_path_in_worktree_booley_directory_warns(tmp_path, monkeypa
         # The Snapshot copies this directory, so it is classified.
         config.write('[coverage.waivers]\nanchor = "project_data_repository"\n')
         config.write('directory = "coverage-waivers"\n')
+    # Booley writes these in a checkout's Booley Directory in normal use.
+    for written in (
+        ".runtime/dashboard.log",
+        ".runtime/staged-runtime-inputs/r.json",
+        "reviews.toml",
+    ):
+        _plant(booley_dir / written)
     if stray:
         # runtime/ is gitignored: Git's exclusions do not hide a missing row.
         _plant(booley_dir / stray)
