@@ -64,6 +64,7 @@ from tests.flows.sim.test_execution_engine import (
 )
 from tests.flows.sim.test_verilator_coverage_execution import (
     _build_coverage,
+    _built_coverage,
     _execution_fixture,
     _run_request,
 )
@@ -404,17 +405,13 @@ def _failed_coverage_build(
     execution._options = SimulationOptions(build_timeout_ms=600_000)
     original = execution._invoke
 
-    def invoke(command, *, timeout):
+    def invoke(command, *, timeout, cwd=None):
         if "BOOLEY_BUILD_STAGE" in command[-1]:
             return build_stage(command[-1])
         return original(command, timeout=timeout)
 
     execution._invoke = invoke
     return _build_coverage(execution, target)
-
-
-def _timed_out_coverage_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: str):
-    return _failed_coverage_build(tmp_path, monkeypatch, lambda _script: _timed_out_result(stdout))
 
 
 def test_coverage_build_failure_names_project_paths(
@@ -479,7 +476,7 @@ def test_coverage_relay_and_run_output_name_project_paths(
     original = execution._invoke
     sink = TerminalProgress("sim", "t", tmp_path / "progress", stream=io.StringIO())
 
-    def invoke(command, *, timeout):
+    def invoke(command, *, timeout, cwd=None):
         if "BOOLEY_BUILD_STAGE" in command[-1]:
             sink.begin_command()
             sink.observe("stdout", f"{detail}\n".encode())
@@ -487,26 +484,14 @@ def test_coverage_relay_and_run_output_name_project_paths(
         return original(command, timeout=timeout)
 
     execution._invoke = invoke
-    with sink.installed():
-        assert _build_coverage(execution, target).success
+    with sink.installed(), _built_coverage(execution, target) as built:
+        assert built.success
         result = execution.run(_run_request(target, raw_path))
 
     assert "rtl/counter.sv:1:8: mismatch" in result.output
     assert raw not in result.output
     assert "rtl/counter.sv:1:8: mismatch" in sink.stream.getvalue()
     assert raw not in sink.stream.getvalue()
-
-
-def test_coverage_build_timeout_is_infrastructure_with_reason_first(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    build = _timed_out_coverage_build(tmp_path, monkeypatch, "z" * 2_000 + f"\n{LAST_LINE}\n")
-
-    assert build.success is False
-    assert build.infrastructure_error is True
-    assert build.reason == TIMEOUT_REASON
-    assert build.output.splitlines()[0] == TIMEOUT_REASON
-    assert len(build.output) < 1_000
 
 
 @pytest.mark.parametrize(

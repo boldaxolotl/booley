@@ -401,16 +401,9 @@ def preview_generation_root(handle: TargetHandle, variant: str = "") -> Path:
 class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
     """Hold one Target slot across preparation, selected tests, and artifact capture."""
 
-    def __init__(
-        self, handle: TargetHandle, variant: str = "", *, wait_s: float, prune: bool = True
-    ) -> None:
-        """Lease one slot; leaving the lease deletes every generation the pointer does not name.
-
-        ``prune=False`` is for a caller that still launches its unpromoted
-        generation in place after the lease.
-        """
+    def __init__(self, handle: TargetHandle, variant: str = "", *, wait_s: float) -> None:
+        """Lease one slot; leaving the lease deletes every generation the pointer does not name."""
         self.handle = handle
-        self._prune = prune
         self._wait_s = wait_s
         self.variant = variant
         self.slot = simulation_build_slot(handle, variant)
@@ -696,8 +689,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             reset_child_lease_fd(token)
         if lock is not None:
             try:
-                if self._prune:
-                    self._prune_generations()
+                self._prune_generations()
                 release_file_lock(lock)
             finally:
                 lock.close()
