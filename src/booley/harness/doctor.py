@@ -1093,6 +1093,7 @@ def _check_paired_checkout_leftovers(project_root: Path, reporter: _Reporter) ->
         project_pairing_source,
         prunable_registrations,
     )
+    from booley.runtime.worktree_setup import has_absolute_missing_link
 
     try:
         source = project_pairing_source(resolve_main_checkout_root(project_root))
@@ -1100,9 +1101,10 @@ def _check_paired_checkout_leftovers(project_root: Path, reporter: _Reporter) ->
             return
         branches = kept_paired_branches(source)
         prunable = prunable_registrations(source)
+        absolute_missing = has_absolute_missing_link(source)
     except (ProjectPairingError, BooleyLayoutError, OSError):
         return  # Git layout problems are reported by the Git state checks.
-    _warn_deleted_paired_checkouts(source, prunable, reporter)
+    _warn_deleted_paired_checkouts(source, prunable, absolute_missing, reporter)
     repository = f"git -C {quote_arg(str(source))}"
     for branch in branches:
         _warning_sink(reporter.warn_, "project-data.worktree-branch-kept", subject=branch)(
@@ -1113,20 +1115,23 @@ def _check_paired_checkout_leftovers(project_root: Path, reporter: _Reporter) ->
 
 
 def _warn_deleted_paired_checkouts(
-    source: Path, prunable: list[WorktreeEntry], reporter: _Reporter
+    source: Path, prunable: list[WorktreeEntry], absolute_missing: bool, reporter: _Reporter
 ) -> None:
     """Warn about each ``booley-worktree/*`` registration whose folder is gone.
 
     On the host, absolute links to Sandbox paths make live checkouts look deleted,
-    so the check runs there only when *source* asks Git for relative links.
+    so the check runs there only when *source* asks Git for relative links and no
+    missing checkout is linked by an absolute path (*absolute_missing*).
     """
-    relative = project_repositories.run_git(
-        source, "config", "--bool", "--get", "worktree.useRelativePaths"
-    )
-    if not (runtime_context.inside_session_runtime() or relative.stdout.strip() == "true"):
+    from booley.runtime.worktree_setup import relative_paths_policy
+
+    if not runtime_context.inside_session_runtime() and (
+        absolute_missing or not relative_paths_policy(source)
+    ):
         reporter.skip_(
             "deleted Paired Checkouts not checked on the host - the Booley Directory's "
-            "repository does not use relative worktree links; run Doctor in the Sandbox"
+            "repository may link live Sandbox checkouts by absolute paths; "
+            "run Doctor in the Sandbox"
         )
         return
     prune = f"`git -C {quote_arg(str(source))} worktree prune`"
@@ -1134,8 +1139,8 @@ def _warn_deleted_paired_checkouts(
     cut_short = [str(entry.path) for entry in prunable if entry.path.exists()]
     if cut_short:
         fix = (
-            f"first remove {', '.join(cut_short)} or restore its .git file, because {prune} "
-            f"would drop that registration and its index too; then {fix}"
+            f"first remove each of {', '.join(cut_short)} or restore its .git file, because "
+            f"{prune} would drop that registration and its index too; then {fix}"
         )
     for entry in prunable:
         branch = (entry.branch or "").removeprefix("refs/heads/")

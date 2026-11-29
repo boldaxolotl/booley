@@ -291,9 +291,9 @@ needs step 3's `github.com` egress. Approve or reject the agent's permission
 requests in the thread. Deleting a thread together with its worktree leaves
 nothing prunable in `git -C /work worktree list`. In Stealth Mode the Booley
 Directory's repository keeps the Paired Checkout's registration, listed
-`prunable`, until the next `booley worktree prepare` or the
-`git worktree prune` that Doctor's `project-data.worktree-prunable` warning
-names.
+`prunable` by `git -C /work/.booley worktree list`, until the next
+`booley worktree prepare` or the `git worktree prune` that Doctor's
+`project-data.worktree-prunable` warning names.
 
 ## 6. Interaction rules
 

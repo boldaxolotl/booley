@@ -320,13 +320,10 @@ def prune_missing_checkouts(source: Path) -> None:
             (a cut-short removal), so Git would drop its index with the registration.
     """
     with _project_lock(source):
-        folder = ""
-        for line in _require_git(source, "worktree", "list", "--porcelain").splitlines():
-            if line.startswith("worktree "):
-                folder = line.removeprefix("worktree ")
-            elif line.startswith("prunable") and Path(folder).exists():
+        for entry in prunable_registrations(source):
+            if entry.path.exists():
                 raise ProjectPairingError(
-                    f"{folder} is registered but lost its .git file; "
+                    f"{entry.path} is registered but lost its .git file; "
                     "remove that folder or restore the file, then run prepare again"
                 )
         _require_git(source, "worktree", "prune")

@@ -399,15 +399,19 @@ def _paired_checkout(booley_dir: Path, folder: Path, name: str) -> Path:
 
 
 _WARNED = ("deleted", "beside-cut-short", "in-sandbox")
+# A checkout made with absolute links keeps them when init later turns relative links on.
+_SKIPPED_ON_HOST = ("host-with-absolute-links", "host-with-an-older-absolute-link")
 
 
-@pytest.mark.parametrize("case", [*_WARNED, "folder-kept", "locked", "host-with-absolute-links"])
+@pytest.mark.parametrize("case", [*_WARNED, "folder-kept", "locked", *_SKIPPED_ON_HOST])
 def test_paired_checkout_whose_folder_is_gone_warns_until_pruned(tmp_path, monkeypatch, case):
     root, booley_dir = _repositories(tmp_path, "main", "main")
     _commit(booley_dir, "baseline.txt")
-    if case not in ("in-sandbox", "host-with-absolute-links"):
+    if case not in ("in-sandbox", *_SKIPPED_ON_HOST):
         _git(booley_dir, "config", "worktree.useRelativePaths", "true")
     folder = _paired_checkout(booley_dir, tmp_path / "t3-gone", "t3-gone")
+    if case == "host-with-an-older-absolute-link":
+        _git(booley_dir, "config", "worktree.useRelativePaths", "true")
     if case == "beside-cut-short":
         (_paired_checkout(booley_dir, tmp_path / "t3-cut", "t3-cut") / ".git").unlink()
     if case == "locked":
@@ -426,6 +430,8 @@ def test_paired_checkout_whose_folder_is_gone_warns_until_pruned(tmp_path, monke
     found = _warnings(result, "project-data.worktree-prunable")
     if case not in _WARNED:
         assert found == []
+        skipped = _messages(result, "skip", "deleted Paired Checkouts")
+        assert len(skipped) == (case in _SKIPPED_ON_HOST)
         return
     [warning] = found
     assert str(folder) in warning.message and "booley-worktree/t3-gone" in warning.message
