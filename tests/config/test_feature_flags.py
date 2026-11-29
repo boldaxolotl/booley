@@ -97,3 +97,7 @@ def test_registered_flags_are_well_formed() -> None:
         assert flag.issue > 0, flag.name
     # Contract of #5982 (ADR 0095): #3605 tracks this flag. Delete with the flag.
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["coverage-waivers-v2"] == 3605
+    # Contract of #5972: #4387 tracks this flag. Delete with the flag.
+    assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}[
+        "coverage-test-metrics-removal"
+    ] == 4387

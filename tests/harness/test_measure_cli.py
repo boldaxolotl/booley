@@ -89,6 +89,54 @@ def test_validate_a_loadable_file_exits_zero_and_writes_nothing(
     assert _listing(tmp_path) == before
 
 
+# The four ways to name a test metric, in a coverage default and in a coverage table.
+_TEST_METRIC_FORMS = (
+    'tests_failed_max = 0\ntrack = ["tests_total"]\noff = ["tests_failed_max"]\n'
+    'notes = { tests_failed_max = "every test passes" }\n'
+)
+
+
+@pytest.mark.parametrize("flag_on", [False, True], ids=["flag-off", "flag-on"])
+def test_validate_lists_each_test_metric_of_a_coverage_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag_on: bool,
+) -> None:
+    write_metrics_project(
+        tmp_path,
+        "[defaults.sim]\ntests_failed_max = 0\n"
+        f"[defaults.coverage]\n{_TEST_METRIC_FORMS}[sim_core.coverage]\n{_TEST_METRIC_FORMS}"
+        '[sim_fifo.coverage]\nline_coverage_min = 90\n[sim_fifo.sim]\ntrack = ["tests_total"]\n',
+    )
+    if flag_on:  # not the feature_flags fixture: it would hide a missing registration
+        (tmp_path / ".booley" / "booley.toml").write_bytes(
+            b'[project]\n[features]\nenable = ["coverage-test-metrics-removal"]\n'
+        )
+    expected = [
+        f"[defaults.coverage] {key}: `[defaults.<flow>]` holds bounds only; "
+        "put it in a Target table"
+        for key in ("track", "off", "notes")
+    ]
+    if flag_on:
+        forms = [
+            ("defaults", "tests_failed_max", "tests_failed_max = 0"),
+            ("sim_core", "tests_failed_max", "tests_failed_max = 0"),
+            ("sim_core", "tests_total", 'track = ["tests_total"]'),
+            ("sim_core", "tests_failed_max", 'off = ["tests_failed_max"]'),
+            ("sim_core", "tests_failed_max", 'notes = { tests_failed_max = "every test passes" }'),
+        ]
+        expected += [
+            f"[{target}.coverage] {key}: a `coverage` table declares coverage metrics only\n"
+            f"  write instead: [{target}.sim]\n  write instead: {line}"
+            for target, key, line in forms
+        ]
+    expected.append(f"ERROR: metrics.toml has {8 if flag_on else 3} load errors")
+
+    assert _measure(monkeypatch, tmp_path, "--validate") == 2
+    assert capsys.readouterr().err == "\n".join(expected) + "\n"
+
+
 BOUND_IS_ABSOLUTE = "; a bound is an absolute number, not a percentage"
 
 

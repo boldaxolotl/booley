@@ -49,7 +49,7 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -71,6 +71,7 @@ from booley.config.agent import (
     required_agent_clis,
     visitor_mode_honoured,
 )
+from booley.config.feature_flags import directory_features, feature_enabled
 from booley.config.gateway import GATEWAY_AUTH, GatewayConfigError, gateway_forwarded_keys
 from booley.config.host_config import retired_project_policy_message
 from booley.core.booley_dir_pin import BooleyDirPinError, EntryPin
@@ -271,10 +272,34 @@ tests_failed_max = 0
 tests_failed_max = 0
 """
 
+# With `coverage-test-metrics-removal` on; replaces METRICS_TOML_SKELETON when the
+# flag is deleted.
+SIM_ONLY_METRICS_TOML_SKELETON = """\
+# metrics.toml - the Target Metrics that `booley measure` checks.
+#
+# Written by `booley init` with the default bounds only: they apply to a
+# `[<target>.sim]` table, and there is none yet, so nothing is measured.
+# `booley cheat --metrics` explains the file.
+
+[defaults.sim]
+tests_failed_max = 0
+"""
+
 
 # ---------------------------------------------------------------------------
 # Init step: Booley Directory (record key: booley_dir)
 # ---------------------------------------------------------------------------
+
+
+def _metrics_skeleton(booley_dir: Path) -> str:
+    """The ``metrics.toml`` init writes, chosen by the Feature Flags already in *booley_dir*."""
+    features: frozenset[str] = frozenset()
+    # Init also runs over a booley.toml that dispatch would refuse: no flag is on there.
+    with suppress(OSError, ValueError):
+        features = directory_features(booley_dir)
+    if feature_enabled("coverage-test-metrics-removal", features):
+        return SIM_ONLY_METRICS_TOML_SKELETON
+    return METRICS_TOML_SKELETON
 
 
 def _backfill_config_skeletons(
@@ -285,7 +310,7 @@ def _backfill_config_skeletons(
     skeletons = {
         "booley.toml": content,
         "tests.toml": TESTS_TOML_SKELETON,
-        "metrics.toml": METRICS_TOML_SKELETON,
+        "metrics.toml": _metrics_skeleton(booley_dir),
     }
     added = [
         name

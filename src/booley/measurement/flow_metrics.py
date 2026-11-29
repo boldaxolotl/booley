@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from booley.config.feature_flags import feature_enabled
 from booley.flows.fpga.backends.vivado.metrics import FPGA_METRIC_DECLARATIONS
 from booley.flows.fpga.backends.vivado.metrics import report_metric_values as _fpga_values
 from booley.flows.lint.flow import LINT_METRIC_DECLARATIONS
@@ -18,6 +19,7 @@ from booley.flows.metric_declarations import (
 from booley.flows.mutation.metrics import MUTATION_METRIC_DECLARATIONS, MUTATION_SETTINGS
 from booley.flows.sim.metrics import (
     COVERAGE_METRIC_DECLARATIONS,
+    COVERAGE_METRIC_NAMES,
     SIM_METRIC_DECLARATIONS,
     simulation_report_metric_values,
 )
@@ -66,6 +68,19 @@ def metric_declarations(flow: str) -> tuple[MetricDeclaration, ...]:
         raise LookupError(
             f"Flow {flow!r} declares no metrics; Flows that do: {', '.join(_DECLARATIONS_BY_FLOW)}"
         ) from None
+
+
+def table_metric_declarations(
+    flow: str, features: frozenset[str]
+) -> tuple[MetricDeclaration, ...]:
+    """The metrics a ``metrics.toml`` table of *flow* may name under *features*.
+
+    With ``coverage-test-metrics-removal`` on, a ``coverage`` table names coverage metrics only.
+    """
+    declared = metric_declarations(flow)
+    if flow != "coverage" or not feature_enabled("coverage-test-metrics-removal", features):
+        return declared
+    return tuple(item for item in declared if item.name in COVERAGE_METRIC_NAMES.values())
 
 
 def report_metric_values(
