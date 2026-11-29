@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from booley.core.boundary import as_float, as_int
 from booley.core.exit_codes import EXIT_CANCELLED, EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 
-_ROW_LIMIT = 24
 _ITEM_LIMIT = 5
 # Headline for a Simulation report an older Booley wrote; matches the Flow's refusal in wording only.
 _OLDER_SIMULATION_REPORT = "written by an older Booley; no longer supported"
@@ -80,13 +79,6 @@ def _targets(value: object) -> list[tuple[str, Mapping[str, object]]]:
     ]
 
 
-def _cap(rows: list[ResultLine]) -> tuple[ResultLine, ...]:
-    if len(rows) <= _ROW_LIMIT:
-        return tuple(rows)
-    kept = rows[: _ROW_LIMIT - 1]
-    return (*kept, _row("More", f"{len(rows) - len(kept)} facts in report"))
-
-
 def _functional(row: Mapping[str, object]) -> Mapping[str, object]:
     return _mapping(_mapping(row.get("observation_counts")).get("functional"))
 
@@ -149,32 +141,6 @@ def _legacy_simulation(detail: Mapping[str, object]) -> str:
     if total is None:
         return ""
     return f"{passed if passed is not None else 'unavailable'}/{total} Targets passed"
-
-
-_METRICS = {
-    "area_kge": "Area",
-    "area_um2": "Area µm²",
-    "cell_count": "Cells",
-    # Synth reports written by v0.4.0 and earlier name the field `cells`.
-    "cells": "Cells",
-    "wns_ns": "WNS",
-    "whs_ns": "Hold slack",
-    "estimated_fmax_mhz": "Estimated Fmax",
-    "fmax_mhz": "Fmax",
-    "reg2reg_fmax_mhz": "Register Fmax",
-    "latches": "Latches",
-    "unexpected_latches": "Unexpected latches",
-    "unexpected_comb_loops": "Unexpected combinational loops",
-    "lut_count": "LUTs",
-    "ff_count": "FFs",
-    "bram_count": "BRAMs",
-    "dsp_count": "DSPs",
-    "comb_loops": "Combinational loops",
-    "multi_driven": "Multiple drivers",
-    "critical_path_ps": "Critical path",
-    "warnings": "Warnings",
-    "has_critical": "Critical",
-}
 
 
 def _implementation(endpoint: str, detail: Mapping[str, object]) -> str:
@@ -366,148 +332,3 @@ def present_report(report: Mapping[str, object]) -> ReportPresentation:
         word, semantic = _success_result(report)
     flow_result = _row("Flow result", word + (f" · {headline}" if headline else ""), semantic)
     return ReportPresentation(flow_result, _row("Flow result", word, semantic))
-
-
-_FACT_LABELS = {
-    **_METRICS,
-    "wire_count": "Wires",
-    "period_ns": "Period",
-    "reg2reg_slack_ns": "Register slack",
-    "kind": "Kind",
-    "state": "State",
-    "before": "Before",
-    "after": "After",
-    "rationale": "Rationale",
-    "review_retarget_effect": "Review retarget effect",
-    "proposal_id": "Proposal ID",
-    "candidate_id": "Candidate ID",
-    "decision": "Decision",
-    "reason": "Reason",
-    "source": "Source",
-    "quote": "Quote",
-    "at": "At",
-    "target_selector": "Target selector",
-    "target_identity": "Target identity",
-    "campaign_path": "Coverage Record path",
-    "point_id": "Point",
-    "justification": "Justification",
-    "proof_reference": "Proof reference",
-    "proposal_count": "Proposal count",
-    "first_recorded_at": "First recorded at",
-    "last_recorded_at": "Last recorded at",
-    "anchor": "Anchor",
-    "directory": "Directory",
-    "root": "Policy root",
-    "file": "File",
-    "line": "Line",
-    "scope": "Scope",
-    "enabled": "enabled",
-    "target": "Target",
-    "metric": "Metric",
-    "threshold": "Threshold",
-    "observation": "Observation",
-    "recorded_at": "Recorded at",
-    "producer": "Producer",
-    "sequence": "Sequence",
-    "passed": "Result",
-    "criterion_met": "Criterion met",
-    "warnings": "warnings",
-    "evaluation": "Evaluation",
-    "simulation": "Simulation",
-    "collection": "Collection",
-    "status": "Status",
-    "test": "Test",
-    "name": "Name",
-    "cycle_count": "Cycles",
-    "grade": "Grade",
-    "total": "Total",
-    "detected": "Detected",
-    "not_detected": "Not detected",
-    "min_detected": "Minimum detected",
-    "log_path": "Log path",
-    "report_path": "Report path",
-    "path": "Path",
-    "result": "Result",
-}
-_CONTAINERS = {
-    "observations",
-    "detail",
-    "waiver",
-    "candidate",
-    "policy",
-    "decision",
-    "targets",
-    "records",
-    "metrics",
-    "conditions",
-    "scope",
-    "paths",
-    "test_runs",
-    "config",
-    "evidence_refs",
-    "per_clock",
-}
-
-
-def project_facts(data: Mapping[str, object]) -> tuple[ResultLine, ...]:
-    """Bound known readable evidence/approval fields; omit authority envelopes."""
-    rows: list[ResultLine] = []
-    _fact_rows(data, rows, depth=0)
-    return _cap(rows) or (_row("Facts", "Summary unavailable", "unknown"),)
-
-
-def _fact_rows(data: Mapping[str, object], rows: list[ResultLine], *, depth: int) -> None:
-    if depth > 3 or len(rows) >= _ROW_LIMIT:
-        return
-    extra = False
-    authority = {
-        "approval_root",
-        "payload_digest",
-        "session_key",
-        "transaction_id",
-        "peer_process",
-        "invocation_id",
-    }
-    for key, value in data.items():
-        if len(rows) >= _ROW_LIMIT:
-            break
-        if key in _FACT_LABELS and literal(value):
-            rows.append(
-                ResultLine(
-                    _FACT_LABELS[key],
-                    literal(value, limit=300 if key == "review_retarget_effect" else 180),
-                )
-            )
-        elif key in _CONTAINERS:
-            _container_facts(key, value, rows, depth=depth)
-        elif key not in authority and key not in _FACT_LABELS:
-            extra = True
-    if extra and len(rows) < _ROW_LIMIT:
-        rows.append(_row("Facts", "Extra data in report", "unknown"))
-
-
-def _container_facts(key: str, value: object, rows: list[ResultLine], *, depth: int) -> None:
-    if isinstance(value, Mapping):
-        if key in {"targets", "records", "per_clock"}:
-            for name, target in list(value.items())[:_ITEM_LIMIT]:
-                rows.append(_row("Clock" if key in {"per_clock"} else "Target", name))
-                _fact_rows(_mapping(target), rows, depth=depth + 1)
-        else:
-            _fact_rows(value, rows, depth=depth + 1)
-        return
-    for item in _sequence(value)[:_ITEM_LIMIT]:
-        if isinstance(item, Mapping):
-            _fact_rows(item, rows, depth=depth + 1)
-        elif literal(item):
-            rows.append(_row(_FACT_LABELS.get(key, key.capitalize()), item))
-
-
-def proposal_summary(facts: Mapping[str, object]) -> str:
-    """Single clipped row for a selectable proposal; full facts stay in detail."""
-    return " · ".join(
-        (
-            _value(facts.get("kind")),
-            f"{_value(facts.get('before'))} → {_value(facts.get('after'))}",
-            _value(facts.get("state")),
-        )
-    )[:160]
