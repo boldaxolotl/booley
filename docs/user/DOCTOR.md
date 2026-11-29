@@ -27,10 +27,15 @@ from each side:
 Run plain `booley doctor` for everyday checks. It checks configuration and
 prepares each Flow without running a simulation, lint, or synthesis.
 
-Run `booley doctor --deep` in the Sandbox when Doctor says deep validation is
-due (see [Deep checks](#deep-checks)). It runs real short simulations, lints,
-and syntheses and, when the Project uses the FPGA Flow, an FPGA implementation.
-It can take minutes or tens of minutes, and longer with an FPGA implementation.
+Run `booley doctor --deep` in the Sandbox, on the main checkout, when Doctor
+says deep validation is due (see [Deep checks](#deep-checks)). It runs real
+short simulations, lints, and syntheses and, when the Project uses the FPGA
+Flow, an FPGA implementation. It can take minutes or tens of minutes, and longer
+with an FPGA implementation.
+
+Only a run in the Project's main checkout (your Project folder) updates the
+saved health records. A run in a linked worktree, such as a T3 Code thread's,
+prints its findings but doesn't update them.
 
 | Option | Effect |
 |---|---|
@@ -96,7 +101,7 @@ change to the Project's configuration or the Booley version.
 
 It never blocks work. New problems show up in the output of
 `booley session up` and at the top of the next Flow result the agent
-receives. The full output of the last run is in
+receives. The full output of the last saved run is in
 `.booley/runtime/doctor/last.log`.
 
 ## Deep checks
@@ -119,16 +124,16 @@ receives. The full output of the last run is in
 
 Plain Doctor and `booley session up` each print one line about deep checks:
 
-- **current**: the last deep run qualified, on this Booley version and this
-  Sandbox Image. It doesn't expire with time, and editing configuration, RTL,
-  or tests doesn't change it; plain Doctor and your Flow runs cover those.
-- **due**: the last deep run didn't qualify, or Booley was updated or the
-  Sandbox Image replaced since. The line says why.
+- **current**: the last recorded deep run qualified, on this Booley version and
+  this Sandbox Image. It doesn't expire with time, and editing configuration,
+  RTL, or tests doesn't change it; plain Doctor and your Flow runs cover those.
+- **due**: the last recorded deep run didn't qualify, or Booley was updated or
+  the Sandbox Image replaced since. The line says why.
 
-A deep run qualifies when it runs in the Sandbox without `--skip-agent-checks`,
-every check that applies actually ran, and it reports no failures and no
-warnings except `upgrade.review-pending`. A waived warning doesn't count as a
-check that ran.
+A deep run qualifies when it runs in the Sandbox, in the Project's main
+checkout, without `--skip-agent-checks`, every check that applies actually ran,
+and it reports no failures and no warnings except `upgrade.review-pending`. A
+waived warning doesn't count as a check that ran.
 
 Doctor never starts deep checks on its own, and a due status doesn't count as a
 warning.
