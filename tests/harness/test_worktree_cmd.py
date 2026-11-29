@@ -554,7 +554,7 @@ def test_prepare_deletes_only_merged_paired_branches_whose_worktree_is_gone(
     kept = {"main", "keep/merged", "booley-worktree/t3-live", "booley-worktree/t3-next"}
     assert _branches(source) == kept | ({"booley-worktree/t3-gone"} if own_commit else set())
     reporter = doctor._Reporter.create()
-    doctor._check_kept_worktree_branches(versioned_project, reporter)
+    doctor._check_paired_checkout_leftovers(versioned_project, reporter)
     warned = [finding for finding in reporter.findings or () if finding.severity == "warn"]
     assert [finding.subject for finding in warned] == (
         ["booley-worktree/t3-gone"] if own_commit else []
