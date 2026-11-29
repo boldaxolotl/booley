@@ -195,26 +195,40 @@ _SIM_CARD = "```text\nflow: sim\ntarget: lite\npassed: False\n```\n--- report --
 _SIM_REPORT = {"flow": "sim", "target": "lite", "passed": False, "report_text": "RESULT: FAIL"}
 
 
+_SIM_FOUND = {"reports": [_SIM_REPORT], "passed": False}
+
+
 @pytest.mark.parametrize(
-    ("seeded", "arguments", "card"),
+    ("seeded", "arguments", "card", "structured"),
     [
-        pytest.param(True, {"endpoint": "sim"}, _SIM_CARD, id="endpoint"),
-        pytest.param(True, {"endpoint": "   "}, _SIM_CARD, id="blank-endpoint-is-latest"),
+        pytest.param(True, {"endpoint": "sim"}, _SIM_CARD, _SIM_FOUND, id="endpoint"),
+        pytest.param(True, {"endpoint": "   "}, _SIM_CARD, _SIM_FOUND, id="blank-is-latest"),
+        pytest.param(
+            True,
+            {"endpoint": "lint"},
+            "```text\nflow: lint\n```",
+            {"reports": [{"flow": "lint"}]},
+            id="report-without-text",
+        ),
         pytest.param(
             True,
             {"endpoint": "fpga"},
             "No completed run report found for endpoint 'fpga'. Reports on disk: lint, sim.",
+            None,
             id="other-endpoint",
         ),
         pytest.param(
             False,
             {},
             "No completed run report found. No endpoint reports have been written in this run yet.",
+            None,
             id="no-reports",
         ),
     ],
 )
-def test_report_tool_fetches_the_latest_report(monkeypatch, tmp_path, seeded, arguments, card):
+def test_report_tool_fetches_the_latest_report(
+    monkeypatch, tmp_path, seeded, arguments, card, structured
+):
     app = mcp_runner_fake.application(monkeypatch, tmp_path)
     if seeded:
         lint = _seed_report(tmp_path / "runtime", "lint", {"flow": "lint"})
@@ -224,10 +238,7 @@ def test_report_tool_fetches_the_latest_report(monkeypatch, tmp_path, seeded, ar
     payload = mcp_runner_fake.call(app, "booley_report", arguments)
 
     assert payload.content[0].text == card
-    found = card == _SIM_CARD
-    assert payload.structured_content == (
-        {"reports": [_SIM_REPORT], "passed": False} if found else None
-    )
+    assert payload.structured_content == structured
 
 
 def test_report_tool_is_hidden_outside_the_allowlist(monkeypatch):
@@ -460,7 +471,7 @@ def test_minimum_target_projection_bounds_every_nested_shape():
         "recipe": {},
         "cache": {},
         "metrics": {**metrics, "ignored": [], "per_clock": {"clk": {"wns_ns": 0.1}}},
-        "conditions": {"diagnostic": "x" * (70 * 1_024)},  # over budget after compaction
+        "provenance": {"log": "x" * (70 * 1_024)},  # over budget after compaction
         "artifacts": {"report": {"path": long_value, "size": 10}, "scalar": "artifact.json"},
         "comparison": {
             "requested_ref": "main",
@@ -483,7 +494,7 @@ def test_minimum_target_projection_bounds_every_nested_shape():
     assert "nested" not in minimum["identity"]
     assert len(minimum["metrics"]) == 64
     assert minimum["status"] == {}
-    assert minimum["conditions"] == {"diagnostic": "x" * 1_000}
+    assert "provenance" not in minimum and "conditions" not in minimum
     assert minimum["artifacts"]["scalar"] == "artifact.json"
     comparison = minimum["comparison"]
     assert len(comparison["basis_errors"]) == 10
