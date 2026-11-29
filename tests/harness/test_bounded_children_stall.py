@@ -66,7 +66,7 @@ def test_stalled_harness_git_child_fails_with_elapsed_time_and_partial_output(
 
     try:
         with pytest.raises(pytest.fail.Exception) as raised:
-            # No Booley boundary reaches it: #3415 pins this test module's own Git helper.
+            # No Booley boundary reaches it: #3415 pins `test_git_hooks`' own Git helper.
             test_git_hooks._run_git(tmp_path, "-c", alias, "hang")
     finally:
         stop_file.touch()

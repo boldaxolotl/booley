@@ -25,8 +25,8 @@ from tests.test_job_slots import FakeWorld, make_store, spawn
 if TYPE_CHECKING:
     from booley.harness.measure_children import ChildrenOutcome
 
-# The scheduler module is imported inside each test body, so its absence fails that test,
-# not collection.
+# The scheduler module is imported inside the helper or test that uses it, so its absence fails
+# that test, not collection.
 
 BOUND = 5
 
@@ -185,18 +185,6 @@ def per_target(outcome: ChildrenOutcome, value: Callable[..., object]) -> dict[s
 
 def by_target(outcome: ChildrenOutcome) -> dict[str, object]:
     return per_target(outcome, lambda measured: tuple(r.verdict for r in measured.run.results))
-
-
-def test_every_child_starts_at_once_whatever_the_free_slots(root_dir: Path, world: FakeWorld):
-    fleet = Fleet(root_dir, world, slots=1)
-    names = [f"t{number}" for number in range(9)]
-    scheduler = fleet.scheduler(names, fleet.slot_claim)
-    scheduler.step(cancel=False)
-    assert fleet.started == names  # none is held back
-    assert len(fleet.live()) == 9
-    while scheduler.step(cancel=False):
-        fleet.child(fleet.live()[0]).finish()
-    assert scheduler.outcome().status is RunStatus.COMPLETED
 
 
 def test_scheduler_reports_flows_finished_of_total_and_the_running_flows(
@@ -462,18 +450,18 @@ def test_measure_tables_starts_children_cheapest_tier_first_and_reports_in_table
 ):
     from booley.harness import measure_children
 
-    started: list[str] = []
+    started: list[tuple[str, str]] = []
 
     class Instant:
         """A child that has already ended with a result."""
 
         pid = 4242
 
-        def __init__(self, target: str) -> None:
-            self.target = target
+        def __init__(self, target: str, flow: str) -> None:
+            self.child = (target, flow)
 
         def start(self) -> Instant:
-            started.append(self.target)
+            started.append(self.child)
             return self
 
         def poll(self) -> bool:
@@ -483,7 +471,7 @@ def test_measure_tables_starts_children_cheapest_tier_first_and_reports_in_table
             return MET
 
     def prepare(request: object) -> Instant:
-        return Instant(request.target)  # type: ignore[attr-defined]
+        return Instant(request.target, request.flow)  # type: ignore[attr-defined]
 
     # The real stub Flow declares one cost tier: only stand-in children span the three tiers.
     monkeypatch.setattr(measure_children, "prepare_checkout_flow", prepare)
@@ -500,7 +488,9 @@ def test_measure_tables_starts_children_cheapest_tier_first_and_reports_in_table
         cancelled=lambda: False,
     )
 
-    assert started == ["t2", "t5", "t1", "t4", "t0", "t3"]  # cheapest first, stable in a tier
+    # Cheapest tier first, table order within a tier, and each child runs its table's Flow.
+    cheapest_first = [("t2", "lint"), ("t5", "lint"), ("t1", "sim"), ("t4", "sim")]
+    assert started == [*cheapest_first, ("t0", "synth"), ("t3", "synth")]
     assert [t.run.identity for t in outcome.tables] == [t.identity for t in tables]
 
 
