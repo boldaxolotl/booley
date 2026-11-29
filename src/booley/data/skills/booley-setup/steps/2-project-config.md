@@ -263,8 +263,7 @@ Authoring rules:
   the sim Target passes `--timing`. Give every verilator sim Target
   `flow_options: {tool: verilator, verilator_options: [--timing, --main, --exe]}`
   (`--main`/`--exe` generate and build the C++ main wrapper — there is no
-  Booley-injected default). Icarus needs none of this. An HDL-testbench Target
-  also gets the x-init options below.
+  Booley-injected default). Icarus needs none of this.
 - **Reset and X checking (Verilator, HDL testbench).** To every Verilator sim
   Target with an HDL testbench that you write or adapt, add
   `--x-assign, unique, --x-initial, unique` to `verilator_options`, and the

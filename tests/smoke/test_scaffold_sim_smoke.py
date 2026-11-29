@@ -153,7 +153,15 @@ def test_real_scaffold_xinit_test_runs(tmp_path, monkeypatch, scaffold_native_bi
         SimRequest(
             target="sim_wave_counter",
             work_dir=tmp_path,
-            test=("reset", "count", "reset+xinit@x4", "count+xinit@x4"),
+            test=(
+                "reset",
+                "count",
+                *(
+                    f"{name}+xinit@{seed}"
+                    for name in ("reset", "count")
+                    for seed in (11, 22, 33, 44)
+                ),
+            ),
             timeout_ms=2 * hang_guard_s() * 1000,
             report_dir=reports,
         )

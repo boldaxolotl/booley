@@ -107,7 +107,7 @@ They run in parallel while their memory reservations fit the Memory Budget
 
 ## Reset and X checking
 
-A reset and X check finds state that the design reads before it writes it,
+A reset and X check can find state that the design reads before it writes it,
 typically a flop missing from the reset. A normal Verilator run starts every
 variable at zero, so the bug stays hidden when zero is also the reset value. A
 run with the `xinit` [Test Variant](TESTS.md#test-variants-variants) starts
@@ -116,7 +116,8 @@ unreset state at random values instead.
 It works on Verilator Targets with an HDL testbench. On such a Target, a new
 scaffold gives each Test an `xinit` Variant, and Project Setup gives one to the
 reset and smoke Tests (or to the first Test, when it can't identify either).
-Both also set the two build options below.
+Both also add `--x-assign unique` and `--x-initial unique` to the Target's
+Verilator options.
 
 1. Ask the agent, for example:
 
@@ -131,19 +132,7 @@ Inside the Sandbox:
 booley flow sim --target sim_soc --test reset+xinit@x8   # 8 random seeds
 ```
 
-Plain `reset` runs the Test's default Variant, which in a new setup adds no
-argument.
-
-To check another Test, ask the agent to add `xinit` to it. The Target's
-Verilator options hold `--x-assign unique` and `--x-initial unique`, and
-`tests.toml` holds the Variant:
-
-```toml
-[sim_soc.variants.reset]
-default = "plain"
-plain = []
-xinit = ["+verilator+rand+reset+2"]
-```
+To check another Test, ask the agent to add `xinit` to it.
 
 Limits:
 
@@ -163,7 +152,9 @@ A Project may also add an all-ones Variant, which passes
 `+verilator+rand+reset+1`. The Verilator guide reports that all-ones
 initialization finds the most problems.
 
-The Sandbox Image's Verilator 5.054 defaults to `--x-assign fast`,
+The Sandbox Image's
+[Verilator 5.054](SUPPORTED-EDA-TOOLS.md#versions-in-the-sandbox-image)
+defaults to `--x-assign fast`,
 `--x-initial unique` and `+verilator+rand+reset+0` (all zeros).
 
 ## Cocotb Targets (Python testbenches)
