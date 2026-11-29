@@ -21,8 +21,8 @@ from tests import mcp_runner_fake
 from tests.booley_checkouts_support import enter_worktree
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import findings, run_doctor
-from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 from tests.mcp_tools.reviewer_support import install_agent
+from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 from tests.sandbox_venue_fake import place
 
 
