@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.config.agent import set_agent_settings
 from booley.harness import booley as cli
 from booley.harness.setup import readiness
 from booley.mcp import server
@@ -108,12 +109,16 @@ def test_readiness_refuses_invalid_capability_settings(project, table, message, 
 
 @pytest.mark.parametrize("entry", ["booley", "booley-mcp"])
 def test_entry_points_render_a_configuration_error_without_traceback(
-    project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, entry: str
+    project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, request, entry: str
 ) -> None:
     root = project(RETIRED)
+    request.addfinalizer(lambda: set_agent_settings(None))  # booley-mcp installs the Project's
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # no proxy restoration into os.environ
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
+    # Preset what the entry points would otherwise leave set for later tests.
+    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("PYTHONUTF8", "1")
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)  # main() quiets a Ctrl-C's traceback
     if entry == "booley":
         monkeypatch.setattr(sys, "argv", ["booley", "-C", str(root), "specialist"])
