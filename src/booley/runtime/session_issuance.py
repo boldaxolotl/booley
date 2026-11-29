@@ -79,7 +79,7 @@ from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy
-from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV
+from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
 
 _IS_WINDOWS = os.name == "nt"
 STAMP_VERSION = 5
@@ -1501,6 +1501,10 @@ def _validate_environment(
     if cli_record:  # T3 Code's state volume is issued; checked before the key set, as above
         _validate_t3_base_dir(container, project)
         allowed_container.add(T3_BASE_DIR_ENV)
+    if "TZ" in container:
+        if not is_iana_zone(container["TZ"]):
+            raise RuntimeSpecError("devcontainer.json TZ is not an IANA zone name")
+        allowed_container.add("TZ")
     if set(container) != allowed_container:
         raise RuntimeSpecError(
             "devcontainer.json contains unsupported container environment: "

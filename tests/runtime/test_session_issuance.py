@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import threading
+import zoneinfo
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -636,6 +637,22 @@ def test_validate_rejects_spec_in_other_egress_mode(
     _set_host_egress(host_mode)
     with pytest.raises(runtime_spec.EgressDriftError, match=f"egress = '{host_mode}'"):
         runtime_spec.validate(project, spec, path)
+
+
+@pytest.mark.skipif(
+    "Asia/Tbilisi" not in zoneinfo.available_timezones(),
+    reason="needs the IANA zone database (Windows has none without tzdata)",
+)
+def test_iana_local_timezone_spec_issues_and_validates(
+    tmp_path, monkeypatch, trusted_validator
+) -> None:
+    del trusted_validator
+    project = _egress_project(tmp_path, monkeypatch)
+    prepared, path, _stamp = issue_built(
+        project, plain_builder(project, local_timezone="Asia/Tbilisi")
+    )
+    assert prepared.spec["containerEnv"]["TZ"] == "Asia/Tbilisi"
+    runtime_spec.validate(project, prepared.spec, path)
 
 
 def test_unproxied_policy_issues_and_validates_unproxied_spec(
@@ -1706,6 +1723,7 @@ def test_run_args_validate_with_and_without_swap_limit():
             lambda spec: spec["containerEnv"].__setitem__("BOOLEY_T3_BASE_DIR", "/work/t3"),
             "unsupported container environment",
         ),
+        (lambda spec: spec["containerEnv"].__setitem__("TZ", "+04:00"), "IANA zone name"),
     ],
 )
 def test_dangerous_full_spec_drift_is_rejected_before_issuance(

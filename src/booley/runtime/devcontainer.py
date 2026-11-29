@@ -49,7 +49,7 @@ from booley.runtime.incontainer_git_identity import (
     load_git_identity,
 )
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
-from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV
+from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
 
 # --- Supported agent apps (mirrors the init wizard's app selection) ---
 APP_CLAUDE = "claude"
@@ -862,10 +862,22 @@ def _git_environment(project_source: str | None, fixed: dict[str, str] | None) -
 
 
 def _build_container_env(
-    base: dict[str, str], egress: str, seeds: Sequence[_Seed], project_id: str
+    fixed: dict[str, str] | None,
+    identity: dict[str, str],
+    egress: str,
+    seeds: Sequence[_Seed],
+    project_id: str,
+    local_timezone: str,
 ) -> dict[str, str]:
     """The ``containerEnv`` block, which bare ``docker exec`` calls see too."""
-    environment = {**base, COMPILER_CACHE_ROOT_ENV: ISSUED_COMPILER_CACHE_ROOT}
+    environment = {
+        **(fixed or {}),
+        **identity,
+        COMPILER_CACHE_ROOT_ENV: ISSUED_COMPILER_CACHE_ROOT,
+    }
+    if is_iana_zone(local_timezone):
+        # Overrides the image's TZ=UTC; an offset keeps UTC (see is_iana_zone).
+        environment["TZ"] = local_timezone
     if egress == "unproxied":
         environment["BOOLEY_EGRESS"] = "unproxied"
     if _runs_t3_code(seeds):
@@ -952,7 +964,9 @@ def build_devcontainer_spec(
             caller owns creating the dir before the container is created.
         local_timezone: host IANA timezone name (or fixed ``+HH:MM`` fallback)
             passed into the runtime so human-visible timestamps use the user's
-            local time rather than the container image's UTC default.
+            local time rather than the container image's UTC default. An IANA
+            name also becomes ``containerEnv`` ``TZ``; an offset leaves the
+            image's ``UTC``.
         egress: host ``[sandbox] egress`` mode. ``"proxy"`` (the default)
             joins :data:`EGRESS_NETWORK` with the proxy environment and leaves
             the spec byte-identical to before the setting existed;
@@ -1020,7 +1034,7 @@ def build_devcontainer_spec(
         "updateRemoteUserUID": False,
     }
     spec["containerEnv"] = _build_container_env(
-        {**(fixed_container_env or {}), **identity_env}, egress, seeds, project_id
+        fixed_container_env, identity_env, egress, seeds, project_id, local_timezone
     )
 
     config_command, creds_commands = _seed_commands(seeds)
