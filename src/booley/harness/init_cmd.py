@@ -132,7 +132,6 @@ from booley.harness.setup.docker_image import (
     _iter_fingerprint_files,
     _read_version,
     _step_docker_image,
-    _try_pull_image,
     source_fingerprint_mismatch,
 )
 from booley.harness.setup.git_hooks import (
