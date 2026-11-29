@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -15,7 +16,7 @@ from tests.windows_job_fake import JOB, FakeLeader, WindowsJobFake
 
 from booley.runtime import process_group
 
-_SIGTERM, _SIGKILL, _GROUP = 15, 9, 417
+_SIGTERM, _SIGKILL, _GROUP, _EMPTY = 15, 9, 417, 418
 
 
 @pytest.fixture
@@ -25,9 +26,13 @@ def killpg_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
     monkeypatch.setattr(process_group.signal, "SIGTERM", _SIGTERM, raising=False)
     monkeypatch.setattr(process_group.signal, "SIGKILL", _SIGKILL, raising=False)
     monkeypatch.setattr(process_group.sys, "platform", "linux")
-    monkeypatch.setattr(
-        process_group.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)), raising=False
-    )
+
+    def killpg(pgid: int, sig: int) -> None:
+        calls.append((pgid, sig))
+        if (pgid, sig) == (_EMPTY, 0):
+            raise ProcessLookupError
+
+    monkeypatch.setattr(process_group.os, "killpg", killpg, raising=False)
     return calls
 
 
@@ -295,6 +300,43 @@ async def test_adopted_group_termination_escalates_by_group_identity(
     )
 
     assert killpg_calls == [(_GROUP, _SIGTERM), (_GROUP, 0), (_GROUP, 0), (_GROUP, _SIGKILL)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
+@pytest.mark.parametrize("member", [False, True], ids=["leader-only", "live-member"])
+def test_an_exited_posix_leader_runs_on_only_through_a_live_member(member: bool) -> None:
+    sleeper = [sys.executable, "-c", f"import time; time.sleep({hang_guard_s()})"]
+    start = f"import subprocess as s; s.Popen({sleeper!r}, stdout=s.DEVNULL)"
+    command = [sys.executable, "-c", start if member else "pass"]
+    process = subprocess.Popen(command, **process_group.owned_group_kwargs())
+    group = process_group.own_process_group(process)
+    try:
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)  # exited, still a zombie
+        assert process_group.owned_tree_running(process) is member
+    finally:
+        process_group.terminate_process_group(process, group, grace_seconds=0)
+
+
+def test_an_emptied_posix_tree_is_never_probed_again(killpg_calls: list[tuple[int, int]]) -> None:
+    process = FakeLeader(_EMPTY, returncode=0)
+    assert not process_group.owned_tree_running(process)
+    assert not process_group.owned_tree_running(process)
+    assert killpg_calls == [(_EMPTY, 0)]
+
+
+@pytest.mark.parametrize(
+    ("options", "running"),
+    [({"fail": "create"}, False), ({}, False), ({"members": [502]}, True)],
+    ids=["no-job", "job-emptied", "member-running"],
+)
+def test_an_exited_windows_leader_runs_on_only_through_its_job(
+    monkeypatch: pytest.MonkeyPatch, options: dict[str, object], running: bool
+) -> None:
+    WindowsJobFake.install(monkeypatch, **options)
+    process = FakeLeader(501, returncode=0)
+    process_group.own_process_group(process)
+    assert process_group.owned_tree_running(process) is running
+    process_group.release_process_group(process)
 
 
 class _TaskkillProcess:

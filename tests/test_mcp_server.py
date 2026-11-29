@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -20,6 +21,7 @@ from booley.mcp import catalog, endpoint_process, job_results, report_encoding, 
 from booley.mcp.application import McpRequestContext
 from booley.mcp.report_encoding import ReportEncoder
 from booley.runtime.booley_dir import reset_cache
+from booley.runtime.pid import is_pid_alive
 from tests.target_test_support import write_sim_preview_project
 from tests.time_budget import hang_guard_s, scaled
 
@@ -206,6 +208,32 @@ def _child(cmd, **kwargs):
     return server._run_subprocess(cmd, **kwargs)
 
 
+def _orphaning_child(tmp_path: Path) -> list[str]:
+    """A child that exits once a descendant on its output has published its PID."""
+    published = str(tmp_path / "pid")
+    descendant = "import os, pathlib, time; "
+    descendant += f"pathlib.Path({published!r}).write_text(str(os.getpid())); "
+    descendant += f"time.sleep({hang_guard_s()})"
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {descendant!r}])\n"
+        f"published = pathlib.Path({published!r})\n"
+        "while not (published.exists() and published.stat().st_size): time.sleep(0.01)"
+    )
+    return [sys.executable, "-c", script]
+
+
+async def _assert_descendant_dies(tmp_path: Path) -> None:
+    pid = int((tmp_path / "pid").read_text(encoding="utf-8"))
+    deadline = time.monotonic() + scaled(10)  # well inside the descendant's own lifetime
+    while is_pid_alive(pid) and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    if survived := is_pid_alive(pid):
+        os.kill(pid, signal.SIGKILL)
+    await asyncio.sleep(0.05)  # lets the loop close the pipes before it ends
+    assert not survived, f"descendant {pid} survived"
+
+
 class TestRunSubprocess:
     def test_successful_run(self):
         # Real subprocess via asyncio — `python -c` is portable on Win/Linux.
@@ -266,6 +294,42 @@ class TestRunSubprocess:
         assert not survived.exists(), (
             "grandchild survived cancellation — process group was not killed"
         )
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
+    def test_a_failing_watchdog_kills_a_descendant_that_outlived_the_child(self, tmp_path):
+        children: list[int] = []
+
+        def is_queued() -> bool:
+            try:
+                os.kill(children[0], 0)
+            except ProcessLookupError:  # reaped: only the descendant is left
+                raise RuntimeError("watchdog boom") from None
+            return True
+
+        async def drive():
+            try:  # the server's wrapper does not forward the watchdog tick
+                await endpoint_process._run_subprocess(
+                    _orphaning_child(tmp_path),
+                    on_spawn=children.append,
+                    is_queued=is_queued,
+                    watchdog_tick=0.05,
+                )
+            finally:
+                await _assert_descendant_dies(tmp_path)
+
+        with pytest.raises(RuntimeError, match="watchdog boom"):
+            asyncio.run(drive())
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
+    def test_queue_credit_times_out_a_child_that_left_its_output_held(self, tmp_path):
+        async def drive():
+            result = await endpoint_process._run_subprocess(
+                _orphaning_child(tmp_path), timeout=2, is_queued=lambda: False, watchdog_tick=0.05
+            )
+            assert result[3], "the run waited for the descendant instead of timing out"
+            await _assert_descendant_dies(tmp_path)
+
+        asyncio.run(drive())
 
     def test_stdout_tail_cap(self):
         """Output larger than cap is truncated to the tail."""

@@ -26,6 +26,7 @@ from booley.bwave.waveform_store import (
     waveform_cache_dir,
 )
 from booley.runtime.filesystem_utils import make_directories
+from booley.runtime.process_group import owned_tree_running
 from booley.runtime.timefmt import utc_now_rfc3339
 
 TRACE_STATUS_SCHEMA_VERSION = 1
@@ -545,7 +546,7 @@ class TraceSession:
         last_size = -1
         stall_start: float | None = None
         stall_count = 0
-        while sim_proc.poll() is None and bwave_proc.poll() is None:
+        while owned_tree_running(sim_proc) and bwave_proc.poll() is None:
             if self._monitor_stop.wait(poll_interval):
                 return
             size = bwave_proc.progress_size()
@@ -571,7 +572,7 @@ class TraceSession:
                     return
                 break
             stall_start = None
-        if spare_simulator and sim_proc.poll() is None:
+        if spare_simulator and owned_tree_running(sim_proc):
             bwave_proc.discard_input()
 
     def _log_stall_window(
@@ -605,13 +606,13 @@ class TraceSession:
         from booley.runtime.platform_paths import kill_process_tree
 
         log = logging.getLogger(__name__)
-        if sim_proc.poll() is not None:
+        if not owned_tree_running(sim_proc):
             return
         stall_message = (
             f"bwave trace pipeline stalled (no growth for {stalled_for:.0f}s at {sz} bytes)"
         )
         self.write_incident(stall_message, sim_proc=sim_proc, bwave_proc=bwave_proc)
-        if sim_proc.poll() is not None:
+        if not owned_tree_running(sim_proc):
             return
         self._stall_killed = True
         self._stall_message = stall_message

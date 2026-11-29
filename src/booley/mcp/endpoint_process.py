@@ -134,7 +134,7 @@ async def _read_tail(
 
 
 async def _wait_with_queue_credit(
-    proc: asyncio.subprocess.Process,
+    proc: asyncio.subprocess.Process | _RunningProcess,
     timeout: float,
     is_queued: Callable[[], bool],
     on_first_active: Callable[[], None] | None,
@@ -228,6 +228,14 @@ class _RunningProcess:
     stdout: asyncio.Task[bytes]
     stderr: asyncio.Task[bytes]
 
+    async def wait(self) -> None:
+        """Wait for the child to exit and for its output to end.
+
+        ``Process.wait`` called after the exit returns while a descendant holds the pipes.
+        """
+        await self.process.wait()
+        await asyncio.wait({self.stdout, self.stderr})
+
 
 async def _run_subprocess(
     cmd: list[str],
@@ -312,7 +320,7 @@ async def _supervise_output(
     try:
         try:
             await _await_supervised_process(
-                child.process,
+                child,
                 timeout,
                 is_queued=is_queued,
                 on_first_active=on_first_active,
@@ -348,7 +356,8 @@ async def _supervise_output(
 
 def _force_unfinished_process(child: _RunningProcess) -> None:
     """Signal-only fallback when awaiting cleanup is unsafe during unwinding."""
-    if child.process.returncode is None:
+    # asyncio sets returncode at the leader's exit; a descendant may still hold the pipes.
+    if child.process.returncode is None or not (child.stdout.done() and child.stderr.done()):
         _signal_kill_process_group(child.process, child.group)
         for task in (child.stdout, child.stderr):
             if not task.done():
@@ -356,7 +365,7 @@ def _force_unfinished_process(child: _RunningProcess) -> None:
 
 
 async def _await_supervised_process(
-    proc: asyncio.subprocess.Process,
+    proc: _RunningProcess,
     timeout: int,
     *,
     is_queued: Callable[[], bool] | None,
