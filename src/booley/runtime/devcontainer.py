@@ -38,7 +38,7 @@ from booley.core.sandbox_layout import (
     T3_BASE_DIR_ENV,
     t3_project_base_dir,
 )
-from booley.runtime import auth_token, bundled_extensions
+from booley.runtime import auth_token
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.guarded_write import replace_regular_file
 from booley.runtime.incontainer_git_identity import (
@@ -100,68 +100,6 @@ BOOLEY_DIR_BASENAME = ".booley"
 # mount path), so for non-co-located projects ``booley init`` bakes the resolved
 # absolute host path instead of relying on env-var indirection here.
 DEFAULT_BOOLEY_DIR_SOURCE = "${localWorkspaceFolder}/.booley"
-
-# Verilog/SystemVerilog syntax highlighting: without an HDL grammar the
-# attached window renders every .v/.sv file as plain text. mshr-h's extension
-# ships the TextMate grammar (plus ctags-based navigation) and keeps linting
-# OFF by default, so it adds highlighting without competing with Booley's own
-# lint flow. Installed for every app — reading RTL isn't tied to which agent
-# is attached. It is the pinned VSIX bundled in the Sandbox
-# Image and installed by path: an egress-locked Sandbox cannot reach a gallery,
-# and VS Code pins a VSIX install so auto-update leaves it there.
-# ``Dockerfile.base`` carries the same version (tests enforce the lockstep).
-# The extension's ``package.json`` at ``_HDL_VERSION`` also claims the
-# ``.sdc``/``.xdc`` suffixes (recheck on a bump), so nothing else is required.
-_HDL_VERSION = "1.29.1"
-HDL_VSIX = f"/usr/local/libexec/booley/veriloghdl-{_HDL_VERSION}.vsix"
-
-# Microsoft's Live Preview hosts static HTML and renders it in an embedded
-# VS Code tab. Installed for every app so human-facing reports (including the
-# review HTML under the separately mounted Booley Directory) are viewable
-# without a browser in the sandbox. Bundled in the Sandbox Image and installed
-# by path, like the HDL extension above.
-_LIVE_PREVIEW_VERSION = "0.4.20"
-LIVE_PREVIEW_VSIX = f"/usr/local/libexec/booley/live-server-{_LIVE_PREVIEW_VERSION}.vsix"
-
-# The bundled extensions, as Doctor checks them in the attached window: built
-# from the same pins the spec installs.
-BUNDLED_EXTENSIONS = (
-    bundled_extensions.BundledExtension(
-        "Verilog-HDL", "mshr-h.veriloghdl", _HDL_VERSION, HDL_VSIX
-    ),
-    bundled_extensions.BundledExtension(
-        "Live Preview",
-        "ms-vscode.live-server",
-        _LIVE_PREVIEW_VERSION,
-        LIVE_PREVIEW_VSIX,
-        requirement="Live Preview needs VS Code 1.109 or newer",
-    ),
-)
-
-# Live Preview exposes its in-container HTTP/WebSocket servers through VS
-# Code's remote-port tunnel. VS Code's long-lived local process can retain a
-# dead tunnel after its original container exits, then hand that tunnel to a
-# later container asking for the same default 3000/3001 pair (F-14). Seed a
-# safe high port, disable restoration, and replace the seed with a fresh pair
-# from ``postAttachCommand`` before the extension activates.
-_LIVE_PREVIEW_SEED_PORT = 61000
-_LIVE_PREVIEW_SETTINGS = {
-    "remote.restoreForwardedPorts": False,
-    "livePreview.portNumber": _LIVE_PREVIEW_SEED_PORT,
-}
-
-# The Sandbox installs the framework and its Python dependencies system-wide;
-# a workspace ``.venv`` belongs to the host and is neither needed nor reliably
-# usable in the container.  VS Code's Python Environments extension otherwise
-# discovers it asynchronously and sends ``source .venv/bin/activate`` to every
-# new terminal.  Besides arriving several seconds after the prompt, that input
-# can land while an interactive CLI/TUI owns the terminal.  Set both the current
-# machine-scoped control and its legacy predecessor: the former takes
-# precedence in recent releases, while the latter covers older Python installs.
-_PYTHON_TERMINAL_SETTINGS = {
-    "python-envs.terminal.autoActivationType": "off",
-    "python.terminal.activateEnvironment": False,
-}
 
 # Where each app reads its auth token inside the container (agent user's home).
 _APP_AUTH_TARGET = {
@@ -260,16 +198,6 @@ def mcp_post_start_command() -> str:
     ``BOOLEY_AGENT_CLIS``.
     """
     return "python -m booley.harness.incontainer_register"
-
-
-def live_preview_port_command() -> str:
-    """Shell command that assigns Live Preview fresh remote ports on attach."""
-    return "python -m booley.runtime.incontainer_live_preview"
-
-
-def post_attach_command() -> str:
-    """Run container UI compatibility setup before attached extensions activate."""
-    return live_preview_port_command()
 
 
 def _auth_target_for_app(app: str) -> str | None:
@@ -453,8 +381,9 @@ def sandbox_visible_expectation(spec: dict) -> dict:
 
 
 def sandbox_visible(spec: dict) -> dict:
-    """The host-independent content of *spec*: VS Code customizations, attach hook, volumes.
+    """The host-independent content of *spec*: editor keys and state volumes.
 
+    Only a previous release issued the editor keys (VS Code customizations, attach hook).
     State-volume names carry the host Project ID, so only their container targets count.
     """
     return {
@@ -1053,24 +982,6 @@ def build_devcontainer_spec(
     )
     if post_start:
         spec["postStartCommand"] = post_start
-
-    # The bundled extensions ride along for every app, including "none", so the
-    # customizations block is unconditional.
-    vscode: dict = {
-        "extensions": [
-            # Builds bundled in the image, installed by path: the egress-locked
-            # Sandbox cannot reach a gallery, and VS Code pins a VSIX install
-            # so auto-update leaves it there.
-            HDL_VSIX,
-            LIVE_PREVIEW_VSIX,
-        ],
-        "settings": {**_LIVE_PREVIEW_SETTINGS, **_PYTHON_TERMINAL_SETTINGS},
-    }
-    spec["customizations"] = {"vscode": vscode}
-
-    # The attach hook only fires when a UI client attaches, so headless
-    # Sandboxes skip it for free.
-    spec["postAttachCommand"] = post_attach_command()
 
     return spec
 

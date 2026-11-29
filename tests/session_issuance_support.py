@@ -70,6 +70,33 @@ def issue_built(
     return prepared, dc.devcontainer_path(project), stamp
 
 
+_PREVIOUS_HOOK = "python -m booley.runtime.incontainer_live_preview"
+_PREVIOUS_CUSTOMIZATIONS: dict[str, Any] = {
+    "vscode": {
+        "extensions": [
+            "/usr/local/libexec/booley/veriloghdl-1.29.1.vsix",
+            "/usr/local/libexec/booley/live-server-0.4.20.vsix",
+        ],
+        "settings": {
+            "remote.restoreForwardedPorts": False,
+            "livePreview.portNumber": 61000,
+            "python-envs.terminal.autoActivationType": "off",
+            "python.terminal.activateEnvironment": False,
+        },
+    }
+}
+# The editor keys of a spec as the last Booley to bundle VS Code extensions issued them.
+PREVIOUS_EDITOR_KEYS: dict[str, Any] = {
+    "postAttachCommand": _PREVIOUS_HOOK,
+    "customizations": _PREVIOUS_CUSTOMIZATIONS,
+}
+# The same keys as release 0.5.1 issued them: its hook also patched VaporView.
+RELEASE_051_EDITOR_KEYS: dict[str, Any] = {
+    "postAttachCommand": f"{_PREVIOUS_HOOK} && python -m booley.runtime.incontainer_vaporview",
+    "customizations": _PREVIOUS_CUSTOMIZATIONS,
+}
+
+
 def damaged(
     prepared: runtime_spec.PreparedSessionSpec,
     mutate: Callable[[dict[str, Any]], None],

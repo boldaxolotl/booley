@@ -116,7 +116,6 @@ from booley.presentation.colors import bold, bold_green, bold_red, dim, yellow
 from booley.presentation.terminal_table import render_table, width_budget
 from booley.runtime import (
     auth_token,
-    bundled_extensions,
     core_repository_hygiene,
     core_resolution,
     doctor_stamp,
@@ -2947,11 +2946,6 @@ def _run_mcp_checks(
         )
     )
     _run_agent_credential_checks(project, reporter)
-    reporter.diagnostics(
-        bundled_extensions.inspect_bundled_extensions(
-            bundled_extensions.BundledExtensionsRequest(project.project_root, docker_exe)
-        )
-    )
     reporter.diagnostics(inspection.inspect_retained_resources(project.project_root, docker_exe))
 
     if not docker_exe:

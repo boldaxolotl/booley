@@ -20,7 +20,6 @@ from booley.harness.setup import docker_image, readiness
 from booley.mcp import server_inspection
 from booley.runtime import (
     booley_dir_migration,
-    bundled_extensions,
     docker_capacity,
     host_base_acquisition,
     host_docker,
@@ -107,7 +106,6 @@ HOST_DOCKER_MODULES = (
     image_lifecycle,
     inspection,
     project_image,
-    bundled_extensions,
 )
 
 

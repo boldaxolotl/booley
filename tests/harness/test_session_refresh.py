@@ -387,6 +387,7 @@ def test_start_failure_keeps_reissued_spec_for_session_up(
     project_local_booley_dir, issued_preview, host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project, prepared, _path, stamp = issued_preview
+    assert {"customizations", "postAttachCommand"}.isdisjoint(prepared.spec)
     host.project = project
     runtime_spec.invalidate_project(str(project))  # the previous stamp is gone
     images = _images(host, _image(stamp.image_id))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -22,6 +23,8 @@ from tests.devcontainer_spec_support import build_spec
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.session_issuance_support import (
+    PREVIOUS_EDITOR_KEYS,
+    RELEASE_051_EDITOR_KEYS,
     damaged,
     fixed,
     install_trusted_validator,
@@ -790,12 +793,11 @@ def _move_stamp_to_legacy_location(project: Path) -> None:
     runtime_spec.stamp_path(project).replace(legacy)
 
 
-def _issue_with_retired_mcp_variable(project: Path) -> None:
-    """Re-issue the Sandbox as a Booley that set only the retired MCP variable (issue 4547)."""
+def _reissue(project: Path, mutate) -> None:
+    """Re-issue the Sandbox as another Booley would have written it, after *mutate*."""
     path = dc.devcontainer_path(project)
     spec = json.loads(path.read_text(encoding="utf-8"))
-    spec["remoteEnv"].pop("BOOLEY_MCP_DEVELOPER_AGENT", None)
-    spec["remoteEnv"]["BOOLEY_MCP_MODE"] = "interactive"
+    mutate(spec)
     digest = runtime_spec._spec_digest(spec)
     run_args = spec["runArgs"]
     old = next(arg for arg in run_args if arg.startswith("booley.spec-digest="))
@@ -807,6 +809,25 @@ def _issue_with_retired_mcp_variable(project: Path) -> None:
         document["file_sha256"] = runtime_spec._file_sha256(written)
 
     _rewrite_stamp(project, restamp)
+
+
+def _issue_with_retired_mcp_variable(project: Path) -> None:
+    """Re-issue the Sandbox as a Booley that set only the retired MCP variable (issue 4547)."""
+
+    def retire(spec: dict) -> None:
+        spec["remoteEnv"].pop("BOOLEY_MCP_DEVELOPER_AGENT", None)
+        spec["remoteEnv"]["BOOLEY_MCP_MODE"] = "interactive"
+
+    _reissue(project, retire)
+
+
+def _issue_with_editor_keys(editor_keys: dict):
+    """Re-issue the Sandbox as a release that still wrote *editor_keys* (issue 6097)."""
+
+    def damage(project: Path) -> None:
+        _reissue(project, lambda spec: spec.update(copy.deepcopy(editor_keys)))
+
+    return damage
 
 
 @pytest.mark.parametrize(
@@ -842,6 +863,18 @@ def _issue_with_retired_mcp_variable(project: Path) -> None:
             "booley session refresh",
             "BOOLEY_MCP_DEVELOPER_AGENT",
             id="retired-mcp-variable",
+        ),
+        pytest.param(
+            _issue_with_editor_keys(PREVIOUS_EDITOR_KEYS),
+            "booley session refresh",
+            "postAttachCommand",
+            id="pre-change-spec",
+        ),
+        pytest.param(
+            _issue_with_editor_keys(RELEASE_051_EDITOR_KEYS),
+            "booley session refresh",
+            "postAttachCommand",
+            id="release-0.5.1-spec",
         ),
     ],
 )
@@ -885,6 +918,10 @@ def _write_host_egress(_project: Path, _devcontainer: Path) -> None:
     config.write_bytes(b'[sandbox]\negress = "proxied"\n')
 
 
+def _issue_previous_release_spec(project: Path, _devcontainer: Path) -> None:
+    _issue_with_editor_keys(PREVIOUS_EDITOR_KEYS)(project)
+
+
 _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
 _INIT_REMEDY = "on the host run `booley init`, then use Dev Containers: Rebuild Container"
 
@@ -911,6 +948,7 @@ _INIT_REMEDY = "on the host run `booley init`, then use Dev Containers: Rebuild 
             _write_project_toml("[agent.git]\nname = 42\n"), _CONFIG_REMEDY, id="invalid-agent-git"
         ),
         pytest.param(_edit_remote_user, None, id="devcontainer-drift"),
+        pytest.param(_issue_previous_release_spec, None, id="pre-change-spec"),
         pytest.param(
             _write_host_egress,
             "fix {config} on the host, then start the Sandbox again",
@@ -1067,24 +1105,54 @@ def test_inspect_prepared_rejects_missing_document_without_creating_it(issued) -
     assert not path.exists()
 
 
+def _use_legacy_registrar(spec: dict) -> None:
+    for key in ("postCreateCommand", "postStartCommand"):
+        spec[key] = spec[key].replace("booley.harness.incontainer", "booley.runtime.incontainer")
+
+
+def _drop_editor_keys(spec: dict) -> None:
+    for key in PREVIOUS_EDITOR_KEYS:
+        spec.pop(key, None)
+
+
+def _add_previous_editor_key(key: str):
+    def mutate(spec: dict) -> None:
+        spec[key] = copy.deepcopy(PREVIOUS_EDITOR_KEYS[key])
+
+    return mutate
+
+
 @pytest.mark.parametrize(
-    ("registrar", "accepted"),
+    ("mutate", "refusal"),
     [
-        pytest.param("python -m booley.harness.incontainer_register", True, id="current"),
-        pytest.param("python -m booley.runtime.incontainer_register", False, id="legacy"),
+        pytest.param(lambda _spec: None, None, id="current"),
+        pytest.param(
+            _use_legacy_registrar, "differs from fixed Booley policy", id="legacy-registrar"
+        ),
+        pytest.param(_drop_editor_keys, None, id="no-editor-keys"),
+        pytest.param(
+            _add_previous_editor_key("postAttachCommand"),
+            "unsupported escape surface: postAttachCommand",
+            id="previous-release-attach-hook",
+        ),
+        pytest.param(
+            _add_previous_editor_key("customizations"),
+            "unsupported escape surface: customizations",
+            id="previous-release-customizations",
+        ),
     ],
 )
-def test_issued_spec_accepts_only_the_harness_registrar(
+def test_issued_spec_accepts_only_the_current_lifecycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     trusted_validator: Path,
-    registrar: str,
-    accepted: bool,
+    mutate,
+    refusal: str | None,
 ) -> None:
-    """Issue-time preview and `validate()` of an on-disk spec share one lifecycle check.
+    """Issue-time preview and `validate()` of an on-disk spec share one spec check.
 
-    Both run `_validate_generated_spec` -> `_validate_lifecycle`, so the refusal at
-    issuance is the one a stale issued spec naming the retired Runtime module meets.
+    Both run `_validate_generated_spec`, so the refusal at issuance is the one a stale
+    issued spec meets.
     """
     del trusted_validator
     project = tmp_path / "project"
@@ -1094,23 +1162,20 @@ def test_issued_spec_accepts_only_the_harness_registrar(
     monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
     monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
 
-    def issue():
-        return issue_built(
-            project,
-            lambda _inputs: build_spec(
-                dc.APP_NONE,
-                mcp_start_command=registrar,
-                protected_devcontainer_source=str(project / ".devcontainer"),
-            ),
+    def build(_inputs):
+        spec = build_spec(
+            dc.APP_NONE,
+            mcp_start_command=dc.mcp_post_start_command(),
+            protected_devcontainer_source=str(project / ".devcontainer"),
         )
+        mutate(spec)
+        return spec
 
-    if not accepted:
-        with pytest.raises(
-            runtime_spec.RuntimeSpecError, match="differs from fixed Booley policy"
-        ):
-            issue()
+    if refusal is not None:
+        with pytest.raises(runtime_spec.RuntimeSpecError, match=refusal):
+            issue_built(project, build)
         return
-    prepared, path, stamp = issue()
+    prepared, path, stamp = issue_built(project, build)
     assert runtime_spec.validate(project, prepared.spec, path) == stamp
 
 
@@ -1175,6 +1240,7 @@ def test_no_eda_issuance_and_validation_never_open_authority_store(
 
     prepared, path, stamp = issue_built(project, plain_builder(project))
 
+    assert PREVIOUS_EDITOR_KEYS.keys().isdisjoint(prepared.spec)
     assert runtime_spec.validate(project, prepared.spec, path) == stamp
     assert authority.state_path().read_text(encoding="utf-8") == "not valid authority JSON"
     assert not (authority.state_dir() / "authority.lock").exists()

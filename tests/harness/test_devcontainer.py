@@ -261,57 +261,11 @@ class TestMaskPathsValidation:
 
 
 class TestAppExtension:
-    def test_claude_spec_installs_no_agent_extension(self):
-        vscode = build_spec(dc.APP_CLAUDE)["customizations"]["vscode"]
-        assert vscode["extensions"] == [dc.HDL_VSIX, dc.LIVE_PREVIEW_VSIX]
-        assert "remote.extensionKind" not in vscode["settings"]
-        assert not any(key.startswith("booley.dashboard") for key in vscode["settings"])
-
-    def test_codex_spec_installs_no_agent_extension(self):
-        vscode = build_spec(dc.APP_CODEX)["customizations"]["vscode"]
-        assert vscode["extensions"] == [dc.HDL_VSIX, dc.LIVE_PREVIEW_VSIX]
-        assert "remote.extensionKind" not in vscode["settings"]
-
-    def test_generated_spec_omits_tcl_highlighting(self):
-        # The HDL extension owns .sdc/.xdc; no Tcl grammar or association is needed.
-        for app in dc.SUPPORTED_APPS:
-            vscode = build_spec(app)["customizations"]["vscode"]
-            assert "files.associations" not in vscode["settings"]
-
-    def test_generated_spec_installs_bundled_hdl_highlight_only(self):
-        for app in dc.SUPPORTED_APPS:
-            extensions = build_spec(app)["customizations"]["vscode"]["extensions"]
-            assert dc.HDL_VSIX in extensions
-            assert "mshr-h.veriloghdl" not in extensions
-
-    def test_none_installs_no_agent_extension(self):
-        # "none" carries the app-agnostic extensions (HDL highlighting, Live
-        # Preview) but no agent extension.
-        vscode = build_spec(dc.APP_NONE)["customizations"]["vscode"]
-        assert vscode["extensions"] == [dc.HDL_VSIX, dc.LIVE_PREVIEW_VSIX]
-
-    def test_live_preview_does_not_restore_stale_port_tunnels(self):
-        # F-14: restored 3000/3001 tunnels can point the embedded browser at a
-        # dead endpoint while Live Preview's newly allocated tunnel is healthy.
-        for app in dc.SUPPORTED_APPS:
-            settings = build_spec(app)["customizations"]["vscode"]["settings"]
-            assert settings["remote.restoreForwardedPorts"] is False
-            # private: the Live Preview seed port has no public name
-            assert settings["livePreview.portNumber"] == dc._LIVE_PREVIEW_SEED_PORT
-
-    def test_post_attach_runs_only_the_live_preview_port_hook(self):
-        for app in dc.SUPPORTED_APPS:
-            assert build_spec(app)["postAttachCommand"] == dc.live_preview_port_command()
-
-    def test_python_terminal_autoactivation_disabled_for_every_app(self):
-        # The runtime already has its Python stack system-wide.  Do not let a
-        # synced Python extension discover a host-created workspace .venv and
-        # inject a delayed activation command into interactive terminals.
+    def test_generated_spec_has_no_vscode_customizations_or_attach_hook(self):
         for app in dc.SUPPORTED_APPS:
             spec = build_spec(app)
-            settings = spec["customizations"]["vscode"]["settings"]
-            assert settings["python-envs.terminal.autoActivationType"] == "off"
-            assert settings["python.terminal.activateEnvironment"] is False
+            assert "customizations" not in spec
+            assert "postAttachCommand" not in spec
 
 
 @pytest.mark.parametrize(

@@ -298,7 +298,6 @@ DIRECTION_RULES = (
             exact("booley.harness.setup.readiness"),
             exact("booley.runtime.inspection"),
             exact("booley.flows.sim.backends.cocotb_target_checks"),
-            exact("booley.runtime.bundled_extensions"),
             exact("booley.flows.target_test_plan_inspection"),
             exact("booley.audit.core_tree_inspection"),
             exact("booley.runtime.core_repository_hygiene"),

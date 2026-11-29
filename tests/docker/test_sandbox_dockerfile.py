@@ -18,7 +18,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from tests.devcontainer_spec_support import build_spec
 from tests.subprocess_budget import run_bounded_child
 
 from booley.runtime import dockerfile_syntax
@@ -266,115 +265,6 @@ def test_agent_cli_installs_are_locked_with_integrity_hashes() -> None:
 def _base_build_arg(dockerfile: str, name: str) -> str:
     """Return the default of the one ``ARG name=value`` declaration in the base recipe."""
     return dockerfile_syntax.argument_default(dockerfile, name)
-
-
-def test_base_image_bundles_exactly_the_spec_extensions() -> None:
-    """The image bundles the VSIXs the spec installs, and no other."""
-    from booley.runtime import devcontainer
-
-    dockerfile = _BASE_DOCKERFILE.read_text(encoding="utf-8")
-
-    assert _bundled_vsix_install_targets(dockerfile) == {
-        extension.vsix for extension in devcontainer.BUNDLED_EXTENSIONS
-    }
-
-
-def _bundled_vsix_install_targets(dockerfile: str) -> set[str]:
-    """Every VSIX path the base recipe installs, with ``ARG`` defaults substituted."""
-    defaults = {
-        argument.name: argument.default
-        for argument in dockerfile_syntax.build_arguments(dockerfile)
-        if argument.default is not None
-    }
-    targets = set()
-    for target in re.findall(r'install -m 0644 /tmp/\S+\.vsix "([^"]+)"', dockerfile):
-        targets.add(re.sub(r"\$\{(\w+)\}", lambda match: defaults[match.group(1)], target))
-    return targets
-
-
-def test_every_spec_extension_is_bundled_in_the_base_image() -> None:
-    """No generated entry is a gallery ID: an egress-locked Sandbox cannot resolve one.
-
-    Every entry must be a VSIX the image installs at exactly that path (so an
-    image version that differs from its Python constant fails here).
-    """
-    from booley.runtime import devcontainer
-
-    bundled = _bundled_vsix_install_targets(_BASE_DOCKERFILE.read_text(encoding="utf-8"))
-    for app in devcontainer.SUPPORTED_APPS:
-        extensions = build_spec(app)["customizations"]["vscode"]["extensions"]
-        assert [entry for entry in extensions if entry not in bundled] == []
-
-
-# name -> (ARG prefix, third-party notice member in the VSIX, notice file name shipped)
-_MIT_VSIXES = {
-    "veriloghdl": ("VERILOGHDL", "extension/THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
-    "live-server": (
-        "LIVE_PREVIEW",
-        "extension/out/extension.js.LICENSE.txt",
-        "extension.js.LICENSE.txt",
-    ),
-}
-
-
-def _mit_vsix_fixture(path: Path, *, license_text: str, notice: bool) -> str:
-    """Write a minimal VSIX zip; return its SHA-256."""
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("extension/LICENSE.txt", license_text)
-        if notice:
-            archive.writestr("extension/THIRD_PARTY_NOTICES.md", "notices")
-            archive.writestr("extension/out/extension.js.LICENSE.txt", "notices")
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-_MIT_TEXT = "MIT License\n\nPermission is hereby granted, free of charge, to any person"
-
-
-@pytest.mark.skipif(
-    os.name == "nt" or shutil.which("unzip") is None,
-    reason="bundling requires a POSIX shell, sha256sum and unzip",
-)
-@pytest.mark.parametrize("name", _MIT_VSIXES)
-@pytest.mark.parametrize("case", ["good", "checksum", "license", "missing-notice"])
-def test_bundled_vsix_install_rejects_bad_payload(tmp_path: Path, name: str, case: str) -> None:
-    """The shipped RUN body installs a good VSIX and refuses every bad payload."""
-    prefix, _notice_member, notice_file = _MIT_VSIXES[name]
-    instructions = logical_instructions(_BASE_DOCKERFILE.read_text(encoding="utf-8"))
-    environment = os.environ.copy()
-    for instruction in instructions:
-        if instruction.keyword == "ARG" and "=" in instruction.value:
-            key, value = instruction.value.split("=", 1)
-            environment[key] = value
-    fixture = tmp_path / "fixture.vsix"
-    digest = _mit_vsix_fixture(
-        fixture,
-        license_text="GNU GENERAL PUBLIC LICENSE" if case == "license" else _MIT_TEXT,
-        notice=case != "missing-notice",
-    )
-    environment[f"{prefix}_SHA256"] = "0" * 64 if case == "checksum" else digest
-    environment["FIXTURE"] = str(fixture)
-    body = next(
-        (
-            item.value
-            for item in instructions
-            if item.keyword == "RUN" and f"/tmp/{name}.vsix" in item.value
-        ),
-        None,
-    )
-    assert body is not None, f"Dockerfile.base never bundles {name}"
-    root = tmp_path / "root"
-    body = body.replace("/tmp/", f"{tmp_path}/").replace("/usr/local", str(root / "usr/local"))
-    # Substitute the network download only; run the shipped verification commands.
-    curl = 'curl() { for arg; do if [ "$arg" = "-o" ]; then shift; break; fi; shift; done; cp "$FIXTURE" "$1"; }; '
-    result = run_bounded_child(["sh", "-c", curl + body], env=environment)
-    installed = list((root / "usr/local/libexec/booley").glob("*.vsix"))
-    assert (result.returncode == 0) == (case == "good"), result.stderr
-    assert bool(installed) == (case == "good")
-    if case == "good":
-        licenses = root / "usr/local/share/booley/licenses" / name
-        assert (licenses / "LICENSE.txt").read_text() == _MIT_TEXT
-        assert (licenses / notice_file).read_text() == "notices"
-        assert "MIT" in (licenses / "SOURCE.txt").read_text()
 
 
 @pytest.mark.skipif(
