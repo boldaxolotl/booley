@@ -881,6 +881,39 @@ def test_api_policy_refuses_user_login_without_deleting_it(tmp_path, monkeypatch
     assert settings.read_bytes() == settings_before
 
 
+@pytest.mark.parametrize(
+    ("policy", "workspace", "expected_env"),
+    [
+        (
+            "api_key",
+            "wrkspc_SYNTHETIC",
+            {"ANTHROPIC_CUSTOM_HEADERS": "anthropic-workspace-id: wrkspc_SYNTHETIC"},
+        ),
+        ("api_key", None, None),
+        ("subscription", "wrkspc_SYNTHETIC", None),
+    ],
+    ids=["api_key", "unset", "subscription"],
+)
+def test_claude_custom_header_carries_the_workspace_id_only_under_api_key(
+    tmp_path, monkeypatch, policy, workspace, expected_env
+):
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", policy)
+    if workspace:
+        monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", workspace)
+    reg.apply_stored_credential("claude", tmp_path)
+    settings = reg.claude_settings_path(tmp_path)
+    written = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
+    assert written.get("env") == expected_env
+
+
+def test_malformed_workspace_id_refuses_claude_registration(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc\nAuthorization: x")
+    with pytest.raises(ValueError, match="ANTHROPIC_WORKSPACE_ID"):
+        reg.apply_stored_credential("claude", tmp_path)
+    assert not reg.claude_settings_path(tmp_path).exists()
+
+
 # ===========================================================================
 # Permission mode (settings.json)
 # ===========================================================================
