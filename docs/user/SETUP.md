@@ -180,8 +180,8 @@ With `auth = "api_key"`, export `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` before
 you run `booley init`, which reads the key from your shell. So does a command
 that creates or rebuilds the Sandbox (`booley session up`,
 `booley session enter` or `booley session refresh`). Once the Sandbox holds the
-key, later commands that use it don't need the key exported. A Codex key saved
-with `booley auth` needs no export.
+key, later commands that reuse the Sandbox don't need it exported. A Codex key
+saved with `booley auth` needs no export.
 
 **For long runs, run `booley auth`.** The normal login renews itself
 periodically, and a renewal can sign out every running Developer Agent or
