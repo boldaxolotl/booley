@@ -54,6 +54,7 @@ class _Probe:
         route_bounded_capture_through_subprocess_run(monkeypatch, _owner())
         monkeypatch.setattr(_owner().subprocess, "run", self._run)
 
+    # The fake's own method: `_run` names no Booley code here.
     def _run(self, cmd, **kwargs):
         self.calls.append((list(cmd), kwargs))
         if isinstance(self._answer, BaseException):
