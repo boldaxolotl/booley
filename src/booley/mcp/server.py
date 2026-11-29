@@ -1369,7 +1369,6 @@ async def _run_inline_endpoint(
     *,
     context: CallContext,
     publish_activity: bool,
-    invocation_id: str | None = None,
 ) -> tuple[int, str, str, bool]:
     """Run inline work, recording only user-visible endpoint activity."""
     if publish_activity:
@@ -1378,9 +1377,7 @@ async def _run_inline_endpoint(
         cmd,
         timeout=timeout,
         env=endpoint_process._endpoint_subprocess_env(
-            context,
-            pytest_scope=name,
-            BOOLEY_DISPLAY_INVOCATION_ID=invocation_id or uuid.uuid4().hex,
+            context, pytest_scope=name, BOOLEY_DISPLAY_INVOCATION_ID=uuid.uuid4().hex
         ),
     )
 
