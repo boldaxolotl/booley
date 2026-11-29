@@ -39,10 +39,10 @@ def scaffold_native_binary(monkeypatch):
     monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(binary))
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setattr(
-        "booley.runtime.paths.native_bwave_binary", lambda: require_exact_binary(binary)
+        "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
     )
     monkeypatch.setattr(
-        "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
+        "booley.runtime.paths.native_bwave_binary", lambda: require_exact_binary(binary)
     )
     return binary
 

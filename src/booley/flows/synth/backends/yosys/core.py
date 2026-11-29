@@ -48,7 +48,7 @@ from booley.flows.target_parameters import (
     packed_string_constant,
     sv_byte_string_literal,
 )
-from booley.runtime.shared_infra import resolve_project_root
+from booley.runtime import shared_infra
 from booley.targets.parameter_integrity import enabled_define_names
 
 if TYPE_CHECKING:
@@ -742,7 +742,7 @@ def _resolve_sta_sdc_paths(sdc: list[str] | None, root: Path | None = None) -> l
     """
     if not sdc:
         return []
-    base = root.resolve() if root is not None else resolve_project_root()
+    base = root.resolve() if root is not None else shared_infra.resolve_project_root()
     resolved_sdc: list[Path] = []
     for raw in sdc or []:
         sdc_path = Path(raw)
