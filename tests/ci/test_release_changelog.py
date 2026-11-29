@@ -289,10 +289,14 @@ def test_cut_preserves_crlf_changelog(tmp_path: Path) -> None:
     assert root.read_bytes() == expected.replace("\n", "\r\n").encode()
 
 
-def test_cut_accepts_bullet_markers_and_lazy_continuation(tmp_path: Path) -> None:
+def test_cut_accepts_bullet_markers_lazy_continuation_and_code_spans(tmp_path: Path) -> None:
     checker = _load()
     root, fragments = _layout(tmp_path)
-    _write(fragments, "1.fix.md", "* Star.\n+ Plus.\n- Dash\nlazily continued.\n")
+    _write(
+        fragments,
+        "1.fix.md",
+        "* Star `\\n`.\n+ Plus ``a`\\n``.\n- Dash `wrapped\n\\n` lazily continued.\n",
+    )
 
     checker.cut(root, target="1.3.0", released=date(2026, 12, 1))
 
@@ -301,7 +305,7 @@ def test_cut_accepts_bullet_markers_and_lazy_continuation(tmp_path: Path) -> Non
         .decode()
         .startswith(
             "# Changelog\n\n## Unreleased\n\n## 1.3.0 - 01 DEC 2026\n\n### Bug fixes\n\n"
-            "* Star.\n+ Plus.\n- Dash\nlazily continued.\n\n## 1.2.0"
+            "* Star `\\n`.\n+ Plus ``a`\\n``.\n- Dash `wrapped\n\\n` lazily continued.\n\n## 1.2.0"
         )
     )
 
@@ -318,6 +322,21 @@ _MALFORMED = [
     pytest.param("7.fix.md", b"Just prose.\n", "bullet", id="prose"),
     pytest.param("7.fix.md", b"- a\n\nprose\n", "bullet", id="prose-after-blank"),
     pytest.param("7.fix.md", b"- a\n===\n", "underline", id="setext"),
+    pytest.param(
+        "7.fix.md", b"\n- a\n  `\\n` then b\\n\n", "line 3 has a literal", id="literal-backslash-n"
+    ),
+    pytest.param(
+        "7.fix.md",
+        b"- \\`b\\n\\`\n",
+        "line 1 has a literal",
+        id="literal-backslash-n-escaped-backticks",
+    ),
+    pytest.param(
+        "7.fix.md",
+        b"- `a\r\n\r\n  \\n`\r\n",
+        "line 3 has a literal",
+        id="literal-backslash-n-after-crlf-blank",
+    ),
     pytest.param("7.md", b"- a\n", "missing kind", id="missing-kind"),
     pytest.param("7.bogus.md", b"- a\n", "unknown kind", id="unknown-kind"),
     pytest.param("7.major.md", b"- a\n", "next-minor", id="major-not-held"),
