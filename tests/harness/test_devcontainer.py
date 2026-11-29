@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import zoneinfo
 
 import pytest
 
@@ -122,7 +123,15 @@ class TestBuildSpec:
     @pytest.mark.parametrize(
         ("local_timezone", "tz"),
         [
-            pytest.param("Asia/Tbilisi", "Asia/Tbilisi", id="iana"),
+            pytest.param(
+                "Asia/Tbilisi",
+                "Asia/Tbilisi",
+                id="iana",
+                marks=pytest.mark.skipif(
+                    "Asia/Tbilisi" not in zoneinfo.available_timezones(),
+                    reason="needs the IANA zone database (Windows has none without tzdata)",
+                ),
+            ),
             pytest.param("+04:00", None, id="offset"),
             pytest.param("posixrules", None, id="loadable-non-zone"),
             pytest.param("", None, id="empty"),

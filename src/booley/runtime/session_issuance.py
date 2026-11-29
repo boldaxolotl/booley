@@ -35,6 +35,7 @@ from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.core.booley_dir_pin import BooleyDirPinError, require_pinned_entry
 from booley.core.boundary import (
     BoundaryError,
+    as_str,
     require_dict,
     require_int,
     require_opt_str,
@@ -1502,8 +1503,8 @@ def _validate_environment(
         _validate_t3_base_dir(container, project)
         allowed_container.add(T3_BASE_DIR_ENV)
     if "TZ" in container:
-        zone = container["TZ"]
-        if not isinstance(zone, str) or not is_iana_zone(zone):
+        zone = as_str(container["TZ"])
+        if zone is None or not is_iana_zone(zone):
             raise RuntimeSpecError("devcontainer.json TZ is not an IANA zone name")
         allowed_container.add("TZ")
     if set(container) != allowed_container:
