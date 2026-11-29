@@ -698,6 +698,12 @@ def test_legacy_build_access_without_commands_remains_compatible(
                 os.name == "nt", reason="find mutation command is POSIX-specific"
             ),
         ),
+        pytest.param(
+            "build_input",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="find mutation command is POSIX-specific"
+            ),
+        ),
         "raw",
         "hook_evidence",
     ],
@@ -712,12 +718,20 @@ def test_pre_sim_cannot_mutate_authenticated_coverage_surfaces(
         "raw": raw_path,
         "hook_evidence": hook_path,
     }
+    generated = {"image": "Vcounter_tb", "build_input": "target.eda.yml"}
     command = (
-        f"find {shlex.quote(str(tmp_path))} -name Vcounter_tb -exec "
+        f"find {shlex.quote(str(tmp_path))} -name {generated[surface]} -exec "
         "sh -c 'printf changed >> \"$1\"' _ {} \\;"
-        if surface == "image"
+        if surface in generated
         else f"printf changed >> {shlex.quote(str(paths[surface]))}"
     )
+    refused = {
+        "compile": "Project compile inputs",
+        "image": "Simulation build input",
+        "build_input": "Simulation build input",
+        "raw": "native coverage database",
+        "hook_evidence": "Coverage Window evidence",
+    }[surface]
     _pre_sim_config(tmp_path, f"[flows.sim]\npre_run_commands = [{json.dumps(command)}]\n")
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     with _built_coverage(execution, target) as built:
@@ -729,7 +743,7 @@ def test_pre_sim_cannot_mutate_authenticated_coverage_surfaces(
         result = execution.run(request)
 
         assert result.verdict == "inconclusive"
-        assert "changed during Pre-Sim Commands" in result.output
+        assert f"{refused} changed during Pre-Sim Commands" in result.output
         assert result.pre_sim is not None
         assert result.pre_sim.status == "passed"
         assert "run_script" not in captured

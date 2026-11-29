@@ -411,6 +411,24 @@ def test_coverage_build_failure_matches_the_plain_run(coverage_env: Path, case: 
         assert len(build.output) < 1_000
 
 
+def test_killed_compiler_with_a_passing_record_authorizes_no_image(coverage_env: Path) -> None:
+    def killed_after_record(script: str) -> SubprocessResult:
+        token = re.search(r"token=([0-9a-f]+)", script)
+        assert token is not None
+        stdout = f"BOOLEY_BUILD_STAGE token={token[1]} rc=0\n"
+        return SubprocessResult(returncode=-9, stdout=stdout, timed_out=True)
+
+    invoker = _Invoker(coverage_env)
+    invoker.build_stage = killed_after_record
+
+    build = _execution(coverage_env, invoker).build(
+        SimulationBuildRequest(_target(coverage_env), _PLAIN, VERILATOR_COVERAGE_INSTRUMENTATION)
+    )
+
+    assert (build.success, build.infrastructure_error) == (False, True)
+    assert build.output == "successful build has no authenticated image"
+
+
 def test_pre_sim_change_to_an_operational_core_is_refused(coverage_env: Path) -> None:
     engine._isolate_native_cores(coverage_env)
     operational = resolve_target_compile_surface(_handle(coverage_env)).operational_paths

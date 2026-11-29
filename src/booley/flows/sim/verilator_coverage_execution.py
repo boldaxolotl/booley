@@ -219,6 +219,14 @@ class VerilatorCoverageExecution:
         build = group.compile()
         if not build.passed:
             return _failed_build_result(group.finish_build_failure(), collector)
+        if not group.artifact_paths:
+            # A killed or nonzero compiler process authorizes no image: the plain run's refusal.
+            return SimulationBuildResult(
+                False,
+                "successful build has no authenticated image",
+                collector,
+                infrastructure_error=True,
+            )
         prepared = group.prepared
         self._prepared = prepared
         self._artifact_paths = group.artifact_paths
