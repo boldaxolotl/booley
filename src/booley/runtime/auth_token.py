@@ -463,8 +463,11 @@ def stored_token_is_private(app: str = APP_CLAUDE) -> bool:
 # It is tracked so policies that disallow it scrub it from agent environments,
 # but it is scrub-only: Booley never forwards it into a Sandbox spec.
 SCRUB_ONLY_ENV_KEYS = frozenset({"ANTHROPIC_AUTH_TOKEN"})
+# An Anthropic API key not scoped to a workspace needs this id on every request.
+WORKSPACE_ID_ENV = "ANTHROPIC_WORKSPACE_ID"
 CREDENTIAL_ENV_KEYS = frozenset(
-    {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"} | SCRUB_ONLY_ENV_KEYS
+    {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", WORKSPACE_ID_ENV}
+    | SCRUB_ONLY_ENV_KEYS
 )
 CREDENTIAL_SCHEMA = "1"
 
@@ -514,7 +517,8 @@ def allowed_credential_keys(app: str, policy: str) -> frozenset[str]:
     if app not in CREDENTIALS or policy == GATEWAY_AUTH:
         return frozenset()
     if policy == "api_key":
-        return frozenset({API_KEY_ENV[app]})
+        workspace = {WORKSPACE_ID_ENV} if app == APP_CLAUDE else set()
+        return frozenset({API_KEY_ENV[app]} | workspace)
     if policy == "subscription":
         return frozenset({ENV_VAR}) if app == APP_CLAUDE else frozenset()
     allowed = {API_KEY_ENV[app], CREDENTIALS[app].env_var}
@@ -540,6 +544,12 @@ class CredentialPlan:
     @property
     def forbidden_env(self) -> frozenset[str]:
         return CREDENTIAL_ENV_KEYS - self.allowed_env
+
+    @property
+    def custom_headers(self) -> str | None:
+        """Claude Code's ``ANTHROPIC_CUSTOM_HEADERS`` value, one ``Name: Value`` line."""
+        workspace = dict(self.values).get(WORKSPACE_ID_ENV)
+        return f"anthropic-workspace-id: {workspace}" if workspace else None
 
     def child_environment(self, inherited: dict[str, str]) -> dict[str, str]:
         """Render a child env without mutating the launching process."""
@@ -585,6 +595,17 @@ def uses_stored_credential(app: str, policy: str) -> bool:
     return CREDENTIALS[app].env_var in allowed_credential_keys(app, policy)
 
 
+def _require_workspace_id(value: str) -> None:
+    """Refuse a value that could add a second header or break the first.
+
+    The raw value is checked: ``${localEnv:...}`` hands the Sandbox that, not a stripped copy.
+    """
+    if any(character.isspace() or character == ":" for character in value):
+        raise ValueError(
+            f"{WORKSPACE_ID_ENV} must be one workspace id with no whitespace, newline or colon"
+        )
+
+
 def credential_plan(
     app: str = APP_CLAUDE, policy: str = "subscription", *, home: Path | None = None
 ) -> CredentialPlan:
@@ -594,6 +615,8 @@ def credential_plan(
         return CredentialPlan(app, policy, None, allowed, ())
     values = {}
     for key in sorted(allowed - SCRUB_ONLY_ENV_KEYS):
+        if key == WORKSPACE_ID_ENV:
+            _require_workspace_id(os.environ.get(key, ""))
         value = (os.environ.get(key) or "").strip()
         if not value and key == CREDENTIALS[app].env_var:
             value = read_stored_token(app, home=home) or ""

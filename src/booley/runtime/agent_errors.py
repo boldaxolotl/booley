@@ -46,6 +46,9 @@ MODEL_REFUSAL_PATTERNS = [
     re.compile(r"not_found_error[^\n]*model", re.IGNORECASE),  # raw Anthropic 404 body
 ]
 
+# Anthropic's 400 for an API key that needs the anthropic-workspace-id header.
+WORKSPACE_ID_PATTERN = re.compile(r"not scoped to a workspace", re.IGNORECASE)
+
 
 def is_usage_limit(text: str) -> bool:
     """Return whether *text* matches a usage or subscription limit."""
@@ -60,6 +63,11 @@ def is_context_exhausted(text: str) -> bool:
 def is_model_refusal(text: str) -> bool:
     """Return whether *text* reports that the provider refused the requested model."""
     return any(pattern.search(text) for pattern in MODEL_REFUSAL_PATTERNS)
+
+
+def is_workspace_id_required(text: str) -> bool:
+    """Return whether *text* reports an API key that needs a workspace id."""
+    return WORKSPACE_ID_PATTERN.search(text) is not None
 
 
 def is_auth_failure(text: str) -> bool:
