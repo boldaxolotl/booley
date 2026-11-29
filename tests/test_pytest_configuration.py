@@ -23,12 +23,7 @@ from tests.time_budget import hang_guard_s, scaled
 REPOSITORY_ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT / ".github/scripts"))
 
-from ci_changes import (  # pyright: ignore[reportMissingImports]
-    CATEGORIES,
-    DEFAULT_WINDOWS_SHARD_COUNT,
-    build_test_matrix,
-    required_jobs,
-)
+from ci_changes import CATEGORIES, DEFAULT_WINDOWS_SHARD_COUNT, build_test_matrix, required_jobs  # pyright: ignore[reportMissingImports]
 
 
 def _workflow(filename: str) -> dict:

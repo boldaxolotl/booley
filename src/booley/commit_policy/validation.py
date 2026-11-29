@@ -8,13 +8,8 @@ try:
     from booley.commit_policy.policy import find_banned as _find_banned
     from booley.commit_policy.policy import max_body_lines, stealth_enabled
 except ImportError:
-    from booley_commit_policy import (  # pyright: ignore[reportMissingImports]
-        find_banned as _find_banned,
-    )
-    from booley_commit_policy import (  # pyright: ignore[reportMissingImports]
-        max_body_lines,
-        stealth_enabled,
-    )
+    from booley_commit_policy import find_banned as _find_banned  # pyright: ignore[reportMissingImports]
+    from booley_commit_policy import max_body_lines, stealth_enabled  # pyright: ignore[reportMissingImports]
 
 
 def _body_content_lines(msg: str) -> list[str]:

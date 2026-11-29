@@ -26,9 +26,7 @@ def _make_parser(**kwargs) -> argparse.ArgumentParser:
 
 
 def test_custom_flow_keeps_its_model_and_turn_arguments() -> None:
-    from booley.mcp.server import (  # no public entry short of a running server
-        _params_to_argv,
-    )
+    from booley.mcp.server import _params_to_argv  # no public entry short of a running server
 
     class CustomFlow(McpTool):
         name = "custom_flow"

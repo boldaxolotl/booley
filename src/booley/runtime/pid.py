@@ -10,9 +10,7 @@ from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 
-from booley.core.process_identity import (
-    ProcessIdentity as ProcessIdentity,  # noqa: PLC0414 — preserve the public import after moving the neutral value
-)
+from booley.core.process_identity import ProcessIdentity as ProcessIdentity  # noqa: PLC0414 — preserve the public import after moving the neutral value
 
 
 class ProcessState(StrEnum):
