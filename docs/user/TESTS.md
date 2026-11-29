@@ -202,11 +202,9 @@ seeded and with which Default Seed, or that they are unseeded and why.
 <details markdown>
 <summary>With Verilator</summary>
 
-Doctor also notes a Target with an HDL testbench whose Test Runs cannot start
-from random or all-ones initial values: that takes `--x-assign unique` in the
-Target's `verilator_options` (`--x-initial` keeps Verilator's default,
-`unique`), and a Test Variant that passes `+verilator+rand+reset+2` (random)
-or `+verilator+rand+reset+1` (all ones).
+Doctor also notes a Target with an HDL testbench that is not set up to start
+its initial values and explicit `X` values at random or at all ones, and says
+what to add.
 
 </details>
 

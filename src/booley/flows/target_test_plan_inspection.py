@@ -2,7 +2,7 @@
 
 Takes a typed request and returns a :class:`DiagnosticReport`; the caller
 (Doctor) only renders it. The owner knows nothing of Doctor, CLI orchestration
-or rendering. The audit also notes a Verilator HDL sim Target that cannot run
+or rendering. The audit also notes a Verilator HDL sim Target that is not set up for
 randomized-initialization Test Runs.
 
 Permitted effects: reads ``<booley_dir>/tests.toml`` and the Project's
@@ -11,6 +11,7 @@ Permitted effects: reads ``<booley_dir>/tests.toml`` and the Project's
 
 from __future__ import annotations
 
+import re
 import shlex
 import tomllib
 from collections.abc import Sequence
@@ -42,6 +43,8 @@ __all__ = ["TargetTestPlanInspectionRequest", "inspect_target_test_plans"]
 # V3Options::V3Options in src/V3Options.cpp): an unset option keeps them.
 _X_INIT_DEFAULTS = {"x-assign": "fast", "x-initial": "unique"}
 _X_INIT_VALUE = "unique"
+# What Verilator drops from a command file line before it splits it into words.
+_VC_COMMENT = re.compile(r"(?:^|\s)//.*|^\s*#.*|/\*.*?\*/")
 # +verilator+rand+reset+2 randomizes, +1 sets all ones; 0 (zeros) is the default.
 _RAND_RESET_ARGUMENTS = ("+verilator+rand+reset+2", "+verilator+rand+reset+1")
 
@@ -183,8 +186,9 @@ def _x_init_settings(inspection: TargetInspection) -> dict[str, str]:
     """The last value the Target's Verilator options give ``x-assign`` and ``x-initial``.
 
     Flow options are read first, then the legacy ``tools: verilator:`` options.
-    Edalize joins the entries into one command line, so each is shell-split.
-    Option files (``-f``) are not read.
+    An entry is a line of the flow API's ``.vc`` file, or part of the legacy
+    tool API's command line, and may hold an option and its value, so it is
+    shell-split once its comments are dropped. Option files (``-f``) are not read.
     """
     words: list[str] = []
     for options in (inspection.flow_options, inspection.tool_options):
@@ -192,10 +196,11 @@ def _x_init_settings(inspection: TargetInspection) -> dict[str, str]:
         if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
             continue
         for entry in cast("Sequence[object]", entries):
+            text = _VC_COMMENT.sub(" ", str(entry))
             try:
-                words.extend(shlex.split(str(entry)))
+                words.extend(shlex.split(text))
             except ValueError:
-                words.append(str(entry))
+                words.append(text)
     settings: dict[str, str] = {}
     pending: str | None = None
     for word in words:
@@ -217,7 +222,7 @@ def _x_init_settings(inspection: TargetInspection) -> dict[str, str]:
 def _note_random_initialization(
     selector: str, inspection: TargetInspection, plan: TargetTestPlan, findings: Findings
 ) -> None:
-    """NOTE a Verilator HDL Target whose Test Runs cannot randomize or set initial values.
+    """NOTE a Verilator HDL Target not set up for randomized-initialization Test Runs.
 
     That takes both x-init build options at ``unique`` and a Test Variant that
     passes a random-reset argument. Cocotb Targets have the ``cocotb`` adapter.
@@ -253,7 +258,7 @@ def _note_random_initialization(
         )
     if missing:
         findings.note(
-            f"Target '{selector}' cannot run randomized-initialization Test Runs: "
+            f"Target '{selector}' is not set up for randomized-initialization Test Runs: "
             f"{'; '.join(missing)}",
             "; ".join(fixes),
         )

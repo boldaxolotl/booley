@@ -43,7 +43,7 @@ _ADD_VARIANT = (
 def _note(name: str, missing: str, fix: str) -> tuple[str, str, str]:
     return (
         "note",
-        f"Target '{name}' cannot run randomized-initialization Test Runs: {missing}",
+        f"Target '{name}' is not set up for randomized-initialization Test Runs: {missing}",
         fix,
     )
 
@@ -352,7 +352,9 @@ _ASSIGN_ONLY = (_NEEDS_X_ASSIGN, _ADD_X_ASSIGN)
         pytest.param(
             None, ["--x-assign fast", "--x-assign unique"], _RANDOM, None, id="legacy-last-wins"
         ),
-        pytest.param(["--x-assign", "unique"], None, _RANDOM, None, id="default-initial"),
+        pytest.param(
+            ["-x-assign", "unique", "-x-initial=unique"], None, _RANDOM, None, id="one-dash-mixed"
+        ),
         # An item that does not shell-split stays one word and sets nothing.
         pytest.param(['-CFLAGS "', *_BOTH], None, _RANDOM, None, id="unbalanced-quote"),
         pytest.param(
@@ -378,6 +380,22 @@ _ASSIGN_ONLY = (_NEEDS_X_ASSIGN, _ADD_X_ASSIGN)
             _RANDOM,
             ("its Verilator options do not set --x-assign unique (set to fast)", _ADD_X_ASSIGN),
             id="last-wins-off",
+        ),
+        # What Verilator reads as a comment sets nothing.
+        pytest.param(
+            [
+                "--x-assign unique",
+                "--x-initial 0 // --x-initial unique",
+                "# --x-initial unique",
+                "/* --x-initial unique */",
+            ],
+            None,
+            _RANDOM,
+            (
+                "its Verilator options do not set --x-initial unique (set to 0)",
+                "add --x-initial unique to the Target's verilator_options",
+            ),
+            id="commented-out",
         ),
     ],
 )
