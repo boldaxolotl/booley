@@ -94,6 +94,7 @@ def _container_answers(name: str, value: Any, _template: str | None) -> dict[str
     }
     labels = json.dumps(document["Config"].get("Labels", {}))
     answers |= {"{{.Image}}": image, "{{json .Image}}": json.dumps(image)}
+    answers["{{.State.Running}}"] = json.dumps(document["State"]["Running"])
     return answers | {"{{json .Config.Labels}}": labels}
 
 
@@ -176,7 +177,7 @@ def _matching(state: _State, kind: str, args: list[str]) -> list[tuple[str, _Sta
     for name, value in state[kind + "s"].items():
         if kind == "container":
             record = _record(value)
-            if not {"-a", "--all"} & set(args) and not record.get("Running", True):
+            if not {"-a", "-aq", "--all"} & set(args) and not record.get("Running", True):
                 continue
         else:
             record = _network(value) if kind == "network" else {"Labels": value}
@@ -249,7 +250,9 @@ def _run(state: _State, args: list[str]) -> _Result:
     record["Mounts"] = [
         {"Type": m["type"], "Source": m["source"], "Destination": m["target"]} for m in mounts
     ]
-    state["containers"][args[args.index("--name") + 1]] = record | {"Networks": networks}
+    edits, state["after_run"] = state["after_run"], {}
+    created = record | {"Networks": networks} | edits
+    state["containers"][args[args.index("--name") + 1]] = created
     return 0, "", ""
 
 
@@ -264,6 +267,19 @@ def _change_container(state: _State, args: list[str]) -> _Result:
         record = _record(state["containers"][name]) | {"Running": args[0] == "start"}
         state["containers"][name] = record
     return 0, args[-1] + "\n", ""
+
+
+def _rename(state: _State, args: list[str]) -> _Result:
+    """``rename <container> <new name>``."""
+    containers, (source, target) = state["containers"], args[1:]
+    name = _container(containers, source)
+    if name is None:
+        return 1, "", f"Error response from daemon: No such container: {source}\n"
+    if target in containers:
+        conflict = f'Conflict. The container name "/{target}" is already in use'
+        return 1, "", f"Error response from daemon: {conflict}\n"
+    containers[target] = containers.pop(name)
+    return 0, "", ""
 
 
 def _create_container(state: _State, args: list[str]) -> _Result:
@@ -461,6 +477,7 @@ _VERBS = {
     ("ps",): _list_processes,
     ("exec",): _exec,
     ("run",): _run,
+    ("rename",): _rename,
     ("rm",): _change_container,
     ("start",): _change_container,
     ("stop",): _change_container,
@@ -595,6 +612,7 @@ class FakeDocker:
     volumes = _state_section("volumes")  # name -> labels
     eol = _setting("eol")  # the line end of every listing
     after_build = _setting("after_build")  # edits applied once after the next build
+    after_run = _setting("after_run")  # fields merged once into the next ``run``'s container
     remove_after = _setting("remove_after")  # words of the last call before the CLI is gone
 
     def __init__(self, path: Path) -> None:
@@ -752,15 +770,16 @@ def install_fake_docker(
     "Files"}``, ``Files`` being container path -> text) makes the fake store-backed: calls no
     reply covers are served from the state like Docker serves them, and a command the state
     does not model exits 2. The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``,
-    ``build``, ``ps``, ``run`` (options, image, command), ``rm``, ``start``, ``stop``,
-    ``exec`` (``-i``, ``-e``, ``--user``, ``--workdir``) of a ``python3`` command (run here
-    by this interpreter), container
-    ``inspect`` (``{{json .Config.Labels}}`` too)/``ls``/``create``/``cp``/``rm``, network
+    ``build``, ``ps``, ``run`` (options, image, command), ``rename``, ``rm``, ``start``,
+    ``stop``, ``exec`` (``-i``, ``-e``, ``--user``, ``--workdir``) of a ``python3`` command
+    (run here by this interpreter), container ``inspect`` (``{{json .Config.Labels}}`` and
+    ``{{.State.Running}}`` too)/``ls``/``create``/``cp``/``rm``, network
     ``create``/``rm``/``connect``/``inspect`` (``{{.Internal}}`` too)/``ls``, volume ``ls``/``rm``
     and ``system df``.
-    ``after_build`` (reference -> fields, ``"<output>"``
-    for the built image) edits images once after the next build; after a call holding the
-    ``remove_after`` words the program deletes itself, so later calls find no Docker CLI.
+    ``after_build`` (reference -> fields, ``"<output>"`` for the built image) edits images once
+    after the next build; ``FakeDocker.after_run`` holds fields merged once into the container
+    the next ``run`` creates; after a call holding the ``remove_after`` words the program
+    deletes itself, so later calls find no Docker CLI.
     A store-backed fake is alone on ``PATH``; installing again in the same folder starts a
     new call log and state. Installing it lets the test start ``docker``: see
     ``tests/docker_cli_guard_plugin.py``.
@@ -792,6 +811,7 @@ def install_fake_docker(
             "eol": "\n",
             "counter": len(images or {}),
             "after_build": after_build or {},
+            "after_run": {},
             "remove_after": remove_after,
             "pause": [],
         }

@@ -7,6 +7,7 @@ import functools
 import json
 import os
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -345,6 +346,7 @@ def test_t3_code_keeps_its_state_under_the_projects_base_dir(
     assert reg.ensure_t3_server(tmp_path) == "started"
     assert browser.resolve() == image_browser
     assert t3.served[0][t3.served[0].index("--base-dir") + 1] == str(alias)
+    assert t3.serve_stdouts == [subprocess.DEVNULL]  # the pairing token T3 prints reaches no log
     record = (volume / "userdata" / "server-runtime.json").read_bytes()
 
     t3.running = False  # the container stopped
