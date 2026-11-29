@@ -49,10 +49,12 @@ from booley.flows.sim.verilator_coverage import (
 )
 from booley.flows.sim.verilator_coverage_execution import VerilatorCoverageExecution
 from booley.flows.terminal_progress import TerminalProgress
+from booley.runtime import resource_history
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
+from tests.canned_process_support import measured_flow
 from tests.flows.sim import test_verilator_build_reuse_engine as engine
-from tests.time_budget import hang_guard_s
+from tests.time_budget import hang_guard_s, scaled
 
 pytestmark = pytest.mark.skipif(
     os.name == "nt", reason="Verilator build reuse is proven in the POSIX Sandbox"
@@ -297,6 +299,26 @@ def test_coverage_variants_each_reuse_their_own_slot(coverage_env: Path) -> None
     assert _current_build_root(coverage_env, _TRACED) == roots[1]
 
 
+def test_coverage_build_records_its_setup_as_sim_prepare(
+    coverage_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Coverage planning runs no FuseSoC setup, so the build's setup is no repeat."""
+    booley_dir = coverage_env / ".booley"
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
+    invoker = _Invoker(coverage_env)
+    flow = measured_flow(coverage_env)
+
+    def measured(command: list[str], *, timeout: int, cwd: Path | None = None):
+        if command == ["verilator", "--version"]:
+            return invoker(command, timeout=timeout)
+        return flow._execute_boundary(command, timeout=timeout, cwd=cwd or coverage_env)
+
+    _build(_execution(coverage_env, measured), coverage_env)
+
+    records = resource_history.load_records(booley_dir)
+    assert [r["key"]["phase"] for r in records] == ["sim_prepare", "sim_build"]
+
+
 @contextmanager
 def _held_lease(slot: Path) -> Iterator[None]:
     """Hold a build slot as another Job would."""
@@ -359,7 +381,10 @@ def test_coverage_build_failure_matches_the_plain_run(coverage_env: Path, case: 
         with _held_lease(plain_slot), pytest.raises(SimulationBuildSlotError) as refused:
             plain_build()
         with _held_lease(coverage_slot):
+            started = time.monotonic()
             build = coverage_build()
+            # The configured 1 s wait, not a longer fixed one (#4843).
+            assert time.monotonic() - started < scaled(30)
     elif case == "changed-input":
         with pytest.raises(SimulationBuildSlotError) as refused:
             plain_build()
@@ -399,6 +424,7 @@ def test_pre_sim_change_to_an_operational_core_is_refused(coverage_env: Path) ->
         run = execution.run(_run_request(coverage_env))
 
     assert (run.verdict, run.infrastructure_error) == ("inconclusive", True), run.output
+    assert "Project compile inputs changed during Pre-Sim Commands" in run.output
     assert invoker.launches == []
 
 

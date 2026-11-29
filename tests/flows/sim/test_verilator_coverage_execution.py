@@ -535,23 +535,12 @@ def test_bound_run_verifies_the_bundle_after_pre_sim_and_before_launch(
         ),
         "delete",
         "no-commands",
-        "lease-ended",
     ],
 )
 def test_pre_sim_reauthenticates_direct_and_bundle_bound_images(
     tmp_path: Path, monkeypatch, bundle_bound: bool, mutation: str
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    if mutation == "lease-ended" and not bundle_bound:
-        # Nothing holds the slot lease, so an in-place launch could be pruned under it.
-        assert _build_coverage(execution, target).success
-        result = execution.run(_run_request(target, raw_path))
-
-        assert result.verdict == "inconclusive"
-        assert result.infrastructure_error is True
-        assert result.output == "coverage build lease has ended"
-        assert "run_script" not in captured
-        return
     with _built_coverage(execution, target) as built:
         assert built.success
         source_root, artifacts = execution.authenticated_image()
@@ -576,16 +565,34 @@ def test_pre_sim_reauthenticates_direct_and_bundle_bound_images(
         )
         if mutation == "no-commands":
             image.unlink()
-        if mutation != "lease-ended":
-            result = execution.run(_run_request(target, raw_path))
+        result = execution.run(_run_request(target, raw_path))
 
-            assert result.verdict == "inconclusive"
-            assert result.infrastructure_error is True
-            assert "coverage image" in result.output
-            assert "run_script" not in captured
-    if mutation == "lease-ended":
-        # A bundle-bound run owns its image, so the ended build lease does not stop it.
-        assert execution.run(_run_request(target, raw_path)).verdict == "pass"
+        assert result.verdict == "inconclusive"
+        assert result.infrastructure_error is True
+        assert "coverage image" in result.output
+        assert "run_script" not in captured
+
+
+def test_unbound_run_after_the_build_lease_ends_is_refused(tmp_path: Path, monkeypatch) -> None:
+    execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    # Nothing holds the slot lease, so an in-place launch could be pruned under it.
+    assert _build_coverage(execution, target).success
+
+    result = execution.run(_run_request(target, raw_path))
+
+    assert (result.verdict, result.infrastructure_error) == ("inconclusive", True)
+    assert result.output == "coverage build lease has ended"
+    assert "run_script" not in captured
+
+
+def test_bound_run_still_launches_after_the_build_lease_ends(tmp_path: Path, monkeypatch) -> None:
+    execution, target, raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        _bind_bundle(execution, tmp_path, tmp_path / "attempt" / "run")
+
+    # A bundle-bound run owns its image.
+    assert execution.run(_run_request(target, raw_path)).verdict == "pass"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="chmod mutation is POSIX-specific")

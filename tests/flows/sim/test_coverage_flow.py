@@ -3,8 +3,9 @@ import os
 import shlex
 import shutil
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -1032,22 +1033,32 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
     assert progress["pending_targets"] == []
 
 
+@pytest.mark.parametrize(
+    ("old", "infrastructure"),
+    [
+        ("%Error: rtl/counter.sv:1:8: syntax error", False),
+        ("Project compile inputs changed during coverage preparation", True),
+    ],
+    ids=["compile-error", "changed-input"],
+)
 def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evaluates(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, old: str, infrastructure: bool
 ):
     from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.coverage_policy import (
+        ApprovedWaiverSet,
+        CoverageCriterion,
+        CoverageThreshold,
+        evaluate_coverage_record,
+    )
+    from booley.flows.sim.coverage_record import DurableTargetIdentity
     from booley.flows.sim.record.store import SimulationRecordStore
     from booley.flows.sim.verilator_coverage import SimulationBuildResult
 
-    # The texts a coverage build recorded before it went through the ordinary group.
-    old = (
-        "%Error: coverage: build/elaboration failed\n"
-        "Project compile inputs changed during coverage preparation"
-    )
-
+    # *old* and its class are what a coverage build recorded before it used the ordinary group.
     class Stored(NativeExecution):
         def build(self, request):
-            return SimulationBuildResult(False, old)
+            return SimulationBuildResult(False, old, infrastructure_error=infrastructure)
 
     data = _coverage_project(tmp_path, monkeypatch)
     result = _coverage(tmp_path, Stored())
@@ -1056,13 +1067,25 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
     loaded = read_coverage_record(invocation / "coverage.json")
     store = SimulationRecordStore(invocation / "record")
     assert store.scan().interrupted == ()
-    assert loaded.coverage_record.target.selector == "sim_0"
+    record = loaded.coverage_record
+    assert record.target.selector == "sim_0"
     assert result.exit_code == 2
-    assert "COV_COVERAGE_BUILD_FAILED" in result.outcome.report_text
-    assert result.outcome.detail["records"]["sim_0"]["grade"] == "fail"
-    assert loaded.coverage_record.evaluation["status"] == "not_requested"
-    diagnostics = loaded.coverage_record.collection["diagnostics"]
+    code = "COV_INFRASTRUCTURE_ERROR" if infrastructure else "COV_COVERAGE_BUILD_FAILED"
+    assert code in result.outcome.report_text
+    # The report quotes an infrastructure message; a design failure stays in the record.
+    assert (old in result.outcome.report_text) is infrastructure
+    grade = result.outcome.detail["records"]["sim_0"]["grade"]
+    assert grade == ("error" if infrastructure else "fail")
+    assert record.evaluation["status"] == "not_requested"
+    diagnostics = record.collection["diagnostics"]
     assert [item["message"].endswith(old) for item in diagnostics] == [True]
+    criterion = CoverageCriterion(
+        DurableTargetIdentity(record.target.identity),
+        (CoverageThreshold("line", Fraction(50)),),
+        None,
+    )
+    waivers = ApprovedWaiverSet(MappingProxyType({"status": "disabled"}), "sha256:empty", ())
+    assert evaluate_coverage_record(record, criterion, waivers).evaluation["status"] == "blocked"
 
 
 def _prepare_coverage_origin(tmp_path, monkeypatch, *, skipped=()):

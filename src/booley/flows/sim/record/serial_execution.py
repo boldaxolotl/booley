@@ -65,7 +65,7 @@ from booley.flows.test_runs import TestRun
 from booley.runtime.endpoint_execution import work_item_attempt_requeues
 from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.supervised_execution import current_supervised_execution
-from booley.targets.catalog import TargetCatalog
+from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle
 
 from ..build import build_output_tail
@@ -768,7 +768,7 @@ def _immutable_hook_failure(
     )
 
 
-def _compile_surface_guard(surface) -> Callable[[], None]:
+def _compile_surface_guard(surface: TargetCompileSurface) -> Callable[[], None]:
     """Snapshot the compile inputs an immutable firing must leave unchanged."""
     before = project_compile_surface(surface)
 
