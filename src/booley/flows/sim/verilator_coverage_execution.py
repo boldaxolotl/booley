@@ -129,14 +129,14 @@ class VerilatorCoverageExecution:
         *,
         invoke: ProcessInvoker,
         options: SimulationOptions,
-        provenance_path: Path = _PROVENANCE_PATH,
+        provenance_path: Path | None = None,
         pre_sim_commands: tuple[str, ...] | None = None,
         pre_sim_build_access: str | None = None,
     ) -> None:
         self._handle = handle
         self._invoke = invoke
         self._options = options
-        self._provenance_path = provenance_path
+        self._provenance_path = provenance_path or _PROVENANCE_PATH
         self._pre_sim_commands = pre_sim_commands
         self._pre_sim_build_access = pre_sim_build_access
         self._prepared: PreparedSimulationBuild | None = None
@@ -602,7 +602,8 @@ def collect_target_coverage(
         test_runs=test_runs,
     )
     execution = VerilatorCoverageExecution(handle, invoke=invoke, options=options)
-    return collect(request, execution)
+    with execution.retaining_build_lease():
+        return collect(request, execution)
 
 
 def _coverage_metadata(inspection: TargetInspection) -> Mapping[str, object]:

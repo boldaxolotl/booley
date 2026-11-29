@@ -389,4 +389,4 @@ def _reap_pre_sim(process):
         return None, None
 
 
-__all__ = ["run_pre_sim_commands"]
+__all__ = ["run_immutable_pre_sim", "run_pre_sim_commands"]

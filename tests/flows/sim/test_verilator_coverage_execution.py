@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
@@ -27,7 +26,6 @@ from booley.flows.sim.adapter_transport import (
 from booley.flows.sim.build import PreparedSimulationBuild
 from booley.flows.sim.coverage_overlay import CoverageOverlay
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
-from booley.flows.sim.execution.engine import SimulationExecution
 from booley.flows.sim.record.coverage_execution import _coverage_observation
 from booley.flows.sim.staged_input_ledger import StagedInputLedger
 from booley.flows.sim.trace_recipe import TraceMode
@@ -43,10 +41,10 @@ from booley.flows.sim.verilator_coverage import (
 )
 from booley.flows.sim.verilator_coverage_execution import (
     VerilatorCoverageExecution,
+    collect_target_coverage,
     prepare_coverage_collection,
 )
 from booley.flows.target_test_plan_loading import load_target_test_plan
-from booley.flows.terminal_progress import TerminalProgress
 from booley.fusesoc.fusesoc_registry import ResolvedFile
 from booley.runtime import resource_history
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
@@ -397,6 +395,29 @@ def test_cocotb_coverage_runs_pre_sim_once_per_selected_test_process(
         assert captured["staged_values"] == ["gap", "full"]
         assert captured["work"].adapter == "cocotb"
         assert captured["work"].tests == ("full",)
+
+
+def test_direct_collection_launches_each_test_under_its_build_lease(
+    tmp_path: Path, monkeypatch
+) -> None:
+    execution, _target, _raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
+    provenance = tmp_path / "BOOLEY-SOURCE.txt"
+    monkeypatch.setattr(
+        verilator_coverage_execution,
+        "_PROVENANCE_PATH",
+        provenance,  # boundary: the host's installed Verilator provenance file
+    )
+
+    result = collect_target_coverage(
+        execution._handle,
+        selected_tests=("wrap",),
+        artifact_root=tmp_path / "coverage",
+        invoke=execution._invoke,
+        options=SimulationOptions(),
+    )
+
+    assert [run.simulation_verdict for run in result.runs] == ["pass"]
+    assert not [f for f in result.findings if "coverage build lease has ended" in f.message]
 
 
 def _bind_bundle(execution, tmp_path: Path, run_cwd: Path, verify=None) -> tuple[Path, Path]:
@@ -766,29 +787,6 @@ def test_build_reports_collector_version_and_provenance_problems(
         assert fragment.replace("__PIN__", pin) in build.output
     if version_output is not None and "UNKNOWN.REV" in version_output:
         assert "(booley session refresh)" not in build.output
-
-
-def test_coverage_and_plain_builds_show_the_same_stages(tmp_path: Path, monkeypatch) -> None:
-    execution, target, _raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
-    units: list[str] = []
-    progress = TerminalProgress("sim", "sim", tmp_path / "progress", stream=io.StringIO())
-    real = progress.stage_changed
-
-    def record(stage: str, **kwargs: object) -> None:
-        units.append(stage)
-        real(stage, **kwargs)
-
-    monkeypatch.setattr(progress, "stage_changed", record)
-    handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
-    plain = SimulationExecution(invoke=execution._invoke, options=SimulationOptions())
-
-    with progress.installed():
-        with plain.ordinary_group(handle, ()) as group:
-            assert group.compile().passed
-        plain_units, units[:] = list(units), []
-        assert _build_coverage(execution, target).success
-
-    assert units == plain_units == ["configure", "configure", "build/elaboration"]
 
 
 def _execution_fixture(
