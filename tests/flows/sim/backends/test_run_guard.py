@@ -133,7 +133,7 @@ class _FakeProc:
     def __init__(self):
         self._alive = True
         self.killed = False
-        self.pid = 4321
+        self.pid = 4_194_305  # above the kernel's PID limit
 
     def poll(self):
         return None if self._alive else 0
