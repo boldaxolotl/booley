@@ -230,6 +230,7 @@ class SimulationRunResult:
     failure_kind: SimulationFailureKind = ""
     simulator_returncode: int | None = None
     diagnostics: tuple[CoverageFinding, ...] = ()
+    cycles: int | None = None
 
 
 @dataclass(frozen=True)
@@ -479,7 +480,11 @@ def _collect_one_run(
         collected = _collected_infrastructure_failure(
             request, context, replace(result, output=f"{result.output}\n{exc}".strip())
         )
-    return replace(collected, findings=(*collected.findings, *result.diagnostics))
+    collected = replace(collected, findings=(*collected.findings, *result.diagnostics))
+    if result.cycles is None:
+        return collected
+    attributes = MappingProxyType({**collected.run.attributes, "cycle_count": result.cycles})
+    return replace(collected, run=replace(collected.run, attributes=attributes))
 
 
 def _collect_run_result(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol, cast
@@ -24,7 +25,11 @@ from booley.flows.sim.coverage_reference import (
 )
 from booley.flows.sim.execution.contract import PreSimScopeStoppedError, SimulationOptions
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
-from booley.flows.sim.record_reports import simulation_booley_dir, target_report_directory
+from booley.flows.sim.record_reports import (
+    simulation_booley_dir,
+    simulation_record_invocation_lock,
+    target_report_directory,
+)
 from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.endpoint_execution import (
@@ -241,6 +246,17 @@ class SimulationRecord:
         """Return an observational recovery status for one validated manifest."""
         _recovery, status = self._inspect_resume(validated)
         return status
+
+    @staticmethod
+    def resume_origin_lock(validated: ValidatedResumeManifest) -> AbstractContextManager[None]:
+        """Exclude a second resume or producer of the origin invocation while entered.
+
+        Entering raises the lock's ``OSError`` (``LockContentionError`` when busy)
+        or ``ValueError``.
+        """
+        return simulation_record_invocation_lock(
+            validated.origin_invocation, booley_dir=validated.booley_dir
+        )
 
     @staticmethod
     def _inspect_resume(

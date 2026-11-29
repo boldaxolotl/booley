@@ -16,6 +16,7 @@ from booley.flows.sim.coverage_json import freeze_coverage_mapping
 from booley.flows.sim.coverage_record import DurableTargetIdentity
 from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.test_coverage_record import _valid_document
+from tests.mcp_tools.test_coverage_analyst import LINE_10_SHA256, TEN_LINE_RTL, source_project
 
 
 def _coverage_record_with_waiver():
@@ -644,3 +645,28 @@ def test_evidence_tool_keeps_no_copy_of_the_point_rules():
         if "identity.metric" in text or "identity.source" in text or '["kind"]' in text
     ]
     assert "coverage_point_matches" in imported
+
+
+@pytest.mark.parametrize("sources", ["verified", "stale"])
+def test_points_view_shows_the_source_line_digest_only_for_verified_sources(
+    tmp_path, monkeypatch, fresh_evidence_session, sources
+):
+    from booley.mcp.coverage_evidence import query_active_coverage_evidence
+
+    path = source_project(tmp_path, TEN_LINE_RTL)
+    if sources == "stale":
+        (tmp_path / "rtl/counter.sv").write_bytes(TEN_LINE_RTL + b"// edited\n")
+    monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", str(path))
+    monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", str(tmp_path))
+    monkeypatch.setenv("BOOLEY_COVERAGE_LINE_DIGESTS", "1")
+
+    point = query_active_coverage_evidence({"view": "points"})["points"][0]
+
+    expected = LINE_10_SHA256 if sources == "verified" else None
+    assert point.get("source_lines_sha256") == expected
+    excerpts = query_active_coverage_evidence(
+        {"view": "source", "point_refs": [point["point_ref"]]}
+    )["excerpts"]
+    assert [item.get("source_lines_sha256") for item in excerpts] == (
+        [LINE_10_SHA256] if sources == "verified" else []
+    )

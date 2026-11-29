@@ -16,6 +16,7 @@ from typing import Any
 
 from booley.core import docker_cli
 from booley.core.atomic_files import atomic_replace_bytes, fsync_directory
+from booley.core.booley_dir_parts import RETIRED_GOALS_DIR
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     RETIRED_DIR_NAME,
@@ -173,7 +174,7 @@ def _deduplicate(edits: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _record_hashes(directory: Path) -> dict[str, str]:
     return {
         path.parent.name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in (directory / "goals").glob("*/record.json")
+        for path in (directory / RETIRED_GOALS_DIR).glob("*/record.json")
     }
 
 

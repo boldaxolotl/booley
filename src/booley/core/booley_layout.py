@@ -21,9 +21,6 @@ DOCTOR_TMP_DIR = Path("tmp") / "doctor"
 # reports live at ``<session>/.runtime/flow-reports``, plus ``standalone/`` for
 # Standalone Job logs.
 JOB_LOGS_DIR_NAME = "job_logs"
-# Goal Records inside the Booley Directory: one subdirectory per Goal id, whose Flow
-# reports live at ``<goal-id>/.runtime/flow-reports``.
-GOALS_DIR_NAME = "goals"
 # A Goal slug is a short lowercase path segment; a Goal id is ``<slug>-<compact UTC
 # timestamp>``. Leftover Goal Record directories can outlive Goal Mode, so code that
 # only needs to recognise one (Specialist workspace isolation; the Goal Record store and

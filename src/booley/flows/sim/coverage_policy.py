@@ -23,6 +23,7 @@ from booley.flows.sim.coverage_waivers import (
     ApprovedWaiver,
     ApprovedWaiverMatch,
     ApprovedWaiverSet,
+    WaiverSet,
 )
 
 __all__ = [
@@ -31,9 +32,11 @@ __all__ = [
     "CoverageCriterion",
     "CoverageThreshold",
     "EvaluatedCoverageRecord",
+    "StoredEvaluationError",
     "ThresholdScore",
     "coverage_metrics",
     "coverage_threshold",
+    "criterion_from_evaluation",
     "evaluate_coverage_record",
     "evaluation_json",
     "score_thresholds",
@@ -89,8 +92,36 @@ def coverage_threshold(metric: str, stored: int | float) -> CoverageThreshold:
     return CoverageThreshold(metric, Fraction(str(stored)))
 
 
+class StoredEvaluationError(ValueError):
+    """A stored coverage evaluation cannot rebuild the Coverage Criterion it was scored with."""
+
+
+def criterion_from_evaluation(coverage_record: CoverageRecord) -> CoverageCriterion:
+    """Rebuild the Coverage Criterion a scored strict evaluation was computed with.
+
+    Thresholds persist as exact ints or shortest-repr floats of authored decimal
+    minima, so ``coverage_threshold`` restores the authored value. Criterion
+    construction rejects a stored value that is out of range or malformed.
+    """
+    evaluation = coverage_record.evaluation
+    if evaluation["status"] not in {"pass", "fail"}:
+        raise StoredEvaluationError("Coverage Record has no scored strict coverage evaluation")
+    thresholds = cast(Mapping[str, int | float], evaluation["thresholds"])
+    suite = cast(Mapping[str, tuple[str, ...]], evaluation["suite"])
+    stored = [(str(metric), minimum) for metric, minimum in thresholds.items()]
+    required = tuple(str(item) for item in suite["required"])
+    tests = None if sorted(required) == sorted(coverage_record.declared_tests) else required
+    try:
+        rebuilt = tuple(coverage_threshold(metric, minimum) for metric, minimum in stored)
+        return CoverageCriterion(
+            DurableTargetIdentity(coverage_record.target.identity), rebuilt, tests
+        )
+    except ValueError as exc:
+        raise StoredEvaluationError(f"Coverage Record threshold is malformed: {exc}") from exc
+
+
 def _criterion_fingerprint(
-    criterion: CoverageCriterion, required_tests: tuple[str, ...], waivers: ApprovedWaiverSet
+    criterion: CoverageCriterion, required_tests: tuple[str, ...], waivers: WaiverSet
 ) -> str:
     thresholds = {
         item.metric: {
@@ -203,7 +234,7 @@ def _metric_available(coverage_record: CoverageRecord, metric: str) -> bool:
 def _blocked_coverage_record(
     coverage_record: CoverageRecord,
     criterion: CoverageCriterion,
-    waivers: ApprovedWaiverSet,
+    waivers: WaiverSet,
     required_tests: tuple[str, ...],
     diagnostics: list[dict[str, str]],
 ) -> EvaluatedCoverageRecord:
@@ -307,7 +338,7 @@ def _ungated_coverage_record(
 def _scored_coverage_record(
     coverage_record: CoverageRecord,
     criterion: CoverageCriterion,
-    approved_waivers: ApprovedWaiverSet,
+    approved_waivers: WaiverSet,
     required_tests: tuple[str, ...],
     score: ThresholdScore,
 ) -> EvaluatedCoverageRecord:
@@ -331,12 +362,12 @@ def _scored_coverage_record(
 
 
 def _waived_dispositions(waiver_match: ApprovedWaiverMatch) -> dict[str, dict[str, object]]:
-    """Waived disposition per matched Coverage Point id, with approval provenance."""
+    """Waived disposition per matched Coverage Point id, with its waiver provenance."""
     return {
         waiver.point_id: {
             "kind": "waived",
             "reason": waiver.reason,
-            "waiver_id": waiver.waiver_id,
+            **({} if waiver.waiver_id is None else {"waiver_id": waiver.waiver_id}),
             "waiver_file": waiver.waiver_file,
             "waiver_fingerprint": waiver.waiver_fingerprint,
             "provenance": waiver.provenance,
@@ -348,11 +379,14 @@ def _waived_dispositions(waiver_match: ApprovedWaiverMatch) -> dict[str, dict[st
 def evaluate_coverage_record(
     coverage_record: CoverageRecord,
     criterion: CoverageCriterion | None,
-    approved_waivers: ApprovedWaiverSet,
+    approved_waivers: WaiverSet,
 ) -> EvaluatedCoverageRecord:
     """Return a new immutable Coverage Record with deterministic policy evidence."""
     waiver_match = approved_waivers.match(coverage_record)
     coverage_record = apply_point_dispositions(coverage_record, _waived_dispositions(waiver_match))
+    coverage_record = replace(
+        coverage_record, findings=(*coverage_record.findings, *waiver_match.warnings)
+    )
     diagnostics = [
         _diagnostic(item.code, item.pointer, item.message) for item in waiver_match.findings
     ]
@@ -389,15 +423,15 @@ def _without_approved_waivers(coverage_record: CoverageRecord) -> CoverageRecord
         {
             point.id: {"kind": "eligible"}
             for point in coverage_record.points
-            if point.disposition.get("kind") == "waived" and "waiver_id" in point.disposition
+            if point.disposition.get("kind") == "waived" and "waiver_file" in point.disposition
         },
     )
 
 
 def strict_reevaluation(
-    coverage_record: CoverageRecord, waivers: ApprovedWaiverSet, *, criterion: CoverageCriterion
+    coverage_record: CoverageRecord, waivers: WaiverSet, *, criterion: CoverageCriterion
 ) -> EvaluatedCoverageRecord:
-    """Evaluate a persisted Coverage Record strictly against a new Approved Waiver Set."""
+    """Evaluate a persisted Coverage Record strictly against a new Waiver Set."""
     return evaluate_coverage_record(_without_approved_waivers(coverage_record), criterion, waivers)
 
 

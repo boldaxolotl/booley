@@ -85,10 +85,15 @@ def targets_for(listing: TargetListing, flow: str) -> tuple[str, ...]:
     return tuple(row.selector for row in listing.rows if drives in row.flows)
 
 
+def _advice(reason: str, hint: str) -> str:
+    """*reason*, then what to do: the reason's own trailing periods become one."""
+    return f"{reason.rstrip('.')}. {hint}"
+
+
 def targets_problem(listing: TargetListing, flow: str) -> str:
     """Why a Run form offers *flow* no Target and what to do; empty when it offers one."""
     if listing.problem:
-        return f"Targets unavailable: {listing.problem}. {TYPE_TARGETS}"
+        return _advice(f"Targets unavailable: {listing.problem}", TYPE_TARGETS)
     return "" if targets_for(listing, flow) else NO_FITTING_TARGET
 
 
@@ -105,7 +110,7 @@ class RunChoices:
 
 def runs_problem(choices: RunChoices) -> str:
     """Why the Test Runs cannot be listed and what to do; empty when they can."""
-    return f"{choices.problem}. {TYPE_RUNS}" if choices.problem else ""
+    return _advice(choices.problem, TYPE_RUNS) if choices.problem else ""
 
 
 def inspection_blocker(worktree: Path) -> str:

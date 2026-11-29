@@ -5,9 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -16,16 +14,11 @@ import pytest
 from booley.harness import sandbox_stop_warning
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.runtime import booley_dir as booley_dir_module
-from booley.runtime import job_records, session_runtime
+from booley.runtime import job_records, session_admission
 from booley.runtime.pid import capture_process_identity
-from booley.runtime.platform_paths import run_captured_bounded
-from tests.harness.session_docker_fake import (
-    SessionDockerFake,
-    install_sandbox_exec,
-    route_session_commands,
-    run_cli,
-)
-from tests.time_budget import hang_guard_s
+from tests.fake_docker_executable import install_fake_docker
+from tests.harness.session_docker_fake import isolate_session_cli, run_cli
+from tests.time_budget import scaled
 
 linux_only = pytest.mark.skipif(
     not sys.platform.startswith("linux"),
@@ -64,9 +57,6 @@ def _own_identity() -> dict[str, Any]:
     return identity.to_payload()
 
 
-Probe = Callable[[list[str]], subprocess.CompletedProcess[str]]
-
-
 class _SessionDown:
     """Run `booley session down` for one Session of a Project whose Booley Directory is here."""
 
@@ -74,37 +64,38 @@ class _SessionDown:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         self._monkeypatch = monkeypatch
-        self._tmp_path = tmp_path
         self._capsys = capsys
         self.root = tmp_path / "project"
         self.booley_dir = self.root / ".booley"
         self.booley_dir.mkdir(parents=True)
+        # The warnings name each Job's run time, so the wall clock is fixed.
         monkeypatch.setattr(sandbox_stop_warning, "wall_clock", lambda: NOW)
         monkeypatch.chdir(self.root)
         monkeypatch.setenv("BOOLEY_DIR", str(self.booley_dir))
         booley_dir_module.reset_cache()
+        isolate_session_cli(monkeypatch, tmp_path)
+        # The probe's `docker exec` runs here, as in a Sandbox that mounts this Booley Directory.
+        self.docker = install_fake_docker(tmp_path / "docker", monkeypatch, {}, images={})
+        self.name = self.docker.add_headless_session(self.root)
 
-    def __call__(
-        self, probe: Probe | None = None, *, running: bool = True
-    ) -> tuple[str, list[tuple[list[str], dict[str, Any]]]]:
-        """Return stderr and the probe calls; the command exits 0 and removes the Session."""
-        fake = SessionDockerFake()
-        name = session_runtime.session_container_name(self.root)
-        fake.add_session(name, self.root)
-        fake.containers[name]["State"]["Running"] = running
-        probed = route_session_commands(
-            self._monkeypatch, self._tmp_path, fake.run, fake.containers, probe=probe
-        )
+    def answer(self, code: int = 0, stdout: str = "", stderr: str = "") -> None:
+        """Answer the probe's `docker exec` instead of running it."""
+        self.docker.answer("exec", "python3", code=code, stdout=stdout, stderr=stderr)
+
+    def __call__(self, *, running: bool = True) -> str:
+        """Return stderr; the command exits 0 and removes the Session."""
+        if not running:
+            self.docker.containers[self.name] = self.docker.containers[self.name] | {
+                "Running": False
+            }
         code = run_cli(self._monkeypatch, ["-C", str(self.root), "session", "down"])
         out = self._capsys.readouterr()
         assert code == 0, out.err
-        assert out.out == f"removed {name}\n"
-        return out.err, probed
+        assert out.out == f"removed {self.name}\n"
+        return out.err
 
-    def real_probe(self) -> Probe:
-        """Run the shipped probe in a `docker exec` that executes on this host."""
-        install_sandbox_exec(self._tmp_path, self._monkeypatch, self.booley_dir)
-        return lambda argv: run_captured_bounded(argv, timeout=hang_guard_s())
+    def probes(self) -> list[list[str]]:
+        return [call for call in self.docker.calls if call[0] == "exec"]
 
 
 @pytest.fixture
@@ -114,9 +105,10 @@ def session_down(
     return _SessionDown(monkeypatch, tmp_path, capsys)
 
 
-def _answer(running: list[Any], unreadable: list[str] | None = None) -> Probe:
-    stdout = json.dumps({"running": running, "unreadable": unreadable or []})
-    return lambda argv: subprocess.CompletedProcess(argv, 0, stdout, "")
+def _answer(
+    session_down: _SessionDown, running: list[Any], unreadable: list[str] | None = None
+) -> None:
+    session_down.answer(stdout=json.dumps({"running": running, "unreadable": unreadable or []}))
 
 
 def test_session_down_names_running_standalone_job_and_completes(
@@ -131,20 +123,18 @@ def test_session_down_names_running_standalone_job_and_completes(
         work_dir="/workspace/wt",
     )
 
-    err, probed = session_down(_answer([record.to_dict()]))
+    _answer(session_down, [record.to_dict()])
+    err = session_down()
 
     assert err == (
         "warning: Standalone Job flow sim (Target sim_fifo, worktree /workspace/wt) "
         "has run for 1h 02m and stops with the Sandbox\n"
     )
-    ((argv, kwargs),) = probed
-    assert (
-        argv[argv.index("-i") + 1]
-        == f"id-{session_runtime.session_container_name(session_down.root)}"
-    )
+    (argv,) = session_down.probes()
+    assert argv[argv.index("-i") + 1] == f"id-{session_down.name}"
     assert argv[argv.index("python3") :][:2] == ["python3", "-I"]
-    assert kwargs["stdin"] == subprocess.DEVNULL
-    assert kwargs["timeout"] > 0
+    verbs = [call[0] for call in session_down.docker.calls]
+    assert verbs.index("exec") < verbs.index("stop"), "the probe runs before the stop"
 
 
 @linux_only
@@ -164,7 +154,7 @@ def test_probe_keeps_only_live_running_records(session_down: _SessionDown) -> No
     # An identity the probe cannot judge counts as live: warn rather than hide the Job.
     write("scopeless", identity={"pid": own["pid"], "start_token": own["start_token"]})
 
-    err, _probed = session_down(session_down.real_probe())
+    err = session_down()
 
     assert sorted(re.findall(r"\(Target (\S+),", err)) == ["live", "no-identity", "scopeless"]
     assert err.count("\n") == 3
@@ -172,39 +162,57 @@ def test_probe_keeps_only_live_running_records(session_down: _SessionDown) -> No
 
 @linux_only
 def test_probe_reports_nothing_without_records_dir(session_down: _SessionDown) -> None:
-    err, _probed = session_down(session_down.real_probe())
+    err = session_down()
 
     assert err == ""
 
 
 @pytest.mark.parametrize(
-    ("probe", "reason"),
+    ("reply", "reason"),
     [
-        (
-            subprocess.CompletedProcess([], 1, "", "docker: no such container\n"),
-            "no such container",
-        ),
-        (subprocess.CompletedProcess([], 0, "not json", ""), "Expecting value"),
-        (subprocess.CompletedProcess([], 0, '{"running": "x"}', ""), "no 'running' list"),
-        (OSError("docker not found"), "docker not found"),
-        (subprocess.TimeoutExpired("docker", 15), "timed out"),
+        ((1, "", "docker: no such container\n"), "no such container"),
+        ((0, "not json", ""), "Expecting value"),
+        ((0, '{"running": "x"}', ""), "no 'running' list"),
         (None, "the Sandbox is not running"),
     ],
-    ids=["exit-code", "not-json", "bad-shape", "no-docker", "timeout", "sandbox-stopped"],
+    ids=["exit-code", "not-json", "bad-shape", "sandbox-stopped"],
 )
 def test_session_down_skips_check_and_completes(
-    session_down: _SessionDown, probe: Any, reason: str
+    session_down: _SessionDown, reply: tuple[int, str, str] | None, reason: str
 ) -> None:
-    def run_probe(_argv: list[str]) -> subprocess.CompletedProcess[str]:
-        if isinstance(probe, BaseException):
-            raise probe
-        return probe
+    if reply is not None:
+        session_down.answer(*reply)
 
-    err, _probed = session_down(run_probe, running=probe is not None)
+    err = session_down(running=reply is not None)
 
     assert err.startswith("warning: skipped the running Standalone Job check: ")
     assert reason in err
     assert err.count("\n") == 1
+
+
+def test_session_down_completes_after_the_probe_times_out(
+    session_down: _SessionDown, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Private: the probe's 15 s bound is a module constant no caller sets; the test needs
+    # it to expire while the shared fake holds the probe's `docker exec`.
+    monkeypatch.setattr(sandbox_stop_warning, "_PROBE_TIMEOUT_S", scaled(0.5))
+    session_down.answer()  # no probe process runs inside that bound
+    session_down.docker.pause_after("exec")
+
+    err = session_down()
+
+    assert err.startswith("warning: skipped the running Standalone Job check: ")
+    assert "timed out" in err
+
+
+def test_probe_without_a_docker_cli_is_skipped(session_down: _SessionDown) -> None:
+    (sandbox,) = session_admission.running_project_sandboxes(session_down.root)
+
+    with session_down.docker.absent():
+        (line,) = sandbox_stop_warning.standalone_job_warnings(sandbox)
+
+    assert line.startswith("warning: skipped the running Standalone Job check: ")
+    assert "No such file or directory" in line
 
 
 @linux_only
@@ -215,7 +223,7 @@ def test_unreadable_record_is_named_and_live_jobs_still_warned(session_down: _Se
     (records_dir / "broken.json").write_bytes(b"{not json")
     (records_dir / "bad-schema.json").write_bytes(b'{"status": "running", "run_id": "bad-schema"}')
 
-    err, _probed = session_down(session_down.real_probe())
+    err = session_down()
 
     assert err.splitlines() == [
         "warning: Standalone Job specialist sim (worktree /workspace/wt) "
@@ -238,7 +246,8 @@ def test_wrong_typed_running_record_is_unreadable_not_a_crash(
     )
     bad = {**good.to_dict(), "run_id": "bad", **bad_fields}
 
-    err, _probed = session_down(_answer([good.to_dict(), bad]))
+    _answer(session_down, [good.to_dict(), bad])
+    err = session_down()
 
     assert err.splitlines() == [
         "warning: Standalone Job flow sim (worktree unknown) has run for 1h 02m "

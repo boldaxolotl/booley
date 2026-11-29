@@ -409,10 +409,11 @@ def _coverage_test_projection(run: CoverageRun) -> dict[str, object]:
         "failure_kind",
         "error_tail",
         "simulator_returncode",
+        "cycle_count",
     ):
         value = run.attributes.get(field)
         if (isinstance(value, str) and value) or (
-            field == "simulator_returncode" and isinstance(value, int)
+            field in {"simulator_returncode", "cycle_count"} and isinstance(value, int)
         ):
             entry[field] = value
     pre_sim = run.attributes.get("pre_sim")

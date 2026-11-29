@@ -101,8 +101,10 @@ def _analysis_envelope(
 class CoverageAnalyzer:
     """Compose analysis with one external, text-only model call."""
 
-    def __init__(self, model: Callable[[str], object]) -> None:
+    def __init__(self, model: Callable[[str], object], *, waiver_entries: bool = False) -> None:
         self._model = model
+        # Candidates are advice for a waiver entry (``coverage-waivers-v2``), not approvals.
+        self._waiver_entries = waiver_entries
 
     def analyze_coverage_record(
         self,
@@ -120,12 +122,18 @@ class CoverageAnalyzer:
                 "Sources unavailable, unsafe, or stale; analysis uses normalized report evidence only."
             )
         response, analysis_scope = _model_response(
-            self._model(_analysis_prompt(envelope, sources, instruction)), coverage_record
+            self._model(_analysis_prompt(envelope, sources, instruction)),
+            coverage_record,
+            _candidate_fields(self._waiver_entries),
         )
         points = {point.id: point for point in coverage_record.points}
         response = _validate_response(response, points)
         response["waiver_candidates"] = _screen_candidates(
-            response["waiver_candidates"], coverage_record, points, sources
+            response["waiver_candidates"],
+            coverage_record,
+            points,
+            sources,
+            waiver_entries=self._waiver_entries,
         )
         report = {
             "$schema": envelope.schema,
@@ -162,8 +170,13 @@ def _analysis_prompt(
     )
 
 
+def _candidate_fields(waiver_entries: bool) -> set[str]:
+    """The model-authored candidate fields besides the point reference."""
+    return {"reason", "evidence"} | (set() if waiver_entries else {"proof_reference"})
+
+
 def _model_response(
-    model_result: object, coverage_record: CoverageRecord
+    model_result: object, coverage_record: CoverageRecord, fields: set[str]
 ) -> tuple[object, dict[str, object] | None]:
     if not isinstance(model_result, CoverageModelResult):
         return model_result, None
@@ -175,7 +188,7 @@ def _model_response(
         **model_result.analysis_scope,
     }
     response = _normalize_scoped_response(
-        model_result.response, coverage_record, model_result.point_references, scope
+        model_result.response, coverage_record, model_result.point_references, scope, fields
     )
     return response, scope
 
@@ -192,6 +205,7 @@ def _normalize_scoped_response(
     coverage_record: CoverageRecord,
     point_references: Mapping[str, str],
     analysis_scope: Mapping[str, object],
+    fields: set[str],
 ) -> dict[str, object]:
     response = require_dict(value)
     if set(response) != {"hypotheses", "recommendations", "waiver_candidates"}:
@@ -208,7 +222,7 @@ def _normalize_scoped_response(
             response[category], category, text_key, references, points, delivered, issues
         )
     normalized["waiver_candidates"] = _normalize_scoped_candidates(
-        response["waiver_candidates"], references, points, delivered, issues
+        response["waiver_candidates"], references, points, delivered, issues, fields
     )
     _raise_reference_issues(issues)
     return normalized
@@ -269,9 +283,9 @@ def _normalize_scoped_candidates(
     points: set[str],
     delivered: set[str],
     issues: list[_ReferenceIssue],
+    fields: set[str],
 ) -> list[dict[str, object]]:
     normalized = []
-    fields = {"reason", "evidence", "proof_reference"}
     for index, item in enumerate(require_list(value)):
         record = require_dict(item)
         reference_key = next(
@@ -440,6 +454,8 @@ def _screen_candidates(
     coverage_record: CoverageRecord,
     points: Mapping[str, CoveragePoint],
     sources: CoverageSourceClosure | None,
+    *,
+    waiver_entries: bool,
 ) -> list[dict[str, object]]:
     rtl = {
         record["path"]: record["sha256"]
@@ -448,16 +464,9 @@ def _screen_candidates(
     screened = []
     seen = set()
     for value_item in require_list(value):
-        try:
-            item = require_dict(value_item)
-            if set(item) != {"point_id", "reason", "evidence", "proof_reference"}:
-                raise CoverageAnalysisError("Malformed waiver candidate")
-            if any(not isinstance(value, str) for value in item.values()):
-                raise CoverageAnalysisError("Candidate fields must be strings")
-        except BoundaryError as exc:
-            raise CoverageAnalysisError(f"Malformed waiver candidate: {exc}") from exc
+        item = _candidate_item(value_item, _candidate_fields(waiver_entries) | {"point_id"})
         point = points.get(item["point_id"])
-        screening, detail = _candidate_screen(item, point, rtl, sources)
+        screening, detail = _candidate_screen(item, point, rtl, sources, waiver_entries)
         if item["point_id"] in seen:
             screening, detail = "forbidden", "Duplicate candidate for the same exact point"
         seen.add(item["point_id"])
@@ -469,25 +478,52 @@ def _screen_candidates(
                 "source_fingerprint": rtl.get(point.identity.source) if point else None,
                 "screening": screening,
                 "screening_reason": detail,
-                "approval": "not_approved",
+                **_candidate_status(point, sources, waiver_entries),
             }
         )
     return screened
 
 
-def _candidate_screen(item, point, rtl, sources) -> tuple[str, str]:
+def _candidate_item(value: object, fields: set[str]) -> dict[str, str]:
+    try:
+        item = require_dict(value)
+        if set(item) != fields:
+            raise CoverageAnalysisError("Malformed waiver candidate")
+        if any(not isinstance(field, str) for field in item.values()):
+            raise CoverageAnalysisError("Candidate fields must be strings")
+    except BoundaryError as exc:
+        raise CoverageAnalysisError(f"Malformed waiver candidate: {exc}") from exc
+    return cast(dict[str, str], item)
+
+
+def _candidate_status(
+    point: CoveragePoint | None, sources: CoverageSourceClosure | None, waiver_entries: bool
+) -> dict[str, str | None]:
+    if not waiver_entries:
+        return {"approval": "not_approved"}
+    digest = None
+    if point is not None and sources is not None:
+        digest = sources.point_source_lines_sha256(point)
+    return {"source_lines_sha256": digest}
+
+
+def _candidate_screen(item, point, rtl, sources, waiver_entries: bool = False) -> tuple[str, str]:
     problem = waivable_point_problem([] if point is None else [point], rtl)
     if point is None or (problem is not None and problem != "ineligible"):
         return "forbidden", "Candidate must identify an exact RTL Coverage Point"
     if problem == "ineligible" or item["reason"] not in {"excluded", "unreachable"}:
-        return "forbidden", "Point is not eligible or reason is not an allowed approval reason"
+        allowed = "waiver" if waiver_entries else "approval"
+        return "forbidden", f"Point is not eligible or reason is not an allowed {allowed} reason"
     if sources is None or not item["evidence"].strip():
-        return (
-            "investigate",
-            "Verified sources and supporting evidence are required for human review",
-        )
+        needed = "before writing a waiver entry" if waiver_entries else "for human review"
+        return "investigate", f"Verified sources and supporting evidence are required {needed}"
     if item["reason"] == "unreachable" and sum(point.hits_by_run.values()) > 0:
-        # ADR 0066: a human review proof is written at approval, so a model
-        # proof reference is optional; observed hits still contradict the claim.
+        # No model proof reference is required or trusted here:
+        # observed hits contradict the claim whatever the model cites.
         return "investigate", "Unreachability is contradicted by observed hits"
+    if waiver_entries:
+        return (
+            "ready_for_human_review",
+            "A person or the Developer Agent may write this waiver entry",
+        )
     return ("ready_for_human_review", "A human must accept or reject this candidate")

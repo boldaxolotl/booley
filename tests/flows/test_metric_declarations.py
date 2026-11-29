@@ -139,7 +139,7 @@ def _coverage_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Coverage values of a real ``sim --coverage`` run."""
     from booley.flows.sim.metrics import simulation_flow_metrics
 
-    outcome = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution())
+    outcome = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution(cycles=40))
     return simulation_flow_metrics(outcome)
 
 

@@ -313,7 +313,7 @@ Try:
   cursor+new filter, undelivered ref, limit 100000, 64 KiB response, total budget); candidates
   (excluded/unreachable → `not_approved`; an unhit `unreachable` with
   evidence but no proof reference → `ready_for_human_review`, still
-  `not_approved` (ADR 0066); missing evidence, observed hit, report-only →
+  `not_approved`; missing evidence, observed hit, report-only →
   investigate;
   TB, unscored, waived, duplicate, bad reason, `point:999999999` → forbidden); model faults (malformed JSON,
   missing fields, incomplete, invented ref, context exhausted) → failed report, state unchanged. Restore the

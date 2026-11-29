@@ -524,8 +524,8 @@ def _coverage_test_outcome(item: Mapping[str, object]) -> SimulationTestOutcome:
     error_tail = item.get("error_tail")
     if not isinstance(error_tail, str):
         error_tail = "" if verdict == "pass" else f"coverage simulation {verdict}"
-    # The verdict is checked against the literal set above; the termination and failure kind
-    # are written by this package's collector and are not re-checked on read.
+    # The verdict is checked against the literal set above; the termination, failure kind and
+    # Cycle Count are written by this package's collector and are not re-checked on read.
     test = SimulationTestOutcome(
         name=name,
         verdict=cast(SimulationVerdict, verdict),
@@ -537,6 +537,7 @@ def _coverage_test_outcome(item: Mapping[str, object]) -> SimulationTestOutcome:
         error_tail=error_tail,
         termination=cast(RunTerminationKind, item.get("termination", "completed")),
         failure_kind=cast(SimulationFailureKind, item.get("failure_kind", "")),
+        cycles=cast("int | None", item.get("cycle_count")),
     )
     return test
 

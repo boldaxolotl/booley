@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import shutil
 from pathlib import Path
 
 import pytest
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import git
-from tests.harness.session_docker_fake import SandboxDocker, completed, serve_migration_docker
 from tests.owned_scratch_support import exited_process_payload
 from tests.subprocess_budget import run_bounded_child
 
@@ -35,9 +37,24 @@ def selection(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def docker(monkeypatch) -> SandboxDocker:
-    """A quiescent host: Docker answers, and no Sandbox runs unless a test scripts one."""
-    return serve_migration_docker(monkeypatch)
+def docker(monkeypatch, tmp_path_factory) -> FakeDocker:
+    """A quiescent host: Docker answers, and no Sandbox runs unless a test answers otherwise."""
+    # Outside ``tmp_path``, which the tests snapshot.
+    return install_fake_docker(tmp_path_factory.mktemp("docker"), monkeypatch, {})
+
+
+def _hide_docker(monkeypatch, docker: FakeDocker) -> None:
+    """Leave Git, and no ``docker``, on ``PATH``."""
+    git_program = shutil.which("git")
+    assert git_program
+    folder = Path(git_program).parent
+    if shutil.which("docker", path=str(folder)):
+        if os.name == "nt":
+            pytest.skip("Git and Docker share a PATH folder")
+        folder = docker.path.parent / "git-only"
+        folder.mkdir()
+        (folder / "git").symlink_to(git_program)
+    monkeypatch.setenv("PATH", str(folder))
 
 
 def _repository(path: Path) -> None:
@@ -237,7 +254,7 @@ def _prepared_journal(root: Path):
         ("inventory", "cannot inventory"),
     ],
 )
-def test_interrupted_journal_refuses_without_writes(tmp_path, docker, fault, message):
+def test_interrupted_journal_refuses_without_writes(tmp_path, monkeypatch, docker, fault, message):
     _repository(tmp_path)
     (tmp_path / OLD).mkdir()
     plan = _prepared_journal(tmp_path)
@@ -248,7 +265,7 @@ def test_interrupted_journal_refuses_without_writes(tmp_path, docker, fault, mes
         link = str(tmp_path / "AGENTS.md")
         data["edits"].append({"path": link, "link_before": f"{OLD}/AGENTS.md"})
     else:
-        docker.missing = True
+        _hide_docker(monkeypatch, docker)
     plan.journal.write_text(json.dumps(data))
     before = _snapshot(tmp_path)
     with pytest.raises(BooleyLayoutError, match=message):
@@ -416,13 +433,13 @@ _INCOMPLETE_INVENTORIES = [
         *((document, "invalid inventory") for document in _INCOMPLETE_INVENTORIES),
     ],
 )
-def test_docker_inventory_refuses_before_any_write(tmp_path, docker, fault, message):
+def test_docker_inventory_refuses_before_any_write(tmp_path, monkeypatch, docker, fault, message):
     _repository(tmp_path)
     (tmp_path / OLD).mkdir()
     if fault == "no-cli":
-        docker.missing = True
+        _hide_docker(monkeypatch, docker)
     elif fault == "daemon-down":
-        docker.failing.add("ps")
+        docker.answer("ps", code=1, stderr="daemon down")
     else:
         # A labelled Sandbox is refused although no local spec or mount names the Project.
         labelled = {
@@ -430,8 +447,8 @@ def test_docker_inventory_refuses_before_any_write(tmp_path, docker, fault, mess
             "Mounts": [{"Type": "bind", "Source": "/desktop-remapped/source"}],
         }
         document = labelled if fault == "project-label" else fault
-        docker.script(("ps",), completed(stdout="live\n"))
-        docker.script(("container", "inspect"), completed(stdout=json.dumps(document)))
+        docker.answer("ps", stdout="live\n")
+        docker.answer("container", "inspect", stdout=json.dumps(document))
     before = _snapshot(tmp_path)
     with pytest.raises(BooleyLayoutError, match=message):
         inspect_migration(tmp_path)
@@ -498,11 +515,11 @@ def test_seed_on_retired_layout_reports_full_init_without_traceback_or_writes(tm
 
 
 def test_check_reports_pending_rename_even_when_docker_inventory_is_unavailable(
-    tmp_path, docker, capsys
+    tmp_path, monkeypatch, docker, capsys
 ):
     _repository(tmp_path)
     (tmp_path / OLD).mkdir()
-    docker.missing = True
+    _hide_docker(monkeypatch, docker)
     before = _snapshot(tmp_path)
     assert run_init(argparse.Namespace(check_only=True), tmp_path) == 2
     output = capsys.readouterr().out

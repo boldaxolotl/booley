@@ -20,12 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar, cast
 
 # Re-exported: callers import the verdict codes from here.
-from booley.core.exit_codes import (  # noqa: F401
-    EXIT_CANCELLED,
-    EXIT_ERROR,
-    EXIT_FAILURE,
-    EXIT_SUCCESS,
-)
+from booley.core.exit_codes import EXIT_CANCELLED, EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS  # noqa: F401
 
 logger = logging.getLogger(__name__)
 _MAX_COMPLETION_MESSAGE_CHARS = 500

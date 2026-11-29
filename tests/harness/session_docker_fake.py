@@ -1,4 +1,4 @@
-"""Stateful fake of the Docker CLI boundary for headless Sessions whose Project directory may be gone."""
+"""Session test support, and the Docker CLI fakes #5515 has not yet moved onto the shared fake."""
 
 from __future__ import annotations
 
@@ -8,11 +8,9 @@ import io
 import itertools
 import json
 import os
-import shutil
-import stat
 import subprocess
 import sys
-from collections.abc import Callable, Container
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,16 +22,12 @@ from booley.harness import booley as cli
 from booley.harness import incontainer_register, sandbox_stop_warning
 from booley.runtime import booley_dir as booley_dir_module
 from booley.runtime import (
-    booley_dir_migration,
     host_docker,
     incontainer_setup,
     runtime_attachment,
     session_runtime,
     worktree_mount_repair,
 )
-from tests.docker_cli_guard_plugin import allow_docker_cli
-
-_SRC_ROOT = Path(__file__).parents[2] / "src"
 
 
 def completed(
@@ -81,61 +75,6 @@ def container_inspect_output(state: dict[str, Any], template: str | None) -> str
     if template.startswith("{{json (index "):
         return json.dumps(labels.get(template.split('"')[1]))
     return json.dumps(labels)
-
-
-class SessionDockerFake:
-    """Serve the `docker` argv `session down` and the hint builders issue."""
-
-    def __init__(self) -> None:
-        self.containers: dict[str, dict[str, Any]] = {}
-        self.calls: list[list[str]] = []
-        self.removed: list[str] = []
-        self.stopped: list[str] = []
-        self.probed: list[tuple[list[str], dict[str, Any]]] = []
-
-    def add_session(self, name: str, root: Path) -> None:
-        self.containers[name] = headless_session_entry(name, root)
-
-    def _find(self, key: str) -> str | None:
-        for name, entry in self.containers.items():
-            if key in {name, entry["Id"]}:
-                return name
-        return None
-
-    def run(self, argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        self.calls.append(list(argv))
-        args = argv[1:]
-        if args[0] == "ps":
-            return self._ps(args)
-        if args[:2] == ["container", "inspect"]:
-            name = self._find(args[2])
-            if name is None:
-                return completed(1, stderr="No such container")
-            return completed(stdout=json.dumps(self.containers[name]))
-        if args[0] == "stop":
-            self.stopped.append(args[1])
-            return completed()
-        if args[:2] == ["rm", "-f"]:
-            name = self._find(args[2])
-            if name is not None:
-                self.removed.append(name)
-                del self.containers[name]
-            return completed()
-        raise AssertionError(f"unexpected docker call: {argv}")
-
-    def _ps(self, args: list[str]) -> subprocess.CompletedProcess[str]:
-        rows = []
-        for name, entry in sorted(self.containers.items()):
-            labels = entry["Config"]["Labels"]
-            if "-a" in args:
-                continue  # headless Sessions carry no VS Code folder label
-            if "--no-trunc" in args:
-                rows.append(
-                    f"{entry['Id']}\t{name}\t\t{labels['booley.project-id']}\t{labels['booley.role']}"
-                )
-            elif entry["State"]["Running"]:
-                rows.append(f"{entry['Id']}\t{name}")
-        return completed(stdout="".join(f"{row}\n" for row in rows))
 
 
 class SandboxDocker:
@@ -428,25 +367,6 @@ def run_registrar_on_post_start(
     return runs
 
 
-def route_docker_commands(
-    monkeypatch: pytest.MonkeyPatch, docker: SandboxDocker, *, executable: str = "docker"
-) -> SandboxDocker:
-    """Answer every *executable* argv that reaches ``subprocess.run`` from *docker*; run others for real.
-
-    Pairs with the routing fixtures of ``tests/docker_cli_guard.py``, which send each
-    host-side Docker capture through ``subprocess.run``.
-    """
-    real_run = subprocess.run
-
-    def run(argv: Any, *args: Any, **kwargs: Any) -> Any:
-        if isinstance(argv, list) and argv and argv[0] == executable:
-            return docker.run(argv, **kwargs)
-        return real_run(argv, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", run)
-    return docker
-
-
 def attach_commands(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -489,28 +409,6 @@ def docker_runner(
     return lambda args, timeout: run(["docker", *args], timeout=timeout)
 
 
-def route_session_commands(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    run: Callable[..., subprocess.CompletedProcess[str]],
-    existing: Container[str],
-    *,
-    probe: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
-) -> list[tuple[list[str], dict[str, Any]]]:
-    """Send every Docker call `booley session down` makes to *run*.
-
-    Also isolates host state under *tmp_path* and skips the host-only and host-install
-    gates. *probe* answers the argv of the Standalone Job probe's `docker exec` (default:
-    no running Job); returns the `(argv, kwargs)` of each probe call.
-    """
-    isolate_session_cli(monkeypatch, tmp_path)
-    # `_run` is the Session's one Docker CLI runner and no public entry takes a runner.
-    monkeypatch.setattr(session_runtime, "_run", run)
-    monkeypatch.setattr(host_docker, "container_exists", lambda name: name in existing)
-    monkeypatch.setattr(host_docker, "network_exists", lambda _name: False)
-    return serve_standalone_probe(monkeypatch, probe)
-
-
 def serve_standalone_probe(
     monkeypatch: pytest.MonkeyPatch,
     probe: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
@@ -533,62 +431,7 @@ def serve_standalone_probe(
     return probed
 
 
-def install_sandbox_exec(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, booley_dir: Path, *, protocol: bool = True
-) -> None:
-    """Put a `docker` on PATH whose `exec` runs the in-Sandbox `python3` command here.
-
-    It applies the `-e` pairs, points `PYTHONPATH` at `src/` and sets `BOOLEY_DIR`. With
-    *protocol* false it runs only `python3 -I` commands (the cwd and Standalone Job
-    probes) and exits 127 for the execution supervisor, a Sandbox without an execution
-    protocol. Linux only: the shim has a shebang and the Sandbox processes read `/proc`.
-    Installing it lets the test start `docker`: see `tests/docker_cli_guard_plugin.py`.
-    """
-    allow_docker_cli()
-    guard = "" if protocol else "if args[start+1]!='-I':sys.exit(127)\n"
-    binary = tmp_path / "docker"
-    binary.write_text(
-        "#!/usr/bin/python3\n"
-        "import os,sys\n"
-        "args=sys.argv[1:]\n"
-        "for index,arg in enumerate(args):\n"
-        " if arg=='-e':\n"
-        "  key,value=args[index+1].split('=',1)\n"
-        "  os.environ[key]=value\n"
-        "start=args.index('python3')\n"
-        f"{guard}"
-        "os.execvp(args[start],args[start:])\n",
-        encoding="utf-8",
-    )
-    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("PYTHONPATH", f"{_SRC_ROOT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
-    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    booley_dir_module.reset_cache()
-
-
 def run_cli(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
     """Run `booley <argv>` in-process and return its exit code."""
     monkeypatch.setattr(sys, "argv", ["booley", *argv])
     return cli.main()
-
-
-def serve_migration_docker(monkeypatch: pytest.MonkeyPatch) -> SandboxDocker:
-    """Answer the Booley Directory migration's Docker inventory from a new fake.
-
-    The fake's ``missing`` also hides ``docker`` from command lookup.
-    """
-    docker = SandboxDocker()
-    which = shutil.which
-
-    def lookup(name: str, *args: Any, **kwargs: Any) -> str | None:
-        if name == "docker":
-            return None if docker.missing else "docker"
-        return which(name, *args, **kwargs)
-
-    # The migration's two Docker seams: command lookup and its bounded capture.
-    monkeypatch.setattr(shutil, "which", lookup)
-    monkeypatch.setattr(
-        booley_dir_migration, "run_captured_bounded", lambda argv, **_kw: docker.run(argv)
-    )
-    return docker

@@ -9,6 +9,7 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
+from booley.runtime import image_build_contracts
 from booley.runtime.build_stamp import (
     BuildProfile,
     _iter_development_context_files,
@@ -17,7 +18,6 @@ from booley.runtime.build_stamp import (
     stamp_path,
     write_build_stamp,
 )
-from booley.runtime.image_build_contracts import source_image_build_contracts
 
 
 def _validate_checkout(checkout: Path) -> None:
@@ -32,7 +32,7 @@ def _validate_checkout(checkout: Path) -> None:
                 break
             if parent.is_symlink():
                 raise ValueError(f"checkout source directory is a symlink: {parent}")
-    source_image_build_contracts(checkout)
+    image_build_contracts.source_image_build_contracts(checkout)
 
 
 def _require_checkout_revision(checkout: Path) -> None:

@@ -7,8 +7,8 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import threading
+import zoneinfo
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -20,14 +20,14 @@ from tests import eda_grant_support
 from tests.conftest import symlink_or_skip
 from tests.devcontainer_spec_support import build_spec
 from tests.docker_host_support import fake_docker_host
-from tests.harness.session_docker_fake import serve_sandbox_docker
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.session_issuance_support import (
     damaged,
     fixed,
     install_trusted_validator,
     issue_built,
     plain_builder,
-    stub_keeper,
+    sandbox_image,
 )
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
@@ -60,9 +60,17 @@ _HOST_GIT = shutil.which("git", path=_HOST_PATH)
 
 
 @pytest.fixture
-def trusted_validator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
+    """A Docker host holding the Sandbox Image the issuance tests pin, and no keeper."""
+    images = {"sha256:image": sandbox_image("sha256:image")}
+    return install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images=images)
+
+
+@pytest.fixture
+def trusted_validator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> Path:
     executable = install_trusted_validator(tmp_path, monkeypatch)
-    monkeypatch.setenv("PATH", str(executable.parent))
+    path = os.pathsep.join((str(executable.parent), str(docker.path.parent)))
+    monkeypatch.setenv("PATH", path)
     return executable
 
 
@@ -307,7 +315,7 @@ def _preview_for_rollback(
 
 
 def test_prepared_issue_restores_previous_spec_when_issuance_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -333,11 +341,7 @@ def test_prepared_issue_restores_previous_spec_when_issuance_fails(
     )
     stamp = runtime_spec.stamp_path(project)
     runtime_spec._write_stamp(stamp, previous_issuance)
-    keeper_restores = []
-    monkeypatch.setattr(
-        "booley.runtime.host_docker.tag_image",
-        lambda source, target: keeper_restores.append((source, target)),
-    )
+    docker.images["sha256:old"] = "sha256:old"
     monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:old")
     monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:old")
 
@@ -358,11 +362,12 @@ def test_prepared_issue_restores_previous_spec_when_issuance_fails(
 
     assert path.read_text(encoding="utf-8") == "previous\n"
     assert runtime_spec._load_stamp(stamp) == previous_issuance
-    assert keeper_restores == [(previous_issuance.image_id, previous_issuance.keeper_image)]
+    assert docker.images[previous_issuance.keeper_image] == "sha256:old"
+    assert ["image", "tag", "sha256:old", previous_issuance.keeper_image] in docker.calls
 
 
 def test_prepared_issue_restores_spec_when_writer_partially_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -377,8 +382,6 @@ def test_prepared_issue_restores_spec_when_writer_partially_fails(
         raise OSError("disk full")
 
     monkeypatch.setattr(dc, "write_devcontainer", partial_write)
-    monkeypatch.setattr("booley.runtime.host_docker.image_id", lambda _image: None)
-    monkeypatch.setattr("booley.runtime.host_docker.remove_image_tag", lambda _image: None)
 
     with pytest.raises(OSError, match="disk full"):
         runtime_spec.issue_prepared(project, prepared)
@@ -387,19 +390,12 @@ def test_prepared_issue_restores_spec_when_writer_partially_fails(
 
 
 def test_failed_first_issue_removes_new_keeper_tag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     prepared = _preview_for_rollback(project, monkeypatch)
-    removed = []
-
-    def remove_keeper(image: str) -> None:
-        removed.append(image)
-
-    monkeypatch.setattr("booley.runtime.host_docker.image_id", lambda _image: None)
-    monkeypatch.setattr("booley.runtime.host_docker.remove_image_tag", remove_keeper)
     monkeypatch.setattr(
         dc, "write_devcontainer", lambda *_args: (_ for _ in ()).throw(OSError("disk full"))
     )
@@ -407,21 +403,18 @@ def test_failed_first_issue_removes_new_keeper_tag(
     with pytest.raises(OSError, match="disk full"):
         runtime_spec.issue_prepared(project, prepared)
 
-    assert removed == [runtime_spec.keeper_image(project)]
+    assert docker.removals() == [["image", "rm", "--no-prune", runtime_spec.keeper_image(project)]]
 
 
 def test_issue_fails_before_writing_when_keeper_state_cannot_be_inspected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
     prepared = _preview_for_rollback(project, monkeypatch)
     writer = Mock()
     monkeypatch.setattr(dc, "write_devcontainer", writer)
-    monkeypatch.setattr(
-        "booley.runtime.host_docker.image_id",
-        lambda _image: (_ for _ in ()).throw(RuntimeError("daemon unavailable")),
-    )
+    docker.answer("image", "inspect", code=1, stderr="Cannot connect to the Docker daemon")
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot snapshot"):
         runtime_spec.issue_prepared(project, prepared)
@@ -510,18 +503,13 @@ def test_builder_issuance_serializes_with_concurrent_grant_revoke(
     reset_cache()
 
 
-def test_resolve_image_id_rejects_missing_runtime_image(monkeypatch) -> None:
-    monkeypatch.setattr("booley.runtime.host_docker.image_id", lambda _image: None)
-
+def test_resolve_image_id_rejects_missing_runtime_image(docker: FakeDocker) -> None:
     with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot resolve Sandbox Image"):
         runtime_spec._resolve_image_id("missing:latest")
 
 
-def test_resolve_image_id_reports_docker_failure_naming_the_image(monkeypatch) -> None:
-    def fail(_image: str) -> str | None:
-        raise idk.ImageInspectError("cannot inspect Docker image 'busy:latest': daemon down")
-
-    monkeypatch.setattr(idk, "image_id", fail)
+def test_resolve_image_id_reports_docker_failure_naming_the_image(docker: FakeDocker) -> None:
+    docker.answer("image", "inspect", "busy:latest", code=1, stderr="daemon down")
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match=r"'busy:latest'.*daemon down"):
         runtime_spec._resolve_image_id("busy:latest")
@@ -550,7 +538,7 @@ def issued_preview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_vali
             protected_devcontainer_source=str(project / ".devcontainer"),
         )
 
-    prepared, path, stamp = issue_built(project, build, monkeypatch)
+    prepared, path, stamp = issue_built(project, build)
     return project, prepared, path, stamp
 
 
@@ -628,9 +616,7 @@ def _issue_in_mode(
 ) -> tuple[dict, Path]:
     """Preview and issue an unlicensed spec in one egress mode."""
 
-    prepared, path, _stamp = issue_built(
-        project, plain_builder(project, egress=egress), monkeypatch
-    )
+    prepared, path, _stamp = issue_built(project, plain_builder(project, egress=egress))
     return prepared.spec, path
 
 
@@ -651,6 +637,22 @@ def test_validate_rejects_spec_in_other_egress_mode(
     _set_host_egress(host_mode)
     with pytest.raises(runtime_spec.EgressDriftError, match=f"egress = '{host_mode}'"):
         runtime_spec.validate(project, spec, path)
+
+
+@pytest.mark.skipif(
+    "Asia/Tbilisi" not in zoneinfo.available_timezones(),
+    reason="needs the IANA zone database (Windows has none without tzdata)",
+)
+def test_iana_local_timezone_spec_issues_and_validates(
+    tmp_path, monkeypatch, trusted_validator
+) -> None:
+    del trusted_validator
+    project = _egress_project(tmp_path, monkeypatch)
+    prepared, path, _stamp = issue_built(
+        project, plain_builder(project, local_timezone="Asia/Tbilisi")
+    )
+    assert prepared.spec["containerEnv"]["TZ"] == "Asia/Tbilisi"
+    runtime_spec.validate(project, prepared.spec, path)
 
 
 def test_unproxied_policy_issues_and_validates_unproxied_spec(
@@ -924,7 +926,6 @@ def test_spec_refusal_names_the_repair_for_its_cause(
     damage(project, path)
     reset_cache()
     request.addfinalizer(reset_cache)
-    serve_sandbox_docker(monkeypatch)
     toml = project / ".booley" / "booley.toml"
     with pytest.raises(session_runtime.SessionError) as raised:
         getattr(session_runtime, entry)(project)
@@ -983,7 +984,7 @@ def test_real_grant_add_writes_no_journal_and_removes_stamp(issued, monkeypatch)
     assert issuance_invalidation.pending_invalidations() == ()
 
 
-def _revoke_issued_project(project: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
+def _revoke_issued_project(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     profile = eda_grant_support.register_license("site")
     grant = eda_grant_support.add_grant(project, "vivado", license_profile=profile.name)
     monkeypatch.setattr(
@@ -991,26 +992,21 @@ def _revoke_issued_project(project: Path, monkeypatch: pytest.MonkeyPatch) -> Mo
     )
     cleanup = Mock(return_value=())
     monkeypatch.setattr(flexnet_docker, "cleanup_project_resources_for_identity", cleanup)
-    docker = Mock(side_effect=AssertionError("Docker must not run after withdrawn issuance"))
-    monkeypatch.setattr("booley.runtime.host_docker._run_docker", docker)
-    monkeypatch.setattr(session_runtime, "_run", docker)
-    monkeypatch.setattr(session_runtime, "_create_session_container", docker)
-    monkeypatch.setattr("booley.runtime.runtime_attachment.run_command", docker)
     assert eda_grants.GrantCoordinator().revoke(project, "vivado") == grant
     assert authority.load_state().grants == ()
     assert issuance_invalidation.pending_invalidations() == ()
     assert not runtime_spec.stamp_path(project).exists()
     cleanup.assert_called_once_with(str(project.resolve()), runner=idk.relay_docker)
-    return docker
 
 
 @pytest.mark.usefixtures("fake_sandbox_attachment")
 @pytest.mark.parametrize("boundary", ["up", "ensure", "enter", "cli"])
 def test_real_revoke_reports_withdrawal_at_enter_and_cli(
-    issued, monkeypatch, capsys, boundary
+    issued, docker: FakeDocker, monkeypatch, capsys, boundary
 ) -> None:
     project, _spec, _path, _stamp = issued
-    docker = _revoke_issued_project(project, monkeypatch)
+    _revoke_issued_project(project, monkeypatch)
+    docker.forget_calls()  # no Docker call may follow a withdrawn issuance
     if boundary in {"up", "ensure", "enter"}:
         with pytest.raises(session_runtime.SessionError) as raised:
             if boundary == "enter":
@@ -1025,7 +1021,7 @@ def test_real_revoke_reports_withdrawal_at_enter_and_cli(
         error = capsys.readouterr().err
         assert _WITHDRAWN_ISSUANCE in error
         assert "corrupt" not in error
-    docker.assert_not_called()
+    assert docker.calls == []
 
 
 def test_inspect_prepared_accepts_exact_current_issuance(issued) -> None:
@@ -1106,7 +1102,6 @@ def test_issued_spec_accepts_only_the_harness_registrar(
                 mcp_start_command=registrar,
                 protected_devcontainer_source=str(project / ".devcontainer"),
             ),
-            monkeypatch,
         )
 
     if not accepted:
@@ -1178,7 +1173,7 @@ def test_no_eda_issuance_and_validation_never_open_authority_store(
             lambda *_args, **_kwargs: pytest.fail("no-EDA runtime opened the authority store"),
         )
 
-    prepared, path, stamp = issue_built(project, plain_builder(project), monkeypatch)
+    prepared, path, stamp = issue_built(project, plain_builder(project))
 
     assert runtime_spec.validate(project, prepared.spec, path) == stamp
     assert authority.state_path().read_text(encoding="utf-8") == "not valid authority JSON"
@@ -1215,7 +1210,6 @@ def test_runtime_spec_rejects_non_mapping_container_environment(
     (project / ".booley").mkdir()
     monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
     monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    stub_keeper(monkeypatch)
     prepared = runtime_spec.preview(
         project,
         lambda _inputs: build_spec(
@@ -1423,7 +1417,6 @@ def test_missing_vivado_bind_names_source_and_target(
             trusted_eda_mounts=inputs.trusted_eda_mounts,
             protected_devcontainer_source=str(project / ".devcontainer"),
         ),
-        monkeypatch,
     )
     vivado_root.rmdir()
 
@@ -1478,29 +1471,25 @@ _REAL_IMAGE_LOOKUPS = {
 }
 
 
-def _fake_docker_with_failing_keeper(
-    monkeypatch: pytest.MonkeyPatch, stamp: runtime_spec.Issuance
-) -> None:
-    """Route Docker so the runtime image resolves but the keeper lookup fails."""
+def _use_real_image_lookups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the ``issued`` fixtures' constant stand-ins, so Docker answers the lookups."""
     for name, real in _REAL_IMAGE_LOOKUPS.items():
         monkeypatch.setattr(runtime_spec, name, real)
 
-    def fake(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        if args[:2] == ["image", "inspect"] and args[2] == stamp.keeper_image:
-            return subprocess.CompletedProcess(args, 1, "", "Cannot connect to the Docker daemon")
-        if args[:2] == ["image", "inspect"]:
-            answer = stamp.image_id
-            if args[-1] == "{{json .Id}}":
-                answer = json.dumps(answer)
-            return subprocess.CompletedProcess(args, 0, answer + "\n", "")
-        return subprocess.CompletedProcess(args, 0, "", "")
 
-    monkeypatch.setattr("booley.runtime.host_docker._run_docker", fake)
+def _fail_keeper_lookup(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, stamp: runtime_spec.Issuance
+) -> None:
+    """Let the runtime image resolve through Docker but the keeper lookup fail."""
+    _use_real_image_lookups(monkeypatch)
+    docker.images = {stamp.image: stamp.image_id, stamp.image_id: stamp.image_id}
+    error = "Cannot connect to the Docker daemon"
+    docker.answer("image", "inspect", stamp.keeper_image, code=1, stderr=error)
 
 
-def test_keeper_docker_failure_is_not_reported_as_missing(issued, monkeypatch) -> None:
+def test_keeper_docker_failure_is_not_reported_as_missing(issued, docker, monkeypatch) -> None:
     project, spec, path, stamp = issued
-    _fake_docker_with_failing_keeper(monkeypatch, stamp)
+    _fail_keeper_lookup(docker, monkeypatch, stamp)
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match="Cannot connect") as caught:
         runtime_spec.validate(project, spec, path)
@@ -1509,17 +1498,18 @@ def test_keeper_docker_failure_is_not_reported_as_missing(issued, monkeypatch) -
     assert stamp.keeper_image in str(caught.value)
 
 
-def test_retain_keeper_docker_failure_names_keeper_and_never_retags(issued, monkeypatch) -> None:
+def test_retain_keeper_docker_failure_names_keeper_and_never_retags(
+    issued, docker: FakeDocker, monkeypatch
+) -> None:
     _project, _spec, _path, stamp = issued
-    _fake_docker_with_failing_keeper(monkeypatch, stamp)
-    tags: list[tuple[str, str]] = []
-    monkeypatch.setattr("booley.runtime.host_docker.tag_image", lambda *args: tags.append(args))
+    _fail_keeper_lookup(docker, monkeypatch, stamp)
+    docker.forget_calls()
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match="Cannot connect") as caught:
         runtime_spec._retain_issued_image(stamp)
 
     assert stamp.keeper_image in str(caught.value)
-    assert tags == []
+    assert not any(call[:2] == ["image", "tag"] for call in docker.calls)
 
 
 def test_validate_rejects_runtime_image_digest_drift(issued, monkeypatch) -> None:
@@ -1555,30 +1545,29 @@ def test_validate_rejects_keeper_pointing_at_other_bytes(issued, monkeypatch) ->
         runtime_spec.validate(project, spec, path)
 
 
-def test_reissuance_moves_keeper_to_new_immutable_image(issued, monkeypatch) -> None:
+def test_reissuance_moves_keeper_to_new_immutable_image(
+    issued, docker: FakeDocker, monkeypatch
+) -> None:
     _project, _spec, _path, stamp = issued
     old_id = "sha256:" + "a" * 64
     new_id = "sha256:" + "b" * 64
-    retained = {stamp.keeper_image: old_id, old_id: old_id, new_id: new_id}
-    tags: list[tuple[str, str]] = []
+    _use_real_image_lookups(monkeypatch)
+    docker.images = {stamp.keeper_image: old_id, old_id: old_id, new_id: new_id}
+    docker.forget_calls()
 
-    def tag(source: str, target: str) -> None:
-        tags.append((source, target))
-        retained[target] = retained[source]
-
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", retained.get)
-    monkeypatch.setattr("booley.runtime.host_docker.tag_image", tag)
     runtime_spec._retain_issued_image(replace(stamp, image=new_id, image_id=new_id))
-    assert tags == [(new_id, stamp.keeper_image)]
-    assert retained[stamp.keeper_image] == new_id
+
+    tags = [call for call in docker.calls if call[:2] == ["image", "tag"]]
+    assert tags == [["image", "tag", new_id, stamp.keeper_image]]
+    assert docker.images[stamp.keeper_image] == new_id
 
 
-def test_reissuance_rejects_unverifiable_keeper(issued, monkeypatch) -> None:
+def test_reissuance_rejects_unverifiable_keeper(issued, docker: FakeDocker, monkeypatch) -> None:
     _project, _spec, _path, stamp = issued
-    resolutions = iter((None, "sha256:other"))
+    _use_real_image_lookups(monkeypatch)
+    answers = [(1, "", "Error: No such image"), (0, '"sha256:other"\n', "")]
+    docker.answer_in_turn("image", "inspect", stamp.keeper_image, answers=answers)
 
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: next(resolutions))
-    monkeypatch.setattr("booley.runtime.host_docker.tag_image", lambda *_args: None)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="keeper could not be verified"):
         runtime_spec._retain_issued_image(stamp)
 
@@ -1734,6 +1723,12 @@ def test_run_args_validate_with_and_without_swap_limit():
             lambda spec: spec["containerEnv"].__setitem__("BOOLEY_T3_BASE_DIR", "/work/t3"),
             "unsupported container environment",
         ),
+        (lambda spec: spec["containerEnv"].__setitem__("TZ", "+04:00"), "IANA zone name"),
+        pytest.param(
+            lambda spec: spec["containerEnv"].__setitem__("TZ", ["UTC"]),
+            "IANA zone name",
+            id="tz-not-a-string",
+        ),
     ],
 )
 def test_dangerous_full_spec_drift_is_rejected_before_issuance(
@@ -1746,7 +1741,6 @@ def test_dangerous_full_spec_drift_is_rejected_before_issuance(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
     monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    stub_keeper(monkeypatch)
     prepared = runtime_spec.preview(project, plain_builder(project))
     with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
         runtime_spec.issue_prepared(project, damaged(prepared, mutate))
@@ -1762,7 +1756,6 @@ def test_readonly_false_does_not_satisfy_protected_mount(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
     monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    stub_keeper(monkeypatch)
     prepared = runtime_spec.preview(project, plain_builder(project))
 
     def make_writable(spec: dict) -> None:
@@ -1806,7 +1799,10 @@ provisioning = "host"
         encoding="utf-8",
     )
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr("booley.eda.provisioning.configuration.sys.platform", "linux")
+    # Only the host provisioning check sees Linux: the fake `docker` needs the real
+    # platform to be found on Windows.
+    linux = SimpleNamespace(platform="linux")
+    monkeypatch.setattr("booley.eda.provisioning.configuration.sys", linux)
     monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
     monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
     requested: list[bool] = []
@@ -1822,7 +1818,7 @@ provisioning = "host"
         "resolve_for_inspection",
         lambda _project, host_provisioning: requested.append(host_provisioning) or (None, None),
     )
-    issue_built(project, plain_builder(project), monkeypatch)
+    issue_built(project, plain_builder(project))
 
     assert runtime_spec.requested_license(project) is None
     assert requested == []
@@ -1892,7 +1888,6 @@ def test_unproxied_licensed_seal_joins_routed_and_private_networks(
     _license_profile_stubs(monkeypatch, profile)
     monkeypatch.setattr(eda_requirements, "ensure_relay_image", lambda **_kwargs: False)
     monkeypatch.setattr(eda_requirements, "_relay_image_id", lambda _runner: "sha256:" + "d" * 64)
-    stub_keeper(monkeypatch)
     prepared = runtime_spec.preview(
         project,
         lambda inputs: build_spec(
@@ -1932,7 +1927,6 @@ def test_issue_rejects_mutable_image_reference(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
     monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    stub_keeper(monkeypatch)
     prepared = runtime_spec.preview(project, plain_builder(project))
 
     def use_mutable_tag(spec: dict) -> None:
@@ -2329,7 +2323,7 @@ def test_validator_bytes_are_bound_into_issuance(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
     monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    prepared, path, _stamp = issue_built(project, plain_builder(project), monkeypatch)
+    prepared, path, _stamp = issue_built(project, plain_builder(project))
     trusted_validator.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     with pytest.raises(runtime_spec.RuntimeSpecError, match="validator has changed"):
         runtime_spec.validate(project, prepared.spec, path)
@@ -2361,7 +2355,6 @@ def test_relay_image_bytes_are_bound_into_licensed_issuance(
             protected_devcontainer_source=str(project / ".devcontainer"),
             fixed_container_env=dict(inputs.fixed_container_environment),
         ),
-        monkeypatch,
     )
     assert stamp.relay_image_id == first
     monkeypatch.setattr(eda_requirements, "_relay_image_id", lambda _runner: "sha256:" + "b" * 64)
@@ -2554,48 +2547,31 @@ def test_seal_requires_canonical_hash_scoped_state_volume(
     assert expected in scoped.spec["mounts"]
 
 
-def test_image_contract_is_inspected_without_starting_candidate_code(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from booley.runtime import host_docker
+def test_image_contract_is_inspected_without_starting_candidate_code(docker: FakeDocker) -> None:
+    library = "\x7fELFfixture"
+    files = {
+        "/usr/local/bin/vivado": wrapper_path().read_bytes().decode("utf-8"),
+        "/usr/lib/x86_64-linux-gnu/libudev.so.1": library,
+        "/usr/lib/x86_64-linux-gnu/libpixman-1.so.0": library,
+        "/usr/lib/locale/locale-archive": "archive:en_US.utf8",
+    }
+    docker.images["sha256:trusted"] = {"Id": "sha256:trusted", "Files": files}
 
-    calls: list[list[str]] = []
-
-    def run(args: list[str], *, timeout: int):
-        del timeout
-        calls.append(args)
-        if args[:2] == ["container", "create"]:
-            return subprocess.CompletedProcess(args, 0, "inert-container\n", "")
-        if args[:3] == ["container", "cp", "-L"]:
-            destination = Path(args[-1])
-            source = args[-2].split(":", 1)[1]
-            if source.endswith("/vivado"):
-                destination.write_bytes(wrapper_path().read_bytes())
-            elif source.endswith("locale-archive"):
-                destination.write_bytes(b"archive:en_US.utf8")
-            else:
-                destination.write_bytes(b"\x7fELFfixture")
-        return subprocess.CompletedProcess(args, 0, "", "")
-
-    monkeypatch.setattr(host_docker, "_run_docker", run)
     runtime_spec._validate_image_contract("sha256:trusted")
+
+    calls = docker.calls
     assert not any(call[:2] in (["run", "--rm"], ["container", "start"]) for call in calls)
     create = calls[0]
     assert create[:2] == ["container", "create"]
     assert {"--network", "none", "--read-only", "--cap-drop", "ALL"}.issubset(create)
+    # Image libraries are symlinks: every copy must follow them.
+    copies = [call for call in calls if call[:2] == ["container", "cp"]]
+    assert [call[2] for call in copies] == ["-L"] * len(files)
     assert calls[-1][:3] == ["container", "rm", "-f"]
 
 
-def test_image_contract_rejects_failed_inert_container_creation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from booley.runtime import host_docker
-
-    monkeypatch.setattr(
-        host_docker,
-        "_run_docker",
-        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 1, "", "failed"),
-    )
+def test_image_contract_rejects_failed_inert_container_creation(docker: FakeDocker) -> None:
+    docker.answer("container", "create", code=1, stderr="failed")
     with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot create inert container"):
         runtime_spec._validate_image_contract("sha256:trusted")
 
@@ -2659,7 +2635,7 @@ def test_canonical_alias_seal_keeps_shadow_and_rejects_alias_subtree_drift(
 
     project, _legacy, _path, _stamp = issued
     monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: True)
-    prepared, path, stamp = issue_built(project, plain_builder(project), monkeypatch)
+    prepared, path, stamp = issue_built(project, plain_builder(project))
     spec = prepared.spec
     assert not any("target=/booley," in mount for mount in spec["mounts"])
     expected_source = docker_mount_path(project / ".booley")
@@ -2724,7 +2700,6 @@ def test_canonical_alias_rejects_nonbind_mount_destination_synonyms(issued, monk
     def add_tmpfs_alias_mount(spec: dict) -> None:
         spec["mounts"].append(f"type=tmpfs,{key}=//booley/hidden")
 
-    stub_keeper(monkeypatch)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="alias-subtree"):
         runtime_spec.issue_prepared(project, damaged(prepared, add_tmpfs_alias_mount))
 
@@ -2747,7 +2722,7 @@ def test_validation_alias_probe_failure_is_a_runtime_spec_error(issued, monkeypa
 
     project, _legacy, _path, _stamp = issued
     monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: True)
-    prepared, path, _stamp = issue_built(project, plain_builder(project), monkeypatch)
+    prepared, path, _stamp = issue_built(project, plain_builder(project))
 
     def unavailable(_image):
         raise project_image.DockerImageError("Docker alias probe unavailable")
@@ -2948,7 +2923,6 @@ def test_previously_issued_legacy_initialize_command_is_rejected(
         original_pin(root, spec)
         spec["initializeCommand"][3] = "--project-root"
 
-    stub_keeper(monkeypatch)
     monkeypatch.setattr(runtime_spec, "_pin_initialize_command", old_issuer_pin)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="no fixed host validation command"):
         prepared = runtime_spec.preview(project, plain_builder(project))
@@ -3059,7 +3033,7 @@ def test_validation_refuses_lost_canonical_alias_capability(issued, monkeypatch)
 
     project, _legacy, _path, _stamp = issued
     monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: True)
-    prepared, path, _stamp = issue_built(project, plain_builder(project), monkeypatch)
+    prepared, path, _stamp = issue_built(project, plain_builder(project))
     monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: False)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="canonical Booley Directory alias"):
         runtime_spec.validate(project, prepared.spec, path)
@@ -3767,9 +3741,9 @@ def _multi_cli_project(issued, monkeypatch, request, toml: str, app: str = "clau
     return project, spec, home
 
 
-def _issue_spec(project: Path, spec: dict, monkeypatch: pytest.MonkeyPatch) -> tuple[dict, Path]:
+def _issue_spec(project: Path, spec: dict) -> tuple[dict, Path]:
     """Preview and issue a copy of *spec*; return the issued spec and its document path."""
-    prepared, path, _stamp = issue_built(project, fixed(spec), monkeypatch)
+    prepared, path, _stamp = issue_built(project, fixed(spec))
     return prepared.spec, path
 
 
@@ -3799,7 +3773,7 @@ _CLAUDE_AND_CODEX = '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n'
 
 def test_issued_multi_cli_spec_seals_and_validates(issued, monkeypatch, request):
     project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_AND_CODEX)
-    issued_spec, path = _issue_spec(project, spec, monkeypatch)
+    issued_spec, path = _issue_spec(project, spec)
     runtime_spec.validate(project, issued_spec, path)
 
 
@@ -3812,13 +3786,16 @@ def _set_toml(project: Path, request, toml: str) -> None:
 _CLAUDE_ONLY = '[agent]\nclis = ["claude"]\n'
 
 
-def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(issued, monkeypatch, request):
+def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
+    issued, docker: FakeDocker, monkeypatch, request
+):
     image_policy = (
         b'{"limits": {"maxRuntimeMode": "approval",'
         b' "providers": {"allowedDrivers": ["claudeAgent", "codex"]}}}'
     )
     project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_ONLY)
-    prepared, _, _ = issue_built(project, fixed(spec), monkeypatch, image_policy)
+    docker.images = {"sha256:image": sandbox_image("sha256:image", image_policy)}
+    prepared, _, _ = issue_built(project, fixed(spec))
     policy_file = project.resolve() / ".devcontainer" / "t3code-policy.json"
     mount = (
         f"source={docker_mount_path(policy_file)},"
@@ -3833,13 +3810,12 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(issued, monkeyp
     def writable(tampered: dict) -> None:
         tampered["mounts"][tampered["mounts"].index(mount)] = mount.removesuffix(",readonly")
 
-    stub_keeper(monkeypatch)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="exact read-only"):
         runtime_spec.issue_prepared(project, damaged(prepared, writable))
     assert policy_file.read_bytes() == narrowed
 
     _, both, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_AND_CODEX)
-    reissued, _, _ = issue_built(project, fixed(both), monkeypatch, image_policy)
+    reissued, _, _ = issue_built(project, fixed(both))
     assert reissued.spec["image"] == prepared.spec["image"]
     assert policy_file.read_bytes() == image_policy
 
@@ -3850,7 +3826,7 @@ def test_issuance_refuses_a_symlinked_t3_code_policy(issued, monkeypatch, reques
     link = project / ".devcontainer" / "t3code-policy.json"
     link.symlink_to(project / "elsewhere.json")
     with pytest.raises(runtime_spec.RuntimeSpecError, match="refusing to write through symlinked"):
-        _issue_spec(project, spec, monkeypatch)
+        _issue_spec(project, spec)
     assert link.is_symlink()
 
 
@@ -3861,16 +3837,17 @@ def test_issuance_refuses_a_symlinked_devcontainer_folder(issued, monkeypatch, r
     (project / ".devcontainer").rename(writable)
     (project / ".devcontainer").symlink_to(writable, target_is_directory=True)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="is a symlink"):
-        _issue_spec(project, spec, monkeypatch)
+        _issue_spec(project, spec)
     assert not (writable / "t3code-policy.json").exists()
 
 
 def test_interrupted_policy_copy_leaves_the_issued_spec_alone(issued, monkeypatch, request):
     project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_ONLY)
-    stub_keeper(monkeypatch)
     prepared = runtime_spec.preview(project, fixed(spec))
     answer = idk._run_docker
 
+    # Every call still reaches the shared fake; only a Ctrl-C mid-copy, which a program on
+    # PATH cannot deliver to this process, is added.
     def interrupted(args: list[str], **kwargs: object):
         if args[:2] == ["container", "cp"]:
             raise KeyboardInterrupt
@@ -3889,11 +3866,12 @@ def test_interrupted_policy_copy_leaves_the_issued_spec_alone(issued, monkeypatc
     ids=["missing", "unusable"],
 )
 def test_issuance_refuses_an_image_without_a_usable_t3_code_policy(
-    issued, monkeypatch, request, image_policy, message
+    issued, docker: FakeDocker, monkeypatch, request, image_policy, message
 ):
     project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_ONLY)
+    docker.images = {"sha256:image": sandbox_image("sha256:image", image_policy)}
     with pytest.raises(runtime_spec.RuntimeSpecError, match=message):
-        issue_built(project, fixed(spec), monkeypatch, image_policy)
+        issue_built(project, fixed(spec))
     assert not (project / ".devcontainer" / "t3code-policy.json").exists()
 
 
@@ -4035,7 +4013,7 @@ def _mixed_policy_spec(issued, monkeypatch, request, claude: str, codex: str):
     project_id = dc.canonical_project_id(project)
     for cli, policy in policies.items():
         assert dc.state_volume_mount(cli, project_id, policy) in spec["mounts"]
-    issued_spec, path = _issue_spec(project, spec, monkeypatch)  # issues a copy of *spec*
+    issued_spec, path = _issue_spec(project, spec)  # issues a copy of *spec*
     runtime_spec.validate(project, issued_spec, path)
     return project, spec, home
 
@@ -4081,7 +4059,7 @@ def test_default_change_without_clis_requires_refresh(issued, monkeypatch, reque
     project, spec, _ = _multi_cli_project(
         issued, monkeypatch, request, '[agent]\ndefault = "claude"\n'
     )
-    issued_spec, path = _issue_spec(project, spec, monkeypatch)
+    issued_spec, path = _issue_spec(project, spec)
     runtime_spec.validate(project, issued_spec, path)
     _set_toml(project, request, '[agent]\ndefault = "codex"\n')
     with pytest.raises(
@@ -4095,7 +4073,7 @@ def test_vscode_prepare_agent_cli_refusal_names_vscode_steps(issued, monkeypatch
     project, spec, _ = _multi_cli_project(
         issued, monkeypatch, request, '[agent]\ndefault = "claude"\n'
     )
-    issued_spec, path = _issue_spec(project, spec, monkeypatch)
+    issued_spec, path = _issue_spec(project, spec)
     runtime_spec.validate(project, issued_spec, path)
     _set_toml(project, request, '[agent]\ndefault = "codex"\n')
     monkeypatch.setattr(session_runtime, "_refuse_outdated_vscode_containers", lambda *_: None)
@@ -4114,7 +4092,7 @@ def test_cli_set_change_requires_refresh(issued, monkeypatch, request):
     project, spec, _ = _multi_cli_project(
         issued, monkeypatch, request, '[agent]\nclis = ["claude"]\n'
     )
-    issued_spec, path = _issue_spec(project, spec, monkeypatch)
+    issued_spec, path = _issue_spec(project, spec)
     runtime_spec.validate(project, issued_spec, path)
     _set_toml(project, request, _CLAUDE_AND_CODEX)
     with pytest.raises(
@@ -4127,7 +4105,7 @@ def test_invalid_agent_config_fails_validation_as_spec_error(issued, monkeypatch
     project, spec, _ = _multi_cli_project(
         issued, monkeypatch, request, '[agent]\nclis = ["claude"]\n'
     )
-    issued_spec, path = _issue_spec(project, spec, monkeypatch)
+    issued_spec, path = _issue_spec(project, spec)
     _set_toml(
         project, request, '[agent]\nclis = ["claude"]\n[agent.auth]\ncodex = "subscription"\n'
     )
@@ -4142,7 +4120,7 @@ def test_legacy_single_cli_spec_without_record_still_validates(issued, monkeypat
     spec["remoteEnv"].pop("BOOLEY_AGENT_CLIS", None)
     # A spec issued before the record existed allows its single app under the primary policy.
     assert dc.spec_cli_policies(spec) == {"claude": "subscription"}
-    issued_spec, path = _issue_spec(project, spec, monkeypatch)
+    issued_spec, path = _issue_spec(project, spec)
     runtime_spec.validate(project, issued_spec, path)
 
 
@@ -4153,7 +4131,7 @@ def test_none_app_spec_keeps_default_policy(issued, monkeypatch, request):
     assert spec["name"] == "Booley Interactive (none)"
     assert spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == "subscription"
     assert dc.spec_cli_policies(spec) == {}  # no CLI is seeded for ``none``
-    issued_spec, path = _issue_spec(project, spec, monkeypatch)
+    issued_spec, path = _issue_spec(project, spec)
     runtime_spec.validate(project, issued_spec, path)
 
 
@@ -4176,7 +4154,7 @@ def _gateway_spec(issued, monkeypatch, request, toml: str = _GATEWAY_TOML):
 def test_issued_codex_gateway_spec_seals_and_validates(issued, monkeypatch, request):
     project, spec, _ = _gateway_spec(issued, monkeypatch, request)
     assert spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] == "claude=subscription,codex=gateway"
-    issued_spec, path = _issue_spec(project, spec, monkeypatch)
+    issued_spec, path = _issue_spec(project, spec)
     runtime_spec.validate(project, issued_spec, path)
 
 
@@ -4296,7 +4274,7 @@ def test_reissue_rebases_former_mount_records_onto_booley(
 
 
 def test_issuance_refuses_external_image_without_booley_mount_point(
-    issued, monkeypatch: pytest.MonkeyPatch
+    issued, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An image built for an older Booley (and one the user manages) has no /booley."""
     from booley.runtime import project_image
@@ -4304,11 +4282,7 @@ def test_issuance_refuses_external_image_without_booley_mount_point(
     project, _spec, path, _stamp = issued
     project_image.project_data_alias_capable.cache_clear()
     monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:" + "c" * 64)
-    monkeypatch.setattr(
-        project_image,
-        "run_captured_bounded",
-        lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 0, "absent\n", ""),
-    )
+    docker.answer("run", "--rm", "--entrypoint=python3", stdout="absent")
     before = path.read_bytes()
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match="booley init --seed") as caught:
@@ -4383,11 +4357,11 @@ def test_unset_to_explicit_subscription_reissue_keeps_the_login_volume(
     issued, monkeypatch, request
 ):
     project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_ONLY)
-    auto_spec, path = _issue_spec(project, spec, monkeypatch)
+    auto_spec, path = _issue_spec(project, spec)
     auto_volume = _claude_volume(auto_spec)
 
     project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_SUBSCRIPTION)
-    subscription_spec, path = _issue_spec(project, spec, monkeypatch)
+    subscription_spec, path = _issue_spec(project, spec)
 
     assert dc.spec_cli_policies(subscription_spec) == {"claude": "subscription"}
     assert _claude_volume(subscription_spec) == auto_volume
@@ -4400,13 +4374,13 @@ def test_reissue_keeps_a_legacy_subscription_volume(issued, monkeypatch, request
     legacy = dc.state_volume_mount("claude", project_id, "subscription", legacy=True)
     # A spec issued before the volume was shared mounts the ``-subscription`` volume.
     spec["mounts"][spec["mounts"].index(_claude_volume(spec))] = legacy
-    legacy_spec, path = _issue_spec(project, spec, monkeypatch)
+    legacy_spec, path = _issue_spec(project, spec)
     runtime_spec.validate(project, legacy_spec, path)
 
     for _refresh in range(2):  # the kept volume survives every later refresh
         project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_SUBSCRIPTION)
         assert _claude_volume(spec) == legacy
-        refreshed, path = _issue_spec(project, spec, monkeypatch)
+        refreshed, path = _issue_spec(project, spec)
         runtime_spec.validate(project, refreshed, path)
 
     # Moving the CLI off ``subscription`` takes the policy's own volume.

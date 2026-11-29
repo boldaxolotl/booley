@@ -703,6 +703,18 @@ def test_reload_rescores_threshold_edges_like_the_criterion(
     assert summary["rollups"][0]["covered_points"] == covered
 
 
+def test_deep_load_rejects_a_malformed_stored_threshold(tmp_path: Path) -> None:
+    paths = publish_coverage_record(tmp_path, _evaluated_coverage_record(1, 2, Fraction(50)))
+    manifest = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
+    manifest["evaluation"]["thresholds"]["line"] = 150
+    paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(CoverageRecordValidationError) as caught:
+        load_coverage_record(paths.coverage_record, TARGET)
+
+    assert [finding.code for finding in caught.value.findings] == ["COV_EVALUATION_MISMATCH"]
+
+
 @pytest.mark.parametrize(
     ("case", "code"),
     [

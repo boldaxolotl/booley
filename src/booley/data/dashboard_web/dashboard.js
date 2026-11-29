@@ -5,7 +5,6 @@
   var STORAGE_KEY = 'booley.dashboard.results-open';
   var FAILED = ['FAILED', 'ERROR'];
   var PASSED = 'PASSED';
-  var MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 
   var live = document.getElementById('live');
   var results = document.getElementById('results');
@@ -55,18 +54,6 @@
       return Math.floor(s / 60) + 'm ' + pad(s % 60) + 's';
     }
     return s + 's';
-  }
-
-  function formatTime(stamp) {
-    if (!stamp) {
-      return '';
-    }
-    var d = new Date(stamp);
-    if (isNaN(d.getTime())) {
-      return '';
-    }
-    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ' · ' + pad(d.getDate()) +
-      ' ' + MONTHS[d.getMonth()] + ' ' + d.getFullYear();
   }
 
   // A value the record does not have (no target, no end time) leaves its part out.
@@ -126,7 +113,7 @@
     return '<div class="card' + cls + '"><div class="row"><span class="handle">' +
       escapeHtml(job.handle) + '</span>' + part(job.flow) + part(job.target) + part(job.owner) +
       '<span class="result">' + escapeHtml(job.result) + '</span>' +
-      part(formatTime(job.ended_at)) + part(formatDuration(job.duration_s)) + report +
+      part(job.ended_text) + part(formatDuration(job.duration_s)) + report +
       '</div></div>';
   }
 

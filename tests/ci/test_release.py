@@ -1,0 +1,811 @@
+"""Contracts for the release tool: set the release version and check its surfaces."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, NamedTuple
+
+import pytest
+from tests.conftest import add_git_command_config
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.git_support import commit_files, git, repository
+from tests.path_tool_fake import PathToolFake
+from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+
+from booley.dev_support.demo_contract_codec import load_contract
+
+_REPOSITORY = Path(__file__).resolve().parents[2]
+_SCRIPT = _REPOSITORY / ".github/scripts/release.py"
+_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+_NOTES = "\n- Fixed a thing.\n"
+
+
+def _url(version: str, repository_name: str = "booley") -> str:
+    # Built here so that this module is never itself a carrier of a tag-pinned URL.
+    return (
+        f"https://raw.githubusercontent.com/boldaxolotl/{repository_name}/"
+        f"v{version}/crates/bwave/schema/bwave.json"
+    )
+
+
+def _tree(version: str) -> dict[str, str]:
+    """Every release surface at *version*; the ``memchr`` dependency stays at 1.2.2."""
+    return {
+        "VERSION": f"{version}\n",
+        "crates/bwave/Cargo.toml": (
+            f'[package]\nname = "bwave"\nversion = "{version}"\n\n'
+            '[dependencies]\nmemchr = { version = "1.2.2" }\n'
+        ),
+        "crates/bwave/Cargo.lock": (
+            "version = 4\n\n"
+            f'[[package]]\nname = "bwave"\nversion = "{version}"\n'
+            'dependencies = [\n "memchr",\n]\n\n'
+            f'[[package]]\nname = "memchr"\nversion = "1.2.2"\nsource = "{_REGISTRY}"\n'
+        ),
+        "crates/bwave/src/output.rs": f'const SCHEMA: &str =\n    "{_url(version)}";\n',
+        "crates/bwave/schema/bwave.json": f'{{\n  "$id": "{_url(version)}"\n}}\n',
+        # Found by discovery only, whatever the case of the repository name.
+        "docs/reference.md": f"Schema: <{_url(version, 'Booley')}>\n",
+        "THIRD_PARTY_NOTICES.md": (
+            "The dependency versions below describe the lockfile at\n"
+            f"Booley {version}. Where a crate offers a choice of licenses.\n"
+        ),
+        "CHANGELOG.md": f"# Changelog\n\n## Unreleased\n\n## 1.2.3 - 02 JAN 2026\n{_NOTES}",
+    }
+
+
+def _commit(tmp_path: Path, files: dict[str, str]) -> Path:
+    repo = repository(tmp_path / "repo")
+    commit_files(repo, dict(files))
+    return repo
+
+
+def _contents(repo: Path, names: dict[str, str]) -> dict[str, bytes]:
+    return {name: (repo / name).read_bytes() for name in names}
+
+
+def _encoded(files: dict[str, str]) -> dict[str, bytes]:
+    return {name: text.encode() for name, text in files.items()}
+
+
+def _release(*args: str) -> subprocess.CompletedProcess[str]:
+    return run_bounded_child([sys.executable, str(_SCRIPT), *args])
+
+
+def _run(repo: Path, command: str, target: str, *extra: str) -> subprocess.CompletedProcess[str]:
+    return _release("--repo", str(repo), command, "--target", target, *extra)
+
+
+def test_set_version_updates_every_surface_and_check_sync_passes(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _tree("1.2.2"))
+
+    result = _run(repo, "set-version", "1.2.3")
+
+    assert result.returncode == 0, result.stderr
+    assert _contents(repo, _tree("1.2.3")) == _encoded(_tree("1.2.3"))
+    checked = _run(repo, "check-sync", "1.2.3")
+    assert checked.returncode == 0, checked.stderr
+
+
+@pytest.mark.parametrize(
+    ("label", "name"),
+    [
+        ("VERSION", "VERSION"),
+        ("bwave package version", "crates/bwave/Cargo.toml"),
+        ("bwave lockfile entry", "crates/bwave/Cargo.lock"),
+        ("B-Wave schema URL", "crates/bwave/src/output.rs"),
+        ("B-Wave schema URL", "crates/bwave/schema/bwave.json"),
+        ("B-Wave schema URL", "docs/reference.md"),
+        ("third-party notices release label", "THIRD_PARTY_NOTICES.md"),
+    ],
+)
+def test_check_sync_names_the_disagreeing_surface(tmp_path: Path, label: str, name: str) -> None:
+    files = _tree("1.2.3")
+    files[name] = files[name].replace("1.2.3", "1.2.0")
+    repo = _commit(tmp_path, files)
+
+    result = _run(repo, "check-sync", "1.2.3")
+
+    assert result.stderr.splitlines() == [f"{label} ({name}) holds 1.2.0, not 1.2.3"], (
+        result.stderr
+    )
+    assert result.returncode == 2
+
+
+@pytest.mark.parametrize(
+    ("entry", "refusal"),
+    [
+        (
+            f'[[package]]\nname = "bwave"\nversion = "1.2.2"\nsource = "{_REGISTRY}"\n',
+            f"bwave 1.2.2 ({_REGISTRY})",
+        ),
+        ('[[patch.unused]]\nname = "bwave"\nversion = "1.2.2"\n', "content outside [[package]]"),
+    ],
+)
+def test_set_version_refuses_a_lockfile_change_to_a_dependency(
+    tmp_path: Path, entry: str, refusal: str
+) -> None:
+    files = _tree("1.2.2")
+    files["crates/bwave/Cargo.lock"] += f"\n{entry}"
+    repo = _commit(tmp_path, files)
+
+    result = _run(repo, "set-version", "1.2.3")
+
+    assert refusal in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _contents(repo, files) == _encoded(files)
+
+
+@pytest.mark.parametrize(
+    ("target", "refusal"),
+    [
+        ("1.2.3-rc.1", "unsupported version '1.2.3-rc.1'"),
+        ("1.2.2", "target 1.2.2 is not greater than VERSION 1.2.2"),
+        ("1.2.1", "target 1.2.1 is not greater than VERSION 1.2.2"),
+    ],
+)
+def test_set_version_refuses_a_target_not_above_version(
+    tmp_path: Path, target: str, refusal: str
+) -> None:
+    files = _tree("1.2.2")
+    repo = _commit(tmp_path, files)
+
+    result = _run(repo, "set-version", target)
+
+    assert refusal in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _contents(repo, files) == _encoded(files)
+
+
+@pytest.mark.parametrize(
+    ("label", "name", "text"),
+    [
+        (
+            "B-Wave schema URL",
+            "crates/bwave/src/output.rs",
+            'const SCHEMA: &str =\n    "https://raw.githubusercontent.com/boldaxolotl/booley/'
+            'abc1234/crates/bwave/schema/bwave.json";\n',
+        ),
+        (
+            "third-party notices release label",
+            "THIRD_PARTY_NOTICES.md",
+            "The dependency versions below describe the current lockfile.\n",
+        ),
+        (
+            # The inherited version must not make the edit run into a dependency table.
+            "bwave package version",
+            "crates/bwave/Cargo.toml",
+            '[package]\nname = "bwave"\nversion.workspace = true\n'
+            '  [dependencies.memchr]\nversion = "1.2.3"\n',
+        ),
+    ],
+)
+def test_a_surface_without_its_version_is_refused(
+    tmp_path: Path, label: str, name: str, text: str
+) -> None:
+    files = {**_tree("1.2.3"), name: text}
+    repo = _commit(tmp_path, files)
+
+    checked = _run(repo, "check-sync", "1.2.3")
+    expected = [f"{label} ({name}) holds nothing, not 1.2.3"]
+    assert checked.stderr.splitlines() == expected, checked.stderr
+    assert checked.returncode == 2
+
+    result = _run(repo, "set-version", "1.2.4")
+    assert f"{label} ({name}) holds no version" in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _contents(repo, files) == _encoded(files)
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a directory that refuses writes"
+)
+def test_set_version_can_be_rerun_after_a_failed_write(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _tree("1.2.2"))
+    locked = repo / "crates/bwave/schema"
+    locked.chmod(0o500)
+    try:
+        failed = _run(repo, "set-version", "1.2.3")
+    finally:
+        locked.chmod(0o700)
+
+    assert failed.returncode == 2, failed.stderr
+    assert (repo / "VERSION").read_bytes() == b"1.2.2\n"
+    rerun = _run(repo, "set-version", "1.2.3")
+    assert rerun.returncode == 0, rerun.stderr
+    assert _contents(repo, _tree("1.2.3")) == _encoded(_tree("1.2.3"))
+
+
+@pytest.mark.parametrize("name", ["crates/bwave/Cargo.toml", "crates/bwave/Cargo.lock"])
+def test_check_sync_names_the_file_it_cannot_parse(tmp_path: Path, name: str) -> None:
+    repo = _commit(tmp_path, {**_tree("1.2.3"), name: "<<<<<<< HEAD\n"})
+
+    result = _run(repo, "check-sync", "1.2.3")
+
+    assert f"{name}: not valid TOML" in result.stderr, result.stderr
+    assert result.returncode == 2
+
+
+def test_check_sync_refuses_when_it_cannot_search_for_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Not a Git repository: discovery must fail, not report that nothing else carries a URL.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    plain = tmp_path / "plain"
+    plain.mkdir()
+
+    result = _run(plain, "check-sync", "1.2.3")
+
+    assert "cannot search for B-Wave schema URLs" in result.stderr, result.stderr
+    assert result.returncode == 2
+
+
+def test_check_sync_passes_on_this_repository() -> None:
+    version = (_REPOSITORY / "VERSION").read_text(encoding="utf-8").strip()
+
+    result = _release("check-sync", "--target", version)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_check_sync_with_notes_fails_when_notes_differ(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _tree("1.2.3"))
+    notes = tmp_path / "notes.md"
+    notes.write_bytes(b"\n- Something else.\n")
+
+    differing = _run(repo, "check-sync", "1.2.3", "--notes-file", str(notes))
+    assert "differ from changelog entry 1.2.3" in differing.stderr, differing.stderr
+    assert differing.returncode == 2
+
+    notes.write_bytes(_NOTES.encode())
+    matching = _run(repo, "check-sync", "1.2.3", "--notes-file", str(notes))
+    assert matching.returncode == 0, matching.stderr
+
+
+_DEMO_URL = "https://github.com/boldaxolotl/booley-prj-picorv32.git"
+_IMAGE = "ghcr.io/boldaxolotl/booley-sandbox-riscv"
+_INDEX = "sha256:" + "a" * 64
+_PLATFORM_MANIFEST = "sha256:" + "c" * 64
+_PINNED = f"{_IMAGE}:1.2.3@{_INDEX}"
+_TAG_PIN = f"{_IMAGE}:0.5.1"
+_DIGEST_PIN = f"{_IMAGE}@sha256:" + "b" * 64
+_DEVCONTAINER = ".devcontainer/devcontainer.json"
+_DEMO_GUARD = ".github/scripts/confidential_content_guard.py"
+_BRANCH = "repin/booley-1.2.3"
+_PR_URL = "https://github.com/boldaxolotl/booley-prj-picorv32/pull/7"
+_RELEASE_CALL = ["api", "--method", "GET", "repos/boldaxolotl/booley/releases/tags/v1.2.3"]
+_TOOLS_BY_NAME = pytest.mark.skipif(
+    os.name == "nt",
+    reason="the tool runs gh and docker by name, so Windows finds no .cmd launcher",
+)
+# Stands for the demo repository's own guard: logs what it was given and exits as told.
+_GUARD_STUB = """\
+import json, os, subprocess, sys
+
+args, records = sys.argv[1:], sys.stdin.read()
+found = subprocess.run(
+    ["git", "-C", args[1], "cat-file", "-e", records.split()[1]], check=False, timeout=60
+).returncode == 0
+entry = {{"args": args, "records": records, "env": sorted(os.environ), "found": found}}
+with open({log!r}, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(entry) + "\\n")
+raise SystemExit({code})
+"""
+
+
+def _devcontainer(image: str) -> str:
+    """CRLF, irregular spacing and a nested ``image`` key that must stay as it is."""
+    return (
+        '{\r\n  "name":   "demo",\r\n'
+        f'  "customizations": {{"image": "{_IMAGE}:0.0.1"}},\r\n'
+        f'  "image" :\t"{image}"\r\n}}\r\n'
+    )
+
+
+class _Demo(NamedTuple):
+    booley: Path
+    remote: Path
+    guard_log: Path
+    gh: PathToolFake
+    docker: FakeDocker
+
+
+def _registry(missing: bool) -> dict[str, tuple[int, str]]:
+    if missing:
+        return {"buildx imagetools inspect": (1, f"ERROR: {_IMAGE}:1.2.3: not found")}
+    manifest = "application/vnd.oci.image.manifest.v1+json"
+    index = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "digest": _INDEX,
+        "manifests": [
+            {
+                "mediaType": manifest,
+                "digest": _PLATFORM_MANIFEST,
+                "platform": {"os": "linux", "architecture": "amd64"},
+            }
+        ],
+    }
+    config = {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": _INDEX}
+    raw = {"schemaVersion": 2, "mediaType": manifest, "config": config}
+    labels = {"org.opencontainers.image.version": "1.2.3"}
+    image = {"os": "linux", "architecture": "amd64", "config": {"Labels": labels}}
+    return {
+        "buildx imagetools inspect {{json .Manifest}}": (0, json.dumps(index)),
+        "buildx imagetools inspect --raw": (0, json.dumps(raw)),
+        "buildx imagetools inspect {{json .Image}}": (0, json.dumps(image)),
+    }
+
+
+def _sealed_booley(tmp_path: Path, term: str) -> Path:
+    """A Booley repository whose real guard refuses *term*."""
+    repo = repository(tmp_path / "booley")
+    (repo / ".github").mkdir()
+    config = f'[guard]\nallowed_authors = ["A <a@example.invalid>"]\nwords = ["{term}"]\n'
+    (repo / ".git/booley-leak-guard.toml").write_bytes(config.encode())
+    guard = str(_REPOSITORY / ".github/scripts/confidential_content_guard.py")
+    run_bounded_child([sys.executable, guard, "--repo", str(repo), "seal-config"], check=True)
+    return repo
+
+
+def _demo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    image: str = _TAG_PIN,
+    guard_code: int = 0,
+    term: str = "zzqx-forbidden-codename",
+    release: bool = True,
+    image_tag: bool = True,
+    pr_code: int = 0,
+) -> _Demo:
+    """A demo repository, a Booley repository, and fakes of ``gh`` and ``docker``."""
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("BOOLEY_LEAK_GUARD_CONFIG", raising=False)
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(tmp_path / "keys"))
+    booley = _sealed_booley(tmp_path, term)
+    remote = repository(tmp_path / "demo")
+    log = tmp_path / "demo-guard.jsonl"
+    stub = _GUARD_STUB.format(log=str(log), code=guard_code)
+    commit_files(remote, {_DEVCONTAINER: _devcontainer(image), _DEMO_GUARD: stub})
+    # Only the fixture remote is reachable: any other URL needs a refused protocol.
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    add_git_command_config(monkeypatch, f"url.{remote.as_posix()}.insteadOf", _DEMO_URL)
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    if release:
+        gh.answer("api", stdout=json.dumps({"tag_name": "v1.2.3"}))
+    else:
+        gh.answer("api", stderr="gh: Not Found (HTTP 404)\n", returncode=1)
+    gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code)
+    docker = install_fake_docker(tmp_path / "docker", monkeypatch, _registry(not image_tag))
+    return _Demo(booley, remote, log, gh, docker)
+
+
+def _repin(demo: _Demo, *extra: str) -> subprocess.CompletedProcess[str]:
+    identity = ("--git-name", "Release Bot", "--git-email", "bot@example.invalid")
+    return _release(
+        "--repo", str(demo.booley), "repin-demo", "--target", "1.2.3", *identity, *extra
+    )
+
+
+def _refs(demo: _Demo) -> str:
+    return git(demo.remote, "for-each-ref", "--format=%(refname) %(objectname)")
+
+
+def _blob(repo: Path, revision: str) -> bytes:
+    command = ["git", "-C", str(repo), "cat-file", "blob", f"{revision}:{_DEVCONTAINER}"]
+    return subprocess.run(
+        command, capture_output=True, check=True, timeout=SUBPROCESS_TIMEOUT_S
+    ).stdout
+
+
+@_TOOLS_BY_NAME
+@pytest.mark.parametrize("image", [_TAG_PIN, _DIGEST_PIN], ids=["tag", "digest"])
+def test_repin_demo_pins_only_the_image_by_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image: str
+) -> None:
+    demo = _demo(tmp_path, monkeypatch, image=image)
+    main = git(demo.remote, "rev-parse", "main")
+    monkeypatch.setenv("GH_TOKEN", "token")
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", "key")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Somebody Else")
+
+    result = _repin(demo, "--push")
+
+    assert result.returncode == 0, result.stderr
+    assert _blob(demo.remote, _BRANCH) == _devcontainer(_PINNED).encode()
+    assert git(demo.remote, "diff", "--name-only", "main", _BRANCH) == _DEVCONTAINER
+    author = git(demo.remote, "log", "-1", "--format=%an <%ae>|%cn <%ce>", _BRANCH)
+    assert author == "|".join(["Release Bot <bot@example.invalid>"] * 2)
+    assert git(demo.remote, "rev-parse", "main") == main
+    head = git(demo.remote, "rev-parse", _BRANCH)
+    scan = json.loads(demo.guard_log.read_text(encoding="utf-8"))
+    assert scan["args"][2:] == ["pre-push"]
+    assert scan["records"] == f"refs/heads/{_BRANCH} {head} refs/heads/main {main}\n"
+    assert scan["found"]
+    assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64"} & set(scan["env"])
+    (created,) = [call.args for call in demo.gh.calls() if call.args[0] == "pr"]
+    assert created[:2] == ["pr", "create"]
+    assert created[created.index("--repo") + 1] == "boldaxolotl/booley-prj-picorv32"
+    assert created[created.index("--head") + 1] == _BRANCH
+    assert f"pull_request={_PR_URL}" in result.stdout.splitlines()
+
+
+@_TOOLS_BY_NAME
+def test_repin_demo_without_push_writes_nothing_remote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    demo = _demo(tmp_path, monkeypatch)
+    before = _refs(demo)
+
+    result = _repin(demo)
+
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert {f"old_image={_TAG_PIN}", f"new_image={_PINNED}", "push=skipped"} <= set(lines)
+    assert _refs(demo) == before
+    assert [call.args for call in demo.gh.calls()] == [_RELEASE_CALL]
+    assert all(call[:3] == ["buildx", "imagetools", "inspect"] for call in demo.docker.calls)
+
+
+def _unchanged(remote: Path) -> None:
+    pass
+
+
+def _existing_branch(remote: Path) -> None:
+    # At the base commit, where a plain push would fast-forward it.
+    git(remote, "branch", _BRANCH)
+
+
+def _symlink_devcontainer(remote: Path) -> None:
+    (remote / _DEVCONTAINER).rename(remote / "elsewhere.json")
+    (remote / _DEVCONTAINER).symlink_to("../elsewhere.json")
+    commit_files(remote, {})
+
+
+def _rewrite_line_endings(remote: Path) -> None:
+    # The demo's own attribute makes ``git add`` rewrite every CRLF line. It is added
+    # alone, so the committed devcontainer keeps CRLF.
+    (remote / ".gitattributes").write_bytes(b"*.json text eol=lf\n")
+    git(remote, "add", "--", ".gitattributes")
+    git(remote, "commit", "-q", "-m", "attributes")
+
+
+@_TOOLS_BY_NAME
+@pytest.mark.parametrize(
+    ("setup", "change", "step"),
+    [
+        pytest.param(
+            {"release": False}, _unchanged, "check the GitHub Release", id="missing-release"
+        ),
+        pytest.param(
+            {"image_tag": False}, _unchanged, "resolve the Sandbox Image", id="missing-image-tag"
+        ),
+        pytest.param({"image": _PINNED}, _unchanged, "rewrite the image", id="already-pinned"),
+        pytest.param(
+            {"image": "ghcr.io/other/image:1"}, _unchanged, "rewrite the image", id="foreign-image"
+        ),
+        pytest.param(
+            {"image": _TAG_PIN.replace("/", "\\/")},
+            _unchanged,
+            "rewrite the image",
+            id="escaped-image",
+        ),
+        pytest.param({}, _rewrite_line_endings, "commit", id="rewritten-line-endings"),
+        pytest.param({"guard_code": 1}, _unchanged, "scan the commit", id="demo-guard"),
+        pytest.param(
+            {"term": "booley-sandbox-riscv"},
+            _unchanged,
+            "scan the pull request text",
+            id="booley-guard",
+        ),
+        pytest.param({}, _existing_branch, "clone the demo", id="existing-branch"),
+        pytest.param({}, _symlink_devcontainer, "rewrite the image", id="symlinked-devcontainer"),
+    ],
+)
+def test_repin_demo_failure_writes_nothing_remote(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setup: dict[str, Any],
+    change: Callable[[Path], None],
+    step: str,
+) -> None:
+    demo = _demo(tmp_path, monkeypatch, **setup)
+    change(demo.remote)
+    before = _refs(demo)
+
+    result = _repin(demo, "--push")
+
+    assert f"repin demo failed at {step}: " in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _refs(demo) == before
+    assert not [call for call in demo.gh.calls() if call.args[0] == "pr"]
+
+
+@_TOOLS_BY_NAME
+def test_repin_demo_names_the_pushed_branch_when_the_pull_request_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    demo = _demo(tmp_path, monkeypatch, pr_code=1)
+    main = git(demo.remote, "rev-parse", "main")
+
+    result = _repin(demo, "--push")
+
+    assert "repin demo failed at open the pull request: " in result.stderr, result.stderr
+    assert f"opened for {_BRANCH}, delete that branch" in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _blob(demo.remote, _BRANCH) == _devcontainer(_PINNED).encode()
+    assert git(demo.remote, "rev-parse", "main") == main
+
+
+def test_repin_demo_refuses_a_malformed_version_first(tmp_path: Path) -> None:
+    identity = ("--git-name", "Release Bot", "--git-email", "bot@example.invalid")
+
+    result = _release("--repo", str(tmp_path), "repin-demo", "--target", "1.2", *identity)
+
+    assert "repin demo failed at check the version: " in result.stderr, result.stderr
+    assert result.returncode == 2
+
+
+_CONTRACT = ".github/contracts/picorv32-demo.toml"
+_MISSION = "qa/missions/picorv32/MISSION.md"
+_NEW_COMMIT = "d" * 40
+
+
+def _pins(commit: str) -> dict[str, str]:
+    """Both files that pin the demo commit, beside upstream commits that must stay."""
+    return {
+        _CONTRACT: f'upstream_ref = "{"a" * 40}"\nproject_ref = "{commit}"\nschema = 3\n',
+        _MISSION: (
+            f"- Upstream RTL: https://github.com/YosysHQ/picorv32 @\n  `{'b' * 40}`.\n"
+            "- Booley Directory: https://github.com/boldaxolotl/booley-prj-picorv32 @\n"
+            f"  `{commit}`, cloned as `.booley`.\n"
+        ),
+    }
+
+
+def _update_pins(repo: Path, commit: str) -> subprocess.CompletedProcess[str]:
+    return _release("--repo", str(repo), "update-demo-pins", "--commit", commit)
+
+
+def test_update_demo_pins_rewrites_both_pins_and_nothing_else(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _pins("c" * 40))
+
+    result = _update_pins(repo, _NEW_COMMIT)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [f"set {_CONTRACT}", f"set {_MISSION}"]
+    assert _contents(repo, _pins(_NEW_COMMIT)) == _encoded(_pins(_NEW_COMMIT))
+
+
+@pytest.mark.parametrize(
+    ("missing", "commit", "refusal"),
+    [
+        pytest.param(
+            _CONTRACT, _NEW_COMMIT, f"demo CI contract project_ref ({_CONTRACT})", id="contract"
+        ),
+        pytest.param(_MISSION, _NEW_COMMIT, f"QA mission Project pin ({_MISSION})", id="mission"),
+        pytest.param(None, "D" * 40, f"demo commit '{'D' * 40}'", id="malformed-commit"),
+    ],
+)
+def test_update_demo_pins_names_a_pin_it_cannot_find(
+    tmp_path: Path, missing: str | None, commit: str, refusal: str
+) -> None:
+    files = _pins("c" * 40)
+    if missing is not None:
+        files[missing] = files[missing].replace("c" * 40, "main")
+    repo = _commit(tmp_path, files)
+
+    result = _update_pins(repo, commit)
+
+    assert refusal in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _contents(repo, files) == _encoded(files)
+
+
+def test_update_demo_pins_finds_the_repository_pins(tmp_path: Path) -> None:
+    for name in (_CONTRACT, _MISSION):
+        copy = tmp_path / name
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes((_REPOSITORY / name).read_bytes())
+    before = load_contract(tmp_path / _CONTRACT)
+
+    result = _update_pins(tmp_path, _NEW_COMMIT)
+
+    assert result.returncode == 0, result.stderr
+    assert load_contract(tmp_path / _CONTRACT) == replace(before, project_ref=_NEW_COMMIT)
+    assert (tmp_path / _MISSION).read_text(encoding="utf-8").count(_NEW_COMMIT) == 1
+
+
+_NEEDS_REFUSED_WRITES = pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a directory that refuses writes"
+)
+_FRAGMENT = "changelog.d/10.fix.md"
+_PREPARED_NOTES = "\n### Bug fixes\n\n- Prepared.\n\n"
+
+
+def _unprepared() -> dict[str, str]:
+    """A release tree at 1.2.3 with one fragment waiting for the cut."""
+    return {**_tree("1.2.3"), _FRAGMENT: "- Prepared.\n"}
+
+
+def _snapshot(repo: Path) -> dict[str, bytes]:
+    """Every file under *repo*, ``.git`` included."""
+    return {
+        path.relative_to(repo).as_posix(): path.read_bytes()
+        for path in repo.rglob("*")
+        if path.is_file()
+    }
+
+
+def test_prepare_sets_every_surface_cuts_the_entry_and_writes_the_notes(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _unprepared())
+    notes = tmp_path / "out/notes.md"
+
+    result = _run(repo, "prepare", "1.2.4", "--notes-file", str(notes))
+
+    assert result.returncode == 0, result.stderr
+    surfaces = _tree("1.2.4")
+    del surfaces["CHANGELOG.md"]
+    assert _contents(repo, surfaces) == _encoded(surfaces)
+    assert not (repo / _FRAGMENT).exists()
+    assert notes.read_bytes() == _PREPARED_NOTES.encode()
+    checked = _run(repo, "check-sync", "1.2.4", "--notes-file", str(notes))
+    assert checked.returncode == 0, checked.stderr
+
+
+def test_prepare_dry_run_prints_the_result_and_writes_nothing(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _unprepared())
+    before = _snapshot(repo)
+    # Every bytecode file the child writes, its checkout's included, lands under here.
+    cache = tmp_path / "pycache"
+    env = {**os.environ, "PYTHONPYCACHEPREFIX": str(cache)}
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+
+    argv = [sys.executable, str(_SCRIPT), "--repo", str(repo), "prepare"]
+    result = run_bounded_child([*argv, "--target", "1.2.4", "--dry-run"], env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert _snapshot(repo) == before
+    checkout = cache / _REPOSITORY.relative_to(_REPOSITORY.anchor)  # the prefix mirrors paths
+    assert not list(checkout.rglob("*.pyc"))
+    assert result.stdout.splitlines()[0] == "version 1.2.4"
+    assert "-1.2.3\n+1.2.4\n" in result.stdout, result.stdout
+    assert "+## 1.2.4 - " in result.stdout, result.stdout
+    assert "--- a/changelog.d/10.fix.md\n+++ /dev/null\n" in result.stdout, result.stdout
+    assert result.stdout.endswith(f"notes:\n{_PREPARED_NOTES}"), result.stdout
+
+
+def test_prepare_dry_run_marks_a_missing_final_newline(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, {**_tree("1.2.3"), _FRAGMENT: "- Prepared."})
+
+    result = _run(repo, "prepare", "1.2.4", "--dry-run")
+
+    assert result.returncode == 0, result.stderr
+    assert "-- Prepared.\n\\ No newline at end of file\n" in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize(
+    ("changes", "notes", "expected"),
+    [
+        pytest.param(
+            {_FRAGMENT: None},
+            "notes.md",
+            ["prepare step 'cut' failed: no changelog fragments selected for 1.2.4"],
+            id="no-fragment",
+        ),
+        pytest.param(
+            {"changelog.d/10.md": "- Unnamed kind.\n"},
+            "notes.md",
+            ["prepare step 'cut' failed", "missing kind"],
+            id="malformed-fragment",
+        ),
+        pytest.param(
+            {"THIRD_PARTY_NOTICES.md": "The current lockfile.\n"},
+            "notes.md",
+            ["prepare step 'set-version' failed", "holds no version"],
+            id="surface-without-version",
+        ),
+        pytest.param(
+            {}, "repo/changelog.d", ["prepare step 'extract' failed"], id="notes-is-a-directory"
+        ),
+        pytest.param(
+            {}, "repo/VERSION/notes.md", ["prepare step 'extract' failed"], id="notes-under-a-file"
+        ),
+        pytest.param(
+            {},
+            "repo/changelog.d/notes.md",
+            ["prepare step 'extract' failed"],
+            id="notes-among-fragments",
+        ),
+        pytest.param(
+            {},
+            ".booley/project/notes.md",
+            ["prepare step 'extract' failed"],
+            id="notes-in-a-retired-layout",
+        ),
+        pytest.param(
+            {},
+            "repo/CHANGELOG.md",
+            ["prepare step 'extract' failed", "reads or writes"],
+            id="notes-over-a-release-file",
+        ),
+        pytest.param(
+            {"THIRD_PARTY_NOTICES.md": None},
+            None,  # a dry run
+            ["prepare step 'copy' failed"],
+            id="dry-run-copy",
+        ),
+    ],
+)
+def test_prepare_failure_names_its_step_and_writes_nothing(
+    tmp_path: Path, changes: dict[str, str | None], notes: str | None, expected: list[str]
+) -> None:
+    merged: dict[str, str | None] = {**_unprepared(), **changes}
+    repo = _commit(tmp_path, {name: text for name, text in merged.items() if text is not None})
+    before = _snapshot(repo)
+    output = ["--dry-run"] if notes is None else ["--notes-file", str(tmp_path / notes)]
+
+    result = _run(repo, "prepare", "1.2.4", *output)
+
+    for text in expected:
+        assert text in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _snapshot(repo) == before
+    assert not (tmp_path / "notes.md").exists()
+
+
+@_NEEDS_REFUSED_WRITES
+def test_prepare_failure_after_cut_says_the_tree_is_partly_prepared(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _unprepared())
+    locked = repo / "crates/bwave/schema"
+    locked.chmod(0o500)
+    try:
+        result = _run(repo, "prepare", "1.2.4", "--notes-file", str(tmp_path / "notes.md"))
+    finally:
+        locked.chmod(0o700)
+
+    assert "prepare step 'set-version' failed" in result.stderr, result.stderr
+    assert "is partly prepared" in result.stderr, result.stderr
+    assert result.returncode == 2
+
+
+@_NEEDS_REFUSED_WRITES
+def test_prepare_refuses_an_unwritable_notes_directory_before_writing(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _unprepared())
+    before = _snapshot(repo)
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o500)
+
+    result = _run(repo, "prepare", "1.2.4", "--notes-file", str(locked / "notes.md"))
+
+    assert "prepare step 'extract' failed" in result.stderr, result.stderr
+    assert "is not writable" in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _snapshot(repo) == before
+
+
+@_NEEDS_REFUSED_WRITES
+def test_prepare_dry_run_failure_says_the_working_tree_was_not_changed(tmp_path: Path) -> None:
+    repo = _commit(tmp_path, _unprepared())
+    before = _snapshot(repo)
+    fragments = repo / "changelog.d"
+    fragments.chmod(0o500)  # the copy keeps the mode, so the cut cannot delete its fragment
+    try:
+        result = _run(repo, "prepare", "1.2.4", "--dry-run")
+    finally:
+        fragments.chmod(0o700)
+
+    assert "prepare step 'cut' failed" in result.stderr, result.stderr
+    assert f"{repo} was not changed, restore nothing there" in result.stderr, result.stderr
+    assert result.returncode == 2
+    assert _snapshot(repo) == before

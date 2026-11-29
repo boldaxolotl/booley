@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.commit_policy import stealth_choice_unset
+from booley.core.booley_dir_parts import RETIRED_TICKET_HISTORY_DIR
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.git import stealth_exclude_names
@@ -24,7 +25,7 @@ _INPUT_TREES = (
     "generators",
     "mcp_tools",
     "docker",
-    "tickets/history",
+    RETIRED_TICKET_HISTORY_DIR,  # An upgraded Project's leftover Ticket History.
 )
 
 
@@ -263,7 +264,8 @@ def _groups(
         path = owner / match.path
         family = ""
         if embedded:
-            family = "tickets/history" if path.is_relative_to(selected / "tickets/history") else ""
+            history = selected / RETIRED_TICKET_HISTORY_DIR
+            family = RETIRED_TICKET_HISTORY_DIR if path.is_relative_to(history) else ""
         key = (match.source, match.line, match.pattern, family)
         grouped.setdefault(key, []).append(match.path)
     return [

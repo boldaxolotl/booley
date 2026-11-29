@@ -27,6 +27,7 @@ from booley.runtime.project_repositories import (
     run_git,
 )
 from booley.runtime.worktree_paths import worktree_creation_config
+from booley.runtime.worktrees import WorktreeEntry, parse_worktree_porcelain
 
 _REMOVAL_DOC = f'{sandbox_doc_path("WORKTREES.md")} → "Removing a worktree"'
 
@@ -276,6 +277,15 @@ def kept_paired_branches(source: Path) -> list[str]:
     return list(_paired_branches_without_checkout(source))
 
 
+def prunable_registrations(source: Path) -> list[WorktreeEntry]:
+    """List the registrations of *source* that Git marks prunable.
+
+    ``git worktree prune`` would drop them; Git does not mark a locked one.
+    """
+    listing = _require_git(source, "worktree", "list", "--porcelain")
+    return [entry for entry in parse_worktree_porcelain(listing) if entry.prunable is not None]
+
+
 def _paired_branches_without_checkout(source: Path) -> dict[str, bool]:
     """Map each such branch to whether all its commits are on the branch *source* has checked out.
 
@@ -310,13 +320,10 @@ def prune_missing_checkouts(source: Path) -> None:
             (a cut-short removal), so Git would drop its index with the registration.
     """
     with _project_lock(source):
-        folder = ""
-        for line in _require_git(source, "worktree", "list", "--porcelain").splitlines():
-            if line.startswith("worktree "):
-                folder = line.removeprefix("worktree ")
-            elif line.startswith("prunable") and Path(folder).exists():
+        for entry in prunable_registrations(source):
+            if entry.path.exists():
                 raise ProjectPairingError(
-                    f"{folder} is registered but lost its .git file; "
+                    f"{entry.path} is registered but lost its .git file; "
                     "remove that folder or restore the file, then run prepare again"
                 )
         _require_git(source, "worktree", "prune")
