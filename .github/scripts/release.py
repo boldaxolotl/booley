@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare Booley's release tree, set its version, check its surfaces and move the demo pins.
+"""Prepare Booley's release tree, set and check its version, move demo pins, decide readiness.
 
 ``prepare --target X.Y.Z --notes-file PATH`` cuts the changelog entry, sets the version,
 writes the entry's release notes to PATH and checks the result; with ``--dry-run`` in
@@ -12,8 +12,11 @@ with ``--notes-file``, also validates the changelog against those release notes.
 ``repin-demo --target X.Y.Z`` commits, in a temporary clone of the demo
 repository, a pin of its Sandbox Image to that release by digest; only with
 ``--push`` does it push that branch and open a pull request (see
-``release_demo``). No other command needs the network. Exit status 0 on success,
-2 on any failure.
+``release_demo``). No other command needs the network.
+``decide-readiness --event E [--requested-version V] --evidence FILE`` selects the
+version from the trigger and prints the outcome the evidence record in FILE decides
+(see ``release_readiness``). Exit status 0 on success, including every decided
+readiness outcome (``fail`` too), 2 on any failure.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import contextlib
 import copy
 import difflib
 import io
+import json
 import os
 import re
 import shutil
@@ -31,6 +35,7 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -41,6 +46,7 @@ sys.dont_write_bytecode = True
 
 import release_changelog
 import release_demo
+import release_readiness
 
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_layout import BooleyLayoutError, reject_retired_path
@@ -437,7 +443,17 @@ def _parser() -> argparse.ArgumentParser:
     pins = commands.add_parser("update-demo-pins", help="set every demo pin to --commit")
     pins.add_argument("--commit", required=True, help="full demo commit SHA")
     _add_repin_parser(commands)
+    _add_readiness_parser(commands)
     return parser
+
+
+def _add_readiness_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    decider = commands.add_parser("decide-readiness", help="decide whether a release proceeds")
+    decider.add_argument("--event", required=True, choices=["schedule", "workflow_dispatch"])
+    decider.add_argument(
+        "--requested-version", default="", help="dispatched version; empty selects the next patch"
+    )
+    decider.add_argument("--evidence", type=Path, required=True, help="evidence record JSON file")
 
 
 def _add_repin_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -478,17 +494,50 @@ def _run_prepare(args: argparse.Namespace) -> None:
         print(line)
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Build a JSON object, refusing a key whose earlier value would be lost."""
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ReleaseError(f"repeated key {key!r}")
+        fields[key] = value
+    return fields
+
+
+def _decide_readiness(evidence: Path, event: str, requested: str) -> int:
+    text = _read(evidence)
+    try:
+        record = json.loads(text, object_pairs_hook=_unique_keys)
+    except ReleaseError as exc:
+        raise ReleaseError(f"{evidence}: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ReleaseError(f"{evidence}: not valid JSON ({exc})") from exc
+    decision = release_readiness.decide(record, event, requested, datetime.now(UTC))
+    for line in decision.lines():
+        print(line)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "check-sync":
             return _check_sync(args.repo, args.target, args.notes_file)
+        if args.command == "decide-readiness":
+            return _decide_readiness(args.evidence, args.event, args.requested_version)
         if args.command == "prepare":
             _run_prepare(args)
         else:
             for line in _write_command(args):
                 print(line)
-    except (ChangelogError, ReleaseError, release_demo.RepinError, OSError, UnicodeError) as exc:
+    except (
+        ChangelogError,
+        ReleaseError,
+        release_demo.RepinError,
+        release_readiness.ReadinessError,
+        OSError,
+        UnicodeError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0
