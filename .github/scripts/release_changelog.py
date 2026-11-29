@@ -55,10 +55,18 @@ _HEADING_LINE = re.compile(r"^\s*(?:[-*+]\s+)?#{1,6}(?:\s|$)")
 _BULLET_LINE = re.compile(r"^[-*+] ")
 # A column-0 setext underline or rule would turn the line above into a heading.
 _SETEXT_UNDERLINE = re.compile(r"^(?:=+|-+)\s*$")
-# An inline code span (CommonMark): a backtick run no backslash escapes, up to the next run
-# of the same length. It may wrap, but a blank line or a new list item ends the paragraph.
-_CODE_SPAN = re.compile(
-    r"(?<![`\\])(`+)(?!`)(?:[^\n]|\n(?![ \t]*(?:\r?$|[-*+][ \t])))*?(?<!`)\1(?!`)", re.MULTILINE
+# The opening line of a fenced code block.
+_FENCE = r"(?:`{3,}(?=[^`\n]*$)|~{3,})"
+# Either a whole fenced block (``fence``), whose text is checked like prose, or an inline
+# code span (CommonMark): a backtick run no backslash escapes, up to the next run of the
+# same length. A span may wrap, but not past a blank line, list item, quote or fence.
+_CODE = re.compile(
+    rf"^[ \t]*(?:(?:[-*+]|\d{{1,9}}[.)])[ \t]+)*(?P<fence>{_FENCE})"
+    r"[\s\S]*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)"
+    r"|(?<![`\\])(?P<ticks>`+)(?!`)"
+    rf"(?:[^\n]|\n(?![ \t]*(?:$|[-*+][ \t]|\d{{1,9}}[.)][ \t]|>|{_FENCE})))*?"
+    r"(?<!`)(?P=ticks)(?!`)",
+    re.MULTILINE,
 )
 
 
@@ -98,7 +106,10 @@ def _fragment_order(name: str) -> tuple[int, int, str]:
 def _literal_newline_line(text: str) -> int | None:
     """Return the line of the first literal ``\\n`` outside a code span, or ``None``."""
     # Blank each span but keep its line breaks, so offsets still map to lines.
-    prose = _CODE_SPAN.sub(lambda span: re.sub(r"[^\n]", " ", span.group()), text)
+    prose = _CODE.sub(
+        lambda code: code.group() if code["fence"] else re.sub(r"[^\n]", " ", code.group()),
+        re.sub(r"\r\n?", "\n", text),
+    )
     found = prose.find("\\n")
     return None if found < 0 else prose.count("\n", 0, found) + 1
 
