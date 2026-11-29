@@ -13,7 +13,7 @@ from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import BoundaryError, require_dict
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.sim.coverage_json import FrozenJson, freeze_coverage_mapping
-from booley.flows.sim.coverage_record import CoverageRecord
+from booley.flows.sim.coverage_record import CoveragePoint, CoverageRecord
 from booley.flows.sim.coverage_record_store import LoadedCoverageRecord, load_coverage_record
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
@@ -22,6 +22,7 @@ from booley.flows.sim.coverage_reference import (
     authenticate_coverage_record_owner,
     resolve_coverage_record_reference,
 )
+from booley.flows.sim.coverage_waiver_entries import point_source_lines_sha256
 from booley.flows.sim.record import (
     SimulationProjection,
     SimulationRecordManifestView,
@@ -51,6 +52,16 @@ class CoverageSourceClosure:
 
     target_identity: str
     files: Mapping[str, FrozenJson]
+
+    def point_source_lines_sha256(self, point: CoveragePoint) -> str | None:
+        """The waiver-entry digest of *point*'s source lines, or None outside this closure."""
+        item = self.files.get(point.identity.source)
+        if item is None:
+            return None
+        assert isinstance(item, Mapping)
+        text = item["text"]
+        assert isinstance(text, str)
+        return point_source_lines_sha256(point, text.encode("utf-8"))
 
 
 def read_coverage_record(path: Path) -> LoadedCoverageRecord:

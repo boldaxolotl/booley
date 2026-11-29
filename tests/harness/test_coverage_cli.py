@@ -9,9 +9,11 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim import coverage_record
+from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_provenance import coverage_digest
 from booley.flows.sim.coverage_record import DurableTargetIdentity, encode_coverage_point_id
 from booley.flows.sim.coverage_record_store import publish_coverage_record
+from booley.flows.sim.coverage_waiver_entries import parse_waiver_entries, source_lines_sha256
 from booley.harness import booley as cli
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.flows.sim.coverage_record_test_support import decode_document
@@ -38,13 +40,14 @@ def _point(
     *,
     hits: dict[str, int] | None = None,
     disposition: dict[str, object] | None = None,
+    end_line: int | None = None,
 ) -> dict[str, object]:
     identity = {
         "metric": metric,
         "location": {
             "source": source,
             "start": {"line": line, "column": 3},
-            "end": {"line": line, "column": 28},
+            "end": {"line": line if end_line is None else end_line, "column": 28},
         },
         "hierarchy": "TOP.counter",
         "subject": subject,
@@ -385,3 +388,115 @@ def test_command_is_registered_with_help_text(monkeypatch, capsys) -> None:
     assert code == 0
     for fragment in ("COVERAGE_JSON", _METRIC_CHOICES, "--source", "sim/<N>/targets/<target>"):
         assert fragment in out
+
+
+_RTL = b"module counter;\n  logic hit_b;\n  always_comb begin\n    x = 1;\n  end\nendmodule\n"
+# SHA-256 of line 2, "  logic hit_b;", without its terminator.
+_LINE_2_SHA256 = "sha256:380f933b8a5ef0de8bc1907549ea771db0e042ed1d6e457352f85c489fcf7508"
+# SHA-256 of lines 3-5 joined with LF, without the last terminator.
+_LINES_3_5_SHA256 = "sha256:42a7cdf361baee721be5086fb511d6acaa4f3ef8fc3dfb15baacb9344eb0c9f2"
+
+
+def _checkout(root: Path) -> None:
+    (root / ".git").mkdir(parents=True)
+    (root / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
+
+
+def _flag_on_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A flag-on Project at *root* and a record collected from its ``rtl/a.sv``."""
+    _checkout(root)
+    (root / ".booley").mkdir()
+    # Written directly: the feature_flags fixture would hide a missing registration.
+    (root / ".booley/booley.toml").write_bytes(b'[features]\nenable = ["coverage-waivers-v2"]\n')
+    (root / "rtl").mkdir()
+    (root / "rtl/a.sv").write_bytes(_RTL)
+    points = [
+        _point("rtl/a.sv", 2, "line", {"basic_block": 0}),
+        _point("rtl/a.sv", 3, "line", {"basic_block": 1}, end_line=5),
+    ]
+    path = persist_record(root, points)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["source_closure"]["rtl"][0]["sha256"] = content_digest(_RTL)
+    document["fingerprints"]["rtl_sources"] = coverage_digest(document["source_closure"]["rtl"])
+    path.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
+    monkeypatch.chdir(root)
+    return path
+
+
+@pytest.mark.parametrize("selection", ["cwd", "booley_dir_env"])
+def test_waiver_entries_paste_into_a_waiver_file_the_reader_accepts(
+    tmp_path, monkeypatch, capsys, selection: str
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    path = _flag_on_project(project, monkeypatch)
+    if selection == "booley_dir_env":  # an unrelated checkout whose rtl/a.sv differs
+        _checkout(tmp_path / "other")
+        (tmp_path / "other/rtl").mkdir()
+        (tmp_path / "other/rtl/a.sv").write_bytes(b"other\n")
+        monkeypatch.chdir(tmp_path / "other")
+        monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
+
+    code, out, err = _run(monkeypatch, capsys, str(path), "--waiver-entries")
+
+    assert (code, err) == (0, "")
+    assert out.splitlines()[0] == "# rtl/a.sv:2  line  0  TOP.counter"
+    assert out.splitlines()[-1] == "# 2 uncovered points"
+    filled = out.replace("<excluded or unreachable>", "excluded").replace(
+        "<why this point need not be covered>", "Reserved."
+    )
+    document = 'schema = "booley.coverage-waivers/v2"\n' + filled
+    entries, findings = parse_waiver_entries(document.encode(), "rtl/a.sv.toml")
+    assert findings == ()
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert {entry.target for entry in entries} == {record["target"]["identity"]}
+    assert [(entry.start_line, entry.end_line) for entry in entries] == [(2, 2), (3, 5)]
+    assert [entry.source_lines_sha256 for entry in entries] == [_LINE_2_SHA256, _LINES_3_5_SHA256]
+    for entry in entries:
+        expected = source_lines_sha256(_RTL, entry.start_line, entry.end_line)
+        assert entry.source_lines_sha256 == expected
+
+
+def test_waiver_entries_mark_a_changed_source_unavailable(tmp_path, monkeypatch, capsys) -> None:
+    path = _flag_on_project(tmp_path, monkeypatch)
+    (tmp_path / "rtl/a.sv").write_bytes(_RTL + b"// edited\n")
+
+    code, out, err = _run(monkeypatch, capsys, str(path), "--waiver-entries")
+
+    assert (code, err) == (0, "")
+    unavailable = "# source_lines_sha256 unavailable: rtl/a.sv changed since collection"
+    assert out.splitlines().count(unavailable) == 2
+    assert "source_lines_sha256 =" not in out
+
+    (tmp_path / "rtl/a.sv").unlink()
+    code, out, _err = _run(monkeypatch, capsys, str(path), "--waiver-entries")
+    assert (code, out.splitlines().count(unavailable)) == (0, 2)
+
+
+def test_waiver_entries_option_needs_the_flag(tmp_path, monkeypatch, capsys) -> None:
+    path = persist_record(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    code, out, err = _run(monkeypatch, capsys, str(path), "--waiver-entries")
+
+    assert (code, out) == (2, "")
+    assert "unrecognized arguments: --waiver-entries" in err
+
+
+def test_waiver_entries_without_a_provable_project_is_an_error(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    path = _flag_on_project(project, monkeypatch)
+    shared = tmp_path / "shared"
+    (project / ".booley").rename(shared)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BOOLEY_DIR", str(shared))
+
+    code, out, err = _run(monkeypatch, capsys, str(path), "--waiver-entries")
+
+    assert (code, out) == (2, "")
+    assert err.startswith("ERROR: Cannot determine Project Root from Booley Directory")

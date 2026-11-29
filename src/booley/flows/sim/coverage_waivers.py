@@ -864,7 +864,7 @@ def load_approved_waiver_set(
     roots: CoverageRepositoryRoots,
     known_targets: Collection[DurableTargetIdentity],
 ) -> WaiverSet:
-    """Load the immutable project-wide approved waiver set."""
+    """Load the immutable project-wide waiver set."""
     if config is None:
         projection = {"schema": _SET_SCHEMA, "config": {"enabled": False}, "files": []}
         return ApprovedWaiverSet(
