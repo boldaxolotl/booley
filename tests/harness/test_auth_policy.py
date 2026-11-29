@@ -275,7 +275,6 @@ def _give_credentials(app, key, stored, login, monkeypatch):
 
 
 def _issue_spec(clean_env, app, policy) -> dict:
-    """The Sandbox spec issued for a Project pinned to *app* and *policy*."""
     from booley.harness import init_cmd
     from booley.harness.setup.common import InitContext
     from booley.runtime.session_issuance import SessionSpecInputs
