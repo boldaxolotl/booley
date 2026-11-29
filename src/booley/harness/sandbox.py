@@ -341,6 +341,10 @@ class DockerRunner:
         """Write API keys to a transient env-file and append --env-file flag."""
         plans = self._credential_plans() if plans is None else plans
         _api_keys = {key: value for plan in plans for key, value in plan.values}
+        # This container runs no registrar, so the header has to arrive in its environment.
+        for plan in plans:
+            if plan.custom_headers:
+                _api_keys["ANTHROPIC_CUSTOM_HEADERS"] = plan.custom_headers
         self._env_file: Path | None = None
         if not _api_keys:
             return

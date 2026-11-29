@@ -42,6 +42,7 @@ def clean_env(tmp_path, monkeypatch):
     for var in (
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_WORKSPACE_ID",
         "OPENAI_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
@@ -273,13 +274,8 @@ def _give_credentials(app, key, stored, login, monkeypatch):
         path.write_text(json.dumps(payload))
 
 
-@pytest.mark.parametrize("app", ["claude", "codex"])
-@pytest.mark.parametrize("policy", ["subscription", "api_key"])
-@pytest.mark.parametrize(
-    "key,stored,login", [(bool(n & 4), bool(n & 2), bool(n & 1)) for n in range(8)]
-)
-def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, login):
-    """Issued env and seed mounts agree with the independent billing table."""
+def _issue_spec(clean_env, app, policy) -> dict:
+    """The Sandbox spec issued for a Project pinned to *app* and *policy*."""
     from booley.harness import init_cmd
     from booley.harness.setup.common import InitContext
     from booley.runtime.session_issuance import SessionSpecInputs
@@ -289,7 +285,6 @@ def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, 
     project_data.mkdir(parents=True)
     (root / ".devcontainer").mkdir()
     (project_data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
-    _give_credentials(app, key, stored, login, monkeypatch)
     ctx = InitContext(project_root=root)
     # private: booley init writes this spec through Docker and VS Code; _sandbox_spec_sources is
     # the spec it issues.
@@ -301,7 +296,18 @@ def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, 
         installation_name=None,
         license_profile_name=None,
     )
-    spec = sources.build(inputs)
+    return sources.build(inputs)
+
+
+@pytest.mark.parametrize("app", ["claude", "codex"])
+@pytest.mark.parametrize("policy", ["subscription", "api_key"])
+@pytest.mark.parametrize(
+    "key,stored,login", [(bool(n & 4), bool(n & 2), bool(n & 1)) for n in range(8)]
+)
+def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, login):
+    """Issued env and seed mounts agree with the independent billing table."""
+    _give_credentials(app, key, stored, login, monkeypatch)
+    spec = _issue_spec(clean_env, app, policy)
     expected_keys = set()
     if key and policy != "subscription":
         expected_keys.add(auth_token.API_KEY_ENV[app])
@@ -321,6 +327,41 @@ def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, 
         app == "codex" and policy == "api_key"
     )
     assert (auth_token.TOKEN_SEED_BASENAME[app] in mounts) == (stored and token_allowed)
+
+
+@pytest.mark.parametrize(
+    ("policy", "exported", "reference"),
+    [
+        ("api_key", True, "${localEnv:ANTHROPIC_WORKSPACE_ID}"),
+        ("subscription", True, None),
+        ("api_key", False, None),
+    ],
+    ids=["api_key", "subscription", "unset"],
+)
+def test_workspace_id_is_forwarded_as_a_host_reference_only_under_api_key(
+    clean_env, monkeypatch, policy, exported, reference
+):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
+    if exported:
+        monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_SYNTHETIC")
+    spec = _issue_spec(clean_env, "claude", policy)
+    assert spec["remoteEnv"].get("ANTHROPIC_WORKSPACE_ID") == reference
+    assert "wrkspc_SYNTHETIC" not in json.dumps(spec)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["wrkspc SYNTHETIC", "wrkspc_SYNTHETIC\n", "wrkspc:SYNTHETIC"],
+    ids=["space", "newline", "colon"],
+)
+def test_malformed_workspace_id_refuses_issuance_naming_it(clean_env, monkeypatch, value):
+    from booley.runtime.session_issuance import RuntimeSpecError
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", value)
+    with pytest.raises(RuntimeSpecError, match="ANTHROPIC_WORKSPACE_ID") as caught:
+        _issue_spec(clean_env, "claude", "api_key")
+    assert "SYNTHETIC" not in str(caught.value)
 
 
 @pytest.mark.parametrize("app", ["claude", "codex"])

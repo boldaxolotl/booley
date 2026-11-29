@@ -430,6 +430,9 @@ def _claude_env_overrides(auth_mode: str) -> dict[str, str]:
     for key, value in plan.values:
         if not os.environ.get(key):
             env_overrides[key] = value
+    # SDK runs skip user settings, so the registrar's settings.json entry does not reach them.
+    if plan.custom_headers:
+        env_overrides["ANTHROPIC_CUSTOM_HEADERS"] = plan.custom_headers
     env_overrides.update(_hidden_gateway_overrides())
     return env_overrides
 
