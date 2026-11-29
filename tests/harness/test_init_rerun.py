@@ -774,6 +774,23 @@ def test_fresh_booley_dir_is_private_lf_and_valid(repo, monkeypatch, capsys):
     assert _measure(monkeypatch, repo, "--validate") == 0
     assert "declares no `[<target>.<flow>]` table" in capsys.readouterr().out
 
+    with (booley_dir / "booley.toml").open("ab") as config:
+        config.write(b'\n[features]\nenable = ["coverage-test-metrics-removal"]\n')
+    (booley_dir / "metrics.toml").unlink()
+    _initialize(repo)
+
+    written = (booley_dir / "metrics.toml").read_bytes()
+    assert tomllib.loads(written.decode()) == {"defaults": {"sim": {"tests_failed_max": 0}}}
+    assert _measure(monkeypatch, repo, "--validate") == 0
+    _initialize(repo)
+    assert (booley_dir / "metrics.toml").read_bytes() == written
+
+    # Init runs over a [features] table that dispatch refuses: no flag is on there.
+    (booley_dir / "booley.toml").write_bytes(b'[features]\nenable = ["no-such-flag"]\n')
+    (booley_dir / "metrics.toml").unlink()
+    _initialize(repo)
+    assert (booley_dir / "metrics.toml").read_bytes() == init_cmd.METRICS_TOML_SKELETON.encode()
+
 
 @pytest.mark.parametrize("mode", [0o755, 0o700])
 def test_booley_dir_check_reports_backfills_then_converges(repo, capsys, mode):
