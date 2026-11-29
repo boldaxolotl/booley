@@ -81,6 +81,8 @@ section of the release entry.
   `######` followed by a space or the end of the line) fails, even when indented
   or right after the bullet marker, so a `# comment` inside an indented code
   block fails too.
+- Break lines with real line breaks. A literal `\n` (a backslash and `n`)
+  fails, except inside an inline code span such as `` `\n` ``.
 - No top-level text after a blank line. Every paragraph is a bullet or indented.
 - Use absolute URLs for links. The text moves to the root `CHANGELOG.md`, where
   a relative link would break there.
