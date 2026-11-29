@@ -176,6 +176,18 @@ Where each credential comes from:
   A Codex call stops and must be invoked again after the limit resets.
 - **API key:** you pay per token.
 
+`booley init` reads the API key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) from
+your shell, so export it before you run `booley init`. The command that creates
+or rebuilds the Sandbox (`booley session up` or `booley session refresh`) also
+takes the key's value from its shell. Once the Sandbox holds the key, later
+commands such as `booley session enter`, or a `booley session up` that reuses
+the Sandbox, don't need it exported.
+
+A key you export only after `booley init` doesn't reach the Sandbox, and
+`booley session up` warns you. Re-run `booley init` with the key exported, then
+rebuild the Sandbox (see
+[Applying Sandbox changes](SANDBOX.md#applying-sandbox-changes)).
+
 **For long runs, run `booley auth`.** The normal login renews itself
 periodically, and a renewal can sign out every running Developer Agent or
 Specialist in the middle of a run.
