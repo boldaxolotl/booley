@@ -33,7 +33,6 @@ from booley.runtime import health, issuance_invalidation, platform_paths
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import Attachment
 from booley.runtime.session_admission import admit_start as real_admit_start
 from booley.runtime.session_admission import claim_vscode_start as real_claim_vscode_start
 from booley.runtime.session_admission import clear_vscode_claim as real_clear_vscode_claim
@@ -48,6 +47,7 @@ from tests.harness.booley_dir_support import select_booley_dir
 from tests.harness.session_docker_fake import (
     SandboxDocker,
     attach_commands,
+    capture_sandbox_executions,
     completed,
     container_inspect_output,
     docker_runner,
@@ -1067,7 +1067,7 @@ def _sandbox_state(
 
 def _issue_project(docker: SandboxDocker, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Give *root* a spec on disk, and its image and the egress network on the Docker fake."""
-    (root / ".booley").mkdir()
+    (root / ".booley").mkdir(exist_ok=True)
     image = sr.project_image.project_image_name(root)
     _write_spec(root, _spec(image=image))
     docker.networks.add(dc.EGRESS_NETWORK)
@@ -3438,55 +3438,60 @@ def test_docker_run_carries_literal_identity_and_cleanup_hooks(tmp_path):
     assert "incontainer_git_identity_cleanup" in spec["postStartCommand"]
 
 
-def test_startup_preserves_identity_drift_diagnostic(
-    tmp_path, monkeypatch, fake_sandbox_attachment
+@pytest.mark.parametrize(
+    ("entry", "stopped_headless", "error", "remedy", "absent"),
+    [
+        pytest.param(
+            "up",
+            False,
+            runtime_spec.RuntimeSpecError(
+                "[agent.git] Sandbox identity has drifted; refresh and recreate"
+            ),
+            r"\[agent.git\].*refresh and recreate",
+            (),
+            id="identity",
+        ),
+        pytest.param(
+            "up",
+            True,
+            runtime_spec.EgressDriftError(
+                "Sandbox spec egress mode 'proxy' differs from host [sandbox] egress = 'unproxied'"
+            ),
+            r"egress = 'unproxied'.*run `booley session refresh` on the host$",
+            ("--seed", "Rebuild Container"),
+            id="headless-egress",
+        ),
+        pytest.param(
+            "prepare",
+            False,
+            runtime_spec.EgressDriftError("Sandbox spec egress mode differs from host policy"),
+            r"on the host run `booley init`, then use Dev Containers: Rebuild Container$",
+            ("--seed", "stop", "session refresh"),
+            id="vscode-egress",
+        ),
+    ],
+)
+def test_startup_names_the_remedy_for_a_refused_spec(
+    workspace, monkeypatch, entry, stopped_headless, error, remedy, absent
 ):
-    monkeypatch.setattr(sr, "_load_spec", lambda _root: {})
+    docker = serve_sandbox_docker(monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    _write_spec(workspace, _spec())
+    # `prepare` checks this mount source first, and a missing one has the same remedy suffix.
+    Path(os.environ["BOOLEY_DIR"]).mkdir()
+    if stopped_headless:
+        name = sr.session_container_name(workspace)
+        docker.containers[name] = headless_session_entry(name, workspace, running=False)
+    # The host issuance store and its stamp lie outside these entry points.
+    monkeypatch.setattr(runtime_spec, "validate", Mock(side_effect=error))
 
-    def refuse(*_args):
-        raise runtime_spec.RuntimeSpecError(
-            "[agent.git] Sandbox identity has drifted; refresh and recreate"
-        )
+    with pytest.raises(sr.SessionError, match=remedy) as raised:
+        getattr(sr, entry)(workspace)
 
-    monkeypatch.setattr(runtime_spec, "validate", refuse)
-    with pytest.raises(sr.SessionError, match=r"\[agent.git\].*refresh and recreate"):
-        sr._validate_up_request(tmp_path)
-
-
-def test_startup_egress_drift_names_session_refresh(tmp_path, monkeypatch):
-    monkeypatch.setattr(sr, "_load_spec", lambda _root: {})
-    monkeypatch.setattr(sr, "sandbox_attachment", lambda _root: Attachment.HEADLESS)
-
-    def refuse(*_args):
-        raise runtime_spec.EgressDriftError(
-            "Sandbox spec egress mode 'proxy' differs from host [sandbox] egress = 'unproxied'"
-        )
-
-    monkeypatch.setattr(runtime_spec, "validate", refuse)
-    with pytest.raises(sr.SessionError) as raised:
-        sr._validate_up_request(tmp_path)
     message = str(raised.value)
-    assert "egress = 'unproxied'" in message
-    assert message.endswith("run `booley session refresh` on the host")
-    assert "--seed" not in message
-
-
-def test_vscode_prepare_names_init_for_egress_drift(tmp_path, monkeypatch):
-    monkeypatch.setattr(sr, "_refuse_outdated_vscode_containers", lambda *_args: None)
-
-    def refuse(*_args):
-        raise runtime_spec.EgressDriftError("Sandbox spec egress mode differs from host policy")
-
-    monkeypatch.setattr(runtime_spec, "validate", refuse)
-    with pytest.raises(sr.SessionError) as raised:
-        sr._refuse_then_validate(tmp_path, {})
-    message = str(raised.value)
-    assert message.endswith(
-        "on the host run `booley init`, then use Dev Containers: Rebuild Container"
-    )
-    assert "--seed" not in message
-    assert "stop" not in message
-    assert "session refresh" not in message
+    assert str(error) in message
+    assert not [text for text in absent if text in message]
+    assert _mutations(docker) == []
 
 
 def test_mismatched_editor_stop_remove_down_releases_capacity(tmp_path, monkeypatch):
@@ -3554,73 +3559,12 @@ def test_spawn_passes_credential_in_child_env_without_secret_argv(workspace, mon
     monkeypatch.setattr(
         sr.subprocess, "run", lambda argv, **kwargs: captured.update(argv=argv, **kwargs)
     )
+    # Private: `_run` hands `DockerRunArgv.environment` to `subprocess.run` or
+    # `run_captured_bounded`; no shared fake answers both below `_run`, and
+    # `serve_sandbox_docker` replaces `_run` itself, so only this sees the child's env.
     sr._run(command)
     assert "SYNTHETIC_SECRET" not in str(captured["argv"])
     assert captured["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_SECRET"
-
-
-def test_headless_api_policy_refuses_missing_key(workspace, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    spec = _spec()
-    spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] = "api_key"
-    spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = "claude=api_key"
-    spec["remoteEnv"]["ANTHROPIC_API_KEY"] = "${localEnv:ANTHROPIC_API_KEY}"
-    with pytest.raises(sr.SessionError, match=r"requires.*credential"):
-        sr.docker_run_argv(spec, workspace, "test")
-
-
-@pytest.mark.parametrize("app,key", [("claude", "ANTHROPIC_API_KEY"), ("codex", "OPENAI_API_KEY")])
-def test_headless_api_policy_refuses_late_export_without_transport(
-    workspace, monkeypatch, app, key
-):
-    monkeypatch.setenv(key, "SYNTHETIC_LATE_KEY")
-    spec = _spec()
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = app
-    spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] = "api_key"
-    for credential in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
-        spec["remoteEnv"].pop(credential, None)
-    with pytest.raises(sr.SessionError, match="refresh"):
-        sr.docker_run_argv(spec, workspace, "test")
-
-
-def test_project_sandbox_resolution_editor_status(workspace, monkeypatch):
-    from booley.core.project_identity import project_label_id as project_id
-
-    container_id = "a" * 64
-    state = {
-        "Id": container_id,
-        "Name": "/editor",
-        "Created": "2026-01-01T00:00:00Z",
-        "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
-        "Config": {
-            "Labels": {
-                "booley.role": "interactive",
-                "booley.project-id": project_id(str(workspace)),
-                "devcontainer.local_folder": str(workspace),
-            }
-        },
-        "Mounts": [{"Type": "bind", "Source": str(workspace), "Destination": "/work"}],
-    }
-
-    def run(argv, **kwargs):
-        if argv[1] == "ps":
-            output = (
-                f"{container_id}\teditor\t{workspace}\t{project_id(str(workspace))}\tinteractive"
-            )
-        elif argv[1:3] == ["container", "inspect"]:
-            output = container_inspect_output(state, argv[-1])
-        else:
-            pytest.fail(f"unexpected mutation: {argv}")
-        return subprocess.CompletedProcess(argv, 0, output, "")
-
-    from booley.runtime import session_admission
-
-    monkeypatch.setattr(
-        session_admission, "running_project_sandboxes", real_running_project_sandboxes
-    )
-    monkeypatch.setattr(sr, "_run", run)
-    monkeypatch.setattr(sr.idk, "container_exists", lambda _: False)
-    assert sr.status(workspace) == "running (owner: VS Code, name: editor)"
 
 
 def _project_resolution_data(workspace, issuance):
@@ -3662,80 +3606,34 @@ def _project_resolution_data(workspace, issuance):
     return spec, state
 
 
-def _project_resolution_transport(state):
-    documents = {state["Id"]: state}
-    calls = []
-
-    def run(argv, **kwargs):
-        calls.append(argv)
-        if argv[1] == "ps":
-            rows = []
-            for key, doc in documents.items():
-                if doc["State"].get("Running") is False:
-                    continue
-                lab = doc["Config"]["Labels"]
-                if (
-                    "label=booley.role=interactive" in argv
-                    and lab.get("booley.role") != "interactive"
-                ):
-                    continue
-                fields = [key, doc.get("Name", "").removeprefix("/")]
-                if "--no-trunc" in argv or "-a" in argv:
-                    fields.append(lab.get("devcontainer.local_folder", ""))
-                if "--no-trunc" in argv:
-                    fields.extend([lab.get("booley.project-id", ""), lab.get("booley.role", "")])
-                rows.append("\t".join(fields))
-            return subprocess.CompletedProcess(argv, 0, "\n".join(rows), "")
-        if argv[1:3] == ["container", "inspect"]:
-            doc = documents.get(argv[3]) or next(
-                (doc for doc in documents.values() if doc.get("Name") == "/" + argv[3]), None
-            )
-            if doc is None:
-                return subprocess.CompletedProcess(argv, 1, "", "No such container")
-            return subprocess.CompletedProcess(
-                argv, 0, container_inspect_output(doc, argv[-1]), ""
-            )
-        pytest.fail(f"unexpected mutation: {argv}")
-
-    def inspect(argv):
-        calls.append(argv)
-        assert argv[1] == "ps", argv
-        return "\n".join(doc["Name"].removeprefix("/") for doc in documents.values())
-
-    return documents, calls, run, inspect
-
-
 @pytest.fixture
 def project_sandbox_resolution(workspace, monkeypatch):
-    """Actual selection and issuance matching over deterministic Docker responses."""
+    """Actual selection and issuance matching over the Docker CLI fake."""
     from booley.runtime import session_admission
 
     issuance = _test_issuance(workspace)
     issuance.image_id = "sha256:" + "f" * 64
     spec, state = _project_resolution_data(workspace, issuance)
-    documents, calls, run, inspect = _project_resolution_transport(state)
+    docker = serve_sandbox_docker(monkeypatch)
+    docker.containers[state["Id"]] = state
+    docker.images[spec["image"]] = {"Id": spec["image"]}
+    # Restores the real selection over the autouse stub.
     monkeypatch.setattr(
         session_admission, "running_project_sandboxes", real_running_project_sandboxes
     )
-    monkeypatch.setattr(sr, "_run", run)
-    monkeypatch.setattr(sr, "_docker_stdout", inspect)
-    monkeypatch.setattr(sr, "_recover_before_lifecycle", lambda *_: None)
+    # Private: tests edit `fixture.spec` after setup, and no public entry takes a spec.
     monkeypatch.setattr(sr, "_load_spec", lambda _: spec)
-    monkeypatch.setattr(runtime_spec, "validate", lambda *_: issuance)
-    monkeypatch.setattr(
-        sr,
-        "_validate_up_request",
-        lambda *_: sr.UpRequest(
-            spec,
-            issuance,
-            None,
-            sr.session_container_name(workspace),
-            runtime_spec.labels(issuance),
-            None,
-        ),
-    )
+    # The host issuance store and its stamp lie outside these entry points.
+    validate = Mock(return_value=issuance)
+    monkeypatch.setattr(runtime_spec, "validate", validate)
     return SimpleNamespace(
-        state=state, documents=documents, calls=calls, spec=spec, issuance=issuance, run=run
+        state=state,
+        documents=docker.containers,
+        calls=docker.calls,
+        spec=spec,
+        issuance=issuance,
+        docker=docker,
+        validate=validate,
     )
 
 
@@ -3743,21 +3641,21 @@ def test_project_sandbox_resolution_reuses_editor_for_up_and_both_enters(
     workspace, project_sandbox_resolution, monkeypatch
 ):
     fixture = project_sandbox_resolution
-    attached = Mock(return_value=SimpleNamespace(exit_code=0))
-    monkeypatch.setattr("booley.runtime.runtime_attachment.run_command", attached)
+    attached = attach_commands(monkeypatch)
     assert sr.up(workspace) == "editor"
     assert sr.enter(workspace, ["hostname"], tty=False) == 0
     assert sr.enter(workspace, tty=True) == 0
-    assert [call.args[1] for call in attached.call_args_list] == ["a" * 64] * 2
-    assert attached.call_args.args[2] == ["/bin/bash", "-l"]
-    assert attached.call_args.kwargs == {
+    assert [container for _, container, _, _ in attached] == ["a" * 64] * 2
+    _, _, command, kwargs = attached[-1]
+    assert command == ["/bin/bash", "-l"]
+    assert kwargs == {
         "tty": True,
         "env": {"BOOLEY_DIR": "/booley"},
         "cwd": None,
         "sandbox_name": "editor",
     }
     assert sr.validate(workspace) == fixture.issuance.spec_sha256
-    assert all(call[1] in ("ps", "container", "inspect") for call in fixture.calls)
+    assert _mutations(fixture.docker) == []
 
 
 @pytest.mark.parametrize("action", ["down", "rebuild"])
@@ -3770,7 +3668,7 @@ def test_project_sandbox_resolution_editor_refuses_cli_mutation(
         fixture.state["Config"]["Labels"]["booley.spec-digest"] = "old"
     with pytest.raises(sr.SessionError, match="VS Code owns"):
         sr.down(workspace) if action == "down" else sr.up(workspace, rebuild=True)
-    assert all(call[1] in ("ps", "container") for call in fixture.calls)
+    assert _mutations(fixture.docker) == []
 
 
 @pytest.mark.parametrize("change", ["stale", "user", "workdir", "id", "stopped"])
@@ -3787,25 +3685,23 @@ def test_project_sandbox_resolution_refuses_drift_before_attachment(
         fixture.state["Config"]["WorkingDir"] = "/"
     else:
 
-        def replaced(argv, **kwargs):
-            result = fixture.run(argv, **kwargs)
+        def after_labels(argv):
             # The issuance check reads the labels, then the whole document: change only that one.
-            if argv[-1] == "{{json .}}" and fixture.calls[-2][-1] == "{{json .Config.Labels}}":
-                state = json.loads(result.stdout)
-                state["Id"] = "b" * 64 if change == "id" else state["Id"]
-                state["State"]["Running"] = change != "stopped"
-                result.stdout = json.dumps(state)
-            return result
+            if argv[-1] != "{{json .Config.Labels}}":
+                return
+            if change == "id":
+                fixture.state["Id"] = "b" * 64
+            else:
+                fixture.state["State"]["Running"] = False
 
-        monkeypatch.setattr(sr, "_run", replaced)  # boundary: runs the Docker CLI
-    attached = Mock()
-    monkeypatch.setattr("booley.runtime.runtime_attachment.run_command", attached)
+        fixture.docker.on_call = after_labels
+    attached = attach_commands(monkeypatch)
     with pytest.raises(sr.SessionError, match="current host issuance"):
         if consumer == "enter":
             sr.enter(workspace, tty=False)
         else:
             sr.validate(workspace)
-    attached.assert_not_called()
+    assert attached == []
 
 
 @pytest.mark.parametrize("consumer", ["status", "up", "enter", "down", "prepare", "validate"])
@@ -3863,19 +3759,23 @@ def test_project_sandbox_resolution_fail_closed(
         state["Mounts"][0]["Source"] = str(workspace.parent)
     with pytest.raises(sr.SessionError):
         getattr(sr, consumer)(workspace)
-    assert all(call[1] in ("ps", "container") for call in fixture.calls)
+    assert _mutations(fixture.docker) == []
 
 
 def test_project_sandbox_resolution_prepare_allows_stale_editor_without_claim(
     workspace, project_sandbox_resolution, monkeypatch
 ):
-    fixture = project_sandbox_resolution
-    fixture.state["Config"]["Labels"]["booley.spec-digest"] = "old"
-    monkeypatch.setattr(sr, "_refuse_then_validate", lambda *_: fixture.issuance)
-    monkeypatch.setattr(sr, "_requested_issued_license", lambda *_: None)
-    monkeypatch.setattr(sr, "_preflight", lambda *_args, **_kw: None)
     from booley.runtime import session_admission
 
+    fixture = project_sandbox_resolution
+    fixture.state["Config"]["Labels"]["booley.spec-digest"] = "old"
+    booley_dir = Path(os.environ["BOOLEY_DIR"])
+    booley_dir.mkdir()
+    # Without this mount `prepare` refuses the editor's outdated Booley Directory layout.
+    fixture.state["Mounts"].append(
+        {"Type": "bind", "Source": str(booley_dir), "Destination": "/booley", "RW": True}
+    )
+    # Observes that no start claim is written.
     claim = Mock()
     monkeypatch.setattr(session_admission, "claim_vscode_start", claim)
     assert sr.prepare(workspace) == fixture.issuance.spec_sha256
@@ -3883,67 +3783,37 @@ def test_project_sandbox_resolution_prepare_allows_stale_editor_without_claim(
 
 
 def test_project_sandbox_resolution_headless_prepare_refuses_before_validation(
-    workspace, project_sandbox_resolution, monkeypatch
+    workspace, project_sandbox_resolution
 ):
     fixture = project_sandbox_resolution
     fixture.state["Name"] = "/" + sr.session_container_name(workspace)
     fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-    validate = Mock()
-    monkeypatch.setattr(sr, "_refuse_then_validate", validate)
     with pytest.raises(sr.SessionError, match="headless Sandbox is running"):
         sr.prepare(workspace)
-    validate.assert_not_called()
+    fixture.validate.assert_not_called()
 
 
 @pytest.mark.parametrize("problem", ["listing", "inspect", "malformed", "changed-id"])
 def test_project_sandbox_resolution_inventory_errors(
-    workspace, project_sandbox_resolution, monkeypatch, problem
+    workspace, project_sandbox_resolution, problem
 ):
     fixture = project_sandbox_resolution
+    docker = fixture.docker
+    if problem == "listing":
+        docker.script(("ps",), completed(1, stderr="Docker unavailable"))
+    elif problem == "inspect":
+        docker.script(("container", "inspect"), completed(1, stderr="Docker unavailable"))
+    elif problem == "malformed":
+        docker.script(("ps",), completed(stdout="missing-fields"))
+    else:
 
-    def run(argv, **kwargs):
-        if (problem == "listing" and argv[1] == "ps") or (
-            problem == "inspect" and argv[1] == "container"
-        ):
-            return subprocess.CompletedProcess(argv, 1, "", "Docker unavailable")
-        if problem == "malformed" and argv[1] == "ps":
-            return subprocess.CompletedProcess(argv, 0, "missing-fields", "")
-        result = fixture.run(argv, **kwargs)
-        if problem == "changed-id" and argv[1] == "container":
-            document = json.loads(result.stdout)
-            document["Id"] = "c" * 64
-            return subprocess.CompletedProcess(argv, 0, json.dumps(document), "")
-        return result
+        def replaced_after_listing(argv):
+            if argv[1] == "container":
+                fixture.state["Id"] = "c" * 64
 
-    monkeypatch.setattr(sr, "_run", run)
+        docker.on_call = replaced_after_listing
     with pytest.raises(sr.SessionError):
         sr.up(workspace)
-
-
-def test_project_sandbox_resolution_excludes_proven_foreign_uninspectable(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    from booley.core.project_identity import project_label_id
-
-    fixture = project_sandbox_resolution
-    foreign = workspace.parent / "foreign"
-
-    def run(argv, **kwargs):
-        result = fixture.run(argv, **kwargs)
-        if argv[1] == "ps":
-            result.stdout += "\n" + "\t".join(
-                [
-                    "c" * 64,
-                    "foreign-editor",
-                    str(foreign),
-                    project_label_id(str(foreign)),
-                    "interactive",
-                ]
-            )
-        return result
-
-    monkeypatch.setattr(sr, "_run", run)
-    assert sr.resolve_running_sandbox(workspace).container_id == fixture.state["Id"]
 
 
 def test_project_sandbox_resolution_status_does_not_hide_editor_behind_claim(
@@ -3958,20 +3828,19 @@ def test_project_sandbox_resolution_status_does_not_hide_editor_behind_claim(
 def test_project_sandbox_resolution_cli_editor_reuse_reports_due(
     workspace, project_sandbox_resolution, monkeypatch, capsys
 ):
-    import argparse
-
-    from booley.harness import booley as cli
     from booley.harness import doctor
     from booley.runtime import health
 
-    monkeypatch.setattr(cli, "_report_upgrade_before_session", lambda _: None)
+    isolate_session_cli(monkeypatch, workspace.parent)
+    (workspace / ".booley").mkdir()
+    # Doctor's health store and deep probe run Sandbox commands.
     monkeypatch.setattr(health, "due_reason", lambda _: "expired")
     monkeypatch.setattr(
         doctor,
         "observe_deep_status",
         lambda *_a, **_kw: SimpleNamespace(render=lambda: "deep status"),
     )
-    assert cli._session_up(argparse.Namespace(rebuild=False), workspace) == 0
+    assert run_cli(monkeypatch, ["-C", str(workspace), "session", "up"]) == 0
     captured = capsys.readouterr()
     assert "Reusing Sandbox owned by VS Code: editor" in captured.out
     assert "T3 Code relay" not in captured.out
@@ -3979,19 +3848,14 @@ def test_project_sandbox_resolution_cli_editor_reuse_reports_due(
     assert "Automatic Doctor is running" not in captured.err
 
 
-def test_project_sandbox_resolution_stale_headless_rebuild_keeps_transaction(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    fixture = project_sandbox_resolution
-    fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-    fixture.state["Config"]["Labels"]["booley.spec-digest"] = "stale"
-    fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-    monkeypatch.setattr(sr, "_stopped_vscode_reconcile_candidates", lambda *_a, **_kw: [])
-    transaction = Mock()
-    monkeypatch.setattr(sr, "_run_up_transaction", transaction)
-    monkeypatch.setattr(sr, "_warn_on_stale_session_containers", lambda *_: None)
-    assert sr.up(workspace, rebuild=True) == sr.session_container_name(workspace)
-    assert transaction.call_args.kwargs["rebuild"]
+def test_project_sandbox_resolution_stale_headless_rebuild_keeps_transaction(workspace, attached):
+    docker = attached.docker
+    name = sr.session_container_name(workspace)
+    docker.containers[name] = _sandbox_state(workspace)
+    docker.containers[name]["Config"]["Labels"]["booley.spec-digest"] = "stale"
+    assert sr.resolve_running_sandbox(workspace).name == name
+    assert sr.up(workspace, rebuild=True) == name
+    assert ["docker", "rename", name, f"{name}-pre-refresh"] in docker.calls
 
 
 def test_project_sandbox_resolution_consumed_claim_status(
@@ -4001,14 +3865,15 @@ def test_project_sandbox_resolution_consumed_claim_status(
 
     fixture = project_sandbox_resolution
     state = fixture.documents.pop(fixture.state["Id"])
-    assert real_claim_vscode_start(workspace, run=docker_runner(fixture.run))
+    runner = docker_runner(fixture.docker.run)
+    assert real_claim_vscode_start(workspace, run=runner)
     claim = session_admission.claim_store().path(str(workspace))
     assert claim.exists()
     fixture.documents[state["Id"]] = state
     monkeypatch.setattr(
         session_admission,
         "has_pending_claim",
-        lambda root: real_has_pending_claim(root, run=docker_runner(fixture.run)),
+        lambda root: real_has_pending_claim(root, run=runner),
     )
     assert sr.status(workspace) == "running (owner: VS Code, name: editor)"
     assert not claim.exists()
@@ -4034,22 +3899,24 @@ def test_project_sandbox_resolution_current_headless_reuses_immutable_id(
     fixture.state["Config"]["Env"] += [
         f"{key}={value}" for key, value in fixture.spec["remoteEnv"].items()
     ]
-    attached = Mock(return_value=SimpleNamespace(exit_code=0))
-    monkeypatch.setattr("booley.runtime.runtime_attachment.run_command", attached)
+    attached = attach_commands(monkeypatch)
     assert sr.status(workspace) == "running"
     assert sr.up(workspace) == sr.session_container_name(workspace)
     assert sr.enter(workspace, ["hostname"], tty=False) == 0
-    assert attached.call_args.args[1] == fixture.state["Id"]
+    assert [container for _, container, _, _ in attached] == [fixture.state["Id"]]
 
 
 @pytest.mark.parametrize("stopped", [False, True])
 def test_project_sandbox_resolution_no_live_runtime(
-    workspace, project_sandbox_resolution, monkeypatch, stopped
+    workspace, project_sandbox_resolution, stopped
 ):
     fixture = project_sandbox_resolution
-    fixture.state["State"]["Running"] = False
-    monkeypatch.setattr(sr.idk, "container_exists", lambda _: stopped)
-    monkeypatch.setattr(sr.idk, "container_running", lambda _: False)
+    if stopped:
+        fixture.state["State"]["Running"] = False
+        fixture.state["Name"] = "/" + sr.session_container_name(workspace)
+        fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
+    else:
+        fixture.documents.clear()
     assert sr.resolve_running_sandbox(workspace) is None
     assert sr.status(workspace) == ("stopped" if stopped else "absent")
 
@@ -4061,7 +3928,7 @@ def test_project_sandbox_resolution_symlink_alias(workspace, project_sandbox_res
 
 
 @pytest.mark.parametrize("pending", [False, True])
-def test_project_sandbox_resolution_status_ignores_uninspectable_foreign(
+def test_project_sandbox_resolution_ignores_uninspectable_foreign(
     workspace, project_sandbox_resolution, monkeypatch, pending
 ):
     import copy
@@ -4070,9 +3937,10 @@ def test_project_sandbox_resolution_status_ignores_uninspectable_foreign(
     from booley.runtime import session_admission
 
     fixture = project_sandbox_resolution
+    runner = docker_runner(fixture.docker.run)
     if pending:
         fixture.documents.clear()
-        assert real_claim_vscode_start(workspace, run=docker_runner(fixture.run))
+        assert real_claim_vscode_start(workspace, run=runner)
         fixture.documents[fixture.state["Id"]] = fixture.state
     foreign = copy.deepcopy(fixture.state)
     root = workspace.parent / "foreign"
@@ -4081,18 +3949,16 @@ def test_project_sandbox_resolution_status_ignores_uninspectable_foreign(
         {"devcontainer.local_folder": str(root), "booley.project-id": project_label_id(str(root))}
     )
     fixture.documents[foreign["Id"]] = foreign
-
-    def run(argv, **kwargs):
-        if argv[1:3] == ["container", "inspect"] and argv[3] == foreign["Id"]:
-            return subprocess.CompletedProcess(argv, 1, "", "foreign inspection denied")
-        return fixture.run(argv, **kwargs)
-
-    monkeypatch.setattr(sr, "_run", run)
+    fixture.docker.script(
+        ("container", "inspect", foreign["Id"]), completed(1, stderr="foreign inspection denied")
+    )
+    # Restores the real claim reader over the autouse stub.
     monkeypatch.setattr(
         session_admission,
         "has_pending_claim",
-        lambda root: real_has_pending_claim(root, run=docker_runner(run)),
+        lambda root: real_has_pending_claim(root, run=runner),
     )
+    assert sr.resolve_running_sandbox(workspace).container_id == fixture.state["Id"]
     assert sr.status(workspace) == "running (owner: VS Code, name: editor)"
 
 
@@ -4128,44 +3994,48 @@ def test_project_sandbox_resolution_ignores_noninteractive_resources(
     ],
 )
 def test_refresh_identity_requires_running_immutable_container(
-    tmp_path, monkeypatch, state, problem
+    workspace, monkeypatch, state, problem
 ):
-    monkeypatch.setattr(sr, "_strict_refresh_container", lambda _name: state)
+    docker = serve_sandbox_docker(monkeypatch)
+    if state is not None:
+        docker.containers[sr.session_container_name(workspace)] = {
+            **state,
+            "Config": {"Labels": {}},
+            "NetworkSettings": {"Networks": {}},
+        }
     if problem is None:
-        assert sr.refresh_container_id(tmp_path) == "immutable-container"
+        assert sr.refresh_container_id(workspace) == "immutable-container"
     else:
         with pytest.raises(sr.SessionError, match=problem):
-            sr.refresh_container_id(tmp_path)
+            sr.refresh_container_id(workspace)
 
 
 @pytest.mark.parametrize("problem", ["changed-id", "malformed", "denied"])
 def test_project_sandbox_resolution_revalidation_fails_closed(
-    workspace, project_sandbox_resolution, monkeypatch, problem
+    workspace, project_sandbox_resolution, problem
 ):
     fixture = project_sandbox_resolution
-    inspections = 0
+    docker = fixture.docker
+    inspections: list[list[str]] = []
 
-    def run(argv, **kwargs):
-        nonlocal inspections
-        result = fixture.run(argv, **kwargs)
-        if argv[1:3] == ["container", "inspect"]:
-            inspections += 1
-            if inspections == 2:
-                if problem == "denied":
-                    return subprocess.CompletedProcess(argv, 1, "", "inspection denied")
-                state = json.loads(result.stdout)
-                if problem == "changed-id":
-                    state["Id"] = "b" * 64
-                else:
-                    state.pop("Mounts")
-                result.stdout = json.dumps(state)
-        return result
+    def on_inspection(argv):
+        if argv[1:3] != ["container", "inspect"]:
+            return
+        inspections.append(argv)
+        if len(inspections) != 2:
+            return
+        if problem == "denied":
+            docker.script(("container", "inspect"), completed(1, stderr="inspection denied"))
+        elif problem == "changed-id":
+            fixture.state["Id"] = "b" * 64
+        else:
+            fixture.state.pop("Mounts")
 
-    monkeypatch.setattr(sr, "_run", run)
+    docker.on_call = on_inspection
     with pytest.raises(sr.SessionError, match=r"identity changed|cannot revalidate"):
         sr.down(workspace)
-    assert inspections == 2
-    assert all(call[1] in ("ps", "container") for call in fixture.calls)
+    assert len(inspections) == 2
+    assert _mutations(docker) == []
 
 
 @pytest.mark.parametrize("owner", ["editor", "headless"])
@@ -4173,13 +4043,17 @@ def test_project_sandbox_resolution_revalidation_fails_closed(
 def test_enter_preserves_container_credentials_without_literal_placeholder_overrides(
     workspace, tmp_path, request, project_sandbox_resolution, monkeypatch, owner, command
 ):
-    from booley.runtime import auth_token, runtime_attachment
+    from booley.config.gateway import GATEWAY_FORWARDED_ENV
+    from booley.runtime import auth_token
 
     select_booley_dir(request, monkeypatch, tmp_path)
 
     fixture = project_sandbox_resolution
     for key in auth_token.CREDENTIAL_ENV_KEYS:
         fixture.spec["remoteEnv"][key] = "${localEnv:" + key + "}"
+    fixture.spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = _GATEWAY_RECORD
+    fixture.spec["remoteEnv"].update(_GATEWAY_REFS)
+    _export_gateway(monkeypatch)
     if owner == "headless":
         fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
         fixture.state["Name"] = "/" + sr.session_container_name(workspace)
@@ -4187,28 +4061,21 @@ def test_enter_preserves_container_credentials_without_literal_placeholder_overr
             f"{key}={sr.substitute(value, workspace)}"
             for key, value in fixture.spec["remoteEnv"].items()
         ]
-    captured = []
-
-    def run(_driver, _execution_id, argv):
-        captured.extend(argv)
-        return runtime_attachment.ExecutionResult(0, "terminal", True, "complete")
-
-    monkeypatch.setattr(runtime_attachment.SupervisedExecutionDriver, "run", run)
+    runs = capture_sandbox_executions(monkeypatch)
     assert sr.enter(workspace, command, tty=False) == 0
-    overrides = [captured[index + 1] for index, value in enumerate(captured) if value == "-e"]
-    assert not any(item.split("=", 1)[0] in auth_token.CREDENTIAL_ENV_KEYS for item in overrides)
+    argv = runs[0].argv
+    overrides = [argv[index + 1] for index, value in enumerate(argv) if value == "-e"]
+    kept_by_container = {*auth_token.CREDENTIAL_ENV_KEYS, *GATEWAY_FORWARDED_ENV}
+    assert not any(item.split("=", 1)[0] in kept_by_container for item in overrides)
     assert "BOOLEY_DIR=/booley" in overrides
-    assert fixture.state["Id"] in captured
-    assert captured[-len(command or ["/bin/bash", "-l"]) :] == (command or ["/bin/bash", "-l"])
+    assert fixture.state["Id"] in argv
+    assert argv[-len(command or ["/bin/bash", "-l"]) :] == (command or ["/bin/bash", "-l"])
 
 
 def _replace_file(path, text):
     """Rewrite a file Git may have marked hidden; Windows refuses to truncate hidden files."""
     path.unlink()
     path.write_text(text)
-
-
-_SELECTED = SimpleNamespace(container_id="immutable-id", name="immutable-name")
 
 
 def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=False):
@@ -4249,26 +4116,17 @@ def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=Fa
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    # Private: the gate reads the test runner's install location, which no CLI argument sets.
     monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
     monkeypatch.setattr(
         "booley.runtime.layout_consumers.directory_consumer", lambda *_: nullcontext()
     )
-    monkeypatch.setattr(sr, "_recover_before_lifecycle", lambda *_: None)
     monkeypatch.setattr(
         "booley.runtime.lifecycle_lock.host_lifecycle_lock", lambda *_: nullcontext()
     )
     reset_cache()
     monkeypatch.chdir(linked)
     return root, linked
-
-
-def _linked_cli(monkeypatch, argv):
-    import sys
-
-    from booley.harness import booley as cli
-
-    monkeypatch.setattr(sys, "argv", ["booley", *argv])
-    return cli.main()
 
 
 def test_ctrl_c_while_session_enter_prepares_the_sandbox_prints_one_line(
@@ -4281,11 +4139,11 @@ def test_ctrl_c_while_session_enter_prepares_the_sandbox_prints_one_line(
         raise KeyboardInterrupt
 
     # This is where the host Sandbox preparation (the Docker image checks) runs; no Docker fake
-    # can deliver a Ctrl-C into it (the same seam `_linked_attachment` replaces).
+    # can deliver a Ctrl-C into it.
     monkeypatch.setattr(sr, "_select_or_start_project_runtime", interrupted)
 
     with pytest.raises(KeyboardInterrupt) as raised:
-        _linked_cli(monkeypatch, ["session", "enter", "--", "true"])
+        run_cli(monkeypatch, ["session", "enter", "--", "true"])
 
     assert type(raised.value) is KeyboardInterrupt
     assert capsys.readouterr().err.splitlines()[-1:] == ["interrupted; session enter cancelled"]
@@ -4293,16 +4151,18 @@ def test_ctrl_c_while_session_enter_prepares_the_sandbox_prints_one_line(
     assert capsys.readouterr().err == ""
 
 
-def _linked_attachment(monkeypatch):
-    calls = []
-    monkeypatch.setattr(sr, "_select_or_start_project_runtime", lambda root: (_SELECTED, {}))
+def _linked_sandbox(monkeypatch: pytest.MonkeyPatch, root: Path) -> SandboxDocker:
+    """A running headless Sandbox of the linked owner *root*, on the Docker CLI fake."""
+    from booley.runtime import session_admission
 
-    def attach(root, name, command, **kwargs):
-        calls.append((root, name, command, kwargs))
-        return SimpleNamespace(exit_code=7)
-
-    monkeypatch.setattr("booley.runtime.runtime_attachment.run_command", attach)
-    return calls
+    docker = serve_sandbox_docker(monkeypatch)
+    _issue_project(docker, root, monkeypatch)
+    docker.containers[sr.session_container_name(root)] = _sandbox_state(root)
+    # Restores the real selection over the autouse stub.
+    monkeypatch.setattr(
+        session_admission, "running_project_sandboxes", real_running_project_sandboxes
+    )
+    return docker
 
 
 @pytest.mark.parametrize("mode", ["command", "shell"])
@@ -4310,20 +4170,22 @@ def test_session_enter_from_booley_worktree_uses_owner_and_worktree_cwd(
     tmp_path, monkeypatch, mode
 ):
     root, linked = _linked_project(tmp_path, monkeypatch, sandbox_pointer=True)
+    _linked_sandbox(monkeypatch, root)
     (linked / ".booley").mkdir()
     child = linked / "rtl"
     child.mkdir()
     monkeypatch.chdir(child)
-    calls = _linked_attachment(monkeypatch)
+    calls = attach_commands(monkeypatch)
     command = ["printf", "%s", "a b;$HOME"] if mode == "command" else ["/bin/bash", "-l"]
-    result = _linked_cli(
+    result = run_cli(
         monkeypatch, ["session", "enter", *(["--", *command] if mode == "command" else [])]
     )
+    container = "id-" + sr.session_container_name(root)
     observed = [(r, n, c, kw.get("cwd")) for r, n, c, kw in calls]
-    assert observed == [(root, "immutable-id", command, "/work/.booley/worktrees/goal/rtl")], (
+    assert observed == [(root, container, command, "/work/.booley/worktrees/goal/rtl")], (
         "session enter must use the owning Project and mapped worktree cwd"
     )
-    assert result == 7
+    assert result == 0
     assert calls[0][3]["tty"] is False
 
 
@@ -4336,218 +4198,158 @@ def test_session_lifecycle_from_user_worktree_uses_owner(tmp_path, monkeypatch, 
     root, _linked = _linked_project(tmp_path, monkeypatch, external=True)
     observations = []
     leaf = "up" if action in ("default", "up-rebuild") else action
+    # Private: `up`, `--rebuild` and `refresh` start T3 Code or rebuild images, which no
+    # Docker fake answers; only the Project the CLI routes to is under test.
     monkeypatch.setattr(
         cli, "_session_" + leaf, lambda args, selected: observations.append(selected) or 0
     )
     argv = ["session"] + (
         [] if action == "default" else ["up", "--rebuild"] if action == "up-rebuild" else [action]
     )
-    _linked_cli(monkeypatch, argv)
+    run_cli(monkeypatch, argv)
     assert observations == [root], "session lifecycle must use the owning Project"
 
 
 def test_session_enter_selected_worktree_ignores_unrelated_cwd(tmp_path, monkeypatch):
     root, linked = _linked_project(tmp_path, monkeypatch)
+    _linked_sandbox(monkeypatch, root)
     (linked / ".booley").mkdir()
     monkeypatch.chdir(tmp_path)
-    calls = _linked_attachment(monkeypatch)
-    _linked_cli(monkeypatch, ["-C", str(linked), "session", "enter", "--", "pwd"])
+    calls = attach_commands(monkeypatch)
+    run_cli(monkeypatch, ["-C", str(linked), "session", "enter", "--", "pwd"])
     assert [(r, kw.get("cwd")) for r, _, _, kw in calls] == [
         (root, "/work/.booley/worktrees/goal")
     ], "explicit worktree selection must control session cwd"
 
 
-def _linked_transport(tmp_path, monkeypatch):
-    from booley.runtime import runtime_attachment
-
-    root, linked = _linked_project(tmp_path, monkeypatch)
-    (linked / ".booley").mkdir()
-    monkeypatch.setattr(sr, "_select_or_start_project_runtime", lambda root: (_SELECTED, {}))
-    monkeypatch.setattr(
-        sr, "_run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "", "")
-    )
-    captured = []
-
-    def run(driver, execution_id, argv):
-        captured.append((driver._project_data, argv))
-        return runtime_attachment.ExecutionResult(7, "terminal", True, "complete")
-
-    monkeypatch.setattr(runtime_attachment.SupervisedExecutionDriver, "run", run)
-    _linked_cli(monkeypatch, ["session", "enter", "--", "printf", "a b;$HOME"])
-    return root, captured
-
-
 def test_enter_passes_worktree_cwd_to_docker_exec(tmp_path, monkeypatch):
-    root, captured = _linked_transport(tmp_path, monkeypatch)
-    argv = captured[0][1] if captured else []
-    assert any(
-        argv[i : i + 2] == ["--workdir", "/work/.booley/worktrees/goal"] for i in range(len(argv))
-    ), "linked worktree cwd must reach docker exec"
-    assert captured[0][0] == root / ".booley"
+    root, linked = _linked_project(tmp_path, monkeypatch)
+    docker = _linked_sandbox(monkeypatch, root)
+    (linked / ".booley").mkdir()
+    runs = capture_sandbox_executions(monkeypatch, exit_code=7)
+    assert run_cli(monkeypatch, ["session", "enter", "--", "printf", "a b;$HOME"]) == 7
+    container = "id-" + sr.session_container_name(root)
+    cwd = "/work/.booley/worktrees/goal"
+    argv = runs[0].argv
+    assert argv[argv.index("--workdir") + 1] == cwd, "linked worktree cwd must reach docker exec"
+    assert argv.index("--workdir") < argv.index(container)
     assert argv[-2:] == ["printf", "a b;$HOME"]
-    assert argv.index("--workdir") < argv.index("immutable-id")
-
-
-def test_worktree_enter_supervisor_ignores_cwd_imports(tmp_path, monkeypatch):
-    _, captured = _linked_transport(tmp_path, monkeypatch)
-    argv = captured[0][1] if captured else []
     assert any(argv[i : i + 3] == ["python3", "-P", "-m"] for i in range(len(argv))), (
         "supervisor bootstrap must ignore worktree import shadowing"
     )
+    assert runs[0].project_data == root / ".booley"
+    index, probe = next((i, c) for i, c in enumerate(docker.calls) if c[1] == "exec")
+    assert probe[:10] == [
+        *("docker", "exec", "--user", "agent", "--workdir", "/"),
+        *(container, "python3", "-I", "-c"),
+    ]
+    assert probe[-1] == cwd
+    assert docker.options[index]["timeout"] == 10
 
 
 @pytest.mark.parametrize("mode", ["command", "shell"])
 def test_external_worktree_enter_refuses_before_runtime(tmp_path, monkeypatch, capsys, mode):
-    _linked_project(tmp_path, monkeypatch, external=True)
-    calls = _linked_attachment(monkeypatch)
-    selected = []
-    monkeypatch.setattr(
-        sr, "_select_or_start_project_runtime", lambda root: selected.append(root) or ("id", {})
-    )
-    result = _linked_cli(
+    root, _linked = _linked_project(tmp_path, monkeypatch, external=True)
+    docker = _linked_sandbox(monkeypatch, root)
+    calls = attach_commands(monkeypatch)
+    result = run_cli(
         monkeypatch, ["session", "enter", *(["--", "pwd"] if mode == "command" else [])]
     )
     text = capsys.readouterr().err
     assert (
         result == 2
         and not calls
-        and not selected
+        and not docker.calls
         and "run from the Project Root" in text
         and "mount" in text
     ), "unmounted linked enter must refuse before runtime selection"
 
 
-@pytest.mark.parametrize("selection", ["implicit", "explicit"])
+@pytest.mark.parametrize("selection", ["implicit", "explicit", "root"])
 def test_linked_worktree_prepare_refuses_before_validation(
     tmp_path, monkeypatch, capsys, selection
 ):
-    _, linked = _linked_project(tmp_path, monkeypatch)
+    root, linked = _linked_project(tmp_path, monkeypatch)
     (linked / ".booley").mkdir()
-    effects = []
-    monkeypatch.setattr(sr, "prepare", lambda root: effects.append(root) or "prepared")
-    result = _linked_cli(
-        monkeypatch,
-        ["session", "prepare", *(["--project", str(linked)] if selection == "explicit" else [])],
+    if selection == "root":
+        monkeypatch.chdir(root)
+    project = {"implicit": None, "explicit": linked, "root": root}[selection]
+    prepared: list[Path] = []
+    # The CLI routing is under test; `prepare` itself needs the VS Code topology.
+    monkeypatch.setattr(sr, "prepare", lambda path: prepared.append(path) or "prepared")
+    result = run_cli(
+        monkeypatch, ["session", "prepare", *(["--project", str(project)] if project else [])]
     )
-    text = capsys.readouterr().err
-    assert result == 2 and not effects and "run from the Project Root" in text, (
-        "linked prepare must refuse before exact-folder admission"
-    )
+    if selection == "root":
+        assert (result, prepared) == (0, [root])
+    else:
+        assert (result, prepared) == (2, []), "linked prepare must refuse before admission"
+        assert "run from the Project Root" in capsys.readouterr().err
 
 
 def test_main_project_subdirectory_retains_work_start(tmp_path, monkeypatch):
     root, _ = _linked_project(tmp_path, monkeypatch)
+    _linked_sandbox(monkeypatch, root)
     child = root / "rtl"
     child.mkdir()
     monkeypatch.chdir(child)
-    calls = _linked_attachment(monkeypatch)
-    assert _linked_cli(monkeypatch, ["session", "enter", "--", "pwd"]) == 7
+    calls = attach_commands(monkeypatch)
+    assert run_cli(monkeypatch, ["session", "enter", "--", "pwd"]) == 0
     assert calls[0][0] == root
     assert calls[0][3].get("cwd") is None
 
 
-def test_project_root_prepare_validates_exact_folder(tmp_path, monkeypatch):
-    root, _ = _linked_project(tmp_path, monkeypatch)
-    monkeypatch.chdir(root)
-    calls = []
-    monkeypatch.setattr(sr, "prepare", lambda selected: calls.append(selected) or "prepared")
-    assert _linked_cli(monkeypatch, ["session", "prepare", "--project", str(root)]) == 0
-    assert calls == [root]
-
-
-@pytest.mark.parametrize("problem", ["missing", "inaccessible"])
-def test_enter_rejects_unavailable_mapped_cwd(tmp_path, monkeypatch, problem):
+def test_enter_rejects_unavailable_mapped_cwd(tmp_path, monkeypatch):
     root, linked = _linked_project(tmp_path, monkeypatch)
+    docker = _linked_sandbox(monkeypatch, root)
     (linked / ".booley").mkdir()
-    selected = []
-    monkeypatch.setattr(sr, "_select_or_start_project_runtime", lambda root: (_SELECTED, {}))
-    monkeypatch.setattr(
-        sr, "_run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, "", problem)
-    )
-    monkeypatch.setattr(
-        "booley.runtime.runtime_attachment.SupervisedExecutionDriver.run",
-        lambda *_: selected.append(True),
-    )
+    docker.exec_reply = lambda _argv: completed(1, stderr="inaccessible")
+    runs = capture_sandbox_executions(monkeypatch)
     with pytest.raises(sr.SessionError, match="directory"):
         sr.enter(root, ["pwd"], tty=False, cwd="/work/.booley/worktrees/goal")
-    assert not selected
-
-
-def test_mapped_cwd_probe_is_bounded_and_isolated(monkeypatch):
-    calls = []
-
-    def run(argv, *, timeout):
-        calls.append((argv, timeout))
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(sr, "_run", run)
-    sr._probe_command_cwd("immutable-id", "/work/.booley/worktrees/goal")
-    argv, timeout = calls[0]
-    assert timeout == 10
-    assert argv[:8] == [
-        "docker",
-        "exec",
-        "--user",
-        "agent",
-        "--workdir",
-        "/",
-        "immutable-id",
-        "python3",
-    ]
-    assert argv[8:10] == ["-I", "-c"]
-    assert argv[-1] == "/work/.booley/worktrees/goal"
+    assert runs == []
 
 
 @pytest.mark.parametrize("route", ["global-long", "leaf-short", "leaf-long", "environment"])
-def test_session_owner_selection_routes(tmp_path, monkeypatch, route):
-    from booley.harness import booley as cli
-
+def test_session_owner_selection_routes(tmp_path, monkeypatch, capsys, route):
     root, linked = _linked_project(tmp_path, monkeypatch, external=True)
+    docker = _linked_sandbox(monkeypatch, root)
+    serve_standalone_probe(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    selected = []
-    monkeypatch.setattr(cli, "_session_status", lambda args, owner: selected.append(owner) or 0)
-    monkeypatch.setattr(cli, "_session_down", lambda args, owner: selected.append(owner) or 0)
-    argv = ["session", "status"]
+    argv = ["session", "validate"]
     if route == "environment":
         monkeypatch.setenv("RTL_PROJECT_ROOT", str(linked))
     elif route == "global-long":
         argv = ["--project", str(linked), *argv]
     else:
-        argv = [
-            "session",
-            "down",
-            "-p" if route == "leaf-short" else "--project-root",
-            str(linked),
-        ]
-    assert _linked_cli(monkeypatch, argv) == 0
-    assert selected == [root]
+        flag = "-p" if route == "leaf-short" else "--project-root"
+        argv = ["session", "down", flag, str(linked)]
+    assert run_cli(monkeypatch, argv) == 0
+    if "validate" in argv:
+        assert capsys.readouterr().out.strip() == "current-spec"
+    else:
+        assert docker.removed == [sr.session_container_name(root)]
 
 
-def _write_spec_file(workspace: Path) -> Path:
+@pytest.mark.parametrize("held", [1, 99], ids=["transient", "lasting"])
+def test_spec_read_retries_sharing_errors(workspace, monkeypatch, held):
+    from tests.sharing_error_support import hold_opens
+
+    serve_sandbox_docker(monkeypatch)  # the issuance refusal's remedy inventories Docker
     path = dc.devcontainer_path(workspace)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True)
     path.write_text('{"image": "x"}', encoding="utf-8")
-    return path
-
-
-def test_spec_read_survives_transient_sharing_error(tmp_path, monkeypatch):
-    from tests.sharing_error_support import hold_opens
-
-    path = _write_spec_file(tmp_path)
-    attempts = hold_opens(monkeypatch, {path: 1})
-    assert sr._load_spec(tmp_path) == {"image": "x"}
-    assert attempts[path] == 2
-
-
-def test_lasting_spec_sharing_error_is_a_session_error(tmp_path, monkeypatch):
-    from tests.sharing_error_support import hold_opens
-
-    path = _write_spec_file(tmp_path)
-    attempts = hold_opens(monkeypatch, {path: 99})
-    with pytest.raises(sr.SessionError, match="could not read") as caught:
-        sr._load_spec(tmp_path)
-    assert caught.value.__cause__.winerror == 32
-    assert attempts[path] > 1
+    attempts = hold_opens(monkeypatch, {path: held})
+    # The spec is not host-issued, so a spec that was read is still refused.
+    with pytest.raises(sr.SessionError) as caught:
+        sr.validate(workspace)
+    if held == 1:
+        assert "could not read" not in str(caught.value)
+        assert attempts[path] == 2
+    else:
+        assert "could not read" in str(caught.value)
+        assert caught.value.__cause__.winerror == 32
+        assert attempts[path] > 1
 
 
 def _two_cli_spec(*, app: str = "claude", record: str, **remote_env: str) -> dict:
@@ -4559,67 +4361,17 @@ def _two_cli_spec(*, app: str = "claude", record: str, **remote_env: str) -> dic
     return spec
 
 
-def test_docker_run_argv_forwards_every_listed_cli_credential(workspace, monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_OPENAI")
-    placeholder = {"OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}"}
-
-    command = sr.docker_run_argv(
-        _two_cli_spec(record="claude=subscription,codex=api_key", **placeholder), workspace, "test"
-    )
-
-    assert command.environment["OPENAI_API_KEY"] == "SYNTHETIC_OPENAI"
-    assert "OPENAI_API_KEY" in _flag_values(command, "-e")
-    with pytest.raises(sr.SessionError, match="credential environment"):
-        sr.docker_run_argv(
-            _two_cli_spec(record="claude=subscription", **placeholder), workspace, "test"
-        )
-
-
-def test_docker_run_argv_requires_api_key_only_for_default_cli(workspace, monkeypatch):
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_ANTHROPIC")
-    placeholders = {
-        "OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}",
-        "ANTHROPIC_API_KEY": "${localEnv:ANTHROPIC_API_KEY}",
-    }
-    # A missing key for the non-default Codex must not block the whole Sandbox.
-    sr.docker_run_argv(
-        _two_cli_spec(
-            record="claude=api_key,codex=api_key", **placeholders, BOOLEY_PRIMARY_AUTH="api_key"
-        ),
-        workspace,
-        "test",
-    )
-    monkeypatch.delenv("ANTHROPIC_API_KEY")
-    with pytest.raises(sr.SessionError, match=r"requires.*credential"):
-        sr.docker_run_argv(
-            _two_cli_spec(
-                record="claude=api_key,codex=api_key",
-                **placeholders,
-                BOOLEY_PRIMARY_AUTH="api_key",
-            ),
-            workspace,
-            "test",
-        )
-
-
-def test_docker_run_argv_refuses_malformed_cli_record(workspace):
-    with pytest.raises(sr.SessionError, match="Agent CLI record"):
-        sr.docker_run_argv(
-            _two_cli_spec(record="claude=subscription,bogus=subscription"), workspace, "test"
-        )
-
-
-def test_docker_run_argv_refuses_a_retired_auto_record(workspace):
-    with pytest.raises(sr.SessionError, match=r"retired auth 'auto'.*refresh the Sandbox"):
-        sr.docker_run_argv(_two_cli_spec(record="claude=auto"), workspace, "test")
-
-
 _GATEWAY_REFS = {
     "BOOLEY_GATEWAY_URL": "${localEnv:BOOLEY_GATEWAY_URL}",
     "BOOLEY_GATEWAY_TOKEN": "${localEnv:BOOLEY_GATEWAY_TOKEN}",
 }
 _GATEWAY_RECORD = "claude=subscription,codex=gateway"
+_GATEWAY_ENV = {
+    "BOOLEY_GATEWAY_URL": "https://gateway.example.test/v1",
+    "BOOLEY_GATEWAY_TOKEN": "SYNTHETIC_GATEWAY_TOKEN",
+}
+_OPENAI_REF = {"OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}"}
+_API_KEY_REFS = {**_OPENAI_REF, "ANTHROPIC_API_KEY": "${localEnv:ANTHROPIC_API_KEY}"}
 
 
 def _gateway_spec(**remote_env: str) -> dict:
@@ -4630,8 +4382,7 @@ def _gateway_spec(**remote_env: str) -> dict:
 def _export_gateway(monkeypatch: pytest.MonkeyPatch, **overrides: str | None) -> None:
     """Export a valid gateway configuration; ``None`` in *overrides* unsets a variable."""
     values: dict[str, str | None] = {
-        "BOOLEY_GATEWAY_URL": "https://gateway.example.test/v1",
-        "BOOLEY_GATEWAY_TOKEN": "SYNTHETIC_GATEWAY_TOKEN",
+        **_GATEWAY_ENV,
         "BOOLEY_GATEWAY_TOKEN_COMMAND": None,
         **overrides,
     }
@@ -4642,55 +4393,153 @@ def _export_gateway(monkeypatch: pytest.MonkeyPatch, **overrides: str | None) ->
             monkeypatch.setenv(key, value)
 
 
-def test_docker_run_argv_refuses_gateway_spec_without_host_gateway_settings(
-    workspace, monkeypatch
-):
-    _export_gateway(monkeypatch, BOOLEY_GATEWAY_URL=None)
-    with pytest.raises(sr.SessionError, match="BOOLEY_GATEWAY_URL"):
-        sr.docker_run_argv(_gateway_spec(), workspace, "test")
+def _api_policy_spec() -> dict:
+    """A Claude-only spec that requires an API key and refers to the host's."""
+    return _two_cli_spec(
+        record="claude=api_key",
+        BOOLEY_PRIMARY_AUTH="api_key",
+        ANTHROPIC_API_KEY=_API_KEY_REFS["ANTHROPIC_API_KEY"],
+    )
+
+
+def _spec_without_transport(app: str) -> dict:
+    """A spec of *app* that requires an API key but forwards no credential."""
+    spec = _spec()
+    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = app
+    spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] = "api_key"
+    for credential in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        spec["remoteEnv"].pop(credential, None)
+    return spec
+
+
+def _both_api_key_spec() -> dict:
+    return _two_cli_spec(
+        record="claude=api_key,codex=api_key", BOOLEY_PRIMARY_AUTH="api_key", **_API_KEY_REFS
+    )
+
+
+def _export_only(monkeypatch: pytest.MonkeyPatch, env: dict[str, str | None]) -> None:
+    """Clear every credential and gateway variable of the host, then export *env*."""
+    from booley.config.gateway import GATEWAY_FORWARDED_ENV
+    from booley.runtime import auth_token
+
+    for key in (
+        *auth_token.CREDENTIAL_ENV_KEYS,
+        *GATEWAY_FORWARDED_ENV,
+        "BOOLEY_GATEWAY_TOKEN_COMMAND",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        if value is not None:
+            monkeypatch.setenv(key, value)
 
 
 @pytest.mark.parametrize(
-    ("overrides", "message"),
+    ("build", "env", "message"),
     [
-        # Another token source exported than the one the spec issued.
-        (
-            {"BOOLEY_GATEWAY_TOKEN": None, "BOOLEY_GATEWAY_TOKEN_COMMAND": "print-token"},
-            "BOOLEY_GATEWAY_TOKEN is not set",
+        pytest.param(_api_policy_spec, {}, r"requires.*credential", id="api-key-missing"),
+        pytest.param(
+            lambda: _spec_without_transport("claude"),
+            {"ANTHROPIC_API_KEY": "SYNTHETIC_LATE_KEY"},
+            "refresh",
+            id="late-claude-export",
         ),
-        # Both token sources exported: the host's gateway validation refuses.
-        ({"BOOLEY_GATEWAY_TOKEN_COMMAND": "print-token"}, "exactly one"),
-        # An invalid URL is refused before a Sandbox starts without a working gateway.
-        ({"BOOLEY_GATEWAY_URL": "http://gateway.example.test"}, "BOOLEY_GATEWAY_URL"),
+        pytest.param(
+            lambda: _spec_without_transport("codex"),
+            {"OPENAI_API_KEY": "SYNTHETIC_LATE_KEY"},
+            "refresh",
+            id="late-codex-export",
+        ),
+        pytest.param(
+            lambda: _two_cli_spec(record="claude=subscription", **_OPENAI_REF),
+            {"OPENAI_API_KEY": "SYNTHETIC_OPENAI"},
+            "credential environment",
+            id="unlisted-cli",
+        ),
+        pytest.param(_both_api_key_spec, {}, r"requires.*credential", id="default-key-missing"),
+        pytest.param(
+            lambda: _two_cli_spec(record="claude=subscription,bogus=subscription"),
+            {},
+            "Agent CLI record",
+            id="malformed-record",
+        ),
+        pytest.param(
+            lambda: _two_cli_spec(record="claude=auto"),
+            {},
+            r"retired auth 'auto'.*refresh the Sandbox",
+            id="retired-auto",
+        ),
+        pytest.param(
+            _gateway_spec,
+            {**_GATEWAY_ENV, "BOOLEY_GATEWAY_URL": None},
+            "BOOLEY_GATEWAY_URL",
+            id="gateway-url-unset",
+        ),
+        # Another token source exported than the one the spec issued.
+        pytest.param(
+            _gateway_spec,
+            {
+                **_GATEWAY_ENV,
+                "BOOLEY_GATEWAY_TOKEN": None,
+                "BOOLEY_GATEWAY_TOKEN_COMMAND": "print-token",
+            },
+            "BOOLEY_GATEWAY_TOKEN is not set",
+            id="other-token-source",
+        ),
+        pytest.param(
+            _gateway_spec,
+            {**_GATEWAY_ENV, "BOOLEY_GATEWAY_TOKEN_COMMAND": "print-token"},
+            "exactly one",
+            id="both-token-sources",
+        ),
+        pytest.param(
+            _gateway_spec,
+            {**_GATEWAY_ENV, "BOOLEY_GATEWAY_URL": "http://gateway.example.test"},
+            "BOOLEY_GATEWAY_URL",
+            id="invalid-gateway-url",
+        ),
+        pytest.param(
+            lambda: _gateway_spec(BOOLEY_GATEWAY_TOKEN="SYNTHETIC_LITERAL"),
+            _GATEWAY_ENV,
+            "credential environment",
+            id="literal-gateway-value",
+        ),
     ],
 )
-def test_docker_run_argv_refuses_unusable_gateway_settings(
-    workspace, monkeypatch, overrides, message
-):
-    _export_gateway(monkeypatch, **overrides)
+def test_docker_run_argv_refuses_unusable_credentials(workspace, monkeypatch, build, env, message):
+    _export_only(monkeypatch, env)
     with pytest.raises(sr.SessionError, match=message):
-        sr.docker_run_argv(_gateway_spec(), workspace, "test")
+        sr.docker_run_argv(build(), workspace, "test")
 
 
-def test_docker_run_argv_forwards_gateway_token_without_secret_argv(workspace, monkeypatch):
-    _export_gateway(monkeypatch)
+@pytest.mark.parametrize(
+    ("build", "env"),
+    [
+        pytest.param(
+            lambda: _two_cli_spec(record="claude=subscription,codex=api_key", **_OPENAI_REF),
+            {"OPENAI_API_KEY": "SYNTHETIC_OPENAI"},
+            id="listed-cli",
+        ),
+        # A missing key for the non-default Codex must not block the whole Sandbox.
+        pytest.param(
+            _both_api_key_spec,
+            {"ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC"},
+            id="non-default-key-missing",
+        ),
+        pytest.param(_gateway_spec, _GATEWAY_ENV, id="gateway"),
+    ],
+)
+def test_docker_run_argv_forwards_credentials_by_name(workspace, monkeypatch, build, env):
+    _export_only(monkeypatch, env)
 
-    command = sr.docker_run_argv(_gateway_spec(), workspace, "test")
+    command = sr.docker_run_argv(build(), workspace, "test")
 
-    assert command.environment["BOOLEY_GATEWAY_TOKEN"] == "SYNTHETIC_GATEWAY_TOKEN"
-    assert command.environment["BOOLEY_GATEWAY_URL"] == "https://gateway.example.test/v1"
     flags = _flag_values(command, "-e")
-    assert "BOOLEY_GATEWAY_TOKEN" in flags
-    assert "BOOLEY_GATEWAY_URL" in flags
-    assert "SYNTHETIC_GATEWAY_TOKEN" not in " ".join(command)
+    for key, value in env.items():
+        assert command.environment[key] == value
+        assert key in flags
+        assert value not in " ".join(command)
     assert not any("localEnv" in flag for flag in flags)
-
-
-def test_docker_run_argv_refuses_literal_gateway_value_in_gateway_spec(workspace, monkeypatch):
-    _export_gateway(monkeypatch)
-    spec = _gateway_spec(BOOLEY_GATEWAY_TOKEN="SYNTHETIC_LITERAL")
-    with pytest.raises(sr.SessionError, match="credential environment"):
-        sr.docker_run_argv(spec, workspace, "test")
 
 
 def test_docker_run_argv_keeps_literal_gateway_values_without_gateway_record(
@@ -4711,14 +4560,15 @@ def test_prepare_refuses_gateway_spec_without_vscode_gateway_settings(
     workspace, project_sandbox_resolution, monkeypatch
 ):
     """VS Code's ``initializeCommand`` refuses without the exports and leaves no claim."""
+    from booley.runtime import session_admission
+
     fixture = project_sandbox_resolution
-    fixture.state["Config"]["Labels"]["booley.spec-digest"] = "old"
+    fixture.documents.clear()  # no editor yet, so `prepare` would claim a start
     fixture.spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = _GATEWAY_RECORD
     fixture.spec["remoteEnv"].update(_GATEWAY_REFS)
     _export_gateway(monkeypatch, BOOLEY_GATEWAY_TOKEN=None)
-    monkeypatch.setattr(sr, "_refuse_then_validate", lambda *_: fixture.issuance)
-    from booley.runtime import session_admission
-
+    Path(os.environ["BOOLEY_DIR"]).mkdir()
+    # Observes that no start claim is written.
     claim = Mock()
     monkeypatch.setattr(session_admission, "claim_vscode_start", claim)
     with pytest.raises(sr.SessionError, match="BOOLEY_GATEWAY_TOKEN is not set"):
@@ -4739,27 +4589,6 @@ def test_enter_running_headless_gateway_sandbox_without_exports_names_variable(
     with pytest.raises(sr.SessionError, match="BOOLEY_GATEWAY_URL") as caught:
         sr.enter(workspace, ["hostname"], tty=False)
     assert "does not match" not in str(caught.value)
-
-
-def test_enter_gateway_sandbox_never_overrides_container_gateway_values(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    """``command_env`` drops the forwarded gateway keys: no placeholder ``-e`` override."""
-    from booley.config.gateway import GATEWAY_FORWARDED_ENV  # absent before #2897
-
-    fixture = project_sandbox_resolution
-    fixture.spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = _GATEWAY_RECORD
-    fixture.spec["remoteEnv"].update(_GATEWAY_REFS)
-    fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-    fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-    _export_gateway(monkeypatch)
-    monkeypatch.setattr(sr, "container_matches_issuance", lambda *_a, **_k: True)
-
-    selected, command_env = sr._select_or_start_project_runtime(workspace)
-
-    assert selected.container_id == fixture.state["Id"]
-    assert command_env["BOOLEY_DIR"] == "/booley"
-    assert not set(command_env) & set(GATEWAY_FORWARDED_ENV)
 
 
 # ---------------------------------------------------------------------------
