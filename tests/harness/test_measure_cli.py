@@ -626,6 +626,50 @@ def test_a_measured_commit_is_shown_without_a_checkout_or_a_flow(
     assert "view" in document and document["status"] == "completed"
 
 
+@pytest.mark.parametrize(
+    ("flag", "warnings", "code"),
+    [(True, 0, 0), (True, 3, 1), (False, 0, 0), (False, 3, 1)],
+    ids=["on-green", "on-red", "off-green", "off-red"],
+)
+def test_the_waiver_section_never_changes_the_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: bool,
+    warnings: int,
+    code: int,
+) -> None:
+    project = write_metrics_project(tmp_path / "proj", ONE_LINT_TABLE)
+    booley_toml = project / ".booley" / "booley.toml"
+    off = '[project]\n[coverage.waivers]\nanchor = "rtl_repository"\ndirectory = "waivers"\n'
+    on = off + '[features]\nenable = ["coverage-waivers-v2"]\n'
+    booley_toml.write_bytes((on if flag else off).encode())
+    git(project, "init", "-q", "-b", "main")
+    git(project, "add", "-A", "-f")
+    git(project, "commit", "-q", "-m", "base")
+    git(project, "checkout", "-q", "-b", "feature")
+    (project / "waivers").mkdir()
+    waiver = 'schema = "booley.coverage-waivers/v2"\n[[waiver]]\n'
+    (project / "waivers" / "top.sv.toml").write_bytes(waiver.encode())
+    git(project, "add", "waivers")
+    git(project, "commit", "-q", "-m", "waive")
+    script_children(monkeypatch, lambda tables, _c: outcome_of(tables, [warnings]))
+
+    # The flag as given, then flipped in the live Project: the same commits either way.
+    for enabled in (flag, not flag):
+        booley_toml.write_bytes((on if enabled else off).encode())
+
+        assert run_command(monkeypatch, project, "--base", "main", "--json") == code
+
+        document = json.loads(capsys.readouterr().out)
+        verdicts = [
+            result["verdict"] for table in document["tables"] for result in table["results"]
+        ]
+        assert verdicts == ["met" if code == 0 else "unmet"]
+        assert ("coverage waivers added" in document["view"]["amber"]) is enabled
+        assert ("waiver_diff" in document["view"]) is enabled
+
+
 @pytest.mark.parametrize("later", ["unmet", "error", "stopped", "cancelled"])
 def test_a_later_run_that_is_not_measured_is_measured_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later: str
