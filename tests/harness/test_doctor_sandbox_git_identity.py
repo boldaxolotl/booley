@@ -113,7 +113,8 @@ def _subjects(checks: dict[str, list[IdentityCheck]]) -> list[str | None]:
 _VISITOR = ("Visitor", "v@example.com")
 _RECREATE = (
     "recreate the Sandbox so it picks up the current [agent.git] "
-    "(run `booley session refresh` on the host"
+    "(run `booley session refresh` on the host; with your own image, follow the steps in "
+    "https://booley.dev/docs/sandbox/#applying-sandbox-changes)"
 )
 _NO_EDITOR = re.compile(r"VS\s?Code|Dev\s+Containers?|Codespaces?|dev\.containers|editor")
 

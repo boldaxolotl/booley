@@ -26,7 +26,7 @@ from booley.runtime.incontainer_git_identity import (
     GitIdentityError,
     load_git_identity,
 )
-from booley.runtime.sandbox_apply import APPLY_DOC_URL, Attachment, apply_steps
+from booley.runtime.sandbox_apply import OWN_IMAGE_STEPS, Attachment, apply_steps
 
 OVERRIDE_CHECK = "sandbox.git-identity-override"
 GITCONFIG_CHECK = "sandbox.gitconfig-identity"
@@ -37,8 +37,8 @@ _COMMAND_SCOPE = "command"
 _FILE_SCOPES = ("system", "global")
 _OVERRIDE_FIX = (
     "in a Booley-issued Sandbox, recreate the Sandbox so it picks up the current "
-    f"[agent.git] ({apply_steps(Attachment.HEADLESS, managed=True)}; with your own "
-    f"image, follow the steps in {APPLY_DOC_URL}); in a hand-written Sandbox spec, "
+    f"[agent.git] ({apply_steps(Attachment.HEADLESS, managed=True)}; "
+    f"{OWN_IMAGE_STEPS}); in a hand-written Sandbox spec, "
     "set GIT_CONFIG_COUNT=2, GIT_CONFIG_KEY_0=user.name, GIT_CONFIG_VALUE_0=<name>, "
     "GIT_CONFIG_KEY_1=user.email, GIT_CONFIG_VALUE_1=<email> in both containerEnv "
     "and remoteEnv, then rebuild"
