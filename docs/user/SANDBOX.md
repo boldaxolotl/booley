@@ -80,8 +80,10 @@ script. Ending a `session enter` command, with `Ctrl-C` or by closing the shell,
 stops everything it started, background processes included, except a Flow or
 Specialist started from the Dashboard: that Standalone Job keeps running until
 it finishes or the Sandbox stops. `up` and `enter` reuse a running Sandbox.
-`session down` also stops any `booley flow` or `booley specialist` run typed in
-a container terminal.
+`session down`, `session up --rebuild`, and a `session refresh` that replaces
+the Sandbox also stop any `booley flow` or `booley specialist` run typed in a
+container terminal; each first prints a warning naming every Standalone Job it
+stops.
 
 `session refresh` rebuilds only what changed and is safe to rerun after a
 failure. It doesn't touch tracked files; when it reports pending file changes,

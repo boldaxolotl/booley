@@ -20,14 +20,15 @@ import pytest
 import booley
 from booley import __version__
 from booley.harness import booley as tlr
-from booley.harness import bootstrap_cli
-from booley.runtime import health, host_install
+from booley.harness import bootstrap_cli, sandbox_stop_warning
+from booley.runtime import health, host_install, job_records
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.session_runtime import SessionError
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
+from tests.harness.session_docker_fake import completed, serve_standalone_probe
 from tests.sandbox_venue_fake import place, point_mounts
 from tests.subprocess_budget import run_bounded_child
 
@@ -300,6 +301,29 @@ def test_lifecycle_timeout_reaches_main_once_without_traceback(
 # ===========================================================================
 
 
+_JOB_WARNING = (
+    "warning: Standalone Job flow sim (Target sim_fifo, worktree /workspace/wt) "
+    "has run for 1h 02m and stops with the Sandbox\n"
+)
+
+
+def _serve_one_standalone_job(monkeypatch):
+    """The Sandbox probe reports one Job that started 1h 02m ago."""
+    record = job_records.JobRecord(
+        run_id="r1",
+        endpoint="sim",
+        started_at="2027-01-15T06:58:00Z",
+        timeout_s=60,
+        argv=["booley", "flow", "sim", "--target", "sim_fifo"],
+        work_dir="/workspace/wt",
+    )
+    stdout = json.dumps({"running": [record.to_dict()], "unreadable": []})
+    serve_standalone_probe(monkeypatch, lambda _argv: completed(stdout=stdout))
+    monkeypatch.setattr(
+        sandbox_stop_warning, "wall_clock", lambda: 1_800_000_000.0
+    )  # boundary: clock
+
+
 @pytest.fixture
 def stub_session(tmp_path, monkeypatch):
     """`session up` against a stub Sandbox; records upgrade observation and Sandbox start."""
@@ -312,11 +336,14 @@ def stub_session(tmp_path, monkeypatch):
     monkeypatch.setattr(
         upgrade_review, "observe", lambda _dir: events.append("observe") or current
     )
-    monkeypatch.setattr(
-        session_runtime,
-        "ensure",
-        lambda *_a, **_kw: events.append("up") or session_runtime.EnsureResult("s", False, True),
-    )
+
+    def ensure(*_a, **kw):
+        events.append("up")
+        if kw["rebuild"]:
+            kw["before_stop"](SimpleNamespace(container_id="c1"))
+        return session_runtime.EnsureResult("s", False, True)
+
+    monkeypatch.setattr(session_runtime, "ensure", ensure)
     monkeypatch.setattr(
         doctor, "observe_deep_status", lambda *_a, **_kw: MagicMock(render=lambda: "deep")
     )
@@ -324,15 +351,23 @@ def stub_session(tmp_path, monkeypatch):
         health, "consume_changed_snapshot", lambda *_a, **_kw: pytest.fail("summary consumed")
     )
     # Kept private: main() would resolve the host Session context through Docker first.
-    return SimpleNamespace(events=events, up=lambda: tlr._session_up(Namespace(), tmp_path))
+    return SimpleNamespace(
+        events=events,
+        up=lambda rebuild=False: tlr._session_up(Namespace(rebuild=rebuild), tmp_path),
+    )
 
 
-def test_session_up_observes_upgrade_before_runtime_start(stub_session, monkeypatch):
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_session_up_observes_upgrade_before_runtime_start(
+    rebuild, stub_session, monkeypatch, capsys
+):
     monkeypatch.setattr(health, "due_reason", lambda _root: None)
     monkeypatch.setattr(health, "consume_changed_snapshot", lambda *_a, **_kw: None)
+    _serve_one_standalone_job(monkeypatch)
 
-    assert stub_session.up() == 0
+    assert stub_session.up(rebuild) == 0
     assert stub_session.events == ["observe", "up"]
+    assert capsys.readouterr().err == (_JOB_WARNING if rebuild else "")
 
 
 @pytest.mark.parametrize(
@@ -966,10 +1001,20 @@ def test_refresh_reports_the_verified_container_outcome(
         None if outcome == "created" else "old",
         "new",
     )
+
+    def refresh(*_a, **kw):
+        if outcome == "replaced":
+            kw["before_stop"](SimpleNamespace(container_id="c1"))
+        return result
+
     # The replacement itself runs Docker; test_session_refresh.py covers its outcome messages.
-    monkeypatch.setattr(session_refresh, "refresh", lambda *_a, **_kw: result)
+    monkeypatch.setattr(session_refresh, "refresh", refresh)
+    _serve_one_standalone_job(monkeypatch)
     assert session_main.run("refresh") == 0
-    assert capsys.readouterr().out.splitlines()[-1] == expected
+    captured = capsys.readouterr()
+    assert captured.out.splitlines()[-1] == expected
+    warnings = [line for line in captured.err.splitlines() if "Standalone Job" in line]
+    assert warnings == ([_JOB_WARNING.rstrip("\n")] if outcome == "replaced" else [])
 
 
 # ===========================================================================

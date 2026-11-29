@@ -736,13 +736,29 @@ def _remove_session_candidate(name: str) -> None:
         )
 
 
-def _park_session_for_rebuild(name: str) -> ParkedSession:
-    """Stop and rename an unlicensed Session so a failed rebuild can restore it."""
+def _park_session_for_rebuild(
+    workspace: Path, request: UpRequest, before_stop: Callable[[Sandbox], None] | None
+) -> ParkedSession | None:
+    """Stop and rename an unlicensed Session so a failed rebuild can restore it.
+
+    ``before_stop`` runs with the running Sandbox, if any, after every refusal and before
+    the stop. Return ``None`` when there is no container to park.
+    """
+    name = request.name
+    if not idk.container_exists(name):
+        return None
+    if request.profile is not None:
+        raise SessionError(
+            "`booley session up --rebuild` cannot preserve a licensed relay topology; "
+            "instead, " + apply_steps(Attachment.HEADLESS, managed=image_is_managed(workspace))
+        )
     backup = f"{name}{idk.REFRESH_BACKUP_SUFFIX}"
     if idk.container_exists(backup):
         raise SessionError(
             f"cannot rebuild while recovery container {backup!r} exists; inspect it first"
         )
+    if before_stop is not None and (selected := resolve_running_sandbox(workspace)) is not None:
+        before_stop(selected)
     parked = ParkedSession(name, backup, idk.container_running(name))
     _park_session_container(parked)
     return parked
@@ -879,14 +895,9 @@ def _run_up_transaction(
     expected_image_id: str | None,
     expected_wheel_source_fingerprint: str | None = None,
     expected_wheel_sha256: str | None = None,
+    before_stop: Callable[[Sandbox], None] | None = None,
 ) -> None:
-    replacing = rebuild and idk.container_exists(request.name)
-    if replacing and request.profile is not None:
-        raise SessionError(
-            "`booley session up --rebuild` cannot preserve a licensed relay topology; "
-            "instead, " + apply_steps(Attachment.HEADLESS, managed=image_is_managed(workspace))
-        )
-    parked = _park_session_for_rebuild(request.name) if replacing else None
+    parked = _park_session_for_rebuild(workspace, request, before_stop) if rebuild else None
     exists = idk.container_exists(request.name)
     if exists and not container_matches_issuance(
         request.name, request.issuance, spec=request.spec, workspace=workspace
@@ -951,18 +962,25 @@ def _up_unlocked(
     ).name
 
 
-def ensure(workspace: Path, *, rebuild: bool = False, ui: bool = True) -> EnsureResult:
+def ensure(
+    workspace: Path,
+    *,
+    rebuild: bool = False,
+    ui: bool = True,
+    before_stop: Callable[[Sandbox], None] | None = None,
+) -> EnsureResult:
     """Ensure a Sandbox and expose startup metadata to the CLI.
 
     Without *ui* nothing starts T3 Code, its relay or the Dashboard; a Sandbox that already runs
     keeps them, and one this call starts drops the relay left from before.
+    ``before_stop`` is called before *rebuild* stops a running Sandbox.
     """
     from booley.runtime import t3_relay
     from booley.runtime.lifecycle_lock import host_lifecycle_lock
 
     with host_lifecycle_lock("session up"):
         _recover_before_lifecycle("booley session up")
-        result = _ensure_unlocked(workspace, rebuild=rebuild, ui=ui)
+        result = _ensure_unlocked(workspace, rebuild=rebuild, ui=ui, before_stop=before_stop)
         if result.started and not ui:
             # Its record would otherwise tell Doctor that a UI should be running.
             t3_relay.stop(workspace)
@@ -984,6 +1002,7 @@ def _ensure_unlocked(
     expected_wheel_source_fingerprint: str | None = None,
     expected_wheel_sha256: str | None = None,
     ui: bool = True,
+    before_stop: Callable[[Sandbox], None] | None = None,
 ) -> EnsureResult:
     """Reuse the selected Sandbox, or run the headless startup transaction."""
     request = replace(_validate_up_request(workspace), ui=ui)
@@ -1017,6 +1036,7 @@ def _ensure_unlocked(
         expected_image_id=expected_image_id,
         expected_wheel_source_fingerprint=expected_wheel_source_fingerprint,
         expected_wheel_sha256=expected_wheel_sha256,
+        before_stop=before_stop,
     )
     for name in stale_vscode:
         _remove_stopped_session_container(name)
@@ -1074,10 +1094,11 @@ def verified_headless_container(workspace: Path, image: RefreshImage) -> str | N
     return selected.container_id
 
 
-def require_only_canonical_sandbox(workspace: Path) -> None:
+def require_only_canonical_sandbox(workspace: Path) -> Sandbox | None:
     """Refuse while a running Sandbox other than the canonical headless one serves the Project.
 
     Refresh replaces the shared per-Project relay, which that other Sandbox would lose.
+    Return the running canonical Sandbox, or ``None`` when none runs.
     """
     selected = resolve_running_sandbox(workspace)
     if selected is not None and (
@@ -1087,6 +1108,7 @@ def require_only_canonical_sandbox(workspace: Path) -> None:
             f"Sandbox {selected.name!r} is running and is not this Project's canonical "
             "headless Sandbox; stop it before refreshing"
         )
+    return selected
 
 
 def check_refresh_start(workspace: Path) -> UpRequest:
