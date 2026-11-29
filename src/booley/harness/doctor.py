@@ -172,6 +172,7 @@ if TYPE_CHECKING:
     from booley.config.agent import AgentSettings, DeclaredAgent
     from booley.config.agent_app import AgentAppChoice
     from booley.harness import developer_probe
+    from booley.runtime.worktrees import WorktreeEntry
 
 _DRY_RUN_TIMEOUT_S = 60
 _DEEP_TIMEOUTS_S = {
@@ -974,7 +975,7 @@ def _run_project_phase(
         reporter.diagnostics(readiness.check_guidance(project))
         _check_project_data_destination_branch(project.project_root, reporter)
     _check_worktree_booley_pairing(project_root, reporter)
-    _check_kept_worktree_branches(project_root, reporter)
+    _check_paired_checkout_leftovers(project_root, reporter)
     _check_common_state_in_worktrees(project_root, reporter)
     _check_worktree_prune_guard(project_root, reporter.pass_, reporter.skip_, reporter.fail_)
     reporter.diagnostics(
@@ -1081,11 +1082,13 @@ def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> N
     )
 
 
-def _check_kept_worktree_branches(project_root: Path, reporter: _Reporter) -> None:
-    """Warn about each ``booley-worktree/*`` branch that has no worktree.
+def _check_paired_checkout_leftovers(project_root: Path, reporter: _Reporter) -> None:
+    """Warn about what deleted Paired Checkouts leave in the Booley Directory's repository.
 
-    ``booley worktree prepare`` deletes such a branch once all its commits are on the
-    Booley Directory's branch, so one still listed may hold work to merge or discard.
+    These are registrations whose folders are gone and ``booley-worktree/*`` branches
+    with no registered worktree. ``booley worktree prepare`` prunes the former and
+    deletes a branch once all its commits are on the Booley Directory's branch, so a
+    branch still listed may hold work to merge or discard.
     """
     from booley.core.booley_dir import resolve_main_checkout_root
     from booley.core.booley_layout import BooleyLayoutError
@@ -1093,15 +1096,20 @@ def _check_kept_worktree_branches(project_root: Path, reporter: _Reporter) -> No
         ProjectPairingError,
         kept_paired_branches,
         project_pairing_source,
+        prunable_registrations,
     )
+    from booley.runtime.worktree_setup import has_absolute_missing_link
 
     try:
         source = project_pairing_source(resolve_main_checkout_root(project_root))
         if source is None:
             return
         branches = kept_paired_branches(source)
+        prunable = prunable_registrations(source)
+        absolute_missing = has_absolute_missing_link(source)
     except (ProjectPairingError, BooleyLayoutError, OSError):
         return  # Git layout problems are reported by the Git state checks.
+    _warn_deleted_paired_checkouts(source, prunable, absolute_missing, reporter)
     repository = f"git -C {quote_arg(str(source))}"
     for branch in branches:
         _warning_sink(reporter.warn_, "project-data.worktree-branch-kept", subject=branch)(
@@ -1109,6 +1117,44 @@ def _check_kept_worktree_branches(project_root: Path, reporter: _Reporter) -> No
             f"merge it with `{repository} merge {quote_arg(branch)}` or delete it with "
             f"`{repository} branch -D {quote_arg(branch)}`",
         )
+
+
+def _warn_deleted_paired_checkouts(
+    source: Path, prunable: list[WorktreeEntry], absolute_missing: bool, reporter: _Reporter
+) -> None:
+    """Warn about each ``booley-worktree/*`` registration whose folder is gone.
+
+    On the host, absolute links to Sandbox paths make live checkouts look deleted,
+    so the check runs there only when *source* asks Git for relative links and no
+    missing checkout is linked by an absolute path (*absolute_missing*).
+    """
+    from booley.runtime.worktree_setup import relative_paths_policy
+
+    if not runtime_context.inside_session_runtime() and (
+        absolute_missing or not relative_paths_policy(source)
+    ):
+        reporter.skip_(
+            "deleted Paired Checkouts not checked on the host - the Booley Directory's "
+            "repository may link live Sandbox checkouts by absolute paths; "
+            "run Doctor in the Sandbox"
+        )
+        return
+    prune = f"`git -C {quote_arg(str(source))} worktree prune`"
+    fix = f"drop the registration with {prune}"
+    cut_short = [str(entry.path) for entry in prunable if entry.path.exists()]
+    if cut_short:
+        fix = (
+            f"first remove each of {', '.join(cut_short)} or restore its .git file, because "
+            f"{prune} would drop that registration and its index too; then {fix}"
+        )
+    for entry in prunable:
+        branch = (entry.branch or "").removeprefix("refs/heads/")
+        if branch.startswith("booley-worktree/") and not entry.path.exists():
+            _warning_sink(reporter.warn_, "project-data.worktree-prunable", subject=branch)(
+                f"{entry.path} is gone but still registered in {source}, "
+                f"so {branch} counts as checked out",
+                fix,
+            )
 
 
 _COMMON_STATE_CHECK_ID = "project-data.common-state-in-worktree"
