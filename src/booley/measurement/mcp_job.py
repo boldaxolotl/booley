@@ -7,8 +7,8 @@ just before it exits, ``result.json`` (its exit code and the summary the Develop
 reads). The server renders both, so a poll, and a server that lost the process, still find
 them. A ``review`` Job writes no result: its Review Run is stored by the process. A Job of
 either kind that reports a new or shown run also leaves ``report.json``, the document
-``--json`` prints, which the Dashboard links; ``review --status`` and a cancelled
-measurement leave none.
+``--json`` prints, which the Dashboard links; ``review --status`` writes none, and a
+cancelled Job's file is never linked.
 """
 
 from __future__ import annotations

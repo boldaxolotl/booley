@@ -10,6 +10,7 @@ from typing import Any
 from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.core.boundary import require_dict
 from booley.core.progress_shape import validate_progress_shape
+from booley.runtime import job_records
 from booley.runtime.filesystem_utils import is_transient_read_error, read_file_bytes
 
 MAX_ARTIFACTS = 4096
@@ -37,6 +38,7 @@ class JobArtifactCache:
         self._indexes: dict[tuple[Path, str], dict[tuple[str, str], Artifact]] = {}
         self._overflow: dict[tuple[Path, str], Iterator[tuple[int, int, Path]]] = {}
         self._directories: set[Path] = set()
+        self._job_reports: dict[Path, dict[str, Artifact]] = {}
         self.diagnostics: list[str] = []
 
     def complete(self) -> None:
@@ -68,15 +70,16 @@ class JobArtifactCache:
                         break
         return index.get((kind, run_id))
 
-    def find_file(self, path: Path) -> Artifact | None:
-        """The JSON object at exactly *path*, under the same file checks as an indexed one."""
-        candidates: list[tuple[int, int, Path]] = []
-        self._candidate(_absolute(path), candidates)
-        for entry in candidates:
-            data = self._parsed(entry)
-            if data is not None:
-                return data, entry[2]
-        return None
+    def find_job_report(self, root: Path, run_id: str) -> Artifact | None:
+        """The report a Job keeps in its own directory under the records *root*.
+
+        Keyed by that directory, not by what the document says, under the same file checks
+        and scan bounds as an indexed report.
+        """
+        root = _absolute(root)
+        if root not in self._job_reports:
+            self._job_reports[root] = self._index_job_reports(root)
+        return self._job_reports[root].get(run_id)
 
     def _base_of(self, path: Path) -> Path | None:
         """The Project or allowed extra root holding *path*, if any."""
@@ -139,18 +142,38 @@ class JobArtifactCache:
         if self._base_of(root) is None:
             self.diagnostics.append(f"Job artifact root unavailable: {root}")
             return result
-        total = 0
         candidates = self._candidates(parent, endpoint)
+        bounded = self._bounded(candidates, f"{root}/{endpoint}")
+        if bounded < len(candidates):
+            self._overflow[root, endpoint] = iter(candidates[bounded:])
+        for entry in candidates[:bounded]:
+            self._load(entry, endpoint, result)
+        return result
+
+    def _index_job_reports(self, root: Path) -> dict[str, Artifact]:
+        candidates: list[tuple[int, int, Path]] = []
+        try:
+            for directory in root.iterdir():
+                self._candidate(job_records.job_report_path(directory.name, root), candidates)
+        except OSError:
+            return {}
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        result: dict[str, Artifact] = {}
+        for entry in candidates[: self._bounded(candidates, str(root))]:
+            data = self._parsed(entry)
+            if data is not None:
+                result[entry[2].parent.name] = data, entry[2]
+        return result
+
+    def _bounded(self, candidates: list[tuple[int, int, Path]], scope: str) -> int:
+        """How many of the newest-first *candidates* fit the scan bounds; says when not all."""
+        total = 0
         for index, entry in enumerate(candidates):
             total += entry[1]
             if index >= MAX_ARTIFACTS or total > MAX_ARTIFACT_BYTES:
-                self._overflow[root, endpoint] = iter(candidates[index:])
-                self.diagnostics.append(
-                    f"Job artifact history exceeds scan bound: {root}/{endpoint}"
-                )
-                break
-            self._load(entry, endpoint, result)
-        return result
+                self.diagnostics.append(f"Job artifact history exceeds scan bound: {scope}")
+                return index
+        return len(candidates)
 
     def _parsed(self, entry: tuple[int, int, Path]) -> dict[str, Any] | None:
         """The parsed object of one candidate file, reused while its stamp and size hold."""

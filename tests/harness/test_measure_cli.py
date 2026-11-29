@@ -555,6 +555,26 @@ def test_a_stored_run_whose_markdown_report_fails_is_linked(
     assert (result, served and served["run_id"]) == ("ERROR", record.run_id)
 
 
+def test_a_report_that_cannot_be_written_only_drops_the_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = committed_project(tmp_path, ONE_LINT_TABLE)
+    jobs = standalone_jobs_dir(project / ".booley")
+
+    def run(tables: Sequence[TableRules], _cancelled: Callable[[], bool]) -> ChildrenOutcome:
+        # A directory where the Job's report goes: the real write of it fails.
+        (jobs / os.environ["BOOLEY_RUN_ID"] / "report.json").mkdir(parents=True)
+        return outcome_of(tables, [0])
+
+    script_children(monkeypatch, run)
+
+    assert run_command(monkeypatch, project) == 0
+
+    record = job_record(project)
+    assert (record.status, record.exit_code) == ("done", 0)
+    assert dashboard_results(project, "measure") == [("PASSED", None)]
+
+
 def test_rules_that_are_not_versioned_are_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
