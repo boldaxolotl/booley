@@ -214,7 +214,7 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch):
     assert "measurements" in warning.message
     assert "findings.jsonl" not in warning.message
     # Retired leftovers: Common ones are reported, versioned ones are not.
-    assert "goals" in warning.message
+    assert "goals/G1" in warning.message
     assert "tickets/history" not in warning.message
     assert "git worktree remove" in warning.fix
     assert planted.is_file()  # Doctor reports; it never deletes.

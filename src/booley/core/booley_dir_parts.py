@@ -60,8 +60,8 @@ _SOURCE_TIED = BooleyDirClass.SOURCE_TIED
 # them are not the Main Booley Directory's own.
 LINKED_WORKTREE_DIRECTORIES: tuple[str, ...] = ("worktrees/", "t3-worktrees/", ".baseline-wt-*/")
 
-# Names under the Booley Directory that an earlier version wrote. Code that still
-# recognises such leftovers reads them from here.
+# Names of the retired leftovers in :data:`RETIRED_LEFTOVER_PATHS`. Code that
+# still looks for one of them takes its name from here.
 RETIRED_GOALS_DIR = "goals"
 RETIRED_GOALSETS_DIR = "goalsets"
 RETIRED_TICKETS_DIR = "tickets"

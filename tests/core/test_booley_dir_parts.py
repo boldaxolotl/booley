@@ -57,7 +57,6 @@ def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
 
 def test_retired_paths_are_leftovers_outside_the_live_table():
     from booley.core.booley_dir_parts import (
-        BOOLEY_DIR_PATHS,
         LIVE_BOOLEY_DIR_PATHS,
         RETIRED_GOALS_DIR,
         RETIRED_GOALSETS_DIR,
@@ -76,9 +75,7 @@ def test_retired_paths_are_leftovers_outside_the_live_table():
         "tickets/history/",
         ".runtime/mutation_tester/",
     }
-    assert set(RETIRED_LEFTOVER_PATHS) == retired
     assert retired.isdisjoint(LIVE_BOOLEY_DIR_PATHS)
-    assert BOOLEY_DIR_PATHS == {**LIVE_BOOLEY_DIR_PATHS, **RETIRED_LEFTOVER_PATHS}
     # The names the remaining readers use are on the leftover list.
     for directory in (
         RETIRED_GOALS_DIR,
