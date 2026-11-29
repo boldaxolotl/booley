@@ -187,24 +187,31 @@ def test_licensed_cleanup_reports_every_residual(docker):
     )
 
 
-@pytest.mark.parametrize("survivor", ["", "def"], ids=["orphaned", "session-survives"])
-def test_license_relay_topology_is_removed_only_without_a_project_session(docker, survivor):
-    _licensed(docker)
+@pytest.mark.parametrize(
+    "licensed,survivor,removed",
+    [
+        pytest.param(True, "", True, id="orphaned"),
+        pytest.param(True, "def", False, id="session-survives"),
+        pytest.param(False, "", False, id="relay-names-no-project"),
+    ],
+)
+def test_license_relay_topology_is_removed_only_without_a_project_session(
+    docker, licensed, survivor, removed
+):
+    if licensed:
+        _licensed(docker)
     docker.answer(_NAMES, stdout="")
     docker.answer("ps", "-aq", "label=booley.role=license-relay", stdout="relay")
     docker.answer("ps", "-aq", f"label={reaper.PROJECT_LABEL}={'b' * 64}", stdout=survivor)
 
     assert _reap() == []
     session = "b" * 16
-    assert _lifecycle(docker) == (
-        []
-        if survivor
-        else [
-            ["rm", "-f", f"booley-license-relay-{session}"],
-            ["network", "rm", f"booley-license-outbound-{session}"],
-            ["network", "rm", f"booley-license-private-{session}"],
-        ]
-    )
+    topology = [
+        ["rm", "-f", f"booley-license-relay-{session}"],
+        ["network", "rm", f"booley-license-outbound-{session}"],
+        ["network", "rm", f"booley-license-private-{session}"],
+    ]
+    assert _lifecycle(docker) == (topology if removed else [])
 
 
 def _running(entrypoint, *arguments):
