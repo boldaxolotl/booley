@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from booley.mcp import handle_pruning
+from booley.mcp import server as mcp_server
 from booley.runtime import handles, job_records, job_slots
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.handles import HandleStore, register_job
@@ -20,15 +21,9 @@ from tests import mcp_runner_fake
 from tests.booley_checkouts_support import enter_worktree
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import findings, run_doctor
+from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 from tests.mcp_tools.reviewer_support import install_agent
 from tests.sandbox_venue_fake import place
-
-try:
-    from booley.mcp import server as mcp_server
-except ImportError:
-    pytest.skip("mcp package not installed", allow_module_level=True)
-
-from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 
 
 @pytest.fixture

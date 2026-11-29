@@ -826,7 +826,11 @@ _MANGLED = "C:/Users/someone/AppData/Local/Temp/rep-lint"
 
 
 def _parse_report_dir(value: str, *, as_posix: bool = False) -> argparse.Namespace:
-    """Parse ``--report-dir``, optionally with the POSIX pathlib flavour of the container."""
+    """Parse ``--report-dir``, optionally with the POSIX pathlib flavour of the container.
+
+    The mangled path is only wrong where the tool runs, in the Linux container;
+    pinning the flavour tests that guard on a Windows host too.
+    """
     # Built outside the patch: ``--work-dir``'s default needs a concrete ``Path.cwd()``.
     endpoint = ConcreteMcpTool()
     argv = ["--report-dir", value]
