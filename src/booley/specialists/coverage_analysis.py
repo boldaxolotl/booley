@@ -512,13 +512,14 @@ def _candidate_screen(item, point, rtl, sources, waiver_entries: bool = False) -
     if point is None or (problem is not None and problem != "ineligible"):
         return "forbidden", "Candidate must identify an exact RTL Coverage Point"
     if problem == "ineligible" or item["reason"] not in {"excluded", "unreachable"}:
-        return "forbidden", "Point is not eligible or reason is not an allowed approval reason"
+        allowed = "waiver" if waiver_entries else "approval"
+        return "forbidden", f"Point is not eligible or reason is not an allowed {allowed} reason"
     if sources is None or not item["evidence"].strip():
         needed = "before writing a waiver entry" if waiver_entries else "for human review"
         return "investigate", f"Verified sources and supporting evidence are required {needed}"
     if item["reason"] == "unreachable" and sum(point.hits_by_run.values()) > 0:
-        # A human review proof is written at approval, so a model
-        # proof reference is optional; observed hits still contradict the claim.
+        # No model proof reference is required or trusted here:
+        # observed hits contradict the claim whatever the model cites.
         return "investigate", "Unreachability is contradicted by observed hits"
     if waiver_entries:
         return (

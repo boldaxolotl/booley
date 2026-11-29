@@ -481,5 +481,8 @@ def test_flag_on_candidates_carry_no_approval_or_proof_reference():
     for item in screened:
         assert item["source_lines_sha256"] is None
         assert "approval" not in item and "proof_reference" not in item
+    assert analyze({**candidate, "reason": "other"})["waiver_candidates"][0][
+        "screening_reason"
+    ] == ("Point is not eligible or reason is not an allowed waiver reason")
     with pytest.raises(CoverageAnalysisError, match="Malformed waiver candidate"):
         analyze({**candidate, "proof_reference": ""})

@@ -339,7 +339,11 @@ class CoverageEvidenceSession:
         }
 
     def _encode_point(self, point: CoveragePoint) -> dict[str, object]:
-        record = encode_coverage_point(point)
+        return self._with_line_digest(encode_coverage_point(point), point)
+
+    def _with_line_digest(
+        self, record: dict[str, object], point: CoveragePoint
+    ) -> dict[str, object]:
         if self._line_digests and self._sources is not None:
             digest = self._sources.point_source_lines_sha256(point)
             if digest is not None:
@@ -411,7 +415,7 @@ class CoverageEvidenceSession:
         lines = str(source["text"]).splitlines(keepends=True)
         first = max(1, int(location["start"]["line"]) - context)
         last = min(len(lines), int(location["end"]["line"]) + context)
-        return {
+        excerpt: dict[str, object] = {
             "point_id": point_id,
             "path": source_path,
             "sha256": source.get("sha256"),
@@ -419,6 +423,7 @@ class CoverageEvidenceSession:
             "end_line": last,
             "text": "".join(lines[first - 1 : last]),
         }
+        return self._with_line_digest(excerpt, point)
 
     def _deliver(self, view: str, result: dict[str, object]) -> dict[str, object]:
         presented, references = self._present_result(view, result)

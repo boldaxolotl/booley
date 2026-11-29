@@ -393,6 +393,8 @@ def test_command_is_registered_with_help_text(monkeypatch, capsys) -> None:
 _RTL = b"module counter;\n  logic hit_b;\n  always_comb begin\n    x = 1;\n  end\nendmodule\n"
 # SHA-256 of line 2, "  logic hit_b;", without its terminator.
 _LINE_2_SHA256 = "sha256:380f933b8a5ef0de8bc1907549ea771db0e042ed1d6e457352f85c489fcf7508"
+# SHA-256 of lines 3-5 joined with LF, without the last terminator.
+_LINES_3_5_SHA256 = "sha256:42a7cdf361baee721be5086fb511d6acaa4f3ef8fc3dfb15baacb9344eb0c9f2"
 
 
 def _checkout(root: Path) -> None:
@@ -404,6 +406,7 @@ def _flag_on_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A flag-on Project at *root* and a record collected from its ``rtl/a.sv``."""
     _checkout(root)
     (root / ".booley").mkdir()
+    # Written directly: the feature_flags fixture would hide a missing registration.
     (root / ".booley/booley.toml").write_bytes(b'[features]\nenable = ["coverage-waivers-v2"]\n')
     (root / "rtl").mkdir()
     (root / "rtl/a.sv").write_bytes(_RTL)
@@ -450,7 +453,7 @@ def test_waiver_entries_paste_into_a_waiver_file_the_reader_accepts(
     record = json.loads(path.read_text(encoding="utf-8"))
     assert {entry.target for entry in entries} == {record["target"]["identity"]}
     assert [(entry.start_line, entry.end_line) for entry in entries] == [(2, 2), (3, 5)]
-    assert entries[0].source_lines_sha256 == _LINE_2_SHA256
+    assert [entry.source_lines_sha256 for entry in entries] == [_LINE_2_SHA256, _LINES_3_5_SHA256]
     for entry in entries:
         expected = source_lines_sha256(_RTL, entry.start_line, entry.end_line)
         assert entry.source_lines_sha256 == expected

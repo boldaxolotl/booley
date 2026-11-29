@@ -68,7 +68,7 @@ def _write_terminal_audit(key: _SessionKey, audit_path: str, error: str) -> None
 
 
 def _load_session(
-    coverage_record_path: str, project_root: str, source_snapshot: str, line_digests: bool
+    coverage_record_path: str, project_root: str, source_snapshot: str, line_digests: bool = False
 ) -> CoverageEvidenceSession:
     loaded = read_coverage_record(Path(coverage_record_path))
     if not source_snapshot:

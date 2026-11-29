@@ -661,6 +661,7 @@ def test_flag_on_candidate_is_advice_with_its_source_line_digest(
 
     path = source_project(tmp_path, TEN_LINE_RTL)
     (tmp_path / ".booley").mkdir()
+    # Written directly: the feature_flags fixture would hide a missing registration.
     (tmp_path / ".booley/booley.toml").write_bytes(
         b'[features]\nenable = ["coverage-waivers-v2"]\n'
     )

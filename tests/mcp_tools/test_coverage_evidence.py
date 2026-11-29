@@ -664,3 +664,9 @@ def test_points_view_shows_the_source_line_digest_only_for_verified_sources(
 
     expected = LINE_10_SHA256 if sources == "verified" else None
     assert point.get("source_lines_sha256") == expected
+    excerpts = query_active_coverage_evidence(
+        {"view": "source", "point_refs": [point["point_ref"]]}
+    )["excerpts"]
+    assert [item.get("source_lines_sha256") for item in excerpts] == (
+        [LINE_10_SHA256] if sources == "verified" else []
+    )
