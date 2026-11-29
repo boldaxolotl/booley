@@ -151,7 +151,7 @@ from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
 from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
 from booley.runtime.image_provenance import ImageProvenanceError, is_local_image_id
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.project_gitignore import missing_gitignore_patterns
+from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
@@ -3747,7 +3747,9 @@ def _run_project_checks(project: ProjectAudit | None, reporter: _Reporter) -> No
 
     _check_ticket_leftovers(project.common_booley_dir, reporter.warn_)
     _check_handle_map_size(project.common_booley_dir, project.project_root, reporter.warn_)
-    _check_project_gitignore(project.booley_dir, reporter.pass_, reporter.warn_)
+    _check_project_gitignore(
+        project.booley_dir, project.common_booley_dir, reporter.pass_, reporter.warn_
+    )
     _check_project_trackability(project.project_root, project.booley_dir, reporter.warn_)
     _check_git_state(project.project_root, reporter.pass_, reporter.note_, reporter.fail_)
     _check_repo_footprint(project.project_root, reporter.pass_, reporter.warn_)
@@ -3882,19 +3884,28 @@ def _check_handle_map_size(booley_dir: Path, project_root: Path, _warn: Check) -
         )
 
 
-def _check_project_gitignore(booley_dir: Path, _pass: Check, _warn: Warn) -> None:
+def _check_project_gitignore(
+    booley_dir: Path, main_booley_dir: Path, _pass: Check, _warn: Warn
+) -> None:
     """Warn when ``.booley/.gitignore`` lacks a transient-state pattern ``init`` adds.
 
     A missing ``tickets/board/`` pattern leaves closed Tickets' deletions in
-    the checkout, which blocks the next Ticket's completion.
+    the checkout, which blocks the next Ticket's completion. A linked worktree
+    holds no Common Booley State, so patterns for that state are skipped there,
+    and the fix goes through a commit in the main checkout.
     """
     _warn = _warning_sink(_warn, "project.gitignore")
+    main_dir = main_booley_dir.resolve()
+    linked = booley_dir.resolve() != main_dir
+    fix = (
+        f"add any missing pattern to .gitignore in {main_dir}, run `git add .gitignore` "
+        "and `git commit` there, then merge or rebase this branch"
+        if linked
+        else runtime_context.booley_init_hint()
+    )
     gitignore = booley_dir / ".gitignore"
     if not gitignore.is_file():
-        _warn(
-            ".booley/.gitignore missing; transient Booley state may be tracked",
-            runtime_context.booley_init_hint(),
-        )
+        _warn(".booley/.gitignore missing; transient Booley state may be tracked", fix)
         return
     try:
         content = gitignore.read_text(encoding="utf-8", errors="replace")
@@ -3902,10 +3913,11 @@ def _check_project_gitignore(booley_dir: Path, _pass: Check, _warn: Warn) -> Non
         _warn(f"could not read {gitignore}: {exc}")
         return
     missing = missing_gitignore_patterns(content)
+    if linked:
+        missing = [p for p in missing if not is_common_state_pattern(p)]
     if missing:
         _warn(
-            f".booley/.gitignore is missing {len(missing)} pattern(s): {', '.join(missing)}",
-            runtime_context.booley_init_hint(),
+            f".booley/.gitignore is missing {len(missing)} pattern(s): {', '.join(missing)}", fix
         )
         return
     _pass("transient Booley state is gitignored")
