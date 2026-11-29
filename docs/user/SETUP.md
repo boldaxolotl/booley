@@ -176,9 +176,9 @@ Where each credential comes from:
   A Codex call stops and must be invoked again after the limit resets.
 - **API key:** you pay per token. If Claude reports that your API key is not
   scoped to a workspace, also export your workspace id as
-  `ANTHROPIC_WORKSPACE_ID` before `booley init` or `booley session refresh`, and
-  keep it exported for `booley session up`. Booley then sends it with every
-  Claude request in the Sandbox. It applies only under `auth = "api_key"`.
+  `ANTHROPIC_WORKSPACE_ID`, run `booley session refresh`, and keep it exported
+  for `booley session up`. Booley then sends it with every Claude request in the
+  Sandbox.
 
 **For long runs, run `booley auth`.** The normal login renews itself
 periodically, and a renewal can sign out every running Developer Agent or

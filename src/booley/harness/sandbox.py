@@ -338,7 +338,7 @@ class DockerRunner:
     def _append_api_key_env_file(
         self, docker_cmd: list[str], plans: tuple[auth_token.CredentialPlan, ...] | None = None
     ) -> None:
-        """Write API keys to a transient env-file and append --env-file flag."""
+        """Write API keys and Claude's custom headers to a transient --env-file."""
         plans = self._credential_plans() if plans is None else plans
         _api_keys = {key: value for plan in plans for key, value in plan.values}
         # This container runs no registrar, so the header has to arrive in its environment.
