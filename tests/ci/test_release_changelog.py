@@ -358,6 +358,15 @@ _MALFORMED = [
         "line 3 has a literal",
         id="literal-backslash-n-after-cr-blank",
     ),
+    pytest.param(
+        "7.fix.md", b"- `a\n  > b\\n`\n", "line 2 has a literal", id="literal-backslash-n-quote"
+    ),
+    pytest.param(
+        "7.fix.md",
+        b"- a ` b\n  ~~~\n  \\n `\n  ~~~\n",
+        "line 3 has a literal",
+        id="literal-backslash-n-fence-after-backtick",
+    ),
     pytest.param("7.md", b"- a\n", "missing kind", id="missing-kind"),
     pytest.param("7.bogus.md", b"- a\n", "unknown kind", id="unknown-kind"),
     pytest.param("7.major.md", b"- a\n", "next-minor", id="major-not-held"),
