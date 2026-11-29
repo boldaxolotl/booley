@@ -30,10 +30,13 @@ assert os.environ['XDG_CONFIG_HOME'] == os.path.join(HOME, '.config')
 assert os.environ['OPENAI_API_KEY']
 def extensions():
     command = ['code', '--list-extensions']
-    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    run = subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
+    return run.stdout
 assert 'ms-vscode-remote.remote-containers' not in extensions()
 subprocess.run(
-    ['code', '--install-extension', 'ms-vscode-remote.remote-containers', '--force'], check=True
+    ['code', '--install-extension', 'ms-vscode-remote.remote-containers', '--force'],
+    check=True,
+    timeout=60,
 )
 assert 'ms-vscode-remote.remote-containers' in extensions()
 """
@@ -42,7 +45,7 @@ _INIT = """
 import os, shutil, subprocess
 agent = shutil.which('codex')
 assert agent == os.path.join(os.environ['HOME'], 'bin', 'codex'), agent
-subprocess.run([agent, '--version'], check=True, capture_output=True)
+subprocess.run([agent, '--version'], check=True, capture_output=True, timeout=60)
 """
 _DOCTOR = "MCP server exposes 17 MCP tool(s)\n  ✗ failed     0\n"
 
@@ -155,7 +158,7 @@ def test_host_doctor_rejects_project_outside_isolated_root(tmp_path: Path) -> No
         _validate(tmp_path, fake, project=tmp_path.parent)
 
 
-# A status name is a ``terminal_status.LineStatus``; the gate's pattern tracks the rows it prints.
+# ``row`` is a ``terminal_status.LineStatus`` name, ``hint`` or ``colored``.
 @pytest.mark.parametrize(
     ("row", "is_problem"),
     [

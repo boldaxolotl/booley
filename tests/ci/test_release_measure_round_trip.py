@@ -13,6 +13,8 @@ import pytest
 from tests.git_command_fake import REAL_RUN, GitCommandFake
 from tests.git_support import commit_files, git, repository
 
+from booley.dev_support.demo_contract_codec import load_contract
+
 ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
 
@@ -313,8 +315,9 @@ def test_main_runs_both_legs_and_writes_the_evidence(
     assert [path.name for path in written.parent.iterdir()] == ["measurement.json"]
     assert "passed" in capsys.readouterr().out
     demo_run, _, pin_run, _ = booley.runs
-    assert demo_run.metrics == trip.render_metrics(METRICS)
+    assert demo_run.metrics == trip.render_metrics(load_contract(CONTRACT).target_metrics)
     assert pin_run.metrics == PIN_METRICS
+    assert pin_run.project.parent.name == "submodule-leg"
     workspace = demo_run.project.parent
     assert workspace.name == "demo-leg" and not workspace.exists()
 
