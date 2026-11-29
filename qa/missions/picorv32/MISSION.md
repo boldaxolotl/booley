@@ -34,7 +34,8 @@ the findings format and cleanup bookkeeping.
 ## Areas
 
 ### 1. baseline — Quick start and baseline (~50 min)
-Intent: a new user gets the unchanged demo working from its README alone.
+Intent: a new user gets the unchanged demo working from its README and what
+`booley init` prints.
 Try:
 - Follow the demo README's Quick start to clone both pins and run
   `booley init`, then the steps `init` prints, from `booley session up` on.

@@ -542,7 +542,7 @@ staged into the build tree at that name.
   2. Regenerate the artifact in each checkout from a
      `.booley/hooks/post-setup` hook (or a `.core` build step), e.g.
      `make TOOLCHAIN_PREFIX=riscv64-unknown-elf- firmware/firmware.hex`, so
-     every run builds it fresh from source rather than reading a stale
+     each checkout builds it from source rather than reading a stale
      committed blob.
 
   Reach for vendoring only for genuinely **static** inputs the upstream repo
