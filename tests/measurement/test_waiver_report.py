@@ -264,3 +264,15 @@ def test_waivers_inside_a_submodule_follow_its_pin(tmp_path: Path, objects: str)
         assert _shown(view) == ["1 added, 0 removed", _line("added", _BRANCH_POINT_ID)]
     else:
         assert _shown(view)[1].startswith("added `ip/waivers`: unknown content, measured commit")
+
+
+def test_a_submodule_pin_moving_inside_the_waiver_directory_is_unreadable(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo", _RTL_CONFIG, {})
+    add_gitlink(repo, "waivers/shared", "1" * 40)
+
+    view = _view(repo, commit_all(repo, "pin", staged_only=True))
+
+    assert _shown(view) == [
+        "1 added, 0 removed",
+        "added `shared`: unknown content, measured commit: not a regular file",
+    ]
