@@ -566,12 +566,14 @@ def test_convert_waivers_converts_once(tmp_path, monkeypatch, capsys) -> None:
         "proof file no longer used: proofs/a.md",
         "1 waiver file rewritten and 1 deleted in coverage-waivers: 1 entry carried, 1 dropped.",
     ]
+    converted = (waivers / "rtl/a.sv.toml").read_bytes()
     assert _booley(monkeypatch, capsys, "coverage", "convert-waivers") == (
         0,
         "No approval-record waiver files to convert in coverage-waivers.\n"
         "proof file no longer used: proofs/a.md\n",
         "",
     )
+    assert (waivers / "rtl/a.sv.toml").read_bytes() == converted
 
 
 @pytest.mark.parametrize("case", ["toml", "incomplete", "mirror", "directory"])

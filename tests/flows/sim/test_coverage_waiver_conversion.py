@@ -200,12 +200,19 @@ def test_every_malformed_file_is_named_and_nothing_is_written(
     table = (directory / "a.sv.toml").read_bytes().split(b"\n\n")[0]
     (directory / "d.sv.toml").write_bytes(table.replace(b"a.sv", b"d.sv") + b"\napproval = [1]\n")
     symlink_or_skip(directory / "e.sv.toml", directory / "other.toml")
+    (project.project_data_repository / "elsewhere").mkdir()
+    symlink_or_skip(
+        directory / "nested",
+        project.project_data_repository / "elsewhere",
+        target_is_directory=True,
+    )
 
     code, out, err = _convert(monkeypatch, capsys)
 
     assert (code, out) == (2, ""), err
-    assert err.splitlines() == ["ERROR: e.sv.toml: symlink"]
+    assert sorted(err.splitlines()) == ["ERROR: e.sv.toml: symlink", "ERROR: nested: symlink"]
     (directory / "e.sv.toml").unlink()
+    (directory / "nested").unlink()
     _code, _out, err = _convert(monkeypatch, capsys)
     assert err.splitlines() == [
         "ERROR: a.sv.toml: approval 0 has unknown fields: extra",
