@@ -333,16 +333,25 @@ def is_main_checkout(project_root: Path) -> bool:
     The checkout is the nearest directory at or above it with a ``.git`` entry. A
     linked worktree is not the main checkout, nor is a checkout whose Git topology
     cannot be read (stale or malformed pointer, bare repository, submodule,
-    separate git dir). Outside Git, only the directory owning the Main Booley
-    Directory counts.
+    separate git dir), nor another repository whose selected Booley Directory
+    belongs to a different checkout. Outside Git, only the directory owning the
+    Main Booley Directory counts. Directories are compared by file identity, so
+    the Sandbox's ``/booley`` and ``/work`` mounts of one directory match.
     """
     root = project_root.absolute()
-    checkout = next((path for path in (root, *root.parents) if (path / ".git").exists()), None)
+    checkout = root if (root / ".git").exists() else owning_checkout(root)
     try:
         if checkout is None:
-            return own_booley_dir(root).resolve() == resolve_common_booley_dir(root).resolve()
+            return own_booley_dir(root).samefile(resolve_common_booley_dir(root))
         main = _main_checkout_root(checkout)
-        return main is not None and main.resolve() == checkout.resolve()
+        if main is None or main.resolve() != checkout.resolve():
+            return False
+        selected = resolve_common_booley_dir(checkout)
+        own = own_booley_dir(checkout)
+        if own.exists() and own.samefile(selected):
+            return True
+        # A selection outside every checkout is the host's own choice for this one.
+        return owning_checkout(selected.resolve()) is None
     except (OSError, RuntimeError, ValueError):
         # Unclassifiable: no Project, a retired layout or an unreadable marker.
         return False

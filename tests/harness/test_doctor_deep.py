@@ -573,6 +573,7 @@ def test_only_the_main_checkout_run_replaces_the_projects_doctor_records(
             reporter.warn_(doctor.warning("test.worktree-only", message), "ignore it")
         return deep.DeepAttemptSummary((), (), IMAGE)
 
+    # The public entry point cannot run these phases here: they need a Sandbox and EDA tools.
     monkeypatch.setattr(doctor, "_run_runtime_phase", lambda *_args: None)
     monkeypatch.setattr(doctor, "_run_flow_and_core_phase", lambda *_args: None)
     monkeypatch.setattr(doctor, "_run_deep_phase", deep_phase)
@@ -611,6 +612,9 @@ def test_only_the_main_checkout_run_replaces_the_projects_doctor_records(
     assert code == 0
     assert "worktree-only warning" in output
     assert [path.read_bytes() for path in records] == published
-    assert health_presentation.current_summary(main).startswith("Automatic Doctor is clean.")
+    for reader in (main, worktree):
+        reset_cache()
+        summary = health_presentation.current_summary(reader)
+        assert summary.startswith("Automatic Doctor is clean.")
     reset_cache()
     assert health.consume_changed_snapshot(main, channel="session-up").assessment.clean

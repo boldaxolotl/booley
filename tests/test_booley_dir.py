@@ -493,6 +493,24 @@ def test_common_booley_dir_keeps_a_selection_it_cannot_map(tmp_path, monkeypatch
         assert not is_main_checkout(other)  # no Project at all
 
 
+def test_only_the_selected_projects_checkout_is_its_main_checkout(tmp_path, monkeypatch):
+    """A clone nested in the Project must not record over the selected Project (#5959)."""
+    isolate_git(tmp_path, monkeypatch)
+    main = main_project(tmp_path)
+    nested = main / "deps" / "ip"
+    nested.mkdir(parents=True)
+    init_repo(nested)
+    external = tmp_path / "state"
+    write_config(external, "")
+
+    for selection, project, other in ((main / ".booley", main, nested), (external, main, None)):
+        reset_cache()
+        monkeypatch.setenv("BOOLEY_DIR", str(selection))
+        assert is_main_checkout(project)
+        if other is not None:
+            assert not is_main_checkout(other)
+
+
 class TestCheckoutOwnBooleyDir:
     """``own_booley_dir`` reads one checkout alone, lexically, and never the ambient selection."""
 
