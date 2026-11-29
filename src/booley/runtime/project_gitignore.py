@@ -1,14 +1,15 @@
 """The ignore policy for ``.booley/``: transient Booley state Git must not track.
 
 ``booley init`` writes and backfills these patterns; Doctor warns when one is
-missing.
+missing. In a linked worktree Doctor skips a missing pattern that matches only
+Common Booley State.
 """
 
 from __future__ import annotations
 
 from fnmatch import fnmatchcase
 
-from booley.core.booley_dir_parts import RETIRED_TICKETS_DIR
+from booley.core.booley_dir_parts import RETIRED_TICKETS_DIR, BooleyDirPart, booley_dir_part
 
 # Inside ``.booley/`` we ignore transient state that should never be
 # committed (tmp scratch, runtime logs, lockfiles).  ``job_logs/`` holds
@@ -95,6 +96,22 @@ def _gitignore_line_key(line: str) -> str:
     pattern = pattern.removeprefix("!")
     body = pattern.removeprefix("/")
     return negation + (body if "/" in body.rstrip("/") else pattern)
+
+
+def is_common_state_pattern(pattern: str) -> bool:
+    """Whether the managed *pattern* matches only Common Booley State.
+
+    A pattern with no slash before its end matches at every depth, inside
+    Checkout directories too, so it does not.
+
+    Raises:
+        UnclassifiedBooleyPathError: The Booley Directory table does not
+            classify the path an anchored pattern names.
+    """
+    path = pattern.removeprefix("/").rstrip("/")
+    if not pattern.startswith("/") and "/" not in path:
+        return False
+    return booley_dir_part(path) is BooleyDirPart.COMMON
 
 
 def missing_gitignore_patterns(content: str) -> list[str]:

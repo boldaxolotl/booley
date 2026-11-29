@@ -302,6 +302,12 @@ def _backfill_config_skeletons(
     ok(f"added {len(added)} config skeleton file(s) under {booley_dir}")
 
 
+def _report_gitignore_written(message: str, gitignore: Path) -> None:
+    """Report a write to *gitignore* and ask for the commit init does not make."""
+    ok(message)
+    hint(f"review and commit {gitignore}; linked worktrees see only its committed version")
+
+
 def _backfill_project_gitignore(booley_dir: Path, ctx: InitContext) -> None:
     """Ensure ``.booley/.gitignore`` covers every required ignore pattern.
 
@@ -326,7 +332,8 @@ def _backfill_project_gitignore(booley_dir: Path, ctx: InitContext) -> None:
             ctx.record("booley_dir", "warn", "would add .gitignore")
             return
         guarded_write(gitignore, PROJECT_GITIGNORE, newline="\n")
-        ok(f"added {gitignore} (ignores {', '.join(PROJECT_GITIGNORE_PATTERNS)})")
+        added = f"added {gitignore} (ignores {', '.join(PROJECT_GITIGNORE_PATTERNS)})"
+        _report_gitignore_written(added, gitignore)
         return
 
     # File present — append only the patterns it's missing.  Compare against
@@ -351,7 +358,8 @@ def _backfill_project_gitignore(booley_dir: Path, ctx: InitContext) -> None:
         + "".join(f"{p}\n" for p in missing)
     )
     replace_regular_file(gitignore, (existing + addition).encode("utf-8"))
-    ok(f"added {len(missing)} missing ignore pattern(s) to {gitignore}: {', '.join(missing)}")
+    added = f"added {len(missing)} missing ignore pattern(s) to {gitignore}: {', '.join(missing)}"
+    _report_gitignore_written(added, gitignore)
 
 
 FUSESOC_IGNORE_BODY = (

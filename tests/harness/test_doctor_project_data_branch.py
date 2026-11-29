@@ -11,6 +11,7 @@ import pytest
 from booley.core.host_shell import quote_arg
 from booley.harness import doctor
 from booley.runtime import directory_migration_git
+from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
 from booley.runtime.worktree_evidence import tracked_booley_paths
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
@@ -106,6 +107,36 @@ def _linked_project_data_worktree(tmp_path: Path) -> Path:
     _git(root, "worktree", "add", "-b", "ticket", str(ticket_root))
     _git(booley_dir, "worktree", "add", "-b", "ticket-project", str(ticket_root / ".booley"))
     return ticket_root
+
+
+@pytest.mark.parametrize(
+    ("dropped", "message"),
+    [
+        (("/t3-worktrees/", "/measurements/"), None),
+        (
+            ("/t3-worktrees/", "flow-reports/"),
+            ".booley/.gitignore is missing 1 pattern(s): flow-reports/",
+        ),
+        (None, ".booley/.gitignore missing; transient Booley state may be tracked"),
+    ],
+    ids=["common-only", "checkout-local", "absent"],
+)
+def test_linked_worktree_gitignore_skips_common_state_patterns(
+    tmp_path, monkeypatch, dropped, message
+):
+    worktree = _linked_project_data_worktree(tmp_path)
+    gitignore = worktree / ".booley" / ".gitignore"
+    if dropped is None:
+        gitignore.unlink(missing_ok=True)
+    else:
+        kept = [p for p in PROJECT_GITIGNORE_PATTERNS if p not in dropped]
+        gitignore.write_bytes("".join(f"{p}\n" for p in kept).encode())
+
+    warnings = _warnings(_doctor(monkeypatch, worktree), "project.gitignore")
+
+    main_dir = (tmp_path / "project" / ".booley").resolve()
+    fix = f"run `git add .gitignore` and `git commit` in {main_dir}, then merge or rebase this branch"
+    assert [(w.message, w.fix) for w in warnings] == ([(message, fix)] if message else [])
 
 
 def _detached_outer_checkout(tmp_path: Path) -> Path:
