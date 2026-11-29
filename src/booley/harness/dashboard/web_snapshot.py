@@ -1,8 +1,9 @@
 """One worktree's Jobs, resources and admission as plain JSON values.
 
 HTTP-free: ``web`` routes requests and calls ``read_snapshot``.
-Sizes are bytes and durations are seconds; timestamps are the stored RFC 3339 strings,
-but an ``owner`` label may format a Job's start time for display.
+Sizes are bytes and durations are seconds; timestamps are the stored RFC 3339 strings.
+For display, ``ended_text`` carries a finished Job's end time and an ``owner`` label may
+carry its start time, both formatted in the user's timezone.
 """
 
 from __future__ import annotations
@@ -29,7 +30,11 @@ from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.handles import job_prefix
 from booley.runtime.memory_budget import compute_memory_budget
 from booley.runtime.pid import DEAD_PROCESS_STATES, observe_process
-from booley.runtime.timefmt import format_human_datetime_safe, parse_timestamp
+from booley.runtime.timefmt import (
+    format_human_datetime,
+    format_human_datetime_safe,
+    parse_timestamp,
+)
 
 # The newest finished Jobs listed under Results.
 MAX_RESULTS = 50
@@ -253,6 +258,9 @@ def _results(
             "owner": _owner(job, titles),
             "result": presentation.flow_word.value,
             "ended_at": job.record.ended_at,
+            "ended_text": (
+                format_human_datetime(job.record.ended_at) if job.record.ended_at else None
+            ),
             "duration_s": job_elapsed_seconds(job, now),
             "report_url": report_url(worktree, job),
         }
