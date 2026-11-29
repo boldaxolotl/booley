@@ -30,13 +30,12 @@ from booley.config.agent import (
     wire_auth,
 )
 from booley.config.gateway import VISITOR_AUTH
-from booley.core import docker_cli
+from booley.core import docker_cli, sandbox_layout
 from booley.core.project_identity import project_name_id
 from booley.core.sandbox_layout import (
     BOOLEY_DIR_TARGET,
     T3_BASE_DIR,
     T3_BASE_DIR_ENV,
-    WORK_DIR,
     t3_project_base_dir,
 )
 from booley.runtime import auth_token, bundled_extensions
@@ -568,7 +567,9 @@ def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[str]:
         parts = PurePosixPath(rel).parts
         if not parts:
             continue  # belt-and-braces: validation already rejects "" / "."
-        mounts.append(_bind_mount(mask_source, f"{WORK_DIR}/{'/'.join(parts)}", readonly=True))
+        mounts.append(
+            _bind_mount(mask_source, f"{sandbox_layout.WORK_DIR}/{'/'.join(parts)}", readonly=True)
+        )
         if parts[0] == BOOLEY_DIR_BASENAME and len(parts) > 1:
             rest = "/".join(parts[1:])
             mounts.append(_bind_mount(mask_source, f"{BOOLEY_DIR_TARGET}/{rest}", readonly=True))
@@ -699,7 +700,11 @@ def _build_mounts(
     mounts.extend(_mask_mounts(mask_paths, mask_source))
     if protected_devcontainer_source:
         mounts.append(
-            _bind_mount(protected_devcontainer_source, f"{WORK_DIR}/.devcontainer", readonly=True)
+            _bind_mount(
+                protected_devcontainer_source,
+                f"{sandbox_layout.WORK_DIR}/.devcontainer",
+                readonly=True,
+            )
         )
     return mounts
 
@@ -995,8 +1000,8 @@ def build_devcontainer_spec(
     spec: dict = {
         "name": spec_name([seed.app for seed in seeds], app),
         "image": image,
-        "workspaceMount": _bind_mount("${localWorkspaceFolder}", WORK_DIR),
-        "workspaceFolder": WORK_DIR,
+        "workspaceMount": _bind_mount("${localWorkspaceFolder}", sandbox_layout.WORK_DIR),
+        "workspaceFolder": sandbox_layout.WORK_DIR,
         "remoteUser": "agent",
         "runArgs": _build_run_args(memory, memory_swap, egress),
         "mounts": mounts,

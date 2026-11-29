@@ -9,6 +9,18 @@ import pytest
 from tests.conftest import require_symlinks, symlink_or_skip
 
 from booley.core import sandbox_layout
+from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError, read_coverage_record
+from booley.flows.sim.coverage_record_store import (
+    CoverageRecordStoreError,
+    load_coverage_record,
+    load_coverage_record_bytes,
+)
+from booley.flows.sim.coverage_reference import (
+    CoverageRecordReferenceError,
+    resolve_coverage_record_reference,
+)
+from booley.flows.sim.record import SimulationRecordIntegrityError
+from booley.flows.sim.record.resume import validate_resume_manifest
 
 
 def configure_project_alias(
@@ -106,22 +118,6 @@ def test_directory_alias_preserves_traversal(project_alias):
 
 
 def test_alias_traversal_uses_reader_domain_errors(project_alias) -> None:
-    from booley.flows.sim.coverage_analysis_input import (
-        CoverageAnalysisError,
-        read_coverage_record,
-    )
-    from booley.flows.sim.coverage_record_store import (
-        CoverageRecordStoreError,
-        load_coverage_record,
-        load_coverage_record_bytes,
-    )
-    from booley.flows.sim.coverage_reference import (
-        CoverageRecordReferenceError,
-        resolve_coverage_record_reference,
-    )
-    from booley.flows.sim.record import SimulationRecordIntegrityError
-    from booley.flows.sim.record.resume import validate_resume_manifest
-
     alias, target = project_alias
     path = alias / "child/../coverage.json"
     for reader, error in (
