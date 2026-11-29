@@ -62,6 +62,11 @@ from booley.config.gateway import (
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
 from booley.core import docker_cli
+from booley.core.booley_dir_parts import (
+    RETIRED_GOALS_DIR,
+    RETIRED_GOALSETS_DIR,
+    RETIRED_TICKETS_DIR,
+)
 from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
     BoundaryError,
@@ -1254,7 +1259,7 @@ def _common_booley_dir(root: Path, reporter: _Reporter) -> Path | None:
         return None
 
 
-_GOAL_LEFTOVER_DIRECTORIES = ("goals", "goalsets")
+_GOAL_LEFTOVER_DIRECTORIES = (RETIRED_GOALS_DIR, RETIRED_GOALSETS_DIR)
 
 
 def _check_goal_leftovers(
@@ -3748,7 +3753,7 @@ def _check_leftover_board(booley_dir: Path, _warn: Check) -> None:
     nonempty: dict[Path, str] = {}
     empty: list[str] = []
     for name in ("board", "state", "logs", "locks", "waiver-candidates"):
-        path = booley_dir / "tickets" / name
+        path = booley_dir / RETIRED_TICKETS_DIR / name
         try:
             if not path.is_dir():
                 continue

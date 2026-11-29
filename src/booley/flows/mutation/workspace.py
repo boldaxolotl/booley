@@ -21,10 +21,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from booley.core.booley_dir_parts import RETIRED_MUTATION_SCRATCH_DIR
 from booley.core.file_hash import file_sha256
-
-# The scratch directory earlier releases used, before the Mutation Flow renamed it.
-LEGACY_RUNTIME_DIR = "mutation_tester"
 
 
 def mutation_dir(logs_dir: Path | str | None = None) -> Path:
@@ -56,7 +54,7 @@ def legacy_runtime_dir(logs_dir: Path | str | None = None) -> Path:
 
     A run removes it so an upgraded checkout keeps no stale tree of the retired Specialist.
     """
-    return mutation_dir(logs_dir).parent / LEGACY_RUNTIME_DIR
+    return mutation_dir(logs_dir).parent / RETIRED_MUTATION_SCRATCH_DIR
 
 
 def workspace_dir(logs_dir: Path | str | None = None) -> Path:
