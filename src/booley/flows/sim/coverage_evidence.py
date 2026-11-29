@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -188,6 +188,7 @@ class CoverageEvidenceSession:
         sources: CoverageSourceClosure | None,
         *,
         total_budget_bytes: int = DEFAULT_TOTAL_BUDGET_BYTES,
+        line_digests: bool = False,
     ) -> None:
         if total_budget_bytes <= 0:
             raise CoverageEvidenceError("Evidence budget must be positive")
@@ -195,6 +196,7 @@ class CoverageEvidenceSession:
             raise CoverageEvidenceError("Coverage Point count exceeds session limit")
         self._coverage_record = coverage_record
         self._sources = sources
+        self._line_digests = line_digests
         self._points = tuple(sorted(coverage_record.points, key=_point_id))
         self._by_id = {point.id: point for point in self._points}
         self._point_counts, self._uncovered_metrics, self._uncovered_sources = _overview_counts(
@@ -329,12 +331,24 @@ class CoverageEvidenceSession:
         point_ids = self._query_point_ids(request, MAX_POINT_LIMIT)
         selected = self._select_points(request, point_ids)
         offset = _cursor_offset(request, len(selected))
-        records, end = _bounded_records(selected, offset, limit, "points")
+        records, end = _bounded_records(selected, offset, limit, "points", self._encode_point)
         return {
             "matched_points": len(selected),
             "points": records,
             "next_cursor": _cursor(request, end) if end < len(selected) else None,
         }
+
+    def _encode_point(self, point: CoveragePoint) -> dict[str, object]:
+        return self._with_line_digest(encode_coverage_point(point), point)
+
+    def _with_line_digest(
+        self, record: dict[str, object], point: CoveragePoint
+    ) -> dict[str, object]:
+        if self._line_digests and self._sources is not None:
+            digest = self._sources.point_source_lines_sha256(point)
+            if digest is not None:
+                record["source_lines_sha256"] = digest
+        return record
 
     def _select_points(
         self, request: Mapping[str, object], point_ids: list[str] | None
@@ -401,7 +415,7 @@ class CoverageEvidenceSession:
         lines = str(source["text"]).splitlines(keepends=True)
         first = max(1, int(location["start"]["line"]) - context)
         last = min(len(lines), int(location["end"]["line"]) + context)
-        return {
+        excerpt: dict[str, object] = {
             "point_id": point_id,
             "path": source_path,
             "sha256": source.get("sha256"),
@@ -409,6 +423,7 @@ class CoverageEvidenceSession:
             "end_line": last,
             "text": "".join(lines[first - 1 : last]),
         }
+        return self._with_line_digest(excerpt, point)
 
     def _deliver(self, view: str, result: dict[str, object]) -> dict[str, object]:
         presented, references = self._present_result(view, result)
@@ -563,11 +578,15 @@ def _cursor_offset(request: Mapping[str, object], count: int) -> int:
 
 
 def _bounded_records(
-    values: tuple[CoveragePoint, ...], offset: int, limit: int, key: str
+    values: tuple[CoveragePoint, ...],
+    offset: int,
+    limit: int,
+    key: str,
+    encode: Callable[[CoveragePoint], dict[str, object]],
 ) -> tuple[list[dict[str, object]], int]:
     records: list[dict[str, object]] = []
     for point in values[offset : offset + limit]:
-        value = encode_coverage_point(point)
+        value = encode(point)
         if _encoded_size({key: [*records, value]}) > MAX_RESPONSE_BYTES - 1024:
             break
         records.append(value)
