@@ -12,11 +12,11 @@ with ``--notes-file``, also validates the changelog against those release notes.
 ``repin-demo --target X.Y.Z`` commits, in a temporary clone of the demo
 repository, a pin of its Sandbox Image to that release by digest; only with
 ``--push`` does it push that branch and open a pull request (see
-``release_demo``).
+``release_demo``). No other command needs the network.
 ``decide-readiness --event E [--requested-version V] --evidence FILE`` selects the
 version from the trigger and prints the outcome the evidence record in FILE decides
-(see ``release_readiness``). No other command needs the network. Exit status 0 on
-success, including every decided readiness outcome (``fail`` too), 2 on any failure.
+(see ``release_readiness``). Exit status 0 on success, including every decided
+readiness outcome (``fail`` too), 2 on any failure.
 """
 
 from __future__ import annotations

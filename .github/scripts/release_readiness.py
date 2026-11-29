@@ -4,10 +4,10 @@ The record is a JSON object with exactly these keys: ``version_at_base``,
 ``selected_version``, ``release_base``, ``release_blockers``,
 ``release_pull_requests``, ``fragments``, ``scheduled_tests``, ``push_tests``,
 ``confidential_content`` and ``collisions``. A run is null when there is none, else
-an object with ``conclusion`` (null while unfinished), ``started_at`` (RFC 3339 with
-an offset) and ``commit``; the scheduled run also has ``contained_in_base``.
-``collisions`` holds one boolean per surface. Nothing here reads a file, the clock
-or the network.
+an object with ``conclusion`` (null while unfinished), ``started_at`` (an ISO 8601
+time with an offset, such as RFC 3339) and ``commit``; the scheduled run also has
+``contained_in_base``. ``collisions`` holds one boolean per surface. Nothing here
+reads a file, the clock or the network.
 """
 
 from __future__ import annotations
@@ -168,7 +168,7 @@ def _time(value: object, name: str) -> datetime:
             return parsed.astimezone(UTC)
     except (ValueError, OverflowError):
         pass  # Refused below, like a time without an offset.
-    raise ReadinessError(f"{_PREFIX}{name} must be an RFC 3339 time with an offset, got {text!r}")
+    raise ReadinessError(f"{_PREFIX}{name} must be an ISO 8601 time with an offset, got {text!r}")
 
 
 def _numbers(value: object, name: str) -> list[int]:
