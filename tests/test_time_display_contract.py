@@ -180,10 +180,11 @@ def _protected_targets(root):
     (root / "alpha.core").write_text(_CORE)
     (root / ".booley").mkdir(exist_ok=True)
     (root / ".booley" / "booley.toml").write_text("[flows.sim]\n")
-    targets = io.StringIO()
+    targets = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")  # the CLI requires UTF-8 stdout
     with redirect_stdout(targets):
         assert _run(root, "--json") == 0
-    return targets.getvalue()
+    targets.seek(0)
+    return targets.read()
 
 
 # Captured from the pinned pre-change tree, with additive lint finding fields and
