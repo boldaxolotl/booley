@@ -154,7 +154,8 @@ async def _wait_with_queue_credit(
     the first non-queued observation — the run-start stamp for the durable
     record. Returns True when the process exited, False on (active-time)
     timeout. State is sampled at tick granularity; a queued→active flip
-    mid-tick miscounts at most one tick.
+    mid-tick miscounts at most one tick. With a ``_RunningProcess``, "exited"
+    also means that its output ended.
 
     A Job requeued after an OOM kill starts over with its full budget: the
     first sample at which ``is_requeued`` is true clears the time the killed

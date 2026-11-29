@@ -501,8 +501,8 @@ class TraceSession:
 
         With *spare_simulator* (a declared-file stream the testbench owns) a
         window only counts while the pipe holds unread bytes, a stall kills
-        just the converter, and a converter that exits while the simulator
-        lives has its input drained so the writer never blocks.
+        just the converter, and a converter that exits while any member of
+        the simulator's tree runs has its input drained so the writer never blocks.
 
         The caller must pair this with :meth:`stop_monitor` once the run is over;
         a monitor started after a stop ends at once.

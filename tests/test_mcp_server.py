@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import signal
 import sys
@@ -218,7 +219,9 @@ def _orphaning_child(tmp_path: Path) -> list[str]:
         "import pathlib, subprocess, sys, time\n"
         f"subprocess.Popen([sys.executable, '-c', {descendant!r}])\n"
         f"published = pathlib.Path({published!r})\n"
-        "while not (published.exists() and published.stat().st_size): time.sleep(0.01)"
+        f"deadline = time.monotonic() + {hang_guard_s()}\n"
+        "while not (published.exists() and published.stat().st_size):\n"
+        "    assert time.monotonic() < deadline; time.sleep(0.01)"
     )
     return [sys.executable, "-c", script]
 
@@ -324,7 +327,10 @@ class TestRunSubprocess:
     def test_queue_credit_times_out_a_child_that_left_its_output_held(self, tmp_path):
         async def drive():
             result = await endpoint_process._run_subprocess(
-                _orphaning_child(tmp_path), timeout=2, is_queued=lambda: False, watchdog_tick=0.05
+                _orphaning_child(tmp_path),
+                timeout=math.ceil(scaled(5)),  # covers two interpreter startups
+                is_queued=lambda: False,
+                watchdog_tick=0.05,
             )
             assert result[3], "the run waited for the descendant instead of timing out"
             await _assert_descendant_dies(tmp_path)

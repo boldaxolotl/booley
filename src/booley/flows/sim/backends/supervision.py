@@ -102,7 +102,7 @@ class _Supervisor:
         return f"{self.launch.label} simulation timed out ({self.launch.timeout_s}s){idle}"
 
     def _kill(self, reason: str) -> bool:
-        """Kill the tree for *reason*; False when the child exited on its own first."""
+        """Kill the tree for *reason*; False when the whole tree exited on its own first."""
         trace = self.launch.trace
         incident = None
         if owned_tree_running(self.proc) and trace is not None:

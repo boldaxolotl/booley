@@ -176,13 +176,34 @@ CLOSED_STDOUT = (
 def test_a_quiet_simulator_is_killed_at_the_deadline(tmp_path: Path, script: str):
     """F-13/F-21: a sim that prints nothing, or closes stdout, is still killed at its budget."""
     start = time.monotonic()
-    lines, _, termination = run_supervised(_launch(tmp_path, script, timeout_s=scaled(1)))
+    # The launcher-exited case starts two interpreters before the deadline.
+    budget = scaled(1 if script in (SLEEP, CLOSED_STDOUT) else 5)
+    lines, _, termination = run_supervised(_launch(tmp_path, script, timeout_s=budget))
 
     assert time.monotonic() - start < KILLED_WITHIN_S
     assert (termination.kind, termination.failure_kind) == ("timeout", "timeout")
     if script == SLEEP:
         assert "printed NO output at all" in "".join(lines)
     assert "orphaned\n" in lines or script in (SLEEP, CLOSED_STDOUT)
+
+
+@pytest.mark.parametrize(
+    ("line", "limits", "kind"),
+    [(FATAL_LINE, {}, "fatal_init"), ("x", {"timeout_s": 0}, "timeout")],
+    ids=["readmemh-fatal", "past-deadline"],
+)
+def test_a_line_after_the_launcher_exited_stops_the_tree(
+    tmp_path: Path, never_firing_timer, line: str, limits: dict[str, Any], kind: str
+):
+    trace = _FakeTrace(tmp_path)
+    script = _orphaning(f"print({line!r}, flush=True)")
+
+    start = time.monotonic()
+    _, _, termination = run_supervised(_launch(tmp_path, script, trace=trace, **limits))
+
+    assert time.monotonic() - start < KILLED_WITHIN_S
+    assert termination.kind == kind
+    assert len(trace.incidents) == 1
 
 
 def test_lines_buffered_behind_the_deadline_kill_are_still_read(
@@ -378,6 +399,7 @@ def test_a_tripped_guard_stops_the_simulator_tree(
     tmp_path: Path, monkeypatch, guard, limits, kind, fragment, script
 ):
     """SETUP-25: the watchdog polls while the stdout loop is blocked."""
+    # SimulatorLaunch has no field for a guard's poll interval.
     monkeypatch.setattr(sup, guard, functools.partial(getattr(sup, guard), interval=0.02))
 
     start = time.monotonic()
