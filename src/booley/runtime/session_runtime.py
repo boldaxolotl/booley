@@ -534,11 +534,11 @@ def _warn_on_image_drift(spec: dict, workspace: Path) -> None:
 def _warn_on_unforwarded_credentials(spec: dict) -> None:
     """Warn for each exported credential the spec's Agent CLIs allow but do not forward.
 
-    `booley init` fixes the forwarded credentials when it issues the spec, so a key
-    exported only later never reaches the Sandbox.
+    The forwarded credentials are fixed when the spec is issued, so a key exported only
+    later does not reach this Sandbox.
     """
     issued = {*(spec.get("containerEnv") or {}), *(spec.get("remoteEnv") or {})}
-    for key in sorted(_allowed_credential_keys(spec) - auth_token.SCRUB_ONLY_ENV_KEYS - issued):
+    for key in sorted(_allowed_credential_keys(spec) - issued):
         if os.environ.get(key, "").strip():
             logger.warning(
                 "%s is exported but this Sandbox was issued without it, so the Sandbox "
@@ -2264,7 +2264,7 @@ def resolve_running_sandbox(workspace: Path) -> Sandbox | None:
 
 def _validate_selected_runtime(workspace: Path, request: UpRequest, selected: Sandbox) -> None:
     if not selected.vscode:
-        # Name a missing gateway export instead of the generic "does not match" below;
+        # The match skips a gateway variable this shell lacks, so name it first;
         # a VS Code-owned Sandbox is matched without reading ``localEnv``.
         _require_forwarded_gateway(request.spec)
     if not container_matches_issuance(
