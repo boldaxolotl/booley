@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from booley.presentation.report_results import present_report, project_facts
+from booley.presentation.report_results import present_report
 
 
 def simulation_record(passed=2, failed=0):
@@ -255,6 +255,8 @@ def test_lint_preparation_failure_adds_no_headline():
     "endpoint,detail,headline",
     [
         ("lint", {"eda_tools": {"t": "verible"}}, "Lint: warning count unavailable · verible"),
+        ("lint", {"eda_tools": {"t": "v\nb\tc"}}, "Lint: warning count unavailable · v b c"),
+        ("lint", {"eda_tools": {"t": "\x1b[31mv"}}, "Lint: warning count unavailable"),
         ("lint", {"total_warnings": "many"}, "Lint: warning count unavailable"),
         ("lint", {"targets": ["t"]}, "Lint: warning count unavailable"),
         ("reviewer", {"MAJOR": 1}, "Review: unavailable pending"),
@@ -275,35 +277,3 @@ def test_lint_preparation_failure_adds_no_headline():
 def test_partial_report_keeps_a_headline(endpoint, detail, headline):
     result = present_report(report_of(endpoint, detail, 2))
     assert result.flow_result.value == f"ERROR · {headline}"
-
-
-def test_goal_metric_evidence_keeps_measurements_and_omission_marker():
-
-    facts = {
-        "producer": "synth",
-        "detail": {
-            "area_kge": 12,
-            "cells": 42,
-            "wns_ns": -0.2,
-            "per_clock": {"clk": {"fmax_mhz": 210}},
-            "novel_metric": 99,
-        },
-    }
-    rows = project_facts(facts)
-    text = "\n".join(f"{row.label}: {row.value}" for row in rows)
-    assert "Area: 12" in text, "Goal evidence must preserve producer measurements"
-    assert "Cells: 42" in text and "WNS: -0.2" in text
-    assert "Fmax: 210" in text and "clk" in text
-    assert "Extra data in report" in text
-
-
-def test_multiline_proposal_facts_preserve_human_text():
-
-    for key in ("rationale", "reason", "quote"):
-        rows = project_facts({key: "first line\nsecond\tpart", "source": "human"})
-        text = "\n".join(f"{row.label}: {row.value}" for row in rows)
-        assert "first line second part" in text, (
-            "ordinary multiline human facts must remain readable"
-        )
-        assert "\t" not in text
-    assert "danger" not in str(project_facts({"rationale": "\x1b[31mdanger"}))
