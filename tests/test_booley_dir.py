@@ -13,6 +13,7 @@ from booley.runtime.booley_dir import (
     checkout_runtime_dir,
     contains,
     crossed_booley_dir_entry,
+    is_main_checkout,
     own_booley_dir,
     own_booley_dir_relative,
     own_booley_dir_repo_path,
@@ -431,6 +432,7 @@ def test_common_booley_dir_maps_every_checkout_to_main(tmp_path, monkeypatch, la
     assert resolve_booley_dir(start) == own
     reset_cache()
     assert resolve_common_booley_dir(start) == common
+    assert is_main_checkout(start) is (layout == "main")
     for selected in (own, common):
         reset_cache()
         monkeypatch.setenv("BOOLEY_DIR", str(selected))
@@ -477,10 +479,18 @@ def test_common_booley_dir_keeps_a_selection_it_cannot_map(tmp_path, monkeypatch
         monkeypatch.setenv("BOOLEY_DIR", str(selection))
 
     assert resolve_common_booley_dir(start) == selection
+    reset_cache()
+    assert is_main_checkout(start) is (layout == "outside-git")
     if layout == "outside-git":
         reset_cache()
         monkeypatch.setenv("BOOLEY_DIR", str(selection))
         assert resolve_common_booley_dir() == selection
+        other = tmp_path / "other"
+        other.mkdir()
+        assert not is_main_checkout(other)
+        reset_cache()
+        monkeypatch.delenv("BOOLEY_DIR")
+        assert not is_main_checkout(other)  # no Project at all
 
 
 class TestCheckoutOwnBooleyDir:

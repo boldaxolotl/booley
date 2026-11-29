@@ -125,10 +125,10 @@ Plain Doctor and `booley session up` each print one line about deep checks:
 - **due**: the last deep run didn't qualify, or Booley was updated or the
   Sandbox Image replaced since. The line says why.
 
-A deep run qualifies when it runs in the Sandbox without `--skip-agent-checks`,
-every check that applies actually ran, and it reports no failures and no
-warnings except `upgrade.review-pending`. A waived warning doesn't count as a
-check that ran.
+A deep run qualifies when it runs in the Sandbox, in the Project's main
+checkout, without `--skip-agent-checks`, every check that applies actually ran,
+and it reports no failures and no warnings except `upgrade.review-pending`. A
+waived warning doesn't count as a check that ran.
 
 Doctor never starts deep checks on its own, and a due status doesn't count as a
 warning.

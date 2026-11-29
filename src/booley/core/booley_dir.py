@@ -327,6 +327,27 @@ def resolve_main_checkout_root(project_root: Path) -> Path:
     return _main_checkout_root(project_root) or project_root
 
 
+def is_main_checkout(project_root: Path) -> bool:
+    """Whether *project_root* belongs to its Project's main checkout.
+
+    The checkout is the nearest directory at or above it with a ``.git`` entry. A
+    linked worktree is not the main checkout, nor is a checkout whose Git topology
+    cannot be read (stale or malformed pointer, bare repository, submodule,
+    separate git dir). Outside Git, only the directory owning the Main Booley
+    Directory counts.
+    """
+    root = project_root.absolute()
+    checkout = next((path for path in (root, *root.parents) if (path / ".git").exists()), None)
+    try:
+        if checkout is None:
+            return own_booley_dir(root).resolve() == resolve_common_booley_dir(root).resolve()
+        main = _main_checkout_root(checkout)
+        return main is not None and main.resolve() == checkout.resolve()
+    except (OSError, RuntimeError, ValueError):
+        # Unclassifiable: no Project, a retired layout or an unreadable marker.
+        return False
+
+
 def checkout_booley_dir_relative_to(project_root: Path) -> Path:
     """Return the selected checkout's Booley Directory as a safe relative path."""
     root = project_root.resolve()
