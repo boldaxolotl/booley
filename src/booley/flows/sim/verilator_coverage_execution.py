@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import re
 import shlex
-import shutil
 import stat
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
@@ -17,27 +17,14 @@ from typing import cast
 
 from fusesoc.vlnv import Vlnv
 
-from booley.core.build_paths import work_root_for
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.eda_failures import new_attempt_token
 from booley.flows.job_estimates import sim_resource_flags
 from booley.flows.job_resources import judged_commands_failing_on_error, resolved_source_bytes
-from booley.flows.sim import trace_overlay
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import AdapterResult, AdapterTransportIdentity
-from booley.flows.sim.build import (
-    BuildOutcome,
-    PreparedSimulationBuild,
-    SimulationBuildPreparationError,
-    build_failure_report,
-    classify_build_outcome,
-    measured_setup_runner,
-    prepare_simulation_build,
-    setup_timeout_s,
-    simulation_build_script,
-)
+from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
 from booley.flows.sim.build_session import (
-    SimulationBuildSession,
     SimulationBuildSlotError,
     project_compile_surface,
     resolve_target_compile_surface,
@@ -45,16 +32,11 @@ from booley.flows.sim.build_session import (
     verify_existing_build_inputs,
 )
 from booley.flows.sim.config import (
-    DEFAULT_SIM_BUILD_TIMEOUT_MS,
     resolve_cycle_sentinels,
     resolve_pre_sim_build_access,
     resolve_pre_sim_commands,
 )
-from booley.flows.sim.coverage_overlay import (
-    CoverageOverlay,
-    coverage_overlay_vlnv,
-    write_coverage_overlay,
-)
+from booley.flows.sim.coverage_overlay import coverage_overlay_vlnv
 from booley.flows.sim.coverage_record import CoverageFinding
 from booley.flows.sim.execution.attempt import (
     AdapterAttemptOutcome,
@@ -64,11 +46,14 @@ from booley.flows.sim.execution.attempt import (
 )
 from booley.flows.sim.execution.composition import prepare_adapter_invocation
 from booley.flows.sim.execution.contract import (
+    CoverageBuildVariant,
     PreSimEvidence,
     SimulationOptions,
+    SimulationTargetOutcome,
     pre_sim_failure_message,
 )
 from booley.flows.sim.execution.engine import (
+    SimulationExecution,
     cycle_observation,
     history_test_names,
     launch_environment,
@@ -78,10 +63,10 @@ from booley.flows.sim.execution.engine import (
     target_test_plan,
 )
 from booley.flows.sim.execution.freshness import ArtifactStamp, snapshot_artifact
-from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
+from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage, prepare_attempt_log
 from booley.flows.source_paths import ProjectSourcePaths
-from booley.flows.terminal_progress import announce_unit, observe_source_names
+from booley.flows.terminal_progress import announce_unit
 from booley.flows.test_runs import TestRun
 from booley.fusesoc.fusesoc_registry import (
     FuseSocError,
@@ -119,6 +104,10 @@ _VERSION_RE = re.compile(r"\bVerilator (?P<version>[0-9]+\.[0-9]+)\b")
 _ADAPTER_CLEANUP_MARGIN_S = 90
 
 
+class _PreSimStateChangedError(SimulationBuildSlotError):
+    """A Pre-Sim firing changed protected coverage state."""
+
+
 @dataclass(frozen=True)
 class _PreSimSnapshot:
     """Protected coverage state captured immediately before one Project hook."""
@@ -140,20 +129,19 @@ class VerilatorCoverageExecution:
         *,
         invoke: ProcessInvoker,
         options: SimulationOptions,
-        provenance_path: Path = _PROVENANCE_PATH,
+        provenance_path: Path | None = None,
         pre_sim_commands: tuple[str, ...] | None = None,
         pre_sim_build_access: str | None = None,
     ) -> None:
         self._handle = handle
         self._invoke = invoke
         self._options = options
-        self._provenance_path = provenance_path
+        self._provenance_path = provenance_path or _PROVENANCE_PATH
         self._pre_sim_commands = pre_sim_commands
         self._pre_sim_build_access = pre_sim_build_access
         self._prepared: PreparedSimulationBuild | None = None
         self._project_paths = ProjectSourcePaths()
         self._artifact_paths: tuple[Path, ...] = ()
-        self._build_variant: str | None = None
         self._trace_mode = "vcd_fifo"
         self._attempt_run_cwd: Path | None = None
         self._bundle_bound = False
@@ -161,16 +149,18 @@ class VerilatorCoverageExecution:
         self._verify_bundle: Callable[[], None] | None = None
         # Size of the resolved Target's files, labelled on every later command.
         self._source_bytes: int | None = None
-        # Set by ``retaining_build_lease``; ``build`` then enters its slot lease here.
+        # Set by ``retaining_build_lease``; ``build`` then enters its group here.
         self._retained_lease: ExitStack | None = None
+        # Whether the successful build's slot lease is still held for an unbound run.
+        self._lease_held = False
 
     @contextmanager
     def retaining_build_lease(self) -> Iterator[None]:
         """Keep each build's slot lease until the context ends, then prune the slot.
 
-        The caller copies the built image inside the context; without it the
-        slot lease ends when ``build`` returns, and the image is launched in
-        place and never pruned.
+        The caller copies the built image inside the context. A run that is
+        not bound to a Simulator Bundle must also happen inside it: without
+        it the slot lease ends when ``build`` returns, and ``run`` refuses.
         """
         with ExitStack() as stack:
             self._retained_lease = stack
@@ -178,13 +168,14 @@ class VerilatorCoverageExecution:
                 yield
             finally:
                 self._retained_lease = None
+                self._lease_held = False
 
     def build(self, request: SimulationBuildRequest) -> SimulationBuildResult:
         """Prepare and compile the collector-selected isolated build variant."""
         observe_stage(self._handle.selector, "preparing")
         self._prepared = None
         self._artifact_paths = ()
-        self._build_variant = None
+        self._lease_held = False
         self._attempt_run_cwd = None
         self._bundle_bound = False
         self._evidence_root = None
@@ -203,171 +194,61 @@ class VerilatorCoverageExecution:
         if identity is None:
             return SimulationBuildResult(False, version_output, infrastructure_error=True)
         try:
-            compile_surface = resolve_target_compile_surface(self._handle)
-            sources_before = project_compile_surface(compile_surface)
-            retained = self._retained_lease
             with ExitStack() as local:
+                retained = self._retained_lease
                 stack = retained if retained is not None else local
-                session = stack.enter_context(
-                    self._lease(request.variant.name, prune=retained is not None)
-                )
-                candidate = session.new_generation()
-                prepared = self._prepare_build(request, build_root=candidate)
-                if isinstance(prepared, str):
-                    return SimulationBuildResult(False, prepared)
-                self._source_bytes = resolved_source_bytes(prepared.resolved)
-                if project_compile_surface(compile_surface) != sources_before:
-                    raise SimulationBuildSlotError(
-                        "Project compile inputs changed during coverage preparation"
-                    )
-                inputs = session.capture_inputs(prepared)
-                prepared, result = self._reuse_or_build(session, prepared, inputs, identity)
-                if result.success:
-                    self._build_variant = request.variant.name
-                return result
+                return self._build_group(stack, request, identity)
+        except (SimulationBuildPreparationError, FuseSocError) as exc:
+            return SimulationBuildResult(False, str(exc))
         except SimulationBuildSlotError as exc:
-            self._prepared = None
             return SimulationBuildResult(False, str(exc), infrastructure_error=True)
 
-    def _reuse_or_build(
+    def _build_group(
         self,
-        session: SimulationBuildSession,
-        candidate: PreparedSimulationBuild,
-        inputs: Mapping[str, str],
-        identity: VerilatorCollectorIdentity,
-    ) -> tuple[PreparedSimulationBuild, SimulationBuildResult]:
-        """Launch a verified retained image when one matches, else compile fresh."""
-        key = session.reusable_key(candidate, inputs, hooks=False)
-        retained = session.try_reuse(candidate, key)
-        if retained is None:
-            with judged_commands_failing_on_error() as commands:
-                result = self._execute_build(candidate, identity)
-                if result.success:
-                    self._artifact_paths = session.authorize_fresh_image(candidate, inputs, key)
-                commands.judge(result.success)
-            return candidate, result
-        session.discard_candidate(candidate.work_root)
-        self._prepared = retained
-        self._map_sources(retained)
-        self._artifact_paths = session.retained_artifacts(retained)
-        announce_unit("coverage: verified build reuse", target=self._handle.selector)
-        reason = f"verified Simulation build reuse ({session.cache_decision})"
-        return retained, SimulationBuildResult(True, reason, identity)
-
-    def _prepare_build(
-        self, request: SimulationBuildRequest, *, build_root: Path | None = None
-    ) -> PreparedSimulationBuild | str:
-        announce_unit("coverage: configure", target=self._handle.selector)
-        variant = request.variant.name
-        if build_root is None:
-            build_root = work_root_for(
-                self._handle.project_root, "sim", self._handle.selector, variant=variant
-            )
-            try:
-                shutil.rmtree(build_root)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                return f"could not reset coverage build root: {exc}"
-
-        overlay: CoverageOverlay | None = None
-        try:
-            overlay = write_coverage_overlay(
-                self._handle, instrumentation=request.instrumentation, trace=request.variant.trace
-            )
-            prepared = prepare_simulation_build(
-                self._handle,
-                variant=variant,
-                build_root=build_root,
-                resolution_vlnv=overlay.vlnv,
-                environment=simulation_target_environment(self._handle),
-                setup_runner=measured_setup_runner(
-                    self._invoke,
-                    target=self._handle.selector,
-                    timeout_s=setup_timeout_s(self._build_timeout_s()),
-                ),
-            )
-            if prepared.resolved.cocotb_module and request.variant.trace:
-                trace_overlay.validate_cocotb_trace_mode(self._handle.selector, overlay.trace_mode)
-            self._trace_mode = overlay.trace_mode.value
-        except (SimulationBuildPreparationError, FuseSocError) as exc:
-            return str(exc)
-        finally:
-            if overlay is not None:
-                overlay.cleanup()
-        return prepared
-
-    def _lease(self, variant: str, *, prune: bool = False) -> SimulationBuildSession:
-        """The variant's Target slot lease, waited for up to the build timeout."""
-        return SimulationBuildSession(
-            self._handle, variant, wait_s=self._build_timeout_s(), prune=prune
-        )
-
-    def _build_timeout_s(self) -> int:
-        timeout_ms = self._options.build_timeout_ms or DEFAULT_SIM_BUILD_TIMEOUT_MS
-        return max(1, timeout_ms // 1000)
-
-    def _execute_build(
-        self, prepared: PreparedSimulationBuild, identity: VerilatorCollectorIdentity
+        stack: ExitStack,
+        request: SimulationBuildRequest,
+        collector: VerilatorCollectorIdentity,
     ) -> SimulationBuildResult:
-        token = new_attempt_token()
-        script = simulation_build_script(prepared, token)
-        script = _in_directory_script(self._handle.project_root, script)
-        timeout_s = self._build_timeout_s()
-        self._map_sources(prepared)
-        observe_stage(
-            self._handle.selector,
-            "building",
-            evidence_root=prepared.build_root,
-            attempt_token=token,
-            log=prepare_attempt_log(
-                prepared.build_root, self._handle.selector, token, self._handle.project_root
-            ),
-            source_bytes=self._source_bytes,
+        """Build the coverage variant as an ordinary group held open on *stack*."""
+        execution = SimulationExecution(
+            invoke=functools.partial(self._invoke, cwd=self._handle.project_root),
+            options=replace(self._options, trace=request.variant.trace),
         )
-        announce_unit("coverage: build/elaboration", target=self._handle.selector)
-        process = self._invoke(["sh", "-c", script], timeout=timeout_s)
-        outcome = classify_build_outcome(process, token, timeout_s=timeout_s)
-        if not outcome.passed:
-            return self._failed_build_result(outcome, identity)
-        self._prepared = prepared
-        return SimulationBuildResult(True, outcome.output, identity)
-
-    def _map_sources(self, prepared: PreparedSimulationBuild) -> None:
-        """Show the build's source names by Project path in relayed and recorded output."""
-        self._project_paths = ProjectSourcePaths.for_target(self._handle, prepared.resolved)
-        observe_source_names(self._project_paths)
-
-    def _failed_build_result(
-        self, outcome: BuildOutcome, identity: VerilatorCollectorIdentity
-    ) -> SimulationBuildResult:
-        """A failed build's result, quoting its compiler text by Project path."""
-        paths = self._project_paths
-        if outcome.failure_kind == "infrastructure":
+        variant = CoverageBuildVariant(request.variant.name, request.instrumentation)
+        group = stack.enter_context(execution.ordinary_group(self._handle, (), coverage=variant))
+        build = group.compile()
+        if not build.passed:
+            return _failed_build_result(group.finish_build_failure(), collector)
+        if not group.artifact_paths:
+            # A killed or nonzero compiler process authorizes no image: the plain run's refusal.
             return SimulationBuildResult(
                 False,
-                build_failure_report(outcome, paths),
-                identity,
+                "successful build has no authenticated image",
+                collector,
                 infrastructure_error=True,
-                reason=outcome.reason,
             )
-        return SimulationBuildResult(
-            False, paths.project_text(outcome.output) or outcome.reason, identity
-        )
+        prepared = group.prepared
+        self._prepared = prepared
+        self._artifact_paths = group.artifact_paths
+        self._trace_mode = group.work.trace_mode
+        self._project_paths = ProjectSourcePaths.for_target(self._handle, prepared.resolved)
+        self._source_bytes = resolved_source_bytes(prepared.resolved)
+        self._lease_held = self._retained_lease is not None
+        return SimulationBuildResult(True, build.output or build.reason, collector)
 
     def run(self, request: SimulationRunRequest) -> SimulationRunResult:
         """Run one selected test in one process through the authenticated adapter."""
         prepared = self._prepared
-        variant = self._build_variant
-        if prepared is None or variant is None:
+        if prepared is None:
             return SimulationRunResult("inconclusive", "coverage build was not completed")
         if request.target.identity != self._handle.identity:
             return SimulationRunResult("inconclusive", "coverage Target identity mismatch")
+        if not (self._bundle_bound or self._lease_held):
+            return SimulationRunResult(
+                "inconclusive", "coverage build lease has ended", infrastructure_error=True
+            )
         try:
-            if self._bundle_bound:
-                return self._run_prepared(request, prepared)
-            with self._lease(variant):
-                return self._run_prepared(request, prepared)
+            return self._run_prepared(request, prepared)
         except SimulationBuildSlotError as exc:
             return SimulationRunResult(
                 "inconclusive",
@@ -395,20 +276,14 @@ class VerilatorCoverageExecution:
             result_path=evidence_root / f".booley-coverage-adapter-{token}.json",
         )
         work = self._prepare_work(request, prepared, transport)
-        before = _snapshot_pre_sim_state(self._handle, prepared, request, self._artifact_paths)
-        pre_sim = self._run_pre_sim(
-            evidence_root, prepared, test_names, work.run_cwd, work.test_runs, trace=work.trace
-        )
-        sink = getattr(self, "_pre_sim_evidence_sink", None)
-        if pre_sim is not None and sink is not None:
-            sink(pre_sim)
+        fired: list[PreSimEvidence] = []
         try:
-            _verify_pre_sim_state(prepared, request, self._artifact_paths, before)
-        except SimulationBuildSlotError as exc:
+            pre_sim = self._fire_pre_sim(request, prepared, work, evidence_root, fired)
+        except _PreSimStateChangedError as exc:
             return SimulationRunResult(
                 "inconclusive",
                 f"coverage image verification failed: {exc}",
-                pre_sim,
+                fired[0] if fired else None,
                 infrastructure_error=True,
             )
         if pre_sim is not None and pre_sim.status != "passed":
@@ -447,30 +322,42 @@ class VerilatorCoverageExecution:
             work = replace(work, work_dir=str(self._evidence_root))
         return work
 
-    def _run_pre_sim(
+    def _fire_pre_sim(
         self,
-        evidence_root: Path,
+        request: SimulationRunRequest,
         prepared: PreparedSimulationBuild,
-        test_names: tuple[str, ...],
-        run_cwd: str,
-        test_runs: tuple[TestRun, ...] = (),
-        *,
-        trace: bool = False,
+        work: PreparedSimulationWork,
+        evidence_root: Path,
+        fired: list[PreSimEvidence],
     ) -> PreSimEvidence | None:
-        return run_pre_sim_commands(
+        """Fire once for this Test Run under the coverage guard, keeping any evidence."""
+        fire = functools.partial(
+            run_pre_sim_commands,
             self._handle,
-            test_names=test_names,
+            test_names=(request.test.name,),
+            test_runs=work.test_runs,
             build_root=evidence_root,
             eda_tool=prepared.eda_tool,
             timeout_s=DEFAULT_TIMEOUT_S,
             simulator_environment=simulation_target_environment(self._handle),
             commands=self._commands(),
-            run_cwd=run_cwd,
+            run_cwd=work.run_cwd,
             working_directory=self._handle.project_root,
-            expose_build_root=False,
-            test_runs=test_runs,
-            resource_flags=sim_resource_flags(coverage=True, trace=trace),
+            resource_flags=sim_resource_flags(coverage=True, trace=work.trace),
         )
+        return run_immutable_pre_sim(
+            fire,
+            publish=functools.partial(self._publish_pre_sim, fired),
+            guard=functools.partial(
+                _coverage_pre_sim_guard, self._handle, prepared, request, self._artifact_paths
+            ),
+        )
+
+    def _publish_pre_sim(self, fired: list[PreSimEvidence], evidence: PreSimEvidence) -> None:
+        fired.append(evidence)
+        sink = getattr(self, "_pre_sim_evidence_sink", None)
+        if sink is not None:
+            sink(evidence)
 
     def _execute_run(
         self,
@@ -723,7 +610,8 @@ def collect_target_coverage(
         test_runs=test_runs,
     )
     execution = VerilatorCoverageExecution(handle, invoke=invoke, options=options)
-    return collect(request, execution)
+    with execution.retaining_build_lease():
+        return collect(request, execution)
 
 
 def _coverage_metadata(inspection: TargetInspection) -> Mapping[str, object]:
@@ -803,10 +691,40 @@ def _in_directory_script(directory: Path, script: str) -> str:
     return f"cd {shlex.quote(str(directory))}\n{script}"
 
 
+def _failed_build_result(
+    outcome: SimulationTargetOutcome, collector: VerilatorCollectorIdentity
+) -> SimulationBuildResult:
+    """A failed build's result, with the ordinary wording and classification."""
+    failure = outcome.infrastructure_failure
+    if failure is None:
+        return SimulationBuildResult(False, outcome.tests[0].error_tail, collector)
+    return SimulationBuildResult(
+        False, failure.detail, collector, infrastructure_error=True, reason=failure.message
+    )
+
+
 def _prepare_artifact_directories(request: SimulationRunRequest) -> None:
     make_directories(request.raw_path.parent)
     if request.hook_evidence_path is not None:
         make_directories(request.hook_evidence_path.parent)
+
+
+def _coverage_pre_sim_guard(
+    handle: TargetHandle,
+    prepared: PreparedSimulationBuild,
+    request: SimulationRunRequest,
+    artifact_paths: tuple[Path, ...],
+) -> Callable[[], None]:
+    """Snapshot the protected coverage state and return the check after the firing."""
+    before = _snapshot_pre_sim_state(handle, prepared, request, artifact_paths)
+
+    def check() -> None:
+        try:
+            _verify_pre_sim_state(prepared, request, artifact_paths, before)
+        except SimulationBuildSlotError as exc:
+            raise _PreSimStateChangedError(str(exc)) from exc
+
+    return check
 
 
 def _snapshot_pre_sim_state(
