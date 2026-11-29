@@ -692,6 +692,9 @@ NOT_A_KEY: dict[str, str] = {
     "src/booley/flows/sim/cli.py::SimArguments.normalize": "deprecated CLI flags",
     "src/booley/flows/synth/warnings.py::<module>": "a pattern for OpenROAD's own warning text",
     "src/booley/harness/auth_cmd.py::_clear": "reports a removed credential",
+    "src/booley/harness/coverage_cli.py::_apply_conversion#proof file no longer used": (
+        "lists a proof file left on disk after waiver conversion, not a retired key"
+    ),
     "src/booley/harness/auth_cmd.py::_host_policy": (
         "an environment hand-off outside a Sandbox, not a retired key"
     ),
