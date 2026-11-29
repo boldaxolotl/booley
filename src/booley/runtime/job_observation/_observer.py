@@ -317,6 +317,9 @@ def _project_job(
             state, claim = _state(current, tokens, proc_root)
     reports_parent = None if rec.report_root is None else Path(rec.report_root)
     artifact = cache.find(root, rec.endpoint, rec.run_id, "report", reports_parent=reports_parent)
+    # A cancel can land after a Job wrote its own report; a cancelled Job links none.
+    if artifact is None and rec.status != job_records.STATUS_CANCELLED:
+        artifact = cache.find_file(job_records.job_report_path(rec.run_id, root))
     report, report_path = (None, None) if artifact is None else artifact
     progress = cache.find(
         root, rec.endpoint, rec.run_id, "progress", reports_parent=reports_parent

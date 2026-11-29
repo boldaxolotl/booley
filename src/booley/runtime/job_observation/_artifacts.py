@@ -68,6 +68,16 @@ class JobArtifactCache:
                         break
         return index.get((kind, run_id))
 
+    def find_file(self, path: Path) -> Artifact | None:
+        """The JSON object at exactly *path*, under the same file checks as an indexed one."""
+        candidates: list[tuple[int, int, Path]] = []
+        self._candidate(_absolute(path), candidates)
+        for entry in candidates:
+            data = self._parsed(entry)
+            if data is not None:
+                return data, entry[2]
+        return None
+
     def _base_of(self, path: Path) -> Path | None:
         """The Project or allowed extra root holding *path*, if any."""
         return next((base for base in self._allowed if path.is_relative_to(base)), None)
@@ -142,9 +152,8 @@ class JobArtifactCache:
             self._load(entry, endpoint, result)
         return result
 
-    def _load(
-        self, entry: tuple[int, int, Path], endpoint: str, result: dict[tuple[str, str], Artifact]
-    ) -> None:
+    def _parsed(self, entry: tuple[int, int, Path]) -> dict[str, Any] | None:
+        """The parsed object of one candidate file, reused while its stamp and size hold."""
         stamp, size, path = entry
         cached = self._next.get(path, self._committed.get(path))
         try:
@@ -154,9 +163,15 @@ class JobArtifactCache:
             if is_transient_read_error(exc):
                 # Surface a lasting sharing error per item instead of as absent.
                 self.diagnostics.append(f"Job artifact unavailable: {path}: {exc}")
-            return
+            return None
         self._next[path] = cached
-        data = cached[2]
+        return cached[2]
+
+    def _load(
+        self, entry: tuple[int, int, Path], endpoint: str, result: dict[tuple[str, str], Artifact]
+    ) -> None:
+        path = entry[2]
+        data = self._parsed(entry)
         if data is None or not isinstance(data.get("run_id"), str):
             return
         kind = "progress" if path.name == "progress.json" else "report"
