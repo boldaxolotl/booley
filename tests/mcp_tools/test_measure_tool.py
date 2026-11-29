@@ -9,7 +9,6 @@ Job files, the server's poll and its recovery after a restart.
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import sys
 from collections.abc import Callable, Sequence
@@ -30,6 +29,7 @@ from tests import mcp_runner_fake
 from tests.harness.test_measure_cli import (  # noqa: F401  (the autouse fixture)
     COMMAND,
     TWO_LINT_TABLES,
+    _BrokenPipe,
     _measure,
     _measuring_environment,
     committed_project,
@@ -279,15 +279,6 @@ def test_the_final_result_carries_verdict_failing_rows_paths_and_exit_code(
     assert text.count("1 unmet of 2 enforced") == 1  # the summary, not the whole report again
 
 
-class _GonePipe(io.StringIO):
-    """Standard output whose reader, the server, is gone."""
-
-    encoding = "utf-8"
-
-    def write(self, _text: str) -> int:
-        raise BrokenPipeError
-
-
 def test_the_result_is_published_before_the_report_is_printed_to_a_gone_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -296,7 +287,7 @@ def test_the_result_is_published_before_the_report_is_printed_to_a_gone_server(
     project = committed_project(tmp_path, TWO_LINT_TABLES)
     mcp_job_environment(monkeypatch)
     script_progress(monkeypatch, lambda: None, [3, 0])
-    monkeypatch.setattr(sys, "stdout", _GonePipe())
+    monkeypatch.setattr(sys, "stdout", _BrokenPipe())  # the server, its reader, is gone
 
     assert _measure(monkeypatch, project) == 2  # the process fails, the published result stays
 
@@ -326,7 +317,9 @@ def test_a_server_that_lost_the_measurement_recovers_its_exit_code_and_summary(
     McpCommandJob(run_id, jobs_root / run_id, "measure").publish_result(
         exit_code, f"SUMMARY {exit_code}"
     )
-    monkeypatch.setattr(mcp_server, "is_pid_alive", lambda _pid: False)  # the process is gone
+    monkeypatch.setattr(
+        mcp_server, "is_pid_alive", lambda _pid: False
+    )  # boundary: process liveness
     # Private: a restarted server reconciles its Jobs in `main()` only, which then serves
     # until the client leaves.
     mcp_server._reconcile_orphaned_jobs()

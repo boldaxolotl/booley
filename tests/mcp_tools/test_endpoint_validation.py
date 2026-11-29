@@ -160,7 +160,13 @@ def _external_booley_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     [
         pytest.param(
             _source_checkout,
-            [("fail", "run Doctor from the Project's workspace, not a Booley source checkout")],
+            [
+                (
+                    "fail",
+                    "run Doctor from the Project's workspace, not a Booley source checkout",
+                    True,
+                )
+            ],
             id="source-checkout",
         ),
         pytest.param(
@@ -193,18 +199,19 @@ def _external_booley_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 )
 def test_doctor_reports_custom_endpoint_validation(tmp_path, monkeypatch, layout, expected):
     root = layout(tmp_path, monkeypatch)
-    outcomes: list[tuple[str, ...]] = []
+    outcomes: list[tuple[object, ...]] = []
 
     def warn(finding, fix=""):
         outcomes.append(("warn", finding.check_id, finding.subject, str(finding), fix))
 
+    def fail(message, fix=""):
+        refused = "Source Checkout cannot be initialized or used as a Project" in message
+        outcomes.append(("fail", fix, refused))
+
     # Private: a whole Doctor run refuses a Source Checkout and an invalid Project before
     # its Project checks, so only the check itself reaches these outcomes.
     doctor._check_custom_endpoints(
-        root,
-        lambda message: outcomes.append(("pass", message)),
-        warn,
-        lambda _message, fix="": outcomes.append(("fail", fix)),
+        root, lambda message: outcomes.append(("pass", message)), warn, fail
     )
 
     assert outcomes == expected

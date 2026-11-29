@@ -95,7 +95,7 @@ def test_invalid_capability_settings_fail_closed(project, config: str, message: 
     ("table", "message", "fix"),
     [
         ("[mcp_tools.reviewer]", "[mcp_tools] is retired", "[specialists.*]"),
-        ("[specialists.reveiwer]", "reveiwer", ""),
+        ("[specialists.reveiwer]", "reveiwer", "check the Specialist name"),
     ],
     ids=["retired", "misspelled"],
 )
@@ -150,7 +150,9 @@ def test_a_supplied_specialist_inventory_replaces_discovery(tmp_path: Path) -> N
         {"local": {"enabled": False}},
         {},
     )
-    with pytest.raises(ValueError, match="local"):
+    # An empty inventory is still the inventory: discovery would accept "reviewer".
+    path.write_text("[specialists.reviewer]\nenabled = false\n")
+    with pytest.raises(ValueError, match="reviewer"):
         read_endpoint_config(path, specialist_names=())
 
 

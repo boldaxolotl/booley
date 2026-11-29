@@ -963,6 +963,11 @@ def test_a_signal_while_storing_leaves_a_complete_run_and_a_matching_exit(
 class _BrokenPipe:
     """A stdout whose reader is gone."""
 
+    encoding = "utf-8"  # ``booley.main`` and the table renderer ask the stream about itself
+
+    def isatty(self) -> bool:
+        return False
+
     def write(self, _text: str) -> int:
         raise BrokenPipeError
 
