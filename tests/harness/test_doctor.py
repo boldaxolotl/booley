@@ -27,8 +27,16 @@ from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import core_projection, selftest_overlay, target_inspection
-from booley.harness import developer_probe, doctor, doctor_deep, host_diagnostics, web_isolation
+from booley.harness import (
+    developer_probe,
+    doctor,
+    doctor_deep,
+    host_diagnostics,
+    web_isolation,
+    worktree_cmd,
+)
 from booley.harness.setup import readiness
+from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.presentation import colors
 from booley.runtime import (
     agent_config,
@@ -47,7 +55,14 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
 from booley.targets.catalog import TargetCatalog
 from tests.agent_call_fake import install_agent
-from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
+from tests.booley_checkouts_support import (
+    LAYOUTS,
+    RUNTIMES,
+    commit_all,
+    init_repo,
+    isolate_git,
+    linked_worktree,
+)
 from tests.conftest import add_git_command_config
 from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _Rec
@@ -63,6 +78,7 @@ from tests.harness.doctor_environment_support import (
 )
 from tests.harness.doctor_run_support import (
     finding_messages,
+    findings,
     git_init,
     run_doctor,
     runtime_setup,
@@ -478,6 +494,51 @@ def test_doctor_warns_when_devcontainer_missing(tmp_path, monkeypatch, capsys):
     assert rc == 1
     assert "Sandbox host issuance is invalid" in output
     assert "no .devcontainer/devcontainer.json" in output
+
+
+@pytest.mark.parametrize("checkout", ["main", "worktree", "invalid-main"])
+def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
+    tmp_path, monkeypatch, checkout
+):
+    isolate_git(tmp_path, monkeypatch)  # also unsets BOOLEY_DIR, which prepare refuses
+    main = tmp_path / "main"
+    init_repo(main)
+    booley_dir = write_project(main)
+    toml = booley_dir / "booley.toml"
+    toml.write_text(toml.read_text(encoding="utf-8") + 'default = "claude"\n', encoding="utf-8")
+    spec_path = dc.devcontainer_path(main)
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    spec.setdefault("remoteEnv", {})["BOOLEY_AGENT_APP"] = "auto"  # a drifted spec
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
+    ensure_guidance_links(main, booley_dir)
+    commit_all(main)
+    root = main
+    if checkout != "main":
+        root = tmp_path / "thread"
+        add = ["git", "worktree", "add", "-q", "-b", "t3", str(root)]
+        run_bounded_child(add, cwd=main, check=True)
+        prepare = argparse.Namespace(worktree_command="prepare", path=root)
+        assert worktree_cmd.run(prepare, root) == 0
+    if checkout == "invalid-main":
+        toml.write_text("sandbox = 1\n", encoding="utf-8")
+    patch_doctor_environment(monkeypatch, root, root / ".booley")
+
+    result = run_doctor(root)
+
+    if checkout == "invalid-main":
+        [skipped] = [
+            f for f in result.findings if "Sandbox checks skipped - the main" in f.message
+        ]
+        assert skipped.severity is Severity.FAIL
+        assert "run `booley doctor` in" in skipped.fix
+        return
+    drift = findings(result, "interactive.devcontainer-drift")
+    assert [Path(f.subject) for f in drift] == [spec_path]
+    assert findings(result, "guidance.links-unhealthy") == []
+    assert not any("no .devcontainer/devcontainer.json" in f.message for f in result.findings)
+    notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
+    assert len(notes) == (checkout == "worktree")
 
 
 def test_doctor_fails_when_devcontainer_tracked(tmp_path, monkeypatch, capsys):

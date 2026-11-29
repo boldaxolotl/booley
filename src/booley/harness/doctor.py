@@ -138,6 +138,7 @@ from booley.runtime.booley_dir import (
     BOOLEY_DIR_NAME,
     contains,
     is_main_checkout,
+    linked_worktree_main,
     own_booley_dir,
     own_booley_dir_repo_path,
     resolve_checkout_booley_dir,
@@ -820,6 +821,7 @@ def run_doctor_result(
     if pin_failure is not None:
         return pin_failure
     reporter = _create_reporter(project_root, profile=profile, verbose=verbose, concise=concise)
+    _note_linked_worktree(project_root, reporter)
     report_progress = progress or (lambda _message: None)
     report_progress("host/project checks")
     docker_exe, project = _run_project_phase(project_root, reporter)
@@ -837,6 +839,32 @@ def run_doctor_result(
     if project is not None and result.clean and result.health_evidence and record_clean:
         doctor_stamp.record_clean_run(project.common_booley_dir, project_root, deep=deep)
     return _report_deep_currency(project_root, project, result, summary, record_clean)
+
+
+def _note_linked_worktree(project_root: Path, reporter: _Reporter) -> None:
+    """Say where the Sandbox checks look and where a `booley init` remedy runs."""
+    main = linked_worktree_main(project_root)
+    if main is not None:
+        reporter.note_(
+            f"this is a linked worktree of {main}: the Sandbox checks inspect that "
+            "checkout's Sandbox, and a remedy that names booley init runs there"
+        )
+
+
+def _sandbox_project(project: ProjectAudit | None, reporter: _Reporter) -> ProjectAudit | None:
+    """The Project whose Sandbox this run inspects: the main checkout's (ADR 0082)."""
+    if project is None:
+        return None
+    main = linked_worktree_main(project.project_root)
+    if main is None:
+        return project
+    sandbox = readiness.load_project(main).project
+    if sandbox is None:
+        reporter.fail_(
+            f"Sandbox checks skipped - the main checkout {main} has no valid project config",
+            f"run `booley doctor` in {main}",
+        )
+    return sandbox
 
 
 def _check_sandbox_recovery(flow_runtime: _DoctorFlowRuntime, reporter: _Reporter) -> None:
@@ -1389,7 +1417,8 @@ def _run_runtime_phase(
 ) -> None:
     """Run runtime-location, container, MCP, and Project checks."""
     progress("Sandbox/auth checks")
-    sandbox_image = _sandbox_image(project)
+    sandbox = _sandbox_project(project, reporter)
+    sandbox_image = _sandbox_image(sandbox)
     if project is not None:
         request = readiness.WorktreePortabilityRequest(
             project=project,
@@ -1401,13 +1430,13 @@ def _run_runtime_phase(
     _check_runtime_location(
         docker_exe, sandbox_image, reporter.pass_, reporter.warn_, reporter.skip_, reporter.fail_
     )
-    _check_sandbox_memory(project, reporter.pass_, reporter.warn_, reporter.skip_, reporter.note_)
+    _check_sandbox_memory(sandbox, reporter.pass_, reporter.warn_, reporter.skip_, reporter.note_)
     _check_sandbox_swap(
-        project, docker_exe, sandbox_image, reporter.pass_, reporter.warn_, reporter.skip_
+        sandbox, docker_exe, sandbox_image, reporter.pass_, reporter.warn_, reporter.skip_
     )
-    _check_seat_caps(project, reporter.pass_, reporter.fail_)
+    _check_seat_caps(sandbox, reporter.pass_, reporter.fail_)
     _run_container_checks(
-        project,
+        sandbox,
         docker_exe,
         sandbox_image,
         verbose,
@@ -1416,9 +1445,9 @@ def _run_runtime_phase(
         reporter.skip_,
         reporter.fail_,
     )
-    _run_mcp_checks(project, docker_exe, sandbox_image, reporter)
+    _run_mcp_checks(project, sandbox, docker_exe, sandbox_image, reporter)
     # Before the Flow phase, which can start a stopped Sandbox.
-    _run_t3_code_checks(project, docker_exe, sandbox_image, reporter)
+    _run_t3_code_checks(sandbox, docker_exe, sandbox_image, reporter)
     progress("Project checks")
     _run_project_checks(project, reporter)
 
@@ -2925,41 +2954,46 @@ def _expected_sandbox_spec(project_root: Path) -> Callable[[str | None], dict] |
 
 
 def _run_mcp_checks(
-    project: ProjectAudit | None, docker_exe: str | None, image: str, reporter: _Reporter
+    project: ProjectAudit | None,
+    sandbox: ProjectAudit | None,
+    docker_exe: str | None,
+    image: str,
+    reporter: _Reporter,
 ) -> None:
     """Validate the Sandbox: devcontainer spec, excludes, Docker objects,
     auth token, and in-container MCP server discovery (ADR 0018)."""
     _section("Sandbox setup checks")
     if runtime_context.inside_session_runtime():
         _check_sandbox_mcp_server(reporter)
-    if project is None:
+    if project is None or sandbox is None:
         reporter.skip_("Sandbox setup checks skipped - project config invalid")
         return
 
     request = inspection.RuntimeInspectionRequest(
-        project.project_root,
+        sandbox.project_root,
         image,
         docker_exe,
-        declared_provider=_declared_provider(project),
-        declared_clis=_declared_clis(project),
-        eda=project.eda,
-        fpga_enabled=_flow_enabled(project, "fpga"),
-        booley_dir=project.booley_dir,
-        expected_spec=_expected_sandbox_spec(project.project_root),
+        declared_provider=_declared_provider(sandbox),
+        declared_clis=_declared_clis(sandbox),
+        eda=sandbox.eda,
+        fpga_enabled=_flow_enabled(sandbox, "fpga"),
+        booley_dir=sandbox.booley_dir,
+        expected_spec=_expected_sandbox_spec(sandbox.project_root),
     )
     reporter.diagnostics(inspection.inspect_runtime(request).report)
     reporter.diagnostics(
         inspection.inspect_interactive_git(
+            # The worktree's own index, not the main checkout's.
             inspection.InteractiveGitRequest(project.project_root, project.booley_dir)
         )
     )
-    _run_agent_credential_checks(project, reporter)
+    _run_agent_credential_checks(sandbox, reporter)
     reporter.diagnostics(
         bundled_extensions.inspect_bundled_extensions(
-            bundled_extensions.BundledExtensionsRequest(project.project_root, docker_exe)
+            bundled_extensions.BundledExtensionsRequest(sandbox.project_root, docker_exe)
         )
     )
-    reporter.diagnostics(inspection.inspect_retained_resources(project.project_root, docker_exe))
+    reporter.diagnostics(inspection.inspect_retained_resources(sandbox.project_root, docker_exe))
 
     if not docker_exe:
         reporter.skip_("MCP server probe skipped - container runtime unavailable")
@@ -2969,7 +3003,7 @@ def _run_mcp_checks(
         return
     reporter.diagnostics(
         server_inspection.inspect_mcp_server(
-            _mcp_server_inspection_request(project, docker_exe, image)
+            _mcp_server_inspection_request(sandbox, docker_exe, image)
         )
     )
 

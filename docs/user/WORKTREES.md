@@ -25,6 +25,8 @@ booley worktree prepare [PATH]
 worktree gets the Booley Directory (the `.booley/` folder): nothing when Git
 tracks it, otherwise a **Snapshot**, a copy of the Booley Directory's
 configuration (settings, `cores/`, hooks, and Ticket history).
+Prepare also links the worktree's root `AGENTS.md` and `CLAUDE.md` to the
+guidance file in that Booley Directory, if it has one.
 
 Then the Project's `post-setup` hook (`.booley/hooks/post-setup.sh`, `.py`, or
 no suffix), if it has one, runs in the worktree. Its output is shown and saved

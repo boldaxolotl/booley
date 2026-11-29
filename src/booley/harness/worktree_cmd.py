@@ -3,7 +3,8 @@
 The worktree gets a Booley Directory, Git settings, and the post-setup hook, and the
 run undoes what it created when a step fails. A Versioned Booley Directory gets a Paired
 Checkout on ``booley-worktree/<folder>`` at its last commit (uncommitted files are named in
-a warning and left out); a non-versioned Booley Directory gets a Snapshot.
+a warning and left out); a non-versioned Booley Directory gets a Snapshot. Prepare also links the root AGENTS.md and CLAUDE.md to the worktree's own
+guidance file.
 """
 
 from __future__ import annotations
@@ -66,7 +67,8 @@ def _add_prepare_parser(commands: argparse._SubParsersAction) -> None:
             "Snapshot, or nothing when Git tracks the Booley Directory. It also prunes "
             "the Booley Directory repository's registrations whose folders are gone and "
             "deletes the booley-worktree/* branches no checkout has when all their commits "
-            "are on its branch, applies the worktree Git settings, and runs the post-setup hook. "
+            "are on its branch, applies the worktree Git settings, runs the post-setup hook, "
+            "and links the root AGENTS.md and CLAUDE.md to the worktree's own guidance file. "
             "It does nothing outside a Booley Project and refuses the main checkout and "
             "a Booley Directory outside the checkout. If a step fails, the run deletes what it "
             "created. A second run creates nothing new. Submodules are not filled."
@@ -182,9 +184,24 @@ def _prepare(path: Path) -> int:
             raise
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    with layout_gate(target.main):  # concurrent prepares share info/exclude
+        _link_root_guidance(target.worktree, made.path)
     kept = "" if made.created else " (kept)"
     print(f"Prepared worktree {target.name!r}: {made.kind}{kept}", file=sys.stderr)
     return 0
+
+
+def _link_root_guidance(worktree: Path, booley_dir: Path) -> None:
+    """Create or repair the root guidance links, as init does; a failure only warns."""
+    from booley.harness.setup.guidance_links import CANON_NAME, ensure_guidance_links
+    from booley.runtime.init_plan import InitPreconditionError
+
+    if not (booley_dir / CANON_NAME).is_file():
+        return
+    try:
+        ensure_guidance_links(worktree, booley_dir)
+    except (OSError, InitPreconditionError) as exc:
+        print(f"WARNING: root guidance links not created: {exc}", file=sys.stderr)
 
 
 def _prepare_locked(target: PrepareTarget) -> tuple[WorktreeBooleyDir, Path | None]:

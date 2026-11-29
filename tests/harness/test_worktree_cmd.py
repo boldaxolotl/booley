@@ -255,6 +255,42 @@ def _prepare(path: Path) -> int:
     return worktree_cmd.run(argparse.Namespace(worktree_command="prepare", path=path), path)
 
 
+@pytest.mark.parametrize("guidance", [True, False], ids=["linked", "no-guidance"])
+def test_prepare_links_the_root_guidance_to_the_worktrees_own_file(
+    project: Path, guidance: bool
+) -> None:
+    if guidance:
+        _write(project / ".booley" / "AGENTS.md", "# Guidance\n")
+    worktree = _git_worktree(project, "t3-guide")
+    names = ("AGENTS.md", "CLAUDE.md")
+
+    assert _prepare(worktree) == 0
+
+    if not guidance:
+        assert not any(os.path.lexists(worktree / name) for name in names)
+        return
+    canon = worktree / ".booley" / "AGENTS.md"
+    assert all((worktree / name).samefile(canon) for name in names)
+    (worktree / "CLAUDE.md").unlink()
+    assert _prepare(worktree) == 0
+    assert (worktree / "CLAUDE.md").samefile(canon)
+    status = _git(worktree, "status", "--porcelain").stdout
+    assert not any(name in status for name in names)
+
+
+def test_prepare_warns_when_a_root_guidance_link_cannot_be_made(project: Path, capsys) -> None:
+    _write(project / ".booley" / "AGENTS.md", "# Guidance\n")
+    _write(project / "CLAUDE.md", "tracked, differs\n")
+    assert _git(project, "add", "CLAUDE.md").returncode == 0
+    assert _git(project, "commit", "-m", "tracked guidance").returncode == 0
+    worktree = _git_worktree(project, "t3-tracked")
+
+    assert _prepare(worktree) == 0
+
+    assert "WARNING: root guidance links not created:" in capsys.readouterr().err
+    assert (worktree / "CLAUDE.md").read_text(encoding="utf-8") == "tracked, differs\n"
+
+
 @pytest.mark.parametrize("git_repository", [False, True], ids=["plain-folder", "git-repository"])
 def test_prepare_outside_a_project_changes_nothing(
     git_repository: bool, tmp_path: Path, monkeypatch, capsys
