@@ -467,7 +467,7 @@ def test_configured_scaffold_stops_repeating_greenfield_setup(
             assert "/booley-setup new" not in output
             assert "AGENTS.md is\n" not in output
             assert "doctor" in output.lower()
-            assert "T3 Code thread's terminal" in output
+            assert "T3 Code thread's terminal on the main checkout." in output
             (project / ".booley/AGENTS.md").unlink(missing_ok=True)
     (project / "demo.core").unlink()
     output = send_off().advice
