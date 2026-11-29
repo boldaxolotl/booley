@@ -14,7 +14,7 @@ def relay_inspect(
     env: list[str] | None = None,
     config_overrides: dict | None = None,
     state_overrides: dict | None = None,
-    **host_overrides,
+    **host_overrides: object,
 ) -> dict:
     """The relay's ``container inspect`` document; arguments override one drifted field."""
     host = {

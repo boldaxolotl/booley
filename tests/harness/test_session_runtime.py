@@ -417,6 +417,7 @@ def issued(workspace: Path, monkeypatch: pytest.MonkeyPatch, fake_docker: FakeDo
     fake_docker.networks[dc.EGRESS_NETWORK] = {}
     fake_docker.images[spec["image"]] = spec["image"]
     validate = Mock(return_value=_test_issuance(workspace))
+    # The host-issued authority store and its licence record, not Docker.
     monkeypatch.setattr(runtime_spec, "validate", validate)
     monkeypatch.setattr(
         runtime_spec, "authorized_project_data_source", lambda _path: workspace / ".booley"
@@ -491,7 +492,7 @@ class TestPrepareLegacyContainer:
 
         assert sr.prepare(workspace) == "current-spec"
         assert [call[-1] for call in fake_docker.calls if call[0] == "rm"] == removed
-        assert ("editor" in fake_docker.containers) is not removed
+        assert ("editor" in fake_docker.containers) == (not removed)
 
     def test_other_projects_containers_are_never_inspected(
         self, workspace: Path, issued: Mock, fake_docker: FakeDocker
@@ -674,6 +675,7 @@ class TestPrepareLegacyContainer:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         external = workspace.parent / "external-project-data"
+        # The authorized source comes from the host authority store, not Docker.
         monkeypatch.setattr(runtime_spec, "authorized_project_data_source", lambda _path: external)
         state = _vscode_container(workspace, booley_dir_targets=("/booley",))
         state["Mounts"][0]["Source"] = str(external)
@@ -937,6 +939,7 @@ class TestInitReconciliation:
         assert sr.plan_stopped_headless_runtime_reconciliation(workspace, issuance).pending
         assert _changes(fake_docker) == []
         assert sr.reconcile_stopped_headless_runtime(workspace, issuance)
+        assert [call[-1] for call in fake_docker.calls if call[0] == "rm"] == [name]
         assert name not in fake_docker.containers
 
     @pytest.mark.parametrize("running", [True, False])
@@ -1201,6 +1204,7 @@ class TestUp:
         from booley.runtime import session_admission
 
         started.images[RELAY_IMAGE] = {"Id": _test_issuance(workspace).relay_image_id}
+        # The licence grant lives in the host authority store, not Docker.
         monkeypatch.setattr(runtime_spec, "requested_license", lambda *_a, **_k: _LICENSE_PROFILE)
         # The refusal text under test is the admission's; the fake Docker cannot hold a
         # host-wide session count, so the public boundary cannot make the real admission refuse.
@@ -1468,6 +1472,7 @@ class TestUp:
         started.images[RELAY_IMAGE] = {"Id": _test_issuance(workspace).relay_image_id}
         stopped = _sandbox_state(workspace, running=False)
         _place(started, sr.session_container_name(workspace), stopped)
+        # The licence grant lives in the host authority store, not Docker.
         monkeypatch.setattr(runtime_spec, "requested_license", lambda *_a, **_k: _LICENSE_PROFILE)
         if image is not None:
             _configure_image(monkeypatch, workspace, image)
@@ -1836,6 +1841,7 @@ class TestLicensedRelayLifecycle:
         created = next(i for i, call in enumerate(calls) if call[0] == "run")
         for network in (relay.private_network, relay.outbound_network):
             assert ["network", "rm", network] in calls[created:]
+        assert ["container", "rm", "-f", relay.relay_container] in calls[created:]
         assert (["rm", "-f", name] in calls) is (failure == "connect")
 
     def test_resume_validates_exact_relay_before_start(
@@ -1893,6 +1899,7 @@ class TestPreflight:
         elif missing == "image":
             started.images = {}
         else:
+            # The licence grant lives in the host authority store, not Docker.
             monkeypatch.setattr(
                 runtime_spec, "requested_license", lambda *_a, **_k: _LICENSE_PROFILE
             )
