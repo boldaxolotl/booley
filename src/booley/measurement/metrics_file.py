@@ -203,6 +203,14 @@ def _toml_value(value: object) -> str:
     return "<value>"
 
 
+def _toml_note(note: object) -> str:
+    """A note's value written as TOML."""
+    if not isinstance(note, str):
+        return _toml_value(note)
+    # Unescaped: TOML rejects the surrogate pairs of an ASCII-only JSON string.
+    return json.dumps(note, ensure_ascii=False)
+
+
 def _flatten(path: str, value: object) -> list[tuple[str, object]]:
     """The ``(dotted path, leaf)`` pairs under a nested table."""
     if not isinstance(value, dict):
@@ -429,6 +437,12 @@ class _Loader:
         ref = self._parse_ref(header, flow, identity, key, bound=True)
         if ref is None:
             return
+        assert ref.limit is not None  # a bound key always ends in _max or _min
+        if not self._nameable(flow, ref.metric):
+            # Kept unchecked for `_coverage_only`, whose error stops the load.
+            written = cast(float, value)
+            out.bounds.append(Bound(key, ref.metric, ref.limit, written, None, None, None))
+            return
         try:
             number = require_finite_number_value(value, field=key)
         except ValueError as exc:
@@ -443,7 +457,6 @@ class _Loader:
         declaration = next(d for d in metric_declarations(flow) if d.name == ref.metric)
         if self._range_error(header, key, declaration, number):
             return
-        assert ref.limit is not None  # a bound key always ends in _max or _min
         out.bounds.append(
             Bound(key, ref.metric, ref.limit, number, ref.prefix, ref.test_run, None)
         )
@@ -494,8 +507,8 @@ class _Loader:
             ref = self._parse_ref(header, flow, identity, bound_key, bound=True)
             if ref is None:
                 continue
-            if isinstance(note, str):
-                out.notes.append((ref, note))
+            if isinstance(note, str) or not self._nameable(flow, ref.metric):
+                out.notes.append((ref, cast(str, note)))
             else:
                 self.error(header, bound_key, f"the note must be a string, got {note!r}")
 
@@ -564,7 +577,6 @@ class _Loader:
 
         Only a flagged ``coverage`` table has one; the hint moves the entry to *sim_header*.
         """
-        allowed = {item.name for item in table_metric_declarations(flow, self.features)}
         entries = [
             *(
                 (b.metric, b.key, f"{toml_key(b.key)} = {_toml_value(b.value)}")
@@ -573,23 +585,22 @@ class _Loader:
             *((t.metric, t.key, f"track = [{json.dumps(t.key)}]") for t in parsed.tracked),
             *((r.metric, r.key, f"off = [{json.dumps(r.key)}]") for r in parsed.off),
             *(
-                # Unescaped: TOML rejects the surrogate pairs of an ASCII-only JSON string.
-                (
-                    r.metric,
-                    r.key,
-                    f"notes = {{ {toml_key(r.key)} = {json.dumps(note, ensure_ascii=False)} }}",
-                )
+                (r.metric, r.key, f"notes = {{ {toml_key(r.key)} = {_toml_note(note)} }}")
                 for r, note in parsed.notes
             ),
         ]
         for metric, key, line in entries:
-            if metric not in allowed:
+            if not self._nameable(flow, metric):
                 self.error(
                     header,
                     key,
                     "a `coverage` table declares coverage metrics only",
                     f"{sim_header}\n{line}",
                 )
+
+    def _nameable(self, flow: str, metric: str) -> bool:
+        """Whether a table of *flow* may name *metric* under the loader's Feature Flags."""
+        return any(item.name == metric for item in table_metric_declarations(flow, self.features))
 
     # --- test prefixes ----------------------------------------------------------------
 
