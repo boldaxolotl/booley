@@ -146,14 +146,10 @@ def _put(key: str, *path: str | int, value: object) -> _Edit:
 
 
 def _add_attestation(documents: dict[str, Any]) -> None:
-    documents[_INDEX]["manifests"].append(
-        {
-            "mediaType": _MANIFEST_TYPE,
-            "digest": f"sha256:{'d' * 64}",
-            "annotations": _ATTESTATION,
-            "platform": {"os": "unknown", "architecture": "unknown"},
-        }
-    )
+    # Same platform as the image, so only the annotation can exclude it.
+    image = documents[_INDEX]["manifests"][0]
+    attestation = {"digest": f"sha256:{'d' * 64}", "annotations": _ATTESTATION}
+    documents[_INDEX]["manifests"].append(image | attestation)
 
 
 @pytest.mark.parametrize(
