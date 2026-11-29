@@ -140,6 +140,9 @@ declares as a parameter, or a variable the Target's own
 [`env`](#per-target-environment-env) sets. `booley doctor` names the Target,
 Test and Variant of any such conflict.
 
+For a Variant that starts unreset state at random values, see
+[Reset and X checking](FLOW-SIM.md#reset-and-x-checking).
+
 <details markdown>
 <summary>With a cocotb testbench</summary>
 

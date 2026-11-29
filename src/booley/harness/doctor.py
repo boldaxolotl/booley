@@ -6066,8 +6066,10 @@ def _first_smoke_test(project: ProjectAudit, target: str) -> str | None:
     sims vs. one ~190 s case) and turns the deep check into a spurious timeout
     FAIL. tests.toml is the per-Target test registry, so read it, honoring the
     ``skip`` list — the first *runnable* test, not a known-hang or a
-    deliberately-failing selftest fixture. Without an entry, return None (no
-    --test: the Target's single/default run).
+    deliberately-failing selftest fixture. A Test that declares Variants is
+    selected as ``<test>+<default>``, the Variant its run records, which the
+    self-test grading compares with. Without an entry, return None (no --test:
+    the Target's single/default run).
     """
     tests_path = project.booley_dir / "tests.toml"
     if tests_path.is_file():
@@ -6088,7 +6090,9 @@ def _first_smoke_test(project: ProjectAudit, target: str) -> str | None:
                 runnable = [t for t in tests if t not in skips]
                 # All-skip misconfig: fall back to the declared head rather
                 # than silently smoke nothing (mirrors the Simulation Flow).
-                return (runnable or tests)[0]
+                first = (runnable or tests)[0]
+                table = (section.get("variants") or {}).get(first)
+                return f"{first}+{table['default']}" if table else first
     return None
 
 

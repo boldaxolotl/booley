@@ -59,7 +59,10 @@ targets:
       # normal case) fails Verilator 5 elaboration with %Error-NEEDTIMINGOPT
       # without --timing; --main/--exe generate + build the C++ main wrapper.
       # Drop this line for icarus.
-      verilator_options: [--timing, --main, --exe]
+      # --x-assign/--x-initial unique serve the `xinit` Test Variant (reset and
+      # X checking). Drop them for a Cocotb Target, and for a custom C++ main
+      # that does not pass its arguments to Verilator before building the model.
+      verilator_options: [--timing, --main, --exe, --x-assign, unique, --x-initial, unique]
     filesets: [rtl, tb]
     toplevel: tb_dut         # a sim target's toplevel is its TB top
     parameters: [WIDTH]
