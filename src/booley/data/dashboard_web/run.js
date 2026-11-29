@@ -409,7 +409,7 @@
 
   function loadTests() {
     runs = [];
-    if (!values.target) {
+    if (!values.target || !form.fields.some(function (field) { return field.kind === 'tests'; })) {
       readSeq += 1;
       return;
     }
