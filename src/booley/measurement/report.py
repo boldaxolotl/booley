@@ -275,6 +275,8 @@ def _times(document: Mapping[str, Any], names: _Names) -> Section:
     for table in document["tables"]:
         seconds = table["wall_time_s"]
         shown = "not started" if seconds is None else format_duration(seconds)
+        if source := table.get("evaluated_from"):
+            shown += f" (evaluated from the {source} run)"
         lines.append(Text(f"{names.label(table['identity'], table['flow'])}: {shown}"))
     return ("Wall time", [*lines, Text(f"total: {format_duration(document['wall_time_s'])}")])
 

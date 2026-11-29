@@ -207,10 +207,17 @@ the commit it measures.
 1. **Commit your work.** `booley measure` never measures uncommitted work.
 2. **Run `booley measure [<sha>]`** in a container terminal, or ask the
     Developer Agent for a Measured Commit. It measures `HEAD` by default, in
-    a clean checkout, one child Flow per table, stores the Measurement Run
-    and prints the report. Measuring `HEAD` notes any uncommitted change to a
-    tracked file and any submodule whose working tree differs from the
-    commit's pin, because neither is measured.
+    a clean checkout, one child Flow per table, except that a Target's `sim`
+    and `coverage` tables share one simulation with coverage collection, so its
+    tests run once. For a
+    [Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches), that run
+    gives each Test Run its own simulator process and timeout instead of
+    running a batch in one process, so its `sim` table counts each Test Run on
+    its own: a timeout or a failure that ends one Test Run's process does not
+    fail the others. It stores the Measurement Run and prints the report.
+    Measuring `HEAD` notes any uncommitted change to a tracked file and any
+    submodule whose working tree differs from the commit's pin, because
+    neither is measured.
 3. **Read the exit status** in the table below.
 4. **On an unmet bound, fix forward.** Make a new commit, or amend the
     commit, then measure again. Booley stores a Measurement Run for the
@@ -266,6 +273,11 @@ Failing rows come first, and the metric table follows. A simulation or
 coverage table with failing tests lists them, and an unmet lint or mutation
 bound lists the lint findings or survived Mutants behind it, each with the path
 of the Flow's report holding the full results.
+
+A `sim` table measured from its Target's coverage run says so in the Wall time
+section. When the coverage collection fails but the run still records every
+test's result, only the `coverage` table's rows are errors; when any test has
+no result, or the coverage build failed so no test ran, both tables are errors.
 
 Tracked metrics that errored or were not evaluated are counted after the
 enforced total, not in it, as in

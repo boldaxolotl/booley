@@ -1092,6 +1092,38 @@ def test_only_report_artifacts_are_stored_listed_and_counted(
     assert path.with_suffix(".md").read_text().count(" report: `") == len(reports)
 
 
+def test_a_sim_table_from_the_coverage_run_is_stored_and_reported_as_such(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = committed_project(tmp_path, TABLE_OF_KIND["sim"] + TABLE_OF_KIND["coverage"])
+    report = tmp_path / "report.json"
+    report.write_bytes(b"{}")
+    values = FlowMetricValues(plain={"tests_failed": 0, "line_coverage": 95.0}, per_clock={})
+
+    def run(tables: Sequence[TableRules], _cancelled: Callable[[], bool]) -> ChildrenOutcome:
+        measured: list[TableMeasurement] = []
+        for rules in tables:
+            results = evaluate_table(rules, FlowValues(values, ()))
+            source = "coverage" if rules.flow == "sim" else None
+            table = TableRun(rules.identity, rules.flow, 1.5, values, results, source)
+            measured.append(TableMeasurement(table, (report,), True))
+        return ChildrenOutcome(RunStatus.COMPLETED, tuple(measured))
+
+    script_children(monkeypatch, run)
+    assert run_command(monkeypatch, project) == 0
+
+    (path,) = stored_runs(project)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    stored = {entry["flow"]: entry for entry in document["tables"]}
+    assert stored["sim"]["evaluated_from"] == "coverage"
+    assert "evaluated_from" not in stored["coverage"]
+    assert len(document["reports"]) == 2
+    lines = path.with_suffix(".md").read_text(encoding="utf-8").splitlines()
+    (sim_line,) = [line for line in lines if "sim: " in line and "evaluated from" in line]
+    assert "(evaluated from the coverage run)" in sim_line
+    assert not any("coverage: " in line and "evaluated from" in line for line in lines)
+
+
 def test_the_signal_handlers_are_restored_after_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
