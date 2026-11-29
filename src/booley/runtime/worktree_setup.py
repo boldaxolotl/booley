@@ -89,10 +89,27 @@ def _git(cwd: Path, *args: str, timeout: float = _GIT_TIMEOUT_S) -> str:
     raise WorktreeSetupError(f"git {' '.join(args)} failed in {cwd}: {detail}")
 
 
-def _relative_paths_policy(project_root: Path) -> bool:
+def relative_paths_policy(project_root: Path) -> bool:
     """Whether the repository asks Git for relative worktree pointers (unset is no)."""
     result = run_git(project_root, "config", "--bool", "--get", "worktree.useRelativePaths")
     return result.stdout.strip() == "true"
+
+
+def has_absolute_missing_link(repository: Path) -> bool:
+    """Whether an unlocked registration links a missing checkout by an absolute path.
+
+    *repository* owns its ``.git`` directory. Such a path may name a live checkout on
+    the other side of the Sandbox mount, and ``git worktree prune`` would drop it.
+    """
+    for link in (repository / ".git" / "worktrees").glob("*/gitdir"):
+        pointer = os.fsdecode(link.read_bytes()).strip()
+        if (
+            _ABSOLUTE_POINTER.match(pointer)
+            and not Path(pointer).exists()
+            and not (link.parent / "locked").exists()
+        ):
+            return True
+    return False
 
 
 def _pointers_are_relative(git_dir: Path, worktree: Path, configured: str) -> bool:
@@ -153,7 +170,7 @@ def configure_worktree_git(project_root: Path, worktree: Path, *, booley_dir: Pa
             _git(worktree, *explicit, "config", "--worktree", key, value)
         if renormalize:
             _git(worktree, *explicit, "checkout", "-f", timeout=_CHECKOUT_TIMEOUT_S)
-        if _relative_paths_policy(project_root) and not _pointers_are_relative(
+        if relative_paths_policy(project_root) and not _pointers_are_relative(
             git_dir,
             worktree,
             _git(worktree, *explicit, "config", "--worktree", "--get", "core.worktree"),

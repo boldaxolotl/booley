@@ -14,7 +14,7 @@ import pytest
 from booley.audit.diagnostic_results import DiagnosticReport
 from booley.config.tests_toml_rules import TEST_NAME_RULES
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import FuseSocError
+from booley.targets.domain import FuseSocError, immutable_mapping
 
 _TESTS_TOML_VALID = (
     "tests.toml valid (section keys, Test names, Test Variants, select and seed "
@@ -30,6 +30,31 @@ _VERILATOR_LINE = (
     "Target '{name}' Test Runs are seeded through Verilator +verilator+seed+<seed> "
     "(Default Seed 1)"
 )
+_NEEDS_X_ASSIGN = "its Verilator options do not set --x-assign unique"
+_NEEDS_VARIANT = "no Test Variant passes +verilator+rand+reset+2 or +verilator+rand+reset+1"
+_ADD_X_ASSIGN = "add --x-assign unique to the Target's verilator_options"
+_ADD_VARIANT = (
+    "give one of the Target's Tests a Test Variant in tests.toml that passes "
+    '+verilator+rand+reset+2, for example rand_init = ["+verilator+rand+reset+2"] in its '
+    'variants table (a new variants table also needs default = "<variant>")'
+)
+
+
+def _note(name: str, missing: str, fix: str) -> tuple[str, str, str]:
+    return (
+        "note",
+        f"Target '{name}' is not set up for randomized-initialization Test Runs: {missing}",
+        fix,
+    )
+
+
+def _neither_note(name: str) -> tuple[str, str, str]:
+    """The note of a Verilator Target with no options and no Test Variant."""
+    return _note(name, f"{_NEEDS_X_ASSIGN}; {_NEEDS_VARIANT}", f"{_ADD_X_ASSIGN}; {_ADD_VARIANT}")
+
+
+def _verilator_lines(name: str) -> list[tuple[str, str, str]]:
+    return [("pass", _VERILATOR_LINE.format(name=name), ""), _neither_note(name)]
 
 
 def _triples(report: DiagnosticReport) -> list[tuple[str, str, str]]:
@@ -58,10 +83,18 @@ def _target(
     cocotb: bool = False,
     plusargs: tuple[str, ...] = (),
     cocotb_module: object = "tb",
+    options: list[str] | None = None,
+    legacy_options: list[str] | None = None,
 ):
+    flow_options: dict[str, object] = {"cocotb_module": cocotb_module} if cocotb else {}
+    if options is not None:
+        flow_options["verilator_options"] = options
+    tool_options = {} if legacy_options is None else {"verilator_options": legacy_options}
+    # Frozen as a real TargetInspection freezes them: authored lists become tuples.
     return SimpleNamespace(
         eda_tool=tool,
-        flow_options={"cocotb_module": cocotb_module} if cocotb else {},
+        flow_options=immutable_mapping(flow_options),
+        tool_options=immutable_mapping(tool_options),
         parameters={name: {"paramtype": "plusarg"} for name in plusargs},
     )
 
@@ -94,22 +127,19 @@ def _two_core_handles() -> tuple[SimpleNamespace, ...]:
 def test_bare_and_qualified_keys_resolve(tmp_path, monkeypatch):
     _use_catalog(monkeypatch, [_handle("sim_fast", "::unit:0#sim_fast")])
     report = _inspect(tmp_path, '[sim_fast]\n["::unit:0#sim_fast"]\n')
-    assert _triples(report) == [
-        ("pass", _TESTS_TOML_VALID, ""),
-        ("pass", _VERILATOR_LINE.format(name="sim_fast"), ""),
-    ]
+    assert _triples(report) == [("pass", _TESTS_TOML_VALID, ""), *_verilator_lines("sim_fast")]
 
 
 def test_two_keys_for_one_target_fail_naming_both(tmp_path, monkeypatch):
     _use_catalog(monkeypatch, _two_core_handles())
     report = _inspect(tmp_path, '["y#sim"]\n["vendor:b:y#sim"]\n["x#sim"]\n')
     triples = _triples(report)
-    assert [t[0] for t in triples] == ["pass", "fail", "pass"]
+    assert [t[0] for t in triples] == ["pass", "fail", "pass", "note"]
     assert triples[0] == ("pass", _TESTS_TOML_VALID, "")
     assert "[vendor:b:y#sim] and [y#sim]" in triples[1][1]
     assert triples[1][2] == "keep one tests.toml section per Target"
     # The conflicting Target is skipped by the plan audit; only `x` gets a plan line.
-    assert triples[2] == ("pass", _VERILATOR_LINE.format(name="sim"), "")
+    assert triples[2:] == _verilator_lines("sim")
 
 
 _DEAD_KEY_FIX = (
@@ -142,7 +172,7 @@ def test_dead_section_key_fails(tmp_path, monkeypatch, handles, text, key, plan_
     assert _triples(_inspect(tmp_path, text)) == [
         ("pass", _TESTS_TOML_VALID, ""),
         ("fail", f"tests.toml section [{key}] names no declared .core Target", _DEAD_KEY_FIX),
-        *(("pass", _VERILATOR_LINE.format(name=name), "") for name in plan_lines),
+        *(triple for name in plan_lines for triple in _verilator_lines(name)),
     ]
 
 
@@ -237,6 +267,7 @@ def test_pass_line_names_each_targets_seed_mechanism(tmp_path, monkeypatch):
         '[iv]\ntests = ["a"]\n'
         '[iv_tpl]\ntests = ["a"]\nseed = "+seed={seed}"\n'
         '[cc]\ntests = ["a"]\n'
+        '[cc_vl]\ntests = ["a"]\n'
     )
     targets = {
         "vl": _target("verilator"),
@@ -244,6 +275,7 @@ def test_pass_line_names_each_targets_seed_mechanism(tmp_path, monkeypatch):
         "iv": _target("iverilog"),
         "iv_tpl": _target("icarus"),
         "cc": _target("icarus", cocotb=True),
+        "cc_vl": _target("verilator", cocotb=True),
     }
     _use_catalog(monkeypatch, [_handle(name) for name in targets], targets)
     assert _triples(_inspect(tmp_path, text)) == [
@@ -254,12 +286,14 @@ def test_pass_line_names_each_targets_seed_mechanism(tmp_path, monkeypatch):
             "(Default Seed 7)",
             "",
         ),
+        _neither_note("vl"),
         (
             "pass",
             "Target 'vl_tpl' Test Runs are seeded through Verilator "
             "+verilator+seed+<seed> and seed template +seed={seed} (Default Seed 1)",
             "",
         ),
+        _neither_note("vl_tpl"),
         (
             "pass",
             "Target 'iv' Test Runs are unseeded (icarus without a seed template in tests.toml)",
@@ -277,7 +311,109 @@ def test_pass_line_names_each_targets_seed_mechanism(tmp_path, monkeypatch):
             "(COCOTB_RANDOM_SEED on 2.x, RANDOM_SEED on 1.x) (Default Seed 1)",
             "",
         ),
+        (
+            "pass",
+            "Target 'cc_vl' Test Runs are seeded through cocotb seed variable "
+            "(COCOTB_RANDOM_SEED on 2.x, RANDOM_SEED on 1.x) (Default Seed 1)",
+            "",
+        ),
     ]
+
+
+_BOTH = ["--x-assign", "unique", "--x-initial", "unique"]
+_RANDOM = "+verilator+rand+reset+2"
+_VARIANT_ONLY = (_NEEDS_VARIANT, _ADD_VARIANT)
+_ASSIGN_ONLY = (_NEEDS_X_ASSIGN, _ADD_X_ASSIGN)
+
+
+@pytest.mark.parametrize(
+    ("options", "legacy", "variant_arg", "expected"),
+    [
+        pytest.param(
+            None,
+            None,
+            None,
+            (f"{_NEEDS_X_ASSIGN}; {_NEEDS_VARIANT}", f"{_ADD_X_ASSIGN}; {_ADD_VARIANT}"),
+            id="neither",
+        ),
+        pytest.param(["--x-assign", "unique"], None, None, _VARIANT_ONLY, id="options-only"),
+        pytest.param(None, None, _RANDOM, _ASSIGN_ONLY, id="variant-only"),
+        pytest.param(_BOTH, None, _RANDOM, None, id="next-element"),
+        pytest.param(
+            ["-x-assign unique", "-x-initial unique"],
+            None,
+            "+verilator+rand+reset+1",
+            None,
+            id="one-dash-space",
+        ),
+        pytest.param(
+            ["--x-assign=unique", "--x-initial=unique"], None, _RANDOM, None, id="equals"
+        ),
+        pytest.param(
+            None, ["--x-assign fast", "--x-assign unique"], _RANDOM, None, id="legacy-last-wins"
+        ),
+        pytest.param(
+            ["-x-assign", "unique", "-x-initial=unique"], None, _RANDOM, None, id="one-dash-mixed"
+        ),
+        # An item that does not shell-split stays one word and sets nothing.
+        pytest.param(['-CFLAGS "', *_BOTH], None, _RANDOM, None, id="unbalanced-quote"),
+        pytest.param(
+            ["--x-assign", "unique"],
+            None,
+            "+verilator+rand+reset+0",
+            _VARIANT_ONLY,
+            id="reset-zero",
+        ),
+        pytest.param(
+            ["--x-assign", "unique", "--x-initial", "0"],
+            None,
+            _RANDOM,
+            (
+                "its Verilator options do not set --x-initial unique (set to 0)",
+                "add --x-initial unique to the Target's verilator_options",
+            ),
+            id="explicit-initial",
+        ),
+        pytest.param(
+            ["--x-assign unique", "--x-assign fast", "-x-initial-edge"],
+            None,
+            _RANDOM,
+            ("its Verilator options do not set --x-assign unique (set to fast)", _ADD_X_ASSIGN),
+            id="last-wins-off",
+        ),
+        # What Verilator reads as a comment sets nothing.
+        pytest.param(
+            [
+                "--x-assign unique",
+                "--x-initial 0 // --x-initial unique",
+                "# --x-initial unique",
+                "/* --x-initial unique */",
+            ],
+            None,
+            _RANDOM,
+            (
+                "its Verilator options do not set --x-initial unique (set to 0)",
+                "add --x-initial unique to the Target's verilator_options",
+            ),
+            id="commented-out",
+        ),
+    ],
+)
+def test_random_initialization_note(tmp_path, monkeypatch, options, legacy, variant_arg, expected):
+    # Unset options keep Verilator 5.054's defaults: x-assign fast, x-initial unique.
+    text = '[sim]\ntests = ["a"]\n'
+    if variant_arg is not None:
+        text += f'[sim.variants.a]\ndefault = "v"\nv = ["{variant_arg}"]\n'
+    target = _target(options=options, legacy_options=legacy)
+    _use_catalog(monkeypatch, [_handle("sim")], {"sim": target})
+    report = _inspect(tmp_path, text)
+    assert _triples(report) == [
+        ("pass", _TESTS_TOML_VALID, ""),
+        ("pass", _VERILATOR_LINE.format(name="sim"), ""),
+        *([] if expected is None else [_note("sim", *expected)]),
+    ]
+    assert (report.health.fail_count, report.health.warn_count) == (0, 0)
+    assert report.health.exit_code == 0
 
 
 @pytest.mark.parametrize(
@@ -364,7 +500,7 @@ def test_uninspectable_target_is_left_to_the_resolve_check(tmp_path, monkeypatch
     monkeypatch.setattr(TargetCatalog, "build", classmethod(lambda _cls, _root: catalog))
     assert _triples(_inspect(tmp_path, '[broken]\ntests = ["a"]\n[fine]\ntests = ["a"]\n')) == [
         ("pass", _TESTS_TOML_VALID, ""),
-        ("pass", _VERILATOR_LINE.format(name="fine"), ""),
+        *_verilator_lines("fine"),
     ]
 
 
@@ -373,7 +509,7 @@ def test_plan_audit_lists_only_sim_targets(tmp_path, monkeypatch):
     _use_catalog(monkeypatch, [_handle("sim"), _handle("synth", sim=False)])
     assert _triples(_inspect(tmp_path, '[sim]\ntests = ["a"]\n')) == [
         ("pass", _TESTS_TOML_VALID, ""),
-        ("pass", _VERILATOR_LINE.format(name="sim"), ""),
+        *_verilator_lines("sim"),
     ]
 
 

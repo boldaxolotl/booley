@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from fnmatch import fnmatchcase
 
+from booley.core.booley_dir_parts import RETIRED_TICKETS_DIR
+
 # Inside ``.booley/`` we ignore transient state that should never be
 # committed (tmp scratch, runtime logs, lockfiles).  ``job_logs/`` holds
 # per-session transcripts written by the MCP server when an outer Claude Code /
@@ -28,11 +30,9 @@ from fnmatch import fnmatchcase
 # etc.) are deliberately NOT listed — they vary per project and often live
 # outside ``.booley/``.
 #
-# ``tickets/board/`` and ``tickets/state/`` (ADR 0065): live Ticket documents
-# and their state records are working state, so a Ticket worktree never carries
-# a stale board copy and closing a Ticket leaves the checkout clean. Only
-# ``tickets/history/`` (Closed Tickets) stays tracked. ``tickets/waiver-candidates/``
-# (ADR 0097) holds per-Ticket Waiver Candidates, disposable until approval.
+# The ``tickets/*`` patterns keep an upgraded Project's leftover Ticket Board data
+# out of commits. ``tickets/history/`` (Closed Tickets) has no pattern and stays
+# tracked.
 #
 # ``__pycache__/`` + ``*.pyc``: Project-authored Python lifecycle hooks may
 # still run in ``.booley/hooks/``. The managed Git policy bundle is
@@ -46,11 +46,11 @@ PROJECT_GITIGNORE_PATTERNS = (
     "reviewer-state/",
     "/logs/",
     "/.baseline-wt-*/",
-    "tickets/board/",
-    "tickets/state/",
-    "tickets/waiver-candidates/",
-    "tickets/logs/",
-    "tickets/locks/",
+    f"{RETIRED_TICKETS_DIR}/board/",
+    f"{RETIRED_TICKETS_DIR}/state/",
+    f"{RETIRED_TICKETS_DIR}/waiver-candidates/",
+    f"{RETIRED_TICKETS_DIR}/logs/",
+    f"{RETIRED_TICKETS_DIR}/locks/",
     "job_logs/",
     ".runtime/",
     "runtime/",

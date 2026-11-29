@@ -11,6 +11,7 @@ from booley.config.feature_flags import feature_enabled, readable_features
 from booley.config.project_config import load_test_configuration_field
 from booley.core.boundary import require_dict
 from booley.core.config_paths import resolve_toml
+from booley.flows.sim.coverage_waiver_entries import WAIVER_ENTRIES_FLAG
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
 from .coverage_invocation import CoverageProjectContext
@@ -28,7 +29,7 @@ def coverage_project_context(root: Path) -> CoverageProjectContext:
         )
     require_dict(config.get("coverage", {}), field="coverage")
     waivers = parse_coverage_waiver_config(config)
-    if waivers is not None and feature_enabled("coverage-waivers-v2", readable_features(root)):
+    if waivers is not None and feature_enabled(WAIVER_ENTRIES_FLAG, readable_features(root)):
         waivers = replace(waivers, per_point_entries=True)
     return CoverageProjectContext(
         root,

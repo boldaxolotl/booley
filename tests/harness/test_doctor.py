@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import asyncio
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -19,7 +21,9 @@ import pytest
 
 from booley.audit import design_size, eda_environment, host_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
+from booley.config.agent import AgentSettings
 from booley.core.host_shell import quote_arg
+from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import core_projection, selftest_overlay, target_inspection
@@ -27,6 +31,7 @@ from booley.harness import developer_probe, doctor, doctor_deep, host_diagnostic
 from booley.harness.setup import readiness
 from booley.presentation import colors
 from booley.runtime import (
+    agent_config,
     auth_token,
     doctor_stamp,
     incontainer_setup,
@@ -3234,6 +3239,29 @@ class TestDeveloperProbe:
         monkeypatch.setattr(config_mod, "load_backend_config", lambda root: None)
         monkeypatch.setattr(config_mod, "get_backend_config", _Cfg)
         return lambda script: install_agent(monkeypatch, script)
+
+    def test_agent_call_reaches_the_live_backend_config_after_the_probe_fake_is_undone(
+        self, tmp_path, monkeypatch, probe_backend
+    ):
+        """#5931: a first import of the agent-call module under the fake must not keep it."""
+        spec = importlib.util.find_spec("booley.runtime.agent")
+        first_import = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(first_import)
+        monkeypatch.undo()
+        calls = []
+
+        class _Recorder:
+            async def call(self, params, **_callbacks):
+                calls.append(params)
+                return AgentResult(output="OK")
+
+        agent_config.set_backend_config(agent_config.BackendConfig(AgentSettings(), _Recorder()))
+        try:
+            params = AgentCallParams(prompt="p", model="m", cwd=str(tmp_path))
+            asyncio.run(first_import.call_agent(params))
+        finally:
+            agent_config.set_backend_config(None)
+        assert calls == [params]
 
     @pytest.mark.parametrize(
         ("row", "expected", "summary"),

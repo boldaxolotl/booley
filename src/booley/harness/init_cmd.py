@@ -132,7 +132,6 @@ from booley.harness.setup.docker_image import (
     _iter_fingerprint_files,
     _read_version,
     _step_docker_image,
-    _try_pull_image,
     source_fingerprint_mismatch,
 )
 from booley.harness.setup.git_hooks import (
@@ -1738,7 +1737,7 @@ def _print_configured_advisory(ctx: InitContext) -> None:
     if read_project_origin(booley_dir_for_init(ctx.project_root) / "booley.toml") == "scaffold":
         info("This scaffold Project is already configured; every enabled Flow is wired.")
         info("Optional guide: AGENTS.md. Verify with `booley doctor --deep` in a")
-        info("T3 Code thread's terminal.")
+        info("T3 Code thread's terminal on the main checkout.")
     else:
         info("This project is already configured — booley.toml is populated, AGENTS.md is")
         info(

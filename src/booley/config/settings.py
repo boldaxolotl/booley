@@ -93,12 +93,6 @@ def load_submodule_config(project_root: Path) -> SubmoduleConfig:
 
 # --- Host-owned [sandbox] config compatibility exports ---
 
-from .host_config import (
-    DEFAULT_IDLE_TIMEOUT_SECONDS as DEFAULT_INTERACTIVE_IDLE_TIMEOUT_S,  # noqa: F401 - compatibility re-export
-)
-from .host_config import (  # noqa: F401 - compatibility re-export
-    DEFAULT_MAX_SESSIONS as DEFAULT_INTERACTIVE_MAX_SESSIONS,
-)
-from .host_config import (
-    SandboxHostPolicy as InteractiveConfig,  # noqa: F401 - compatibility re-export
-)
+from .host_config import DEFAULT_IDLE_TIMEOUT_SECONDS as DEFAULT_INTERACTIVE_IDLE_TIMEOUT_S  # noqa: F401 - compatibility re-export
+from .host_config import DEFAULT_MAX_SESSIONS as DEFAULT_INTERACTIVE_MAX_SESSIONS  # noqa: F401 - compatibility re-export
+from .host_config import SandboxHostPolicy as InteractiveConfig  # noqa: F401 - compatibility re-export

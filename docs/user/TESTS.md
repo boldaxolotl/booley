@@ -199,6 +199,15 @@ A [Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches) cannot declare
 `booley doctor` prints one line per sim Target saying how its Test Runs are
 seeded and with which Default Seed, or that they are unseeded and why.
 
+<details markdown>
+<summary>With Verilator</summary>
+
+Doctor also notes a Target with an HDL testbench that is not set up to start
+its initial values and explicit `X` values at random or at all ones, and says
+what to add.
+
+</details>
+
 ## Per-Target environment (`env`)
 
 Some testbenches pick their configuration from an environment variable, such

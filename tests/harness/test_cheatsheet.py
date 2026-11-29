@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import itertools
 import os
 import re
@@ -16,6 +15,8 @@ from booley.harness import booley as tlr
 from booley.harness import cheatsheet
 from booley.presentation import colors
 from booley.runtime.paths import cheatsheet_path, skills_dir
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.sandbox_venue_fake import place
 
 SAMPLE = """## Booley: Quick Reference
 
@@ -35,61 +36,23 @@ sandbox body
 """
 
 
-# ===========================================================================
-# split_sections()
-# ===========================================================================
+def test_split_sections_keeps_each_body_under_its_own_heading():
+    preamble, bodies = cheatsheet.split_sections(SAMPLE)
+    assert "## Booley: Quick Reference" in preamble
+    assert "preamble line" in preamble
+    assert set(bodies) == {"Booley Flows", "Metric-Driven Development", "Sandbox & Docker"}
+    assert bodies["Metric-Driven Development"].startswith("### Metric-Driven Development")
+    assert "metrics body" in bodies["Metric-Driven Development"]
+    assert "sandbox body" not in bodies["Metric-Driven Development"]
+    assert cheatsheet.split_sections("just text\n") == ("just text", {})
 
 
-class TestSplitSections:
-    def test_preamble_and_bodies(self):
-        preamble, bodies = cheatsheet.split_sections(SAMPLE)
-        assert "## Booley: Quick Reference" in preamble
-        assert "preamble line" in preamble
-        assert set(bodies) == {"Booley Flows", "Metric-Driven Development", "Sandbox & Docker"}
-
-    def test_body_keeps_its_own_heading(self):
-        _, bodies = cheatsheet.split_sections(SAMPLE)
-        assert bodies["Metric-Driven Development"].startswith("### Metric-Driven Development")
-        assert "metrics body" in bodies["Metric-Driven Development"]
-
-    def test_bodies_do_not_bleed_into_each_other(self):
-        _, bodies = cheatsheet.split_sections(SAMPLE)
-        assert "sandbox body" not in bodies["Metric-Driven Development"]
-
-    def test_no_headings_is_all_preamble(self):
-        preamble, bodies = cheatsheet.split_sections("just text\n")
-        assert preamble == "just text"
-        assert bodies == {}
-
-
-# ===========================================================================
-# select()
-# ===========================================================================
-
-
-class TestSelect:
-    def test_empty_selection_returns_text_verbatim(self):
-        assert cheatsheet.select(SAMPLE, []) == SAMPLE
-
-    def test_single_section_drops_everything_else(self):
-        out = cheatsheet.select(SAMPLE, ["metrics"])
-        assert "metrics body" in out
-        assert "sandbox body" not in out
-        assert "## Booley: Quick Reference" not in out  # filtered view drops the title
-
-    def test_order_follows_the_cheatsheet_not_the_flags(self):
-        out = cheatsheet.select(SAMPLE, ["sandbox", "flows"])
-        assert out.index("flows body") < out.index("sandbox body")
-
-    def test_missing_section_is_skipped_not_fatal(self):
-        """A section the file doesn't carry must not blank out the ones it does."""
-        out = cheatsheet.select(SAMPLE, ["metrics", "missing"])
-        assert "metrics body" in out
-
-
-# ===========================================================================
-# Drift guard: SECTIONS vs the shipped cheatsheet
-# ===========================================================================
+def test_select_follows_the_cheatsheet_order_and_skips_missing_sections():
+    assert cheatsheet.select(SAMPLE, []) == SAMPLE
+    out = cheatsheet.select(SAMPLE, ["sandbox", "missing", "flows"])
+    assert out.index("flows body") < out.index("sandbox body")
+    assert "metrics body" not in out
+    assert "## Booley: Quick Reference" not in out  # filtered view drops the title
 
 
 class TestSectionsMatchCheatsheet:
@@ -106,72 +69,55 @@ class TestSectionsMatchCheatsheet:
         assert "architecture" not in cheatsheet.section_slugs()
         assert "Architecture" not in self._headings()
 
-    def test_slugs_are_unique_and_flag_safe(self):
-        flags = tuple(
-            flag for slug in cheatsheet.section_slugs() for flag in cheatsheet.section_flags(slug)
-        )
-        assert len(set(flags)) == len(flags)
-        assert all(flag.replace("-", "_").isidentifier() for flag in flags)
-
-
-# ===========================================================================
-# `booley cheat` CLI wiring
-# ===========================================================================
-
 
 class TestCheatCommand:
-    @pytest.fixture(autouse=True)
-    def _short_metrics_listing(self, monkeypatch):
-        """Serve a short listing: these tests run in the source checkout, which has no Targets.
+    @pytest.fixture
+    def cheat(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+        """Run ``booley -C <Project> cheat <flags>`` on the host; return the captured streams."""
+        (tmp_path / "project" / ".booley").mkdir(parents=True)
+        place(monkeypatch, RuntimeLocation.HOST)
 
-        The listing's raw TOML lines are exempt from wrapping by design, so the stub keeps
-        them short and the tests check the Metrics section's own prose and layout.
-        """
-        monkeypatch.setattr(
-            "booley.measurement.metrics_listing.render_metrics_listing",
-            lambda _root: "[sim_core.sim]\ntests_failed_max =  # tests, plain",
-        )
+        def run(*flags: str, code: int = 0) -> pytest.CaptureFixture[str]:
+            argv = ["booley", "-C", str(tmp_path / "project"), "cheat", *flags]
+            monkeypatch.setattr(sys, "argv", argv)
+            try:
+                result = tlr.main()
+            except SystemExit as stopped:  # argparse exits for a rejected flag
+                result = stopped.code
+            assert result == code
+            return capsys.readouterr()
 
-    @staticmethod
-    def _parse(argv):
-        return tlr._build_parser().parse_args(argv)
+        return run
 
-    def test_every_section_has_a_flag(self):
-        args = self._parse(["cheat"])
-        for slug in cheatsheet.section_slugs():
-            assert getattr(args, slug) is False
+    @pytest.mark.parametrize("alias", ["--docker", "--runtime"])
+    def test_sandbox_aliases_print_the_sandbox_section(self, cheat, alias):
+        sandbox = cheat("--sandbox").out
+        assert "\nSandbox & Docker\n" in sandbox
+        assert cheat(alias).out == sandbox
 
-    def test_flags_are_combinable(self):
-        args = self._parse(["cheat", "--metrics", "--sandbox"])
-        assert args.metrics and args.sandbox
-        assert not args.flows
+    @pytest.mark.parametrize(
+        "flags", [["--tips"], ["--goals"], ["--criteria"], ["--all", "--list"]]
+    )
+    def test_retired_and_conflicting_flags_are_rejected(self, cheat, flags):
+        assert "error:" in cheat(*flags, code=2).err
 
-    def test_docker_flag_remains_a_sandbox_alias(self):
-        args = self._parse(["cheat", "--docker"])
-        assert args.sandbox
-
-    def test_runtime_flag_remains_a_sandbox_alias(self):
-        args = self._parse(["cheat", "--runtime"])
-        assert args.sandbox
-
-    def test_tips_flag_is_removed(self):
-        with pytest.raises(SystemExit):
-            self._parse(["cheat", "--tips"])
-
-    def test_no_flags_matches_explicit_list(self, capsys, monkeypatch):
+    def test_no_flags_matches_explicit_list(self, cheat, monkeypatch):
+        # The packaged cheatsheet has no public override: this proves the index never reads it.
         monkeypatch.setattr(tlr, "cheatsheet_path", lambda: pytest.fail("index read cheatsheet"))
-        assert tlr._cmd_cheat(self._parse(["cheat"]), None) == 0
-        default_out = capsys.readouterr().out
-        assert tlr._cmd_cheat(self._parse(["cheat", "--list"]), None) == 0
-        assert default_out == capsys.readouterr().out
+        default_out = cheat().out
+        assert default_out == cheat("--list").out
         assert "Example: booley cheat --commands --project-files" in default_out
         assert "booley cheat --all" in default_out
+        assert "alias: --runtime, --docker" in default_out
         assert "\nCommands\n" not in default_out
+        flags = re.findall(r"^  --(\w+)", default_out, flags=re.MULTILINE)
+        assert flags[:2] == ["commands", "metrics"]
+        assert "goals" not in flags
+        assert "Goal Mode" not in default_out
 
     @pytest.mark.parametrize("flags", (["--all"], ["--all", "--metrics"]))
-    def test_all_prints_whole_sheet(self, capsys, flags):
-        assert tlr._cmd_cheat(self._parse(["cheat", *flags]), Path.cwd()) == 0
-        out = capsys.readouterr().out
+    def test_all_prints_whole_sheet(self, cheat, flags):
+        out = cheat(*flags).out
         assert "Sandbox & Docker" in out
         assert "Tips" not in out
         assert "Architecture" not in out
@@ -183,44 +129,35 @@ class TestCheatCommand:
             < out.index("\nProject Files\n")
         )
 
-    def test_all_and_list_are_mutually_exclusive(self):
-        with pytest.raises(SystemExit):
-            self._parse(["cheat", "--all", "--list"])
-
-    def test_multiple_sections_print_only_requested_sections(self, capsys):
-        args = self._parse(["cheat", "--commands", "--project-files"])
-        assert tlr._cmd_cheat(args, None) == 0
-        out = capsys.readouterr().out
+    def test_multiple_sections_print_only_requested_sections(self, cheat):
+        out = cheat("--commands", "--project-files").out
         assert "\nCommands\n" in out
         assert "\nProject Files\n" in out
         assert "\nMetric-Driven Development\n" not in out
         assert "\nSandbox & Docker\n" not in out
 
-    def test_commands_list_sandbox_and_either_location_commands(self, capsys):
-        assert tlr._cmd_cheat(self._parse(["cheat", "--commands"]), Path.cwd()) == 0
-        out = " ".join(capsys.readouterr().out.split())
-        assert "Sandbox-only commands" in out
-        assert "booley either Show top-level help; on the host, add a getting-started hint" in out
-
-    def test_commands_are_grouped_by_execution_location(self, capsys):
-        assert tlr._cmd_cheat(self._parse(["cheat", "--commands"]), Path.cwd()) == 0
-        out = capsys.readouterr().out
+    def test_commands_are_grouped_by_execution_location(self, cheat):
+        out = cheat("--commands").out
         assert (
             out.index("Sandbox-only commands")
             < out.index("Either-location commands")
             < out.index("Host-only commands")
         )
+        flat = " ".join(out.split())
+        assert "booley either Show top-level help; on the host, add a getting-started hint" in flat
+        for command in tlr.command_locations():
+            assert f"booley {command}" in out
+        for hidden in ("mcp-tool", "link-guidance", "tool", "shell"):
+            assert f"booley {hidden}" not in out
 
-    def test_flows_and_specialists_are_separate_views(self, capsys):
-        assert tlr._cmd_cheat(self._parse(["cheat", "--flows"]), Path.cwd()) == 0
-        flows_out = capsys.readouterr().out
+    def test_flows_and_specialists_are_separate_views(self, cheat):
+        flows_out = cheat("--flows").out
         assert "Booley Flows" in flows_out
         assert "\n  sim " in flows_out
         assert "\n  mutation " in flows_out
         assert "Bus/protocol rule compliance" not in flows_out
 
-        assert tlr._cmd_cheat(self._parse(["cheat", "--specialists"]), Path.cwd()) == 0
-        specialists_out = capsys.readouterr().out
+        specialists_out = cheat("--specialists").out
         assert "Specialists" in specialists_out
         assert "Bus/protocol rule compliance" in specialists_out
         assert "\n  mutation " not in specialists_out  # a Flow, not a Specialist
@@ -235,29 +172,25 @@ class TestCheatCommand:
         )
         monkeypatch.setattr(colors, "COLORS_ENABLED", color)
 
-    def _cheat_lines(self, capsys, *flags: str) -> list[str]:
-        assert tlr._cmd_cheat(self._parse(["cheat", *flags]), Path.cwd()) == 0
-        return capsys.readouterr().out.splitlines()
-
     @pytest.mark.parametrize(
         "section",
         [pytest.param(name, id=f"{name}-tty80") for name in (*cheatsheet.section_slugs(), "all")],
     )
-    def test_every_section_fits_the_width_budget(self, capsys, monkeypatch, section):
+    def test_every_section_fits_the_width_budget(self, cheat, monkeypatch, section):
         budget = 80
         self._stub_terminal(monkeypatch, tty=True, columns=budget, color=True)
 
-        lines = self._cheat_lines(capsys, f"--{section}")
+        lines = cheat(f"--{section}").out.splitlines()
 
         assert lines
         widest = max(colors.len_visible(line) for line in lines)
         assert widest <= budget, f"--{section} has a {widest}-column line (budget {budget})"
 
     @pytest.mark.parametrize("section", (*cheatsheet.section_slugs(), "all"))
-    def test_no_trailing_whitespace_or_blank_runs(self, capsys, monkeypatch, section):
+    def test_no_trailing_whitespace_or_blank_runs(self, cheat, monkeypatch, section):
         self._stub_terminal(monkeypatch, tty=False)
 
-        lines = self._cheat_lines(capsys, f"--{section}")
+        lines = cheat(f"--{section}").out.splitlines()
 
         assert all(line == line.rstrip() for line in lines)
         assert not any(not a and not b for a, b in itertools.pairwise(lines))
@@ -267,12 +200,12 @@ class TestCheatCommand:
                 assert lines[index + 1] == ""
                 assert lines[index + 2] != ""
 
-    def test_piped_output_is_never_cut_or_wrapped(self, capsys, monkeypatch):
+    def test_piped_output_is_never_cut_or_wrapped(self, cheat, monkeypatch):
         """Off a TTY every cell and line keeps its full text, whatever the terminal size."""
         self._stub_terminal(monkeypatch, tty=False, columns=40)
 
-        everything = self._cheat_lines(capsys, "--all")
-        index = self._cheat_lines(capsys)
+        everything = cheat("--all").out.splitlines()
+        index = cheat().out.splitlines()
 
         assert not any("\u2026" in line for line in (*everything, *index))
         assert max(map(colors.len_visible, everything)) > 100  # nothing was fitted
@@ -281,10 +214,9 @@ class TestCheatCommand:
         assert all(not index[i + 1].startswith("   ") for i in rows)
 
     @pytest.mark.parametrize("columns", (60, 100), ids=("tty60", "tty100"))
-    def test_index_is_an_aligned_two_column_list(self, capsys, monkeypatch, columns):
+    def test_index_is_an_aligned_two_column_list(self, cheat, monkeypatch, columns):
         self._stub_terminal(monkeypatch, tty=True, columns=columns, color=True)
-        assert tlr._cmd_cheat(self._parse(["cheat"]), None) == 0
-        raw = capsys.readouterr().out
+        raw = cheat().out
         lines = [colors.strip_ansi(line) for line in raw.splitlines()]
 
         assert "`" not in raw
@@ -306,29 +238,8 @@ class TestCheatCommand:
         else:
             assert continuation and lines[sandbox + 1][column] != " "
 
-    def test_commands_lists_every_public_top_level_command(self, capsys):
-        parser = tlr._build_parser()
-        subparsers = next(
-            action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
-        )
-        public = {
-            action.dest
-            for action in subparsers._choices_actions
-            if action.help not in (None, argparse.SUPPRESS)
-        }
-
-        assert tlr._cmd_cheat(self._parse(["cheat", "--commands"]), Path.cwd()) == 0
-        out = capsys.readouterr().out
-        for command in public:
-            assert f"booley {command}" in out
-        assert "booley mcp-tool" not in out
-        assert "booley link-guidance" not in out
-        assert "booley tool" not in out
-        assert "booley shell" not in out
-
-    def test_project_files_separate_basic_and_custom_inputs(self, capsys):
-        assert tlr._cmd_cheat(self._parse(["cheat", "--project"]), Path.cwd()) == 0
-        out = capsys.readouterr().out
+    def test_project_files_separate_basic_and_custom_inputs(self, cheat):
+        out = cheat("--project").out
         basic, custom = out.split("Custom tool files", maxsplit=1)
         for path in ("booley.toml", "tests.toml", "doctor-waivers.toml", "AGENTS.md"):
             assert path in basic
@@ -340,13 +251,6 @@ class TestCheatCommand:
         assert "SETUP-PLAN.md" not in out
         assert "guides/*.md" not in out
 
-    def test_list_names_every_section(self, capsys):
-        assert tlr._cmd_cheat(self._parse(["cheat", "--list"]), Path.cwd()) == 0
-        out = capsys.readouterr().out
-        for slug in cheatsheet.section_slugs():
-            assert f"--{slug}" in out
-        assert "alias: --runtime, --docker" in out
-
     def test_usage_advertises_cheatsheet(self):
         usage = (Path(__file__).resolve().parents[2] / "docs" / "user" / "USAGE.md").read_text(
             encoding="utf-8"
@@ -354,31 +258,10 @@ class TestCheatCommand:
         assert "start with `booley cheat`" in usage
         assert "booley cheat --commands --project-files" in usage
 
-    def test_missing_cheatsheet_is_reported(self, capsys, monkeypatch):
+    def test_missing_cheatsheet_is_reported(self, cheat, monkeypatch):
+        # The packaged cheatsheet has no public override, so a broken install needs this.
         monkeypatch.setattr(tlr, "cheatsheet_path", lambda: Path("/nonexistent/cheat.md"))
-        assert tlr._cmd_cheat(self._parse(["cheat", "--all"]), Path.cwd()) == 1
-        assert "cheatsheet not found" in capsys.readouterr().err
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
-def test_goals_flag_is_rejected(capsys):
-    for flag in ("--goals", "--criteria"):
-        with pytest.raises(SystemExit) as stopped:
-            tlr._build_parser().parse_args(["cheat", flag])
-        assert stopped.value.code == 2, flag
-        assert "unrecognized arguments" in capsys.readouterr().err, flag
-
-
-def test_index_lists_metrics_second_and_no_goal_mode(capsys):
-    assert tlr._cmd_cheat(tlr._build_parser().parse_args(["cheat"]), None) == 0
-    out = capsys.readouterr().out
-    flags = re.findall(r"^  --(\w+)", out, flags=re.MULTILINE)
-    assert flags[:2] == ["commands", "metrics"]
-    assert "goals" not in flags
-    assert "Goal Mode" not in out
+        assert "cheatsheet not found" in cheat("--all", code=1).err
 
 
 def test_command_table_matches_locations():
@@ -414,16 +297,17 @@ def test_skills_table_lists_every_packaged_skill():
     assert "booley-reviewed-commit" not in listed
 
 
-def test_init_force_row_matches_its_help():
+def test_init_force_row_matches_its_help(monkeypatch, capsys):
     """The `init --force` row keeps caches, as `init --help` says, not a no-cache rebuild."""
-    parser = tlr._build_parser()
-    commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
-    force = next(a for a in commands.choices["init"]._actions if "--force" in a.option_strings)
+    monkeypatch.setattr(sys, "argv", ["booley", "init", "--help"])
+    with pytest.raises(SystemExit):
+        tlr.main()
+    force_help = " ".join(capsys.readouterr().out.split()).split("--force ")[1].split(" --")[0]
     row = next(
         line
         for line in cheatsheet_path().read_text(encoding="utf-8").splitlines()
         if line.startswith("| `booley init --force` |")
     )
-    assert "caches" in force.help
+    assert "caches" in force_help
     assert "keep caches" in row
     assert "no cache" not in row

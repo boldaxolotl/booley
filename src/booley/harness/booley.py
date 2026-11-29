@@ -536,7 +536,7 @@ def _build_parser(features: frozenset[str] = frozenset()) -> argparse.ArgumentPa
         help="Show top-level help and exit",
     )
     add_worktree_subparser(sub)
-    _add_utility_subparsers(sub)
+    _add_utility_subparsers(sub, features)
     _add_dashboard_subparser(sub)
 
     for command in GATED_COMMANDS:
@@ -1052,7 +1052,7 @@ def _add_shell_subparser(sub) -> None:
     )
 
 
-def _add_utility_subparsers(sub) -> None:
+def _add_utility_subparsers(sub, features: frozenset[str]) -> None:
     """Add host utilities, setup commands, and direct Flow commands."""
     _add_cheat_subparser(sub)
 
@@ -1068,7 +1068,7 @@ def _add_utility_subparsers(sub) -> None:
     _add_commit_subparsers(sub)
     _add_targets_subparser(sub)
     resources_cli.add_subparser(sub)
-    coverage_cli.add_subparser(sub)
+    coverage_cli.add_subparser(sub, features)
 
     # Skill adapters stay registered; top-level help advertises human commands only.
     feedback_cli.add_subparser(sub)
@@ -1342,7 +1342,10 @@ def _session_up(args: argparse.Namespace, project_root: Path) -> int:
     _report_upgrade_before_session(project_root)
     startup_due_reason = health.due_reason(project_root)
     result = sr.ensure(
-        project_root, rebuild=getattr(args, "rebuild", False), ui=not getattr(args, "no_ui", False)
+        project_root,
+        rebuild=getattr(args, "rebuild", False),
+        ui=not getattr(args, "no_ui", False),
+        before_stop=_warn_standalone_jobs,
     )
     name = result.name
     if result.vscode:
@@ -1417,7 +1420,7 @@ def _session_refresh(args: argparse.Namespace, project_root: Path) -> int:
     configure_progress_output()
 
     verbose = getattr(args, "verbose", False)
-    result = refresh(project_root, verbose=verbose)
+    result = refresh(project_root, verbose=verbose, before_stop=_warn_standalone_jobs)
     _report_session_health(project_root, startup_due_reason=health.due_reason(project_root))
     print(result.message)
     return 0
@@ -2140,20 +2143,13 @@ _HOST_ONLY_COMMANDS = frozenset(
 )
 
 
-def _effective_command(args: argparse.Namespace) -> str | None:
-    """Return the command supplied by CLI normalization, if any."""
-    return str(args.command) if args.command else None
-
-
-def _enforce_runtime_location(command: str | None) -> None:
+def _enforce_runtime_location(command: str) -> None:
     """Refuse a command invoked on the wrong side of the container boundary.
 
     One chokepoint before runtime setup (ADR 0028): Project validation may
     reject explicit Project-bound commands first. The venue refusal names
     the fix and precedes runtime mutation.
     """
-    if command is None:
-        return
     error: str | None = None
     location = COMMAND_LOCATIONS.get(command)
     if location is CommandLocation.SESSION_RUNTIME:
@@ -2372,8 +2368,7 @@ def _host_session_selection(
 def _dispatch_main() -> int:
     """Parse CLI, handle early exits, and dispatch the selected command."""
     args = _parse_cli()
-    command = _effective_command(args)
-    assert command is not None, "CLI normalization always supplies a command"
+    command: str = args.command  # CLI normalization always supplies one
 
     if deleted_root := _deleted_session_down_root(command, args):
         # A deleted Project has no checkout to discover or guard; INDEPENDENT skips

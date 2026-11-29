@@ -12,7 +12,7 @@ import logging
 import os
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from booley.core.boundary import as_float
 
@@ -131,6 +131,16 @@ def detect_host_timezone() -> str:
     current = datetime.now().astimezone()
     key = getattr(current.tzinfo, "key", "")
     return key or _offset_name(current)
+
+
+def is_iana_zone(value: str) -> bool:
+    """True when *value* names a zone of the IANA database, such as ``Asia/Tbilisi``.
+
+    A fixed ``+HH:MM`` offset is not one; POSIX ``TZ`` would read ``+04:00``
+    as four hours west of UTC. Neither is a loadable non-zone file such as
+    ``posixrules``, which ``ZoneInfo`` accepts.
+    """
+    return value in available_timezones()
 
 
 def format_human_date(value: date | datetime) -> str:

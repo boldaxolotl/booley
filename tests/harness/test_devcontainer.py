@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import zoneinfo
 
 import pytest
 
+from booley.core import sandbox_layout
 from booley.runtime import devcontainer as dc
 from booley.runtime.incontainer_git_identity import GitIdentity, git_identity_environment
 from tests.devcontainer_spec_support import build_spec
@@ -29,9 +31,9 @@ class TestBuildSpec:
     def test_core_runtime_fields(self):
         spec = build_spec(dc.APP_NONE)
         assert spec["image"] == "booley-sandbox"
-        assert spec["workspaceFolder"] == dc.WORK_DIR
+        assert spec["workspaceFolder"] == sandbox_layout.WORK_DIR
         assert spec["workspaceMount"] == (
-            f"source=${{localWorkspaceFolder}},target={dc.WORK_DIR},type=bind"
+            f"source=${{localWorkspaceFolder}},target={sandbox_layout.WORK_DIR},type=bind"
         )
         assert spec["remoteUser"] == "agent"
         # ADR 0028 Decision 11: container survives window close; the idle
@@ -120,6 +122,29 @@ class TestBuildSpec:
         assert spec["remoteEnv"]["BOOLEY_LOCAL_TIMEZONE"] == "Asia/Tbilisi"
 
     @pytest.mark.parametrize(
+        ("local_timezone", "tz"),
+        [
+            pytest.param(
+                "Asia/Tbilisi",
+                "Asia/Tbilisi",
+                id="iana",
+                marks=pytest.mark.skipif(
+                    "Asia/Tbilisi" not in zoneinfo.available_timezones(),
+                    reason="needs the IANA zone database (Windows has none without tzdata)",
+                ),
+            ),
+            pytest.param("+04:00", None, id="offset"),
+            pytest.param("posixrules", None, id="loadable-non-zone"),
+            pytest.param("", None, id="empty"),
+        ],
+    )
+    def test_sandbox_tz_is_set_only_for_an_iana_local_timezone(self, local_timezone, tz):
+        spec = build_spec(dc.APP_NONE, local_timezone=local_timezone)
+
+        assert spec["containerEnv"].get("TZ") == tz
+        assert "TZ" not in spec["remoteEnv"]
+
+    @pytest.mark.parametrize(
         "skills", [[], [("deslop", "/host/skills/deslop"), ("grill-me", "/host/x/grill-me")]]
     )
     def test_host_skills_render_readonly_sidecar_binds(self, skills):
@@ -136,16 +161,22 @@ class TestBuildSpec:
         [
             (
                 ["secret/oracle", "notes.md"],
-                [f"{dc.WORK_DIR}/secret/oracle", f"{dc.WORK_DIR}/notes.md"],
+                [
+                    f"{sandbox_layout.WORK_DIR}/secret/oracle",
+                    f"{sandbox_layout.WORK_DIR}/notes.md",
+                ],
             ),
             # .booley is visible TWICE (via /work and /booley), so a subtree under it
             # must be masked in both views or the bytes stay readable through the other.
             (
                 [".booley/oracle"],
-                [f"{dc.WORK_DIR}/.booley/oracle", f"{dc.BOOLEY_DIR_TARGET}/oracle"],
+                [f"{sandbox_layout.WORK_DIR}/.booley/oracle", f"{dc.BOOLEY_DIR_TARGET}/oracle"],
             ),
             # docker treats "target=/work/x/" and "target=/work/x" as different strings.
-            (["a/./b/", "c//d"], [f"{dc.WORK_DIR}/a/b", f"{dc.WORK_DIR}/c/d"]),
+            (
+                ["a/./b/", "c//d"],
+                [f"{sandbox_layout.WORK_DIR}/a/b", f"{sandbox_layout.WORK_DIR}/c/d"],
+            ),
         ],
     )
     def test_mask_paths_render_readonly_empty_binds(self, mask_paths, targets):

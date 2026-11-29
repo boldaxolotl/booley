@@ -1327,16 +1327,30 @@ class TestUp:
         if running:
             assert not any(call[1] == "run" for call in calls)
 
+    @pytest.mark.parametrize("running", [True, False], ids=["running", "stopped-container"])
     def test_rebuild_parks_old_container_until_replacement_succeeds(
-        self, workspace: Path, up_docker: SandboxDocker
+        self, workspace: Path, attached: SimpleNamespace, running: bool
     ) -> None:
+        up_docker = attached.docker
         name = sr.session_container_name(workspace)
         backup = f"{name}-pre-refresh"
-        up_docker.containers[name] = _sandbox_state(workspace, running=False)
+        up_docker.containers[name] = _sandbox_state(workspace, running=running)
 
-        sr.up(workspace, rebuild=True)
+        sr.ensure(
+            workspace,
+            rebuild=True,
+            ui=False,
+            before_stop=lambda sandbox: up_docker.calls.append(["warn", sandbox.name]),
+        )
 
         verbs = [call for call in _mutations(up_docker) if call[1] != "exec"]
+        warned = [call for call in up_docker.calls if call[0] == "warn"]
+        assert warned == ([["warn", name]] if running else [])
+        if running:
+            assert verbs.pop(0) == ["docker", "stop", name]
+            assert up_docker.calls.index(["warn", name]) < up_docker.calls.index(
+                ["docker", "stop", name]
+            )
         assert verbs[0] == ["docker", "rename", name, backup]
         assert verbs[1][:2] == ["docker", "run"]
         assert verbs[2:] == [["docker", "rm", "-f", backup]]
@@ -4855,7 +4869,7 @@ def test_require_only_canonical_sandbox(workspace, monkeypatch):
             with pytest.raises(sr.SessionError, match="not this Project's canonical"):
                 sr.require_only_canonical_sandbox(workspace)
         else:
-            assert sr.require_only_canonical_sandbox(workspace) is None, label
+            assert sr.require_only_canonical_sandbox(workspace) is selected, label
 
 
 def _prepare_refresh_start(wired, monkeypatch, *, licensed: bool):
@@ -5013,3 +5027,59 @@ def test_run_keeps_its_result_contract():
             [sys.executable, "-c", "import os; print(os.environ['BOOLEY_TEST_3858'])"], env
         )
         assert sr._run(argv, timeout=timeout).stdout.strip() == "seen", timeout
+
+
+@pytest.mark.parametrize("key", ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
+@pytest.mark.parametrize("running", [True, False], ids=["running", "stopped"])
+def test_sandbox_holding_an_api_key_is_entered_from_a_shell_without_it(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, key, running
+) -> None:
+    spec = json.loads(dc.devcontainer_path(workspace).read_text(encoding="utf-8"))
+    spec["remoteEnv"][key] = "${localEnv:" + key + "}"
+    _write_spec(workspace, spec)
+    state = _sandbox_state(workspace, running=running)
+    env = state["Config"]["Env"]
+    env[env.index(f"{key}=${{localEnv:{key}}}")] = f"{key}=SYNTHETIC_HELD"
+    attached.docker.containers[sr.session_container_name(workspace)] = state
+    monkeypatch.delenv(key, raising=False)
+
+    assert sr.enter(workspace, ["hostname"], tty=False) == 0
+    assert sr.validate(workspace) == "current-spec"
+    monkeypatch.setenv(key, "SYNTHETIC_HELD")
+    assert sr.enter(workspace, ["hostname"], tty=False) == 0
+    monkeypatch.setenv(key, "SYNTHETIC_OTHER")
+    with pytest.raises(sr.SessionError, match="does not match the current host issuance"):
+        sr.enter(workspace, ["hostname"], tty=False)
+
+
+@pytest.mark.parametrize(
+    ("policy", "forwarded", "warns"),
+    [("api_key", False, True), ("api_key", True, False), ("subscription", False, False)],
+)
+def test_session_up_warns_when_an_exported_api_key_is_not_forwarded(
+    workspace, project_sandbox_resolution, monkeypatch, caplog, policy, forwarded, warns
+):
+    remote = project_sandbox_resolution.spec["remoteEnv"]
+    remote[dc.AGENT_CLIS_ENV] = f"claude={policy}"
+    if forwarded:
+        remote["ANTHROPIC_API_KEY"] = "${localEnv:ANTHROPIC_API_KEY}"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
+    with caplog.at_level("WARNING", logger=sr.logger.name):
+        assert sr.ensure(workspace, ui=False).vscode
+    warned = [r.getMessage() for r in caplog.records if "ANTHROPIC_API_KEY" in r.getMessage()]
+    assert [("`booley init`" in message) for message in warned] == [True] * warns
+
+
+def test_stopped_gateway_sandbox_without_exports_is_refused_by_name(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = json.loads(dc.devcontainer_path(workspace).read_text(encoding="utf-8"))
+    spec["remoteEnv"].update({"BOOLEY_AGENT_CLIS": _GATEWAY_RECORD, **_GATEWAY_REFS})
+    _write_spec(workspace, spec)
+    name = sr.session_container_name(workspace)
+    attached.docker.containers[name] = _sandbox_state(workspace, running=False)
+    _export_gateway(monkeypatch, BOOLEY_GATEWAY_URL=None)
+
+    with pytest.raises(sr.SessionError, match="BOOLEY_GATEWAY_URL is not set"):
+        sr.ensure(workspace, ui=False)
+    assert not any(call[1] == "start" for call in attached.docker.calls)

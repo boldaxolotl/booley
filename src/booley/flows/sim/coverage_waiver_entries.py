@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
+import json
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from booley.config.coverage_waiver_inputs import is_sha256
-from booley.core.boundary import BoundaryError, as_str, require_dict, require_int, require_list
+from booley.core.boundary import (
+    BoundaryError,
+    as_str,
+    require_dict,
+    require_int,
+    require_list,
+    require_str,
+)
 from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.coverage_record import CoverageFinding, decode_coverage_point_id
+from booley.flows.sim.coverage_record import (
+    CoverageFinding,
+    CoveragePoint,
+    decode_coverage_point_id,
+)
 
+#: The Feature Flag of the per-point waiver entry format and its digest listings.
+WAIVER_ENTRIES_FLAG = "coverage-waivers-v2"
 ENTRY_SCHEMA = "booley.coverage-waivers/v2"
 _RECORD_SCHEMA = "booley.coverage-waivers/v1"
 UNCONVERTED_CODE = "COV_WAIVER_FORMAT_UNCONVERTED"
@@ -47,6 +61,36 @@ def source_lines_sha256(source: bytes, start_line: int, end_line: int) -> str | 
         return None
     selected = lines[start_line - 1 : end_line]
     return content_digest(b"\n".join(line.removesuffix(b"\r") for line in selected))
+
+
+def point_id_lines(point_id: object) -> tuple[str, int, int] | None:
+    """The source, first line, and last line a cp1 point id names, or None when malformed."""
+    identity = decode_coverage_point_id(point_id)
+    if identity is None:
+        return None
+    location = require_dict(identity.get("location"), field="location")
+    start = require_dict(location.get("start"), field="start")
+    end = require_dict(location.get("end"), field="end")
+    return (
+        require_str(location, "source"),
+        require_int(start.get("line"), field="line"),
+        require_int(end.get("line"), field="line"),
+    )
+
+
+def toml_string(value: str) -> str:
+    """Render *value* as a TOML basic string."""
+    # A JSON string is a TOML basic string.
+    return json.dumps(value, ensure_ascii=False)
+
+
+def point_source_lines_sha256(point: CoveragePoint, source: bytes) -> str | None:
+    """Digest the lines of *point* in the bytes of its source, as a waiver entry names them."""
+    start, end = point.identity.location["start"], point.identity.location["end"]
+    assert isinstance(start, Mapping) and isinstance(end, Mapping)
+    first, last = start["line"], end["line"]
+    assert isinstance(first, int) and isinstance(last, int)
+    return source_lines_sha256(source, first, last)
 
 
 def _error(waiver_file: str, code: str, pointer: str, message: str) -> CoverageFinding:
@@ -119,11 +163,9 @@ def _entry_findings(
 
 
 def _entry(record: Mapping[str, object], waiver_file: str, fingerprint: str) -> WaiverEntry:
-    identity = decode_coverage_point_id(record["point_id"])
-    assert identity is not None
-    location = require_dict(identity.get("location"), field="location")
-    start = require_dict(location.get("start"), field="start")
-    end = require_dict(location.get("end"), field="end")
+    lines = point_id_lines(record["point_id"])
+    assert lines is not None
+    _source, first, last = lines
     return WaiverEntry(
         point_id=str(record["point_id"]),
         target=as_str(record.get("target")),
@@ -133,8 +175,8 @@ def _entry(record: Mapping[str, object], waiver_file: str, fingerprint: str) -> 
         waiver_file=waiver_file,
         waiver_fingerprint=fingerprint,
         source=waiver_file.removesuffix(".toml"),
-        start_line=require_int(start.get("line"), field="line"),
-        end_line=require_int(end.get("line"), field="line"),
+        start_line=first,
+        end_line=last,
     )
 
 

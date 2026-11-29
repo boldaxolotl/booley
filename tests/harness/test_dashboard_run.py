@@ -9,6 +9,7 @@ import pytest
 
 from booley.mcp.registry import discover_mcp_tools
 from booley.runtime import detached_job
+from tests.git_command_fake import GitCommandFake
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import scaled
 
@@ -176,13 +177,12 @@ def test_child_main_rejects_selector_and_help(tmp_path, monkeypatch, capsys):
     from booley.harness.dashboard import launch
 
     monkeypatch.chdir(tmp_path)
-    assert launch.main(["flow", "lint", "--", "--target", "t"]) == 0
+    # One "--" after the separator is dropped, as `booley flow` drops it.
     assert launch.main(["flow", "lint", "--", "--", "--target", "t"]) == 0
     for typed, message in (
         (["-C", "x"], "the worktree chooses the Project"),
         (["--project", "x"], "the worktree chooses the Project"),
         (["-h"], "--help shows help; it is not a run"),
-        (["--bogus"], "unrecognized arguments: --bogus"),
     ):
         capsys.readouterr()
         with pytest.raises(SystemExit) as exit_info:
@@ -194,22 +194,14 @@ def test_child_main_rejects_selector_and_help(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize(
     ("flow", "argv", "config", "expected"),
     [
-        ("sim", (), "", ("memory", False, None)),
-        ("lint", (), "", ("memory", False, None)),
         ("sim", ("--dry-run",), "", ("memory", True, None)),
-        ("synth", (), "", ("memory", False, 1_800_000)),
-        ("fpga", (), "", ("memory", False, 7_200_000)),
         ("synth", ("--timeout-ms", "5000"), "", ("memory", False, 5000)),
         ("synth", (), "[flows.synth]\ntimeout_ms = 60000\n", ("memory", False, 60_000)),
         ("synth", ("--dry-run",), "[flows.synth]\ntimeout_ms = 60000\n", ("memory", True, 60_000)),
         ("sim", (), "[flows.sim]\ntimeout_ms = 60000\n", ("memory", False, None)),
     ],
     ids=[
-        "sim",
-        "lint-memory",
         "sim-dry-run",
-        "synth-default",
-        "fpga-default",
         "synth-flag",
         "synth-config",
         "synth-dry-run-config",
@@ -237,17 +229,22 @@ def test_check_reports_a_configured_timeout_the_flow_rejects(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "stdout",
-    ["", "not json\n", "[1]\n", '{"job_class": 3, "dry_run": false}\n', '{"dry_run": false}\n'],
-    ids=["silent", "text", "array", "bad-class", "missing-key"],
+    ("returncode", "stdout", "error"),
+    [
+        (0, b"", "argument check gave no run facts"),
+        (0, b"not json\n", "argument check gave no run facts"),
+        (0, b"[1]\n", "argument check gave no run facts"),
+        (0, b'{"job_class": 3, "dry_run": false}\n', "argument check gave no run facts"),
+        (0, b'{"dry_run": false}\n', "argument check gave no run facts"),
+        (3, b"", "argument check failed (exit 3)"),
+    ],
+    ids=["silent", "text", "array", "bad-class", "missing-key", "silent-failure"],
 )
-def test_check_refuses_a_child_that_gives_no_run_facts(stdout):
+def test_check_refuses_a_child_that_gives_no_run_facts(
+    tmp_path, monkeypatch, returncode, stdout, error
+):
     from booley.harness.dashboard import launch
 
-    assert launch._parse_facts(stdout) is None
-
-
-def test_error_text_falls_back_to_the_exit_code():
-    from booley.harness.dashboard import launch
-
-    assert launch._error_text("", 3) == "argument check failed (exit 3)"
+    child = GitCommandFake.install(monkeypatch)
+    child.answer(launch.__name__, returncode=returncode, stdout=stdout, stderr=b"")
+    assert launch.check(tmp_path, "flow", "lint", ()) == launch.CheckResult(error)

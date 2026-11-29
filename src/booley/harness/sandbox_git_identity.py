@@ -1,20 +1,21 @@
 """Inspect whether Git inside a Sandbox commits with the ``[agent.git]`` identity.
 
 The Sandbox supplies the identity as command-scope Git
-settings (``GIT_CONFIG_COUNT`` and friends). A hand-written devcontainer spec,
-such as one for GitHub Codespaces, can omit them, leaving Git to fall back to a
-copied host gitconfig or no identity at all. Rather than re-deriving Git's
-precedence, these checks ask Git (``git config --show-scope``) what it would
-use from the running process's environment.
+settings (``GIT_CONFIG_COUNT`` and friends). A hand-written Sandbox spec can omit
+them, leaving Git to fall back to a copied host gitconfig or no identity at all.
+Rather than re-deriving Git's precedence, these checks ask Git
+(``git config --show-scope``) what it would use from the running process's
+environment.
 
-The module also audits system and global credential helpers, which an editor
-attach installs to forward host Git credentials into the Sandbox.
+The module also audits system and global credential helpers, which the Sandbox
+Image does not set and which any process in the Sandbox could use.
 
 The functions return data and print nothing; Doctor owns the presentation.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from dataclasses import dataclass
@@ -26,7 +27,7 @@ from booley.runtime.incontainer_git_identity import (
     GitIdentityError,
     load_git_identity,
 )
-from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+from booley.runtime.sandbox_apply import APPLY_DOC_URL, OWN_IMAGE_STEPS, Attachment, apply_steps
 
 OVERRIDE_CHECK = "sandbox.git-identity-override"
 GITCONFIG_CHECK = "sandbox.gitconfig-identity"
@@ -36,23 +37,17 @@ _GIT_TIMEOUT_S = 10
 _COMMAND_SCOPE = "command"
 _FILE_SCOPES = ("system", "global")
 _OVERRIDE_FIX = (
-    "in a Booley-issued Sandbox, recreate the Sandbox so it picks up the "
-    f"current [agent.git] ({UNKNOWN_SANDBOX_STEPS}); in a hand-written devcontainer spec (for example GitHub "
-    "Codespaces), set GIT_CONFIG_COUNT=2, GIT_CONFIG_KEY_0=user.name, "
-    "GIT_CONFIG_VALUE_0=<name>, GIT_CONFIG_KEY_1=user.email, GIT_CONFIG_VALUE_1=<email> "
-    "in both containerEnv and remoteEnv, then rebuild"
+    "in a Booley-issued Sandbox, recreate the Sandbox so it picks up the current "
+    f"[agent.git] ({apply_steps(Attachment.HEADLESS, managed=True)}; "
+    f"{OWN_IMAGE_STEPS}); in a hand-written Sandbox spec, "
+    "set GIT_CONFIG_COUNT=2, GIT_CONFIG_KEY_0=user.name, GIT_CONFIG_VALUE_0=<name>, "
+    "GIT_CONFIG_KEY_1=user.email, GIT_CONFIG_VALUE_1=<email> in both containerEnv "
+    "and remoteEnv, then rebuild"
 )
 _GITCONFIG_FIX = (
     "while the override is complete this identity is only a fallback: waive "
     f"{GITCONFIG_CHECK} in doctor-waivers.toml, or remove the user.name/user.email "
     "entries from the gitconfig named above"
-)
-_CREDENTIAL_HELPER_FIX = (
-    "remove this credential helper line from the gitconfig named above; to stop "
-    'VS Code adding it again, set dev.containers.gitCredentialHelperConfigLocation to "none" '
-    "and dev.containers.copyGitConfig to false in your host VS Code settings; or, to accept "
-    f"this helper, waive {CREDENTIAL_HELPER_CHECK} with this warning's subject in "
-    "doctor-waivers.toml"
 )
 _USERINFO_RE = re.compile(r"(://)[^/\s]*@")
 _QUOTED_SECRET_RE = re.compile(r"""(['"])(password|username)=[^'"]*\1""")
@@ -240,17 +235,27 @@ def inspect_credential_helpers(checkout: Path) -> list[IdentityCheck]:
 def _credential_helper_check(entry: _ConfigEntry, position: int) -> IdentityCheck:
     """Warn about one helper; *position* keeps helpers that redact identically apart."""
     key, value = _redacted(entry.key), _redacted(entry.value)
+    subject = f"{key}={value}"
     message = (
         f"system or global gitconfig sets Git credential helper {key}='{value}' "
         f"({entry.origin}); any process in this Sandbox, including the agent, can ask it "
-        "for credentials. An editor attach (VS Code Dev Containers, Codespaces) likely "
-        "installed it; the Sandbox Image sets none"
+        "for credentials; the Sandbox Image sets none"
     )
     return IdentityCheck(
-        warning=warning(
-            CREDENTIAL_HELPER_CHECK, message, subject=f"{key}={value}", dedupe=str(position)
-        ),
-        fix=_CREDENTIAL_HELPER_FIX,
+        warning=warning(CREDENTIAL_HELPER_CHECK, message, subject=subject, dedupe=str(position)),
+        fix=_credential_helper_fix(subject),
+    )
+
+
+def _credential_helper_fix(subject: str) -> str:
+    """Removal steps, then a waiver entry whose TOML ``subject`` matches *subject*."""
+    return (
+        "remove this credential helper line from the gitconfig named above (if your "
+        f"image sets it, remove it there and follow the steps in {APPLY_DOC_URL}); "
+        "or, to accept this helper, add a [[waiver]] to doctor-waivers.toml "
+        f'(version = 1) with check = "{CREDENTIAL_HELPER_CHECK}", subject = '
+        f'{json.dumps(subject, ensure_ascii=False)}, reason = "<why>", and '
+        "permanent = true or expires = <YYYY-MM-DD>"
     )
 
 

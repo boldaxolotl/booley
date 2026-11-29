@@ -585,7 +585,7 @@ If a command must write into the build tree, set
 `pre_sim_build_access = "legacy-per-test"`. Each test then gets its own build,
 exposed as `BOOLEY_BUILD_ROOT`, which is slower.
 
-For a setup step that runs once per worktree rather than before every test, use
+For a setup step that runs per checkout rather than before every test, use
 the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyhooks) instead.
 
 ## Sim working directory (`[flows.sim].run_cwd`)

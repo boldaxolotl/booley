@@ -34,11 +34,15 @@ the findings format and cleanup bookkeeping.
 ## Areas
 
 ### 1. baseline — Quick start and baseline (~50 min)
-Intent: a new user gets the unchanged demo working from its README alone.
+Intent: a new user gets the unchanged demo working from its README and what
+`booley init` prints.
 Try:
-- Follow the demo README's Quick start: clone both pins, `booley init`, the
-  printed setup steps (`post-setup.sh` before the first Doctor run) and
-  `booley doctor --deep`. Repeat `booley init`: nothing drifts.
+- Follow the demo README's Quick start to clone both pins and run
+  `booley init`, then the steps `init` prints, from `booley session up` on.
+  Skip the README's manual `post-setup.sh` run. Before `booley doctor --deep`,
+  check that the hook's outputs, `firmware/firmware.hex` and
+  `dhrystone/dhry.hex`, exist in the main checkout. Repeat `booley init`:
+  nothing drifts.
 - `booley targets`, then every shipped Verilator sim, Verilator lint and
   physical synthesis (sv2v, Yosys, OpenROAD). Each passes with a fresh report,
   and both repos stay clean.
@@ -145,8 +149,10 @@ Grants, installations, images and Sessions untouched. Record the final pin state
 - The first `booley init` on the unchanged demo prints "the booley-setup skill does not apply".
   That's expected: the demo ships configured. Once you commit to `.booley`, a repeat run reports
   the Project as already configured instead.
-- `post-setup.sh` builds `firmware/firmware.hex`, which the sim Target needs. Run it before the
-  first Doctor run.
+- `booley session up` runs `post-setup.sh` in the main checkout, which builds
+  `firmware/firmware.hex` and `dhrystone/dhry.hex` for the sim Targets. Don't
+  run it by hand, though the demo README says to: an output missing after
+  `session up` is a finding.
 - The demo's Verilator Targets use a custom C++ `main` without `custom_main_hooks`, so they write
   no coverage data. Disable `[specialists.coverage_analyst]` rather than report that.
 - The demo ships `doctor-waivers.toml`. Waived Doctor rows are expected; some apply only in

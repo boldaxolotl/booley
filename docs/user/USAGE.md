@@ -84,7 +84,8 @@ Don't continue until `booley doctor` shows no failures or warnings.
   or `booley cheat --commands --project-files`. Use `booley cheat --all` for the
   whole cheatsheet; `booley cheat --list` also shows the section list.
 - `booley doctor --deep` goes further and runs short real simulations, lints,
-  and syntheses. Run it in a container terminal.
+  and syntheses. Run it in a container terminal on the main checkout
+  (your Project folder).
 - Booley also runs plain Doctor by itself: when the container starts, about once
   a week, and after configuration changes. It never blocks work; new problems
   show up in the next Flow result. When it says a deep check is **due** (after a

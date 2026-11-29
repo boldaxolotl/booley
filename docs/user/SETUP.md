@@ -176,6 +176,13 @@ Where each credential comes from:
   A Codex call stops and must be invoked again after the limit resets.
 - **API key:** you pay per token.
 
+With `auth = "api_key"`, export `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` before
+you run `booley init`, which reads the key from your shell. So does a command
+that creates or rebuilds the Sandbox (`booley session up`,
+`booley session enter` or `booley session refresh`). Once the Sandbox holds the
+key, later commands that reuse the Sandbox don't need it exported. A Codex key
+saved with `booley auth` needs no export.
+
 **For long runs, run `booley auth`.** The normal login renews itself
 periodically, and a renewal can sign out every running Developer Agent or
 Specialist in the middle of a run.
@@ -457,7 +464,7 @@ repository.
 | `AGENTS.md` | Project guidance for Developer Agents | [Step 3](#porting-an-existing-project-plan-then-execute) |
 | `doctor-waivers.toml` | Doctor warnings you accept, each with a reason | [DOCTOR.md](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
 | `docker/Dockerfile`, `docker/requirements.txt` | The Project's Sandbox Image. `booley init` generates them; edit them to add tools | [SANDBOX.md](SANDBOX.md#custom-sandbox-image) |
-| `hooks/` | Scripts that prepare a new worktree | [CONFIG.md](CONFIG.md#worktree-setup-hooks-booleyhooks) |
+| `hooks/` | Scripts that prepare the main checkout at Sandbox start and each new worktree | [CONFIG.md](CONFIG.md#worktree-setup-hooks-booleyhooks) |
 | `mcp_tools/` | The Project's own tools for the Developer Agent | [CONFIG.md](CONFIG.md#custom-mcp-tools) |
 | `~/.config/booley/config.toml` | Host settings shared by every Project on this machine | [SANDBOX.md](SANDBOX.md#host-configuration-configtoml) |
 

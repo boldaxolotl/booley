@@ -31,12 +31,7 @@ from tests.conftest import FeatureFlagHelper
 from tests.mcp_tools.reviewer_support import ScriptedAgent
 from tests.mcp_tools.test_mcp_dispatch import _FakeLifetime, _run_id_from
 from tests.mcp_tools.test_measure_tool import mcp_job_environment
-from tests.mcp_tools.test_owned_job_poll import (  # noqa: F401  (the autouse fixture)
-    _all_text,
-    _caller,
-    _env,
-    _poll,
-)
+from tests.mcp_tools.test_owned_job_poll import _all_text, _caller, _env, _poll  # noqa: F401  (the autouse fixture)
 from tests.review.test_review_command import (
     A_V2,
     _environment,  # noqa: F401  (the autouse fixture)
