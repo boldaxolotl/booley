@@ -27,17 +27,17 @@ A Target-bound coverage evaluation policy combining native metric thresholds
 with an exact test suite.
 _Avoid_: Analyst score, inferred coverage goal
 
-**Approved Waiver Set**:
-The immutable project-wide set of human-approved Target-and-Coverage-Point exclusions.
-_Avoid_: cached LLM waivers
+**Waiver Set**:
+The project-wide set of coverage waivers a Target's evaluation applies, approved
+by merging the change that adds them.
+_Avoid_: Approved Waiver Set, cached LLM waivers
 
 **Waiver Candidate**:
-A proposed exclusion the Coverage Analyst screens and reports for one Coverage
-Record; it becomes part of the Approved Waiver Set only when a human approves
-it.
+A point the Coverage Analyst suggests waiving, with its reason and evidence, as
+advice that nothing records.
 _Avoid_: approved waiver, automatic exclusion, pending waiver
 
 **Coverage Analyst**:
-A Specialist that explains one Coverage Record and may propose Waiver
-Candidates; its model only reads evidence.
+A Specialist that explains one Coverage Record and may suggest Waiver Candidates
+as advice; its model only reads evidence.
 _Avoid_: coverage scorer, waveform coverage engine

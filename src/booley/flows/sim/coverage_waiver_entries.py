@@ -9,8 +9,14 @@ from dataclasses import dataclass
 from booley.config.coverage_waiver_inputs import is_sha256
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_int, require_list
 from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.coverage_record import CoverageFinding, decode_coverage_point_id
+from booley.flows.sim.coverage_record import (
+    CoverageFinding,
+    CoveragePoint,
+    decode_coverage_point_id,
+)
 
+#: The Feature Flag of the per-point waiver entry format and its digest listings.
+WAIVER_ENTRIES_FLAG = "coverage-waivers-v2"
 ENTRY_SCHEMA = "booley.coverage-waivers/v2"
 _RECORD_SCHEMA = "booley.coverage-waivers/v1"
 UNCONVERTED_CODE = "COV_WAIVER_FORMAT_UNCONVERTED"
@@ -47,6 +53,15 @@ def source_lines_sha256(source: bytes, start_line: int, end_line: int) -> str | 
         return None
     selected = lines[start_line - 1 : end_line]
     return content_digest(b"\n".join(line.removesuffix(b"\r") for line in selected))
+
+
+def point_source_lines_sha256(point: CoveragePoint, source: bytes) -> str | None:
+    """Digest the lines of *point* in the bytes of its source, as a waiver entry names them."""
+    start, end = point.identity.location["start"], point.identity.location["end"]
+    assert isinstance(start, Mapping) and isinstance(end, Mapping)
+    first, last = start["line"], end["line"]
+    assert isinstance(first, int) and isinstance(last, int)
+    return source_lines_sha256(source, first, last)
 
 
 def _error(waiver_file: str, code: str, pointer: str, message: str) -> CoverageFinding:
