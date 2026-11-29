@@ -1,12 +1,13 @@
 """In-Sandbox Doctor warns when Git would not commit as ``[agent.git]`` (#2122).
 
 Real ``git`` runs with ``GIT_CONFIG_SYSTEM`` / ``GIT_CONFIG_GLOBAL`` pointed at temp files
-(a GitHub Codespaces gitconfig layering), and the Sandbox's ``GIT_CONFIG_COUNT`` override is
-set (or not) in the environment.
+(standing in for a Sandbox's system and global gitconfig), and the Sandbox's
+``GIT_CONFIG_COUNT`` override is set (or not) in the environment.
 """
 
 from __future__ import annotations
 
+import re
 import shutil
 from pathlib import Path
 
@@ -15,7 +16,6 @@ import pytest
 from booley.audit.diagnostic_results import Severity
 from booley.harness import sandbox_git_identity
 from booley.harness.sandbox_git_identity import IdentityCheck
-from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
 from tests.subprocess_budget import run_bounded_child
@@ -112,8 +112,10 @@ def _subjects(checks: dict[str, list[IdentityCheck]]) -> list[str | None]:
 
 _VISITOR = ("Visitor", "v@example.com")
 _RECREATE = (
-    f"recreate the Sandbox so it picks up the current [agent.git] ({UNKNOWN_SANDBOX_STEPS})"
+    "recreate the Sandbox so it picks up the current [agent.git] "
+    "(run `booley session refresh` on the host"
 )
+_NO_EDITOR = re.compile(r"VS\s?Code|Dev\s+Containers?|Codespaces?|dev\.containers|editor")
 
 
 _NAME_ONLY = ({"system": ("Visitor", "visitor@example.com")}, [("user.name", AGENT_NAME)])
@@ -148,6 +150,7 @@ def test_override_warning_names_the_problem(sandbox_git, identities, pairs, toml
     assert not lacks or lacks not in check.warning
     if not toml:
         assert _RECREATE in check.fix
+        assert _NO_EDITOR.search(check.fix) is None
         assert "refresh and recreate" not in check.fix
 
 
@@ -204,9 +207,9 @@ def test_each_credential_helper_warns_with_its_own_subject_and_file(sandbox_git)
         message = check.warning.replace("\\", "/")
         assert file in message
         assert (system if file == global_ else global_) not in message
-        assert "editor attach" in message
-        assert "dev.containers.gitCredentialHelperConfigLocation" in check.fix
-        assert "with this warning's subject" in check.fix
+        assert _NO_EDITOR.search(message + check.fix) is None
+        assert "remove this credential helper line" in check.fix
+        assert f"waive {CREDENTIAL_ID} with this warning's subject" in check.fix
 
 
 @pytest.mark.parametrize(

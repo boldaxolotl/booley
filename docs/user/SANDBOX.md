@@ -14,7 +14,8 @@ skill configure the Sandbox, and `booley session up` starts it with T3 Code, the
 web UI it serves. Come here to enter the Sandbox from a terminal, see what T3
 Code keeps and what Booley turns off in it, add Python packages or EDA tools to
 the image, use a licensed EDA tool from the host, change host-wide network or
-session limits, or apply a settings change or a Booley upgrade.
+session limits, remove or accept a Git credential helper Doctor warns about, or
+apply a settings change or a Booley upgrade.
 
 ## Known Sandbox escape through shared Git metadata
 
@@ -391,6 +392,36 @@ After changing `clis`, `auth`, or `default`,
 CLI set or `auth` stops the Sandbox from starting. Adding a CLI hands its login
 to the Sandbox, and the agent inside can edit `booley.toml`, so review `[agent]`
 edits before you apply them.
+
+## Git credential helpers in the Sandbox
+
+A Git credential helper gives Git credentials to any program that asks. In the
+Sandbox, any process can ask it, the Developer Agent included. The Sandbox
+Image sets none, so `booley doctor` run inside the Sandbox warns
+`sandbox.git-credential-helper` for each helper that the system or global
+gitconfig sets, and names the file it is in.
+
+The warning's subject is the helper's `<key>=<value>`, with any login in a URL
+and any `username=` or `password=` value masked as `***`, for example
+`credential.helper=store` or
+`credential.https://***@example.com.helper=store`.
+
+To remove a helper, delete its `helper` line from the file Doctor names.
+
+To keep one, [waive](DOCTOR.md#doctor-waivers-doctor-waiverstoml) the warning
+with its subject, copied from the warning's ID:
+
+```toml
+version = 1
+
+[[waiver]]
+check = "sandbox.git-credential-helper"
+subject = "credential.helper=store"
+reason = "This Sandbox may use the stored Git credentials."
+permanent = true
+```
+
+A waiver without `subject` accepts every helper.
 
 ## T3 Code in the Sandbox
 
