@@ -109,9 +109,9 @@ def apply_steps(
     )
 
 
-UNKNOWN_SANDBOX_STEPS = (
-    f"{apply_steps(None, managed=True)}; with your own image, follow the steps in {APPLY_DOC_URL}"
-)
+OWN_IMAGE_STEPS = f"with your own image, follow the steps in {APPLY_DOC_URL}"
+
+UNKNOWN_SANDBOX_STEPS = f"{apply_steps(None, managed=True)}; {OWN_IMAGE_STEPS}"
 
 HAND_WRITTEN_SANDBOX_STEPS = (
     "change this Sandbox's devcontainer spec, then rebuild the Sandbox from it"
