@@ -1502,7 +1502,8 @@ def _validate_environment(
         _validate_t3_base_dir(container, project)
         allowed_container.add(T3_BASE_DIR_ENV)
     if "TZ" in container:
-        if not is_iana_zone(container["TZ"]):
+        zone = container["TZ"]
+        if not isinstance(zone, str) or not is_iana_zone(zone):
             raise RuntimeSpecError("devcontainer.json TZ is not an IANA zone name")
         allowed_container.add("TZ")
     if set(container) != allowed_container:

@@ -1724,6 +1724,11 @@ def test_run_args_validate_with_and_without_swap_limit():
             "unsupported container environment",
         ),
         (lambda spec: spec["containerEnv"].__setitem__("TZ", "+04:00"), "IANA zone name"),
+        pytest.param(
+            lambda spec: spec["containerEnv"].__setitem__("TZ", ["UTC"]),
+            "IANA zone name",
+            id="tz-not-a-string",
+        ),
     ],
 )
 def test_dangerous_full_spec_drift_is_rejected_before_issuance(
