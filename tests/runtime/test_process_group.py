@@ -14,7 +14,7 @@ import pytest
 from tests.time_budget import hang_guard_s, scaled
 from tests.windows_job_fake import JOB, FakeLeader, WindowsJobFake
 
-from booley.runtime import process_group
+from booley.runtime import platform_paths, process_group
 
 _SIGTERM, _SIGKILL, _GROUP, _EMPTY = 15, 9, 417, 418
 
@@ -302,17 +302,36 @@ async def test_adopted_group_termination_escalates_by_group_identity(
     assert killpg_calls == [(_GROUP, _SIGTERM), (_GROUP, 0), (_GROUP, 0), (_GROUP, _SIGKILL)]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
-@pytest.mark.parametrize("member", [False, True], ids=["leader-only", "live-member"])
-def test_an_exited_posix_leader_runs_on_only_through_a_live_member(member: bool) -> None:
+def test_an_owned_tree_runs_on_after_its_launcher_exits_until_the_tree_kill() -> None:
     sleeper = [sys.executable, "-c", f"import time; time.sleep({hang_guard_s()})"]
-    start = f"import subprocess as s; s.Popen({sleeper!r}, stdout=s.DEVNULL)"
-    command = [sys.executable, "-c", start if member else "pass"]
-    process = subprocess.Popen(command, **process_group.owned_group_kwargs())
+    # An explicit stdout makes Windows hand the pipe on to the descendant.
+    start = f"import subprocess as s, sys; s.Popen({sleeper!r}, stdout=sys.stdout)"
+    process = subprocess.Popen(
+        [sys.executable, "-c", start], stdout=subprocess.PIPE, **process_group.owned_group_kwargs()
+    )
+    process_group.own_process_group(process)
+    try:
+        process.wait(timeout=hang_guard_s())  # the launcher exited; its descendant holds stdout
+        assert process_group.owned_tree_running(process)
+        platform_paths.kill_process_tree(process)
+        try:
+            process.communicate(timeout=scaled(10))  # end of file: the descendant is gone
+        except subprocess.TimeoutExpired:
+            pytest.fail("the descendant survived the tree kill")
+    finally:
+        platform_paths.kill_process_tree(process)
+        process_group.release_process_group(process)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
+def test_a_zombie_posix_leader_alone_leaves_no_tree_running() -> None:
+    process = subprocess.Popen(
+        [sys.executable, "-c", "pass"], **process_group.owned_group_kwargs()
+    )
     group = process_group.own_process_group(process)
     try:
         os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)  # exited, still a zombie
-        assert process_group.owned_tree_running(process) is member
+        assert not process_group.owned_tree_running(process)
     finally:
         process_group.terminate_process_group(process, group, grace_seconds=0)
 
