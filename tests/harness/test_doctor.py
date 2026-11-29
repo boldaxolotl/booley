@@ -630,7 +630,7 @@ def test_container_checks_take_git_state_and_targets_from_the_checkout(
     sandbox = readiness.ProjectAudit(tmp_path / "main", tmp_path / "main", {}, "")
     checkout = readiness.ProjectAudit(tmp_path / "thread", tmp_path / "thread", {}, "")
     seen: list[readiness.ProjectAudit] = []
-    monkeypatch.setattr("booley.runtime.runtime_context.inside_session_runtime", lambda: inside)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
     for name in (
         "_check_current_runtime_web_isolation",
         "_check_current_runtime_egress",
