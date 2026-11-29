@@ -23,13 +23,12 @@ def sandboxed_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     reset_cache()
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # no proxy restoration into os.environ
-    monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
 
 
 def run_cli(monkeypatch: pytest.MonkeyPatch, project: Path, *arguments: str) -> int:
-    """``booley -C <project> <arguments>`` through ``_dispatch_main``."""
+    """``booley -C <project> <arguments>`` through ``main()``."""
     monkeypatch.setattr(sys, "argv", ["booley", "-C", str(project), *arguments])
-    return cli._dispatch_main()
+    return cli.main()
 
 
 def listing_lines(output: str) -> list[str]:
@@ -41,28 +40,18 @@ def listing_lines(output: str) -> list[str]:
     ]
 
 
-def test_cheat_metrics_prints_the_listing_in_a_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    project = write_listing_project(tmp_path)
-
-    assert run_cli(monkeypatch, project, "cheat", "--metrics") == 0
-
-    out = capsys.readouterr().out
-    assert "\nMetric-Driven Development\n" in out or out.startswith("Metric-Driven Development\n")
-    assert "[sim_core.sim]\ntests_failed_max =  # tests, plain\n" in out
-    assert "[synth_core.synth]\n" in out
-    assert "[sim_core.mutation]\nmutation_score_min =  # %, plain\n" in out
-    assert FALLBACK not in out
-    assert "\nBooley Flows\n" not in out  # only the requested section
-
-
 def test_printed_listing_with_numbers_passes_measure_validate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = write_listing_project(tmp_path)
     assert run_cli(monkeypatch, project, "cheat", "--metrics") == 0
-    printed = listing_lines(capsys.readouterr().out)
+    out = capsys.readouterr().out
+    assert out.startswith("\nMetric-Driven Development\n")
+    assert "[sim_core.sim]\ntests_failed_max =  # tests, plain\n" in out
+    assert "[sim_core.mutation]\nmutation_score_min =  # %, plain\n" in out
+    assert FALLBACK not in out
+    assert "\nBooley Flows\n" not in out  # only the requested section
+    printed = listing_lines(out)
     headers = [line for line in printed if line.startswith("[")]
     assert len(headers) >= 8
     assert "[sim_core.mutation]" in headers

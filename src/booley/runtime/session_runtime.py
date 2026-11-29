@@ -531,6 +531,24 @@ def _warn_on_image_drift(spec: dict, workspace: Path) -> None:
         )
 
 
+def _warn_on_unforwarded_credentials(spec: dict) -> None:
+    """Warn for each exported credential the spec's Agent CLIs allow but do not forward.
+
+    The forwarded credentials are fixed when the spec is issued, so a key exported only
+    later does not reach this Sandbox.
+    """
+    issued = {*(spec.get("containerEnv") or {}), *(spec.get("remoteEnv") or {})}
+    for key in sorted(_allowed_credential_keys(spec) - issued):
+        if os.environ.get(key, "").strip():
+            logger.warning(
+                "%s is exported but this Sandbox was issued without it, so the Sandbox "
+                "cannot use it; to include it, re-run `booley init` with %s exported, "
+                "then rebuild the Sandbox",
+                key,
+                key,
+            )
+
+
 def _warn_on_stale_booley_bake(spec: dict, workspace: Path) -> None:
     """Warn only when the issued immutable image proves code drift."""
     image = spec.get("image")
@@ -736,13 +754,29 @@ def _remove_session_candidate(name: str) -> None:
         )
 
 
-def _park_session_for_rebuild(name: str) -> ParkedSession:
-    """Stop and rename an unlicensed Session so a failed rebuild can restore it."""
+def _park_session_for_rebuild(
+    workspace: Path, request: UpRequest, before_stop: Callable[[Sandbox], None] | None
+) -> ParkedSession | None:
+    """Stop and rename an unlicensed Session so a failed rebuild can restore it.
+
+    ``before_stop`` runs with the running Sandbox, if any, after every refusal and before
+    the stop. Return ``None`` when there is no container to park.
+    """
+    name = request.name
+    if not idk.container_exists(name):
+        return None
+    if request.profile is not None:
+        raise SessionError(
+            "`booley session up --rebuild` cannot preserve a licensed relay topology; "
+            "instead, " + apply_steps(Attachment.HEADLESS, managed=image_is_managed(workspace))
+        )
     backup = f"{name}{idk.REFRESH_BACKUP_SUFFIX}"
     if idk.container_exists(backup):
         raise SessionError(
             f"cannot rebuild while recovery container {backup!r} exists; inspect it first"
         )
+    if before_stop is not None and (selected := resolve_running_sandbox(workspace)) is not None:
+        before_stop(selected)
     parked = ParkedSession(name, backup, idk.container_running(name))
     _park_session_container(parked)
     return parked
@@ -871,6 +905,19 @@ def _run_main_checkout_setup(
         logger.warning("post-setup hook in the main checkout failed (exit %d)", result.returncode)
 
 
+def _require_resumable(workspace: Path, request: UpRequest) -> None:
+    """Refuse to resume an existing Sandbox that does not match the current issuance."""
+    # The match skips a gateway variable this shell lacks, so name it first.
+    _require_forwarded_gateway(request.spec)
+    if not container_matches_issuance(
+        request.name, request.issuance, spec=request.spec, workspace=workspace
+    ):
+        raise SessionError(
+            f"existing Sandbox {request.name!r} does not match the current host "
+            f"issuance; {sandbox_remedy(workspace)}"
+        )
+
+
 def _run_up_transaction(
     workspace: Path,
     request: UpRequest,
@@ -879,22 +926,12 @@ def _run_up_transaction(
     expected_image_id: str | None,
     expected_wheel_source_fingerprint: str | None = None,
     expected_wheel_sha256: str | None = None,
+    before_stop: Callable[[Sandbox], None] | None = None,
 ) -> None:
-    replacing = rebuild and idk.container_exists(request.name)
-    if replacing and request.profile is not None:
-        raise SessionError(
-            "`booley session up --rebuild` cannot preserve a licensed relay topology; "
-            "instead, " + apply_steps(Attachment.HEADLESS, managed=image_is_managed(workspace))
-        )
-    parked = _park_session_for_rebuild(request.name) if replacing else None
+    parked = _park_session_for_rebuild(workspace, request, before_stop) if rebuild else None
     exists = idk.container_exists(request.name)
-    if exists and not container_matches_issuance(
-        request.name, request.issuance, spec=request.spec, workspace=workspace
-    ):
-        raise SessionError(
-            f"existing Sandbox {request.name!r} does not match the current host "
-            f"issuance; {sandbox_remedy(workspace)}"
-        )
+    if exists:
+        _require_resumable(workspace, request)
     candidate_ready = False
     relay_created = False
     try:
@@ -951,18 +988,25 @@ def _up_unlocked(
     ).name
 
 
-def ensure(workspace: Path, *, rebuild: bool = False, ui: bool = True) -> EnsureResult:
+def ensure(
+    workspace: Path,
+    *,
+    rebuild: bool = False,
+    ui: bool = True,
+    before_stop: Callable[[Sandbox], None] | None = None,
+) -> EnsureResult:
     """Ensure a Sandbox and expose startup metadata to the CLI.
 
     Without *ui* nothing starts T3 Code, its relay or the Dashboard; a Sandbox that already runs
     keeps them, and one this call starts drops the relay left from before.
+    ``before_stop`` is called before *rebuild* stops a running Sandbox.
     """
     from booley.runtime import t3_relay
     from booley.runtime.lifecycle_lock import host_lifecycle_lock
 
     with host_lifecycle_lock("session up"):
         _recover_before_lifecycle("booley session up")
-        result = _ensure_unlocked(workspace, rebuild=rebuild, ui=ui)
+        result = _ensure_unlocked(workspace, rebuild=rebuild, ui=ui, before_stop=before_stop)
         if result.started and not ui:
             # Its record would otherwise tell Doctor that a UI should be running.
             t3_relay.stop(workspace)
@@ -984,9 +1028,11 @@ def _ensure_unlocked(
     expected_wheel_source_fingerprint: str | None = None,
     expected_wheel_sha256: str | None = None,
     ui: bool = True,
+    before_stop: Callable[[Sandbox], None] | None = None,
 ) -> EnsureResult:
     """Reuse the selected Sandbox, or run the headless startup transaction."""
     request = replace(_validate_up_request(workspace), ui=ui)
+    _warn_on_unforwarded_credentials(request.spec)
     selected = resolve_running_sandbox(workspace)
     if rebuild:
         _refuse_editor(selected, "rebuild from the CLI")
@@ -1017,6 +1063,7 @@ def _ensure_unlocked(
         expected_image_id=expected_image_id,
         expected_wheel_source_fingerprint=expected_wheel_source_fingerprint,
         expected_wheel_sha256=expected_wheel_sha256,
+        before_stop=before_stop,
     )
     for name in stale_vscode:
         _remove_stopped_session_container(name)
@@ -1051,7 +1098,6 @@ def verified_headless_container(workspace: Path, image: RefreshImage) -> str | N
         spec=spec,
         workspace=workspace,
         expected_id=selected.container_id,
-        container_held_env=True,
     ):
         return None
     try:
@@ -1074,10 +1120,11 @@ def verified_headless_container(workspace: Path, image: RefreshImage) -> str | N
     return selected.container_id
 
 
-def require_only_canonical_sandbox(workspace: Path) -> None:
+def require_only_canonical_sandbox(workspace: Path) -> Sandbox | None:
     """Refuse while a running Sandbox other than the canonical headless one serves the Project.
 
     Refresh replaces the shared per-Project relay, which that other Sandbox would lose.
+    Return the running canonical Sandbox, or ``None`` when none runs.
     """
     selected = resolve_running_sandbox(workspace)
     if selected is not None and (
@@ -1087,6 +1134,7 @@ def require_only_canonical_sandbox(workspace: Path) -> None:
             f"Sandbox {selected.name!r} is running and is not this Project's canonical "
             "headless Sandbox; stop it before refreshing"
         )
+    return selected
 
 
 def check_refresh_start(workspace: Path) -> UpRequest:
@@ -1808,22 +1856,16 @@ def _writable_bind(raw: object) -> dict[str, object] | None:
 
 
 def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
-    name: str,
-    issuance: Issuance,
-    *,
-    spec: dict,
-    workspace: Path,
-    expected_id: str | None = None,
-    container_held_env: bool = False,
+    name: str, issuance: Issuance, *, spec: dict, workspace: Path, expected_id: str | None = None
 ) -> bool:
     """True when an existing container exactly matches its trusted issuance.
 
     Doctor inspection and the resume path both call this. Beyond the issuance
     labels it compares the immutable image, user/workdir, mounts, environment,
     hardening, and networks against the spec and workspace.
-    ``container_held_env`` leaves out the ``remoteEnv`` keys the spec fills from the
-    caller's shell (``${localEnv:KEY}``) only when the shell supplies nothing for them:
-    the container then holds its own values. An exported value is still compared.
+    A ``remoteEnv`` key the spec fills from the caller's shell (``${localEnv:KEY}``) is
+    left out when the shell supplies nothing for it: the container holds its own value.
+    An exported value is still compared.
     """
     from booley.runtime import session_issuance as runtime_spec
 
@@ -1866,26 +1908,20 @@ def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
     is_devcontainer = isinstance(devcontainer_workspace, str) and same_host_path(
         devcontainer_workspace, workspace
     )
-    if not _environment_matches(
-        spec, config, workspace, is_devcontainer, container_held_env=container_held_env
-    ):
+    if not _environment_matches(spec, config, workspace, is_devcontainer):
         return False
     return _mounts_match_spec(
         state.get("Mounts"), spec, workspace, allow_vscode_mounts=is_devcontainer
     )
 
 
-def _environment_matches(
-    spec: dict, config: dict, workspace: Path, is_devcontainer: bool, *, container_held_env: bool
-) -> bool:
+def _environment_matches(spec: dict, config: dict, workspace: Path, is_devcontainer: bool) -> bool:
     """True when the container's environment holds every variable the spec sets."""
-    remote_env = spec.get("remoteEnv") or {}
-    if container_held_env:
-        remote_env = {
-            key: value
-            for key, value in remote_env.items()
-            if not (_LOCAL_ENV_RE.search(str(value)) and not substitute(str(value), workspace))
-        }
+    remote_env = {
+        key: value
+        for key, value in (spec.get("remoteEnv") or {}).items()
+        if not (_LOCAL_ENV_RE.search(str(value)) and not substitute(str(value), workspace))
+    }
     env_sections = (spec.get("containerEnv") or {},)
     if not is_devcontainer:
         env_sections += (remote_env,)
@@ -2250,7 +2286,7 @@ def resolve_running_sandbox(workspace: Path) -> Sandbox | None:
 
 def _validate_selected_runtime(workspace: Path, request: UpRequest, selected: Sandbox) -> None:
     if not selected.vscode:
-        # Name a missing gateway export instead of the generic "does not match" below;
+        # The match skips a gateway variable this shell lacks, so name it first;
         # a VS Code-owned Sandbox is matched without reading ``localEnv``.
         _require_forwarded_gateway(request.spec)
     if not container_matches_issuance(

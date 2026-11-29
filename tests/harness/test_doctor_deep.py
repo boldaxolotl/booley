@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 from dataclasses import dataclass, replace
@@ -16,12 +17,8 @@ from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport,
 from booley.harness import auto_doctor, doctor
 from booley.harness import doctor_deep as deep
 from booley.harness.setup import readiness
-from booley.runtime import doctor_stamp, health
-from booley.runtime.booley_dir import (
-    reset_cache,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-)
+from booley.runtime import doctor_stamp, health, health_presentation
+from booley.runtime.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
@@ -510,18 +507,48 @@ def test_waivers_never_supply_missing_execution(tmp_path, booley_dir, attempt, m
 
 @pytest.mark.parametrize("runtime", RUNTIMES)
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_clean_run_from_worktree_is_current_in_main(
-    tmp_path, monkeypatch, attempt, layout, runtime
+def test_only_the_main_checkout_run_replaces_the_projects_doctor_records(
+    tmp_path, monkeypatch, capsys, attempt, layout, runtime
 ):
-    """A clean Doctor run blesses the Sandbox for main and its worktrees alike."""
+    """A worktree's findings never pass for the Project's (#5959)."""
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
-    for runner, reader in ((worktree, main), (main, worktree)):
-        run_doctor(runner, deep=True, record_clean=True)
-        reset_cache()  # the reader is another process in real use
-        common = resolve_common_booley_dir(reader)
-        assert common == main / ".booley"
-        assert doctor_stamp.check_stamp_advisory(common, reader) is None
-        assert doctor.observe_deep_status(reader).current
-        assert not (worktree / ".booley" / "runtime" / "doctor_stamp.json").exists()
-        assert not deep.deep_stamp_path(worktree / ".booley").exists()
+    common = main / ".booley"
+    records = (
+        health.report_path(common),
+        doctor_stamp.stamp_path(common),
+        deep.deep_stamp_path(common),
+    )
+
+    def run(root):
+        reset_cache()  # every Doctor run is another process in real use
+        code = doctor.run_doctor(argparse.Namespace(deep=True), root)
         reset_cache()
+        return code, capsys.readouterr().out
+
+    code, output = run(worktree)
+    assert code == 0
+    assert not any(path.exists() for path in records)
+    assert not health.report_path(worktree / ".booley").exists()
+    assert not doctor_stamp.stamp_path(worktree / ".booley").exists()
+    assert not deep.deep_stamp_path(worktree / ".booley").exists()
+    assert "deep result was not saved: only a run in the main checkout records it" in output
+
+    assert run(main)[0] == 0
+    assert all(path.exists() for path in records)
+    assert doctor_stamp.check_stamp_advisory(common, worktree) is None
+    assert doctor.observe_deep_status(worktree).current
+    published = [path.read_bytes() for path in records]
+
+    attempt.findings = (
+        DiagnosticFinding(Severity.WARN, "worktree-only warning", check_id="test.worktree-only"),
+    )
+    code, output = run(worktree)
+    assert code == 0
+    assert "worktree-only warning" in output
+    assert [path.read_bytes() for path in records] == published
+    for reader in (main, worktree):
+        reset_cache()
+        summary = health_presentation.current_summary(reader)
+        assert summary.startswith("Automatic Doctor is clean.")
+    reset_cache()
+    assert health.consume_changed_snapshot(main, channel="session-up").assessment.clean

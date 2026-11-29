@@ -72,8 +72,10 @@ Two project-side extension points:
 
 - **`post-setup` hook** — `.booley/hooks/post-setup.sh`, `….py`, or
   extensionless `post-setup` runs in each worktree that
-  `booley worktree prepare` prepares, and a failure removes what the run
-  created; make it idempotent. It may install/build dependencies, copy
+  `booley worktree prepare` prepares, and in the main checkout when
+  `booley session up` starts the Sandbox; make it idempotent. A failure in a
+  worktree removes what the run created; in the main checkout it warns and
+  the Sandbox still starts. It may install/build dependencies, copy
   files, create symlinks, or prepare generated inputs. `booley measure` also
   runs it in its Git-less checkout of a commit, so it must not call `git`.
 - **Project image** — to add open-source tools and project dependencies that
@@ -537,10 +539,10 @@ staged into the build tree at that name.
        `[sandbox].image` at it. Tag it with a name *other* than the
        auto-generated `<slug>-booley-sandbox` (which `booley init` regenerates
        and would overwrite).
-  2. Regenerate the artifact per worktree from a
+  2. Regenerate the artifact in each checkout from a
      `.booley/hooks/post-setup` hook (or a `.core` build step), e.g.
      `make TOOLCHAIN_PREFIX=riscv64-unknown-elf- firmware/firmware.hex`, so
-     every run builds it fresh from source rather than reading a stale
+     each checkout builds it from source rather than reading a stale
      committed blob.
 
   Reach for vendoring only for genuinely **static** inputs the upstream repo

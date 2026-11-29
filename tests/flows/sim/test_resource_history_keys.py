@@ -29,9 +29,7 @@ from booley.flows.target_test_plan_loading import load_target_test_plan
 from booley.runtime import resource_history
 from tests.canned_process_support import measured_flow
 from tests.flows.sim.test_verilator_build_reuse_engine import _select
-from tests.flows.sim.test_verilator_build_reuse_record import (  # noqa: F401 -- fixture
-    flow_project,
-)
+from tests.flows.sim.test_verilator_build_reuse_record import flow_project  # noqa: F401 -- fixture
 from tests.flows.sim.test_verilator_coverage_execution import (
     _build_coverage,
     _declare_variants,

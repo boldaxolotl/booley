@@ -14,7 +14,8 @@ skill configure the Sandbox, and `booley session up` starts it with T3 Code, the
 web UI it serves. Come here to enter the Sandbox from a terminal, see what T3
 Code keeps and what Booley turns off in it, add Python packages or EDA tools to
 the image, use a licensed EDA tool from the host, change host-wide network or
-session limits, or apply a settings change or a Booley upgrade.
+session limits, remove or accept a Git credential helper Doctor warns about, or
+apply a settings change or a Booley upgrade.
 
 ## Known Sandbox escape through shared Git metadata
 
@@ -80,8 +81,10 @@ script. Ending a `session enter` command, with `Ctrl-C` or by closing the shell,
 stops everything it started, background processes included, except a Flow or
 Specialist started from the Dashboard: that Standalone Job keeps running until
 it finishes or the Sandbox stops. `up` and `enter` reuse a running Sandbox.
-`session down` also stops any `booley flow` or `booley specialist` run typed in
-a container terminal.
+`session down`, `session up --rebuild`, and a `session refresh` that replaces
+the Sandbox also stop any `booley flow` or `booley specialist` run typed in a
+container terminal; each first prints a warning naming every Standalone Job it
+stops.
 
 `session refresh` rebuilds only what changed and is safe to rerun after a
 failure. It doesn't touch tracked files; when it reports pending file changes,
@@ -249,7 +252,7 @@ line.
 doesn't know, Booley neither builds nor updates it; applying changes to it
 [takes different steps](#applying-sandbox-changes).
 
-For per-worktree preparation, such as building firmware, use
+For per-checkout preparation, such as building firmware, use
 [worktree setup hooks](CONFIG.md#worktree-setup-hooks-booleyhooks) instead of the image.
 
 <details markdown>
@@ -391,6 +394,18 @@ After changing `clis`, `auth`, or `default`,
 CLI set or `auth` stops the Sandbox from starting. Adding a CLI hands its login
 to the Sandbox, and the agent inside can edit `booley.toml`, so review `[agent]`
 edits before you apply them.
+
+## Git credential helpers in the Sandbox
+
+Any process in the Sandbox, the Developer Agent included, can ask a Git
+credential helper for your Git logins. `booley doctor`, run inside the Sandbox,
+warns `sandbox.git-credential-helper` for each helper in the system or global
+gitconfig. The warning's subject is the helper's `<key>=<value>`, such as
+`credential.helper=store`, with logins and passwords masked as `***`. Its fix
+says how to remove the helper, or gives the
+[waiver](DOCTOR.md#doctor-waivers-doctor-waiverstoml) that accepts it, such as
+`check = "sandbox.git-credential-helper"` with
+`subject = "credential.helper=store"`.
 
 ## T3 Code in the Sandbox
 

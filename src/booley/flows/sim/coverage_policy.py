@@ -431,7 +431,7 @@ def _without_approved_waivers(coverage_record: CoverageRecord) -> CoverageRecord
 def strict_reevaluation(
     coverage_record: CoverageRecord, waivers: WaiverSet, *, criterion: CoverageCriterion
 ) -> EvaluatedCoverageRecord:
-    """Evaluate a persisted Coverage Record strictly against a new Approved Waiver Set."""
+    """Evaluate a persisted Coverage Record strictly against a new Waiver Set."""
     return evaluate_coverage_record(_without_approved_waivers(coverage_record), criterion, waivers)
 
 

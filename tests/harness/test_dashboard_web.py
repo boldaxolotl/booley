@@ -500,6 +500,7 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
 
 
 def test_results_are_newest_first_capped_with_counts_and_report_links(world, monkeypatch):
+    monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+02:00")
     standalone_booley = world.wt / ".booley"
     for i in range(52):
         ended = f"2026-10-08T10:00:{i:02d}Z"
@@ -547,6 +548,7 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         "owner": "you",
         "result": "PASSED",
         "ended_at": "2026-10-08T10:00:12Z",
+        "ended_text": "12:00 · 08 OCT 2026",
         "duration_s": 12.0,
         "report_url": by_target["t12"]["report_url"],
     }
@@ -953,6 +955,33 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
     assert "t_new" not in one
     assert one.count(' failed"') == 1
     assert "t_new" in two
+
+
+def test_a_rows_times_are_in_the_users_timezone_whatever_the_browsers(
+    world, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+00:00")  # UTC without a zone database
+    monkeypatch.setenv("TZ", "America/Los_Angeles")  # the page's browser, as in the Sandbox
+    ended = "2026-10-08T10:00:02Z"
+    codex = {"client": "codex", "thread": "codex-thread-1"}
+    _job(world, "run-c", world.wt, target="t_codex", ended=ended, **codex)
+    _job(world, "run-open", world.wt, target="t_open", ended=None)
+
+    with _client(world, monkeypatch) as client:
+        reply = _reply(client, world.wt)
+        scenario = {"search": _search(world.wt), "responses": [reply]}
+        probe = _run_page(_page_js(client), scenario, tmp_path)
+
+    render = probe["renders"][0]
+    row = r'started ([^<]+)</span><span class="result">PASSED</span><span>([^<]+)<'
+    assert re.findall(row, render) == [("10:00 · 08 OCT 2026", "10:00 · 08 OCT 2026")]
+    assert "null" not in render
+    rows = {row["target"]: row for row in reply["body"]["results"]["jobs"]}
+    assert (rows["t_codex"]["ended_at"], rows["t_codex"]["ended_text"]) == (
+        ended,
+        "10:00 · 08 OCT 2026",
+    )
+    assert (rows["t_open"]["ended_at"], rows["t_open"]["ended_text"]) == (None, None)
 
 
 def test_results_open_state_is_remembered_in_the_browser(world, monkeypatch, tmp_path):

@@ -1118,6 +1118,27 @@ def test_a_failed_read_for_an_older_target_is_not_shown_beside_the_newer_tests(
     assert released["run-fields"]["html"] == newer["run-fields"]["html"]
 
 
+def test_only_a_form_with_a_test_runs_field_reads_them(world, feature_flags, tmp_path):
+    write_picker_project(world.wt)
+    calls = [ENTRIES] * 2
+    for flow in ("sim", "lint"):
+        run = _run(flow, values={}, extra="")
+        calls += [("form", {"kind": "flow", "name": flow}, None)]
+        calls += [("targets", {"flow": flow}, None), ("command", {}, run)]
+        calls += [("tests", {"target": "lint_fifo"}, None)] if flow == "sim" else []
+        calls += [("command", {}, {**run, "values": {"target": "lint_fifo"}})]
+    # The sim form does not list lint_fifo: its pick is a synthetic select event.
+    pick = _edit("target", "lint_fifo", "select-one")
+    steps = [RUN, _choose("flow:sim"), pick, _choose("flow:lint"), pick]
+    with _client(world, feature_flags) as client:
+        probe, _answers = _probe(client, world.wt, tmp_path, calls, steps)
+    refused, switched, linted = (view["run-problem"] for view in probe["views"][-3:])
+    assert refused["text"].startswith("Tests unavailable: Target 'lint_fifo' cannot be driven")
+    assert ".." not in refused["text"]
+    assert refused["text"].endswith(". Type Test Runs in the extra arguments.")
+    assert switched["hidden"] is linted["hidden"] is True
+
+
 def test_a_flow_whose_form_cannot_be_built_launches_from_the_page(
     world, feature_flags, tmp_path, monkeypatch
 ):
@@ -1151,7 +1172,7 @@ def test_a_failed_target_listing_advises_and_its_reread_keeps_the_typed_values(
     world, feature_flags, tmp_path, monkeypatch
 ):
     write_picker_project(world.wt)
-    read_listing, failures = TargetsReader.listing, [RuntimeError("listing boom")] * 2
+    read_listing, failures = TargetsReader.listing, [RuntimeError("listing boom.")] * 2
 
     def listing(reader, worktree):
         if failures:

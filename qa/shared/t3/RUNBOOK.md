@@ -288,7 +288,12 @@ does not start. A run confirmed that T3 Code creates and prepares the worktree
 once its fetch works. Until
 [#5907](https://github.com/boldaxolotl/booley/issues/5907) is fixed, that
 needs step 3's `github.com` egress. Approve or reject the agent's permission
-requests in the thread.
+requests in the thread. Deleting a thread together with its worktree leaves
+nothing prunable in `git -C /work worktree list`. In Stealth Mode the Booley
+Directory's repository keeps the Paired Checkout's registration, listed
+`prunable` by `git -C /work/.booley worktree list`, until the next
+`booley worktree prepare` or the `git worktree prune` that Doctor's
+`project-data.worktree-prunable` warning names.
 
 ## 6. Interaction rules
 

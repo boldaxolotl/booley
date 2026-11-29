@@ -62,6 +62,11 @@ from booley.config.gateway import (
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
 from booley.core import docker_cli
+from booley.core.booley_dir_parts import (
+    RETIRED_GOALS_DIR,
+    RETIRED_GOALSETS_DIR,
+    RETIRED_TICKETS_DIR,
+)
 from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
     BoundaryError,
@@ -132,6 +137,7 @@ from booley.runtime.agent_errors import ModelUnavailableError
 from booley.runtime.booley_dir import (
     BOOLEY_DIR_NAME,
     contains,
+    is_main_checkout,
     own_booley_dir,
     own_booley_dir_repo_path,
     resolve_checkout_booley_dir,
@@ -167,6 +173,7 @@ if TYPE_CHECKING:
     from booley.config.agent import AgentSettings, DeclaredAgent
     from booley.config.agent_app import AgentAppChoice
     from booley.harness import developer_probe
+    from booley.runtime.worktrees import WorktreeEntry
 
 _DRY_RUN_TIMEOUT_S = 60
 _DEEP_TIMEOUTS_S = {
@@ -779,8 +786,11 @@ def run_doctor(args: argparse.Namespace, project_root: Path) -> int:
         print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
         return 2
     started_at = health.run_start_stamp()
-    result = run_doctor_result(args, project_root)
-    if runtime_context.inside_session_runtime():
+    # Common Booley State describes the main checkout: a worktree's findings
+    # would pass for the Project's (#5959).
+    publish = is_main_checkout(project_root)
+    result = run_doctor_result(args, project_root, record_clean=publish)
+    if publish and runtime_context.inside_session_runtime():
         # Advisory publication must never change the manual result.
         with contextlib.suppress(Exception):
             record_manual_result(project_root, result, started_at=started_at)
@@ -889,6 +899,9 @@ def _report_deep_currency(
             )
             if not doctor_deep.record_deep_attempt(booley_dir, attempt):
                 info("deep result was not saved")
+    if summary is not None and not persist:
+        # The status line below is the Project's record, not this run's.
+        info("deep result was not saved: only a run in the main checkout records it")
     status = observe_deep_status(project_root)
     info(status.render())
     return replace(result, deep_status=status)
@@ -969,7 +982,7 @@ def _run_project_phase(
         reporter.diagnostics(readiness.check_guidance(project))
         _check_project_data_destination_branch(project.project_root, reporter)
     _check_worktree_booley_pairing(project_root, reporter)
-    _check_kept_worktree_branches(project_root, reporter)
+    _check_paired_checkout_leftovers(project_root, reporter)
     _check_common_state_in_worktrees(project_root, reporter)
     _check_worktree_prune_guard(project_root, reporter.pass_, reporter.skip_, reporter.fail_)
     reporter.diagnostics(
@@ -1076,11 +1089,13 @@ def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> N
     )
 
 
-def _check_kept_worktree_branches(project_root: Path, reporter: _Reporter) -> None:
-    """Warn about each ``booley-worktree/*`` branch that has no worktree.
+def _check_paired_checkout_leftovers(project_root: Path, reporter: _Reporter) -> None:
+    """Warn about what deleted Paired Checkouts leave in the Booley Directory's repository.
 
-    ``booley worktree prepare`` deletes such a branch once all its commits are on the
-    Booley Directory's branch, so one still listed may hold work to merge or discard.
+    These are registrations whose folders are gone and ``booley-worktree/*`` branches
+    with no registered worktree. ``booley worktree prepare`` prunes the former and
+    deletes a branch once all its commits are on the Booley Directory's branch, so a
+    branch still listed may hold work to merge or discard.
     """
     from booley.core.booley_dir import resolve_main_checkout_root
     from booley.core.booley_layout import BooleyLayoutError
@@ -1088,15 +1103,20 @@ def _check_kept_worktree_branches(project_root: Path, reporter: _Reporter) -> No
         ProjectPairingError,
         kept_paired_branches,
         project_pairing_source,
+        prunable_registrations,
     )
+    from booley.runtime.worktree_setup import has_absolute_missing_link
 
     try:
         source = project_pairing_source(resolve_main_checkout_root(project_root))
         if source is None:
             return
         branches = kept_paired_branches(source)
+        prunable = prunable_registrations(source)
+        absolute_missing = has_absolute_missing_link(source)
     except (ProjectPairingError, BooleyLayoutError, OSError):
         return  # Git layout problems are reported by the Git state checks.
+    _warn_deleted_paired_checkouts(source, prunable, absolute_missing, reporter)
     repository = f"git -C {quote_arg(str(source))}"
     for branch in branches:
         _warning_sink(reporter.warn_, "project-data.worktree-branch-kept", subject=branch)(
@@ -1104,6 +1124,44 @@ def _check_kept_worktree_branches(project_root: Path, reporter: _Reporter) -> No
             f"merge it with `{repository} merge {quote_arg(branch)}` or delete it with "
             f"`{repository} branch -D {quote_arg(branch)}`",
         )
+
+
+def _warn_deleted_paired_checkouts(
+    source: Path, prunable: list[WorktreeEntry], absolute_missing: bool, reporter: _Reporter
+) -> None:
+    """Warn about each ``booley-worktree/*`` registration whose folder is gone.
+
+    On the host, absolute links to Sandbox paths make live checkouts look deleted,
+    so the check runs there only when *source* asks Git for relative links and no
+    missing checkout is linked by an absolute path (*absolute_missing*).
+    """
+    from booley.runtime.worktree_setup import relative_paths_policy
+
+    if not runtime_context.inside_session_runtime() and (
+        absolute_missing or not relative_paths_policy(source)
+    ):
+        reporter.skip_(
+            "deleted Paired Checkouts not checked on the host - the Booley Directory's "
+            "repository may link live Sandbox checkouts by absolute paths; "
+            "run Doctor in the Sandbox"
+        )
+        return
+    prune = f"`git -C {quote_arg(str(source))} worktree prune`"
+    fix = f"drop the registration with {prune}"
+    cut_short = [str(entry.path) for entry in prunable if entry.path.exists()]
+    if cut_short:
+        fix = (
+            f"first remove each of {', '.join(cut_short)} or restore its .git file, because "
+            f"{prune} would drop that registration and its index too; then {fix}"
+        )
+    for entry in prunable:
+        branch = (entry.branch or "").removeprefix("refs/heads/")
+        if branch.startswith("booley-worktree/") and not entry.path.exists():
+            _warning_sink(reporter.warn_, "project-data.worktree-prunable", subject=branch)(
+                f"{entry.path} is gone but still registered in {source}, "
+                f"so {branch} counts as checked out",
+                fix,
+            )
 
 
 _COMMON_STATE_CHECK_ID = "project-data.common-state-in-worktree"
@@ -1241,20 +1299,7 @@ def _outer_branch_for_project_data(
     return None
 
 
-def _common_booley_dir(root: Path, reporter: _Reporter) -> Path | None:
-    """The Main Booley Directory holding the Job handle map.
-
-    Reports a skip with the reason when it cannot be resolved, so the checks
-    that read it never vanish silently.
-    """
-    try:
-        return resolve_common_booley_dir(root)
-    except (OSError, ValueError, RuntimeError) as exc:
-        reporter.skip_(f"Main Booley Directory checks skipped - {exc}")
-        return None
-
-
-_GOAL_LEFTOVER_DIRECTORIES = ("goals", "goalsets")
+_GOAL_LEFTOVER_DIRECTORIES = (RETIRED_GOALS_DIR, RETIRED_GOALSETS_DIR)
 
 
 def _check_goal_leftovers(
@@ -3748,7 +3793,7 @@ def _check_leftover_board(booley_dir: Path, _warn: Check) -> None:
     nonempty: dict[Path, str] = {}
     empty: list[str] = []
     for name in ("board", "state", "logs", "locks", "waiver-candidates"):
-        path = booley_dir / "tickets" / name
+        path = booley_dir / RETIRED_TICKETS_DIR / name
         try:
             if not path.is_dir():
                 continue

@@ -33,9 +33,10 @@ from booley.flows.synth.timing import (
     StaTimingConfig,
 )
 from booley.flows.target_parameters import ParameterValue
+from booley.runtime import shared_infra
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.shared_infra import check_paths as _check_paths
-from booley.runtime.shared_infra import get_rtl_dir, get_syn_output_dir, resolve_project_root
+from booley.runtime.shared_infra import get_rtl_dir, get_syn_output_dir
 
 # ============================================================================
 # High-level actions
@@ -44,7 +45,9 @@ from booley.runtime.shared_infra import get_rtl_dir, get_syn_output_dir, resolve
 
 def _project_root(project_root: Path | None = None) -> Path:
     """Resolve an explicit checkout root or the active checkout lazily."""
-    return project_root.resolve() if project_root is not None else resolve_project_root()
+    return (
+        project_root.resolve() if project_root is not None else shared_infra.resolve_project_root()
+    )
 
 
 def _synth_result_root(project_root: Path | None = None) -> Path:
