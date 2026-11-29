@@ -507,6 +507,9 @@ def _wait_for(marker: Path, seconds: float) -> None:
 def _serve_call(here: Path, command: list[str]) -> int:
     with (here / "fake_docker_calls.jsonl").open("a", encoding="utf-8") as log:
         log.write(json.dumps(command) + "\n")
+    seen = {name: value for name, value in os.environ.items() if name.startswith("DOCKER_")}
+    with (here / "fake_docker_environments.jsonl").open("a", encoding="utf-8") as log:
+        log.write(json.dumps(seen) + "\n")
     if command[:1] == ["build"]:
         (here / "build-started").touch()
     state_path = here / "fake_docker_state.json"
@@ -612,11 +615,18 @@ class FakeDocker:
         return [json.loads(line) for line in log.splitlines()]
 
     @property
+    def docker_environments(self) -> list[dict[str, str]]:
+        """The ``DOCKER_*`` variables each call saw, in call order."""
+        log = (self.path.parent / "fake_docker_environments.jsonl").read_text(encoding="utf-8")
+        return [json.loads(line) for line in log.splitlines()]
+
+    @property
     def built(self) -> bool:
         return self.build_marker.exists()
 
     def forget_calls(self) -> None:
-        (self.path.parent / "fake_docker_calls.jsonl").write_bytes(b"")
+        for log in ("fake_docker_calls.jsonl", "fake_docker_environments.jsonl"):
+            (self.path.parent / log).write_bytes(b"")
 
     def removals(self) -> list[list[str]]:
         return [call for call in self.calls if call[:2] == ["image", "rm"]]
@@ -771,6 +781,7 @@ def install_fake_docker(
     allow_docker_cli()
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "fake_docker_calls.jsonl").write_bytes(b"")
+    (tmp_path / "fake_docker_environments.jsonl").write_bytes(b"")
     if os.name == "nt":
         docker = tmp_path / "docker.cmd"
         quoted = " ".join(f'"{word}"' for word in _program(tmp_path))
