@@ -3891,14 +3891,15 @@ def _check_project_gitignore(
 
     A missing ``tickets/board/`` pattern leaves closed Tickets' deletions in
     the checkout, which blocks the next Ticket's completion. A linked worktree
-    holds no Common Booley State and only the committed file, so there patterns
-    for that state are skipped and the fix is a commit in the main checkout.
+    holds no Common Booley State, so patterns for that state are skipped there,
+    and the fix goes through a commit in the main checkout.
     """
     _warn = _warning_sink(_warn, "project.gitignore")
     main_dir = main_booley_dir.resolve()
     linked = booley_dir.resolve() != main_dir
     fix = (
-        f"run `git add .gitignore` and `git commit` in {main_dir}, then merge or rebase this branch"
+        f"add any missing pattern to .gitignore in {main_dir}, run `git add .gitignore` "
+        "and `git commit` there, then merge or rebase this branch"
         if linked
         else runtime_context.booley_init_hint()
     )

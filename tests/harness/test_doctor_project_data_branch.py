@@ -135,7 +135,10 @@ def test_linked_worktree_gitignore_skips_common_state_patterns(
     warnings = _warnings(_doctor(monkeypatch, worktree), "project.gitignore")
 
     main_dir = (tmp_path / "project" / ".booley").resolve()
-    fix = f"run `git add .gitignore` and `git commit` in {main_dir}, then merge or rebase this branch"
+    fix = (
+        f"add any missing pattern to .gitignore in {main_dir}, run `git add .gitignore` "
+        "and `git commit` there, then merge or rebase this branch"
+    )
     assert [(w.message, w.fix) for w in warnings] == ([(message, fix)] if message else [])
 
 

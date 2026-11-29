@@ -101,8 +101,8 @@ def _gitignore_line_key(line: str) -> str:
 def is_common_state_pattern(pattern: str) -> bool:
     """Whether the managed *pattern* matches only Common Booley State.
 
-    A pattern with no slash before its end matches at every depth, inside
-    Checkout directories too, so it does not.
+    A pattern with no slash before its end matches at every depth, below
+    directories that hold Checkout Booley State too, so it does not.
 
     Raises:
         UnclassifiedBooleyPathError: The Booley Directory table does not
