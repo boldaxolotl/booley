@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.flexnet_relay_topology import healthy_topology, relay_inspect, role_labels
 from tests.sidecar_image_helpers import SIDECAR_ALPINE_BASE
 
 from booley.eda.provisioning.licensing import flexnet_docker
@@ -52,99 +53,18 @@ _UNHEALTHY = (0, "running unhealthy", "")
 _INSPECT_FAILURE = (1, "", "daemon busy")
 
 
-def _relay_state(
-    *,
-    env: list[str] | None = None,
-    config_overrides: dict | None = None,
-    state_overrides: dict | None = None,
-    **host_overrides,
-) -> dict:
-    """The relay's ``container inspect`` document; arguments override one drifted field."""
-    host = {
-        "Binds": None,
-        "PortBindings": {},
-        "PublishAllPorts": False,
-        "ReadonlyRootfs": True,
-        "CapAdd": None,
-        "CapDrop": ["ALL"],
-        "Privileged": False,
-        "PidMode": "",
-        "IpcMode": "private",
-        "UsernsMode": "",
-        "Devices": [],
-        "DeviceRequests": None,
-        "SecurityOpt": ["no-new-privileges:true"],
-        "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=1m"},
-        "PidsLimit": 64,
-        "Memory": 64 * 1024 * 1024,
-        "NanoCpus": 500_000_000,
-        "Ulimits": [{"Name": "nofile", "Hard": 256, "Soft": 256}],
-        "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
-        "LogConfig": {"Type": "json-file", "Config": {"max-file": "2", "max-size": "1m"}},
-        **host_overrides,
-    }
-    config = {
-        "Image": IMAGE_ID,
-        "User": "65532:65532",
-        "Env": env
-        or [
-            "BOOLEY_FLEXNET_UPSTREAM_IPV4=10.20.30.40",
-            "BOOLEY_FLEXNET_SERVER_HOSTID=license-server-01",
-            "BOOLEY_FLEXNET_LMGRD_PORT=2100",
-            "BOOLEY_FLEXNET_VENDOR_PORT=2101",
-            "BOOLEY_FLEXNET_CONNECT_TIMEOUT=10",
-            "BOOLEY_FLEXNET_IDLE_TIMEOUT=300",
-            "BOOLEY_FLEXNET_MAX_CONNECTIONS=32",
-            "PATH=/usr/local/bin",
-        ],
-        "ExposedPorts": None,
-        **(config_overrides or {}),
-    }
-    networks = {
-        _PRIVATE: {"Aliases": ["booley-license-xilinx", "license-server-01"]},
-        _OUTBOUND: {"Aliases": []},
-    }
-    return {
-        "Image": IMAGE_ID,
-        "State": {"Running": True},
-        "Config": config,
-        "HostConfig": host,
-        "Mounts": [],
-        "NetworkSettings": {"Networks": networks},
-        **(state_overrides or {}),
-    }
+def _relay_state(**overrides) -> dict:
+    return relay_inspect(_RESOURCES, IMAGE_ID, **overrides)
 
 
 def _role_labels(role: str, labels: tuple[str, ...]) -> str:
-    issuance = dict(item.split("=", 1) for item in labels)
-    return json.dumps(
-        {**issuance, "booley.role": role, "booley.session-id": _RESOURCES.session_id}
-    )
+    return role_labels(_RESOURCES, role, labels)
 
 
 def _topology(labels: tuple[str, ...] = ()) -> dict[str, tuple[int, str]]:
-    """Reply rules of one correctly configured, healthy relay topology."""
-    nets = "{{json .NetworkSettings.Networks}}"
-    rules = {
-        "image inspect": IMAGE_ID,
-        f"inspect {_RELAY}": json.dumps(_relay_state()),
-        f"inspect {_RELAY} .Config.Labels}}}}": _role_labels("license-relay", labels),
-        " ".join(_POLL): "running healthy",
-        f"inspect {_RELAY} {{{{.State.Health.Status}}}}": "healthy",
-        f"inspect {_RELAY} {nets}": json.dumps({_PRIVATE: {}, _OUTBOUND: {}}),
-        f"inspect {SESSION_CONTAINER} {nets}": json.dumps({_PRIVATE: {}}),
-    }
-    isolated = {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}
-    for network, role, internal, options, members in (
-        (_PRIVATE, "license-private-network", "true", isolated, (_RELAY, SESSION_CONTAINER)),
-        (_OUTBOUND, "license-outbound-network", "false", {}, (_RELAY,)),
-    ):
-        endpoints = {name: {"Name": name} for name in members}
-        rules[f"network inspect {network}"] = json.dumps({"Containers": endpoints})
-        rules[f"inspect {network} .Labels}}}}"] = _role_labels(role, labels)
-        rules[f"inspect {network} {{{{.Internal}}}}"] = internal
-        rules[f"inspect {network} .Options}}}}"] = json.dumps(options)
-    return {words: (0, text) for words, text in rules.items()}
+    """Reply rules of one correctly configured, healthy relay topology, image included."""
+    topology = healthy_topology(_RESOURCES, SESSION_CONTAINER, IMAGE_ID, labels)
+    return {"image inspect": (0, IMAGE_ID), **topology}
 
 
 @pytest.fixture
