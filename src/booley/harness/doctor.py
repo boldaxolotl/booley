@@ -137,6 +137,7 @@ from booley.runtime.agent_errors import ModelUnavailableError
 from booley.runtime.booley_dir import (
     BOOLEY_DIR_NAME,
     contains,
+    is_main_checkout,
     own_booley_dir,
     own_booley_dir_repo_path,
     resolve_checkout_booley_dir,
@@ -785,8 +786,11 @@ def run_doctor(args: argparse.Namespace, project_root: Path) -> int:
         print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
         return 2
     started_at = health.run_start_stamp()
-    result = run_doctor_result(args, project_root)
-    if runtime_context.inside_session_runtime():
+    # Common Booley State describes the main checkout: a worktree's findings
+    # would pass for the Project's (#5959).
+    publish = is_main_checkout(project_root)
+    result = run_doctor_result(args, project_root, record_clean=publish)
+    if publish and runtime_context.inside_session_runtime():
         # Advisory publication must never change the manual result.
         with contextlib.suppress(Exception):
             record_manual_result(project_root, result, started_at=started_at)
@@ -895,6 +899,9 @@ def _report_deep_currency(
             )
             if not doctor_deep.record_deep_attempt(booley_dir, attempt):
                 info("deep result was not saved")
+    if summary is not None and not persist:
+        # The status line below is the Project's record, not this run's.
+        info("deep result was not saved: only a run in the main checkout records it")
     status = observe_deep_status(project_root)
     info(status.render())
     return replace(result, deep_status=status)
