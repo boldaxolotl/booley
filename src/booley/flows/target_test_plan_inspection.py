@@ -2,7 +2,8 @@
 
 Takes a typed request and returns a :class:`DiagnosticReport`; the caller
 (Doctor) only renders it. The owner knows nothing of Doctor, CLI orchestration
-or rendering.
+or rendering. The audit also notes a Verilator HDL sim Target that cannot run
+randomized-initialization Test Runs.
 
 Permitted effects: reads ``<booley_dir>/tests.toml`` and the Project's
 ``.core`` files through :class:`TargetCatalog`; no subprocess, writes nothing.
@@ -10,10 +11,12 @@ Permitted effects: reads ``<booley_dir>/tests.toml`` and the Project's
 
 from __future__ import annotations
 
+import shlex
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.project_config import (
@@ -34,6 +37,13 @@ from booley.targets.selection import (
 )
 
 __all__ = ["TargetTestPlanInspectionRequest", "inspect_target_test_plans"]
+
+# Verilator's defaults in the Sandbox Image's pinned release (v5.054,
+# V3Options::V3Options in src/V3Options.cpp): an unset option keeps them.
+_X_INIT_DEFAULTS = {"x-assign": "fast", "x-initial": "unique"}
+_X_INIT_VALUE = "unique"
+# +verilator+rand+reset+2 randomizes, +1 sets all ones; 0 (zeros) is the default.
+_RAND_RESET_ARGUMENTS = ("+verilator+rand+reset+2", "+verilator+rand+reset+1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +120,8 @@ def _audit_test_run_plans(
     Target: a Test Variant that overrides a Target plusarg, arguments or a
     ``seed`` template on a Cocotb Target, ``default_seed`` on a Target that
     cannot be seeded. A Target that passes gets one line naming how its Test
-    Runs are seeded; "unseeded" is a fact about the Target, not a problem.
+    Runs are seeded; "unseeded" is a fact about the Target, not a problem. A NOTE
+    may follow it (:func:`_note_random_initialization`).
     """
     try:
         catalog = TargetCatalog.build(project_root)
@@ -140,6 +151,7 @@ def _audit_test_run_plans(
             )
             continue
         findings.pass_(_test_run_plan_line(handle.selector, plan))
+        _note_random_initialization(handle.selector, inspection, plan, findings)
 
 
 def _simulation_adapter(inspection: TargetInspection) -> str:
@@ -165,3 +177,83 @@ def _test_run_plan_line(selector: str, plan: TargetTestPlan) -> str:
         f"Target '{selector}' Test Runs are seeded through {plan.mechanism.describe()} "
         f"(Default Seed {plan.default_seed})"
     )
+
+
+def _x_init_settings(inspection: TargetInspection) -> dict[str, str]:
+    """The last value the Target's Verilator options give ``x-assign`` and ``x-initial``.
+
+    Flow options are read first, then the legacy ``tools: verilator:`` options.
+    Edalize joins the entries into one command line, so each is shell-split.
+    Option files (``-f``) are not read.
+    """
+    words: list[str] = []
+    for options in (inspection.flow_options, inspection.tool_options):
+        entries = options.get("verilator_options")
+        if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+            continue
+        for entry in cast("Sequence[object]", entries):
+            try:
+                words.extend(shlex.split(str(entry)))
+            except ValueError:
+                words.append(str(entry))
+    settings: dict[str, str] = {}
+    pending: str | None = None
+    for word in words:
+        if pending is not None:
+            settings[pending] = word
+            pending = None
+            continue
+        flag, equals, value = word.partition("=")
+        option = flag.removeprefix("-").removeprefix("-")
+        if not flag.startswith("-") or option not in _X_INIT_DEFAULTS:
+            continue
+        if equals:
+            settings[option] = value
+        else:
+            pending = option
+    return settings
+
+
+def _note_random_initialization(
+    selector: str, inspection: TargetInspection, plan: TargetTestPlan, findings: Findings
+) -> None:
+    """NOTE a Verilator HDL Target whose Test Runs cannot randomize or set initial values.
+
+    That takes both x-init build options at ``unique`` and a Test Variant that
+    passes a random-reset argument. Cocotb Targets have the ``cocotb`` adapter.
+    """
+    if plan.adapter != "verilator":
+        return
+    settings = _x_init_settings(inspection)
+    unset: list[str] = []
+    flags: list[str] = []
+    for option, default in _X_INIT_DEFAULTS.items():
+        if settings.get(option, default) == _X_INIT_VALUE:
+            continue
+        flag = f"--{option} {_X_INIT_VALUE}"
+        flags.append(flag)
+        unset.append(f"{flag} (set to {settings[option]})" if option in settings else flag)
+    missing: list[str] = []
+    fixes: list[str] = []
+    if flags:
+        missing.append(f"its Verilator options do not set {' and '.join(unset)}")
+        fixes.append(f"add {' '.join(flags)} to the Target's verilator_options")
+    if not any(
+        argument in _RAND_RESET_ARGUMENTS
+        for table in plan.variant_tables
+        for variant in table.variants
+        for argument in variant.args
+    ):
+        random, ones = _RAND_RESET_ARGUMENTS
+        missing.append(f"no Test Variant passes {random} or {ones}")
+        fixes.append(
+            "give one of the Target's Tests a Test Variant in tests.toml that passes "
+            f'{random}, for example rand_init = ["{random}"] in its variants table '
+            '(a new variants table also needs default = "<variant>")'
+        )
+    if missing:
+        findings.note(
+            f"Target '{selector}' cannot run randomized-initialization Test Runs: "
+            f"{'; '.join(missing)}",
+            "; ".join(fixes),
+        )
