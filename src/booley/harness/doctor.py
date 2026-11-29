@@ -1299,19 +1299,6 @@ def _outer_branch_for_project_data(
     return None
 
 
-def _common_booley_dir(root: Path, reporter: _Reporter) -> Path | None:
-    """The Main Booley Directory holding the Job handle map.
-
-    Reports a skip with the reason when it cannot be resolved, so the checks
-    that read it never vanish silently.
-    """
-    try:
-        return resolve_common_booley_dir(root)
-    except (OSError, ValueError, RuntimeError) as exc:
-        reporter.skip_(f"Main Booley Directory checks skipped - {exc}")
-        return None
-
-
 _GOAL_LEFTOVER_DIRECTORIES = (RETIRED_GOALS_DIR, RETIRED_GOALSETS_DIR)
 
 
