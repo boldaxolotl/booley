@@ -105,7 +105,7 @@ MANIFEST_JSON = CanonicalJsonForm(
 REFERENCE_JSON = CanonicalJsonForm(
     ensure_ascii=False, allow_nan=False, indent=None, trailing_newline=True
 )
-#: The projection hashed into the Approved Waiver Set digest.
+#: The projection hashed into the Waiver Set digest.
 WAIVER_SET_JSON = CanonicalJsonForm(
     ensure_ascii=False, allow_nan=True, indent=None, trailing_newline=False
 )
