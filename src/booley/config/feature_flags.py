@@ -48,6 +48,12 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "booley flow sim --coverage: per-point waiver entries; a stale entry costs only itself",
         3605,
     ),
+    FeatureFlag(
+        "coverage-test-metrics-removal",
+        "metrics.toml: a coverage table declares coverage metrics only; "
+        "booley init writes the test bound under [defaults.sim]",
+        4387,
+    ),
 )
 
 
@@ -95,6 +101,11 @@ def enabled_features(project_root: Path | None = None) -> frozenset[str]:
         )
     except (FileNotFoundError, SourceCheckoutProjectError):
         return frozenset()
+    return directory_features(directory)
+
+
+def directory_features(directory: Path) -> frozenset[str]:
+    """The flags the ``booley.toml`` of Booley Directory *directory* enables; none without one."""
     try:
         with resolve_toml(directory).open("rb") as handle:
             data = tomllib.load(handle)
