@@ -29,6 +29,7 @@ def test_stalled_workflow_step_fails_with_elapsed_time_and_partial_output(
     # exec makes sleep the direct child, so the unfixed direct-child kill also ends the stall.
     sleep_s = math.ceil(60 * _STALL_S)
     stalled = {"run": f"echo STALL-MARKER\nexec sleep {sleep_s}\n"}
+    # `_run` is the RISC-V workflow tests' step runner; no production entry point runs steps.
     with pytest.raises(pytest.fail.Exception) as raised:
         test_riscv_tooling_workflow._run(tmp_path, stalled, {})  # pyright: ignore[reportPrivateUsage]
     message = str(raised.value)
