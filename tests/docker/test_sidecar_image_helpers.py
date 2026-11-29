@@ -176,8 +176,10 @@ def test_cleanup_failure_does_not_mask_body_failure(
                 pytest.fail("docker rm -f timed out after 30 s")
             return run_child(argv, **kwargs)
 
-        # boundary: run_bounded_child's timeout failure, which takes a real hang-guard wait
-        monkeypatch.setattr(sidecar_image_helpers, "run_bounded_child", stalls_on_removal)
+        # The real timeout failure takes a hang-guard wait.
+        monkeypatch.setattr(  # boundary: run_bounded_child's timeout failure
+            sidecar_image_helpers, "run_bounded_child", stalls_on_removal
+        )
 
     with (
         pytest.raises(ValueError, match="body failed") as caught,

@@ -107,10 +107,10 @@ def test_parse_docker_time(value, expected):
 @pytest.mark.parametrize(
     "started,heartbeat,expected",
     [
-        pytest.param("00:00:10", (0, "999.0"), 999.0, id="heartbeat-wins"),
+        pytest.param("00:00:10", (0, "999.0"), (10.0, 999.0), id="heartbeat-wins"),
         # A restarted container keeps the previous session's heartbeat file.
-        pytest.param("23:59:00", (0, "10.0"), 86340.0, id="restart-clamp"),
-        pytest.param("00:00:42", (1, ""), 42.0, id="no-heartbeat"),
+        pytest.param("23:59:00", (0, "10.0"), (86340.0, 86340.0), id="restart-clamp"),
+        pytest.param("00:00:42", (1, ""), (42.0, 42.0), id="no-heartbeat"),
     ],
 )
 def test_collect_takes_activity_from_heartbeat_clamped_to_start(
@@ -119,7 +119,7 @@ def test_collect_takes_activity_from_heartbeat_clamped_to_start(
     docker.answer(_STARTED, stdout=f"1970-01-01T{started}Z")
     _in_turn(docker, "exec", heartbeat)
 
-    assert [c.last_activity for c in reaper.collect()] == [expected]
+    assert [(c.started_at, c.last_activity) for c in reaper.collect()] == [expected]
 
 
 _MISSING = {"exec": [(0, _NO_HEARTBEAT)]}
@@ -184,6 +184,26 @@ def test_licensed_cleanup_reports_every_residual(docker):
         "container:booley-license-relay-cccccccccccccccc",
         "network:booley-license-outbound-cccccccccccccccc",
         "network:booley-license-private-cccccccccccccccc",
+    )
+
+
+@pytest.mark.parametrize("survivor", ["", "def"], ids=["orphaned", "session-survives"])
+def test_license_relay_topology_is_removed_only_without_a_project_session(docker, survivor):
+    _licensed(docker)
+    docker.answer(_NAMES, stdout="")
+    docker.answer("ps", "-aq", "label=booley.role=license-relay", stdout="relay")
+    docker.answer("ps", "-aq", f"label={reaper.PROJECT_LABEL}={'b' * 64}", stdout=survivor)
+
+    assert _reap() == []
+    session = "b" * 16
+    assert _lifecycle(docker) == (
+        []
+        if survivor
+        else [
+            ["rm", "-f", f"booley-license-relay-{session}"],
+            ["network", "rm", f"booley-license-outbound-{session}"],
+            ["network", "rm", f"booley-license-private-{session}"],
+        ]
     )
 
 
@@ -366,9 +386,10 @@ def test_engine_response_is_validated_and_connection_closed(
         def close(self):
             calls.append("closed")
 
-    # boundary: the HTTP connection to the Engine socket; inspect_exec opens the fixed
-    # /var/run/docker.sock, which a test cannot serve
-    monkeypatch.setattr(reaper, "_EngineConnection", Connection)
+    # inspect_exec opens the fixed /var/run/docker.sock, which a test cannot serve.
+    monkeypatch.setattr(  # boundary: the HTTP connection to the Engine socket
+        reaper, "_EngineConnection", Connection
+    )
 
     if error:
         with pytest.raises(error):

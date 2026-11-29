@@ -40,14 +40,15 @@ def test_invalid_environment_exits_with_its_reason(monkeypatch, variable, value,
 
 
 @pytest.mark.parametrize(
-    "allowlist,status",
+    "allowlist,listening,status,counted",
     [
-        pytest.param(None, b"403", id="defaults-only"),
-        pytest.param('["127.0.0.1"]', b"200", id="env-allowlist"),
+        pytest.param(None, True, b"403", "blocked", id="defaults-only"),
+        pytest.param('["127.0.0.1"]', True, b"200", "allowed", id="env-allowlist"),
+        pytest.param('["127.0.0.1"]', False, b"502", "errors", id="unreachable-target"),
     ],
 )
 def test_entry_serves_until_sigterm_and_prints_stats(
-    monkeypatch, caplog, capsys, allowlist, status
+    monkeypatch, caplog, capsys, allowlist, listening, status, counted
 ):
     import proxy_entry
 
@@ -67,7 +68,11 @@ def test_entry_serves_until_sigterm_and_prints_stats(
     monkeypatch.setattr(proxy_entry.signal, "signal", record)
     caplog.set_level(logging.INFO, logger="proxy_entry")
     entry = threading.Thread(target=proxy_entry.main, daemon=True)
-    with socket.create_server(("127.0.0.1", 0)) as upstream:
+    with socket.socket() as upstream:
+        # A bound socket that does not listen holds its port and refuses connections.
+        upstream.bind(("127.0.0.1", 0))
+        if listening:
+            upstream.listen()
         target = f"127.0.0.1:{upstream.getsockname()[1]}"
         entry.start()
         try:
@@ -85,10 +90,7 @@ def test_entry_serves_until_sigterm_and_prints_stats(
             entry.join(timeout=hang_guard_s())
 
     assert not entry.is_alive()
-    allowed = status == b"200"
     assert json.loads(capsys.readouterr().out) == {
-        "allowed": int(allowed),
-        "blocked": int(not allowed),
-        "errors": 0,
-        "blocked_log": [] if allowed else [f"CONNECT {target}"],
+        **{"allowed": 0, "blocked": 0, "errors": 0, counted: 1},
+        "blocked_log": [f"CONNECT {target}"] if counted == "blocked" else [],
     }
