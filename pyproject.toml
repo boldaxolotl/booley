@@ -207,6 +207,7 @@ max-statements = 40
 
 [tool.ruff.lint.isort]
 known-first-party = ["booley"]
+split-on-trailing-comma = false
 
 [tool.ruff.lint.per-file-ignores]
 # Deliberate design choices, not style violations:
