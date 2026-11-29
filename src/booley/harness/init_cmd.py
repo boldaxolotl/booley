@@ -19,7 +19,7 @@ Steps, in the order :func:`run_init` runs them. The number the user sees is
 allocated at print time by :meth:`InitContext.step_banner`, so it is always
 contiguous; identity lives in the ``record`` key, not the number.
 
-    - Host bootstrap preflight (git, Docker, VS Code); unavailable Docker aborts
+    - Host bootstrap preflight (git, Docker); unavailable Docker aborts
     - Scaffold a new IP from scratch (``--scaffold`` only)
     - Booley Directory (.booley/ with config skeletons)
     - Agent authentication setup
@@ -2404,8 +2404,7 @@ def _record_bootstrap(ctx: InitContext, result: BootstrapResult) -> None:
             ctx.record(name, "err", finding.detail)
         elif finding.state in {BootstrapState.PENDING, BootstrapState.WARNING}:
             warn(f"{finding.resource}: {finding.detail}")
-            # The editor is optional: its absence is not pending work for `--check-only`.
-            ctx.record(name, "skip" if finding.resource == "vscode" else "warn", finding.detail)
+            ctx.record(name, "warn", finding.detail)
         elif finding.state is BootstrapState.CHANGED:
             ok(f"{finding.resource}: {finding.detail}")
             ctx.record(name, "ok", finding.detail)

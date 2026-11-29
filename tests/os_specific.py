@@ -255,7 +255,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/harness/test_doctor_sandbox_git_identity.py",
     "tests/harness/test_doctor_selftest_builtin.py",
     "tests/harness/test_eda_grants.py",
-    "tests/harness/test_editor_config.py",
     "tests/harness/test_endpoint_help.py",
     "tests/harness/test_gateway_auth_reporting.py",
     "tests/harness/test_git_utils.py",

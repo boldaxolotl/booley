@@ -32,14 +32,8 @@ def _fake_booley(root: Path, *, init_output: str = "[OK] initialized") -> tuple[
         "with open(os.environ['COMMAND_LOG'], 'a', encoding='utf-8') as stream:\n"
         "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "if sys.argv[1] == 'bootstrap':\n"
-        "    before = subprocess.run(['code', '--list-extensions'], check=True, "
-        "capture_output=True, text=True)\n"
-        "    assert 'ms-vscode-remote.remote-containers' not in before.stdout\n"
-        "    subprocess.run(['code', '--install-extension', "
-        "'ms-vscode-remote.remote-containers', '--force'], check=True)\n"
-        "    after = subprocess.run(['code', '--list-extensions'], check=True, "
-        "capture_output=True, text=True)\n"
-        "    assert 'ms-vscode-remote.remote-containers' in after.stdout\n"
+        "    code = os.path.join(os.environ['HOME'], 'bin', 'code')\n"
+        "    assert not os.path.exists(code), code\n"
         "elif sys.argv[1] == 'init':\n"
         "    import shutil\n"
         "    agent = shutil.which('codex')\n"
@@ -146,14 +140,8 @@ def test_host_doctor_uses_isolated_paths_and_records_evidence(
     assert evidence["candidate"] == {"sha": "candidate-sha", "image_digest": "sha256:candidate"}
     assert evidence["identity"] == {"uid": os.getuid(), "gid": os.getgid()}
     assert evidence["checks"][-1] == {"id": "host-doctor.plain-issued-image", "status": "pass"}
-    assert evidence["cleanup"] == {
-        "editor_probe_removed": True,
-        "agent_cli_probe_removed": True,
-        "editor_marker_removed": True,
-    }
-    assert not (home / "bin" / "code").exists()
+    assert evidence["cleanup"] == {"agent_cli_probe_removed": True}
     assert not (home / "bin" / "codex").exists()
-    assert not (home / ".booley-ci-dev-containers").exists()
 
 
 def test_host_doctor_rejects_project_outside_isolated_root(tmp_path: Path) -> None:
@@ -198,8 +186,7 @@ def test_host_doctor_names_the_initialization_warning(
             candidate_sha="candidate-sha",
             image_digest="sha256:candidate",
         )
-    # Both stubs are removed even when the gate fails.
-    assert not (home / "bin" / "code").exists()
+    # The stub is removed even when the gate fails.
     assert not (home / "bin" / "codex").exists()
 
 
@@ -228,7 +215,6 @@ def test_host_doctor_keeps_a_preexisting_agent_cli(
             image_digest="sha256:candidate",
         )
     assert existing.read_text(encoding="utf-8") == "not ours"
-    assert not (home / "bin" / "code").exists()
 
 
 def test_no_failure_check_uses_the_closing_counts_row() -> None:
