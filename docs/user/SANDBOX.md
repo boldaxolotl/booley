@@ -422,8 +422,8 @@ reason = "This Sandbox may use the stored Git credentials."
 permanent = true
 ```
 
-If the subject contains `"` or `\`, write it between single quotes
-(`subject = '...'`).
+If the subject contains `"` or `\`, write it between triple single quotes
+(`subject = '''...'''`).
 
 ## T3 Code in the Sandbox
 
