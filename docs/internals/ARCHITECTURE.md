@@ -25,9 +25,9 @@ The diagram reads from the outside in, and so does this page:
 1. [The host and the Sandbox](#the-host-and-the-sandbox): Booley on the host
    prepares and supervises one container per Project folder, and all Booley
    work runs inside it.
-2. [Agent sessions](#agent-sessions): VS Code attaches to the Sandbox, and
-   each Developer Agent session runs as a T3 Code thread; concurrent
-   sessions get their own worktrees.
+2. [Agent sessions](#agent-sessions): the engineer reaches T3 Code in the
+   Sandbox from a browser, and each Developer Agent session runs as a
+   T3 Code thread; concurrent sessions get their own worktrees.
 3. [The MCP server](#the-mcp-server): the one surface through which every
    session reaches Booley.
 4. [Jobs](#jobs): how every run the MCP server starts shares the container's
@@ -71,14 +71,15 @@ Booley differs from a software ADE in four ways:
 
 The framing also decides where product work goes: into supervising agents
 (several sessions at once, Job progress, fast review), not into editor features.
-VS Code already is a good editor.
+To read or edit code, the engineer uses their own editor on the host, on
+the Project Root or a thread's worktree.
 
 ## The host and the Sandbox
 
 Booley installed on the host manages Host Bootstrap, the Sandbox lifecycle,
-EDA installation registrations and Project Grants, the egress proxy, and the
-idle reaper. Developer Agent commands run only inside the Sandbox, with one
-known exception through shared Git metadata (see
+EDA installation registrations and Project Grants, the egress proxy, the
+T3 Code relay, and the idle reaper. Developer Agent commands run only inside
+the Sandbox, with one known exception through shared Git metadata (see
 [Security & Trust Model](#security--trust-model)).
 
 Preparation runs in one direction: [Host
@@ -95,9 +96,10 @@ timing, and waveform stack, so most Projects need nothing installed; the
 packaged EDA tools are listed in
 [SUPPORTED-EDA-TOOLS.md](../user/SUPPORTED-EDA-TOOLS.md). The container runs
 as the non-root `agent` user with the Project Root and Booley Directory
-mounted in. It stays up when the editor window closes and stops only on
-`booley session down` or when the idle reaper finds it unattached for
-`[sandbox] idle_timeout_seconds` in the host `config.toml` (default 2 hours).
+mounted in. It stops on `booley session down`, or when the idle reaper finds
+no open T3 Code page and no terminal session in it and no Booley activity
+for the last `[sandbox] idle_timeout_seconds` in the host `config.toml`
+(default 2 hours).
 Setup and image customization are in [SETUP.md](../user/SETUP.md) and
 [SANDBOX.md](../user/SANDBOX.md#custom-sandbox-image).
 
@@ -129,25 +131,27 @@ container/host pairs (190 measured legs). Pooled median differences ranged from
 
 Cloud coding agents (Codex cloud, Devin) and research harnesses (SWE-agent,
 OpenHands) start a fresh sandbox per task. Booley uses one container per
-opened project folder instead, because EDA Jobs such as synthesis need a lot
+Project folder instead, because EDA Jobs such as synthesis need a lot
 of memory. A container per agent would have to be sized for the largest Job
 that agent might run, which wastes memory while it runs nothing that large.
 In one container, every session's Jobs draw on one Memory Budget, and
 [Job admission](#jobs) schedules them: a Job starts when its memory is free
 and queues until then.
 
-One container also fits VS Code. The Dev Containers extension attaches one
-container per VS Code window; a container per chat tab would need
-session-to-container plumbing the extension lacks. Every session shares one
-MCP server, one EDA stack, and one configuration, so another parallel session
-is just another tab. The cost is that every worktree in the container shares
-one trust domain.
+One container also suits T3 Code, which runs in it and holds every thread
+of the Project in one app. Every thread shares one MCP server, one EDA
+stack, and one Sandbox configuration; the MCP server routes a call that
+names no `work_dir` to the calling thread's checkout
+([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)), so another
+parallel session is just another thread. The cost is that every worktree
+in the container shares one trust domain.
 
 ## Agent sessions
 
-`booley init` issues the Project's devcontainer specification; reopening the
-folder in the container connects VS Code to the Sandbox. A Developer Agent
-session runs as a T3 Code thread, which T3 Code places in its own worktree
+`booley session up` starts the Sandbox and T3 Code in it, and prints a
+link that pairs a browser. The browser reaches T3 Code through the T3 Code
+relay, which Booley runs on the host's loopback. A Developer Agent session
+runs as a T3 Code thread, which can have its own worktree
 ([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)). See
 [SETUP.md](../user/SETUP.md) for the lifecycle and
 [USAGE.md](../user/USAGE.md#developer-agent-sessions) for daily use.
@@ -165,14 +169,20 @@ page can also start Booley Flows and the built-in Specialists as Standalone
 Jobs. The design is in
 [ADR 0093](../adr/0093-show-jobs-per-worktree-in-the-t3-code-preview-panel.md).
 
-### Why VS Code
+### Why T3 Code
 
-Claude Code and Codex both run in the Sandbox that VS Code attaches to, so both
-Agent CLIs share one editor and the Sandbox. The Dev Containers extension makes
-"open this repository inside the Booley container" a built-in operation, so
-Booley didn't have to build it. And the editor itself matters: hardware work is
-not pure delegation, and the user reads and edits RTL between agent turns in the
-same workspace.
+T3 Code is Booley's user interface because it is built around supervising
+agents, where
+[ADR 0083](../adr/0083-position-booley-as-an-agentic-development-environment.md)
+directs an ADE's UI work. It holds Developer Agent sessions as threads and
+gives each thread a terminal. It already gives a thread a worktree and
+removes it with the last thread that uses it, so Booley only prepares each
+new worktree; a second owner would disagree with T3 Code about names,
+location, and removal
+([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)). And T3 Code already
+lists threads, so Booley adds only its Dashboard of Jobs, which T3 Code's
+preview panel shows without a fork, as decided in
+[ADR 0093](../adr/0093-show-jobs-per-worktree-in-the-t3-code-preview-panel.md).
 
 ## The MCP server
 
