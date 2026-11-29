@@ -960,7 +960,7 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
 def test_a_rows_times_are_in_the_users_timezone_whatever_the_browsers(
     world, monkeypatch, tmp_path
 ):
-    monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "UTC")
+    monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+00:00")  # UTC without a zone database
     monkeypatch.setenv("TZ", "America/Los_Angeles")  # the page's browser, as in the Sandbox
     ended = "2026-10-08T10:00:02Z"
     codex = {"client": "codex", "thread": "codex-thread-1"}
