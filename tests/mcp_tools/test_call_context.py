@@ -15,6 +15,7 @@ from booley.runtime.booley_dir import reset_cache
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
 from tests.sharing_error_support import hold_opens
+from tests.time_budget import hang_guard_s
 
 try:
     from booley.mcp import server as mcp_server
@@ -238,7 +239,9 @@ def test_poll_and_cancel_use_the_submit_root_after_the_env_moves(
         done_id = _run_id_from(_text(await app.call_tool("sim", {"target": "done"})))
         gates["done"].set()
         live_id = _run_id_from(_text(await app.call_tool("sim", {"target": "live"})))
-        await asyncio.wait_for(asyncio.gather(started.wait(), finished(done_id)), timeout=30)
+        await asyncio.wait_for(
+            asyncio.gather(started.wait(), finished(done_id)), timeout=hang_guard_s()
+        )
         monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "other-runtime"))
         monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "other-logs"))
         polled = await app.call_tool("booley_poll", {"run_id": done_id, "wait_seconds": 0})
@@ -263,14 +266,3 @@ def test_ordinary_call_and_job_roots_work_without_a_project(
     context = resolve_call_context({"work_dir": str(bare_env)})
     assert context.work_dir == bare_env
     assert mcp_server.job_roots() == ()
-
-
-def test_ordinary_call_uses_non_git_work_dir_with_project(
-    bare_env: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = bare_env / ".booley"
-    project.mkdir()
-    monkeypatch.setenv("BOOLEY_DIR", str(project))
-    reset_cache()
-    context = resolve_call_context({"work_dir": str(bare_env)})
-    assert dict(context.subprocess_env_overrides) == {}

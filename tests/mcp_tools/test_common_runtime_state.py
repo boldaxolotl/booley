@@ -24,6 +24,7 @@ from tests.harness.doctor_run_support import findings, run_doctor
 from tests.mcp_tools.reviewer_support import install_agent
 from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 from tests.sandbox_venue_fake import place
+from tests.time_budget import hang_guard_s
 
 
 @pytest.fixture
@@ -54,7 +55,7 @@ def test_start_prune_keeps_main_handles_of_jobs_a_worktree_server_wrote(worktree
     monkeypatch.delenv("BOOLEY_LOGS_DIR")
     thread = handle_pruning.prune_at_start()
     assert thread is not None
-    thread.join(timeout=30)
+    thread.join(timeout=hang_guard_s())
 
     assert set(HandleStore(main).load().entries) == {"run-1"}
 

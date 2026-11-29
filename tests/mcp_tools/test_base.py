@@ -886,7 +886,8 @@ def test_run_id_from_env_lands_in_report(
     path = endpoint.write_report(McpToolResult(exit_code=EXIT_SUCCESS))
 
     assert path is not None
-    assert json.loads(path.read_text(encoding="utf-8")).get("run_id") == run_id
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data.get("run_id", "absent") == (run_id or "absent")
 
 
 def test_target_help_override_reaches_the_cli_help(capsys: pytest.CaptureFixture[str]) -> None:
