@@ -27,6 +27,7 @@ from booley.runtime.project_repositories import (
     run_git,
 )
 from booley.runtime.worktree_paths import worktree_creation_config
+from booley.runtime.worktrees import WorktreeEntry, parse_worktree_porcelain
 
 _REMOVAL_DOC = f'{sandbox_doc_path("WORKTREES.md")} → "Removing a worktree"'
 
@@ -274,6 +275,15 @@ def rollback_project_pairing(source: Path, worktree: Path, name: str) -> None:
 def kept_paired_branches(source: Path) -> list[str]:
     """Name each ``booley-worktree/*`` branch of *source* that no registered checkout has."""
     return list(_paired_branches_without_checkout(source))
+
+
+def prunable_registrations(source: Path) -> list[WorktreeEntry]:
+    """List the registrations of *source* that Git marks prunable.
+
+    ``git worktree prune`` would drop them; Git does not mark a locked one.
+    """
+    listing = _require_git(source, "worktree", "list", "--porcelain")
+    return [entry for entry in parse_worktree_porcelain(listing) if entry.prunable is not None]
 
 
 def _paired_branches_without_checkout(source: Path) -> dict[str, bool]:

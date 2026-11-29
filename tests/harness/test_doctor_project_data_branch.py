@@ -13,7 +13,7 @@ from booley.harness import doctor
 from booley.runtime import directory_migration_git
 from booley.runtime.worktree_evidence import tracked_booley_paths
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
-from tests.harness.doctor_run_support import findings, run_doctor, write_project
+from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
 from tests.harness.git_support import git_stdout as _git
 
 
@@ -390,3 +390,51 @@ def test_common_state_scan_skips_a_worktree_with_a_retired_layout(tmp_path, monk
     assert _messages(result, "pass", "Common Booley State") == [
         "no Common Booley State in 0 worktree Booley Directories"
     ]
+
+
+def _paired_checkout(booley_dir: Path, folder: Path, name: str) -> Path:
+    """Register a Paired Checkout at *folder*/.booley on ``booley-worktree/<name>``."""
+    _git(booley_dir, "worktree", "add", "-b", f"booley-worktree/{name}", str(folder / ".booley"))
+    return folder / ".booley"
+
+
+_WARNED = ("deleted", "beside-cut-short", "in-sandbox")
+
+
+@pytest.mark.parametrize("case", [*_WARNED, "folder-kept", "locked", "host-with-absolute-links"])
+def test_paired_checkout_whose_folder_is_gone_warns_until_pruned(tmp_path, monkeypatch, case):
+    root, booley_dir = _repositories(tmp_path, "main", "main")
+    _commit(booley_dir, "baseline.txt")
+    if case not in ("in-sandbox", "host-with-absolute-links"):
+        _git(booley_dir, "config", "worktree.useRelativePaths", "true")
+    folder = _paired_checkout(booley_dir, tmp_path / "t3-gone", "t3-gone")
+    if case == "beside-cut-short":
+        (_paired_checkout(booley_dir, tmp_path / "t3-cut", "t3-cut") / ".git").unlink()
+    if case == "locked":
+        _git(booley_dir, "worktree", "lock", str(folder))
+    if case == "folder-kept":
+        (folder / ".git").unlink()
+    else:
+        shutil.rmtree(folder.parent)
+    listing = _git(booley_dir, "worktree", "list", "--porcelain")
+    serve_healthy_doctor_host(monkeypatch, root)
+    if case == "in-sandbox":
+        enter_sandbox(monkeypatch)
+
+    result = run_doctor(root)
+
+    found = _warnings(result, "project-data.worktree-prunable")
+    if case not in _WARNED:
+        assert found == []
+        return
+    [warning] = found
+    assert str(folder) in warning.message and "booley-worktree/t3-gone" in warning.message
+    assert f"git -C {quote_arg(str(booley_dir))} worktree prune" in warning.fix
+    assert ("t3-cut" in warning.fix) == (case == "beside-cut-short")
+    assert _warnings(result, "project-data.worktree-branch-kept") == []
+    assert _git(booley_dir, "worktree", "list", "--porcelain") == listing
+    _git(booley_dir, "worktree", "prune")
+    pruned = run_doctor(root)
+    assert _warnings(pruned, "project-data.worktree-prunable") == []
+    kept = _warnings(pruned, "project-data.worktree-branch-kept")
+    assert "booley-worktree/t3-gone" in [w.subject for w in kept]
