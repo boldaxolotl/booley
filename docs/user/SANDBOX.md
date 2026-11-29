@@ -395,35 +395,15 @@ edits before you apply them.
 
 ## Git credential helpers in the Sandbox
 
-A Git credential helper is a program that supplies your Git logins. Any process
-in the Sandbox, the Developer Agent included, can ask it for them.
-`booley doctor`, run inside the Sandbox, warns `sandbox.git-credential-helper`
-for each helper that the system or global gitconfig sets, and names the file it
-is in.
-
-The warning's subject is the helper's `<key>=<value>`, such as
-`credential.helper=store`, with URL logins and unquoted `username=` and
-`password=` values masked as `***`.
-
-To remove a helper, delete its `helper` line from the file Doctor names. If your
-image sets it in `/etc/gitconfig`, remove it from the Dockerfile or image
-instead, then [apply the change](#applying-sandbox-changes).
-
-To keep one, [waive](DOCTOR.md#doctor-waivers-doctor-waiverstoml) the warning
-with its subject, copied from the warning's ID:
-
-```toml
-version = 1
-
-[[waiver]]
-check = "sandbox.git-credential-helper"
-subject = "credential.helper=store"
-reason = "This Sandbox may use the stored Git credentials."
-permanent = true
-```
-
-If the subject contains `"` or `\`, write it between triple single quotes
-(`subject = '''...'''`).
+Any process in the Sandbox, the Developer Agent included, can ask a Git
+credential helper for your Git logins. `booley doctor`, run inside the Sandbox,
+warns `sandbox.git-credential-helper` for each helper in the system or global
+gitconfig. The warning's subject is the helper's `<key>=<value>`, such as
+`credential.helper=store`, with logins and passwords masked as `***`. Its fix
+says how to remove the helper, or gives the
+[waiver](DOCTOR.md#doctor-waivers-doctor-waiverstoml) that accepts it, such as
+`check = "sandbox.git-credential-helper"` with
+`subject = "credential.helper=store"`.
 
 ## T3 Code in the Sandbox
 

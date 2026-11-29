@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -185,12 +186,22 @@ def test_gitconfig_identity_is_foreign_unless_it_is_the_image_default(
 
 
 _GH = "!f() {\n /usr/bin/gh auth git-credential; }; f"
+_QUOTED = '!f() { echo "a\\b"; }; f'
+_STORE_FIX = (
+    "remove this credential helper line from the gitconfig named above (if your image "
+    "sets it, remove it there and follow the steps in "
+    "https://booley.dev/docs/sandbox/#applying-sandbox-changes); or, to accept this "
+    "helper, add a [[waiver]] to doctor-waivers.toml (version = 1) with check = "
+    '"sandbox.git-credential-helper", subject = "credential.helper=store", '
+    'reason = "<why>", and permanent = true or expires = <YYYY-MM-DD>'
+)
 
 
 def test_each_credential_helper_warns_with_its_own_subject_and_file(sandbox_git):
     sandbox_git.add_credential_helper("system", "store")
     for helper in ("store", _GH):
         sandbox_git.add_credential_helper("global", helper, "https://github.com")
+    sandbox_git.add_credential_helper("global", _QUOTED)
     sandbox_git.set_full_override()
 
     checks = _inspect(sandbox_git)[CREDENTIAL_ID]
@@ -199,9 +210,17 @@ def test_each_credential_helper_warns_with_its_own_subject_and_file(sandbox_git)
         "credential.helper=store",
         "credential.https://github.com.helper=store",
         "credential.https://github.com.helper=!f() { /usr/bin/gh auth git-credential; }; f",
+        f"credential.helper={_QUOTED}",
+    ]
+    literals = [  # each subject as the TOML string the user copies
+        '"credential.helper=store"',
+        '"credential.https://github.com.helper=store"',
+        '"credential.https://github.com.helper=!f() { /usr/bin/gh auth git-credential; }; f"',
+        r'"credential.helper=!f() { echo \"a\\b\"; }; f"',
     ]
     system, global_ = (sandbox_git.config_files[s].as_posix() for s in ("system", "global"))
-    for check, file in zip(checks, (system, global_, global_), strict=True):
+    files = (system, global_, global_, global_)
+    for check, file, literal in zip(checks, files, literals, strict=True):
         assert check.warning is not None
         assert check.warning.check_id == CREDENTIAL_ID
         # Git echoes the path as given for some scopes and slash-normalized for others.
@@ -210,7 +229,9 @@ def test_each_credential_helper_warns_with_its_own_subject_and_file(sandbox_git)
         assert (system if file == global_ else global_) not in message
         assert _NO_EDITOR.search(message + check.fix) is None
         assert "remove this credential helper line" in check.fix
-        assert f"waive {CREDENTIAL_ID} with this warning's subject" in check.fix
+        assert f'check = "{CREDENTIAL_ID}", subject = {literal},' in check.fix
+        assert tomllib.loads(f"subject = {literal}")["subject"] == check.warning.subject
+    assert checks[0].fix == _STORE_FIX
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,7 @@ The functions return data and print nothing; Doctor owns the presentation.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from dataclasses import dataclass
@@ -26,7 +27,7 @@ from booley.runtime.incontainer_git_identity import (
     GitIdentityError,
     load_git_identity,
 )
-from booley.runtime.sandbox_apply import OWN_IMAGE_STEPS, Attachment, apply_steps
+from booley.runtime.sandbox_apply import APPLY_DOC_URL, OWN_IMAGE_STEPS, Attachment, apply_steps
 
 OVERRIDE_CHECK = "sandbox.git-identity-override"
 GITCONFIG_CHECK = "sandbox.gitconfig-identity"
@@ -47,11 +48,6 @@ _GITCONFIG_FIX = (
     "while the override is complete this identity is only a fallback: waive "
     f"{GITCONFIG_CHECK} in doctor-waivers.toml, or remove the user.name/user.email "
     "entries from the gitconfig named above"
-)
-_CREDENTIAL_HELPER_FIX = (
-    "remove this credential helper line from the gitconfig named above; or, to accept "
-    f"this helper, waive {CREDENTIAL_HELPER_CHECK} with this warning's subject in "
-    "doctor-waivers.toml"
 )
 _USERINFO_RE = re.compile(r"(://)[^/\s]*@")
 _QUOTED_SECRET_RE = re.compile(r"""(['"])(password|username)=[^'"]*\1""")
@@ -239,16 +235,27 @@ def inspect_credential_helpers(checkout: Path) -> list[IdentityCheck]:
 def _credential_helper_check(entry: _ConfigEntry, position: int) -> IdentityCheck:
     """Warn about one helper; *position* keeps helpers that redact identically apart."""
     key, value = _redacted(entry.key), _redacted(entry.value)
+    subject = f"{key}={value}"
     message = (
         f"system or global gitconfig sets Git credential helper {key}='{value}' "
         f"({entry.origin}); any process in this Sandbox, including the agent, can ask it "
         "for credentials; the Sandbox Image sets none"
     )
     return IdentityCheck(
-        warning=warning(
-            CREDENTIAL_HELPER_CHECK, message, subject=f"{key}={value}", dedupe=str(position)
-        ),
-        fix=_CREDENTIAL_HELPER_FIX,
+        warning=warning(CREDENTIAL_HELPER_CHECK, message, subject=subject, dedupe=str(position)),
+        fix=_credential_helper_fix(subject),
+    )
+
+
+def _credential_helper_fix(subject: str) -> str:
+    """Removal steps, then a waiver entry whose TOML ``subject`` matches *subject*."""
+    return (
+        "remove this credential helper line from the gitconfig named above (if your "
+        f"image sets it, remove it there and follow the steps in {APPLY_DOC_URL}); "
+        "or, to accept this helper, add a [[waiver]] to doctor-waivers.toml "
+        f'(version = 1) with check = "{CREDENTIAL_HELPER_CHECK}", subject = '
+        f'{json.dumps(subject, ensure_ascii=False)}, reason = "<why>", and '
+        "permanent = true or expires = <YYYY-MM-DD>"
     )
 
 
