@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import zoneinfo
 
 import pytest
 
@@ -119,6 +120,29 @@ class TestBuildSpec:
         spec = build_spec(dc.APP_NONE, local_timezone="Asia/Tbilisi")
 
         assert spec["remoteEnv"]["BOOLEY_LOCAL_TIMEZONE"] == "Asia/Tbilisi"
+
+    @pytest.mark.parametrize(
+        ("local_timezone", "tz"),
+        [
+            pytest.param(
+                "Asia/Tbilisi",
+                "Asia/Tbilisi",
+                id="iana",
+                marks=pytest.mark.skipif(
+                    "Asia/Tbilisi" not in zoneinfo.available_timezones(),
+                    reason="needs the IANA zone database (Windows has none without tzdata)",
+                ),
+            ),
+            pytest.param("+04:00", None, id="offset"),
+            pytest.param("posixrules", None, id="loadable-non-zone"),
+            pytest.param("", None, id="empty"),
+        ],
+    )
+    def test_sandbox_tz_is_set_only_for_an_iana_local_timezone(self, local_timezone, tz):
+        spec = build_spec(dc.APP_NONE, local_timezone=local_timezone)
+
+        assert spec["containerEnv"].get("TZ") == tz
+        assert "TZ" not in spec["remoteEnv"]
 
     @pytest.mark.parametrize(
         "skills", [[], [("deslop", "/host/skills/deslop"), ("grill-me", "/host/x/grill-me")]]
