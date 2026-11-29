@@ -12,6 +12,7 @@ from booley.core.boundary import as_float, as_int
 from booley.core.exit_codes import EXIT_CANCELLED, EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 
 _ITEM_LIMIT = 5
+_TEXT_LIMIT = 180
 # Headline for a Simulation report an older Booley wrote; matches the Flow's refusal in wording only.
 _OLDER_SIMULATION_REPORT = "written by an older Booley; no longer supported"
 # Endpoints whose reports are Flow reports; any other endpoint is an MCP tool.
@@ -43,7 +44,7 @@ def _sequence(value: object) -> Sequence[object]:
     return value if isinstance(value, (list, tuple)) else ()
 
 
-def literal(value: object, *, limit: int = 180) -> str:
+def literal(value: object) -> str:
     """Accept only finite scalar values; terminal controls never reach the UI."""
     if isinstance(value, str):
         if any(
@@ -51,7 +52,7 @@ def literal(value: object, *, limit: int = 180) -> str:
         ):
             return ""
         value = value.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
-        return value[:limit] + ("…" if len(value) > limit else "")
+        return value[:_TEXT_LIMIT] + ("…" if len(value) > _TEXT_LIMIT else "")
     if isinstance(value, bool):
         return "yes" if value else "no"
     if as_float(value) is not None:
