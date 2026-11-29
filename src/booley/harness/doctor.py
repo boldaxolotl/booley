@@ -1444,6 +1444,7 @@ def _run_runtime_phase(
         reporter.warn_,
         reporter.skip_,
         reporter.fail_,
+        checkout=project,
     )
     _run_mcp_checks(project, sandbox, docker_exe, sandbox_image, reporter)
     # Before the Flow phase, which can start a stopped Sandbox.
@@ -2737,17 +2738,24 @@ def _check_current_runtime_web_isolation(_pass: Check, _fail: Fail) -> None:
 
 
 def _check_current_runtime_git_identity(
-    project: ProjectAudit | None, _pass: Check, _warn: Warn, _skip: Check
+    project: ProjectAudit | None,
+    checkout: ProjectAudit | None,
+    _pass: Check,
+    _warn: Warn,
+    _skip: Check,
 ) -> None:
     """Check Git would commit as ``[agent.git]`` and no gitconfig competes with it
-    or installs a credential helper."""
-    if project is None:
+    or installs a credential helper.
+
+    ``[agent.git]`` is the Sandbox *project*'s; Git is asked in *checkout*, whose
+    branch can select conditional configuration."""
+    if project is None or checkout is None:
         _skip("Sandbox Git identity checks skipped - project config invalid")
         return
     for result in (
-        sandbox_git_identity.inspect_override(project.project_root, project.booley_dir),
-        sandbox_git_identity.inspect_gitconfig_identity(project.project_root),
-        *sandbox_git_identity.inspect_credential_helpers(project.project_root),
+        sandbox_git_identity.inspect_override(checkout.project_root, project.booley_dir),
+        sandbox_git_identity.inspect_gitconfig_identity(checkout.project_root),
+        *sandbox_git_identity.inspect_credential_helpers(checkout.project_root),
     ):
         if result.warning is not None:
             _warn(result.warning, result.fix)
@@ -2830,14 +2838,19 @@ def _run_container_checks(
     _warn: Check,
     _skip: Check,
     _fail: Fail,
+    *,
+    checkout: ProjectAudit | None,
 ) -> None:
-    """Run container EDA tool and runtime checks."""
+    """Run container EDA tool and runtime checks.
+
+    *project* owns the Sandbox; *checkout*'s Git state and Targets are what runs in it.
+    """
     from booley.runtime import runtime_context
 
     _section("Container checks")
     if runtime_context.inside_session_runtime():
         _check_current_runtime_web_isolation(_pass, _fail)
-        _check_current_runtime_git_identity(project, _pass, _warn, _skip)
+        _check_current_runtime_git_identity(project, checkout, _pass, _warn, _skip)
         _check_current_runtime_egress(_pass, _warn, _fail)
         _skip(_no_docker_skip_reason())
         return
@@ -2858,7 +2871,7 @@ def _run_container_checks(
     _check_image_bakes_current_booley(project, docker_exe, image, _pass, _warn)
     _check_container_uid(project, docker_exe, image, _pass, _warn, _fail)
     container_check = _container_command_check(docker_exe, image, verbose, _pass, _fail)
-    _run_container_tool_checks(project, container_check)
+    _run_container_tool_checks(checkout, container_check)
     _check_riscv_toolchain(docker_exe, image, _pass, _skip, _fail)
 
 

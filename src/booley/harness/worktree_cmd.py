@@ -71,7 +71,8 @@ def _add_prepare_parser(commands: argparse._SubParsersAction) -> None:
             "and links the root AGENTS.md and CLAUDE.md to the worktree's own guidance file. "
             "It does nothing outside a Booley Project and refuses the main checkout and "
             "a Booley Directory outside the checkout. If a step fails, the run deletes what it "
-            "created. A second run creates nothing new. Submodules are not filled."
+            "created; a guidance link failure only warns. A second run keeps what exists, "
+            "repairs the links, and runs the hook again. Submodules are not filled."
         ),
     )
     prepare.add_argument(
@@ -184,23 +185,24 @@ def _prepare(path: Path) -> int:
             raise
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    with layout_gate(target.main):  # concurrent prepares share info/exclude
-        _link_root_guidance(target.worktree, made.path)
+    _link_root_guidance(target.main, target.worktree, made.path)
     kept = "" if made.created else " (kept)"
     print(f"Prepared worktree {target.name!r}: {made.kind}{kept}", file=sys.stderr)
     return 0
 
 
-def _link_root_guidance(worktree: Path, booley_dir: Path) -> None:
+def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
     """Create or repair the root guidance links, as init does; a failure only warns."""
+    from booley.core.layout_lock import layout_gate
     from booley.harness.setup.guidance_links import CANON_NAME, ensure_guidance_links
     from booley.runtime.init_plan import InitPreconditionError
 
     if not (booley_dir / CANON_NAME).is_file():
         return
     try:
-        ensure_guidance_links(worktree, booley_dir)
-    except (OSError, InitPreconditionError) as exc:
+        with layout_gate(main):  # concurrent prepares share info/exclude
+            ensure_guidance_links(worktree, booley_dir)
+    except (OSError, InitPreconditionError, BooleyLayoutError) as exc:
         print(f"WARNING: root guidance links not created: {exc}", file=sys.stderr)
 
 

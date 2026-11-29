@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from booley.core import layout_lock
+from booley.core.file_lock import LockTimeoutError
 from booley.core.host_shell import quote_arg
 from booley.harness import booley as tlr
 from booley.harness import worktree_cmd
@@ -276,6 +278,28 @@ def test_prepare_links_the_root_guidance_to_the_worktrees_own_file(
     assert (worktree / "CLAUDE.md").samefile(canon)
     status = _git(worktree, "status", "--porcelain").stdout
     assert not any(name in status for name in names)
+
+
+def test_prepare_warns_when_the_link_step_cannot_take_the_layout_gate(
+    project: Path, monkeypatch, capsys
+) -> None:
+    _write(project / ".booley" / "AGENTS.md", "# Guidance\n")
+    worktree = _git_worktree(project, "t3-locked")
+    real_gate, entries = layout_lock.layout_gate, []
+
+    def busy_after_prepare(root: Path):
+        entries.append(root)
+        if len(entries) > 1:
+            raise LockTimeoutError("layout gate is busy")
+        return real_gate(root)
+
+    monkeypatch.setattr(layout_lock, "layout_gate", busy_after_prepare)
+
+    assert _prepare(worktree) == 0
+
+    assert "WARNING: root guidance links not created: layout gate is busy" in (
+        capsys.readouterr().err
+    )
 
 
 def test_prepare_warns_when_a_root_guidance_link_cannot_be_made(project: Path, capsys) -> None:

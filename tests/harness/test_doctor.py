@@ -62,6 +62,8 @@ from tests.booley_checkouts_support import (
     init_repo,
     isolate_git,
     linked_worktree,
+    main_project,
+    snapshot,
 )
 from tests.conftest import add_git_command_config
 from tests.devcontainer_spec_support import build_spec
@@ -523,6 +525,13 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     if checkout == "invalid-main":
         toml.write_text("sandbox = 1\n", encoding="utf-8")
     patch_doctor_environment(monkeypatch, root, root / ".booley")
+    indexes: list[Path] = []
+    inspect_git = doctor.inspection.inspect_interactive_git
+    monkeypatch.setattr(
+        doctor.inspection,
+        "inspect_interactive_git",
+        lambda request: indexes.append(request.project_root) or inspect_git(request),
+    )
 
     result = run_doctor(root)
 
@@ -533,12 +542,121 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
         assert skipped.severity is Severity.FAIL
         assert "run `booley doctor` in" in skipped.fix
         return
+    assert indexes == [root]  # the checkout's own index, not the main checkout's
     drift = findings(result, "interactive.devcontainer-drift")
     assert [Path(f.subject) for f in drift] == [spec_path]
     assert findings(result, "guidance.links-unhealthy") == []
     assert not any("no .devcontainer/devcontainer.json" in f.message for f in result.findings)
     notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
     assert len(notes) == (checkout == "worktree")
+
+
+def test_runtime_phase_checks_the_main_sandbox_and_keeps_the_checkouts_own_state(
+    tmp_path, monkeypatch
+):
+    isolate_git(tmp_path, monkeypatch)
+    main = main_project(tmp_path)
+    worktree = snapshot(main)
+    checkout = readiness.ProjectAudit(worktree, worktree / ".booley", {}, "")
+    sandbox = readiness.ProjectAudit(main, main / ".booley", {}, "")
+    monkeypatch.setattr(readiness, "load_project", lambda _root: SimpleNamespace(project=sandbox))
+    calls: dict[str, tuple] = {}
+    for name in (
+        "_sandbox_image",
+        "_check_runtime_location",
+        "_check_sandbox_memory",
+        "_check_sandbox_swap",
+        "_check_seat_caps",
+        "_run_container_checks",
+        "_run_mcp_checks",
+        "_run_t3_code_checks",
+        "_run_project_checks",
+    ):
+        monkeypatch.setattr(
+            doctor, name, lambda *args, _name=name, **kw: calls.update({_name: (args, kw)})
+        )
+    monkeypatch.setattr(
+        readiness, "inspect_worktree_portability", lambda _request: DiagnosticReport(())
+    )
+    reporter = SimpleNamespace(
+        pass_=None, warn_=None, skip_=None, fail_=None, note_=None, diagnostics=lambda _r: None
+    )
+
+    doctor._run_runtime_phase(checkout, None, False, reporter, lambda _message: None)
+
+    for name in (
+        "_sandbox_image",
+        "_check_sandbox_memory",
+        "_check_sandbox_swap",
+        "_check_seat_caps",
+        "_run_container_checks",
+        "_run_t3_code_checks",
+    ):
+        assert calls[name][0][0] is sandbox, name
+    assert calls["_run_container_checks"][1] == {"checkout": checkout}
+    assert calls["_run_mcp_checks"][0][:2] == (checkout, sandbox)
+    assert calls["_run_project_checks"][0][0] is checkout
+
+
+def test_in_sandbox_git_checks_read_the_checkouts_conditional_configuration(tmp_path, monkeypatch):
+    isolate_git(tmp_path, monkeypatch)
+    main = main_project(tmp_path)
+    worktree = tmp_path / "thread"
+    add = ["git", "worktree", "add", "-q", "-b", "thread", str(worktree)]
+    run_bounded_child(add, cwd=main, check=True)
+    helper = tmp_path / "thread.gitconfig"
+    helper.write_bytes(b"[credential]\n\thelper = store\n")
+    include = f'[includeIf "onbranch:thread"]\n\tpath = {helper.as_posix()}\n'
+    (tmp_path / "empty-git-config").write_bytes(include.encode())
+    sandbox = readiness.ProjectAudit(main, main / ".booley", {}, "")
+    checkout = readiness.ProjectAudit(worktree, worktree / ".booley", {}, "")
+    subjects: list[str | None] = []
+
+    doctor._check_current_runtime_git_identity(
+        sandbox,
+        checkout,
+        lambda _message: None,
+        lambda found, _fix: subjects.append(found.subject),
+        lambda _message: None,
+    )
+
+    assert "credential.helper=store" in subjects
+
+
+@pytest.mark.parametrize("inside", [True, False], ids=["sandbox", "host"])
+def test_container_checks_take_git_state_and_targets_from_the_checkout(
+    tmp_path, monkeypatch, inside
+):
+    sandbox = readiness.ProjectAudit(tmp_path / "main", tmp_path / "main", {}, "")
+    checkout = readiness.ProjectAudit(tmp_path / "thread", tmp_path / "thread", {}, "")
+    seen: list[readiness.ProjectAudit] = []
+    monkeypatch.setattr("booley.runtime.runtime_context.inside_session_runtime", lambda: inside)
+    for name in (
+        "_check_current_runtime_web_isolation",
+        "_check_current_runtime_egress",
+        "_check_sandbox_image_provenance",
+        "_check_image_freshness",
+        "_check_derived_image_freshness",
+        "_check_custom_image_freshness",
+        "_check_image_bakes_current_booley",
+        "_check_container_uid",
+        "_check_riscv_toolchain",
+    ):
+        monkeypatch.setattr(doctor, name, lambda *_args: None)
+    monkeypatch.setattr(doctor, "_docker_image_exists_by_name", lambda _image: True)
+    monkeypatch.setattr(
+        doctor, "_check_current_runtime_git_identity", lambda *args: seen.append(args[1])
+    )
+    monkeypatch.setattr(
+        doctor, "_run_container_tool_checks", lambda project, _check: seen.append(project)
+    )
+
+    quiet = lambda *_args: None  # noqa: E731 - every sink is unused here
+    doctor._run_container_checks(
+        sandbox, "docker", "image", False, quiet, quiet, quiet, quiet, checkout=checkout
+    )
+
+    assert seen == [checkout]
 
 
 def test_doctor_fails_when_devcontainer_tracked(tmp_path, monkeypatch, capsys):
