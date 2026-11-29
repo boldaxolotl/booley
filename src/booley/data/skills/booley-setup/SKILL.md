@@ -393,7 +393,7 @@ wants you to break these; it doesn't.
   into the repo. A frozen `firmware.hex` hides the real dependency and rots on
   the first source change. Step 0's worked example and Step 2's data-files
   guidance give the mechanics (project `Dockerfile` + `post-setup` hook for
-  once-per-worktree steps; `[flows.sim].pre_run_commands` for per-test
+  per-checkout steps; `[flows.sim].pre_run_commands` for per-test
   builds).
 
 ## Configuration reference

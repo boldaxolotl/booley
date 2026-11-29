@@ -254,7 +254,7 @@ script lines) as you go.
     and belongs in the verdict table as such.
   Generator-based designs (Chisel, SpinalHDL, Amaranth/Migen, HLS) are
   feasible only if the emitted Verilog is captured as the design source: as a
-  fileset, with the generator run by the post-setup hook (once per worktree)
+  fileset, with the generator run by the post-setup hook (per checkout)
   or by `pre_run_commands` (per test).
 - **Current EDA tools.** Whatever the repo uses today (visible in its
   Makefiles, `*.f` file lists, `scripts/`/`flow/` directories, TCL, and CI
@@ -1033,9 +1033,9 @@ compile-flag probe.
    Python deps), see `/booley-docs/SANDBOX.md` → "Custom sandbox image" (its "With the RISC-V image" callout).
 
 2. **Post-setup hook**: build the firmware on demand instead of committing a
-   `.hex`. A Project setup script can run inside the container after a
-   worktree is created; point it at the repo's software build (Ibex's is a
-   Make target):
+   `.hex`. The hook runs inside the Sandbox in each prepared worktree and in
+   the main checkout when `booley session up` starts the Sandbox; point it at
+   the repo's software build (Ibex's is a Make target):
 
    ```bash
    # .booley/hooks/post-setup.sh — the riscv toolchain is on PATH
