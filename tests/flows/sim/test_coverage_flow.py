@@ -1034,15 +1034,16 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
 
 
 @pytest.mark.parametrize(
-    ("old", "infrastructure"),
+    ("old", "infrastructure", "stage"),
     [
-        ("%Error: rtl/counter.sv:1:8: syntax error", False),
-        ("Project compile inputs changed during coverage preparation", True),
+        ("%Error: rtl/counter.sv:1:8: syntax error", False, "build"),
+        ("Project compile inputs changed during coverage preparation", True, "build"),
+        ("coverage build slot unavailable: slot lost", True, "run"),
     ],
-    ids=["compile-error", "changed-input"],
+    ids=["compile-error", "changed-input", "launch-slot"],
 )
 def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evaluates(
-    tmp_path, monkeypatch, old: str, infrastructure: bool
+    tmp_path, monkeypatch, old: str, infrastructure: bool, stage: str
 ):
     from booley.flows.sim.coverage_analysis_input import read_coverage_record
     from booley.flows.sim.coverage_policy import (
@@ -1052,33 +1053,53 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         evaluate_coverage_record,
     )
     from booley.flows.sim.coverage_record import DurableTargetIdentity
+    from booley.flows.sim.coverage_record_store import load_coverage_record
     from booley.flows.sim.record.store import SimulationRecordStore
     from booley.flows.sim.verilator_coverage import SimulationBuildResult
 
-    # *old* and its class are what a coverage build recorded before it used the ordinary group.
+    # *old* and its class are what a coverage build, or a launch with its own adapter result
+    # file, recorded before they used the ordinary path.
     class Stored(NativeExecution):
         def build(self, request):
+            if stage == "run":
+                return super().build(request)
             return SimulationBuildResult(False, old, infrastructure_error=infrastructure)
+
+        def run(self, request):
+            stale = self.evidence_root / f".booley-coverage-adapter-{'a' * 32}.json"
+            stale.write_text("{}", encoding="utf-8")
+            return SimulationRunResult("inconclusive", old, infrastructure_error=True)
 
     data = _coverage_project(tmp_path, monkeypatch)
     result = _coverage(tmp_path, Stored())
 
     invocation = data.parent / "reports/sim/1/targets/sim_0"
-    loaded = read_coverage_record(invocation / "coverage.json")
     store = SimulationRecordStore(invocation / "record")
-    assert store.scan().interrupted == ()
-    record = loaded.coverage_record
+    # A failed launch leaves its coverage work item to be resumed; a failed build finishes it.
+    assert bool(store.scan().interrupted) is (stage == "run")
+    if stage == "build":
+        record = read_coverage_record(invocation / "coverage.json").coverage_record
+    else:
+        # A launch failure ends the collection before a Target projection is published.
+        (retained,) = (invocation / "record").rglob("coverage-record/coverage.json")
+        record = load_coverage_record(retained).coverage_record
     assert record.target.selector == "sim_0"
     assert result.exit_code == 2
     code = "COV_INFRASTRUCTURE_ERROR" if infrastructure else "COV_COVERAGE_BUILD_FAILED"
-    assert code in result.outcome.report_text
+    if stage == "build":
+        assert code in result.outcome.report_text
+    else:
+        assert code in {item["code"] for item in record.collection["diagnostics"]}
     # The report quotes an infrastructure message; a design failure stays in the record.
     assert (old in result.outcome.report_text) is infrastructure
-    grade = result.outcome.detail["records"]["sim_0"]["grade"]
+    if stage == "build":
+        grade = result.outcome.detail["records"]["sim_0"]["grade"]
+    else:
+        (grade,) = [run["grade"] for run in result.outcome.detail["targets"]["sim_0"]["test_runs"]]
     assert grade == ("error" if infrastructure else "fail")
     assert record.evaluation["status"] == "not_requested"
     diagnostics = record.collection["diagnostics"]
-    assert [item["message"].endswith(old) for item in diagnostics] == [True]
+    assert diagnostics and all(item["message"].endswith(old) for item in diagnostics)
     criterion = CoverageCriterion(
         DurableTargetIdentity(record.target.identity),
         (CoverageThreshold("line", Fraction(50)),),
