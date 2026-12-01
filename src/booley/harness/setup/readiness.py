@@ -45,6 +45,7 @@ from booley.harness.setup.project_origin import read_project_origin
 from booley.harness.setup.scaffold import is_scaffold_core_description
 from booley.runtime import runtime_context
 from booley.runtime.booley_dir import (
+    linked_worktree_main,
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
     resolve_main_checkout_root,
@@ -630,10 +631,17 @@ def _check_agents_md(project: ProjectAudit, report: Findings) -> None:
     else:
         report.warn(
             "project guidance root links are missing or stale",
-            f"run {runtime_context.booley_init_hint()} to recreate the root AGENTS.md and CLAUDE.md links",
+            f"run {_guidance_link_command(project.project_root)} to recreate the root AGENTS.md and CLAUDE.md links",
             check_id="guidance.links-unhealthy",
         )
     _check_guidance_runtime_note(canon, report)
+
+
+def _guidance_link_command(project_root: Path) -> str:
+    """The command that creates the root guidance links in this checkout."""
+    if linked_worktree_main(project_root) is not None:
+        return "`booley worktree prepare`"
+    return runtime_context.booley_init_hint()
 
 
 def _check_guidance_runtime_note(canon: Path, report: Findings) -> None:
@@ -770,15 +778,15 @@ def _check_core_projections(project_root: Path, report: Findings) -> None:
     except (core_projection.CoreProjectionError, OSError) as exc:
         report.fail(
             f"could not inspect stealth core projections: {exc}",
-            f"fix the authored core, then run any Booley Flow to refresh the projections{_init_alternative()}",
+            f"fix the authored core, then run any Booley Flow to refresh the projections{_init_alternative(project_root)}",
         )
     else:
-        _report_projection_issues(issues, report)
+        _report_projection_issues(project_root, issues, report)
     _check_projection_exclude(project_root, report)
 
 
 def _report_projection_issues(
-    issues: tuple[core_projection.ProjectionIssue, ...], report: Findings
+    project_root: Path, issues: tuple[core_projection.ProjectionIssue, ...], report: Findings
 ) -> None:
     """WARN for copies a Flow run refreshes or a person deletes; FAIL for a foreign file.
 
@@ -793,7 +801,7 @@ def _report_projection_issues(
     if drifted:
         report.warn(
             f"stealth core projections are missing or stale: {', '.join(map(str, drifted))}",
-            f"run any Booley Flow to refresh them{_init_alternative()}",
+            f"run any Booley Flow to refresh them{_init_alternative(project_root)}",
             check_id="stealth.projections-not-current",
         )
     if orphaned:
@@ -812,8 +820,13 @@ def _report_projection_issues(
         report.pass_("stealth core projections match .booley/cores/")
 
 
-def _init_alternative() -> str:
-    """Name `booley init` beside a Flow run, except where Init is refused."""
+def _init_alternative(project_root: Path) -> str:
+    """Name `booley init` beside a Flow run, except where it is refused or cannot help.
+
+    In a linked worktree, `booley init` does not write that worktree's projections.
+    """
+    if linked_worktree_main(project_root) is not None:
+        return ""
     if runtime_context.runtime_location() is runtime_context.RuntimeLocation.ISSUED_SANDBOX:
         return ""
     return f", or run {runtime_context.booley_init_hint()}"

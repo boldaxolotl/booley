@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import pytest
 
+from booley.harness import doctor
 from booley.mcp.endpoint_validation import validate_custom_endpoints
+from booley.runtime.booley_dir import reset_cache
 
 
 @pytest.fixture
@@ -26,12 +29,8 @@ def _endpoint(data, *, name="custom_check", base="McpTool", extra=""):
     (data / "mcp_tools/custom.py").write_text(source, encoding="utf-8")
 
 
-def test_doctor_ignores_project_endpoint_satisfies(project, caplog):
-    root, data = project
-    for satisfies in ("[]", "['missing_gate']"):
-        _endpoint(data, extra=f"    satisfies = {satisfies}\n")
-        assert validate_custom_endpoints(root) == []
-    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+def _warnings(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
 
 
 @pytest.mark.parametrize(
@@ -43,15 +42,20 @@ def test_doctor_ignores_project_endpoint_satisfies(project, caplog):
         ("    sandbox: str\n", False),
         ("    sandbox = alias = 'host'\n", False),
         ("    unrelated: str = 'host'\n", False),
+        ("    satisfies = []\n", False),  # satisfies is no longer read (#4422)
+        ("    satisfies = ['missing_gate']\n", False),
     ],
 )
-def test_sandbox_metadata_warning_only_for_a_literal_string(project, caplog, declaration, warns):
+def test_only_literal_sandbox_metadata_warns(project, caplog, declaration, warns):
     root, data = project
     _endpoint(data, extra=declaration)
-    validate_custom_endpoints(root)
-    assert ("delete the retired sandbox metadata" in caplog.text) is warns
+
+    assert validate_custom_endpoints(root) == []
+    (warning,) = _warnings(caplog) if warns else ("",)
+    assert len(_warnings(caplog)) == int(warns)
     if warns:
-        assert "endpoints run in the Sandbox" in caplog.text
+        assert "delete the retired sandbox metadata" in warning
+        assert "endpoints run in the Sandbox" in warning
 
 
 _NO_SUBCLASS_REASON = (
@@ -101,7 +105,7 @@ def test_disabled_flow_and_private_files_are_not_validated(project, caplog):
     (data / "booley.toml").write_text("[flows.lint]\nenabled = false\n")
     (data / "mcp_tools/_ignored.py").write_text("invalid syntax !")
     assert validate_custom_endpoints(root) == []
-    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert _warnings(caplog) == []
 
 
 @pytest.mark.parametrize(
@@ -122,64 +126,24 @@ def test_invalid_endpoint_configuration_fails_closed(project, config, message):
 def test_project_without_custom_endpoint_directory_is_valid(project):
     root, data = project
     (data / "mcp_tools").rmdir()
-    validate_custom_endpoints(root)
+    assert validate_custom_endpoints(root) == []
 
 
-def test_doctor_source_checkout_validation_is_failure_not_traceback():
-    from pathlib import Path
-
-    from booley.harness import doctor
-
-    outcomes = []
-    doctor._check_custom_endpoints(
-        Path(doctor.__file__).resolve().parents[3],
-        lambda _: pytest.fail("Source Checkout was accepted as a Project"),
-        lambda *_a: pytest.fail("Source Checkout produced a warning"),
-        lambda message, fix="": outcomes.append(message),
-    )
-    assert len(outcomes) == 1
-    assert "Source Checkout cannot be initialized or used as a Project" in outcomes[0]
+def _source_checkout(_tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Path:
+    return Path(doctor.__file__).resolve().parents[3]
 
 
-def test_doctor_warns_once_per_skipped_file_without_pass_line(project):
-    from booley.harness import doctor
-
-    root, data = project
-    (data / "mcp_tools/broken.py").write_text("x = 1\nclass Invalid(:\n", encoding="utf-8")
-    (data / "mcp_tools/ordinary.py").write_text(
+def _skipped_files(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Path:
+    tools = tmp_path / ".booley" / "mcp_tools"
+    tools.mkdir(parents=True)
+    (tools / "broken.py").write_text("x = 1\nclass Invalid(:\n", encoding="utf-8")
+    (tools / "ordinary.py").write_text(
         "class Ordinary:\n    name = 'ordinary'\n", encoding="utf-8"
     )
-    outcomes = []
-    doctor._check_custom_endpoints(
-        root,
-        lambda message: outcomes.append(("pass", message)),
-        lambda finding, fix="": outcomes.append(
-            ("warn", finding.check_id, finding.subject, str(finding), fix)
-        ),
-        lambda message, fix="": outcomes.append(("fail", message)),
-    )
-    assert outcomes == [
-        (
-            "warn",
-            "project.custom-endpoint-skipped",
-            "broken.py",
-            "custom endpoint broken.py skipped: Python syntax error on line 2: invalid syntax",
-            "fix the syntax error",
-        ),
-        (
-            "warn",
-            "project.custom-endpoint-skipped",
-            "ordinary.py",
-            f"custom endpoint ordinary.py skipped: {_NO_SUBCLASS_REASON}",
-            _NO_SUBCLASS_FIX,
-        ),
-    ]
+    return tmp_path
 
 
-def test_external_booley_directory_has_doctor_preflight_parity(tmp_path, monkeypatch):
-    from booley.harness import doctor
-    from booley.runtime.booley_dir import reset_cache
-
+def _external_booley_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "design"
     root.mkdir()
     external = tmp_path / "external-project-data"
@@ -188,13 +152,68 @@ def test_external_booley_directory_has_doctor_preflight_parity(tmp_path, monkeyp
     _endpoint(external)
     monkeypatch.setenv("BOOLEY_DIR", str(external))
     reset_cache()
-    outcomes = []
+    return root
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected"),
+    [
+        pytest.param(
+            _source_checkout,
+            [
+                (
+                    "fail",
+                    "run Doctor from the Project's workspace, not a Booley source checkout",
+                    True,
+                )
+            ],
+            id="source-checkout",
+        ),
+        pytest.param(
+            _skipped_files,
+            [
+                (
+                    "warn",
+                    "project.custom-endpoint-skipped",
+                    "broken.py",
+                    "custom endpoint broken.py skipped: "
+                    "Python syntax error on line 2: invalid syntax",
+                    "fix the syntax error",
+                ),
+                (
+                    "warn",
+                    "project.custom-endpoint-skipped",
+                    "ordinary.py",
+                    f"custom endpoint ordinary.py skipped: {_NO_SUBCLASS_REASON}",
+                    _NO_SUBCLASS_FIX,
+                ),
+            ],
+            id="one-warning-per-skipped-file",
+        ),
+        pytest.param(
+            _external_booley_directory,
+            [("pass", "custom endpoints validated")],
+            id="external-booley-directory",
+        ),
+    ],
+)
+def test_doctor_reports_custom_endpoint_validation(tmp_path, monkeypatch, layout, expected):
+    root = layout(tmp_path, monkeypatch)
+    outcomes: list[tuple[object, ...]] = []
+
+    def warn(finding, fix=""):
+        outcomes.append(("warn", finding.check_id, finding.subject, str(finding), fix))
+
+    def fail(message, fix=""):
+        refused = "Source Checkout cannot be initialized or used as a Project" in message
+        outcomes.append(("fail", fix, refused))
+
+    # Private: a whole Doctor run refuses a Source Checkout and an invalid Project before
+    # its Project checks, so only the check itself reaches these outcomes.
     doctor._check_custom_endpoints(
-        root,
-        lambda message: outcomes.append(("pass", message)),
-        lambda message, fix="": outcomes.append(("warn", message)),
-        lambda message, fix="": outcomes.append(("fail", message)),
+        root, lambda message: outcomes.append(("pass", message)), warn, fail
     )
-    assert validate_custom_endpoints(root) == []
-    assert outcomes == [("pass", "custom endpoints validated")]
-    assert not (root / ".booley").exists()
+
+    assert outcomes == expected
+    if layout is _external_booley_directory:
+        assert not (root / ".booley").exists()  # nothing written beside the Project Root

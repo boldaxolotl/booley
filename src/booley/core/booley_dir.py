@@ -327,6 +327,16 @@ def resolve_main_checkout_root(project_root: Path) -> Path:
     return _main_checkout_root(project_root) or project_root
 
 
+def linked_worktree_main(project_root: Path) -> Path | None:
+    """Return the main checkout when *project_root* is a linked worktree of it.
+
+    ``None`` for the main checkout and wherever :func:`resolve_main_checkout_root`
+    falls back to *project_root*.
+    """
+    main = resolve_main_checkout_root(project_root)
+    return None if main.resolve() == project_root.resolve() else main
+
+
 def is_main_checkout(project_root: Path) -> bool:
     """Whether *project_root* belongs to its Project's main checkout.
 
