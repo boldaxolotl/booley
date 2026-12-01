@@ -508,8 +508,8 @@ def test_deleted_root_observed_spelling_is_verified_before_label_acceptance(
     project.mkdir()
     observed = str(project).upper()
     monkeypatch.setattr(session_admission.os.path, "normcase", str.lower)
-    # Private: a case-insensitive host's resolve() lowercases the observed spelling, and no
-    # public entry point can make POSIX do that.
+    # Private: a case-insensitive host may canonicalize to a spelling that differs in case
+    # from the observed label, and no public entry point can make POSIX do that.
     canonical_text = session_admission._canonical_text
     monkeypatch.setattr(
         session_admission, "_canonical_text", lambda value: canonical_text(value).lower()

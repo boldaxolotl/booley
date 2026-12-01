@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -67,7 +68,7 @@ def test_recovery_withdraws_stamp_and_cleans_resources(
 
     assert recovered == [True]
     assert not journal.exists()
-    selector = flexnet_docker.project_resource_filter(identity)
+    selector = "label=booley.project-id=" + hashlib.sha256(identity.encode()).hexdigest()
     assert ["container", "ls", "-aq", "--filter", selector] in docker.calls
     assert ["network", "ls", "-q", "--filter", selector] in docker.calls
 
@@ -256,6 +257,8 @@ def _waiting_runtime_command(
         def finalize(self, _project: Path) -> None:
             pass
 
+    # Both need a real issued Sandbox to answer, and no public input provides one: refresh
+    # sees no VS Code Sandbox and a current headless one, so it ends after taking the lock.
     monkeypatch.setattr(session_runtime, "vscode_session_container", lambda _root: None)
     monkeypatch.setattr(session_runtime, "verified_headless_container", lambda *_args: "id")
 
@@ -277,6 +280,8 @@ def _run_runtime_command(
 
 
 def _start_grant_mutation(project, mutation, monkeypatch, done, errors) -> threading.Thread:
+    # Revoke resolves the identity from a stored grant before it commits, and this test
+    # stores none: its commit step is replaced below.
     monkeypatch.setattr(authority, "revoke_project_identity", lambda _project, _kind: str(project))
     # Private: only a patched commit step can hold the grant revocation open while the
     # runtime command waits on the real lock.
