@@ -32,6 +32,7 @@ from booley.flows.eda_failures import (
     new_attempt_token,
     render_failure_marker,
 )
+from booley.flows.invocation import BudgetPlan
 from booley.flows.job_resources import judged_commands, resolved_source_bytes, resource_phase
 from booley.flows.lint.cli import LintArguments
 from booley.flows.lint.request import LintRequest
@@ -711,6 +712,16 @@ class LintFlow(BuiltinFlow[LintRequest]):
         example="booley flow lint --target lint_soc",
     )
     code_modifying: bool = False
+
+    @classmethod
+    def job_time_budget_s(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:
+        """One active timeout budget for every selected lint Target, plus finalize grace."""
+        return BudgetPlan(
+            timeout_ms=cls._call_timeout_ms(arguments, work_dir),
+            work_units=cls._requested_target_count(arguments),
+            setup_grace_per_unit_s=0,
+            finalize_grace_s=30,
+        ).outer_timeout_s
 
     # The built-in path is make-driven end-to-end in the Sandbox.
 

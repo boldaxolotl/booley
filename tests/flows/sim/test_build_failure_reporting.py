@@ -499,8 +499,9 @@ def test_coverage_relay_and_run_output_name_project_paths(
     [
         (TIMEOUT_REASON, f"{TIMEOUT_REASON}\n--- output tail ---\n{LAST_LINE}", TIMEOUT_REASON),
         (None, "coverage Verilator identity mismatch", "coverage Verilator identity mismatch"),
+        (None, "", "build failed"),
     ],
-    ids=["reason", "reasonless"],
+    ids=["reason", "reasonless", "silent"],
 )
 def test_coverage_simulation_record_build_failure_message_is_reason(
     tmp_path: Path, reason: str | None, output: str, message: str
@@ -516,7 +517,7 @@ def test_coverage_simulation_record_build_failure_message_is_reason(
     store = SimulationRecordStore(tmp_path / "reports/1/targets/sim_0/record")
     observation = _first_build_result(store)["observation"]
     assert observation["message"] == message
-    assert output.splitlines()[-1] in observation["detail"]["text"]
+    assert (output.splitlines() or [message])[-1] in observation["detail"]["text"]
     assert store.scan().interrupted == ()
 
 

@@ -31,7 +31,14 @@ from booley.core.boundary import BoundaryError, require_dict, require_str, requi
 from booley.core.differences import format_differences
 from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, DASHBOARD_PORT
-from booley.runtime import auth_token, image_identity, incontainer_setup, project_image
+from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
+from booley.runtime import (
+    auth_token,
+    image_identity,
+    incontainer_setup,
+    license_relay,
+    project_image,
+)
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime.filesystem_utils import read_file_bytes
@@ -42,6 +49,7 @@ from booley.runtime.platform_paths import (
     same_host_path,
 )
 from booley.runtime.project_prepare import find_post_setup_hook
+from booley.runtime.runtime_context import booley_init_command
 from booley.runtime.sandbox_apply import (
     REBUILD_CONTAINER,
     Attachment,
@@ -49,9 +57,11 @@ from booley.runtime.sandbox_apply import (
     image_is_managed,
     in_sandbox_steps,
 )
+from booley.runtime.session_errors import SessionError
 
 if TYPE_CHECKING:
     from booley.eda.provisioning.authority import LicenseProfile
+    from booley.eda.provisioning.licensing.flexnet_docker import RelayResources
     from booley.runtime.session_admission import Sandbox
     from booley.runtime.session_issuance import Issuance
     from booley.runtime.session_refresh import RefreshImage
@@ -74,10 +84,6 @@ _T3_ENTRY = "python -m booley.harness.incontainer_t3 "
 _MAIN_CHECKOUT_SETUP = "python -m booley.harness.incontainer_post_setup"
 
 _LOCAL_ENV_RE = re.compile(r"\$\{localEnv:([^}:]+)\}")
-
-
-class SessionError(RuntimeError):
-    """A precondition for running the Sandbox is missing."""
 
 
 def _requested_issued_license(workspace: Path, issuance: Issuance) -> LicenseProfile | None:
@@ -794,12 +800,12 @@ def _discard_parked_session(parked: ParkedSession) -> None:
         )
 
 
-def _remove_failed_candidate(request: UpRequest, *, remove_relay: bool) -> None:
+def _remove_failed_candidate(request: UpRequest, *, relay_created: bool) -> None:
     """Remove an unverified candidate and any topology created only for it."""
     if idk.container_exists(request.name):
         _remove_session_candidate(request.name)
-    if remove_relay:
-        _remove_license_relay(request.relay)
+    if relay_created:
+        license_relay.remove(request.relay)
 
 
 @dataclass(frozen=True)
@@ -809,7 +815,7 @@ class UpRequest:
     profile: Any
     name: str
     labels: tuple[str, ...]
-    relay: Any
+    relay: RelayResources
     ui: bool = True
 
 
@@ -833,7 +839,7 @@ def _validate_up_request(workspace: Path) -> UpRequest:
         profile,
         session_container_name(workspace),
         runtime_spec.labels(issuance),
-        _relay_resources(workspace),
+        license_relay.resources(workspace),
     )
 
 
@@ -845,14 +851,13 @@ def _create_or_resume_session(workspace: Path, request: UpRequest, *, exists: bo
             session_admission.admit_start(workspace, target_name=request.name, run=_docker_runner)
         except session_admission.AdmissionError as exc:
             raise SessionError(str(exc)) from exc
-    relay, relay_created = _prepare_license_relay(
+    relay_created = license_relay.prepare(
         workspace,
-        request.relay,
         request.name,
         request.profile,
         request.labels,
-        exists,
         request.issuance.relay_image_id,
+        sandbox_exists=exists,
     )
     created = not exists
     if created:
@@ -862,7 +867,7 @@ def _create_or_resume_session(workspace: Path, request: UpRequest, *, exists: bo
             request.name,
             request.labels,
             request.profile,
-            relay,
+            request.relay,
             relay_created,
             request.issuance.relay_image_id,
         )
@@ -894,7 +899,7 @@ def _run_main_checkout_setup(
     except BaseException:
         # The next `session up` reuses a running Sandbox without its lifecycle commands.
         if created:
-            _remove_failed_candidate(request, remove_relay=relay_created)
+            _remove_failed_candidate(request, relay_created=relay_created)
         raise
     if result.returncode != 0:  # the step itself broke; a failed hook warns and exits 0
         logger.warning("post-setup hook in the main checkout failed (exit %d)", result.returncode)
@@ -950,7 +955,7 @@ def _run_up_transaction(
         if parked is not None:
             _restore_parked_session(parked)
         elif not exists and candidate_ready:
-            _remove_failed_candidate(request, remove_relay=relay_created)
+            _remove_failed_candidate(request, relay_created=relay_created)
         raise
     if parked is not None:
         _discard_parked_session(parked)
@@ -1095,8 +1100,8 @@ def verified_headless_container(workspace: Path, image: RefreshImage) -> str | N
         return None
     try:
         if profile is not None:
-            _validate_license_relay(
-                _relay_resources(workspace),
+            license_relay.validate(
+                license_relay.resources(workspace),
                 selected.name,
                 profile,
                 runtime_spec.labels(issuance),
@@ -1108,7 +1113,7 @@ def verified_headless_container(workspace: Path, image: RefreshImage) -> str | N
             expected_wheel_source_fingerprint=image.wheel_source_fingerprint,
             expected_wheel_sha256=image.wheel_sha256,
         )
-    except SessionError:
+    except (SessionError, RelayDockerError):
         return None
     return selected.container_id
 
@@ -1162,13 +1167,6 @@ def remove_refresh_predecessor(workspace: Path) -> str | None:
             detail = docker_cli.failure_detail(result, f"docker {argv[1]} failed")
             raise SessionError(f"cannot remove headless Sandbox {name!r}: {detail}")
     return container_id
-
-
-def remove_refresh_relay(workspace: Path) -> None:
-    """Remove the Project's license relay objects when any exist."""
-    relay = _relay_resources(workspace)
-    if _relay_objects_exist(relay):
-        _remove_license_relay(relay)
 
 
 def start_refreshed_sandbox(workspace: Path, request: UpRequest, image: RefreshImage) -> str:
@@ -1329,13 +1327,14 @@ def _vscode_config_matches_workspace(labels: Mapping[str, Any], workspace: Path)
     )
 
 
-def _outdated_vscode_container_remedy(names: list[str]) -> str:
+def _outdated_vscode_container_remedy(names: list[str], checkout: Path | None) -> str:
     """Name the host repair for running VS Code containers with outdated mounts."""
     joined = " ".join(names)
     return (
         f"close VS Code, then on the host run `docker stop {joined}` and `docker rm {joined}` "
         "(mounted folders and named volumes survive; anything written only inside the "
-        "container is lost), run `booley init --seed`, and reopen the folder in the "
+        f"container is lost), run {booley_init_command(checkout, seed=True, code=True)}, "
+        "and reopen the folder in the "
         "container (Dev Containers: Rebuild Container)"
     )
 
@@ -1406,7 +1405,9 @@ def _classify_drifted_container(
     return "vscode" if pinned else "outdated"
 
 
-def issued_runtime_drift_fix(workspace: Path, issuance: Issuance, drifted: list[str]) -> str:
+def issued_runtime_drift_fix(
+    workspace: Path, issuance: Issuance, drifted: list[str], *, checkout: Path | None = None
+) -> str:
     """Return the documented recreate steps for each drifted Sandbox resource."""
     from booley.runtime import session_issuance as runtime_spec
 
@@ -1425,14 +1426,16 @@ def issued_runtime_drift_fix(workspace: Path, issuance: Issuance, drifted: list[
     if ambiguous:
         actions.append(_ambiguous_sandbox_remedy(ambiguous))
     if outdated:
-        actions.append(_outdated_vscode_container_remedy(outdated))
+        actions.append(_outdated_vscode_container_remedy(outdated, checkout))
     if vscode:
         names = ", ".join(repr(name) for name in vscode)
-        steps = apply_steps(Attachment.VSCODE, managed=managed)
+        steps = apply_steps(Attachment.VSCODE, managed=managed, checkout=checkout)
         actions.append(f"for VS Code Sandbox(s) {names}, {steps}")
     if canonical in drifted:
-        actions.append(apply_steps(Attachment.HEADLESS, managed=managed))
-    return "; ".join(actions) if actions else apply_steps(None, managed=managed)
+        actions.append(apply_steps(Attachment.HEADLESS, managed=managed, checkout=checkout))
+    if actions:
+        return "; ".join(actions)
+    return apply_steps(None, managed=managed, checkout=checkout)
 
 
 def _stopped_vscode_reconcile_candidates(workspace: Path, issuance: Issuance) -> list[str]:
@@ -1483,27 +1486,11 @@ class StoppedHeadlessRuntimePlan:
     """Read-only reconciliation decision for init-owned headless resources."""
 
     container_name: str | None = None
-    relay: object | None = None
+    relay: RelayResources | None = None
 
     @property
     def pending(self) -> bool:
         return self.container_name is not None or self.relay is not None
-
-
-def _stale_relay_for_plan(
-    workspace: Path,
-    issuance: Issuance,
-    project_id: str,
-    *,
-    excluding: str = "",
-    check_sessions: bool = True,
-) -> object | None:
-    relay = _relay_resources(workspace)
-    if not _relay_objects_exist(relay) or _relay_matches_issuance(relay, issuance):
-        return None
-    if check_sessions:
-        _assert_no_other_project_sessions(project_id, excluding=excluding)
-    return relay
 
 
 def plan_stopped_headless_runtime_reconciliation(
@@ -1513,25 +1500,24 @@ def plan_stopped_headless_runtime_reconciliation(
     name = session_container_name(workspace)
     project_id = _refresh_project_id(issuance)
     state = _strict_refresh_container(name)
-    if state is None:
-        relay = _stale_relay_for_plan(workspace, issuance, project_id)
-        return StoppedHeadlessRuntimePlan(relay=relay)
-    _assert_refresh_container_owned(name, state, project_id)
-    current = _refresh_candidate_matches(state, issuance)
-    if state["State"]["Running"]:
-        if not current:
+    container = None
+    if state is not None:
+        _assert_refresh_container_owned(name, state, project_id)
+        if _refresh_candidate_matches(state, issuance):
+            return StoppedHeadlessRuntimePlan()
+        if state["State"]["Running"]:
             raise SessionError(
                 f"running Sandbox {name!r} uses an older host issuance; "
                 f"{sandbox_remedy(workspace)}"
             )
-        return StoppedHeadlessRuntimePlan()
-    if current:
-        return StoppedHeadlessRuntimePlan()
-    _assert_no_other_project_sessions(project_id, excluding=name)
-    relay = _stale_relay_for_plan(
-        workspace, issuance, project_id, excluding=name, check_sessions=False
-    )
-    return StoppedHeadlessRuntimePlan(container_name=name, relay=relay)
+        _assert_no_other_project_sessions(project_id, excluding=name)
+        container = name
+    relay = license_relay.resources(workspace)
+    if not license_relay.exists(relay) or license_relay.matches_issuance(relay, issuance):
+        return StoppedHeadlessRuntimePlan(container_name=container)
+    if container is None:
+        _assert_no_other_project_sessions(project_id)
+    return StoppedHeadlessRuntimePlan(container_name=container, relay=relay)
 
 
 def reconcile_stopped_headless_runtime(workspace: Path, issuance: Issuance) -> bool:
@@ -1547,31 +1533,8 @@ def reconcile_stopped_headless_runtime(workspace: Path, issuance: Issuance) -> b
         _remove_stopped_session_container(plan.container_name)
         logger.info("reconciled stopped headless Sandbox %r", plan.container_name)
     if plan.relay is not None:
-        _remove_license_relay(plan.relay)
+        license_relay.remove(plan.relay)
     return plan.pending
-
-
-def _relay_matches_issuance(relay, issuance: Issuance) -> bool:
-    """Whether an existing relay is positively owned by and current for issuance."""
-    from booley.eda.provisioning.licensing.flexnet_docker import SESSION_LABEL
-
-    state = _strict_refresh_container(relay.relay_container)
-    if state is None:
-        return False
-    labels = _refresh_container_labels(state)
-    if (
-        labels.get(docker_cli.ROLE_LABEL) != "license-relay"
-        or labels.get(SESSION_LABEL) != relay.session_id
-    ):
-        raise SessionError(
-            f"license relay {relay.relay_container!r} is not owned by this Project; "
-            "it was not modified"
-        )
-    from booley.runtime import session_issuance as runtime_spec
-
-    return state.get("Image") == issuance.relay_image_id and runtime_spec.labels_cover(
-        issuance, labels
-    )
 
 
 def _assert_no_other_project_sessions(project_id: str, *, excluding: str = "") -> None:
@@ -1860,49 +1823,13 @@ def _is_vscode_managed_mount(item: dict) -> bool:
     )
 
 
-def _relay_resources(workspace: Path):
-    """Return deterministic relay resources without reading current authority."""
-    from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
-
-    return resources_for_session(str(workspace.resolve()))
-
-
-def _relay_objects_exist(relay) -> bool:
-    """True when any exact deterministic relay object survived."""
-    return (
-        idk.container_exists(relay.relay_container)
-        or idk.network_exists(relay.private_network)
-        or idk.network_exists(relay.outbound_network)
-    )
-
-
-def _prepare_license_relay(
-    workspace: Path,
-    relay,
-    name: str,
-    profile: Any,
-    labels: tuple[str, ...],
-    session_exists: bool,
-    relay_image_id: str | None,
-) -> tuple[Any, bool]:
-    """Provision before create or validate before resume; return whether created."""
-    if profile is None:
-        return relay, False
-    if relay_image_id is None:
-        raise SessionError("licensed Sandbox issuance lacks an immutable relay image")
-    if session_exists:
-        _validate_license_relay(relay, name, profile, labels, relay_image_id)
-        return relay, False
-    return _provision_license_relay(workspace, profile, labels, relay_image_id), True
-
-
 def _create_session_container(
     spec: dict,
     workspace: Path,
     name: str,
     labels: tuple[str, ...],
     profile: Any,
-    relay,
+    relay: RelayResources,
     relay_created: bool,
     relay_image_id: str | None,
 ) -> None:
@@ -1910,18 +1837,18 @@ def _create_session_container(
     result = _run(docker_run_argv(spec, workspace, name))
     if result.returncode != 0:
         if relay_created:
-            _remove_license_relay(relay)
+            license_relay.remove(relay)
         raise SessionError(f"docker run failed: {docker_cli.failure_detail(result)}")
     if profile is None:
         return
     if relay_image_id is None:
         raise SessionError("licensed Sandbox issuance lacks an immutable relay image")
     try:
-        _connect_and_validate_license_relay(relay, name, profile, labels, relay_image_id)
-    except SessionError:
+        license_relay.validate(relay, name, profile, labels, relay_image_id)
+    except RelayDockerError as exc:
         _run(["docker", "rm", "-f", name])
-        _remove_license_relay(relay)
-        raise
+        license_relay.remove(relay)
+        raise SessionError(f"licensed Sandbox topology failed: {exc}") from exc
 
 
 def _start_session_container(name: str) -> None:
@@ -1931,83 +1858,6 @@ def _start_session_container(name: str) -> None:
     result = _run(["docker", "start", name])
     if result.returncode != 0:
         raise SessionError(f"docker start failed: {docker_cli.failure_detail(result)}")
-
-
-def _relay_profile(profile: Any):
-    """Translate the authority record into the relay module's validated type."""
-    from booley.eda.provisioning.licensing.flexnet_docker import RelayProfile
-
-    return RelayProfile(
-        profile.server_ipv4, profile.server_hostid, profile.lmgrd_port, profile.vendor_port
-    )
-
-
-def _provision_license_relay(
-    workspace: Path, profile: Any, labels: tuple[str, ...], relay_image_id: str | None
-):
-    """Create and health-gate the relay before creating a licensed Session."""
-    from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError, recreate_relay
-
-    try:
-        if relay_image_id is None:
-            raise SessionError("licensed Sandbox issuance lacks an immutable relay image")
-        return recreate_relay(
-            _relay_profile(profile),
-            str(workspace.resolve()),
-            image=relay_image_id,
-            issuance_labels=labels,
-            runner=idk.relay_docker,
-        )
-    except RelayDockerError as exc:
-        raise SessionError(f"could not start licensed Sandbox: {exc}") from exc
-
-
-def _connect_and_validate_license_relay(
-    relay, name: str, profile: Any, labels: tuple[str, ...], relay_image_id: str
-) -> None:
-    """Attach only the private network and verify the resulting exact topology."""
-    from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError, validate_relay
-
-    try:
-        validate_relay(
-            relay,
-            name,
-            _relay_profile(profile),
-            issuance_labels=labels,
-            image=relay_image_id,
-            runner=idk.relay_docker,
-        )
-    except RelayDockerError as exc:
-        raise SessionError(f"licensed Sandbox topology failed: {exc}") from exc
-
-
-def _validate_license_relay(
-    relay, name: str, profile: Any, labels: tuple[str, ...], relay_image_id: str
-) -> None:
-    """Fail closed when a resumed licensed Session's relay has drifted."""
-    from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError, validate_relay
-
-    try:
-        validate_relay(
-            relay,
-            name,
-            _relay_profile(profile),
-            issuance_labels=labels,
-            image=relay_image_id,
-            runner=idk.relay_docker,
-        )
-    except RelayDockerError as exc:
-        raise SessionError(f"licensed Sandbox topology is invalid: {exc}") from exc
-
-
-def _remove_license_relay(relay) -> None:
-    """Remove exact relay objects, preserving an actionable residual error."""
-    from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError, remove_relay
-
-    try:
-        remove_relay(relay, runner=idk.relay_docker)
-    except RelayDockerError as exc:
-        raise SessionError(f"could not clean up license relay: {exc}") from exc
 
 
 def _run_hook(name: str, hook: str, label: str, env: Mapping[str, str] | None = None) -> None:
@@ -2289,9 +2139,9 @@ def _down_unlocked(
     except session_admission.AdmissionError as exc:
         raise SessionError(str(exc)) from exc
     name = selected.container_id if selected is not None else session_container_name(workspace)
-    relay = _relay_resources(workspace)
+    relay = license_relay.resources(workspace)
     session_exists = selected is not None or idk.container_exists(name)
-    relay_exists = _relay_objects_exist(relay)
+    relay_exists = license_relay.exists(relay)
     if session_exists and before_stop is not None:
         before_stop(selected)
     if resolve_running_sandbox(workspace) != selected:
@@ -2306,7 +2156,7 @@ def _down_unlocked(
             detail = docker_cli.failure_detail(result, "docker rm failed")
             raise SessionError(f"cannot remove headless Sandbox {name!r}: {detail}")
     if relay_exists:
-        _remove_license_relay(relay)
+        license_relay.remove(relay)
     return DownResult(session_exists, relay_exists, t3_relay.stop(workspace))
 
 
@@ -2516,17 +2366,24 @@ def _misnamed_stamp_prefix(workspace: Path) -> str:
     return ""
 
 
-def _owner_steps(workspace: Path, attachment: Attachment | None, *, refreshable: bool) -> str:
+def _owner_steps(
+    workspace: Path, attachment: Attachment | None, *, refreshable: bool, checkout: Path | None
+) -> str:
     """Return the documented steps for *attachment*, with the first-step prefixes."""
     managed = image_is_managed(workspace)
     prefix = "" if managed else "rebuild/pull the selected external image, then "
     if not refreshable:
         prefix = _misnamed_stamp_prefix(workspace) + prefix
-    return prefix + apply_steps(attachment, managed=managed, refreshable=refreshable)
+    return prefix + apply_steps(
+        attachment, managed=managed, refreshable=refreshable, checkout=checkout
+    )
 
 
-def sandbox_remedy(workspace: Path) -> str:
-    """Choose the documented host workflow that recreates the Project's Sandbox."""
+def sandbox_remedy(workspace: Path, *, checkout: Path | None = None) -> str:
+    """Choose the documented host workflow that recreates the Project's Sandbox.
+
+    *checkout* is where the user reads the remedy, when that may be a linked worktree.
+    """
     from booley.runtime import session_issuance as runtime_spec
     from booley.runtime.runtime_context import inside_session_runtime
 
@@ -2545,10 +2402,10 @@ def sandbox_remedy(workspace: Path) -> str:
         return (
             "restore Docker connectivity and inspect Sandbox ownership on the host before repair"
         )
-    return _owner_steps(workspace, attachment, refreshable=refreshable)
+    return _owner_steps(workspace, attachment, refreshable=refreshable, checkout=checkout)
 
 
-def sandbox_entry_remedy(workspace: Path, exc: Exception) -> str:
+def sandbox_entry_remedy(workspace: Path, exc: Exception, *, checkout: Path | None = None) -> str:
     """Advise on a failure to enter the Project's Sandbox for a diagnostic probe.
 
     A capacity refusal is cleared by freeing capacity. Anything else (a running
@@ -2558,4 +2415,4 @@ def sandbox_entry_remedy(workspace: Path, exc: Exception) -> str:
     """
     if isinstance(exc, SessionError) and str(exc).startswith("Sandbox start refused:"):
         return "free Sandbox capacity using the command in the refusal, then retry"
-    return f"{sandbox_remedy(workspace)}, then retry"
+    return f"{sandbox_remedy(workspace, checkout=checkout)}, then retry"

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _isolate_runtime_files, _issued_runtime_state, _Rec
 from tests.fake_docker_executable import install_fake_docker
@@ -27,6 +28,7 @@ from booley.harness import doctor
 from booley.runtime import (
     auth_token,
     inspection,
+    license_relay,
     project_image,
     session_admission,
     session_runtime,
@@ -576,7 +578,7 @@ def test_inspection_selects_drift_remedy_once(tmp_path, monkeypatch):
     assert len(findings) == 2
     for item in findings:
         assert f"{item.message} {item.fix}".count("booley session refresh") == 1
-    remedy.assert_called_once_with(tmp_path)
+    remedy.assert_called_once_with(tmp_path, checkout=None)
 
 
 @pytest.mark.parametrize(
@@ -638,7 +640,8 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case, owne
     def differs(*_args, **_kwargs) -> None:
         raise RelayDockerError("labels differ")
 
-    monkeypatch.setattr(inspection, "validate_relay", differs)
+    # Only the report of a refused topology is under test, not what Docker refuses.
+    monkeypatch.setattr(license_relay, "validate", differs)
     if case == "differs":
         docker.networks[resources_for_session(str(root.resolve())).private_network] = {}
 
@@ -652,3 +655,29 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case, owne
 
     (failure,) = [i for i in _live_issuance(live_sandbox).findings if "relay" in i.message]
     assert failure.fix == expected
+
+
+@pytest.mark.parametrize("spec", [None, "{"], ids=["missing", "unparsable"])
+def test_spec_remedies_name_the_main_checkout_from_a_linked_worktree(
+    tmp_path, monkeypatch, spec
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    main = main_project(tmp_path)
+    if spec is not None:
+        path = main / ".devcontainer" / "devcontainer.json"
+        path.parent.mkdir()
+        path.write_text(spec, encoding="utf-8")
+    request = inspection.RuntimeInspectionRequest(
+        main, "booley-sandbox", None, checkout=snapshot(main)
+    )
+
+    [finding] = inspection.inspect_runtime(request).configuration.findings
+
+    init = f"booley init --project {quote_arg(str(main.resolve()))}"
+    if spec is None:
+        assert (
+            f"no .devcontainer/devcontainer.json - run `{init}` (or `--seed`)" in finding.message
+        )
+        assert "`booley init`" not in finding.message
+    else:
+        assert finding.fix == f"re-run {init}"

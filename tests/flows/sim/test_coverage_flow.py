@@ -340,11 +340,8 @@ def test_coverage_simulation_projection_error_tail_is_text(tmp_path, monkeypatch
         assert result.exit_code == exit_code
         projection = json.loads((root / "reports/sim/1/targets/sim_0/simulation.json").read_text())
         error_tail = projection["tests"][0]["error_tail"]
-        if verdict == "pass":
-            assert error_tail == ""
-        else:
-            assert error_tail == "coverage simulation fail"
-            assert "{" not in error_tail
+        # A failed Test Run with no recorded reason reads as a silent plain run's: empty.
+        assert error_tail == ""
 
 
 def _frozen_hook_execution(tmp_path, data, received):
@@ -362,6 +359,7 @@ def _frozen_hook_execution(tmp_path, data, received):
                 resource_flags=(),
                 commands=received[-1][1],
             )
+            self.pre_sim_sink(evidence)
             return SimulationRunResult(result.verdict, result.output, evidence)
 
     def execution_factory(_handle, options, commands, access):
@@ -1101,8 +1099,8 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         assert code in result.outcome.report_text
     else:
         assert code in {item["code"] for item in record.collection["diagnostics"]}
-    # The report quotes an infrastructure message; a design failure stays in the record.
-    assert (old in result.outcome.report_text) is infrastructure
+    # The report quotes the failure, as a plain run's report does.
+    assert old in result.outcome.report_text
     if stage == "build":
         grade = result.outcome.detail["records"]["sim_0"]["grade"]
     else:
