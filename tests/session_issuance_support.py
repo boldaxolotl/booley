@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from booley.core.sandbox_layout import T3_POLICY_TARGET
+from booley.eda.provisioning.policies.vivado import wrapper_path
 from booley.runtime import devcontainer as dc
 from booley.runtime import session_issuance as runtime_spec
 from tests.devcontainer_spec_support import build_spec
@@ -102,7 +103,17 @@ def damaged(
 SANDBOX_IMAGE_ID = "sha256:" + "a" * 64
 
 
-def sandbox_image(image_id: str, t3_policy: bytes | None = SHIPPED_T3_POLICY) -> dict[str, Any]:
-    """The shared fake's record of a Sandbox Image holding *t3_policy* (``None``: no file)."""
+def sandbox_image(
+    image_id: str, t3_policy: bytes | None = SHIPPED_T3_POLICY, *, vivado: bool = False
+) -> dict[str, Any]:
+    """The shared fake's record of a Sandbox Image holding *t3_policy* (``None``: no file).
+
+    *vivado* adds the files of the built-in Vivado compatibility contract.
+    """
     files = {} if t3_policy is None else {T3_POLICY_TARGET: t3_policy.decode("utf-8")}
+    if vivado:
+        files["/usr/local/bin/vivado"] = wrapper_path().read_bytes().decode("utf-8")
+        files["/usr/lib/x86_64-linux-gnu/libudev.so.1"] = "\x7fELFfixture"
+        files["/usr/lib/x86_64-linux-gnu/libpixman-1.so.0"] = "\x7fELFfixture"
+        files["/usr/lib/locale/locale-archive"] = "archive:en_US.utf8"
     return {"Id": image_id, "Files": files}
