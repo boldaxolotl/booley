@@ -462,6 +462,7 @@ branch as it is in your local repository.
 - **A thread you start** has the switch off. You can turn it on for that
   thread before you send its first message.
 - **A scheduled task** has the switch on when you create it.
+- **A thread's agent** cannot start a worktree from the remote.
 
 Under the default [egress proxy](#host-configuration-configtoml), the Sandbox
 reaches your remote only if the proxy allows the remote's host. Otherwise,
