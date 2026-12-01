@@ -30,6 +30,7 @@ from booley.harness.nangate_pdk import CONTAINER_ROOT
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS
 from booley.runtime import auth_token, devcontainer, session_runtime
 from booley.runtime.endpoint_execution import ExecutionResult
+from booley.runtime.platform_paths import docker_mount_path
 from booley.targets.catalog import TargetCatalog
 from tests.conftest import symlink_or_skip
 from tests.docker_cli_guard import docker_cli_absent
@@ -292,7 +293,7 @@ def test_spec_mounts_the_setup_pdk_cache_read_only(project: Path, tmp_path: Path
 
     _sandbox(project, nangate_pdk_root=pdk)
 
-    mount = f"source={init_cmd.docker_mount_path(pdk)},target={CONTAINER_ROOT},type=bind,readonly"
+    mount = f"source={docker_mount_path(pdk)},target={CONTAINER_ROOT},type=bind,readonly"
     assert mount in _spec(project)["mounts"]
 
 
@@ -323,7 +324,7 @@ def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
 
     empty = auth_token.config_dir() / "empty-mask"
     assert empty.is_dir() and not any(empty.iterdir())
-    source = init_cmd.docker_mount_path(empty)
+    source = docker_mount_path(empty)
     for target in ("/work/secret/oracle", "/work/.booley/lanes/b", "/booley/lanes/b"):
         assert f"source={source},target={target},type=bind,readonly" in _spec(project)["mounts"]
 
