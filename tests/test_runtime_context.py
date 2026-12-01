@@ -9,7 +9,10 @@ from pathlib import Path
 import pytest
 
 from booley.core import sandbox_detection
+from booley.core.host_shell import quote_arg
 from booley.runtime import runtime_context
+from tests.booley_checkouts_support import isolate_git, main_project, snapshot
+from tests.sandbox_venue_fake import place
 
 # ---------------------------------------------------------------------------
 # Runtime simulation helpers. Tests run on a host machine today, but the suite
@@ -341,3 +344,33 @@ def test_container_host_override(
     assert runtime_context.inside_session_runtime() is not is_host
     assert (runtime_context.host_only_error("booley session") is None) is is_host
     assert (runtime_context.container_only_error("booley flow sim") is None) is not is_host
+
+
+@pytest.mark.parametrize("checkout", ["main", "linked"])
+@pytest.mark.parametrize(
+    ("location", "suffix"),
+    [
+        (runtime_context.RuntimeLocation.HOST, ""),
+        (HAND_WRITTEN, " in this Sandbox"),
+        (ISSUED, " on the host"),
+    ],
+    ids=["host", "hand-written", "issued"],
+)
+def test_booley_init_command_names_the_main_checkout_only_from_a_host_linked_worktree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    checkout: str,
+    location: runtime_context.RuntimeLocation,
+    suffix: str,
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    main = main_project(tmp_path)
+    root = main if checkout == "main" else snapshot(main)
+    place(monkeypatch, location)
+    named = checkout == "linked" and location is runtime_context.RuntimeLocation.HOST
+    scope = f" --project {quote_arg(str(main.resolve()))}" if named else ""
+
+    assert runtime_context.booley_init_command(root) == f"booley init{scope}"
+    seeded = runtime_context.booley_init_command(root, seed=True, code=True)
+    assert seeded == f"`booley init --seed{scope}`"
+    assert runtime_context.booley_init_hint(checkout=root) == f"booley init{scope}{suffix}"

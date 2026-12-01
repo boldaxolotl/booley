@@ -10,8 +10,17 @@ from __future__ import annotations
 
 import os
 from enum import Enum
+from pathlib import Path
 
+from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
+    linked_worktree_main,
+    own_booley_dir,
+    resolve_authoritative_booley_dir,
+)
+from booley.core.booley_layout import BooleyLayoutError
 from booley.core.egress_modes import EGRESS_MODES
+from booley.core.host_shell import quote_arg
 from booley.core.sandbox_detection import inside_session_runtime, issued_mount_points
 
 
@@ -41,14 +50,77 @@ def in_hand_written_sandbox() -> bool:
     return runtime_location() is RuntimeLocation.HAND_WRITTEN_SANDBOX
 
 
-def booley_init_hint(*, code: bool = False) -> str:
-    """Name the `booley init` command together with where to run it.
+def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path | None:
+    """Return the Project whose Booley Directory holds *checkout* in one of *directories*.
 
-    The host says only the command; a hand-written Sandbox runs it in place; a
-    Booley-issued Sandbox refuses it, so the hint sends the user to the host.
+    Location alone proves it, so unreadable ``/work/...`` Git pointers do not matter.
+    """
+    for candidate in checkout.parents:
+        # Worktrees made before ``[project].dir`` was honored live under ``.booley``.
+        try:
+            configured = own_booley_dir(candidate)
+        except BooleyLayoutError:
+            configured = candidate / BOOLEY_DIR_NAME  # Unusable configuration: legacy name only.
+        data_dirs = (configured, candidate / BOOLEY_DIR_NAME)
+        if (
+            any(checkout.parent == (d / name).resolve() for d in data_dirs for name in directories)
+            and resolve_authoritative_booley_dir(candidate).is_dir()
+        ):
+            return candidate
+    return None
+
+
+def linked_worktree_owner(checkout: Path) -> Path | None:
+    """Return the main checkout that owns the linked worktree *checkout*, or ``None``.
+
+    A Sandbox-created worktree, T3 Code's included, may record container paths in its
+    Git pointers; only its location then attributes it to its owner.
+    """
+    main = linked_worktree_main(checkout)
+    if main is not None or not (checkout / ".git").is_file():
+        return main
+    return located_worktree_owner(checkout.resolve(), ("worktrees", "t3-worktrees"))
+
+
+def booley_init_command(
+    checkout: Path | None = None, *, seed: bool = False, code: bool = False
+) -> str:
+    """Return `booley init` (or `--seed`), naming the main checkout from a linked worktree.
+
+    On the host, `booley init` in a linked worktree would set it up as a Project of
+    its own, so there the command names the main checkout that owns *checkout*.
+    Everywhere else, and without *checkout*, it is the bare command.
     ``code=True`` wraps the command in backticks for prose.
     """
-    command = "`booley init`" if code else "booley init"
+    command = "booley init --seed" if seed else "booley init"
+    if checkout is not None and runtime_location() is RuntimeLocation.HOST:
+        main = linked_worktree_owner(checkout)
+        if main is not None:
+            command += f" --project {quote_arg(str(main))}"
+    return f"`{command}`" if code else command
+
+
+def booley_dir_init_checkout(directory: Path, checkout: Path) -> Path | None:
+    """Return *checkout* when *directory* is its main checkout's Booley Directory.
+
+    A linked worktree without a Booley Directory of its own reads the main one, so an init
+    remedy for that directory takes the checkout and names main. For any other directory,
+    the worktree's own included, it is ``None`` and the remedy stays bare.
+    """
+    main = linked_worktree_owner(checkout)
+    if main is None or resolve_authoritative_booley_dir(main).resolve() != directory.resolve():
+        return None
+    return checkout
+
+
+def booley_init_hint(*, code: bool = False, checkout: Path | None = None) -> str:
+    """Name the `booley init` command together with where to run it.
+
+    The host says only the command (see :func:`booley_init_command` for *checkout*);
+    a hand-written Sandbox runs it in place; a Booley-issued Sandbox refuses it, so
+    the hint sends the user to the host.
+    """
+    command = booley_init_command(checkout, code=code)
     location = runtime_location()
     if location is RuntimeLocation.HAND_WRITTEN_SANDBOX:
         return f"{command} in this Sandbox"

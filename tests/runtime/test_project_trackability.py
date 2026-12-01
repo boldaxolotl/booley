@@ -11,6 +11,7 @@ from tests.conftest import reset_git_command_config
 from tests.git_support import git
 from tests.sandbox_venue_fake import place
 
+from booley.core.host_shell import quote_arg
 from booley.runtime import project_trackability as pt
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
@@ -312,6 +313,28 @@ def _doctor_findings(root, selected):
     reporter = doctor._Reporter.create()
     doctor._check_project_trackability(root, selected, reporter.warn_)
     return reporter.findings or []
+
+
+def test_doctor_trackability_fixes_name_the_main_checkout_from_a_linked_worktree(
+    project, monkeypatch
+):
+    main, _selected = project
+    place(monkeypatch, RuntimeLocation.HOST)
+    git(main, "commit", "--allow-empty", "-qm", "seed")
+    worktree = main.parent / "thread"
+    git(main, "worktree", "add", "-q", "--detach", str(worktree))
+    selected = worktree / ".booley"
+    selected.mkdir()
+    (selected / "booley.toml").write_text("# init skeleton\n", encoding="utf-8")
+    exclude = main / ".git/info/exclude"
+    exclude.write_text("/.booley\nbooley.toml\n", encoding="utf-8")
+    reset_cache()
+
+    fixes = {f.check_id: f.fix for f in _doctor_findings(worktree, selected)}
+
+    init = f"booley init --project {quote_arg(str(main.resolve()))}"
+    assert f"rerun {init}; " in fixes["stealth.enabled-unset"]
+    assert fixes["project.inputs-ignored"].endswith(f"then rerun {init} or booley doctor")
 
 
 @pytest.mark.parametrize("layout", ["embedded", "separate", "unversioned"])
