@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal, Protocol, TypeVar
 
 from booley.runtime import host_docker as idk
-from booley.runtime import issuance_invalidation
+from booley.runtime import issuance_invalidation, license_relay
 from booley.runtime import session_runtime as sr
 from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
@@ -227,7 +227,7 @@ def _replace_and_start(
     _step(
         "removing the license relay",
         "No Sandbox is running.",
-        lambda: sr.remove_refresh_relay(project),
+        lambda: license_relay.remove(license_relay.resources(project)),
     )
     container_id = _step(
         "starting the new Sandbox",

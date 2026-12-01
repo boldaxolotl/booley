@@ -30,12 +30,7 @@ from booley.config.eda import EdaConfig
 from booley.core import docker_cli, sandbox_layout
 from booley.core.boundary import require_dict
 from booley.core.host_shell import quote_arg
-from booley.eda.provisioning.licensing.flexnet_docker import (
-    RelayDockerError,
-    RelayProfile,
-    resources_for_session,
-    validate_relay,
-)
+from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.eda.provisioning.policies.vivado import (
     CONTAINER_TARGET,
     SUPPORTED_VERSION,
@@ -44,6 +39,7 @@ from booley.eda.provisioning.policies.vivado import (
 from booley.runtime import (
     auth_token,
     image_identity,
+    license_relay,
     platform_paths,
     runtime_context,
     session_runtime,
@@ -745,23 +741,20 @@ def _check_issued_license_relay(
     if not isinstance(image_id, str):
         report.fail("issued License Profile lacks an immutable relay image", request.remedy)
         return
-    relay = resources_for_session(str(project_root.resolve()))
-    if not session_runtime._relay_objects_exist(relay):
+    relay = license_relay.resources(project_root)
+    if not license_relay.exists(relay):
         if containers:
             report.fail(
                 "licensed Sandbox has no relay topology", _relay_repair(project_root, containers)
             )
         return
     try:
-        validate_relay(
+        license_relay.validate(
             relay,
             containers[0] if len(containers) == 1 else None,
-            RelayProfile(
-                profile.server_ipv4, profile.server_hostid, profile.lmgrd_port, profile.vendor_port
-            ),
-            issuance_labels=runtime_spec.labels(issuance),
-            image=image_id,
-            runner=idk.relay_docker,
+            profile,
+            runtime_spec.labels(issuance),
+            image_id,
         )
     except RelayDockerError as exc:
         report.fail(

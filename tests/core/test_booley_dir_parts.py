@@ -184,6 +184,28 @@ def test_copy_snapshot_names_every_unclassified_path_without_git(
     assert all((source / name).is_file() for name in leftovers)
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("git", ["missing", "failing"])
+def test_unclassified_paths_names_every_path_when_git_cannot_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git: str
+) -> None:
+    from booley.runtime import worktree_snapshot
+
+    for relative in ("README.md", "sim/main.cc", "cores/ip.core"):
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text("x\n", encoding="utf-8")
+    if git == "missing":
+        no_tools = tmp_path.parent / f"{tmp_path.name}-no-tools"
+        no_tools.mkdir()
+        monkeypatch.setenv("PATH", str(no_tools))
+    else:
+        # A Paired Checkout whose main repository is out of reach: Git exits 128.
+        (tmp_path / ".git").write_text(f"gitdir: {tmp_path / 'gone'}\n", encoding="utf-8")
+
+    # Untracked as far as Doctor can tell, so each one still warns.
+    assert worktree_snapshot.unclassified_paths(tmp_path) == ["README.md", "sim"]
+
+
 def test_a_configured_directory_never_reclassifies_booley_state(tmp_path: Path) -> None:
     from booley.core.booley_dir_parts import (
         BOOLEY_DIR_PATHS,

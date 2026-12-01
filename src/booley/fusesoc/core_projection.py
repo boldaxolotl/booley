@@ -227,6 +227,19 @@ def reconcile_isolated_registry(project_root: Path | str) -> ProjectionResult:
     return ProjectionResult(tuple(sorted(written)), tuple(sorted(removed)))
 
 
+def reconcile_core_library(project_root: Path | str) -> None:
+    """Refresh what FuseSoC's library view reads from the authored cores.
+
+    The root projections when Stealth projects cores, and the private registry
+    when native cores are ignored. Flow runs and ``booley worktree prepare``
+    share it. Raises CoreProjectionError or OSError.
+    """
+    if projection_enabled(project_root):
+        reconcile_projected_cores(project_root)
+    if native_cores_ignored(project_root):
+        reconcile_isolated_registry(project_root)
+
+
 def projection_issues(project_root: Path | str) -> tuple[ProjectionIssue, ...]:
     """Describe missing, stale, foreign, or orphaned projections without writes.
 
