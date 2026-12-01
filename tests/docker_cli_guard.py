@@ -43,8 +43,8 @@ def _record_run_docker(
         calls.append(list(args))
         return reply(args, *rest, **options)
 
-    # boundary: host_docker._run_docker starts the interactive Docker CLI; no public name does
-    monkeypatch.setattr(host_docker, "_run_docker", recorded)
+    # Private: no public name starts the interactive Docker CLI, which _run_docker does.
+    monkeypatch.setattr(host_docker, "_run_docker", recorded)  # boundary: the Docker CLI
     return calls
 
 
