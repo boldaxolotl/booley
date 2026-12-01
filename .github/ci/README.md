@@ -321,14 +321,18 @@ raises the default limit (120 s) to the minimum when a factor above 2 would
 otherwise push the minimum past it. The check does not cover
 `@pytest.mark.timeout(N)` markers, which size one test explicitly.
 
-The step limit of `Run duration-balanced shard` is 15 minutes: the slowest
-shard step measured over the 47 latest `Tests` runs (2026-11-15 to
-2026-11-16) took 11.3 minutes, and 1.3 times that rounds up to 15, the coverage
-shards' limit. The 12-minute limit of the focused compatibility step stays: it
-is not a shard, and its slowest run took 1.15 minutes. To re-derive, list runs
-with `gh run list --workflow test.yml --limit 47`, read each job's step times
-from `gh api repos/{owner}/{repo}/actions/runs/<id>/jobs`, and take the largest
-`completed_at - started_at` of that step.
+The step limit of `Run duration-balanced shard` is 15 minutes, 1.3 times the
+slowest Ubuntu 3.11 shard step rounded up to a whole minute. Under the Linux
+timing model built on 2026-12-01, that step took 11.2 minutes (673 s) at worst
+in `Tests` runs 46577123543 and 46578790064 (2026-12-01). Their slowest Windows
+shard step, which shares the limit, took 9.9 minutes (595 s). The limit equals
+the coverage shards' limit. The 12-minute limit of the focused compatibility
+step stays: it is not a shard, and its slowest run among the 47 latest `Tests`
+runs of 2026-11-15 to 2026-11-16 took 1.15 minutes. To re-derive after a
+[model refresh](#shard-safety-and-timing-models), take `Tests` runs that used
+the new model, read each job's step times from
+`gh api repos/{owner}/{repo}/actions/runs/<id>/jobs`, and take the largest
+Ubuntu `completed_at - started_at` of that step.
 
 ## Performance telemetry
 
