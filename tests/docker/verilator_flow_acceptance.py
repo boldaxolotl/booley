@@ -3,25 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
-import math
 import subprocess
 import sys
 import tempfile
+import time
 from functools import partial
 from pathlib import Path
 
 from booley.flows.base import SubprocessResult
-from booley.flows.sim.execution import SimulationExecution, SimulationOptions
+from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.verilator_coverage_execution import collect_target_coverage
 from booley.targets.catalog import TargetCatalog
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fixtures" / "verilator_acceptance"))
 # The repo root makes ``tests`` importable when this file runs as a plain script.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from flow_fixture import write_project
+from flow_fixture import simulation_options, write_project
 from tests.flows.sim.prepared_group import run_prepared_group
-from tests.time_budget import hang_guard_s, scaled
+from tests.time_budget import hang_guard_s
 
 _EXPECTED = {
     "pass": "pass",
@@ -32,8 +33,14 @@ _EXPECTED = {
 }
 
 
-def invoke(command: list[str], *, timeout: int, cwd: Path) -> SubprocessResult:
-    """Allow compilation outside the adapter-enforced simulation timeout."""
+def invoke(
+    command: list[str], *, timeout: int, cwd: Path, log: list[dict[str, float]]
+) -> SubprocessResult:
+    """Allow compilation outside the adapter-enforced simulation timeout.
+
+    Append the command's limit, wall time and return code to *log*.
+    """
+    started = time.monotonic()
     # Unbounded child: standalone script outside pytest
     completed = subprocess.run(
         command,
@@ -43,6 +50,13 @@ def invoke(command: list[str], *, timeout: int, cwd: Path) -> SubprocessResult:
         text=True,
         check=False,
     )
+    log.append(
+        {
+            "timeout_s": timeout,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "returncode": completed.returncode,
+        }
+    )
     return SubprocessResult(
         returncode=completed.returncode, stdout=completed.stdout, stderr=completed.stderr
     )
@@ -51,13 +65,17 @@ def invoke(command: list[str], *, timeout: int, cwd: Path) -> SubprocessResult:
 def check_case(root: Path, harness: str, outcome: str) -> dict:
     write_project(root, harness, outcome)
     handle = TargetCatalog.build(root).select("sim", for_flow="sim")
-    options = SimulationOptions(timeout_ms=math.ceil(scaled(2) * 1000))
+    options = simulation_options(outcome)
+    ordinary_commands: list[dict[str, float]] = []
+    coverage_commands: list[dict[str, float]] = []
     # The launch writes owner-only (0700) evidence directories. The container
     # user differs from the CI runner that uploads this work dir, so remove the
     # attempt before the runner scans it (EACCES in the upload step otherwise).
     with tempfile.TemporaryDirectory(prefix="attempt-", dir=root.parent) as attempt_dir:
         ordinary = run_prepared_group(
-            SimulationExecution(invoke=partial(invoke, cwd=root), options=options),
+            SimulationExecution(
+                invoke=partial(invoke, cwd=root, log=ordinary_commands), options=options
+            ),
             handle,
             ("check",),
             attempt_root=Path(attempt_dir),
@@ -66,28 +84,41 @@ def check_case(root: Path, harness: str, outcome: str) -> dict:
         handle,
         selected_tests=("check",),
         artifact_root=root / "record",
-        invoke=partial(invoke, cwd=root),
+        invoke=partial(invoke, cwd=root, log=coverage_commands),
         options=options,
     )
     evidence = {
         "harness": harness,
         "outcome": outcome,
+        "wall_limit_ms": options.timeout_ms,
         "ordinary": [test.verdict for test in ordinary.tests],
+        "ordinary_termination": [test.termination for test in ordinary.tests],
+        "ordinary_commands": ordinary_commands,
         "diagnostics": list(ordinary.diagnostics),
         "infrastructure": str(ordinary.infrastructure_failure),
         "coverage": [test.simulation_verdict for test in coverage.runs],
+        # A collector stores a termination only for an abort or infrastructure run.
+        "coverage_termination": [
+            run.attributes.get("termination", "completed") for run in coverage.runs
+        ],
+        "coverage_commands": coverage_commands,
         "collection": coverage.status,
-        "findings": [{"code": item.code, "message": item.message} for item in coverage.findings],
+        "findings": [dataclasses.asdict(item) for item in coverage.findings],
     }
     (root / "verdicts.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    _assert_verdicts(evidence)
+    return evidence
+
+
+def _assert_verdicts(evidence: dict) -> None:
+    harness, outcome = evidence["harness"], evidence["outcome"]
     expected = (
         "inconclusive" if harness == "cocotb" and outcome == "signal" else _EXPECTED[outcome]
     )
     assert evidence["ordinary"] == [expected], evidence
     assert evidence["coverage"] == evidence["ordinary"], evidence
     if outcome == "pass":
-        assert coverage.status == "complete", evidence
-    return evidence
+        assert evidence["collection"] == "complete", evidence
 
 
 def main() -> None:

@@ -47,3 +47,24 @@ def test_ignored_sigterm_is_killed_and_timeout_remains_a_failure() -> None:
 def test_expected_cocotb_version_reads_base_requirements() -> None:
     real = verilator_acceptance.BASE_REQUIREMENTS.read_text(encoding="utf-8")
     assert f"cocotb=={verilator_acceptance.expected_cocotb_version()}\n" in real
+
+
+@pytest.mark.parametrize(
+    ("outcome", "timeout_ms"),
+    [
+        ("timeout", 2_000),
+        ("pass", 30_000),
+        ("fail", 30_000),
+        ("compile", 30_000),
+        ("signal", 30_000),
+    ],
+)
+def test_only_the_timeout_case_runs_with_the_short_wall_limit(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, timeout_ms: int
+) -> None:
+    # One 2 s limit for every case timed out cocotb pass/fail runs on a loaded runner.
+    # Imported here so a missing helper fails this test, not the module's collection.
+    from tests.fixtures.verilator_acceptance.flow_fixture import simulation_options
+
+    monkeypatch.setenv("BOOLEY_TEST_TIME_SCALE", "1")
+    assert simulation_options(outcome).timeout_ms == timeout_ms
