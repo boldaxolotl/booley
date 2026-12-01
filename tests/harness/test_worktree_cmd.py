@@ -14,8 +14,10 @@ import pytest
 
 from booley.core.booley_layout import layout_metadata
 from booley.core.host_shell import quote_arg
+from booley.fusesoc.core_projection import PROJECTED_CORE_GLOB
 from booley.harness import booley as tlr
 from booley.harness import worktree_cmd
+from booley.harness.dashboard.targets import inspection_blocker
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.project_runtime_git_support import NEW_RUNTIME_PATHS
 from tests.sandbox_venue_fake import place
@@ -408,8 +410,13 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
     outcome: str, versioned_project: Path, capsys
 ) -> None:
     root = versioned_project
+    generate = (
+        "pathlib.Path(os.environ['BOOLEY_DIR'], 'cores', 'gen.core')"
+        ".write_bytes(b'CAPI=2:\\nname: ::gen:0\\n')\n"
+    )
     _commit_hook(
-        root / ".booley", _HOOK_MARKER if outcome == "ok" else "import sys\nsys.exit(3)\n"
+        root / ".booley",
+        _HOOK_MARKER + generate if outcome == "ok" else "import sys\nsys.exit(3)\n",
     )
     worktree = _git_worktree(root, "t3-hook")
     nested = worktree / ".booley"
@@ -421,11 +428,68 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
         cwd, hook_dir = (worktree / "hook-marker.txt").read_text(encoding="utf-8").splitlines()
         assert Path(cwd).resolve() == worktree.resolve()
         assert Path(hook_dir).resolve() == nested.resolve()
+        assert (worktree / ".booley-projected-gen.core").is_file()
         return
     assert code == 1 and "rc=3" in capsys.readouterr().err
     assert not nested.exists()
+    assert not list(worktree.glob(PROJECTED_CORE_GLOB))
     assert "booley-worktree/t3-hook" not in _git(root / ".booley", "branch", "--list").stdout
     assert worktree.as_posix() in _listed(root)
+
+
+@pytest.mark.parametrize("layout", ["snapshot", "versioned", "ignore-native", "stealth-off"])
+def test_prepare_leaves_the_worktrees_core_projections_current(layout: str, request) -> None:
+    from tests.git_support import git
+
+    versioned = layout in ("versioned", "ignore-native")
+    root = request.getfixturevalue("versioned_project" if versioned else "project")
+    config = root / ".booley/booley.toml"
+    if layout == "snapshot":
+        _write(config, "[stealth]\nenabled=true\n")
+    if layout == "ignore-native":
+        text = config.read_text(encoding="utf-8")
+        _write(config, text.replace("enabled=true", "enabled=true\nignore_native_cores=true"))
+        git(root / ".booley", "commit", "-qam", "ignore native")
+    worktree = _git_worktree(root, "t3-cores")
+
+    def assert_current() -> None:
+        assert _prepare(worktree) == 0
+        assert inspection_blocker(worktree) == ""
+        assert bool(list(worktree.glob(PROJECTED_CORE_GLOB))) is (layout != "stealth-off")
+
+    assert_current()
+    # The rerun must project a core authored since the first run.
+    _write(worktree / ".booley/cores/added.core", "CAPI=2:\nname: ::added:0\n")
+    assert_current()
+
+
+@pytest.mark.parametrize("cause", ["foreign-file", "hook-breaks-config"])
+def test_prepare_warns_when_the_core_copies_cannot_be_refreshed(
+    cause: str, versioned_project: Path, capsys
+) -> None:
+    if cause == "hook-breaks-config":
+        _commit_hook(
+            versioned_project / ".booley",
+            "import os, pathlib\n"
+            "pathlib.Path(os.environ['BOOLEY_DIR'], 'booley.toml').write_bytes(b'# \\xe9\\n')\n",
+        )
+    worktree = _git_worktree(versioned_project, "t3-foreign")
+    foreign = worktree / ".booley-projected-top.core"
+    _write(foreign, "mine\n")
+    named = foreign.name if cause == "foreign-file" else "utf-8"
+
+    assert _prepare(worktree) == 0
+
+    err = capsys.readouterr().err
+    warnings = [
+        line
+        for line in err.splitlines()
+        if line.startswith("WARNING: stealth core copies not refreshed:")
+    ]
+    assert len(warnings) == 1, f"no projection warning in: {err}"
+    assert named in warnings[0]
+    assert (worktree / ".booley").is_dir()
+    assert foreign.read_text(encoding="utf-8") == "mine\n"
 
 
 @pytest.mark.parametrize("outcome", ["ok", "external", "fails"])

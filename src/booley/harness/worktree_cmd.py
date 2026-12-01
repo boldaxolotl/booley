@@ -3,8 +3,10 @@
 The worktree gets a Booley Directory, Git settings, and the post-setup hook, and the
 run undoes what it created when a step fails. A Versioned Booley Directory gets a Paired
 Checkout on ``booley-worktree/<folder>`` at its last commit (uncommitted files are named in
-a warning and left out); a non-versioned Booley Directory gets a Snapshot. Prepare also
-links the root AGENTS.md and CLAUDE.md to the worktree's own guidance file.
+a warning and left out); a non-versioned Booley Directory gets a Snapshot. After the
+post-setup hook, prepare writes the Stealth core projections a Flow run writes (a failure
+there only warns) and links the root AGENTS.md and CLAUDE.md to the worktree's own
+guidance file.
 """
 
 from __future__ import annotations
@@ -68,11 +70,13 @@ def _add_prepare_parser(commands: argparse._SubParsersAction) -> None:
             "the Booley Directory repository's registrations whose folders are gone and "
             "deletes the booley-worktree/* branches no checkout has when all their commits "
             "are on its branch, applies the worktree Git settings, runs the post-setup hook, "
+            "writes the Stealth core projections a Flow run writes, "
             "and links the root AGENTS.md and CLAUDE.md to the worktree's own guidance file. "
             "It does nothing outside a Booley Project and refuses the main checkout and "
             "a Booley Directory outside the checkout. If a step fails, the run deletes what it "
-            "created; a guidance link failure only warns. A second run keeps what exists, "
-            "repairs the links, and runs the hook again. Submodules are not filled."
+            "created; a core projection or guidance link failure only warns. A second run "
+            "keeps what exists, refreshes the projections, repairs the links, and runs the "
+            "hook again. Submodules are not filled."
         ),
     )
     prepare.add_argument(
@@ -185,10 +189,25 @@ def _prepare(path: Path) -> int:
             raise
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    _reconcile_core_library(target.worktree)
     _link_root_guidance(target.main, target.worktree, made.path)
     kept = "" if made.created else " (kept)"
     print(f"Prepared worktree {target.name!r}: {made.kind}{kept}", file=sys.stderr)
     return 0
+
+
+def _reconcile_core_library(worktree: Path) -> None:
+    """Write the core projections a Flow run would; a failure only warns."""
+    from booley.fusesoc import core_projection
+
+    try:
+        core_projection.reconcile_core_library(worktree)
+    # ValueError: a config that is not UTF-8.
+    except (core_projection.CoreProjectionError, OSError, ValueError) as exc:
+        print(
+            f"WARNING: stealth core copies not refreshed: {exc}; the next Flow run reports it",
+            file=sys.stderr,
+        )
 
 
 def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
