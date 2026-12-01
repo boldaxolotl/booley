@@ -206,6 +206,26 @@ def _session_error() -> ProjectRootDiscoveryError:
     return ProjectRootDiscoveryError("Cannot determine owning Project; run from the Project Root.")
 
 
+def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path | None:
+    """Return the Project whose Booley Directory holds *checkout* in one of *directories*.
+
+    Location alone proves it, so unreadable ``/work/...`` Git pointers do not matter.
+    """
+    for candidate in checkout.parents:
+        # Worktrees made before ``[project].dir`` was honored live under ``.booley``.
+        try:
+            configured = own_booley_dir(candidate)
+        except BooleyLayoutError:
+            configured = candidate / BOOLEY_DIR_NAME  # Unusable configuration: legacy name only.
+        data_dirs = (configured, candidate / BOOLEY_DIR_NAME)
+        if (
+            any(checkout.parent == (d / name).resolve() for d in data_dirs for name in directories)
+            and resolve_authoritative_booley_dir(candidate).is_dir()
+        ):
+            return candidate
+    return None
+
+
 def _session_owner(checkout: Path) -> Path:
     """Return the Project that owns a linked worktree, or refuse.
 
@@ -216,18 +236,9 @@ def _session_owner(checkout: Path) -> Path:
     """
     from booley.runtime.project_repositories import GitDirectoryInspectionError, git_directories
 
-    for candidate in checkout.parents:
-        # Worktrees made before ``[project].dir`` was honored live under ``.booley``.
-        try:
-            configured = own_booley_dir(candidate)
-        except BooleyLayoutError:
-            configured = candidate / BOOLEY_DIR_NAME  # Unusable configuration: legacy name only.
-        namespaces = (configured / "worktrees", candidate / BOOLEY_DIR_NAME / "worktrees")
-        if (
-            any(checkout.parent == namespace.resolve() for namespace in namespaces)
-            and resolve_authoritative_booley_dir(candidate).is_dir()
-        ):
-            return candidate
+    owner = located_worktree_owner(checkout, ("worktrees",))
+    if owner is not None:
+        return owner
     try:
         common = git_directories(checkout).common_dir
     except GitDirectoryInspectionError:

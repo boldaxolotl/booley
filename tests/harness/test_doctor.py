@@ -557,6 +557,12 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     assert len(notes) == (checkout == "worktree")
 
 
+_CONTAINER_POINTERS = {
+    "container-pointer": ("worktrees", "goal"),
+    "t3-container-pointer": ("t3-worktrees", "thread"),
+}
+
+
 def _venue_checkout(venue: str, tmp_path: Path, main: Path) -> Path:
     """Return the checkout Doctor runs in for *venue*."""
     if venue == "main":
@@ -567,13 +573,14 @@ def _venue_checkout(venue: str, tmp_path: Path, main: Path) -> Path:
         root = main / ".booley" / "t3-worktrees" / "thread"
         run_bounded_child(["git", "worktree", "add", "-q", "-b", "t3", str(root)], cwd=main)
         return root
-    if venue != "container-pointer":
+    if venue not in _CONTAINER_POINTERS:
         return _prepared_worktree(main, main / ".booley" / "t3-worktrees" / "thread")
-    root = _prepared_worktree(main, main / ".booley" / "worktrees" / "goal")
+    namespace, name = _CONTAINER_POINTERS[venue]
+    root = _prepared_worktree(main, main / ".booley" / namespace / name)
     # A Sandbox-created worktree records both Git pointers as container paths.
     admin = (root / (root / ".git").read_text().removeprefix("gitdir:").strip()).resolve()
-    resolution_fixtures._replace_file(root / ".git", "gitdir: /work/.git/worktrees/goal\n")
-    resolution_fixtures._replace_file(admin / "gitdir", "/work/.booley/worktrees/goal/.git\n")
+    resolution_fixtures._replace_file(root / ".git", f"gitdir: /work/.git/worktrees/{name}\n")
+    resolution_fixtures._replace_file(admin / "gitdir", f"/work/.booley/{namespace}/{name}/.git\n")
     return root
 
 
@@ -597,7 +604,9 @@ def _divergent_checkout(venue: str, tmp_path: Path, main: Path) -> Path:
     return root
 
 
-def _sandbox_boundaries(monkeypatch, venue: str, main: Path) -> tuple[list[Path], list[Path]]:
+def _sandbox_boundaries(
+    monkeypatch, venue: str, main: Path, attach
+) -> tuple[list[Path], list[Path]]:
     """Record the Project Roots whose Sandbox Doctor starts and asks Docker about."""
     started: list[Path] = []
     inspected: list[Path] = []
@@ -608,13 +617,11 @@ def _sandbox_boundaries(monkeypatch, venue: str, main: Path) -> tuple[list[Path]
             raise doctor.session_runtime.SessionError("sandbox did not start")
         return "booley-session-test"
 
-    def attachment(project_root):
-        return Attachment.VSCODE if project_root == main else None
-
     runtime = doctor.session_runtime
     monkeypatch.setattr(runtime, "up_without_recovery", start)  # boundary: starts the container
-    monkeypatch.setattr(runtime, "resolve_running_sandbox", inspected.append)  # boundary: Docker
-    monkeypatch.setattr(runtime, "sandbox_attachment", attachment)  # boundary: Docker inventory
+    # Records which Project Root Doctor asks Docker about; Doctor's fakes answer no inventory.
+    monkeypatch.setattr(runtime, "resolve_running_sandbox", inspected.append)
+    attach(Attachment.VSCODE, main)
     return started, inspected
 
 
@@ -626,6 +633,7 @@ _MOUNTED = {
     "main": "/work",
     "worktree": "/work/.booley/t3-worktrees/thread",
     "container-pointer": "/work/.booley/worktrees/goal",
+    "t3-container-pointer": "/work/.booley/t3-worktrees/thread",
 }
 _SKIPPED = {
     "outside": ("outside the issued Sandbox mounts", "from the Project Root"),
@@ -635,7 +643,7 @@ _SKIPPED = {
 
 @pytest.mark.parametrize("venue", [*_MOUNTED, *_SKIPPED, "start-failure", "sandbox"])
 def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_targets(
-    tmp_path, monkeypatch, venue
+    tmp_path, monkeypatch, fake_sandbox_attachment, venue
 ):
     isolate_git(tmp_path, monkeypatch)
     main = tmp_path / "main"
@@ -644,7 +652,7 @@ def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_target
     owner = main if venue == "unprepared" else root
     booley_dir = owner / ".booley"
     commands = patch_doctor_environment(monkeypatch, owner, booley_dir)
-    started, inspected = _sandbox_boundaries(monkeypatch, venue, main)
+    started, inspected = _sandbox_boundaries(monkeypatch, venue, main, fake_sandbox_attachment)
     if venue == "sandbox":
         enter_sandbox(monkeypatch)
         fake_sandbox_meminfo(monkeypatch, tmp_path)
@@ -693,6 +701,7 @@ def _assert_flow_checks_skipped(result, reason: str, remedy: str) -> None:
     for label in ("sim", "lint", "synth"):
         assert any(m.startswith(label) and reason in m and remedy in m for m in skips)
     assert any(m.startswith(".core resolvability") and reason in m for m in skips)
+    assert any("on the Sandbox PATH skipped" in m and reason in m for m in skips)
 
 
 def _assert_commands_run_in(commands, flows, venue: str) -> None:
@@ -702,7 +711,9 @@ def _assert_commands_run_in(commands, flows, venue: str) -> None:
     bad_kind = f"{selftest_overlay.INTERNAL_KIND_ENV}=bad"
     assert resolve and any(bad_kind in c for c in flows)
     assert any("--dry-run" not in c for c in flows)
-    assert {_option(c, "--workdir") for c in flows + resolve} == {mapped}
+    probes = [c for c in commands if any(part.startswith("command -v ") for part in c)]
+    assert probes
+    assert {_option(c, "--workdir") for c in flows + resolve + probes} == {mapped}
     assert {_option(c, "--work-dir") for c in flows} == {mapped}
     assert {_option(c, "--report-dir") for c in flows} == {f"{data}/tmp/doctor/flow-reports"}
     targets = {_option(c, "--target") for c in flows if "--dry-run" in c}

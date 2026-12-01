@@ -153,11 +153,7 @@ from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
 from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
 from booley.runtime.image_provenance import ImageProvenanceError, is_local_image_id
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.project_discovery import (
-    ProjectRootDiscoveryError,
-    discover_session_context,
-    sandbox_mount_path,
-)
+from booley.runtime.project_discovery import located_worktree_owner, sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
@@ -265,17 +261,13 @@ Diagnostics = Callable[[DiagnosticReport], None]
 def _sandbox_owner(checkout: Path) -> Path | None:
     """Return the main checkout whose Sandbox serves *checkout*, or ``None`` for its own.
 
-    A Sandbox-created worktree records container paths in its Git pointers, which only
-    the host session's location rule can attribute to its owner.
+    A Sandbox-created worktree, T3 Code's included, may record container paths in its
+    Git pointers; only its location then attributes it to its owner.
     """
     main = linked_worktree_main(checkout)
     if main is not None or not (checkout / ".git").is_file():
         return main
-    try:
-        owner = discover_session_context(checkout).project_root
-    except (ProjectRootDiscoveryError, SourceCheckoutProjectError):
-        return None
-    return None if owner == checkout.resolve() else owner
+    return located_worktree_owner(checkout.resolve(), ("worktrees", "t3-worktrees"))
 
 
 @dataclass(frozen=True)
