@@ -205,8 +205,6 @@ def test_report_context_carries_refs_and_pair_identity(monkeypatch: pytest.Monke
 
 def test_implementation_flows_are_memory_jobs() -> None:
     assert _probe()._resolve_job_class() == job_slots.CLASS_MEMORY
-    assert _probe()._build_command() == []
-    assert _probe()._interpret_result(None).exit_code == 0
 
 
 def test_flow_hooks_must_be_overridden() -> None:

@@ -227,8 +227,7 @@ def _observe_local_process(proc, observer, scope, started, timeout):
 class FlowMechanics:
     """Base for deterministic Booley Flows that run subprocesses.
 
-    Subclasses implement ``_build_command`` and ``_interpret_result``.
-    The base handles subprocess execution, timeout, and output capture.
+    Supplies subprocess execution, timeout, and output capture.
 
     Every Flow maps its grades onto one exit convention
     (``booley.core.exit_codes``): 0 clean pass, 1 findings or a design failure,
@@ -264,27 +263,6 @@ class FlowMechanics:
         except execution.FlowConfigError as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=str(exc))
         return None
-
-    def _run(self) -> EndpointOutcome:
-        """Execute subprocess and interpret results."""
-        cmd = self._build_command()
-        if not cmd:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR, report_text="No command to execute", refused=True
-            )
-        proc_result = self._execute(cmd)
-        return self._interpret_result(proc_result)
-
-    def _build_command(self) -> list[str]:
-        """Build a subprocess command for command-backed Flows.
-
-        A direct Custom Flow may instead override :meth:`_run`.
-        """
-        raise NotImplementedError
-
-    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:
-        """Interpret output for command-backed Flows."""
-        raise NotImplementedError
 
     def _get_timeout(self) -> int:
         """Return timeout in seconds. Override for Flow-specific timeouts."""
@@ -480,7 +458,11 @@ class FlowMechanics:
 
 
 class BooleyFlow(FlowMechanics, EndpointContext):
-    """Source-compatible Custom Flow extension with its historical CLI hooks."""
+    """Source-compatible Custom Flow extension with its historical CLI hooks.
+
+    A Custom Flow implements ``_build_command`` and ``_interpret_result``, or
+    overrides ``_run``.
+    """
 
     def _memory_admitted(self) -> bool:
         """A Custom Flow runs commands in the Sandbox, so memory admission covers it (ADR 0087)."""
@@ -493,6 +475,27 @@ class BooleyFlow(FlowMechanics, EndpointContext):
         empty Target when none was given: the key ``_execute_local`` records.
         """
         return OrdinaryRunInvocation(self._run, (JobRequest(self.name, self._selected_target),))
+
+    def _run(self) -> EndpointOutcome:
+        """Execute subprocess and interpret results."""
+        cmd = self._build_command()
+        if not cmd:
+            return EndpointOutcome(
+                exit_code=EXIT_ERROR, report_text="No command to execute", refused=True
+            )
+        proc_result = self._execute(cmd)
+        return self._interpret_result(proc_result)
+
+    def _build_command(self) -> list[str]:
+        """Build a subprocess command for command-backed Flows.
+
+        A direct Custom Flow may instead override :meth:`_run`.
+        """
+        raise NotImplementedError
+
+    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:
+        """Interpret output for command-backed Flows."""
+        raise NotImplementedError
 
 
 RequestT = TypeVar("RequestT", bound=FlowRequest)
