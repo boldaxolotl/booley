@@ -56,17 +56,17 @@ def _require_prerequisites() -> tuple[str, Path]:
         probe = run_bounded_child([docker, kind, "inspect", name], timeout=2 * hang_guard_s())
         if probe.returncode != 0:
             pytest.skip(f"Docker {kind} {name!r} is absent; run `booley init --force`")
-    fix_hint = (
-        f"Docker network {dc.EGRESS_NETWORK!r} is not host-isolated; "
-        "stop Sessions, remove the stale network and booley-proxy, then run "
-        "`booley init --force`"
+    network = next(
+        finding
+        for finding in host_sidecars.inspect_sidecars(None).findings
+        if finding.resource == "network"
     )
-    try:
-        host_isolated = host_sidecars._inspect_network(host_sidecars._DockerCli()).current
-    except host_sidecars.SidecarError as exc:
-        pytest.fail(f"{fix_hint} ({exc})")
-    if not host_isolated:
-        pytest.fail(fix_hint)
+    if network.state is not host_sidecars.SidecarState.CURRENT:
+        pytest.fail(
+            f"Docker network {dc.EGRESS_NETWORK!r} is not host-isolated; "
+            "stop Sessions, remove the stale network and booley-proxy, then run "
+            f"`booley init --force` ({network.detail})"
+        )
     return docker, root
 
 
