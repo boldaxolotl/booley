@@ -28,9 +28,8 @@ if TYPE_CHECKING:
     from booley.eda.provisioning.authority import LicenseProfile
     from booley.runtime.session_issuance import Issuance
 
-# Bound of one probe, as for the existence checks in ``host_docker``.
+# One object looked up by name answers at once; these bounds only end a hung daemon.
 _PROBE_TIMEOUT = 15
-# Bound of the relay container inspection, as for the relay's own Docker calls.
 _INSPECT_TIMEOUT = 30
 
 

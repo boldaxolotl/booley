@@ -639,6 +639,7 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case, owne
     def differs(*_args, **_kwargs) -> None:
         raise RelayDockerError("labels differ")
 
+    # Only the report of a refused topology is under test, not what Docker refuses.
     monkeypatch.setattr(license_relay, "validate", differs)
     if case == "differs":
         docker.networks[resources_for_session(str(root.resolve())).private_network] = {}

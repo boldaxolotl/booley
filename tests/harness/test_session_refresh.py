@@ -149,9 +149,10 @@ class _Host:
             self.run_other_sandbox("vscode-owned", vscode=True)
         return removed
 
-    def remove_relay(self, _relay: object) -> None:
+    def remove_relay(self, _relay: object) -> bool:
         self.events.append("remove_relay")
         self.relay_exists = False
+        return True
 
     def start_refreshed_sandbox(self, _project: Path, _request, image) -> str:
         self.events.append("start")

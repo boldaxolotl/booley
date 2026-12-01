@@ -1545,6 +1545,17 @@ class TestLicensedRelayLifecycle:
         assert calls.index(session_networks) < calls.index(["start", name])
         assert not _relay_started(licensed)
 
+    def test_resume_refuses_a_drifted_relay(self, workspace: Path, licensed: FakeDocker) -> None:
+        name = sr.session_container_name(workspace)
+        _place(licensed, name, _sandbox_state(workspace, running=False))
+        _healthy_relay(licensed, workspace, name)
+        licensed.answer("inspect", name, "{{json .NetworkSettings.Networks}}", stdout="{}")
+
+        with pytest.raises(sr.SessionError, match="licensed Sandbox topology is invalid"):
+            sr.up(workspace)
+
+        assert ["start", name] not in licensed.calls
+
 
 class TestPreflight:
     @pytest.mark.parametrize(

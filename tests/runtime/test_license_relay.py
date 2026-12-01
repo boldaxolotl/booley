@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,7 +10,9 @@ import pytest
 from tests.fake_docker_executable import install_fake_docker
 
 
-@pytest.mark.parametrize("orphan", ["relay_container", "private_network", None, "unanswered"])
+@pytest.mark.parametrize(
+    "orphan", ["relay_container", "private_network", None, "unanswered", "timed_out"]
+)
 def test_remove_deletes_only_an_existing_topology(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, orphan: str | None
 ) -> None:
@@ -25,6 +28,13 @@ def test_remove_deletes_only_an_existing_topology(
         # A probe Docker cannot answer does not prove absence, so cleanup still runs.
         docker.answer(
             "container inspect", resources.relay_container, code=1, stderr="Cannot connect"
+        )
+    elif orphan == "timed_out":
+        docker.route_run_docker(monkeypatch)
+        docker.raise_on(
+            "container inspect",
+            resources.relay_container,
+            error=subprocess.TimeoutExpired("docker", 15),
         )
 
     assert license_relay.remove(resources) is (orphan is not None)

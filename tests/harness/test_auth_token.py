@@ -920,8 +920,8 @@ class TestAuthStorePreflight:
         assert "owned" in capsys.readouterr().out
 
 
-# The reseed reaches Docker and the image store through these Booley internals; no shared
-# fake covers that boundary yet, so the private ones below stand in for it.
+# The shared Docker fake serves the License Relay check. Runtime reconciliation and the Git
+# excludes are outside what these tests prove, so stand-ins replace them.
 def _auth_sandbox_ports(project, monkeypatch):
     from booley.harness.setup import interactive
 
