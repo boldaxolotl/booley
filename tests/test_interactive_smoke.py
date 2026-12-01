@@ -26,11 +26,11 @@ from booley.flows.implementation_comparison import target_pair_plans_for_handles
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.harness import init_cmd
-from booley.harness.nangate_pdk import CONTAINER_ROOT
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS
 from booley.runtime import auth_token, devcontainer, session_runtime
 from booley.runtime.endpoint_execution import ExecutionResult
 from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.session_issuance import NANGATE_PDK_TARGET
 from booley.targets.catalog import TargetCatalog
 from tests.conftest import symlink_or_skip
 from tests.docker_cli_guard import docker_cli_absent
@@ -293,7 +293,7 @@ def test_spec_mounts_the_setup_pdk_cache_read_only(project: Path, tmp_path: Path
 
     _sandbox(project, nangate_pdk_root=pdk)
 
-    mount = f"source={docker_mount_path(pdk)},target={CONTAINER_ROOT},type=bind,readonly"
+    mount = f"source={docker_mount_path(pdk)},target={NANGATE_PDK_TARGET},type=bind,readonly"
     assert mount in _spec(project)["mounts"]
 
 
@@ -312,7 +312,7 @@ def test_spec_applies_the_host_egress_mode(project: Path) -> None:
 
 
 def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
-    # Each entry hides its /work view, and the /booley view of a .booley subtree; init
+    # Each entry hides its /work view, and the /booley view of a .booley subtree; issuance
     # creates the empty source dir (docker --mount refuses a missing bind source).
     (project / ".booley" / "booley.toml").write_text(
         '[sandbox]\nmask_paths = ["secret/oracle", ".booley/lanes/b"]\n',

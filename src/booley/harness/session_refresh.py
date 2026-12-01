@@ -6,7 +6,7 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
-from booley.harness import image_lifecycle, init_cmd, sandbox_spec_sources
+from booley.harness import image_lifecycle, init_cmd, nangate_pdk
 from booley.runtime import session_issuance as issuance
 from booley.runtime import session_refresh as runtime_refresh
 from booley.runtime.image_lifecycle import Intent, ProjectImageScope
@@ -18,7 +18,7 @@ from booley.runtime.session_runtime import SessionError
 class _RuntimeImages:
     def __init__(self) -> None:
         self._spec: issuance.PreparedSessionSpec | None = None
-        self._sources: sandbox_spec_sources.SandboxSpecSources | None = None
+        self._sources: issuance.SandboxSpecSources | None = None
         self._image_id: str | None = None
 
     def inspect(self, project_root: Path) -> None:
@@ -41,8 +41,10 @@ class _RuntimeImages:
 
     def _current_sources(
         self, project_root: Path, image_id: str | None
-    ) -> sandbox_spec_sources.SandboxSpecSources:
-        return sandbox_spec_sources.current_sandbox_spec_sources(project_root, image_id)
+    ) -> issuance.SandboxSpecSources:
+        return init_cmd.sandbox_spec_sources(
+            project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
+        )
 
     def prepare_spec(self, project_root: Path, image: runtime_refresh.RefreshImage) -> None:
         self._image_id = image.selected_id
@@ -64,8 +66,6 @@ class _RuntimeImages:
 
     def reissue(self, project_root: Path) -> None:
         assert self._spec is not None and self._sources is not None
-        if self._sources.mask_paths:
-            sandbox_spec_sources.mask_source_dir().mkdir(parents=True, exist_ok=True)
         issuance.issue_prepared(
             project_root,
             self._spec,

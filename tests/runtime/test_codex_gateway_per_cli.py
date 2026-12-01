@@ -1,6 +1,6 @@
 """A Booley-issued Sandbox can put Codex alone on the gateway (#2897).
 
-Specs are built through the real sources (``current_sandbox_spec_sources``) against a
+Specs are built through the real sources (``session_issuance.current_sandbox_spec_sources``) against a
 disposable host home holding a login for both Agent CLIs, as in the multi-CLI section of
 ``test_session_issuance``.
 """
@@ -18,7 +18,6 @@ from tests.sandbox_venue_fake import place
 
 from booley.config import agent as agent_config
 from booley.core.models import AgentCallParams
-from booley.harness import sandbox_spec_sources
 from booley.runtime import auth_token, session_issuance
 from booley.runtime import devcontainer as dc
 from booley.runtime._claude_backend import ClaudeSDKBackend
@@ -76,12 +75,7 @@ def _issue(project: Path) -> dict:
     Not ``current_interactive_spec``: it seals the spec and probes the image through
     Docker, while these tests read the unsealed build.
     """
-    sources = sandbox_spec_sources.current_sandbox_spec_sources(
-        project,
-        None,
-        agent_app="claude",
-        nangate_pdk_root=sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED,
-    )
+    sources = session_issuance.current_sandbox_spec_sources(project, None, agent_app="claude")
     inputs = session_issuance.SessionSpecInputs(sources.project_data_source, (), (), None, None)
     return sources.build(inputs)
 
