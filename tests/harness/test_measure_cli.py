@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -383,6 +384,32 @@ def key_of(project: Path):
     return resolve_measurement_key(project, commit).key
 
 
+def dashboard_session(monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
+    """Keep this session's Job records where the Project's web Dashboard scans them."""
+    logs = project / ".booley" / "job_logs" / "sess"
+    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(logs / ".runtime"))
+
+
+def dashboard_results(project: Path, flow: str) -> list[tuple[str, Any]]:
+    """Each *flow* Results row of the web Dashboard, newest first: result and linked report."""
+    from starlette.testclient import TestClient
+
+    from booley.harness.dashboard.web import create_app
+
+    app = create_app(project, project / ".booley", cgroup=project / "no-cgroup")
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        snapshot = client.get("/api/snapshot", params={"worktree": str(project)}).json()
+        return [
+            (
+                row["result"],
+                None if row["report_url"] is None else client.get(row["report_url"]).json(),
+            )
+            for row in snapshot["results"]["jobs"]
+            if row["flow"] == flow
+        ]
+
+
 def test_unmet_and_error_together_exit_two(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -397,6 +424,8 @@ def test_unmet_and_error_together_exit_two(
     verdicts = {r["verdict"] for t in json.loads(path.read_text())["tables"] for r in t["results"]}
     assert verdicts == {"unmet", "error"}
     assert job_record(project).exit_code == 2
+    [(result, served)] = dashboard_results(project, "measure")
+    assert (result, served and served["run_id"]) == ("ERROR", path.stem)
 
 
 @pytest.mark.parametrize(
@@ -451,6 +480,7 @@ def test_a_refused_measurement_exits_two_and_stores_nothing(
     assert not (project / ".booley" / "measurements").exists()
     assert not (job_dir(project) / "measurements").exists()
     assert (job_record(project).status, job_record(project).exit_code) == ("failed", 2)
+    assert dashboard_results(project, "measure") == [("ERROR", None)]
 
 
 def test_a_load_error_in_the_checkout_exits_two_and_stores_nothing(
@@ -580,6 +610,48 @@ def test_json_prints_the_report_view(
     assert "view" in document
     assert document["run_id"] == job_record(project).run_id
     assert job_record(project).argv == ["booley", "measure", "--all", "--json"]
+    assert dashboard_results(project, "measure") == [("PASSED", document)]
+
+
+def test_a_stored_run_whose_markdown_report_fails_is_linked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = committed_project(tmp_path, ONE_LINT_TABLE)
+    tree = project / ".booley" / "measurements" / key_of(project).project_tree
+
+    def run(tables: Sequence[TableRules], _cancelled: Callable[[], bool]) -> ChildrenOutcome:
+        # A directory where the Markdown report goes: the real write of it fails.
+        (tree / f"{os.environ['BOOLEY_RUN_ID']}.md").mkdir(parents=True)
+        return outcome_of(tables, [0])
+
+    script_children(monkeypatch, run)
+
+    assert run_command(monkeypatch, project) == 2
+
+    record = job_record(project)
+    assert record.status == "failed"
+    [(result, served)] = dashboard_results(project, "measure")
+    assert (result, served and served["run_id"]) == ("ERROR", record.run_id)
+
+
+def test_a_report_that_cannot_be_written_only_drops_the_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = committed_project(tmp_path, ONE_LINT_TABLE)
+    jobs = standalone_jobs_dir(project / ".booley")
+
+    def run(tables: Sequence[TableRules], _cancelled: Callable[[], bool]) -> ChildrenOutcome:
+        # A directory where the Job's report goes: the real write of it fails.
+        (jobs / os.environ["BOOLEY_RUN_ID"] / "report.json").mkdir(parents=True)
+        return outcome_of(tables, [0])
+
+    script_children(monkeypatch, run)
+
+    assert run_command(monkeypatch, project) == 0
+
+    record = job_record(project)
+    assert (record.status, record.exit_code) == ("done", 0)
+    assert dashboard_results(project, "measure") == [("PASSED", None)]
 
 
 def test_rules_that_are_not_versioned_are_refused(
@@ -665,6 +737,7 @@ def test_an_unwritable_store_exits_two_with_the_error_in_the_job_log(
     record = job_record(project)
     assert (record.status, record.exit_code) == ("failed", 2)
     assert "measurement failed" in job_log(project)
+    assert dashboard_results(project, "measure") == [("ERROR", None)]
 
 
 def test_a_measured_commit_is_shown_without_a_checkout_or_a_flow(
@@ -703,6 +776,12 @@ def test_a_measured_commit_is_shown_without_a_checkout_or_a_flow(
     assert run_command(monkeypatch, project, "--json") == 0
     document = json.loads(capsys.readouterr().out)
     assert "view" in document and document["status"] == "completed"
+    rows = dashboard_results(project, "measure")
+    # The measuring Job and both showing Jobs link the one stored run.
+    assert [(result, served and served["run_id"]) for result, served in rows] == [
+        ("PASSED", run_id)
+    ] * 3
+    assert document in [served for _result, served in rows]
 
 
 @pytest.mark.parametrize("later", ["unmet", "error", "stopped", "cancelled"])
@@ -920,6 +999,7 @@ def test_cancelled_after_a_finished_child_is_stored_as_cancelled_and_not_measure
     (path,) = stored_runs(project)
     assert path.with_suffix(".md").is_file()
     assert f"Run {path.stem}: cancelled" in capsys.readouterr().out
+    assert dashboard_results(project, "measure") == [("CANCELLED", None)]
 
 
 def test_cancelled_before_any_child_finished_stores_nothing(
@@ -1273,6 +1353,9 @@ def test_a_target_run_is_kept_with_its_job_and_stores_nothing(
     assert str(document.with_suffix(".md")) in job_log(project)
     assert f"Run {run_id}: not stored" in captured.out
     assert job_record(project).argv == ["booley", "measure", "--target", "sim_two"]
+    [(result, served)] = dashboard_results(project, "measure")
+    assert (result, served and served["run_id"]) == ("PASSED", run_id)
+    assert served["view"]["target"]
     # The commit is not Measured: the next plain measurement runs the children.
     assert run_command(monkeypatch, project) == 0
     assert steps == ["prepare", "run", "prepare", "run"]

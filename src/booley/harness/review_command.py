@@ -6,7 +6,8 @@ and for each distinct review that has a changed file runs the Reviewer in the ex
 run after another and in this process. Two Targets that declare the same review share one
 Reviewer run. The result is stored as a Review Run in the Main Booley Directory, unless
 ``--target`` is given: such a run is only printed. ``--verify`` and ``--status`` are routed
-to ``review_verify``.
+to ``review_verify``. Under an MCP ``review`` Job the document is also the Job's report,
+which the Dashboard links.
 
 Exit status: 0 when no finding is open, 1 when a finding the commit introduced is open at
 or above its review's ``resolve`` level, 2 when a Reviewer run failed or the command was
@@ -394,6 +395,13 @@ def _prepare_checkout(checkout: Path, main: Path, run_id: str) -> None:
     initialize_snapshot_git(checkout, include_ignored=True)
 
 
+def publish_review_report(document: dict[str, Any]) -> None:
+    """Keep *document*, which ``--json`` prints, as the report of an MCP ``review`` Job."""
+    job = McpCommandJob.find(REVIEW_ENDPOINT)
+    if job is not None:
+        job.publish_report(document)
+
+
 def _report(
     main: Path,
     request: ReviewRequest,
@@ -404,6 +412,7 @@ def _report(
     where = "not stored (--target)"
     if request.target is None:
         where = f"Review Run {store_review_run(main, document, markdown_report([document]))}"
+    publish_review_report(document)
     if request.as_json:
         print(json.dumps(document, indent=2))
         print(where, file=sys.stderr)

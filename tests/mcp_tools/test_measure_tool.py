@@ -33,6 +33,8 @@ from tests.harness.test_measure_cli import (  # noqa: F401  (the autouse fixture
     _measure,
     _measuring_environment,
     committed_project,
+    dashboard_results,
+    dashboard_session,
     outcome_of,
 )
 from tests.mcp_tools.test_mcp_dispatch import _run_id_from
@@ -254,15 +256,19 @@ def test_the_final_result_carries_verdict_failing_rows_paths_and_exit_code(
 
     project = committed_project(tmp_path, TWO_LINT_TABLES)
     app = _app(monkeypatch, tmp_path)
+    # After the app: the server runs in the Project, and its Job records land
+    # where the Project's Dashboard scans them.
+    monkeypatch.chdir(project)
+    dashboard_session(monkeypatch, project)
     script_progress(monkeypatch, lambda: None, [3, 0])
     mcp_runner_fake.install(monkeypatch, measure_child(monkeypatch, project, capsys))
 
-    async def scenario() -> str:
+    async def scenario() -> tuple[str, str]:
         call = app.call_tool(measure_tool().MEASURE_TOOL_NAME, {}, request_context=_context())
         run_id = _run_id_from(_text(await call))
-        return _text(await _booley_poll(app, _context(), run_id=run_id))
+        return run_id, _text(await _booley_poll(app, _context(), run_id=run_id))
 
-    text = asyncio.run(scenario())
+    run_id, text = asyncio.run(scenario())
 
     lines = text.splitlines()
     assert lines[0] == "EXIT_CODE: 1"
@@ -277,6 +283,15 @@ def test_the_final_result_carries_verdict_failing_rows_paths_and_exit_code(
     assert Path(json_path.removeprefix("JSON: ")).is_file()
     assert text.rstrip().endswith(UNMET_RULE)
     assert text.count("1 unmet of 2 enforced") == 1  # the summary, not the whole report again
+    [(result, served)] = dashboard_results(project, "measure")
+    assert (result, served and served["run_id"]) == ("FAILED", run_id)
+    assert "view" in served
+    # A cancel that lands after the report was written, as the server records it.
+    record = jobrec.read_record(run_id, session_jobs_dir())
+    assert record is not None
+    record.status, record.exit_code = jobrec.STATUS_CANCELLED, 130
+    jobrec.write_record(record, session_jobs_dir())
+    assert dashboard_results(project, "measure") == [("CANCELLED", None)]
 
 
 def test_the_result_is_published_before_the_report_is_printed_to_a_gone_server(
