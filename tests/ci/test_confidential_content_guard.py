@@ -856,6 +856,16 @@ def test_workflow_trusts_mergify_identity_for_pr_updates_and_main_history() -> N
 
 
 RENOVATE_BOT_EMAIL = "353471265+booley-renovate[bot]@users.noreply.github.com"
+RELEASE_BOT_EMAIL = "363449203+booley-release[bot]@users.noreply.github.com"
+
+# Both scan steps ship their own allowlist copy; each must trust the same identities.
+WORKFLOW_SCAN_STEPS = pytest.mark.parametrize(
+    ("step_name", "next_step_name"),
+    [
+        ("Scan pull-request commits", "Scan complete main history"),
+        ("Scan complete main history", "Publish scan status"),
+    ],
+)
 
 
 def _workflow_allowed_authors(step_name: str, next_step_name: str) -> str:
@@ -874,40 +884,18 @@ def _workflow_allowed_authors(step_name: str, next_step_name: str) -> str:
     return "\n".join(patterns)
 
 
-@pytest.mark.parametrize(
-    ("step_name", "next_step_name"),
-    [
-        ("Scan pull-request commits", "Scan complete main history"),
-        ("Scan complete main history", "Publish scan status"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("author_email", "allowed"),
-    [
-        (RENOVATE_BOT_EMAIL, True),
-        # An unescaped "[bot]" glob is a character class; this lookalike would pass it.
-        ("353471265+booley-renovateb@users.noreply.github.com", False),
-        # Same App name with another account ID is a different identity.
-        ("1+booley-renovate[bot]@users.noreply.github.com", False),
-    ],
-)
-def test_workflow_trusts_only_the_exact_renovate_app_identity(
-    tmp_path: Path, step_name: str, next_step_name: str, author_email: str, allowed: bool
+def _assert_workflow_trust(
+    tmp_path: Path, scan_step: tuple[str, str], bot_name: str, author_email: str, allowed: bool
 ) -> None:
+    """Audit one bot-authored commit under a scan step's shipped allowlist."""
     repo, _base = _repository(tmp_path)
-    (repo / "deps.txt").write_text("clean dependency bump\n", encoding="utf-8")
+    (repo / "bot.txt").write_text("clean bot change\n", encoding="utf-8")
     _git(repo, "add", ".")
-    # Renovate commits locally with gitAuthor as both author and committer.
-    _git(
-        repo,
-        "commit",
-        "-m",
-        "bump a dependency",
-        env=_identity_env("booley-renovate[bot]", author_email),
-    )
+    # GitHub App bots commit with one identity as both author and committer.
+    _git(repo, "commit", "-m", "bot change", env=_identity_env(bot_name, author_email))
     head = _git(repo, "rev-parse", "HEAD")
     env = _seal(repo) | {
-        "BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS": _workflow_allowed_authors(step_name, next_step_name)
+        "BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS": _workflow_allowed_authors(*scan_step)
     }
 
     result = subprocess.run(
@@ -923,6 +911,46 @@ def test_workflow_trusts_only_the_exact_renovate_app_identity(
     else:
         assert result.returncode == 1
         assert "author identity" in result.stderr
+
+
+@WORKFLOW_SCAN_STEPS
+@pytest.mark.parametrize(
+    ("author_email", "allowed"),
+    [
+        (RENOVATE_BOT_EMAIL, True),
+        # An unescaped "[bot]" glob is a character class; this lookalike would pass it.
+        ("353471265+booley-renovateb@users.noreply.github.com", False),
+        # Same App name with another account ID is a different identity.
+        ("1+booley-renovate[bot]@users.noreply.github.com", False),
+    ],
+)
+def test_workflow_trusts_only_the_exact_renovate_app_identity(
+    tmp_path: Path, step_name: str, next_step_name: str, author_email: str, allowed: bool
+) -> None:
+    _assert_workflow_trust(
+        tmp_path, (step_name, next_step_name), "booley-renovate[bot]", author_email, allowed
+    )
+
+
+@WORKFLOW_SCAN_STEPS
+@pytest.mark.parametrize(
+    ("author_email", "allowed"),
+    [
+        (RELEASE_BOT_EMAIL, True),
+        # An unescaped "[bot]" glob is a character class; this lookalike would pass it.
+        ("363449203+booley-releaseb@users.noreply.github.com", False),
+        # Same App name with another account ID is a different identity.
+        ("1+booley-release[bot]@users.noreply.github.com", False),
+        # The renovate App's account ID does not vouch for the release App name.
+        ("353471265+booley-release[bot]@users.noreply.github.com", False),
+    ],
+)
+def test_workflow_trusts_only_the_exact_release_app_identity(
+    tmp_path: Path, step_name: str, next_step_name: str, author_email: str, allowed: bool
+) -> None:
+    _assert_workflow_trust(
+        tmp_path, (step_name, next_step_name), "booley-release[bot]", author_email, allowed
+    )
 
 
 def test_loading_the_guard_module_defines_main_without_running_it(
