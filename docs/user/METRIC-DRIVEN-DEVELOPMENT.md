@@ -207,14 +207,27 @@ the commit it measures.
 1. **Commit your work.** `booley measure` never measures uncommitted work.
 2. **Run `booley measure [<sha>]`** in a container terminal, or ask the
     Developer Agent for a Measured Commit. It measures `HEAD` by default, in
-    a clean checkout, one child Flow per table, stores the Measurement Run
-    and prints the report. Measuring `HEAD` notes any uncommitted change to a
-    tracked file and any submodule whose working tree differs from the
-    commit's pin, because neither is measured.
+    a clean checkout, one child Flow per table, except that a Target's `sim`
+    and `coverage` tables share one simulation with coverage collection, so its
+    tests run once. `booley measure` stores the Measurement Run and prints the
+    report.
+    Measuring `HEAD` notes any uncommitted change to a tracked file and any
+    submodule whose working tree differs from the commit's pin, because
+    neither is measured.
 3. **Read the exit status** in the table below.
 4. **On an unmet bound, fix forward.** Make a new commit, or amend the
     commit, then measure again. Booley stores a Measurement Run for the
     commit's tree, so amending only the message keeps a commit Measured.
+
+<details markdown>
+<summary>With a cocotb testbench</summary>
+
+The shared run gives each Test Run of a
+[Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches) its own
+simulator process and timeout, and the `sim` table is judged from those
+results.
+
+</details>
 
 The Developer Agent reports the verdict line, the failing rows and the paths
 of the reports, and cancelling it stops the measurement's Flows.
@@ -266,6 +279,12 @@ Failing rows come first, and the metric table follows. A simulation or
 coverage table with failing tests lists them, and an unmet lint or mutation
 bound lists the lint findings or survived Mutants behind it, each with the path
 of the Flow's report holding the full results.
+
+A `sim` table measured from its Target's coverage run says so in the Wall time
+section. When the coverage collection fails but the run still records every
+test's result, only the `coverage` table's rows are errors. When any test has
+no result, for example because the coverage build fails or coverage is refused
+for the Target, the rows of both tables are errors.
 
 Tracked metrics that errored or were not evaluated are counted after the
 enforced total, not in it, as in
