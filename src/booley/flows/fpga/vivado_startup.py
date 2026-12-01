@@ -51,7 +51,9 @@ def inspect_vivado_startup(request: FlowRuntimeInspectionRequest) -> DiagnosticR
     except (session_runtime.SessionError, subprocess.SubprocessError, OSError) as exc:
         findings.fail(
             f"{label}: runtime/probe error: {str(exc)[:500]}",
-            session_runtime.sandbox_entry_remedy(request.sandbox_root, exc),
+            session_runtime.sandbox_entry_remedy(
+                request.sandbox_root, exc, checkout=request.project_root
+            ),
         )
         return findings.report()
     if result.returncode == 0 and marker in result.stdout.splitlines():
