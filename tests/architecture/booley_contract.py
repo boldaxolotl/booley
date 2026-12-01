@@ -114,6 +114,10 @@ _D42_REASON = (
     "the Mutation Flow composes the Simulation Flow's build and execution by design; the "
     "dependency runs one way, so no sibling Flow or Flow-neutral module imports it"
 )
+_D42_MUTATION_REASON = (
+    "the Mutation Flow composes the Simulation Flow only through the Simulation execution "
+    "interface, which owns the build and the launch"
+)
 _D9_REASON = (
     "Flow-neutral policy and evidence modules cannot select a concrete Flow implementation"
 )
@@ -402,6 +406,13 @@ DIRECTION_RULES = (
         (prefix("booley.flows.mutation"),),
         _D42_REASON,
     ),
+    DirectionRule(
+        "D42",
+        (prefix("booley.flows.mutation"),),
+        (prefix("booley.flows.sim"),),
+        _D42_MUTATION_REASON,
+        allowed_targets=(exact("booley.flows.sim.execution"),),
+    ),
     *_D10_SIM_RULES,
     DirectionRule(
         "D10",
@@ -506,7 +517,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
     "booley.flows.mutation": InterfaceCeiling(2, 1),
-    "booley.flows.sim": InterfaceCeiling(93, 25),
+    "booley.flows.sim": InterfaceCeiling(83, 18),
     "booley.flows.synth": InterfaceCeiling(4, 3),
     "booley.fusesoc": InterfaceCeiling(36, 6),
     "booley.harness": InterfaceCeiling(7, 5),

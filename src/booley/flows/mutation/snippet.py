@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 
-from booley.flows.sim.result import has_simulation_timeout
+from booley.flows.sim.execution import has_simulation_timeout
 
 #: Characters a snippet keeps; the manifest carries a hint, ``log_path`` the full log.
 SNIPPET_MAX_CHARS = 200

@@ -39,7 +39,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Literal
 from urllib.parse import quote
 
-from booley.config.project_config import load_test_configuration_field, lookup_target_section
+from booley.config.project_config import load_test_configuration_field
 from booley.core.boundary import BoundaryError
 from booley.flows import artifacts as _artifacts
 from booley.flows import tool_runs
@@ -72,33 +72,27 @@ from booley.flows.mutation.score import default_min_detected
 from booley.flows.mutation.snippet import detection_snippet, tail, tail_snippet
 from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
 from booley.flows.prepared_invocation import PreparedInvocation
-from booley.flows.sim.adapter_transport import AdapterResult
-from booley.flows.sim.backends.cocotb_results import (
+from booley.flows.sim.execution import (
+    SIM_INFRA_ERROR_PREFIX,
     STATE_OK,
     TIMEOUT_ACTIVE_DETAIL,
     VERDICT_FAIL,
     VERDICT_PASS,
     CocotbResults,
-    parse_results_line,
-)
-from booley.flows.sim.build import (
     PreparedSimulationBuild,
-    SimulationBuildPreparationError,
-    prepare_simulation_build,
-    simulation_build_environment,
-)
-from booley.flows.sim.config import literal_run_cwd_problem
-from booley.flows.sim.execution import (
+    ProcessInvoker,
     SimulationBuildHandle,
+    SimulationBuildPreparationError,
     SimulationExecution,
     SimulationLaunch,
     SimulationOptions,
-    adopt_simulation_build,
+    has_infra_error,
+    has_simulation_timeout,
+    literal_run_cwd_problem,
+    parse_results_line,
+    target_test_plan,
+    unstaged_runtime_input_diagnostic,
 )
-from booley.flows.sim.execution.attempt import ProcessInvoker
-from booley.flows.sim.execution.engine import target_test_plan
-from booley.flows.sim.result import SIM_INFRA_ERROR_PREFIX, has_infra_error, has_simulation_timeout
-from booley.flows.sim.run_guard import unstaged_runtime_input_diagnostic
 from booley.flows.simulator_family import matching_eda_tool, normalize_eda_tool
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.target_campaign import (
@@ -114,7 +108,7 @@ from booley.flows.target_test_suite import (
     TargetTestSuite,
     require_runnable_target_test_suite,
 )
-from booley.flows.tool_runs import oom_kill_of, setup_runner
+from booley.flows.tool_runs import oom_kill_of
 from booley.fusesoc import fusesoc_registry
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import (
@@ -129,13 +123,6 @@ from booley.runtime.python_artifacts import python_artifact_root, relocate_pytho
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
 from booley.targets.selection import TargetSectionConflictError
-
-
-def _target_environment(work_dir: Path, identity: str) -> dict[str, str]:
-    """The ``tests.toml`` env table of Target *identity* in the checkout at *work_dir*."""
-    sections = load_test_configuration_field(work_dir, "env")
-    return dict(lookup_target_section(sections, identity) or {})
-
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +158,8 @@ _MUTANT_TIMEOUT_CAP_S = 300
 #: Seconds the outer hard kill waits past the simulator's own limit, so the adapter
 #: stops a hang first and prints its TIMEOUT line.
 _MUTANT_HARD_KILL_MARGIN_S = 5
+#: Seconds one build (FuseSoC setup excluded) may compile before it ends the campaign.
+_BUILD_TIMEOUT_S = 900
 
 
 #: Per-mutant sim-log cap. Deliberately small: this file is written once per
@@ -198,7 +187,7 @@ def _adapter_signal(returncode: int) -> int:
     return 0
 
 
-def _killing_signal(process: SubprocessResult, adapter: AdapterResult | None) -> str:
+def _killing_signal(process: SubprocessResult, launch: SimulationLaunch) -> str:
     """The signal that killed a run from outside Booley, as its name; ``""`` for none.
 
     The adapter's own death by a signal counts, and so does its simulator's SIGKILL (the
@@ -210,6 +199,7 @@ def _killing_signal(process: SubprocessResult, adapter: AdapterResult | None) ->
     if process.timed_out:
         return ""
     number = _adapter_signal(process.returncode)
+    adapter = launch.adapter
     if (
         not number
         and adapter is not None
@@ -286,13 +276,27 @@ def _unit_run(test_name: str, launch: SimulationLaunch, batched: bool) -> Mutati
         timed_out=process.timed_out,
         output=process.stdout + process.stderr,
         requires_cocotb_results=batched,
-        killed_by=_killing_signal(process, launch.adapter),
+        killed_by=_killing_signal(process, launch),
     )
 
 
 # ---------------------------------------------------------------------------
 # Data classes
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Elaboration:
+    """What one build of the Target (pristine or with a replacement) settled on."""
+
+    passed: bool
+    output: str
+    #: The last tool the build ran, for the out-of-memory probe; ``None`` when none ran.
+    process: SubprocessResult | None
+
+
+class _SourcePreparationError(Exception):
+    """Preparing the sources of one build failed before its compile."""
 
 
 @dataclass
@@ -1551,7 +1555,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         build_path = workspace.baseline_build_dir()
         self._baseline_sources = None
         elab, oom_kill = self._run_elab(plan.target, plan.work_dir, build_path)
-        if elab.returncode != 0:
+        if not elab.passed:
             return self._baseline_build_error(plan, elab, oom_kill)
 
         cpp, version = self._baseline_verilator_build(plan.work_dir, build_path)
@@ -1694,14 +1698,14 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         work_dir: Path,
         build_path: Path,
         mutation: tuple[MutationVariantPlan, int] | None = None,
-    ) -> tuple[subprocess.CompletedProcess, str]:
+    ) -> tuple[_Elaboration, str]:
         """Build pristine source or one replacement in a fresh *build_path*; why a kill is final too.
 
         The build holds a Memory Reservation sized from the Target's history.
         An OOM kill at the Sandbox's limit builds once more, alone, from scratch.
         """
 
-        def build(alone: bool) -> subprocess.CompletedProcess:
+        def build(alone: bool) -> _Elaboration:
             shutil.rmtree(build_path, ignore_errors=True)
             make_directories(build_path)
             with self._claims.hold(
@@ -1713,7 +1717,9 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 return self._build_elab(target, work_dir, build_path, mutation)
 
         name = f"{target} build" if mutation is None else f"{target} Mutant {mutation[1]} build"
-        return self._claims.run_retrying_oom(build, oom_kill_of, name=name)
+        return self._claims.run_retrying_oom(
+            build, lambda elab: oom_kill_of(elab.process), name=name
+        )
 
     @staticmethod
     def _build_job_request(target: str, work_dir: Path) -> JobRequest | None:
@@ -1735,13 +1741,13 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         return ProjectSourcePaths.for_target(*self._baseline_sources)
 
     def _baseline_build_error(
-        self, plan: MutationRunPlan, elab: subprocess.CompletedProcess, oom_kill: str
+        self, plan: MutationRunPlan, elab: _Elaboration, oom_kill: str
     ) -> EndpointOutcome:
         """The error that ends the run when the pristine source's build failed or was OOM-killed.
 
         The tail names each source by Project path; the raw output is kept in a log.
         """
-        output = (elab.stdout or "") + (elab.stderr or "")
+        output = elab.output
         log = self._persist_capped_log(
             workspace.baseline_build_log_path(), output, "baseline build"
         )
@@ -1772,80 +1778,77 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         work_dir: Path,
         build_path: Path,
         mutation: tuple[MutationVariantPlan, int] | None,
-    ) -> subprocess.CompletedProcess:
+    ) -> _Elaboration:
+        """Build *target* into *build_path* through the Simulation execution build operation."""
         try:
-            handle, prepared = self._resolve_elab_target(target, work_dir, build_path, mutation)
-        except (
-            Exception  # noqa: BLE001 — isolate resolve failure; surface as return code 1
-        ) as exc:
-            return subprocess.CompletedProcess(
-                args=["fusesoc", "run", "--setup", "--target", target],
-                returncode=1,
-                stdout="",
-                stderr=f"FuseSoC target resolution failed: {exc}",
-            )
-        if mutation is None:
-            self._baseline_sources = (handle, prepared.resolved)
-        configured_tool = prepared.eda_tool
-        self.record_eda_tool(target, configured_tool)
-        _record_build_markers(build_path, prepared, work_dir)
-        self._builds[build_path] = adopt_simulation_build(handle, prepared)
-        # Mutants compile through the same managed Project compiler cache as
-        # ordinary Simulation; unchanged generated C++ hits across variants.
-        build_environment = {**os.environ, **simulation_build_environment(prepared)}
-        if mutation is None and configured_tool == "verilator":
-            # Only the baseline's version is recorded: a Mutant builds with the same tool.
-            (build_path / _VERILATOR_VERSION_MARKER).write_text(
-                verilator_version(build_environment), encoding="utf-8"
-            )
-        return run_tool(
-            list(prepared.make_argv),
-            label=ResourceLabel(prepared.target, "sim_build"),
-            cwd=work_dir,
-            env=relocate_python_artifacts(
-                build_environment,
-                python_artifact_root(build_environment, build_path / "python-artifacts"),
-                pytest_scope=f"mutation-build:{build_path.resolve()}",
-            ),
-            timeout=900,
+            catalog = TargetCatalog.build(work_dir)
+            handle = catalog.select(target, for_flow="sim")
+            if mutation is not None:
+                validate_mutation_closure(catalog.core_closure((handle,)) or frozenset())
+        except Exception as exc:  # noqa: BLE001 — a resolution failure is a failed build
+            return _Elaboration(False, f"FuseSoC target resolution failed: {exc}", None)
+        runs: list[SubprocessResult] = []
+        label = ResourceLabel(handle.selector, "sim_build")
+        execution = SimulationExecution(
+            invoke=self._tool_invoker(work_dir, build_path, label, phase="build", runs=runs),
+            options=SimulationOptions(build_timeout_ms=_BUILD_TIMEOUT_S * 1000),
         )
+        try:
+            result = execution.build(
+                handle,
+                build_root=build_path,
+                prepare_sources=functools.partial(
+                    self._prepare_build_sources, target, handle, work_dir, build_path, mutation
+                ),
+            )
+        except _SourcePreparationError as exc:
+            return _Elaboration(False, f"FuseSoC target resolution failed: {exc}", None)
+        if result.handle is not None:
+            self._builds[build_path] = result.handle
+        build = result.build
+        return _Elaboration(build.passed, build.output or build.reason, runs[-1] if runs else None)
 
-    @staticmethod
-    def _resolve_elab_target(
+    def _prepare_build_sources(
+        self,
         target: str,
+        handle: TargetHandle,
         work_dir: Path,
         build_path: Path,
-        mutation: tuple[MutationVariantPlan, int] | None = None,
-    ) -> tuple[Any, PreparedSimulationBuild]:
-        """Resolve one mutation Target without swallowing tool-authority errors."""
-        catalog = TargetCatalog.build(work_dir)
-        handle = catalog.select(target, for_flow="sim")
-        mirror_root: Path | None = None
-        core_library: fusesoc_registry.CoreLibraryPlan | None = None
-        if mutation is not None:
-            validate_mutation_closure(catalog.core_closure((handle,)) or frozenset())
-            # The shared isolated registry names every source absolutely, so a
-            # mutant would have no private copy: give this variant its own.
-            # (The pristine baseline gets its mirror from the simulation build.)
-            mirror_plan = fusesoc_registry.build_library_plan(handle.project_root, build_path)
-            if mirror_plan is not None:
-                core_library = mirror_plan
-                mirror_root = build_path / "core-mirror"
-        prepared = prepare_simulation_build(
-            handle,
-            build_root=build_path,
-            lane_kind="unreserved",
-            core_library=core_library,
-            # The Target's env table is a build input of the Simulation Flow;
-            # a mutant must build and run under the same one.
-            environment=_target_environment(work_dir, handle.identity),
-            setup_runner=setup_runner("mutation", handle.selector, "sim_prepare"),
+        mutation: tuple[MutationVariantPlan, int] | None,
+        prepared: PreparedSimulationBuild,
+    ) -> None:
+        """Record the build's markers, then apply the replacement to its private sources."""
+        try:
+            if mutation is None:
+                self._baseline_sources = (handle, prepared.resolved)
+            self.record_eda_tool(target, prepared.eda_tool)
+            _record_build_markers(build_path, prepared, work_dir)
+            if mutation is None:
+                if prepared.eda_tool == "verilator":
+                    # Only the baseline's version is recorded: a Mutant builds with the same tool.
+                    (build_path / _VERILATOR_VERSION_MARKER).write_text(
+                        verilator_version({**os.environ, **prepared.environment}), encoding="utf-8"
+                    )
+            else:
+                self._materialize_mutant(mutation, work_dir, prepared)
+        except Exception as exc:
+            raise _SourcePreparationError(str(exc)) from exc
+
+    @staticmethod
+    def _materialize_mutant(
+        mutation: tuple[MutationVariantPlan, int],
+        work_dir: Path,
+        prepared: PreparedSimulationBuild,
+    ) -> None:
+        """Apply one replacement to the private copies of the sources *prepared* names."""
+        mirror_root = (
+            prepared.work_root / "core-mirror"
+            if fusesoc_registry.native_cores_ignored(work_dir)
+            else None
         )
-        if mutation is not None:
-            materialize_build_mutation(
-                mutation[0], mutation[1], work_dir, prepared.resolved, mirror_root=mirror_root
-            )
-        return handle, prepared
+        materialize_build_mutation(
+            mutation[0], mutation[1], work_dir, prepared.resolved, mirror_root=mirror_root
+        )
 
     def cocotb_target(self, target: str, work_dir: Path) -> CocotbSimTarget | None:
         """Resolve *target*'s cocotb identity, or ``None`` for a classic Target.
@@ -2025,7 +2028,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         adapter = "cocotb" if batched else self._classic_eda_tool(target, work_dir, build_path)
         plan, _parameters = self._default_test_plan(target, work_dir, adapter)
         execution = SimulationExecution(
-            invoke=self._launch_invoker(work_dir, build_path, label),
+            invoke=self._tool_invoker(work_dir, build_path, label, phase="run"),
             options=SimulationOptions(timeout_ms=timeout * 1000),
         )
         try:
@@ -2037,33 +2040,54 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         return _unit_run(unit.display_name, launch, batched)
 
     @staticmethod
-    def _launch_invoker(work_dir: Path, build_path: Path, label: ResourceLabel) -> ProcessInvoker:
-        """Start a launch as a measured Mutation tool run, hard-killed past its own limit."""
+    def _tool_invoker(
+        work_dir: Path,
+        build_path: Path,
+        label: ResourceLabel,
+        *,
+        phase: Literal["build", "run"],
+        runs: list[SubprocessResult] | None = None,
+    ) -> ProcessInvoker:
+        """Start a build or launch as a measured Mutation tool run.
 
-        def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
+        A launch is hard-killed ``_MUTANT_HARD_KILL_MARGIN_S`` past its own limit, and a
+        timeout is its result. A build's timeout is raised: it ends the campaign. Each
+        settled run is appended to *runs*.
+        """
+        launch = phase == "run"
+
+        def invoke(
+            command: list[str], *, timeout: int, cwd: Path | None = None
+        ) -> SubprocessResult:
             try:
                 run = run_tool(
                     command,
                     label=label,
-                    cwd=work_dir,
+                    phase_label=not launch,
+                    cwd=work_dir if cwd is None else cwd,
                     env=relocate_python_artifacts(
                         os.environ,
                         python_artifact_root(os.environ, build_path / "python-artifacts"),
-                        pytest_scope=f"mutation-run:{build_path.resolve()}",
+                        pytest_scope=f"mutation-{phase}:{build_path.resolve()}",
                     ),
-                    timeout=timeout + _MUTANT_HARD_KILL_MARGIN_S,
-                    timed_out=has_simulation_timeout,
+                    timeout=timeout + (_MUTANT_HARD_KILL_MARGIN_S if launch else 0),
+                    timed_out=has_simulation_timeout if launch else None,
                 )
             except subprocess.TimeoutExpired as exc:
+                if not launch:
+                    raise
                 return SubprocessResult(stdout=_timeout_output(exc), timed_out=True)
             oom_kill = oom_kill_of(run)
-            return SubprocessResult(
+            result = SubprocessResult(
                 returncode=run.returncode,
                 stdout=run.stdout or "",
                 stderr=run.stderr or "",
                 oom_killed=oom_kill is not None,
                 host_oom_kill=oom_kill == "host",
             )
+            if runs is not None:
+                runs.append(result)
+            return result
 
         return invoke
 
@@ -2413,14 +2437,13 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         if oom_kill:
             # A killed build says nothing about whether the Mutant builds.
             shutil.rmtree(build_path, ignore_errors=True)
-            output = (elab.stdout or "") + (elab.stderr or "")
             return MutationResult(
                 index=spec.index,
                 inconclusive_reason=f"build: {oom_kill}",
                 sim_output_snippet=f"sim outcome inconclusive: build: {oom_kill}",
-                log_path=self._persist_mutant_log(spec.index, output),
+                log_path=self._persist_mutant_log(spec.index, elab.output),
             )
-        if elab.returncode != 0:
+        if not elab.passed:
             shutil.rmtree(build_path, ignore_errors=True)
             return "build_failure"
         mutant_id = spec.mutant_id

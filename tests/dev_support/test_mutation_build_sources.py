@@ -20,7 +20,9 @@ from booley.flows.mutation.build_sources import (
 )
 from booley.flows.mutation.flow import MutationFlow, MutationSpec
 from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
+from booley.flows.sim.build import prepare_simulation_build
 from booley.flows.sim.runtime_inputs import declared_runtime_inputs
+from booley.targets.catalog import TargetCatalog
 
 
 def _fixture(tmp_path, header=False, copyto=None, eda_tool=None, name=None, defect=None):
@@ -231,11 +233,23 @@ def _ignore_native_layout(tmp_path: Path, monkeypatch, layout: str) -> tuple[Pat
     return worktree, main / ".booley" / ".runtime" / "mutant_1"
 
 
+def _prepare_variant(target, root, build_path, mutation=None):
+    """The preparation ``SimulationExecution.build`` runs, then the replacement's private copy.
+
+    private: ``MutationFlow._materialize_mutant`` is the seam, since ``run_with_claims`` needs
+    a full Session runtime.
+    """
+    handle = TargetCatalog.build(root).select(target, for_flow="sim")
+    prepared = prepare_simulation_build(handle, build_root=build_path, lane_kind="unreserved")
+    if mutation is not None:
+        MutationFlow._materialize_mutant(mutation, root, prepared)
+    return handle, prepared
+
+
 @pytest.mark.parametrize("layout", ["main", "symlinked-booley-dir", "linked-worktree"])
 def test_ignore_native_cores_mutation_writes_only_private_export(tmp_path, monkeypatch, layout):
     root, build_path = _ignore_native_layout(tmp_path, monkeypatch, layout)
-    # private: the ignore_native_cores mirror is reached only through this method
-    resolve = MutationFlow._resolve_elab_target
+    resolve = _prepare_variant
     # First use projects the shared registry; that is not a mutation side effect.
     resolve("sim", root, tmp_path / "pristine-build")
     # The pristine baseline builds from the same kind of private mirror, so it
@@ -274,8 +288,7 @@ def test_isolated_mutant_runtime_inputs_skip_uncopied_user_files(tmp_path, monke
     core.write_text("CAPI=2:\n" + yaml.safe_dump(body), encoding="utf-8")
     spec = MutationSpec(1, "literal", "rtl/inc/message.svh", 1, "BASELINE", "MUTANT")
     variants = MutationVariantPlan.resolve([spec], root, ["rtl/inc/message.svh"])
-    # private: run_with_claims needs a full Session runtime; this is its only seam
-    _handle, prepared = MutationFlow._resolve_elab_target("sim", root, build_path, (variants, 1))
+    _handle, prepared = _prepare_variant("sim", root, build_path, (variants, 1))
     assert declared_runtime_inputs(prepared.resolved, root) == ("copied.hex",)
 
 
@@ -291,6 +304,5 @@ def test_ignore_native_cores_guard_refuses_out_of_checkout_source(tmp_path, monk
     spec = MutationSpec(1, "literal", "rtl/ext.sv", 1, "$finish", "$stop")
     variants = MutationVariantPlan.resolve([spec], root, ["rtl/ext.sv"])
     with pytest.raises(MutationVariantError, match="absolute mutation export"):
-        # private: the ignore_native_cores guard is reached only through this method
-        MutationFlow._resolve_elab_target("sim", root, build_path, (variants, 1))
+        _prepare_variant("sim", root, build_path, (variants, 1))
     assert outside.read_text(encoding="utf-8") == _DUT
