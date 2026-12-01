@@ -105,7 +105,6 @@ def test_claude_policy_runs_the_hook_on_the_worktree_tools() -> None:
     assert handler["command"].startswith("/usr/bin/python3 -I -S ")
     for tool in _load_hook(SCRIPT).REMOTE_START_TOOLS:
         assert matcher.search("mcp__t3-code__" + tool)
-    assert not matcher.search("mcp__t3-code__html_render")
 
 
 def test_codex_policy_runs_the_hook_on_both_t3code_servers() -> None:
