@@ -47,7 +47,7 @@ from booley.core.boundary import (
 from booley.runtime.changelog import StableVersion, parse_stable_version
 
 REPOSITORY = release_demo.BOOLEY_REPOSITORY
-_GITHUB = f"https://api.github.com/repos/{REPOSITORY}"
+GITHUB = f"https://api.github.com/repos/{REPOSITORY}"
 _PYPI = "https://pypi.org/simple/booley-rtl/"
 _REGISTRY = "https://ghcr.io"
 _IMAGES = {
@@ -94,7 +94,7 @@ class _Run(NamedTuple):
 
 
 @contextmanager
-def _reading(url: str) -> Iterator[None]:
+def reading(url: str) -> Iterator[None]:
     """Name the request whose answer a check inside refuses."""
     try:
         yield
@@ -104,14 +104,14 @@ def _reading(url: str) -> Iterator[None]:
         raise EvidenceError(f"GET {url}: unexpected answer: {exc}") from exc
 
 
-def _matching(value: object, field: str, pattern: re.Pattern[str]) -> str:
+def answer_matching(value: object, field: str, pattern: re.Pattern[str]) -> str:
     text = require_str_value(value, field=field)
     if pattern.fullmatch(text) is None:
         raise ValueError(f"{field} must match {pattern.pattern}")
     return text
 
 
-class _Http:
+class Http:
     """GET requests through one opener; every failure names its request."""
 
     def __init__(self, token: str, opener: Opener) -> None:
@@ -134,7 +134,7 @@ class _Http:
         if status == 200:
             return True
         value = self._decode(url, body)
-        with _reading(url):
+        with reading(url):
             errors = require_list(require_dict(value).get("errors"), field="errors")
             if len(errors) == 1:
                 error = require_dict(errors[0], field="errors[0]")
@@ -180,7 +180,7 @@ class _Http:
 def _token() -> str:
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
-        raise EvidenceError("gather-readiness-evidence needs GH_TOKEN or GITHUB_TOKEN")
+        raise EvidenceError("the release tool needs GH_TOKEN or GITHUB_TOKEN")
     if _TOKEN.fullmatch(token) is None:
         raise EvidenceError(
             "the token cannot be shown to list draft releases (not a ghs_, ghp_ or gho_ token)"
@@ -208,23 +208,31 @@ def _draft_refusal(token: str, repository: object, headers: Message) -> str | No
     return "X-OAuth-Scopes holds neither repo nor public_repo"
 
 
-def _drafts_visible(http_: _Http, token: str) -> None:
-    repository, headers = http_.github(_GITHUB)
+def _drafts_visible(http_: Http, token: str) -> None:
+    repository, headers = http_.github(GITHUB)
     cause = _draft_refusal(token, repository, headers)
     if cause:
         raise EvidenceError(
-            f"GET {_GITHUB}: the token cannot be shown to list draft releases ({cause})"
+            f"GET {GITHUB}: the token cannot be shown to list draft releases ({cause})"
         )
 
 
-def _release_base(http_: _Http) -> str:
-    url = f"{_GITHUB}/git/ref/heads/main"
+def connect(opener: Opener | None) -> Http:
+    """Return a GitHub client whose token is shown to list draft releases."""
+    token = _token()
+    http_ = Http(token, opener or functools.partial(urllib.request.urlopen, timeout=_TIMEOUT))
+    _drafts_visible(http_, token)
+    return http_
+
+
+def _release_base(http_: Http) -> str:
+    url = f"{GITHUB}/git/ref/heads/main"
     value, _ = http_.github(url)
-    with _reading(url):
+    with reading(url):
         target = require_dict(require_dict(value).get("object"), field="object")
         if require_str_value(target.get("type"), field="object.type") != "commit":
             raise ValueError("object.type must be 'commit'")
-        return _matching(target.get("sha"), "object.sha", release_readiness.COMMIT)
+        return answer_matching(target.get("sha"), "object.sha", release_readiness.COMMIT)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -264,14 +272,14 @@ def _fragments(repo: Path, version: StableVersion) -> list[str]:
     return [fragment.path.relative_to(directory).as_posix() for fragment in selected]
 
 
-def _listing(http_: _Http, url: str) -> list[tuple[str, dict[str, Any]]]:
+def listing(http_: Http, url: str) -> list[tuple[str, dict[str, Any]]]:
     """Every item of a paged GitHub listing, with the request that returned it."""
     items: list[tuple[str, dict[str, Any]]] = []
     separator = "&" if "?" in url else "?"
     for page in range(1, _MAX_PAGES + 1):
         request = f"{url}{separator}per_page={_PAGE_SIZE}&page={page}"
         value, headers = http_.github(request)
-        with _reading(request):
+        with reading(request):
             batch = require_list(value, field="the answer")
             items += [(request, require_dict(item, field="item")) for item in batch]
         # GitHub marks the end by sending no next link, not by a short page.
@@ -282,10 +290,10 @@ def _listing(http_: _Http, url: str) -> list[tuple[str, dict[str, Any]]]:
     raise EvidenceError(f"GET {request}: listing is longer than {_MAX_PAGES * _PAGE_SIZE} items")
 
 
-def _blockers(http_: _Http) -> list[int]:
+def _blockers(http_: Http) -> list[int]:
     numbers: list[int] = []
-    for request, item in _listing(http_, f"{_GITHUB}/issues?state=open&labels=release-blocker"):
-        with _reading(request):
+    for request, item in listing(http_, f"{GITHUB}/issues?state=open&labels=release-blocker"):
+        with reading(request):
             if "pull_request" in item:  # The issues listing returns pull requests too.
                 require_dict(item["pull_request"], field="pull_request")
             else:
@@ -303,10 +311,10 @@ def _is_release_branch(ref: str) -> bool:
     return True
 
 
-def _release_pulls(http_: _Http) -> list[int]:
+def _release_pulls(http_: Http) -> list[int]:
     numbers: list[int] = []
-    for request, item in _listing(http_, f"{_GITHUB}/pulls?state=open"):
-        with _reading(request):
+    for request, item in listing(http_, f"{GITHUB}/pulls?state=open"):
+        with reading(request):
             number = require_positive_int(item.get("number"), field="number")
             head = require_dict(item.get("head"), field="head")
             ref = require_str_value(head.get("ref"), field="head.ref")
@@ -333,64 +341,66 @@ def _run_fields(value: object, workflow: str, event: str) -> _Run:
         raise ValueError(f"unknown status {status!r}")
     conclusion = None
     if status == "completed":
-        conclusion = _matching(run.get("conclusion"), "conclusion", release_readiness.CONCLUSION)
+        conclusion = answer_matching(
+            run.get("conclusion"), "conclusion", release_readiness.CONCLUSION
+        )
     started = require_str_value(run.get("run_started_at"), field="run_started_at")
     release_readiness.parse_time(started)
     created = release_readiness.parse_time(
         require_str_value(run.get("created_at"), field="created_at")
     )
     number = require_positive_int(run.get("id"), field="id")
-    commit = _matching(run.get("head_sha"), "head_sha", release_readiness.COMMIT)
+    commit = answer_matching(run.get("head_sha"), "head_sha", release_readiness.COMMIT)
     return _Run(
         (created, number), {"conclusion": conclusion, "started_at": started, "commit": commit}
     )
 
 
-def _latest_run(http_: _Http, workflow: str, event: str) -> _Run | None:
+def _latest_run(http_: Http, workflow: str, event: str) -> _Run | None:
     """The newest run on main of *workflow* for *event*; GitHub lists newest first."""
     query = f"runs?branch=main&event={event}&per_page=1"
-    url = f"{_GITHUB}/actions/workflows/{workflow}/{query}"
+    url = f"{GITHUB}/actions/workflows/{workflow}/{query}"
     value, _ = http_.github(url)
-    with _reading(url):
+    with reading(url):
         runs = require_list(require_dict(value).get("workflow_runs"), field="workflow_runs")
         return _run_fields(runs[0], workflow, event) if runs else None
 
 
-def _contained(http_: _Http, commit: str, base: str) -> bool:
-    url = f"{_GITHUB}/compare/{commit}...{base}?per_page=1"
+def contained(http_: Http, commit: str, base: str) -> bool:
+    url = f"{GITHUB}/compare/{commit}...{base}?per_page=1"
     value, _ = http_.github(url)
-    with _reading(url):
+    with reading(url):
         status = require_str_value(require_dict(value).get("status"), field="status")
         if status not in ("identical", "ahead", "behind", "diverged"):
             raise ValueError(f"unknown status {status!r}")
     return status in ("identical", "ahead")
 
 
-def _scheduled_tests(http_: _Http, base: str) -> dict[str, object] | None:
+def _scheduled_tests(http_: Http, base: str) -> dict[str, object] | None:
     run = _latest_run(http_, "test.yml", "schedule")
     if run is None:
         return None
-    contained = _contained(http_, str(run.fields["commit"]), base)
-    return {**run.fields, "contained_in_base": contained}
+    in_base = contained(http_, str(run.fields["commit"]), base)
+    return {**run.fields, "contained_in_base": in_base}
 
 
-def _push_tests(http_: _Http) -> dict[str, object] | None:
+def _push_tests(http_: Http) -> dict[str, object] | None:
     run = _latest_run(http_, "test.yml", "push")
     return None if run is None else run.fields
 
 
-def _confidential_content(http_: _Http) -> dict[str, object] | None:
+def _confidential_content(http_: Http) -> dict[str, object] | None:
     events = ("push", "workflow_dispatch")
     found = [_latest_run(http_, "confidential-content.yml", event) for event in events]
     runs = [run for run in found if run is not None]
     return max(runs, key=lambda run: run.order).fields if runs else None
 
 
-def _tag(http_: _Http, version: StableVersion) -> bool:
+def _tag(http_: Http, version: StableVersion) -> bool:
     # This endpoint is not paged, and matches prefixes (v1.2.10 matches v1.2.100).
-    url = f"{_GITHUB}/git/matching-refs/tags/v{version}"
+    url = f"{GITHUB}/git/matching-refs/tags/v{version}"
     value, _ = http_.github(url)
-    with _reading(url):
+    with reading(url):
         refs = [
             require_str_value(require_dict(item, field="item").get("ref"), field="ref")
             for item in require_list(value, field="the answer")
@@ -398,32 +408,32 @@ def _tag(http_: _Http, version: StableVersion) -> bool:
     return f"refs/tags/v{version}" in refs
 
 
-def _github_release(http_: _Http, version: StableVersion) -> bool:
+def _github_release(http_: Http, version: StableVersion) -> bool:
     # The listing includes drafts; ``releases/tags/<tag>`` never returns one.
     tags: list[str] = []
-    for request, item in _listing(http_, f"{_GITHUB}/releases"):
-        with _reading(request):
+    for request, item in listing(http_, f"{GITHUB}/releases"):
+        with reading(request):
             tags.append(require_str_value(item.get("tag_name"), field="tag_name"))
     return f"v{version}" in tags
 
 
-def _pypi_release(http_: _Http, version: StableVersion) -> bool:
+def _pypi_release(http_: Http, version: StableVersion) -> bool:
     value, _ = http_.get_json(_PYPI, {"Accept": "application/vnd.pypi.simple.v1+json"})
-    with _reading(_PYPI):
+    with reading(_PYPI):
         listed = require_list(require_dict(value).get("versions"), field="versions")
         versions = [require_str_value(item, field="versions[]") for item in listed]
     return str(version) in versions
 
 
-def _image(http_: _Http, name: str, version: StableVersion) -> bool:
+def _image(http_: Http, name: str, version: StableVersion) -> bool:
     url = f"{_REGISTRY}/token?scope=repository:{name}:pull&service=ghcr.io"
     value, _ = http_.get_json(url)
-    with _reading(url):
-        token = _matching(require_dict(value).get("token"), "token", _BEARER)
+    with reading(url):
+        token = answer_matching(require_dict(value).get("token"), "token", _BEARER)
     return http_.manifest_exists(f"{_REGISTRY}/v2/{name}/manifests/{version}", token)
 
 
-def _collisions(http_: _Http, version: StableVersion) -> dict[str, bool]:
+def collisions(http_: Http, version: StableVersion) -> dict[str, bool]:
     return {
         "tag": _tag(http_, version),
         "github_release": _github_release(http_, version),
@@ -436,9 +446,7 @@ def gather(
     repo: Path, event: str, requested: str, opener: Opener | None = None
 ) -> dict[str, object]:
     """Return the evidence record for the release the trigger selects."""
-    token = _token()
-    http_ = _Http(token, opener or functools.partial(urllib.request.urlopen, timeout=_TIMEOUT))
-    _drafts_visible(http_, token)
+    http_ = connect(opener)
     base = _release_base(http_)
     _checkout(repo, base)
     current = parse_stable_version((repo / "VERSION").read_text(encoding="utf-8").strip())
@@ -454,5 +462,5 @@ def gather(
         "scheduled_tests": _scheduled_tests(http_, base),
         "push_tests": _push_tests(http_),
         "confidential_content": _confidential_content(http_),
-        "collisions": _collisions(http_, selected),
+        "collisions": collisions(http_, selected),
     }

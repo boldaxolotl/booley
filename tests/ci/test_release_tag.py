@@ -1,0 +1,261 @@
+"""The release tag decision and the foreign-commit check on recorded evidence records."""
+
+from __future__ import annotations
+
+import functools
+import importlib
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[2] / ".github" / "scripts"))
+
+_CANDIDATE = "c" * 40
+_UPDATE = "d" * 40
+_OLD = "a" * 40
+_APP = "booley-release[bot]"
+_NO_COMMIT = 'no single release commit "chore: release 1.2.10" by booley-release[bot]'
+_SURFACES = ("tag", "github_release", "pypi_release", "sandbox_image", "sandbox_riscv_image")
+
+
+@functools.cache
+def _script() -> Any:
+    """Load the script on first use so a missing script fails the test body (red evidence)."""
+    return importlib.import_module("release_tag")
+
+
+def _commit(
+    sha: str, author: str | None, subject: str = "chore: release 1.2.10"
+) -> dict[str, Any]:
+    return {"commit": sha, "author": author, "subject": subject}
+
+
+def _review(
+    state: str = "APPROVED",
+    commit: str | None = _CANDIDATE,
+    user: str = "boldaxolotl",
+    association: str = "OWNER",
+) -> dict[str, Any]:
+    return {"user": user, "association": association, "state": state, "commit": commit}
+
+
+_RELEASE = _commit(_CANDIDATE, _APP)
+_MERGE = _commit(_UPDATE, "mergify[bot]", "Merge branch 'main'")
+
+
+def _record(**changes: Any) -> dict[str, Any]:
+    """Return a record that proceeds; the later comment does not replace the approval."""
+    record = {
+        "version": "1.2.10",
+        "pull_request": 77,
+        "merged": True,
+        "author": _APP,
+        "head_repository": "boldaxolotl/booley",
+        "head_branch": "release/1.2.10",
+        "reviews": [_review("CHANGES_REQUESTED", _OLD), _review(), _review("COMMENTED", _UPDATE)],
+        "commits": [_RELEASE, _MERGE],
+        "candidate": _CANDIDATE,
+        "candidate_status": "success",
+        "candidate_in_main": True,
+        "collisions": dict.fromkeys(_SURFACES, False),
+    }
+    return {**record, **changes}
+
+
+def _no_candidate(*commits: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "commits": list(commits),
+        "candidate": None,
+        "candidate_status": None,
+        "candidate_in_main": None,
+    }
+
+
+def _run(tmp_path: Path, record: dict[str, Any], *command: str) -> int:
+    evidence = tmp_path / "evidence.json"
+    evidence.write_bytes(json.dumps(record).encode())
+    release = importlib.import_module("release")
+    return release.main([*command, "--evidence", str(evidence)])
+
+
+def test_decide_tag_proceeds_with_the_candidate_as_tag_target(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _script()
+    # The login differs in case from the approving review's on purpose.
+    assert _run(tmp_path, _record(), "decide-tag", "--maintainer", "BoldAxolotl") == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        "outcome=proceed",
+        "version=1.2.10",
+        f"tag_target={_CANDIDATE}",
+        "reason=every precondition holds for candidate cccccccccccc",
+    ]
+
+
+_FOREIGN = _commit(_UPDATE, "someone", "fix: slip in")
+_ALL: list[tuple[dict[str, Any], str]] = [
+    ({"merged": False}, "pull request #77 is not merged"),
+    ({"author": "someone"}, f"pull request #77 was opened by someone, not {_APP}"),
+    (
+        {"head_repository": "someone/booley"},
+        "head repository is someone/booley, not boldaxolotl/booley",
+    ),
+    ({"head_branch": "release/1.2.11"}, "head branch is release/1.2.11, not release/1.2.10"),
+    (
+        {"reviews": [_review(commit=_OLD)]},
+        "boldaxolotl approved aaaaaaaaaaaa, not the candidate cccccccccccc",
+    ),
+    ({"candidate_status": "failure"}, "candidate status booley-release/candidate is failure"),
+    ({"commits": [_RELEASE, _FOREIGN]}, "commit dddddddddddd by someone is not by mergify[bot]"),
+    ({"candidate_in_main": False}, "candidate cccccccccccc is not contained in main"),
+    (
+        {"collisions": {name: name in ("tag", "pypi_release") for name in _SURFACES}},
+        "1.2.10 already exists as tag v1.2.10, PyPI release booley-rtl 1.2.10",
+    ),
+]
+_REFUSALS: dict[str, tuple[dict[str, Any], str]] = {
+    **dict(
+        zip(
+            [
+                "not merged",
+                "other opener",
+                "fork",
+                "other branch",
+                "approval of an earlier commit",
+                "status failure",
+                "foreign commit",
+                "not in main",
+                "collision",
+            ],
+            _ALL,
+            strict=True,
+        )
+    ),
+    "deleted fork": (
+        {"head_repository": None},
+        "head repository is a deleted fork, not boldaxolotl/booley",
+    ),
+    "no release commit": (_no_candidate(_commit(_CANDIDATE, "someone")), _NO_COMMIT),
+    "two release commits": (_no_candidate(_RELEASE, _commit(_UPDATE, _APP)), _NO_COMMIT),
+    # Without a candidate nothing is "after" it, so no commit is called foreign.
+    "no release commit and a foreign one": (_no_candidate(_FOREIGN), _NO_COMMIT),
+    "no maintainer review": (
+        {"reviews": [_review(user="reviewer")]},
+        "boldaxolotl has not reviewed",
+    ),
+    "changes requested after approval": (
+        {"reviews": [_review(), _review("CHANGES_REQUESTED")]},
+        "boldaxolotl's latest review is CHANGES_REQUESTED, not an approval",
+    ),
+    "dismissed approval": (
+        {"reviews": [_review(), _review("DISMISSED")]},
+        "boldaxolotl's latest review is DISMISSED, not an approval",
+    ),
+    "approval of a forgotten commit": (
+        {"reviews": [_review(commit=None)]},
+        "boldaxolotl approved a commit GitHub no longer has, not the candidate cccccccccccc",
+    ),
+    "approval without association": (
+        {"reviews": [_review(association="NONE")]},
+        "boldaxolotl's approval comes from an account with association NONE",
+    ),
+    "status missing": (
+        {"candidate_status": None},
+        "candidate status booley-release/candidate is missing",
+    ),
+    "status pending": (
+        {"candidate_status": "pending"},
+        "candidate status booley-release/candidate is pending",
+    ),
+    "commit without account": (
+        {"commits": [_RELEASE, _commit(_UPDATE, None)]},
+        "commit dddddddddddd by an author with no GitHub account is not by mergify[bot]",
+    ),
+    "everything": (
+        {key: value for change, _ in _ALL for key, value in change.items()},
+        "; ".join(reason for _, reason in _ALL),
+    ),
+}
+
+
+@pytest.mark.parametrize(("changes", "reason"), _REFUSALS.values(), ids=_REFUSALS.keys())
+def test_decide_tag_refuses_naming_each_failing_precondition(
+    changes: dict[str, Any], reason: str
+) -> None:
+    decision = _script().decide(_record(**changes), "boldaxolotl")
+
+    assert (decision.outcome, decision.tag_target, decision.reason) == ("refuse", "", reason)
+
+
+@pytest.mark.parametrize(
+    ("changes", "outcome", "reason"),
+    [
+        ({}, "clean", "every commit other than the candidate is by mergify[bot]"),
+        (
+            {"commits": [_RELEASE, _MERGE, _commit(_OLD, "someone")]},
+            "foreign",
+            "commit aaaaaaaaaaaa by someone is not by mergify[bot]",
+        ),
+        (
+            {"commits": [_RELEASE, _commit(_UPDATE, None)]},
+            "foreign",
+            "commit dddddddddddd by an author with no GitHub account is not by mergify[bot]",
+        ),
+        (_no_candidate(_MERGE), "foreign", _NO_COMMIT),
+    ],
+    ids=["mergify", "other author", "no account", "no release commit"],
+)
+def test_check_foreign_commits_accepts_only_mergify_after_the_candidate(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    changes: dict[str, Any],
+    outcome: str,
+    reason: str,
+) -> None:
+    _script()
+    assert _run(tmp_path, _record(**changes), "check-foreign-commits") == 0
+
+    assert capsys.readouterr().out.splitlines() == [f"outcome={outcome}", f"reason={reason}"]
+
+
+def _without(key: str) -> dict[str, Any]:
+    return {name: value for name, value in _record().items() if name != key}
+
+
+@pytest.mark.parametrize(
+    ("record", "error"),
+    [
+        (_without("merged"), "missing field 'merged'"),
+        (_record(x=1), "unknown field 'x'"),
+        (_record(candidate="c" * 12), "candidate must match"),
+        (_record(reviews=[_review("LGTM")]), "reviews[].state must match"),
+        (_record(reviews=[_review(association="FRIEND")]), "reviews[].association must match"),
+        (_record(candidate_status="green"), "candidate_status must match"),
+        (_record(merged="yes"), "merged"),
+        # A line break would forge another output line.
+        (_record(head_branch="x\noutcome=proceed"), "head_branch must match"),
+        (_record(candidate=_OLD), "candidate is not the release commit its commits name"),
+        (_record(candidate_in_main=None), "candidate_in_main"),
+        (_record(**{**_no_candidate(), "candidate_status": "success"}), "without a candidate"),
+    ],
+)
+def test_decide_tag_rejects_a_malformed_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], record: dict[str, Any], error: str
+) -> None:
+    _script()
+    for command in (["decide-tag", "--maintainer", "boldaxolotl"], ["check-foreign-commits"]):
+        assert _run(tmp_path, record, *command) == 2
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert output.err.startswith("error: evidence record: ")
+        assert error in output.err
+
+
+def test_decide_tag_rejects_an_unset_maintainer() -> None:
+    module = _script()
+    with pytest.raises(module.ReadinessError, match="maintainer"):
+        module.decide(_record(), "")

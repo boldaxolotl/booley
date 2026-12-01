@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare Booley's release tree, set and check its version, move demo pins, decide readiness.
+"""Prepare Booley's release tree, set and check its version, move demo pins, decide a release.
 
 ``prepare --target X.Y.Z --notes-file PATH`` cuts the changelog entry, sets the version,
 writes the entry's release notes to PATH and checks the result; with ``--dry-run`` in
@@ -15,12 +15,15 @@ digest; only with ``--push`` does it push that branch and open a pull request
 (see ``release_demo``).
 ``gather-readiness-evidence --event E [--requested-version V]`` prints the evidence
 record of the checkout and the published state, as JSON, and writes nothing (see
-``release_readiness_evidence``). Besides ``repin-demo`` and this command, no command
-needs the network.
+``release_readiness_evidence``).
 ``decide-readiness --event E [--requested-version V] --evidence FILE`` selects the
 version from the trigger and prints the outcome the evidence record in FILE decides
 (see ``release_readiness``). Exit status 0 on success, including every decided
 readiness outcome (``fail`` too), 2 on any failure.
+``gather-tag-evidence``, ``decide-tag`` and ``check-foreign-commits`` record and decide
+whether a merged release pull request may be tagged (see ``release_tag``); they exit 0 on
+every decided outcome. Besides ``repin-demo`` and the two ``gather-`` commands, no command
+needs the network.
 """
 
 from __future__ import annotations
@@ -52,10 +55,12 @@ import release_changelog
 import release_demo
 import release_readiness
 import release_readiness_evidence
+import release_tag
+import release_tag_evidence
 
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_layout import BooleyLayoutError, reject_retired_path
-from booley.core.boundary import as_str
+from booley.core.boundary import as_str, parse_positive_int_arg
 from booley.runtime.changelog import ChangelogError, parse_stable_version
 
 # POSIX extended and Python syntax alike, so ``git grep`` and the surface share it.
@@ -449,6 +454,7 @@ def _parser() -> argparse.ArgumentParser:
     pins.add_argument("--commit", required=True, help="full demo commit SHA")
     _add_repin_parser(commands)
     _add_readiness_parser(commands)
+    _add_tag_parser(commands)
     return parser
 
 
@@ -468,6 +474,22 @@ def _add_readiness_parser(commands: argparse._SubParsersAction[argparse.Argument
             help="dispatched version; empty selects the next patch",
         )
     decider.add_argument("--evidence", type=Path, required=True, help="evidence record JSON file")
+
+
+def _add_tag_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    gatherer = commands.add_parser(
+        "gather-tag-evidence",
+        help="print the evidence record decide-tag reads",
+        description=release_tag_evidence.__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    gatherer.add_argument("--pull-request", type=parse_positive_int_arg, required=True)
+    gatherer.add_argument("--version", required=True, help="the release version, X.Y.Z")
+    decider = commands.add_parser("decide-tag", help="decide whether a release may be tagged")
+    decider.add_argument("--maintainer", required=True, help="login whose approval counts")
+    checker = commands.add_parser("check-foreign-commits", help="report non-Mergify commits")
+    for reader in (decider, checker):
+        reader.add_argument("--evidence", type=Path, required=True, help="evidence JSON file")
 
 
 def _add_repin_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -518,7 +540,7 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def _decide_readiness(evidence: Path, event: str, requested: str) -> int:
+def _load_evidence(evidence: Path) -> object:
     text = _read(evidence)
     try:
         record = json.loads(text, object_pairs_hook=_unique_keys)
@@ -526,6 +548,11 @@ def _decide_readiness(evidence: Path, event: str, requested: str) -> int:
         raise ReleaseError(f"{evidence}: {exc}") from exc
     except (ValueError, RecursionError) as exc:
         raise ReleaseError(f"{evidence}: not valid JSON ({exc})") from exc
+    return record
+
+
+def _decide_readiness(evidence: Path, event: str, requested: str) -> int:
+    record = _load_evidence(evidence)
     decision = release_readiness.decide(record, event, requested, datetime.now(UTC))
     for line in decision.lines():
         print(line)
@@ -542,6 +569,20 @@ def _gather_readiness_evidence(
     return 0
 
 
+def _tag_command(
+    args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
+) -> int:
+    if args.command == "gather-tag-evidence":
+        record = release_tag_evidence.gather(args.pull_request, args.version, opener)
+        lines = [json.dumps(record, indent=2)]
+    elif args.command == "decide-tag":
+        lines = release_tag.decide(_load_evidence(args.evidence), args.maintainer).lines()
+    else:
+        lines = release_tag.check_foreign(_load_evidence(args.evidence))
+    print("\n".join(lines))
+    return 0
+
+
 def main(
     argv: list[str] | None = None, *, opener: release_readiness_evidence.Opener | None = None
 ) -> int:
@@ -553,6 +594,8 @@ def main(
             return _decide_readiness(args.evidence, args.event, args.requested_version)
         if args.command == "gather-readiness-evidence":
             return _gather_readiness_evidence(args, opener)
+        if args.command in ("gather-tag-evidence", "decide-tag", "check-foreign-commits"):
+            return _tag_command(args, opener)
         if args.command == "prepare":
             _run_prepare(args)
         else:
