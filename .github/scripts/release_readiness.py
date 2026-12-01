@@ -45,7 +45,7 @@ _RECORD_KEYS = (
 )
 _RUN_KEYS = ("conclusion", "started_at", "commit")
 # Surface key to the name a collision reason gives it, in reporting order.
-_SURFACES = {
+SURFACES = {
     "tag": "tag v{}",
     "github_release": "GitHub Release v{}",
     "pypi_release": "PyPI release booley-rtl {}",
@@ -132,7 +132,7 @@ def decide(record: object, event: str, requested: str, now: datetime) -> Decisio
     return Decision(outcome, version, evidence.release_base, reason)
 
 
-def _fields(value: object, name: str, keys: tuple[str, ...]) -> dict[str, Any]:
+def record_fields(value: object, name: str, keys: tuple[str, ...]) -> dict[str, Any]:
     """Return the object *value* when it has exactly *keys*."""
     fields = require_dict(value, field=_PREFIX + (name or "the record"))
     path = f"{name}." if name else ""
@@ -145,7 +145,7 @@ def _fields(value: object, name: str, keys: tuple[str, ...]) -> dict[str, Any]:
     return fields
 
 
-def _matching(value: object, name: str, pattern: re.Pattern[str]) -> str:
+def matching(value: object, name: str, pattern: re.Pattern[str]) -> str:
     text = require_str_value(value, field=_PREFIX + name)
     if pattern.fullmatch(text) is None:
         raise ReadinessError(f"{_PREFIX}{name} must match {pattern.pattern}, got {text!r}")
@@ -186,47 +186,47 @@ def _numbers(value: object, name: str) -> list[int]:
     return [require_positive_int(item, field=_PREFIX + name) for item in items]
 
 
-def _read_run(value: object, name: str, extra: tuple[str, ...] = ()) -> _Run | None:
+def read_run(value: object, name: str, extra: tuple[str, ...] = ()) -> _Run | None:
     if value is None:
         return None
-    fields = _fields(value, name, _RUN_KEYS + extra)
+    fields = record_fields(value, name, _RUN_KEYS + extra)
     conclusion = fields["conclusion"]
     if conclusion is not None:
-        conclusion = _matching(conclusion, f"{name}.conclusion", CONCLUSION)
+        conclusion = matching(conclusion, f"{name}.conclusion", CONCLUSION)
     contained = "contained_in_base" in extra and require_bool_value(
         fields["contained_in_base"], field=f"{_PREFIX}{name}.contained_in_base"
     )
     return _Run(
         conclusion,
         _time(fields["started_at"], f"{name}.started_at"),
-        _matching(fields["commit"], f"{name}.commit", COMMIT),
+        matching(fields["commit"], f"{name}.commit", COMMIT),
         contained,
     )
 
 
 def _read_collisions(value: object) -> list[str]:
     """Return the surfaces on which the version already exists."""
-    fields = _fields(value, "collisions", tuple(_SURFACES))
+    fields = record_fields(value, "collisions", tuple(SURFACES))
     return [
         key
-        for key in _SURFACES
+        for key in SURFACES
         if require_bool_value(fields[key], field=f"{_PREFIX}collisions.{key}")
     ]
 
 
 def _read_record(record: object) -> _Record:
-    fields = _fields(record, "", _RECORD_KEYS)
+    fields = record_fields(record, "", _RECORD_KEYS)
     fragments = require_list(fields["fragments"], field=f"{_PREFIX}fragments")
     return _Record(
         _version(fields["version_at_base"], "version_at_base"),
         _version(fields["selected_version"], "selected_version"),
-        _matching(fields["release_base"], "release_base", COMMIT),
+        matching(fields["release_base"], "release_base", COMMIT),
         _numbers(fields["release_blockers"], "release_blockers"),
         _numbers(fields["release_pull_requests"], "release_pull_requests"),
         [require_str_value(item, field=f"{_PREFIX}fragments") for item in fragments],
-        _read_run(fields["scheduled_tests"], "scheduled_tests", ("contained_in_base",)),
-        _read_run(fields["push_tests"], "push_tests"),
-        _read_run(fields["confidential_content"], "confidential_content"),
+        read_run(fields["scheduled_tests"], "scheduled_tests", ("contained_in_base",)),
+        read_run(fields["push_tests"], "push_tests"),
+        read_run(fields["confidential_content"], "confidential_content"),
         _read_collisions(fields["collisions"]),
     )
 
@@ -242,11 +242,12 @@ def _holds(record: _Record) -> list[str]:
     return reasons
 
 
-def _unsuccessful(label: str, run: _Run) -> list[str]:
-    if run.conclusion is None:
+def unsuccessful(label: str, conclusion: str | None) -> list[str]:
+    """Why *label* is not a success: no *conclusion* yet, or one other than ``success``."""
+    if conclusion is None:
         return [f"{label} has not finished"]
-    if run.conclusion != "success":
-        return [f"{label} concluded {run.conclusion}"]
+    if conclusion != "success":
+        return [f"{label} concluded {conclusion}"]
     return []
 
 
@@ -254,7 +255,7 @@ def _unproven_scheduled(run: _Run | None, base: str, now: datetime) -> list[str]
     label = "scheduled Tests run"
     if run is None:
         return [f"no {label} on main"]
-    reasons = _unsuccessful(label, run)
+    reasons = unsuccessful(label, run.conclusion)
     if now - run.started_at > _MAX_SCHEDULED_AGE:
         started = rfc3339_from_datetime(run.started_at)
         reasons.append(f"{label} started {started}, more than 26 hours ago")
@@ -268,7 +269,7 @@ def _unproven_scheduled(run: _Run | None, base: str, now: datetime) -> list[str]
 def _unproven_on_base(label: str, run: _Run | None, base: str) -> list[str]:
     if run is None:
         return [f"no {label} on main"]
-    reasons = _unsuccessful(label, run)
+    reasons = unsuccessful(label, run.conclusion)
     if run.commit != base:
         reasons.append(f"{label} ran on {run.commit[:12]}, not release base {base[:12]}")
     return reasons
@@ -289,6 +290,6 @@ def _first_outcome(record: _Record, version: StableVersion, now: datetime) -> tu
     if unproven:
         return "skip-for-cause", f"main is not proven green: {'; '.join(unproven)}"
     if record.collisions:
-        taken = ", ".join(_SURFACES[key].format(version) for key in record.collisions)
+        taken = ", ".join(SURFACES[key].format(version) for key in record.collisions)
         return "fail", f"{version} already exists as {taken}"
     return "proceed", f"main is proven green and {version} collides with nothing"
