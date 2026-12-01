@@ -799,7 +799,8 @@ def _cycle_publication_fault(flow, monkeypatch, failure):
     if failure == "acceptance":
         monkeypatch.setattr(module, "publish_simulation_record_projections", fail)
     if failure in {"render", "structured"}:
-        # Private: "render" is looked up by the presentation helpers, "structured" by the flow; no public fault seam.
+        # Seam: "render" is looked up by the presentation helpers; "structured" is the public `simulation_record_detail`,
+        # looked up by the flow and by `simulation_record_report`.
         if failure == "render":
             monkeypatch.setattr(record_presentation, "_simulation_record_test_run_lines", fail)
         else:

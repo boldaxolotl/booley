@@ -541,7 +541,7 @@ def test_coverage_aggregate_preserves_pre_sim_failure_observation(tmp_path: Path
 
 
 def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Path) -> None:
-    # Private: `detail["evaluation"]` is only on this exception type, which no public path re-exports.
+    # `detail["evaluation"]` is only on this exception type.
     with pytest.raises(CoverageAggregateError, match="missing-vector-generator") as raised:
         _run_coverage_simulation_record(
             tmp_path,

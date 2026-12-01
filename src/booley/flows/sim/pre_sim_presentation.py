@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from pathlib import Path
+from typing import cast
 
 from booley.flows.sim.record_files import document_digest
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 
 from .record.artifact_reference import report_artifact_reference
+from .record.pre_sim_evidence import PreSimFiring
+
+_Firings = Mapping[tuple[str, str, str, int], PreSimFiring]
+_Keys = AbstractSet[tuple[str, str, str, int]]
 
 
 def _append_missing_report_lines(result: EndpointOutcome, lines: list[str]) -> EndpointOutcome:
@@ -54,7 +61,7 @@ def pre_sim_integrity_failure(
     return result
 
 
-def pre_sim_lines(firings, current_keys) -> tuple[list[str], list[str]]:
+def pre_sim_lines(firings: _Firings, current_keys: _Keys) -> tuple[list[str], list[str]]:
     """Render each current firing once: ``(flat, card)``.
 
     *flat* keeps firing order (sim.json); *card* groups the same lines by role, with
@@ -67,9 +74,10 @@ def pre_sim_lines(firings, current_keys) -> tuple[list[str], list[str]]:
     for key, firing in firings.items():
         if key in current_keys:
             document = firing.document
-            line = pre_sim_report_line(document["target"]["selector"], document)
+            target = cast("Mapping[str, str]", document["target"])
+            line = pre_sim_report_line(target["selector"], document)
             flat.append(line)
-            groups.setdefault(document["role"], []).append(line)
+            groups.setdefault(str(document["role"]), []).append(line)
     card = [
         line
         for role, lines in groups.items()
@@ -79,7 +87,7 @@ def pre_sim_lines(firings, current_keys) -> tuple[list[str], list[str]]:
 
 
 def pre_sim_projection(
-    firings, current_keys, invocation: Path | None
+    firings: _Firings, current_keys: _Keys, invocation: Path | None
 ) -> tuple[dict[str, object], list[str]]:
     """The sim.json Pre-Sim detail and the matching card lines, from one pass."""
     lines, card = pre_sim_lines(firings, current_keys)
@@ -158,7 +166,7 @@ def _pre_sim_preview_record(firing, invocation: Path | None) -> dict[str, object
 
 
 def published_pre_sim_outcome(
-    result: EndpointOutcome, firings, current_keys, invocation: Path | None
+    result: EndpointOutcome, firings: _Firings, current_keys: _Keys, invocation: Path | None
 ) -> EndpointOutcome:
     """Project *firings* onto *result*'s detail and card, replacing any Pre-Sim card lines."""
     detail, card = pre_sim_projection(firings, current_keys, invocation)

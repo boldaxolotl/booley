@@ -268,7 +268,7 @@ def _resume_hook_simulation_record(tmp_path, monkeypatch, interrupted, *, extern
 def test_resume_separates_historical_hooks_from_real_new_firings(
     tmp_path, monkeypatch, interrupted, external
 ):
-    # Private seam: the endpoint outcome is built inside `SimulateFlow.run_prepared_simulation`;
+    # The endpoint outcome is built inside `SimulateFlow.run_prepared_simulation`;
     # this regression needs the hook counts of a record resumed directly from the coordinator.
     from booley.flows.sim.record_presentation import simulation_record_report
 
@@ -1120,7 +1120,7 @@ def test_mcp_simulation_record_details_bound_observations_without_collapsing_axe
         observations=observations,
     )
 
-    # Private seam: the 32-observation preview is the MCP detail of a record; only a full
+    # The 32-observation preview is the MCP detail of a record; only a full
     # run's report.json reaches it, and each case needs 33 to 40 hand-built observations.
     from booley.flows.sim.record_presentation import simulation_record_detail
 
