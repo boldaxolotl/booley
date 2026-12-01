@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -41,7 +42,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     (root / ".booley" / "cores" / "cpu.core").write_text(CORE_TEXT, encoding="utf-8")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     # Every host-private location points at a path that does not exist.
-    monkeypatch.setattr(init_cmd.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
     for name in HOST_PRIVATE_ENVIRONMENT:
         monkeypatch.setenv(name, str(tmp_path / "absent" / name))
     for name in (*auth_token.CREDENTIAL_ENV_KEYS, "CODEX_HOME"):
