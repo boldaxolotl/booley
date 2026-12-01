@@ -4253,17 +4253,6 @@ def test_verified_headless_container_requires_running_relay(
     assert sr.verified_headless_container(workspace, _refresh_image()) is None
 
 
-def test_remove_refresh_relay_removes_existing_relay_objects(workspace, fake_docker):
-    relay = _relay(workspace)
-    sr.remove_refresh_relay(workspace)
-    assert _changes(fake_docker) == []
-
-    fake_docker.networks[relay.outbound_network] = {}
-    sr.remove_refresh_relay(workspace)
-    assert ["container", "rm", "-f", relay.relay_container] in fake_docker.calls
-    assert relay.outbound_network not in fake_docker.networks
-
-
 def test_require_only_canonical_sandbox(workspace, monkeypatch):
     canonical = sr.session_container_name(workspace)
     cases = {

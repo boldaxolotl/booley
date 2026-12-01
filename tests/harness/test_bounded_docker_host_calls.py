@@ -38,7 +38,7 @@ from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
 from booley.harness.setup import docker_image, readiness
 from booley.mcp import server_inspection
-from booley.runtime import host_docker, session_runtime
+from booley.runtime import host_docker, license_relay
 from booley.runtime.session_admission import Sandbox
 from tests.pipe_holding_tree import (
     heartbeat_tree,
@@ -537,9 +537,9 @@ def _sites() -> list[_Site]:
             host_docker,
             ["docker", "container", "rm"],
             30,
-            lambda _root: _remove_relay_for_site(relay),
+            lambda _root: license_relay.remove(relay),
             "",
-            {"ok": "returned:None"} | _same("SessionError"),
+            {"ok": "returned:True"} | _same("SessionError"),
         ),
     ]
     return sites
@@ -549,11 +549,6 @@ def _readiness_docker_observation() -> tuple[str, str]:
     # private: same reason as the drivers above; the public readiness report issues other calls.
     check = agent_readiness._docker_check(True)
     return check.id, check.status.value
-
-
-def _remove_relay_for_site(relay: Any) -> None:
-    # private: same reason as the drivers above; the public Session teardown issues other calls.
-    session_runtime._remove_license_relay(relay)
 
 
 def _check_site(

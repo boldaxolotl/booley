@@ -51,6 +51,7 @@ from booley.runtime import (
     image_lifecycle,
     inspection,
     issuance_invalidation,
+    license_relay,
     project_image,
     session_refresh,
     session_runtime,
@@ -2602,7 +2603,7 @@ def test_refresh_replaces_spec_drift_without_image_change(issued, monkeypatch, t
     monkeypatch.setattr(
         session_runtime, "remove_refresh_predecessor", lambda *_: events.append("remove") or "old"
     )
-    monkeypatch.setattr(session_runtime, "remove_refresh_relay", lambda *_: None)
+    monkeypatch.setattr(license_relay, "remove", lambda *_: False)
     monkeypatch.setattr(
         session_runtime, "start_refreshed_sandbox", lambda *_: events.append("start") or "new"
     )
@@ -2745,7 +2746,7 @@ def test_real_grant_changes_let_refresh_reissue_with_current_authority(
     monkeypatch.setattr(session_runtime, "require_only_canonical_sandbox", lambda *_: None)
     monkeypatch.setattr(session_runtime, "check_refresh_start", lambda *_: object())
     monkeypatch.setattr(session_runtime, "remove_refresh_predecessor", lambda *_: None)
-    monkeypatch.setattr(session_runtime, "remove_refresh_relay", lambda *_: None)
+    monkeypatch.setattr(license_relay, "remove", lambda *_: False)
     monkeypatch.setattr(session_runtime, "start_refreshed_sandbox", lambda *_: "new")
     monkeypatch.setattr(session_refresh, "_cleanup_owned_images", lambda *_: None)
     assert session_refresh.refresh(project, images).outcome == "created"
