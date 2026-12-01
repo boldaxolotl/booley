@@ -116,7 +116,9 @@ def _check_session_binary(
     except (session_runtime.SessionError, subprocess.SubprocessError, FileNotFoundError) as exc:
         findings.fail(
             f"{label} (runtime/probe error: {exc})",
-            session_runtime.sandbox_entry_remedy(request.sandbox_root, exc),
+            session_runtime.sandbox_entry_remedy(
+                request.sandbox_root, exc, checkout=request.project_root
+            ),
         )
         return
     if result.returncode == 0:
@@ -137,6 +139,6 @@ def _bake_fix(request: FlowRuntimeInspectionRequest, binary: str) -> str:
     steps = (
         in_sandbox_steps()
         if request.inside_sandbox
-        else session_runtime.sandbox_remedy(request.sandbox_root)
+        else session_runtime.sandbox_remedy(request.sandbox_root, checkout=request.project_root)
     )
     return f"bake {binary} into the Sandbox Image, then recreate the Sandbox: {steps}"

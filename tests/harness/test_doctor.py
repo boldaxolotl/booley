@@ -555,6 +555,61 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     assert not any("no .devcontainer/devcontainer.json" in f.message for f in result.findings)
     notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
     assert len(notes) == (checkout == "worktree")
+    # The drift remedy recreates the main checkout's Sandbox, so it names that checkout.
+    [warning] = drift
+    named = f"booley init --project {quote_arg(str(main.resolve()))}"
+    if checkout == "worktree":
+        assert named in warning.message and "`booley init`" not in warning.message
+    else:
+        assert "`booley init`" in warning.message and "--project" not in warning.message
+
+
+@pytest.mark.parametrize("image", ["absent", "stale"])
+@pytest.mark.parametrize("checkout", ["main", "worktree"])
+def test_doctor_remedies_for_the_main_checkout_name_it_from_a_linked_worktree(
+    tmp_path, monkeypatch, checkout, image
+):
+    isolate_git(tmp_path, monkeypatch)
+    main = tmp_path / "main"
+    toml = _doctor_project(main)
+    unrecorded = toml.read_text(encoding="utf-8").replace('auth = "subscription"\n', "")
+    toml.write_text(unrecorded, encoding="utf-8")
+    root = main if checkout == "main" else _prepared_worktree(main, tmp_path / "thread")
+    patch_doctor_environment(monkeypatch, root, root / ".booley")
+    # The image bakes no runtime marker; it is either missing or has stale provenance.
+    _answer_command(
+        monkeypatch, lambda cmd: "{{json .Config.Env}}" in cmd, stdout='["PATH=/usr/bin"]\n'
+    )
+    if image == "absent":
+        monkeypatch.setattr(
+            doctor.idk,
+            "image_exists",  # boundary: asks Docker whether the Sandbox Image exists
+            lambda *_a, **_kw: False,
+        )
+    else:
+        answer_image_check(monkeypatch, lifecycle.Status.STALE)
+
+    result = run_doctor(root)
+
+    scope = f" --project {quote_arg(str(main.resolve()))}" if checkout == "worktree" else ""
+    [marker] = findings(result, "sandbox.runtime-marker")
+    assert f"on the host run `booley init{scope}`, then" in marker.message
+    [auth] = findings(result, "agent.credential-policy")
+    assert auth.fix.endswith(f"in booley.toml, or re-run booley init{scope}")
+    notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
+    assert len(notes) == (checkout == "worktree")
+    if image == "absent":
+        [missing] = [f for f in result.findings if f.message.endswith(" image missing")]
+        assert missing.fix == f"booley init{scope} or build the configured sandbox image"
+        return
+    [stale] = findings(result, "sandbox.image-stale")
+    assert f"on the host run `booley init{scope}`, then" in stale.message
+
+
+def _seed_remedy_naming(main: Path) -> str:
+    """The VS Code reseed steps for an external image, as a linked worktree reads them."""
+    seed = f"booley init --seed --project {quote_arg(str(main.resolve()))}"
+    return EXTERNAL + VSCODE_SEED.replace("booley init --seed", seed)
 
 
 _CONTAINER_POINTERS = {
@@ -682,7 +737,7 @@ def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_target
     if venue == "start-failure":
         # The remedy is the main checkout's: only it configures an external image.
         failed = [f for f in result.findings if "could not enter the Sandbox" in f.message]
-        assert {f.fix for f in failed} == {EXTERNAL + VSCODE_SEED + ", then retry"}
+        assert {f.fix for f in failed} == {_seed_remedy_naming(main) + ", then retry"}
         assert any("sim self-test" in f.message for f in failed)
         return
     assert not any("could not enter the Sandbox" in text for text in texts)
@@ -3937,7 +3992,7 @@ class TestSubscriptionCredsHealth:
         monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
         monkeypatch.setattr(doctor, "_check_agent_auth_token", lambda *_a, **_k: None)
         monkeypatch.setattr(doctor, "_check_oauth_token", lambda *_a, **_k: None)
-        monkeypatch.setattr(doctor, "_check_auth_recorded", lambda *_a: None)
+        monkeypatch.setattr(doctor, "_check_auth_recorded", lambda *_a, **_k: None)
         published = []
         monkeypatch.setattr(
             doctor.health, "publish_result", lambda _root, **kw: published.append(kw)
@@ -5047,7 +5102,7 @@ class TestDoctorCommonStateFromWorktree:
         warns: list[str] = []
 
         doctor._check_custom_image_freshness(
-            project, "docker", "custom", lambda _m: None, warns.append
+            project, "docker", "custom", lambda _m: None, warns.append, checkout=None
         )
 
         assert warns and "predates" in warns[0]
@@ -6408,3 +6463,33 @@ def test_doctor_reports_a_t3_version_command_that_times_out(
 
     (message,) = [m for m in failures if m.startswith("T3 Code")]
     assert "installed check failed: t3 --version could not run: " in message
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["inherits-main", "own-directory"])
+def test_doctor_names_main_for_the_booley_directory_a_worktree_inherits(
+    tmp_path, monkeypatch, prepared
+):
+    isolate_git(tmp_path, monkeypatch)
+    main = tmp_path / "main"
+    _doctor_project(main)
+    location = main / ".booley" / "t3-worktrees" / "t1"
+    if prepared:
+        root = _prepared_worktree(main, location)
+    else:
+        root = location
+        add = ["git", "worktree", "add", "-q", "--detach", str(root)]
+        run_bounded_child(add, cwd=main, check=True)
+    booley_dir = (root if prepared else main) / ".booley"
+    (booley_dir / ".gitignore").unlink(missing_ok=True)
+    (booley_dir / "FUSESOC_IGNORE").unlink(missing_ok=True)
+    patch_doctor_environment(monkeypatch, root, booley_dir)
+    _forward_to_git(monkeypatch, "--show-toplevel")  # main's directory belongs to main
+
+    result = run_doctor(root)
+
+    scope = "" if prepared else f" --project {quote_arg(str(main.resolve()))}"
+    [marker] = [f for f in result.findings if "FUSESOC_IGNORE missing" in f.message]
+    assert f"run `booley init{scope}`" in marker.message
+    if not prepared:  # a prepared worktree's .gitignore fix is the commit in main
+        [ignore] = [f for f in result.findings if ".gitignore missing" in f.message]
+        assert ignore.fix == f"booley init{scope}"

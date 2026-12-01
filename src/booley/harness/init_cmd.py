@@ -2055,9 +2055,9 @@ def _step_project_trackability(ctx: InitContext) -> None:
     """Advise on effective exclusions after full Project reconciliation."""
     from booley.runtime.project_trackability import (
         STEALTH_UNSET,
-        STEALTH_UNSET_FIX,
         fix,
         inspect_project_trackability,
+        stealth_unset_fix,
         unrecorded_stealth_exclusions,
     )
 
@@ -2068,7 +2068,7 @@ def _step_project_trackability(ctx: InitContext) -> None:
     unrecorded = unrecorded_stealth_exclusions(ctx.project_root, selected)
     for name in unrecorded:
         warn(STEALTH_UNSET.format(name=name))
-        hint(STEALTH_UNSET_FIX)
+        hint(stealth_unset_fix())
     inspection = inspect_project_trackability(ctx.project_root, selected)
     for group in inspection.ignored:
         warn(group.message)
