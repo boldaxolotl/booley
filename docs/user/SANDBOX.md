@@ -460,6 +460,10 @@ If Claude reports `No such tool available` for one of them, or Codex reports
 - **Secrets:** `request_secret`. Booley
   [forwards your agent logins](#agent-cli-logins-in-the-sandbox) itself.
 
+A thread's agent also cannot start a new worktree from the remote. Claude or
+Codex then reports `The Booley Sandbox starts worktrees from the local base`,
+and the agent can start it again from the base branch in your local repository.
+
 ### Opening files in a host editor
 
 T3 Code's **Open in VS Code** button is disabled in the Sandbox. Use your own
