@@ -192,7 +192,6 @@ def test_hung_docker_inventory_times_out_to_the_connectivity_remedy(
     # hang is in the real Docker runner, which no faster public knob reaches.
     monkeypatch.setattr(session_admission, "_DOCKER_TIMEOUT_S", scaled(2))
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(session_issuance, "load_issued_snapshot", lambda _root: object())
 
     start = time.monotonic()
     remedy = session_runtime.sandbox_remedy(root)

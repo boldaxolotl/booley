@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 
@@ -114,11 +115,15 @@ def test_records_of_a_root_since_replaced_by_a_symlink_stay_readable(
     assert image_lifecycle.OwnedImages(str(root)).ids == [_id("6")]
 
 
+@pytest.mark.parametrize(
+    ("docker_cli", "message"), [(True, "daemon down"), (False, "docker image ls: ")]
+)
 def test_leftovers_fails_loud_when_docker_cannot_list_images(
-    tmp_path: Path, docker: FakeDocker
+    tmp_path: Path, docker: FakeDocker, docker_cli: bool, message: str
 ) -> None:
     docker.answer("image", "ls", code=1, stderr="daemon down")
-    with pytest.raises(RuntimeError, match="daemon down"):
+    cli = contextlib.nullcontext() if docker_cli else docker.absent()
+    with cli, pytest.raises(RuntimeError, match=message):
         project_resources.leftovers(str(tmp_path / "chip"))
 
 
