@@ -31,6 +31,7 @@ from .inspection import (
 )
 from .manifest_view import ManifestTarget, SimulationRecordManifestView
 from .model import SimulationRecordManifest, SimulationRecordPlan
+from .outcome_view import OutcomeObservation, SimulationRecordOutcomeView
 from .projection import (
     SIMULATION_PROJECTION_SCHEMA,
     SimulationProjection,
@@ -46,6 +47,7 @@ __all__ = [
     "NewSimulationRecordPreview",
     "NewSimulationRecordPreviewRequest",
     "NewSimulationRecordRunRequest",
+    "OutcomeObservation",
     "SimulationProjection",
     "SimulationRecord",
     "SimulationRecordCancellationError",
@@ -53,6 +55,7 @@ __all__ = [
     "SimulationRecordManifest",
     "SimulationRecordManifestView",
     "SimulationRecordOutcome",
+    "SimulationRecordOutcomeView",
     "SimulationRecordPlan",
     "SimulationRecordPolicy",
     "SimulationRecordRecoveryStatus",

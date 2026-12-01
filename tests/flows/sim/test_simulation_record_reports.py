@@ -204,7 +204,11 @@ def test_large_persisted_count_mapping_survives_actual_readers(tmp_path, monkeyp
         for i in range(2000)
     )
     outcomes = [
-        replace(simulation_record, target={"selector": name}, observations=observations)
+        replace(
+            simulation_record,
+            target=dict(simulation_record.target, selector=name),
+            observations=observations,
+        )
         for name in ("one", "two")
     ]
     flow = SimulateFlow()
