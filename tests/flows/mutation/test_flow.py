@@ -613,7 +613,8 @@ def _patch_fake_simulation(
             )
             built = build(index) if build else _fake_proc(rc=0, stdout="[make] ok")
             if verilate and built.returncode == 0:
-                verilate(Path(re.search(r"make -C (\S+)", cmd[2])[1]))
+                # The script quotes the directory when the platform's quoting needs it (Windows paths).
+                verilate(Path(re.search(r"make -C (\S+)", cmd[2])[1].strip("'\"")))
             return _answer(answer_build(cmd, built), kwargs)
         if isinstance(cmd, list) and "booley.flows.sim.backends." in " ".join(cmd):
             work = launched_work(cmd)
