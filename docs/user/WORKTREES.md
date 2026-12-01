@@ -44,6 +44,10 @@ its last commit on branch `booley-worktree/<folder>`. Uncommitted and untracked
 files are left out, and one warning names them. Commit them first if the
 worktree needs them.
 
+In both a Snapshot and a Paired Checkout, Prepare also writes the worktree's
+root copies of the cores in `.booley/cores/` after the hook, so you don't need
+to run a Flow there first.
+
 Each run also deletes the `booley-worktree/*` branches whose worktree is gone
 and whose commits are all on the Booley Directory's branch. Doctor warns about
 the others (`project-data.worktree-branch-kept`) with the command that merges or
