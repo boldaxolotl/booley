@@ -52,7 +52,7 @@ def resolve_timeout_ms(flow_name: str, work_dir: Path | None, requested: Any) ->
     return default_timeout_ms(flow_name) if configured is None else configured
 
 
-def requested_timeout_ms(arguments: dict[str, Any]) -> Any:
+def requested_timeout_ms(arguments: Mapping[str, Any]) -> Any:
     """Return the canonical MCP timeout, rejecting the CLI-only legacy alias."""
     if "timeout" in arguments:
         raise BoundaryError("timeout has been removed; use timeout_ms")
@@ -68,7 +68,6 @@ class BudgetPlan:
     setup_grace_per_unit_s: int
     finalize_grace_s: int
     execution_floor_s: int = 0
-    outer_floor_s: int = 0
 
     @property
     def execution_s(self) -> int:
@@ -84,5 +83,4 @@ class BudgetPlan:
     @property
     def outer_timeout_s(self) -> int:
         """Return the aggregate subprocess watchdog in whole seconds."""
-        planned = self.execution_s + self.setup_grace_s + self.finalize_grace_s
-        return max(self.outer_floor_s, planned)
+        return self.execution_s + self.setup_grace_s + self.finalize_grace_s
