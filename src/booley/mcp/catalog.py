@@ -148,6 +148,7 @@ def _import_and_extract(
     module_name: str, *, import_prefix: str = "booley.mcp"
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Return an endpoint definition or its import/extraction error."""
+    from booley.flows.base import BuiltinFlow
     from booley.mcp.flow_adapter import flow_negative_flags
 
     fqn = f"{import_prefix}.{module_name}"
@@ -161,7 +162,7 @@ def _import_and_extract(
         logger.warning(msg)
         return None, msg
 
-    _, instance, schema = found
+    cls, instance, schema = found
     is_custom = not import_prefix.startswith("booley.")
     return (
         _mcp_tool_def_from_endpoint(
@@ -171,6 +172,7 @@ def _import_and_extract(
             negative_flags=flow_negative_flags(instance),
             is_custom=is_custom,
             module_path=f"{import_prefix}.{module_name}",
+            job_time_budget=cls.job_time_budget_s if issubclass(cls, BuiltinFlow) else None,
         ),
         None,
     )
