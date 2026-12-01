@@ -153,6 +153,33 @@ not the coverage ones. `windows-test-timings.json` holds only tests of
 `shard-windows-<index>` files. `flake-stress` estimates a changed module's run
 time from both models.
 
+`.github/scripts/ci_linux_timing_model.py` writes `linux-test-timings.json`: the
+median call time of each test over the runs it is given, rounded to
+milliseconds and kept only above the one-second default. A test absent from all
+of those runs gets no entry. Build it from the 10 latest successful `Tests` runs
+of merge queue branches that ran the two default Ubuntu 3.11 shards:
+
+```bash
+timings="$(mktemp -d)"
+for run in $(gh run list --workflow test.yml --status success --limit 100 \
+  --json databaseId,headBranch --jq '[.[]
+    | select(.headBranch | startswith("mergify/merge-queue/"))
+    | .databaseId][:10][]'); do
+  gh run download "$run" --pattern 'shard-linux-3.11-*' --dir "$timings/$run"
+done
+python .github/scripts/ci_linux_timing_model.py \
+  --output .github/ci/linux-test-timings.json "$timings"/*
+```
+
+Each directory argument holds one run, as
+`shard-linux-3.11-<index>/test-timings.json` for every index below
+`--shard-count` (default: the default Ubuntu 3.11 shard count). The script
+exits 2 and leaves the output unchanged when one of those files is missing,
+unreadable, or not a schema-1 timing file.
+
+Refresh the model when the two Ubuntu 3.11 shard steps of a `Tests` run differ
+by more than 20%, and after a change that adds or removes many slow tests.
+
 ## Shard counts and benchmarks
 
 Manual `Tests` runs accept dispatch inputs that change the shard layout, so a
