@@ -15,8 +15,8 @@ the findings format and cleanup bookkeeping.
 - Upstream RTL (outer repo): https://github.com/YosysHQ/picorv32 @
   `a473fc8fca393771d83b0ffcf0b14db3393339d8`.
 - Booley Directory: https://github.com/boldaxolotl/booley-prj-picorv32 @
-  `a3520837bce9416c1a7209d779148a9eb12482a9`, cloned as `.booley` inside the upstream checkout
-  (a Stealth, Versioned Booley Directory).
+  `91daba2db4f265549bc52e5394c89817b20a1e84`, cloned as `.booley` inside the
+  upstream checkout (a Stealth, Versioned Booley Directory).
 - Host: Docker with at least 6 GB free, and both Claude Code and Codex logged
   in. Optional: Vivado on x86-64 Linux, VS Code.
 - Docs: drive Booley from the candidate's `README.md`, `docs/user/`, `--help`, cheat sheets and
@@ -155,10 +155,9 @@ Grants, installations, images and Sessions untouched. Record the final pin state
   `session up` is a finding.
 - The demo's Verilator Targets use a custom C++ `main` without `custom_main_hooks`, so they write
   no coverage data. Disable `[specialists.coverage_analyst]` rather than report that.
-- The demo ships `doctor-waivers.toml`. Waived Doctor rows are expected; some apply only in
-  GitHub Codespaces.
-- The demo has no `[agent]` pin, so Booley defaults to Claude Code. To drive it with Codex, run
-  the first init as `booley init --provider codex`.
+- The demo ships `doctor-waivers.toml`. Waived Doctor rows are expected.
+- The demo lists both Agent CLIs in `[agent]`, with Codex as the default.
+  Choose Claude or Codex per T3 Code thread.
 - Integrate every worktree branch, and its `booley-worktree/<name>` branch,
   before cutting the next
   worktree; a clean outer tree alone does not prove the paired branch is
