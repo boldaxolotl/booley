@@ -59,7 +59,7 @@
  },
  "https://api.github.com/repos/boldaxolotl/booley/actions/runs/22/jobs?filter=latest&per_page=100": {
   "body": {
-   "total_count": 2,
+   "total_count": 3,
    "jobs": [
     {
      "name": "Build",
@@ -70,6 +70,11 @@
      "name": "PicoRV32 demo flows",
      "status": "completed",
      "conclusion": "success"
+    },
+    {
+     "name": "Promote",
+     "status": "completed",
+     "conclusion": "failure"
     }
    ]
   }
@@ -84,6 +89,12 @@
  },
  "https://api.github.com/repos/boldaxolotl/booley/releases?per_page=100&page=1": {
   "body": [
+   {
+    "tag_name": "v1.2.11",
+    "draft": false,
+    "body": "A newer release.\n",
+    "assets": []
+   },
    {
     "tag_name": "v1.2.10",
     "draft": false,

@@ -80,7 +80,8 @@ def _gather(fake: HttpsOpenerFake, runner: CannedRunner | None = None) -> dict[s
 
 
 def _release(answers: dict[str, Any]) -> dict[str, Any]:
-    return answers[_RELEASES].body[0]
+    [release] = [item for item in answers[_RELEASES].body if item["tag_name"] == "v1.2.10"]
+    return release
 
 
 def _without_asset(name: str) -> Change:
@@ -263,6 +264,19 @@ def test_gather_fails_without_a_token_or_a_tagged_entry(
         monkeypatch.setenv("GITHUB_TOKEN", token)
         with pytest.raises(script.EvidenceError, match="GH_TOKEN or GITHUB_TOKEN"):
             _gather(fake)
+
+
+def test_gather_publication_cli_reports_an_unreadable_answer(
+    fake: HttpsOpenerFake, capsys: pytest.CaptureFixture[str]
+) -> None:
+    release = _script("release")
+    fake.answers[_REF] = Answer({"message": "Not Found"}, 404)
+
+    assert release.main(["gather-publication-evidence", "--target", "1.2.10"], opener=fake) == 2
+
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert f"GET {_REF}: HTTP 404" in output.err
 
 
 def test_gather_reads_a_lightweight_tag(fake: HttpsOpenerFake) -> None:
