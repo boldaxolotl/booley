@@ -7,10 +7,10 @@ A coverage Simulation Record never resumes.
 from __future__ import annotations
 
 import shlex
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_session import default_report_root
@@ -40,6 +40,7 @@ from .test_selection import _get_test_names
 if TYPE_CHECKING:
     from contextlib import ExitStack
 
+    from booley.flows.sim.mode import SimulationMode
     from booley.flows.sim.request import SimRequest
     from booley.flows.target_test_plan import TargetTestPlan
     from booley.targets.domain import TargetHandle
@@ -81,10 +82,15 @@ class SimulationRecordResumeMixin:
 
         @property
         def args(self) -> SimRequest: ...
+        @property
+        def _mode(self) -> SimulationMode: ...
         def _target_test_plan(self, target: str) -> TargetTestPlan: ...
         def _plan_ordinary_simulation_records(
             self, targets: list[str], test_names_map: dict[str, list[str]]
-        ) -> OrdinarySimulationRecordPlanning | EndpointOutcome: ...
+        ) -> OrdinarySimulationRecordPlanning: ...
+        def _planning_failure(
+            self, errors: Sequence[str], detail: dict[str, Any]
+        ) -> EndpointOutcome: ...
         def _ordinary_simulation_record_plan(
             self,
             planned: PlannedTarget,
@@ -285,8 +291,8 @@ class SimulationRecordResumeMixin:
         planning = self._plan_ordinary_simulation_records(
             list(prepared.selected_targets), prepared.test_names_map
         )
-        if isinstance(planning, EndpointOutcome):
-            return planning
+        if planning.aggregate_errors:
+            return self._planning_failure(planning.aggregate_errors, {"mode": self._mode.value})
         if self.args.dry_run:
             return self._preview_simulation_record_resume(validated, observed, planning)
         return self._resume_simulation_record_run(validated, observed, planning)

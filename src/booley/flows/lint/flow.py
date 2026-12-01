@@ -739,17 +739,13 @@ class LintFlow(BuiltinFlow[LintRequest]):
         """Not used вЂ” LintFlow overrides _run()."""
         return EndpointOutcome()
 
-    def _get_targets(self) -> tuple[TargetHandle, ...]:
-        """Validated Target selection for this run (ADR 0030).
-
-        Drives off canonical Target selection: each ``--target`` token is
-        validated (a bare name must be unambiguous, a ``vlnv#name`` qualifier
-        disambiguates; unknown/ambiguous names raise). There is **no**
-        enumerate-all sweep (ADR 0030): to lint several Targets, name them
-        (``--target a,b``). An empty ``--target`` returns no selection rather
-        than linting every core.
-        """
-        return self._selected_target_handles()
+    def _no_target_text(self) -> str:
+        """An empty ``--target`` selects nothing rather than linting every core (ADR 0030)."""
+        return (
+            "lint: no Target selected. Pass --target <name> (or "
+            "--target a,b for several); a bare name must be unambiguous, "
+            "else qualify it as vlnv#name. There is no lint-all sweep."
+        )
 
     def _prepare_lint_command(self, target: TargetHandle) -> _PreparedLintCommand:
         """Resolve a lint Target and retain its authenticated command evidence.
@@ -851,11 +847,6 @@ class LintFlow(BuiltinFlow[LintRequest]):
             f"exec {shlex.join(edam_layer.make_command(rel))}"
         )
         return ["sh", "-c", script]
-
-    def _dry_run(self, targets: tuple[TargetHandle, ...]) -> EndpointOutcome:
-        """Render the normalized plan resolved by preflight."""
-        del targets
-        return self._dry_run_result(self._flow_plan)
 
     def _plan_lint(self, targets: tuple[TargetHandle, ...]) -> FlowPlan:
         """Resolve every selected lint recipe before any linter can execute."""
@@ -1185,25 +1176,6 @@ class LintFlow(BuiltinFlow[LintRequest]):
             return (EXIT_FAILURE if warnings_as_errors else EXIT_SUCCESS), summary
         return EXIT_SUCCESS, "RESULT: PASS"
 
-    def _validate_call_args(self) -> EndpointOutcome | None:
-        """Developer Agent session argument validation.
-
-        In a Developer Agent session there is no project_config import path priming
-        the discovery list, so silently falling back to the hardcoded
-        ``["lite", "full", "combo"]`` defaults runs lint against configs that
-        don't exist.  Refuse explicitly instead.
-        """
-        if not getattr(self.args, "target", "").strip():
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    "lint: --target is required. "
-                    "Pass --target <name>; available Targets are the .core "
-                    "lint Targets in .booley/."
-                ),
-            )
-        return None
-
     @staticmethod
     def _linted_paths(
         prepared: Mapping[str, _PreparedLintTarget], warnings: Iterable[LintWarning]
@@ -1282,36 +1254,19 @@ class LintFlow(BuiltinFlow[LintRequest]):
         artifacts.merge_artifacts(detail, self._log_artifacts(target_results))
         return EndpointOutcome(exit_code=EXIT_ERROR, report_text=summary, detail=detail)
 
-    def _run(self) -> EndpointOutcome:  # noqa: PLR0911, PLR0912, PLR0915 — linear aggregate orchestration
+    def _run(self) -> EndpointOutcome:  # noqa: PLR0915 — linear aggregate orchestration
         """Run lint across configured build Targets."""
-        err = self._validate_call_args()
-        if err is not None:
-            return err
-        targets = self._get_targets()
+        targets = self._refuse_before_planning()
+        if isinstance(targets, EndpointOutcome):
+            return targets
         self.set_report_targets([target.selector for target in targets])
-        if not targets:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    "lint: no Target selected. Pass --target <name> (or "
-                    "--target a,b for several); a bare name must be unambiguous, "
-                    "else qualify it as vlnv#name. There is no lint-all sweep."
-                ),
-            )
-        # Resolve enablement before running any target.
-        if not self._flow_enabled():
-            message = "lint is disabled ([flows.lint].enabled = false)."
-            return EndpointOutcome(exit_code=EXIT_ERROR, report_text=message, refused=True)
         plan = self._plan_lint(targets)
         self._flow_plan = plan
-        if self.args.dry_run:
-            return self._dry_run(targets)
-        if plan.aggregate_errors:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text="lint planning failed: " + "; ".join(plan.aggregate_errors),
-                detail={"plan": plan.as_dict()},
-            )
+        outcome = self._finish_planning(
+            plan.aggregate_errors, lambda: self._dry_run_result(plan), {"plan": plan.as_dict()}
+        )
+        if outcome is not None:
+            return outcome
         invocation_dir = self.reserve_invocation_dir()
         assert invocation_dir is not None, "every Flow entry resolves a report directory"
         self._lint_invocation_dir = invocation_dir
@@ -1330,10 +1285,9 @@ class LintFlow(BuiltinFlow[LintRequest]):
             )
             for result in preparation_errors:
                 print(_target_summary_line(result))
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text="lint planning failed: " + "; ".join(messages),
-                detail={
+            return self._planning_failure(
+                messages,
+                {
                     "plan": self._flow_plan.as_dict(),
                     "metrics": _lint_metrics_detail(preparation_errors),
                 },
