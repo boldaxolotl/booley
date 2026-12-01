@@ -23,7 +23,7 @@ from tests.session_issuance_support import install_trusted_validator, sandbox_im
 from booley.audit.diagnostic_results import DiagnosticFinding, Findings
 from booley.config.agent import RetiredAuthError
 from booley.config.host_config import host_config_path
-from booley.harness import init_cmd
+from booley.harness import init_cmd, sandbox_spec_sources
 from booley.harness.setup.common import InitContext
 from booley.runtime import auth_token, inspection, project_image, sandbox_apply, session_runtime
 from booley.runtime import devcontainer as dc
@@ -119,7 +119,9 @@ def _seed(
     _set_host_egress(egress)
     init_cmd._step_sandbox(
         InitContext(project_root=root, force=True, verbose=False),
-        nangate_pdk_root=nangate if nangate is not None else init_cmd._NANGATE_PDK_NOT_REQUESTED,
+        nangate_pdk_root=nangate
+        if nangate is not None
+        else sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED,
         agent_app=app,
         runtime_image_id=image_id,
     )
@@ -260,7 +262,7 @@ def test_spec_issued_without_swap_limit_is_drift(
     """A spec written by a Booley that set no swap limit still validates, and is drift."""
     fake_docker_host(monkeypatch)
     with monkeypatch.context() as old_booley:
-        old_booley.setattr(init_cmd, "memory_swap_limit", lambda *_args: "")
+        old_booley.setattr(sandbox_spec_sources, "memory_swap_limit", lambda *_args: "")
         issued = _seed(project, dc.APP_NONE, memory="12g")
     assert "--memory-swap" not in issued["runArgs"]
     assert runtime_spec.validate(project, issued, dc.devcontainer_path(project))
@@ -672,16 +674,25 @@ def test_current_interactive_spec_reports_build_failures_as_spec_errors(
     def refuse(*_args: object, **_kwargs: object) -> object:
         raise OSError("unreadable")
 
-    monkeypatch.setattr(init_cmd, "_current_sandbox_spec_sources", refuse)
+    monkeypatch.setattr(sandbox_spec_sources, "current_sandbox_spec_sources", refuse)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="unreadable"):
         init_cmd.current_interactive_spec(project, _IMAGE_A)
 
     def refuse_spec(*_args: object, **_kwargs: object) -> object:
         raise runtime_spec.RuntimeSpecError("no trusted launcher")
 
-    monkeypatch.setattr(init_cmd, "_current_sandbox_spec_sources", refuse_spec)
+    monkeypatch.setattr(sandbox_spec_sources, "current_sandbox_spec_sources", refuse_spec)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="no trusted launcher"):
         init_cmd.current_interactive_spec(project, _IMAGE_A)
+    # Project Initialization's Sandbox step obtains its sources from the same operation.
+    ctx = InitContext(project_root=project, force=True, verbose=False)
+    init_cmd._step_sandbox(ctx, agent_app=dc.APP_CLAUDE, runtime_image_id=_IMAGE_A)
+    result = ctx.results[-1]
+    assert (result.name, result.status, result.detail) == (
+        "interactive",
+        "err",
+        "no trusted launcher",
+    )
 
 
 def test_spec_differences_ignores_dict_order_and_keeps_list_order() -> None:

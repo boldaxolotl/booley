@@ -3345,7 +3345,7 @@ def test_runtime_image_stamp_recovery_reaches_consumers(
                     lambda *_a, **_kw: harness_lifecycle.prepare(plan),
                 )
                 monkeypatch.setattr(
-                    init_cmd, "_report_project_requirements", lambda *_a, **_k: None
+                    init_cmd, "report_project_requirements", lambda *_a, **_k: None
                 )
                 harness_refresh._RuntimeImages().converge(tmp_path, verbose=False)
             else:
