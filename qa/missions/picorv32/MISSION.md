@@ -13,7 +13,7 @@ the findings format and cleanup bookkeeping.
 ## Pins and prerequisites
 - Booley: the candidate under test (set by the run skill; not pinned here).
 - Upstream RTL (outer repo): https://github.com/YosysHQ/picorv32 @
-  `a473fc8fca393771d83b0ffcf0b14db3393339d8`.
+  `ef203c2b0a3fb793280f5114941416c425c5b461`.
 - Booley Directory: https://github.com/boldaxolotl/booley-prj-picorv32 @
   `a3520837bce9416c1a7209d779148a9eb12482a9`, cloned as `.booley` inside the upstream checkout
   (a Stealth, Versioned Booley Directory).
