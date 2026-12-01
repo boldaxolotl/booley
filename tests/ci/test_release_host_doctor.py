@@ -22,23 +22,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-# What ``booley bootstrap`` checks of the isolated environment, and its editor probe use.
+# What ``booley bootstrap`` checks of the isolated environment: no editor stub is provided.
 _BOOTSTRAP = """
-import os, subprocess
+import os
 assert os.environ['HOME'] == HOME, os.environ['HOME']
 assert os.environ['XDG_CONFIG_HOME'] == os.path.join(HOME, '.config')
 assert os.environ['OPENAI_API_KEY']
-def extensions():
-    command = ['code', '--list-extensions']
-    run = subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
-    return run.stdout
-assert 'ms-vscode-remote.remote-containers' not in extensions()
-subprocess.run(
-    ['code', '--install-extension', 'ms-vscode-remote.remote-containers', '--force'],
-    check=True,
-    timeout=60,
-)
-assert 'ms-vscode-remote.remote-containers' in extensions()
+code = os.path.join(HOME, 'bin', 'code')
+assert not os.path.exists(code), code
 """
 # ``booley init`` finds the stubbed agent CLI, then prints its status rows.
 _INIT = """
@@ -134,14 +125,8 @@ def test_host_doctor_uses_isolated_paths_and_records_evidence(
     assert evidence["candidate"] == {"sha": "candidate-sha", "image_digest": "sha256:candidate"}
     assert evidence["identity"] == {"uid": os.getuid(), "gid": os.getgid()}
     assert evidence["checks"][-1] == {"id": "host-doctor.plain-issued-image", "status": "pass"}
-    assert evidence["cleanup"] == {
-        "editor_probe_removed": True,
-        "agent_cli_probe_removed": True,
-        "editor_marker_removed": True,
-    }
-    assert not (home / "bin" / "code").exists()
+    assert evidence["cleanup"] == {"agent_cli_probe_removed": True}
     assert not (home / "bin" / "codex").exists()
-    assert not (home / ".booley-ci-dev-containers").exists()
 
 
 def test_host_doctor_requires_the_issued_image_mcp_line(tmp_path: Path) -> None:
@@ -191,8 +176,7 @@ def test_host_doctor_fails_on_an_initialization_warning_or_failure_row(
             _validate(tmp_path, fake)
     else:
         assert _validate(tmp_path, fake)["checks"][-1]["status"] == "pass"
-    # Both stubs are removed even when the gate fails.
-    assert not (tmp_path / "home" / "bin" / "code").exists()
+    # The stub is removed even when the gate fails.
     assert not (tmp_path / "home" / "bin" / "codex").exists()
 
 
@@ -207,7 +191,6 @@ def test_host_doctor_keeps_a_preexisting_agent_cli(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="codex probe path already exists"):
         _validate(tmp_path, fake)
     assert existing.read_text(encoding="utf-8") == "not ours"
-    assert not (home / "bin" / "code").exists()
 
 
 def test_no_failure_check_uses_the_closing_counts_row() -> None:
