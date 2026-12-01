@@ -15,7 +15,14 @@ from .contract import (
     SimulationTestOutcome,
     SimulationVerdict,
 )
-from .engine import PreparedOrdinaryGroup, SimulationExecution
+from .engine import (
+    PreparedOrdinaryGroup,
+    SimulationBuildHandle,
+    SimulationBuildResult,
+    SimulationExecution,
+    SimulationLaunch,
+    adopt_simulation_build,
+)
 
 __all__ = [
     "DefaultSelection",
@@ -25,12 +32,16 @@ __all__ = [
     "PreparedOrdinaryGroup",
     "SelectedTestRuns",
     "SimulationArtifactEvidence",
+    "SimulationBuildHandle",
+    "SimulationBuildResult",
     "SimulationExecution",
     "SimulationInfrastructureFailure",
+    "SimulationLaunch",
     "SimulationOptions",
     "SimulationPreview",
     "SimulationSelection",
     "SimulationTargetOutcome",
     "SimulationTestOutcome",
     "SimulationVerdict",
+    "adopt_simulation_build",
 ]

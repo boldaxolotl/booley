@@ -32,23 +32,19 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Literal
 from urllib.parse import quote
 
 from booley.config.project_config import load_test_configuration_field, lookup_target_section
-from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
 from booley.flows import artifacts as _artifacts
 from booley.flows import tool_runs
-from booley.flows.base import BuiltinFlow
+from booley.flows.base import BuiltinFlow, SubprocessResult
 from booley.flows.cli_help import CliHelp, SurfaceHelp
-from booley.flows.eda_failures import new_attempt_token
 from booley.flows.flow_config import tb_top_for_target
 from booley.flows.job_estimates import JobRequest, sim_job_request
 from booley.flows.job_resources import ResourceLabel, judged_commands
@@ -76,14 +72,7 @@ from booley.flows.mutation.score import default_min_detected
 from booley.flows.mutation.snippet import detection_snippet, tail, tail_snippet
 from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
 from booley.flows.prepared_invocation import PreparedInvocation
-from booley.flows.sim.adapter_contract import AdapterKind, PreparedSimulationWork
-from booley.flows.sim.adapter_transport import (
-    AdapterTransportError,
-    AdapterTransportIdentity,
-    partial_result_identity,
-    read_adapter_result,
-    work_transport_identity,
-)
+from booley.flows.sim.adapter_transport import AdapterResult
 from booley.flows.sim.backends.cocotb_results import (
     STATE_OK,
     TIMEOUT_ACTIVE_DETAIL,
@@ -94,28 +83,22 @@ from booley.flows.sim.backends.cocotb_results import (
 )
 from booley.flows.sim.build import (
     PreparedSimulationBuild,
+    SimulationBuildPreparationError,
     prepare_simulation_build,
     simulation_build_environment,
 )
-from booley.flows.sim.config import (
-    literal_run_cwd_problem,
-    resolve_run_cwd,
-    resolve_sim_sentinels,
-    resolve_trace_files,
+from booley.flows.sim.config import literal_run_cwd_problem
+from booley.flows.sim.execution import (
+    SimulationBuildHandle,
+    SimulationExecution,
+    SimulationLaunch,
+    SimulationOptions,
+    adopt_simulation_build,
 )
-from booley.flows.sim.execution.composition import prepare_adapter_invocation
-from booley.flows.sim.execution.engine import (
-    launch_environment,
-    simulation_plusargs,
-    target_test_plan,
-)
+from booley.flows.sim.execution.attempt import ProcessInvoker
+from booley.flows.sim.execution.engine import target_test_plan
 from booley.flows.sim.result import SIM_INFRA_ERROR_PREFIX, has_infra_error, has_simulation_timeout
-from booley.flows.sim.run_guard import DEFAULT_SIM_TIME_GRACE_S, unstaged_runtime_input_diagnostic
-from booley.flows.sim.runtime_inputs import (
-    RuntimeInputError,
-    declared_runtime_inputs,
-    materialize_runtime_inputs,
-)
+from booley.flows.sim.run_guard import unstaged_runtime_input_diagnostic
 from booley.flows.simulator_family import matching_eda_tool, normalize_eda_tool
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.target_campaign import (
@@ -125,7 +108,7 @@ from booley.flows.target_campaign import (
     resolve_target_campaign,
 )
 from booley.flows.target_parameters import sv_byte_string_literal, vlogparam_specs
-from booley.flows.target_test_plan import TargetTestPlan, TestRunLaunch, batch_test_runs
+from booley.flows.target_test_plan import TargetTestPlan, batch_test_runs
 from booley.flows.target_test_suite import (
     NoRunnableTestsError,
     TargetTestSuite,
@@ -205,43 +188,6 @@ _SIGNAL_EXIT_BASE = 128
 _SIGKILL = 9
 
 
-def _killing_signal(
-    proc: subprocess.CompletedProcess, identity: AdapterTransportIdentity | None
-) -> str:
-    """The signal that killed a run from outside Booley, as its name; ``""`` for none.
-
-    The adapter's own death by a signal counts, and so does its simulator's SIGKILL (the
-    out-of-memory killer's mark) when the adapter's authenticated result says the run
-    ended ``completed``, whatever verdict the adapter printed: a deadline, guard or
-    timeout kill is Booley's own verdict, and a simulator that aborts itself (SIGABRT
-    from ``$fatal``) is a detection. An unreadable result is no evidence. The result
-    files are removed once read.
-    """
-    number = _adapter_signal(proc.returncode)
-    if not number and identity is not None:
-        try:
-            result = read_adapter_result(identity)
-        except AdapterTransportError:
-            pass
-        else:
-            if result.termination == "completed" and result.simulator_returncode == -_SIGKILL:
-                number = _SIGKILL
-    _discard_adapter_results(identity)
-    if not number:
-        return ""
-    try:
-        return signal.Signals(number).name
-    except ValueError:
-        return str(number)
-
-
-def _discard_adapter_results(identity: AdapterTransportIdentity | None) -> None:
-    """Remove the adapter's result files, which are not kept once a run is read."""
-    if identity is not None:
-        identity.result_path.unlink(missing_ok=True)
-        partial_result_identity(identity).result_path.unlink(missing_ok=True)
-
-
 def _adapter_signal(returncode: int) -> int:
     """The signal an adapter's exit status reports, or 0: killed, or SIGKILL/SIGTERM by shell."""
     if returncode < 0:
@@ -252,7 +198,34 @@ def _adapter_signal(returncode: int) -> int:
     return 0
 
 
-def _infra_failure_reason(proc: subprocess.CompletedProcess) -> str:
+def _killing_signal(process: SubprocessResult, adapter: AdapterResult | None) -> str:
+    """The signal that killed a run from outside Booley, as its name; ``""`` for none.
+
+    The adapter's own death by a signal counts, and so does its simulator's SIGKILL (the
+    out-of-memory killer's mark) when the adapter's authenticated result says the run
+    ended ``completed``, whatever verdict the adapter printed: a deadline, guard or
+    timeout kill is Booley's own verdict, and a simulator that aborts itself (SIGABRT
+    from ``$fatal``) is a detection. A run Booley's hard kill stopped has no signal.
+    """
+    if process.timed_out:
+        return ""
+    number = _adapter_signal(process.returncode)
+    if (
+        not number
+        and adapter is not None
+        and adapter.termination == "completed"
+        and adapter.simulator_returncode == -_SIGKILL
+    ):
+        number = _SIGKILL
+    if not number:
+        return ""
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return str(number)
+
+
+def _infra_failure_reason(proc: SubprocessResult) -> str:
     """The run-half's infra-failure reason, or ``""`` when the sim really ran.
 
     A run-half that never started the simulator (no built binary, missing
@@ -261,7 +234,7 @@ def _infra_failure_reason(proc: subprocess.CompletedProcess) -> str:
     baseline run and the kill/survive sweep — must ask this
     first and treat a non-empty answer as "no observation" (SETUP-F-41).
     """
-    combined = (proc.stdout or "") + (proc.stderr or "")
+    combined = proc.stdout + proc.stderr
     if not has_infra_error(combined):
         # A declared copyto input the TB could not open is the same "no
         # observation" the Simulation Flow classifies as infrastructure.
@@ -273,55 +246,48 @@ def _infra_failure_reason(proc: subprocess.CompletedProcess) -> str:
 
 
 # Marker files (under the build dir) record the edalize binary dir relative to
-# the Project Root and its resolved EDA-tool family. _run_elab writes them; the
-# per-mutant run-many loop reads them so it never has to re-resolve the Target.
+# the Project Root and its resolved EDA-tool family. _run_elab writes them; later
+# steps (the Verilator comparison, EDA-tool lookup) read them instead of
+# re-resolving the Target.
 _EDALIZE_BINDIR_MARKER = ".booley_edalize_bindir"
 _EDALIZE_EDA_TOOL_MARKER = ".booley_edalize_eda_tool"
-# JSON list of the Target's declared ``copyto`` runtime inputs (build-relative).
-_RUNTIME_INPUTS_MARKER = ".booley_runtime_inputs"
 # First line of ``verilator --version``, probed in the baseline build's own environment.
 _VERILATOR_VERSION_MARKER = ".booley_verilator_version"
 
 
-@dataclass(frozen=True)
-class _PinnedBuild:
-    """What a prebuilt simulation needs to launch: its dir and declared inputs."""
-
-    rel: str
-    runtime_inputs: tuple[str, ...]
-
-
-def _mutant_work(
-    adapter: AdapterKind,
-    pinned: _PinnedBuild,
-    work_dir: Path,
-    timeout: int,
-    plusargs: Sequence[str],
-) -> PreparedSimulationWork:
-    """The fields every mutant launch carries; callers add the adapter's own."""
-    return PreparedSimulationWork(
-        adapter=adapter,
-        build_dir=pinned.rel,
-        run_cwd=resolve_run_cwd(work_dir),
-        trace_files=tuple(resolve_trace_files(work_dir)),
-        booley_dir=str(resolve_checkout_booley_dir(work_dir)),
-        timeout_s=timeout,
-        plusargs=tuple(plusargs),
-        runtime_inputs=pinned.runtime_inputs,
-    )
-
-
 def _record_build_markers(
     build_path: Path, prepared: PreparedSimulationBuild, work_dir: Path
-) -> str:
-    """Write the bin-dir, EDA-tool and runtime-input markers; return the bin-dir."""
-    rel = posix_relpath(prepared.build_root, work_dir)
-    (build_path / _EDALIZE_BINDIR_MARKER).write_text(rel, encoding="utf-8")
-    (build_path / _EDALIZE_EDA_TOOL_MARKER).write_text(prepared.eda_tool, encoding="utf-8")
-    (build_path / _RUNTIME_INPUTS_MARKER).write_text(
-        json.dumps(declared_runtime_inputs(prepared.resolved, work_dir)), encoding="utf-8"
+) -> None:
+    """Write the bin-dir and EDA-tool markers of one build."""
+    (build_path / _EDALIZE_BINDIR_MARKER).write_text(
+        posix_relpath(prepared.build_root, work_dir), encoding="utf-8"
     )
-    return rel
+    (build_path / _EDALIZE_EDA_TOOL_MARKER).write_text(prepared.eda_tool, encoding="utf-8")
+
+
+def _unit_names(unit: CampaignUnit, batched: bool) -> tuple[str, ...]:
+    """The Test names one unit's process runs; empty for the unnamed invocation."""
+    if batched:
+        return unit.selected_tests
+    return () if unit.test_name is None else (unit.test_name,)
+
+
+def _unit_run(test_name: str, launch: SimulationLaunch, batched: bool) -> MutationTestRun:
+    """The campaign's evidence of one launch, which its own classification judges."""
+    process = launch.process
+    if process is None:
+        failure = launch.outcome.infrastructure_failure
+        assert failure is not None, "a launch that started nothing reports why"
+        why = f"Simulation runtime input setup failed: {failure.message}"
+        return MutationTestRun(test_name=test_name, error=why, requires_cocotb_results=batched)
+    return MutationTestRun(
+        test_name=test_name,
+        process=process,
+        timed_out=process.timed_out,
+        output=process.stdout + process.stderr,
+        requires_cocotb_results=batched,
+        killed_by=_killing_signal(process, launch.adapter),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +348,7 @@ class MutationTestRun:
     """Outcome of one test within a Target-wide mutation campaign."""
 
     test_name: str
-    process: subprocess.CompletedProcess[str] | None = None
+    process: SubprocessResult | None = None
     timed_out: bool = False
     error: str = ""
     output: str = ""
@@ -874,16 +840,6 @@ class VariantSweep:
 # ---------------------------------------------------------------------------
 
 
-def _staged_runtime_inputs(work_dir: Path, pinned: _PinnedBuild) -> AbstractContextManager[None]:
-    """Expose the pinned build's runtime inputs in the run directory, recorded for recovery."""
-    return materialize_runtime_inputs(
-        work_dir / pinned.rel,
-        work_dir / resolve_run_cwd(work_dir),
-        pinned.runtime_inputs,
-        booley_dir=resolve_checkout_booley_dir(work_dir),
-    )
-
-
 class MutationFlow(BuiltinFlow[MutationRequest]):
     """Deterministic mutation testing of one Simulation Target; it runs no model."""
 
@@ -945,6 +901,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     _scope_defaulted: bool = False
     #: What admits each build and simulation; unmanaged (no claims) outside a managed run.
     _claims: CampaignClaims = CampaignClaims()
+    #: Each prepared build of this run, by build directory, as launches take it.
+    _builds: dict[Path, SimulationBuildHandle]
     #: The Target handle and resolved Target of the baseline build this run prepared.
     _baseline_sources: tuple[TargetHandle, fusesoc_registry.ResolvedTarget] | None = None
 
@@ -1380,6 +1338,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         shutil.rmtree(workspace.legacy_runtime_dir(), ignore_errors=True)
         # A smaller --count than the last run must not leave its extra builds behind.
         shutil.rmtree(workspace.builds_dir(), ignore_errors=True)
+        self._builds = {}
         shutil.rmtree(workspace.variants_dir(), ignore_errors=True)
         generated = self._generate(plan)
         if isinstance(generated, EndpointOutcome):
@@ -1596,7 +1555,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             return self._baseline_build_error(plan, elab, oom_kill)
 
         cpp, version = self._baseline_verilator_build(plan.work_dir, build_path)
-        runs = self._run_target_test_suite(plan.target, plan.work_dir, build_path, plan.tb_top)
+        runs = self._run_target_test_suite(plan.target, plan.work_dir, build_path)
         output = self._suite_output(runs)
         self._persist_baseline_log(output)
         paths = self._baseline_project_paths()
@@ -1830,6 +1789,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         configured_tool = prepared.eda_tool
         self.record_eda_tool(target, configured_tool)
         _record_build_markers(build_path, prepared, work_dir)
+        self._builds[build_path] = adopt_simulation_build(handle, prepared)
         # Mutants compile through the same managed Project compiler cache as
         # ordinary Simulation; unchanged generated C++ hits across variants.
         build_environment = {**os.environ, **simulation_build_environment(prepared)}
@@ -1979,30 +1939,6 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 "point --target at an icarus or verilator Target."
             )
 
-    def _pinned_build(self, target: str, work_dir: Path, build_path: Path) -> _PinnedBuild:
-        """The prebuilt sim's dir (relative to *work_dir*) and declared runtime inputs."""
-        bindir = build_path / _EDALIZE_BINDIR_MARKER
-        inputs = build_path / _RUNTIME_INPUTS_MARKER
-        if bindir.exists() and inputs.exists():
-            return _PinnedBuild(
-                bindir.read_text(encoding="utf-8").strip(),
-                tuple(json.loads(inputs.read_text(encoding="utf-8"))),
-            )
-        if build_path.name.startswith("mutant_"):
-            raise UnsupportedSimTargetError(
-                "private mutation build marker missing; rerun the mutation sweep"
-            )
-        if fusesoc_registry.native_cores_ignored(work_dir):
-            # Re-resolving would clear the built image under *build_path*
-            # (the private mirror is rendered into it) and mark it built.
-            raise UnsupportedSimTargetError(
-                "baseline build marker missing; rerun the mutation sweep"
-            )
-        # Defensive: baseline marker lost — re-resolve.
-        _handle, prepared = self._resolve_elab_target(target, work_dir, build_path)
-        rel = _record_build_markers(build_path, prepared, work_dir)
-        return _PinnedBuild(rel, declared_runtime_inputs(prepared.resolved, work_dir))
-
     def _target_identity(self, target: str) -> str:
         """The identity (``vlnv#name``) of *target* in the checkout this run mutates."""
         try:
@@ -2047,24 +1983,6 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         except (fusesoc_registry.FuseSocError, ValueError) as exc:
             raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
 
-    def _default_test_run_launch(
-        self, target: str, work_dir: Path, adapter: str, test_names: tuple[str, ...]
-    ) -> tuple[TestRunLaunch, list[str]]:
-        """Launch inputs and simulator arguments of *test_names* as default Test Runs.
-
-        A mutation run grades the Target's declared suite, so it applies
-        exactly what a plain Simulation Flow run of the same Tests applies
-        (ADR 0072): the Target's plusargs, ``select``, the default Test
-        Variant's arguments and environment, and the seed, rendered by the
-        Simulation Flow's own functions.
-        """
-        plan, parameters = self._default_test_plan(target, work_dir, adapter)
-        try:
-            launch = plan.launch(plan.default_runs_for(test_names))
-            return launch, simulation_plusargs(launch, parameters)
-        except ValueError as exc:
-            raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
-
     def _cocotb_suite_batches(
         self, target: str, work_dir: Path, campaign: TargetCampaign
     ) -> tuple[tuple[str, ...], ...]:
@@ -2088,134 +2006,72 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             )
         return eda_tool
 
-    def _pinned_sim_command(
+    def _launch_unit(
         self,
         target: str,
         work_dir: Path,
         build_path: Path,
-        tb_top: str,
-        *,
-        pinned: _PinnedBuild,
-        timeout: int = 300,
-        test_name: str | None = None,
-        cocotb_tests: tuple[str, ...] = (),
-    ) -> tuple[list[str], TestRunLaunch, AdapterTransportIdentity | None]:
-        """The pinned adapter command of one mutant, its launch inputs and result identity.
-
-        The command carries a prepared work document of the fields a mutant
-        launch has always passed. Declared ``copyto`` inputs are part of it, so
-        the adapter classifies a missing ``$readmemh`` file as the Flow
-        does. Paths stay relative to *work_dir* (the run cwd); the adapter
-        resolves them absolute before switching to its run cwd. The adapter
-        times out a hair before the hard subprocess kill so a clean TIMEOUT
-        marker lands in the captured output for the sweep's hang detection.
-        One Cocotb invocation runs one batch: Tests that share an environment
-        and a seed (ADR 0072); ``tests.toml`` ``select`` plusarg templates do
-        not apply to Cocotb Targets (ADR 0034 decision 2). The adapter publishes its
-        authenticated result under *build_path*; its identity is the third item.
-        """
-        transport = {
-            "attempt_token": (token := new_attempt_token()),
-            "adapter_result_path": str((build_path / f"adapter-{token}.json").resolve()),
-            "target_identity": self._target_identity(target),
-        }
-        cocotb = self.cocotb_target(target, work_dir)
-        if cocotb is not None:
-            launch, plusargs = self._default_test_run_launch(
-                target, work_dir, "cocotb", cocotb_tests
-            )
-            work = replace(
-                _mutant_work("cocotb", pinned, work_dir, timeout, plusargs),
-                eda_tool=cocotb.eda_tool,
-                cocotb_module=cocotb.module,
-                tests=cocotb_tests,
-                cocotb_seed=launch.seed,
-                sim_time_grace_s=DEFAULT_SIM_TIME_GRACE_S,
-                **transport,
-            )
-            command = prepare_adapter_invocation(work, python=sys.executable)
-            return command, launch, work_transport_identity(work)
-        eda_tool = self._classic_eda_tool(target, work_dir, build_path)
-        names = (test_name,) if test_name is not None else ()
-        launch, plusargs = self._default_test_run_launch(target, work_dir, eda_tool, names)
-        pass_sentinels, fail_sentinels = resolve_sim_sentinels(work_dir)
-        adapter: AdapterKind = "icarus" if eda_tool == "icarus" else "verilator"
-        work = replace(
-            _mutant_work(adapter, pinned, work_dir, timeout, plusargs),
-            top=tb_top if eda_tool == "verilator" else "",
-            pass_sentinels=tuple(pass_sentinels),
-            fail_sentinels=tuple(fail_sentinels),
-            **transport,
-        )
-        command = prepare_adapter_invocation(work, python=sys.executable)
-        return command, launch, work_transport_identity(work)
-
-    def _run_sim_pinned(
-        self,
-        target: str,
-        work_dir: Path,
-        build_path: Path,
-        tb_top: str,
-        *,
+        unit: CampaignUnit,
         label: ResourceLabel,
-        timeout: int = 300,
-        test_name: str | None = None,
-        cocotb_tests: tuple[str, ...] = (),
-    ) -> tuple[subprocess.CompletedProcess, str]:
-        """Run the simulation image built in *build_path*; the name of its killing signal too.
+        *,
+        timeout: int,
+        batched: bool,
+    ) -> MutationTestRun:
+        """Launch one campaign unit on the image built in *build_path*.
 
-        The name is ``""`` unless something outside Booley killed the run with a signal.
-
-        The Target's declared ``copyto`` inputs are exposed in ``run_cwd`` for
-        the run and removed afterwards, as the Simulation Flow does. *timeout*
-        is the simulator's own limit; the hard kill comes
+        *timeout* is the simulator's own limit; the hard kill comes
         ``_MUTANT_HARD_KILL_MARGIN_S`` later.
         """
-        pinned = self._pinned_build(target, work_dir, build_path)
-        cmd, launch, identity = self._pinned_sim_command(
-            target,
-            work_dir,
-            build_path,
-            tb_top,
-            pinned=pinned,
-            timeout=timeout,
-            test_name=test_name,
-            cocotb_tests=cocotb_tests,
+        adapter = "cocotb" if batched else self._classic_eda_tool(target, work_dir, build_path)
+        plan, _parameters = self._default_test_plan(target, work_dir, adapter)
+        execution = SimulationExecution(
+            invoke=self._launch_invoker(work_dir, build_path, label),
+            options=SimulationOptions(timeout_ms=timeout * 1000),
         )
-        marker = build_path / _EDALIZE_EDA_TOOL_MARKER
-        if marker.is_file():
-            self.record_eda_tool(target, marker.read_text(encoding="utf-8").strip())
-        with _staged_runtime_inputs(work_dir, pinned):
+        try:
+            runs = plan.default_runs_for(_unit_names(unit, batched))
+            launch = execution.launch(self._builds[build_path], runs)
+        except (SimulationBuildPreparationError, ValueError) as exc:
+            # A Test Variant the Target cannot apply: nothing may launch.
+            raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
+        return _unit_run(unit.display_name, launch, batched)
+
+    @staticmethod
+    def _launch_invoker(work_dir: Path, build_path: Path, label: ResourceLabel) -> ProcessInvoker:
+        """Start a launch as a measured Mutation tool run, hard-killed past its own limit."""
+
+        def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
             try:
-                proc = run_tool(
-                    cmd,
+                run = run_tool(
+                    command,
                     label=label,
                     cwd=work_dir,
                     env=relocate_python_artifacts(
-                        {
-                            **os.environ,
-                            **launch_environment(
-                                _target_environment(work_dir, self._target_identity(target)),
-                                launch.environment,
-                            ),
-                        },
+                        os.environ,
                         python_artifact_root(os.environ, build_path / "python-artifacts"),
                         pytest_scope=f"mutation-run:{build_path.resolve()}",
                     ),
                     timeout=timeout + _MUTANT_HARD_KILL_MARGIN_S,
                     timed_out=has_simulation_timeout,
                 )
-            except subprocess.TimeoutExpired:
-                _discard_adapter_results(identity)
-                raise
-        return proc, _killing_signal(proc, identity)
+            except subprocess.TimeoutExpired as exc:
+                return SubprocessResult(stdout=_timeout_output(exc), timed_out=True)
+            oom_kill = oom_kill_of(run)
+            return SubprocessResult(
+                returncode=run.returncode,
+                stdout=run.stdout or "",
+                stderr=run.stderr or "",
+                oom_killed=oom_kill is not None,
+                host_oom_kill=oom_kill == "host",
+            )
+
+        return invoke
 
     def _run_target_test_suite(
         self,
         target: str,
         work_dir: Path,
         build_path: Path,
-        tb_top: str,
         *,
         timeouts: Mapping[str, int] | None = None,
     ) -> list[MutationTestRun]:
@@ -2230,35 +2086,14 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
         def _launch(unit: CampaignUnit, label: ResourceLabel) -> MutationTestRun:
             try:
-                proc, killed_by = self._run_sim_pinned(
+                return self._launch_unit(
                     target,
                     work_dir,
                     build_path,
-                    tb_top,
-                    label=label,
+                    unit,
+                    label,
                     timeout=(timeouts or {}).get(unit.display_name, _MUTANT_TIMEOUT_CAP_S),
-                    test_name=unit.test_name,
-                    cocotb_tests=unit.selected_tests,
-                )
-                return MutationTestRun(
-                    test_name=unit.display_name,
-                    process=proc,
-                    output=(proc.stdout or "") + (proc.stderr or ""),
-                    requires_cocotb_results=batched,
-                    killed_by=killed_by,
-                )
-            except subprocess.TimeoutExpired as exc:
-                return MutationTestRun(
-                    test_name=unit.display_name,
-                    timed_out=True,
-                    output=_timeout_output(exc),
-                    requires_cocotb_results=batched,
-                )
-            except RuntimeInputError as exc:
-                return MutationTestRun(
-                    test_name=unit.display_name,
-                    error=f"Simulation runtime input setup failed: {exc}",
-                    requires_cocotb_results=batched,
+                    batched=batched,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 return MutationTestRun(
@@ -2302,12 +2137,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         try:
             adapter = "cocotb" if batched else self._classic_eda_tool(target, work_dir, build_path)
             plan, _parameters = self._default_test_plan(target, work_dir, adapter)
-            names = (
-                unit.selected_tests
-                if batched
-                else (() if unit.test_name is None else (unit.test_name,))
-            )
-            return sim_job_request(plan, plan.default_runs_for(names))
+            return sim_job_request(plan, plan.default_runs_for(_unit_names(unit, batched)))
         except (UnsupportedSimTargetError, OSError, ValueError):
             return None
 
@@ -2601,7 +2431,6 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             plan.target,
             plan.work_dir,
             build_path,
-            plan.tb_top,
             timeouts={name: limit.limit_s for name, limit in baseline.time_limits.items()},
         )
         combined = self._suite_output(runs)
