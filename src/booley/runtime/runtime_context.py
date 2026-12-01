@@ -12,7 +12,13 @@ import os
 from enum import Enum
 from pathlib import Path
 
-from booley.core.booley_dir import linked_worktree_owner, resolve_authoritative_booley_dir
+from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
+    linked_worktree_main,
+    own_booley_dir,
+    resolve_authoritative_booley_dir,
+)
+from booley.core.booley_layout import BooleyLayoutError
 from booley.core.egress_modes import EGRESS_MODES
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_detection import inside_session_runtime, issued_mount_points
@@ -42,6 +48,38 @@ def runtime_location() -> RuntimeLocation:
 def in_hand_written_sandbox() -> bool:
     """Whether this process runs in a Sandbox Booley did not create."""
     return runtime_location() is RuntimeLocation.HAND_WRITTEN_SANDBOX
+
+
+def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path | None:
+    """Return the Project whose Booley Directory holds *checkout* in one of *directories*.
+
+    Location alone proves it, so unreadable ``/work/...`` Git pointers do not matter.
+    """
+    for candidate in checkout.parents:
+        # Worktrees made before ``[project].dir`` was honored live under ``.booley``.
+        try:
+            configured = own_booley_dir(candidate)
+        except BooleyLayoutError:
+            configured = candidate / BOOLEY_DIR_NAME  # Unusable configuration: legacy name only.
+        data_dirs = (configured, candidate / BOOLEY_DIR_NAME)
+        if (
+            any(checkout.parent == (d / name).resolve() for d in data_dirs for name in directories)
+            and resolve_authoritative_booley_dir(candidate).is_dir()
+        ):
+            return candidate
+    return None
+
+
+def linked_worktree_owner(checkout: Path) -> Path | None:
+    """Return the main checkout that owns the linked worktree *checkout*, or ``None``.
+
+    A Sandbox-created worktree, T3 Code's included, may record container paths in its
+    Git pointers; only its location then attributes it to its owner.
+    """
+    main = linked_worktree_main(checkout)
+    if main is not None or not (checkout / ".git").is_file():
+        return main
+    return located_worktree_owner(checkout.resolve(), ("worktrees", "t3-worktrees"))
 
 
 def booley_init_command(

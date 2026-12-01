@@ -138,7 +138,6 @@ from booley.runtime.booley_dir import (
     BOOLEY_DIR_NAME,
     contains,
     is_main_checkout,
-    linked_worktree_owner,
     own_booley_dir,
     own_booley_dir_repo_path,
     resolve_authoritative_booley_dir,
@@ -271,7 +270,7 @@ class _SandboxVenue:
 
 def _sandbox_venue(checkout: Path) -> _SandboxVenue:
     """Place *checkout* in the Sandbox that serves it, or say why its checks skip."""
-    main = linked_worktree_owner(checkout)
+    main = runtime_context.linked_worktree_owner(checkout)
     if main is None:
         return _SandboxVenue(checkout, WORK_DIR, dc.BOOLEY_DIR_TARGET, None)
     local = resolve_checkout_booley_dir(checkout).resolve()
@@ -902,7 +901,7 @@ def run_doctor_result(
 
 def _note_linked_worktree(project_root: Path, reporter: _Reporter) -> None:
     """Say where the Sandbox checks look and where a `booley init` remedy runs."""
-    main = linked_worktree_owner(project_root)
+    main = runtime_context.linked_worktree_owner(project_root)
     if main is not None:
         reporter.note_(
             f"this is a linked worktree of {main}: the Sandbox checks inspect that "
@@ -914,7 +913,7 @@ def _sandbox_project(project: ProjectAudit | None, reporter: _Reporter) -> Proje
     """The Project whose Sandbox this run inspects: the main checkout's (ADR 0082)."""
     if project is None:
         return None
-    main = linked_worktree_owner(project.project_root)
+    main = runtime_context.linked_worktree_owner(project.project_root)
     if main is None:
         return project
     sandbox = readiness.load_project(main).project

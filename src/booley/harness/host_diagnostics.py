@@ -20,7 +20,6 @@ from booley.runtime import (
     session_admission,
     session_issuance,
 )
-from booley.runtime.booley_dir import linked_worktree_owner
 from booley.runtime.host_install import (
     SHADOWED_INSTALL_FIX,
     HostInstallationError,
@@ -88,7 +87,7 @@ def _store_repair(project_root: Path) -> str:
     worktree the repair points at the command the message names rather than naming one.
     """
     reissue = "`booley init --seed`"
-    if linked_worktree_owner(project_root) is not None:
+    if runtime_context.linked_worktree_owner(project_root) is not None:
         reissue = "the `booley init --seed --project` command it names"
     return (
         "apply the repair in the message, in order (a misnamed file: run any Docker "
