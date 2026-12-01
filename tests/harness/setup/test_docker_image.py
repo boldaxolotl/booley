@@ -176,7 +176,9 @@ def _host_build(
 
     # private: the spy passes every build through; it shows the adapter's verbosity reaches
     # the Docker build with no initialization context to carry it.
-    monkeypatch.setattr(harness_lifecycle, "_docker_build_image", spy)
+    monkeypatch.setattr(  # boundary: the Docker build
+        harness_lifecycle, "_docker_build_image", spy
+    )
     return adapter.build(node, force=force, source=source)
 
 
@@ -813,7 +815,9 @@ def test_build_timeout_uses_human_duration(monkeypatch, tmp_path, capsys, raises
         return DockerBuildResult(None, timed_out=True, diagnostics=("last build output",))
 
     monkeypatch.setenv("BOOLEY_IMAGE_BUILD_TIMEOUT", "3661")
-    monkeypatch.setattr(harness_lifecycle, "run_docker_build", build)
+    monkeypatch.setattr(  # boundary: the Docker build runner
+        harness_lifecycle, "run_docker_build", build
+    )
     spec = harness_lifecycle._DockerBuildSpec(
         dockerfile=tmp_path / "Dockerfile", context=tmp_path, exists=False
     )

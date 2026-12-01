@@ -703,8 +703,12 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
         Installs the Docker build stand-ins first, because the planned graph is built from them."""
         # Private seam for planning above the build: ``FakeDocker`` has no build port, and
         # the Docker commands themselves are tested on the shared fake.
-        monkeypatch.setattr(harness_lifecycle, "_docker_build_wheel", build_wheel)
-        monkeypatch.setattr(harness_lifecycle, "_docker_build_image", build_image)
+        monkeypatch.setattr(  # boundary: the Docker wheel build
+            harness_lifecycle, "_docker_build_wheel", build_wheel
+        )
+        monkeypatch.setattr(  # boundary: the Docker image build
+            harness_lifecycle, "_docker_build_image", build_image
+        )
         scope = lifecycle.ProjectImageScope(root)
         _install_planned_graph(docker, lifecycle.plan(scope, docker=docker).nodes[:1])
         return lifecycle.plan(scope, docker=docker, intent=lifecycle.Intent.REFRESH)
@@ -860,7 +864,9 @@ def _release_puller(
         return labels is not None
 
     # Private seam: the registry pull is the network boundary.
-    monkeypatch.setattr(harness_lifecycle, "_try_pull_image", pull)
+    monkeypatch.setattr(  # boundary: the registry pull
+        harness_lifecycle, "_try_pull_image", pull
+    )
 
 
 @pytest.mark.parametrize(
@@ -1707,7 +1713,9 @@ def _wire_distribution_pull(
         return True
 
     # Private seam: the registry pull is the network boundary.
-    monkeypatch.setattr(harness_lifecycle, "_try_pull_image", pull)
+    monkeypatch.setattr(  # boundary: the registry pull
+        harness_lifecycle, "_try_pull_image", pull
+    )
     return docker, pulls
 
 
@@ -1927,7 +1935,9 @@ def test_source_reconcile_separates_outer_replacement_from_runtime_base_refresh(
         )
 
     # Private seam: the source build runs only through this local build.
-    monkeypatch.setattr(harness_lifecycle, "_docker_local_build", build_base)
+    monkeypatch.setattr(  # boundary: the Docker daemon build
+        harness_lifecycle, "_docker_local_build", build_base
+    )
     harness_lifecycle.reconcile(intent, capacity_plan=plan)
 
     assert calls == [(expected, plan)]
@@ -2021,7 +2031,7 @@ def test_packaged_refresh_uses_pull_capable_builder(
     _docker, pulls = _wire_distribution_pull(tmp_path, monkeypatch)
     monkeypatch.setattr(harness_lifecycle, "embedded_official_release", lambda: True)
     # Private seam: a source build is the bug; it runs only through this local build.
-    monkeypatch.setattr(
+    monkeypatch.setattr(  # boundary: the Docker daemon build
         harness_lifecycle,
         "_docker_local_build",
         lambda *_args, **_kwargs: pytest.fail("packaged refresh attempted a source build"),
@@ -2349,7 +2359,9 @@ def test_legacy_builder_reports_acquisition_failure(
     )
     # Private seam: the registry pull is the network boundary; the local build needs no
     # stand-in because the recipe folder holds no `Dockerfile.base`.
-    monkeypatch.setattr(harness_lifecycle, "_try_pull_image", lambda *_a, **_k: False)
+    monkeypatch.setattr(  # boundary: the registry pull
+        harness_lifecycle, "_try_pull_image", lambda *_a, **_k: False
+    )
     payload = lifecycle.PayloadProvenance("1", "0.2.6", "payload")
     node = lifecycle.ImageNode(
         lifecycle.BASE_IMAGE, recipe, payload, lifecycle.BuildProvenance("recipe", None)
@@ -2378,7 +2390,7 @@ def test_legacy_builder_builds_a_distribution_from_the_extracted_context(
     )
     built: list[tuple[tuple[object, ...], dict[str, object]]] = []
     # Private seam: the build itself needs a Docker daemon; this pins what it is asked to build.
-    monkeypatch.setattr(
+    monkeypatch.setattr(  # boundary: the Docker daemon build
         harness_lifecycle, "_docker_local_build", lambda *a, **k: built.append((a, k))
     )
     node = lifecycle.ImageNode(
@@ -2887,7 +2899,7 @@ def test_real_project_overlay_build_labels_inherit_prepared_release_wheel(tmp_pa
     adapter = harness_lifecycle._IncrementalBuildAdapter(tmp_path, docker, verbose=False)
     captured = []
     monkeypatch.setattr(adapter, "_role_build_inputs", lambda *_args: (tmp_path, (), ()))
-    monkeypatch.setattr(
+    monkeypatch.setattr(  # boundary: the Docker image build
         harness_lifecycle,
         "_docker_build_image",
         lambda spec, *, verbose: captured.append(spec) or 0,
@@ -3174,7 +3186,7 @@ def _layout_builder_probe(
         if failure == "verify":
             raise RuntimeError("candidate changed runtime configuration")
 
-    monkeypatch.setattr(
+    monkeypatch.setattr(  # boundary: the Docker image build
         harness_lifecycle,
         "_docker_build_image",
         lambda spec, *, verbose: _layout_build_probe(probe, spec),
@@ -3260,7 +3272,9 @@ def test_layout_builder_refuses_parent_before_docker_build(
     # Private seam: the adapter's Docker build and parent pinning run only inside a real `docker build`.
     probe = _layout_builder_probe(tmp_path, monkeypatch, None)
     if failure == "missing-child":
-        monkeypatch.setattr(harness_lifecycle, "_docker_build_image", lambda _spec, *, verbose: 0)
+        monkeypatch.setattr(  # boundary: the Docker image build
+            harness_lifecycle, "_docker_build_image", lambda _spec, *, verbose: 0
+        )
         with pytest.raises(lifecycle.ImageLifecycleError, match="produced no image"):
             probe.adapter.prepare(
                 probe.node, candidate_reference="candidate", parent_reference="parent"
