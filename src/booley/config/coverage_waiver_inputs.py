@@ -98,7 +98,8 @@ def approval_record_has_required_strings(record: Mapping[str, object]) -> bool:
     )
 
 
-def _approval_documents(document: Mapping[str, object]) -> list[object] | None:
+def approval_records(document: Mapping[str, object]) -> list[object] | None:
+    """The approvals of a well-shaped approval-record document, or None."""
     if document.get("schema") != "booley.coverage-waivers/v1":
         return None
     if set(document) != APPROVAL_DOCUMENT_FIELDS:
@@ -144,7 +145,7 @@ def _approval_proof_reference(record: object) -> tuple[bool, str | None]:
 
 def proof_references(document: Mapping[str, object]) -> tuple[str, ...]:
     """Extract safe proof file identities from one shaped approval document."""
-    approvals = _approval_documents(document)
+    approvals = approval_records(document)
     if approvals is None:
         return ()
     references: set[str] = set()

@@ -18,11 +18,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from booley.config.feature_flags import readable_features
 from booley.core.booley_dir import main_booley_dir_of
 from booley.flows.metric_declarations import Better, MetricDeclaration, MetricKind
 from booley.flows.target_test_plan import TargetTestPlan
 from booley.flows.target_test_plan_loading import load_checkout_target_test_plan
-from booley.measurement.flow_metrics import flow_settings, metric_declarations
+from booley.measurement.flow_metrics import flow_settings, table_metric_declarations
 from booley.measurement.metrics_file import TABLE_FLOWS, table_header, toml_key
 from booley.measurement.run_store import MeasurementStore
 from booley.targets.catalog import TargetCatalog
@@ -45,6 +46,7 @@ def render_metrics_listing(project_root: Path) -> str:
     """
     catalog = TargetCatalog.build(project_root)
     store = MeasurementStore(main_booley_dir_of(project_root))
+    features = readable_features(project_root)
     blocks: list[str] = []
     for handle in catalog.list():
         flows = _runnable_flows(handle)
@@ -55,7 +57,9 @@ def render_metrics_listing(project_root: Path) -> str:
             blocks.append(selector)
             continue
         tests = _test_keys(project_root, handle) if "sim" in flows else ()
-        blocks.extend(_flow_block(store, handle, selector, flow, tests) for flow in flows)
+        blocks.extend(
+            _flow_block(store, handle, selector, flow, tests, features) for flow in flows
+        )
     return "\n\n".join(blocks) if blocks else NO_TARGET_FLOW
 
 
@@ -134,10 +138,11 @@ def _flow_block(
     selector: str,
     flow: str,
     tests: tuple[_TestKey, ...] | str,
+    features: frozenset[str],
 ) -> str:
     """The header and metric lines of one ``[<target>.<flow>]`` table."""
     lines = [table_header(selector, flow)]
-    declarations = metric_declarations(flow)
+    declarations = table_metric_declarations(flow, features)
     # Only a Flow with per-clock metrics needs the store; reading it parses every stored run.
     clocks = (
         store.clock_names(handle.identity, flow)

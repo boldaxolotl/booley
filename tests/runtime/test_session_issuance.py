@@ -7,10 +7,12 @@ import json
 import os
 import re
 import shutil
+import sys
+import sysconfig
 import threading
 import zoneinfo
-from contextlib import contextmanager, nullcontext
-from dataclasses import replace
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -22,6 +24,7 @@ from tests.devcontainer_spec_support import build_spec
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.session_issuance_support import (
+    SANDBOX_IMAGE_ID,
     damaged,
     fixed,
     install_trusted_validator,
@@ -34,21 +37,26 @@ from tests.time_budget import hang_guard_s
 
 from booley.audit.diagnostic_results import Severity
 from booley.config.host_config import host_config_path
+from booley.config.sandbox import project_image_name
+from booley.core import booley_dir_pin
+from booley.core.file_hash import file_sha256
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET, POLICY_REVISION, wrapper_path
 from booley.harness import booley, eda_grants
-from booley.runtime import devcontainer as dc
-from booley.runtime import host_docker as idk
 from booley.runtime import (
+    auth_token,
+    image_lifecycle,
     inspection,
     issuance_invalidation,
-    session_admission,
+    project_image,
     session_refresh,
     session_runtime,
 )
+from booley.runtime import devcontainer as dc
+from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.platform_paths import docker_mount_path
@@ -62,7 +70,9 @@ _HOST_GIT = shutil.which("git", path=_HOST_PATH)
 @pytest.fixture
 def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
     """A Docker host holding the Sandbox Image the issuance tests pin, and no keeper."""
-    images = {"sha256:image": sandbox_image("sha256:image")}
+    image = sandbox_image("sha256:image")
+    # A built spec names the base image or, for an Agent CLI spec, the Project's tag.
+    images = {dc.SANDBOX_IMAGE: image, project_image_name(tmp_path / "project"): image}
     return install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images=images)
 
 
@@ -74,93 +84,122 @@ def trusted_validator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: F
     return executable
 
 
-def test_pin_image_preserves_reconciled_immutable_id(monkeypatch: pytest.MonkeyPatch) -> None:
+def _new_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    project = tmp_path / "project"
+    (project / ".booley").mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    return project
+
+
+@pytest.fixture
+def issuable_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
+) -> Path:
+    """A Project whose plain spec issues against the Docker fake and an empty host config."""
+    del trusted_validator
+    return _new_project(tmp_path, monkeypatch)
+
+
+_RELAY_ID = "sha256:" + "d" * 64
+
+
+def _enable_vivado(project: Path, provisioning: str) -> None:
+    """Give *project* an active Vivado Flow with the given provisioning."""
+    (project / ".booley" / "booley.toml").write_bytes(
+        f'[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "{provisioning}"\n'.encode()
+    )
+    reset_cache()
+
+
+@pytest.fixture
+def licensed_project(
+    issuable_project: Path, docker: FakeDocker, request: pytest.FixtureRequest
+) -> Path:
+    """An issuable Project granted License Profile ``site``, with the relay image present."""
+    request.addfinalizer(reset_cache)
+    _enable_vivado(issuable_project, "image")
+    docker.images[flexnet_docker.RELAY_IMAGE] = _RELAY_ID
+    profile = eda_grant_support.register_license("site")
+    eda_grant_support.add_grant(issuable_project, "vivado", license_profile=profile.name)
+    return issuable_project
+
+
+def _inputs_builder(project: Path) -> runtime_spec.SpecBuilder:
+    """Return a builder that forwards the inputs' environment, egress and EDA mounts."""
+
+    def build(inputs: runtime_spec.SessionSpecInputs) -> dict:
+        return build_spec(
+            dc.APP_NONE,
+            mcp_start_command=dc.mcp_post_start_command(),
+            fixed_container_env=dict(inputs.fixed_container_environment),
+            egress=inputs.egress,
+            trusted_eda_mounts=inputs.trusted_eda_mounts,
+            protected_devcontainer_source=str(project / ".devcontainer"),
+        )
+
+    return build
+
+
+def _corrupt_authority_store() -> Path:
+    """Write an unreadable EDA authority registry in private directories; return its path."""
+    store = authority.state_dir()
+    store.mkdir(parents=True, mode=0o700)
+    store.parent.chmod(0o700)
+    store.parent.parent.chmod(0o700)
+    registry = authority.state_path()
+    registry.write_bytes(b"not valid authority JSON")
+    registry.chmod(0o600)
+    return registry
+
+
+def test_pin_image_keeps_a_reconciled_id(docker: FakeDocker) -> None:
     image_id = "sha256:" + "a" * 64
+    docker.images = {image_id: image_id}
     spec = {"image": "booley-sandbox"}
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda image: image)
 
     assert runtime_spec.pin_image(spec, expected_image_id=image_id) == image_id
     assert spec["image"] == image_id
 
 
-def test_pin_image_rejects_reconciled_id_that_changed(monkeypatch: pytest.MonkeyPatch) -> None:
-    expected = "sha256:" + "a" * 64
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:other")
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="no longer resolves"):
-        runtime_spec.pin_image({"image": "booley-sandbox"}, expected_image_id=expected)
-
-
-def _stub_preview_dependencies(
-    project: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    requirements: eda_requirements.SessionEdaRequirements | None = None,
-) -> list[runtime_spec.SessionSpecInputs]:
-    captured: list[runtime_spec.SessionSpecInputs] = []
-    previewed = requirements or eda_requirements._requirements(project, None, None)
-    monkeypatch.setattr(runtime_spec, "flow_enabled", lambda *_args: True)
-    monkeypatch.setattr(
-        runtime_spec.eda_requirements,
-        "inspect_build_requirements",
-        lambda *_args, **_kwargs: previewed,
-    )
-    monkeypatch.setattr(runtime_spec, "authorized_project_data_source", lambda _root: project)
-    monkeypatch.setattr(
-        runtime_spec,
-        "pin_image",
-        lambda spec, **_kwargs: spec.update(image="sha256:pinned") or spec["image"],
-    )
-    monkeypatch.setattr(runtime_spec, "_pin_initialize_command", lambda *_args: None)
-    monkeypatch.setattr(runtime_spec, "_pin_project_data_mount", lambda *_args: None)
-    monkeypatch.setattr(runtime_spec, "_pin_devcontainer_mount", lambda *_args: None)
-    monkeypatch.setattr(runtime_spec, "_seal_with_requirements", lambda *_args: "digest")
-    monkeypatch.setattr(
-        runtime_spec,
-        "_issuance",
-        lambda *_args, **_kwargs: SimpleNamespace(project_data_layout="legacy"),
-    )
-    return captured
-
-
-def test_preview_exposes_only_detached_inputs_and_does_not_persist(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("image", "expected_id", "match"),
+    [
+        pytest.param("booley-sandbox", "sha256:moved", "no longer resolves", id="changed-id"),
+        pytest.param("missing:latest", None, "cannot resolve Sandbox Image", id="missing"),
+        pytest.param("busy:latest", None, r"'busy:latest'.*daemon down", id="docker-failure"),
+    ],
+)
+def test_pin_image_refuses_an_unresolvable_image(
+    docker: FakeDocker, image: str, expected_id: str | None, match: str
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    installation = authority.Installation("vivado", "vivado", "/host/tool", "2025.2", "x86_64", 1)
-    profile = authority.LicenseProfile("floating", "flexnet", "192.0.2.1", "0", 2100, 2101)
-    captured = _stub_preview_dependencies(
-        project, monkeypatch, eda_requirements._requirements(project, installation, profile)
-    )
+    docker.images = {"sha256:moved": "sha256:other"}
+    docker.answer("image", "inspect", "busy:latest", code=1, stderr="daemon down")
 
-    def build(inputs: runtime_spec.SessionSpecInputs) -> dict:
-        captured.append(inputs)
-        return {"image": "booley-sandbox"}
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+        runtime_spec.pin_image({"image": image}, expected_image_id=expected_id)
 
-    prepared = runtime_spec.preview(project, build)
 
-    assert prepared.digest == "digest"
-    assert prepared.spec["image"] == "sha256:pinned"
-    assert captured == [prepared.inputs]
-    assert prepared.inputs.project_data_source == project
-    assert prepared.inputs.trusted_eda_mounts == (("/host/tool", CONTAINER_TARGET),)
+def test_licensed_preview_hands_the_builder_its_inputs_and_writes_nothing(
+    licensed_project: Path,
+) -> None:
+    project = licensed_project
+    lock = authority.state_dir() / "authority.lock"
+    lock.unlink(missing_ok=True)
+    before = authority.state_path().read_bytes()
+    build = _inputs_builder(project)
+    seen: list[runtime_spec.SessionSpecInputs] = []
+
+    prepared = runtime_spec.preview(project, lambda inputs: seen.append(inputs) or build(inputs))
+
+    assert seen == [prepared.inputs]
+    assert prepared.spec["image"] == "sha256:image"
     assert dict(prepared.inputs.fixed_container_environment)["XILINXD_LICENSE_FILE"] == (
-        "2100@booley-license-xilinx"
+        "27000@booley-license-xilinx"
     )
-    assert (prepared.inputs.installation_name, prepared.inputs.license_profile_name) == (
-        "vivado",
-        "floating",
-    )
-    assert not (project / ".devcontainer" / "devcontainer.json").exists()
-
-
-def test_prepared_spec_requires_prospective_issuance(tmp_path: Path) -> None:
-    """A prepared spec always carries the issuance that `issue_prepared` re-derives."""
-    inputs = runtime_spec.SessionSpecInputs(tmp_path, (), (), None, None)
-    spec = {"image": "sha256:pinned"}
-
-    with pytest.raises(TypeError, match="prospective_issuance"):
-        runtime_spec.PreparedSessionSpec(spec, "digest", inputs)  # pyright: ignore[reportCallIssue]
+    assert prepared.inputs.license_profile_name == "site"
+    assert not dc.devcontainer_path(project).exists()
+    assert authority.state_path().read_bytes() == before
+    assert not lock.exists()
 
 
 def test_issue_prepared_refuses_prospective_issuance_that_differs_from_current(
@@ -191,294 +230,113 @@ def _set_host_egress(mode: str) -> None:
     path.write_text(f'[sandbox]\negress = "{mode}"\n', encoding="utf-8")
 
 
-def test_preview_inputs_carry_host_egress_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    _set_host_egress("unproxied")
-    _stub_preview_dependencies(project, monkeypatch)
-
-    prepared = runtime_spec.preview(project, lambda _inputs: {"image": "booley-sandbox"})
-
-    assert prepared.inputs.egress == "unproxied"
-
-
-def test_licensed_preview_does_not_create_authority_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = _concurrent_licensed_project(tmp_path, monkeypatch)
-    lock = authority.state_dir() / "authority.lock"
-    lock.unlink()
-    before = authority.state_path().read_bytes()
-
-    prepared = runtime_spec.preview(project, lambda _inputs: {"image": "booley-sandbox"})
-
-    assert prepared.inputs.license_profile_name == "site"
-    assert authority.state_path().read_bytes() == before
-    assert not lock.exists()
-
-
-def test_issue_prepared_revalidates_authority_and_persists_exact_preview(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    inputs = runtime_spec.SessionSpecInputs(project, (), (), None, None)
-    spec = {"image": "sha256:pinned", "runArgs": []}
-    prospective = SimpleNamespace(project_data_layout="legacy")
-    prepared = runtime_spec.PreparedSessionSpec(spec, "digest", inputs, prospective)
-    leased = SimpleNamespace()
-    requirements = SimpleNamespace()
-    issuance = SimpleNamespace()
-    persist = Mock(return_value=issuance)
-    events: list[str] = []
-    monkeypatch.setattr(runtime_spec, "_spec_digest", lambda value: "digest")
-    monkeypatch.setattr(runtime_spec, "flow_enabled", lambda *_args: False)
-    monkeypatch.setattr(
-        runtime_spec.eda_requirements,
-        "lease_requirements",
-        lambda *_args, **_kwargs: nullcontext(leased),
-    )
-    monkeypatch.setattr(
-        runtime_spec,
-        "_session_spec_inputs",
-        lambda *_args: events.append("validate authority") or inputs,
-    )
-    monkeypatch.setattr(
-        runtime_spec,
-        "_issuance",
-        lambda *_args, **_kwargs: events.append("validate policy") or prospective,
-    )
-    monkeypatch.setattr(
-        runtime_spec.eda_requirements,
-        "prepare_runtime_dependencies",
-        lambda *_args, **_kwargs: events.append("prepare dependencies") or requirements,
-    )
-    monkeypatch.setattr(runtime_spec, "_persist_prepared", persist)
-
-    result = runtime_spec.issue_prepared(project, prepared)
-
-    assert result is issuance
-    assert events == ["validate authority", "validate policy", "prepare dependencies"]
-    persist.assert_called_once_with(project, prepared, requirements=requirements)
-
-
 def test_issue_prepared_rejects_authority_drift_before_persisting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    licensed_project: Path, docker: FakeDocker
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    prospective = SimpleNamespace(project_data_layout="legacy")
-    prepared = runtime_spec.PreparedSessionSpec(
-        {"image": "sha256:pinned", "runArgs": []},
-        "digest",
-        runtime_spec.SessionSpecInputs(project, (), (), None, None),
-        prospective,
-    )
-    changed = runtime_spec.SessionSpecInputs(project, (), (), "vivado-new", "license-new")
-    leased = SimpleNamespace()
-    persist = Mock()
-    prepare_dependencies = Mock(side_effect=pytest.fail)
-    monkeypatch.setattr(runtime_spec, "_spec_digest", lambda value: "digest")
-    monkeypatch.setattr(runtime_spec, "flow_enabled", lambda *_args: False)
-    monkeypatch.setattr(
-        runtime_spec.eda_requirements,
-        "lease_requirements",
-        lambda *_args, **_kwargs: nullcontext(leased),
-    )
-    monkeypatch.setattr(runtime_spec, "_session_spec_inputs", lambda *_args: changed)
-    monkeypatch.setattr(runtime_spec, "_issuance", lambda *_args, **_kwargs: prospective)
-    monkeypatch.setattr(
-        runtime_spec.eda_requirements, "prepare_runtime_dependencies", prepare_dependencies
-    )
-    monkeypatch.setattr(runtime_spec, "_persist_prepared", persist)
+    project = licensed_project
+    prepared = runtime_spec.preview(project, _inputs_builder(project))
+    eda_grant_support.revoke_grant(project, "vivado")
+    other = eda_grant_support.register_license("other")
+    eda_grant_support.add_grant(project, "vivado", license_profile=other.name)
+    docker.forget_calls()
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match="authority changed") as caught:
         runtime_spec.issue_prepared(project, prepared)
 
-    assert "installation_name <none> -> vivado-new" in str(caught.value)
-    assert "license_profile_name <none> -> license-new" in str(caught.value)
-
-    prepare_dependencies.assert_not_called()
-    persist.assert_not_called()
-
-
-def _preview_for_rollback(
-    project: Path, monkeypatch: pytest.MonkeyPatch
-) -> runtime_spec.PreparedSessionSpec:
-    """Preview an empty-EDA spec that `issue_prepared` accepts after revalidation."""
-    _stub_preview_dependencies(project, monkeypatch)
-    monkeypatch.setattr(runtime_spec, "_spec_digest", lambda _spec: "digest")
-    return runtime_spec.preview(project, lambda _inputs: {"image": "booley-sandbox"})
+    assert "license_profile_name site -> other" in str(caught.value)
+    assert not any(flexnet_docker.RELAY_IMAGE in call for call in docker.calls)
+    assert not dc.devcontainer_path(project).exists()
+    assert runtime_spec.stamp_is_absent(project)
 
 
-def test_prepared_issue_restores_previous_spec_when_issuance_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
+def _fail_directory_sync(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
+    """Fail ``fsync`` of *directory* alone: the last step of replacing a file in it."""
+    target = directory.stat()
+    sync = os.fsync
+
+    def failing(descriptor: int) -> None:
+        if os.path.samestat(os.fstat(descriptor), target):
+            raise OSError("disk full")
+        sync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", failing)
+
+
+_POSIX_SYNC = pytest.mark.skipif(os.name == "nt", reason="the directory sync is POSIX")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "first-issue",
+        pytest.param("spec-sync", marks=_POSIX_SYNC),
+        pytest.param("stamp-sync", marks=_POSIX_SYNC),
+    ],
+)
+def test_failed_issuance_restores_the_prior_issuance(
+    issuable_project: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    path = project / ".devcontainer" / "devcontainer.json"
-    path.parent.mkdir()
-    path.write_text("previous\n", encoding="utf-8")
-    previous_issuance = runtime_spec.Issuance(
-        version=runtime_spec.STAMP_VERSION,
-        project_root=str(project),
-        spec_sha256="a" * 64,
-        image="sha256:old",
-        image_id="sha256:old",
-        keeper_image=runtime_spec.keeper_image(project),
-        policy_revision=0,
-        installation=None,
-        license_profile=None,
-        wrapper_sha256=None,
-        relay_image_id=None,
-        validator_sha256="b" * 64,
-        file_sha256="c" * 64,
-        project_data_source=str(project),
-    )
+    project = issuable_project
+    path = dc.devcontainer_path(project)
     stamp = runtime_spec.stamp_path(project)
-    runtime_spec._write_stamp(stamp, previous_issuance)
-    docker.images["sha256:old"] = "sha256:old"
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:old")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:old")
+    keeper = runtime_spec.keeper_image(project)
+    reissue = failure != "first-issue"
+    if reissue:
+        _, _, previous = issue_built(project, plain_builder(project))
+        before = path.read_bytes(), stamp.read_bytes()
+        docker.images[dc.SANDBOX_IMAGE] = sandbox_image("sha256:new")
+    prepared = runtime_spec.preview(project, plain_builder(project))
+    if reissue:
+        # Fails after the new file replaced the old one: the spec before the keeper
+        # retag, or the stamp after it.
+        _fail_directory_sync(monkeypatch, (path if failure == "spec-sync" else stamp).parent)
+    else:
+        docker.answer("image", "tag", prepared.spec["image"], code=1, stderr="disk full")
+    docker.forget_calls()
 
-    def write_devcontainer(_project: Path, _spec: dict) -> Path:
-        path.write_text("prospective\n", encoding="utf-8")
-        return path
-
-    def fail_after_stamp_write(*_args) -> None:
-        stamp.write_text("replacement", encoding="utf-8")
-        raise runtime_spec.RuntimeSpecError("failed")
-
-    monkeypatch.setattr(dc, "write_devcontainer", write_devcontainer)
-    monkeypatch.setattr(runtime_spec, "_issue_document_with_requirements", fail_after_stamp_write)
-    prepared = _preview_for_rollback(project, monkeypatch)
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="failed"):
+    with pytest.raises((OSError, runtime_spec.RuntimeSpecError), match="disk full"):
         runtime_spec.issue_prepared(project, prepared)
 
-    assert path.read_text(encoding="utf-8") == "previous\n"
-    assert runtime_spec._load_stamp(stamp) == previous_issuance
-    assert docker.images[previous_issuance.keeper_image] == "sha256:old"
-    assert ["image", "tag", "sha256:old", previous_issuance.keeper_image] in docker.calls
-
-
-def test_prepared_issue_restores_spec_when_writer_partially_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    path = project / ".devcontainer" / "devcontainer.json"
-    path.parent.mkdir()
-    path.write_text("previous\n", encoding="utf-8")
-    prepared = _preview_for_rollback(project, monkeypatch)
-
-    def partial_write(_project: Path, _spec: dict) -> Path:
-        path.write_text("partial", encoding="utf-8")
-        raise OSError("disk full")
-
-    monkeypatch.setattr(dc, "write_devcontainer", partial_write)
-
-    with pytest.raises(OSError, match="disk full"):
-        runtime_spec.issue_prepared(project, prepared)
-
-    assert path.read_text(encoding="utf-8") == "previous\n"
-
-
-def test_failed_first_issue_removes_new_keeper_tag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    prepared = _preview_for_rollback(project, monkeypatch)
-    monkeypatch.setattr(
-        dc, "write_devcontainer", lambda *_args: (_ for _ in ()).throw(OSError("disk full"))
-    )
-
-    with pytest.raises(OSError, match="disk full"):
-        runtime_spec.issue_prepared(project, prepared)
-
-    assert docker.removals() == [["image", "rm", "--no-prune", runtime_spec.keeper_image(project)]]
+    if reissue:
+        assert (path.read_bytes(), stamp.read_bytes()) == before
+        retagged = ["image", "tag", "sha256:new", keeper] in docker.calls
+        assert retagged == (failure == "stamp-sync")
+        assert docker.images[keeper]["Id"] == previous.image_id
+    else:
+        assert not path.exists()
+        assert runtime_spec.stamp_is_absent(project)
+        assert docker.removals() == [["image", "rm", "--no-prune", keeper]]
 
 
 def test_issue_fails_before_writing_when_keeper_state_cannot_be_inspected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
+    issuable_project: Path, docker: FakeDocker
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    prepared = _preview_for_rollback(project, monkeypatch)
-    writer = Mock()
-    monkeypatch.setattr(dc, "write_devcontainer", writer)
-    docker.answer("image", "inspect", code=1, stderr="Cannot connect to the Docker daemon")
+    project = issuable_project
+    prepared = runtime_spec.preview(project, plain_builder(project))
+    keeper = runtime_spec.keeper_image(project)
+    docker.answer("image", "inspect", keeper, code=1, stderr="Cannot connect to the Docker daemon")
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot snapshot"):
         runtime_spec.issue_prepared(project, prepared)
 
-    writer.assert_not_called()
-
-
-def _concurrent_licensed_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    reset_cache()
-    project = tmp_path / "project"
-    booley_dir = project / ".booley"
-    booley_dir.mkdir(parents=True)
-    (booley_dir / "booley.toml").write_text(
-        '[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "image"\n', encoding="utf-8"
-    )
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    profile = eda_grant_support.register_license("site")
-    eda_grant_support.add_grant(project, "vivado", license_profile=profile.name)
-    monkeypatch.setattr(eda_requirements, "ensure_relay_image", lambda **_kwargs: False)
-    monkeypatch.setattr(eda_requirements, "_relay_image_id", lambda _runner: "sha256:" + "d" * 64)
-    monkeypatch.setattr(runtime_spec, "pin_image", lambda *_args, **_kwargs: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_pin_initialize_command", lambda *_args: None)
-    monkeypatch.setattr(runtime_spec, "_pin_project_data_mount", lambda *_args: None)
-    monkeypatch.setattr(runtime_spec, "_pin_devcontainer_mount", lambda *_args: None)
-    monkeypatch.setattr(runtime_spec, "_seal_with_requirements", lambda *_args: "digest")
-    monkeypatch.setattr(runtime_spec, "_spec_digest", lambda _spec: "digest")
-    monkeypatch.setattr(
-        runtime_spec,
-        "_issuance",
-        lambda *_args, **_kwargs: SimpleNamespace(project_data_layout="legacy"),
-    )
-    monkeypatch.setattr(
-        flexnet_docker, "cleanup_project_resources_for_identity", lambda _root, **_kwargs: ()
-    )
-    return project
+    assert not dc.devcontainer_path(project).exists()
 
 
 def test_builder_issuance_serializes_with_concurrent_grant_revoke(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    licensed_project: Path, docker: FakeDocker
 ) -> None:
-    project = _concurrent_licensed_project(tmp_path, monkeypatch)
-
-    persistence_entered = threading.Event()
-    allow_persistence = threading.Event()
-    issue_done = threading.Event()
+    project = licensed_project
+    prepared = runtime_spec.preview(project, _inputs_builder(project))
+    docker.pause_after("image", "tag")  # the keeper retag, inside the authority lease
     revoke_done = threading.Event()
+    stamps: list[runtime_spec.Issuance] = []
     errors: list[BaseException] = []
-
-    def persist(*_args, **_kwargs):
-        persistence_entered.set()
-        if not allow_persistence.wait(2 * hang_guard_s()):
-            raise runtime_spec.RuntimeSpecError("test persistence gate timed out")
-        return object()
-
-    monkeypatch.setattr(runtime_spec, "_persist_prepared", persist)
 
     def run_issue() -> None:
         try:
-            prepared = runtime_spec.preview(project, lambda _inputs: {"image": "booley-sandbox"})
-            runtime_spec.issue_prepared(project, prepared)
+            stamps.append(runtime_spec.issue_prepared(project, prepared))
         except RuntimeError as exc:  # pragma: no cover - asserted below
             errors.append(exc)
-        finally:
-            issue_done.set()
 
     def run_revoke() -> None:
         try:
@@ -489,46 +347,30 @@ def test_builder_issuance_serializes_with_concurrent_grant_revoke(
             revoke_done.set()
 
     issuer = threading.Thread(target=run_issue)
-    issuer.start()
-    assert persistence_entered.wait(hang_guard_s())
     revoker = threading.Thread(target=run_revoke)
-    revoker.start()
-    assert not revoke_done.wait(0.2)
-    allow_persistence.set()
-    issuer.join(hang_guard_s())
-    revoker.join(hang_guard_s())
+    issuer.start()
+    try:
+        docker.wait_until_paused()
+        revoker.start()
+        assert not revoke_done.wait(0.2)
+    finally:
+        docker.resume()
+        for thread in (issuer, revoker):
+            if thread.ident is not None:
+                thread.join(hang_guard_s())
 
-    assert issue_done.is_set() and revoke_done.is_set()
+    assert not issuer.is_alive() and revoke_done.is_set()
     assert errors == []
-    reset_cache()
-
-
-def test_resolve_image_id_rejects_missing_runtime_image(docker: FakeDocker) -> None:
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot resolve Sandbox Image"):
-        runtime_spec._resolve_image_id("missing:latest")
-
-
-def test_resolve_image_id_reports_docker_failure_naming_the_image(docker: FakeDocker) -> None:
-    docker.answer("image", "inspect", "busy:latest", code=1, stderr="daemon down")
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"'busy:latest'.*daemon down"):
-        runtime_spec._resolve_image_id("busy:latest")
+    assert [stamp.relay_image_id for stamp in stamps] == [_RELAY_ID]
+    assert not runtime_spec.stamp_path(project).exists()
 
 
 @pytest.fixture
-def issued_preview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path):
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
+def issued_preview(tmp_path: Path, issuable_project: Path):
+    project = issuable_project
     host_skill = tmp_path / "host-skills" / "example-skill"
     host_skill.mkdir(parents=True)
     (host_skill / "SKILL.md").write_text("# Example skill\n", encoding="utf-8")
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(
-        runtime_spec, "_keeper_image_id", lambda _image: "sha256:image", raising=False
-    )
 
     def build(_inputs: runtime_spec.SessionSpecInputs) -> dict:
         return build_spec(
@@ -564,60 +406,11 @@ def test_issuance_refuses_a_symlinked_devcontainer_spec(issued_preview, tmp_path
 
 
 def test_issued_spec_seals_pinned_image_identity(issued) -> None:
-    _project, spec, _path, stamp = issued
-    assert spec["containerEnv"].get("BOOLEY_SANDBOX_IMAGE_ID") == stamp.image_id
-    assert runtime_spec._spec_digest(spec) == stamp.spec_sha256
-    spec["containerEnv"]["BOOLEY_SANDBOX_IMAGE_ID"] = "sha256:" + "f" * 64
-    assert runtime_spec._spec_digest(spec) != stamp.spec_sha256
-
-
-def test_every_project_requires_exact_host_stamp(issued) -> None:
     project, spec, path, stamp = issued
-    assert runtime_spec.validate(project, spec, path) == stamp
-    runtime_spec.stamp_path(project).unlink()
-    with pytest.raises(runtime_spec.RuntimeSpecError) as raised:
+    assert spec["containerEnv"].get("BOOLEY_SANDBOX_IMAGE_ID") == stamp.image_id
+    spec["containerEnv"]["BOOLEY_SANDBOX_IMAGE_ID"] = "sha256:" + "f" * 64
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="differs from its host-issued"):
         runtime_spec.validate(project, spec, path)
-    assert str(raised.value) == _WITHDRAWN_ISSUANCE
-    assert isinstance(raised.value.__cause__, FileNotFoundError)
-
-
-def _egress_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    project = tmp_path / "project"
-    (project / ".booley").mkdir(parents=True)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    return project
-
-
-def _license_profile_stubs(monkeypatch: pytest.MonkeyPatch, profile: SimpleNamespace) -> None:
-    """Make an active image-provisioned Vivado Flow resolve *profile* at preview and issue time.
-
-    Stubs the Flow and EDA config instead of writing ``booley.toml``, because host
-    provisioning configuration is rejected on Windows.
-    """
-
-    @contextmanager
-    def leased(_project: Path, _host_provisioning: bool):
-        yield None, profile
-
-    monkeypatch.setattr(runtime_spec, "flow_enabled", lambda *_args: True)
-    monkeypatch.setattr(
-        eda_requirements,
-        "load_eda_config",
-        lambda _project: {"vivado": SimpleNamespace(provisioning="image")},
-    )
-    monkeypatch.setattr(authority, "resolve_for_inspection", lambda *_args: (None, profile))
-    monkeypatch.setattr(authority, "resolve_for_issuance", leased)
-
-
-def _issue_in_mode(
-    project: Path, egress: str, monkeypatch: pytest.MonkeyPatch
-) -> tuple[dict, Path]:
-    """Preview and issue an unlicensed spec in one egress mode."""
-
-    prepared, path, _stamp = issue_built(project, plain_builder(project, egress=egress))
-    return prepared.spec, path
 
 
 @pytest.mark.parametrize(
@@ -628,43 +421,39 @@ def _issue_in_mode(
     ],
 )
 def test_validate_rejects_spec_in_other_egress_mode(
-    tmp_path, monkeypatch, trusted_validator, spec_mode, host_mode
+    issuable_project: Path, spec_mode: str, host_mode: str
 ) -> None:
-    del trusted_validator
-    project = _egress_project(tmp_path, monkeypatch)
+    project = issuable_project
     _set_host_egress(spec_mode)
-    spec, path = _issue_in_mode(project, spec_mode, monkeypatch)
+    prepared, path, _stamp = issue_built(project, plain_builder(project, egress=spec_mode))
     _set_host_egress(host_mode)
     with pytest.raises(runtime_spec.EgressDriftError, match=f"egress = '{host_mode}'"):
-        runtime_spec.validate(project, spec, path)
+        runtime_spec.validate(project, prepared.spec, path)
 
 
-@pytest.mark.skipif(
-    "Asia/Tbilisi" not in zoneinfo.available_timezones(),
-    reason="needs the IANA zone database (Windows has none without tzdata)",
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"egress": "unproxied"}, id="unproxied"),
+        pytest.param(
+            {"local_timezone": "Asia/Tbilisi"},
+            id="iana-timezone",
+            marks=pytest.mark.skipif(
+                "Asia/Tbilisi" not in zoneinfo.available_timezones(),
+                reason="needs the IANA zone database (Windows has none without tzdata)",
+            ),
+        ),
+    ],
 )
-def test_iana_local_timezone_spec_issues_and_validates(
-    tmp_path, monkeypatch, trusted_validator
-) -> None:
-    del trusted_validator
-    project = _egress_project(tmp_path, monkeypatch)
-    prepared, path, _stamp = issue_built(
-        project, plain_builder(project, local_timezone="Asia/Tbilisi")
-    )
-    assert prepared.spec["containerEnv"]["TZ"] == "Asia/Tbilisi"
-    runtime_spec.validate(project, prepared.spec, path)
+def test_spec_issues_and_validates(issuable_project: Path, options: dict[str, str]) -> None:
+    project = issuable_project
+    if "egress" in options:
+        _set_host_egress(options["egress"])
+    prepared, path, stamp = issue_built(project, plain_builder(project, **options))
 
-
-def test_unproxied_policy_issues_and_validates_unproxied_spec(
-    tmp_path, monkeypatch, trusted_validator
-) -> None:
-    del trusted_validator
-    project = _egress_project(tmp_path, monkeypatch)
-    _set_host_egress("unproxied")
-    spec, path = _issue_in_mode(project, "unproxied", monkeypatch)
-    assert runtime_spec.validate(project, spec, path).spec_sha256 == runtime_spec._spec_digest(
-        spec
-    )
+    if "local_timezone" in options:
+        assert prepared.spec["containerEnv"]["TZ"] == options["local_timezone"]
+    assert runtime_spec.validate(project, prepared.spec, path) == stamp
 
 
 def test_policy_switch_is_cured_by_reissuing_in_host_mode(issued) -> None:
@@ -673,16 +462,7 @@ def test_policy_switch_is_cured_by_reissuing_in_host_mode(issued) -> None:
     with pytest.raises(runtime_spec.EgressDriftError):
         runtime_spec.validate(project, spec, path)
 
-    def build(inputs: runtime_spec.SessionSpecInputs) -> dict:
-        return build_spec(
-            dc.APP_NONE,
-            mcp_start_command=dc.mcp_post_start_command(),
-            protected_devcontainer_source=str(project / ".devcontainer"),
-            fixed_container_env=dict(inputs.fixed_container_environment),
-            egress=inputs.egress,
-        )
-
-    prepared = runtime_spec.preview(project, build)
+    prepared = runtime_spec.preview(project, _inputs_builder(project))
     with pytest.raises(runtime_spec.RuntimeSpecError, match="differs from the prepared"):
         runtime_spec.inspect_prepared(project, prepared)
     runtime_spec.issue_prepared(project, prepared)
@@ -750,12 +530,6 @@ def test_corrupt_issuance_is_not_withdrawn(issued, monkeypatch, damage) -> None:
     assert isinstance(raised.value.__cause__, causes[damage])
 
 
-def _pre_030_stamp_path(project: Path) -> Path:
-    """Where releases before 0.3.0 kept the host-issued stamp."""
-    identity = hashlib.sha256(str(project.resolve()).encode()).hexdigest()
-    return config_dir() / "eda" / "session-specs" / f"{identity}.json"
-
-
 def _rewrite_stamp(project: Path, mutate) -> None:
     """Rewrite the persisted stamp document in place, keeping its private mode."""
     path = runtime_spec.stamp_path(project)
@@ -765,27 +539,10 @@ def _rewrite_stamp(project: Path, mutate) -> None:
     path.chmod(0o600)
 
 
-def test_pre_bump_stamp_version_is_rejected(issued) -> None:
-    project, spec, path, _stamp = issued
-    _rewrite_stamp(project, lambda document: document.__setitem__("version", 4))
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"corrupt.*unsupported version"):
-        runtime_spec.validate(project, spec, path)
-
-
-def test_stamp_at_legacy_location_is_not_read(issued) -> None:
-    project, spec, path, _stamp = issued
-    current = runtime_spec.stamp_path(project)
-    legacy = _pre_030_stamp_path(project)
-    legacy.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    current.replace(legacy)
-    with pytest.raises(runtime_spec.RuntimeSpecError) as raised:
-        runtime_spec.validate(project, spec, path)
-    assert str(raised.value) == _WITHDRAWN_ISSUANCE
-    assert legacy.is_file()
-
-
 def _move_stamp_to_legacy_location(project: Path) -> None:
-    legacy = _pre_030_stamp_path(project)
+    """Move the stamp to where releases before 0.3.0 kept it."""
+    identity = hashlib.sha256(str(project.resolve()).encode()).hexdigest()
+    legacy = config_dir() / "eda" / "session-specs" / f"{identity}.json"
     legacy.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     runtime_spec.stamp_path(project).replace(legacy)
 
@@ -796,6 +553,7 @@ def _issue_with_retired_mcp_variable(project: Path) -> None:
     spec = json.loads(path.read_text(encoding="utf-8"))
     spec["remoteEnv"].pop("BOOLEY_MCP_DEVELOPER_AGENT", None)
     spec["remoteEnv"]["BOOLEY_MCP_MODE"] = "interactive"
+    # private: no public entry point seals a spec that current Booley refuses.
     digest = runtime_spec._spec_digest(spec)
     run_args = spec["runArgs"]
     old = next(arg for arg in run_args if arg.startswith("booley.spec-digest="))
@@ -804,7 +562,7 @@ def _issue_with_retired_mcp_variable(project: Path) -> None:
 
     def restamp(document: dict) -> None:
         document["spec_sha256"] = digest
-        document["file_sha256"] = runtime_spec._file_sha256(written)
+        document["file_sha256"] = file_sha256(written)
 
     _rewrite_stamp(project, restamp)
 
@@ -889,7 +647,6 @@ _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
 _INIT_REMEDY = "on the host run `booley init`, then use Dev Containers: Rebuild Container"
 
 
-@pytest.mark.parametrize("entry", ["up", "prepare"])
 @pytest.mark.parametrize(
     ("damage", "tail"),
     [
@@ -919,7 +676,7 @@ _INIT_REMEDY = "on the host run `booley init`, then use Dev Containers: Rebuild 
     ],
 )
 def test_spec_refusal_names_the_repair_for_its_cause(
-    issued, monkeypatch, request, entry, damage, tail
+    issued, monkeypatch, request, damage, tail
 ) -> None:
     """A Project config error says to fix the file; drift keeps its refresh remedy."""
     project, _spec, path, _stamp = issued
@@ -928,7 +685,7 @@ def test_spec_refusal_names_the_repair_for_its_cause(
     request.addfinalizer(reset_cache)
     toml = project / ".booley" / "booley.toml"
     with pytest.raises(session_runtime.SessionError) as raised:
-        getattr(session_runtime, entry)(project)
+        session_runtime.up(project)
     message = str(raised.value)
     if tail is not None:
         assert message.endswith("; " + tail.format(toml=toml.resolve(), config=host_config_path()))
@@ -937,8 +694,6 @@ def test_spec_refusal_names_the_repair_for_its_cause(
         assert "session down" not in message
         if damage is _write_host_egress:
             assert "sandbox.egress" in message
-    elif entry == "prepare":
-        assert message.endswith("; " + _INIT_REMEDY)
     else:
         assert message.endswith(
             f"in VS Code, {_INIT_REMEDY}; headless, run `booley session refresh` on the host"
@@ -951,6 +706,8 @@ def test_credential_policy_refusal_keeps_the_parser_line_of_the_stamped_director
     stamped.mkdir()
     (stamped / "booley.toml").write_bytes(b"[agent]\n[agent]\n")
     with pytest.raises(runtime_spec.ProjectConfigError) as raised:
+        # private: through `validate`, the EDA and Flow readers parse the same booley.toml
+        # first and raise, so only a direct call reaches the credential reader's refusal.
         runtime_spec._validate_credential_policy({}, tmp_path, stamped, "claude", {})
     assert raised.value.path == stamped / "booley.toml"
     assert raised.value.line == 2
@@ -1017,6 +774,8 @@ def test_real_revoke_reports_withdrawal_at_enter_and_cli(
         assert "corrupt" not in str(raised.value)
     else:
         args = SimpleNamespace(session_command="enter", exec_cmd=["--", "true"])
+        # private: `booley.main` re-resolves the Project and gates the host install from
+        # the runner's location, and `isolate_session_cli` moves XDG_CONFIG_HOME, the stamp's home.
         assert booley._cmd_session(args, project) == 2
         error = capsys.readouterr().err
         assert _WITHDRAWN_ISSUANCE in error
@@ -1024,47 +783,23 @@ def test_real_revoke_reports_withdrawal_at_enter_and_cli(
     assert docker.calls == []
 
 
-def test_inspect_prepared_accepts_exact_current_issuance(issued) -> None:
-    project, spec, _path, stamp = issued
-    prepared = runtime_spec.PreparedSessionSpec(
-        spec=spec,
-        digest=stamp.spec_sha256,
-        inputs=runtime_spec.SessionSpecInputs(project / ".booley", (), (), None, None),
-        prospective_issuance=stamp,
-    )
+@pytest.mark.parametrize("case", ["accept", "other-spec", "missing"])
+def test_inspect_prepared(issued_preview, case: str) -> None:
+    project, prepared, path, stamp = issued_preview
+    if case == "accept":
+        assert runtime_spec.inspect_prepared(project, prepared) == stamp
+        return
+    match = "missing"
+    if case == "other-spec":
+        prepared = damaged(prepared, lambda spec: spec.update(name="changed desired spec"))
+        match = "prepared specification"
+    else:
+        path.unlink()
 
-    assert runtime_spec.inspect_prepared(project, prepared) == stamp
-
-
-def test_inspect_prepared_rejects_different_desired_spec(issued) -> None:
-    project, spec, _path, stamp = issued
-    desired = json.loads(json.dumps(spec))
-    desired["name"] = "changed desired spec"
-    prepared = runtime_spec.PreparedSessionSpec(
-        spec=desired,
-        digest=runtime_spec._spec_digest(desired),
-        inputs=runtime_spec.SessionSpecInputs(project / ".booley", (), (), None, None),
-        prospective_issuance=stamp,
-    )
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="prepared specification"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
         runtime_spec.inspect_prepared(project, prepared)
 
-
-def test_inspect_prepared_rejects_missing_document_without_creating_it(issued) -> None:
-    project, spec, path, stamp = issued
-    path.unlink()
-    prepared = runtime_spec.PreparedSessionSpec(
-        spec=spec,
-        digest=stamp.spec_sha256,
-        inputs=runtime_spec.SessionSpecInputs(project / ".booley", (), (), None, None),
-        prospective_issuance=stamp,
-    )
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="missing"):
-        runtime_spec.inspect_prepared(project, prepared)
-
-    assert not path.exists()
+    assert path.exists() is (case == "other-spec")
 
 
 @pytest.mark.parametrize(
@@ -1075,24 +810,14 @@ def test_inspect_prepared_rejects_missing_document_without_creating_it(issued) -
     ],
 )
 def test_issued_spec_accepts_only_the_harness_registrar(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    trusted_validator: Path,
-    registrar: str,
-    accepted: bool,
+    issuable_project: Path, registrar: str, accepted: bool
 ) -> None:
     """Issue-time preview and `validate()` of an on-disk spec share one lifecycle check.
 
     Both run `_validate_generated_spec` -> `_validate_lifecycle`, so the refusal at
     issuance is the one a stale issued spec naming the retired Runtime module meets.
     """
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
+    project = issuable_project
 
     def issue():
         return issue_built(
@@ -1127,95 +852,50 @@ def test_recovery_snapshot_uses_sealed_issuance_without_current_authority(
     assert runtime_spec.load_issued_snapshot(project) == stamp
 
 
-def test_recovery_snapshot_rejects_different_project_identity(issued, monkeypatch) -> None:
-    project, _spec, _path, stamp = issued
-    monkeypatch.setattr(
-        runtime_spec,
-        "_load_stamp",
-        lambda _path: replace(stamp, project_root=str(project.parent / "other")),
-    )
+@pytest.mark.parametrize(
+    ("field", "match"),
+    [("project_root", "different Project"), ("keeper_image", "keeper differs from this Project")],
+    ids=["project_root", "keeper_image"],
+)
+def test_recovery_snapshot_rejects_a_foreign_stamp(issued, field: str, match: str) -> None:
+    project, _spec, _path, _stamp = issued
+    foreign = {
+        # Absolute on every host: a stamp with a relative root is rejected as corrupt.
+        "project_root": str(project.parent / "other"),
+        "keeper_image": "booley-issued-" + "0" * 64 + ":session",
+    }[field]
+    _rewrite_stamp(project, lambda document: document.__setitem__(field, foreign))
 
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="different Project"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
         runtime_spec.load_issued_snapshot(project)
 
 
-def test_recovery_snapshot_rejects_different_keeper(issued, monkeypatch) -> None:
-    project, _spec, _path, stamp = issued
-    monkeypatch.setattr(
-        runtime_spec, "_load_stamp", lambda _path: replace(stamp, keeper_image="foreign:session")
-    )
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="keeper differs from this Project"):
-        runtime_spec.load_issued_snapshot(project)
-
-
+@pytest.mark.usefixtures("fake_sandbox_attachment")
 def test_no_eda_issuance_and_validation_never_open_authority_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
+    issuable_project: Path, docker: FakeDocker, request: pytest.FixtureRequest
 ) -> None:
-    del trusted_validator
     reset_cache()
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-
-    authority.state_dir().mkdir(parents=True, mode=0o700)
-    authority.state_dir().parent.chmod(0o700)
-    authority.state_dir().parent.parent.chmod(0o700)
-    authority.state_path().write_text("not valid authority JSON", encoding="utf-8")
-    authority.state_path().chmod(0o400)
-    for resolver in ("resolve_for_inspection", "resolve_for_issuance"):
-        monkeypatch.setattr(
-            authority,
-            resolver,
-            lambda *_args, **_kwargs: pytest.fail("no-EDA runtime opened the authority store"),
-        )
+    request.addfinalizer(reset_cache)
+    project = issuable_project
+    registry = _corrupt_authority_store()  # opening the store raises
+    registry.chmod(0o400)
 
     prepared, path, stamp = issue_built(project, plain_builder(project))
 
     assert runtime_spec.validate(project, prepared.spec, path) == stamp
-    assert authority.state_path().read_text(encoding="utf-8") == "not valid authority JSON"
-    assert not (authority.state_dir() / "authority.lock").exists()
-
+    docker.networks[dc.EGRESS_NETWORK] = {}
     authority.state_dir().chmod(0o500)
     try:
-        monkeypatch.setattr(session_runtime, "_warn_on_image_drift", lambda *_args: None)
-        monkeypatch.setattr(session_runtime, "_warn_on_stale_booley_bake", lambda *_args: None)
-        monkeypatch.setattr(
-            session_runtime, "_warn_on_stale_session_containers", lambda *_args: None
-        )
-        monkeypatch.setattr(session_runtime, "_preflight", lambda *_args, **_kwargs: None)
-        monkeypatch.setattr(session_admission, "admit_start", lambda *_args, **_kwargs: None)
-        monkeypatch.setattr(
-            session_admission, "running_project_sandboxes", lambda *_args, **_kwargs: ()
-        )
-        monkeypatch.setattr(session_runtime.idk, "container_exists", lambda _name: False)
-        monkeypatch.setattr(session_runtime, "_strict_all_sandbox_states", lambda _project_id: [])
-        monkeypatch.setattr(session_runtime, "_create_session_container", lambda *_args: None)
-        monkeypatch.setattr(session_runtime, "_run_hook", lambda *_args: None)
-
         assert session_runtime.up(project).startswith("booley-session-")
     finally:
         authority.state_dir().chmod(0o700)
+    assert registry.read_bytes() == b"not valid authority JSON"
+    assert not (authority.state_dir() / "authority.lock").exists()
 
 
-def test_runtime_spec_rejects_non_mapping_container_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
-) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    prepared = runtime_spec.preview(
-        project,
-        lambda _inputs: build_spec(
-            dc.APP_NONE, protected_devcontainer_source=str(project / ".devcontainer")
-        ),
-    )
+def test_runtime_spec_rejects_non_mapping_container_environment(issuable_project: Path) -> None:
+    project = issuable_project
+    prepared = runtime_spec.preview(project, plain_builder(project))
     stale = damaged(prepared, lambda spec: spec.update(containerEnv=[]))
 
     with pytest.raises(
@@ -1224,99 +904,50 @@ def test_runtime_spec_rejects_non_mapping_container_environment(
         runtime_spec.issue_prepared(project, stale)
 
 
-def test_host_eda_issuance_still_requires_authority(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
+@pytest.mark.parametrize(
+    "provisioning",
+    [
+        pytest.param(
+            "host",
+            id="host",
+            marks=pytest.mark.skipif(
+                sys.platform != "linux", reason="host provisioning is configurable on Linux only"
+            ),
+        ),
+        pytest.param("image", id="image"),
+    ],
+)
+def test_active_vivado_flow_consults_authority(
+    issuable_project: Path, request: pytest.FixtureRequest, provisioning: str
 ) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    booley_dir = project / ".booley"
-    booley_dir.mkdir(parents=True)
-    (booley_dir / "booley.toml").write_text(
-        '[eda.vivado]\nprovisioning = "host"\n', encoding="utf-8"
-    )
-    monkeypatch.setattr(
-        eda_requirements,
-        "load_eda_config",
-        lambda _project: {"vivado": SimpleNamespace(provisioning="host")},
-    )
-    monkeypatch.setattr(runtime_spec, "flow_enabled", lambda *_args: True)
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-
+    """A spec without the licence marker cannot skip the authority an active Flow needs."""
+    request.addfinalizer(reset_cache)
+    project = issuable_project
+    _enable_vivado(project, "image")
     build = plain_builder(project)
-
-    def inspected(_project: Path, host_provisioning: bool):
-        assert host_provisioning is True
-        return None, None
-
-    @contextmanager
-    def required(_project: Path, host_provisioning: bool):
-        assert host_provisioning is True
-        raise authority.AuthorityError("host EDA authority was checked")
-        yield None, None
-
-    monkeypatch.setattr(authority, "resolve_for_inspection", inspected)
     prepared = runtime_spec.preview(project, build)
-    monkeypatch.setattr(authority, "resolve_for_issuance", required)
-    monkeypatch.setattr(
-        authority,
-        "resolve_for_inspection",
-        lambda *_args: (_ for _ in ()).throw(authority.AuthorityError("host EDA preview checked")),
-    )
+    _enable_vivado(project, provisioning)
+    if provisioning == "host":
+        refusal = "has no exact vivado grant"  # an image-provisioned Flow needs none
+    else:
+        _corrupt_authority_store()
+        refusal = "EDA authority"
 
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="host EDA preview checked"):
-        runtime_spec.preview(project, build)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="host EDA authority was checked"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=refusal):
         runtime_spec.issue_prepared(project, prepared)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=refusal):
+        runtime_spec.preview(project, build)
+    assert not dc.devcontainer_path(project).exists()
 
 
-def test_requested_license_requires_issued_profile_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    profile = SimpleNamespace(name="site")
-    monkeypatch.setattr(eda_requirements, "_optional_license", lambda _project: profile)
+def test_requested_license_requires_issued_profile_identity(issuable_project: Path) -> None:
+    project = issuable_project
+    profile = eda_grant_support.register_license("site")
+    eda_grant_support.add_grant(project, "vivado", license_profile=profile.name)
 
-    assert runtime_spec.requested_license(tmp_path, expected_name="site") is profile
+    assert runtime_spec.requested_license(project, expected_name="site") == profile
     with pytest.raises(runtime_spec.RuntimeSpecError, match="differs from the issued Sandbox"):
-        runtime_spec.requested_license(tmp_path, expected_name="other")
-
-
-def test_active_image_vivado_cannot_omit_license_marker_to_bypass_authority(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
-) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setattr(runtime_spec, "flow_enabled", lambda *_args: True)
-    monkeypatch.setattr(
-        eda_requirements,
-        "load_eda_config",
-        lambda _project: {"vivado": SimpleNamespace(provisioning="image")},
-    )
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-
-    @contextmanager
-    def required(*_args):
-        raise authority.AuthorityError("active Vivado authority was checked")
-        yield None, None
-
-    build = plain_builder(project)
-
-    monkeypatch.setattr(authority, "resolve_for_inspection", lambda *_args: (None, None))
-    prepared = runtime_spec.preview(project, build)
-    monkeypatch.setattr(authority, "resolve_for_issuance", required)
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="active Vivado authority was checked"):
-        runtime_spec.issue_prepared(project, prepared)
-    monkeypatch.setattr(
-        authority,
-        "resolve_for_inspection",
-        lambda *_args: (_ for _ in ()).throw(authority.AuthorityError("active Vivado inspected")),
-    )
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="active Vivado inspected"):
-        runtime_spec.preview(project, build)
+        runtime_spec.requested_license(project, expected_name="other")
 
 
 def _run_operation(
@@ -1347,20 +978,25 @@ def test_issuance_paths_reject_any_missing_generated_bind_source(
     assert "missing" in message
 
 
-def test_generated_bind_without_source_is_rejected() -> None:
-    with pytest.raises(
-        runtime_spec.RuntimeSpecError,
-        match=r"generated bind source for /missing-source is missing",
-    ):
-        runtime_spec._validate_bind_sources(["target=/missing-source,type=bind,readonly"])
+@pytest.mark.parametrize("missing", ["source", "target"])
+def test_issue_rejects_a_bind_without_source_or_target(
+    issued_preview, tmp_path: Path, missing: str
+) -> None:
+    project, prepared, _path, _stamp = issued_preview
+    mount, refusal = {
+        "source": (
+            "target=/missing-source,type=bind,readonly",
+            "generated bind source for /missing-source is missing",
+        ),
+        "target": (
+            f"source={tmp_path},type=bind,readonly",
+            f"generated bind target for {tmp_path} is missing",
+        ),
+    }[missing]
+    stale = damaged(prepared, lambda spec: spec["mounts"].insert(0, mount))
 
-
-def test_generated_bind_without_target_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(
-        runtime_spec.RuntimeSpecError,
-        match=re.escape(f"generated bind target for {tmp_path} is missing"),
-    ):
-        runtime_spec._validate_bind_sources([f"source={tmp_path},type=bind,readonly"])
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=re.escape(refusal)):
+        runtime_spec.issue_prepared(project, stale)
 
 
 @pytest.mark.parametrize("operation", ["issue", "validate"])
@@ -1380,28 +1016,29 @@ def test_missing_project_data_bind_names_source_and_target(issued_preview, opera
 
 @pytest.mark.parametrize("operation", ["issue", "validate"])
 def test_missing_vivado_bind_names_source_and_target(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path, operation: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    issuable_project: Path,
+    docker: FakeDocker,
+    operation: str,
 ) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
+    project = issuable_project
+    docker.images = dict.fromkeys(docker.images, sandbox_image("sha256:image", vivado=True))
     vivado_root = tmp_path / "Vivado-2025.2"
     vivado_root.mkdir()
     vivado_source = docker_mount_path(vivado_root)
     installation = authority.Installation(
         "site-vivado", "vivado", vivado_source, "2025.2", "linux-x86_64", POLICY_REVISION
     )
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    # Host provisioning is rejected on Windows and a registered installation needs a real
+    # Vivado tree, so no public entry point reaches this on every host: the Flow, its EDA
+    # config and (below) the authority lease are replaced.
     monkeypatch.setattr(runtime_spec, "flow_enabled", lambda *_args: True)
     monkeypatch.setattr(
         eda_requirements,
         "load_eda_config",
         lambda _project: {"vivado": SimpleNamespace(provisioning="host")},
     )
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_validate_image_contract", lambda _image: None)
 
     @contextmanager
     def resolved(*_args):
@@ -1409,15 +1046,7 @@ def test_missing_vivado_bind_names_source_and_target(
 
     monkeypatch.setattr(authority, "resolve_for_inspection", lambda *_args: (installation, None))
     monkeypatch.setattr(authority, "resolve_for_issuance", resolved)
-    prepared, path, _stamp = issue_built(
-        project,
-        lambda inputs: build_spec(
-            dc.APP_NONE,
-            mcp_start_command=dc.mcp_post_start_command(),
-            trusted_eda_mounts=inputs.trusted_eda_mounts,
-            protected_devcontainer_source=str(project / ".devcontainer"),
-        ),
-    )
+    prepared, path, _stamp = issue_built(project, _inputs_builder(project))
     vivado_root.rmdir()
 
     @contextmanager
@@ -1447,208 +1076,203 @@ def test_missing_vivado_bind_names_source_and_target(
         assert path.read_bytes() == issued_bytes
 
 
-def test_issuance_records_project_scoped_image_keeper(issued) -> None:
-    project, _spec, _path, stamp = issued
-    assert stamp.keeper_image == runtime_spec.keeper_image(project)
-    assert stamp.keeper_image.startswith("booley-issued-")
-    assert stamp.keeper_image.endswith(":session")
+def test_validate_rejects_missing_issued_image_keeper(issued, docker: FakeDocker) -> None:
+    project, spec, path, stamp = issued
 
-
-def test_validate_rejects_missing_issued_image_keeper(issued, monkeypatch) -> None:
-    project, spec, path, _stamp = issued
-
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: None)
+    del docker.images[stamp.keeper_image]
     with pytest.raises(runtime_spec.RuntimeSpecError, match="keeper is missing"):
         runtime_spec.validate(project, spec, path)
 
 
-# Captured at import, before any test patches them, so a test that needs the
-# real image lookups (not a fixture's constant stand-ins) can put them back.
-_REAL_IMAGE_LOOKUPS = {
-    name: getattr(runtime_spec, name)
-    for name in ("_resolve_image_id", "_keeper_image_id")
-    if hasattr(runtime_spec, name)
-}
-
-
-def _use_real_image_lookups(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Replace the ``issued`` fixtures' constant stand-ins, so Docker answers the lookups."""
-    for name, real in _REAL_IMAGE_LOOKUPS.items():
-        monkeypatch.setattr(runtime_spec, name, real)
-
-
-def _fail_keeper_lookup(
-    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, stamp: runtime_spec.Issuance
+@pytest.mark.parametrize("case", ["moves", "docker-failure", "unverifiable"])
+def test_reissue_moves_the_keeper_only_once_verified(
+    issued, docker: FakeDocker, case: str
 ) -> None:
-    """Let the runtime image resolve through Docker but the keeper lookup fail."""
-    _use_real_image_lookups(monkeypatch)
-    docker.images = {stamp.image: stamp.image_id, stamp.image_id: stamp.image_id}
+    project, _spec, _path, stamp = issued
+    docker.images[dc.SANDBOX_IMAGE] = sandbox_image("sha256:new")
+    prepared = runtime_spec.preview(project, plain_builder(project))
+    keeper = stamp.keeper_image
+    retag = ["image", "tag", "sha256:new", keeper]
+
+    if case == "moves":
+        runtime_spec.issue_prepared(project, prepared)
+
+        assert docker.images[keeper]["Id"] == "sha256:new"
+        assert retag in docker.calls
+        return
+    # The last answer is the rollback's check that the old keeper is back.
+    restored = (0, '"sha256:image"\n', "")
+    if case == "docker-failure":
+        answers = [(1, "", "Cannot connect to the Docker daemon"), restored]
+        match = rf"keeper {re.escape(keeper)}: .*Cannot connect"
+    else:
+        answers = [(1, "", "Error: No such image"), (0, '"sha256:other"\n', ""), restored]
+        match = "keeper could not be verified"
+    docker.answer_in_turn("image", "inspect", keeper, answers=answers)
+
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+        runtime_spec.issue_prepared(project, prepared)
+
+    # A keeper that could not be read is not retagged to the new bytes.
+    assert (retag in docker.calls) == (case == "unverifiable")
+
+
+def _drift_image_digest(_project: Path, _stamp: runtime_spec.Issuance, docker: FakeDocker) -> None:
+    docker.images["sha256:image"] = "sha256:other"
+
+
+def _fail_keeper_lookup(_project: Path, stamp: runtime_spec.Issuance, docker: FakeDocker) -> None:
     error = "Cannot connect to the Docker daemon"
     docker.answer("image", "inspect", stamp.keeper_image, code=1, stderr=error)
 
 
-def test_keeper_docker_failure_is_not_reported_as_missing(issued, docker, monkeypatch) -> None:
-    project, spec, path, stamp = issued
-    _fail_keeper_lookup(docker, monkeypatch, stamp)
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="Cannot connect") as caught:
-        runtime_spec.validate(project, spec, path)
-
-    assert "keeper is missing" not in str(caught.value)
-    assert stamp.keeper_image in str(caught.value)
-
-
-def test_retain_keeper_docker_failure_names_keeper_and_never_retags(
-    issued, docker: FakeDocker, monkeypatch
+def _name_foreign_keeper(
+    project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker
 ) -> None:
-    _project, _spec, _path, stamp = issued
-    _fail_keeper_lookup(docker, monkeypatch, stamp)
-    docker.forget_calls()
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="Cannot connect") as caught:
-        runtime_spec._retain_issued_image(stamp)
-
-    assert stamp.keeper_image in str(caught.value)
-    assert not any(call[:2] == ["image", "tag"] for call in docker.calls)
+    foreign = "booley-issued-" + "0" * 64 + ":session"
+    _rewrite_stamp(project, lambda document: document.update(keeper_image=foreign))
 
 
-def test_validate_rejects_runtime_image_digest_drift(issued, monkeypatch) -> None:
-    project, spec, path, stamp = issued
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:other")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:other")
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="tag/digest has drifted") as caught:
-        runtime_spec.validate(project, spec, path)
-
-    assert f"image_id {stamp.image_id} -> sha256:other" in str(caught.value)
-    assert "; image " not in str(caught.value)
+def _move_keeper(_project: Path, stamp: runtime_spec.Issuance, docker: FakeDocker) -> None:
+    docker.images[stamp.keeper_image] = "sha256:other"
 
 
-def test_validate_rejects_keeper_for_another_project(issued, monkeypatch) -> None:
-    project, spec, path, stamp = issued
-    monkeypatch.setattr(
-        runtime_spec,
-        "authenticate",
-        lambda *_args: replace(stamp, keeper_image="booley-issued-foreign:session"),
+def _rewrite_validator(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker) -> None:
+    spec = json.loads(dc.devcontainer_path(project).read_text(encoding="utf-8"))
+    Path(spec["initializeCommand"][0]).write_bytes(b"#!/bin/sh\nexit 1\n")
+
+
+def _remove_validator(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker) -> None:
+    spec = json.loads(dc.devcontainer_path(project).read_text(encoding="utf-8"))
+    Path(spec["initializeCommand"][0]).unlink()
+
+
+def _swap_source_for_link(
+    project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker
+) -> None:
+    replacement = project / "replacement-data"
+    (project / ".booley").rename(replacement)
+    (project / ".booley").symlink_to(replacement, target_is_directory=True)  # unpinned
+
+
+def _uncanonical_source(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker) -> None:
+    (project / "existing").mkdir()
+    source = str(project / "existing" / ".." / ".booley")
+    _rewrite_stamp(project, lambda document: document.update(project_data_source=source))
+
+
+def _external_alias(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker) -> None:
+    external = project.parent / "external"
+    external.mkdir()
+    _rewrite_stamp(
+        project,
+        lambda document: document.update(
+            project_data_layout="canonical-alias", project_data_source=str(external)
+        ),
     )
 
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="keeper differs from this Project"):
-        runtime_spec.validate(project, spec, path)
 
-
-def test_validate_rejects_keeper_pointing_at_other_bytes(issued, monkeypatch) -> None:
-    project, spec, path, stamp = issued
-
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: stamp.image_id)
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:other")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="keeper points at different bytes"):
-        runtime_spec.validate(project, spec, path)
-
-
-def test_reissuance_moves_keeper_to_new_immutable_image(
-    issued, docker: FakeDocker, monkeypatch
+@pytest.mark.parametrize(
+    ("drift", "match"),
+    [
+        pytest.param(
+            _drift_image_digest, r"image_id sha256:image -> sha256:other$", id="image-digest"
+        ),
+        pytest.param(
+            _fail_keeper_lookup,
+            r"cannot inspect issued Sandbox Image keeper .*Cannot connect",
+            id="keeper-docker-failure",
+        ),
+        pytest.param(
+            _name_foreign_keeper, "keeper differs from this Project", id="foreign-keeper"
+        ),
+        pytest.param(_move_keeper, "keeper points at different bytes", id="keeper-bytes"),
+        pytest.param(_rewrite_validator, "validator has changed", id="validator-bytes"),
+        pytest.param(_remove_validator, "not a trusted absolute path", id="validator-removed"),
+        pytest.param(
+            _swap_source_for_link,
+            "symlink",
+            id="source-symlink-swap",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="directory symlink requires host privilege"
+            ),
+        ),
+        pytest.param(_uncanonical_source, "no longer canonical", id="source-noncanonical"),
+        pytest.param(
+            _external_alias, "requires checkout-local Booley Directory", id="alias-external"
+        ),
+    ],
+)
+def test_validate_refuses_drift_since_issuance(
+    issued, docker: FakeDocker, drift, match: str
 ) -> None:
-    _project, _spec, _path, stamp = issued
-    old_id = "sha256:" + "a" * 64
-    new_id = "sha256:" + "b" * 64
-    _use_real_image_lookups(monkeypatch)
-    docker.images = {stamp.keeper_image: old_id, old_id: old_id, new_id: new_id}
-    docker.forget_calls()
+    project, spec, path, stamp = issued
+    drift(project, stamp, docker)
 
-    runtime_spec._retain_issued_image(replace(stamp, image=new_id, image_id=new_id))
-
-    tags = [call for call in docker.calls if call[:2] == ["image", "tag"]]
-    assert tags == [["image", "tag", new_id, stamp.keeper_image]]
-    assert docker.images[stamp.keeper_image] == new_id
-
-
-def test_reissuance_rejects_unverifiable_keeper(issued, docker: FakeDocker, monkeypatch) -> None:
-    _project, _spec, _path, stamp = issued
-    _use_real_image_lookups(monkeypatch)
-    answers = [(1, "", "Error: No such image"), (0, '"sha256:other"\n', "")]
-    docker.answer_in_turn("image", "inspect", stamp.keeper_image, answers=answers)
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="keeper could not be verified"):
-        runtime_spec._retain_issued_image(stamp)
-
-
-def test_legacy_no_eda_spec_cannot_bypass_issuance(tmp_path: Path) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    spec = build_spec(dc.APP_NONE)
-    path = dc.write_devcontainer(project, spec)
-    with pytest.raises(runtime_spec.RuntimeSpecError):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
         runtime_spec.validate(project, spec, path)
 
 
-def test_valid_agent_app_is_omitted_from_name_only_drift(issued) -> None:
-    _project, spec, _path, _stamp = issued
+def _set(section: str, key: str, value: object):
+    return lambda spec: spec[section].__setitem__(key, value)
+
+
+def _pop(section: str, key: str):
+    return lambda spec: spec[section].pop(key)
+
+
+def _add_mount(mount: str, *, last: bool = False):
+    return lambda spec: spec["mounts"].insert(len(spec["mounts"]) if last else 0, mount)
+
+
+def _add_run_args(*args: str):
+    return lambda spec: spec["runArgs"].extend(args)
+
+
+def _initialize_word(index: int, word: str):
+    return lambda spec: spec["initializeCommand"].__setitem__(index, word)
+
+
+def _definition_writable_false(spec: dict) -> None:
+    spec["mounts"][-1] = spec["mounts"][-1].replace("readonly", "readonly=false")
+
+
+def _drop_workspace_view(spec: dict) -> None:
+    spec["mounts"] = [m for m in spec["mounts"] if "target=/work/.booley," not in m]
+
+
+def _edit_mount(target: str, edit):
+    """Replace the mounts of *target* with *edit* of each one."""
+
+    def mutate(spec: dict) -> None:
+        spec["mounts"] = [
+            new
+            for mount in spec["mounts"]
+            for new in (edit(mount) if f"target={target}," in mount else [mount])
+        ]
+
+    return mutate
+
+
+def _codex_app_under_another_name(spec: dict) -> None:
     spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "codex"
     spec["name"] = "wrong"
 
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="Sandbox identity") as caught:
-        runtime_spec._validate_spec_identity(spec)
 
-    assert "name Booley Interactive (codex) -> wrong" in str(caught.value)
-    assert "app " not in str(caught.value)
-
-
-def test_invalid_agent_app_does_not_invent_expected_name(issued) -> None:
-    _project, spec, _path, _stamp = issued
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "other"
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="Sandbox identity") as caught:
-        runtime_spec._validate_spec_identity(spec)
-
-    assert "app [claude, codex, none] -> other" in str(caught.value)
-    assert "name " not in str(caught.value)
+def _link_beside_launcher(spec: dict) -> None:
+    executable = Path(spec["initializeCommand"][0])
+    link = executable.with_name("booley-link")
+    symlink_or_skip(link, executable)
+    spec["initializeCommand"][0] = str(link)
 
 
-def test_missing_fixed_environment_uses_missing_marker(issued) -> None:
-    project, spec, _path, _stamp = issued
-    del spec["remoteEnv"]["HTTP_PROXY"]
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="missing fixed") as caught:
-        runtime_spec._validate_environment(spec, None, "proxy", project)
-
-    assert "HTTP_PROXY present -> <missing>" in str(caught.value)
-
-
-def test_fixed_environment_drift_names_field_and_values(issued) -> None:
-    project, spec, _path, _stamp = issued
-    spec["remoteEnv"]["NO_PROXY"] = "example.test"
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="fixed Sandbox") as caught:
-        runtime_spec._validate_environment(spec, None, "proxy", project)
-
-    assert "NO_PROXY localhost,127.0.0.1 -> example.test" in str(caught.value)
-
-
-def test_run_args_validate_with_and_without_swap_limit():
-    """Specs issued before the swap limit existed and specs with it both validate."""
-    labels = ("booley.test=1",)
-    kwargs = {"expected_labels": labels, "private_network": None, "egress": "proxy"}
-
-    def check(limits: list[str]) -> None:
-        raw = [*runtime_spec._FIXED_RUN_ARGS, *limits, "--label", labels[0]]
-        runtime_spec._validate_run_args(raw, **kwargs)
-
-    for accepted in (
-        [],
-        ["--memory", "8g"],
-        ["--memory", "8g", "--memory-swap", "10g"],
-        ["--memory", "8g", "--memory-swap", "8g"],
-    ):
-        check(accepted)
-    for refused, error in (
-        (["--memory", "8g", "--memory-swap", "4g"], "swap limit"),
-        (["--memory", "8g", "--memory-swap", "lots"], "swap limit"),
-        (["--memory", "8g", "--memory-swap"], "swap limit"),
-        (["--memory-swap", "10g"], "issuance labels"),
-    ):
-        with pytest.raises(runtime_spec.RuntimeSpecError, match=error):
-            check(refused)
+_NO_FIXED_COMMAND = "no fixed host validation command"
+_IDENTITY = r"^devcontainer\.json Sandbox identity has drifted: "
+_GIT_DRIFT = r"\[agent.git\].*drifted"
+_MOUNT_GRAMMAR = "canonical lowercase unquoted grammar"
+_CONFLICT = "conflicting or repeated fields"
+_FORBIDDEN = "forbidden host authority"
+_CREDENTIALS = "credential environment has drifted"
 
 
 @pytest.mark.parametrize(
@@ -1672,20 +1296,9 @@ def test_run_args_validate_with_and_without_swap_limit():
             lambda spec: spec.__setitem__("initializeCommand", "sh project-script"),
             "validation command",
         ),
-        (
-            lambda spec: spec.setdefault("remoteEnv", {}).__setitem__(
-                "BOOLEY_HOST_MCP_URL", "http://host:19750"
-            ),
-            "Host MCP environment",
-        ),
-        (
-            lambda spec: spec.setdefault("containerEnv", {}).__setitem__("LD_PRELOAD", "/evil"),
-            "unsupported container environment",
-        ),
-        (
-            lambda spec: spec["containerEnv"].pop("BOOLEY_SANDBOX_IMAGE_ID", None),
-            "Sandbox Image identity",
-        ),
+        (_set("remoteEnv", "BOOLEY_HOST_MCP_URL", "http://host:19750"), "Host MCP environment"),
+        (_set("containerEnv", "LD_PRELOAD", "/evil"), "unsupported container environment"),
+        (_pop("containerEnv", "BOOLEY_SANDBOX_IMAGE_ID"), "Sandbox Image identity"),
         (
             lambda spec: spec.__setitem__("postStartCommand", "sh /work/owned.sh"),
             "postStartCommand",
@@ -1718,216 +1331,230 @@ def test_run_args_validate_with_and_without_swap_limit():
             lambda spec: spec.__setitem__("workspaceMount", "source=/,target=/work,type=bind"),
             "workspace mount",
         ),
-        (
-            # Allowed only with T3 Code's state volume, which this app-less spec lacks.
-            lambda spec: spec["containerEnv"].__setitem__("BOOLEY_T3_BASE_DIR", "/work/t3"),
-            "unsupported container environment",
-        ),
-        (lambda spec: spec["containerEnv"].__setitem__("TZ", "+04:00"), "IANA zone name"),
+        # Allowed only with T3 Code's state volume, which this app-less spec lacks.
+        (_set("containerEnv", "BOOLEY_T3_BASE_DIR", "/work/t3"), "unsupported container"),
+        (_set("containerEnv", "TZ", "+04:00"), "IANA zone name"),
+        pytest.param(_set("containerEnv", "TZ", ["UTC"]), "IANA zone name", id="tz-not-a-string"),
+        pytest.param(_definition_writable_false, "exact read-only", id="readonly-false"),
+        pytest.param(_drop_workspace_view, "workspace view must be pinned", id="view-missing"),
         pytest.param(
-            lambda spec: spec["containerEnv"].__setitem__("TZ", ["UTC"]),
-            "IANA zone name",
-            id="tz-not-a-string",
+            _edit_mount("/work/.booley", lambda m: [m + ",readonly"]),
+            "exact host-authorized bind",
+            id="view-readonly",
+        ),
+        pytest.param(
+            _codex_app_under_another_name,
+            _IDENTITY + r"name Booley Interactive \(codex\) -> wrong$",
+            id="name-drift",
+        ),
+        pytest.param(
+            _set("remoteEnv", "BOOLEY_AGENT_APP", "other"),
+            _IDENTITY + r"app \[claude, codex, none\] -> other$",
+            id="unknown-app",
+        ),
+        pytest.param(
+            _pop("remoteEnv", "HTTP_PROXY"),
+            r"HTTP_PROXY present -> <missing>$",
+            id="fixed-env-missing",
+        ),
+        pytest.param(
+            _set("remoteEnv", "NO_PROXY", "example.test"),
+            r"NO_PROXY localhost,127\.0\.0\.1 -> example\.test$",
+            id="fixed-env-drift",
+        ),
+        pytest.param(
+            _pop("remoteEnv", "BOOLEY_COMPILER_CACHE_ROOT"),
+            "Compiler-cache root differs",
+            id="cache-root-remote",
+        ),
+        pytest.param(
+            _pop("containerEnv", "BOOLEY_COMPILER_CACHE_ROOT"),
+            "Compiler-cache root differs",
+            id="cache-root-container",
+        ),
+        pytest.param(
+            lambda spec: spec.__setitem__(
+                "postStartCommand", "python -m booley.runtime.incontainer_git_identity"
+            ),
+            "postStartCommand",
+            id="old-identity-lifecycle",
+        ),
+        pytest.param(
+            _add_mount("type=tmpfs,Target=/booley/hidden", last=True),
+            _MOUNT_GRAMMAR,
+            id="mount-key-case",
+        ),
+        pytest.param(
+            _add_mount('type=tmpfs,"dst=/booley/hidden"', last=True),
+            _MOUNT_GRAMMAR,
+            id="mount-key-quoted",
+        ),
+        pytest.param(
+            _add_mount("type=tmpfs,target=/safe,dst=/booley/hidden", last=True),
+            _CONFLICT,
+            id="two-targets",
+        ),
+        pytest.param(
+            _add_mount("source=/owned,src=/other,target=/safe,type=bind,readonly"),
+            _CONFLICT,
+            id="two-sources",
+        ),
+        pytest.param(
+            _add_mount("source=/owned,target=/var/run//docker.sock,type=bind,readonly"),
+            _FORBIDDEN,
+            id="unnormalized-socket-target",
+        ),
+        pytest.param(
+            _pop("containerEnv", "GIT_CONFIG_VALUE_1"), _GIT_DRIFT, id="git-value-missing"
+        ),
+        pytest.param(
+            _set("remoteEnv", "GIT_CONFIG_KEY_0", "different"), _GIT_DRIFT, id="git-key-drift"
+        ),
+        pytest.param(
+            _set("remoteEnv", "GIT_CONFIG_COUNT", "${localEnv:GITHUB_TOKEN}"),
+            _GIT_DRIFT,
+            id="git-count-placeholder",
+        ),
+        pytest.param(
+            _set("containerEnv", "GIT_CONFIG_VALUE_0", "different"),
+            _GIT_DRIFT,
+            id="git-value-drift",
+        ),
+        pytest.param(
+            _initialize_word(3, "--project-root"), _NO_FIXED_COMMAND, id="validator-legacy-form"
+        ),
+        pytest.param(
+            lambda spec: spec["initializeCommand"].append("extra"),
+            _NO_FIXED_COMMAND,
+            id="validator-extra-word",
+        ),
+        pytest.param(
+            _initialize_word(4, "/untrusted/workspace"),
+            _NO_FIXED_COMMAND,
+            id="validator-other-workspace",
+        ),
+        pytest.param(_initialize_word(2, "up"), _NO_FIXED_COMMAND, id="validator-other-command"),
+        pytest.param(_link_beside_launcher, "not a trusted absolute path", id="validator-symlink"),
+        *(
+            pytest.param(
+                _set("remoteEnv", key, f"${{localEnv:{key}}}"),
+                _CREDENTIALS,
+                id=f"credential-{key}",
+            )
+            for key in (
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_WORKSPACE_ID",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "OPENAI_API_KEY",
+            )
+        ),
+        pytest.param(
+            _pop("remoteEnv", "BOOLEY_CREDENTIAL_SCHEMA"),
+            "credential policy/schema has drifted",
+            id="credential-schema-missing",
+        ),
+        pytest.param(
+            _add_run_args("--memory", "8g", "--memory-swap", "4g"),
+            "swap limit is invalid",
+            id="swap-below-memory",
+        ),
+        pytest.param(
+            _add_run_args("--memory", "8g", "--memory-swap", "lots"),
+            "swap limit is invalid",
+            id="swap-not-a-size",
+        ),
+        pytest.param(
+            _add_run_args("--memory", "8g", "--memory-swap"),
+            "swap limit is invalid",
+            id="swap-without-value",
+        ),
+        pytest.param(
+            _add_run_args("--memory-swap", "10g"), "issuance labels", id="swap-without-memory"
+        ),
+        pytest.param(
+            _edit_mount("/booley", lambda m: [m, m]),
+            "one exact host-authorized bind",
+            id="directory-duplicate",
+        ),
+        pytest.param(
+            _edit_mount("/booley", lambda m: [m + ",readonly"]),
+            "one exact host-authorized bind",
+            id="directory-readonly",
         ),
     ],
 )
 def test_dangerous_full_spec_drift_is_rejected_before_issuance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path, mutate, match: str
+    issued_preview, mutate, match: str
 ) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    prepared = runtime_spec.preview(project, plain_builder(project))
+    project, prepared, _path, _stamp = issued_preview
+
     with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
         runtime_spec.issue_prepared(project, damaged(prepared, mutate))
 
 
-def test_readonly_false_does_not_satisfy_protected_mount(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
-) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    prepared = runtime_spec.preview(project, plain_builder(project))
+@pytest.mark.parametrize(
+    "limits",
+    [
+        pytest.param(("--memory", "8g"), id="memory"),
+        pytest.param(("--memory", "8g", "--memory-swap", "10g"), id="larger-swap"),
+        pytest.param(("--memory", "8g", "--memory-swap", "8g"), id="equal-swap"),
+    ],
+)
+def test_issue_accepts_memory_limits(issued_preview, limits: tuple[str, ...]) -> None:
+    """Specs issued before the swap limit existed and specs with it both issue."""
+    project, prepared, _path, _stamp = issued_preview
+    limited = damaged(prepared, _add_run_args(*limits))
 
-    def make_writable(spec: dict) -> None:
-        spec["mounts"][-1] = spec["mounts"][-1].replace("readonly", "readonly=false")
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="exact read-only"):
-        runtime_spec.issue_prepared(project, damaged(prepared, make_writable))
+    assert runtime_spec.issue_prepared(project, limited).spec_sha256 == limited.digest
 
 
-def test_nested_definition_mount_is_final() -> None:
-    spec = build_spec(
-        dc.APP_NONE,
-        trusted_eda_mounts=(("/opt/Xilinx/2025.2", "/opt/booley-eda/vivado"),),
-        protected_devcontainer_source="/repo/.devcontainer",
-    )
-    assert spec["mounts"][-1] == (
-        "source=/repo/.devcontainer,target=/work/.devcontainer,type=bind,readonly"
-    )
-
-
+@pytest.mark.skipif(os.name == "nt", reason="host provisioning is rejected on Windows")
 def test_disabled_fpga_does_not_request_host_vivado(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    request: pytest.FixtureRequest,
-    trusted_validator: Path,
+    issuable_project: Path, request: pytest.FixtureRequest
 ) -> None:
-    del trusted_validator
-    reset_cache()
+    project = issuable_project
     request.addfinalizer(reset_cache)
-    project = tmp_path / "project"
-    booley_dir = project / ".booley"
-    booley_dir.mkdir(parents=True)
-    (booley_dir / "booley.toml").write_text(
-        """\
-[flows.fpga]
-enabled = false
-
-[eda.vivado]
-provisioning = "host"
-""",
-        encoding="utf-8",
+    (project / ".booley" / "booley.toml").write_bytes(
+        b'[flows.fpga]\nenabled = false\n\n[eda.vivado]\nprovisioning = "host"\n'
     )
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    # Only the host provisioning check sees Linux: the fake `docker` needs the real
-    # platform to be found on Windows.
-    linux = SimpleNamespace(platform="linux")
-    monkeypatch.setattr("booley.eda.provisioning.configuration.sys", linux)
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    requested: list[bool] = []
+    reset_cache()
+    _corrupt_authority_store()  # any authority read raises
 
-    @contextmanager
-    def resolved(_project: Path, host_provisioning: bool):
-        requested.append(host_provisioning)
-        yield None, None
+    _prepared, _path, stamp = issue_built(project, plain_builder(project))
 
-    monkeypatch.setattr(runtime_spec.authority, "resolve_for_issuance", resolved)
-    monkeypatch.setattr(
-        runtime_spec.authority,
-        "resolve_for_inspection",
-        lambda _project, host_provisioning: requested.append(host_provisioning) or (None, None),
-    )
-    issue_built(project, plain_builder(project))
-
+    assert stamp.installation is None
     assert runtime_spec.requested_license(project) is None
-    assert requested == []
 
 
+@pytest.mark.parametrize("egress", ["proxy", "unproxied"])
 def test_licensed_seal_gives_vscode_and_headless_the_same_networks_and_labels(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
+    licensed_project: Path, docker: FakeDocker, egress: str
 ) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    profile = SimpleNamespace(name="site", lmgrd_port=2100)
-    _license_profile_stubs(monkeypatch, profile)
-    prepared = runtime_spec.preview(
-        project,
-        lambda inputs: build_spec(
-            dc.APP_NONE,
-            mcp_start_command=dc.mcp_post_start_command(),
-            protected_devcontainer_source=str(project / ".devcontainer"),
-            fixed_container_env=dict(inputs.fixed_container_environment),
-        ),
-    )
+    project = licensed_project
+    if egress == "unproxied":
+        _set_host_egress("unproxied")
+    prepared = runtime_spec.preview(project, _inputs_builder(project))
     spec = prepared.spec
+    shared = dc.UNPROXIED_NETWORK if egress == "unproxied" else dc.EGRESS_NETWORK
+    private = flexnet_docker.resources_for_session(str(project.resolve())).private_network
 
-    from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
-    from booley.runtime.session_runtime import docker_run_argv
+    def flag_values(argv: list[str], flag: str) -> set[str]:
+        return {argv[index + 1] for index, item in enumerate(argv) if item == flag}
 
-    expected_networks = {
-        dc.EGRESS_NETWORK,
-        resources_for_session(str(project.resolve())).private_network,
-    }
-    run_args = spec["runArgs"]
-    spec_networks = {
-        run_args[index + 1] for index, item in enumerate(run_args) if item == "--network"
-    }
-    argv = docker_run_argv(spec, project, "session")
-    headless_networks = {argv[index + 1] for index, item in enumerate(argv) if item == "--network"}
-    assert spec_networks == headless_networks == expected_networks
-    expected_labels = set(
-        runtime_spec.labels(
-            runtime_spec._issuance(
-                project.resolve(),
-                spec,
-                runtime_spec._spec_digest(spec),
-                eda_requirements._requirements(project.resolve(), None, profile),
-                file_sha256=None,
-            )
-        )
-    )
-    actual_labels = {
-        run_args[index + 1] for index, item in enumerate(run_args) if item == "--label"
-    }
-    assert expected_labels.issubset(actual_labels)
+    headless = session_runtime.docker_run_argv(spec, project, "session")
+    assert flag_values(spec["runArgs"], "--network") == {shared, private}
+    assert flag_values(headless, "--network") == {shared, private}
+
+    stamp = runtime_spec.issue_prepared(project, prepared)
+
+    assert set(runtime_spec.labels(stamp)) <= flag_values(spec["runArgs"], "--label")
+    docker.images[flexnet_docker.RELAY_IMAGE] = "sha256:" + "b" * 64
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="relay image has drifted"):
+        runtime_spec.validate(project, spec, dc.devcontainer_path(project))
 
 
-def test_unproxied_licensed_seal_joins_routed_and_private_networks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
-) -> None:
-    del trusted_validator
-    project = _egress_project(tmp_path, monkeypatch)
-    _set_host_egress("unproxied")
-    profile = SimpleNamespace(name="site", lmgrd_port=2100)
-    _license_profile_stubs(monkeypatch, profile)
-    monkeypatch.setattr(eda_requirements, "ensure_relay_image", lambda **_kwargs: False)
-    monkeypatch.setattr(eda_requirements, "_relay_image_id", lambda _runner: "sha256:" + "d" * 64)
-    prepared = runtime_spec.preview(
-        project,
-        lambda inputs: build_spec(
-            dc.APP_NONE,
-            mcp_start_command=dc.mcp_post_start_command(),
-            protected_devcontainer_source=str(project / ".devcontainer"),
-            fixed_container_env=dict(inputs.fixed_container_environment),
-            egress=inputs.egress,
-        ),
-    )
-    spec = prepared.spec
-
-    from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
-    from booley.runtime.session_runtime import docker_run_argv
-
-    expected_networks = {
-        dc.UNPROXIED_NETWORK,
-        resources_for_session(str(project.resolve())).private_network,
-    }
-    run_args = spec["runArgs"]
-    spec_networks = {
-        run_args[index + 1] for index, item in enumerate(run_args) if item == "--network"
-    }
-    argv = docker_run_argv(spec, project, "session")
-    headless_networks = {argv[index + 1] for index, item in enumerate(argv) if item == "--network"}
-    assert spec_networks == headless_networks == expected_networks
-    assert runtime_spec.issue_prepared(project, prepared)
-
-
-def test_issue_rejects_mutable_image_reference(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
-) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    prepared = runtime_spec.preview(project, plain_builder(project))
+def test_issue_rejects_mutable_image_reference(issued_preview) -> None:
+    project, prepared, _path, _stamp = issued_preview
 
     def use_mutable_tag(spec: dict) -> None:
         spec["image"] = dc.SANDBOX_IMAGE
@@ -1938,351 +1565,327 @@ def test_issue_rejects_mutable_image_reference(
         runtime_spec.issue_prepared(project, stale)
 
 
-@pytest.mark.parametrize("source", ["/", "/home", "/tmp/evil,data"])
-def test_project_data_mount_rejects_broad_and_mount_grammar_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+@pytest.mark.parametrize(
+    "case", ["root", "broad", "mount-grammar", "symlink", "project-authored", "ordinary-file"]
+)
+def test_project_data_source_refusals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("BOOLEY_DIR", source)
+    project = _new_project(tmp_path, monkeypatch)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     # On macOS /home is a symlink, so the symlink check rejects it first.
-    with pytest.raises(
-        runtime_spec.RuntimeSpecError,
-        match=r"too broad|mount grammar|unavailable|must be an absolute host path|must not be a symlink",
-    ):
+    refused = (
+        "too broad|mount grammar|unavailable|must be an absolute host path|must not be a symlink"
+    )
+    if case in ("root", "broad"):
+        monkeypatch.setenv("BOOLEY_DIR", {"root": "/", "broad": "/home"}[case])
+    elif case == "mount-grammar":
+        # A real directory: only the grammar check may refuse it.
+        comma = tmp_path / "evil,data"
+        comma.mkdir()
+        monkeypatch.setenv("BOOLEY_DIR", str(comma.resolve()))
+        refused = "unsafe Docker mount grammar"
+    elif case == "symlink":
+        actual = tmp_path / "project-data"
+        actual.mkdir()
+        symlink_or_skip(tmp_path / "linked-data", actual, target_is_directory=True)
+        monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "linked-data"))
+        refused = "symlink"
+    elif case == "project-authored":
+        (project / "booley.toml").write_bytes(b'[project]\ndir = "/home"\n')
+        refused = "cannot authorize"
+    else:
+        ordinary = tmp_path / "not-a-directory"
+        ordinary.write_bytes(b"keep")
+        monkeypatch.setenv("BOOLEY_DIR", str(ordinary.resolve()))
+        refused = "mount source is not a directory"
+
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=refused):
         runtime_spec.authorized_project_data_source(project)
 
 
-def test_project_authored_external_mount_is_not_authority(tmp_path: Path) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    (project / "booley.toml").write_text('[project]\ndir = "/home"\n', encoding="utf-8")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot authorize"):
-        runtime_spec.authorized_project_data_source(project)
+def _mount_untrusted_view(spec: dict) -> None:
+    spec["mounts"].append("source=/untrusted,target=/work/.booley,type=bind")
 
 
-def test_project_data_mount_rejects_symlink_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("app", "edit", "match"),
+    [
+        pytest.param(
+            dc.APP_NONE,
+            _edit_mount("/booley", lambda _m: []),
+            "one exact writable bind",
+            id="directory-missing",
+        ),
+        pytest.param(
+            dc.APP_NONE,
+            _edit_mount("/booley", lambda m: [m, m]),
+            "one exact writable bind",
+            id="directory-duplicate",
+        ),
+        pytest.param(
+            dc.APP_NONE,
+            _mount_untrusted_view,
+            "workspace view is already mounted",
+            id="view-mounted",
+        ),
+        pytest.param(
+            dc.APP_NONE,
+            _edit_mount("/booley", lambda _m: ["source=/home/victim,target=/booley,type=bind"]),
+            "was not authorized by the host",
+            id="unauthorized-source",
+        ),
+        pytest.param(
+            dc.APP_NONE,
+            _initialize_word(3, "--project-root"),
+            _NO_FIXED_COMMAND,
+            id="legacy-initialize",
+        ),
+        pytest.param(
+            dc.APP_CLAUDE,
+            lambda _spec: None,
+            "persistent agent state is not scoped",
+            id="unscoped-state-volume",
+        ),
+    ],
+)
+def test_preview_refuses_an_unsafe_builder_spec(
+    issuable_project: Path, app: str, edit, match: str
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    actual = tmp_path / "project-data"
-    actual.mkdir()
-    linked = tmp_path / "linked-data"
-    linked.symlink_to(actual, target_is_directory=True)
-    monkeypatch.setenv("BOOLEY_DIR", str(linked))
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
-        runtime_spec.authorized_project_data_source(project)
-
-
-def test_project_data_mount_rejects_nested_workspace_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    nested = project / "state" / "data"
-    nested.mkdir(parents=True)
-    monkeypatch.setenv("BOOLEY_DIR", str(nested))
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="overlaps the Project"):
-        runtime_spec.authorized_project_data_source(project)
-
-
-def test_seal_rejects_project_controlled_mount_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
-) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="not authorized"):
-        runtime_spec.preview(project, plain_builder(project, booley_dir_source="/home/victim"))
-
-
-def test_seal_rejects_workspace_path_poisoned_booley(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    trusted = install_trusted_validator(tmp_path, monkeypatch)
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    poisoned = project / ".venv" / "bin" / "booley"
-    poisoned.parent.mkdir(parents=True)
-    poisoned.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    poisoned.chmod(0o755)
-    monkeypatch.setenv("PATH", str(poisoned.parent))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="trusted host Booley"):
-        runtime_spec.preview(project, plain_builder(project))
-    assert trusted.is_file()
-
-
-def test_seal_skips_tmp_path_poisoned_booley(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    poisoned = tmp_path / "untrusted-bin" / "booley"
-    poisoned.parent.mkdir()
-    poisoned.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    poisoned.chmod(0o755)
-    trusted = install_trusted_validator(tmp_path, monkeypatch)
-    monkeypatch.setenv("PATH", os.pathsep.join((str(poisoned.parent), str(trusted.parent))))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    prepared = runtime_spec.preview(project, plain_builder(project))
-    assert Path(prepared.spec["initializeCommand"][0]) == trusted
-
-
-def test_finder_uses_current_absolute_entry_point_before_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    invoked = install_trusted_validator(tmp_path, monkeypatch)
-    fallback = tmp_path / "other-prefix" / "bin" / invoked.name
-    fallback.parent.mkdir(parents=True)
-    fallback.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    fallback.chmod(0o755)
-    anchors = {
-        invoked.parent.resolve(): invoked.parent.parent.resolve(),
-        fallback.parent.resolve(): fallback.parent.parent.resolve(),
-    }
-    monkeypatch.setattr(runtime_spec, "_validator_prefix_anchors", lambda: anchors)
-    monkeypatch.setattr(runtime_spec.sys, "argv", [str(invoked)])
-    monkeypatch.setenv("PATH", str(fallback.parent))
-
-    assert runtime_spec._find_trusted_validator(project) == invoked
-
-
-def test_finder_restores_windows_console_launcher_suffix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    prefix = tmp_path / "Python313"
-    scripts = prefix / "Scripts"
-    executable = scripts / "booley.exe"
-    scripts.mkdir(parents=True)
-    executable.write_text("launcher", encoding="utf-8")
-    executable.chmod(0o755)
-    invoked = executable.with_suffix("")
-    monkeypatch.setattr(runtime_spec, "_IS_WINDOWS", True)
-    monkeypatch.setattr(runtime_spec.sys, "argv", [str(invoked)])
-    monkeypatch.setattr(
-        runtime_spec, "_validator_prefix_anchors", lambda: {scripts.resolve(): prefix.resolve()}
+    project = issuable_project
+    spec = build_spec(
+        app,
+        mcp_start_command=dc.mcp_post_start_command(),
+        protected_devcontainer_source=str(project / ".devcontainer"),
     )
+    edit(spec)
 
-    assert not invoked.exists()
-    assert runtime_spec._resolve_trusted_validator(executable, project) == executable
-    assert runtime_spec._find_trusted_validator(project) == executable
-
-
-def test_finder_preserves_existing_windows_extensionless_launcher(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    prefix = tmp_path / "Python313"
-    scripts = prefix / "Scripts"
-    invoked = scripts / "booley"
-    scripts.mkdir(parents=True)
-    invoked.write_text("launcher", encoding="utf-8")
-    invoked.chmod(0o755)
-    monkeypatch.setattr(runtime_spec, "_IS_WINDOWS", True)
-    monkeypatch.setattr(runtime_spec.sys, "argv", [str(invoked)])
-    monkeypatch.setattr(
-        runtime_spec, "_validator_prefix_anchors", lambda: {scripts.resolve(): prefix.resolve()}
-    )
-
-    assert runtime_spec._resolve_trusted_validator(invoked, project) == invoked
-    assert runtime_spec._find_trusted_validator(project) == invoked
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+        runtime_spec.preview(project, fixed(spec))
 
 
-def test_normalized_project_launcher_does_not_fall_back_to_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    trusted = install_trusted_validator(tmp_path, monkeypatch)
-    poisoned = project / ".venv" / "Scripts" / "booley.exe"
-    poisoned.parent.mkdir(parents=True)
-    poisoned.write_text("launcher", encoding="utf-8")
-    poisoned.chmod(0o755)
-    invoked = poisoned.with_suffix("")
-    monkeypatch.setattr(runtime_spec, "_IS_WINDOWS", True)
-    monkeypatch.setenv("PATH", str(trusted.parent))
-
-    monkeypatch.setattr(runtime_spec.sys, "argv", ["python"])
-    assert runtime_spec._find_trusted_validator(project) == trusted
-
-    monkeypatch.setattr(runtime_spec.sys, "argv", [str(invoked)])
-    assert not invoked.exists()
-    assert runtime_spec._find_trusted_validator(project) is None
+_LAUNCHER = "booley.exe" if os.name == "nt" else "booley"
+_SCRIPTS = "Scripts" if os.name == "nt" else "bin"
+_POSIX_HOST = pytest.mark.skipif(os.name == "nt", reason="POSIX symlink and group policy")
 
 
-def test_finder_uses_trusted_interpreter_scripts_directory_off_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    scripts = tmp_path / "Python313" / ("Scripts" if os.name == "nt" else "bin")
-    executable = scripts / ("booley.exe" if os.name == "nt" else "booley")
-    scripts.mkdir(parents=True)
-    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    executable.chmod(0o755)
-    monkeypatch.setattr(runtime_spec.sys, "argv", ["python"])
-    monkeypatch.setenv("PATH", "")
-    monkeypatch.setattr(
-        runtime_spec, "_validator_script_directories", lambda: (scripts,), raising=False
-    )
-    monkeypatch.setattr(
-        runtime_spec,
-        "_validator_prefix_anchors",
-        lambda: {scripts.resolve(): scripts.parent.resolve()},
-    )
-
-    assert runtime_spec._find_trusted_validator(project) == executable
+def _launcher(path: Path, mode: int = 0o755) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"#!/bin/sh\nexit 0\n")
+    path.chmod(mode)
+    return path
 
 
-def test_finder_preserves_path_precedence_over_interpreter_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    name = "booley.exe" if os.name == "nt" else "booley"
-    selected = tmp_path / "selected" / "bin" / name
-    fallback = tmp_path / "fallback" / "bin" / name
-    for executable in (selected, fallback):
-        executable.parent.mkdir(parents=True)
-        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        executable.chmod(0o755)
-    monkeypatch.setattr(runtime_spec.sys, "argv", ["python"])
-    monkeypatch.setenv("PATH", str(selected.parent))
-    monkeypatch.setattr(
-        runtime_spec, "_validator_script_directories", lambda: (fallback.parent,), raising=False
-    )
-    monkeypatch.setattr(
-        runtime_spec,
-        "_validator_prefix_anchors",
-        lambda: {
-            selected.parent.resolve(): selected.parent.parent.resolve(),
-            fallback.parent.resolve(): fallback.parent.parent.resolve(),
-        },
-    )
+@dataclass
+class _Host:
+    """The host locations a launcher case installs into."""
 
-    assert runtime_spec._find_trusted_validator(project) == selected
+    root: Path
+    monkeypatch: pytest.MonkeyPatch
 
+    @property
+    def project(self) -> Path:
+        return self.root / "project"
 
-@pytest.mark.skipif(os.name == "nt", reason="uv uses a launcher executable on Windows")
-def test_find_trusted_validator_resolves_managed_cli_symlink(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    trusted = install_trusted_validator(tmp_path, monkeypatch)
-    launcher = tmp_path / ".local" / "bin" / "booley"
-    launcher.parent.mkdir(parents=True)
-    launcher.symlink_to(trusted)
-    monkeypatch.setenv("PATH", str(launcher.parent))
+    @property
+    def home(self) -> Path:
+        return self.root / "home"
 
-    assert runtime_spec._find_trusted_validator(project) == trusted.resolve()
-    assert not runtime_spec._trusted_validator(launcher, project)
+    @property
+    def prefix(self) -> Path:
+        return self.root / "prefix"
+
+    @property
+    def user_launcher(self) -> Path:
+        """Trusted: under the home directory's ``.local/bin``."""
+        return self.home / ".local" / "bin" / _LAUNCHER
+
+    @property
+    def environment_launcher(self) -> Path:
+        """Trusted: in the interpreter environment's script directory."""
+        return self.prefix / _SCRIPTS / _LAUNCHER
 
 
-def test_validator_script_directories_ignore_unavailable_user_scheme(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    scripts = tmp_path / "scripts"
+@dataclass
+class _Layout:
+    """What one case's host looks like, and the launcher it should pin (``None``: refuse)."""
 
-    def unavailable_user_scheme(_name: str) -> str:
+    expected: Path | None = None
+    argv: str = "python"
+    path: tuple[Path, ...] = ()
+    scripts: Path | None = None
+    prefix: Path | None = None
+    windows: bool = False
+
+
+def _invoked_before_path(host: _Host) -> _Layout:
+    user = _launcher(host.user_launcher)
+    other = _launcher(host.environment_launcher)
+    return _Layout(user, argv=str(user), path=(other.parent,))
+
+
+def _path_order(host: _Host) -> _Layout:
+    first = _launcher(host.environment_launcher)
+    second = _launcher(host.user_launcher)
+    return _Layout(first, path=(first.parent, second.parent))
+
+
+def _windows_suffix(host: _Host) -> _Layout:
+    executable = _launcher(host.prefix / _SCRIPTS / "booley.exe")
+    return _Layout(executable, argv=str(executable.with_suffix("")), windows=True)
+
+
+def _windows_extensionless(host: _Host) -> _Layout:
+    executable = _launcher(host.prefix / _SCRIPTS / "booley")
+    return _Layout(executable, argv=str(executable), windows=True)
+
+
+def _normalized_project_launcher(host: _Host) -> _Layout:
+    poisoned = _launcher(host.project / ".venv" / "Scripts" / "booley.exe")
+    trusted = _launcher(host.user_launcher)
+    return _Layout(argv=str(poisoned.with_suffix("")), path=(trusted.parent,), windows=True)
+
+
+def _scripts_off_path(host: _Host) -> _Layout:
+    def no_user_scheme(_key: str) -> str:
         raise KeyError("user")
 
-    monkeypatch.setattr(runtime_spec.sysconfig, "get_path", lambda *_args, **_kwargs: scripts)
-    monkeypatch.setattr(runtime_spec.sysconfig, "get_preferred_scheme", unavailable_user_scheme)
-
-    assert runtime_spec._validator_script_directories() == (scripts.resolve(),)
-
-
-def test_is_executable_file_accepts_an_executable(tmp_path: Path) -> None:
-    executable = tmp_path / "booley"
-    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    executable.chmod(0o755)
-
-    assert runtime_spec._is_executable_file(executable)
+    host.monkeypatch.setattr(sysconfig, "get_preferred_scheme", no_user_scheme)
+    executable = _launcher(host.home / "scripts" / _LAUNCHER)
+    return _Layout(executable, scripts=executable.parent)
 
 
-def test_find_trusted_validator_returns_none_without_candidates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _path_before_scripts(host: _Host) -> _Layout:
+    fallback = _launcher(host.home / "scripts" / _LAUNCHER)
+    executable = _launcher(host.user_launcher)
+    return _Layout(executable, path=(executable.parent,), scripts=fallback.parent)
+
+
+def _symlinked_launcher(host: _Host) -> _Layout:
+    target = _launcher(host.user_launcher)
+    link = host.root / "links" / _LAUNCHER
+    link.parent.mkdir()
+    link.symlink_to(target)
+    return _Layout(target, path=(link.parent,))
+
+
+def _no_launcher(_host: _Host) -> _Layout:
+    return _Layout()
+
+
+def _workspace_poisoned(host: _Host) -> _Layout:
+    fallback = _launcher(host.home / "scripts" / _LAUNCHER)
+    poisoned = _launcher(host.project / ".venv" / _SCRIPTS / _LAUNCHER)
+    return _Layout(path=(poisoned.parent,), scripts=fallback.parent)
+
+
+def _untrusted_path_entry(host: _Host) -> _Layout:
+    untrusted = _launcher(host.root / "untrusted" / _LAUNCHER)
+    trusted = _launcher(host.user_launcher)
+    return _Layout(trusted, path=(untrusted.parent, trusted.parent))
+
+
+def _pipx(host: _Host) -> _Layout:
+    environment = host.home / ".local/share/pipx/venvs/booley-rtl"
+    target = _launcher(environment / _SCRIPTS / _LAUNCHER)
+    host.user_launcher.parent.mkdir(parents=True)
+    host.user_launcher.symlink_to(target)
+    return _Layout(target, argv=str(host.user_launcher), prefix=environment)
+
+
+def _group_writable(host: _Host, *, mode: int, parent_mode: int, members: list[str]) -> Path:
+    """A launcher of the user's primary group, whose other *members* the host reports."""
+    import grp
+    import pwd
+
+    executable = _launcher(host.user_launcher, mode)
+    executable.parent.chmod(parent_mode)
+    for path in (executable, executable.parent):
+        os.chown(path, -1, os.getgid())  # macOS temporary directories lend their own group
+    account = pwd.getpwuid(os.getuid())
+    host.monkeypatch.setattr(grp, "getgrgid", lambda _gid: SimpleNamespace(gr_mem=members))
+    host.monkeypatch.setattr(pwd, "getpwall", lambda: [account])
+    return executable
+
+
+def _group_exclusive(host: _Host) -> _Layout:
+    executable = _group_writable(host, mode=0o775, parent_mode=0o755, members=[])
+    return _Layout(executable, path=(executable.parent,))
+
+
+def _group_shared_executable(host: _Host) -> _Layout:
+    executable = _group_writable(host, mode=0o775, parent_mode=0o755, members=["intruder"])
+    return _Layout(path=(executable.parent,))
+
+
+def _group_shared_parent(host: _Host) -> _Layout:
+    executable = _group_writable(host, mode=0o755, parent_mode=0o775, members=["intruder"])
+    return _Layout(path=(executable.parent,))
+
+
+def _install_host(host: _Host, layout: _Layout, docker: FakeDocker) -> None:
+    """Present *layout* as this process's host environment."""
+    patch = host.monkeypatch
+    patch.setenv("HOME", str(host.home))
+    patch.setenv("USERPROFILE", str(host.home))
+    patch.setattr(sys, "argv", [layout.argv])
+    patch.setattr(sys, "prefix", str(layout.prefix or host.prefix))
+    directories = (*layout.path, docker.path.parent)
+    patch.setenv("PATH", os.pathsep.join(map(str, directories)))
+    scripts = str(layout.scripts or host.root / "no-scripts")
+    real_get_path = sysconfig.get_path
+
+    def get_path(name: str, *args: object, **kwargs: object) -> str:
+        return scripts if name == "scripts" else real_get_path(name, *args, **kwargs)
+
+    patch.setattr(sysconfig, "get_path", get_path)
+    if layout.windows:
+        # private: the Windows launcher rule is unreachable on a POSIX runner otherwise,
+        # since `os.name` cannot be switched in-process.
+        patch.setattr(runtime_spec, "_IS_WINDOWS", True)
+
+
+@pytest.mark.parametrize(
+    "arrange",
+    [
+        pytest.param(_invoked_before_path, id="invoked-before-path"),
+        pytest.param(_path_order, id="path-order"),
+        pytest.param(_windows_suffix, id="windows-suffix"),
+        pytest.param(_windows_extensionless, id="windows-extensionless"),
+        pytest.param(_normalized_project_launcher, id="normalized-project-launcher"),
+        pytest.param(_scripts_off_path, id="scripts-off-path"),
+        pytest.param(_path_before_scripts, id="path-before-scripts"),
+        pytest.param(_symlinked_launcher, id="symlinked-launcher", marks=_POSIX_HOST),
+        pytest.param(_no_launcher, id="no-launcher"),
+        pytest.param(_workspace_poisoned, id="workspace-poisoned"),
+        pytest.param(_untrusted_path_entry, id="untrusted-path-entry-skipped"),
+        pytest.param(_pipx, id="pipx", marks=_POSIX_HOST),
+        pytest.param(_group_exclusive, id="group-exclusive", marks=_POSIX_HOST),
+        pytest.param(_group_shared_executable, id="group-shared-exe", marks=_POSIX_HOST),
+        pytest.param(_group_shared_parent, id="group-shared-parent", marks=_POSIX_HOST),
+    ],
+)
+def test_preview_pins_the_trusted_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker, arrange
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setattr(runtime_spec.sys, "argv", ["python"])
-    monkeypatch.setattr(runtime_spec.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(runtime_spec, "_validator_script_directories", tuple)
-    monkeypatch.setenv("PATH", "")
+    project = _new_project(tmp_path, monkeypatch)
+    host = _Host(tmp_path, monkeypatch)
+    layout = arrange(host)
+    _install_host(host, layout, docker)
 
-    assert runtime_spec._find_trusted_validator(project) is None
+    if layout.expected is None:
+        with pytest.raises(
+            runtime_spec.RuntimeSpecError, match="canonical installed Booley launcher"
+        ):
+            runtime_spec.preview(project, plain_builder(project))
+        return
+    spec = runtime_spec.preview(project, plain_builder(project)).spec
 
-
-def test_trusted_validator_rejects_group_writable_executable_for_shared_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home = tmp_path / "home"
-    trusted = home / ".local" / "bin" / "booley"
-    trusted.parent.mkdir(parents=True)
-    trusted.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    trusted.chmod(0o775)
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setattr(runtime_spec, "_private_primary_group", lambda *_args: False)
-    assert not runtime_spec._trusted_validator(trusted, project)
+    assert Path(spec["initializeCommand"][0]) == layout.expected.resolve()
 
 
-def test_trusted_validator_rejects_group_writable_parent_for_shared_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home = tmp_path / "home"
-    trusted = home / ".local" / "bin" / "booley"
-    trusted.parent.mkdir(parents=True)
-    trusted.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    trusted.chmod(0o755)
-    trusted.parent.chmod(0o775)
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setattr(runtime_spec, "_private_primary_group", lambda *_args: False)
-    assert not runtime_spec._trusted_validator(trusted, project)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX primary-group mode policy")
-def test_trusted_validator_allows_exclusive_primary_group_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home = tmp_path / "home"
-    trusted = home / ".local" / "bin" / "booley"
-    trusted.parent.mkdir(parents=True)
-    trusted.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    trusted.chmod(0o775)
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setattr(runtime_spec, "_private_primary_group", lambda *_args: True)
-    assert runtime_spec._trusted_validator(trusted, project)
-
-
-def test_seal_pins_absolute_host_executable_and_canonical_mount(issued) -> None:
+def test_seal_pins_canonical_directory_mounts(issued) -> None:
     project, spec, _path, stamp = issued
-    command = spec["initializeCommand"]
-    assert Path(command[0]).is_absolute()
-    assert project not in Path(command[0]).parents
     expected_source = str((project / ".booley").resolve())
     assert stamp.project_data_source == expected_source
     expected_mount_source = docker_mount_path(Path(expected_source))
@@ -2291,85 +1894,25 @@ def test_seal_pins_absolute_host_executable_and_canonical_mount(issued) -> None:
     assert spec["mounts"][-1] == runtime_spec.expected_devcontainer_mount(project)
 
 
-def test_issue_rejects_missing_project_data_workspace_bind(issued_preview) -> None:
-    project, prepared, _path, _stamp = issued_preview
+@pytest.fixture
+def alias_probe(docker: FakeDocker, request: pytest.FixtureRequest):
+    """Pin an image the Booley Directory probe reaches Docker for, and answer that probe.
 
-    def drop_workspace_view(spec: dict) -> None:
-        spec["mounts"] = [m for m in spec["mounts"] if "target=/work/.booley," not in m]
+    The returned setter takes the layout the image reports, or ``None`` for a failing
+    probe. Clearing the cache models a later process: production caches per image ID.
+    """
+    docker.images[dc.SANDBOX_IMAGE] = sandbox_image(SANDBOX_IMAGE_ID)
+    request.addfinalizer(project_image.project_data_alias_capable.cache_clear)
 
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="workspace view must be pinned"):
-        runtime_spec.issue_prepared(project, damaged(prepared, drop_workspace_view))
+    def answer(layout: str | None) -> None:
+        project_image.project_data_alias_capable.cache_clear()
+        words = ("run", "--entrypoint=python3")
+        if layout is None:
+            docker.answer(*words, code=1, stderr="Docker alias probe unavailable")
+        else:
+            docker.answer(*words, stdout=layout + "\n")
 
-
-def test_issue_rejects_readonly_project_data_workspace_bind(issued_preview) -> None:
-    project, prepared, _path, _stamp = issued_preview
-
-    def make_workspace_view_readonly(spec: dict) -> None:
-        shadow = next(
-            index for index, mount in enumerate(spec["mounts"]) if "target=/work/.booley," in mount
-        )
-        spec["mounts"][shadow] += ",readonly"
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="exact host-authorized bind"):
-        runtime_spec.issue_prepared(project, damaged(prepared, make_workspace_view_readonly))
-
-
-def test_validator_bytes_are_bound_into_issuance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    prepared, path, _stamp = issue_built(project, plain_builder(project))
-    trusted_validator.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="validator has changed"):
-        runtime_spec.validate(project, prepared.spec, path)
-
-
-def test_relay_image_bytes_are_bound_into_licensed_issuance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
-) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    profile = authority.LicenseProfile(
-        "site", "flexnet", "10.20.30.40", "license-server-01", 2100, 2101
-    )
-
-    _license_profile_stubs(monkeypatch, profile)
-    monkeypatch.setattr(eda_requirements, "ensure_relay_image", lambda **_kwargs: False)
-    first = "sha256:" + "a" * 64
-    monkeypatch.setattr(eda_requirements, "_relay_image_id", lambda _runner: first)
-    prepared, path, stamp = issue_built(
-        project,
-        lambda inputs: build_spec(
-            dc.APP_NONE,
-            mcp_start_command=dc.mcp_post_start_command(),
-            protected_devcontainer_source=str(project / ".devcontainer"),
-            fixed_container_env=dict(inputs.fixed_container_environment),
-        ),
-    )
-    assert stamp.relay_image_id == first
-    monkeypatch.setattr(eda_requirements, "_relay_image_id", lambda _runner: "sha256:" + "b" * 64)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="relay image has drifted"):
-        runtime_spec.validate(project, prepared.spec, path)
-
-
-def test_validate_rejects_post_issuance_project_data_symlink_swap(issued) -> None:
-    project, spec, path, _stamp = issued
-    source = project / ".booley"
-    replacement = project / "replacement-data"
-    source.rename(replacement)
-    source.symlink_to(replacement, target_is_directory=True)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
-        runtime_spec.validate(project, spec, path)
+    return answer
 
 
 def _fresh_preview(project: Path) -> runtime_spec.PreparedSessionSpec:
@@ -2386,15 +1929,13 @@ def _link_booley_dir_entry(project: Path, target: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires host privilege")
-@pytest.mark.parametrize("alias_capable", [False, True], ids=["legacy", "canonical-alias"])
+@pytest.mark.parametrize("layout", ["directory", "canonical-alias"], ids=["legacy", "alias"])
 def test_symlinked_booley_dir_entry_issues_the_real_directory_mounts(
-    issued, monkeypatch, tmp_path: Path, alias_capable: bool
+    issued, alias_probe, tmp_path: Path, layout: str
 ) -> None:
     """A symlinked ``.booley`` entry issues the same mounts as a real directory."""
-    from booley.runtime import project_image
-
     project, _spec, _path, _stamp = issued
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: alias_capable)
+    alias_probe(layout)
     entry = project / ".booley"
     (entry / "booley.toml").write_text("[project]\n", encoding="utf-8")
     real_directory_mounts = list(_fresh_preview(project).spec["mounts"])
@@ -2402,8 +1943,6 @@ def test_symlinked_booley_dir_entry_issues_the_real_directory_mounts(
     external = tmp_path / "external-data"
     entry.rename(external)
     _link_booley_dir_entry(project, external)
-    from booley.core import booley_dir_pin
-
     booley_dir_pin.write_pin(project, booley_dir_pin.current_target(entry))
     prepared = _fresh_preview(project)
     spec = prepared.spec
@@ -2415,7 +1954,7 @@ def test_symlinked_booley_dir_entry_issues_the_real_directory_mounts(
     path = dc.devcontainer_path(project)
     assert runtime_spec.validate(project, spec, path) == stamp
     assert stamp.project_data_source == str(entry)
-    assert stamp.project_data_layout == ("canonical-alias" if alias_capable else "legacy")
+    assert stamp.project_data_layout == ("legacy" if layout == "directory" else layout)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires host privilege")
@@ -2436,8 +1975,6 @@ def test_linked_entry_issuance_requires_the_host_pin(
     # No host record authorizes the target yet: refuse with the init remedy.
     with pytest.raises(runtime_spec.RuntimeSpecError, match="booley init"):
         runtime_spec.authorized_project_data_source(project)
-
-    from booley.core import booley_dir_pin
 
     booley_dir_pin.write_pin(project, booley_dir_pin.current_target(entry))
     prepared = _fresh_preview(project)
@@ -2475,7 +2012,6 @@ def test_linked_entry_issuance_requires_the_host_pin(
         pytest.param("inside-project", "overlaps the Project", id="inside-project"),
         pytest.param("home", "too broad", id="home"),
         pytest.param("link-not-entry", "must not be a symlink", id="link-not-entry"),
-        pytest.param("mount-grammar", "mount grammar", id="mount-grammar"),
         pytest.param(
             "target-without-booley-toml", "not a Booley Directory", id="target-without-booley-toml"
         ),
@@ -2488,7 +2024,7 @@ def test_symlinked_booley_dir_entry_keeps_mount_safety_refusals(
 ) -> None:
     """Only the exact entry may be a link, and its target keeps every mount check."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    project = tmp_path / ("proj,x" if case == "mount-grammar" else "project")
+    project = tmp_path / "project"
     project.mkdir()
     booley_files = tmp_path / "booley-files"
     booley_files.mkdir()
@@ -2527,38 +2063,25 @@ def test_symlinked_booley_dir_entry_keeps_mount_safety_refusals(
         runtime_spec.authorized_project_data_source(project)
 
 
-def test_seal_requires_canonical_hash_scoped_state_volume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_validator: Path
+@pytest.mark.parametrize("create_fails", [False, True], ids=["readable", "create-fails"])
+def test_image_contract_is_read_without_running_image_code(
+    docker: FakeDocker, create_fails: bool
 ) -> None:
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="canonical Project"):
-        runtime_spec.preview(project, plain_builder(project, dc.APP_CLAUDE))
+    image = sandbox_image("sha256:trusted", None, vivado=True)
+    docker.images["sha256:trusted"] = image
+    expectation: AbstractContextManager[object] = nullcontext()
+    if create_fails:
+        docker.answer("container", "create", code=1, stderr="failed")
+        expectation = pytest.raises(
+            runtime_spec.RuntimeSpecError, match="cannot create inert container"
+        )
 
-    scoped = runtime_spec.preview(
-        project, plain_builder(project, dc.APP_CLAUDE, project_id=dc.canonical_project_id(project))
-    )
-    expected = dc.state_volume_mount(dc.APP_CLAUDE, dc.canonical_project_id(project))
-    assert expected in scoped.spec["mounts"]
+    with expectation:
+        # private: reaching this publicly needs a registered host Vivado installation.
+        runtime_spec._validate_image_contract("sha256:trusted")
 
-
-def test_image_contract_is_inspected_without_starting_candidate_code(docker: FakeDocker) -> None:
-    library = "\x7fELFfixture"
-    files = {
-        "/usr/local/bin/vivado": wrapper_path().read_bytes().decode("utf-8"),
-        "/usr/lib/x86_64-linux-gnu/libudev.so.1": library,
-        "/usr/lib/x86_64-linux-gnu/libpixman-1.so.0": library,
-        "/usr/lib/locale/locale-archive": "archive:en_US.utf8",
-    }
-    docker.images["sha256:trusted"] = {"Id": "sha256:trusted", "Files": files}
-
-    runtime_spec._validate_image_contract("sha256:trusted")
-
+    if create_fails:
+        return
     calls = docker.calls
     assert not any(call[:2] in (["run", "--rm"], ["container", "start"]) for call in calls)
     create = calls[0]
@@ -2566,93 +2089,64 @@ def test_image_contract_is_inspected_without_starting_candidate_code(docker: Fak
     assert {"--network", "none", "--read-only", "--cap-drop", "ALL"}.issubset(create)
     # Image libraries are symlinks: every copy must follow them.
     copies = [call for call in calls if call[:2] == ["container", "cp"]]
-    assert [call[2] for call in copies] == ["-L"] * len(files)
+    assert [call[2] for call in copies] == ["-L"] * len(image["Files"])
     assert calls[-1][:3] == ["container", "rm", "-f"]
 
 
-def test_image_contract_rejects_failed_inert_container_creation(docker: FakeDocker) -> None:
-    docker.answer("container", "create", code=1, stderr="failed")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot create inert container"):
-        runtime_spec._validate_image_contract("sha256:trusted")
-
-
-def test_extracted_image_contract_rejects_fake_library(tmp_path: Path) -> None:
-    (tmp_path / "vivado-wrapper").write_bytes(wrapper_path().read_bytes())
-    (tmp_path / "libudev.so.1").write_bytes(b"not-elf")
-    (tmp_path / "libpixman-1.so.0").write_bytes(b"\x7fELFfixture")
-    (tmp_path / "locale-archive").write_bytes(b"archive:en_US.utf8")
-    with pytest.raises(eda_requirements.SessionRequirementsError, match="invalid libudev"):
-        eda_requirements.validate_image_observations(tmp_path)
-
-
-def test_extracted_image_contract_rejects_wrong_wrapper(tmp_path: Path) -> None:
-    (tmp_path / "vivado-wrapper").write_bytes(b"wrong")
-    with pytest.raises(
-        eda_requirements.SessionRequirementsError, match="wrong Vivado wrapper digest"
-    ):
-        eda_requirements.validate_image_observations(tmp_path)
-
-
-def test_extracted_image_contract_rejects_unreadable_library(tmp_path: Path) -> None:
-    (tmp_path / "vivado-wrapper").write_bytes(wrapper_path().read_bytes())
-    with pytest.raises(
-        eda_requirements.SessionRequirementsError, match="cannot inspect Sandbox Image library"
-    ):
-        eda_requirements.validate_image_observations(tmp_path)
-
-
-def test_extracted_image_contract_requires_en_us_locale(tmp_path: Path) -> None:
-    (tmp_path / "vivado-wrapper").write_bytes(wrapper_path().read_bytes())
-    (tmp_path / "libudev.so.1").write_bytes(b"\x7fELFfixture")
-    (tmp_path / "libpixman-1.so.0").write_bytes(b"\x7fELFfixture")
-    (tmp_path / "locale-archive").write_bytes(b"archive:C.UTF-8")
-    with pytest.raises(
-        eda_requirements.SessionRequirementsError, match="lacks the required en_US"
-    ):
-        eda_requirements.validate_image_observations(tmp_path)
-
-
-@pytest.mark.parametrize("section", ["remoteEnv", "containerEnv"])
-def test_compiler_cache_identity_is_fixed_and_old_specs_need_refresh(issued, section):
-    project, spec, path, _stamp = issued
-    assert spec[section]["BOOLEY_COMPILER_CACHE_ROOT"] == "/booley/.runtime/compiler-cache/ccache"
-    spec[section].pop("BOOLEY_COMPILER_CACHE_ROOT")
-    with pytest.raises(runtime_spec.RuntimeSpecError):
-        runtime_spec.validate(project, spec, path)
-    # An old Sandbox authenticates against its own stamp; the environment
-    # check must then name the actionable fix, not a generic key diff.
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="Compiler-cache root differs"):
-        runtime_spec._validate_environment(spec, None, "proxy", project)
+_ELF = b"\x7fELFfixture"
+_EN_US = b"archive:en_US.utf8"
 
 
 @pytest.mark.parametrize(
-    "target", ["/booley/hidden", "//booley/hidden", "/booley/../booley/hidden"]
+    ("wrapper", "libraries", "match"),
+    [
+        pytest.param(None, (b"not-elf", _ELF, _EN_US), "invalid libudev", id="fake-library"),
+        pytest.param(b"wrong", (), "wrong Vivado wrapper digest", id="wrong-wrapper"),
+        pytest.param(None, (), "cannot inspect Sandbox Image library", id="unreadable-library"),
+        pytest.param(
+            None,
+            (_ELF, _ELF, b"archive:C.UTF-8"),
+            "lacks the required en_US",
+            id="no-en-us-locale",
+        ),
+    ],
 )
-def test_canonical_alias_seal_keeps_shadow_and_rejects_alias_subtree_drift(
-    issued, monkeypatch, target
-):
-    from booley.runtime import project_image
+def test_extracted_image_contract_refusals(
+    tmp_path: Path, wrapper: bytes | None, libraries: tuple[bytes, ...], match: str
+) -> None:
+    """``wrapper=None`` extracts the shipped wrapper."""
+    (tmp_path / "vivado-wrapper").write_bytes(wrapper or wrapper_path().read_bytes())
+    names = ("libudev.so.1", "libpixman-1.so.0", "locale-archive")
+    for name, content in zip(names, libraries, strict=False):
+        (tmp_path / name).write_bytes(content)
 
-    project, _legacy, _path, _stamp = issued
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: True)
-    prepared, path, stamp = issue_built(project, plain_builder(project))
-    spec = prepared.spec
-    assert not any("target=/booley," in mount for mount in spec["mounts"])
-    expected_source = docker_mount_path(project / ".booley")
-    assert f"source={expected_source},target=/work/.booley,type=bind" in spec["mounts"]
-    assert stamp.project_data_layout == "canonical-alias"
-    assert runtime_spec.validate(project, spec, path) == stamp
+    with pytest.raises(eda_requirements.SessionRequirementsError, match=match):
+        eda_requirements.validate_image_observations(tmp_path)
 
-    def add_alias_subtree_mount(drifted: dict) -> None:
-        drifted["mounts"].insert(1, f"source={expected_source},target={target},type=bind,readonly")
+
+@pytest.mark.parametrize(
+    "mount",
+    ["/booley/hidden", "//booley/hidden", "/booley/../booley/hidden", "dst", "destination"],
+)
+def test_canonical_alias_rejects_alias_subtree_mounts(
+    issuable_project: Path, alias_probe, mount: str
+) -> None:
+    project = issuable_project
+    alias_probe("canonical-alias")
+    prepared = runtime_spec.preview(project, plain_builder(project))
+    source = docker_mount_path(project / ".booley")
+    if mount in ("dst", "destination"):
+        added = _add_mount(f"type=tmpfs,{mount}=//booley/hidden", last=True)
+    else:
+        added = _add_mount(f"source={source},target={mount},type=bind,readonly")
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match="alias-subtree"):
-        runtime_spec.issue_prepared(project, damaged(prepared, add_alias_subtree_mount))
+        runtime_spec.issue_prepared(project, damaged(prepared, added))
 
 
-@pytest.mark.parametrize("alias_capable", [False, True], ids=["legacy", "canonical-alias"])
+@pytest.mark.parametrize("answer", ["directory", "canonical-alias"], ids=["legacy", "alias"])
 def test_previewed_spec_issues_for_every_project_data_layout(
-    issued, monkeypatch, alias_capable
+    issuable_project: Path, alias_probe, answer: str
 ) -> None:
     """Init's preview -> issue_prepared round trip must accept its own layout.
 
@@ -2660,11 +2154,9 @@ def test_previewed_spec_issues_for_every_project_data_layout(
     canonical-alias spec; that prepared spec must issue without being mistaken
     for authority drift (the 0.3.0 release-candidate init Step 15 failure).
     """
-    from booley.runtime import project_image
-
-    project, _spec, _path, _stamp = issued
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: alias_capable)
-    expected_layout = "canonical-alias" if alias_capable else "legacy"
+    project = issuable_project
+    alias_probe(answer)
+    expected_layout = "legacy" if answer == "directory" else answer
 
     def build(inputs: runtime_spec.SessionSpecInputs) -> dict:
         return build_spec(
@@ -2687,273 +2179,106 @@ def test_previewed_spec_issues_for_every_project_data_layout(
     assert document["version"] == runtime_spec.STAMP_VERSION == 5
     assert document["project_data_layout"] == expected_layout
     assert runtime_spec.validate(project, prepared.spec, dc.devcontainer_path(project)) == stamp
+    if expected_layout == "canonical-alias":
+        mounts = prepared.spec["mounts"]
+        assert not any("target=/booley," in mount for mount in mounts)
+        source = docker_mount_path(project / ".booley")
+        assert f"source={source},target=/work/.booley,type=bind" in mounts
 
 
-@pytest.mark.parametrize("key", ["dst", "destination"])
-def test_canonical_alias_rejects_nonbind_mount_destination_synonyms(issued, monkeypatch, key):
-    from booley.runtime import project_image
-
-    project, _legacy, _path, _stamp = issued
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: True)
-    prepared = runtime_spec.preview(project, plain_builder(project))
-
-    def add_tmpfs_alias_mount(spec: dict) -> None:
-        spec["mounts"].append(f"type=tmpfs,{key}=//booley/hidden")
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="alias-subtree"):
-        runtime_spec.issue_prepared(project, damaged(prepared, add_tmpfs_alias_mount))
-
-
-def test_sealing_alias_probe_failure_is_a_runtime_spec_error(issued, monkeypatch):
-    from booley.runtime import project_image
-
-    project, _legacy, _path, _stamp = issued
-
-    def unavailable(_image):
-        raise project_image.DockerImageError("Docker alias probe unavailable")
-
-    monkeypatch.setattr(project_image, "project_data_alias_capable", unavailable)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="alias probe unavailable"):
-        runtime_spec.preview(project, plain_builder(project))
-
-
-def test_validation_alias_probe_failure_is_a_runtime_spec_error(issued, monkeypatch):
-    from booley.runtime import project_image
-
-    project, _legacy, _path, _stamp = issued
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: True)
+@pytest.mark.parametrize("case", ["seal-failure", "validate-failure", "validate-lost"])
+def test_alias_probe_failure_or_loss_is_a_runtime_spec_error(
+    issuable_project: Path, alias_probe, case: str
+) -> None:
+    project = issuable_project
+    if case == "seal-failure":
+        alias_probe(None)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot prove Booley Directory"):
+            runtime_spec.preview(project, plain_builder(project))
+        return
+    alias_probe("canonical-alias")
     prepared, path, _stamp = issue_built(project, plain_builder(project))
+    if case == "validate-failure":
+        alias_probe(None)
+        match = "cannot prove Booley Directory layout"
+    else:
+        alias_probe("directory")
+        match = "no longer proves the canonical Booley Directory alias"
 
-    def unavailable(_image):
-        raise project_image.DockerImageError("Docker alias probe unavailable")
-
-    monkeypatch.setattr(project_image, "project_data_alias_capable", unavailable)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="alias probe unavailable"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
         runtime_spec.validate(project, prepared.spec, path)
 
 
 @pytest.mark.parametrize(
-    "mount",
+    ("edit", "match"),
     [
-        "type=tmpfs,Target=/booley/hidden",
-        'type=tmpfs,"dst=/booley/hidden"',
-        "type=tmpfs,target=/safe,dst=/booley/hidden",
+        pytest.param(
+            lambda raw: raw.pop("project_data_layout"),
+            "unexpected or missing fields",
+            id="missing-layout",
+        ),
+        pytest.param(
+            lambda raw: raw.update(unknown=1), "unexpected or missing fields", id="unknown-field"
+        ),
+        *(
+            pytest.param(
+                lambda raw, layout=layout: raw.update(project_data_layout=layout),
+                "host-issued spec stamp",
+                id=f"layout-{name}",
+            )
+            for name, layout in (
+                ("list", []),
+                ("dict", {}),
+                ("none", None),
+                ("int", 42),
+                ("unknown", "unknown-layout"),
+            )
+        ),
     ],
 )
-def test_mount_parser_rejects_noncanonical_or_conflicting_destination_authority(mount):
-    with pytest.raises(runtime_spec.RuntimeSpecError):
-        runtime_spec._mount_target(mount)
-
-
-def test_mount_parser_normalizes_source_alias_and_rejects_conflict():
-    fields = runtime_spec._mount_fields("src=/owned,target=/safe,type=bind,readonly")
-    assert fields["source"] == "/owned"
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="conflicting or repeated fields"):
-        runtime_spec._mount_fields("source=/owned,src=/other,target=/safe,type=bind,readonly")
-
-
-def test_mount_surface_rejects_normalized_forbidden_target():
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="forbidden host authority"):
-        runtime_spec._validate_mount_surfaces(
-            ["source=/owned,target=/var/run//docker.sock,type=bind,readonly"], None
-        )
-
-
-def test_issuance_document_requires_project_data_layout(
-    issued: tuple[Path, dict, Path, runtime_spec.Issuance],
-) -> None:
-    from dataclasses import asdict
-
+def test_issuance_document_refusals(issued, edit, match: str) -> None:
     _project, _spec, _path, stamp = issued
     raw = asdict(stamp)
     assert runtime_spec.issuance_from_document(raw) == stamp
-    raw.pop("project_data_layout")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="unexpected or missing fields"):
+    edit(raw)
+
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
         runtime_spec.issuance_from_document(raw)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="unexpected or missing fields"):
-        runtime_spec.issuance_from_document({**raw, "project_data_layout": "legacy", "unknown": 1})
 
 
-@pytest.mark.parametrize("layout", [[], {}, None, 42, "unknown-layout"])
-def test_issuance_document_rejects_malformed_layout_as_spec_error(
-    issued: tuple[Path, dict, Path, runtime_spec.Issuance], layout: object
+def test_seal_pins_external_project_identity_and_detects_stale_config(
+    issuable_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
-    from dataclasses import asdict
-
-    _project, _spec, _path, stamp = issued
-    with pytest.raises(runtime_spec.RuntimeSpecError):
-        runtime_spec.issuance_from_document({**asdict(stamp), "project_data_layout": layout})
-
-
-@pytest.mark.parametrize("section", ["containerEnv", "remoteEnv"])
-@pytest.mark.parametrize(
-    "key",
-    [
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_KEY_0",
-        "GIT_CONFIG_VALUE_0",
-        "GIT_CONFIG_KEY_1",
-        "GIT_CONFIG_VALUE_1",
-    ],
-)
-@pytest.mark.parametrize("drift", [None, "different", "${localEnv:GITHUB_TOKEN}"])
-def test_issued_git_environment_rejects_missing_and_drift(issued, section, key, drift):
-    _project, spec, _path, stamp = issued
-    assert spec["containerEnv"][key] == spec["remoteEnv"][key]
-    if drift is None:
-        spec[section].pop(key)
-    else:
-        spec[section][key] = drift
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"\[agent.git\].*drifted"):
-        runtime_spec._validate_git_identity_environment(spec, Path(stamp.project_data_source))
-
-
-def test_issuance_pins_authoritative_external_identity_and_detects_stale_config(issued, tmp_path):
-    _project, spec, _path, _stamp = issued
-    (tmp_path / "booley.toml").write_text(
-        '[agent.git]\nname="External Agent"\nemail="external@example.invalid"\n'
-    )
-    runtime_spec._pin_git_identity(spec, tmp_path)
-    for section in ("containerEnv", "remoteEnv"):
-        assert spec[section]["GIT_CONFIG_VALUE_0"] == "External Agent"
-        assert spec[section]["GIT_CONFIG_VALUE_1"] == "external@example.invalid"
-    runtime_spec._validate_git_identity_environment(spec, tmp_path)
-    (tmp_path / "booley.toml").write_text('[agent.git]\nname="Changed Agent"\n')
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="identity has drifted"):
-        runtime_spec._validate_git_identity_environment(spec, tmp_path)
-
-
-def test_old_identity_lifecycle_is_rejected(issued):
-    _project, spec, _path, _stamp = issued
-    spec["postStartCommand"] = "python -m booley.runtime.incontainer_git_identity"
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="postStartCommand"):
-        runtime_spec._validate_lifecycle(spec)
-
-
-def test_seal_pins_external_project_identity_over_builder_defaults(issued, tmp_path, monkeypatch):
-    project, _spec, _path, _stamp = issued
+    project = issuable_project
+    request.addfinalizer(reset_cache)
     external = tmp_path / "external-data"
     external.mkdir()
-    (external / "booley.toml").write_text(
-        '[agent.git]\nname="Mounted Agent"\nemail="mounted@example.invalid"\n'
-    )
+    config = external / "booley.toml"
+    config.write_bytes(b'[agent.git]\nname="Mounted Agent"\nemail="mounted@example.invalid"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(external))
-    built = build_spec(dc.APP_NONE, protected_devcontainer_source=str(project / ".devcontainer"))
+    reset_cache()
+    built = build_spec(
+        dc.APP_NONE,
+        mcp_start_command=dc.mcp_post_start_command(),
+        protected_devcontainer_source=str(project / ".devcontainer"),
+    )
     assert built["remoteEnv"]["GIT_CONFIG_VALUE_0"] == "Dev"
-    spec = runtime_spec.preview(project, fixed(built)).spec
+
+    prepared, path, _stamp = issue_built(project, fixed(built))
+
     for section in ("containerEnv", "remoteEnv"):
-        assert spec[section]["GIT_CONFIG_VALUE_0"] == "Mounted Agent"
-        assert spec[section]["GIT_CONFIG_VALUE_1"] == "mounted@example.invalid"
+        assert prepared.spec[section]["GIT_CONFIG_VALUE_0"] == "Mounted Agent"
+        assert prepared.spec[section]["GIT_CONFIG_VALUE_1"] == "mounted@example.invalid"
+    config.write_bytes(b'[agent.git]\nname="Changed Agent"\n')
+    reset_cache()
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="identity has drifted"):
+        runtime_spec.validate(project, prepared.spec, path)
 
 
-def test_pipx_symlink_resolves_to_active_persistent_venv(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    prefix = home / ".local/share/pipx/venvs/booley-rtl"
-    scripts = "Scripts" if os.name == "nt" else "bin"
-    name = "booley.exe" if os.name == "nt" else "booley"
-    launcher = prefix / scripts / name
-    launcher.parent.mkdir(parents=True)
-    launcher.write_text("#!/bin/sh\nexit 0\n")
-    launcher.chmod(0o755)
-    linked = home / ".local/bin" / name
-    linked.parent.mkdir(parents=True)
-    linked.symlink_to(launcher)
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setattr(runtime_spec.sys, "prefix", str(prefix))
-    monkeypatch.setattr(runtime_spec.sys, "base_prefix", "/usr")
-    monkeypatch.setattr(runtime_spec.sys, "argv", [str(linked)])
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-    assert runtime_spec._find_trusted_validator(project) == launcher.resolve()
-
-
-def test_missing_launcher_repair_names_canonical_installed_launcher(monkeypatch, tmp_path):
-    monkeypatch.setattr(runtime_spec, "_find_trusted_validator", lambda _project: None)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="canonical installed Booley launcher"):
-        runtime_spec._pin_initialize_command(
-            tmp_path, {"initializeCommand": runtime_spec.initialize_command()}
-        )
-
-
-def test_initialize_validator_accepts_only_approved_complete_forms(
-    tmp_path, monkeypatch, trusted_validator
-):
-    project = tmp_path / "project"
-    project.mkdir()
-    command = runtime_spec.initialize_command(str(trusted_validator))
-    runtime_spec._validate_initialize_command(project, command)
-    for altered in (
-        [*command[:3], "--project-root", *command[4:]],
-        [*command, "extra"],
-        [*command[:4], "/untrusted/workspace"],
-        ["relative-booley", *command[1:]],
-        [command[0], "session", "up", *command[3:]],
-    ):
-        with pytest.raises(runtime_spec.RuntimeSpecError):
-            runtime_spec._validate_initialize_command(project, altered)
-
-
-def test_pinning_rejects_legacy_initialize_form(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    executable = tmp_path / "trusted/bin/booley"
-    monkeypatch.setattr(runtime_spec, "_find_trusted_validator", lambda _project: executable)
-    current = {"initializeCommand": runtime_spec.initialize_command()}
-    runtime_spec._pin_initialize_command(project, current)
-    assert current["initializeCommand"] == runtime_spec.initialize_command(str(executable))
-    legacy = runtime_spec.initialize_command()
-    legacy[3] = "--project-root"
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="no fixed host validation command"):
-        runtime_spec._pin_initialize_command(project, {"initializeCommand": legacy})
-
-
-def test_previously_issued_legacy_initialize_command_is_rejected(
-    tmp_path, monkeypatch, trusted_validator
-):
-    """Model an old issuer: a spec sealed with the `--project-root` command no longer issues."""
-    del trusted_validator
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").mkdir()
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:image")
-    original_pin = runtime_spec._pin_initialize_command
-
-    def old_issuer_pin(root, spec):
-        original_pin(root, spec)
-        spec["initializeCommand"][3] = "--project-root"
-
-    monkeypatch.setattr(runtime_spec, "_pin_initialize_command", old_issuer_pin)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="no fixed host validation command"):
-        prepared = runtime_spec.preview(project, plain_builder(project))
-        runtime_spec.issue_prepared(project, prepared)
-
-
-def test_project_label_preserves_exact_full_digest_for_deleted_root():
-    stamp = runtime_spec.Issuance(
-        version=1,
-        project_root="/deleted/Project",
-        spec_sha256="a" * 64,
-        image="image",
-        image_id="sha256:" + "b" * 64,
-        keeper_image="keeper",
-        policy_revision=1,
-        installation=None,
-        license_profile=None,
-        wrapper_sha256=None,
-        relay_image_id=None,
-        validator_sha256="c" * 64,
-    )
-    labels = dict(label.split("=", 1) for label in runtime_spec.labels(stamp))
-    # SHA-256 of the exact root spelling "/deleted/Project" (case preserved).
-    assert (
-        labels["booley.project-id"]
-        == "40a9a00ad95eff5ad063a2c00dddc31669d637d22842c9716636e3b378dc09d4"
-    )
-    assert labels["booley.spec-digest"] == "a" * 64
-
-
-def test_labels_cover_requires_every_issuance_label_value() -> None:
+def test_issuance_labels_name_the_project_and_cover_every_value() -> None:
     issuance = runtime_spec.Issuance(
         version=1,
         project_root="/deleted/Project",
@@ -2970,6 +2295,12 @@ def test_labels_cover_requires_every_issuance_label_value() -> None:
     )
     container_labels = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))
 
+    # SHA-256 of the exact root spelling "/deleted/Project" (case preserved).
+    assert (
+        container_labels["booley.project-id"]
+        == "40a9a00ad95eff5ad063a2c00dddc31669d637d22842c9716636e3b378dc09d4"
+    )
+    assert container_labels["booley.spec-digest"] == "a" * 64
     assert runtime_spec.missing_labels(issuance, container_labels) == ()
     assert runtime_spec.labels_cover(issuance, {**container_labels, "extra": "kept"})
     assert not runtime_spec.labels_cover(issuance, {**container_labels, "booley.eda-policy": "2"})
@@ -2982,9 +2313,7 @@ def test_labels_cover_requires_every_issuance_label_value() -> None:
     )
 
 
-def test_real_git_issued_environment_preserves_host_identity(issued, monkeypatch):
-    import sys
-
+def test_real_git_issued_environment_preserves_host_identity(issued) -> None:
     assert _HOST_GIT is not None, "real Git is required for the identity regression"
     project, spec, _path, stamp = issued
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -3028,118 +2357,32 @@ def test_real_git_issued_environment_preserves_host_identity(issued, monkeypatch
     assert git("config", "--global", "user.name") == "Human Global"
 
 
-def test_validation_refuses_lost_canonical_alias_capability(issued, monkeypatch):
-    from booley.runtime import project_image
-
-    project, _legacy, _path, _stamp = issued
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: True)
-    prepared, path, _stamp = issue_built(project, plain_builder(project))
-    monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: False)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="canonical Booley Directory alias"):
-        runtime_spec.validate(project, prepared.spec, path)
-
-
-def test_authorized_directory_source_refuses_an_ordinary_file(issued, monkeypatch, tmp_path):
-    project, _spec, _path, _stamp = issued
-    source = tmp_path / "not-a-directory"
-    source.write_text("keep", encoding="utf-8")
-    monkeypatch.setenv("BOOLEY_DIR", str(source.resolve()))
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="mount source is not a directory"):
-        runtime_spec.authorized_project_data_source(project)
-    assert source.read_text(encoding="utf-8") == "keep"
-
-
-@pytest.mark.parametrize("count", [0, 2])
-def test_seal_refuses_missing_or_duplicate_directory_authority(issued, count):
-    project, _issued_spec, _path, _stamp = issued
-    spec = build_spec(
-        dc.APP_NONE,
-        mcp_start_command=dc.mcp_post_start_command(),
-        protected_devcontainer_source=str(project / ".devcontainer"),
-    )
-    mounts = spec["mounts"]
-    selected = [raw for raw in mounts if runtime_spec._mount_target(raw) == "/booley"]
-    assert len(selected) == 1
-    spec["mounts"] = [raw for raw in mounts if raw not in selected] + selected * count
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="one exact writable bind"):
-        runtime_spec.preview(project, fixed(spec))
-
-
-def test_seal_refuses_an_already_mounted_directory_workspace_view(issued):
-    project, _issued_spec, _path, _stamp = issued
-    spec = build_spec(
-        dc.APP_NONE,
-        mcp_start_command=dc.mcp_post_start_command(),
-        protected_devcontainer_source=str(project / ".devcontainer"),
-    )
-    spec["mounts"].append("source=/untrusted,target=/work/.booley,type=bind")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="workspace view is already mounted"):
-        runtime_spec.preview(project, fixed(spec))
-
-
-def test_runtime_directory_mount_requires_host_source_authority(issued):
+def test_runtime_directory_mount_requires_host_source_authority(issued) -> None:
     project, _spec, _path, _stamp = issued
     with pytest.raises(
         runtime_spec.RuntimeSpecError, match="lacks an authorized Booley Directory"
     ):
+        # private: the stamp schema refuses an empty source, so no issuance carries one here.
         runtime_spec._require_project_data_mount([], None, project)
 
 
-def test_runtime_directory_mount_requires_canonical_source(issued):
-    project, _spec, _path, _stamp = issued
-    intermediate = project / "existing"
-    intermediate.mkdir()
-    source = intermediate / ".." / ".booley"
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="mount source is no longer canonical"):
-        runtime_spec._require_project_data_mount([], str(source), project)
-
-
-def test_canonical_alias_rejects_external_directory_authority(issued, tmp_path):
-    project, _spec, _path, _stamp = issued
-    external = tmp_path / "external"
-    external.mkdir()
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="checkout-local Booley Directory"):
-        runtime_spec._require_project_data_mount(
-            [], str(external), project, layout="canonical-alias"
-        )
-
-
-@pytest.mark.parametrize("damage", ["missing", "duplicate", "readonly"])
-def test_runtime_directory_mount_refuses_inexact_host_bind(issued, damage):
-    project, _spec, _path, _stamp = issued
-    source = project / ".booley"
-    mount = f"source={docker_mount_path(source)},target=/booley,type=bind"
-    mounts = {"missing": [], "duplicate": [mount, mount], "readonly": [mount + ",readonly"]}[
-        damage
-    ]
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="one exact host-authorized bind"):
-        runtime_spec._require_project_data_mount(mounts, str(source), project)
-
-
 @pytest.mark.parametrize("boundary", ["issuance", "runtime", "lifecycle"])
-def test_directory_alias_proof_refuses_missing_image_identity_before_docker(monkeypatch, boundary):
-    from booley.runtime import image_lifecycle, project_image
-
-    probe = Mock(side_effect=AssertionError("malformed identity must not reach Docker"))
-    monkeypatch.setattr(project_image, "project_data_alias_capable", probe)
+def test_directory_alias_proof_refuses_missing_image_identity_before_docker(
+    docker: FakeDocker, boundary: str
+) -> None:
+    docker.forget_calls()
+    # private: no public path hands any of these three proofs a missing image identity.
     checks = {
         "issuance": (runtime_spec._project_data_alias_capable, runtime_spec.RuntimeSpecError),
         "runtime": (session_runtime._project_data_alias_capable, session_runtime.SessionError),
         "lifecycle": (image_lifecycle._layout_alias_capable, image_lifecycle.ImageLifecycleError),
     }
     check, error = checks[boundary]
+
     with pytest.raises(error, match="Sandbox image identity is unavailable"):
         check(None)
-    probe.assert_not_called()
 
-
-@pytest.mark.parametrize("section", ["remoteEnv", "containerEnv"])
-@pytest.mark.parametrize("key", ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"])
-def test_issued_spec_rejects_unplanned_credential_environment(issued, section, key):
-    project, spec, path, _ = issued
-    spec[section][key] = f"${{localEnv:{key}}}"
-    with pytest.raises(runtime_spec.RuntimeSpecError):
-        runtime_spec.validate(project, spec, path)
+    assert docker.calls == []
 
 
 def test_policy_change_requires_refresh_even_when_shell_exports_change(issued, monkeypatch):
@@ -3154,27 +2397,27 @@ def test_policy_change_requires_refresh_even_when_shell_exports_change(issued, m
         runtime_spec.validate(project, spec, path)
 
 
-def test_old_credential_schema_requires_refresh(issued):
-    project, spec, path, _ = issued
-    del spec["remoteEnv"]["BOOLEY_CREDENTIAL_SCHEMA"]
-    with pytest.raises(runtime_spec.RuntimeSpecError):
-        runtime_spec.validate(project, spec, path)
-
-
 @pytest.mark.parametrize(
-    "damage", ["other-provider", "wrong-placeholder", "subscription-bind", "subscription-hook"]
+    "damage",
+    [
+        "other-provider",
+        "wrong-placeholder",
+        "workspace-value",
+        "custom-headers",
+        "subscription-bind",
+        "subscription-hook",
+    ],
 )
 @pytest.mark.parametrize("vivado_requested", [False, True])
 def test_sealing_rejects_policy_violations_before_issuance(
     issued, monkeypatch, request, damage, vivado_requested
 ):
-    from booley.runtime import auth_token
-
     project, _, _, _ = issued
     home = project.parent / "credential-home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_SYNTHETIC")
     (project / ".booley" / "booley.toml").write_text(
         '[agent]\nprovider="claude"\nauth="api_key"\n'
         + ('[eda.vivado]\nprovisioning="image"\n' if vivado_requested else "")
@@ -3194,6 +2437,10 @@ def test_sealing_rejects_policy_violations_before_issuance(
         spec["remoteEnv"]["OPENAI_API_KEY"] = "${localEnv:OPENAI_API_KEY}"
     elif damage == "wrong-placeholder":
         spec["remoteEnv"]["ANTHROPIC_API_KEY"] = "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
+    elif damage == "workspace-value":
+        spec["remoteEnv"]["ANTHROPIC_WORKSPACE_ID"] = "wrkspc_SYNTHETIC"
+    elif damage == "custom-headers":
+        spec["remoteEnv"]["ANTHROPIC_CUSTOM_HEADERS"] = "${localEnv:ANTHROPIC_CUSTOM_HEADERS}"
     elif damage == "subscription-bind":
         spec["mounts"].insert(
             0,
@@ -3202,11 +2449,12 @@ def test_sealing_rejects_policy_violations_before_issuance(
     else:
         fragment = next(
             fragment
+            # private: no public builder puts the subscription seed hook into an api_key spec.
             for fragment in runtime_spec._FIXED_SEED_FRAGMENTS
             if ".claude-creds-seed.json" in fragment
         )
         spec["postStartCommand"] = f"{fragment}; {spec['postStartCommand']}"
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"credential|seed"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"credential|seed|unsupported"):
         runtime_spec.preview(project, fixed(spec))
 
 
@@ -3794,7 +3042,7 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
         b' "providers": {"allowedDrivers": ["claudeAgent", "codex"]}}}'
     )
     project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_ONLY)
-    docker.images = {"sha256:image": sandbox_image("sha256:image", image_policy)}
+    docker.images = dict.fromkeys(docker.images, sandbox_image("sha256:image", image_policy))
     prepared, _, _ = issue_built(project, fixed(spec))
     policy_file = project.resolve() / ".devcontainer" / "t3code-policy.json"
     mount = (
@@ -3869,7 +3117,7 @@ def test_issuance_refuses_an_image_without_a_usable_t3_code_policy(
     issued, docker: FakeDocker, monkeypatch, request, image_policy, message
 ):
     project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_ONLY)
-    docker.images = {"sha256:image": sandbox_image("sha256:image", image_policy)}
+    docker.images = dict.fromkeys(docker.images, sandbox_image("sha256:image", image_policy))
     with pytest.raises(runtime_spec.RuntimeSpecError, match=message):
         issue_built(project, fixed(spec))
     assert not (project / ".devcontainer" / "t3code-policy.json").exists()
@@ -4067,25 +3315,6 @@ def test_default_change_without_clis_requires_refresh(issued, monkeypatch, reque
         match=r"without \[agent\] clis only \[agent\] default is allowed\)$",
     ):
         runtime_spec.validate(project, issued_spec, path)
-
-
-def test_vscode_prepare_agent_cli_refusal_names_vscode_steps(issued, monkeypatch, request):
-    project, spec, _ = _multi_cli_project(
-        issued, monkeypatch, request, '[agent]\ndefault = "claude"\n'
-    )
-    issued_spec, path = _issue_spec(project, spec)
-    runtime_spec.validate(project, issued_spec, path)
-    _set_toml(project, request, '[agent]\ndefault = "codex"\n')
-    monkeypatch.setattr(session_runtime, "_refuse_outdated_vscode_containers", lambda *_: None)
-
-    with pytest.raises(session_runtime.SessionError) as caught:
-        session_runtime._refuse_then_validate(project, issued_spec)
-
-    message = str(caught.value)
-    assert message.endswith(
-        "on the host run `booley init`, then use Dev Containers: Rebuild Container"
-    )
-    assert "session refresh" not in message
 
 
 def test_cli_set_change_requires_refresh(issued, monkeypatch, request):

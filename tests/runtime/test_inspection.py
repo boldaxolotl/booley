@@ -51,6 +51,7 @@ def _host_side(monkeypatch, fake_sandbox_attachment):
     place(monkeypatch, RuntimeLocation.HOST)
 
 
+fake_docker = resolution_fixtures.fake_docker
 project_sandbox_resolution = resolution_fixtures.project_sandbox_resolution
 workspace = resolution_fixtures.workspace
 
@@ -529,7 +530,7 @@ def _issuance_for(root: Path, image: str):
 def _duplicate_editor(fixture) -> None:
     other = json.loads(json.dumps(fixture.state))
     other["Id"], other["Name"] = "b" * 64, "/second-editor"
-    fixture.documents[other["Id"]] = other
+    resolution_fixtures._place(fixture.fake, "second-editor", other)
 
 
 @pytest.mark.parametrize(
@@ -550,10 +551,11 @@ def _duplicate_editor(fixture) -> None:
     ],
 )
 def test_host_inspection_resolves_project_sandbox(
-    workspace, project_sandbox_resolution, docker, change, expected
+    workspace, project_sandbox_resolution, change, expected
 ):
     fixture = project_sandbox_resolution
     change(fixture)
+    fixture.place()
     messages = _messages(_resolved_issuance(fixture, workspace), "fail")
     if expected is None:
         assert not any(

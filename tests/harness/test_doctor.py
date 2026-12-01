@@ -27,8 +27,16 @@ from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import core_projection, selftest_overlay, target_inspection
-from booley.harness import developer_probe, doctor, doctor_deep, host_diagnostics, web_isolation
+from booley.harness import (
+    developer_probe,
+    doctor,
+    doctor_deep,
+    host_diagnostics,
+    web_isolation,
+    worktree_cmd,
+)
 from booley.harness.setup import readiness
+from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.presentation import colors
 from booley.runtime import (
     agent_config,
@@ -47,12 +55,19 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
 from booley.targets.catalog import TargetCatalog
 from tests.agent_call_fake import install_agent
-from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
+from tests.booley_checkouts_support import (
+    LAYOUTS,
+    RUNTIMES,
+    commit_all,
+    init_repo,
+    isolate_git,
+    linked_worktree,
+)
 from tests.conftest import add_git_command_config
 from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
-from tests.docker_host_support import fake_docker_host
+from tests.docker_host_support import fake_docker_host, fake_sandbox_meminfo
 from tests.git_command_fake import REAL_RUN
 from tests.harness import test_session_runtime as resolution_fixtures
 from tests.harness.doctor_environment_support import (
@@ -62,7 +77,9 @@ from tests.harness.doctor_environment_support import (
     t3_pin,
 )
 from tests.harness.doctor_run_support import (
+    enter_sandbox,
     finding_messages,
+    findings,
     git_init,
     run_doctor,
     runtime_setup,
@@ -478,6 +495,229 @@ def test_doctor_warns_when_devcontainer_missing(tmp_path, monkeypatch, capsys):
     assert rc == 1
     assert "Sandbox host issuance is invalid" in output
     assert "no .devcontainer/devcontainer.json" in output
+
+
+def _doctor_project(root: Path) -> Path:
+    """Commit a Project with a drifted Sandbox spec and guidance; return its booley.toml."""
+    init_repo(root)
+    booley_dir = write_project(root)
+    toml = booley_dir / "booley.toml"
+    toml.write_text(toml.read_text(encoding="utf-8") + 'default = "claude"\n', encoding="utf-8")
+    spec_path = dc.devcontainer_path(root)
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    spec.setdefault("remoteEnv", {})["BOOLEY_AGENT_APP"] = "auto"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
+    ensure_guidance_links(root, booley_dir)
+    commit_all(root)
+    return toml
+
+
+def _prepared_worktree(main: Path, root: Path) -> Path:
+    add = ["git", "worktree", "add", "-q", "-b", "t3", str(root)]
+    run_bounded_child(add, cwd=main, check=True)
+    prepare = argparse.Namespace(worktree_command="prepare", path=root)
+    assert worktree_cmd.run(prepare, root) == 0
+    return root
+
+
+@pytest.mark.parametrize("checkout", ["main", "worktree", "invalid-main"])
+def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
+    tmp_path, monkeypatch, checkout
+):
+    isolate_git(tmp_path, monkeypatch)  # also unsets BOOLEY_DIR, which prepare refuses
+    main = tmp_path / "main"
+    toml = _doctor_project(main)
+    root = main if checkout == "main" else _prepared_worktree(main, tmp_path / "thread")
+    if checkout == "invalid-main":
+        toml.write_text("sandbox = 1\n", encoding="utf-8")
+    patch_doctor_environment(monkeypatch, root, root / ".booley")
+    git = subprocess.run.__self__  # the Git fake that environment installed
+
+    result = run_doctor(root)
+
+    if checkout == "invalid-main":
+        [skipped] = [
+            f for f in result.findings if "Sandbox checks skipped - the main" in f.message
+        ]
+        assert skipped.severity is Severity.FAIL
+        assert "run `booley doctor` in" in skipped.fix
+        # No Sandbox check falls back to the worktree's own configuration.
+        messages = finding_messages(result)
+        assert "T3 Code checks skipped - project config invalid" in messages
+        assert not any("provenance matches" in message for message in messages)
+        return
+    # Interactive Git reads the checkout's own Booley Directory, not the main checkout's.
+    assert [o["cwd"] for _, o in git.calls("job_logs")] == [root / ".booley"]
+    drift = findings(result, "interactive.devcontainer-drift")
+    assert [Path(f.subject) for f in drift] == [dc.devcontainer_path(main)]
+    assert findings(result, "guidance.links-unhealthy") == []
+    assert not any("no .devcontainer/devcontainer.json" in f.message for f in result.findings)
+    notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
+    assert len(notes) == (checkout == "worktree")
+
+
+_CONTAINER_POINTERS = {
+    "container-pointer": ("worktrees", "goal"),
+    "t3-container-pointer": ("t3-worktrees", "thread"),
+}
+
+
+def _venue_checkout(venue: str, tmp_path: Path, main: Path) -> Path:
+    """Return the checkout Doctor runs in for *venue*."""
+    if venue == "main":
+        return main
+    if venue in ("outside", "sandbox"):
+        return _prepared_worktree(main, tmp_path / "thread")
+    if venue == "unprepared":
+        root = main / ".booley" / "t3-worktrees" / "thread"
+        run_bounded_child(["git", "worktree", "add", "-q", "-b", "t3", str(root)], cwd=main)
+        return root
+    if venue not in _CONTAINER_POINTERS:
+        return _prepared_worktree(main, main / ".booley" / "t3-worktrees" / "thread")
+    namespace, name = _CONTAINER_POINTERS[venue]
+    root = _prepared_worktree(main, main / ".booley" / namespace / name)
+    # A Sandbox-created worktree records both Git pointers as container paths.
+    admin = (root / (root / ".git").read_text().removeprefix("gitdir:").strip()).resolve()
+    resolution_fixtures._replace_file(root / ".git", f"gitdir: /work/.git/worktrees/{name}\n")
+    resolution_fixtures._replace_file(admin / "gitdir", f"/work/.booley/{namespace}/{name}/.git\n")
+    return root
+
+
+def _divergent_checkout(venue: str, tmp_path: Path, main: Path) -> Path:
+    """Build the Project, then give *main* its own settings and the checkout its own Target."""
+    toml = _doctor_project(main)
+    root = _venue_checkout(venue, tmp_path, main)
+    config = toml.read_text(encoding="utf-8")
+    config = config.replace('memory = "16g"', 'memory = "8g"\nswap = "3g"\nimage = "main-sandbox"')
+    toml.write_text(
+        config + '[flows.fpga]\n[eda.vivado]\nprovisioning = "image"\n', encoding="utf-8"
+    )
+    core = root / "unit.core"
+    core.write_text(
+        core.read_text(encoding="utf-8")
+        + "  sim_cocotb:\n    flow: sim\n"
+        + "    flow_options: {tool: verilator, cocotb_module: test_dut, booley: {doctor: [sim]}}\n"
+        + "    filesets: [rtl]\n    toplevel: dut\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def _sandbox_boundaries(
+    monkeypatch, venue: str, main: Path, attach
+) -> tuple[list[Path], list[Path]]:
+    """Record the Project Roots whose Sandbox Doctor starts and asks Docker about."""
+    started: list[Path] = []
+    inspected: list[Path] = []
+
+    def start(project_root):
+        started.append(project_root)
+        if venue == "start-failure":
+            raise doctor.session_runtime.SessionError("sandbox did not start")
+        return "booley-session-test"
+
+    runtime = doctor.session_runtime
+    monkeypatch.setattr(runtime, "up_without_recovery", start)  # boundary: starts the container
+    # Records which Project Root Doctor asks Docker about; Doctor's fakes answer no inventory.
+    monkeypatch.setattr(runtime, "resolve_running_sandbox", inspected.append)
+    attach(Attachment.VSCODE, main)
+    return started, inspected
+
+
+def _option(argv: list[str], name: str) -> str:
+    return argv[argv.index(name) + 1]
+
+
+_MOUNTED = {
+    "main": "/work",
+    "worktree": "/work/.booley/t3-worktrees/thread",
+    "container-pointer": "/work/.booley/worktrees/goal",
+    "t3-container-pointer": "/work/.booley/t3-worktrees/thread",
+}
+_SKIPPED = {
+    "outside": ("outside the issued Sandbox mounts", "from the Project Root"),
+    "unprepared": ("has no Booley Directory of its own", "`booley worktree prepare`"),
+}
+
+
+@pytest.mark.parametrize("venue", [*_MOUNTED, *_SKIPPED, "start-failure", "sandbox"])
+def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_targets(
+    tmp_path, monkeypatch, fake_sandbox_attachment, venue
+):
+    isolate_git(tmp_path, monkeypatch)
+    main = tmp_path / "main"
+    root = _divergent_checkout(venue, tmp_path, main)
+    # An unprepared worktree resolves, and the fake Git answers for, the main checkout.
+    owner = main if venue == "unprepared" else root
+    booley_dir = owner / ".booley"
+    commands = patch_doctor_environment(monkeypatch, owner, booley_dir)
+    started, inspected = _sandbox_boundaries(monkeypatch, venue, main, fake_sandbox_attachment)
+    if venue == "sandbox":
+        enter_sandbox(monkeypatch)
+        fake_sandbox_meminfo(monkeypatch, tmp_path)
+    else:
+        write_bad_overlay(booley_dir)
+        _deep_synth_writes_complete_report(monkeypatch, booley_dir)
+
+    result = run_doctor(root, deep=venue != "sandbox")
+
+    # The memory, swap and Seat Cap settings are the main checkout's, not the worktree's.
+    messages = "\n".join(finding_messages(result))
+    assert "memory = '8g'" in messages or "memory = 8g" in messages
+    assert "up to 3g beyond" in messages
+    assert "vivado has no Seat Cap" in messages
+    flows = [c for c in commands if any(part.startswith("booley.flows.") for part in c)]
+    if venue == "sandbox":
+        helpers = [c for c in commands if r"^credential\.(.+\.)?helper$" in c]
+        assert [c[c.index("-C") + 1] for c in helpers] == [str(root)]
+        assert not any(c[1:2] == ["exec"] for c in commands)
+        assert {_option(c, "--work-dir") for c in flows} == {str(root)}
+        return
+    probes = [c[c.index("main-sandbox") + 1] for c in commands if "main-sandbox" in c[1:-1]]
+    assert {"verilator", "cocotb-config", "t3"} <= set(probes)
+    # A linked worktree never needs a Sandbox spec of its own.
+    texts = [text for f in result.findings for text in (f.message, f.fix)]
+    assert venue == "main" or not any("booley init" in t and str(root) in t for t in texts)
+    if venue == "start-failure":
+        # The remedy is the main checkout's: only it configures an external image.
+        failed = [f for f in result.findings if "could not enter the Sandbox" in f.message]
+        assert {f.fix for f in failed} == {EXTERNAL + VSCODE_SEED + ", then retry"}
+        assert any("sim self-test" in f.message for f in failed)
+        return
+    assert not any("could not enter the Sandbox" in text for text in texts)
+    if venue in _SKIPPED:
+        assert (started, flows, set(inspected)) == ([], [], {main})
+        assert not (main / ".booley" / "tmp" / "doctor" / "flow-reports").exists()
+        _assert_flow_checks_skipped(result, *_SKIPPED[venue])
+        return
+    assert started == [main]
+    assert set(inspected) <= {main}
+    _assert_commands_run_in(commands, flows, venue)
+
+
+def _assert_flow_checks_skipped(result, reason: str, remedy: str) -> None:
+    skips = [f.message for f in result.findings if f.severity is Severity.SKIP]
+    for label in ("sim", "lint", "synth"):
+        assert any(m.startswith(label) and reason in m and remedy in m for m in skips)
+    assert any(m.startswith(".core resolvability") and reason in m for m in skips)
+    assert any("on the Sandbox PATH skipped" in m and reason in m for m in skips)
+
+
+def _assert_commands_run_in(commands, flows, venue: str) -> None:
+    mapped = _MOUNTED[venue]
+    data = "/booley" if venue == "main" else f"{mapped}/.booley"
+    resolve = [c for c in commands if "CORE_RESOLVE_JSON" in " ".join(c)]
+    bad_kind = f"{selftest_overlay.INTERNAL_KIND_ENV}=bad"
+    assert resolve and any(bad_kind in c for c in flows)
+    assert any("--dry-run" not in c for c in flows)
+    probes = [c for c in commands if any(part.startswith("command -v ") for part in c)]
+    assert probes
+    assert {_option(c, "--workdir") for c in flows + resolve + probes} == {mapped}
+    assert {_option(c, "--work-dir") for c in flows} == {mapped}
+    assert {_option(c, "--report-dir") for c in flows} == {f"{data}/tmp/doctor/flow-reports"}
+    targets = {_option(c, "--target") for c in flows if "--dry-run" in c}
+    assert "sim_cocotb" in targets
 
 
 def test_doctor_fails_when_devcontainer_tracked(tmp_path, monkeypatch, capsys):
@@ -1387,12 +1627,9 @@ def test_doctor_warns_about_leftover_interactive_logs_and_keeps_them(
 ):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    main_dir = tmp_path / "main-booley"
-    leftover = main_dir / ".interactive_logs"
+    leftover = booley_dir / ".interactive_logs"
     (leftover / "s1").mkdir(parents=True)
     (leftover / "s1" / "a.log").write_bytes(b"old session\n")
-    # A temp project has no separate main checkout; the check derives it from git metadata.
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", lambda _root: main_dir)
 
     doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
 
@@ -1404,6 +1641,7 @@ def test_doctor_warns_about_leftover_interactive_logs_and_keeps_them(
     )
     assert f"{leftover} holds session logs from an earlier Booley version" in output
     assert f"delete it: `{command}`" in output
+    assert f"every path in {booley_dir} has a Booley Directory classification" in output
     assert (leftover / "s1" / "a.log").read_bytes() == b"old session\n"
 
 
@@ -4236,6 +4474,7 @@ def _probed_binaries(project_root, target, flow_name) -> list[str]:
         flow_name=flow_name,
         targets=(target,),
         project_root=project_root,
+        sandbox_root=project_root,
         runtime_available=True,
         inside_sandbox=False,
         sandbox_command=sandbox_command,

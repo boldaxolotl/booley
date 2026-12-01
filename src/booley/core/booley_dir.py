@@ -327,6 +327,46 @@ def resolve_main_checkout_root(project_root: Path) -> Path:
     return _main_checkout_root(project_root) or project_root
 
 
+def linked_worktree_main(project_root: Path) -> Path | None:
+    """Return the main checkout when *project_root* is a linked worktree of it.
+
+    ``None`` for the main checkout and wherever :func:`resolve_main_checkout_root`
+    falls back to *project_root*.
+    """
+    main = resolve_main_checkout_root(project_root)
+    return None if main.resolve() == project_root.resolve() else main
+
+
+def is_main_checkout(project_root: Path) -> bool:
+    """Whether *project_root* belongs to its Project's main checkout.
+
+    The checkout is the nearest directory at or above it with a ``.git`` entry. A
+    linked worktree is not the main checkout, nor is a checkout whose Git topology
+    cannot be read (stale or malformed pointer, bare repository, submodule,
+    separate git dir), nor another repository whose selected Booley Directory
+    belongs to a different checkout. Outside Git, only the directory owning the
+    Main Booley Directory counts. Directories are compared by file identity, so
+    the Sandbox's ``/booley`` and ``/work`` mounts of one directory match.
+    """
+    root = project_root.absolute()
+    checkout = root if (root / ".git").exists() else owning_checkout(root)
+    try:
+        if checkout is None:
+            return own_booley_dir(root).samefile(resolve_common_booley_dir(root))
+        main = _main_checkout_root(checkout)
+        if main is None or main.resolve() != checkout.resolve():
+            return False
+        selected = resolve_common_booley_dir(checkout)
+        own = own_booley_dir(checkout)
+        if own.exists() and own.samefile(selected):
+            return True
+        # A selection outside every checkout is the host's own choice for this one.
+        return owning_checkout(selected.resolve()) is None
+    except (OSError, RuntimeError, ValueError):
+        # Unclassifiable: no Project, a retired layout or an unreadable marker.
+        return False
+
+
 def checkout_booley_dir_relative_to(project_root: Path) -> Path:
     """Return the selected checkout's Booley Directory as a safe relative path."""
     root = project_root.resolve()

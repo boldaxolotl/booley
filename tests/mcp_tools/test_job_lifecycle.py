@@ -233,7 +233,8 @@ async def test_launch_failure_is_terminal(context):
 
 @pytest.mark.asyncio
 async def test_detached_poll_and_duplicate_attach_across_instances(context):
-    jobs = JobLifecycle()
+    activity = Activity()
+    jobs = JobLifecycle(activity)
     cmd = gated_command(context)
     submission = await jobs.submit_and_wait(
         "lint", cmd, JOB_TIMEOUT, context=context, wait_seconds=0
@@ -242,6 +243,7 @@ async def test_detached_poll_and_duplicate_attach_across_instances(context):
     try:
         await wait_until((context.work_dir / "ready").exists)
         assert (await jobs.poll(run_id, 0)).status == "running"
+        assert (activity.starts, activity.ends) == (1, 0)  # a detached Job keeps the server busy
         restarted = JobLifecycle()
         attached = await restarted.submit_and_wait(
             "lint", cmd, JOB_TIMEOUT, context=context, wait_seconds=0
@@ -254,6 +256,7 @@ async def test_detached_poll_and_duplicate_attach_across_instances(context):
         assert adopted.result.report_fresh is True
         result = await jobs.poll(run_id, WAIT_TIMEOUT)
         assert result.result.stdout.strip() == "completed"
+        assert activity.ends == 1
     finally:
         await stop_jobs(jobs, run_id)
 

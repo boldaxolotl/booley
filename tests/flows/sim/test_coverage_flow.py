@@ -3,8 +3,9 @@ import os
 import shlex
 import shutil
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -1032,6 +1033,91 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
     assert progress["pending_targets"] == []
 
 
+def _pre_change_execution(old: str, infrastructure: bool, stage: str):
+    """An execution that records *old* and its class, as a pre-change build or launch did.
+
+    A launch then had its own adapter result file.
+    """
+    from booley.flows.sim.verilator_coverage import SimulationBuildResult
+
+    class Stored(NativeExecution):
+        def build(self, request):
+            if stage == "run":
+                return super().build(request)
+            return SimulationBuildResult(False, old, infrastructure_error=infrastructure)
+
+        def run(self, request):
+            stale = self.evidence_root / f".booley-coverage-adapter-{'a' * 32}.json"
+            stale.write_text("{}", encoding="utf-8")
+            return SimulationRunResult("inconclusive", old, infrastructure_error=True)
+
+    return Stored()
+
+
+def _pre_change_record(invocation: Path, stage: str):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.record.store import SimulationRecordStore
+
+    store = SimulationRecordStore(invocation / "record")
+    # A failed launch leaves its coverage work item to be resumed; a failed build finishes it.
+    assert bool(store.scan().interrupted) is (stage == "run")
+    if stage == "build":
+        return read_coverage_record(invocation / "coverage.json").coverage_record
+    # A launch failure ends the collection before a Target projection is published.
+    (retained,) = (invocation / "record").rglob("coverage-record/coverage.json")
+    return load_coverage_record(retained).coverage_record
+
+
+@pytest.mark.parametrize(
+    ("old", "infrastructure", "stage"),
+    [
+        ("%Error: rtl/counter.sv:1:8: syntax error", False, "build"),
+        ("Project compile inputs changed during coverage preparation", True, "build"),
+        ("coverage build slot unavailable: slot lost", True, "run"),
+    ],
+    ids=["compile-error", "changed-input", "launch-slot"],
+)
+def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evaluates(
+    tmp_path, monkeypatch, old: str, infrastructure: bool, stage: str
+):
+    from booley.flows.sim.coverage_policy import (
+        ApprovedWaiverSet,
+        CoverageCriterion,
+        CoverageThreshold,
+        evaluate_coverage_record,
+    )
+    from booley.flows.sim.coverage_record import DurableTargetIdentity
+
+    data = _coverage_project(tmp_path, monkeypatch)
+    result = _coverage(tmp_path, _pre_change_execution(old, infrastructure, stage))
+
+    record = _pre_change_record(data.parent / "reports/sim/1/targets/sim_0", stage)
+    assert record.target.selector == "sim_0"
+    assert result.exit_code == 2
+    code = "COV_INFRASTRUCTURE_ERROR" if infrastructure else "COV_COVERAGE_BUILD_FAILED"
+    if stage == "build":
+        assert code in result.outcome.report_text
+    else:
+        assert code in {item["code"] for item in record.collection["diagnostics"]}
+    # The report quotes an infrastructure message; a design failure stays in the record.
+    assert (old in result.outcome.report_text) is infrastructure
+    if stage == "build":
+        grade = result.outcome.detail["records"]["sim_0"]["grade"]
+    else:
+        (grade,) = [run["grade"] for run in result.outcome.detail["targets"]["sim_0"]["test_runs"]]
+    assert grade == ("error" if infrastructure else "fail")
+    assert record.evaluation["status"] == "not_requested"
+    diagnostics = record.collection["diagnostics"]
+    assert diagnostics and all(item["message"].endswith(old) for item in diagnostics)
+    criterion = CoverageCriterion(
+        DurableTargetIdentity(record.target.identity),
+        (CoverageThreshold("line", Fraction(50)),),
+        None,
+    )
+    waivers = ApprovedWaiverSet(MappingProxyType({"status": "disabled"}), "sha256:empty", ())
+    assert evaluate_coverage_record(record, criterion, waivers).evaluation["status"] == "blocked"
+
+
 def _prepare_coverage_origin(tmp_path, monkeypatch, *, skipped=()):
     """Create the two-test coverage Project shared by the interruption fixtures."""
     _pin_revision(monkeypatch, "a" * 40)
@@ -1732,33 +1818,34 @@ def test_owned_coverage_sink_crash_preserves_actual_hook_before_adapter_launch(
         _InjectedProcessDeath,
     )
     from tests.flows.sim.test_verilator_coverage_execution import (
-        _build_coverage,
+        _built_coverage,
         _execution_fixture,
         _run_request,
     )
 
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    request = _owned_coverage_hook_request(tmp_path)
-    assert target.identity == "acme:demo:counter:1#sim"
-    monkeypatch.setattr(
-        "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
-        lambda _root: ("echo owned-hook",),
-    )
-    crash = _CrashOnce(f"{side}:pre_sim_evidence")
-    execution.set_pre_sim_evidence_sink(
-        # The crash boundary is inside the executor's hook sink, below the public execution.
-        lambda evidence: _publish_hook(request, evidence, 1)
-    )
-    with inject_faults(crash), pytest.raises(_InjectedProcessDeath):
-        execution.run(_run_request(target, raw_path))
-    assert crash.tripped
-    assert "run_script" not in captured
-    firings = collect_pre_sim_firings(request.store.manifest_path)
-    assert len(firings) == int(side == "after")
-    assert all(f.document["stdout_tail"] == "owned-hook\n" for f in firings)
-    assert all(f.document["returncode"] == 0 for f in firings)
-    assert not list(request.store.root.glob("work-items/*/result.json"))
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        request = _owned_coverage_hook_request(tmp_path)
+        assert target.identity == "acme:demo:counter:1#sim"
+        monkeypatch.setattr(
+            "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
+            lambda _root: ("echo owned-hook",),
+        )
+        crash = _CrashOnce(f"{side}:pre_sim_evidence")
+        execution.set_pre_sim_evidence_sink(
+            # The crash boundary is inside the executor's hook sink, below the public execution.
+            lambda evidence: _publish_hook(request, evidence, 1)
+        )
+        with inject_faults(crash), pytest.raises(_InjectedProcessDeath):
+            execution.run(_run_request(target, raw_path))
+        assert crash.tripped
+        assert "run_script" not in captured
+        firings = collect_pre_sim_firings(request.store.manifest_path)
+        assert len(firings) == int(side == "after")
+        assert all(f.document["stdout_tail"] == "owned-hook\n" for f in firings)
+        assert all(f.document["returncode"] == 0 for f in firings)
+        assert not list(request.store.root.glob("work-items/*/result.json"))
 
 
 def test_coverage_next_stage_keeps_returned_target_and_coverage_flag(tmp_path: Path) -> None:

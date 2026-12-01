@@ -272,6 +272,29 @@ def capture_process_group(
     return owned if owned is not None else ProcessGroup(process.pid)
 
 
+# Owned leaders whose tree was found empty: the group number may since be reused.
+_EMPTIED: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+def owned_tree_running(process: subprocess.Popen[Any]) -> bool:
+    """Whether *process* or any member of the tree it owns still runs.
+
+    The leader is reaped first: a zombie leader keeps a POSIX group signalable
+    after every member exited. A tree found empty stays empty. A Windows tree
+    without a Job Object can only be judged by its leader.
+    """
+    if process.poll() is None:
+        return True
+    platform = _platform()
+    group = capture_process_group(process)
+    if process in _EMPTIED or (platform is _WindowsProcessGroups and group.job is None):
+        return False
+    running = platform.alive(group)
+    if not running:
+        _EMPTIED.add(process)
+    return running
+
+
 def new_group_kwargs(*, is_windows: bool | None = None) -> NewGroupKwargs:
     """Return subprocess kwargs that create a new process group/session."""
     return _platform(is_windows).new_group_kwargs()

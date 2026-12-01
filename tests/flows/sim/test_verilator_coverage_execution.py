@@ -6,42 +6,47 @@ import re
 import shlex
 import shutil
 import sys
-import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from booley.core.file_lock import acquire_file_lock
 from booley.flows import job_resources
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import verilator_coverage_execution
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
     AdapterTestResult,
+    AdapterTraceResult,
     AdapterTransportIdentity,
     write_adapter_result,
 )
 from booley.flows.sim.build import PreparedSimulationBuild
-from booley.flows.sim.build_session import simulation_build_slot
 from booley.flows.sim.coverage_overlay import CoverageOverlay
+from booley.flows.sim.execution import engine
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
+from booley.flows.sim.flow import SimRequest, SimulateFlow
 from booley.flows.sim.record.coverage_execution import _coverage_observation
 from booley.flows.sim.staged_input_ledger import StagedInputLedger
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     VERILATOR_COVERAGE_INSTRUMENTATION,
+    CoverageCollectionRequest,
     CoverageTarget,
     SelectedCoverageRun,
     SimulationBuildRequest,
     SimulationBuildResult,
     SimulationBuildVariant,
     SimulationRunRequest,
+    collect,
 )
 from booley.flows.sim.verilator_coverage_execution import (
     VerilatorCoverageExecution,
+    collect_target_coverage,
     prepare_coverage_collection,
 )
 from booley.flows.target_test_plan_loading import load_target_test_plan
@@ -69,6 +74,15 @@ def _build_coverage(
             VERILATOR_COVERAGE_INSTRUMENTATION,
         )
     )
+
+
+@contextmanager
+def _built_coverage(
+    execution: VerilatorCoverageExecution, target: CoverageTarget
+) -> Iterator[SimulationBuildResult]:
+    """Build and keep the build lease, as every caller that runs unbound does."""
+    with execution.retaining_build_lease():
+        yield _build_coverage(execution, target)
 
 
 def _write_target(root: Path, *, custom_main: bool = False) -> None:
@@ -186,17 +200,17 @@ def test_execution_uses_simulation_build_and_authenticated_run_adapters(
     tmp_path: Path, monkeypatch
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    build = _build_coverage(execution, target)
-    run = execution.run(_run_request(target, raw_path))
+    with _built_coverage(execution, target) as build:
+        run = execution.run(_run_request(target, raw_path))
 
-    assert build.success is True
-    assert build.collector == PINNED_VERILATOR
-    assert captured["prepare"]["variant"] == "coverage"
-    assert "g" in captured["prepare"]["build_root"].parts
-    assert captured["prepare"]["resolution_vlnv"] == "::coverage:0"
-    assert captured["work"].plusargs[-1] == f"+verilator+coverage+file+{raw_path}"
-    assert "BOOLEY_COVERAGE_RUN_ID=run:001:wrap" in captured["run_script"]
-    assert run.verdict == "pass"
+        assert build.success is True
+        assert build.collector == PINNED_VERILATOR
+        assert captured["prepare"]["variant"] == "coverage"
+        assert "g" in captured["prepare"]["build_root"].parts
+        assert captured["prepare"]["resolution_vlnv"] == "::coverage:0"
+        assert captured["work"].plusargs[-1] == f"+verilator+coverage+file+{raw_path}"
+        assert "BOOLEY_COVERAGE_RUN_ID=run:001:wrap" in captured["run_script"]
+        assert run.verdict == "pass"
 
 
 _VARIANT_TESTS_TOML = (
@@ -219,22 +233,21 @@ def test_execution_launches_the_test_run_with_its_variant_and_seed(
     run = load_target_test_plan(tmp_path, "sim", identity="sim", adapter="verilator").run(
         "wrap", "soak", 7
     )
-    _build_coverage(execution, target)
+    with _built_coverage(execution, target):
+        result = execution.run(
+            replace(_run_request(target, raw_path), test=SelectedCoverageRun("wrap", run))
+        )
 
-    result = execution.run(
-        replace(_run_request(target, raw_path), test=SelectedCoverageRun("wrap", run))
-    )
-
-    assert result.verdict == "pass"
-    # select, then the Variant's arguments, then the seed, then coverage's own.
-    # (The shared launch path stores its own plusargs without their ``+``.)
-    assert captured["work"].plusargs[-3:] == (
-        "iters=9",
-        "verilator+seed+7",
-        f"+verilator+coverage+file+{raw_path}",
-    )
-    assert captured["work"].test_runs == (run,)
-    assert "export SOAK=1\n" in captured["run_script"]
+        assert result.verdict == "pass"
+        # select, then the Variant's arguments, then the seed, then coverage's own.
+        # (The shared launch path stores its own plusargs without their ``+``.)
+        assert captured["work"].plusargs[-3:] == (
+            "iters=9",
+            "verilator+seed+7",
+            f"+verilator+coverage+file+{raw_path}",
+        )
+        assert captured["work"].test_runs == (run,)
+        assert "export SOAK=1\n" in captured["run_script"]
 
 
 def test_coverage_run_labels_its_test_variant_and_source_bytes(
@@ -257,7 +270,7 @@ def test_coverage_run_labels_its_test_variant_and_source_bytes(
     labels: dict[str, job_resources.ResourceLabel | None] = {}
     invoke = execution._invoke
 
-    def spy(command, *, timeout):
+    def spy(command, *, timeout, cwd=None):
         text = " ".join(command)
         for marker, name in (("BOOLEY_BUILD_STAGE", "build"), ("BOOLEY_COVERAGE_RUN_ID", "run")):
             if marker in text:
@@ -266,22 +279,22 @@ def test_coverage_run_labels_its_test_variant_and_source_bytes(
 
     execution._invoke = spy
     job_resources.clear_label()
-    _build_coverage(execution, target)
-    result = execution.run(
-        replace(_run_request(target, raw_path), test=SelectedCoverageRun("wrap", run))
-    )
-    job_resources.clear_label()
+    with _built_coverage(execution, target):
+        result = execution.run(
+            replace(_run_request(target, raw_path), test=SelectedCoverageRun("wrap", run))
+        )
+        job_resources.clear_label()
 
-    assert result.verdict == "pass"
-    # The Test Variant is named; the seed is not.
-    assert labels["run"].tests == ("wrap+soak",)
-    assert labels["build"] == job_resources.ResourceLabel(
-        "sim", "sim_build", source_bytes=expected_bytes
-    )
-    assert labels["run"] == job_resources.ResourceLabel(
-        "sim", "sim_run", ("wrap+soak",), source_bytes=expected_bytes
-    )
-    assert expected_bytes > 0
+        assert result.verdict == "pass"
+        # The Test Variant is named; the seed is not.
+        assert labels["run"].tests == ("wrap+soak",)
+        assert labels["build"] == job_resources.ResourceLabel(
+            "sim", "sim_build", source_bytes=expected_bytes
+        )
+        assert labels["run"] == job_resources.ResourceLabel(
+            "sim", "sim_run", ("wrap+soak",), source_bytes=expected_bytes
+        )
+        assert expected_bytes > 0
 
 
 def test_prepare_collection_gives_every_selected_test_its_default_test_run(tmp_path: Path) -> None:
@@ -338,20 +351,21 @@ def test_coverage_runs_pre_sim_commands_before_the_adapter(tmp_path: Path, monke
     )
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     captured["staged_input_path"] = staged
-    assert _build_coverage(execution, target).success
+    with _built_coverage(execution, target) as built:
+        assert built.success
 
-    result = execution.run(_run_request(target, raw_path))
+        result = execution.run(_run_request(target, raw_path))
 
-    assert result.verdict == "pass"
-    assert marker.read_text(encoding="utf-8").splitlines() == [
-        "wrap",
-        "wrap",
-        "sim",
-        str(tmp_path),
-        "unset",
-    ]
-    assert captured["staged_values"] == ["wrap"]
-    assert "run_script" in captured
+        assert result.verdict == "pass"
+        assert marker.read_text(encoding="utf-8").splitlines() == [
+            "wrap",
+            "wrap",
+            "sim",
+            str(tmp_path),
+            "unset",
+        ]
+        assert captured["staged_values"] == ["wrap"]
+        assert "run_script" in captured
 
 
 def test_cocotb_coverage_runs_pre_sim_once_per_selected_test_process(
@@ -367,21 +381,51 @@ def test_cocotb_coverage_runs_pre_sim_once_per_selected_test_process(
     staged = tmp_path / "staged-input.txt"
     staged.write_text("stale", encoding="utf-8")
     captured["staged_input_path"] = staged
-    assert _build_coverage(execution, target).success
+    with _built_coverage(execution, target) as built:
+        assert built.success
 
-    for index, name in enumerate(("gap", "full"), start=1):
-        request = replace(
-            _run_request(target, raw_path),
-            test=SelectedCoverageRun(name),
-            run_id=f"run:{index:03d}:{name}",
-        )
-        assert execution.run(request).verdict == "pass"
+        for index, name in enumerate(("gap", "full"), start=1):
+            request = replace(
+                _run_request(target, raw_path),
+                test=SelectedCoverageRun(name),
+                run_id=f"run:{index:03d}:{name}",
+            )
+            assert execution.run(request).verdict == "pass"
 
-    assert (tmp_path / "firings.txt").read_text(encoding="utf-8").splitlines() == ["gap", "full"]
-    assert len(captured["run_scripts"]) == 2
-    assert captured["staged_values"] == ["gap", "full"]
-    assert captured["work"].adapter == "cocotb"
-    assert captured["work"].tests == ("full",)
+        assert (tmp_path / "firings.txt").read_text(encoding="utf-8").splitlines() == [
+            "gap",
+            "full",
+        ]
+        assert len(captured["run_scripts"]) == 2
+        assert captured["staged_values"] == ["gap", "full"]
+        assert captured["work"].adapter == "cocotb"
+        assert captured["work"].tests == ("full",)
+
+
+def test_direct_collection_launches_each_test_under_its_build_lease(
+    tmp_path: Path, monkeypatch
+) -> None:
+    execution, _target, _raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
+
+    result = _collect_wrap(execution, tmp_path, monkeypatch)
+
+    assert [run.simulation_verdict for run in result.runs] == ["pass"]
+    assert [run.collection for run in result.runs] == ["included"]
+
+
+def _collect_wrap(execution, tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        verilator_coverage_execution,
+        "_PROVENANCE_PATH",
+        tmp_path / "BOOLEY-SOURCE.txt",  # boundary: the host's Verilator provenance file
+    )
+    return collect_target_coverage(
+        execution._handle,
+        selected_tests=("wrap",),
+        artifact_root=tmp_path / "coverage",
+        invoke=execution._invoke,
+        options=SimulationOptions(),
+    )
 
 
 def _bind_bundle(execution, tmp_path: Path, run_cwd: Path, verify=None) -> tuple[Path, Path]:
@@ -395,7 +439,8 @@ def _bind_bundle(execution, tmp_path: Path, run_cwd: Path, verify=None) -> tuple
         shutil.copy2(artifact, destination)
     evidence_root = tmp_path / "attempt" / "execution-evidence"
     evidence_root.mkdir(parents=True)
-    run_cwd.mkdir(parents=True, exist_ok=True)
+    if run_cwd.is_absolute():  # a relative one would land in the working directory
+        run_cwd.mkdir(parents=True, exist_ok=True)
     execution.bind_authenticated_attempt(
         bundle_root, evidence_root, run_cwd, verify or (lambda: None)
     )
@@ -418,34 +463,42 @@ def test_bundle_bound_coverage_launches_from_the_bundle_and_writes_evidence_outs
         '[flows.sim]\npre_run_commands = [\'printf "%s" "$BOOLEY_RUN_CWD" > bound-cwd.txt\']\n',
     )
     observed: list[dict[str, object]] = []
-    real_observe = verilator_coverage_execution.observe_stage
+    real_observe = engine.observe_stage
 
     def record_observation(*args, **kwargs):
         observed.append(kwargs)
         return real_observe(*args, **kwargs)
 
-    monkeypatch.setattr(verilator_coverage_execution, "observe_stage", record_observation)
+    # No public entry point reports where each launch observation puts its evidence.
+    monkeypatch.setattr(engine, "observe_stage", record_observation)
+    _patch_pre_move_launch(monkeypatch, "observe_stage", record_observation)
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    run_cwd = tmp_path / "attempt" / "run"
-    bundle_root, evidence_root = _bind_bundle(execution, tmp_path, run_cwd)
-    before = _bundle_entries(bundle_root)
-    observed.clear()
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        run_cwd = tmp_path / "attempt" / "run"
+        bundle_root, evidence_root = _bind_bundle(execution, tmp_path, run_cwd)
+        before = _bundle_entries(bundle_root)
+        observed.clear()
 
-    result = execution.run(_run_request(target, raw_path))
+        result = execution.run(_run_request(target, raw_path))
 
-    assert result.verdict == "pass"
-    assert (tmp_path / "bound-cwd.txt").read_text(encoding="utf-8") == str(run_cwd)
-    work = captured["work"]
-    assert (tmp_path / work.build_dir).resolve() == bundle_root.resolve()
-    assert Path(work.work_dir) == evidence_root
-    assert Path(work.adapter_result_path).parent == evidence_root
-    assert _bundle_entries(bundle_root) == before
-    assert list(evidence_root.glob("*.json"))
-    logs = [Path(item["log"].path) for item in observed if item.get("log") is not None]
-    assert logs
-    assert all(log.parent == evidence_root and log.name == "run.log" for log in logs)
-    assert {item["evidence_root"] for item in observed} == {evidence_root}
+        assert result.verdict == "pass"
+        assert (tmp_path / "bound-cwd.txt").read_text(encoding="utf-8") == str(run_cwd)
+        work = captured["work"]
+        assert (tmp_path / work.build_dir).resolve() == bundle_root.resolve()
+        assert Path(work.work_dir) == evidence_root
+        assert Path(work.adapter_result_path).parent == evidence_root
+        assert _bundle_entries(bundle_root) == before
+        assert [path.name for path in evidence_root.glob("*.json")] == [
+            f"adapter-{work.attempt_token}.json"
+        ]
+        assert not list(tmp_path.rglob(".booley-coverage-adapter-*"))
+        logs = [Path(item["log"].path) for item in observed if item.get("log") is not None]
+        assert logs
+        assert all(log.parent == evidence_root and log.name == "run.log" for log in logs)
+        assert {item["evidence_root"] for item in observed if "evidence_root" in item} == {
+            evidence_root
+        }
 
 
 class _BundleTamperedError(Exception):
@@ -458,25 +511,26 @@ def test_bound_run_verifies_the_bundle_after_pre_sim_and_before_launch(
     bundle_holder: list[Path] = []
     stray = "touch {}"
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
+    with _built_coverage(execution, target) as built:
+        assert built.success
 
-    def verify() -> None:
-        if (bundle_holder[0] / "stray.so").exists():
-            raise _BundleTamperedError("undeclared bundle entry: stray.so")
+        def verify() -> None:
+            if (bundle_holder[0] / "stray.so").exists():
+                raise _BundleTamperedError("undeclared bundle entry: stray.so")
 
-    bundle_root, _evidence = _bind_bundle(
-        execution, tmp_path, tmp_path / "attempt" / "run", verify
-    )
-    bundle_holder.append(bundle_root)
-    monkeypatch.setattr(
-        "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
-        lambda _root: (stray.format(shlex.quote(str(bundle_root / "stray.so"))),),
-    )
+        bundle_root, _evidence = _bind_bundle(
+            execution, tmp_path, tmp_path / "attempt" / "run", verify
+        )
+        bundle_holder.append(bundle_root)
+        monkeypatch.setattr(
+            "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
+            lambda _root: (stray.format(shlex.quote(str(bundle_root / "stray.so"))),),
+        )
 
-    with pytest.raises(_BundleTamperedError, match="undeclared bundle entry"):
-        execution.run(_run_request(target, raw_path))
+        with pytest.raises(_BundleTamperedError, match="undeclared bundle entry"):
+            execution.run(_run_request(target, raw_path))
 
-    assert "run_script" not in captured
+        assert "run_script" not in captured
 
 
 @pytest.mark.parametrize("bundle_bound", [False, True])
@@ -496,40 +550,62 @@ def test_bound_run_verifies_the_bundle_after_pre_sim_and_before_launch(
             ),
         ),
         "delete",
+        "no-commands",
     ],
 )
 def test_pre_sim_reauthenticates_direct_and_bundle_bound_images(
     tmp_path: Path, monkeypatch, bundle_bound: bool, mutation: str
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    source_root, artifacts = execution.authenticated_image()
-    image = artifacts[0]
-    if bundle_bound:
-        bundle_root, _evidence_root = _bind_bundle(
-            execution, tmp_path, tmp_path / "attempt" / "run"
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        source_root, artifacts = execution.authenticated_image()
+        image = artifacts[0]
+        if bundle_bound:
+            bundle_root, _evidence_root = _bind_bundle(
+                execution, tmp_path, tmp_path / "attempt" / "run"
+            )
+            image = bundle_root / image.relative_to(source_root)
+        commands = {
+            "chmod": f"chmod -x {shlex.quote(str(image))}",
+            "symlink": (
+                f"cp {shlex.quote(str(image))} {shlex.quote(str(image) + '.copy')} && "
+                f"rm {shlex.quote(str(image))} && "
+                f"ln -s {shlex.quote(str(image) + '.copy')} {shlex.quote(str(image))}"
+            ),
+            "delete": f"rm {shlex.quote(str(image))}",
+        }
+        monkeypatch.setattr(
+            "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
+            lambda _root: (commands[mutation],) if mutation in commands else (),
         )
-        image = bundle_root / image.relative_to(source_root)
-    commands = {
-        "chmod": f"chmod -x {shlex.quote(str(image))}",
-        "symlink": (
-            f"cp {shlex.quote(str(image))} {shlex.quote(str(image) + '.copy')} && "
-            f"rm {shlex.quote(str(image))} && "
-            f"ln -s {shlex.quote(str(image) + '.copy')} {shlex.quote(str(image))}"
-        ),
-        "delete": f"rm {shlex.quote(str(image))}",
-    }
-    monkeypatch.setattr(
-        "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
-        lambda _root: (commands[mutation],),
+        if mutation == "no-commands":
+            image.unlink()
+        result = execution.run(_run_request(target, raw_path))
+
+        assert result.verdict == "inconclusive"
+        assert result.infrastructure_error is True
+        assert "coverage image" in result.output
+        assert "run_script" not in captured
+
+
+def test_bound_run_still_launches_after_the_build_lease_ends(tmp_path: Path, monkeypatch) -> None:
+    source = "src/acme_demo_counter_1/rtl/counter.sv"
+    execution, target, raw_path, captured = _execution_fixture(
+        tmp_path, monkeypatch, files=(ResolvedFile(source, "systemVerilogSource"),)
     )
+    with execution.retaining_build_lease():
+        built = _build_coverage(execution, target)
+        assert built.success
+        generation = captured["prepare"]["build_root"]
+        (generation / source).parent.mkdir(parents=True)
+        (generation / source).write_bytes(b"module counter; endmodule\n")
+        _bind_bundle(execution, tmp_path, tmp_path / "attempt" / "run")
 
-    result = execution.run(_run_request(target, raw_path))
-
-    assert result.verdict == "inconclusive"
-    assert result.infrastructure_error is True
-    assert "coverage image" in result.output
-    assert "run_script" not in captured
+    # A bundle-bound run owns its image and reads nothing from the build generation.
+    assert not generation.exists()
+    assert execution.run(_run_request(target, raw_path)).verdict == "pass"
+    assert "run_script" in captured
 
 
 @pytest.mark.skipif(os.name == "nt", reason="chmod mutation is POSIX-specific")
@@ -537,21 +613,22 @@ def test_protected_surface_change_takes_priority_over_hook_failure(
     tmp_path: Path, monkeypatch
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    _source_root, artifacts = execution.authenticated_image()
-    command = f"chmod -x {shlex.quote(str(artifacts[0]))}; false"
-    monkeypatch.setattr(
-        "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
-        lambda _root: (command,),
-    )
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        _source_root, artifacts = execution.authenticated_image()
+        command = f"chmod -x {shlex.quote(str(artifacts[0]))}; false"
+        monkeypatch.setattr(
+            "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
+            lambda _root: (command,),
+        )
 
-    result = execution.run(_run_request(target, raw_path))
+        result = execution.run(_run_request(target, raw_path))
 
-    assert result.verdict == "inconclusive"
-    assert result.infrastructure_error is True
-    assert result.pre_sim is not None and result.pre_sim.status == "failed"
-    assert "coverage image" in result.output
-    assert "run_script" not in captured
+        assert result.verdict == "inconclusive"
+        assert result.infrastructure_error is True
+        assert result.pre_sim is not None and result.pre_sim.status == "failed"
+        assert "coverage image" in result.output
+        assert "run_script" not in captured
 
 
 @pytest.mark.parametrize("status", ["failed", "timed_out"])
@@ -559,22 +636,23 @@ def test_pre_sim_failure_skips_the_coverage_adapter(
     tmp_path: Path, monkeypatch, status: str
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    monkeypatch.setattr(
-        "booley.flows.sim.verilator_coverage_execution.run_pre_sim_commands",
-        lambda *_args, **_kwargs: PreSimEvidence(
-            ("prepare",), ("wrap",), status, 0.1, "staging failed"
-        ),
-    )
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        monkeypatch.setattr(
+            "booley.flows.sim.verilator_coverage_execution.run_pre_sim_commands",
+            lambda *_args, **_kwargs: PreSimEvidence(
+                ("prepare",), ("wrap",), status, 0.1, "staging failed"
+            ),
+        )
 
-    result = execution.run(_run_request(target, raw_path))
+        result = execution.run(_run_request(target, raw_path))
 
-    assert result.verdict == "elab_error"
-    assert result.pre_sim is not None
-    assert result.pre_sim.status == status
-    assert result.infrastructure_error is False
-    assert "staging failed" in result.output
-    assert "run_script" not in captured
+        assert result.verdict == "elab_error"
+        assert result.pre_sim is not None
+        assert result.pre_sim.status == status
+        assert result.infrastructure_error is False
+        assert "staging failed" in result.output
+        assert "run_script" not in captured
 
 
 def test_pre_sim_missing_executable_is_an_infrastructure_error(
@@ -584,16 +662,17 @@ def test_pre_sim_missing_executable_is_an_infrastructure_error(
         tmp_path, "[flows.sim]\npre_run_commands = ['booley-command-that-does-not-exist']\n"
     )
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
+    with _built_coverage(execution, target) as built:
+        assert built.success
 
-    result = execution.run(_run_request(target, raw_path))
+        result = execution.run(_run_request(target, raw_path))
 
-    assert result.verdict == "elab_error"
-    assert result.pre_sim is not None
-    assert result.pre_sim.status == "spawn_error"
-    assert result.infrastructure_error is True
-    assert "booley-command-that-does-not-exist" in result.output
-    assert "run_script" not in captured
+        assert result.verdict == "elab_error"
+        assert result.pre_sim is not None
+        assert result.pre_sim.status == "spawn_error"
+        assert result.infrastructure_error is True
+        assert "booley-command-that-does-not-exist" in result.output
+        assert "run_script" not in captured
 
 
 def test_legacy_build_access_with_commands_fails_before_coverage_build(
@@ -632,6 +711,12 @@ def test_legacy_build_access_without_commands_remains_compatible(
                 os.name == "nt", reason="find mutation command is POSIX-specific"
             ),
         ),
+        pytest.param(
+            "build_input",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="find mutation command is POSIX-specific"
+            ),
+        ),
         "raw",
         "hook_evidence",
     ],
@@ -646,26 +731,35 @@ def test_pre_sim_cannot_mutate_authenticated_coverage_surfaces(
         "raw": raw_path,
         "hook_evidence": hook_path,
     }
+    generated = {"image": "Vcounter_tb", "build_input": "target.eda.yml"}
     command = (
-        f"find {shlex.quote(str(tmp_path))} -name Vcounter_tb -exec "
+        f"find {shlex.quote(str(tmp_path))} -name {generated[surface]} -exec "
         "sh -c 'printf changed >> \"$1\"' _ {} \\;"
-        if surface == "image"
+        if surface in generated
         else f"printf changed >> {shlex.quote(str(paths[surface]))}"
     )
+    refused = {
+        "compile": "Project compile inputs",
+        "image": "Simulation build input",
+        "build_input": "Simulation build input",
+        "raw": "native coverage database",
+        "hook_evidence": "Coverage Window evidence",
+    }[surface]
     _pre_sim_config(tmp_path, f"[flows.sim]\npre_run_commands = [{json.dumps(command)}]\n")
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    request = _run_request(target, raw_path)
-    if surface == "hook_evidence":
-        request = replace(request, hook_evidence_path=hook_path)
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        request = _run_request(target, raw_path)
+        if surface == "hook_evidence":
+            request = replace(request, hook_evidence_path=hook_path)
 
-    result = execution.run(request)
+        result = execution.run(request)
 
-    assert result.verdict == "inconclusive"
-    assert "changed during Pre-Sim Commands" in result.output
-    assert result.pre_sim is not None
-    assert result.pre_sim.status == "passed"
-    assert "run_script" not in captured
+        assert result.verdict == "inconclusive"
+        assert f"{refused} changed during Pre-Sim Commands" in result.output
+        assert result.pre_sim is not None
+        assert result.pre_sim.status == "passed"
+        assert "run_script" not in captured
 
 
 @pytest.mark.parametrize(
@@ -721,11 +815,23 @@ def test_build_reports_collector_version_and_provenance_problems(
     build = _build_coverage(execution, target)
 
     assert build.success is False
+    assert "prepare" not in captured  # the collector is checked before any build
     pin = f"{PINNED_VERILATOR.tag} @ {PINNED_VERILATOR.commit}"
     for fragment in fragments:
         assert fragment.replace("__PIN__", pin) in build.output
     if version_output is not None and "UNKNOWN.REV" in version_output:
         assert "(booley session refresh)" not in build.output
+
+
+def _patch_pre_move_launch(monkeypatch, name: str, value) -> None:
+    """Repeat an engine launch fake in the coverage module.
+
+    This lets these exact tests run against the coverage adapter's own launch,
+    from before it moved onto the engine's, for the regression definition of
+    that move. On the current adapter it only sets an inert attribute and may be
+    removed once that definition is no longer needed.
+    """
+    monkeypatch.setattr(verilator_coverage_execution, name, value, raising=False)
 
 
 def _execution_fixture(
@@ -767,20 +873,19 @@ def _execution_fixture(
     captured["cocotb"] = cocotb
     raw_path = tmp_path / "artifacts" / "raw.dat"
     monkeypatch.setattr(
-        "booley.flows.sim.verilator_coverage_execution.write_coverage_overlay",
-        _fake_overlay(tmp_path),
+        "booley.flows.sim.execution.engine.write_coverage_overlay", _fake_overlay(tmp_path)
     )
     monkeypatch.setattr(
-        "booley.flows.sim.verilator_coverage_execution.prepare_simulation_build",
+        "booley.flows.sim.execution.engine.prepare_simulation_build",
         _fake_prepare(prepared, captured),
     )
-    monkeypatch.setattr(
-        "booley.flows.sim.verilator_coverage_execution.prepare_adapter_invocation",
-        _fake_adapter(captured),
-    )
+    # No public entry point exposes the adapter work a launch renders into its command.
+    fake_adapter = _fake_adapter(captured)
+    monkeypatch.setattr(engine, "prepare_adapter_invocation", fake_adapter)
+    _patch_pre_move_launch(monkeypatch, "prepare_adapter_invocation", fake_adapter)
     execution = VerilatorCoverageExecution(
         handle,
-        invoke=_fake_invoke(captured, raw_path),
+        invoke=_fake_invoke(captured),
         options=options or SimulationOptions(),
         provenance_path=provenance,
     )
@@ -821,8 +926,8 @@ def _fake_adapter(captured):
     return fake_adapter
 
 
-def _fake_invoke(captured, raw_path: Path):
-    def fake_invoke(command, *, timeout):
+def _fake_invoke(captured):
+    def fake_invoke(command, *, timeout, cwd=None):
         captured.setdefault("timeouts", []).append((tuple(command), timeout))
         if command == ["verilator", "--version"]:
             return captured.get("version") or SubprocessResult(
@@ -830,6 +935,9 @@ def _fake_invoke(captured, raw_path: Path):
                 stdout=f"Verilator {PINNED_VERILATOR.tag.removeprefix('v')} 2026-09-05\n",
             )
         script = command[2]
+        if "\nexec verilator_coverage " in script:
+            # The collector's native merge, which no test here drives to success.
+            return SubprocessResult(returncode=1)
         if "BOOLEY_BUILD_STAGE" in script:
             token = re.search(r"token=([0-9a-f]+)", script).group(1)
             image = captured["prepare"]["build_root"] / (
@@ -841,13 +949,36 @@ def _fake_invoke(captured, raw_path: Path):
             return SubprocessResult(
                 returncode=0, stdout=f"BOOLEY_BUILD_STAGE token={token} rc=0 duration_ms=1\n"
             )
-        work = captured["work"]
-        verdict = "pass"
-        staged_path = captured.get("staged_input_path")
-        if staged_path is not None:
-            staged_value = staged_path.read_text(encoding="utf-8")
-            captured.setdefault("staged_values", []).append(staged_value)
-            verdict = "pass" if staged_value == work.tests[0] else "fail"
+        _fake_simulator(captured, script)
+        return captured.get("process") or SubprocessResult(
+            returncode=0, stdout="[SIM_RESULT] PASSED\n"
+        )
+
+    return fake_invoke
+
+
+def _fake_simulator(captured, script: str) -> None:
+    """Write what one simulator process leaves: adapter result, waveform, hooks, raw file."""
+    work = captured["work"]
+    exports = _exports(script)
+    verdict = "pass"
+    staged_path = captured.get("staged_input_path")
+    if staged_path is not None:
+        staged_value = staged_path.read_text(encoding="utf-8")
+        captured.setdefault("staged_values", []).append(staged_value)
+        verdict = "pass" if staged_value == work.tests[0] else "fail"
+    result = captured.get("result") or AdapterResult(
+        passed=verdict == "pass",
+        inconclusive=False,
+        sva_errors=0,
+        tests=work.tests,
+        test_results=tuple(AdapterTestResult(name, verdict) for name in work.tests),
+    )
+    if captured.get("trace_file"):
+        waveform = Path(work.adapter_result_path).parent / "trace.fst"
+        waveform.write_bytes(b"waveform")
+        result = replace(result, trace=AdapterTraceResult("ok", str(waveform)))
+    if not captured.get("no_result"):
         identity = AdapterTransportIdentity(
             adapter=work.adapter,
             attempt_token=work.attempt_token,
@@ -855,26 +986,31 @@ def _fake_invoke(captured, raw_path: Path):
             selected_tests=work.tests,
             result_path=Path(work.adapter_result_path),
         )
-        write_adapter_result(
-            identity,
-            captured.get("result")
-            or AdapterResult(
-                passed=verdict == "pass",
-                inconclusive=False,
-                sva_errors=0,
-                tests=work.tests,
-                test_results=tuple(AdapterTestResult(name, verdict) for name in work.tests),
-            ),
-        )
-        raw_path.parent.mkdir(parents=True, exist_ok=True)
-        raw_path.write_text("# SystemC::Coverage-3\n", encoding="utf-8")
-        captured["run_script"] = script
-        captured.setdefault("run_scripts", []).append(script)
-        return captured.get("process") or SubprocessResult(
-            returncode=0, stdout="[SIM_RESULT] PASSED\n"
-        )
+        write_adapter_result(identity, result)
+    if "hook_events" in captured and "BOOLEY_COVERAGE_HOOK_EVIDENCE" in exports:
+        document = {
+            "$schema": "booley.coverage-hook/v1",
+            "run_id": exports["BOOLEY_COVERAGE_RUN_ID"],
+            "events": captured["hook_events"],
+        }
+        hooks = Path(exports["BOOLEY_COVERAGE_HOOK_EVIDENCE"])
+        hooks.write_text(json.dumps(document), encoding="utf-8")
+    prefix = "+verilator+coverage+file+"
+    raw = next(
+        (arg.removeprefix(prefix) for arg in work.plusargs if arg.startswith(prefix)),
+        exports.get("BOOLEY_COVERAGE_FILE"),
+    )
+    if not captured.get("no_raw"):
+        # Like Verilator, never create the raw file's parent directory.
+        Path(raw).write_bytes(b"# SystemC::Coverage-3\n")
+    captured["run_script"] = script
+    captured.setdefault("run_scripts", []).append(script)
+    captured.setdefault("launched", []).append(work)
 
-    return fake_invoke
+
+def _exports(script: str) -> dict[str, str]:
+    lines = (line for line in script.splitlines() if line.startswith("export "))
+    return dict(shlex.split(line)[1].split("=", 1) for line in lines)
 
 
 @pytest.mark.parametrize("case", ["pass", "failed-run", "missing-image"])
@@ -887,7 +1023,7 @@ def test_coverage_record_outcomes_follow_the_flow(
     flow = measured_flow(tmp_path)
     replayed = execution._invoke
 
-    def measured(command, *, timeout):
+    def measured(command, *, timeout, cwd=None):
         return flow._execute_boundary(
             canned_command(replayed(command, timeout=timeout)), timeout=timeout
         )
@@ -899,18 +1035,21 @@ def test_coverage_record_outcomes_follow_the_flow(
             False, False, 0, ("wrap",), test_results=(AdapterTestResult("wrap", "fail"),)
         )
 
-    build = _build_coverage(execution, target)
-    run = execution.run(_run_request(target, raw_path)) if build.success else None
+    with _built_coverage(execution, target) as build:
+        run = execution.run(_run_request(target, raw_path)) if build.success else None
 
-    assert build.success == (case != "missing-image")
-    records = resource_history.load_records(tmp_path / ".booley")
-    by_phase = {r["key"]["phase"]: (r["outcome"], r["returncode"]) for r in records}
-    assert by_phase.get("sim_build") == (
-        "exit_nonzero" if case == "missing-image" else "exit_zero",
-        0,
-    )
-    if run is not None:
-        assert by_phase["sim_run"] == ("exit_nonzero" if case == "failed-run" else "exit_zero", 0)
+        assert build.success == (case != "missing-image")
+        records = resource_history.load_records(tmp_path / ".booley")
+        by_phase = {r["key"]["phase"]: (r["outcome"], r["returncode"]) for r in records}
+        assert by_phase.get("sim_build") == (
+            "exit_nonzero" if case == "missing-image" else "exit_zero",
+            0,
+        )
+        if run is not None:
+            assert by_phase["sim_run"] == (
+                "exit_nonzero" if case == "failed-run" else "exit_zero",
+                0,
+            )
 
 
 def test_coverage_build_run_and_identity_keep_distinct_budgets(
@@ -920,26 +1059,36 @@ def test_coverage_build_run_and_identity_keep_distinct_budgets(
         tmp_path, monkeypatch, options=SimulationOptions(timeout_ms=5000, build_timeout_ms=7000)
     )
 
-    assert _build_coverage(execution, target).success
-    assert execution.run(_run_request(target, raw_path)).verdict == "pass"
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        assert execution.run(_run_request(target, raw_path)).verdict == "pass"
 
-    timeouts = captured["timeouts"]
-    assert timeouts[0] == (("verilator", "--version"), 30)
-    assert timeouts[1][1] == 7
-    assert timeouts[2][1] == 95
+        timeouts = captured["timeouts"]
+        assert timeouts[0] == (("verilator", "--version"), 30)
+        assert timeouts[1][1] == 7
+        assert timeouts[2][1] == 95
 
 
 def test_traced_coverage_run_deadline_adds_conversion_budget(tmp_path: Path, monkeypatch) -> None:
     execution, target, raw_path, captured = _execution_fixture(
-        tmp_path, monkeypatch, options=SimulationOptions(timeout_ms=5000, build_timeout_ms=7000)
+        tmp_path,
+        monkeypatch,
+        options=SimulationOptions(timeout_ms=5000, build_timeout_ms=7000, trace=True),
     )
 
-    assert _build_coverage(execution, target).success
-    traced = replace(_run_request(target, raw_path), trace=True)
-    execution.run(traced)
+    with execution.retaining_build_lease():
+        built = execution.build(
+            SimulationBuildRequest(
+                target,
+                SimulationBuildVariant(trace=True, coverage=True),
+                VERILATOR_COVERAGE_INSTRUMENTATION,
+            )
+        )
+        assert built.success
+        execution.run(replace(_run_request(target, raw_path), trace=True))
 
-    # simulation timeout + default conversion budget (1800 s) + the fixed 90 s margin
-    assert captured["timeouts"][2][1] == 5 + 1800 + 90
+        # simulation timeout + default conversion budget (1800 s) + the fixed 90 s margin
+        assert captured["timeouts"][2][1] == 5 + 1800 + 90
 
 
 def _run_request(target: CoverageTarget, raw_path: Path) -> SimulationRunRequest:
@@ -955,34 +1104,54 @@ def _run_request(target: CoverageTarget, raw_path: Path) -> SimulationRunRequest
     )
 
 
-@pytest.mark.parametrize("verdict", ["pass", "fail", "timeout"])
-def test_batch_timeout_preserves_authoritative_per_test_verdict(
-    tmp_path: Path, monkeypatch, verdict: str
+@pytest.mark.parametrize(
+    ("batch", "verdict"),
+    [
+        ("timeout", "pass"),
+        ("timeout", "fail"),
+        ("timeout", "timeout"),
+        ("disk_budget", "pass"),
+        ("disk_budget", "fail"),
+    ],
+)
+def test_batch_abort_keeps_the_observed_per_test_verdict(
+    tmp_path: Path, monkeypatch, batch: str, verdict: str
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    captured["result"] = AdapterResult(
-        passed=False,
-        inconclusive=False,
-        sva_errors=0,
-        tests=("wrap",),
-        termination="timeout",
-        failure_kind="timeout",
-        detail="coverage batch timed out",
-        test_results=(
-            AdapterTestResult(
-                "wrap",
-                verdict,
-                detail="coverage batch timed out" if verdict == "timeout" else "",
-                termination="timeout" if verdict == "timeout" else "completed",
-                failure_kind="timeout" if verdict == "timeout" else "",
-            ),
-        ),
+    detail = "coverage batch timed out"
+    aborted = (
+        {"detail": detail, "termination": "timeout", "failure_kind": "timeout"}
+        if verdict == "timeout"
+        else {}
     )
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        captured["result"] = AdapterResult(
+            passed=False,
+            inconclusive=False,
+            sva_errors=0,
+            tests=("wrap",),
+            termination=batch,
+            failure_kind="timeout" if batch == "timeout" else "infrastructure",
+            detail=detail,
+            test_results=(AdapterTestResult("wrap", verdict, **aborted),),
+        )
 
-    result = execution.run(_run_request(target, raw_path))
+        result = execution.run(_run_request(target, raw_path))
 
-    assert result.verdict == verdict
+        assert result.verdict == verdict
+        assert result.termination == ("timeout" if aborted else "completed")
+        assert result.infrastructure_error is False
+
+    collected = _collect_wrap(execution, tmp_path, monkeypatch)
+    assert collected.runs[0].simulation_verdict == verdict
+    if aborted:
+        assert [finding.code for finding in collected.findings] == ["COV_SIMULATION_ABORTED"]
+        assert collected.runs[0].attributes["termination"] == "timeout"
+        assert detail in collected.findings[0].message
+    else:
+        assert collected.runs[0].collection == "included"
+        assert not [f for f in collected.findings if f.pointer.startswith("/tests/runs/0")]
 
 
 @pytest.mark.parametrize(
@@ -1005,31 +1174,75 @@ def test_coverage_run_reads_the_cycle_count_as_a_plain_run_does(
         config = f'[flows.sim]\ncycle_sentinels = ["{sentinel}"]\n'
         (data / "booley.toml").write_text(config, encoding="utf-8")
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    stdout = f"[SIM_RESULT] PASSED\n{output}\n"
-    captured["process"] = SubprocessResult(returncode=0, stdout=stdout)
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        stdout = f"[SIM_RESULT] PASSED\n{output}\n"
+        captured["process"] = SubprocessResult(returncode=0, stdout=stdout)
 
-    assert execution.run(_run_request(target, raw_path)).cycles == cycles
+        assert execution.run(_run_request(target, raw_path)).cycles == cycles
 
 
-@pytest.mark.parametrize("process_timeout", [False, True])
-def test_missing_per_test_evidence_is_rejected_without_losing_process_timeout(
-    tmp_path: Path, monkeypatch, process_timeout: bool
+def test_timed_out_coverage_run_without_a_result_reads_the_cycle_count_as_a_plain_run_does(
+    tmp_path: Path, monkeypatch
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    captured["result"] = AdapterResult(
-        passed=False, inconclusive=True, sva_errors=0, tests=("wrap",), failure_kind="inconclusive"
-    )
-    captured["process"] = SubprocessResult(
-        returncode=1, stdout="[SIM_CYCLES] wrap 42\n", timed_out=process_timeout
-    )
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        captured["no_result"] = True
+        captured["process"] = SubprocessResult(
+            returncode=-9, timed_out=True, stdout="[SIM_CYCLES] wrap 42\n"
+        )
 
-    result = execution.run(_run_request(target, raw_path))
+        result = execution.run(_run_request(target, raw_path))
 
-    assert result.verdict == ("timeout" if process_timeout else "inconclusive")
-    assert "omits required per-test verdicts" in result.output
-    assert result.cycles is None
+    assert (result.verdict, result.termination, result.cycles) == ("timeout", "completed", 42)
+
+
+@pytest.mark.parametrize("failure", ["lease-ended", "relative-run-cwd", "unauthenticated"])
+def test_coverage_launch_failure_uses_the_ordinary_wording(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    expected = {
+        "lease-ended": "ordinary Simulation build lease has ended",
+        "relative-run-cwd": "bundle, evidence and run cwd must be absolute paths",
+        "unauthenticated": "omits required per-test verdicts",
+    }[failure]
+    if failure == "lease-ended":
+        assert _build_coverage(execution, target).success
+        result = execution.run(_run_request(target, raw_path))
+    else:
+        captured["result"] = AdapterResult(False, True, 0, ("wrap",))
+        with _built_coverage(execution, target):
+            if failure == "relative-run-cwd":
+                _bind_bundle(execution, tmp_path, Path("relative/run"))
+            result = execution.run(_run_request(target, raw_path))
+
+    assert (result.verdict, result.infrastructure_error) == ("inconclusive", True)
+    assert expected in result.output
+    assert not result.output.startswith(("coverage build", "coverage Target"))
+    assert ("run_script" in captured) is (failure == "unauthenticated")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [{"result": AdapterResult(False, True, 0, ("wrap",))}, {"process": SubprocessResult(1)}],
+    ids=["unauthenticated", "pass-contradicts-exit"],
+)
+def test_coverage_launch_failure_after_pre_sim_keeps_its_evidence(
+    tmp_path: Path, monkeypatch, case: dict
+) -> None:
+    _pre_sim_config(tmp_path, "[flows.sim]\npre_run_commands = ['printf ok']\n")
+    execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    captured.update(case)
+    with _built_coverage(execution, target) as built:
+        assert built.success
+
+        result = execution.run(_run_request(target, raw_path))
+
+    assert (result.verdict, result.infrastructure_error) == ("inconclusive", True)
+    assert result.pre_sim is not None
+    assert result.pre_sim.status == "passed"
 
 
 @pytest.mark.parametrize(
@@ -1039,51 +1252,52 @@ def test_coverage_infrastructure_guard_preserves_abort_evidence(
     tmp_path: Path, monkeypatch, termination: str
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    detail = f"coverage guard {termination} stopped the simulator"
-    captured["result"] = AdapterResult(
-        passed=False,
-        inconclusive=False,
-        sva_errors=0,
-        tests=("wrap",),
-        termination=termination,
-        failure_kind="infrastructure",
-        detail=detail,
-        test_results=(
-            AdapterTestResult(
-                "wrap",
-                "fail",
-                detail=detail,
-                termination=termination,
-                failure_kind="infrastructure",
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        detail = f"coverage guard {termination} stopped the simulator"
+        captured["result"] = AdapterResult(
+            passed=False,
+            inconclusive=False,
+            sva_errors=0,
+            tests=("wrap",),
+            termination=termination,
+            failure_kind="infrastructure",
+            detail=detail,
+            test_results=(
+                AdapterTestResult(
+                    "wrap",
+                    "fail",
+                    detail=detail,
+                    termination=termination,
+                    failure_kind="infrastructure",
+                ),
             ),
-        ),
-    )
+        )
 
-    result = execution.run(_run_request(target, raw_path))
+        result = execution.run(_run_request(target, raw_path))
 
-    assert result.infrastructure_error is True
-    assert result.verdict == "fail"
-    assert result.termination == termination
-    assert result.failure_kind == "infrastructure"
-    assert result.simulator_returncode == 0
-    assert detail in result.output
-    # An infrastructure-guarded run stops the aggregate before it publishes observations,
-    # so no Flow input reaches the observation mapping for this run result.
-    observation = _coverage_observation(
-        {
-            "name": "wrap",
-            "verdict": result.verdict,
-            "termination": result.termination,
-            "failure_kind": result.failure_kind,
-            "error_tail": result.output,
-        }
-    )
-    assert observation["execution"] == "aborted"
-    assert observation["failure_class"] == "infrastructure"
-    assert observation["functional"] == "not_observed"
-    assert observation["assertions"] == "not_observed"
-    assert observation["detail"]["termination"] == termination
+        assert result.infrastructure_error is True
+        assert result.verdict == "fail"
+        assert result.termination == termination
+        assert result.failure_kind == "infrastructure"
+        assert result.simulator_returncode == 0
+        assert detail in result.output
+        # An infrastructure-guarded run stops the aggregate before it publishes observations,
+        # so no Flow input reaches the observation mapping for this run result.
+        observation = _coverage_observation(
+            {
+                "name": "wrap",
+                "verdict": result.verdict,
+                "termination": result.termination,
+                "failure_kind": result.failure_kind,
+                "error_tail": result.output,
+            }
+        )
+        assert observation["execution"] == "aborted"
+        assert observation["failure_class"] == "infrastructure"
+        assert observation["functional"] == "not_observed"
+        assert observation["assertions"] == "not_observed"
+        assert observation["detail"]["termination"] == termination
 
 
 @pytest.mark.parametrize("verdict", ["pass", "fail", "guard"])
@@ -1093,42 +1307,50 @@ def test_coverage_cleanup_failure_retains_authenticated_result(
     from booley.flows.sim.execution.attempt import AdapterAttemptOutcome
 
     execution, target, raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    guarded = verdict == "guard"
-    result = AdapterResult(
-        verdict == "pass",
-        False,
-        0,
-        ("wrap",),
-        detail="primary diagnostic",
-        termination="disk_budget" if guarded else "completed",
-        failure_kind="infrastructure" if guarded else "",
-        test_results=(
-            AdapterTestResult(
-                "wrap",
-                "fail" if guarded else verdict,
-                termination="disk_budget" if guarded else "completed",
-                failure_kind="infrastructure" if guarded else "",
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        guarded = verdict == "guard"
+        result = AdapterResult(
+            verdict == "pass",
+            False,
+            0,
+            ("wrap",),
+            detail="primary diagnostic",
+            termination="disk_budget" if guarded else "completed",
+            failure_kind="infrastructure" if guarded else "",
+            test_results=(
+                AdapterTestResult(
+                    "wrap",
+                    "fail" if guarded else verdict,
+                    detail="guard row diagnostic" if guarded else "",
+                    termination="disk_budget" if guarded else "completed",
+                    failure_kind="infrastructure" if guarded else "",
+                ),
             ),
-        ),
-    )
-    monkeypatch.setattr(
-        verilator_coverage_execution,
-        "execute_adapter_attempt",
-        lambda *_args, **_kwargs: AdapterAttemptOutcome(
-            SubprocessResult(returncode=0), result, "partial cleanup denied", "cleanup"
-        ),
-    )
+        )
 
-    outcome = execution.run(_run_request(target, raw_path))
+        def cleanup_denied(_invoke, request):
+            # execute_adapter_attempt leaves a result file for the launch to stat.
+            write_adapter_result(request.identity, result)
+            return AdapterAttemptOutcome(
+                SubprocessResult(returncode=0), result, "partial cleanup denied", "cleanup"
+            )
 
-    assert outcome.verdict == ("fail" if guarded else verdict)
-    assert outcome.termination == result.termination
-    assert outcome.infrastructure_error is guarded
-    assert "primary diagnostic" in outcome.output
-    assert "artifact_persistence: partial cleanup denied" in outcome.output
-    assert outcome.diagnostics[0].severity == "warning"
-    assert outcome.diagnostics[0].code == "COV_ARTIFACT_PERSISTENCE_CLEANUP_FAILED"
+        # No public entry point can make the adapter's partial cleanup fail.
+        monkeypatch.setattr(engine, "execute_adapter_attempt", cleanup_denied)
+        _patch_pre_move_launch(monkeypatch, "execute_adapter_attempt", cleanup_denied)
+
+        outcome = execution.run(_run_request(target, raw_path))
+
+        assert outcome.verdict == ("fail" if guarded else verdict)
+        assert outcome.termination == result.termination
+        assert outcome.infrastructure_error is guarded
+        # The ordinary output: nothing for a pass, else the run's tail, not the batch detail.
+        assert (outcome.output == "") is (verdict == "pass")
+        assert "primary diagnostic" not in outcome.output
+        assert ("guard row diagnostic" in outcome.output) is guarded
+        assert outcome.diagnostics[0].severity == "warning"
+        assert outcome.diagnostics[0].code == "COV_ARTIFACT_PERSISTENCE_CLEANUP_FAILED"
 
 
 @pytest.mark.parametrize("configured", ["runs/literal", "runs/{test}/{attempt}"])
@@ -1161,21 +1383,24 @@ def test_coverage_pre_sim_project_relative_hook_uses_project_root(
     ).path
     run.mkdir(parents=True)
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
-    assert _build_coverage(execution, target).success
-    _bind_bundle(execution, tmp_path, run)
-    result = execution.run(_run_request(target, raw_path))
-    assert result.verdict == "pass"
-    assert result.pre_sim is not None and result.pre_sim.status == "passed"
-    hook = json.loads(result.pre_sim.stdout_tail)
-    assert Path(hook["cwd"]).resolve() == tmp_path.resolve()
-    assert Path(hook["root"]).resolve() == tmp_path.resolve()
-    assert Path(hook["run"]).resolve() == run.resolve() != tmp_path.resolve()
-    assert "run_script" in captured
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        _bind_bundle(execution, tmp_path, run)
+        result = execution.run(_run_request(target, raw_path))
+        assert result.verdict == "pass"
+        assert result.pre_sim is not None and result.pre_sim.status == "passed"
+        hook = json.loads(result.pre_sim.stdout_tail)
+        assert Path(hook["cwd"]).resolve() == tmp_path.resolve()
+        assert Path(hook["root"]).resolve() == tmp_path.resolve()
+        assert Path(hook["run"]).resolve() == run.resolve() != tmp_path.resolve()
+        assert "run_script" in captured
 
 
 @pytest.mark.parametrize("observed", [False, True])
 @pytest.mark.parametrize("stage", ["build", "run"])
-def test_coverage_log_failure_remains_advisory(tmp_path, monkeypatch, observed, stage):
+def test_coverage_log_failure_matches_the_plain_build_and_stays_advisory_at_run(
+    tmp_path, monkeypatch, observed, stage
+):
     from contextlib import nullcontext
     from unittest.mock import patch
 
@@ -1183,37 +1408,283 @@ def test_coverage_log_failure_remains_advisory(tmp_path, monkeypatch, observed, 
 
     execution, target, raw, captured = _execution_fixture(tmp_path, monkeypatch)
     sink = LiveProgressSink(tmp_path / "progress.json", tmp_path, "coverage")
+    full = patch("booley.flows.run_log.begin_run_log", side_effect=OSError("full"))
     with install_progress(sink) if observed else nullcontext():
-        if stage == "run":
-            assert _build_coverage(execution, target).success
-        with patch("booley.flows.run_log.begin_run_log", side_effect=OSError("full")):
-            if stage == "build":
-                assert _build_coverage(execution, target).success
-            else:
+        if stage == "build":
+            # A plain build needs its preparation log, so a coverage build does too.
+            with full, pytest.raises(OSError, match="full"):
+                _build_coverage(execution, target)
+        else:
+            with _built_coverage(execution, target) as built, full:
+                assert built.success
                 assert execution.run(_run_request(target, raw)).verdict == "pass"
-                assert raw.exists()
+            assert raw.exists()
     assert captured["timeouts"]
     if observed:
         assert sink.error == "OSError: full"
 
 
-def test_coverage_lease_wait_is_bounded_by_the_build_timeout(tmp_path: Path, monkeypatch) -> None:
-    """A busy slot ends the coverage build after the build timeout, not 60 s (#4843)."""
-    execution, target, _raw_path, _captured = _execution_fixture(
-        tmp_path, monkeypatch, options=SimulationOptions(build_timeout_ms=1000)
+_HARNESS_CASES = [
+    pytest.param("generated_main", True, (), id="generated_main"),
+    pytest.param("hdl_testbench", False, ("start",), id="hdl_testbench"),
+    pytest.param("custom_main", True, ("start", "write"), id="custom_main"),
+    pytest.param("cocotb", True, (), id="cocotb"),
+]
+
+
+@pytest.mark.parametrize(("harness", "reset_included", "events"), _HARNESS_CASES)
+def test_each_harness_launches_one_process_per_test_run(
+    tmp_path: Path, monkeypatch, harness: str, reset_included: bool, events: tuple[str, ...]
+) -> None:
+    _declare_variants(tmp_path)
+    cocotb = harness == "cocotb"
+    if cocotb:
+        # A Cocotb Target's Test Variants carry environment only.
+        toml = _VARIANT_TESTS_TOML.replace('args = ["+iters=9"], ', "")
+        (tmp_path / ".booley" / "tests.toml").write_text(toml, encoding="utf-8")
+    execution, base, _raw_path, captured = _execution_fixture(tmp_path, monkeypatch, cocotb=cocotb)
+    captured["hook_events"] = [
+        {"hook": name, "sequence": number, "success": True}
+        for number, name in enumerate(events, start=1)
+    ]
+    adapter = "cocotb" if cocotb else "verilator"
+    plan = load_target_test_plan(tmp_path, "sim", identity="sim", adapter=adapter)
+    runs = (plan.run("wrap", "short"), plan.run("wrap", "soak"))
+    request = CoverageCollectionRequest(
+        target=replace(
+            base,
+            harness=harness,
+            custom_main_hooks=("write_hook",) if harness == "custom_main" else (),
+        ),
+        selected_tests=tuple(SelectedCoverageRun("wrap", run) for run in runs),
+        artifact_root=tmp_path / "coverage",
+        reset_included=reset_included,
     )
-    handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
-    slot = simulation_build_slot(handle, SimulationBuildVariant(trace=False, coverage=True).name)
-    slot.mkdir(parents=True)
 
-    with (slot / "lease.lock").open("a+", encoding="utf-8") as holder:
-        acquire_file_lock(holder)
-        started = time.monotonic()
-        result = _build_coverage(execution, target)
-        waited = time.monotonic() - started
+    with execution.retaining_build_lease():
+        result = collect(request, execution)
 
-    assert result.success is False
-    assert result.infrastructure_error is True
-    assert "busy for 1s" in result.output
-    # A loose upper bound on a real 1 s wait; the old fixed wait was 60 s.
-    assert waited < 30
+    assert len(captured["run_scripts"]) == 2
+    assert [work.tests for work in captured["launched"]] == [("wrap",), ("wrap",)]
+    names = [f"{number:03d}-{run.name}" for number, run in enumerate(runs, start=1)]
+    raw_paths = [tmp_path / "coverage" / "native" / "raw" / f"{name}.dat" for name in names]
+    _assert_coverage_destinations(captured, raw_paths, harness, hooks_expected=bool(events))
+    assert [run.collection for run in result.runs] == ["included", "included"]
+    paths = [item.path for item in result.artifacts if item.kind == "raw_native"]
+    assert [path for path in paths if path.startswith("native/raw/")] == [
+        f"native/raw/{name}.dat" for name in names
+    ]
+    hooks = ("artifact:hook:001", "artifact:hook:002") if events else ()
+    assert result.coverage_window.hook_artifacts == hooks
+
+
+def _assert_coverage_destinations(
+    captured, raw_paths: list[Path], harness: str, *, hooks_expected: bool
+) -> None:
+    """Each launch names its own raw coverage file the way its harness reads it."""
+    for script, work, raw in zip(
+        captured["run_scripts"], captured["launched"], raw_paths, strict=True
+    ):
+        exports = _exports(script)
+        plusargs = [arg for arg in work.plusargs if arg.startswith("+verilator+coverage")]
+        if harness == "custom_main":
+            assert plusargs == []
+            assert Path(exports["BOOLEY_COVERAGE_FILE"]) == raw
+        else:
+            assert plusargs == [f"+verilator+coverage+file+{raw}"]
+            assert "BOOLEY_COVERAGE_FILE" not in exports
+        assert ("BOOLEY_COVERAGE_HOOK_EVIDENCE" in exports) == hooks_expected
+
+
+def _row(verdict: str, **fields) -> AdapterResult:
+    """A one-Test adapter result whose row carries the given abort evidence, if any."""
+    return AdapterResult(
+        passed=verdict == "pass",
+        inconclusive=False,
+        sva_errors=0,
+        tests=("wrap",),
+        test_results=(AdapterTestResult("wrap", verdict, **fields),),
+        **fields,
+    )
+
+
+_ABORTED = "collector_error"
+_OUTCOME_CASES = [
+    pytest.param({}, ("pass", "included"), [], id="pass"),
+    pytest.param({"result": _row("fail")}, ("fail", "included"), [], id="fail"),
+    pytest.param(
+        {"result": _row("timeout", detail="t", termination="timeout", failure_kind="timeout")},
+        ("timeout", _ABORTED),
+        ["COV_SIMULATION_ABORTED"],
+        id="timeout",
+    ),
+    pytest.param(
+        {
+            "result": _row(
+                "fail", detail="d", termination="fatal_init", failure_kind="missing_input"
+            )
+        },
+        ("fail", _ABORTED),
+        ["COV_SIMULATION_ABORTED"],
+        id="design-abort",
+    ),
+    pytest.param({"no_raw": True}, ("pass", _ABORTED), ["COV_RAW_FILE_MISSING"], id="missing-raw"),
+    pytest.param(
+        {"lease": False},
+        ("inconclusive", _ABORTED),
+        ["COV_INFRASTRUCTURE_ERROR"],
+        id="launch-infrastructure",
+    ),
+    pytest.param({"trace": True, "trace_file": True}, ("pass", "included"), [], id="traced"),
+    pytest.param(
+        {"process": SubprocessResult(returncode=-9), "no_result": True, "no_raw": True},
+        ("inconclusive", _ABORTED),
+        ["COV_RAW_FILE_MISSING"],
+        id="crash",
+    ),
+    pytest.param(
+        {"process": SubprocessResult(returncode=1), "no_result": True},
+        ("inconclusive", _ABORTED),
+        ["COV_INFRASTRUCTURE_ERROR"],
+        id="no-result",
+    ),
+    pytest.param(
+        {
+            "process": SubprocessResult(returncode=-9, timed_out=True),
+            "no_result": True,
+            "no_raw": True,
+        },
+        ("timeout", _ABORTED),
+        ["COV_RAW_FILE_MISSING"],
+        id="wrapper-timeout",
+    ),
+    pytest.param({"trace": True}, ("inconclusive", "included"), [], id="traced-no-waveform"),
+    pytest.param(
+        {"result": AdapterResult(False, True, 0, ("wrap",))},
+        ("inconclusive", _ABORTED),
+        ["COV_INFRASTRUCTURE_ERROR"],
+        id="unauthenticated",
+    ),
+    pytest.param(
+        {
+            "result": AdapterResult(False, True, 0, ("wrap",)),
+            "process": SubprocessResult(returncode=-9, timed_out=True),
+        },
+        ("inconclusive", _ABORTED),
+        ["COV_INFRASTRUCTURE_ERROR"],
+        id="unauthenticated-timeout",
+    ),
+    pytest.param(
+        {"process": SubprocessResult(returncode=1)},
+        ("inconclusive", _ABORTED),
+        ["COV_INFRASTRUCTURE_ERROR"],
+        id="pass-contradicts-exit",
+    ),
+]
+
+
+def _collect_two_runs(tmp_path: Path, monkeypatch, case: dict):
+    """Collect the ``short`` and ``soak`` Test Runs of ``wrap`` for one outcome case."""
+    _declare_variants(tmp_path)
+    execution, _target, _raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    captured.update(case)
+    monkeypatch.setattr(
+        verilator_coverage_execution,
+        "_PROVENANCE_PATH",
+        tmp_path / "BOOLEY-SOURCE.txt",  # boundary: the host's Verilator provenance file
+    )
+    plan = load_target_test_plan(tmp_path, "sim", identity="sim", adapter="verilator")
+    request = {
+        "selected_tests": ("wrap",),
+        "artifact_root": tmp_path / "coverage",
+        "test_runs": (plan.run("wrap", "short"), plan.run("wrap", "soak")),
+    }
+    options = SimulationOptions(trace=case.get("trace", False))
+    if case.get("lease", True):
+        return collect_target_coverage(
+            execution._handle, invoke=execution._invoke, options=options, **request
+        )
+    collection = prepare_coverage_collection(execution._handle, trace=options.trace, **request)
+    return collect(collection, execution)
+
+
+@pytest.mark.parametrize(("case", "first", "codes"), _OUTCOME_CASES)
+def test_collected_run_status_and_finding_per_outcome(
+    tmp_path: Path, monkeypatch, case: dict, first: tuple[str, str], codes: list[str]
+) -> None:
+    result = _collect_two_runs(tmp_path, monkeypatch, case)
+
+    run = result.runs[0]
+    assert (run.simulation_verdict, run.collection) == first
+    # The fake merge fails by design, so only the first run's and the aggregate's findings count.
+    assert {
+        finding.code
+        for finding in result.findings
+        if finding.pointer.startswith("/tests/runs/0") or finding.pointer == "/collection"
+    } == set(codes)
+    if codes == ["COV_INFRASTRUCTURE_ERROR"]:
+        assert result.runs[1].attributes["execution"] == "not_run"
+
+
+def test_unwritable_run_log_does_not_stop_a_coverage_test_run(tmp_path: Path, monkeypatch) -> None:
+    execution, target, raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        _bundle_root, evidence_root = _bind_bundle(
+            execution, tmp_path, tmp_path / "attempt" / "run"
+        )
+        # Neither the live log nor a final log can be written over a directory.
+        (evidence_root / "run.log").mkdir()
+
+        result = execution.run(_run_request(target, raw_path))
+
+        assert (result.verdict, result.infrastructure_error) == ("pass", False)
+
+
+def test_coverage_flow_card_and_results_show_no_test_run_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    fixture, _target, _raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
+    data = tmp_path / ".booley"
+    data.mkdir(exist_ok=True)
+    (data / "tests.toml").write_text('[sim]\ntests = ["wrap"]\n', encoding="utf-8")
+
+    def factory(handle, options, commands, access):
+        return VerilatorCoverageExecution(
+            handle,
+            invoke=fixture._invoke,
+            options=options,
+            provenance_path=tmp_path / "BOOLEY-SOURCE.txt",
+            pre_sim_commands=commands,
+            pre_sim_build_access=access,
+        )
+
+    outcome = SimulateFlow(coverage_execution=factory).execute(
+        SimRequest(target="sim", coverage=True, work_dir=tmp_path, report_dir=tmp_path / "reports")
+    )
+
+    card = outcome.outcome.report_text
+    assert not any(name in card for name in ("run.log", ".fst", ".vcd"))
+    invocation = tmp_path / "reports" / "sim" / "1"
+    report = json.loads((invocation / "report.json").read_text(encoding="utf-8"))
+    observations = _observations(report)
+    assert observations
+    assert {(item["log"], item["trace"]) for item in observations} == {(None, None)}
+    results = list((invocation / "targets").rglob("result.json"))
+    kinds = {
+        entry["kind"]
+        for path in results
+        for entry in json.loads(path.read_text(encoding="utf-8")).get("evidence", [])
+    }
+    assert kinds == {"coverage_record_manifest", "coverage_point_store"}
+
+
+def _observations(node) -> list[dict]:
+    """Every observation mapping, with a ``log`` and a ``trace``, anywhere in *node*."""
+    if isinstance(node, dict):
+        found = [node] if {"log", "trace"} <= node.keys() else []
+        return found + [item for value in node.values() for item in _observations(value)]
+    if isinstance(node, list):
+        return [item for value in node for item in _observations(value)]
+    return []

@@ -68,11 +68,12 @@ Never describe one of those partial outcomes as healed.
    vice versa.
 2. Run plain `booley doctor` and retain its complete output. Doctor changes no
    Project file. Repair `guidance.links-unhealthy` with the command its `→` hint
-   names (`booley init`; as an external action when the hint says "on the
-   host"). Refresh `stealth.projections-not-current` (missing or stale root
-   copies of stealth cores) by running any Booley Flow in place, for example a
-   lint of one Target, never by handing it to the user. When that WARN names
-   copies that outlive their authored cores, delete the files its hint names
+   names (`booley init`, or `booley worktree prepare` in a linked worktree;
+   as an external action when the hint says "on the host"). Refresh
+   `stealth.projections-not-current` (missing or stale root copies of
+   stealth cores) by running any Booley Flow in place, for example a lint of
+   one Target, never by handing it to the user. When that WARN names copies
+   that outlive their authored cores, delete the files its hint names
    yourself; no Flow removes them while no Target is left. The `✗` projection
    rows need the action their hint names: ask the user before moving or
    deleting a foreign file, fix an authored core that cannot be read, and hand
@@ -246,9 +247,12 @@ workaround a Booley success.
 
 When plain Doctor has no active findings other than the expected
 `upgrade.review-pending` warning and the delivered files are settled, run
-`booley doctor --deep`. A complete, qualifying run with no active findings other
-than the expected `upgrade.review-pending` warning is the final deep evidence;
-do not repeat it
+`booley doctor --deep` in the checkout that holds those files. Only a run in the
+main checkout (`/work` in the Sandbox) is recorded. If the delivered files are
+in a linked worktree, still verify them there, and report that recorded deep
+verification is due from the main checkout once they are merged. A complete,
+qualifying run with no active findings other than the expected
+`upgrade.review-pending` warning is the final deep evidence; do not repeat it
 when no deep-relevant input changed. Deep
 checks can take minutes or tens of minutes. Run a long invocation in a managed
 background session or detached with output redirected to a file, then poll it;

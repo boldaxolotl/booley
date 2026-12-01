@@ -212,6 +212,11 @@ def read_fragments(directory: Path = REPOSITORY_ROOT / DEFAULT_FRAGMENTS_NAME) -
     return sorted(fragments, key=lambda fragment: (fragment.order, fragment.held))
 
 
+def select_fragments(directory: Path, target: StableVersion) -> list[Fragment]:
+    """The fragments a cut of *target* writes: held ones only for an ``X.Y.0`` release."""
+    return [item for item in read_fragments(directory) if target.patch == 0 or not item.held]
+
+
 def _replace_file(path: Path, data: bytes) -> None:
     """Write ``data`` through a same-directory temporary file and ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -242,8 +247,7 @@ def _check_cut(root: Path, directory: Path, target: StableVersion) -> tuple[str,
             f"'{UNRELEASED_HEADING}' has content; cut writes the entry from fragments only: "
             "move that text into fragments"
         )
-    fragments = read_fragments(directory)
-    return text, [item for item in fragments if target.patch == 0 or not item.held]
+    return text, select_fragments(directory, target)
 
 
 def _render_entry(target: StableVersion, selected: list[Fragment], released: date, nl: str) -> str:

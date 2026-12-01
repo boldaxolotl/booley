@@ -2,8 +2,9 @@
 
 The command composes the measurement building blocks: it exports the commit, reads the
 checkout's own ``metrics.toml``, runs the Project's post-setup hook there (an input the Project
-builds is not in the export), preflights and runs one child Flow per rules table inside
-the admission queue (:mod:`booley.harness.measure_children`), stores the Measurement Run in
+builds is not in the export), preflights and runs one child Flow per rules table (a
+Target's ``sim`` and ``coverage`` tables share one) inside the admission queue
+(:mod:`booley.harness.measure_children`), stores the Measurement Run in
 the Main Booley Directory, writes the Markdown report and prints the report. A commit that is
 already Measured is not measured again: its stored run is shown, unless ``--again`` or
 ``--target`` is given. The run is a Standalone Job of its own, so the Dashboard shows it like
@@ -12,6 +13,9 @@ any shell run.
 ``--target <name>`` measures only that Target's tables. Such a run is never stored in the
 Main Booley Directory, so it never makes the commit Measured: its document, Markdown report
 and Flow reports are kept in the ``measure`` Job's own directory, beside its ``job.log``.
+
+A Job that builds the report view of a new, shown or ``--target`` run keeps it as its
+``report.json``, which the Dashboard links; a cancelled run publishes none.
 
 Exit status: 0 when every enforced bound is met, 1 when one is unmet, 2 when a Flow errored,
 when nothing was in scope or when the measurement failed before or while storing (nothing
@@ -45,8 +49,11 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn, TypeVar
 
+from booley.config.feature_flags import feature_enabled, readable_features
+from booley.flows.sim.coverage_waiver_entries import WAIVER_ENTRIES_FLAG
 from booley.harness.checkout_flow import CheckoutFlowError, run_post_setup_hook
 from booley.harness.measure_children import (
+    ChildPlan,
     ChildrenOutcome,
     PreparedChild,
     prepare_children,
@@ -60,7 +67,6 @@ from booley.measurement.metrics_file import (
     METRICS_FILE,
     MetricsFileError,
     MetricsRules,
-    TableRules,
     load_metrics_rules,
 )
 from booley.measurement.protected_set import protected_set
@@ -117,6 +123,8 @@ class _JobHooks:
 
     run_id: str
     progress: Callable[[int, int, tuple[str, ...]], None]
+    # Keeps the report view as the Job's report, which the Dashboard links.
+    report: Callable[[dict[str, Any]], None]
     # Gets the exit status and the summary of a finished measurement; an MCP Job only.
     publish: Callable[[int, str], None] | None = None
     # The agent whose MCP Job this is; its Flow Jobs record it too. An MCP Job only.
@@ -183,6 +191,7 @@ def run_measure(project_root: Path, request: MeasureRequest) -> int:
         hooks = _JobHooks(
             mcp_job.run_id,
             mcp_job.record_progress,
+            mcp_job.publish_report,
             mcp_job.publish_result,
             mcp_job.client,
             mcp_job.thread,
@@ -199,7 +208,9 @@ def run_measure(project_root: Path, request: MeasureRequest) -> int:
         print("ERROR: no Main Booley Directory to store the measurement in", file=sys.stderr)
         return _with_rule(_EXIT_REFUSED)
     hooks = _JobHooks(
-        job.run_id, lambda finished, total, _running: job.record_progress(finished, total)
+        job.run_id,
+        lambda finished, total, _running: job.record_progress(finished, total),
+        job.publish_report,
     )
     try:
         return job.run(lambda: _guarded(project_root, request, hooks))
@@ -268,7 +279,7 @@ class _Preflight:
     protected: tuple[str, ...]
     toolchain: ToolchainFingerprint
     targets: list[str]
-    prepared: list[tuple[TableRules, PreparedChild]]
+    prepared: list[tuple[ChildPlan, PreparedChild]]
 
 
 def _run_hook(checkout: Path, main: Path, run_id: str) -> None:
@@ -380,10 +391,34 @@ def _show(
         "(--again measures it again)",
         file=sys.stderr,
     )
-    view = run_view(project_root, store, stored, commit, base=request.base)
+    view = _reported(
+        hooks,
+        run_view(
+            project_root,
+            store,
+            stored,
+            commit,
+            base=request.base,
+            waiver_entries=_waiver_entries_on(project_root),
+        ),
+    )
     _publish(hooks, 0, view)  # before the print: a server that is gone cannot lose it
     _print_report(view, request)
     return 0
+
+
+def _waiver_entries_on(project_root: Path) -> bool:
+    """Whether the Project has the ``coverage-waivers-v2`` Feature Flag on."""
+    return feature_enabled(WAIVER_ENTRIES_FLAG, readable_features(project_root))
+
+
+def _reported(hooks: _JobHooks, view: dict[str, Any]) -> dict[str, Any]:
+    """Keep *view* as the Job's report and return it.
+
+    Its run is stored already, so a later failure to write or print it keeps the link.
+    """
+    hooks.report(view)
+    return view
 
 
 def _publish(hooks: _JobHooks, exit_code: int, view: dict[str, Any]) -> None:
@@ -523,7 +558,7 @@ def _measure_commit(
     # A signal while storing leaves a complete run: the exit must agree with what is stored.
     if status is RunStatus.CANCELLED:
         _report_cancelled(stored.run_id, build_view, request)
-    view = build_view()
+    view = _reported(hooks, build_view())
     write_markdown_report(view)
     code = measure_exit_code(
         result.verdict for table in outcome.tables for result in table.run.results
@@ -553,6 +588,7 @@ def _view_builder(
         commit,
         base=request.base,
         target=target,
+        waiver_entries=_waiver_entries_on(project_root),
     )
 
 

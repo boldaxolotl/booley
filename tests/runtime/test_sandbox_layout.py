@@ -87,14 +87,9 @@ def test_untrusted_alias_is_unchanged(project_alias, monkeypatch, defect):
         configure_project_alias(monkeypatch, alias, target, owner=1000)
     else:
         configure_project_alias(monkeypatch, alias, target, parent_mode=0o777)
-    path = alias / "reports"
+    # Traversal is refused only behind a trusted alias, so an untrusted one keeps it.
+    path = alias / "child/../reports"
     assert sandbox_layout.canonical_project_alias_path(path) == path
-
-
-def test_alias_traversal_is_refused(project_alias):
-    alias, _target = project_alias
-    with pytest.raises(ValueError, match="traversal"):
-        sandbox_layout.canonical_project_alias_path(alias / "../reports")
 
 
 def test_other_prefixes_and_relative_paths_are_unchanged(project_alias):
@@ -109,18 +104,11 @@ def test_non_posix_paths_receive_no_exemption(monkeypatch):
     assert sandbox_layout.canonical_project_alias_path(path) == path
 
 
-def test_directory_alias_preserves_traversal(project_alias):
-    alias, _target = project_alias
-    alias.unlink()
-    alias.mkdir()
-    path = alias / "child/../reports"
-    assert sandbox_layout.canonical_project_alias_path(path) == path
-
-
 def test_alias_traversal_uses_reader_domain_errors(project_alias) -> None:
     alias, target = project_alias
     path = alias / "child/../coverage.json"
     for reader, error in (
+        (sandbox_layout.canonical_project_alias_path, ValueError),
         (load_coverage_record, CoverageRecordStoreError),
         (lambda selected: load_coverage_record_bytes(selected, b"{}"), CoverageRecordStoreError),
         (read_coverage_record, CoverageAnalysisError),

@@ -79,6 +79,7 @@ from booley.flows.sim.config import (
     resolve_trace_args,
     resolve_trace_files,
 )
+from booley.flows.sim.coverage_overlay import write_coverage_overlay
 from booley.flows.sim.live_progress import (
     attempt_scope,
     end_phase,
@@ -112,6 +113,8 @@ from .attempt import (
 )
 from .composition import UnsupportedSimulationAdapterError, prepare_adapter_invocation
 from .contract import (
+    CoverageBuildVariant,
+    CoverageRunStep,
     DefaultSelection,
     NamedTests,
     SelectedTestRuns,
@@ -133,6 +136,7 @@ _CYCLE_COUNT_RE = re.compile(r"[0-9]+")
 # Fixed seconds added under --trace after the simulation timeout and the
 # conversion budget: FIFO closure, publishing the converted store, and reports.
 TRACE_CLEANUP_MARGIN_S = 90
+BUILD_LEASE_ENDED = "ordinary Simulation build lease has ended"
 _NO_SENTINEL = "no pass/fail sentinel detected, simulation exited cleanly"
 _NO_WAVEFORM = "the simulation passed, but --trace produced no queryable waveform"
 _NO_WAVEFORM_REMEDY = (
@@ -256,6 +260,21 @@ class _Attempt:
     project_paths: source_paths.ProjectSourcePaths = field(
         default_factory=source_paths.ProjectSourcePaths
     )
+    #: Set only for one coverage Test Run's launch.
+    coverage: CoverageRunStep | None = None
+
+
+def _wrapper_timeout_s(
+    work: PreparedSimulationWork, trace: bool, coverage: CoverageRunStep | None
+) -> int:
+    """The launch wrapper's deadline: the simulation, any trace conversion, and the margin.
+
+    A coverage launch keeps the margin without a trace, because its simulator
+    writes the raw coverage file as it exits.
+    """
+    conversion = work.trace_convert_timeout_s if trace else 0
+    margin = TRACE_CLEANUP_MARGIN_S if trace or coverage is not None else 0
+    return work.timeout_s + conversion + margin
 
 
 def _open_preparation_log(
@@ -310,10 +329,10 @@ def _export_line(name: str, value: str) -> str:
 
 def _adapter_shell_command(attempt: _Attempt) -> tuple[str, str, str]:
     """Preserve the Target environment when build and run use separate processes."""
-    exports = "".join(
-        f"{_export_line(name, value)}\n"
-        for name, value in _launch_environment(attempt.simulator_environment, attempt.work)
-    )
+    pairs = _launch_environment(attempt.simulator_environment, attempt.work)
+    if attempt.coverage is not None:
+        pairs = (*pairs, *attempt.coverage.environment.items())  # last, so coverage wins
+    exports = "".join(f"{_export_line(name, value)}\n" for name, value in pairs)
     invocation = shlex.join(prepare_adapter_invocation(attempt.work))
     return "sh", "-c", f"{exports}{invocation}"
 
@@ -367,6 +386,11 @@ class PreparedOrdinaryGroup:
         self._build: BuildOutcome | None = None
         self._artifact_paths: tuple[Path, ...] = ()
         self._disclosure: dict[str, object] | None = None
+
+    @property
+    def prepared(self) -> PreparedSimulationBuild:
+        """The prepared build; after a reuse hit, the retained generation."""
+        return self._attempt.prepared
 
     @property
     def build_root(self) -> Path:
@@ -474,14 +498,18 @@ class PreparedOrdinaryGroup:
         """Describe this preparation using the record planning contract.
 
         The first call, made under the lease, is kept: a group made by
-        :meth:`for_work_item` reports the disclosure of the preparation it came from.
+        :meth:`for_work_item` reports its parent's disclosure when the parent computed one.
         """
         if self._disclosure is None:
             self._disclosure = _planning_disclosure(self.prepared_source_entries())
         return self._disclosure
 
     def for_work_item(
-        self, test_names: tuple[str, ...], test_runs: tuple[TestRun, ...] | None
+        self,
+        test_names: tuple[str, ...],
+        test_runs: tuple[TestRun, ...] | None,
+        *,
+        coverage: CoverageRunStep | None = None,
     ) -> PreparedOrdinaryGroup:
         """Prepare another work item's launch from this retained preparation, without the lease.
 
@@ -501,6 +529,7 @@ class PreparedOrdinaryGroup:
                 ),
                 test_runs=test_runs,
                 open_log=False,
+                coverage=coverage,
             )
         # Measured while the generation existed; stat-ing it now would find it pruned.
         attempt = replace(attempt, source_bytes=self._attempt.source_bytes)
@@ -521,13 +550,13 @@ class PreparedOrdinaryGroup:
         derived._build_process = build_process
         derived._build = build
         derived._artifact_paths = self._artifact_paths
-        derived._disclosure = self.planning_disclosure()
+        derived._disclosure = self._disclosure
         return derived
 
     def compile(self) -> BuildOutcome:
         """Compile and authenticate this group while its build lease is held."""
         if not self._lease_active:
-            raise SimulationBuildSlotError("ordinary Simulation build lease has ended")
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
         if self._build is not None:
             raise SimulationBuildSlotError("ordinary Simulation group was already compiled")
         attempt = self._attempt
@@ -645,7 +674,7 @@ class PreparedOrdinaryGroup:
         so only the test-specific adapter preparation is reconstructed.
         """
         if not self._lease_active:
-            raise SimulationBuildSlotError("ordinary Simulation build lease has ended")
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
         if self._build is not None:
             raise SimulationBuildSlotError("ordinary Simulation group already has a build")
         process = evidence["process"]
@@ -820,6 +849,7 @@ class SimulationExecution:
         self._invoke = invoke
         self._options = options
         self._build_session: SimulationBuildSession | None = None
+        self._coverage: CoverageBuildVariant | None = None
 
     @contextmanager
     def ordinary_group(
@@ -829,6 +859,7 @@ class SimulationExecution:
         test_runs: tuple[TestRun, ...] | None = None,
         *,
         planning: bool = False,
+        coverage: CoverageBuildVariant | None = None,
     ) -> Iterator[PreparedOrdinaryGroup]:
         """Observe preparation and compilation within one owned group.
 
@@ -836,10 +867,15 @@ class SimulationExecution:
         them each Test runs its default Variant at the Default Seed.
         Unless *planning*, the group repeats the preparation this Job's
         planning already recorded: only a failed repeat is recorded again.
+        With *coverage* the group builds that instrumented variant in its own
+        slot, and its setup is recorded like a first preparation, since
+        coverage planning runs none.
         """
         with (
             attempt_scope(handle.selector, identity=handle.identity, tests=test_names),
-            self._ordinary_group(handle, test_names, test_runs, planning=planning) as group,
+            self._ordinary_group(
+                handle, test_names, test_runs, planning=planning, coverage=coverage
+            ) as group,
         ):
             yield group
 
@@ -851,6 +887,7 @@ class SimulationExecution:
         test_runs: tuple[TestRun, ...] | None = None,
         *,
         planning: bool = False,
+        coverage: CoverageBuildVariant | None = None,
     ) -> Iterator[PreparedOrdinaryGroup]:
         """Prepare one ordinary-HDL group for separately controlled build and launch.
 
@@ -867,13 +904,14 @@ class SimulationExecution:
         sources_before = project_compile_surface(compile_surface)
         source_declarations = _source_declarations(handle)
         announce_unit("configure", target=handle.selector)
-        with SimulationBuildSession(
-            handle, _build_variant(self._options.trace), wait_s=self._build_timeout_s()
-        ) as session:
+        slot = coverage.slot if coverage is not None else _build_variant(self._options.trace)
+        with SimulationBuildSession(handle, slot, wait_s=self._build_timeout_s()) as session:
             self._build_session = session
+            self._coverage = coverage
             group: PreparedOrdinaryGroup | None = None
             try:
-                with nullcontext() if planning else repeated_commands():
+                repeats_planning = not planning and coverage is None
+                with repeated_commands() if repeats_planning else nullcontext():
                     attempt = self._prepare_attempt(handle, test_names, test_runs=test_runs)
                 _require_attempt_log(handle, attempt)
                 group = PreparedOrdinaryGroup(
@@ -894,6 +932,7 @@ class SimulationExecution:
                 if group is not None:
                     group._release_lease()
                 self._build_session = None
+                self._coverage = None
 
     def preview(self, handle: TargetHandle, selection: SimulationSelection) -> SimulationPreview:
         """Describe the same work grouping and adapter rendering without side effects."""
@@ -1012,6 +1051,7 @@ class SimulationExecution:
         prepared_override: tuple[PreparedSimulationBuild, TraceMode] | None = None,
         test_runs: tuple[TestRun, ...] | None = None,
         open_log: bool = True,
+        coverage: CoverageRunStep | None = None,
     ) -> _Attempt:
         """Prepare a fresh candidate, or rebind *prepared_override*'s retained image.
 
@@ -1034,6 +1074,7 @@ class SimulationExecution:
             trace=self._options.trace,
             trace_mode=trace_mode.value,
             configured_run_cwd=configured_run_cwd,
+            plusargs_suffix=() if coverage is None else coverage.plusargs,
             test_runs=test_runs,
         )
         _adapter_invocation(work)  # fail unsupported adapters before any build starts
@@ -1048,10 +1089,7 @@ class SimulationExecution:
             adapter=adapter,
             trace_requested=self._options.trace,
             work=work,
-            wrapper_timeout_s=work.timeout_s
-            + (
-                work.trace_convert_timeout_s + TRACE_CLEANUP_MARGIN_S if self._options.trace else 0
-            ),
+            wrapper_timeout_s=_wrapper_timeout_s(work, self._options.trace, coverage),
             pre_sim_commands=tuple(resolve_pre_sim_commands(handle.project_root)),
             simulator_environment=tuple(simulation_target_environment(handle).items()),
             cycle_sentinels=tuple(resolve_cycle_sentinels(handle.project_root)),
@@ -1060,13 +1098,15 @@ class SimulationExecution:
             history_tests=history_test_names(handle, prepared, work.test_runs),
             source_bytes=resolved_source_bytes(prepared.resolved),
             project_paths=paths,
+            coverage=coverage,
         )
 
     def _prepare_build(self, handle: TargetHandle) -> tuple[PreparedSimulationBuild, TraceMode]:
         announce_unit("configure", target=handle.selector)
-        variant = _build_variant(self._options.trace)
+        coverage = self._coverage
+        variant = coverage.slot if coverage is not None else _build_variant(self._options.trace)
         build_root = self._leased_session().new_generation()
-        overlay = _trace_overlay(handle) if self._options.trace else None
+        overlay, mode = _build_overlay(handle, coverage, trace=self._options.trace)
         try:
             prepared = prepare_simulation_build(
                 handle,
@@ -1080,9 +1120,8 @@ class SimulationExecution:
                     timeout_s=setup_timeout_s(self._build_timeout_s()),
                 ),
             )
-            if overlay is not None and prepared.resolved.cocotb_module:
-                trace_overlay.validate_cocotb_trace_mode(handle.selector, overlay.mode)
-            mode = overlay.mode if overlay is not None else TraceMode.VCD_FIFO
+            if self._options.trace and prepared.resolved.cocotb_module:
+                trace_overlay.validate_cocotb_trace_mode(handle.selector, mode)
             return prepared, mode
         finally:
             if overlay is not None:
@@ -1210,6 +1249,21 @@ def _build_variant(trace: bool) -> str:
 
 def _trace_overlay(handle: TargetHandle) -> Any:
     return trace_overlay.write_trace_overlay(handle)
+
+
+def _build_overlay(
+    handle: TargetHandle, coverage: CoverageBuildVariant | None, *, trace: bool
+) -> tuple[Any, TraceMode]:
+    """The temporary core the build resolves instead of the authored one, and its trace mode."""
+    if coverage is not None:
+        overlay = write_coverage_overlay(
+            handle, instrumentation=coverage.instrumentation, trace=trace
+        )
+        return overlay, overlay.trace_mode
+    if not trace:
+        return None, TraceMode.VCD_FIFO
+    overlay = _trace_overlay(handle)
+    return overlay, overlay.mode
 
 
 def history_test_names(
@@ -1951,6 +2005,9 @@ def _run_log_for(
 
 
 def _persist_run_logs(attempt: _Attempt, output: str) -> tuple[SimulationArtifactEvidence, ...]:
+    """Keep the final run log of a plain launch; a coverage Test Run keeps none."""
+    if attempt.coverage is not None:
+        return ()
     build_root = attempt.prepared.build_root
     try:
         live_path = write_run_log(build_root, output)

@@ -111,6 +111,32 @@ class SimulationArtifactEvidence:
 
 
 @dataclass(frozen=True)
+class CoverageBuildVariant:
+    """Build an ordinary group instrumented for Verilator-native coverage.
+
+    *slot* is the build slot (``coverage`` or ``trace-coverage``), so a coverage
+    build and a plain build of one Target never reuse each other's.
+    """
+
+    slot: str
+    instrumentation: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CoverageRunStep:
+    """What one coverage Test Run adds to its ordinary launch.
+
+    The raw coverage file's destination is in *plusargs*, or in BOOLEY_COVERAGE_FILE
+    of *environment* for a custom C++ main. *environment* also carries
+    BOOLEY_COVERAGE_RUN_ID, and BOOLEY_COVERAGE_HOOK_EVIDENCE when the Test Run
+    needs Coverage Window evidence.
+    """
+
+    plusargs: tuple[str, ...]
+    environment: Mapping[str, str]
+
+
+@dataclass(frozen=True)
 class SimulationInfrastructureFailure:
     """An expected execution failure that produced no design verdict."""
 
@@ -200,6 +226,8 @@ class SimulationPreview:
 
 
 __all__ = [
+    "CoverageBuildVariant",
+    "CoverageRunStep",
     "DefaultSelection",
     "InvalidSimulationRequestError",
     "NamedTests",

@@ -132,7 +132,7 @@ def _execute(
             timeout=_CORE_RESOLVE_TIMEOUT_S,
             check=False,
         )
-    except session_runtime.RecoveryPendingError as exc:
+    except session_runtime.SandboxEntrySkippedError as exc:
         findings.skip(f".core resolvability skipped - {exc}")
         return ()
     except (OSError, subprocess.SubprocessError, session_runtime.SessionError) as exc:
