@@ -640,8 +640,8 @@ By default the commands can't change the simulator build: they run after it is
 built and see only run-time inputs, so the build can be reused across tests.
 If a command must write into the build tree, set
 `pre_sim_build_access = "legacy-per-test"`. Each test then gets its own build,
-exposed as `BOOLEY_BUILD_ROOT`, which is slower. A `--coverage` run refuses it:
-with Pre-Sim Commands it stops before anything builds.
+exposed as `BOOLEY_BUILD_ROOT`, which is slower. A `--coverage` run refuses this
+setting before anything builds.
 
 For a setup step that runs per checkout rather than before every test, use
 the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyhooks) instead.

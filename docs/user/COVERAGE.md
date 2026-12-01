@@ -39,10 +39,10 @@ threshold applies to it.
    [Coverage Analyst](#analyzing-a-coverage-record) on the run.
 
 If any selected Target does not use Verilator, the whole run is refused
-before anything builds. Otherwise it builds the simulator, runs Pre-Sim Commands
-and starts each Test Run's simulator process as a plain run does, and reports a
-build failure or a failed Test Run in the same words. Coverage runs only in the
-default `--mode simulate`. `--trace` can be combined with `--coverage`.
+before anything builds. A coverage run first builds an instrumented simulator,
+then runs any Pre-Sim Commands and starts the simulator for its Test Runs.
+Coverage runs only in the default `--mode simulate`. `--trace` can be combined
+with `--coverage`.
 
 Generated or custom C++ mains, HDL testbenches, and cocotb all work.
 
