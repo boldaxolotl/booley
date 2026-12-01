@@ -1,4 +1,4 @@
-"""Stand-ins for the command runner and command lookup that Booley's host probes accept.
+"""Stand-ins for the command runner and lookup that Booley's host probes and CI scripts accept.
 
 Probes such as ``probe_container_runtime`` and ``audit_riscv_toolchain`` take ``run`` (a
 ``booley.audit.contracts.CommandRunner``) and ``which`` as arguments, so a test hands these

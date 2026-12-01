@@ -159,7 +159,7 @@ class Http:
         accepted: int = 200,
         follow: bool = False,
     ) -> tuple[int, bytes, Message]:
-        agent = {"User-Agent": "booley-release-readiness-evidence"}
+        agent = {"User-Agent": "booley-release-evidence"}
         request = urllib.request.Request(url, headers={**agent, **headers})
         if token is not None:
             # Unredirected, so a redirect never carries the token to another host.
@@ -230,14 +230,26 @@ def _drafts_visible(http_: Http, token: str) -> None:
         )
 
 
-def _release_base(http_: Http) -> str:
-    url = f"{GITHUB}/git/ref/heads/main"
+def git_object(http_: Http, url: str) -> tuple[str, str]:
+    """The type and SHA of the object the ref or annotated tag at *url* names."""
     value, _ = http_.github(url)
     with reading(url):
         target = require_dict(require_dict(value).get("object"), field="object")
-        if require_str_value(target.get("type"), field="object.type") != "commit":
+        kind = require_str_value(target.get("type"), field="object.type")
+        return kind, matching(target.get("sha"), "object.sha", release_readiness.COMMIT)
+
+
+def require_commit(kind: str, url: str) -> None:
+    with reading(url):
+        if kind != "commit":
             raise ValueError("object.type must be 'commit'")
-        return matching(target.get("sha"), "object.sha", release_readiness.COMMIT)
+
+
+def _release_base(http_: Http) -> str:
+    url = f"{GITHUB}/git/ref/heads/main"
+    kind, sha = git_object(http_, url)
+    require_commit(kind, url)
+    return sha
 
 
 def _git(repo: Path, *args: str) -> str:

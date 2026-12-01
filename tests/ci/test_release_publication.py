@@ -107,6 +107,14 @@ _FAILURES: dict[str, tuple[list[Change], str]] = {
         [_set("docker_publish_run/conclusion", "cancelled")],
         f"{_DOCKER} concluded cancelled",
     ),
+    "docker-unfinished": (
+        [_set("docker_publish_run/conclusion", None)],
+        f"{_DOCKER} has not finished",
+    ),
+    "docker-other-commit": (
+        [_set("docker_publish_run/commit", "b" * 40)],
+        f"{_DOCKER} ran on bbbbbbbbbbbb, not tag commit aaaaaaaaaaaa",
+    ),
     "demo-missing": (
         [_set("demo_smoke_job", None)],
         "no PicoRV32 demo flows job in the Publish Docker image run",
@@ -206,7 +214,11 @@ def test_verify_compares_the_body_up_to_the_final_newline(body: str, passed: boo
     record = _record()
     record["github_release"]["body"] = body
 
-    assert _script().verify(record, "1.2.10").passed is passed
+    verdict = _script().verify(record, "1.2.10")
+
+    assert verdict.passed is passed
+    # A release whose body differs still exists, so it is listed as published.
+    assert "GitHub Release v1.2.10" in verdict.published
 
 
 @pytest.mark.parametrize(

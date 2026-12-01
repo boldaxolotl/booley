@@ -58,21 +58,11 @@ def _token() -> str:
 def _tag_commit(http_: sources.Http, version: StableVersion) -> str:
     """The commit of tag ``vX.Y.Z``, dereferencing an annotated tag once."""
     url = f"{sources.GITHUB}/git/ref/tags/v{version}"
-    value, _ = http_.github(url)
-    with sources.reading(url):
-        target = require_dict(require_dict(value).get("object"), field="object")
-        kind = require_str_value(target.get("type"), field="object.type")
-        sha = sources.matching(target.get("sha"), "object.sha", release_readiness.COMMIT)
+    kind, sha = sources.git_object(http_, url)
     if kind == "tag":
         url = f"{sources.GITHUB}/git/tags/{sha}"
-        value, _ = http_.github(url)
-        with sources.reading(url):
-            target = require_dict(require_dict(value).get("object"), field="object")
-            kind = require_str_value(target.get("type"), field="object.type")
-            sha = sources.matching(target.get("sha"), "object.sha", release_readiness.COMMIT)
-    with sources.reading(url):
-        if kind != "commit":
-            raise ValueError("object.type must be 'commit'")
+        kind, sha = sources.git_object(http_, url)
+    sources.require_commit(kind, url)
     return sha
 
 

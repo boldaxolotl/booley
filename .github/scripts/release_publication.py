@@ -84,26 +84,18 @@ def _optional_text(value: object, name: str) -> str | None:
 
 
 def _conclusion(value: object, name: str) -> str | None:
-    text = _optional_text(value, name)
-    if text is not None and release_readiness.CONCLUSION.fullmatch(text) is None:
-        raise PublicationError(f"{_PREFIX}{name} is not a conclusion: {text!r}")
-    return text
+    if value is None:
+        return None
+    return release_readiness.matching(value, name, release_readiness.CONCLUSION)
 
 
 def _object(value: object, name: str, keys: tuple[str, ...]) -> dict[str, Any] | None:
     return None if value is None else release_readiness.record_fields(value, name, keys)
 
 
-def _commit(value: object, name: str) -> str:
-    text = _text(value, name)
-    if release_readiness.COMMIT.fullmatch(text) is None:
-        raise PublicationError(f"{_PREFIX}{name} is not a commit: {text!r}")
-    return text
-
-
 def _check_types(record: dict[str, Any]) -> None:
     """Refuse a record with any value of the wrong shape, before judging any of it."""
-    _commit(record["tag_commit"], "tag_commit")
+    release_readiness.matching(record["tag_commit"], "tag_commit", release_readiness.COMMIT)
     for key in _WORKFLOWS:
         release_readiness.read_run(record[key], key)
     job = _object(record["demo_smoke_job"], "demo_smoke_job", ("conclusion",))

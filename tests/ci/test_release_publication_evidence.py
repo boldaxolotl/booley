@@ -117,7 +117,13 @@ def test_gather_records_a_complete_release(
         "pypi_release": True,
         "github_release": {
             "body": _ENTRY,
-            "assets": sorted(item["name"] for item in _release(fake.answers)["assets"]),
+            "assets": [
+                "SHA256SUMS",
+                "THIRD_PARTY_NOTICES.md",
+                "booley_rtl-1.2.10-py3-none-any.whl",
+                "booley_rtl-1.2.10.tar.gz",
+                _BWAVE,
+            ],
         },
         "changelog_entry": _ENTRY,
         "checksum_file": f"{digest}  {_BWAVE}\n",

@@ -145,7 +145,7 @@ def record_fields(value: object, name: str, keys: tuple[str, ...]) -> dict[str, 
     return fields
 
 
-def _matching(value: object, name: str, pattern: re.Pattern[str]) -> str:
+def matching(value: object, name: str, pattern: re.Pattern[str]) -> str:
     text = require_str_value(value, field=_PREFIX + name)
     if pattern.fullmatch(text) is None:
         raise ReadinessError(f"{_PREFIX}{name} must match {pattern.pattern}, got {text!r}")
@@ -192,14 +192,14 @@ def read_run(value: object, name: str, extra: tuple[str, ...] = ()) -> _Run | No
     fields = record_fields(value, name, _RUN_KEYS + extra)
     conclusion = fields["conclusion"]
     if conclusion is not None:
-        conclusion = _matching(conclusion, f"{name}.conclusion", CONCLUSION)
+        conclusion = matching(conclusion, f"{name}.conclusion", CONCLUSION)
     contained = "contained_in_base" in extra and require_bool_value(
         fields["contained_in_base"], field=f"{_PREFIX}{name}.contained_in_base"
     )
     return _Run(
         conclusion,
         _time(fields["started_at"], f"{name}.started_at"),
-        _matching(fields["commit"], f"{name}.commit", COMMIT),
+        matching(fields["commit"], f"{name}.commit", COMMIT),
         contained,
     )
 
@@ -220,7 +220,7 @@ def _read_record(record: object) -> _Record:
     return _Record(
         _version(fields["version_at_base"], "version_at_base"),
         _version(fields["selected_version"], "selected_version"),
-        _matching(fields["release_base"], "release_base", COMMIT),
+        matching(fields["release_base"], "release_base", COMMIT),
         _numbers(fields["release_blockers"], "release_blockers"),
         _numbers(fields["release_pull_requests"], "release_pull_requests"),
         [require_str_value(item, field=f"{_PREFIX}fragments") for item in fragments],
