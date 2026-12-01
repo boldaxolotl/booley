@@ -153,6 +153,39 @@ not the coverage ones. `windows-test-timings.json` holds only tests of
 `shard-windows-<index>` files. `flake-stress` estimates a changed module's run
 time from both models.
 
+`.github/scripts/ci_linux_timing_model.py` writes `linux-test-timings.json` from
+the runs it is given, with weights rounded to milliseconds. A test absent from
+all of those runs gets no entry. Build it from the 10 latest successful `Tests`
+runs of merge queue branches that ran the two default Ubuntu 3.11 shards. This
+command passes over a run whose shard artifacts it cannot download, and builds
+only when it has 10:
+
+```bash
+timings="$(mktemp -d)"
+count=0
+for run in $(gh run list --workflow test.yml --status success --limit 100 \
+  --json databaseId,headBranch --jq '.[]
+    | select(.headBranch | startswith("mergify/merge-queue/"))
+    | .databaseId'); do
+  gh run download "$run" --pattern 'shard-linux-3.11-*' --dir "$timings/$run" ||
+    continue
+  count=$((count + 1))
+  [ "$count" -eq 10 ] && break
+done
+[ "$count" -eq 10 ] && python .github/scripts/ci_linux_timing_model.py \
+  --output .github/ci/linux-test-timings.json "$timings"/*
+```
+
+Each directory argument holds one run, as
+`shard-linux-3.11-<index>/test-timings.json` for every index below
+`--shard-count` (default: the default Ubuntu 3.11 shard count). The script
+exits 2 and leaves the output unchanged when one of those files is missing,
+unreadable, or not a schema-1 timing file.
+
+Refresh the model when, in a `Tests` run, the slower Ubuntu 3.11 shard step
+takes more than 1.2 times as long as the faster one, and after a change that
+adds or removes many slow tests.
+
 ## Shard counts and benchmarks
 
 Manual `Tests` runs accept dispatch inputs that change the shard layout, so a
@@ -294,14 +327,22 @@ raises the default limit (120 s) to the minimum when a factor above 2 would
 otherwise push the minimum past it. The check does not cover
 `@pytest.mark.timeout(N)` markers, which size one test explicitly.
 
-The step limit of `Run duration-balanced shard` is 15 minutes: the slowest
-shard step measured over the 47 latest `Tests` runs (2026-11-15 to
-2026-11-16) took 11.3 minutes, and 1.3 times that rounds up to 15, the coverage
-shards' limit. The 12-minute limit of the focused compatibility step stays: it
-is not a shard, and its slowest run took 1.15 minutes. To re-derive, list runs
-with `gh run list --workflow test.yml --limit 47`, read each job's step times
-from `gh api repos/{owner}/{repo}/actions/runs/<id>/jobs`, and take the largest
-`completed_at - started_at` of that step.
+The step limit of `Run duration-balanced shard` is 15 minutes, 1.3 times the
+slowest Ubuntu 3.11 shard step rounded up to a whole minute. Under the Linux
+timing model built on 2026-12-01, that step took 11.2 minutes (673 s) at worst
+in `Tests` runs 46577123543 and 46578790064 (2026-12-01). Their slowest Windows
+shard step, which shares the limit, took 9.9 minutes (595 s). The limit equals
+the coverage shards' limit. The 12-minute limit of the focused compatibility
+step stays: it is not a shard, and its slowest run among the 47 latest `Tests`
+runs of 2026-11-15 to 2026-11-16 took 1.15 minutes. To re-derive after a
+[model refresh](#shard-safety-and-timing-models), take `Tests` runs that used
+the new model, read each job's step times from
+`gh api 'repos/{owner}/{repo}/actions/runs/<id>/jobs?per_page=100'`, and take
+1.3 times the largest Ubuntu `completed_at - started_at` of
+`Run duration-balanced shard`, rounded up to a whole minute. The Windows shard
+legs share the limit: use that value for both only when it is also at least 1.3
+times their slowest step in the same runs. Otherwise set it for Linux alone with
+a `runner.os` expression and keep the Windows value.
 
 ## Performance telemetry
 
