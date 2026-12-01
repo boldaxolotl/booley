@@ -38,6 +38,18 @@ class ManifestTarget:
         """The ``vlnv#name`` form of the Target's identity."""
         return f"{self.vlnv}#{self.name}"
 
+    @classmethod
+    def from_document(cls, document: Mapping[str, object]) -> ManifestTarget:
+        """The typed form of a decoded ``target`` document; extra members are ignored."""
+        target = cast(Mapping[str, str], document)
+        return cls(
+            selector=target["selector"],
+            vlnv=target["vlnv"],
+            name=target["name"],
+            role=target["role"],
+            revision=target["revision"],
+        )
+
 
 def _mapping(value: object) -> Mapping[str, object]:
     return cast(Mapping[str, object], value)
@@ -70,14 +82,7 @@ class SimulationRecordManifestView:
 
     @property
     def target(self) -> ManifestTarget:
-        target = cast(Mapping[str, str], self.manifest.document["target"])
-        return ManifestTarget(
-            selector=target["selector"],
-            vlnv=target["vlnv"],
-            name=target["name"],
-            role=target["role"],
-            revision=target["revision"],
-        )
+        return ManifestTarget.from_document(_mapping(self.manifest.document["target"]))
 
     @property
     def work_item_ids(self) -> tuple[str, ...]:
