@@ -117,6 +117,26 @@ def _warn_on_stale_booley_bake(spec: dict, workspace: Path) -> None:
         )
 
 
+def _warn_on_stale_session_containers(spec: dict, workspace: Path) -> None:
+    """Warn when a live Sandbox was created from a superseded image.
+
+    A rebuild moves the tag but never touches running containers, so a fresh
+    build is silently not what the open session executes. Uses
+    :func:`sessions_on_stale_image`, which compares resolved image IDs.
+    """
+    image = spec.get("image")
+    if not isinstance(image, str) or not image:
+        return
+    for name in sr.sessions_on_stale_image(workspace, image):
+        logger.warning(
+            "container '%s' is running an image superseded by a rebuild of "
+            "'%s'; to pick up the new image, %s.",
+            name,
+            image,
+            sr.stale_image_advice(workspace, name),
+        )
+
+
 def _unbounded_docker_runner(args: list[str], _timeout: int) -> subprocess.CompletedProcess[str]:
     """A ``Runner`` that ignores the bound: refresh inspection has always waited for Docker."""
     return sr.run_argv(["docker", *args])
@@ -439,6 +459,9 @@ def run_up_transaction(
         raise
     if parked is not None:
         _discard_parked_session(parked)
+    # Last, so it judges the container that actually ended up running (a
+    # just-created one trivially matches its image and stays silent).
+    _warn_on_stale_session_containers(request.spec, workspace)
 
 
 def _create_session_container(
