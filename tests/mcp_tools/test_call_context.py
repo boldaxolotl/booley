@@ -8,7 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from booley.flows.base import BuiltinFlow
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
+from booley.flows.lint.flow import LintFlow
+from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.mcp.call_context import resolve_call_context, resolve_work_dir
 from booley.runtime import job_records as jobrec
 from booley.runtime.booley_dir import reset_cache
@@ -88,20 +91,16 @@ def test_cwd_default_is_read_only_when_work_dir_is_read(
     assert explicit.work_dir == explicit.explicit_work_dir == bare_env
 
 
-@pytest.mark.parametrize("flow", ["lint", "synth"])
+@pytest.mark.parametrize(
+    ("flow", "expected"), [(LintFlow, 31), (AsicSynthesizeFlow, 181)], ids=["lint", "synth"]
+)
 def test_requested_timeout_budget_never_reads_cwd(
-    bare_env: Path, monkeypatch: pytest.MonkeyPatch, flow: str
+    bare_env: Path, monkeypatch: pytest.MonkeyPatch, flow: type[BuiltinFlow], expected: int
 ) -> None:
     # resolve_timeout_ms applies the cwd default itself, and only for config lookup.
     monkeypatch.setattr(Path, "cwd", staticmethod(_deleted_cwd))
 
-    # Private seam: dispatch always passes a resolved call context, so only a direct
-    # call reaches the context-free resolution.
-    timeout = mcp_server._mcp_tool_timeout_seconds(
-        flow, {"timeout_ms": 1_000}, {"default_timeout": 60}
-    )
-
-    assert timeout >= 60
+    assert flow.job_time_budget_s({"timeout_ms": 1_000}, None) == expected
 
 
 @pytest.mark.parametrize(

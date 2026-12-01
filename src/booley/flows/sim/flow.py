@@ -131,6 +131,7 @@ from .record_scaffold import _group_disclosures, _SimulationRecordRun, _Simulati
 from .standalone import StandaloneMixin
 from .test_run_invocation import TestRunInvocation
 from .test_selection import SimulationTestSelectionMixin, _get_test_names, _get_test_skips
+from .watchdog_sizing import simulation_job_time_budget_s
 
 logger = logging.getLogger(__name__)
 
@@ -557,9 +558,20 @@ class SimulateFlow(
         selected = [self._target_handle(target) for target in requested]
         return tuple(selected), None, tuple(requested), _get_test_names(self.args.work_dir)
 
-    # The MCP server computes mode-aware build, hook, execution, and finalization
-    # headroom. This class default is only its defensive floor.
+    # ``job_time_budget_s`` computes mode-aware build, hook, execution, and
+    # finalization headroom. This class default is only the definition's floor.
     default_timeout: ClassVar[int] = (_DEFAULT_TIMEOUT_MS // 1000) * 2 + TRACE_CLEANUP_MARGIN_S
+
+    @classmethod
+    def job_time_budget_s(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:
+        """Whole-invocation Simulation budget with mode-aware stage budgets."""
+        work_dir = Path.cwd() if work_dir is None else work_dir
+        return simulation_job_time_budget_s(
+            arguments,
+            work_dir,
+            timeout_ms=cls._call_timeout_ms(arguments, work_dir),
+            target_count=cls._requested_target_count(arguments),
+        )
 
     @property
     def _mode(self) -> SimulationMode:
