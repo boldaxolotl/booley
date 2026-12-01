@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
@@ -610,6 +610,57 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
     def _selected_target_handles(self) -> tuple[TargetHandle, ...]:
         """Return the immutable selection prepared for this invocation."""
         return self._selected_target_selection().handles
+
+    # The fixed order of a run: select Targets, refuse an empty selection, refuse
+    # a disabled Flow, validate the request, plan, answer a dry run, refuse
+    # planning errors, reserve the invocation directory. A Flow calls these two
+    # methods with its planning between them.
+
+    def _refuse_before_planning(self) -> tuple[TargetHandle, ...] | EndpointOutcome:
+        """The selected Targets, or the first refusal before planning."""
+        handles = self._selected_target_handles()
+        if not handles:
+            return EndpointOutcome(exit_code=EXIT_ERROR, report_text=self._no_target_text())
+        if not self._flow_enabled():
+            return EndpointOutcome(
+                exit_code=EXIT_ERROR,
+                report_text=f"{self.name} is disabled ([flows.{self.name}].enabled = false).",
+                refused=True,
+            )
+        return self._refuse_request(handles) or handles
+
+    def _no_target_text(self) -> str:
+        """The refusal of an empty Target selection."""
+        return (
+            f"{self.name}: no Target selected. Pass --target <name> "
+            "(bare name if unambiguous, else vlnv#name)."
+        )
+
+    def _refuse_request(
+        self,
+        handles: tuple[TargetHandle, ...],  # noqa: ARG002 — hook; Flows with checks read it
+    ) -> EndpointOutcome | None:
+        """The Flow's request validation and run-policy refusals for *handles*."""
+        return None
+
+    def _finish_planning(
+        self, errors: Sequence[str], dry_run: Callable[[], EndpointOutcome], detail: dict[str, Any]
+    ) -> EndpointOutcome | None:
+        """Answer a dry run or refuse planning errors; else reserve the invocation directory."""
+        if self.args.dry_run:
+            return dry_run()
+        if errors:
+            return self._planning_failure(errors, detail)
+        self.reserve_invocation_dir()
+        return None
+
+    def _planning_failure(self, errors: Sequence[str], detail: dict[str, Any]) -> EndpointOutcome:
+        """The one refusal of a run whose planning reported *errors*."""
+        return EndpointOutcome(
+            exit_code=EXIT_ERROR,
+            report_text=f"{self.name} planning failed: " + "; ".join(errors),
+            detail=detail,
+        )
 
     def memory_job_requests(
         self, handles: tuple[TargetHandle, ...]

@@ -132,9 +132,13 @@ class ElabOnlyMixin:
             self, result: EndpointOutcome, published: Sequence[Path] = ()
         ) -> EndpointOutcome: ...
         def _with_live_progress(self, run: Callable[[], EndpointOutcome]) -> EndpointOutcome: ...
-        def _flow_enabled(self) -> bool: ...
-        def _resolve_requested_targets(self) -> list[str] | EndpointOutcome: ...
-        def _validate_call_args(self, targets: list[str]) -> EndpointOutcome | None: ...
+        def _refuse_before_planning(self) -> tuple[TargetHandle, ...] | EndpointOutcome: ...
+        def _finish_planning(
+            self,
+            errors: Sequence[str],
+            dry_run: Callable[[], EndpointOutcome],
+            detail: dict[str, Any],
+        ) -> EndpointOutcome | None: ...
         def _effective_build_timeout_ms(self) -> int: ...
         def _effective_timeout_ms(self) -> int: ...
         def _standalone_requested(self) -> bool: ...
@@ -272,34 +276,17 @@ class ElabOnlyMixin:
         return None
 
     def _elab_only_preflight(self) -> list[str] | EndpointOutcome:
-        """Validate compile-only mode and return its selected Targets."""
-        if not self._flow_enabled():
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text="sim is disabled ([flows.sim].enabled = false).",
-                detail={"mode": self._mode.value},
-                refused=True,
-            )
-        targets_or_error = self._resolve_requested_targets()
-        if isinstance(targets_or_error, EndpointOutcome):
-            targets_or_error.detail["mode"] = self._mode.value
-            return targets_or_error
-        targets = targets_or_error
-        target_error = self._validate_call_args(targets)
-        if target_error is not None:
-            target_error.detail["mode"] = self._mode.value
-            return target_error
+        """Run the preamble for compile-only mode and return its selected Targets."""
+        handles = self._refuse_before_planning()
+        if isinstance(handles, EndpointOutcome):
+            return handles
+        targets = [handle.selector for handle in handles]
         plan = self._plan_elaboration(targets)
         self._flow_plan = plan
-        if self.args.dry_run:
-            return self._handle_elab_only_dry_run(targets)
-        if plan.aggregate_errors:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text="sim planning failed: " + "; ".join(plan.aggregate_errors),
-                detail={"mode": self._mode.value, "plan": plan.as_dict()},
-            )
-        return targets
+        outcome = self._finish_planning(
+            plan.aggregate_errors, lambda: self._dry_run_result(plan), {"plan": plan.as_dict()}
+        )
+        return targets if outcome is None else outcome
 
     def _plan_elaboration(self, targets: list[str]) -> FlowPlan:
         """Resolve every elaboration unit, including one cumulative standalone sweep."""
@@ -698,10 +685,6 @@ class ElabOnlyMixin:
         if complete != bool(payload["complete"]):
             raise ValueError("elaboration progress complete and phase disagree")
         publish_checkpoint(invocation_dir / "progress.json", payload)
-
-    def _handle_elab_only_dry_run(self, targets: list[str]) -> EndpointOutcome:
-        del targets
-        return self._dry_run_result(self._flow_plan)
 
     def _elab_only_dry_command(self, target: str) -> list[str]:
         try:

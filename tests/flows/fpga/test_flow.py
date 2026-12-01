@@ -804,7 +804,7 @@ def _refuse_configure(*_args, **_kwargs):
             None,
             fusesoc_registry.TargetResolutionError("no such target"),
             None,
-            "infrastructure error",
+            "fpga planning failed",
             id="resolution-error",
         ),
         pytest.param(
@@ -1473,7 +1473,7 @@ def test_planning_error_lists_each_target_error(
     outcome, _ = _run_fpga(tmp_path)
 
     assert outcome.exit_code == EXIT_ERROR
-    assert "infrastructure error during planning" in outcome.report_text
+    assert "fpga planning failed: " in outcome.report_text
     assert outcome.detail["default"] == {"infra_error": "projected core identity mismatch"}
     assert len(vivado.calls()) == 0
 

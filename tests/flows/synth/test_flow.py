@@ -1193,7 +1193,7 @@ def test_resolution_failure_is_an_infrastructure_error(synth_cli: SynthCli) -> N
     outcome = synth_cli.run()
 
     assert outcome.exit_code == EXIT_ERROR
-    assert "infrastructure error" in outcome.report_text
+    assert "synth planning failed" in outcome.report_text
     assert "no such target" in outcome.report_text
 
 
@@ -3126,7 +3126,7 @@ class TestBaselineFlow:
         outcome = synth_cli.run("--baseline", "no-such-ref")
 
         assert outcome.exit_code == EXIT_ERROR
-        assert "synth:" in outcome.report_text
+        assert "synth planning failed" in outcome.report_text
         assert "no-such-ref" in outcome.report_text
         assert synth_cli.commands == []
 

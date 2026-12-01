@@ -36,11 +36,17 @@ def test_refusal_precedes_build_timeout(
     handle = _handle("sim", "acme:lib:dut:1#sim", tmp_path)
     flow = SimulateFlow()
     # Private seam: Target preparation needs a resolved FuseSoC core (see above).
-    flow._args = SimpleNamespace(mode=SimulationMode.SIMULATE)
-    monkeypatch.setattr(
-        flow,
-        "_prepare_simulation_record_targets",
-        lambda: ((handle,), resume, ("sim",), {"sim": ["smoke"]}),
+    flow._args = SimpleNamespace(
+        mode=SimulationMode.SIMULATE,
+        work_dir=tmp_path,
+        resume_from=None if resume is None else tmp_path / "manifest.json",
+        _legacy_standalone_without_elab=False,
+    )
+    monkeypatch.setattr(  # boundary: skips Target resolution; this test drives authorization only
+        flow, "_selected_target_handles", lambda: (handle,)
+    )
+    monkeypatch.setattr(  # boundary: the manifest is a fixture of this test, not a file on disk
+        "booley.flows.sim.flow.validate_resume_manifest", lambda *_args, **_kwargs: resume
     )
     refusal = EndpointOutcome(exit_code=2, report_text="refused before the build timeout")
     monkeypatch.setattr(flow, hook, lambda *_args: refusal)
@@ -72,12 +78,14 @@ def test_invalid_pre_run_commands_refuse_in_preflight(
     # Private seam: Target preparation needs a resolved FuseSoC core; the stubs keep the test
     # on the preflight knob.
     flow._args = SimpleNamespace(
-        mode=SimulationMode.SIMULATE, work_dir=tmp_path, coverage=False, resume_from=None
+        mode=SimulationMode.SIMULATE,
+        work_dir=tmp_path,
+        coverage=False,
+        resume_from=None,
+        _legacy_standalone_without_elab=False,
     )
-    monkeypatch.setattr(
-        flow,
-        "_prepare_simulation_record_targets",
-        lambda: ((handle,), None, ("sim",), {"sim": ["smoke"]}),
+    monkeypatch.setattr(  # boundary: skips Target resolution; this test drives authorization only
+        flow, "_selected_target_handles", lambda: (handle,)
     )
     monkeypatch.setattr(flow, "_validate_prepared_selection", lambda *_args: None)
     monkeypatch.setattr(flow, "_effective_build_timeout_ms", lambda: 1000)
