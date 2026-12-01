@@ -120,11 +120,11 @@ def test_entry_points_render_a_configuration_error_without_traceback(
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("PYTHONUTF8", "1")
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)  # main() quiets a Ctrl-C's traceback
+    monkeypatch.chdir(root)  # both entry points discover the Project from the current directory
     if entry == "booley":
-        monkeypatch.setattr(sys, "argv", ["booley", "-C", str(root), "specialist"])
+        monkeypatch.setattr(sys, "argv", ["booley", "specialist"])
         code = cli.main()
     else:
-        monkeypatch.chdir(root)
         monkeypatch.setattr(sys, "argv", ["booley-mcp"])
         with pytest.raises(SystemExit) as exited:
             server.main()
