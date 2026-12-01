@@ -152,7 +152,7 @@ Then clone:
 
 ```sh
 qa$ git clone https://github.com/YosysHQ/picorv32 $QA_PROJECT
-qa$ git -C $QA_PROJECT switch -q -c qa/<short> a473fc8fca393771d83b0ffcf0b14db3393339d8
+qa$ git -C $QA_PROJECT switch -q -c qa/<short> ef203c2b0a3fb793280f5114941416c425c5b461
 qa$ git clone https://github.com/boldaxolotl/booley-prj-picorv32 $QA_PROJECT/.booley
 ```
 
