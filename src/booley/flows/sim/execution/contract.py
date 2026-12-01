@@ -126,8 +126,10 @@ class CoverageBuildVariant:
 class CoverageRunStep:
     """What one coverage Test Run adds to its ordinary launch.
 
-    *plusargs* name its raw coverage file's destination; *environment* carries
-    BOOLEY_COVERAGE_FILE, BOOLEY_COVERAGE_RUN_ID and BOOLEY_COVERAGE_HOOK_EVIDENCE.
+    The raw coverage file's destination is in *plusargs*, or in BOOLEY_COVERAGE_FILE
+    of *environment* for a custom C++ main. *environment* also carries
+    BOOLEY_COVERAGE_RUN_ID, and BOOLEY_COVERAGE_HOOK_EVIDENCE when the Test Run
+    needs Coverage Window evidence.
     """
 
     plusargs: tuple[str, ...]

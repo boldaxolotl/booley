@@ -439,7 +439,8 @@ def _bind_bundle(execution, tmp_path: Path, run_cwd: Path, verify=None) -> tuple
         shutil.copy2(artifact, destination)
     evidence_root = tmp_path / "attempt" / "execution-evidence"
     evidence_root.mkdir(parents=True)
-    run_cwd.mkdir(parents=True, exist_ok=True)
+    if run_cwd.is_absolute():  # a relative one would land in the working directory
+        run_cwd.mkdir(parents=True, exist_ok=True)
     execution.bind_authenticated_attempt(
         bundle_root, evidence_root, run_cwd, verify or (lambda: None)
     )
@@ -468,7 +469,9 @@ def test_bundle_bound_coverage_launches_from_the_bundle_and_writes_evidence_outs
         observed.append(kwargs)
         return real_observe(*args, **kwargs)
 
-    _patch_launch(monkeypatch, "observe_stage", record_observation)
+    # No public entry point reports where each launch observation puts its evidence.
+    monkeypatch.setattr(engine, "observe_stage", record_observation)
+    _patch_pre_move_launch(monkeypatch, "observe_stage", record_observation)
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     with _built_coverage(execution, target) as built:
         assert built.success
@@ -820,15 +823,14 @@ def test_build_reports_collector_version_and_provenance_problems(
         assert "(booley session refresh)" not in build.output
 
 
-def _patch_launch(monkeypatch, name: str, value) -> None:
-    """Install a launch-boundary fake in each module that can launch a coverage Test Run.
+def _patch_pre_move_launch(monkeypatch, name: str, value) -> None:
+    """Repeat an engine launch fake in the coverage module.
 
-    The coverage-module patch lets these exact tests run against the coverage
-    adapter's own launch, from before it moved onto the engine's, for the
-    regression definition of that move. On the current adapter it only sets an
-    inert attribute and may be removed once that definition is no longer needed.
+    This lets these exact tests run against the coverage adapter's own launch,
+    from before it moved onto the engine's, for the regression definition of
+    that move. On the current adapter it only sets an inert attribute and may be
+    removed once that definition is no longer needed.
     """
-    monkeypatch.setattr(engine, name, value)
     monkeypatch.setattr(verilator_coverage_execution, name, value, raising=False)
 
 
@@ -877,7 +879,10 @@ def _execution_fixture(
         "booley.flows.sim.execution.engine.prepare_simulation_build",
         _fake_prepare(prepared, captured),
     )
-    _patch_launch(monkeypatch, "prepare_adapter_invocation", _fake_adapter(captured))
+    # No public entry point exposes the adapter work a launch renders into its command.
+    fake_adapter = _fake_adapter(captured)
+    monkeypatch.setattr(engine, "prepare_adapter_invocation", fake_adapter)
+    _patch_pre_move_launch(monkeypatch, "prepare_adapter_invocation", fake_adapter)
     execution = VerilatorCoverageExecution(
         handle,
         invoke=_fake_invoke(captured),
@@ -1177,17 +1182,20 @@ def test_coverage_run_reads_the_cycle_count_as_a_plain_run_does(
         assert execution.run(_run_request(target, raw_path)).cycles == cycles
 
 
-def _bind_relative_run_cwd(execution, tmp_path: Path) -> None:
-    """Bind like ``_bind_bundle``, whose ``mkdir`` would write into the working directory."""
-    source_root, artifacts = execution.authenticated_image()
-    bundle_root, evidence_root = tmp_path / "bundle", tmp_path / "evidence"
-    bundle_root.mkdir()
-    evidence_root.mkdir()
-    for artifact in artifacts:
-        shutil.copy2(artifact, bundle_root / artifact.relative_to(source_root))
-    execution.bind_authenticated_attempt(
-        bundle_root, evidence_root, Path("relative/run"), lambda: None
-    )
+def test_timed_out_coverage_run_without_a_result_reads_the_cycle_count_as_a_plain_run_does(
+    tmp_path: Path, monkeypatch
+) -> None:
+    execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        captured["no_result"] = True
+        captured["process"] = SubprocessResult(
+            returncode=-9, timed_out=True, stdout="[SIM_CYCLES] wrap 42\n"
+        )
+
+        result = execution.run(_run_request(target, raw_path))
+
+    assert (result.verdict, result.termination, result.cycles) == ("timeout", "completed", 42)
 
 
 @pytest.mark.parametrize("failure", ["lease-ended", "relative-run-cwd", "unauthenticated"])
@@ -1207,7 +1215,7 @@ def test_coverage_launch_failure_uses_the_ordinary_wording(
         captured["result"] = AdapterResult(False, True, 0, ("wrap",))
         with _built_coverage(execution, target):
             if failure == "relative-run-cwd":
-                _bind_relative_run_cwd(execution, tmp_path)
+                _bind_bundle(execution, tmp_path, Path("relative/run"))
             result = execution.run(_run_request(target, raw_path))
 
     assert (result.verdict, result.infrastructure_error) == ("inconclusive", True)
@@ -1293,6 +1301,7 @@ def test_coverage_cleanup_failure_retains_authenticated_result(
                 AdapterTestResult(
                     "wrap",
                     "fail" if guarded else verdict,
+                    detail="guard row diagnostic" if guarded else "",
                     termination="disk_budget" if guarded else "completed",
                     failure_kind="infrastructure" if guarded else "",
                 ),
@@ -1306,7 +1315,9 @@ def test_coverage_cleanup_failure_retains_authenticated_result(
                 SubprocessResult(returncode=0), result, "partial cleanup denied", "cleanup"
             )
 
-        _patch_launch(monkeypatch, "execute_adapter_attempt", cleanup_denied)
+        # No public entry point can make the adapter's partial cleanup fail.
+        monkeypatch.setattr(engine, "execute_adapter_attempt", cleanup_denied)
+        _patch_pre_move_launch(monkeypatch, "execute_adapter_attempt", cleanup_denied)
 
         outcome = execution.run(_run_request(target, raw_path))
 
@@ -1316,6 +1327,7 @@ def test_coverage_cleanup_failure_retains_authenticated_result(
         # The ordinary output: nothing for a pass, else the run's tail, not the batch detail.
         assert (outcome.output == "") is (verdict == "pass")
         assert "primary diagnostic" not in outcome.output
+        assert ("guard row diagnostic" in outcome.output) is guarded
         assert outcome.diagnostics[0].severity == "warning"
         assert outcome.diagnostics[0].code == "COV_ARTIFACT_PERSISTENCE_CLEANUP_FAILED"
 
