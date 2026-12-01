@@ -19,7 +19,8 @@ MEASURE_TOOL_NAME = "booley_measure"
 
 _DESCRIPTION = (
     "Measure a commit against the Target Metrics rules in metrics.toml, as `booley measure` "
-    "does: one child Flow per rules table in a clean checkout, and the Measurement Run stored. "
+    "does: one child Flow per rules table in a clean checkout (a Target's sim and coverage "
+    "tables share one coverage run), and the Measurement Run stored. "
     "Returns a 'run_id' at once, not the result. Poll it with booley_poll: a running poll shows "
     "Flows finished of the total and the Flows running; the final result carries the exit "
     "status (EXIT_CODE), the verdict line, the failing rows, the Markdown and JSON report "
