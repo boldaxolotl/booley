@@ -401,23 +401,26 @@ def test_direct_collection_launches_each_test_under_its_build_lease(
     tmp_path: Path, monkeypatch
 ) -> None:
     execution, _target, _raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
-    provenance = tmp_path / "BOOLEY-SOURCE.txt"
+
+    result = _collect_wrap(execution, tmp_path, monkeypatch)
+
+    assert [run.simulation_verdict for run in result.runs] == ["pass"]
+    assert [finding.code for finding in result.findings] == ["COV_RAW_FILE_MISSING"]
+
+
+def _collect_wrap(execution, tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         verilator_coverage_execution,
         "_PROVENANCE_PATH",
-        provenance,  # boundary: the host's installed Verilator provenance file
+        tmp_path / "BOOLEY-SOURCE.txt",  # boundary: the host's Verilator provenance file
     )
-
-    result = collect_target_coverage(
+    return collect_target_coverage(
         execution._handle,
         selected_tests=("wrap",),
         artifact_root=tmp_path / "coverage",
         invoke=execution._invoke,
         options=SimulationOptions(),
     )
-
-    assert [run.simulation_verdict for run in result.runs] == ["pass"]
-    assert not [f for f in result.findings if "coverage build lease has ended" in f.message]
 
 
 def _bind_bundle(execution, tmp_path: Path, run_cwd: Path, verify=None) -> tuple[Path, Path]:
@@ -1071,6 +1074,12 @@ def test_batch_timeout_preserves_authoritative_per_test_verdict(
 
         assert result.verdict == verdict
 
+    collected = _collect_wrap(execution, tmp_path, monkeypatch)
+    assert [finding.code for finding in collected.findings] == ["COV_SIMULATION_ABORTED"]
+    assert collected.runs[0].simulation_verdict == verdict
+    assert collected.runs[0].attributes["termination"] == "timeout"
+    assert "coverage batch timed out" in collected.findings[0].message
+
 
 @pytest.mark.parametrize(
     ("output", "sentinel", "cycles"),
@@ -1121,6 +1130,8 @@ def test_missing_per_test_evidence_is_rejected_without_losing_process_timeout(
         result = execution.run(_run_request(target, raw_path))
 
         assert result.verdict == ("timeout" if process_timeout else "inconclusive")
+        assert result.termination == ("timeout" if process_timeout else "completed")
+        assert result.failure_kind == ("timeout" if process_timeout else "")
         assert "omits required per-test verdicts" in result.output
         assert result.cycles is None
 
@@ -1128,8 +1139,9 @@ def test_missing_per_test_evidence_is_rejected_without_losing_process_timeout(
 @pytest.mark.parametrize(
     "termination", ["disk_budget", "sim_time_stall", "trace_stall", "fatal_init"]
 )
+@pytest.mark.parametrize("verdict", ["fail", "pass"])
 def test_coverage_infrastructure_guard_preserves_abort_evidence(
-    tmp_path: Path, monkeypatch, termination: str
+    tmp_path: Path, monkeypatch, termination: str, verdict: str
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     with _built_coverage(execution, target) as built:
@@ -1146,10 +1158,11 @@ def test_coverage_infrastructure_guard_preserves_abort_evidence(
             test_results=(
                 AdapterTestResult(
                     "wrap",
-                    "fail",
+                    verdict,
                     detail=detail,
-                    termination=termination,
-                    failure_kind="infrastructure",
+                    # cocotb leaves a pass it recovered before the guard "completed".
+                    termination=termination if verdict == "fail" else "completed",
+                    failure_kind="infrastructure" if verdict == "fail" else "",
                 ),
             ),
         )
@@ -1157,7 +1170,7 @@ def test_coverage_infrastructure_guard_preserves_abort_evidence(
         result = execution.run(_run_request(target, raw_path))
 
         assert result.infrastructure_error is True
-        assert result.verdict == "fail"
+        assert result.verdict == verdict
         assert result.termination == termination
         assert result.failure_kind == "infrastructure"
         assert result.simulator_returncode == 0

@@ -11,7 +11,7 @@ from booley.core import sandbox_layout
 from booley.runtime import devcontainer as dc
 from booley.runtime.incontainer_git_identity import GitIdentity, git_identity_environment
 from tests.devcontainer_spec_support import build_spec
-from tests.harness.session_docker_fake import isolate_session_cli, run_cli
+from tests.harness.session_support import isolate_session_cli, run_cli
 
 # ===========================================================================
 # build_devcontainer_spec

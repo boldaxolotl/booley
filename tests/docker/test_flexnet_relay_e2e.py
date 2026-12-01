@@ -71,6 +71,7 @@ def test_wait_for_tcp_listeners_retries_until_both_ports_are_bound(monkeypatch) 
         calls.append(args)
         return subprocess.CompletedProcess(args, next(returncodes), "", "listeners not ready")
 
+    # "_docker" is this module's own Docker runner, not Booley's: no public boundary applies.
     monkeypatch.setitem(globals(), "_docker", fake_docker)
 
     _wait_for_tcp_listeners("upstream", (32110, 32111))

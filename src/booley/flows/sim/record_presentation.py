@@ -36,7 +36,7 @@ from .. import output_budget
 from .coverage_record_store import load_coverage_record
 from .coverage_reference import MAX_REFERENCE_BYTES, resolve_coverage_record_reference
 from .coverage_source_gaps import source_gap_report_lines
-from .metrics import coverage_record_path, simulation_flow_metrics
+from .metrics import coverage_record_path, sim_table_metrics, simulation_flow_metrics
 from .record import (
     ManifestTarget,
     NewSimulationRecordPreview,
@@ -587,6 +587,9 @@ def _simulation_record_report_detail(
         ),
         **_simulation_record_test_run_detail(outcome),
     }
+    if outcome.coverage_reference is not None:
+        # The ``sim`` table's values, when a measurement takes them from this coverage run.
+        detail["sim_metrics"] = metrics_document(lambda: sim_table_metrics(outcome))
     if report_invocation is None:
         detail["resolved_artifacts"] = {
             name: str(path) for name, (path, _kind, _maximum) in paths.items()

@@ -13,7 +13,7 @@ import pytest
 
 from booley.runtime import session_admission
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
-from tests.harness.session_docker_fake import isolate_session_cli, run_cli
+from tests.harness.session_support import isolate_session_cli, run_cli
 
 
 def install_docker_fake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeDocker:

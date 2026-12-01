@@ -375,7 +375,8 @@ threads, and the [Dashboard](USAGE.md#the-dashboard) opens in its preview panel.
 2. Open the link in a browser on this machine within 5 minutes. T3 Code opens
    with your Project in its project list. The link holds a one-time token, so
    treat it like a password; `booley session pair` prints a new one, for
-   example for a second browser.
+   example for a second browser, or if T3 Code shows "Invalid pairing token"
+   because the link was used or expired.
 3. Start a thread on the main checkout and choose Claude or Codex. During
    Setup, this is where you run `/booley-setup` again.
 

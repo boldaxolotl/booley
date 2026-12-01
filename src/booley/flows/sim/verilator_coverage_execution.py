@@ -800,18 +800,28 @@ def _simulation_run_result(
     cleanup = attempt.error_kind == "cleanup" and attempt.result is not None
     if (attempt.error is not None and not cleanup) or attempt.result is None:
         verdict: SimulationVerdict = "timeout" if process.timed_out else "inconclusive"
-        return SimulationRunResult(verdict, f"{output}\n{attempt.error or ''}".strip())
+        aborted = "timeout" if process.timed_out else ""
+        return SimulationRunResult(
+            verdict,
+            f"{output}\n{attempt.error or ''}".strip(),
+            termination=aborted or "completed",
+            failure_kind=aborted,
+        )
     test = next(item for item in attempt.result.test_results if item.name == test_name)
     detail = attempt.result.detail or output
     if cleanup:
         detail += f"\nartifact_persistence: {attempt.error or attempt.cleanup_error}"
     _, cycles = cycle_observation(output, test_name, cycle_sentinels)
+    # A batch abort leaves an already observed verdict's row "completed", but the
+    # process still stopped before it wrote coverage.
+    termination = attempt.result.termination
+    failure_kind = test.failure_kind if termination == "completed" else attempt.result.failure_kind
     return SimulationRunResult(
         _adapter_verdict(attempt.result, test_name),
         detail,
-        infrastructure_error=test.failure_kind == "infrastructure",
-        termination=test.termination,
-        failure_kind=test.failure_kind,
+        infrastructure_error=failure_kind == "infrastructure",
+        termination=termination,
+        failure_kind=failure_kind,
         simulator_returncode=attempt.result.simulator_returncode,
         cycles=cycles,
         diagnostics=(
