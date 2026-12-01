@@ -218,13 +218,13 @@ def test_pending_bootstrap_stops_seed_but_not_its_check(
     assert "pending" in row and "!" in row and "✗" not in row
 
 
-@pytest.mark.parametrize(("resource", "pending"), [("vscode", False), ("host-agent-cli", True)])
-def test_optional_editor_warning_is_not_pending_init_work(
+# No resource name is exempt, the removed editor row included.
+@pytest.mark.parametrize("resource", ["vscode", "host-agent-cli"])
+def test_bootstrap_warning_is_pending_init_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     resource: str,
-    pending: bool,
 ) -> None:
     login(empty_host(tmp_path, monkeypatch), "claude")
     stub_host_images(monkeypatch)
@@ -241,7 +241,7 @@ def test_optional_editor_warning_is_not_pending_init_work(
     output = capsys.readouterr().out
     assert f"{resource}: warning" in output
     verdict = output[output.index("Checked initialization:") :]
-    assert (f"bootstrap.{resource}" in verdict) is pending
+    assert f"bootstrap.{resource}" in verdict
 
 
 @pytest.mark.parametrize("table", ["interactive", "sandbox"])
@@ -475,12 +475,14 @@ def test_seed_accepts_absent_proxy_and_network_under_unproxied(
         host_sidecars.legacy.REAPER_IMAGE,
         policy,
     )
-    ctx = init_cmd.InitContext(project_root=tmp_path)
+    ctx = init_cmd.InitContext(project_root=tmp_path, verbose=True)
 
     # private: past Host Bootstrap, `run_init --seed` goes on to the Sandbox Image
     # chain, which the borrowed `_egress_docker` fake does not serve.
     result = init_cmd._reconcile_init_bootstrap(ctx, _args(seed=True))
 
     assert result is not None, "absent proxy and network are current under unproxied"
+    assert not [step.name for step in ctx.results if "vscode" in step.name]
+    assert not [finding for finding in result.findings if "vscode" in finding.resource]
     assert "run `booley bootstrap`" not in capsys.readouterr().out
     assert _mutations(docker) == []

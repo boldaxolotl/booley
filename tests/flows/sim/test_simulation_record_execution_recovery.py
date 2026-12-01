@@ -498,6 +498,7 @@ def _pre_sim_adapter(
             evidence = PreSimEvidence(
                 (command,), (request.test.name,), status, 0.2, detail, returncode=returncode
             )
+            self.pre_sim_sink(evidence)
             return SimulationRunResult(
                 "elab_error", evidence.detail, evidence, infrastructure_error=infrastructure
             )

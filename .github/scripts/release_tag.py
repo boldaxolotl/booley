@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 import release_demo
 import release_readiness
-from release_readiness import COMMIT, PREFIX, ReadinessError, fields, matching
+from release_readiness import COMMIT, PREFIX, ReadinessError, matching, record_fields
 
 from booley.core.boundary import (
     BoundaryError,
@@ -100,7 +100,7 @@ def _optional(value: object, name: str, pattern: re.Pattern[str]) -> str | None:
 
 
 def read_review(value: object) -> Review:
-    item = fields(value, "reviews[]", Review._fields)
+    item = record_fields(value, "reviews[]", Review._fields)
     return Review(
         _optional(item["user"], "reviews[].user", NAME),
         matching(item["association"], "reviews[].association", ASSOCIATION),
@@ -110,7 +110,7 @@ def read_review(value: object) -> Review:
 
 
 def read_commit(value: object) -> Commit:
-    item = fields(value, "commits[]", Commit._fields)
+    item = record_fields(value, "commits[]", Commit._fields)
     subject = require_str_value(
         item["subject"], field=f"{PREFIX}commits[].subject", allow_empty=True
     )
@@ -122,7 +122,7 @@ def read_commit(value: object) -> Commit:
 
 
 def _read_record(record: object) -> _Record:
-    item = fields(record, "", _Record._fields)
+    item = record_fields(record, "", _Record._fields)
     version = release_readiness.version_field(item["version"], "version")
     commits = [read_commit(c) for c in require_list(item["commits"], field=f"{PREFIX}commits")]
     candidate = _optional(item["candidate"], "candidate", COMMIT)

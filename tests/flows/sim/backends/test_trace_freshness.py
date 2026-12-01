@@ -26,6 +26,7 @@ from booley.flows.sim.adapter_transport import (
 )
 from booley.flows.sim.backends.cocotb import run_cocotb_sim
 from booley.flows.sim.backends.icarus import run_icarus_image
+from booley.flows.sim.backends.shared import RunTermination
 from booley.flows.sim.backends.verilator import TraceMode, run_verilated_binary
 from booley.flows.sim.trace_session import TraceArtifact, TraceInspection, TraceSession
 
@@ -288,6 +289,7 @@ def _check_cocotb_verdicts(pending, identity, passed: bool) -> None:
     verdicts = {test.name: test.verdict for test in pending.test_results}
     final = read_adapter_result(identity)
     assert verdicts == {test.name: test.verdict for test in final.test_results}
+    assert pending.failure_kind == final.failure_kind
     assert verdicts == ({"t_ok": "inconclusive"} if passed else {"t_ok": "fail", "t_bad": "fail"})
 
 
@@ -371,3 +373,30 @@ def test_pending_partial_holds_verdict_during_conversion(tmp_path, monkeypatch, 
             case = tmp_path / f"{adapter}-{sim_output[13:19].strip()}"
             case.mkdir()
             _check_pending_partial(adapter, sim_output, case, monkeypatch, fake_launch)
+
+
+@pytest.mark.parametrize(
+    "termination",
+    [
+        RunTermination("timeout", "timed out", "timeout"),
+        RunTermination("sim_time_stall", "stalled", "infrastructure"),
+    ],
+    ids=["timeout", "stall"],
+)
+def test_cocotb_pending_partial_keeps_pass_logged_before_abort(
+    termination, tmp_path, monkeypatch, fake_launch
+):
+    """#6165: a pass logged before an abort stays a pass in the partial, as in the result."""
+    identity = AdapterTransportIdentity("cocotb", "a", "a:b:c:1#sim", (), tmp_path / "r")
+    seen = _spy_conversion(monkeypatch, identity)
+    (tmp_path / "sim_cfg.scr").write_text("")
+    fake_launch.output = ["cocotb.regression running t (1/1)\ncocotb.regression t passed\n"]
+    fake_launch.returncode = -9
+    fake_launch.termination = termination
+    fake_launch.during = lambda _launch: (tmp_path / "dump.vcd").write_text(_VCD_TEXT)
+    kwargs = dict.fromkeys(("build_dir", "run_cwd", "work_dir"), tmp_path)
+    kwargs |= {"eda_tool": "icarus", "cocotb_module": "m", "expected_trace_scope": "tb"}
+    run_cocotb_sim(**kwargs, transport=identity, vcd=True)
+    final = read_adapter_result(identity)
+    assert seen[0].failure_kind == final.failure_kind == termination.failure_kind
+    assert [t.verdict for t in (*seen[0].test_results, *final.test_results)] == ["pass", "pass"]

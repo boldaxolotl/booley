@@ -45,7 +45,7 @@ _RECORD_KEYS = (
 )
 _RUN_KEYS = ("conclusion", "started_at", "commit")
 # Surface key to the name a collision reason gives it, in reporting order.
-_SURFACES = {
+SURFACES = {
     "tag": "tag v{}",
     "github_release": "GitHub Release v{}",
     "pypi_release": "PyPI release booley-rtl {}",
@@ -132,7 +132,7 @@ def decide(record: object, event: str, requested: str, now: datetime) -> Decisio
     return Decision(outcome, version, evidence.release_base, reason)
 
 
-def fields(value: object, name: str, keys: tuple[str, ...]) -> dict[str, Any]:
+def record_fields(value: object, name: str, keys: tuple[str, ...]) -> dict[str, Any]:
     """Return the object *value* when it has exactly *keys*."""
     fields = require_dict(value, field=PREFIX + (name or "the record"))
     path = f"{name}." if name else ""
@@ -186,48 +186,48 @@ def _numbers(value: object, name: str) -> list[int]:
     return [require_positive_int(item, field=PREFIX + name) for item in items]
 
 
-def _read_run(value: object, name: str, extra: tuple[str, ...] = ()) -> _Run | None:
+def read_run(value: object, name: str, extra: tuple[str, ...] = ()) -> _Run | None:
     if value is None:
         return None
-    item = fields(value, name, _RUN_KEYS + extra)
-    conclusion = item["conclusion"]
+    fields = record_fields(value, name, _RUN_KEYS + extra)
+    conclusion = fields["conclusion"]
     if conclusion is not None:
         conclusion = matching(conclusion, f"{name}.conclusion", CONCLUSION)
     contained = "contained_in_base" in extra and require_bool_value(
-        item["contained_in_base"], field=f"{PREFIX}{name}.contained_in_base"
+        fields["contained_in_base"], field=f"{PREFIX}{name}.contained_in_base"
     )
     return _Run(
         conclusion,
-        _time(item["started_at"], f"{name}.started_at"),
-        matching(item["commit"], f"{name}.commit", COMMIT),
+        _time(fields["started_at"], f"{name}.started_at"),
+        matching(fields["commit"], f"{name}.commit", COMMIT),
         contained,
     )
 
 
 def read_collisions(value: object) -> list[str]:
     """Return the surfaces on which the version already exists."""
-    item = fields(value, "collisions", tuple(_SURFACES))
+    fields = record_fields(value, "collisions", tuple(SURFACES))
     return [
         key
-        for key in _SURFACES
-        if require_bool_value(item[key], field=f"{PREFIX}collisions.{key}")
+        for key in SURFACES
+        if require_bool_value(fields[key], field=f"{PREFIX}collisions.{key}")
     ]
 
 
 def _read_record(record: object) -> _Record:
-    item = fields(record, "", _RECORD_KEYS)
-    fragments = require_list(item["fragments"], field=f"{PREFIX}fragments")
+    fields = record_fields(record, "", _RECORD_KEYS)
+    fragments = require_list(fields["fragments"], field=f"{PREFIX}fragments")
     return _Record(
-        version_field(item["version_at_base"], "version_at_base"),
-        version_field(item["selected_version"], "selected_version"),
-        matching(item["release_base"], "release_base", COMMIT),
-        _numbers(item["release_blockers"], "release_blockers"),
-        _numbers(item["release_pull_requests"], "release_pull_requests"),
-        [require_str_value(name, field=f"{PREFIX}fragments") for name in fragments],
-        _read_run(item["scheduled_tests"], "scheduled_tests", ("contained_in_base",)),
-        _read_run(item["push_tests"], "push_tests"),
-        _read_run(item["confidential_content"], "confidential_content"),
-        read_collisions(item["collisions"]),
+        version_field(fields["version_at_base"], "version_at_base"),
+        version_field(fields["selected_version"], "selected_version"),
+        matching(fields["release_base"], "release_base", COMMIT),
+        _numbers(fields["release_blockers"], "release_blockers"),
+        _numbers(fields["release_pull_requests"], "release_pull_requests"),
+        [require_str_value(item, field=f"{PREFIX}fragments") for item in fragments],
+        read_run(fields["scheduled_tests"], "scheduled_tests", ("contained_in_base",)),
+        read_run(fields["push_tests"], "push_tests"),
+        read_run(fields["confidential_content"], "confidential_content"),
+        read_collisions(fields["collisions"]),
     )
 
 
@@ -242,11 +242,12 @@ def _holds(record: _Record) -> list[str]:
     return reasons
 
 
-def _unsuccessful(label: str, run: _Run) -> list[str]:
-    if run.conclusion is None:
+def unsuccessful(label: str, conclusion: str | None) -> list[str]:
+    """Why *label* is not a success: no *conclusion* yet, or one other than ``success``."""
+    if conclusion is None:
         return [f"{label} has not finished"]
-    if run.conclusion != "success":
-        return [f"{label} concluded {run.conclusion}"]
+    if conclusion != "success":
+        return [f"{label} concluded {conclusion}"]
     return []
 
 
@@ -254,7 +255,7 @@ def _unproven_scheduled(run: _Run | None, base: str, now: datetime) -> list[str]
     label = "scheduled Tests run"
     if run is None:
         return [f"no {label} on main"]
-    reasons = _unsuccessful(label, run)
+    reasons = unsuccessful(label, run.conclusion)
     if now - run.started_at > _MAX_SCHEDULED_AGE:
         started = rfc3339_from_datetime(run.started_at)
         reasons.append(f"{label} started {started}, more than 26 hours ago")
@@ -268,7 +269,7 @@ def _unproven_scheduled(run: _Run | None, base: str, now: datetime) -> list[str]
 def _unproven_on_base(label: str, run: _Run | None, base: str) -> list[str]:
     if run is None:
         return [f"no {label} on main"]
-    reasons = _unsuccessful(label, run)
+    reasons = unsuccessful(label, run.conclusion)
     if run.commit != base:
         reasons.append(f"{label} ran on {run.commit[:12]}, not release base {base[:12]}")
     return reasons
@@ -276,7 +277,7 @@ def _unproven_on_base(label: str, run: _Run | None, base: str) -> list[str]:
 
 def existing(version: StableVersion, surfaces: list[str]) -> str:
     """Say on which *surfaces* the version already exists."""
-    taken = ", ".join(_SURFACES[key].format(version) for key in surfaces)
+    taken = ", ".join(SURFACES[key].format(version) for key in surfaces)
     return f"{version} already exists as {taken}"
 
 

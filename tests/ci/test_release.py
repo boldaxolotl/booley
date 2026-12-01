@@ -21,6 +21,10 @@ from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from booley.dev_support.demo_contract_codec import load_contract
 
 _REPOSITORY = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_REPOSITORY / ".github/scripts"))
+
+import release
+
 _SCRIPT = _REPOSITORY / ".github/scripts/release.py"
 _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 _NOTES = "\n- Fixed a thing.\n"
@@ -683,6 +687,12 @@ def test_update_demo_pins_finds_the_repository_pins(tmp_path: Path) -> None:
     assert (tmp_path / _MISSION).read_text(encoding="utf-8").count(_NEW_COMMIT) == 1
 
 
+def test_qa_upstream_pins_match_the_demo_contract() -> None:
+    expected = load_contract(_REPOSITORY / _CONTRACT).upstream_ref
+
+    assert release.disagreements(_REPOSITORY, expected, list(release.UPSTREAM_PINS)) == []
+
+
 _NEEDS_REFUSED_WRITES = pytest.mark.skipif(
     os.name == "nt" or os.geteuid() == 0, reason="needs a directory that refuses writes"
 )
@@ -866,3 +876,255 @@ def test_prepare_dry_run_failure_says_the_working_tree_was_not_changed(tmp_path:
     assert f"{repo} was not changed, restore nothing there" in result.stderr, result.stderr
     assert result.returncode == 2
     assert _snapshot(repo) == before
+
+
+_TERM = "zzqx-forbidden-codename"
+_RELEASE_REF = "refs/heads/release/1.2.3"
+_RUN_URL = "https://github.com/boldaxolotl/booley/actions/runs/1"
+_NEW_URL = "https://github.com/boldaxolotl/booley/issues/9"
+
+
+class _Publisher(NamedTuple):
+    repo: Path  # holds the sealed vocabulary and, one commit past ``origin``, the release
+    origin: Path
+    gh: PathToolFake
+
+
+def _publisher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    notes: str = _NOTES,
+    issues: str = "[]",
+    pr_code: int = 0,
+) -> _Publisher:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("BOOLEY_LEAK_GUARD_CONFIG", raising=False)
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(tmp_path / "keys"))
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", "key")
+    repo = _sealed_booley(tmp_path, _TERM)
+    files = _tree("1.2.3")
+    files["CHANGELOG.md"] = files["CHANGELOG.md"].replace(_NOTES, notes)
+    commit_files(repo, files)
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-q", "origin", "main")
+    commit_files(repo, {"released.txt": "release\n"})
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code, reads_input=True)
+    gh.answer("issue", "list", stdout=issues)
+    gh.answer("issue", "create", stdout=f"{_NEW_URL}\n", reads_input=True)
+    gh.answer("issue", "comment", reads_input=True)
+    return _Publisher(repo, origin, gh)
+
+
+def _open_release_pr(publisher: _Publisher) -> subprocess.CompletedProcess[str]:
+    return _run(publisher.repo, "open-release-pr", "1.2.3")
+
+
+def _notify(
+    publisher: _Publisher,
+    stage: str,
+    job_result: str,
+    outcome: str,
+    version: str,
+    reason: str,
+    *,
+    assignee: str = "maintainer",
+) -> subprocess.CompletedProcess[str]:
+    return _release(
+        *("--repo", str(publisher.repo), "notify", "--stage", stage),
+        *("--job-result", job_result, "--outcome", outcome, "--version", version),
+        *("--reason", reason, "--run-url", _RUN_URL, "--assignee", assignee),
+    )
+
+
+def _option(args: list[str], name: str) -> str:
+    return args[args.index(name) + 1]
+
+
+@_TOOLS_BY_NAME
+def test_open_release_pr_pushes_the_commit_and_describes_it_with_the_changelog_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch)
+
+    result = _open_release_pr(publisher)
+
+    assert result.returncode == 0, result.stderr
+    head = git(publisher.repo, "rev-parse", "HEAD")
+    assert git(publisher.origin, "rev-parse", _RELEASE_REF) == head
+    (call,) = publisher.gh.calls()
+    assert call.args[:2] == ["pr", "create"]
+    assert _option(call.args, "--head") == "release/1.2.3"
+    assert _option(call.args, "--base") == "main"
+    assert _option(call.args, "--label") == "release"
+    assert _option(call.args, "--title") == "chore: release 1.2.3"
+    assert call.input == _NOTES
+    assert f"pull_request={_PR_URL}" in result.stdout.splitlines()
+
+
+def _branch_exists(publisher: _Publisher) -> None:
+    # At the base commit, where a plain push would fast-forward it.
+    git(publisher.origin, "branch", "release/1.2.3", "main")
+
+
+@_TOOLS_BY_NAME
+@pytest.mark.parametrize(
+    ("pr_code", "step", "advice", "taken"),
+    [
+        pytest.param(0, "push the branch", "already exists on origin; delete it", True, id="push"),
+        pytest.param(1, "open the pull request", "delete that branch", False, id="pull-request"),
+    ],
+)
+def test_open_release_pr_failure_after_the_scan_names_its_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pr_code: int,
+    step: str,
+    advice: str,
+    taken: bool,
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch, pr_code=pr_code)
+    if taken:
+        _branch_exists(publisher)
+
+    result = _open_release_pr(publisher)
+
+    assert f"open-release-pr failed at {step}: " in result.stderr, result.stderr
+    assert advice in result.stderr, result.stderr
+    assert result.returncode == 2
+    pushed = git(publisher.origin, "rev-parse", _RELEASE_REF)
+    assert pushed == git(publisher.repo, "rev-parse", "HEAD~1" if taken else "HEAD")
+    assert len(publisher.gh.calls()) == (0 if taken else 1)
+
+
+@_TOOLS_BY_NAME
+@pytest.mark.parametrize(
+    ("stage", "job_result", "outcome", "version", "issues", "title", "comment_on"),
+    [
+        pytest.param("readiness", "success", "hold", "1.2.3", "[]", None, None, id="hold"),
+        pytest.param(
+            "readiness",
+            "success",
+            "skip-for-cause",
+            "1.2.3",
+            "[]",
+            "Release 1.2.3: readiness skipped for cause",
+            None,
+            id="skip",
+        ),
+        pytest.param(
+            "prepare",
+            "failure",
+            "",
+            "1.2.3",
+            '[{"number": 8, "title": "Release 1.2.3: prepare failed"},'
+            ' {"number": 7, "title": "Release 1.2.3: prepare failed"}]',
+            "Release 1.2.3: prepare failed",
+            "7",
+            id="open-issue",
+        ),
+        pytest.param(
+            "prepare",
+            "cancelled",
+            "",
+            "1.2.3",
+            '[{"number": 7, "title": "Release 1.2.2: prepare failed"}]',
+            "Release 1.2.3: prepare failed",
+            None,
+            id="timeout",
+        ),
+        pytest.param(
+            "readiness",
+            "success",
+            "fail",
+            "1.2.3",
+            "[]",
+            "Release 1.2.3: readiness failed",
+            None,
+            id="fail",
+        ),
+        pytest.param(
+            "readiness",
+            "failure",
+            "",
+            "",
+            "[]",
+            "Release: readiness failed",
+            None,
+            id="no-version",
+        ),
+    ],
+)
+def test_notify_reports_a_failure_or_skip_once_per_title(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    job_result: str,
+    outcome: str,
+    version: str,
+    issues: str,
+    title: str | None,
+    comment_on: str | None,
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch, issues=issues)
+
+    result = _notify(publisher, stage, job_result, outcome, version, "main is red")
+
+    assert result.returncode == 0, result.stderr
+    calls = publisher.gh.calls()
+    assert not any("BOOLEY_LEAK_GUARD_KEY_B64" in call.env for call in calls)
+    if title is None:
+        assert not calls
+        assert "notification=none" in result.stdout.splitlines()
+        return
+    listing, write = calls
+    assert listing.args[:2] == ["issue", "list"]
+    assert _option(listing.args, "--state") == "open"
+    assert _option(listing.args, "--label") == "release"
+    assert write.input is not None and _RUN_URL in write.input
+    assert ("main is red" in write.input) == (job_result == "success")
+    if comment_on is not None:
+        assert write.args[:3] == ["issue", "comment", comment_on]
+        return
+    assert write.args[:2] == ["issue", "create"]
+    assert _option(write.args, "--title") == title
+    assert _option(write.args, "--label") == "release"
+    assert _option(write.args, "--assignee") == "maintainer"
+
+
+@_TOOLS_BY_NAME
+def test_notify_without_a_maintainer_opens_an_unassigned_issue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch)
+
+    result = _notify(publisher, "prepare", "failure", "", "1.2.3", "", assignee="")
+
+    assert result.returncode == 0, result.stderr
+    _, create = publisher.gh.calls()
+    assert create.args[:2] == ["issue", "create"]
+    assert "--assignee" not in create.args
+
+
+@_TOOLS_BY_NAME
+@pytest.mark.parametrize("command", ["open-release-pr", "notify"])
+def test_release_text_with_a_confidential_term_is_never_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch, notes=f"\n- Fixed the {_TERM} flow.\n")
+    refs = git(publisher.origin, "for-each-ref")
+
+    if command == "notify":
+        result = _notify(publisher, "readiness", "success", "fail", "1.2.3", f"{_TERM} is red")
+    else:
+        result = _open_release_pr(publisher)
+
+    assert "leak guard blocked this operation" in result.stderr, result.stderr
+    assert _TERM not in result.stderr
+    assert result.returncode == 2
+    assert not publisher.gh.calls()
+    assert git(publisher.origin, "for-each-ref") == refs

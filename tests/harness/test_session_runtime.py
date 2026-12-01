@@ -32,6 +32,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from booley.core.host_shell import quote_arg
 from booley.core.project_identity import project_label_id
 from booley.runtime import devcontainer as dc
 from booley.runtime import health, issuance_invalidation, platform_paths
@@ -42,6 +43,7 @@ from booley.runtime.session_admission import (
     running_project_sandboxes as real_running_project_sandboxes,
 )
 from booley.runtime.session_refresh import RefreshImage
+from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.devcontainer_spec_support import build_spec
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.flexnet_relay_topology import healthy_topology
@@ -291,6 +293,7 @@ def _vscode_labels(
     return labels
 
 
+_PATH_WITH_GIT = os.environ.get("PATH", "")
 _NEW_IMAGE = "sha256:" + "c" * 64
 _OLD_IMAGE = "sha256:" + "d" * 64
 _DIRECTORY_IMAGE = "sha256:" + "e" * 64
@@ -524,6 +527,31 @@ class TestIssuedRuntimeDriftFix:
         state["Mounts"][0]["Destination"] = "/former-mount"
         _place(fake_docker, "editor", state)
         assert sr.issued_runtime_drift_fix(workspace, issuance, ["editor"]) == _OUTDATED_FIX
+
+    def test_a_linked_worktree_remedy_names_the_main_checkout(
+        self,
+        workspace: Path,
+        fake_docker: FakeDocker,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        place(monkeypatch, RuntimeLocation.HOST)
+        isolate_git(tmp_path, monkeypatch)
+        location = tmp_path / "linked-thread"
+        linked = committed_linked_worktree(workspace, location, monkeypatch, _PATH_WITH_GIT)
+        issuance = _test_issuance(workspace)
+        _place(fake_docker, "editor", _vscode_container(workspace, booley_dir_targets=()))
+        canonical = sr.session_container_name(workspace)
+        scope = f" --project {quote_arg(str(workspace.resolve()))}`"
+
+        def fix(drifted: list[str]) -> str:
+            return sr.issued_runtime_drift_fix(workspace, issuance, drifted, checkout=linked)
+
+        assert f"run `booley init --seed{scope}, and reopen" in fix(["editor"])
+        assert fix([canonical]) == "run `booley session refresh` on the host"
+        assert f"on the host run `booley init{scope}, then" in fix([])
+        _place(fake_docker, "editor", _vscode_container(workspace))
+        assert f"on the host run `booley init{scope}, then" in fix(["editor"])
 
     def test_drift_without_a_named_resource_lists_both_workflows(self, workspace: Path) -> None:
         fix = sr.issued_runtime_drift_fix(workspace, _test_issuance(workspace), [])

@@ -50,7 +50,7 @@ REPOSITORY = release_demo.BOOLEY_REPOSITORY
 GITHUB = f"https://api.github.com/repos/{REPOSITORY}"
 _PYPI = "https://pypi.org/simple/booley-rtl/"
 _REGISTRY = "https://ghcr.io"
-_IMAGES = {
+IMAGES = {
     "sandbox_image": "boldaxolotl/booley-sandbox",
     "sandbox_riscv_image": "boldaxolotl/booley-sandbox-riscv",
 }
@@ -64,11 +64,11 @@ _MANIFEST_TYPES = ", ".join(
 )
 # GitHub token bodies are opaque (a ``ghs_`` one may be a JWT): only require printable ASCII.
 _TOKEN = re.compile(r"(?:ghs|ghp|gho)_[!-~]+")
-_BEARER = re.compile(r"[!-~]+")  # Printable ASCII, so it is safe in a header.
+PRINTABLE = re.compile(r"[!-~]+")  # Printable ASCII, so it is safe in a header.
 _RUN_STATUSES = ("completed", "in_progress", "queued", "requested", "waiting", "pending")
 _MAX_PAGES = 10
 _PAGE_SIZE = 100
-_TIMEOUT = 60
+TIMEOUT = 60
 
 
 class EvidenceError(ValueError):
@@ -88,9 +88,13 @@ class _Response(Protocol):
 Opener = Callable[[urllib.request.Request], _Response]
 
 
-class _Run(NamedTuple):
+class Run(NamedTuple):
     order: tuple[datetime, int]  # Creation time, then run ID.
     fields: dict[str, object]
+
+    @property
+    def run_id(self) -> int:
+        return self.order[1]
 
 
 @contextmanager
@@ -104,7 +108,7 @@ def reading(url: str) -> Iterator[None]:
         raise EvidenceError(f"GET {url}: unexpected answer: {exc}") from exc
 
 
-def answer_matching(value: object, field: str, pattern: re.Pattern[str]) -> str:
+def matching(value: object, field: str, pattern: re.Pattern[str]) -> str:
     text = require_str_value(value, field=field)
     if pattern.fullmatch(text) is None:
         raise ValueError(f"{field} must match {pattern.pattern}")
@@ -128,6 +132,10 @@ class Http:
         _, body, answer_headers = self._fetch(url, headers or {}, token)
         return self._decode(url, body), answer_headers
 
+    def download(self, url: str) -> bytes:
+        """The bytes at *url*, sent without a token; only this follows a redirect."""
+        return self._fetch(url, {}, None, follow=True)[1]
+
     def manifest_exists(self, url: str, token: str) -> bool:
         """Whether the registry holds the manifest; only an unknown manifest is absence."""
         status, body, _ = self._fetch(url, {"Accept": _MANIFEST_TYPES}, token, accepted=404)
@@ -144,9 +152,14 @@ class Http:
         raise EvidenceError(f"GET {url}: HTTP 404 is not an unknown manifest: {errors!r}")
 
     def _fetch(
-        self, url: str, headers: dict[str, str], token: str | None, accepted: int = 200
+        self,
+        url: str,
+        headers: dict[str, str],
+        token: str | None,
+        accepted: int = 200,
+        follow: bool = False,
     ) -> tuple[int, bytes, Message]:
-        agent = {"User-Agent": "booley-release-readiness-evidence"}
+        agent = {"User-Agent": "booley-release-evidence"}
         request = urllib.request.Request(url, headers={**agent, **headers})
         if token is not None:
             # Unredirected, so a redirect never carries the token to another host.
@@ -163,7 +176,7 @@ class Http:
         except (OSError, http.client.HTTPException) as exc:
             raise EvidenceError(f"GET {url}: {exc}") from exc
         # A followed redirect drops the token, and an anonymous answer may omit drafts.
-        if final != url:
+        if final != url and not follow:
             raise EvidenceError(f"GET {url}: redirected to {final}")
         if status not in (200, accepted):
             raise EvidenceError(f"GET {url}: HTTP {status}")
@@ -217,29 +230,41 @@ def _drafts_visible(http_: Http, token: str) -> None:
         )
 
 
+def git_object(http_: Http, url: str) -> tuple[str, str]:
+    """The type and SHA of the object the ref or annotated tag at *url* names."""
+    value, _ = http_.github(url)
+    with reading(url):
+        target = require_dict(require_dict(value).get("object"), field="object")
+        kind = require_str_value(target.get("type"), field="object.type")
+        return kind, matching(target.get("sha"), "object.sha", release_readiness.COMMIT)
+
+
+def require_commit(kind: str, url: str) -> None:
+    with reading(url):
+        if kind != "commit":
+            raise ValueError("object.type must be 'commit'")
+
+
 def connect(opener: Opener | None) -> Http:
     """Return a GitHub client whose token is shown to list draft releases."""
     token = _token()
-    http_ = Http(token, opener or functools.partial(urllib.request.urlopen, timeout=_TIMEOUT))
+    http_ = Http(token, opener or functools.partial(urllib.request.urlopen, timeout=TIMEOUT))
     _drafts_visible(http_, token)
     return http_
 
 
 def _release_base(http_: Http) -> str:
     url = f"{GITHUB}/git/ref/heads/main"
-    value, _ = http_.github(url)
-    with reading(url):
-        target = require_dict(require_dict(value).get("object"), field="object")
-        if require_str_value(target.get("type"), field="object.type") != "commit":
-            raise ValueError("object.type must be 'commit'")
-        return answer_matching(target.get("sha"), "object.sha", release_readiness.COMMIT)
+    kind, sha = git_object(http_, url)
+    require_commit(kind, url)
+    return sha
 
 
 def _git(repo: Path, *args: str) -> str:
     # No optional locks, so ``status`` does not rewrite the index.
     command = ["git", "--no-optional-locks", "-C", str(repo), *args]
     try:
-        result = subprocess.run(command, capture_output=True, check=True, timeout=_TIMEOUT)
+        result = subprocess.run(command, capture_output=True, check=True, timeout=TIMEOUT)
     except (subprocess.SubprocessError, OSError) as exc:
         stderr = getattr(exc, "stderr", None)
         detail = os.fsdecode(stderr).strip() if stderr else str(exc)
@@ -330,9 +355,9 @@ def _release_pulls(http_: Http) -> list[int]:
     return sorted(numbers)
 
 
-def _run_fields(value: object, workflow: str, event: str) -> _Run:
+def _run_fields(value: object, workflow: str, event: str, branch: str) -> Run:
     run = require_dict(value, field="workflow_runs[0]")
-    queried = {"event": event, "head_branch": "main", "path": f".github/workflows/{workflow}"}
+    queried = {"event": event, "head_branch": branch, "path": f".github/workflows/{workflow}"}
     for key, expected in queried.items():
         if require_str_value(run.get(key), field=key) != expected:
             raise ValueError(f"{key} must be {expected!r}, got {run[key]!r}")
@@ -341,29 +366,27 @@ def _run_fields(value: object, workflow: str, event: str) -> _Run:
         raise ValueError(f"unknown status {status!r}")
     conclusion = None
     if status == "completed":
-        conclusion = answer_matching(
-            run.get("conclusion"), "conclusion", release_readiness.CONCLUSION
-        )
+        conclusion = matching(run.get("conclusion"), "conclusion", release_readiness.CONCLUSION)
     started = require_str_value(run.get("run_started_at"), field="run_started_at")
     release_readiness.parse_time(started)
     created = release_readiness.parse_time(
         require_str_value(run.get("created_at"), field="created_at")
     )
     number = require_positive_int(run.get("id"), field="id")
-    commit = answer_matching(run.get("head_sha"), "head_sha", release_readiness.COMMIT)
-    return _Run(
+    commit = matching(run.get("head_sha"), "head_sha", release_readiness.COMMIT)
+    return Run(
         (created, number), {"conclusion": conclusion, "started_at": started, "commit": commit}
     )
 
 
-def _latest_run(http_: Http, workflow: str, event: str) -> _Run | None:
-    """The newest run on main of *workflow* for *event*; GitHub lists newest first."""
-    query = f"runs?branch=main&event={event}&per_page=1"
+def latest_run(http_: Http, workflow: str, event: str, branch: str = "main") -> Run | None:
+    """The newest run on *branch* of *workflow* for *event*; GitHub lists newest first."""
+    query = f"runs?branch={branch}&event={event}&per_page=1"
     url = f"{GITHUB}/actions/workflows/{workflow}/{query}"
     value, _ = http_.github(url)
     with reading(url):
         runs = require_list(require_dict(value).get("workflow_runs"), field="workflow_runs")
-        return _run_fields(runs[0], workflow, event) if runs else None
+        return _run_fields(runs[0], workflow, event, branch) if runs else None
 
 
 def contained(http_: Http, commit: str, base: str) -> bool:
@@ -377,7 +400,7 @@ def contained(http_: Http, commit: str, base: str) -> bool:
 
 
 def _scheduled_tests(http_: Http, base: str) -> dict[str, object] | None:
-    run = _latest_run(http_, "test.yml", "schedule")
+    run = latest_run(http_, "test.yml", "schedule")
     if run is None:
         return None
     in_base = contained(http_, str(run.fields["commit"]), base)
@@ -385,13 +408,13 @@ def _scheduled_tests(http_: Http, base: str) -> dict[str, object] | None:
 
 
 def _push_tests(http_: Http) -> dict[str, object] | None:
-    run = _latest_run(http_, "test.yml", "push")
+    run = latest_run(http_, "test.yml", "push")
     return None if run is None else run.fields
 
 
 def _confidential_content(http_: Http) -> dict[str, object] | None:
     events = ("push", "workflow_dispatch")
-    found = [_latest_run(http_, "confidential-content.yml", event) for event in events]
+    found = [latest_run(http_, "confidential-content.yml", event) for event in events]
     runs = [run for run in found if run is not None]
     return max(runs, key=lambda run: run.order).fields if runs else None
 
@@ -417,7 +440,7 @@ def _github_release(http_: Http, version: StableVersion) -> bool:
     return f"v{version}" in tags
 
 
-def _pypi_release(http_: Http, version: StableVersion) -> bool:
+def pypi_release(http_: Http, version: StableVersion) -> bool:
     value, _ = http_.get_json(_PYPI, {"Accept": "application/vnd.pypi.simple.v1+json"})
     with reading(_PYPI):
         listed = require_list(require_dict(value).get("versions"), field="versions")
@@ -425,11 +448,11 @@ def _pypi_release(http_: Http, version: StableVersion) -> bool:
     return str(version) in versions
 
 
-def _image(http_: Http, name: str, version: StableVersion) -> bool:
+def image_exists(http_: Http, name: str, version: StableVersion) -> bool:
     url = f"{_REGISTRY}/token?scope=repository:{name}:pull&service=ghcr.io"
     value, _ = http_.get_json(url)
     with reading(url):
-        token = answer_matching(require_dict(value).get("token"), "token", _BEARER)
+        token = matching(require_dict(value).get("token"), "token", PRINTABLE)
     return http_.manifest_exists(f"{_REGISTRY}/v2/{name}/manifests/{version}", token)
 
 
@@ -437,8 +460,8 @@ def collisions(http_: Http, version: StableVersion) -> dict[str, bool]:
     return {
         "tag": _tag(http_, version),
         "github_release": _github_release(http_, version),
-        "pypi_release": _pypi_release(http_, version),
-        **{key: _image(http_, name, version) for key, name in _IMAGES.items()},
+        "pypi_release": pypi_release(http_, version),
+        **{key: image_exists(http_, name, version) for key, name in IMAGES.items()},
     }
 
 

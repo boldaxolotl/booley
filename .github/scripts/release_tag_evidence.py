@@ -37,18 +37,18 @@ def _pull(http_: sources.Http, number: int) -> tuple[dict[str, object], int]:
         head = require_dict(pull.get("head"), field="head")
         repository = head.get("repo")
         if repository is not None:
-            repository = sources.answer_matching(
+            repository = sources.matching(
                 require_dict(repository, field="head.repo").get("full_name"),
                 "head.repo.full_name",
                 release_tag.NAME,
             )
         record: dict[str, object] = {
             "merged": require_bool_value(pull.get("merged"), field="merged"),
-            "author": sources.answer_matching(
+            "author": sources.matching(
                 _login(pull.get("user"), "user"), "user.login", release_tag.NAME
             ),
             "head_repository": repository,
-            "head_branch": sources.answer_matching(head.get("ref"), "head.ref", release_tag.NAME),
+            "head_branch": sources.matching(head.get("ref"), "head.ref", release_tag.NAME),
         }
         return record, require_positive_int(pull.get("commits"), field="commits")
 
@@ -101,7 +101,7 @@ def _candidate_status(http_: sources.Http, candidate: str) -> str | None:
                 release_tag.CANDIDATE_STATUS
             ):
                 continue
-            state = sources.answer_matching(item.get("state"), "state", release_tag.STATUS_STATE)
+            state = sources.matching(item.get("state"), "state", release_tag.STATUS_STATE)
             found.append((require_positive_int(item.get("id"), field="id"), state))
     return max(found)[1] if found else None
 
