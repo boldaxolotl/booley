@@ -155,12 +155,14 @@ def _confirmed_absent(relay: RelayResources) -> bool:
     )
     for kind, name in objects:
         try:
-            result = idk.relay_docker([kind, "inspect", name], _PROBE_TIMEOUT)
+            docker_cli.inspect(idk.relay_docker, kind, name, timeout=_PROBE_TIMEOUT)
+        except docker_cli.InspectError as exc:
+            detail = "" if exc.result is None else exc.result.stderr.casefold()
+            if "no such" in detail or "not found" in detail:
+                continue
         except (OSError, subprocess.SubprocessError):
-            return False
-        detail = result.stderr.casefold()
-        if result.returncode == 0 or not ("no such" in detail or "not found" in detail):
-            return False
+            pass
+        return False
     return True
 
 
