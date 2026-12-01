@@ -52,18 +52,28 @@ from ._retry import (
     transcript_path_for_label,
 )
 from .agent_errors import (
+    AgentProviderError,
     ContextExhaustedError,
     TransientAPIError,
     UsageLimitError,
     is_context_exhausted,
     is_model_refusal,
     is_usage_limit,
+    is_workspace_id_required,
     model_unavailable_error,
 )
+from .auth_token import WORKSPACE_ID_ENV
 from .exception_diagnostics import log_exception, provider_exception_message
 from .prompt_artifacts import adjacent_artifact_paths, write_prompt_artifacts
 
 logger = logging.getLogger(__name__)
+
+_WORKSPACE_ID_NEEDED = (
+    "Claude's API key is not scoped to a workspace, so every request must name one. "
+    f"On the host, export the workspace id as {WORKSPACE_ID_ENV} with "
+    "[agent] auth = 'api_key', run `booley session refresh`, and keep it exported "
+    "for `booley session up`."
+)
 
 _PROVIDER_WEB_MCP_TOOLS = ("WebFetch", "WebSearch")
 
@@ -430,6 +440,9 @@ def _claude_env_overrides(auth_mode: str) -> dict[str, str]:
     for key, value in plan.values:
         if not os.environ.get(key):
             env_overrides[key] = value
+    # SDK runs skip user settings, so the registrar's settings.json entry does not reach them.
+    if plan.custom_headers:
+        env_overrides["ANTHROPIC_CUSTOM_HEADERS"] = plan.custom_headers
     env_overrides.update(_hidden_gateway_overrides())
     return env_overrides
 
@@ -863,6 +876,8 @@ def _handle_stream_exception(
         raise ContextExhaustedError(provider_message, provider="claude") from exc
     if is_model_refusal(provider_message):
         raise model_unavailable_error(model, "claude", provider_message) from exc
+    if is_workspace_id_required(provider_message):
+        raise AgentProviderError(_WORKSPACE_ID_NEEDED, provider="claude") from exc
     if _is_transient_error(RuntimeError(provider_message)):
         logger.warning("Transient API error: %s", provider_message)
         raise TransientAPIError(provider_message) from exc

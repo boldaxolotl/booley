@@ -21,7 +21,7 @@ from booley.harness.host_sidecars import plan_image_builds
 from booley.runtime.docker_capacity import SKIP_PREFLIGHT_ENV
 from booley.runtime.image_lifecycle import Intent
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
-from tests.harness.session_docker_fake import isolate_session_cli, run_cli
+from tests.harness.session_support import isolate_session_cli, run_cli
 
 _POLICY = SandboxHostPolicy(600, 2, ("example.com",))
 _UNPROXIED = SandboxHostPolicy(egress="unproxied")

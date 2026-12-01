@@ -215,7 +215,7 @@ def test_lane_coverage_and_simulation_output_keep_their_own_labels(tmp_path: Pat
     both_announced = [threading.Event(), threading.Event()]
 
     def alpha() -> None:
-        announce_unit("coverage: build/elaboration")
+        announce_unit("build/elaboration")
         both_announced[0].set()
         _wait(both_announced[1])
         _child(tmp_path, "print('cov alpha')")
@@ -232,7 +232,7 @@ def test_lane_coverage_and_simulation_output_keep_their_own_labels(tmp_path: Pat
         sink,
         labels,
         (
-            ("alpha", "cov alpha", "stage=coverage: build/elaboration "),
+            ("alpha", "cov alpha", "stage=build/elaboration "),
             ("beta", "sim beta", "stage=simulation: beta attempt=t2 "),
         ),
     )

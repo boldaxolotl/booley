@@ -32,7 +32,11 @@ from booley.flows.sim.run_guard import (
 )
 from booley.flows.sim.trace_session import TraceSession
 from booley.runtime.platform_paths import kill_process_tree, popen_new_group_kwargs
-from booley.runtime.process_group import own_process_group, release_process_group
+from booley.runtime.process_group import (
+    own_process_group,
+    owned_tree_running,
+    release_process_group,
+)
 
 # ``subprocess`` reports a child's death by signal N as ``returncode == -N``;
 # POSIX only (a Windows child never has a negative signal status).
@@ -89,7 +93,7 @@ class _Supervisor:
         self.stall.start()
 
     def _kill_at_deadline(self) -> None:
-        if self.proc.poll() is None:
+        if owned_tree_running(self.proc):
             self.timed_out = True
             kill_process_tree(self.proc)
 
@@ -98,14 +102,14 @@ class _Supervisor:
         return f"{self.launch.label} simulation timed out ({self.launch.timeout_s}s){idle}"
 
     def _kill(self, reason: str) -> bool:
-        """Kill the tree for *reason*; False when the child exited on its own first."""
+        """Kill the tree for *reason*; False when the whole tree exited on its own first."""
         trace = self.launch.trace
         incident = None
-        if self.proc.poll() is None and trace is not None:
+        if owned_tree_running(self.proc) and trace is not None:
             incident = trace.write_incident(
                 reason, sim_proc=self.proc, bwave_proc=self.launch.conversion
             )
-        if self.proc.poll() is not None:  # also after the incident write
+        if not owned_tree_running(self.proc):  # also after the incident write
             return False
         kill_process_tree(self.proc)
         self.incident = incident
@@ -115,12 +119,12 @@ class _Supervisor:
         """Kill on a fatal ``$readmemh`` (True ends the read) or a passed deadline (reads on)."""
         launch = self.launch
         missing = parse_readmemh_fatal(line)
-        if missing and self.proc.poll() is None:
+        if missing and owned_tree_running(self.proc):
             fatal = classify_readmemh_termination(missing, launch.run_cwd, launch.runtime_inputs)
             if self._kill(fatal.detail):
                 self.fatal = fatal
                 return True
-        elif time.monotonic() > self.deadline and self.proc.poll() is None:
+        elif time.monotonic() > self.deadline and owned_tree_running(self.proc):
             # Another abort already owns the dying child: no second kill or incident.
             if self._abort() is None and self._kill(self._timeout_detail()):
                 self.timed_out = True
@@ -251,7 +255,7 @@ def _supervise(
     except BaseException:
         # Streaming did not finish: close() is about to cancel the deadline timer and
         # stop the guards, which would leave nothing bounding a silent simulator.
-        if proc.poll() is None:
+        if owned_tree_running(proc):
             kill_process_tree(proc)
         raise
     finally:

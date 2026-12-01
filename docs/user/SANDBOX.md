@@ -62,10 +62,15 @@ booley session down                     # stop and remove the Sandbox
 `session up` and `session pair` print a link to T3 Code, the web UI the Sandbox
 serves. Open it in a browser on the host within 5 minutes to pair that
 browser; each command prints a new link. Treat the link like a password: it
-holds a one-time token. `up --no-ui` is for scripted Sandboxes and starts no
-UI, but it doesn't stop one that already runs: run `session down` first.
-`session status` reports whether T3 Code and the
-[Dashboard](USAGE.md#the-dashboard) run.
+holds a one-time token.
+
+If T3 Code's pairing page shows "Invalid pairing token", the link was already
+used or is older than 5 minutes. Run `booley session pair` in a host terminal
+and open the new link within 5 minutes.
+
+`up --no-ui` is for scripted Sandboxes and starts no UI, but it doesn't stop
+one that already runs: run `session down` first. `session status` reports
+whether T3 Code and the [Dashboard](USAGE.md#the-dashboard) run.
 [What survives `session down`](#what-survives-session-down) lists what T3 Code
 keeps for the next `up`.
 

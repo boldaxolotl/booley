@@ -7,6 +7,7 @@ import functools
 import json
 import os
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -345,6 +346,7 @@ def test_t3_code_keeps_its_state_under_the_projects_base_dir(
     assert reg.ensure_t3_server(tmp_path) == "started"
     assert browser.resolve() == image_browser
     assert t3.served[0][t3.served[0].index("--base-dir") + 1] == str(alias)
+    assert t3.serve_stdouts == [subprocess.DEVNULL]  # the pairing token T3 prints reaches no log
     record = (volume / "userdata" / "server-runtime.json").read_bytes()
 
     t3.running = False  # the container stopped
@@ -555,11 +557,32 @@ def test_the_start_step_starts_the_dashboard_once_unless_no_ui(
     errors = [_main(capsys)[1], _main(capsys)[1]]
 
     command = [sys.executable, "-m", "booley.harness.booley", "dashboard"]
+    assert len(t3.served) == (0 if no_ui else 1)
+    assert all((" t3:off " in err) is no_ui for err in errors)
     assert t3.dashboards == ([] if no_ui else [command])
     assert t3.dashboard_cwds == ([] if no_ui else [first_run.project])
     statuses = ("off", "off") if no_ui else ("started", "running")
     for status, err in zip(statuses, errors, strict=True):
         assert f" dashboard:{status} " in err
+
+
+@pytest.mark.parametrize("foreign", [False, True], ids=["pairs", "port-taken"])
+def test_the_pair_verb_links_the_relay_unless_another_process_holds_the_port(
+    tmp_path, monkeypatch, capsys, foreign
+):
+    t3 = serve_t3_code(monkeypatch, foreign=foreign, volume=tmp_path / "t3-volume")
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+
+    code = incontainer_t3.main(["pair", "3780"])
+
+    out = capsys.readouterr().out
+    if foreign:
+        assert (code, out, t3.paired) == (1, "port-taken\n", [])
+        return
+    assert code == 0 and json.loads(out)["pairUrl"].startswith("http://127.0.0.1:3780/pair#token=")
+    (command,) = t3.paired
+    assert command[command.index("--ttl") + 1] == "5m"
+    assert command[command.index("--base-url") + 1] == "http://127.0.0.1:3780"
 
 
 def test_no_agent_cli_skips_t3_code(tmp_path, monkeypatch, capsys):
@@ -877,6 +900,39 @@ def test_api_policy_refuses_user_login_without_deleting_it(tmp_path, monkeypatch
     assert "SYNTHETIC" not in str(caught.value)
     assert login.read_bytes() == before
     assert settings.read_bytes() == settings_before
+
+
+@pytest.mark.parametrize(
+    ("policy", "workspace", "expected_env"),
+    [
+        (
+            "api_key",
+            "wrkspc_SYNTHETIC",
+            {"ANTHROPIC_CUSTOM_HEADERS": "anthropic-workspace-id: wrkspc_SYNTHETIC"},
+        ),
+        ("api_key", None, None),
+        ("subscription", "wrkspc_SYNTHETIC", None),
+    ],
+    ids=["api_key", "unset", "subscription"],
+)
+def test_claude_custom_header_carries_the_workspace_id_only_under_api_key(
+    tmp_path, monkeypatch, policy, workspace, expected_env
+):
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", policy)
+    if workspace:
+        monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", workspace)
+    reg.apply_stored_credential("claude", tmp_path)
+    settings = reg.claude_settings_path(tmp_path)
+    written = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
+    assert written.get("env") == expected_env
+
+
+def test_malformed_workspace_id_refuses_claude_registration(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc\nAuthorization: x")
+    with pytest.raises(ValueError, match="ANTHROPIC_WORKSPACE_ID"):
+        reg.apply_stored_credential("claude", tmp_path)
+    assert not reg.claude_settings_path(tmp_path).exists()
 
 
 # ===========================================================================
