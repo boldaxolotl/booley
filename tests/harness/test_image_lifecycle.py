@@ -2634,8 +2634,7 @@ def test_obsolete_layout_cleanup_is_project_scoped_and_retains_running_artifacts
     )
     docker.used_image_ids = frozenset({"active-id"})
     # Private seam: `commit` projects this cleanup only with Intent.ENSURE, so the CHECK
-    # projection (also called by tests/docker/test_worktree_mount_paths_e2e.py) is
-    # reachable only directly.
+    # projection is reachable only directly.
     checked = lifecycle._reconcile_layout_tag_cleanup(
         roots[0], selected, lifecycle.Intent.CHECK, docker
     )

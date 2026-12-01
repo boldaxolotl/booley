@@ -12,7 +12,7 @@ import pytest
 from tests.mount_change_support import respell_registration, simulate_mount_change
 from tests.subprocess_budget import run_bounded_child
 
-from booley.core import atomic_files, booley_dir
+from booley.core import booley_dir
 from booley.runtime import mount_history, worktree_mount_repair
 from booley.runtime.worktree_mount_repair import repair_mount_registrations
 
@@ -78,38 +78,49 @@ def _snapshot(directory: Path) -> dict[str, bytes]:
     }
 
 
-def test_pointers_naming_no_former_mount_stay_byte_identical(repo: _Repo, tmp_path: Path) -> None:
+@pytest.mark.parametrize("checkout_exists", [True, False])
+def test_a_registration_naming_no_former_mount_is_left_as_found(
+    repo: _Repo, tmp_path: Path, checkout_exists: bool
+) -> None:
     outside = repo.add("elsewhere", parent=tmp_path / "other")
+    if not checkout_exists:
+        shutil.rmtree(outside)
     before = _snapshot(repo.admin(outside))
-    marker = (outside / ".git").read_bytes()
+    marker = (outside / ".git").read_bytes() if checkout_exists else None
 
     result = repo.repair()
 
     assert result == worktree_mount_repair.MountRepair()
     assert _snapshot(repo.admin(outside)) == before
-    assert (outside / ".git").read_bytes() == marker
+    if marker is not None:
+        assert (outside / ".git").read_bytes() == marker
 
 
-def test_a_second_run_changes_nothing(repo: _Repo) -> None:
+@pytest.mark.parametrize("relative", [False, True])
+def test_a_second_run_changes_nothing(repo: _Repo, relative: bool) -> None:
     checkout = repo.add("a")
-    repo.respell(checkout)
+    repo.respell(checkout, relative=relative)
+    # A relative registration is the one that rewrites ``.git``: its time must survive.
+    os.utime(checkout / ".git", ns=(10**18, 10**18))
 
     first = repo.repair()
     again = _snapshot(repo.admin(checkout))
     second = repo.repair()
 
     assert first.repaired == (repo.admin(checkout),)
+    assert (checkout / ".git").stat().st_mtime_ns == 10**18
     assert _git(checkout, "status", "--porcelain") == ""
     assert second == worktree_mount_repair.MountRepair()
     assert _snapshot(repo.admin(checkout)) == again
 
 
-def test_config_pointers_across_a_former_mount_are_rebased(repo: _Repo) -> None:
+@pytest.mark.parametrize("hooks_exist", [True, False])
+def test_config_pointers_across_a_former_mount_are_rebased(repo: _Repo, hooks_exist: bool) -> None:
     checkout = repo.add("a")
-    (checkout / "hooks").mkdir()
+    if hooks_exist:
+        (checkout / "hooks").mkdir()
     admin = repo.admin(checkout)
-    config = admin / "config.worktree"
-    config_args = ("config", "--file", str(config))
+    config_args = ("config", "--file", str(admin / "config.worktree"))
     moved = repo.former / "worktrees" / "a"
     _git(repo.root, *config_args, "core.hooksPath", str(moved / "hooks"))
     _git(repo.root, *config_args, "core.worktree", str(moved))
@@ -124,10 +135,14 @@ def test_config_pointers_across_a_former_mount_are_rebased(repo: _Repo) -> None:
     assert _git(repo.root, *config_args, "--get", "core.bare") == "false"
 
 
-def test_a_checkout_naming_another_registration_is_reported_and_untouched(repo: _Repo) -> None:
+@pytest.mark.parametrize("gitfile", ["another registration", "not a gitfile"])
+def test_a_checkout_not_naming_its_registration_is_reported_and_untouched(
+    repo: _Repo, gitfile: str
+) -> None:
     first, second = repo.add("a"), repo.add("b")
     repo.respell(first)
-    (first / ".git").write_bytes(f"gitdir: {repo.admin(second)}\n".encode())
+    text = f"gitdir: {repo.admin(second)}\n" if gitfile == "another registration" else gitfile
+    (first / ".git").write_bytes(text.encode())
     before = (_snapshot(repo.admin(first)), _snapshot(repo.admin(second)))
 
     result = repo.repair()
@@ -135,68 +150,33 @@ def test_a_checkout_naming_another_registration_is_reported_and_untouched(repo: 
     assert [problem.registration for problem in result.problems] == [repo.admin(first)]
     assert "another registration" in result.problems[0].message()
     assert (_snapshot(repo.admin(first)), _snapshot(repo.admin(second))) == before
-    assert (first / ".git").read_bytes() == f"gitdir: {repo.admin(second)}\n".encode()
+    assert (first / ".git").read_bytes() == text.encode()
 
 
-def test_an_unreadable_checkout_gitfile_is_reported(repo: _Repo) -> None:
-    checkout = repo.add("a")
+@pytest.mark.parametrize("case", ["disposable", "locked", "branch", "headless", "ticket"])
+def test_an_absent_checkout_is_pruned_only_when_disposable(repo: _Repo, case: str) -> None:
+    if case == "ticket":
+        checkout = repo.add("ticket", branch=True)
+    else:
+        checkout = repo.add(".baseline-wt-1-abc1234", parent=repo.booley, branch=case == "branch")
+    if case == "locked":
+        _git(repo.root, "worktree", "lock", str(checkout))
     repo.respell(checkout)
-    (checkout / ".git").write_bytes(b"not a gitfile\n")
+    shutil.rmtree(checkout)
+    admin = repo.admin(checkout)
+    if case == "headless":
+        (admin / "HEAD").unlink()
+    before = _snapshot(admin)
 
     result = repo.repair()
 
-    assert len(result.problems) == 1
-    assert (checkout / ".git").read_bytes() == b"not a gitfile\n"
-
-
-def test_a_locked_absent_baseline_is_kept_and_reported(repo: _Repo) -> None:
-    baseline = repo.add(".baseline-wt-1-abc1234", parent=repo.booley)
-    _git(repo.root, "worktree", "lock", str(baseline))
-    repo.respell(baseline)
-    shutil.rmtree(baseline)
-
-    result = repo.repair()
-
-    assert repo.admin(baseline).is_dir()
-    assert result.pruned == ()
-    assert "is missing" in result.problems[0].message()
-
-
-def test_an_absent_unlocked_baseline_is_pruned(repo: _Repo) -> None:
-    baseline = repo.add(".baseline-wt-1-abc1234", parent=repo.booley)
-    repo.respell(baseline)
-    shutil.rmtree(baseline)
-
-    result = repo.repair()
-
-    assert result.pruned == (repo.admin(baseline),)
-    assert not repo.admin(baseline).exists()
-
-
-def test_an_absent_baseline_on_a_branch_or_without_head_is_not_disposable(repo: _Repo) -> None:
-    on_branch = repo.add(".baseline-wt-2-abc1234", parent=repo.booley, branch=True)
-    headless = repo.add(".baseline-wt-3-abc1234", parent=repo.booley)
-    for checkout in (on_branch, headless):
-        repo.respell(checkout)
-        shutil.rmtree(checkout)
-    (repo.admin(headless) / "HEAD").unlink()
-
-    result = repo.repair()
-
-    assert len(result.problems) == 2
-    assert repo.admin(on_branch).is_dir() and repo.admin(headless).is_dir()
-
-
-def test_an_absent_ticket_worktree_is_reported_and_left_as_found(repo: _Repo) -> None:
-    ticket = repo.add("ticket", branch=True)
-    repo.respell(ticket)
-    shutil.rmtree(ticket)
-    before = _snapshot(repo.admin(ticket))
-
-    result = repo.repair()
-
-    assert len(result.problems) == 1
-    assert _snapshot(repo.admin(ticket)) == before
+    if case == "disposable":
+        assert result.pruned == (admin,)
+        assert not admin.exists()
+    else:
+        assert result.pruned == ()
+        assert ["is missing" in problem.message() for problem in result.problems] == [True]
+        assert _snapshot(admin) == before
 
 
 def test_a_directory_that_lost_its_gitfile_is_kept(repo: _Repo) -> None:
@@ -208,14 +188,6 @@ def test_a_directory_that_lost_its_gitfile_is_kept(repo: _Repo) -> None:
 
     assert "lost its .git file" in result.problems[0].message()
     assert repo.admin(baseline).is_dir()
-
-
-def test_a_registration_naming_no_former_mount_is_left_to_git(repo: _Repo, tmp_path: Path) -> None:
-    outside = repo.add("elsewhere", parent=tmp_path / "other")
-    shutil.rmtree(outside)
-
-    assert repo.repair() == worktree_mount_repair.MountRepair()
-    assert repo.admin(outside).is_dir()
 
 
 def test_an_unreadable_pointer_is_reported_and_a_missing_one_skipped(repo: _Repo) -> None:
@@ -236,6 +208,8 @@ def test_a_failed_write_is_reported_and_the_other_registrations_still_run(
     first, second = repo.add("a"), repo.add("b")
     repo.respell(first)
     repo.respell(second)
+    # Private patch: one registration's write failing while the next succeeds has no portable
+    # real cause (permission bits do not stop root), so the test fails that one write.
     real = worktree_mount_repair._rewrite
 
     def flaky(path: Path, content: bytes, *, keep_time: bool) -> None:
@@ -251,10 +225,15 @@ def test_a_failed_write_is_reported_and_the_other_registrations_still_run(
     assert result.repaired == (repo.admin(second),)
 
 
-def test_a_config_that_git_cannot_read_is_reported(repo: _Repo) -> None:
+@pytest.mark.parametrize(
+    "config",
+    [b"[core\nbroken\n", b"[core]\n\thooksPath = /x\xff\n"],
+    ids=["malformed", "not-utf-8"],
+)
+def test_a_config_git_cannot_read_is_reported(repo: _Repo, config: bytes) -> None:
     checkout = repo.add("a")
     repo.respell(checkout)
-    (repo.admin(checkout) / "config.worktree").write_bytes(b"[core\nbroken\n")
+    (repo.admin(checkout) / "config.worktree").write_bytes(config)
 
     result = repo.repair()
 
@@ -284,23 +263,6 @@ def test_a_project_without_git_has_nothing_to_repair(repo: _Repo, tmp_path: Path
     assert repair_mount_registrations(plain) == worktree_mount_repair.MountRepair()
 
 
-def test_rebase_moves_only_paths_under_a_former_mount(repo: _Repo) -> None:
-    inside = repo.former / "x" / "y"
-
-    assert mount_history.rebase(inside, [str(repo.former)]) == repo.booley / "x" / "y"
-    assert mount_history.rebase(repo.root, [str(repo.former)]) is None
-
-
-def test_atomic_replace_publishes_the_given_modification_time(tmp_path: Path) -> None:
-    path = tmp_path / "file"
-    path.write_bytes(b"old")
-
-    atomic_files.atomic_replace_bytes(path, b"new", mtime_ns=1_000_000_000_000_000_000)
-
-    assert path.read_bytes() == b"new"
-    assert path.stat().st_mtime_ns == 1_000_000_000_000_000_000
-
-
 def test_overlapping_former_mounts_repair_a_pointer_under_the_deeper_one(repo: _Repo) -> None:
     checkout = repo.add("a")
     repo.respell(checkout)
@@ -315,37 +277,18 @@ def test_overlapping_former_mounts_repair_a_pointer_under_the_deeper_one(repo: _
     assert _git(checkout, "rev-parse", "--show-toplevel") == str(checkout)
 
 
-def test_a_hooks_path_whose_directory_does_not_exist_is_still_rebased(repo: _Repo) -> None:
-    checkout = repo.add("a")
-    config = repo.admin(checkout) / "config.worktree"
-    hooks = repo.former / "worktrees" / "a" / "hooks"
-    _git(repo.root, "config", "--file", str(config), "core.hooksPath", str(hooks))
-    repo.respell(checkout)
-
-    repo.repair()
-
-    value = _git(repo.root, "config", "--file", str(config), "--get", "core.hooksPath")
-    assert value == str(checkout / "hooks")
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
-        subprocess.TimeoutExpired("git config", 30),
-    ],
-)
-def test_a_config_read_that_raises_is_reported_not_raised(
-    repo: _Repo, monkeypatch: pytest.MonkeyPatch, failure: Exception
+def test_a_config_read_that_times_out_is_reported_not_raised(
+    repo: _Repo, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     checkout = repo.add("a")
     repo.respell(checkout)
     (repo.admin(checkout) / "config.worktree").write_bytes(b"[core]\n")
 
-    def fail(*_args: object, **_kwargs: object) -> None:
-        raise failure
+    def hang(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.TimeoutExpired("git config", 30)
 
-    monkeypatch.setattr(worktree_mount_repair, "_git_config", fail)
+    # Private patch: production's 30 s Git bound cannot elapse within a test.
+    monkeypatch.setattr(worktree_mount_repair, "_git_config", hang)
 
     result = repo.repair()
 

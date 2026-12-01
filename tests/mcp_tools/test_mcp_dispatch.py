@@ -7,6 +7,8 @@ import json
 import math
 import os
 import re
+import signal
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -14,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from booley.mcp import catalog, endpoint_process, job_lifecycle, job_results
+from booley.mcp.application import McpApplication, McpToolPayload
 from booley.mcp.report_encoding import ReportEncoder
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
@@ -37,10 +40,8 @@ try:
     from booley.mcp import server as mcp_server
     from booley.mcp.server import (
         _dispatch_async_job,
-        _dispatch_cancel,
         _dispatch_poll,
         _dispatch_report,
-        _job_phase,
         _JobManager,
         _latest_report,
     )
@@ -590,22 +591,13 @@ class _FakeLifetime:
         self.inflight -= 1
 
 
-def _blocks(result) -> list:
-    """Text blocks of a dispatch result, including explicit error results."""
-    if isinstance(result, mcp_server.McpDispatchResult):
-        result = result.value
-    return result[0] if isinstance(result, tuple) else result
-
-
-def _structured(result) -> dict | None:
-    """structuredContent dict of a dispatch result, or None when text-only."""
-    if isinstance(result, mcp_server.McpDispatchResult):
-        result = result.value
-    return result[1] if isinstance(result, tuple) else None
-
-
 def _text(result) -> str:
-    return _blocks(result)[0].text
+    """First text block of an MCP tool call's payload or of a dispatch result."""
+    if isinstance(result, McpToolPayload):
+        return result.content[0].text
+    if isinstance(result, mcp_server.McpDispatchResult):
+        result = result.value
+    return (result[0] if isinstance(result, tuple) else result)[0].text
 
 
 def _run_id_from(text: str) -> str:
@@ -619,928 +611,229 @@ def _run_id_from(text: str) -> str:
     return match.group(1)
 
 
-class TestAsyncJobDispatch:
-    """The submit/poll job model for heavy endpoints (ADR 0027)."""
+@pytest.fixture()
+def app(monkeypatch, tmp_path) -> McpApplication:
+    """The MCP application over a Job slot store; a memory-admitted call detaches at once."""
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")
+    return mcp_runner_fake.application(monkeypatch, tmp_path)
+
+
+def _write_job(run_id: str, *, started_s: float = -10.0, **fields) -> None:
+    """Persist a ``sim`` Job record the application reads from disk, as after a restart."""
+    defaults = {"endpoint": "sim", "timeout_s": 600, "status": jobrec.STATUS_RUNNING}
+    record = jobrec.JobRecord(run_id=run_id, started_at=_utc_stamp(started_s), **defaults)
+    for name, value in fields.items():
+        setattr(record, name, value)
+    jobrec.write_record(record, root=session_jobs_dir())
+
+
+def _poll(app: McpApplication, run_id: str, wait_seconds: int = 0):
+    return app.call_tool("booley_poll", {"run_id": run_id, "wait_seconds": wait_seconds})
+
+
+@pytest.mark.parametrize(
+    ("poll_default", "wait", "answer"),
+    [
+        pytest.param(0, {"wait_seconds": hang_guard_s()}, "EXIT_CODE: 0", id="argument-waits"),
+        pytest.param(hang_guard_s(), {"wait_seconds": 0}, "RUNNING", id="zero-answers-at-once"),
+        pytest.param(hang_guard_s(), {}, "EXIT_CODE: 0", id="server-default-waits"),
+    ],
+)
+def test_detached_job_is_polled_to_its_result(
+    app, monkeypatch, tmp_path, poll_default, wait, answer
+):
+    """A memory-admitted call hands back its run_id; a poll waits as long as it is asked to."""
+    monkeypatch.setenv("BOOLEY_MCP_JOB_POLL_WAIT_SECONDS", str(poll_default))
+    release = asyncio.Event()
+
+    async def child(_cmd, **_kwargs):
+        await release.wait()
+        # A legacy report: only its timestamp, inside the Job's lifetime, ties it to this run.
+        report = {"flow": "synth", "passed": True, "timestamp": _utc_stamp()}
+        _seed_report(tmp_path / "runtime", "synth", report)
+        return (0, "SYNTH DONE", "", False)
+
+    mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
+
+    async def scenario():
+        handoff = _text(await app.call_tool("synth", {"target": "lite"}))
+        run_id = _run_id_from(handoff)
+        asyncio.get_running_loop().call_later(scaled(0.2), release.set)
+        polled = await app.call_tool("booley_poll", {"run_id": run_id, **wait})
+        release.set()
+        await _poll(app, run_id, hang_guard_s())  # the Job finishes before the loop closes
+        return handoff, polled
+
+    handoff, polled = asyncio.run(scenario())
+    assert handoff.startswith("RUNNING: 'synth' is taking longer than the inline wait")
+    assert _text(polled).startswith(answer)
+    if answer != "RUNNING":
+        assert "SYNTH DONE" in _text(polled)
+        assert polled.structured_content is not None  # only a report of this run attaches
+        assert polled.structured_content["passed"] is True
+
+
+@pytest.mark.parametrize(("target", "attached"), [("a", True), ("b", False)])
+def test_resubmit_joins_only_an_identical_live_job(app, monkeypatch, target, attached):
+    """The server never refuses a memory-admitted call; it joins only an identical live Job."""
+    release = asyncio.Event()
+    calls = mcp_runner_fake.install(monkeypatch, gate=release)
+
+    async def scenario():
+        first = _text(await app.call_tool("sim", {"target": "a"}))
+        again = _text(await app.call_tool("sim", {"target": target}))
+        release.set()
+        for text in (first, again):
+            await _poll(app, _run_id_from(text), hang_guard_s())
+        return first, again
+
+    first, again = asyncio.run(scenario())
+    assert ("attached to it instead of starting a duplicate" in again) is attached
+    assert (_run_id_from(again) == _run_id_from(first)) is attached
+    assert len(calls) == (1 if attached else 2)
+
+
+@pytest.mark.parametrize("status", [jobrec.STATUS_RUNNING, jobrec.STATUS_DONE])
+def test_dead_or_finished_identical_job_is_run_again(app, monkeypatch, status):
+    """A dead or finished identical Job is never joined or replayed: the call runs anew."""
+    calls = mcp_runner_fake.install(monkeypatch, (0, "FRESH RUN", "", False))
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    mcp_runner_fake.call(app, "sim", {"target": "a"})
+    (record,) = jobrec.list_records(session_jobs_dir())
+    record.status, record.pid = status, _FAKE_CHILD_PID  # left running by a dead child, or done
+    jobrec.write_record(record, root=session_jobs_dir())
+
+    payload = mcp_runner_fake.call(app, "sim", {"target": "a"})
+
+    assert _text(payload).startswith("EXIT_CODE: 0")
+    assert len(calls) == 2
+
+
+_LATE = {"started_s": -7200.0, "timeout_s": 60}  # the watchdog budget ended long ago
+
 
-    def test_submit_finishing_inline_returns_full_result(self, _report_env, monkeypatch):
-        # A run that completes within the inline window behaves exactly like the
-        # old synchronous path: full EXIT_CODE + stdout, no run_id handoff.
-        mcp_runner_fake.install(monkeypatch, (0, "SIM OK", "", False), pid=4242)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", hang_guard_s)
-
-        async def scenario():
-            jobs = _JobManager(_FakeLifetime())
-            out = await _dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())
-            return _text(out)
-
-        import asyncio
-
-        text = asyncio.run(scenario())
-        assert "EXIT_CODE: 0" in text
-        assert "SIM OK" in text
-        assert "RUNNING" not in text
-
-    def test_slow_submit_detaches_then_poll_resolves(self, _report_env, monkeypatch):
-        import asyncio
-
-        release = asyncio.Event()
-
-        _seed_report(_report_env, "sim", {"flow": "sim", "report_text": "RESULT: PASS"})
-        answer = (0, "DONE", "", False)
-        mcp_runner_fake.install(monkeypatch, answer, pid=4242, gate=release)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 0.0)
-        monkeypatch.setattr(mcp_server, "_job_poll_wait_seconds", lambda: _SHORT_POLL_S)
-
-        async def scenario():
-            life = _FakeLifetime()
-            jobs = _JobManager(life)
-            submit_out = await _dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())
-            # Detached: RUNNING handoff, server held busy for the background run.
-            assert "RUNNING" in _text(submit_out)
-            run_id = _run_id_from(_text(submit_out))
-            assert life.inflight == 1
-
-            poll_running = await _dispatch_poll({"run_id": run_id}, jobs)
-            assert "RUNNING" in _text(poll_running)
-
-            release.set()
-            poll_done = await _dispatch_poll({"run_id": run_id}, jobs)
-            assert life.inflight == 0
-            return _text(poll_done)
-
-        text = asyncio.run(scenario())
-        assert "EXIT_CODE: 0" in text
-        assert "DONE" in text
-
-    def test_asic_synthesize_slow_submit_detaches_then_poll_resolves(
-        self, _report_env, monkeypatch
-    ):
-        # Issue 2 (booley_asic_synthesize_issues): a big synth run outlasts the
-        # MCP client budget. It must detach (RUNNING + run_id) and resolve via
-        # booley_poll, redeeming this run's freshness-stamped report — not just
-        # simulate. Guards the report/timestamp seam for asic_synthesize.
-        import asyncio
-
-        release = asyncio.Event()
-
-        # A synth report stamped inside the job's lifetime window, so the poll's
-        # freshness gate vouches for it (report_ts >= started_at).
-        _seed_report(
-            _report_env,
-            "synth",
-            {
-                "flow": "synth",
-                "exit_code": 0,
-                "timestamp": _utc_stamp(5),
-                "report_text": "RESULT: PASS",
-            },
-        )
-        answer = (0, "SYNTH DONE", "", False)
-        mcp_runner_fake.install(monkeypatch, answer, pid=4242, gate=release)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 0.0)
-        monkeypatch.setattr(mcp_server, "_job_poll_wait_seconds", lambda: _SHORT_POLL_S)
-
-        async def scenario():
-            life = _FakeLifetime()
-            jobs = _JobManager(life)
-            submit_out = await _dispatch_async_job(
-                "synth", ["--target", "lite"], 60, jobs, context=_call_ctx()
-            )
-            assert "RUNNING" in _text(submit_out)
-            run_id = _run_id_from(_text(submit_out))
-            assert life.inflight == 1
-
-            release.set()
-            poll_done = await _dispatch_poll({"run_id": run_id}, jobs)
-            assert life.inflight == 0
-            return _text(poll_done)
-
-        text = asyncio.run(scenario())
-        assert "EXIT_CODE: 0" in text
-        assert "SYNTH DONE" in text
-        assert "RESULT: PASS" in text  # this run's freshness-gated report
-
-    def test_second_heavy_endpoint_spawns_and_detaches(self, _report_env, monkeypatch):
-        # ADR 0028: admission moved into the spawned child (on-disk slot
-        # store), so the server no longer refuses a second heavy submit — it
-        # spawns it too and the child queues for its class slot. The agent
-        # gets a real run_id handoff, never BLOCKED.
-        import asyncio
-
-        release = asyncio.Event()
-
-        mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False), pid=4242, gate=release)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 0.0)
-
-        async def scenario():
-            jobs = _JobManager(_FakeLifetime())
-            first = await _dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())
-            assert "RUNNING" in _text(first)
-            second = await _dispatch_async_job("fpga", ["c"], 60, jobs, context=_call_ctx())
-            release.set()
-            # Drain both jobs so the manager releases its lifetime holds.
-            await jobs.wait(_run_id_from(_text(first)), hang_guard_s())
-            await jobs.wait(_run_id_from(_text(second)), hang_guard_s())
-            return _text(first), _text(second)
-
-        first_text, second_text = asyncio.run(scenario())
-        assert "BLOCKED" not in second_text
-        assert "RUNNING" in second_text
-        # A genuinely new job, not an attach onto the first one.
-        assert _run_id_from(second_text) != _run_id_from(first_text)
-
-    def test_duplicate_submit_attaches_to_inflight_run(self, _report_env, monkeypatch):
-        # Idempotent attach: an identical re-submit (agent lost the handle to
-        # its first call) joins the in-flight job via its durable record
-        # (_find_attachable_job) instead of spawning a duplicate.
-        # derive_status is pinned to the recorded status because a real
-        # PID/argv identity match needs a live child we don't spawn here.
-        import asyncio
-
-        release = asyncio.Event()
-
-        mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False), pid=4242, gate=release)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 0.0)
-        monkeypatch.setattr(
-            mcp_server.jobrec, "derive_status", lambda rec, alive, **kw: rec.status
-        )
-
-        async def scenario():
-            jobs = _JobManager(_FakeLifetime())
-            first = await _dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())
-            assert "RUNNING" in _text(first)
-            run_id = _run_id_from(_text(first))
-
-            dup = await _dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())
-            text = _text(dup)
-            assert "BLOCKED" not in text
-            assert "attached" in text
-            assert run_id in text  # same job, no fresh run_id
-
-            release.set()
-            await jobs.wait(run_id, hang_guard_s())
-            return text
-
-        asyncio.run(scenario())
-
-    def test_duplicate_submit_different_argv_spawns_new_job(self, _report_env, monkeypatch):
-        # Attach is for *identical* calls only: same endpoint with different argv
-        # is a genuinely new run — ADR 0028 spawns it too and lets the child
-        # queue for its class slot instead of refusing with BLOCKED.
-        import asyncio
-
-        release = asyncio.Event()
-
-        mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False), pid=4242, gate=release)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 0.0)
-
-        async def scenario():
-            jobs = _JobManager(_FakeLifetime())
-            first = await _dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())
-            second = await _dispatch_async_job("sim", ["--other"], 60, jobs, context=_call_ctx())
-            release.set()
-            await jobs.wait(_run_id_from(_text(first)), hang_guard_s())
-            await jobs.wait(_run_id_from(_text(second)), hang_guard_s())
-            return _text(first), _text(second)
-
-        first_text, second_text = asyncio.run(scenario())
-        assert "BLOCKED" not in second_text
-        assert "RUNNING" in second_text
-        assert _run_id_from(second_text) != _run_id_from(first_text)
-
-    def test_poll_wait_seconds_long_poll_returns_result(self, _report_env, monkeypatch):
-        # Long-poll (ADR 0027 amendment 2026-07-06): a poll carrying
-        # wait_seconds blocks for the running job and returns the final result
-        # when it finishes inside the window — one call instead of a poll-loop.
-        import asyncio
-
-        release = asyncio.Event()
-
-        mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False), pid=4242, gate=release)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 0.0)
-        # Server default wait pinned to 0 so any blocking observed below is
-        # attributable to the wait_seconds argument alone.
-        monkeypatch.setattr(mcp_server, "_job_poll_wait_seconds", lambda: 0.0)
-
-        async def scenario():
-            jobs = _JobManager(_FakeLifetime())
-            submit_out = await _dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())
-            run_id = _run_id_from(_text(submit_out))
-            # Job finishes shortly after the long-poll starts waiting.
-            asyncio.get_running_loop().call_later(0.05, release.set)
-            out = await _dispatch_poll({"run_id": run_id, "wait_seconds": hang_guard_s()}, jobs)
-            return _text(out)
-
-        text = asyncio.run(scenario())
-        assert "EXIT_CODE: 0" in text
-        assert "DONE" in text
-        assert "RUNNING" not in text
-
-    def test_poll_wait_seconds_zero_returns_running_immediately(self, _report_env, monkeypatch):
-        # wait_seconds=0 overrides the server default wait and answers with the
-        # current status at once — the job releases only 0.2s later, so a leaked
-        # default wait (pinned to 5s here) would return the result instead.
-        import asyncio
-
-        release = asyncio.Event()
-
-        mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False), pid=4242, gate=release)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 0.0)
-        monkeypatch.setattr(mcp_server, "_job_poll_wait_seconds", hang_guard_s)
-
-        async def scenario():
-            jobs = _JobManager(_FakeLifetime())
-            submit_out = await _dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())
-            run_id = _run_id_from(_text(submit_out))
-            asyncio.get_running_loop().call_later(scaled(0.2), release.set)
-            out = await _dispatch_poll({"run_id": run_id, "wait_seconds": 0}, jobs)
-            text = _text(out)
-            # Let the job drain so the JobManager releases its lifetime hold.
-            release.set()
-            await jobs.wait(run_id, hang_guard_s())
-            return text
-
-        text = asyncio.run(scenario())
-        assert "RUNNING" in text
-        assert "EXIT_CODE" not in text
-
-    def test_requested_poll_wait_seconds_clamps_and_falls_back(self, monkeypatch):
-        # Explicit values clamp to [0, 270]; absent/garbage falls back to the
-        # server default (env knob), and bool is rejected as a caller bug.
-        monkeypatch.setattr(mcp_server, "_job_poll_wait_seconds", lambda: 7.0)
-        resolve = mcp_server._requested_poll_wait_seconds
-        assert resolve({"wait_seconds": 999}) == 270.0
-        assert resolve({"wait_seconds": -3}) == 0.0
-        assert resolve({"wait_seconds": 25}) == 25.0
-        assert resolve({}) == 7.0
-        assert resolve({"wait_seconds": "10"}) == 7.0
-        assert resolve({"wait_seconds": True}) == 7.0
-
-    def test_poll_endpoint_schema_advertises_wait_seconds(self, monkeypatch):
-        # An agent discovers long-poll through the schema; keep it advertised.
-        monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-        endpoint_def = catalog._poll_mcp_tool_def()
-        assert endpoint_def is not None
-        description = endpoint_def["description"]
-        assert "Claude and Codex:" in description
-        assert "omit 'wait_seconds'" in description
-        assert "same running cell" in description
-        assert "do not start another booley_poll call" in description
-        assert "wait_seconds=240" not in description
-        assert "yield_time_ms" not in description
-        props = endpoint_def["schema"]["properties"]
-        assert props["wait_seconds"]["type"] == "integer"
-        assert props["wait_seconds"]["minimum"] == 0
-        assert props["wait_seconds"]["maximum"] == 270
-        default_wait_seconds = catalog._DEFAULT_JOB_POLL_WAIT_SECONDS
-        assert f"{default_wait_seconds:g}s" in props["wait_seconds"]["description"]
-        assert "wait_seconds" not in endpoint_def["schema"]["required"]
-
-    def test_poll_without_run_id_has_nothing_to_wait_for(self, _report_env):
-        import asyncio
-
-        jobs = _JobManager(_FakeLifetime())
-        out = asyncio.run(_dispatch_poll({}, jobs))
-        assert "NOTHING TO WAIT FOR" in _text(out)
-
-    def test_poll_unknown_run_id(self, _report_env):
-        import asyncio
-
-        jobs = _JobManager(_FakeLifetime())
-        out = asyncio.run(_dispatch_poll({"run_id": "nope-1"}, jobs))
-        assert "Unknown run_id" in _text(out)
-        assert out.is_error is True
-
-    def test_poll_reconnect_terminal_from_disk(self, _report_env):
-        # A fresh server (new JobManager, empty in-memory registry) still
-        # resolves a finished job from its durable on-disk record.
-        import asyncio
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-x-1",
-                endpoint="sim",
-                started_at="t",
-                timeout_s=60,
-                pid=4242,
-                status=jobrec.STATUS_DONE,
-                exit_code=0,
-            ),
-            root=session_jobs_dir(),
-        )
-        _seed_report(_report_env, "sim", {"flow": "sim", "report_text": "RESULT: PASS"})
-        jobs = _JobManager(_FakeLifetime())
-        out = asyncio.run(_dispatch_poll({"run_id": "simulate-x-1"}, jobs))
-        text = _text(out)
-        assert "EXIT_CODE: 0" in text
-        assert "RESULT: PASS" in text
-
-    def test_poll_reconnect_cancelled_job_is_error(self, _report_env):
-        import asyncio
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-x-cancelled",
-                endpoint="sim",
-                started_at="t",
-                timeout_s=60,
-                status=jobrec.STATUS_CANCELLED,
-                exit_code=130,
-            ),
-            root=session_jobs_dir(),
-        )
-        jobs = _JobManager(_FakeLifetime())
-
-        result = asyncio.run(_dispatch_poll({"run_id": "simulate-x-cancelled"}, jobs))
-
-        assert isinstance(result, mcp_server.McpDispatchResult)
-        assert result.is_error is True
-        assert "EXIT_CODE: 130" in _text(result)
-        assert "CANCELLED" in _text(result)
-
-    def test_poll_reconnect_running_dead_pid_is_failed(self, _report_env):
-        # A record left 'running' after a restart, whose PID is gone, resolves
-        # as failed rather than a ghost that polls forever.
-        import asyncio
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-x-2",
-                endpoint="sim",
-                started_at="t",
-                timeout_s=60,
-                pid=2_000_000_000,
-                status=jobrec.STATUS_RUNNING,
-            ),
-            root=session_jobs_dir(),
-        )
-        jobs = _JobManager(_FakeLifetime())
-        out = asyncio.run(_dispatch_poll({"run_id": "simulate-x-2"}, jobs))
-        assert "EXIT_CODE: 2" in _text(out)
-
-    def test_poll_orphan_with_fresh_report_adopts_outcome(self, _report_env):
-        # Server SIGKILLed mid-run, child survived, finished, wrote its report,
-        # then exited: the record never went terminal. The fresh report proves
-        # the run completed — its exit code wins over a blanket EXIT_CODE: 2.
-        import asyncio
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-x-5",
-                endpoint="sim",
-                started_at=_utc_stamp(-30),
-                timeout_s=600,
-                pid=2_000_000_000,
-                status=jobrec.STATUS_RUNNING,
-            ),
-            root=session_jobs_dir(),
-        )
-        _seed_report(
-            _report_env,
-            "sim",
-            {
-                "flow": "sim",
-                "exit_code": 0,
-                "timestamp": _utc_stamp(-5),
-                "report_text": "RESULT: PASS",
-            },
-        )
-        jobs = _JobManager(_FakeLifetime())
-        text = _text(asyncio.run(_dispatch_poll({"run_id": "simulate-x-5"}, jobs)))
-        assert "EXIT_CODE: 0" in text
-        assert "RESULT: PASS" in text
-
-    def test_poll_drops_report_predating_the_job(self, _report_env):
-        # A run that died before writing anything must not be dressed up with
-        # the previous run's report of the same endpoint.
-        import asyncio
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-x-6",
-                endpoint="sim",
-                started_at=_utc_stamp(-50),
-                timeout_s=600,
-                pid=4242,
-                status=jobrec.STATUS_FAILED,
-                exit_code=1,
-            ),
-            root=session_jobs_dir(),
-        )
-        _seed_report(
-            _report_env,
-            "sim",
-            {
-                "flow": "sim",
-                "exit_code": 0,
-                "timestamp": _utc_stamp(-3600),
-                "report_text": "RESULT: PASS",
-            },
-        )
-        jobs = _JobManager(_FakeLifetime())
-        text = _text(asyncio.run(_dispatch_poll({"run_id": "simulate-x-6"}, jobs)))
-        assert "EXIT_CODE: 1" in text
-        assert "RESULT: PASS" not in text
-
-    def test_poll_report_after_job_deadline_cannot_vouch(self, _report_env):
-        # A report written long past the job's watchdog window belongs to a
-        # LATER run of the same endpoint — it must not rescue this (dead) job to
-        # its exit code, nor be attached as this job's result.
-        import asyncio
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-x-8",
-                endpoint="sim",
-                started_at=_utc_stamp(-7200),
-                timeout_s=60,
-                pid=2_000_000_000,
-                status=jobrec.STATUS_RUNNING,
-            ),
-            root=session_jobs_dir(),
-        )
-        _seed_report(
-            _report_env,
-            "sim",
-            {
-                "flow": "sim",
-                "exit_code": 0,
-                "timestamp": _utc_stamp(-5),
-                "report_text": "RESULT: PASS",
-            },
-        )
-        jobs = _JobManager(_FakeLifetime())
-        text = _text(asyncio.run(_dispatch_poll({"run_id": "simulate-x-8"}, jobs)))
-        assert "EXIT_CODE: 2" in text
-        assert "RESULT: PASS" not in text
-
-    def test_poll_live_pid_past_deadline_resolves_failed(self, _report_env):
-        # PID-reuse ghost: the recorded PID is alive (it's ours!) but the job's
-        # watchdog budget is long gone — the poll must go terminal, not RUNNING.
-        import asyncio
-        import os
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-x-7",
-                endpoint="sim",
-                started_at=_utc_stamp(-7200),
-                timeout_s=60,
-                pid=os.getpid(),
-                status=jobrec.STATUS_RUNNING,
-            ),
-            root=session_jobs_dir(),
-        )
-        jobs = _JobManager(_FakeLifetime())
-        text = _text(asyncio.run(_dispatch_poll({"run_id": "simulate-x-7"}, jobs)))
-        assert "RUNNING" not in text
-        assert "EXIT_CODE: 2" in text
-
-    def test_poll_endpoint_always_visible(self, monkeypatch):
-        # Unlike booley_report, poll must be reachable in Ticket-Mode too.
-        monkeypatch.delenv("BOOLEY_MCP_DEVELOPER_AGENT", raising=False)
-        monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
-        monkeypatch.setenv("BOOLEY_MCP_TOOLS", "sim")  # explicit allowlist
-        assert catalog.utilities_visible(catalog.Exposure.from_mapping(os.environ)) is True
-
-
-class TestAttachSurvivesRestart:
-    """A restarted server re-attaches duplicate submits from disk records.
-
-    The in-server admission slot is gone (ADR 0028): what must survive a
-    restart is idempotent attach — an identical re-submit joining the still
-    live detached child via its durable record (``_find_attachable_job``)
-    instead of double-spawning a multi-minute EDA run.
-    """
-
-    def test_duplicate_submit_attaches_to_surviving_job(self, _report_env, monkeypatch):
-        # The lost-handle retry across a server restart: identical argv joins
-        # the surviving job (resolved from its durable record) instead of
-        # spawning a duplicate. derive_status is pinned RUNNING because a
-        # real /proc argv-identity match needs a live child we don't spawn.
-        import asyncio
-        import os
-
-        monkeypatch.setattr(
-            mcp_server.jobrec, "derive_status", lambda rec, alive, **kw: jobrec.STATUS_RUNNING
-        )
-        # The adopted-job path now honors the inline wait as a disk long-poll
-        # (pinned RUNNING would otherwise block the full 240s default here).
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 0.0)
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-y-5",
-                endpoint="sim",
-                started_at=_utc_stamp(-10),
-                timeout_s=600,
-                pid=os.getpid(),
-                status=jobrec.STATUS_RUNNING,
-                argv=["c"],
-            ),
-            root=session_jobs_dir(),
-        )
-        assert mcp_server._find_attachable_job("sim", ["c"]) == "simulate-y-5"
-        # Fresh manager = restarted server: no in-memory task for the job.
-        jobs = _JobManager(_FakeLifetime())
-        out = asyncio.run(_dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx()))
-        text = _text(out)
-        assert "BLOCKED" not in text
-        assert "RUNNING" in text
-        assert "simulate-y-5" in text  # attached to the survivor, no new run_id
-
-    def test_dead_pid_record_is_not_attachable(self, _report_env):
-        # A ghost record (dead PID) must not capture the new submit even
-        # though its raw status still says running.
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-y-2",
-                endpoint="sim",
-                started_at=_utc_stamp(-10),
-                timeout_s=600,
-                pid=2_000_000_000,
-                status=jobrec.STATUS_RUNNING,
-                argv=["c"],
-            ),
-            root=session_jobs_dir(),
-        )
-        assert mcp_server._find_attachable_job("sim", ["c"]) is None
-
-    def test_expired_deadline_record_is_not_attachable(self, _report_env):
-        # PID-reuse ghost: live PID (ours) but the job's watchdog budget is
-        # long gone — derive_status filters it out of the attach scan.
-        import os
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-y-3",
-                endpoint="sim",
-                started_at=_utc_stamp(-7200),
-                timeout_s=60,
-                pid=os.getpid(),
-                status=jobrec.STATUS_RUNNING,
-                argv=["c"],
-            ),
-            root=session_jobs_dir(),
-        )
-        assert mcp_server._find_attachable_job("sim", ["c"]) is None
-
-    def test_terminal_record_spawns_fresh_run(self, _report_env, monkeypatch):
-        # A *finished* identical job is never replayed (the workspace may
-        # have changed since) — the submit runs fresh instead of attaching.
-        import asyncio
-        import os
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-y-4",
-                endpoint="sim",
-                started_at=_utc_stamp(-10),
-                timeout_s=600,
-                pid=os.getpid(),
-                status=jobrec.STATUS_DONE,
-                exit_code=0,
-                argv=["c"],
-            ),
-            root=session_jobs_dir(),
-        )
-        assert mcp_server._find_attachable_job("sim", ["c"]) is None
-
-        mcp_runner_fake.install(monkeypatch, (0, "FRESH RUN", "", False), pid=4242)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", hang_guard_s)
-        jobs = _JobManager(_FakeLifetime())
-        text = _text(asyncio.run(_dispatch_async_job("sim", ["c"], 60, jobs, context=_call_ctx())))
-        assert "FRESH RUN" in text  # a new run really executed
-        assert "simulate-y-4" not in text  # not attached to the finished job
+@pytest.mark.parametrize(
+    ("record", "report_s", "answer", "report_shown"),
+    [
+        pytest.param(None, None, "Unknown run_id 'sim-1'", False, id="unknown"),
+        pytest.param({"status": "done", "exit_code": 0}, -5, "EXIT_CODE: 0", True, id="done"),
+        pytest.param(
+            {"status": "cancelled", "exit_code": 130},
+            None,
+            "EXIT_CODE: 130",
+            False,
+            id="cancelled",
+        ),
+        pytest.param({"pid": _FAKE_CHILD_PID}, None, "EXIT_CODE: 2", False, id="dead-pid"),
+        # The child outlived its server and wrote this run's report before it exited.
+        pytest.param({"pid": _FAKE_CHILD_PID}, -5, "EXIT_CODE: 0", True, id="orphan-reported"),
+        # The run died before writing; the previous run's report must not dress it up.
+        pytest.param(
+            {"status": "failed", "exit_code": 1}, -3600, "EXIT_CODE: 1", False, id="older-report"
+        ),
+        # A report long past the Job's deadline belongs to a later run.
+        pytest.param(
+            {"pid": _FAKE_CHILD_PID, **_LATE}, -5, "EXIT_CODE: 2", False, id="later-report"
+        ),
+        # A live PID past the deadline is a reused PID, not this Job.
+        pytest.param({"pid": os.getpid(), **_LATE}, None, "EXIT_CODE: 2", False, id="reused-pid"),
+    ],
+)
+def test_poll_after_a_restart_resolves_the_job_from_disk(
+    app, tmp_path, record, report_s, answer, report_shown
+):
+    if record is not None:
+        _write_job("sim-1", **record)
+    if report_s is not None:
+        report = {"flow": "sim", "exit_code": 0, "timestamp": _utc_stamp(report_s)}
+        _seed_report(tmp_path / "runtime", "sim", {**report, "report_text": "RESULT: PASS"})
+
+    payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-1", "wait_seconds": 0})
+
+    assert _text(payload).startswith(answer)
+    assert payload.is_error is (answer != "EXIT_CODE: 0")
+    assert ("RESULT: PASS" in _text(payload)) is report_shown
 
 
 # A run-alone claim: fits an empty store, so a submitted entry is promoted on refresh.
 _RUN_ALONE = job_slots.MemoryClaim(budget_mb=1024.0, run_alone=True)
 
 
-class TestCancel:
-    """The synthetic booley_cancel endpoint stops queued and running jobs."""
+@pytest.mark.parametrize(
+    ("run_id", "answer"),
+    [
+        pytest.param(" ", "Provide the 'run_id' of a queued job.", id="blank"),
+        pytest.param("nope-1", "Unknown run_id 'nope-1'.", id="unknown"),
+        pytest.param("sim-done", "Job sim-done already finished — nothing to cancel.", id="done"),
+    ],
+)
+def test_cancel_without_a_live_job_says_why(app, run_id, answer):
+    _write_job("sim-done", status=jobrec.STATUS_DONE, exit_code=0, pid=_FAKE_CHILD_PID)
 
-    @pytest.fixture(autouse=True)
-    def _short_process_grace(self, monkeypatch):
-        # These tests own the child process, so a SIGTERM'ed child remains a
-        # zombie until the assertion below calls wait().  A PID liveness probe
-        # correctly continues to see that unreaped PID and would spend the full
-        # five-second production cleanup grace in every case.  Keep the force-
-        # kill branch covered without adding a deterministic 15 seconds to the
-        # unit suite.
-        monkeypatch.setattr(endpoint_process, "CANCEL_GRACE_SECONDS", 0.01)
+    payload = mcp_runner_fake.call(app, "booley_cancel", {"run_id": run_id})
 
-    @staticmethod
-    def _cancel(arguments):
-        import asyncio
+    assert _text(payload).startswith(answer)
 
-        jobs = _JobManager(_FakeLifetime())
-        return asyncio.run(_dispatch_cancel(arguments, jobs))
 
-    def test_missing_run_id(self, _report_env):
-        out = self._cancel({})
-        assert "Provide the 'run_id'" in _text(out)
-
-    def test_unknown_run_id(self, _report_env):
-        out = self._cancel({"run_id": "nope-1"})
-        assert "Unknown run_id" in _text(out)
-
-    def test_terminal_job_nothing_to_cancel(self, _report_env):
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-c-1",
-                endpoint="sim",
-                started_at=_utc_stamp(-10),
-                timeout_s=600,
-                pid=4242,
-                status=jobrec.STATUS_DONE,
-                exit_code=0,
-            ),
-            root=session_jobs_dir(),
-        )
-        out = self._cancel({"run_id": "simulate-c-1"})
-        assert "already finished" in _text(out)
-
-    def test_running_job_without_slot_entry_is_cancelled(self, _report_env):
-        import subprocess
-
-        child = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(300)"],
-            start_new_session=sys.platform != "win32",
-        )
-        try:
-            jobrec.write_record(
-                jobrec.JobRecord(
-                    run_id="simulate-c-2",
-                    endpoint="sim",
-                    started_at=_utc_stamp(-10),
-                    timeout_s=600,
-                    pid=child.pid,
-                    status=jobrec.STATUS_RUNNING,
-                ),
-                root=session_jobs_dir(),
-            )
-            out = self._cancel({"run_id": "simulate-c-2"})
-            assert "CANCELLED: running job" in _text(out)
-            child.wait(timeout=hang_guard_s())
-            got = jobrec.read_record("simulate-c-2", root=session_jobs_dir())
-            assert got is not None and got.status == jobrec.STATUS_CANCELLED
-            assert got.exit_code == 130
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=hang_guard_s())
-
-    def test_slot_holder_is_cancelled(self, _report_env):
-        import subprocess
-
-        child = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(300)"],
-            start_new_session=sys.platform != "win32",
-        )
-        try:
-            jobrec.write_record(
-                jobrec.JobRecord(
-                    run_id="simulate-c-4",
-                    endpoint="sim",
-                    started_at=_utc_stamp(-10),
-                    timeout_s=600,
-                    pid=child.pid,
-                    status=jobrec.STATUS_RUNNING,
-                ),
-                root=session_jobs_dir(),
-            )
-            root = job_slots.slots_dir()
-            assert root is not None
-            store = job_slots.SlotStore(root)
+@pytest.mark.parametrize(
+    ("slot", "answer"),
+    [
+        pytest.param(None, "CANCELLED: running job sim-live received SIGTERM", id="no-slot"),
+        pytest.param("holder", "CANCELLED: running job sim-live received SIGTERM", id="holder"),
+        pytest.param("waiter", "CANCELLED: queued job sim-live was withdrawn", id="waiter"),
+    ],
+)
+def test_cancel_stops_a_live_child_of_an_earlier_server(app, monkeypatch, slot, answer):
+    # The test owns the child, so a SIGTERMed child stays an unreaped zombie that a
+    # liveness probe still sees: shorten the cleanup grace instead of waiting 5 s.
+    # No environment variable or tool argument sets that grace.
+    monkeypatch.setattr(endpoint_process, "CANCEL_GRACE_SECONDS", 0.01)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        start_new_session=sys.platform != "win32",
+    )
+    try:
+        _write_job("sim-live", pid=child.pid)
+        if slot is not None:
+            store = job_slots.SlotStore(job_slots.slots_dir())
             token = store.submit(job_slots.CLASS_MEMORY, pid=child.pid, argv=[], memory=_RUN_ALONE)
-            assert store.refresh(token).state == job_slots.HOLDING
-            out = self._cancel({"run_id": "simulate-c-4"})
-            assert "CANCELLED: running job" in _text(out)
+            if slot == "holder":
+                assert store.refresh(token).state == job_slots.HOLDING
+        text = _text(mcp_runner_fake.call(app, "booley_cancel", {"run_id": "sim-live"}))
+        returncode = child.wait(timeout=hang_guard_s())
+    finally:
+        if child.poll() is None:
+            child.kill()
             child.wait(timeout=hang_guard_s())
-            got = jobrec.read_record("simulate-c-4", root=session_jobs_dir())
-            assert got is not None and got.status == jobrec.STATUS_CANCELLED
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=hang_guard_s())
-
-    def test_queued_job_is_cancelled(self, _report_env):
-        # A real queued child: a live sleeping process holding a waiter entry
-        # in the slot store. Cancel SIGTERMs it and marks it cancelled.
-        import signal as _signal
-        import subprocess
-        import sys
-
-        # Cross-platform idle child: ``sleep`` is not a Windows command.
-        child = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(300)"],
-            start_new_session=sys.platform != "win32",
-        )
-        try:
-            jobrec.write_record(
-                jobrec.JobRecord(
-                    run_id="simulate-c-3",
-                    endpoint="sim",
-                    started_at=_utc_stamp(-10),
-                    timeout_s=600,
-                    pid=child.pid,
-                    status=jobrec.STATUS_RUNNING,
-                ),
-                root=session_jobs_dir(),
-            )
-            root = job_slots.slots_dir()
-            assert root is not None
-            # Waiter entry, never refreshed → stays queued at position 0.
-            # argv=[] skips the /proc identity check for the fake claim.
-            job_slots.SlotStore(root).submit(
-                job_slots.CLASS_MEMORY, pid=child.pid, argv=[], memory=_RUN_ALONE
-            )
-            out = self._cancel({"run_id": "simulate-c-3"})
-            text = _text(out)
-            assert "CANCELLED" in text
-            assert "withdrawn" in text
-            # The queued child really stopped. POSIX exposes the terminating
-            # signal; Windows taskkill uses its own non-zero exit status.
-            returncode = child.wait(timeout=hang_guard_s())
-            if sys.platform == "win32":
-                assert returncode != 0
-            else:
-                assert returncode == -_signal.SIGTERM
-            got = jobrec.read_record("simulate-c-3", root=session_jobs_dir())
-            assert got is not None
-            assert got.status == jobrec.STATUS_CANCELLED
-            assert got.exit_code == 130
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=hang_guard_s())
-
-    def test_in_process_running_job_cancels_supervisor_and_persists_outcome(
-        self, _report_env, monkeypatch
-    ):
-        import asyncio
-
-        async def scenario():
-            started = asyncio.Event()
-            mcp_runner_fake.install(monkeypatch, pid=4242, started=started, gate=asyncio.Event())
-            monkeypatch.setattr(
-                jobrec, "derive_status", lambda _rec, _alive, **_kwargs: jobrec.STATUS_RUNNING
-            )
-            jobs = _JobManager(_FakeLifetime())
-            run_id = jobs.submit("sim", ["fake-endpoint"], 600, context=_call_ctx())
-            await started.wait()
-            out = await _dispatch_cancel({"run_id": run_id}, jobs)
-            return run_id, out, jobs
-
-        run_id, out, jobs = asyncio.run(scenario())
-        assert "CANCELLED: running job" in _text(out)
-        record = jobrec.read_record(run_id, root=session_jobs_dir())
-        assert record is not None and record.status == jobrec.STATUS_CANCELLED
-        assert "CANCELLED" in jobs.result_text(run_id)
-        assert not list(_report_env.glob("*.jsonl"))
-
-    def test_server_shutdown_cancellation_is_not_mislabeled_as_user_cancel(
-        self, _report_env, monkeypatch
-    ):
-        import asyncio
-
-        async def scenario():
-            started = asyncio.Event()
-            mcp_runner_fake.install(monkeypatch, pid=4242, started=started, gate=asyncio.Event())
-            jobs = _JobManager(_FakeLifetime())
-            run_id = jobs.submit("sim", ["fake-endpoint"], 600, context=_call_ctx())
-            await started.wait()
-            task = jobs._tasks[run_id]
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-            return run_id
-
-        import contextlib
-
-        run_id = asyncio.run(scenario())
-        record = jobrec.read_record(run_id, root=session_jobs_dir())
-        assert record is not None and record.status == jobrec.STATUS_RUNNING
-        assert not list(_report_env.glob("*.jsonl"))
-
-    def test_adopted_cancel_persists_only_after_process_stops(self, _report_env, monkeypatch):
-        import asyncio
-        import os
-
-        rec = jobrec.JobRecord(
-            run_id="sim-adopted-atomic",
-            endpoint="sim",
-            started_at=_utc_stamp(-10),
-            timeout_s=600,
-            pid=os.getpid(),
-        )
-        jobrec.write_record(rec, root=session_jobs_dir())
-        jobs = _JobManager(_FakeLifetime())
-
-        async def stop(_pid, _grace=None):
-            current = jobrec.read_record(rec.run_id, root=session_jobs_dir())
-            assert current is not None and current.status == jobrec.STATUS_RUNNING
-
-        monkeypatch.setattr(mcp_server, "_cancel_adopted_process_group", stop)
-        monkeypatch.setattr(jobs, "_adopt_report_outcome", lambda _rec: False)
-
-        phase = asyncio.run(jobs.cancel(rec.run_id))
-
-        assert phase == "running"
-        final = jobrec.read_record(rec.run_id, root=session_jobs_dir())
-        assert final is not None and final.status == jobrec.STATUS_CANCELLED
-
-    def test_adopted_cancel_preserves_completion_that_wins_race(self, _report_env, monkeypatch):
-        import asyncio
-        import os
-
-        rec = jobrec.JobRecord(
-            run_id="sim-adopted-finished",
-            endpoint="sim",
-            started_at=_utc_stamp(-10),
-            timeout_s=600,
-            pid=os.getpid(),
-        )
-        jobrec.write_record(rec, root=session_jobs_dir())
-        jobs = _JobManager(_FakeLifetime())
-        checks = 0
-
-        def adopt(current):
-            nonlocal checks
-            checks += 1
-            if checks == 1:
-                return False
-            jobs._record_terminal(current, 0, timed_out=False)
-            return True
-
-        async def stop(_pid, _grace=None):
-            return None
-
-        monkeypatch.setattr(jobs, "_adopt_report_outcome", adopt)
-        monkeypatch.setattr(mcp_server, "_cancel_adopted_process_group", stop)
-
-        phase = asyncio.run(jobs.cancel(rec.run_id))
-
-        assert phase == "finished"
-        final = jobrec.read_record(rec.run_id, root=session_jobs_dir())
-        assert final is not None and final.status == jobrec.STATUS_DONE
-
-    def test_cancel_endpoint_visible_wherever_poll_is(self, monkeypatch):
-        # Like poll, cancel must be reachable in Ticket-Mode too: any server
-        # that hands back a queued run_id must let the caller withdraw it.
-        monkeypatch.delenv("BOOLEY_MCP_DEVELOPER_AGENT", raising=False)
-        monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
-        monkeypatch.setenv("BOOLEY_MCP_TOOLS", "sim")  # explicit allowlist
-        endpoint_def = catalog._cancel_mcp_tool_def()
-        assert endpoint_def is not None
-        assert endpoint_def["name"] == "booley_cancel"
-        assert endpoint_def["schema"]["required"] == ["run_id"]
+    assert text.startswith(answer)
+    # POSIX exposes the terminating signal; Windows taskkill uses its own nonzero status.
+    assert returncode == -signal.SIGTERM if sys.platform != "win32" else returncode != 0
+    record = jobrec.read_record("sim-live", root=session_jobs_dir())
+    assert record is not None and (record.status, record.exit_code) == ("cancelled", 130)
 
 
-class TestJobPhase:
-    """Phase narration: a slot-store waiter reads QUEUED, everything else RUNNING."""
-
-    def test_waiter_entry_reads_queued_with_position(self, _report_env):
-        import os
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-p-1",
-                endpoint="sim",
-                started_at=_utc_stamp(-5),
-                timeout_s=600,
-                pid=os.getpid(),
-                status=jobrec.STATUS_RUNNING,
-            ),
-            root=session_jobs_dir(),
-        )
-        root = job_slots.slots_dir()
-        assert root is not None
-        job_slots.SlotStore(root).submit(
-            job_slots.CLASS_MEMORY, pid=os.getpid(), argv=[], memory=_RUN_ALONE
-        )
-        assert _job_phase("simulate-p-1") == (
-            "QUEUED (position 1): waits to run alone (memory estimate unknown or above the Memory Budget)"
-        )
-
-    def test_memory_waiter_phase_reports_need_free_memory_and_holders(self, _report_env):
-        import os
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-p-4",
-                endpoint="sim",
-                started_at=_utc_stamp(-5),
-                timeout_s=600,
-                pid=os.getpid(),
-                status=jobrec.STATUS_RUNNING,
-            ),
-            root=session_jobs_dir(),
-        )
-        root = job_slots.slots_dir()
-        assert root is not None
-        store = job_slots.SlotStore(root)
+@pytest.mark.parametrize(
+    ("slot", "phase"),
+    [
+        pytest.param(None, "RUNNING", id="no-slot"),
+        pytest.param("holder", "RUNNING", id="holder"),
+        pytest.param(
+            "waiter",
+            "QUEUED (position 1): needs 400 MiB; 300 MiB free of the 1,000 MiB Memory Budget; "
+            "largest holders: run-2 (synth, a) 500 MiB, run-1 (synth, a) 200 MiB",
+            id="waiter",
+        ),
+    ],
+)
+def test_poll_of_a_live_job_names_its_phase(app, slot, phase):
+    """A Job waiting for admission reads QUEUED with its position and need; others RUNNING."""
+    _write_job("sim-live", pid=os.getpid())
+    store = job_slots.SlotStore(job_slots.slots_dir())
+    if slot == "holder":
+        token = store.submit(job_slots.CLASS_MEMORY, pid=os.getpid(), argv=[], memory=_RUN_ALONE)
+        assert store.refresh(token).state == job_slots.HOLDING
+    elif slot == "waiter":
         for run_id, mib in (("run-1", 200.0), ("run-2", 500.0)):
             holder = store.submit(
                 job_slots.CLASS_MEMORY,
@@ -1549,97 +842,22 @@ class TestJobPhase:
                 job=job_slots.JobLabel(run_id, "synth", "a"),
             )
             assert store.refresh(holder).state == job_slots.HOLDING
-        store.submit(
-            job_slots.CLASS_MEMORY,
-            pid=os.getpid(),
-            memory=job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=400.0),
-        )
+        claim = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=400.0)
+        store.submit(job_slots.CLASS_MEMORY, pid=os.getpid(), memory=claim)
 
-        assert _job_phase("simulate-p-4") == (
-            "QUEUED (position 1): needs 400 MiB; 300 MiB free of the 1,000 MiB Memory Budget; "
-            "largest holders: run-2 (synth, a) 500 MiB, run-1 (synth, a) 200 MiB"
-        )
+    payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-live", "wait_seconds": 0})
 
-    def test_no_slot_entry_reads_running(self, _report_env):
-        import os
+    assert _text(payload).startswith(f"{phase}: job sim-live is still in progress.")
 
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-p-2",
-                endpoint="sim",
-                started_at=_utc_stamp(-5),
-                timeout_s=600,
-                pid=os.getpid(),
-                status=jobrec.STATUS_RUNNING,
-            ),
-            root=session_jobs_dir(),
-        )
-        assert _job_phase("simulate-p-2") == "RUNNING"
 
-    def test_holder_entry_reads_running(self, _report_env):
-        import os
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-p-3",
-                endpoint="sim",
-                started_at=_utc_stamp(-5),
-                timeout_s=600,
-                pid=os.getpid(),
-                status=jobrec.STATUS_RUNNING,
-            ),
-            root=session_jobs_dir(),
-        )
-        root = job_slots.slots_dir()
-        assert root is not None
-        store = job_slots.SlotStore(root)
-        token = store.submit(job_slots.CLASS_MEMORY, pid=os.getpid(), argv=[], memory=_RUN_ALONE)
-        assert store.refresh(token).state == job_slots.HOLDING
-        assert _job_phase("simulate-p-3") == "RUNNING"
-
-    def test_requeued_waiter_reads_queued_with_its_reason(self, _report_env):
-        import os
-
-        jobrec.write_record(
-            jobrec.JobRecord(
-                run_id="simulate-p-4",
-                endpoint="sim",
-                started_at=_utc_stamp(-5),
-                timeout_s=600,
-                pid=os.getpid(),
-                status=jobrec.STATUS_RUNNING,
-            ),
-            root=session_jobs_dir(),
-        )
-        root = job_slots.slots_dir()
-        assert root is not None
-        store = job_slots.SlotStore(root)
-        holder = store.submit(
-            job_slots.CLASS_MEMORY,
-            pid=os.getppid(),  # another live process: this one is the queued Job
-            memory=job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=200.0),
-            job=job_slots.JobLabel("run-1", "synth", "a"),
-        )
-        assert store.refresh(holder).state == job_slots.HOLDING
-        token = store.submit(
-            job_slots.CLASS_MEMORY,
-            pid=os.getpid(),
-            memory=job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True),
-            queue_reason="requeued after out-of-memory",
-        )
-        # The queue detail and the requeue reason read together.
-        assert _job_phase("simulate-p-4") == (
-            "QUEUED (position 1): waits to run alone (requeued after out-of-memory); "
-            "largest holders: run-1 (synth, a) 200 MiB"
-        )
-        # Contrast: the same waiter without a reason reads without it.
-        store.release(token)
-        store.submit(
-            job_slots.CLASS_MEMORY,
-            pid=os.getpid(),
-            memory=job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True),
-        )
-        assert "requeued" not in _job_phase("simulate-p-4")
+def test_poll_and_cancel_are_offered_under_a_tool_allowlist(monkeypatch):
+    """Any server that hands back a run_id lets the caller poll and cancel that Job."""
+    monkeypatch.delenv("BOOLEY_MCP_DEVELOPER_AGENT", raising=False)
+    monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
+    monkeypatch.setenv("BOOLEY_MCP_TOOLS", "sim")  # explicit allowlist
+    exposure = catalog.Exposure.from_mapping(os.environ)
+    names = {tool["name"] for tool in catalog.visible_definitions(exposure, [])}
+    assert {"booley_poll", "booley_cancel"} <= names
 
 
 def _catalog_definition(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:

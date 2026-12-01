@@ -5,7 +5,10 @@ Standalone Job record. Beside the Job's ``job.log``, in ``<jobs root>/<run_id>/`
 ``progress.json`` (units finished of total and the units running) and, for ``measure`` only,
 just before it exits, ``result.json`` (its exit code and the summary the Developer Agent
 reads). The server renders both, so a poll, and a server that lost the process, still find
-them. A ``review`` Job publishes progress only: its Review Run is stored by the process.
+them. A ``review`` Job writes no result: its Review Run is stored by the process. A Job of
+either kind that reports a new or shown run also leaves ``report.json``, the document
+``--json`` prints, which the Dashboard links; ``review --status`` writes none, and a
+cancelled Job's file is never linked.
 """
 
 from __future__ import annotations
@@ -106,6 +109,10 @@ class McpCommandJob:
         self._write(
             PROGRESS_NAME, {"finished": finished, "total": total, "running": list(running)}
         )
+
+    def publish_report(self, document: dict[str, Any]) -> None:
+        """Keep *document* as the report the Dashboard links."""
+        job_records.publish_job_report(self.run_id, self._dir.parent, document)
 
     def publish_result(self, exit_code: int, summary: str) -> None:
         """Record the outcome before the process exits, for a server that lost it."""
