@@ -267,6 +267,11 @@ def test_credential_helper_is_listed_not_run(sandbox_git, tmp_path):
     add("global", "!f() { echo username=SECRET3; }; f")
     add("global", "!f() { echo 'password=SECRET4 SECRET5'; }; f")
     add("global", "store", "https://user:SEC@RET6@example.com")
+    quoted = ('password="my secret pw"', "username='my secret pw'", r'password="my \"secret\" pw"')
+    mid_word = ('password=my"secret pw"', "'password=my'", 'https://x?password="my@secret pw"')
+    for arg in quoted + mid_word:
+        add("global", f"!f() {{ echo {arg}; }}; f")
+    add("global", '!f() { echo username="my secret pw')
     before = global_file.read_bytes()
     sandbox_git.set_full_override()
 
@@ -278,6 +283,13 @@ def test_credential_helper_is_listed_not_run(sandbox_git, tmp_path):
         f"credential.helper=!sh {script.as_posix()}",
         "credential.helper=!f() { echo username=*** }; f",
         "credential.helper=!f() { echo 'password=*** }; f",
+        "credential.helper=!f() { echo password=*** }; f",
+        "credential.helper=!f() { echo username=*** }; f",
+        "credential.helper=!f() { echo password=*** }; f",
+        "credential.helper=!f() { echo password=*** }; f",
+        "credential.helper=!f() { echo 'password=*** }; f",
+        "credential.helper=!f() { echo https://x?password=*** }; f",
+        "credential.helper=!f() { echo username=***",
         "credential.https://***@example.com.helper=store",
         "credential.https://***@example.com.helper=store",
     ]
@@ -288,7 +300,7 @@ def test_credential_helper_is_listed_not_run(sandbox_git, tmp_path):
     everything = "".join(
         c.passed + str(c.warning) + c.fix for results in checks.values() for c in results
     ) + "".join(map(str, subjects))
-    for secret in ("SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5", "RET6"):
+    for secret in ("SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5", "RET6", "secret"):
         assert secret not in everything
     assert global_file.read_bytes() == before
 
@@ -352,7 +364,7 @@ def test_doctor_helper_waiver_reaches_only_its_subject(sandbox_git, monkeypatch,
     sandbox_git.set_full_override()
     sandbox_git.add_credential_helper("system", "store")
     # Two helpers that redact identically must stay two warnings.
-    for secret in ("alpha", "beta"):
+    for secret in ("alpha", '"beta gamma"'):
         sandbox_git.add_credential_helper("global", f"!f() {{ echo password={secret}; }}; f")
     target = f'subject = "{subject}"\n' if subject else ""
     waiver = f'version = 1\n[[waiver]]\ncheck = "{CREDENTIAL_ID}"\n{target}'

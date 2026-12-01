@@ -31,6 +31,7 @@ from booley.config.agent import (
 )
 from booley.config.gateway import VISITOR_AUTH
 from booley.core import docker_cli, sandbox_layout
+from booley.core.credential_mask import mask_credentials
 from booley.core.project_identity import project_name_id
 from booley.core.sandbox_layout import (
     BOOLEY_DIR_TARGET,
@@ -464,15 +465,27 @@ def sandbox_visible(spec: dict) -> dict:
     }
 
 
-def _flatten_spec(value: object, path: str = "") -> list[str]:
-    """Render *value* as ``"<key.path>: <json>"`` lines; dict keys sorted, list order kept."""
+def _flatten_spec(
+    value: object, path: str = "", *, mask: bool = False, in_list: bool = False
+) -> list[str]:
+    """Render *value* as ``"<key.path>: <json>"`` lines; dict keys sorted, list order kept.
+
+    *mask* masks credentials in string leaves, before JSON escapes their quotes.
+    """
     if isinstance(value, dict) and value:
         lines: list[str] = []
         for key in sorted(value, key=str):
-            lines += _flatten_spec(value[key], f"{path}.{key}" if path else str(key))
+            child = f"{path}.{key}" if path else str(key)
+            lines += _flatten_spec(value[key], child, mask=mask)
         return lines
     if isinstance(value, list) and value:
-        return [line for item in value for line in _flatten_spec(item, f"{path}[]")]
+        return [
+            line
+            for item in value
+            for line in _flatten_spec(item, f"{path}[]", mask=mask, in_list=True)
+        ]
+    if mask and isinstance(value, str):
+        value = mask_credentials(value, argv_word=in_list)
     return [f"{path}: {json.dumps(value, sort_keys=True)}"]
 
 
@@ -481,11 +494,19 @@ def spec_differences(expected: dict, actual: dict) -> list[str]:
 
     Each spec is flattened to one ``<key.path>: <json value>`` line per leaf (list items
     as ``path[]``), so every line names the key it concerns. Dict key order is ignored;
-    list order is kept. Empty when the specs are equal.
+    list order is kept. Empty when the specs are equal. Lines are compared unmasked and
+    shown with credentials masked, so a change inside a secret still counts.
     """
-    diff = difflib.unified_diff(_flatten_spec(actual), _flatten_spec(expected), n=0, lineterm="")
+    old, new = _flatten_spec(actual), _flatten_spec(expected)
+    masked = _flatten_spec(actual, mask=True) + _flatten_spec(expected, mask=True)
+    shown = dict(zip(old + new, masked, strict=True))
+    diff = difflib.unified_diff(old, new, n=0, lineterm="")
     # Drop the two file-header lines and the hunk markers; keep only changed lines.
-    return [line for line in itertools.islice(diff, 2, None) if not line.startswith("@@")]
+    return [
+        line[0] + shown[line[1:]]
+        for line in itertools.islice(diff, 2, None)
+        if not line.startswith("@@")
+    ]
 
 
 def mask_paths_error(value: object) -> str | None:
