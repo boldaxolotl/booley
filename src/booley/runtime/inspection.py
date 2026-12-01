@@ -695,8 +695,7 @@ def _relay_repair(project_root: Path, containers: list[str]) -> str:
     """Name the repair that rebuilds the licensed relay topology for the Sandbox's owner.
 
     ``booley session down`` removes the relay topology, but refuses a running
-    VS Code Sandbox, and VS Code's ``booley session prepare`` provisions only a
-    missing relay. A VS Code owner therefore removes its container first, runs
+    VS Code Sandbox. A VS Code owner therefore removes its container first, runs
     ``session down`` for the relay, and reopens the folder. A headless owner
     follows ``session down`` with ``session up --rebuild``.
     """

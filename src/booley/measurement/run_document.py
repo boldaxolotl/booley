@@ -52,13 +52,16 @@ class MetricResult:
 
 @dataclass(frozen=True)
 class TableRun:
-    """One ``[<target>.<flow>]`` table: one child Flow."""
+    """One ``[<target>.<flow>]`` table's run."""
 
     identity: str  # ``vlnv#name``
     flow: str
     wall_time_s: float | None  # None when the Flow never started
     values: FlowMetricValues | None  # every metric the Flow returned, reported or not
     results: tuple[MetricResult, ...]
+    # The table whose child Flow run this table was evaluated from; None for its own child,
+    # or when no run ended to evaluate it from.
+    evaluated_from: str | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +146,11 @@ def run_document(
                 "wall_time_s": table.wall_time_s,
                 "values": None if table.values is None else asdict(table.values),
                 "results": [asdict(result) for result in results],
+                **(
+                    {}
+                    if table.evaluated_from is None
+                    else {"evaluated_from": table.evaluated_from}
+                ),
             }
             for table, results in tables_in_rules_order(run)
         ],

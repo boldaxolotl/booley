@@ -66,12 +66,15 @@ jobs:
           # Mergify authors the in-place merge commits used to update queued
           # branches and signs speculative candidates with a separate committer.
           # The booley-renovate GitHub App (#2559) authors dependency-update
-          # commits. Trust these exact integration emails while scanning all
-          # candidate content and every other commit identity normally.
+          # commits, and the booley-release GitHub App authors the automated
+          # weekly release commits (#3831). Trust these exact integration emails
+          # while scanning all candidate content and every other commit identity
+          # normally.
           BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS: |
             37929162+mergify[[]bot[]]@users.noreply.github.com
             commit-signer@mergify.com
             353471265+booley-renovate[[]bot[]]@users.noreply.github.com
+            363449203+booley-release[[]bot[]]@users.noreply.github.com
           BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -117,13 +120,14 @@ jobs:
         env:
           # Mergify is the sole actor allowed to update main outside a human PR
           # merge. Trust its exact author and signer emails, and the
-          # booley-renovate App author whose commits reach main through those
-          # merges, while retaining content and identity checks for every
-          # other commit in the immutable history.
+          # booley-renovate and booley-release App authors whose commits reach
+          # main through those merges, while retaining content and identity
+          # checks for every other commit in the immutable history.
           BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS: |
             37929162+mergify[[]bot[]]@users.noreply.github.com
             commit-signer@mergify.com
             353471265+booley-renovate[[]bot[]]@users.noreply.github.com
+            363449203+booley-release[[]bot[]]@users.noreply.github.com
           BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
           # Pull requests merged from another owner's branch (Mergify merge
           # method) are attributed to that owner and reported as advisory.

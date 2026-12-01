@@ -28,7 +28,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.session_runtime import SessionError
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
-from tests.harness.session_docker_fake import completed, serve_standalone_probe
+from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place, point_mounts
 from tests.subprocess_budget import run_bounded_child
 
@@ -307,7 +307,7 @@ _JOB_WARNING = (
 )
 
 
-def _serve_one_standalone_job(monkeypatch):
+def _serve_one_standalone_job(fake, monkeypatch):
     """The Sandbox probe reports one Job that started 1h 02m ago."""
     record = job_records.JobRecord(
         run_id="r1",
@@ -318,7 +318,7 @@ def _serve_one_standalone_job(monkeypatch):
         work_dir="/workspace/wt",
     )
     stdout = json.dumps({"running": [record.to_dict()], "unreadable": []})
-    serve_standalone_probe(monkeypatch, lambda _argv: completed(stdout=stdout))
+    fake.answer("exec", "TERM=dumb", "python3", stdout=stdout)
     monkeypatch.setattr(
         sandbox_stop_warning, "wall_clock", lambda: 1_800_000_000.0
     )  # boundary: clock
@@ -359,11 +359,12 @@ def stub_session(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("rebuild", [False, True])
 def test_session_up_observes_upgrade_before_runtime_start(
-    rebuild, stub_session, monkeypatch, capsys
+    rebuild, stub_session, tmp_path, monkeypatch, capsys
 ):
     monkeypatch.setattr(health, "due_reason", lambda _root: None)
     monkeypatch.setattr(health, "consume_changed_snapshot", lambda *_a, **_kw: None)
-    _serve_one_standalone_job(monkeypatch)
+    fake = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {})
+    _serve_one_standalone_job(fake, monkeypatch)
 
     assert stub_session.up(rebuild) == 0
     assert stub_session.events == ["observe", "up"]
@@ -737,8 +738,6 @@ _MEMINFO = "MemTotal: 16777216 kB\nSwapTotal: 2097152 kB"
 def test_shell_runs_one_sandbox_container(
     host_main, isolated_home, tmp_path, monkeypatch, capsys, config, meminfo, rc, message, memory
 ):
-    from tests.fake_docker_executable import install_fake_docker
-
     (tmp_path / ".booley" / "booley.toml").write_text(config)
     docker = install_fake_docker(
         tmp_path / "docker", monkeypatch, {"--entrypoint=cat /proc/meminfo": meminfo}
@@ -881,12 +880,10 @@ def test_find_project_root_is_the_enclosing_checkout(tmp_path, monkeypatch, star
 
 @pytest.fixture
 def session_main(host_main, tmp_path, monkeypatch):
-    """`booley session <argv>` through main() on the host; returns the Session Docker fake."""
-    from tests.harness.session_docker_fake import serve_sandbox_docker
-
+    """`booley session <argv>` through main() on the host; returns the shared Docker CLI fake."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    docker = serve_sandbox_docker(monkeypatch)
+    docker = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})
     return SimpleNamespace(run=lambda *argv: host_main("session", *argv), docker=docker)
 
 
@@ -894,10 +891,9 @@ def session_main(host_main, tmp_path, monkeypatch):
     ("command", "failure"),
     [
         ("up", SessionError("Sandbox start refused: host is at sandbox.max_sessions=1")),
-        ("prepare", SessionError("Sandbox start refused: host is at sandbox.max_sessions=1")),
         ("up", RuntimeError("image refresh failed")),
     ],
-    ids=["at-cap-up", "at-cap-prepare", "plain-runtime-error"],
+    ids=["at-cap-up", "plain-runtime-error"],
 )
 def test_session_start_failure_is_one_error_line(
     session_main, monkeypatch, capsys, command, failure
@@ -977,7 +973,7 @@ def test_session_refresh_capacity_refusal_precedes_spec_and_sandbox_change(
     assert reconciles == [tmp_path.resolve()]
     assert spec.read_bytes() == before
     changes = {"run", "rm", "stop", "start", "create", "rename"}
-    assert not [call for call in session_main.docker.calls if changes & set(call[1:2])]
+    assert not [call for call in session_main.docker.calls if changes & set(call[0:1])]
 
 
 @pytest.mark.parametrize(
@@ -1009,7 +1005,7 @@ def test_refresh_reports_the_verified_container_outcome(
 
     # The replacement itself runs Docker; test_session_refresh.py covers its outcome messages.
     monkeypatch.setattr(session_refresh, "refresh", refresh)
-    _serve_one_standalone_job(monkeypatch)
+    _serve_one_standalone_job(session_main.docker, monkeypatch)
     assert session_main.run("refresh") == 0
     captured = capsys.readouterr()
     assert captured.out.splitlines()[-1] == expected

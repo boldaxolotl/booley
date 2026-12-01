@@ -33,6 +33,12 @@ import pytest
         ("runtime/.doctor_stamp.json.1234.tmp", "common"),
         (".booley.toml.ab12cd.tmp", "versioned"),
         (".gitignore.ab12cd.tmp", "versioned"),
+        # Paths Booley writes in normal use (#5625).
+        (".runtime/dashboard.log", "source-tied"),
+        (".runtime/t3-serve.log", "source-tied"),
+        (".runtime/staged-runtime-inputs/0a1b.json", "source-tied"),
+        ("reviews/0123abc/run-1.json", "common"),
+        ("reviews.toml", "versioned"),
         # Retired leftovers keep the class an earlier version gave them.
         ("criteria.toml", "versioned"),
         ("tickets/board/t.md", "common"),

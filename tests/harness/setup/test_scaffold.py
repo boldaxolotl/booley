@@ -103,6 +103,25 @@ def _write(root: Path, files: dict[str, str]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _assert_xinit(files, sim) -> None:
+    x_init = ["--x-assign", "unique", "--x-initial", "unique"]
+    assert sim["flow_options"]["verilator_options"] == ["--timing", "--exe", *x_init]
+    xinit = {"default": "plain", "plain": [], "xinit": ["+verilator+rand+reset+2"]}
+    tests_cfg = tomllib.loads(files[".booley/tests.toml"])
+    assert tests_cfg["sim_my_ip"]["variants"] == {"reset": xinit, "count": xinit}
+
+
+@pytest.mark.parametrize(
+    ("sim_eda_tool", "tb_style"), [("icarus", "sv"), ("icarus", "cocotb"), ("verilator", "cocotb")]
+)
+def test_only_verilator_hdl_scaffolds_get_xinit(sim_eda_tool, tb_style) -> None:
+    files = scaffold_files(_choices(sim_eda_tool=sim_eda_tool, tb_style=tb_style))
+
+    assert "variants" not in tomllib.loads(files[".booley/tests.toml"])["sim_my_ip"]
+    for marker in ("--x-assign", "--x-initial", "rand+reset"):
+        assert not [name for name, text in files.items() if marker in text], marker
+
+
 def test_default_combo_files_and_shapes() -> None:
     files = scaffold_files(_choices())
 
@@ -125,7 +144,7 @@ def test_default_combo_files_and_shapes() -> None:
     assert sim["flow"] == "sim"
     assert sim["flow_options"]["tool"] == "verilator"
     # The owned C++ main drives the event scheduler and trace lifecycle.
-    assert sim["flow_options"]["verilator_options"] == ["--timing", "--exe"]
+    _assert_xinit(files, sim)
     assert sim["toplevel"] == "tb_my_ip"
     assert core["filesets"]["tb"]["tags"] == ["tb"]
 

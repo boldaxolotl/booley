@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
 from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
@@ -81,6 +82,27 @@ def _left_behind(source: Path, unclassified: list[str]) -> list[str]:
     ]
 
 
+def _snapshot_rows(source: Path) -> Mapping[str, BooleyDirClass]:
+    """Return the classification rows a Snapshot of *source* reads."""
+    directory = _waiver_directory(source)
+    return BOOLEY_DIR_PATHS if directory is None else with_versioned_directory(directory)
+
+
+def unclassified_paths(source: Path) -> list[str]:
+    """Return the paths of the Booley Directory *source* that no Snapshot row covers.
+
+    Unlike the Snapshot's own notice, paths Git tracks or ignores are returned too.
+
+    Raises:
+        OSError: *source* or a directory below it cannot be listed.
+    """
+    return [
+        path
+        for path, booley_class in iter_booley_dir(source, rows=_snapshot_rows(source))
+        if booley_class is None
+    ]
+
+
 def snapshot_entries(source: Path) -> tuple[list[str], list[str]]:
     """Return ``(copied, named)`` paths of the Booley Directory *source*.
 
@@ -89,11 +111,9 @@ def snapshot_entries(source: Path) -> tuple[list[str], list[str]]:
     Raises:
         OSError: *source* or a directory below it cannot be listed.
     """
-    directory = _waiver_directory(source)
-    rows = BOOLEY_DIR_PATHS if directory is None else with_versioned_directory(directory)
     copied: list[str] = []
     unclassified: list[str] = []
-    for path, booley_class in iter_booley_dir(source, rows=rows):
+    for path, booley_class in iter_booley_dir(source, rows=_snapshot_rows(source)):
         if booley_class is BooleyDirClass.VERSIONED:
             copied.append(path)
         elif booley_class is None:

@@ -381,6 +381,7 @@ class TestShippedTestsTemplate:
             '# short = ["+iters=1000"]',
             '# soak  = ["+iters=100000"]',
             '# fault = { args = ["+err_rate=5"], env = { FAULT_MODE = "1" } }',
+            '# xinit = ["+verilator+rand+reset+2"]',
         ):
             assert text.count(example) == 1, example
             text = text.replace(example, example.removeprefix("# "))
@@ -397,6 +398,7 @@ class TestShippedTestsTemplate:
             "fault",
             "short",
             "soak",
+            "xinit",
         ]
 
 

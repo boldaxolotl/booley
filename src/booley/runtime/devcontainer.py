@@ -1,7 +1,7 @@
 """Generate the untracked ``.devcontainer/devcontainer.json`` for the Sandbox.
 
-ADR 0018: the Sandbox is entered by opening the repo folder in VS Code and
-accepting "Reopen in Container". The runtime is described by a single,
+The Sandbox is entered with ``booley session up``; the spec's host hook refuses
+VS Code's "Reopen in Container". The runtime is described by a single,
 Booley-generated ``.devcontainer/devcontainer.json`` that lives in the repo but
 is never tracked by git (hidden via ``.git/info/exclude``, not ``.gitignore``).
 
@@ -31,6 +31,7 @@ from booley.config.agent import (
 )
 from booley.config.gateway import VISITOR_AUTH
 from booley.core import docker_cli, sandbox_layout
+from booley.core.credential_mask import mask_credentials
 from booley.core.project_identity import project_name_id
 from booley.core.sandbox_layout import (
     BOOLEY_DIR_TARGET,
@@ -464,15 +465,21 @@ def sandbox_visible(spec: dict) -> dict:
     }
 
 
-def _flatten_spec(value: object, path: str = "") -> list[str]:
-    """Render *value* as ``"<key.path>: <json>"`` lines; dict keys sorted, list order kept."""
+def _flatten_spec(value: object, path: str = "", *, mask: bool = False) -> list[str]:
+    """Render *value* as ``"<key.path>: <json>"`` lines; dict keys sorted, list order kept.
+
+    *mask* masks credentials in string leaves, before JSON escapes their quotes.
+    """
     if isinstance(value, dict) and value:
         lines: list[str] = []
         for key in sorted(value, key=str):
-            lines += _flatten_spec(value[key], f"{path}.{key}" if path else str(key))
+            child = f"{path}.{key}" if path else str(key)
+            lines += _flatten_spec(value[key], child, mask=mask)
         return lines
     if isinstance(value, list) and value:
-        return [line for item in value for line in _flatten_spec(item, f"{path}[]")]
+        return [line for item in value for line in _flatten_spec(item, f"{path}[]", mask=mask)]
+    if mask and isinstance(value, str):
+        value = mask_credentials(value, to_end=True)
     return [f"{path}: {json.dumps(value, sort_keys=True)}"]
 
 
@@ -481,11 +488,19 @@ def spec_differences(expected: dict, actual: dict) -> list[str]:
 
     Each spec is flattened to one ``<key.path>: <json value>`` line per leaf (list items
     as ``path[]``), so every line names the key it concerns. Dict key order is ignored;
-    list order is kept. Empty when the specs are equal.
+    list order is kept. Empty when the specs are equal. Lines are compared unmasked and
+    shown with credentials masked, so a change inside a secret still counts.
     """
-    diff = difflib.unified_diff(_flatten_spec(actual), _flatten_spec(expected), n=0, lineterm="")
+    old, new = _flatten_spec(actual), _flatten_spec(expected)
+    masked = _flatten_spec(actual, mask=True) + _flatten_spec(expected, mask=True)
+    shown = dict(zip(old + new, masked, strict=True))
+    diff = difflib.unified_diff(old, new, n=0, lineterm="")
     # Drop the two file-header lines and the hunk markers; keep only changed lines.
-    return [line for line in itertools.islice(diff, 2, None) if not line.startswith("@@")]
+    return [
+        line[0] + shown[line[1:]]
+        for line in itertools.islice(diff, 2, None)
+        if not line.startswith("@@")
+    ]
 
 
 def mask_paths_error(value: object) -> str | None:
@@ -983,10 +998,9 @@ def build_devcontainer_spec(
             :func:`legacy_subscription_clis`); a CLI listed here and still on
             ``subscription`` keeps that volume.
 
-    The spec uses only Booley's fixed ``initializeCommand``.  It validates the
-    host-issued spec and, when licensed EDA is granted, prepares the fixed relay
-    topology before Dev Containers asks Docker to create the runtime.  No
-    Project-controlled command or argument participates in that host action.
+    The spec uses only Booley's fixed ``initializeCommand``.  That host hook
+    refuses, which stops Dev Containers' Reopen in Container before Docker creates
+    anything.  No Project-controlled command or argument participates in it.
     """
     if app not in SUPPORTED_APPS:
         raise ValueError(f"unknown app {app!r}; expected one of {SUPPORTED_APPS}")
@@ -1030,8 +1044,8 @@ def build_devcontainer_spec(
         # Survive window close (ADR 0028 Decision 11): Jobs may still be
         # running when the last VS Code window disconnects, so VS Code must
         # never stop the container itself — the idle reaper is the sole
-        # lifecycle owner for idle shutdown; admission enforces the host cap
-        # before VS Code starts another Sandbox.
+        # lifecycle owner for idle shutdown. The initializeCommand above refuses, so
+        # Dev Containers starts no new Sandbox from this spec.
         "shutdownAction": "none",
         # The issued image ID is immutable.  Letting Dev Containers synthesize
         # an update-UID derivative would both fail for an ID-only FROM and run

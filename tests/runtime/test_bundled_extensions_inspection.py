@@ -29,6 +29,7 @@ from booley.audit.diagnostic_results import Severity
 from booley.runtime import bundled_extensions, devcontainer, session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
 
+fake_docker = resolution_fixtures.fake_docker
 project_sandbox_resolution = resolution_fixtures.project_sandbox_resolution
 workspace = resolution_fixtures.workspace
 
@@ -446,10 +447,11 @@ def test_project_sandbox_resolution(
     if inventory == "headless":
         fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
         fixture.state["Name"] = "/" + session_runtime.session_container_name(workspace)
-    elif inventory == "absent":
-        fixture.documents.clear()
     elif inventory == "unknown":
         fixture.state["Config"]["Labels"].pop("booley.project-id")
+    fixture.place()
+    if inventory == "absent":
+        fixture.fake.containers = {}
     place(monkeypatch, RuntimeLocation.HOST)
     sandbox.replies["host"] = _Reply(3)
 

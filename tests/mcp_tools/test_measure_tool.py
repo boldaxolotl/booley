@@ -22,9 +22,6 @@ import pytest
 from booley.harness.measure_children import ChildrenOutcome
 from booley.mcp import catalog, endpoint_process
 from booley.mcp import server as mcp_server
-from booley.mcp.agent_thread import AgentThread
-from booley.mcp.application import McpRequestContext
-from booley.mcp.server import _JobManager
 from booley.measurement.metrics_file import TableRules
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
@@ -32,18 +29,24 @@ from tests import mcp_runner_fake
 from tests.harness.test_measure_cli import (  # noqa: F401  (the autouse fixture)
     COMMAND,
     TWO_LINT_TABLES,
+    _BrokenPipe,
     _measure,
     _measuring_environment,
     committed_project,
+    dashboard_results,
+    dashboard_session,
     outcome_of,
 )
-from tests.mcp_tools.test_mcp_dispatch import _FakeLifetime, _run_id_from
+from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 from tests.mcp_tools.test_owned_job_poll import (  # noqa: F401  (the autouse fixture)
     _FAKE_CHILD_PID,
-    _all_text,
+    _app,
+    _booley_poll,
     _caller,
+    _context,
     _env,
-    _poll,
+    _owner,
+    _text,
     _write,
 )
 from tests.time_budget import hang_guard_s
@@ -64,7 +67,9 @@ def measure_tool():
     "name", ["booley_measure", "booley_review"], ids=["booley_measure", "booley_review"]
 )
 def test_the_tool_is_offered_to_the_developer_agent_only(name: str) -> None:
-    visible = getattr(catalog, name.replace("booley_", "") + "_visible")
+    visible = {"booley_measure": catalog.measure_visible, "booley_review": catalog.review_visible}[
+        name
+    ]
     developer = catalog.Exposure.from_mapping({"BOOLEY_MCP_DEVELOPER_AGENT": "1"})
     nested = catalog.Exposure.from_mapping(
         {
@@ -84,18 +89,22 @@ def test_the_tool_is_offered_to_the_developer_agent_only(name: str) -> None:
     assert name not in [tool["name"] for tool in catalog.visible_definitions(nested, [])]
 
 
-def test_measure_returns_its_run_id_at_once(
+def test_measure_returns_its_run_id_at_once_and_never_attaches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Each call starts its own Job, under the calling agent (#5310): HEAD moves while a
+    measurement runs, so the same argv can name another commit."""
     from booley.measurement.mcp_job import COMMAND_JOB_TIMEOUT_S
 
     tool = measure_tool()
-    monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-    monkeypatch.setattr(mcp_server, "_validate_work_dir", lambda _value: None)
-    monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", hang_guard_s)  # must not apply
-    started, release = asyncio.Event(), asyncio.Event()
-    calls = mcp_runner_fake.install(monkeypatch, (0, "", "", False), started=started, gate=release)
-    arguments = {
+    app = _app(monkeypatch, tmp_path)
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))  # must not apply
+    release = asyncio.Event()
+    # A live PID on the record, so an identical running Job could be attached to.
+    calls = mcp_runner_fake.install(
+        monkeypatch, (0, "", "", False), pid=_FAKE_CHILD_PID, gate=release
+    )
+    full = {
         "revision": "--validate",  # a revision is never read as an option
         "base": "main",
         "target": "sim_core",
@@ -104,108 +113,41 @@ def test_measure_returns_its_run_id_at_once(
         "validate": True,
         "work_dir": str(tmp_path),
     }
+    unsupplied = {"all": False, "base": "", "work_dir": str(tmp_path)}
 
-    async def scenario() -> tuple[Any, bool]:
-        jobs = _JobManager(_FakeLifetime())
-        result = await asyncio.wait_for(
-            mcp_server._dispatch_special_mcp_tool(
-                tool.MEASURE_TOOL_NAME, arguments, jobs, [], None, _caller()
-            ),
-            timeout=hang_guard_s(),
-        )
-        await asyncio.wait_for(started.wait(), timeout=hang_guard_s())
-        returned_before_the_process_ended = not release.is_set()
+    async def scenario() -> list[str]:
+        texts = []
+        for arguments in (full, full, unsupplied):
+            call = app.call_tool(tool.MEASURE_TOOL_NAME, arguments, request_context=_context())
+            texts.append(_text(await asyncio.wait_for(call, timeout=hang_guard_s())))
         release.set()
-        await asyncio.gather(*jobs._tasks.values())
-        return result, returned_before_the_process_ended
+        for text in texts:
+            await _booley_poll(app, _context(), run_id=_run_id_from(text))
+        return texts
 
-    result, at_once = asyncio.run(scenario())
+    first, again, unsupplied_text = asyncio.run(scenario())
 
-    assert result is not None, "booley_measure is not a routed tool"
-    text = _all_text(result)
-    assert at_once and "RUNNING" in text
-    run_id = _run_id_from(text)
-    (call,) = calls
-    assert call.cmd == [
+    assert "RUNNING" in first and "attached" not in again.lower()
+    assert len({_run_id_from(text) for text in (first, again, unsupplied_text)}) == 3
+    measure = [
         sys.executable,
         "-m",
         "booley.harness.booley",
         "--project",
         str(tmp_path),
         "measure",
-        "--base=main",
-        "--target=sim_core",
-        "--all",
-        "--again",
-        "--validate",
-        "--",
-        "--validate",
     ]
-    assert call.kwargs["timeout"] == COMMAND_JOB_TIMEOUT_S
-    assert call.kwargs["stop_grace"] == endpoint_process.MEASURE_STOP_GRACE_SECONDS
-    record = jobrec.read_record(run_id, session_jobs_dir())
+    every_option = [*measure, "--base=main", "--target=sim_core", "--all", "--again", "--validate"]
+    assert [call.cmd for call in calls] == [
+        [*every_option, "--", "--validate"],
+        [*every_option, "--", "--validate"],
+        measure,
+    ]
+    assert calls[0].kwargs["timeout"] == COMMAND_JOB_TIMEOUT_S
+    assert calls[0].kwargs["stop_grace"] == endpoint_process.MEASURE_STOP_GRACE_SECONDS
+    record = jobrec.read_record(_run_id_from(first), session_jobs_dir())
     assert record is not None and record.endpoint == "measure"
-    assert record.owner == _caller().owner
-
-
-def test_a_second_measure_never_attaches_to_a_live_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """HEAD moves while a measurement runs, so the same argv can name another commit."""
-    tool = measure_tool()
-    monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-    monkeypatch.setattr(mcp_server, "_validate_work_dir", lambda _value: None)
-    release = asyncio.Event()
-    calls = mcp_runner_fake.install(monkeypatch, (0, "", "", False), gate=release)
-
-    async def scenario() -> list[str]:
-        jobs = _JobManager(_FakeLifetime())
-        texts = [
-            _all_text(
-                await mcp_server._dispatch_special_mcp_tool(
-                    tool.MEASURE_TOOL_NAME, {"work_dir": str(tmp_path)}, jobs, [], None, _caller()
-                )
-            )
-            for _ in range(2)
-        ]
-        await asyncio.sleep(0.05)
-        release.set()
-        await asyncio.gather(*jobs._tasks.values())
-        return texts
-
-    first, second = asyncio.run(scenario())
-
-    assert _run_id_from(first) != _run_id_from(second)
-    assert "attached" not in second.lower() and len(calls) == 2
-
-
-def test_the_measure_job_records_the_calling_agent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#5310: the Dashboard files the Job under the agent that called, not as Standalone."""
-    monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-    monkeypatch.setattr(mcp_server, "_validate_work_dir", lambda _value: None)
-    mcp_runner_fake.install(monkeypatch, (0, "", "", False))
-    name = measure_tool().MEASURE_TOOL_NAME
-    agent = AgentThread("codex", "t1")
-
-    async def scenario() -> str:
-        jobs = _JobManager(_FakeLifetime())
-        result = await mcp_server._dispatch_application_tool(
-            name,
-            {"work_dir": str(tmp_path)},
-            {"name": name},
-            jobs=jobs,
-            status_mcp_tool_names=[],
-            mcp_tool_call_counts={},
-            request_context=McpRequestContext(agent=agent),
-            server_identity="server",
-        )
-        await asyncio.gather(*jobs._tasks.values())
-        return _run_id_from(_all_text(result))
-
-    record = jobrec.read_record(asyncio.run(scenario()), session_jobs_dir())
-    assert record is not None and (record.client, record.thread) == ("codex", "t1")
+    assert (record.owner, record.client, record.thread) == (_owner(_context()), "codex", "t1")
 
 
 def test_the_measurement_flow_jobs_carry_the_agent_of_its_job(
@@ -232,24 +174,12 @@ def test_the_measurement_flow_jobs_carry_the_agent_of_its_job(
     assert [(request.client, request.thread) for request in requests] == [("codex", "t1")] * 2
 
 
-def test_an_unsupplied_option_adds_nothing_to_the_command() -> None:
-    argv = measure_tool().measure_argv({"all": False, "again": None, "base": ""})
-
-    assert argv == [sys.executable, "-m", "booley.harness.booley", "measure"]
-
-
 def mcp_job_environment(
     monkeypatch: pytest.MonkeyPatch, run_id: str = RUN_ID, endpoint: str = "measure", **record: Any
 ) -> None:
     """The process of the *endpoint* Job the server recorded: its record, run id and origin."""
-    _write(
-        run_id,
-        owner=_caller().owner,
-        status=jobrec.STATUS_RUNNING,
-        endpoint=endpoint,
-        exit_code=None,
-        **record,
-    )
+    record.setdefault("owner", _caller().owner)
+    _write(run_id, status=jobrec.STATUS_RUNNING, endpoint=endpoint, exit_code=None, **record)
     monkeypatch.setenv("BOOLEY_RUN_ID", run_id)
     monkeypatch.setenv("_BOOLEY_CLI_INVOCATION_ORIGIN", "transport")
 
@@ -282,13 +212,13 @@ def test_a_poll_shows_flows_finished_of_total_and_the_running_flow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = committed_project(tmp_path, TWO_LINT_TABLES)
-    mcp_job_environment(monkeypatch)
+    app = _app(monkeypatch, tmp_path)  # a server that reads the Job's files, as after a restart
+    mcp_job_environment(monkeypatch, owner=_owner(_context()))
     seen: list[str] = []
 
     def poll_twice() -> None:
-        jobs = _JobManager(_FakeLifetime())
         for arguments in ({"run_id": RUN_ID}, {}):
-            seen.append(_all_text(asyncio.run(_poll(jobs, _caller(), wait=0, **arguments))))
+            seen.append(_text(asyncio.run(_booley_poll(app, _context(), wait=0, **arguments))))
 
     script_progress(monkeypatch, poll_twice, [0, 0])
 
@@ -304,31 +234,41 @@ def test_a_poll_shows_flows_finished_of_total_and_the_running_flow(
     assert not (project / ".booley" / "job_logs" / "standalone" / ".runtime").exists()
 
 
+def measure_child(
+    monkeypatch: pytest.MonkeyPatch, project: Path, capsys: pytest.CaptureFixture[str]
+) -> Callable[..., Any]:
+    """The endpoint child: the real ``booley measure``, run in this process as the server's Job."""
+
+    async def run(cmd: list[str], *, env: dict[str, str], **_kwargs: object):
+        for name in ("BOOLEY_RUN_ID", "_BOOLEY_CLI_INVOCATION_ORIGIN"):
+            monkeypatch.setenv(name, env[name])
+        code = _measure(monkeypatch, project, *cmd[cmd.index("measure") + 1 :])
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err, False
+
+    return run
+
+
 def test_the_final_result_carries_verdict_failing_rows_paths_and_exit_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from booley.measurement.measuring_rules import UNMET_RULE
 
     project = committed_project(tmp_path, TWO_LINT_TABLES)
-    mcp_job_environment(monkeypatch)
+    app = _app(monkeypatch, tmp_path)
+    # After the app: the server runs in the Project, and its Job records land
+    # where the Project's Dashboard scans them.
+    monkeypatch.chdir(project)
+    dashboard_session(monkeypatch, project)
     script_progress(monkeypatch, lambda: None, [3, 0])
+    mcp_runner_fake.install(monkeypatch, measure_child(monkeypatch, project, capsys))
 
-    code = _measure(monkeypatch, project)
+    async def scenario() -> tuple[str, str]:
+        call = app.call_tool(measure_tool().MEASURE_TOOL_NAME, {}, request_context=_context())
+        run_id = _run_id_from(_text(await call))
+        return run_id, _text(await _booley_poll(app, _context(), run_id=run_id))
 
-    captured = capsys.readouterr()
-    assert code == 1
-    record = jobrec.read_record(RUN_ID, session_jobs_dir())
-    assert record is not None
-    record.status, record.exit_code, record.ended_at = (
-        jobrec.STATUS_FAILED,
-        code,
-        "2026-01-01T00:00:00Z",
-    )
-    jobrec.write_record(record, session_jobs_dir())
-    jobs = _JobManager(_FakeLifetime())
-    jobs._results[RUN_ID] = (code, captured.out, captured.err, False)  # as the server holds it
-
-    text = _all_text(asyncio.run(_poll(jobs, _caller(), wait=0, run_id=RUN_ID)))
+    run_id, text = asyncio.run(scenario())
 
     lines = text.splitlines()
     assert lines[0] == "EXIT_CODE: 1"
@@ -343,6 +283,15 @@ def test_the_final_result_carries_verdict_failing_rows_paths_and_exit_code(
     assert Path(json_path.removeprefix("JSON: ")).is_file()
     assert text.rstrip().endswith(UNMET_RULE)
     assert text.count("1 unmet of 2 enforced") == 1  # the summary, not the whole report again
+    [(result, served)] = dashboard_results(project, "measure")
+    assert (result, served and served["run_id"]) == ("FAILED", run_id)
+    assert "view" in served
+    # A cancel that lands after the report was written, as the server records it.
+    record = jobrec.read_record(run_id, session_jobs_dir())
+    assert record is not None
+    record.status, record.exit_code = jobrec.STATUS_CANCELLED, 130
+    jobrec.write_record(record, session_jobs_dir())
+    assert dashboard_results(project, "measure") == [("CANCELLED", None)]
 
 
 def test_the_result_is_published_before_the_report_is_printed_to_a_gone_server(
@@ -353,11 +302,7 @@ def test_the_result_is_published_before_the_report_is_printed_to_a_gone_server(
     project = committed_project(tmp_path, TWO_LINT_TABLES)
     mcp_job_environment(monkeypatch)
     script_progress(monkeypatch, lambda: None, [3, 0])
-
-    def gone(*_args: object, **_kwargs: object) -> None:
-        raise BrokenPipeError  # the server's pipe reader is gone
-
-    monkeypatch.setattr(f"{COMMAND}._print_report", gone)
+    monkeypatch.setattr(sys, "stdout", _BrokenPipe())  # the server, its reader, is gone
 
     assert _measure(monkeypatch, project) == 2  # the process fails, the published result stays
 
@@ -366,33 +311,39 @@ def test_the_result_is_published_before_the_report_is_printed_to_a_gone_server(
     assert result["summary"].splitlines()[0] == "1 unmet of 2 enforced"
 
 
+@pytest.mark.parametrize(
+    ("exit_code", "status"), [(1, jobrec.STATUS_FAILED), (0, jobrec.STATUS_DONE)]
+)
 def test_a_server_that_lost_the_measurement_recovers_its_exit_code_and_summary(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int, status: str
 ) -> None:
     from booley.measurement.mcp_job import McpCommandJob
 
+    app = _app(monkeypatch, tmp_path)
+    run_id = f"measure-lost-{exit_code}"
+    _write(
+        run_id,
+        owner=_owner(_context()),
+        status=jobrec.STATUS_RUNNING,
+        endpoint="measure",
+        exit_code=None,
+    )
     jobs_root = session_jobs_dir()
-    for exit_code, status in ((1, jobrec.STATUS_FAILED), (0, jobrec.STATUS_DONE)):
-        run_id = f"measure-lost-{exit_code}"
-        _write(
-            run_id,
-            owner=_caller().owner,
-            status=jobrec.STATUS_RUNNING,
-            endpoint="measure",
-            exit_code=None,
-        )
-        McpCommandJob(run_id, jobs_root / run_id, "measure").publish_result(
-            exit_code, f"SUMMARY {exit_code}"
-        )
-        monkeypatch.setattr(mcp_server, "is_pid_alive", lambda _pid: False)
+    McpCommandJob(run_id, jobs_root / run_id, "measure").publish_result(
+        exit_code, f"SUMMARY {exit_code}"
+    )
+    monkeypatch.setattr(
+        mcp_server, "is_pid_alive", lambda _pid: False
+    )  # boundary: process liveness
+    # Private: a restarted server reconciles its Jobs in `main()` only, which then serves
+    # until the client leaves.
+    mcp_server._reconcile_orphaned_jobs()
 
-        restarted = _JobManager(_FakeLifetime())
-        restarted.reconcile_orphaned()
-        text = _all_text(asyncio.run(_poll(restarted, _caller(), wait=0, run_id=run_id)))
+    text = _text(asyncio.run(_booley_poll(app, _context(), wait=0, run_id=run_id)))
 
-        record = jobrec.read_record(run_id, jobs_root)
-        assert record is not None and (record.status, record.exit_code) == (status, exit_code)
-        assert text.splitlines()[:2] == [f"EXIT_CODE: {exit_code}", f"SUMMARY {exit_code}"]
+    record = jobrec.read_record(run_id, jobs_root)
+    assert record is not None and (record.status, record.exit_code) == (status, exit_code)
+    assert text.splitlines()[:2] == [f"EXIT_CODE: {exit_code}", f"SUMMARY {exit_code}"]
 
 
 def test_a_refusal_or_a_validation_renders_as_any_tool_result(

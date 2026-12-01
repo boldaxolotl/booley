@@ -8,22 +8,29 @@ The real child processes are covered in ``test_measure_children_flows.py``.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from booley.flows.metric_declarations import FlowMetricValues
-from booley.harness.checkout_flow import CheckoutFlowError, CheckoutFlowResult, CheckoutFlowStatus
+from booley.harness.checkout_flow import (
+    CheckoutFlowError,
+    CheckoutFlowRequest,
+    CheckoutFlowResult,
+    CheckoutFlowStatus,
+)
 from booley.measurement.metrics_file import Bound, TableRules
 from booley.measurement.run_document import RunStatus, Verdict
+from booley.measurement.verdicts import measure_exit_code
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
 from tests.test_job_slots import FakeWorld, make_store, spawn
 
 if TYPE_CHECKING:
-    from booley.harness.measure_children import ChildrenOutcome
+    from booley.harness.measure_children import ChildPlan, ChildrenOutcome, TableMeasurement
 
 # The scheduler module is imported inside the helper or test that uses it, so its absence fails
 # that test, not collection.
@@ -66,6 +73,57 @@ def result(
         excerpt=None if warnings is not None else excerpt,
         elapsed_s=elapsed_s,
     )
+
+
+def sim_table(target: str = "a") -> TableRules:
+    bounds = (
+        Bound("tests_failed_max", "tests_failed", "max", 0, None, None, None),
+        Bound("smoke.cycle_count_max", "cycle_count", "max", 50, "smoke", "smoke@1", None),
+    )
+    return TableRules(target, f"core#{target}", "sim", bounds, ())
+
+
+def coverage_table(target: str = "a") -> TableRules:
+    bound = Bound("line_coverage_min", "line_coverage", "min", 40, None, None, None)
+    return TableRules(target, f"core#{target}", "coverage", (bound,), ())
+
+
+LINE_VALUES = FlowMetricValues(plain={"line_coverage": 50.0}, per_clock={})
+SIM_VALUES = FlowMetricValues(
+    plain={"tests_failed": 0, "tests_total": 2},
+    per_clock={},
+    per_test={"cycle_count": {"smoke@1": 40}},
+)
+
+
+def shared_result(
+    coverage: FlowMetricValues | str | None,
+    sim: FlowMetricValues | str | None,
+    *,
+    excerpt: str | None = None,
+) -> CheckoutFlowResult:
+    """A settled coverage run: each view's values, why it has none (a str), or no record."""
+
+    def view(entry: FlowMetricValues | str | None):
+        values = {"t": entry} if isinstance(entry, FlowMetricValues) else {}
+        return values, {"t": entry} if isinstance(entry, str) else {}
+
+    metrics, unavailable = view(coverage)
+    sim_metrics, sim_unavailable = view(sim)
+    if isinstance(coverage, str):
+        excerpt = f"t: {coverage}"
+    return replace(
+        result(None),
+        metrics=metrics,
+        unavailable=unavailable,
+        sim_metrics=sim_metrics,
+        sim_unavailable=sim_unavailable,
+        excerpt=excerpt,
+    )
+
+
+def by_table(outcome: ChildrenOutcome) -> dict[tuple[str, str], TableMeasurement]:
+    return {(t.run.identity.split("#")[1], t.run.flow): t for t in outcome.tables}
 
 
 MET, UNMET, ERRORED = result(0), result(BOUND + 4), result(None)
@@ -152,13 +210,21 @@ class Fleet:
             job_slots.CLASS_MEMORY, pid=pid, role=job_slots.ROLE_INTERACTIVE, memory=claim
         )
 
-    def scheduler(self, names: str | list[str], claim: Claim | None = None, **options: object):
-        """A scheduler of one bounded lint table per name; ``all_tables`` defaults on."""
-        from booley.harness.measure_children import ChildScheduler
+    def scheduler(
+        self, names: Sequence[str | ChildPlan], claim: Claim | None = None, **options: object
+    ):
+        """A scheduler of one child per entry, a name standing for one bounded lint table.
 
-        for name in names:
-            self.children[name] = FakeChild(self, name, claim)
-        planned = [(table(name), child) for name, child in self.children.items()]
+        ``all_tables`` defaults on.
+        """
+        from booley.harness.measure_children import ChildPlan, ChildScheduler
+
+        planned: list[tuple[ChildPlan, FakeChild]] = []
+        for entry in names:
+            plan = ChildPlan(table(entry)) if isinstance(entry, str) else entry
+            child = FakeChild(self, plan.rules.target, claim)
+            self.children[plan.rules.target] = child
+            planned.append((plan, child))
         return ChildScheduler(planned, self.store, **{"all_tables": True, **options})  # type: ignore[arg-type]
 
     def child(self, target: str) -> FakeChild:
@@ -445,38 +511,86 @@ def test_a_running_flow_waiting_for_a_work_item_claim_is_not_withdrawn(
     assert STOPPED_REASON not in {r.detail for r in outcome.tables[1].run.results}
 
 
-def test_measure_tables_starts_children_cheapest_tier_first_and_reports_in_table_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+class Instant:
+    """A child that has already ended with a result."""
+
+    pid = 4_194_305  # above every Linux PID: no live process has it
+
+    def start(self) -> Instant:
+        return self
+
+    def discard(self) -> None:
+        pass
+
+    def poll(self) -> bool:
+        return True
+
+    def settle(self) -> CheckoutFlowResult:
+        return MET
+
+
+SIM_A, COVERAGE_A = table("a", "sim", bounded=False), table("a", "coverage", bounded=False)
+TIERS = [
+    table(f"t{number}", flow, bounded=False)
+    for number, flow in enumerate(("synth", "sim", "lint") * 2)
+]
+
+
+@pytest.mark.parametrize(
+    ("tables", "children", "marks"),
+    [
+        pytest.param(
+            TIERS,
+            [
+                ("t2", "lint", False, {}),
+                ("t5", "lint", False, {}),
+                ("t1", "sim", False, {}),
+                ("t4", "sim", False, {}),
+                ("t0", "synth", False, {}),
+                ("t3", "synth", False, {}),
+            ],
+            [None] * 6,
+            id="tiers",
+        ),
+        pytest.param(
+            [SIM_A, COVERAGE_A, table("b", "lint", bounded=False)],
+            [("b", "lint", False, {}), ("a", "sim", True, {})],
+            ["coverage", None, None],
+            id="shared",
+        ),
+        pytest.param([SIM_A], [("a", "sim", False, {})], [None], id="sim-only"),
+        pytest.param([COVERAGE_A], [("a", "sim", True, {})], [None], id="coverage-only"),
+        pytest.param(
+            [replace(SIM_A, settings={"seed": 1}), COVERAGE_A],
+            [("a", "sim", False, {"seed": 1}), ("a", "sim", True, {})],
+            [None, None],
+            id="settings-differ",
+        ),
+        pytest.param(
+            [SIM_A, table("b", "coverage", bounded=False)],
+            [("a", "sim", False, {}), ("b", "sim", True, {})],
+            [None, None],
+            id="other-target",
+        ),
+    ],
+)
+def test_measure_tables_plans_one_child_per_table_except_a_targets_sim_and_coverage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tables: list[TableRules],
+    children: list[tuple[str, str, bool, dict[str, int]]],
+    marks: list[str | None],
 ):
     from booley.harness import measure_children
 
-    started: list[tuple[str, str]] = []
+    requests: list[tuple[str, str, bool, dict[str, int]]] = []
 
-    class Instant:
-        """A child that has already ended with a result."""
-
-        pid = 4242
-
-        def __init__(self, target: str, flow: str) -> None:
-            self.child = (target, flow)
-
-        def start(self) -> Instant:
-            started.append(self.child)
-            return self
-
-        def poll(self) -> bool:
-            return True
-
-        def settle(self) -> CheckoutFlowResult:
-            return MET
-
-    def prepare(request: object) -> Instant:
-        return Instant(request.target, request.flow)  # type: ignore[attr-defined]
+    def prepare(request: CheckoutFlowRequest) -> Instant:
+        requests.append((request.target, request.flow, request.coverage, dict(request.settings)))
+        return Instant()
 
     # The real stub Flow declares one cost tier: only stand-in children span the three tiers.
     monkeypatch.setattr(measure_children, "prepare_checkout_flow", prepare)
-    flows = ("synth", "sim", "lint") * 2
-    tables = [table(f"t{number}", flow, bounded=False) for number, flow in enumerate(flows)]
 
     outcome = measure_children.measure_tables(
         tables,
@@ -488,10 +602,109 @@ def test_measure_tables_starts_children_cheapest_tier_first_and_reports_in_table
         cancelled=lambda: False,
     )
 
-    # Cheapest tier first, table order within a tier, and each child runs its table's Flow.
-    cheapest_first = [("t2", "lint"), ("t5", "lint"), ("t1", "sim"), ("t4", "sim")]
-    assert started == [*cheapest_first, ("t0", "synth"), ("t3", "synth")]
-    assert [t.run.identity for t in outcome.tables] == [t.identity for t in tables]
+    assert requests == children
+    assert [(t.run.identity, t.run.flow) for t in outcome.tables] == [
+        (t.identity, t.flow) for t in tables
+    ]
+    assert [t.run.evaluated_from for t in outcome.tables] == marks
+
+
+@pytest.mark.parametrize("collector_error", [False, True], ids=["complete", "collector-error"])
+def test_the_sim_table_is_evaluated_from_the_shared_coverage_runs_verdicts(
+    root_dir: Path, world: FakeWorld, collector_error: bool
+):
+    from booley.harness.measure_children import ChildPlan
+
+    reason = "the coverage collection did not complete: no native coverage database"
+    fleet = Fleet(root_dir, world, slots=1)
+    scheduler = fleet.scheduler([ChildPlan(coverage_table(), sim_table())], all_tables=False)
+    scheduler.step(cancel=False)
+    coverage_view = reason if collector_error else LINE_VALUES
+    fleet.child("a").finish(shared_result(coverage_view, SIM_VALUES))
+    assert not scheduler.step(cancel=False)
+    runs = by_table(scheduler.outcome())
+    sim, coverage = runs["a", "sim"], runs["a", "coverage"]
+
+    assert [(r.value, r.verdict) for r in sim.run.results] == [(0, Verdict.MET), (40, Verdict.MET)]
+    assert sim.run.values == SIM_VALUES
+    assert (sim.run.evaluated_from, coverage.run.evaluated_from) == ("coverage", None)
+    assert (sim.run.wall_time_s, sim.reports) == (1.5, (Path("report.json"),))
+    assert (coverage.run.wall_time_s, coverage.reports) == (1.5, (Path("report.json"),))
+    expected = (Verdict.ERROR, f"t: {reason}") if collector_error else (Verdict.MET, None)
+    assert [(r.verdict, r.detail) for r in coverage.run.results] == [expected]
+    verdicts = [r.verdict for t in (sim, coverage) for r in t.run.results]
+    assert measure_exit_code(verdicts) == (2 if collector_error else 0)
+
+
+NO_VERDICT = "Test Runs ended in infrastructure error, with no verdict: smoke@1 (no license)"
+REFUSAL = "Coverage Preflight: Coverage requires an exact non-empty registered test suite"
+
+
+@pytest.mark.parametrize("how", ["no-verdict", "no-record", "launch-failure", "cancelled"])
+def test_a_shared_run_that_measured_nothing_fails_both_tables_alike(
+    root_dir: Path, world: FakeWorld, how: str
+):
+    from booley.harness.measure_children import CANCELLED_REASON, ChildPlan
+
+    fleet = Fleet(root_dir, world, slots=2)
+    scheduler = fleet.scheduler(["first", ChildPlan(coverage_table(), sim_table())])
+    if how == "launch-failure":
+        fleet.refuse_start("a")
+    scheduler.step(cancel=False)
+    fleet.child("first").finish()
+    if how == "no-verdict":
+        fleet.child("a").finish(shared_result(NO_VERDICT, NO_VERDICT))
+    elif how == "no-record":
+        fleet.child("a").finish(shared_result(None, None, excerpt=REFUSAL))
+    assert not scheduler.step(cancel=how == "cancelled")
+    runs = by_table(scheduler.outcome())
+    sim, coverage = runs["a", "sim"], runs["a", "coverage"]
+
+    expected = {
+        "no-verdict": (Verdict.ERROR, f"t: {NO_VERDICT}"),
+        "no-record": (Verdict.ERROR, REFUSAL),
+        "launch-failure": (Verdict.ERROR, "Flow 'lint' could not be started: disk full"),
+        "cancelled": (Verdict.NOT_EVALUATED, CANCELLED_REASON),
+    }[how]
+    for measured in (sim, coverage):
+        assert {(r.verdict, r.detail) for r in measured.run.results} == {expected}
+    ended = how in ("no-verdict", "no-record")
+    assert (sim.finished, coverage.finished) == (ended, ended)
+    assert sim.run.evaluated_from == ("coverage" if ended else None)
+    assert coverage.run.evaluated_from is None
+    assert (sim.run.wall_time_s, sim.reports) == (coverage.run.wall_time_s, coverage.reports)
+    if how == "launch-failure":
+        assert (sim.run.wall_time_s, sim.reports) == (None, ())
+
+
+def test_an_unmet_sim_bound_from_a_shared_run_withdraws_the_waiting_children(
+    root_dir: Path, world: FakeWorld
+):
+    from booley.harness.measure_children import STOPPED_REASON, ChildPlan
+
+    fleet = Fleet(root_dir, world, slots=1)
+    plans = [ChildPlan(coverage_table(name), sim_table(name)) for name in "ab"]
+    scheduler = fleet.scheduler(plans, fleet.slot_claim, all_tables=False)
+    scheduler.step(cancel=False)
+    running, waiting = fleet.child("a"), fleet.child("b")
+    assert running.token is not None
+    assert fleet.store.refresh(running.token).state == job_slots.HOLDING
+    failing = replace(SIM_VALUES, plain={"tests_failed": 1, "tests_total": 2})
+    running.finish(shared_result(LINE_VALUES, failing))
+    assert scheduler.step(cancel=False)
+    assert fleet.store.state_for_pid(waiting.pid) is None  # its claim is withdrawn
+    waiting.finish(ERRORED)
+    assert not scheduler.step(cancel=False)
+    outcome = scheduler.outcome()
+    runs = by_table(outcome)
+
+    assert outcome.status is RunStatus.STOPPED
+    assert [r.verdict for r in runs["a", "sim"].run.results] == [Verdict.UNMET, Verdict.MET]
+    assert [r.verdict for r in runs["a", "coverage"].run.results] == [Verdict.MET]
+    for flow in ("sim", "coverage"):
+        assert {(r.verdict, r.detail) for r in runs["b", flow].run.results} == {
+            (Verdict.NOT_EVALUATED, STOPPED_REASON)
+        }
 
 
 @pytest.mark.parametrize("all_tables", [False, True])
@@ -554,11 +767,13 @@ def test_prepared_children_drop_their_scratch_when_the_slot_store_cannot_open(
 
     # No real slot directory makes the store fail to open: only a broken store reaches the cleanup.
     monkeypatch.setattr(measure_children.job_slots, "SlotStore", broken)
+    from booley.harness.measure_children import ChildPlan
+
     prepared = FakeChild(Fleet(tmp_path, FakeWorld(), slots=1), "a", None)
 
     with pytest.raises(OSError, match="slot directory"):
         measure_children.run_children(
-            [(table("a", bounded=False), prepared)],
+            [(ChildPlan(table("a", bounded=False)), prepared)],
             [table("a", bounded=False)],
             main_booley_dir=tmp_path,
             all_tables=False,

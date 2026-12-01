@@ -856,6 +856,7 @@ def test_workflow_trusts_mergify_identity_for_pr_updates_and_main_history() -> N
 
 
 RENOVATE_BOT_EMAIL = "353471265+booley-renovate[bot]@users.noreply.github.com"
+RELEASE_BOT_EMAIL = "363449203+booley-release[bot]@users.noreply.github.com"
 
 
 def _workflow_allowed_authors(step_name: str, next_step_name: str) -> str:
@@ -882,29 +883,32 @@ def _workflow_allowed_authors(step_name: str, next_step_name: str) -> str:
     ],
 )
 @pytest.mark.parametrize(
-    ("author_email", "allowed"),
+    ("bot_name", "author_email", "allowed"),
     [
-        (RENOVATE_BOT_EMAIL, True),
+        ("booley-renovate[bot]", RENOVATE_BOT_EMAIL, True),
+        ("booley-release[bot]", RELEASE_BOT_EMAIL, True),
         # An unescaped "[bot]" glob is a character class; this lookalike would pass it.
-        ("353471265+booley-renovateb@users.noreply.github.com", False),
+        ("booley-renovate[bot]", "353471265+booley-renovateb@users.noreply.github.com", False),
+        ("booley-release[bot]", "363449203+booley-releaseb@users.noreply.github.com", False),
         # Same App name with another account ID is a different identity.
-        ("1+booley-renovate[bot]@users.noreply.github.com", False),
+        ("booley-renovate[bot]", "1+booley-renovate[bot]@users.noreply.github.com", False),
+        ("booley-release[bot]", "1+booley-release[bot]@users.noreply.github.com", False),
+        ("booley-release[bot]", "353471265+booley-release[bot]@users.noreply.github.com", False),
     ],
 )
-def test_workflow_trusts_only_the_exact_renovate_app_identity(
-    tmp_path: Path, step_name: str, next_step_name: str, author_email: str, allowed: bool
+def test_workflow_trusts_only_the_exact_bot_app_identities(
+    tmp_path: Path,
+    step_name: str,
+    next_step_name: str,
+    bot_name: str,
+    author_email: str,
+    allowed: bool,
 ) -> None:
     repo, _base = _repository(tmp_path)
     (repo / "deps.txt").write_text("clean dependency bump\n", encoding="utf-8")
     _git(repo, "add", ".")
-    # Renovate commits locally with gitAuthor as both author and committer.
-    _git(
-        repo,
-        "commit",
-        "-m",
-        "bump a dependency",
-        env=_identity_env("booley-renovate[bot]", author_email),
-    )
+    # GitHub App bots commit with one identity as both author and committer.
+    _git(repo, "commit", "-m", "bump a dependency", env=_identity_env(bot_name, author_email))
     head = _git(repo, "rev-parse", "HEAD")
     env = _seal(repo) | {
         "BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS": _workflow_allowed_authors(step_name, next_step_name)
