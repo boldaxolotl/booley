@@ -282,7 +282,8 @@ def test_coverage_variants_each_reuse_their_own_slot(coverage_env: Path) -> None
             )
 
     run = results.pop()
-    assert run.verdict == "pass", run.output
+    # As in a plain run, a traced pass whose fake simulator writes no waveform is inconclusive.
+    assert run.verdict == "inconclusive", run.output
     assert "Pre-Sim Commands: smoke" in run_stages
     assert not [stage for stage in progress.stages if stage.startswith("coverage: ")]
     assert plain_hits == [False, True]
@@ -521,7 +522,7 @@ def test_isolated_coverage_source_edit_rebuilds_and_never_launches_old_image(
     assert invoker.builds == 2
     assert new_root != old_root
     assert "IMAGE=NEW" in artifacts[0].read_text(encoding="utf-8")
-    assert run.verdict == "pass", run.output
+    assert run.verdict == ("inconclusive" if variant.trace else "pass"), run.output
     assert len(invoker.launches) == 1 and "IMAGE=NEW" in invoker.launches[0]
 
 
