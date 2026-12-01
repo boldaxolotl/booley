@@ -1366,6 +1366,26 @@ def test_build_failure_is_replaced_by_the_next_candidate(
     assert (tmp_path / _SCOPE).read_bytes() == pristine  # a Mutant never stays in the live RTL
 
 
+@pytest.mark.parametrize("step", ["validate_mutation_closure", "materialize_build_mutation"])
+def test_mutant_whose_sources_cannot_be_prepared_does_not_build(
+    tmp_path: Path, monkeypatch, step: str
+) -> None:
+    """A failure before the compile drops the candidate like a build failure."""
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("no private copy")
+
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    fake = _patch_fake_simulation(monkeypatch)
+    monkeypatch.setattr(f"booley.flows.mutation.flow.{step}", refuse)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1, min_detected=0)
+
+    result = endpoint.run_with_claims(CampaignClaims())
+
+    assert fake.builds == [None]  # only the baseline compiled
+    assert result.detail["invalid_dropped"]
+
+
 def test_timed_out_mutant_build_ends_the_run_without_a_replacement(
     tmp_path: Path, monkeypatch
 ) -> None:
