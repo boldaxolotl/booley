@@ -48,7 +48,7 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET, POLICY_REVISION, wrapper_path
-from booley.harness import booley, eda_grants, init_cmd, sandbox_spec_sources
+from booley.harness import booley, eda_grants, init_cmd
 
 # private: see `_HeldImages`.
 from booley.harness.session_refresh import _RuntimeImages
@@ -988,6 +988,16 @@ def test_issuance_paths_reject_any_missing_generated_bind_source(
     assert docker_mount_path(host_skill) in message
     assert f"{dc.HOST_SKILLS_SIDECAR}/example-skill" in message
     assert "missing" in message
+
+
+def test_issue_creates_the_empty_mask_source_its_spec_binds(issuable_project: Path) -> None:
+    # Callers no longer create it; docker --mount refuses a missing bind source.
+    empty = config_dir() / "empty-mask"
+    builder = plain_builder(
+        issuable_project, mask_paths=["private"], mask_source=docker_mount_path(empty)
+    )
+    issue_built(issuable_project, builder)
+    assert empty.is_dir() and not any(empty.iterdir())
 
 
 @pytest.mark.parametrize("missing", ["source", "target"])
@@ -2790,12 +2800,7 @@ def test_issuance_file_access_retries_a_sharing_error(
 
 def _init_path_spec(project: Path, app: str) -> dict:
     """The unsealed spec ``booley init`` builds for *app*."""
-    sources = sandbox_spec_sources.current_sandbox_spec_sources(
-        project,
-        None,
-        agent_app=app,
-        nangate_pdk_root=sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED,
-    )
+    sources = runtime_spec.current_sandbox_spec_sources(project, None, agent_app=app)
     return sources.build(
         runtime_spec.SessionSpecInputs(sources.project_data_source, (), (), None, None)
     )

@@ -88,7 +88,7 @@ from booley.fusesoc.core_projection import (
 # existing importers (booley.harness.doctor, tests) and this module's own steps
 # keep resolving them by their original ``init_cmd`` names. F401 is suppressed
 # for this file (see pyproject) because a facade re-exports names it may not use.
-from booley.harness import image_lifecycle, nangate_pdk, sandbox_spec_sources
+from booley.harness import image_lifecycle, nangate_pdk
 from booley.harness.bootstrap import (
     BootstrapResult,
     BootstrapState,
@@ -156,7 +156,13 @@ from booley.harness.setup.skills import _deploy_skills
 from booley.harness.terminal_status import LineStatus, section_header, status_line
 from booley.presentation.colors import bold_amber, green, red, yellow
 from booley.projects.inventory import ProjectInventoryError, remember_project
-from booley.runtime import auth_token, doctor_stamp, project_repositories, runtime_context
+from booley.runtime import (
+    auth_token,
+    doctor_stamp,
+    project_repositories,
+    runtime_context,
+    session_issuance,
+)
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import project_image as pi
@@ -198,6 +204,7 @@ from booley.runtime.session_issuance import RuntimeSpecError
 # ---------------------------------------------------------------------------
 
 MIN_PY = (3, 11)
+NANGATE_PDK_NOT_REQUESTED = object()
 
 # Output helpers (info/ok/skip/warn/err/banner), StepResult and InitContext now
 # live in booley.harness.setup.common and are re-exported at the top of this
@@ -1150,6 +1157,22 @@ def _devcontainer_is_tracked(project_root: Path) -> bool:
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
+def sandbox_spec_sources(
+    project_root: Path,
+    image_id: str | None,
+    *,
+    agent_app: str | None = None,
+    nangate_pdk_root: Path | None,
+) -> session_issuance.SandboxSpecSources:
+    """The current Sandbox spec sources; reports an ignored ``mask_paths`` knob."""
+    sources = session_issuance.current_sandbox_spec_sources(
+        project_root, image_id, agent_app=agent_app, nangate_pdk_root=nangate_pdk_root
+    )
+    if sources.mask_paths_warning:
+        err(sources.mask_paths_warning)
+    return sources
+
+
 def current_interactive_spec(project_root: Path, image_id: str | None) -> dict:
     """The sealed spec ``booley init`` would write now, pinned to *image_id*.
 
@@ -1157,10 +1180,10 @@ def current_interactive_spec(project_root: Path, image_id: str | None) -> dict:
     refresh, so it may probe the image with a short-lived container. Every failure to
     build it is reported as ``RuntimeSpecError``.
     """
-    from booley.runtime import session_issuance
-
     try:
-        sources = sandbox_spec_sources.current_sandbox_spec_sources(project_root, image_id)
+        sources = sandbox_spec_sources(
+            project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
+        )
         prepared = session_issuance.preview(
             project_root, sources.build, expected_image_id=image_id
         )
@@ -1183,7 +1206,7 @@ def _report_sandbox_state(ctx: InitContext, plan: interactive_init.InteractiveIn
 
 def _report_sandbox_changes(
     ctx: InitContext,
-    sources: sandbox_spec_sources.SandboxSpecSources,
+    sources: session_issuance.SandboxSpecSources,
     changes: interactive_init.InteractiveInitChanges,
 ) -> None:
     if not changes.changed:
@@ -1291,7 +1314,7 @@ def _apply_sandbox_plan(
 def _step_sandbox(
     ctx: InitContext,
     *,
-    nangate_pdk_root: Path | object | None = sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED,
+    nangate_pdk_root: Path | object | None = NANGATE_PDK_NOT_REQUESTED,
     agent_app: str | None = None,
     runtime_image_id: str | None = None,
     init_will_create_booley_dir: bool = False,
@@ -1304,11 +1327,11 @@ def _step_sandbox(
         return
 
     try:
-        sources = sandbox_spec_sources.current_sandbox_spec_sources(
+        sources = sandbox_spec_sources(
             ctx.project_root,
             runtime_image_id,
             agent_app=agent_app,
-            nangate_pdk_root=nangate_pdk_root,
+            nangate_pdk_root=nangate_pdk_root if isinstance(nangate_pdk_root, Path) else None,
         )
     except RuntimeSpecError as exc:
         detail = str(exc)
@@ -1316,10 +1339,7 @@ def _step_sandbox(
         ctx.record("interactive", "err", detail)
         return
     request = interactive_init.InteractiveInitRequest(
-        project_root=ctx.project_root,
-        build_spec=sources.build,
-        expected_image_id=runtime_image_id,
-        mask_source=sandbox_spec_sources.mask_source_dir() if sources.mask_paths else None,
+        project_root=ctx.project_root, build_spec=sources.build, expected_image_id=runtime_image_id
     )
     plan = _inspect_sandbox_plan(ctx, request)
     if plan is None:
@@ -1973,7 +1993,7 @@ def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
     if "BOOLEY_DIR" not in os.environ and not own_booley_dir(ctx.project_root).is_dir():
         _step_sandbox(ctx, agent_app=selection.provider)
         return _print_summary(ctx)
-    pdk_root = nangate_pdk.cache_root() if nangate_pdk.is_ready() else None
+    pdk_root = nangate_pdk.ready_cache_root()
     _step_sandbox(ctx, nangate_pdk_root=pdk_root, agent_app=selection.provider)
     return _print_summary(ctx)
 

@@ -24,7 +24,6 @@ class InteractiveInitRequest:
     project_root: Path
     build_spec: session_issuance.SpecBuilder
     expected_image_id: str | None = None
-    mask_source: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,8 +104,6 @@ def apply(plan: InteractiveInitPlan, *, force: bool = False) -> InteractiveInitC
     issued = plan.issuance is None or force
     issuance = plan.issuance
     if issued:
-        if plan.request.mask_source is not None:
-            plan.request.mask_source.mkdir(parents=True, exist_ok=True)
         issuance = session_issuance.issue_prepared(
             plan.request.project_root, plan.prepared, force_dependencies=force
         )

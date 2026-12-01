@@ -19,7 +19,8 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from booley.audit.resource_policy import parse_memory_limit
+from booley.audit.resource_policy import memory_swap_limit, parse_memory_limit
+from booley.config.agent import AGENT_CLIS, SandboxConfig, parse_agent_section
 from booley.config.eda import toml_error_line
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.config.gateway import (
@@ -28,6 +29,8 @@ from booley.config.gateway import (
     GATEWAY_TOKEN_COMMAND_ENV,
     GATEWAY_TOKEN_ENV,
     GATEWAY_URL_ENV,
+    GatewayConfigError,
+    gateway_forwarded_keys,
 )
 from booley.config.host_config import HostConfigError, load_host_policy
 from booley.core import docker_cli
@@ -35,7 +38,9 @@ from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.core.booley_dir_pin import BooleyDirPinError, require_pinned_entry
 from booley.core.boundary import (
     BoundaryError,
+    as_dict,
     as_str,
+    as_str_list,
     require_dict,
     require_int,
     require_opt_str,
@@ -58,8 +63,11 @@ from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
-from booley.runtime import host_docker, mount_history
+from booley.runtime import auth_token, host_docker, mount_history
+from booley.runtime import devcontainer as dc
+from booley.runtime import project_image as pi
 from booley.runtime.auth_token import WORKSPACE_ID_ENV
+from booley.runtime.checkout_role import is_booley_qa_skill_path
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.devcontainer import (
     BOOLEY_DIR_TARGET,
@@ -78,10 +86,11 @@ from booley.runtime.incontainer_git_identity import (
     load_git_identity,
 )
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
+from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy
-from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
+from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, detect_host_timezone, is_iana_zone
 
 _IS_WINDOWS = os.name == "nt"
 STAMP_VERSION = 5
@@ -179,6 +188,7 @@ _FIXED_REMOTE_ENV = {
 
 #: Issued container environment that names the pinned Sandbox Image for deep Doctor.
 SANDBOX_IMAGE_ID_ENV = "BOOLEY_SANDBOX_IMAGE_ID"
+NANGATE_PDK_TARGET = "/opt/pdk"
 
 
 class RuntimeSpecError(RuntimeError):
@@ -743,6 +753,7 @@ def _persist_prepared(
         )
     except mount_history.MountHistoryError as exc:
         raise RuntimeSpecError(str(exc)) from exc
+    _create_mask_source(prepared.spec)
     try:
         written = devcontainer.write_devcontainer(project, prepared.spec)
         if t3_policy is not None:
@@ -1613,6 +1624,302 @@ def authorized_project_data_source(project_root: Path) -> Path:
     return _validate_project_data_bind_source(project, candidate)
 
 
+def _load_sandbox_config(toml_path: Path) -> dict:
+    """Read the ``[sandbox]`` table from booley.toml, or {} if unreadable."""
+    if toml_path.is_file():
+        try:
+            with toml_path.open("rb") as f:
+                return tomllib.load(f).get("sandbox", {}) or {}
+        except (OSError, tomllib.TOMLDecodeError):
+            return {}
+    return {}
+
+
+def _project_sandbox_config(
+    project_root: Path, project_data_source: Path | None = None
+) -> SandboxConfig:
+    """Return the project's parsed ``[sandbox]`` table (defaults when absent).
+
+    Parsed through ``_parse_sandbox_config`` so legacy tier tables /
+    ``memory_tiers`` keys get their retirement warning here too.
+    """
+    from booley.config.agent import _parse_sandbox_config
+
+    toml_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
+    if not toml_path.is_file():
+        return SandboxConfig()
+    try:
+        with toml_path.open("rb") as f:
+            data = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError):
+        return SandboxConfig()
+    return _parse_sandbox_config(data)
+
+
+def _project_mask_paths(
+    project_root: Path, project_data_source: Path | None = None
+) -> tuple[list[str], str]:
+    """Validated ``[sandbox].mask_paths`` — workspace subtrees to hide.
+
+    Workspace-root-relative POSIX paths the Sandbox must NOT see
+    (oracle artifacts, competing lanes, private notes): each becomes a
+    read-only bind of an always-empty host dir over the path's container view
+    (both views, for a ``.booley/`` subtree — see
+    :func:`booley.runtime.devcontainer._mask_mounts`). An invalid knob is
+    reported (as the returned warning) and ignored AS A WHOLE. A partially applied mask list would leave
+    the user believing a path is
+    hidden when it is not, which is worse than masking nothing loudly.
+    """
+    toml_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
+    raw = _load_sandbox_config(toml_path).get("mask_paths")
+    error = dc.mask_paths_error(raw)
+    if error:
+        return [], f"{error} — no paths will be masked from the container"
+    return list(raw or []), ""
+
+
+def _mask_source_dir() -> Path:
+    """Host path of the always-empty dir ``mask_paths`` binds over targets.
+
+    Lives under Booley's per-user config dir (beside the ``booley auth``
+    store) so it is host-global, never inside a workspace, and can never
+    accumulate content of its own. Pure path math: issuing a spec that binds it
+    creates it (:func:`_create_mask_source`), because docker's ``--mount`` (unlike
+    ``-v``) refuses a missing bind source at container create.
+    """
+    return config_dir() / "empty-mask"
+
+
+def _select_agent_app(project_root: Path, project_data_source: Path | None = None) -> str:
+    """Return the project's declared agent app, never one inferred from the host."""
+    config_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
+    if config_path.is_file():
+        with config_path.open("rb") as config_file:
+            config = tomllib.load(config_file)
+        agent = config.get("agent", {})
+        provider = parse_agent_section(agent if isinstance(agent, dict) else {}).default
+        if provider in AGENT_CLIS:
+            return provider
+    return dc.APP_NONE
+
+
+def _resolve_host_skills_sources(
+    project_root: Path, project_data_source: Path | None = None
+) -> list[tuple[str, str]]:
+    """Return ``(name, docker_source)`` pairs for the user's HOST agent skills.
+
+    Gated on ``[sandbox] mount_host_skills``. Scans the two host skill dirs an
+    agent app reads — ``~/.claude/skills`` (Claude) and ``~/.agents/skills``
+    (Codex) — and, for every entry that resolves to a real skill directory
+    (has a ``SKILL.md``), returns its REAL path for a read-only bind. Symlinks
+    are resolved on the host here precisely because the container never mounts
+    their targets: binding ``~/.claude/skills`` (all symlinks in a typical
+    install) verbatim would dangle every entry.
+
+    Booley's own built-ins are excluded two ways — by name and by resolved
+    path under the packaged skills dir — so the in-image copy is never shadowed
+    by a stale host symlink, and the container's built-ins always win. Entries
+    are de-duplicated by skill name (first dir scanned wins) and by real path.
+    """
+    raw = _load_sandbox_config(
+        resolve_toml(project_data_source or authorized_project_data_source(project_root))
+    )
+    if not bool(raw.get("mount_host_skills", False)):
+        return []
+
+    home = Path.home()
+    builtin_dir = skills_dir().resolve() if skills_dir().is_dir() else None
+    builtin_names = {d.name for d in skills_dir().iterdir()} if builtin_dir else set()
+
+    pairs: list[tuple[str, str]] = []
+    seen_names: set[str] = set(builtin_names)
+    seen_paths: set[Path] = set()
+    # Claude's dir first, then Codex's — a name in both resolves to Claude's copy.
+    for skills_dir_host in (home / ".claude" / "skills", home / ".agents" / "skills"):
+        if not skills_dir_host.is_dir():
+            continue
+        for entry in sorted(skills_dir_host.iterdir()):
+            if entry.name in seen_names:
+                continue
+            try:
+                real = entry.resolve(strict=True)  # follows symlinks; skips dangling
+            except (OSError, RuntimeError):
+                continue
+            if not real.is_dir() or not (real / "SKILL.md").is_file():
+                continue
+            # A host link into the packaged skills dir is a built-in already baked
+            # into the image — never re-mount it from the host.
+            if builtin_dir and (real == builtin_dir or builtin_dir in real.parents):
+                continue
+            if is_booley_qa_skill_path(real):
+                continue
+            if real in seen_paths:
+                continue
+            seen_names.add(entry.name)
+            seen_paths.add(real)
+            pairs.append((entry.name, docker_mount_path(real)))
+    return pairs
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxSpecSources:
+    project_root: Path
+    app: str
+    nangate_pdk_root: Path | None
+    runtime_image_id: str | None
+    credential_plans: tuple[auth_token.CredentialPlan, ...]
+    host_skills: tuple[tuple[str, str], ...]
+    mask_paths: tuple[str, ...]
+    project_data_source: Path
+    memory: str
+    memory_swap: str
+    timezone: str
+    legacy_subscription_clis: frozenset[str] = frozenset()
+    mask_paths_warning: str = ""
+
+    def build(self, inputs: SessionSpecInputs) -> dict:
+        if inputs.project_data_source != self.project_data_source:
+            raise RuntimeError(
+                "authorized Booley Directory changed during specification preparation"
+            )
+        trusted_eda_mounts = list(inputs.trusted_eda_mounts)
+        if isinstance(self.nangate_pdk_root, Path):
+            trusted_eda_mounts.append(
+                (docker_mount_path(self.nangate_pdk_root), NANGATE_PDK_TARGET)
+            )
+        return dc.build_devcontainer_spec(
+            self.app,
+            cli_seeds=[_cli_seeds(plan) for plan in self.credential_plans],
+            image=self.runtime_image_id or pi.project_sandbox_image(self.project_root),
+            booley_dir_source=docker_mount_path(inputs.project_data_source),
+            project_id=dc.canonical_project_id(self.project_root),
+            mcp_start_command=dc.mcp_post_start_command(),
+            memory=self.memory,
+            memory_swap=self.memory_swap,
+            host_skills=list(self.host_skills),
+            trusted_eda_mounts=trusted_eda_mounts,
+            protected_devcontainer_source=docker_mount_path(
+                self.project_root.resolve() / ".devcontainer"
+            ),
+            fixed_container_env=dict(inputs.fixed_container_environment) or None,
+            mask_paths=list(self.mask_paths),
+            mask_source=docker_mount_path(_mask_source_dir()) if self.mask_paths else "",
+            local_timezone=self.timezone,
+            egress=inputs.egress,
+            legacy_clis=self.legacy_subscription_clis,
+        )
+
+
+def _legacy_subscription_clis(project_root: Path) -> frozenset[str]:
+    """The CLIs whose on-disk spec mounts the pre-shared ``-subscription`` state volume.
+
+    A missing, unreadable or non-JSON spec has none.
+    """
+    try:
+        spec = json.loads(dc.devcontainer_path(project_root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return frozenset()
+    mounts = as_str_list((as_dict(spec, default={}) or {}).get("mounts"))
+    return dc.legacy_subscription_clis(mounts, dc.canonical_project_id(project_root))
+
+
+def _cli_seeds(plan: auth_token.CredentialPlan) -> dc.CliSeeds:
+    """The docker-path sources behind one Agent CLI's credential plan."""
+
+    def source(path: Path | None) -> str | None:
+        return docker_mount_path(path) if path else None
+
+    return dc.CliSeeds(
+        plan,
+        login_source=source(plan.subscription_seed),
+        token_source=source(plan.token_seed),
+        config_source=source(plan.config_seed),
+        gateway_env=_gateway_env_keys(plan),
+    )
+
+
+def _gateway_env_keys(plan: auth_token.CredentialPlan) -> tuple[str, ...]:
+    """The host gateway variables a Codex-on-the-gateway plan forwards; none otherwise."""
+    if plan.app != "codex" or plan.policy != GATEWAY_AUTH:
+        return ()
+    try:
+        return gateway_forwarded_keys(os.environ)
+    except GatewayConfigError as exc:
+        raise RuntimeSpecError(
+            f"Codex uses the gateway: {exc}; export the gateway settings before issuing the Sandbox"
+        ) from exc
+
+
+def _credential_plans(
+    app: str, project_root: Path, source: Path
+) -> tuple[auth_token.CredentialPlan, ...]:
+    """One plan per Agent CLI the Project allows, each under its own ``[agent.auth]`` policy.
+
+    ``none`` gets its single plan under the default policy, which only carries that
+    policy into the spec. A CLI whose host credentials conflict with its policy
+    (for example an ambiguous ``~/.claude.json``) fails the whole issuance, naming it.
+    """
+    from booley.config.agent import project_credential_policies
+
+    found = project_credential_policies(project_root, booley_dir=source, selected=app)
+    if app in auth_token.CREDENTIALS and app not in found.clis:
+        raise RuntimeSpecError(
+            f"{app} is not in [agent] clis {list(found.clis)}; add it there or choose a listed CLI"
+        )
+    # ``none`` seeds nothing, so its single plan only carries the default policy.
+    clis = found.clis if app in found.clis else (app,)
+    plans = []
+    for cli in clis:
+        policy = found.policies.get(cli, found.policies[found.default])
+        try:
+            plans.append(auth_token.credential_plan(cli, policy))
+        except ValueError as exc:
+            raise RuntimeSpecError(
+                f"{cli} credentials conflict with auth = '{policy}': {exc}; remove the conflict"
+            ) from exc
+    return tuple(plans)
+
+
+def current_sandbox_spec_sources(
+    project_root: Path,
+    image_id: str | None,
+    *,
+    agent_app: str | None = None,
+    nangate_pdk_root: Path | None = None,
+) -> SandboxSpecSources:
+    """The sources a Sandbox spec is built from today, for one Project Root and image.
+
+    ``agent_app=None`` selects the ``[agent]`` default. ``nangate_pdk_root`` is the
+    Nangate cache to mount; ``None`` mounts none.
+    """
+    source = authorized_project_data_source(project_root)
+    app = agent_app or _select_agent_app(project_root, source)
+    sandbox = _project_sandbox_config(project_root, source)
+    mask_paths, mask_paths_warning = _project_mask_paths(project_root, source)
+    memory_swap = ""
+    if sandbox.memory:
+        try:
+            host = pi.probe_docker_host_memory(image_id or pi.project_sandbox_image(project_root))
+        except pi.DockerImageError as exc:
+            raise RuntimeSpecError(str(exc)) from exc
+        memory_swap = memory_swap_limit(sandbox.memory, sandbox.swap, host.swap_bytes)
+    return SandboxSpecSources(
+        credential_plans=_credential_plans(app, project_root, source),
+        project_root=project_root,
+        app=app,
+        nangate_pdk_root=nangate_pdk_root,
+        runtime_image_id=image_id,
+        host_skills=tuple(_resolve_host_skills_sources(project_root, source)),
+        mask_paths=tuple(mask_paths),
+        project_data_source=source,
+        memory=sandbox.memory,
+        memory_swap=memory_swap,
+        timezone=detect_host_timezone(),
+        legacy_subscription_clis=_legacy_subscription_clis(project_root),
+        mask_paths_warning=mask_paths_warning,
+    )
+
+
 def _validate_project_data_bind_source(project: Path, candidate: Path) -> Path:
     try:
         return _validate_project_data_source(project, candidate)
@@ -2077,6 +2384,19 @@ def _mount_fields(raw: str) -> dict[str, str]:
     if fields.get("type", "") != fields.get("type", "").lower():
         raise RuntimeSpecError("mount type must use canonical lowercase grammar")
     return fields
+
+
+def _create_mask_source(spec: dict[str, Any]) -> None:
+    """Create the empty mask source when *spec* binds it, before the spec is written."""
+    empty = _mask_source_dir()
+    bound = docker_mount_path(empty)
+    if not any(_mount_fields(raw).get("source") == bound for raw in spec.get("mounts", ())):
+        return
+    stamp_store().private.ensure_directory()  # private config chain first: mkdir would open it up
+    try:
+        empty.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeSpecError(f"cannot create the empty mask source {empty}: {exc}") from exc
 
 
 def _runtime_authority_error(spec: dict[str, Any], exc: Exception) -> RuntimeSpecError:

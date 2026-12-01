@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.harness import sandbox_spec_sources
+from booley.runtime import session_issuance
 from booley.runtime.platform_paths import docker_mount_path
 from tests.conftest import require_symlinks
 
@@ -23,7 +23,7 @@ def _setup(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     # The packaged skills dir is install layout, not an input a test can place.
-    monkeypatch.setattr(sandbox_spec_sources, "skills_dir", lambda: builtin)
+    monkeypatch.setattr(session_issuance, "skills_dir", lambda: builtin)
     project_root = tmp_path / "proj"
     project_root.mkdir()
     toml = project_root / ".booley" / "booley.toml"
@@ -41,9 +41,7 @@ def _make_skill(dir_: Path, name: str) -> Path:
 
 
 def _mounted(project_root: Path) -> list[tuple[str, str]]:
-    sources = sandbox_spec_sources.current_sandbox_spec_sources(
-        project_root, None, nangate_pdk_root=sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED
-    )
+    sources = session_issuance.current_sandbox_spec_sources(project_root, None)
     return list(sources.host_skills)
 
 

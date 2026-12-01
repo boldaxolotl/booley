@@ -32,7 +32,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from booley.harness import init_cmd, sandbox_spec_sources
+from booley.harness import init_cmd
 from booley.harness.setup import interactive as interactive_init
 from booley.harness.setup.common import InitContext
 from booley.runtime import project_image as pi
@@ -133,7 +133,7 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setattr("booley.runtime.host_docker.image_id", lambda _image: None)
     # private: host-only probes (editor detection, credentials) that the public `run_init`
     # would answer from the host.
-    monkeypatch.setattr(sandbox_spec_sources, "_select_agent_app", lambda *_: "none")
+    monkeypatch.setattr(runtime_spec, "_select_agent_app", lambda *_: "none")
     monkeypatch.setattr(
         init_cmd, "_step_auth", lambda ctx, *_a, **_k: ctx.record("auth", "skip", "current")
     )
