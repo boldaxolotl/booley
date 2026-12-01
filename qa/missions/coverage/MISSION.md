@@ -341,8 +341,9 @@ fixture Project, child worktrees and branches in `resources.md`.
   an active producer.
 - Parallel sub-agents share the host Sandbox cap (`[sandbox] max_sessions`, default 4). New
   Sandbox starts are refused at capacity; live work is not evicted to make room. Before fanning out,
-  count live Sandboxes (`docker ps -q --filter label=booley.role=interactive | wc -l`) and
-  allow for pending starts. A capacity refusal lists both live Sandboxes and pending editor starts.
+  count live Sandboxes
+  (`docker ps -q --filter label=booley.role=interactive | wc -l`).
+  A capacity refusal lists the live Sandboxes.
   Reuse existing Sandboxes or reduce parallelism when the host is full.
 - Parallel Claude agents share one 5-hour rate-limit window: four agents reached ~95% in one run. Check
   the remaining allowance before fanning out, and prefer fewer agents over a mid-run stall.

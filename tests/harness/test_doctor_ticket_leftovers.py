@@ -23,10 +23,20 @@ def _project(root: Path, monkeypatch) -> Path:
     return booley_dir
 
 
-def _leftovers(root: Path):
+def _doctor_findings(root: Path):
+    return doctor.run_doctor_result(argparse.Namespace(deep=False), root).findings
+
+
+def _leftovers(findings):
     """The findings a whole Doctor run reports for Ticket leftovers."""
-    result = doctor.run_doctor_result(argparse.Namespace(deep=False), root)
-    return [f for f in result.findings if (f.check_id or "").startswith("tickets.")]
+    # An unclassified-path finding here would report the same leftover twice.
+    leftover_checks = ("tickets.", "project-data.unclassified-path")
+    return [f for f in findings if (f.check_id or "").startswith(leftover_checks)]
+
+
+def _assert_nothing_unclassified(findings, booley_dir: Path):
+    expected = f"every path in {booley_dir} has a Booley Directory classification"
+    assert expected in [f.message for f in findings]
 
 
 def test_each_nonempty_directory_has_a_waivable_warning_and_delete_fix(tmp_path, monkeypatch):
@@ -38,7 +48,7 @@ def test_each_nonempty_directory_has_a_waivable_warning_and_delete_fix(tmp_path,
     (tickets / "history").mkdir()
     (tickets / "history" / "preserved.md").write_text("inert history")
 
-    findings = _leftovers(tmp_path)
+    findings = _leftovers(_doctor_findings(tmp_path))
 
     assert {f.subject for f in findings} == {"board", "state", "logs", "waiver-candidates"}
     assert {f.check_id for f in findings} == {"tickets.leftover-board"}
@@ -61,8 +71,10 @@ def test_doctor_reports_leftover_ticket_guidance(tmp_path, monkeypatch, digest):
     for name in _NAMES:
         (booley_dir / name).write_bytes(content.replace(b"\n", b"\r\n"))
 
-    findings = _leftovers(tmp_path)
+    reported = _doctor_findings(tmp_path)
+    findings = _leftovers(reported)
 
+    _assert_nothing_unclassified(reported, booley_dir)
     assert {f.check_id for f in findings} == {"tickets.leftover-guidance"}
     assert {f.subject: f.fix for f in findings} == {
         name: (
@@ -93,7 +105,10 @@ def test_unreadable_leftovers_warn_without_crashing(tmp_path, monkeypatch, kind)
 
     monkeypatch.setattr(Path, method, unreadable)
 
-    (finding,) = _leftovers(tmp_path)
+    reported = _doctor_findings(tmp_path)
+    (finding,) = _leftovers(reported)
+
+    _assert_nothing_unclassified(reported, booley_dir)
 
     assert finding.severity is Severity.WARN
     assert finding.check_id == (
@@ -102,3 +117,14 @@ def test_unreadable_leftovers_warn_without_crashing(tmp_path, monkeypatch, kind)
     assert "access denied" in finding.message
     assert "delet" in finding.fix
     assert path.exists()
+
+
+def test_a_leftover_name_of_another_kind_is_reported_as_unclassified(tmp_path, monkeypatch):
+    booley_dir = _project(tmp_path, monkeypatch)
+    (booley_dir / "ticket_defaults.md").mkdir()
+
+    findings = _leftovers(_doctor_findings(tmp_path))
+
+    assert [(f.check_id, f.subject) for f in findings] == [
+        ("project-data.unclassified-path", "ticket_defaults.md")
+    ]

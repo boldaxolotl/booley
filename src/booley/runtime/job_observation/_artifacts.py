@@ -10,6 +10,7 @@ from typing import Any
 from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.core.boundary import require_dict
 from booley.core.progress_shape import validate_progress_shape
+from booley.runtime import job_records
 from booley.runtime.filesystem_utils import is_transient_read_error, read_file_bytes
 
 MAX_ARTIFACTS = 4096
@@ -37,6 +38,7 @@ class JobArtifactCache:
         self._indexes: dict[tuple[Path, str], dict[tuple[str, str], Artifact]] = {}
         self._overflow: dict[tuple[Path, str], Iterator[tuple[int, int, Path]]] = {}
         self._directories: set[Path] = set()
+        self._job_reports: dict[Path, dict[str, Artifact]] = {}
         self.diagnostics: list[str] = []
 
     def complete(self) -> None:
@@ -67,6 +69,17 @@ class JobArtifactCache:
                     if (kind, run_id) in index:
                         break
         return index.get((kind, run_id))
+
+    def find_job_report(self, root: Path, run_id: str) -> Artifact | None:
+        """The report a Job keeps in its own directory under the records *root*.
+
+        Keyed by that directory, not by what the document says, under the same file checks
+        and scan bounds as an indexed report.
+        """
+        root = _absolute(root)
+        if root not in self._job_reports:
+            self._job_reports[root] = self._index_job_reports(root)
+        return self._job_reports[root].get(run_id)
 
     def _base_of(self, path: Path) -> Path | None:
         """The Project or allowed extra root holding *path*, if any."""
@@ -129,22 +142,41 @@ class JobArtifactCache:
         if self._base_of(root) is None:
             self.diagnostics.append(f"Job artifact root unavailable: {root}")
             return result
-        total = 0
         candidates = self._candidates(parent, endpoint)
-        for index, entry in enumerate(candidates):
-            total += entry[1]
-            if index >= MAX_ARTIFACTS or total > MAX_ARTIFACT_BYTES:
-                self._overflow[root, endpoint] = iter(candidates[index:])
-                self.diagnostics.append(
-                    f"Job artifact history exceeds scan bound: {root}/{endpoint}"
-                )
-                break
+        bounded = self._bounded(candidates, f"{root}/{endpoint}")
+        if bounded < len(candidates):
+            self._overflow[root, endpoint] = iter(candidates[bounded:])
+        for entry in candidates[:bounded]:
             self._load(entry, endpoint, result)
         return result
 
-    def _load(
-        self, entry: tuple[int, int, Path], endpoint: str, result: dict[tuple[str, str], Artifact]
-    ) -> None:
+    def _index_job_reports(self, root: Path) -> dict[str, Artifact]:
+        candidates: list[tuple[int, int, Path]] = []
+        try:
+            for directory in root.iterdir():
+                self._candidate(job_records.job_report_path(directory.name, root), candidates)
+        except OSError:
+            return {}
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        result: dict[str, Artifact] = {}
+        for entry in candidates[: self._bounded(candidates, str(root))]:
+            data = self._parsed(entry)
+            if data is not None:
+                result[entry[2].parent.name] = data, entry[2]
+        return result
+
+    def _bounded(self, candidates: list[tuple[int, int, Path]], scope: str) -> int:
+        """How many of the newest-first *candidates* fit the scan bounds; says when not all."""
+        total = 0
+        for index, entry in enumerate(candidates):
+            total += entry[1]
+            if index >= MAX_ARTIFACTS or total > MAX_ARTIFACT_BYTES:
+                self.diagnostics.append(f"Job artifact history exceeds scan bound: {scope}")
+                return index
+        return len(candidates)
+
+    def _parsed(self, entry: tuple[int, int, Path]) -> dict[str, Any] | None:
+        """The parsed object of one candidate file, reused while its stamp and size hold."""
         stamp, size, path = entry
         cached = self._next.get(path, self._committed.get(path))
         try:
@@ -154,9 +186,15 @@ class JobArtifactCache:
             if is_transient_read_error(exc):
                 # Surface a lasting sharing error per item instead of as absent.
                 self.diagnostics.append(f"Job artifact unavailable: {path}: {exc}")
-            return
+            return None
         self._next[path] = cached
-        data = cached[2]
+        return cached[2]
+
+    def _load(
+        self, entry: tuple[int, int, Path], endpoint: str, result: dict[tuple[str, str], Artifact]
+    ) -> None:
+        path = entry[2]
+        data = self._parsed(entry)
         if data is None or not isinstance(data.get("run_id"), str):
             return
         kind = "progress" if path.name == "progress.json" else "report"

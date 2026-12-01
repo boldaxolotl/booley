@@ -827,18 +827,20 @@ MINIMAL_FST_BYTES = FST_HEADER_BYTES + FST_VCDATA_BYTES
 
 
 @pytest.fixture
-def fake_sandbox_attachment(
-    monkeypatch: pytest.MonkeyPatch,
-) -> Callable[[Attachment | None], None]:
+def fake_sandbox_attachment(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
     """Fake the Sandbox owner inventory so remedy text never asks the host's Docker.
 
     The owner starts unknown (``None``); call the returned function with an
-    ``Attachment`` to give the Sandbox one.
+    ``Attachment`` to give the Sandbox one, and with a Project Root to give it
+    to that Project's Sandbox only.
     """
     from booley.runtime import session_runtime
 
-    def attach(owner: Attachment | None) -> None:
-        monkeypatch.setattr(session_runtime, "sandbox_attachment", lambda _root: owner)
+    def attach(owner: Attachment | None, root: Path | None = None) -> None:
+        def attachment(project_root: Path) -> Attachment | None:
+            return owner if root is None or project_root == root else None
+
+        monkeypatch.setattr(session_runtime, "sandbox_attachment", attachment)
 
     attach(None)
     return attach

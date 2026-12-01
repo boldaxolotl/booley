@@ -12,13 +12,11 @@ from types import SimpleNamespace
 
 import pytest
 from tests.conftest import require_symlinks
-from tests.devcontainer_spec_support import build_spec
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.time_budget import scaled
 
 from booley.core import host_shell
-from booley.runtime import devcontainer as dc
 from booley.runtime import sandbox_apply, session_admission, session_issuance, session_runtime
 from booley.runtime.project_image import project_image_name
 from booley.runtime.runtime_context import RuntimeLocation
@@ -199,33 +197,6 @@ def test_hung_docker_inventory_times_out_to_the_connectivity_remedy(
     assert time.monotonic() - start < bound_s
     assert calls.read_text(encoding="utf-8").splitlines()[-1].startswith("ps -a ")
     assert remedy == _UNREACHABLE
-
-
-@pytest.mark.parametrize(
-    ("image", "misnamed", "expected"),
-    [
-        pytest.param(None, False, VSCODE_INIT, id="managed"),
-        pytest.param(_OWN_IMAGE, False, EXTERNAL + VSCODE_SEED, id="own-image"),
-        pytest.param(None, True, VSCODE_INIT, id="misnamed-stamp"),
-    ],
-)
-def test_vscode_preparation_refusal_keeps_the_first_steps(
-    host: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    image: str | None,
-    misnamed: bool,
-    expected: str,
-) -> None:
-    _write_image(host.root, image)
-    dc.write_devcontainer(host.root, build_spec())
-    if misnamed:
-        expected = f"remove {_misname_stamp(monkeypatch, host.root)}, then {expected}"
-
-    with pytest.raises(session_runtime.SessionError) as refusal:
-        session_runtime.prepare(host.root)
-
-    assert str(refusal.value).startswith("refusing Sandbox preparation: ")
-    assert str(refusal.value).endswith(f"; {expected}")
 
 
 @pytest.mark.parametrize("setting", ["invalid-value", "unpinned-link"])

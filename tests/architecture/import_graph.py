@@ -31,6 +31,17 @@ class Dependency:
     path: Path
     line: int
     column: int
+    names: tuple[str, ...] = ()
+    """The names taken from ``target``; empty for a whole-module import."""
+
+
+@dataclass(frozen=True)
+class InterfaceWidth:
+    """How much of one unit the modules outside it import."""
+
+    unit: str
+    names: int
+    modules: int
 
 
 @dataclass(frozen=True)
@@ -113,6 +124,7 @@ class SourceTreeAnalysis:
 
     dependencies: tuple[Dependency, ...]
     scan_findings: tuple[tuple[str, tuple[str, ...]], ...]
+    modules: tuple[SourceModule, ...]
 
     def findings(self, scan: str) -> tuple[str, ...]:
         """Return one named scan's findings in module path order."""
@@ -132,20 +144,38 @@ def analyze_source_tree(
         for node in ast.walk(tree):
             targets = _node_targets(node, source, known_modules)
             dependencies.update(
-                Dependency(source.name, target, source.path, node.lineno, node.col_offset)
-                for target in targets
+                Dependency(source.name, target, source.path, node.lineno, node.col_offset, names)
+                for target, names in targets
             )
         for name, scan in scans.items():
             findings[name].extend(scan(source, tree))
     return SourceTreeAnalysis(
         tuple(sorted(dependencies, key=_dependency_key)),
         tuple((name, tuple(found)) for name, found in findings.items()),
+        tuple(modules[name] for name in sorted(modules)),
     )
 
 
 def analyze_imports(source_root: Path) -> tuple[Dependency, ...]:
     """Return every static import that resolves within ``source_root``."""
     return analyze_source_tree(source_root).dependencies
+
+
+def interface_widths(analysis: SourceTreeAnalysis) -> tuple[InterfaceWidth, ...]:
+    """Return every unit's names and modules widths, in unit order."""
+    units = {module.name: _interface_unit(module) for module in analysis.modules}
+    imported: dict[str, set[tuple[str, str]]] = {
+        unit: set() for unit in units.values() if unit is not None
+    }
+    for dependency in analysis.dependencies:
+        unit = units[dependency.target]
+        if unit is None or unit == units[dependency.source]:
+            continue
+        imported[unit].update((dependency.target, name) for name in dependency.names or ("",))
+    return tuple(
+        InterfaceWidth(unit, len(pairs), len({module for module, _ in pairs}))
+        for unit, pairs in sorted(imported.items())
+    )
 
 
 def dependency_graph_snapshot(
@@ -250,24 +280,32 @@ def _discover_modules(source_root: Path) -> dict[str, SourceModule]:
     return modules
 
 
+def _interface_unit(module: SourceModule) -> str | None:
+    """Return the root plus the first two directories of a module, if it has any."""
+    parts = module.name.split(".")
+    directories = parts[1:] if module.is_package else parts[1:-1]
+    return ".".join((parts[0], *directories[:2])) if directories else None
+
+
 def _node_targets(
     node: ast.AST, source: SourceModule, known_modules: frozenset[str]
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Return each imported module with the names the statement takes from it."""
     if isinstance(node, ast.Import):
-        return tuple(alias.name for alias in node.names if alias.name in known_modules)
+        return tuple((alias.name, ()) for alias in node.names if alias.name in known_modules)
     if not isinstance(node, ast.ImportFrom):
         return ()
     base = _from_base(node, source)
     if not base:
         return ()
-    targets = []
+    targets: dict[str, list[str]] = {}
     for alias in node.names:
         candidate = f"{base}.{alias.name}"
         if alias.name != "*" and candidate in known_modules:
-            targets.append(candidate)
+            targets.setdefault(candidate, [])
         elif base in known_modules:
-            targets.append(base)
-    return tuple(targets)
+            targets.setdefault(base, []).append(alias.name)
+    return tuple((target, tuple(names)) for target, names in targets.items())
 
 
 def _from_base(node: ast.ImportFrom, source: SourceModule) -> str | None:

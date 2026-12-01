@@ -275,7 +275,7 @@ _PLATFORM_MANIFEST = "sha256:" + "c" * 64
 _PINNED = f"{_IMAGE}:1.2.3@{_INDEX}"
 _TAG_PIN = f"{_IMAGE}:0.5.1"
 _DIGEST_PIN = f"{_IMAGE}@sha256:" + "b" * 64
-_DEVCONTAINER = ".devcontainer/devcontainer.json"
+_DOCKERFILE = "fly/Dockerfile"
 _DEMO_GUARD = ".github/scripts/confidential_content_guard.py"
 _BRANCH = "repin/booley-1.2.3"
 _PR_URL = "https://github.com/boldaxolotl/booley-prj-picorv32/pull/7"
@@ -299,12 +299,13 @@ raise SystemExit({code})
 """
 
 
-def _devcontainer(image: str) -> str:
-    """CRLF, irregular spacing and a nested ``image`` key that must stay as it is."""
+def _dockerfile(image: str) -> str:
+    """CRLF, a comment, and an unrelated FROM around the pin's --platform and AS."""
     return (
-        '{\r\n  "name":   "demo",\r\n'
-        f'  "customizations": {{"image": "{_IMAGE}:0.0.1"}},\r\n'
-        f'  "image" :\t"{image}"\r\n}}\r\n'
+        "# syntax=docker/dockerfile:1\r\n"
+        f"FROM {_IMAGE}-tools:0.0.1 AS tools\r\n"
+        f"FROM --platform=linux/amd64 {image} AS demo\r\n"
+        "COPY --from=tools /bin/sh /bin/sh\r\n"
     )
 
 
@@ -376,7 +377,7 @@ def _demo(
     remote = repository(tmp_path / "demo")
     log = tmp_path / "demo-guard.jsonl"
     stub = _GUARD_STUB.format(log=str(log), code=guard_code)
-    commit_files(remote, {_DEVCONTAINER: _devcontainer(image), _DEMO_GUARD: stub})
+    commit_files(remote, {_DOCKERFILE: _dockerfile(image), _DEMO_GUARD: stub})
     # Only the fixture remote is reachable: any other URL needs a refused protocol.
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     add_git_command_config(monkeypatch, f"url.{remote.as_posix()}.insteadOf", _DEMO_URL)
@@ -385,7 +386,7 @@ def _demo(
         gh.answer("api", stdout=json.dumps({"tag_name": "v1.2.3"}))
     else:
         gh.answer("api", stderr="gh: Not Found (HTTP 404)\n", returncode=1)
-    gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code)
+    gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code, reads_input=True)
     docker = install_fake_docker(tmp_path / "docker", monkeypatch, _registry(not image_tag))
     return _Demo(booley, remote, log, gh, docker)
 
@@ -402,7 +403,7 @@ def _refs(demo: _Demo) -> str:
 
 
 def _blob(repo: Path, revision: str) -> bytes:
-    command = ["git", "-C", str(repo), "cat-file", "blob", f"{revision}:{_DEVCONTAINER}"]
+    command = ["git", "-C", str(repo), "cat-file", "blob", f"{revision}:{_DOCKERFILE}"]
     return subprocess.run(
         command, capture_output=True, check=True, timeout=SUBPROCESS_TIMEOUT_S
     ).stdout
@@ -422,8 +423,8 @@ def test_repin_demo_pins_only_the_image_by_digest(
     result = _repin(demo, "--push")
 
     assert result.returncode == 0, result.stderr
-    assert _blob(demo.remote, _BRANCH) == _devcontainer(_PINNED).encode()
-    assert git(demo.remote, "diff", "--name-only", "main", _BRANCH) == _DEVCONTAINER
+    assert _blob(demo.remote, _BRANCH) == _dockerfile(_PINNED).encode()
+    assert git(demo.remote, "diff", "--name-only", "main", _BRANCH) == _DOCKERFILE
     author = git(demo.remote, "log", "-1", "--format=%an <%ae>|%cn <%ce>", _BRANCH)
     assert author == "|".join(["Release Bot <bot@example.invalid>"] * 2)
     assert git(demo.remote, "rev-parse", "main") == main
@@ -433,11 +434,15 @@ def test_repin_demo_pins_only_the_image_by_digest(
     assert scan["records"] == f"refs/heads/{_BRANCH} {head} refs/heads/main {main}\n"
     assert scan["found"]
     assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64"} & set(scan["env"])
-    (created,) = [call.args for call in demo.gh.calls() if call.args[0] == "pr"]
+    (call,) = [call for call in demo.gh.calls() if call.args[0] == "pr"]
+    # Acceptance contract of #6134: the public pull request body names the Fly demo image.
+    assert "Fly demo image" in (call.input or "")
+    created = call.args
     assert created[:2] == ["pr", "create"]
     assert created[created.index("--repo") + 1] == "boldaxolotl/booley-prj-picorv32"
     assert created[created.index("--head") + 1] == _BRANCH
-    assert f"pull_request={_PR_URL}" in result.stdout.splitlines()
+    lines = result.stdout.splitlines()
+    assert {f"old_image={image}", f"pull_request={_PR_URL}"} <= set(lines)
 
 
 @_TOOLS_BY_NAME
@@ -466,16 +471,27 @@ def _existing_branch(remote: Path) -> None:
     git(remote, "branch", _BRANCH)
 
 
-def _symlink_devcontainer(remote: Path) -> None:
-    (remote / _DEVCONTAINER).rename(remote / "elsewhere.json")
-    (remote / _DEVCONTAINER).symlink_to("../elsewhere.json")
+def _symlink_dockerfile(remote: Path) -> None:
+    (remote / _DOCKERFILE).rename(remote / "fly/elsewhere")
+    (remote / _DOCKERFILE).symlink_to("elsewhere")
     commit_files(remote, {})
+
+
+def _second_from(line: str) -> Callable[[Path], None]:
+    def change(remote: Path) -> None:
+        commit_files(remote, {_DOCKERFILE: _dockerfile(_TAG_PIN) + line})
+
+    return change
+
+
+def _missing_dockerfile(remote: Path) -> None:
+    commit_files(remote, {_DOCKERFILE: None})
 
 
 def _rewrite_line_endings(remote: Path) -> None:
     # The demo's own attribute makes ``git add`` rewrite every CRLF line. It is added
-    # alone, so the committed devcontainer keeps CRLF.
-    (remote / ".gitattributes").write_bytes(b"*.json text eol=lf\n")
+    # alone, so the committed Dockerfile keeps CRLF.
+    (remote / ".gitattributes").write_bytes(b"fly/Dockerfile text eol=lf\n")
     git(remote, "add", "--", ".gitattributes")
     git(remote, "commit", "-q", "-m", "attributes")
 
@@ -490,15 +506,41 @@ def _rewrite_line_endings(remote: Path) -> None:
         pytest.param(
             {"image_tag": False}, _unchanged, "resolve the Sandbox Image", id="missing-image-tag"
         ),
-        pytest.param({"image": _PINNED}, _unchanged, "rewrite the image", id="already-pinned"),
         pytest.param(
-            {"image": "ghcr.io/other/image:1"}, _unchanged, "rewrite the image", id="foreign-image"
+            {"image": _PINNED},
+            _unchanged,
+            "rewrite the image: the demo is already pinned to",
+            id="already-pinned",
         ),
         pytest.param(
-            {"image": _TAG_PIN.replace("/", "\\/")},
+            {"image": "ghcr.io/other/image:1"},
             _unchanged,
-            "rewrite the image",
-            id="escaped-image",
+            f"rewrite the image: no FROM in fly/Dockerfile names {_IMAGE}",
+            id="foreign-image",
+        ),
+        pytest.param(
+            {"image": _IMAGE},
+            _unchanged,
+            f"rewrite the image: image '{_IMAGE}' is not a pin",
+            id="not-a-pin",
+        ),
+        pytest.param(
+            {},
+            _second_from(f"FROM {_TAG_PIN} AS second\r\n"),
+            "rewrite the image: 2 FROM lines in fly/Dockerfile",
+            id="two-sandbox-froms",
+        ),
+        pytest.param(
+            {},
+            _second_from(f"FROM \\\r\n  {_TAG_PIN} AS second\r\n"),
+            "rewrite the image: fly/Dockerfile continues a FROM",
+            id="continued-from",
+        ),
+        pytest.param(
+            {},
+            _missing_dockerfile,
+            "rewrite the image: the demo holds no fly/Dockerfile",
+            id="missing-dockerfile",
         ),
         pytest.param({}, _rewrite_line_endings, "commit", id="rewritten-line-endings"),
         pytest.param({"guard_code": 1}, _unchanged, "scan the commit", id="demo-guard"),
@@ -509,7 +551,12 @@ def _rewrite_line_endings(remote: Path) -> None:
             id="booley-guard",
         ),
         pytest.param({}, _existing_branch, "clone the demo", id="existing-branch"),
-        pytest.param({}, _symlink_devcontainer, "rewrite the image", id="symlinked-devcontainer"),
+        pytest.param(
+            {},
+            _symlink_dockerfile,
+            "rewrite the image: fly/Dockerfile is a symbolic link",
+            id="symlinked-dockerfile",
+        ),
     ],
 )
 def test_repin_demo_failure_writes_nothing_remote(
@@ -525,7 +572,7 @@ def test_repin_demo_failure_writes_nothing_remote(
 
     result = _repin(demo, "--push")
 
-    assert f"repin demo failed at {step}: " in result.stderr, result.stderr
+    assert f"repin demo failed at {step}" in result.stderr, result.stderr
     assert result.returncode == 2
     assert _refs(demo) == before
     assert not [call for call in demo.gh.calls() if call.args[0] == "pr"]
@@ -543,8 +590,18 @@ def test_repin_demo_names_the_pushed_branch_when_the_pull_request_fails(
     assert "repin demo failed at open the pull request: " in result.stderr, result.stderr
     assert f"opened for {_BRANCH}, delete that branch" in result.stderr, result.stderr
     assert result.returncode == 2
-    assert _blob(demo.remote, _BRANCH) == _devcontainer(_PINNED).encode()
+    assert _blob(demo.remote, _BRANCH) == _dockerfile(_PINNED).encode()
     assert git(demo.remote, "rev-parse", "main") == main
+
+
+def test_repin_demo_help_names_the_fly_demo_image() -> None:
+    """Public CLI contract (#6134): ``repin-demo --help`` names the target it rewrites."""
+    result = _release("repin-demo", "--help")
+
+    assert result.returncode == 0, result.stderr
+    assert "Fly demo image" in result.stdout
+    assert "fly/Dockerfile" in result.stdout
+    assert ".devcontainer" not in result.stdout
 
 
 def test_repin_demo_refuses_a_malformed_version_first(tmp_path: Path) -> None:
@@ -809,3 +866,255 @@ def test_prepare_dry_run_failure_says_the_working_tree_was_not_changed(tmp_path:
     assert f"{repo} was not changed, restore nothing there" in result.stderr, result.stderr
     assert result.returncode == 2
     assert _snapshot(repo) == before
+
+
+_TERM = "zzqx-forbidden-codename"
+_RELEASE_REF = "refs/heads/release/1.2.3"
+_RUN_URL = "https://github.com/boldaxolotl/booley/actions/runs/1"
+_NEW_URL = "https://github.com/boldaxolotl/booley/issues/9"
+
+
+class _Publisher(NamedTuple):
+    repo: Path  # holds the sealed vocabulary and, one commit past ``origin``, the release
+    origin: Path
+    gh: PathToolFake
+
+
+def _publisher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    notes: str = _NOTES,
+    issues: str = "[]",
+    pr_code: int = 0,
+) -> _Publisher:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("BOOLEY_LEAK_GUARD_CONFIG", raising=False)
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(tmp_path / "keys"))
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", "key")
+    repo = _sealed_booley(tmp_path, _TERM)
+    files = _tree("1.2.3")
+    files["CHANGELOG.md"] = files["CHANGELOG.md"].replace(_NOTES, notes)
+    commit_files(repo, files)
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-q", "origin", "main")
+    commit_files(repo, {"released.txt": "release\n"})
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code, reads_input=True)
+    gh.answer("issue", "list", stdout=issues)
+    gh.answer("issue", "create", stdout=f"{_NEW_URL}\n", reads_input=True)
+    gh.answer("issue", "comment", reads_input=True)
+    return _Publisher(repo, origin, gh)
+
+
+def _open_release_pr(publisher: _Publisher) -> subprocess.CompletedProcess[str]:
+    return _run(publisher.repo, "open-release-pr", "1.2.3")
+
+
+def _notify(
+    publisher: _Publisher,
+    stage: str,
+    job_result: str,
+    outcome: str,
+    version: str,
+    reason: str,
+    *,
+    assignee: str = "maintainer",
+) -> subprocess.CompletedProcess[str]:
+    return _release(
+        *("--repo", str(publisher.repo), "notify", "--stage", stage),
+        *("--job-result", job_result, "--outcome", outcome, "--version", version),
+        *("--reason", reason, "--run-url", _RUN_URL, "--assignee", assignee),
+    )
+
+
+def _option(args: list[str], name: str) -> str:
+    return args[args.index(name) + 1]
+
+
+@_TOOLS_BY_NAME
+def test_open_release_pr_pushes_the_commit_and_describes_it_with_the_changelog_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch)
+
+    result = _open_release_pr(publisher)
+
+    assert result.returncode == 0, result.stderr
+    head = git(publisher.repo, "rev-parse", "HEAD")
+    assert git(publisher.origin, "rev-parse", _RELEASE_REF) == head
+    (call,) = publisher.gh.calls()
+    assert call.args[:2] == ["pr", "create"]
+    assert _option(call.args, "--head") == "release/1.2.3"
+    assert _option(call.args, "--base") == "main"
+    assert _option(call.args, "--label") == "release"
+    assert _option(call.args, "--title") == "chore: release 1.2.3"
+    assert call.input == _NOTES
+    assert f"pull_request={_PR_URL}" in result.stdout.splitlines()
+
+
+def _branch_exists(publisher: _Publisher) -> None:
+    # At the base commit, where a plain push would fast-forward it.
+    git(publisher.origin, "branch", "release/1.2.3", "main")
+
+
+@_TOOLS_BY_NAME
+@pytest.mark.parametrize(
+    ("pr_code", "step", "advice", "taken"),
+    [
+        pytest.param(0, "push the branch", "already exists on origin; delete it", True, id="push"),
+        pytest.param(1, "open the pull request", "delete that branch", False, id="pull-request"),
+    ],
+)
+def test_open_release_pr_failure_after_the_scan_names_its_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pr_code: int,
+    step: str,
+    advice: str,
+    taken: bool,
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch, pr_code=pr_code)
+    if taken:
+        _branch_exists(publisher)
+
+    result = _open_release_pr(publisher)
+
+    assert f"open-release-pr failed at {step}: " in result.stderr, result.stderr
+    assert advice in result.stderr, result.stderr
+    assert result.returncode == 2
+    pushed = git(publisher.origin, "rev-parse", _RELEASE_REF)
+    assert pushed == git(publisher.repo, "rev-parse", "HEAD~1" if taken else "HEAD")
+    assert len(publisher.gh.calls()) == (0 if taken else 1)
+
+
+@_TOOLS_BY_NAME
+@pytest.mark.parametrize(
+    ("stage", "job_result", "outcome", "version", "issues", "title", "comment_on"),
+    [
+        pytest.param("readiness", "success", "hold", "1.2.3", "[]", None, None, id="hold"),
+        pytest.param(
+            "readiness",
+            "success",
+            "skip-for-cause",
+            "1.2.3",
+            "[]",
+            "Release 1.2.3: readiness skipped for cause",
+            None,
+            id="skip",
+        ),
+        pytest.param(
+            "prepare",
+            "failure",
+            "",
+            "1.2.3",
+            '[{"number": 8, "title": "Release 1.2.3: prepare failed"},'
+            ' {"number": 7, "title": "Release 1.2.3: prepare failed"}]',
+            "Release 1.2.3: prepare failed",
+            "7",
+            id="open-issue",
+        ),
+        pytest.param(
+            "prepare",
+            "cancelled",
+            "",
+            "1.2.3",
+            '[{"number": 7, "title": "Release 1.2.2: prepare failed"}]',
+            "Release 1.2.3: prepare failed",
+            None,
+            id="timeout",
+        ),
+        pytest.param(
+            "readiness",
+            "success",
+            "fail",
+            "1.2.3",
+            "[]",
+            "Release 1.2.3: readiness failed",
+            None,
+            id="fail",
+        ),
+        pytest.param(
+            "readiness",
+            "failure",
+            "",
+            "",
+            "[]",
+            "Release: readiness failed",
+            None,
+            id="no-version",
+        ),
+    ],
+)
+def test_notify_reports_a_failure_or_skip_once_per_title(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    job_result: str,
+    outcome: str,
+    version: str,
+    issues: str,
+    title: str | None,
+    comment_on: str | None,
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch, issues=issues)
+
+    result = _notify(publisher, stage, job_result, outcome, version, "main is red")
+
+    assert result.returncode == 0, result.stderr
+    calls = publisher.gh.calls()
+    assert not any("BOOLEY_LEAK_GUARD_KEY_B64" in call.env for call in calls)
+    if title is None:
+        assert not calls
+        assert "notification=none" in result.stdout.splitlines()
+        return
+    listing, write = calls
+    assert listing.args[:2] == ["issue", "list"]
+    assert _option(listing.args, "--state") == "open"
+    assert _option(listing.args, "--label") == "release"
+    assert write.input is not None and _RUN_URL in write.input
+    assert ("main is red" in write.input) == (job_result == "success")
+    if comment_on is not None:
+        assert write.args[:3] == ["issue", "comment", comment_on]
+        return
+    assert write.args[:2] == ["issue", "create"]
+    assert _option(write.args, "--title") == title
+    assert _option(write.args, "--label") == "release"
+    assert _option(write.args, "--assignee") == "maintainer"
+
+
+@_TOOLS_BY_NAME
+def test_notify_without_a_maintainer_opens_an_unassigned_issue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch)
+
+    result = _notify(publisher, "prepare", "failure", "", "1.2.3", "", assignee="")
+
+    assert result.returncode == 0, result.stderr
+    _, create = publisher.gh.calls()
+    assert create.args[:2] == ["issue", "create"]
+    assert "--assignee" not in create.args
+
+
+@_TOOLS_BY_NAME
+@pytest.mark.parametrize("command", ["open-release-pr", "notify"])
+def test_release_text_with_a_confidential_term_is_never_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch, notes=f"\n- Fixed the {_TERM} flow.\n")
+    refs = git(publisher.origin, "for-each-ref")
+
+    if command == "notify":
+        result = _notify(publisher, "readiness", "success", "fail", "1.2.3", f"{_TERM} is red")
+    else:
+        result = _open_release_pr(publisher)
+
+    assert "leak guard blocked this operation" in result.stderr, result.stderr
+    assert _TERM not in result.stderr
+    assert result.returncode == 2
+    assert not publisher.gh.calls()
+    assert git(publisher.origin, "for-each-ref") == refs

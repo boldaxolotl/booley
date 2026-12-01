@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from booley.core import host_shell, private_store
-from booley.runtime import issuance_invalidation, session_admission, session_issuance
+from booley.runtime import issuance_invalidation, session_issuance
 from booley.runtime.private_store import session_store_repair
 
 if TYPE_CHECKING:
@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 
 STORES: dict[str, Callable[[], ProjectStore]] = {
     "issuance": session_issuance.stamp_store,
-    "admission": session_admission.claim_store,
     "invalidation": issuance_invalidation.journal_store,
 }
 
@@ -45,7 +44,6 @@ def _scan_through_entry_point(name: str, project: Path) -> Callable[[], object]:
     """Return each store's own read-only scan entry point."""
     entry_points: dict[str, Callable[[], object]] = {
         "issuance": lambda: STORES["issuance"]().scan(),
-        "admission": lambda: session_admission.has_pending_claim(project),
         "invalidation": issuance_invalidation.pending_invalidations,
     }
     return entry_points[name]

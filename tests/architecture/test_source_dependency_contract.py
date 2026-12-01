@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import re
 from pathlib import Path
 
 import pytest
 
+from booley.flows.sim import record
+from tests.architecture import booley_contract, import_graph
+from tests.architecture import contract as contract_module
 from tests.architecture.booley_contract import BOOLEY_SOURCE_DEPENDENCY_CONTRACT
 from tests.architecture.contract import evaluate_contract, format_problems
 from tests.architecture.import_graph import (
@@ -36,6 +40,8 @@ _SIMULATION_RECORD_STORAGE_OWNERS = frozenset(
 _SIMULATION_RECORD_PREFIX = "booley.flows.sim.record"
 _SIMULATION_RECORD_SCAN = "simulation-record-storage-types"
 _TARGET_SCAN = "target-mechanics"
+_RECORD_PACKAGE_IMPORT_SCAN = "simulation-record-package-imports"
+_FUNCTION_SCAN = "defined-functions"
 
 
 @pytest.fixture(scope="module")
@@ -46,6 +52,8 @@ def production_source() -> SourceTreeAnalysis:
         {
             _SIMULATION_RECORD_SCAN: _simulation_record_storage_scan,
             _TARGET_SCAN: _target_mechanics_scan,
+            _RECORD_PACKAGE_IMPORT_SCAN: _simulation_record_package_imports,
+            _FUNCTION_SCAN: _defined_functions,
         },
     )
 
@@ -74,6 +82,23 @@ def test_production_source_dependencies_obey_approved_contract(
         if dependency.source.startswith("booley.flows")
         and dependency.target.startswith("booley.harness")
     ]
+
+
+def test_production_source_interface_widths_match_their_ceilings(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    widths = import_graph.interface_widths(production_source)
+
+    problems = contract_module.evaluate_interface_widths(
+        widths, booley_contract.INTERFACE_CEILINGS
+    )
+
+    assert not problems, (
+        "Interface width failures:\n"
+        + format_problems(problems)
+        + "\nSee 'Interface widths' in the module docstring of"
+        " tests/architecture/booley_contract.py."
+    )
 
 
 def test_job_and_report_owners_have_no_dependency_path_to_mcp_adapter(
@@ -438,3 +463,48 @@ def test_every_d26_diagnostic_owner_names_an_importable_module() -> None:
         if selector.kind == "exact" and importlib.util.find_spec(selector.module) is None
     ]
     assert not missing, f"D26 names modules that no longer exist: {missing}"
+
+
+def _simulation_record_package_imports(module: SourceModule, tree: ast.Module) -> list[str]:
+    return [
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and _resolved_import_from(module.name, module.is_package, node)
+        == _SIMULATION_RECORD_PREFIX
+        for alias in node.names
+    ]
+
+
+def _defined_functions(_module: SourceModule, tree: ast.Module) -> list[str]:
+    return [
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+
+def test_simulation_record_package_exports_only_names_something_imports(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """D31 makes the package the public interface: an export no importer uses only widens it."""
+    tests = analyze_source_tree(
+        _SOURCE_ROOT.parents[1] / "tests",
+        {_RECORD_PACKAGE_IMPORT_SCAN: _simulation_record_package_imports},
+    )
+    imported = {
+        *production_source.findings(_RECORD_PACKAGE_IMPORT_SCAN),
+        *tests.findings(_RECORD_PACKAGE_IMPORT_SCAN),
+    }
+
+    assert sorted(set(record.__all__) - imported) == []
+
+
+def test_contract_docstring_names_only_existing_functions(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """A function the contract tells callers to use must exist."""
+    named = set(re.findall(r"`(\w+)\(\)`", booley_contract.__doc__ or ""))
+
+    assert named
+    assert sorted(named - set(production_source.findings(_FUNCTION_SCAN))) == []

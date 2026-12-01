@@ -86,23 +86,12 @@ def _step(name: str, state: str | Callable[[], str], call: Callable[[], _T]) -> 
 
 
 def _reject_existing_vscode(project: Path) -> None:
-    """Refuse before any change when VS Code owns, or is about to start, the Sandbox."""
-    from booley.runtime import session_admission
-
+    """Refuse before any change when VS Code owns the Sandbox."""
     vscode = sr.vscode_session_container(project)
     if vscode:
         raise sr.SessionError(
             f"VS Code owns the active Sandbox {vscode!r}; use "
             "'Dev Containers: Rebuild Container' so the editor can replace it safely"
-        )
-    try:
-        pending = session_admission.has_pending_claim(project)
-    except session_admission.AdmissionError as exc:
-        raise sr.SessionError(str(exc)) from exc
-    if pending:
-        raise sr.SessionError(
-            "VS Code is starting a Sandbox for this Project; wait for it, or run "
-            "`booley session down` to clear a stale start claim"
         )
 
 

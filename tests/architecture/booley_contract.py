@@ -41,8 +41,8 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   and its half of FIFO streaming. The Simulation Flow owns attempt freshness, stall policy,
   manifests, publication, and the decision that a store is a Trace Artifact.
 - Simulation Record storage (D31): callers use the public `booley.flows.sim.record` package
-  (`authenticate_work_item()`, `inspect_retained_simulation_record()`), which returns immutable
-  results and hides store layout, recovery, and storage errors. Only the coordinator and the
+  (`authenticate_work_item()`, `read_durable_results()`, `collect_pre_sim_firings()`), which
+  return immutable results and hide store layout and recovery. Only the coordinator and the
   inspection module touch the store; an AST check keeps `SimulationRecordStore`,
   `SimulationRecordRecovery`, `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
 - Commit policy and Feedback (D32-D34): `booley.commit_policy` is the one commit-policy
@@ -50,6 +50,18 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   adapters. Feedback renders reports from an `Environment` value the commands build, so it never
   imports them.
 - Presentation (D40): terminal colors, tables, and the heartbeat sit below every owner.
+
+Interface widths. A unit is a top-level package of `src/booley`, or a package directly beneath one;
+a deeper package counts inside its second-level unit, and files directly in a top-level package are
+that package's own unit. A directory holding modules counts as a package here, and a file directly
+in `src/booley` belongs to no unit. The names width is the number of distinct module-and-name pairs
+of a unit that modules outside it import, a whole-module import counting as one name. The modules
+width is the number of distinct modules of the unit imported from outside it. Both count deferred
+and `TYPE_CHECKING` imports. `INTERFACE_CEILINGS` records a ceiling for each width of every unit.
+Raise a ceiling only when no name the unit already exposes serves the need and the need cannot be
+put behind one, and say why in the PR. The change that narrows a unit lowers its ceilings in the
+same change; the test fails once a ceiling exceeds its width by more than one tenth, rounded up,
+and names the value to record.
 
 Changing the contract. Change this file in the same change, and attach the output of
 `python3 tests/architecture/compare_report.py --before-ref <base> --after-ref <head> --repo-root .`
@@ -68,10 +80,13 @@ to a PR that moves a boundary.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from tests.architecture.contract import (
     ArchitectureContract,
     CompositionPermission,
     DirectionRule,
+    InterfaceCeiling,
     ModuleSelector,
 )
 
@@ -469,6 +484,44 @@ LEGACY_WAIVERS = ()
 # dissolved the last large group once Flows no longer imported Harness. The
 # production SCC metadata test requires tightening on every split.
 APPROVED_LEGACY_SCCS = (frozenset(("booley.fusesoc", "booley.targets")),)
+
+# See "Interface widths" above before changing a ceiling.
+INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
+    "booley.agent_workspace": InterfaceCeiling(6, 2),
+    "booley.audit": InterfaceCeiling(34, 14),
+    "booley.bwave": InterfaceCeiling(12, 2),
+    "booley.commit_policy": InterfaceCeiling(13, 2),
+    "booley.config": InterfaceCeiling(160, 18),
+    "booley.core": InterfaceCeiling(175, 34),
+    "booley.data": InterfaceCeiling(0, 0),
+    "booley.data.docker": InterfaceCeiling(1, 1),
+    "booley.data.edalize": InterfaceCeiling(0, 0),
+    "booley.dev_support": InterfaceCeiling(3, 1),
+    "booley.docker": InterfaceCeiling(1, 1),
+    "booley.eda": InterfaceCeiling(1, 1),
+    "booley.eda.provisioning": InterfaceCeiling(19, 5),
+    "booley.evidence": InterfaceCeiling(41, 8),
+    "booley.feedback": InterfaceCeiling(8, 5),
+    "booley.flows": InterfaceCeiling(230, 55),
+    "booley.flows.fpga": InterfaceCeiling(3, 2),
+    "booley.flows.lint": InterfaceCeiling(1, 1),
+    "booley.flows.mutation": InterfaceCeiling(2, 1),
+    "booley.flows.sim": InterfaceCeiling(98, 27),
+    "booley.flows.synth": InterfaceCeiling(4, 3),
+    "booley.fusesoc": InterfaceCeiling(36, 6),
+    "booley.harness": InterfaceCeiling(7, 5),
+    "booley.harness.dashboard": InterfaceCeiling(1, 1),
+    "booley.harness.setup": InterfaceCeiling(66, 14),
+    "booley.mcp": InterfaceCeiling(17, 5),
+    "booley.measurement": InterfaceCeiling(58, 18),
+    "booley.presentation": InterfaceCeiling(32, 6),
+    "booley.projects": InterfaceCeiling(12, 3),
+    "booley.review": InterfaceCeiling(28, 4),
+    "booley.runtime": InterfaceCeiling(486, 109),
+    "booley.runtime.job_observation": InterfaceCeiling(2, 1),
+    "booley.specialists": InterfaceCeiling(10, 6),
+    "booley.targets": InterfaceCeiling(46, 8),
+}
 
 BOOLEY_SOURCE_DEPENDENCY_CONTRACT = ArchitectureContract(
     rules=DIRECTION_RULES,
