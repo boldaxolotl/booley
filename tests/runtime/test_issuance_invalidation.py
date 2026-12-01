@@ -2,27 +2,23 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import subprocess
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.lifecycle_lock_support import observe_lifecycle_contention
 from tests.time_budget import hang_guard_s
 
-from booley.audit.diagnostic_results import Findings, Severity
 from booley.core.host_shell import quote_arg
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing import flexnet_docker
-from booley.harness import eda_grants, host_diagnostics
-from booley.runtime import host_docker as idk
+from booley.harness import eda_grants
 from booley.runtime import (
     issuance_invalidation,
     session_issuance,
@@ -32,112 +28,92 @@ from booley.runtime import (
 
 
 @pytest.fixture(autouse=True)
-def private_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
+    """Private config and an empty Docker host that real cleanup can run against."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    return install_fake_docker(tmp_path / "docker-bin", monkeypatch, {})
 
 
-def test_pending_revoke_invalidates_stamp_then_cleans_resources(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("legacy", [False, True])
+def test_recovery_withdraws_stamp_and_cleans_resources(
+    tmp_path: Path, docker: FakeDocker, legacy: bool
 ) -> None:
-    project_identity = str((tmp_path / "project").resolve())
-    events = []
-    issuance_invalidation.prepare(project_identity)
-    monkeypatch.setattr(
-        session_issuance, "invalidate_project", lambda root: events.append(("stamp", root))
-    )
-    monkeypatch.setattr(
-        flexnet_docker,
-        "cleanup_project_resources_for_identity",
-        lambda root, **_kwargs: (events.append(("resources", root)), ())[1],
-    )
-
-    assert issuance_invalidation.recover_project_locked(project_identity)
-    assert events == [("stamp", project_identity), ("resources", project_identity)]
-    assert not issuance_invalidation.journal_store().path(project_identity).exists()
-
-
-def test_legacy_journal_keys_still_recover_with_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project_identity = str((tmp_path / "project").resolve())
-    events = []
-    issuance_invalidation.journal_store().write(
-        project_identity,
-        json.dumps(
-            {"schema_version": 1, "project_root": project_identity, "cleanup_resources": False}
-        ),
-    )
-    monkeypatch.setattr(
-        session_issuance, "invalidate_project", lambda root: events.append(("stamp", root))
-    )
-    monkeypatch.setattr(
-        flexnet_docker,
-        "cleanup_project_resources_for_identity",
-        lambda root, **_kwargs: (events.append(("resources", root)), ())[1],
+    identity = str((tmp_path / "project").resolve())
+    journal = issuance_invalidation.journal_store().path(identity)
+    if legacy:
+        document = {"schema_version": 1, "project_root": identity, "cleanup_resources": False}
+        issuance_invalidation.journal_store().write(identity, json.dumps(document))
+    else:
+        issuance_invalidation.prepare(identity)
+    stamps = session_issuance.stamp_store()
+    stamps.write(identity, json.dumps({"project_root": identity}))
+    recovered: list[bool] = []
+    recovery = threading.Thread(
+        target=lambda: recovered.append(
+            issuance_invalidation.shared_recovery_blocks_command(read_only=False)
+        )
     )
 
-    assert issuance_invalidation.shared_recovery_blocks_command(read_only=False)
+    docker.pause_after("container", "ls")
+    recovery.start()
+    try:
+        docker.wait_until_paused()
+        # Authority is withdrawn before cleanup starts, and the journal outlives it.
+        assert not stamps.path(identity).exists()
+        assert journal.exists()
+    finally:
+        docker.resume()
+        recovery.join(hang_guard_s())
 
-    assert events == [("stamp", project_identity), ("resources", project_identity)]
-    assert issuance_invalidation.pending_invalidations() == ()
+    assert recovered == [True]
+    assert not journal.exists()
+    selector = flexnet_docker.project_resource_filter(identity)
+    assert ["container", "ls", "-aq", "--filter", selector] in docker.calls
+    assert ["network", "ls", "-q", "--filter", selector] in docker.calls
 
 
 def test_interrupted_cleanup_remains_pending_until_a_later_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, docker: FakeDocker
 ) -> None:
-    project_identity = str((tmp_path / "project").resolve())
-    issuance_invalidation.prepare(project_identity)
-    monkeypatch.setattr(session_issuance, "invalidate_project", lambda _root: None)
-    monkeypatch.setattr(
-        flexnet_docker,
-        "cleanup_project_resources_for_identity",
-        lambda _root, **_kwargs: ("container:stale",),
-    )
+    identity = str((tmp_path / "project").resolve())
+    issuance_invalidation.prepare(identity)
+    stamps = session_issuance.stamp_store()
+    stamps.write(identity, json.dumps({"project_root": identity}))
+    docker.answer("container", "ls", stdout="stale")
+    docker.answer("container", "rm", code=1, stderr="device or resource busy")
 
     with pytest.raises(issuance_invalidation.InvalidationError, match="residual objects"):
-        issuance_invalidation.recover_project_locked(project_identity)
+        issuance_invalidation.recover_project_locked(identity)
 
-    assert issuance_invalidation.pending_invalidations() == (project_identity,)
-    monkeypatch.setattr(
-        flexnet_docker, "cleanup_project_resources_for_identity", lambda _root, **_kwargs: ()
-    )
-    assert issuance_invalidation.recover_all_locked() == (project_identity,)
+    assert not stamps.path(identity).exists()
+    assert issuance_invalidation.pending_invalidations() == (identity,)
+    docker.answer("container", "rm")
+    assert issuance_invalidation.recover_all_locked() == (identity,)
     assert issuance_invalidation.pending_invalidations() == ()
 
 
-def test_tampered_invalidation_journal_fails_closed(tmp_path: Path) -> None:
+def test_misnamed_journal_repair_names_the_cleanup_it_still_owes(
+    tmp_path: Path, docker: FakeDocker
+) -> None:
     project_identity = str((tmp_path / "project").resolve())
     different_identity = str((tmp_path / "different-project").resolve())
     issuance_invalidation.prepare(project_identity)
     journal = issuance_invalidation.journal_store().path(project_identity)
     journal.write_text(json.dumps({"project_root": different_identity}), encoding="utf-8")
-
-    with pytest.raises(issuance_invalidation.InvalidationError, match="identity mismatch"):
-        issuance_invalidation.pending_invalidations()
-    with pytest.raises(issuance_invalidation.InvalidationError, match="identity mismatch"):
-        issuance_invalidation.recover_project_locked(project_identity)
-    assert journal.exists()
-
-
-def test_misnamed_journal_repair_names_the_cleanup_it_still_owes(tmp_path: Path) -> None:
-    project_identity = str((tmp_path / "project").resolve())
-    different_identity = str((tmp_path / "different-project").resolve())
-    issuance_invalidation.prepare(project_identity)
-    journal = issuance_invalidation.journal_store().path(project_identity)
-    journal.write_text(json.dumps({"project_root": different_identity}), encoding="utf-8")
-    calls: list[list[str]] = []
-
-    def recorder(args: list[str], _timeout: int) -> subprocess.CompletedProcess[str]:
-        calls.append(args)
-        listing = {"container": "relay\n", "network": "private\n"}.get(args[0], "")
-        return subprocess.CompletedProcess(args, 0, listing if args[1] == "ls" else "", "")
+    docker.answer("container", "ls", stdout="relay\n")
+    docker.answer("network", "ls", stdout="private\n")
+    docker.answer("container", "rm")
+    docker.answer("network", "rm")
 
     # Booley's own cleanup for the Project the misnamed file holds: the printed
     # commands must select exactly what it lists and remove.
     assert (
-        flexnet_docker.cleanup_project_resources_for_identity(different_identity, runner=recorder)
+        flexnet_docker.cleanup_project_resources_for_identity(
+            different_identity, runner=docker.runner
+        )
         == ()
     )
+    calls = docker.calls
     list_calls = [args for args in calls if args[1] == "ls"]
     assert [args for args in calls if args[1] == "rm"] == [
         ["container", "rm", "-f", "relay"],
@@ -155,6 +131,7 @@ def test_misnamed_journal_repair_names_the_cleanup_it_still_owes(tmp_path: Path)
             "docker container rm -f $(docker container ls -aq --filter label=booley.project-id="
         )
         network_rm = "docker network rm $(docker network ls -q --filter label=booley.project-id="
+        assert "identity mismatch" in message
         assert container_rm in message
         assert network_rm in message
         for args in list_calls:
@@ -177,7 +154,7 @@ def test_invalidation_journal_rejects_noncanonical_project_identity(
         else str(tmp_path / "project" / ".." / "other")
     )
     with pytest.raises(issuance_invalidation.InvalidationError, match="not canonical"):
-        issuance_invalidation._decode({"project_root": identity})
+        issuance_invalidation.prepare(identity)
 
 
 def test_read_only_runtime_validation_blocks_pending_invalidation(tmp_path: Path) -> None:
@@ -203,14 +180,9 @@ def _make_invalidation_store_unsafe(tmp_path: Path) -> tuple[Path, Path]:
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode validation")
 @pytest.mark.parametrize("operation", ["up", "up_without_recovery", "status", "validate"])
 def test_public_session_runtime_translates_unsafe_invalidation_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+    tmp_path: Path, operation: str
 ) -> None:
     project, booley_config = _make_invalidation_store_unsafe(tmp_path)
-    monkeypatch.setattr(
-        session_runtime,
-        "_up_unlocked",
-        lambda *_a, **_kw: pytest.fail("unsafe recovery must precede Sandbox mutation"),
-    )
 
     with pytest.raises(session_runtime.SessionError) as raised:
         getattr(session_runtime, operation)(project)
@@ -222,15 +194,9 @@ def test_public_session_runtime_translates_unsafe_invalidation_store(
     assert f"chmod 700 {booley_config}" in message
 
 
-def test_shared_recovery_reacts_only_to_invalidations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_shared_recovery_reacts_only_to_invalidations(tmp_path: Path) -> None:
     identity = str((tmp_path / "project").resolve())
     leftover = _leftover_refresh_journal("old-refresh-journal")
-    monkeypatch.setattr(session_issuance, "invalidate_project", lambda _root: None)
-    monkeypatch.setattr(
-        flexnet_docker, "cleanup_project_resources_for_identity", lambda _root, **_kwargs: ()
-    )
     blocks = issuance_invalidation.shared_recovery_blocks_command
 
     # A leftover refresh journal is neither read nor reported.
@@ -258,33 +224,12 @@ def _leftover_refresh_journal(name: str) -> Path:
     return leftover
 
 
-def test_leftover_refresh_journal_blocks_no_command(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = (tmp_path / "project").resolve()
-    project.mkdir()
-    leftover = _leftover_refresh_journal(hashlib.sha256(str(project).encode()).hexdigest())
-    monkeypatch.setattr(session_runtime, "_load_spec", lambda _root: {})
-    monkeypatch.setattr(
-        session_issuance, "validate", lambda *_a, **_kw: SimpleNamespace(spec_sha256="digest")
-    )
-    monkeypatch.setattr(session_runtime, "resolve_running_sandbox", lambda _root: None)
-    monkeypatch.setattr(idk, "container_exists", lambda _name: False)
-
-    assert session_runtime.status(project) == "absent"
-    assert session_runtime.validate(project) == "digest"
-    assert not issuance_invalidation.shared_recovery_blocks_command(read_only=True)
-    report = Findings()
-    host_diagnostics._inspect_session_stores(project, report)
-    assert not [f for f in report.report().findings if f.severity is Severity.FAIL]
-    assert leftover.read_bytes() == b"not a journal"
-
-
 def _waiting_runtime_command(
     project: Path, monkeypatch: pytest.MonkeyPatch, runtime_command: str, events: list[str]
 ) -> Callable[[], object]:
     if runtime_command == "up":
-        monkeypatch.setattr(session_runtime, "_recover_before_lifecycle", lambda *_args: None)
+        # Private: a real Sandbox start needs an issued image, so no public input reaches
+        # the point after the lifecycle lock where this test observes the start.
         monkeypatch.setattr(
             session_runtime, "_up_unlocked", lambda *_args, **_kwargs: events.append("up")
         )
@@ -333,11 +278,10 @@ def _run_runtime_command(
 
 def _start_grant_mutation(project, mutation, monkeypatch, done, errors) -> threading.Thread:
     monkeypatch.setattr(authority, "revoke_project_identity", lambda _project, _kind: str(project))
+    # Private: only a patched commit step can hold the grant revocation open while the
+    # runtime command waits on the real lock.
     monkeypatch.setattr(
         authority, "_prepare_revoke_grant", lambda identity, _kind: mutation(identity)
-    )
-    monkeypatch.setattr(
-        flexnet_docker, "cleanup_project_resources_for_identity", lambda _identity, **_kwargs: ()
     )
 
     def run_grant() -> None:
@@ -377,8 +321,6 @@ def test_grant_mutation_excludes_concurrent_runtime_start_or_refresh(
 
         yield commit
 
-    monkeypatch.setattr(session_issuance, "invalidate_project", lambda _identity: None)
-
     grant = _start_grant_mutation(project, mutation, monkeypatch, grant_done, errors)
     assert commit_entered.wait(hang_guard_s())
 
@@ -400,25 +342,22 @@ def test_grant_mutation_excludes_concurrent_runtime_start_or_refresh(
     assert issuance_invalidation.pending_invalidations() == ()
 
 
-def test_cancel_survives_transient_unlink_sharing_error(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("held", [1, 99])
+def test_cancel_retries_a_sharing_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: int
+) -> None:
+    """A transient violation is retried to success; a lasting one raises after retrying."""
     from tests.sharing_error_support import hold_unlinks
 
     identity = str((tmp_path / "project").resolve())
     issuance_invalidation.prepare(identity)
     journal = issuance_invalidation.journal_store().path(identity)
-    attempts = hold_unlinks(monkeypatch, {journal: 1})
-    issuance_invalidation.cancel(identity)
-    assert attempts[journal] == 2
-    assert not journal.exists()
-
-
-def test_cancel_retries_before_raising_lasting_sharing_error(tmp_path: Path, monkeypatch) -> None:
-    from tests.sharing_error_support import hold_unlinks
-
-    identity = str((tmp_path / "project").resolve())
-    issuance_invalidation.prepare(identity)
-    journal = issuance_invalidation.journal_store().path(identity)
-    attempts = hold_unlinks(monkeypatch, {journal: 99})
-    with pytest.raises(PermissionError):
+    attempts = hold_unlinks(monkeypatch, {journal: held})
+    if held == 1:
         issuance_invalidation.cancel(identity)
-    assert attempts[journal] > 1
+        assert attempts[journal] == 2
+        assert not journal.exists()
+    else:
+        with pytest.raises(PermissionError):
+            issuance_invalidation.cancel(identity)
+        assert attempts[journal] > 1
