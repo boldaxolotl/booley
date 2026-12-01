@@ -298,8 +298,9 @@ def test_running_exact_target_is_idempotent_at_cap(
     session_admission.admit_start(project, target_name="headless")
 
 
-def test_vscode_cleanup_rejects_mismatched_sealed_project_identity(
-    tmp_path: Path, docker: FakeDocker
+@pytest.mark.parametrize("entry", ["cleanup", "admit"])
+def test_mismatched_sealed_project_identity_is_refused(
+    tmp_path: Path, docker: FakeDocker, entry: str
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -313,7 +314,10 @@ def test_vscode_cleanup_rejects_mismatched_sealed_project_identity(
     )
 
     with pytest.raises(session_admission.AdmissionError, match="identity disagrees"):
-        session_admission.vscode_sandboxes(project)
+        if entry == "admit":
+            session_admission.admit_start(project, target_name="headless")
+        else:
+            session_admission.vscode_sandboxes(project)
 
 
 def test_unrelated_stopped_sandbox_is_not_in_admission_boundary(

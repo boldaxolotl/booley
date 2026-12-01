@@ -238,8 +238,8 @@ Try:
   descendants; then `up`/`enter` again.
 - `session refresh` after a permitted change gives a new immutable identity; an injected
   replacement failure names the failing step and what is still running, and
-  rerunning `session refresh` converges; refreshing a VS Code-owned runtime
-  is refused.
+  rerunning `session refresh` converges; refreshing a runtime that VS Code
+  created before the candidate was installed is refused.
 - VS Code **Reopen in Container** (needs VS Code with Dev Containers)
   stops at the host hook with a refusal naming `booley session up`; no
   container, network or relay is created.

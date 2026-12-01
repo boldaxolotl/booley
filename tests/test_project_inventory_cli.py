@@ -351,7 +351,7 @@ def test_purge_accepts_a_forgotten_root_unless_a_grant_holds_it(
         assert json.loads(capsys.readouterr().out)["purge"]["removed"] == [own]
     assert f"{project_image_name(other)}:latest" in docker.images
     assert str(other) in [entry.project_root for entry in project_inventory.project_inventory()]
-    # A refused purge withdraws nothing; an accepted one clears the stamp and claim.
+    # A refused purge withdraws nothing; an accepted one clears the stamp.
     assert _session_files_remain(str(deleted)) is grant
 
 
@@ -622,7 +622,7 @@ def test_apply_rechecks_before_deletion(
     assert tag in docker.images and docker.removals() == []
 
 
-def test_forget_withdraws_issuance_stamp_and_admission_claim(
+def test_forget_withdraws_issuance_stamp(
     tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
 ) -> None:
     kept = _remember(tmp_path / "kept")
@@ -771,7 +771,7 @@ def test_forget_incomplete_observation_preserves_inventory(
 def test_prune_stamps_withdraws_only_orphan_session_files(
     tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Only a deleted, unremembered root loses its stamp and claim; no Docker command runs."""
+    """Only a deleted, unremembered root loses its stamp; no Docker command runs."""
     orphan = str(tmp_path / "orphan")
     remembered_gone = _remember(tmp_path, "remembered-gone")
     existing = tmp_path / "existing"

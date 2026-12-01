@@ -3974,6 +3974,7 @@ def test_session_prepare_refuses_and_names_session_up(tmp_path, monkeypatch, cap
 
     error = capsys.readouterr().err
     assert result == 2 and "booley session up" in error, "prepare must refuse naming session up"
+    assert len(error.splitlines()) == 1, "the refusal is the only message"
     assert set(tmp_path.rglob("*")) == before
 
 

@@ -987,7 +987,6 @@ _ENTER_HELP = (
 
 def _add_session_subparser(sub) -> None:
     """Add lifecycle controls for the Sandbox."""
-    from booley.flows.cli_arguments import add_project_root_alias
 
     root_opt = _project_root_parent("_cli_project_session_down")
     session_p = sub.add_parser(
@@ -1018,7 +1017,8 @@ def _add_session_subparser(sub) -> None:
     session_sub.add_parser("status", help="Print running/stopped/absent, or a pending recovery")
     session_sub.add_parser("validate", help="Validate the host-issued Sandbox specification")
     prepare_p = session_sub.add_parser("prepare")
-    add_project_root_alias(prepare_p, "_cli_project_session_prepare")
+    # An earlier spec's flag: accepted without the alias warning, as prepare only refuses.
+    prepare_p.add_argument("--project-root", help=argparse.SUPPRESS)
     session_sub.add_parser(
         "refresh",
         help="Rebuild the configured image from current Booley sources, recreate the session "
