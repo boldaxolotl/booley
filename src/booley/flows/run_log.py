@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import stat
 import time
@@ -10,9 +11,16 @@ from pathlib import Path
 
 from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.booley_dir_links import is_booley_dir_entry
-from booley.runtime.filesystem_utils import is_transient_read_error, open_with_sharing_retry
+from booley.flows import artifacts
+from booley.runtime.filesystem_utils import (
+    is_transient_read_error,
+    make_directories,
+    open_with_sharing_retry,
+)
 from booley.runtime.regular_file import open_regular_nofollow
 from booley.runtime.timefmt import utc_now_rfc3339
+
+logger = logging.getLogger(__name__)
 
 RUN_LOG_NAME = "run.log"
 RUN_LOG_HEADER_PREFIX = "[BOOLEY RUN_LOG]"
@@ -209,7 +217,30 @@ def write_run_log_progress(
 def write_run_log(work_dir: str | Path, text: str, max_bytes: int | None = 10_000_000) -> Path:
     """Atomically persist Flow output, preserving an existing ownership header."""
     path = Path(work_dir, RUN_LOG_NAME)
-    first, _ = _read_run_log_head(path)
+    _write_log_file(path, text, max_bytes)
+    return path
+
+
+def persist_run_log(
+    path: Path, text: str, *, root: Path | str, max_bytes: int | None = 10_000_000
+) -> str:
+    """Best-effort: write *text* to the log *path*, never failing the run.
+
+    Creates the folder, caps and writes atomically like ``write_run_log``.
+    Returns *path* relative to *root*, or "" when the filesystem refused.
+    """
+    try:
+        make_directories(path.parent)
+        _write_log_file(path, text, max_bytes)
+    except OSError:
+        logger.debug("could not persist run log %s", path, exc_info=True)
+        return ""
+    return artifacts.relative(path, root) or ""
+
+
+def _write_log_file(path: Path, text: str, max_bytes: int | None) -> None:
+    """Cap and atomically write *text*; only ``run.log`` keeps an ownership header."""
+    first = _read_run_log_head(path)[0] if path.name == RUN_LOG_NAME else b""
     is_header = first.startswith(RUN_LOG_HEADER_PREFIX.encode()) and first.endswith(b"\n")
     header = first if is_header else b""
     body = text.encode("utf-8", errors="replace")
@@ -219,7 +250,6 @@ def write_run_log(work_dir: str | Path, text: str, max_bytes: int | None = 10_00
         else header + cap_log_bytes(body, max(0, max_bytes - len(header)))
     )
     atomic_replace_bytes(path, data, mode=None, durability=Durability.NONE)
-    return path
 
 
 __all__ = [
@@ -233,6 +263,7 @@ __all__ = [
     "current_run_token",
     "format_run_log_header",
     "parse_run_log_header",
+    "persist_run_log",
     "write_run_log",
     "write_run_log_progress",
 ]
