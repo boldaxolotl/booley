@@ -78,6 +78,8 @@ class RuntimeInspectionRequest:
     # The spec init would issue now, pinned to the given image ID. Runtime cannot import
     # the harness, so host Doctor injects it; None means Doctor runs inside the Sandbox.
     expected_spec: Callable[[str | None], dict] | None = None
+    # Where host Doctor runs; from a linked worktree, `booley init` remedies name its main checkout.
+    checkout: Path | None = None
 
     @functools.cached_property
     def remedy(self) -> str:
@@ -85,7 +87,7 @@ class RuntimeInspectionRequest:
 
         One request is one inspection: callers build a fresh request per run.
         """
-        return session_runtime.sandbox_remedy(self.project_root)
+        return session_runtime.sandbox_remedy(self.project_root, checkout=self.checkout)
 
 
 @dataclass(frozen=True)
@@ -177,8 +179,9 @@ def _check_devcontainer_spec(request: RuntimeInspectionRequest, report: Findings
                 "`booley init` is not checked in a Sandbox Booley did not create"
             )
             return
+        init = runtime_context.booley_init_command(request.checkout, code=True)
         _spec_warning(
-            request, report, "no .devcontainer/devcontainer.json - run `booley init` (or `--seed`)"
+            request, report, f"no .devcontainer/devcontainer.json - run {init} (or `--seed`)"
         )
         return
     try:
@@ -190,7 +193,7 @@ def _check_devcontainer_spec(request: RuntimeInspectionRequest, report: Findings
             f"{path} does not parse: {exc}",
             "repair this Sandbox's devcontainer.json, then rebuild the Sandbox from it"
             if runtime_context.in_hand_written_sandbox()
-            else "re-run booley init",
+            else f"re-run {runtime_context.booley_init_command(request.checkout)}",
         )
         return
     spec_app = dc.spec_agent_app(spec)
@@ -533,7 +536,9 @@ def _inspect_live_runtime(
     elif drifted:
         report.fail(
             "live Sandbox state differs from current host issuance",
-            session_runtime.issued_runtime_drift_fix(request.project_root, issuance, drifted),
+            session_runtime.issued_runtime_drift_fix(
+                request.project_root, issuance, drifted, checkout=request.checkout
+            ),
         )
     elif containers:
         report.pass_("live Sandbox state matches the current host issuance")

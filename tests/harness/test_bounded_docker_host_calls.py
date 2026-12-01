@@ -188,7 +188,7 @@ def _container_uid_events(root: Path) -> list[tuple[str, str]]:
 def _runtime_marker_events() -> list[tuple[str, str]]:
     events = _Events()
     doctor._check_image_bakes_runtime_marker(
-        "docker", "img", events.pass_, events.warn, events.skip
+        "docker", "img", events.pass_, events.warn, events.skip, checkout=None
     )
     return events.log
 

@@ -49,6 +49,7 @@ from booley.runtime.platform_paths import (
     same_host_path,
 )
 from booley.runtime.project_prepare import find_post_setup_hook
+from booley.runtime.runtime_context import booley_init_command
 from booley.runtime.sandbox_apply import (
     REBUILD_CONTAINER,
     Attachment,
@@ -1326,13 +1327,14 @@ def _vscode_config_matches_workspace(labels: Mapping[str, Any], workspace: Path)
     )
 
 
-def _outdated_vscode_container_remedy(names: list[str]) -> str:
+def _outdated_vscode_container_remedy(names: list[str], checkout: Path | None) -> str:
     """Name the host repair for running VS Code containers with outdated mounts."""
     joined = " ".join(names)
     return (
         f"close VS Code, then on the host run `docker stop {joined}` and `docker rm {joined}` "
         "(mounted folders and named volumes survive; anything written only inside the "
-        "container is lost), run `booley init --seed`, and reopen the folder in the "
+        f"container is lost), run {booley_init_command(checkout, seed=True, code=True)}, "
+        "and reopen the folder in the "
         "container (Dev Containers: Rebuild Container)"
     )
 
@@ -1403,7 +1405,9 @@ def _classify_drifted_container(
     return "vscode" if pinned else "outdated"
 
 
-def issued_runtime_drift_fix(workspace: Path, issuance: Issuance, drifted: list[str]) -> str:
+def issued_runtime_drift_fix(
+    workspace: Path, issuance: Issuance, drifted: list[str], *, checkout: Path | None = None
+) -> str:
     """Return the documented recreate steps for each drifted Sandbox resource."""
     from booley.runtime import session_issuance as runtime_spec
 
@@ -1422,14 +1426,16 @@ def issued_runtime_drift_fix(workspace: Path, issuance: Issuance, drifted: list[
     if ambiguous:
         actions.append(_ambiguous_sandbox_remedy(ambiguous))
     if outdated:
-        actions.append(_outdated_vscode_container_remedy(outdated))
+        actions.append(_outdated_vscode_container_remedy(outdated, checkout))
     if vscode:
         names = ", ".join(repr(name) for name in vscode)
-        steps = apply_steps(Attachment.VSCODE, managed=managed)
+        steps = apply_steps(Attachment.VSCODE, managed=managed, checkout=checkout)
         actions.append(f"for VS Code Sandbox(s) {names}, {steps}")
     if canonical in drifted:
-        actions.append(apply_steps(Attachment.HEADLESS, managed=managed))
-    return "; ".join(actions) if actions else apply_steps(None, managed=managed)
+        actions.append(apply_steps(Attachment.HEADLESS, managed=managed, checkout=checkout))
+    if actions:
+        return "; ".join(actions)
+    return apply_steps(None, managed=managed, checkout=checkout)
 
 
 def _stopped_vscode_reconcile_candidates(workspace: Path, issuance: Issuance) -> list[str]:
@@ -2360,17 +2366,24 @@ def _misnamed_stamp_prefix(workspace: Path) -> str:
     return ""
 
 
-def _owner_steps(workspace: Path, attachment: Attachment | None, *, refreshable: bool) -> str:
+def _owner_steps(
+    workspace: Path, attachment: Attachment | None, *, refreshable: bool, checkout: Path | None
+) -> str:
     """Return the documented steps for *attachment*, with the first-step prefixes."""
     managed = image_is_managed(workspace)
     prefix = "" if managed else "rebuild/pull the selected external image, then "
     if not refreshable:
         prefix = _misnamed_stamp_prefix(workspace) + prefix
-    return prefix + apply_steps(attachment, managed=managed, refreshable=refreshable)
+    return prefix + apply_steps(
+        attachment, managed=managed, refreshable=refreshable, checkout=checkout
+    )
 
 
-def sandbox_remedy(workspace: Path) -> str:
-    """Choose the documented host workflow that recreates the Project's Sandbox."""
+def sandbox_remedy(workspace: Path, *, checkout: Path | None = None) -> str:
+    """Choose the documented host workflow that recreates the Project's Sandbox.
+
+    *checkout* is where the user reads the remedy, when that may be a linked worktree.
+    """
     from booley.runtime import session_issuance as runtime_spec
     from booley.runtime.runtime_context import inside_session_runtime
 
@@ -2389,10 +2402,10 @@ def sandbox_remedy(workspace: Path) -> str:
         return (
             "restore Docker connectivity and inspect Sandbox ownership on the host before repair"
         )
-    return _owner_steps(workspace, attachment, refreshable=refreshable)
+    return _owner_steps(workspace, attachment, refreshable=refreshable, checkout=checkout)
 
 
-def sandbox_entry_remedy(workspace: Path, exc: Exception) -> str:
+def sandbox_entry_remedy(workspace: Path, exc: Exception, *, checkout: Path | None = None) -> str:
     """Advise on a failure to enter the Project's Sandbox for a diagnostic probe.
 
     A capacity refusal is cleared by freeing capacity. Anything else (a running
@@ -2402,4 +2415,4 @@ def sandbox_entry_remedy(workspace: Path, exc: Exception) -> str:
     """
     if isinstance(exc, SessionError) and str(exc).startswith("Sandbox start refused:"):
         return "free Sandbox capacity using the command in the refusal, then retry"
-    return f"{sandbox_remedy(workspace)}, then retry"
+    return f"{sandbox_remedy(workspace, checkout=checkout)}, then retry"

@@ -2477,13 +2477,13 @@ def _mutate_issuance_identity(setting, project, tmp_path, config, monkeypatch):
 
 
 def _refresh_source_mutator(project, tmp_path, monkeypatch):
-    from booley.harness import init_cmd
+    from booley.harness import sandbox_spec_sources
 
     fake_docker_host(monkeypatch)
-    real_swap_limit = init_cmd.memory_swap_limit
+    real_swap_limit = sandbox_spec_sources.memory_swap_limit
     old_booley = {"on": False}
     monkeypatch.setattr(
-        init_cmd,
+        sandbox_spec_sources,
         "memory_swap_limit",
         lambda *args: "" if old_booley["on"] else real_swap_limit(*args),
     )
@@ -2493,12 +2493,12 @@ def _refresh_source_mutator(project, tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     timezone = {"value": "UTC"}
-    monkeypatch.setattr(init_cmd, "detect_host_timezone", lambda: timezone["value"])
+    monkeypatch.setattr(sandbox_spec_sources, "detect_host_timezone", lambda: timezone["value"])
     pdk = tmp_path / "pdk"
     pdk.mkdir()
     ready = {"value": False}
-    monkeypatch.setattr(init_cmd.nangate_pdk, "is_ready", lambda: ready["value"])
-    monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: pdk)
+    monkeypatch.setattr(sandbox_spec_sources.nangate_pdk, "is_ready", lambda: ready["value"])
+    monkeypatch.setattr(sandbox_spec_sources.nangate_pdk, "cache_root", lambda: pdk)
     config = project / ".booley" / "booley.toml"
     config.write_text('[agent]\nprovider="claude"\n')
 
@@ -2522,7 +2522,7 @@ def _refresh_source_mutator(project, tmp_path, monkeypatch):
         files = {
             "auth-bind": home / ".claude" / ".credentials.json",
             "config-seed": home / ".claude.json",
-            "token-seed": init_cmd.auth_token.token_path("claude"),
+            "token-seed": sandbox_spec_sources.auth_token.token_path("claude"),
             "skills": home / ".agents" / "skills" / "custom" / "SKILL.md",
         }
         if setting in files:
@@ -2624,13 +2624,13 @@ def test_refresh_replaces_spec_drift_without_image_change(issued, monkeypatch, t
 
 def test_refresh_observes_sources_and_preview_once(issued, monkeypatch):
     """Preparing the refresh spec builds sources and previews the spec once."""
-    from booley.harness import init_cmd
+    from booley.harness import sandbox_spec_sources
     from booley.harness.session_refresh import _RuntimeImages
 
     project, _spec, _path, stamp = issued
     image = session_refresh.RefreshImage(stamp.image_id, None, None, False)
     observed = {"sources": 0, "preview": 0}
-    build_sources = init_cmd._sandbox_spec_sources
+    build_sources = sandbox_spec_sources.current_sandbox_spec_sources
     preview = runtime_spec.preview
 
     def count_sources(*args, **kwargs):
@@ -2641,7 +2641,8 @@ def test_refresh_observes_sources_and_preview_once(issued, monkeypatch):
         observed["preview"] += 1
         return preview(*args, **kwargs)
 
-    monkeypatch.setattr(init_cmd, "_sandbox_spec_sources", count_sources)
+    # No public result shows how often the sources are built, so the calls are counted.
+    monkeypatch.setattr(sandbox_spec_sources, "current_sandbox_spec_sources", count_sources)
     monkeypatch.setattr(runtime_spec, "preview", count_preview)
     _RuntimeImages().prepare_spec(project, image)
     assert observed == {"sources": 1, "preview": 1}
@@ -2675,7 +2676,7 @@ def test_refresh_rejects_config_races_without_publishing(issued, monkeypatch):
 def test_refresh_builder_uses_trusted_external_booley_directory(
     issued, monkeypatch, tmp_path, setting
 ):
-    from booley.harness import init_cmd
+    from booley.harness import sandbox_spec_sources
     from booley.harness.session_refresh import _RuntimeImages
 
     project, _spec, _path, stamp = issued
@@ -2696,9 +2697,8 @@ def test_refresh_builder_uses_trusted_external_booley_directory(
         "skills": "[sandbox]\nmount_host_skills=true\n",
     }
     (external / "pipeline.toml").write_text(values[setting])
-    ctx = init_cmd.InitContext(project_root=project, force=False, verbose=False)
-    sources = init_cmd._sandbox_spec_sources(
-        ctx, init_cmd._NANGATE_PDK_NOT_REQUESTED, None, stamp.image_id
+    sources = sandbox_spec_sources.current_sandbox_spec_sources(
+        project, stamp.image_id, nangate_pdk_root=sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED
     )
     assert sources.project_data_source == external
     assert {
@@ -2714,8 +2714,10 @@ def test_refresh_builder_uses_trusted_external_booley_directory(
     reset_cache()
     (project / "booley.toml").write_text('[project]\ndir="' + external.as_posix() + '"\n')
     with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot authorize"):
-        init_cmd._sandbox_spec_sources(
-            ctx, init_cmd._NANGATE_PDK_NOT_REQUESTED, None, stamp.image_id
+        sandbox_spec_sources.current_sandbox_spec_sources(
+            project,
+            stamp.image_id,
+            nangate_pdk_root=sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED,
         )
 
 
@@ -2723,7 +2725,6 @@ def test_refresh_builder_uses_trusted_external_booley_directory(
 def test_real_grant_changes_let_refresh_reissue_with_current_authority(
     issued, monkeypatch, operation
 ):
-    from booley.harness import init_cmd
     from booley.harness.session_refresh import _RuntimeImages
 
     project, _spec, _path, stamp = issued
@@ -2762,7 +2763,7 @@ def test_real_grant_changes_let_refresh_reissue_with_current_authority(
     renewed = runtime_spec.inspect_prepared(project, adapter._spec)
     assert renewed.license_profile is None
     assert renewed.installation is None
-    assert init_cmd.authorized_project_data_source(project) == project / ".booley"
+    assert runtime_spec.authorized_project_data_source(project) == project / ".booley"
 
 
 def test_licensed_prepared_matching_and_relay_drift_use_full_validation(issued, monkeypatch):
@@ -2959,8 +2960,7 @@ def _multi_cli_project(issued, monkeypatch, request, toml: str, app: str = "clau
     The host home holds a login for both Agent CLIs and a Claude config. Returns
     ``(project, spec, home)``.
     """
-    from booley.harness import init_cmd
-    from booley.harness.setup.common import InitContext
+    from booley.harness import sandbox_spec_sources
     from booley.runtime import auth_token
 
     project = issued[0]
@@ -2982,8 +2982,11 @@ def _multi_cli_project(issued, monkeypatch, request, toml: str, app: str = "clau
     (project / ".booley" / "booley.toml").write_text(toml)
     reset_cache()
     request.addfinalizer(reset_cache)
-    sources = init_cmd._sandbox_spec_sources(
-        InitContext(project_root=project), init_cmd._NANGATE_PDK_NOT_REQUESTED, app, None
+    sources = sandbox_spec_sources.current_sandbox_spec_sources(
+        project,
+        None,
+        agent_app=app,
+        nangate_pdk_root=sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED,
     )
     spec = sources.build(
         runtime_spec.SessionSpecInputs(sources.project_data_source, (), (), None, None)
