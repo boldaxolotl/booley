@@ -4,13 +4,12 @@
 its tag ``vX.Y.Z``. It writes nothing in the checkout or anywhere remote; it uses
 temporary directories for the tagged changelog and the B-Wave binary. A surface that is
 absent is recorded as absent; an answer it cannot read fails, and so does a listed asset
-that cannot be downloaded.
+that cannot be downloaded. A missing tag or tagged changelog entry fails.
 
 It runs the released ``bwave`` binary with ``--version`` and an empty environment, which
 needs Linux x86-64 and an executable temporary directory; without them the record holds no
-reported version. A process of the same
-user can still read this command's environment, so give it a read-only token in
-``GH_TOKEN`` (else ``GITHUB_TOKEN``).
+reported version. A process of the same user can still read this command's environment,
+so give it a read-only token in ``GH_TOKEN`` (else ``GITHUB_TOKEN``).
 """
 
 from __future__ import annotations

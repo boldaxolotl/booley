@@ -13,6 +13,8 @@ import gzip
 import importlib
 import io
 import json
+import os
+import random
 import subprocess
 import sys
 import tarfile
@@ -67,7 +69,7 @@ def _answers() -> dict[str, Any]:
 @pytest.fixture
 def fake(monkeypatch: pytest.MonkeyPatch) -> HttpsOpenerFake:
     monkeypatch.setenv("GH_TOKEN", "ghs_test")
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_other")  # GH_TOKEN wins.
     return HttpsOpenerFake(_answers())
 
 
@@ -169,6 +171,11 @@ _ABSENT: dict[str, tuple[Change, str, object]] = {
         "github_release",
         {"body": _ENTRY, "assets": []},
     ),
+    "empty-body": (
+        lambda a: _release(a).update(body="", assets=[]),
+        "github_release",
+        {"body": "", "assets": []},
+    ),
     "not-utf8-sums": (_answer(_SUMS, Answer(_NOT_UTF8)), "checksum_file", f"�  {_BWAVE}\n"),
     "sums": (_without_asset("SHA256SUMS"), "checksum_file", None),
     "archive": (_without_asset(_BWAVE), "bwave_archive", None),
@@ -188,40 +195,89 @@ def test_gather_records_each_absent_surface(fake: HttpsOpenerFake, case: str) ->
     assert not _script("release_publication").verify(record, "1.2.10").passed
 
 
-def _tar_gz(name: str, kind: bytes = tarfile.REGTYPE) -> bytes:
+_BINARY = random.Random(5999).randbytes(4096)  # Does not compress away.
+
+
+def _tar(*members: tuple[str, bytes, str]) -> bytes:
+    """An uncompressed tar of (name, data, link target) members."""
     raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode="w:gz") as tar:
-        info = tarfile.TarInfo(name)
-        info.type, info.linkname = kind, "/bin/true" if kind == tarfile.SYMTYPE else ""
-        info.size = 4096 if kind == tarfile.REGTYPE else 0
-        tar.addfile(info, io.BytesIO(bytes(info.size)))
+    with tarfile.open(fileobj=raw, mode="w") as tar:
+        for name, data, target in members:
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE if target else tarfile.REGTYPE
+            info.linkname, info.size = target, len(data)
+            tar.addfile(info, io.BytesIO(data))
     return raw.getvalue()
 
 
+_WHOLE = gzip.compress(_tar(("bwave", _BINARY, "")))
+# The first gzip stream ends inside the member, so what follows is read with the member.
+_HEAD = gzip.compress(_tar(("bwave", _BINARY, ""))[:1024])
+_BAD_ARCHIVES = {
+    "not-gzip": b"not gzip",
+    "cut-download": _WHOLE[: len(_WHOLE) // 2],
+    "cut-tar": _HEAD,
+    "bad-gzip-tail": _HEAD + b"not gzip",
+    "bad-deflate": _HEAD + _HEAD[:10] + b"\xff" * 32,
+    "no-member": gzip.compress(_tar(("other", _BINARY, ""))),
+    "link": gzip.compress(_tar(("other", _BINARY, ""), ("bwave", b"", "other"))),
+}
+
+
+@pytest.mark.parametrize("case", _BAD_ARCHIVES)
+def test_gather_records_no_version_for_a_bad_archive(fake: HttpsOpenerFake, case: str) -> None:
+    fake.answers[_ARCHIVE] = Answer(_BAD_ARCHIVES[case])
+    runner = _runner()
+
+    record = _gather(fake, runner)
+
+    assert record["bwave_archive"]["reported_version"] is None
+    assert runner.calls == []
+
+
 @pytest.mark.parametrize(
-    ("archive", "runner", "calls"),
+    "runner",
     [
-        (None, {"returncode": 1}, 1),
-        (None, {"raises": OSError("exec format error")}, 1),
-        (None, {"raises": subprocess.TimeoutExpired("bwave", 60)}, 1),
-        (b"not gzip", {}, 0),
-        (gzip.compress(gzip.decompress(_tar_gz("bwave"))[:1024]), {}, 0),
-        (_tar_gz("other"), {}, 0),
-        (_tar_gz("bwave", tarfile.SYMTYPE), {}, 0),
+        {"returncode": 1},
+        {"raises": OSError("exec format error")},
+        {"raises": subprocess.TimeoutExpired("bwave", 60)},
     ],
-    ids=["exit-1", "os-error", "timeout", "not-gzip", "truncated", "no-member", "symlink"],
+    ids=["exit-1", "os-error", "timeout"],
 )
-def test_gather_records_what_the_archive_reports(
-    fake: HttpsOpenerFake, archive: bytes | None, runner: dict[str, Any], calls: int
+def test_gather_records_no_version_for_a_failed_run(
+    fake: HttpsOpenerFake, runner: dict[str, Any]
 ) -> None:
-    if archive is not None:
-        fake.answers[_ARCHIVE] = Answer(archive)
     canned = _runner(**runner)
 
     record = _gather(fake, canned)
 
     assert record["bwave_archive"]["reported_version"] is None
-    assert len(canned.calls) == calls
+    assert len(canned.calls) == 1
+
+
+def test_gather_runs_the_archived_member_as_an_executable(fake: HttpsOpenerFake) -> None:
+    fake.answers[_ARCHIVE] = Answer(_WHOLE)
+    canned = _runner()
+    ran: list[tuple[bytes, int]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        ran.append((Path(argv[0]).read_bytes(), Path(argv[0]).stat().st_mode))
+        return canned(argv, **kwargs)
+
+    _script().gather("1.2.10", fake, run)
+
+    [(data, mode)] = ran
+    assert data == _BINARY
+    assert os.name == "nt" or mode & 0o111 == 0o111
+
+
+def test_gather_finds_the_release_on_a_later_page(fake: HttpsOpenerFake) -> None:
+    second = _RELEASES.replace("&page=1", "&page=2")
+    fake.answers[second] = fake.answers[_RELEASES]
+    others = [{"tag_name": "v1.0.0", "draft": False}] * 100
+    fake.answers[_RELEASES] = Answer(others, headers={"Link": '<next>; rel="next"'})
+
+    assert _gather(fake)["github_release"]["body"] == _ENTRY
 
 
 _URLS = (
@@ -235,6 +291,10 @@ _UNREADABLE: dict[str, tuple[str, Answer]] = {
     "redirected-api": (_PYPI, Answer({"versions": []}, final_url="https://example.invalid/")),
     "malformed-run": (_PUBLISH, Answer({"workflow_runs": [{}]})),
     "malformed-jobs": (_JOBS, Answer({"jobs": [{"name": 3}]})),
+    "malformed-conclusion": (
+        _JOBS,
+        Answer({"jobs": [{"name": "PicoRV32 demo flows", "conclusion": "Not Done"}]}),
+    ),
     "paged-jobs": (_JOBS, Answer({"jobs": []}, headers={"Link": '<next>; rel="next"'})),
     "malformed-asset": (_RELEASES, Answer([{"tag_name": "v1.2.10", "draft": False}])),
 }

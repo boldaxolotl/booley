@@ -131,10 +131,28 @@ _FAILURES: dict[str, tuple[list[Change], str]] = {
     "release": ([_set("github_release", None)], "GitHub Release v1.2.10 is missing"),
     **{
         f"asset-{name}": ([_drop_asset(name)], f"GitHub Release v1.2.10 has no asset {name}")
-        for name in _ASSETS
+        for name in (_WHEEL, _SDIST, "THIRD_PARTY_NOTICES.md")
     },
+    # A release without an asset has a null record field for it, as gather writes.
+    "asset-bwave": (
+        [_drop_asset(_BWAVE), _set("bwave_archive", None)],
+        f"GitHub Release v1.2.10 has no asset {_BWAVE}",
+    ),
+    "asset-checksums": (
+        [_drop_asset("SHA256SUMS"), _set("checksum_file", None)],
+        "GitHub Release v1.2.10 has no asset SHA256SUMS",
+    ),
     "checksum": (
         [_set("checksum_file", f"{'0' * 64}  {_BWAVE}\n")],
+        f"B-Wave archive {_BWAVE} does not match SHA256SUMS",
+    ),
+    "checksum-of-other-names": (
+        [
+            _set(
+                "checksum_file",
+                f"{_DIGEST}  bwave-v1.2.9-linux-x86_64.tar.gz\n{_DIGEST}  {_BWAVE}.sig\n",
+            )
+        ],
         f"B-Wave archive {_BWAVE} does not match SHA256SUMS",
     ),
     "other-version": (
@@ -221,6 +239,13 @@ def test_verify_compares_the_body_up_to_the_final_newline(body: str, passed: boo
     assert "GitHub Release v1.2.10" in verdict.published
 
 
+def test_verify_finds_the_archive_on_any_checksum_line() -> None:
+    record = _record()
+    record["checksum_file"] = f"{'0' * 64}  other.tar.gz\n{_DIGEST}  {_BWAVE}\n"
+
+    assert _script().verify(record, "1.2.10").passed
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [
@@ -232,6 +257,15 @@ def test_verify_compares_the_body_up_to_the_final_newline(body: str, passed: boo
         (_set("demo_smoke_job/conclusion", "Not Done"), "demo_smoke_job.conclusion"),
         (_set("github_release/assets", "SHA256SUMS"), "github_release.assets"),
         (_set("checksum_file", 3), "checksum_file"),
+        (_set("tag_commit", 5), "tag_commit"),
+        (_set("docker_publish_run/commit", "abc"), "docker_publish_run.commit"),
+        (_set("pypi_release", "false"), "pypi_release"),
+        (_set("sandbox_riscv_image", 1), "sandbox_riscv_image"),
+        (_set("github_release/body", None), "github_release.body"),
+        (_set("github_release/assets", [1]), "github_release.assets"),
+        (_set("changelog_entry", None), "changelog_entry"),
+        (_set("bwave_archive/sha256", 3), "bwave_archive.sha256"),
+        (_set("bwave_archive/reported_version", 3), "bwave_archive.reported_version"),
     ],
 )
 def test_verify_refuses_a_record_it_cannot_read(change: Change, message: str) -> None:
@@ -252,6 +286,10 @@ def test_verify_publication_cli(tmp_path: Path, capsys: pytest.CaptureFixture[st
 
     assert release.main(command) == 0
     assert capsys.readouterr().out.splitlines()[0] == "verdict=fail"
+
+    evidence.write_bytes(json.dumps({**_record(), "version": "1.2.9"}).encode())
+    assert release.main(command) == 2
+    assert "gathered for 1.2.9, not 1.2.10" in capsys.readouterr().err
 
     evidence.write_bytes(b'{"version": "1.2.10", "version": "1.2.10"}')
     assert release.main(command) == 2
