@@ -19,6 +19,9 @@ from booley.harness.setup.line_endings import (
     RepositoryDiscoveryFailure,
     RepositoryLineEndingReport,
 )
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.booley_checkouts_support import isolate_git, main_project, snapshot
+from tests.sandbox_venue_fake import place
 
 Code = LineEndingObservationCode
 _ROLE = "project-checkout"
@@ -188,6 +191,30 @@ def test_line_ending_findings_keep_exact_text(
             subject,
         )
     ]
+
+
+def test_linked_worktree_line_ending_remedies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    main = main_project(tmp_path)
+    root = snapshot(main)
+    unpinned = (LineEndingObservation(Code.AUTOCRLF_NOT_PINNED),)
+    crlf = (LineEndingObservation(Code.CRLF_MISMATCH, count=1),)
+    repository = LineEndingRepository(_ROLE, root)
+    rows = tuple(
+        RepositoryLineEndingReport(repository, LineEndingStatus.UNSAFE, observations, ())
+        for observations in (unpinned, crlf)
+    )
+
+    findings = _inspect(root, LineEndingReport(LineEndingStatus.UNSAFE, rows, ()), monkeypatch)
+
+    autocrlf, mismatch = findings.findings
+    scope = quote_arg(str(main.resolve()))
+    assert autocrlf.fix.endswith(f"(or re-run `booley init --project {scope}`)")
+    # This checkout's own files: `booley init` in the main checkout does not repair them.
+    assert mismatch.fix == _CRLF_FIX
 
 
 def test_not_applicable_skips(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

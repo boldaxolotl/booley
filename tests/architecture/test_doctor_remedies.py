@@ -155,8 +155,6 @@ _BASELINE: tuple[str, ...] = (
     'warn interactive.mcp-tool-advisory-missing mcp/server_inspection.py::_grade_payload "MCP missing documented interactive endpo"',
     'warn project-data.destination-branch-unreadable harness/doctor.py::_warn_project_data_branch_unreadable "could not inspect"',
     'warn project.git-excludes-missing runtime/inspection.py::_check_devcontainer_excludes "git info/exclude missing Booley entry:"',
-    'warn project.gitignore harness/doctor.py::_check_project_gitignore ".booley/.gitignore is missing"',
-    'warn project.gitignore harness/doctor.py::_check_project_gitignore ".booley/.gitignore missing; transient Bo"',
     'warn project.gitignore harness/doctor.py::_check_project_gitignore "could not read"',
     'warn sandbox.image-stale harness/doctor.py::_check_custom_image_freshness "custom sandbox image \'"',
     'warn sandbox.uid-probe harness/doctor.py::_check_container_uid "could not probe container uid"',
@@ -184,7 +182,11 @@ _UPGRADE_PRESENTATION = (
 )
 _SKIPPED_ENDPOINT = "fix is SkippedEndpoint.fix, built at runtime by endpoint validation"
 
+_INIT_COMMAND = "init command built by runtime_context.booley_init_command"
+
 _UNRESOLVED: dict[str, str] = {
+    'warn project.gitignore harness/doctor.py::_check_project_gitignore ".booley/.gitignore is missing"': _INIT_COMMAND,
+    'warn project.gitignore harness/doctor.py::_check_project_gitignore ".booley/.gitignore missing; transient Bo"': _INIT_COMMAND,
     'fail - audit/core_tree_inspection.py::inspect_core_security ".core security ["': "fix is CoreViolation.fix, built per violation by core_security",
     'warn core.security-scope-advisory audit/core_tree_inspection.py::inspect_core_security ".core security ["': "fix is CoreViolation.fix, built per violation by core_security",
     'fail - runtime/bundled_extensions.py::_report_per_root "message"': "message joins the per-root findings built at runtime",

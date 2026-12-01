@@ -18,7 +18,7 @@ from pathlib import Path
 from booley.core.booley_dir_pin import BooleyDirPinError
 from booley.core.host_shell import quote_arg
 from booley.runtime.docs_links import docs_url
-from booley.runtime.runtime_context import in_hand_written_sandbox
+from booley.runtime.runtime_context import booley_init_command, in_hand_written_sandbox
 
 __all__ = [
     "APPLY_DOC_URL",
@@ -71,16 +71,23 @@ def _command(words: str, project: str | None) -> str:
     return f"`booley {words}{scope}`"
 
 
-def _vscode(managed: bool, project: str | None) -> str:
-    init = _command("init" if managed else "init --seed", project)
+def _init_command(seed: bool, project: str | None, checkout: Path | None) -> str:
+    """The backticked `booley init` step: for *project*, else as run from *checkout*."""
+    if project is None:
+        return booley_init_command(checkout, seed=seed, code=True)
+    return _command("init --seed" if seed else "init", project)
+
+
+def _vscode(managed: bool, project: str | None, checkout: Path | None) -> str:
+    init = _init_command(not managed, project, checkout)
     return f"on the host run {init}, then {REBUILD_CONTAINER}"
 
 
-def _headless(managed: bool, refreshable: bool, project: str | None) -> str:
+def _headless(managed: bool, refreshable: bool, project: str | None, checkout: Path | None) -> str:
     if managed and refreshable:
         return f"run {_command('session refresh', project)} on the host"
     down = _command("session down", project)
-    seed = _command("init --seed", project)
+    seed = _init_command(True, project, checkout)
     up = _command("session up", project)
     return f"run {down}, {seed}, and {up} on the host"
 
@@ -91,21 +98,23 @@ def apply_steps(
     managed: bool,
     refreshable: bool = True,
     project: str | None = None,
+    checkout: Path | None = None,
 ) -> str:
     """Return the documented steps for one Sandbox owner and image kind.
 
     ``refreshable=False`` (an unusable issuance stamp) sends a headless Sandbox
     through the reseed steps, because ``session refresh`` cannot use that stamp.
     ``project`` adds ``--project <root>`` to every ``booley`` command.
-    ``None`` is an unknown owner and lists both workflows.
+    ``None`` is an unknown owner and lists both workflows. Without ``project``, the
+    ``booley init`` steps name the main checkout when *checkout* is a linked worktree.
     """
     if attachment is Attachment.VSCODE:
-        return _vscode(managed, project)
+        return _vscode(managed, project, checkout)
     if attachment is Attachment.HEADLESS:
-        return _headless(managed, refreshable, project)
+        return _headless(managed, refreshable, project, checkout)
     return (
-        f"in VS Code, {_vscode(managed, project)}; "
-        f"headless, {_headless(managed, refreshable, project)}"
+        f"in VS Code, {_vscode(managed, project, checkout)}; "
+        f"headless, {_headless(managed, refreshable, project, checkout)}"
     )
 
 

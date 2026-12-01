@@ -11,8 +11,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import require_symlinks
 from tests.fake_docker_executable import install_fake_docker
+from tests.project_runtime_git_support import git
 from tests.sandbox_venue_fake import place
 from tests.time_budget import scaled
 
@@ -37,6 +39,7 @@ UNKNOWN_EXTERNAL = f"in VS Code, {VSCODE_SEED}; headless, {HEADLESS_RESEED}"
 
 _SPELLED = ("session refresh", "session down", "session up", "--force", "stop")
 _OWN_IMAGE = "registry.example/own:1"
+_PATH_WITH_GIT = os.environ.get("PATH", "")
 _UNREACHABLE = (
     "restore Docker connectivity and inspect Sandbox ownership on the host before repair"
 )
@@ -74,6 +77,17 @@ def _place(host: SimpleNamespace, owner: str | None, state: str) -> None:
         del host.docker.containers[name]
 
 
+def _linked_worktree(root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    isolate_git(tmp_path, monkeypatch)
+    worktree = tmp_path / "thread"
+    with monkeypatch.context() as patch:
+        patch.setenv("PATH", _PATH_WITH_GIT)  # the Docker fake replaced the search path
+        init_repo(root)
+        commit_all(root)
+        git(root, "worktree", "add", "-q", "--detach", str(worktree))
+    return worktree
+
+
 def _misname_stamp(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
     """Leave a stamp named by the old case-folding rule; return its path."""
     monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
@@ -83,6 +97,13 @@ def _misname_stamp(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
     old.write_bytes(b"{}")
     return old
 
+
+_LINKED_ROWS = [
+    ("vscode", False, VSCODE_INIT),
+    ("vscode", True, EXTERNAL + VSCODE_SEED),
+    ("headless", True, EXTERNAL + HEADLESS_RESEED),
+    (None, True, EXTERNAL + UNKNOWN_EXTERNAL),
+]
 
 _ROWS = [
     ("vscode", "running", False, VSCODE_INIT),
@@ -100,21 +121,47 @@ _ROWS = [
 
 
 @pytest.mark.parametrize(
-    ("owner", "state", "external", "expected"),
+    ("owner", "state", "external", "expected", "linked"),
     [
         pytest.param(
-            *row, id=f"{row[0] or 'unknown'}-{row[1]}-{'own-image' if row[2] else 'managed'}"
+            *row,
+            False,
+            id=f"{row[0] or 'unknown'}-{row[1]}-{'own-image' if row[2] else 'managed'}",
         )
         for row in _ROWS
+    ]
+    + [
+        pytest.param(
+            owner,
+            "running",
+            external,
+            expected,
+            True,
+            id=f"linked-{owner or 'unknown'}-{'own-image' if external else 'managed'}",
+        )
+        for owner, external, expected in _LINKED_ROWS
     ],
 )
 def test_sandbox_remedy_names_owner_workflow(
-    host: SimpleNamespace, owner: str | None, state: str, external: bool, expected: str
+    host: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str | None,
+    state: str,
+    external: bool,
+    expected: str,
+    linked: bool,
 ) -> None:
     _write_image(host.root, _OWN_IMAGE if external else None)
     _place(host, owner, state)
+    checkout = None
+    if linked:
+        checkout = _linked_worktree(host.root, tmp_path, monkeypatch)
+        scope = f" --project {host_shell.quote_arg(str(host.root.resolve()))}`"
+        for init in ("`booley init --seed", "`booley init"):
+            expected = expected.replace(f"{init}`", f"{init}{scope}")
 
-    remedy = session_runtime.sandbox_remedy(host.root)
+    remedy = session_runtime.sandbox_remedy(host.root, checkout=checkout)
 
     assert remedy == expected
     if owner == "vscode":

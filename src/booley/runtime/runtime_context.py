@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import os
 from enum import Enum
+from pathlib import Path
 
+from booley.core.booley_dir import linked_worktree_owner
 from booley.core.egress_modes import EGRESS_MODES
+from booley.core.host_shell import quote_arg
 from booley.core.sandbox_detection import inside_session_runtime, issued_mount_points
 
 
@@ -41,14 +44,32 @@ def in_hand_written_sandbox() -> bool:
     return runtime_location() is RuntimeLocation.HAND_WRITTEN_SANDBOX
 
 
-def booley_init_hint(*, code: bool = False) -> str:
-    """Name the `booley init` command together with where to run it.
+def booley_init_command(
+    checkout: Path | None = None, *, seed: bool = False, code: bool = False
+) -> str:
+    """Return `booley init` (or `--seed`), naming the main checkout from a linked worktree.
 
-    The host says only the command; a hand-written Sandbox runs it in place; a
-    Booley-issued Sandbox refuses it, so the hint sends the user to the host.
+    On the host, `booley init` in a linked worktree would set it up as a Project of
+    its own, so there the command names the main checkout that owns *checkout*.
+    Everywhere else, and without *checkout*, it is the bare command.
     ``code=True`` wraps the command in backticks for prose.
     """
-    command = "`booley init`" if code else "booley init"
+    command = "booley init --seed" if seed else "booley init"
+    if checkout is not None and runtime_location() is RuntimeLocation.HOST:
+        main = linked_worktree_owner(checkout)
+        if main is not None:
+            command += f" --project {quote_arg(str(main))}"
+    return f"`{command}`" if code else command
+
+
+def booley_init_hint(*, code: bool = False, checkout: Path | None = None) -> str:
+    """Name the `booley init` command together with where to run it.
+
+    The host says only the command (see :func:`booley_init_command` for *checkout*);
+    a hand-written Sandbox runs it in place; a Booley-issued Sandbox refuses it, so
+    the hint sends the user to the host.
+    """
+    command = booley_init_command(checkout, code=code)
     location = runtime_location()
     if location is RuntimeLocation.HAND_WRITTEN_SANDBOX:
         return f"{command} in this Sandbox"

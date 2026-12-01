@@ -12,6 +12,7 @@ from typing import Literal, overload
 
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
+    located_worktree_owner,
     own_booley_dir,
     resolve_authoritative_booley_dir,
 )
@@ -204,26 +205,6 @@ class SessionContext:
 
 def _session_error() -> ProjectRootDiscoveryError:
     return ProjectRootDiscoveryError("Cannot determine owning Project; run from the Project Root.")
-
-
-def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path | None:
-    """Return the Project whose Booley Directory holds *checkout* in one of *directories*.
-
-    Location alone proves it, so unreadable ``/work/...`` Git pointers do not matter.
-    """
-    for candidate in checkout.parents:
-        # Worktrees made before ``[project].dir`` was honored live under ``.booley``.
-        try:
-            configured = own_booley_dir(candidate)
-        except BooleyLayoutError:
-            configured = candidate / BOOLEY_DIR_NAME  # Unusable configuration: legacy name only.
-        data_dirs = (configured, candidate / BOOLEY_DIR_NAME)
-        if (
-            any(checkout.parent == (d / name).resolve() for d in data_dirs for name in directories)
-            and resolve_authoritative_booley_dir(candidate).is_dir()
-        ):
-            return candidate
-    return None
 
 
 def _session_owner(checkout: Path) -> Path:

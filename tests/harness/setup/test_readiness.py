@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
+from booley.core.host_shell import quote_arg
 from booley.fusesoc import core_projection
 from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
@@ -14,9 +15,11 @@ from booley.harness.setup.project_origin import record_scaffold_origin
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 from booley.runtime.booley_dir import reset_cache, resolve_booley_dir
 from booley.runtime.paths import skills_dir
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.git_command_fake import GitCommandFake
 from tests.harness.doctor_run_support import write_project
+from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -299,11 +302,14 @@ def test_guidance_must_scope_booley_tools_to_the_sandbox(
     ],
     ids=["guidance", "projections"],
 )
-def test_linked_worktree_remedies_do_not_name_booley_init(
+def test_linked_worktree_remedies_name_the_checkout_that_owns_them(
     tmp_path: Path, monkeypatch, check: str, check_id: str, remedy: str
 ):
     isolate_git(tmp_path, monkeypatch)
-    worktree = snapshot(main_project(tmp_path))
+    place(monkeypatch, RuntimeLocation.HOST)
+    main = main_project(tmp_path)
+    worktree = snapshot(main)
+    init = f"booley init --project {quote_arg(str(main.resolve()))}"
     booley_dir = worktree / ".booley"
     if check == "guidance":
         (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
@@ -319,6 +325,24 @@ def test_linked_worktree_remedies_do_not_name_booley_init(
 
     assert remedy in finding.fix
     assert "booley init" not in finding.fix
+
+    # The shared exclude file and repository config belong to the main checkout.
+    [exclude] = [
+        f
+        for f in readiness.check_stealth_cores(audit).findings
+        if "not excluded from host git status" in f.message
+    ] or [None]
+    if check == "projections":
+        assert exclude is not None and exclude.fix.startswith(f"run {init} to add")
+    request = readiness.WorktreePortabilityRequest(
+        project=audit, docker_exe=None, sandbox_image="booley-sandbox", inside_runtime=False
+    )
+    policy = [
+        f.fix
+        for f in readiness.inspect_worktree_portability(request).findings
+        if "worktree.useRelativePaths is unset" in f.message
+    ]
+    assert policy and set(policy) == {f"run `{init}`"}
 
 
 def test_project_audit_reports_a_missing_booley_directory(tmp_path, monkeypatch):

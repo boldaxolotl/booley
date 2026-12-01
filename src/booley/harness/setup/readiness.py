@@ -152,7 +152,7 @@ def inspect_line_endings(request: LineEndingInspectionRequest) -> DiagnosticRepo
         report.skip("line endings: Project Root is not a git repo")
         return report.report()
     for repository in line_endings.repositories:
-        _report_repository_line_endings(repository, report)
+        _report_repository_line_endings(repository, report, request.project_root)
     for failure in line_endings.discovery_failures:
         display = line_ending_repository_display(failure.role, failure.candidate)
         report.warn(
@@ -198,7 +198,7 @@ def _report_unreadable_line_endings(
 
 
 def _report_autocrlf_risk(
-    repository: RepositoryLineEndingReport, identity: str, report: Findings
+    repository: RepositoryLineEndingReport, identity: str, report: Findings, project_root: Path
 ) -> bool:
     risk = _line_ending_observation(
         repository,
@@ -213,7 +213,7 @@ def _report_autocrlf_risk(
         message = "core.autocrlf is not set locally — the effective value is false today, but a global config change can re-create CRLF checkouts"
     report.warn(
         f"{identity}: {message}",
-        f"git -C {quote_arg(str(repository.repository.root))} config --local core.autocrlf false   (or re-run {runtime_context.booley_init_hint(code=True)})",
+        f"git -C {quote_arg(str(repository.repository.root))} config --local core.autocrlf false   (or re-run {runtime_context.booley_init_hint(code=True, checkout=project_root)})",
         check_id="git.autocrlf-risk",
         subject=repository.repository.role,
     )
@@ -221,7 +221,7 @@ def _report_autocrlf_risk(
 
 
 def _report_repository_line_endings(
-    repository: RepositoryLineEndingReport, report: Findings
+    repository: RepositoryLineEndingReport, report: Findings, project_root: Path
 ) -> None:
     identity = line_ending_repository_display(
         repository.repository.role, repository.repository.root
@@ -235,7 +235,7 @@ def _report_repository_line_endings(
             f"{runtime_context.booley_init_hint()}   (automatically repairs a clean tree; commit or stash first)",
         )
         return
-    if _report_autocrlf_risk(repository, identity, report):
+    if _report_autocrlf_risk(repository, identity, report, project_root):
         return
     if _report_unreadable_line_endings(repository, identity, report):
         return
@@ -261,7 +261,9 @@ def inspect_worktree_portability(request: WorktreePortabilityRequest) -> Diagnos
     }
     inferred_host = request.inside_runtime and policies[request.project.project_root] == "true"
     host_version, sandbox_version = _inspect_git_versions(request, report, inferred_host)
-    extensions = _inspect_repository_policies(repositories, report, policies, inferred_host)
+    extensions = _inspect_repository_policies(
+        repositories, report, policies, inferred_host, request.project.project_root
+    )
     minimum = RELATIVE_WORKTREE_MIN_GIT_VERSION
     known_old = any(
         version is not None and version < minimum for version in (host_version, sandbox_version)
@@ -357,6 +359,7 @@ def _inspect_repository_policies(
     report: Findings,
     policies: Mapping[Path, str | None],
     inferred_host: bool,
+    project_root: Path,
 ) -> tuple[bool, ...]:
     extensions: list[bool] = []
     for repository in repositories:
@@ -375,7 +378,7 @@ def _inspect_repository_policies(
                     if inferred_host
                     else ""
                 ),
-                f"run {runtime_context.booley_init_hint(code=True)}",
+                f"run {runtime_context.booley_init_hint(code=True, checkout=project_root)}",
                 check_id="git.worktree-portability",
                 subject=str(repository),
             )
@@ -843,7 +846,7 @@ def _check_projection_exclude(project_root: Path, report: Findings) -> None:
     if pattern not in lines:
         report.fail(
             "stealth core projections are not excluded from host git status",
-            f"run {runtime_context.booley_init_hint()} to add the generated projection pattern to .git/info/exclude",
+            f"run {runtime_context.booley_init_hint(checkout=project_root)} to add the generated projection pattern to .git/info/exclude",
         )
     else:
         report.pass_("stealth core projections are excluded through .git/info/exclude")

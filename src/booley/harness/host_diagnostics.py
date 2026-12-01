@@ -20,6 +20,7 @@ from booley.runtime import (
     session_admission,
     session_issuance,
 )
+from booley.runtime.booley_dir import linked_worktree_owner
 from booley.runtime.host_install import (
     SHADOWED_INSTALL_FIX,
     HostInstallationError,
@@ -80,16 +81,26 @@ def inspect_host(project_root: Path) -> HostDiagnosticResult:
     return HostDiagnosticResult(report.report(), docker_exe)
 
 
-_STORE_REPAIR = (
-    "apply the repair in the message, in order (a misnamed file: run any Docker "
-    "commands it names, then remove the file and reissue with `booley init --seed`); "
-    "when the message names no repair, remove the file it names; then rerun "
-    "`booley doctor`; Doctor names one file per store, so rerun until it passes"
-)
+def _store_repair(project_root: Path) -> str:
+    """Return how to repair a bad Session store file.
+
+    A file named for one Project may hold another's Project Root, so from a linked
+    worktree the repair points at the command the message names rather than naming one.
+    """
+    reissue = "`booley init --seed`"
+    if linked_worktree_owner(project_root) is not None:
+        reissue = "the `booley init --seed --project` command it names"
+    return (
+        "apply the repair in the message, in order (a misnamed file: run any Docker "
+        f"commands it names, then remove the file and reissue with {reissue}); "
+        "when the message names no repair, remove the file it names; then rerun "
+        "`booley doctor`; Doctor names one file per store, so rerun until it passes"
+    )
 
 
 def _inspect_session_stores(project_root: Path, report: Findings) -> None:
     """Scan each per-Project Session store read-only for files that fail closed at use."""
+    repair = _store_repair(project_root)
     stamp_store = session_issuance.stamp_store()
     healthy = True
     count = 0
@@ -97,9 +108,9 @@ def _inspect_session_stores(project_root: Path, report: Findings) -> None:
     try:
         stamps, bad_stamps = stamp_store.scan_each()
         count += len(stamps)
-        healthy = _report_bad_stamps(stamp_store, bad_stamps, project_root, report)
+        healthy = _report_bad_stamps(stamp_store, bad_stamps, project_root, report, repair)
     except stamp_store.private.error_type as exc:
-        report.fail(f"Session store check: {exc}", _STORE_REPAIR)
+        report.fail(f"Session store check: {exc}", repair)
         healthy = False
     # The journal store is scanned host-wide at use, so a bad file of any Project
     # fails this Project's commands too.
@@ -107,7 +118,7 @@ def _inspect_session_stores(project_root: Path, report: Findings) -> None:
     try:
         count += len(journals.scan())
     except journals.private.error_type as exc:
-        report.fail(f"Session store check: {exc}", _STORE_REPAIR)
+        report.fail(f"Session store check: {exc}", repair)
         healthy = False
     if healthy:
         report.pass_(f"Session stores: {count} per-Project file(s) match their Project Roots")
@@ -120,17 +131,18 @@ def _report_bad_stamps(
     bad_stamps: tuple[tuple[Path, RuntimeError], ...],
     project_root: Path,
     report: Findings,
+    repair: str,
 ) -> bool:
     """FAIL for a bad stamp file named for this Project; NOTE for any other Project's."""
     own = {path.name for path in store.paths(str(project_root.resolve()))}
     for path, exc in bad_stamps:
         if path.name in own:
-            report.fail(f"Session store check: {exc}", _STORE_REPAIR)
+            report.fail(f"Session store check: {exc}", repair)
         else:
             report.note(
                 f"another Project's Sandbox issuance stamp is unusable: {exc}; "
                 "only that Project's Sandbox starts are refused",
-                _STORE_REPAIR,
+                repair,
             )
     return not bad_stamps
 

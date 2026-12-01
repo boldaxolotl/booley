@@ -33,6 +33,7 @@ from booley.core.booley_dir_links import lexical_booley_path
 from booley.core.booley_dir_pin import require_pinned_entry
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
+    BooleyLayoutError,
     git_common_directory,
     require_current_layout,
     validate_environment,
@@ -335,6 +336,38 @@ def linked_worktree_main(project_root: Path) -> Path | None:
     """
     main = resolve_main_checkout_root(project_root)
     return None if main.resolve() == project_root.resolve() else main
+
+
+def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path | None:
+    """Return the Project whose Booley Directory holds *checkout* in one of *directories*.
+
+    Location alone proves it, so unreadable ``/work/...`` Git pointers do not matter.
+    """
+    for candidate in checkout.parents:
+        # Worktrees made before ``[project].dir`` was honored live under ``.booley``.
+        try:
+            configured = own_booley_dir(candidate)
+        except BooleyLayoutError:
+            configured = candidate / BOOLEY_DIR_NAME  # Unusable configuration: legacy name only.
+        data_dirs = (configured, candidate / BOOLEY_DIR_NAME)
+        if (
+            any(checkout.parent == (d / name).resolve() for d in data_dirs for name in directories)
+            and resolve_authoritative_booley_dir(candidate).is_dir()
+        ):
+            return candidate
+    return None
+
+
+def linked_worktree_owner(checkout: Path) -> Path | None:
+    """Return the main checkout that owns the linked worktree *checkout*, or ``None``.
+
+    A Sandbox-created worktree, T3 Code's included, may record container paths in its
+    Git pointers; only its location then attributes it to its owner.
+    """
+    main = linked_worktree_main(checkout)
+    if main is not None or not (checkout / ".git").is_file():
+        return main
+    return located_worktree_owner(checkout.resolve(), ("worktrees", "t3-worktrees"))
 
 
 def is_main_checkout(project_root: Path) -> bool:
