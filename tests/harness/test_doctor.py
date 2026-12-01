@@ -67,7 +67,7 @@ from tests.conftest import add_git_command_config
 from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
-from tests.docker_host_support import fake_docker_host
+from tests.docker_host_support import fake_docker_host, fake_sandbox_meminfo
 from tests.git_command_fake import REAL_RUN
 from tests.harness import test_session_runtime as resolution_fixtures
 from tests.harness.doctor_environment_support import (
@@ -581,6 +581,7 @@ def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_target
     commands = patch_doctor_environment(monkeypatch, root, root / ".booley")
     if inside:
         enter_sandbox(monkeypatch)
+        fake_sandbox_meminfo(monkeypatch, tmp_path)
 
     result = run_doctor(root)
 
