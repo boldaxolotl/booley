@@ -367,12 +367,17 @@ def _remove_post_attach(spec: dict) -> None:
     del spec["postAttachCommand"]
 
 
+def _post_attach_secret(spec: dict) -> None:
+    spec["postAttachCommand"] = 'echo password="my secret pw"'
+
+
 # One case per predicate the per-feature checks used to have: how to damage a freshly
 # seeded Claude spec, and the key path the drift diff must name.
 _DRIFT_CASES = {
     "state-volume": (_remove_state_volume, "mounts[]"),
     "token-seed-mount": (_remove_token_seed, "mounts[]"),
     "post-attach": (_remove_post_attach, "postAttachCommand"),
+    "post-attach-secret": (_post_attach_secret, "postAttachCommand"),
     "hdl-vsix": (_remove_extension(dc.HDL_VSIX), "customizations.vscode.extensions[]"),
     "retired-extension": (_add_extension("bitwisecook.tcl"), "customizations.vscode.extensions[]"),
     "retired-file-association": (
@@ -420,6 +425,7 @@ def _assert_drift_diff_names_key(
     assert all(line.startswith(("-", "+")) for line in diff)
     assert any(line[1:].startswith(key_path) for line in diff), finding.message
     assert "SYNTHETIC_STORED_TOKEN" not in finding.message
+    assert "secret" not in finding.message
 
 
 def test_missing_nangate_cache_mount_is_drift(
@@ -684,6 +690,10 @@ def test_spec_differences_ignores_dict_order_and_keeps_list_order() -> None:
     assert swapped
     assert dc.spec_differences({"a": {}, "b": []}, {"a": {}, "b": []}) == []
     assert dc.spec_differences({"a": {"x": 1}}, {"a": {"x": 2}}) == ["-a.x: 2", "+a.x: 1"]
+    masked = dc.spec_differences({"a": "password=one"}, {"a": "password=two"})
+    assert masked == ['-a: "password=***"', '+a: "password=***"']
+    env = dc.spec_differences({"a": {"X": "password=one two"}}, {"a": {"X": ""}})
+    assert env == ['-a.X: ""', '+a.X: "password=***"']
 
 
 def test_without_issuance_labels_removes_only_issuance_pairs() -> None:
