@@ -30,6 +30,7 @@ from tests import mcp_runner_fake
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project
 from tests.flows.test_progress_lifecycle import _write_progress
+from tests.host_platform_fake import use_sys_platform
 from tests.runtime.test_sandbox_layout import project_alias
 from tests.sharing_error_support import flaky, hold_opens, no_retry_delay
 from tests.time_budget import hang_guard_s, scaled
@@ -967,6 +968,8 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(
     assert handoff.startswith(queued)
     assert f"is queued and has not started yet (run_id={run_id})" in handoff
     assert not_started in handoff
+    assert "call 'booley_poll' with no run_id" in handoff
+    assert "Keep polling until you have its EXIT_CODE" in handoff
     assert "running in the background" not in handoff and "slot" not in handoff
     assert first.startswith(queued)
     # A requeued holder keeps its reason: "RUNNING (requeued ...): job ...".
@@ -1100,6 +1103,7 @@ def test_poll_of_an_adopted_job_returns_when_it_finishes_mid_wait(app, monkeypat
 
     async def scenario():
         finish = functools.partial(_write_job, "sim-d", pid=os.getpid(), **_FINISHED)
+        # The first disk read runs before the poll yields, so this write lands after it.
         asyncio.get_running_loop().call_later(scaled(0.2), finish)
         return await _poll(app, "sim-d", hang_guard_s())
 
@@ -1187,17 +1191,17 @@ def test_endpoint_child_relocates_initial_import_and_direct_run_caches(
 def test_endpoint_environment_without_project_uses_runtime_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project: bool
 ) -> None:
-    for name in ("BOOLEY_DIR", "BOOLEY_RUNTIME_DIR", "BOOLEY_LOGS_DIR"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.chdir(tmp_path)
+    calls = mcp_runner_fake.install(monkeypatch)
+    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
+    for name in ("BOOLEY_RUNTIME_DIR", "BOOLEY_LOGS_DIR"):
+        monkeypatch.delenv(name)
     if project:
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
     reset_cache()
 
-    # private: the application always runs with a runtime directory, so only here is
-    # the environment built without one.
-    environment = endpoint_process._endpoint_subprocess_env(_call_ctx())
+    mcp_runner_fake.call(app, "probe", {})
 
+    environment = calls[0].kwargs["env"]
     runtime = Path(environment["BOOLEY_RUNTIME_DIR"])
     prefix = Path(environment["PYTHONPYCACHEPREFIX"])
     assert prefix.parts[-2:] == ("python-artifacts", "bytecode")
@@ -1245,7 +1249,7 @@ def _deny_reads(monkeypatch: pytest.MonkeyPatch, files: list[Path]) -> None:
             raise PermissionError(errno.EACCES, "Permission denied")
         return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(sys, "platform", "linux")
+    use_sys_platform(monkeypatch, windows=False)
     monkeypatch.setattr(Path, "open", deny)
 
 
@@ -1296,6 +1300,8 @@ def test_held_report_of_another_run_does_not_hide_this_run(app, monkeypatch, tmp
 def test_running_handoff_notes_unreadable_progress(app, monkeypatch, tmp_path):
     _write_progress(tmp_path / "runtime" / "flow-reports" / "sim" / "1" / "progress.json")
     no_retry_delay(monkeypatch)
+    # The POSIX no-follow open takes a directory descriptor and a bare name, so no hold on a
+    # path reaches it: refuse the open where progress reads call it.
     opener, _calls = flaky(progress_lifecycle.open_regular_nofollow, 1000)
     monkeypatch.setattr(progress_lifecycle, "open_regular_nofollow", opener)
     release = asyncio.Event()
