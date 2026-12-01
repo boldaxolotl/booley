@@ -542,15 +542,6 @@ class JobLifecycle:
         )
         return self._complete_poll(state)
 
-    async def poll_from_disk(
-        self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float = _DISK_POLL_TICK_SECONDS
-    ) -> JobPoll:
-        """Resolve a bounded long poll from durable records after a restart."""
-        state = await _poll_disk_status(
-            run_id, wait_seconds, self._repository, self._is_alive, disk_tick=disk_tick
-        )
-        return self._complete_poll(state)
-
     def mark_read(self, run_id: str, caller: Caller) -> None:
         """Record that the owner has read *run_id*'s final result; a non-owner's read does not.
 
