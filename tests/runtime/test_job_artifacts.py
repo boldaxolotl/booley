@@ -175,6 +175,24 @@ def test_scan_bounds(tmp_path, monkeypatch, file_limit, byte_limit):
     assert cache.diagnostics == [f"Job artifact history exceeds scan bound: {root}/sim"]
 
 
+@pytest.mark.parametrize("file_limit,byte_limit", [(2, 100000), (100, 30)])
+def test_job_directory_report_scan_bounds(tmp_path, monkeypatch, file_limit, byte_limit):
+    bound(monkeypatch, file_limit, byte_limit)
+    root = tmp_path / "jobs"
+    paths = [root / f"job-{n}" / "report.json" for n in range(3)]
+    for n, path in enumerate(paths):
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"number": n}))
+        os.utime(path, (100 + n, 100 + n))
+    reads = artifact_reads(monkeypatch)
+    cache = JobArtifactCache(tmp_path)
+    cache.begin()
+    found = [cache.find_job_report(root, f"job-{n}") for n in range(3)]
+    assert found == [None, ({"number": 1}, paths[1]), ({"number": 2}, paths[2])]
+    assert sorted(reads) == paths[1:]
+    assert cache.diagnostics == [f"Job artifact history exceeds scan bound: {root}"]
+
+
 @pytest.mark.parametrize("bad", ["invalid", "[]", '{"run_id": 1}'])
 def test_invalid_documents_reused_until_metadata_changes(tmp_path, monkeypatch, bad):
     root = tmp_path / "jobs"

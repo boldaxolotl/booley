@@ -2,25 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import ntpath
 import os
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.conftest import require_symlinks
+from tests.devcontainer_spec_support import build_spec
+from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.time_budget import scaled
 
-from booley.core.booley_dir_pin import BooleyDirPinError
-from booley.core.project_identity import project_label_id
-from booley.runtime import (
-    image_lifecycle,
-    sandbox_apply,
-    session_admission,
-    session_issuance,
-    session_runtime,
-)
+from booley.core import host_shell
+from booley.runtime import devcontainer as dc
+from booley.runtime import sandbox_apply, session_admission, session_issuance, session_runtime
 from booley.runtime.project_image import project_image_name
 from booley.runtime.runtime_context import RuntimeLocation
 
@@ -39,6 +38,10 @@ UNKNOWN_MANAGED = (
 UNKNOWN_EXTERNAL = f"in VS Code, {VSCODE_SEED}; headless, {HEADLESS_RESEED}"
 
 _SPELLED = ("session refresh", "session down", "session up", "--force", "stop")
+_OWN_IMAGE = "registry.example/own:1"
+_UNREACHABLE = (
+    "restore Docker connectivity and inspect Sandbox ownership on the host before repair"
+)
 
 
 def _write_image(root: Path, image: str | None) -> None:
@@ -48,38 +51,39 @@ def _write_image(root: Path, image: str | None) -> None:
     (booley / "booley.toml").write_bytes(text.encode())
 
 
-def _inspect(root: Path, *, vscode: bool, running: bool) -> dict:
-    labels = {"booley.project-id": project_label_id(str(root.resolve()))}
-    if vscode:
-        labels["devcontainer.local_folder"] = str(root)
-    state = {"Id": "abc", "State": {"Running": running}, "Config": {"Labels": labels}}
-    return state
-
-
 @pytest.fixture
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """Host-side remedy with Docker faked at the two inventory boundaries."""
-    root = tmp_path / "proj"
+    """Host-side remedy for a Project without an issuance stamp, on the shared Docker CLI fake."""
+    root = tmp_path / "Proj"
     root.mkdir()
-    fake = SimpleNamespace(root=root, running=None, stopped=[])
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(session_issuance, "load_issued_snapshot", lambda _root: object())
-    monkeypatch.setattr(session_runtime, "resolve_running_sandbox", lambda _root: fake.running)
-    monkeypatch.setattr(
-        session_runtime, "_strict_all_sandbox_states", lambda _id: list(fake.stopped)
-    )
-    return fake
+    docker = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})
+    return SimpleNamespace(root=root, docker=docker)
 
 
 def _place(host: SimpleNamespace, owner: str | None, state: str) -> None:
+    """Add the *owner*'s Sandbox: ``vscode``, ``headless``, ``both`` or none."""
     if owner is None:
         return
-    vscode = owner == "vscode"
-    if state == "running":
-        host.running = SimpleNamespace(name="box", vscode=vscode)
+    name = host.docker.add_headless_session(host.root, running=state == "running")
+    if owner == "headless":
         return
-    name = "vscode-box" if vscode else session_runtime.session_container_name(host.root)
-    host.stopped = [(name, _inspect(host.root, vscode=vscode, running=False))]
+    record = dict(host.docker.containers[name])
+    record["Id"] = "id-vscode-box"
+    record["Labels"] = record["Labels"] | {"devcontainer.local_folder": str(host.root)}
+    host.docker.containers["vscode-box"] = record
+    if owner == "vscode":
+        del host.docker.containers[name]
+
+
+def _misname_stamp(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
+    """Leave a stamp named by the old case-folding rule; return its path."""
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    store = session_issuance.stamp_store()
+    old = store.paths(str(root.resolve()))[1]
+    store.private.ensure_directory()
+    old.write_bytes(b"{}")
+    return old
 
 
 _ROWS = [
@@ -93,6 +97,7 @@ _ROWS = [
     ("headless", "stopped", True, EXTERNAL + HEADLESS_RESEED),
     (None, "absent", False, UNKNOWN_MANAGED.rsplit("; with", 1)[0]),
     (None, "absent", True, EXTERNAL + UNKNOWN_EXTERNAL),
+    ("both", "stopped", False, UNKNOWN_MANAGED.rsplit("; with", 1)[0]),
 ]
 
 
@@ -108,7 +113,7 @@ _ROWS = [
 def test_sandbox_remedy_names_owner_workflow(
     host: SimpleNamespace, owner: str | None, state: str, external: bool, expected: str
 ) -> None:
-    _write_image(host.root, "registry.example/own:1" if external else None)
+    _write_image(host.root, _OWN_IMAGE if external else None)
     _place(host, owner, state)
 
     remedy = session_runtime.sandbox_remedy(host.root)
@@ -118,71 +123,21 @@ def test_sandbox_remedy_names_owner_workflow(
         assert not any(word in remedy for word in _SPELLED)
 
 
-def test_sandbox_remedy_unknown_owner_when_both_kinds_exist(host: SimpleNamespace) -> None:
-    host.stopped = [
-        ("vscode-box", _inspect(host.root, vscode=True, running=False)),
-        (
-            session_runtime.session_container_name(host.root),
-            _inspect(host.root, vscode=False, running=False),
-        ),
-    ]
-
-    assert session_runtime.sandbox_remedy(host.root) == (
-        f"in VS Code, {VSCODE_INIT}; headless, {HEADLESS_REFRESH}"
-    )
-
-
-@pytest.mark.parametrize(
-    ("owner", "expected"), [("vscode", VSCODE_INIT), ("headless", HEADLESS_RESEED)]
-)
-def test_corrupt_stamp_keeps_headless_reseed_and_vscode_init(
-    host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, owner: str, expected: str
-) -> None:
-    def corrupt(_root: Path) -> object:
-        raise session_issuance.RuntimeSpecError("unreadable stamp")
-
-    monkeypatch.setattr(session_issuance, "load_issued_snapshot", corrupt)
-    monkeypatch.setattr(session_issuance, "stamp_is_absent", lambda _root: False)
-    _place(host, owner, "running")
-
-    assert session_runtime.sandbox_remedy(host.root) == expected
-
-
-@pytest.mark.parametrize(
-    ("owner", "expected"), [("vscode", VSCODE_INIT), ("headless", HEADLESS_REFRESH)]
-)
-def test_withdrawn_stamp_is_what_refresh_repairs(
-    host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, owner: str, expected: str
-) -> None:
-    def withdrawn(_root: Path) -> object:
-        raise session_issuance.RuntimeSpecError("no stamp")
-
-    monkeypatch.setattr(session_issuance, "load_issued_snapshot", withdrawn)
-    monkeypatch.setattr(session_issuance, "stamp_is_absent", lambda _root: True)
-    _place(host, owner, "running")
-
-    assert session_runtime.sandbox_remedy(host.root) == expected
-
-
+@pytest.mark.parametrize("stamp", ["corrupt", "misnamed"])
 @pytest.mark.parametrize(
     ("owner", "steps"), [("vscode", VSCODE_INIT), ("headless", HEADLESS_RESEED)]
 )
-def test_misnamed_stamp_starts_with_removing_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str, steps: str
+def test_an_unusable_stamp_needs_the_reseed_steps(
+    host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, stamp: str, owner: str, steps: str
 ) -> None:
-    root = tmp_path / "MixedCase"
-    root.mkdir()
-    place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
-    store = session_issuance.stamp_store()
-    old = store.paths(str(root.resolve()))[1]
-    old.parent.mkdir(parents=True, exist_ok=True)
-    old.write_bytes(b"{}")
-    fake = SimpleNamespace(root=root, running=None, stopped=[])
-    monkeypatch.setattr(session_runtime, "resolve_running_sandbox", lambda _root: fake.running)
-    _place(fake, owner, "running")
+    _place(host, owner, "running")
+    prefix = ""
+    if stamp == "misnamed":
+        prefix = f"remove {_misname_stamp(monkeypatch, host.root)}, then "
+    else:
+        session_issuance.stamp_store().write(str(host.root.resolve()), "not json")
 
-    assert session_runtime.sandbox_remedy(root) == f"remove {old}, then {steps}"
+    assert session_runtime.sandbox_remedy(host.root) == prefix + steps
 
 
 def test_own_image_named_like_the_generated_one_is_external(host: SimpleNamespace) -> None:
@@ -208,15 +163,10 @@ def test_inside_the_sandbox_lists_both_workflows(
     assert session_runtime.sandbox_remedy(host.root) == expected
 
 
-def test_unreachable_docker_asks_for_connectivity(
-    host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def unreachable(_root: Path) -> None:
-        raise session_runtime.SessionError("docker is down")
+def test_unreachable_docker_asks_for_connectivity(host: SimpleNamespace) -> None:
+    host.docker.answer("ps", code=1, stderr="docker is down")
 
-    monkeypatch.setattr(session_runtime, "resolve_running_sandbox", unreachable)
-
-    assert session_runtime.sandbox_remedy(host.root).startswith("restore Docker connectivity")
+    assert session_runtime.sandbox_remedy(host.root) == _UNREACHABLE
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the hanging docker stub is a POSIX shell script")
@@ -238,52 +188,158 @@ def test_hung_docker_inventory_times_out_to_the_connectivity_remedy(
     )
     stub.chmod(0o755)
     monkeypatch.setenv("PATH", f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    # Private patch: production's 30 s admission bound cannot elapse within a test, and the
+    # hang is in the real Docker runner, which no faster public knob reaches.
     monkeypatch.setattr(session_admission, "_DOCKER_TIMEOUT_S", scaled(2))
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(session_issuance, "load_issued_snapshot", lambda _root: object())
 
     start = time.monotonic()
     remedy = session_runtime.sandbox_remedy(root)
 
     assert time.monotonic() - start < bound_s
     assert calls.read_text(encoding="utf-8").splitlines()[-1].startswith("ps -a ")
-    assert remedy == (
-        "restore Docker connectivity and inspect Sandbox ownership on the host before repair"
-    )
+    assert remedy == _UNREACHABLE
 
 
-def test_vscode_spec_refusal_keeps_the_external_image_prefix(host: SimpleNamespace) -> None:
-    _write_image(host.root, "registry.example/own:1")
-    error = session_issuance.RuntimeSpecError("stale stamp")
-
-    remedy = session_runtime._spec_refusal_remedy(host.root, error, vscode=True)
-
-    assert remedy == EXTERNAL + VSCODE_SEED
-
-
-def test_vscode_spec_refusal_starts_with_removing_a_misnamed_stamp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("image", "misnamed", "expected"),
+    [
+        pytest.param(None, False, VSCODE_INIT, id="managed"),
+        pytest.param(_OWN_IMAGE, False, EXTERNAL + VSCODE_SEED, id="own-image"),
+        pytest.param(None, True, VSCODE_INIT, id="misnamed-stamp"),
+    ],
+)
+def test_vscode_preparation_refusal_keeps_the_first_steps(
+    host: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    image: str | None,
+    misnamed: bool,
+    expected: str,
 ) -> None:
-    root = tmp_path / "MixedCase"
-    root.mkdir()
-    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
-    old = session_issuance.stamp_store().paths(str(root.resolve()))[1]
-    old.parent.mkdir(parents=True, exist_ok=True)
-    old.write_bytes(b"{}")
-    error = session_issuance.RuntimeSpecError("misnamed stamp")
+    _write_image(host.root, image)
+    dc.write_devcontainer(host.root, build_spec())
+    if misnamed:
+        expected = f"remove {_misname_stamp(monkeypatch, host.root)}, then {expected}"
 
-    remedy = session_runtime._spec_refusal_remedy(root, error, vscode=True)
+    with pytest.raises(session_runtime.SessionError) as refusal:
+        session_runtime.prepare(host.root)
 
-    assert remedy == f"remove {old}, then {VSCODE_INIT}"
+    assert str(refusal.value).startswith("refusing Sandbox preparation: ")
+    assert str(refusal.value).endswith(f"; {expected}")
 
 
-def test_unpinned_booley_link_does_not_break_the_remedy(
-    host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("setting", ["invalid-value", "unpinned-link"])
+def test_an_unreadable_image_setting_counts_as_managed(
+    host: SimpleNamespace, tmp_path: Path, setting: str
 ) -> None:
-    def unpinned(_root: Path) -> bool:
-        raise BooleyDirPinError("link moved", "repin it")
-
-    monkeypatch.setattr(image_lifecycle, "is_externally_managed", unpinned)
+    if setting == "invalid-value":
+        (host.root / ".booley").mkdir()
+        (host.root / ".booley" / "booley.toml").write_bytes(b"[sandbox]\nimage = 5\n")
+    else:
+        require_symlinks(tmp_path)
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "booley.toml").write_bytes(f'[sandbox]\nimage = "{_OWN_IMAGE}"\n'.encode())
+        # Not symlink_or_skip: it would pin the link, and the unpinned link is the case.
+        (host.root / ".booley").symlink_to(elsewhere, target_is_directory=True)
     _place(host, "vscode", "running")
 
     assert session_runtime.sandbox_remedy(host.root) == VSCODE_INIT
+
+
+def _listed(root: Path, *, vscode: bool) -> session_admission.Sandbox:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    return session_admission.Sandbox(
+        "id", "box", str(root), None, now, now, True, vscode, egress="proxy"
+    )
+
+
+@pytest.mark.parametrize(
+    ("vscode", "image", "project", "expected"),
+    [
+        (
+            True,
+            None,
+            ".",
+            "recreate it: on the host run `booley init --project {root}`, then {rebuild} in its VS Code window",
+        ),
+        (
+            True,
+            "own:1",
+            ".",
+            "recreate it: on the host run `booley init --seed --project {root}`, then {rebuild} in its VS Code window",
+        ),
+        (
+            False,
+            None,
+            ".",
+            "recreate it: run `booley session refresh --project {root}` on the host",
+        ),
+        (
+            False,
+            "own:1",
+            ".",
+            "recreate it: run `booley session down --project {root}`, "
+            "`booley init --seed --project {root}`, and "
+            "`booley session up --project {root}` on the host",
+        ),
+        (False, None, "gone", "stop it: run `booley session down --project {root}`"),
+    ],
+)
+def test_egress_recreate_remedy_names_owner_workflow(
+    tmp_path: Path, vscode: bool, image: str | None, project: str, expected: str
+) -> None:
+    directory = tmp_path / project
+    if directory.exists():
+        _write_image(directory, image)
+    root = host_shell.quote_arg(str(directory))
+
+    remedy = session_admission.recreate_remedy(_listed(directory, vscode=vscode))
+
+    assert remedy == expected.format(root=root, rebuild=sandbox_apply.REBUILD_CONTAINER)
+
+
+def test_stale_image_advice_for_headless_and_vscode_containers(tmp_path: Path) -> None:
+    canonical = session_runtime.session_container_name(tmp_path)
+
+    assert (
+        session_runtime.stale_image_advice(tmp_path, canonical)
+        == "run `booley session refresh` on the host"
+    )
+    assert (
+        session_runtime.stale_image_advice(tmp_path, "vsc-editor")
+        == "use Dev Containers: Rebuild Container"
+    )
+
+
+_THEN_RETRY = VSCODE_INIT + ", then retry"
+
+
+@pytest.mark.parametrize(
+    ("error", "docker_cli", "expected"),
+    [
+        pytest.param(
+            session_runtime.SessionError("Sandbox start refused: host is at capacity"),
+            True,
+            "free Sandbox capacity using the command in the refusal, then retry",
+            id="capacity",
+        ),
+        pytest.param(
+            session_runtime.SessionError("bad issuance"), True, _THEN_RETRY, id="session-error"
+        ),
+        pytest.param(OSError("boom"), True, _THEN_RETRY, id="os-error"),
+        pytest.param(
+            session_runtime.SessionError("x"),
+            False,
+            _UNREACHABLE + ", then retry",
+            id="no-docker-cli",
+        ),
+    ],
+)
+def test_sandbox_entry_remedy(
+    host: SimpleNamespace, error: Exception, docker_cli: bool, expected: str
+) -> None:
+    _place(host, "vscode", "running")
+
+    with contextlib.nullcontext() if docker_cli else host.docker.absent():
+        assert session_runtime.sandbox_entry_remedy(host.root, error) == expected
