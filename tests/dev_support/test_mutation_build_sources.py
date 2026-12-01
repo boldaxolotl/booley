@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,14 +18,9 @@ from booley.flows.mutation.build_sources import (
     materialize_build_mutation,
     validate_mutation_closure,
 )
-from booley.flows.mutation.flow import (
-    _RUNTIME_INPUTS_MARKER,  # private: marker file name, only written by _record_build_markers
-    MutationFlow,
-    MutationSpec,
-    UnsupportedSimTargetError,
-    _record_build_markers,  # private: needs a full Session runtime via run_with_claims
-)
+from booley.flows.mutation.flow import MutationFlow, MutationSpec
 from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
+from booley.flows.sim.runtime_inputs import declared_runtime_inputs
 
 
 def _fixture(tmp_path, header=False, copyto=None, eda_tool=None, name=None, defect=None):
@@ -265,7 +259,7 @@ def test_ignore_native_cores_mutation_writes_only_private_export(tmp_path, monke
         assert "MUTANT" in _run(["make", "run"], Path(prepared.resolved.build_root))
 
 
-def test_isolated_mutant_marker_skips_uncopied_user_files(tmp_path, monkeypatch):
+def test_isolated_mutant_runtime_inputs_skip_uncopied_user_files(tmp_path, monkeypatch):
     """Only ``copyto`` inputs are staged into the run folder; a mirrored user file is not."""
     root, build_path = _ignore_native_layout(tmp_path, monkeypatch, "main")
     (root / "data").mkdir()
@@ -280,26 +274,9 @@ def test_isolated_mutant_marker_skips_uncopied_user_files(tmp_path, monkeypatch)
     core.write_text("CAPI=2:\n" + yaml.safe_dump(body), encoding="utf-8")
     spec = MutationSpec(1, "literal", "rtl/inc/message.svh", 1, "BASELINE", "MUTANT")
     variants = MutationVariantPlan.resolve([spec], root, ["rtl/inc/message.svh"])
-    # private: run_with_claims needs a full Session runtime; these three are its only seam
+    # private: run_with_claims needs a full Session runtime; this is its only seam
     _handle, prepared = MutationFlow._resolve_elab_target("sim", root, build_path, (variants, 1))
-    _record_build_markers(build_path, prepared, root)
-    marker = build_path / _RUNTIME_INPUTS_MARKER
-    assert json.loads(marker.read_text(encoding="utf-8")) == ["copied.hex"]
-
-
-def test_pinned_build_fallback_refuses_in_isolated_project(tmp_path, monkeypatch):
-    """A lost baseline marker must not re-resolve into (and clear) the built image."""
-    root, _build_path = _ignore_native_layout(tmp_path, monkeypatch, "main")
-    build_path = tmp_path / "baseline-build"
-    build_path.mkdir()
-    image = build_path / "compiled" / "image"
-    image.parent.mkdir()
-    image.write_text("built\n", encoding="utf-8")
-    specialist = MutationFlow.__new__(MutationFlow)
-    with pytest.raises(UnsupportedSimTargetError, match="baseline build marker missing"):
-        # private: the pinned-build fallback is reached only through this method
-        specialist._pinned_build("sim", root, build_path)
-    assert image.read_text(encoding="utf-8") == "built\n"
+    assert declared_runtime_inputs(prepared.resolved, root) == ("copied.hex",)
 
 
 def test_ignore_native_cores_guard_refuses_out_of_checkout_source(tmp_path, monkeypatch):
