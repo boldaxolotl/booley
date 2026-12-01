@@ -465,9 +465,7 @@ def sandbox_visible(spec: dict) -> dict:
     }
 
 
-def _flatten_spec(
-    value: object, path: str = "", *, mask: bool = False, in_list: bool = False
-) -> list[str]:
+def _flatten_spec(value: object, path: str = "", *, mask: bool = False) -> list[str]:
     """Render *value* as ``"<key.path>: <json>"`` lines; dict keys sorted, list order kept.
 
     *mask* masks credentials in string leaves, before JSON escapes their quotes.
@@ -479,13 +477,9 @@ def _flatten_spec(
             lines += _flatten_spec(value[key], child, mask=mask)
         return lines
     if isinstance(value, list) and value:
-        return [
-            line
-            for item in value
-            for line in _flatten_spec(item, f"{path}[]", mask=mask, in_list=True)
-        ]
+        return [line for item in value for line in _flatten_spec(item, f"{path}[]", mask=mask)]
     if mask and isinstance(value, str):
-        value = mask_credentials(value, argv_word=in_list)
+        value = mask_credentials(value, to_end=True)
     return [f"{path}: {json.dumps(value, sort_keys=True)}"]
 
 

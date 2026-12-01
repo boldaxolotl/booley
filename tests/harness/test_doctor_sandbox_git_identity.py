@@ -269,7 +269,8 @@ def test_credential_helper_is_listed_not_run(sandbox_git, tmp_path):
     add("global", "store", "https://user:SEC@RET6@example.com")
     quoted = ('password="my secret pw"', "username='my secret pw'", r'password="my \"secret\" pw"')
     mid_word = ('password=my"secret pw"', "'password=my'", 'https://x?password="my@secret pw"')
-    for arg in quoted + mid_word:
+    both_sides = ("""'password="my secret" pw'""", """\"password=''my secret' pw\"""")
+    for arg in quoted + mid_word + both_sides:
         add("global", f"!f() {{ echo {arg}; }}; f")
     add("global", '!f() { echo username="my secret pw')
     before = global_file.read_bytes()
@@ -289,6 +290,8 @@ def test_credential_helper_is_listed_not_run(sandbox_git, tmp_path):
         "credential.helper=!f() { echo password=*** }; f",
         "credential.helper=!f() { echo 'password=*** }; f",
         "credential.helper=!f() { echo https://x?password=*** }; f",
+        "credential.helper=!f() { echo 'password=***",
+        'credential.helper=!f() { echo "password=***',
         "credential.helper=!f() { echo username=***",
         "credential.https://***@example.com.helper=store",
         "credential.https://***@example.com.helper=store",

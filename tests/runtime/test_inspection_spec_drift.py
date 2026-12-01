@@ -692,8 +692,8 @@ def test_spec_differences_ignores_dict_order_and_keeps_list_order() -> None:
     assert dc.spec_differences({"a": {"x": 1}}, {"a": {"x": 2}}) == ["-a.x: 2", "+a.x: 1"]
     masked = dc.spec_differences({"a": "password=one"}, {"a": "password=two"})
     assert masked == ['-a: "password=***"', '+a: "password=***"']
-    argv = dc.spec_differences({"a": ["-e", "password=one two"]}, {"a": ["-e"]})
-    assert argv == ['+a[]: "password=***"']
+    env = dc.spec_differences({"a": {"X": "password=one two"}}, {"a": {"X": ""}})
+    assert env == ['-a.X: ""', '+a.X: "password=***"']
 
 
 def test_without_issuance_labels_removes_only_issuance_pairs() -> None:
