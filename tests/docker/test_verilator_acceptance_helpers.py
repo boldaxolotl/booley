@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import select
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from tests.docker import verilator_acceptance
@@ -68,3 +70,24 @@ def test_only_the_timeout_case_runs_with_the_short_wall_limit(
 
     monkeypatch.setenv("BOOLEY_TEST_TIME_SCALE", "1")
     assert simulation_options(outcome).timeout_ms == timeout_ms
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the image acceptance gate runs on Linux")
+def test_a_hung_command_still_leaves_the_case_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A command that overran invoke's bound raised past the log and the verdicts.json write.
+    # Importing the script prepends to sys.path; restore it after the test.
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    from tests.docker import verilator_flow_acceptance
+
+    # fusesoc is installed next to the test interpreter.
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+    # A bound no process start can meet, so the first simulator command overruns it.
+    monkeypatch.setattr(verilator_flow_acceptance, "hang_guard_s", lambda: 0.001)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        verilator_flow_acceptance.check_case(tmp_path / "generated-pass", "generated", "pass")
+
+    evidence = json.loads((tmp_path / "generated-pass" / "verdicts.json").read_bytes())
+    assert [command["returncode"] for command in evidence["ordinary_commands"]] == [None]
