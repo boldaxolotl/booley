@@ -5,9 +5,9 @@ The Snapshot is an allowlist read from
 Checkout state versioned with the RTL are copied. Common state, state tied to
 one checkout's sources, and paths no row covers stay in the Main Booley
 Directory. An unclassified path is named so a missing row is noticed, unless Git
-tracks or ignores every file below it; Doctor names it unless Git tracks a file
-below it. The ``[coverage.waivers]`` directory
-anchored to the project data repository is copied too.
+tracks or ignores every file below it. Doctor applies a stricter rule, in
+:func:`unclassified_paths`. The ``[coverage.waivers]`` directory anchored to the
+project data repository is copied too.
 """
 
 from __future__ import annotations
@@ -54,29 +54,28 @@ def _waiver_directory(source: Path) -> str | None:
     return waivers.directory
 
 
-def _left_behind(source: Path, unclassified: list[str]) -> list[str]:
-    """Return the *unclassified* paths with a file Git neither tracks nor ignores.
+def _git_ls_files(source: Path, flags: list[str], paths: list[str]) -> list[str] | None:
+    """Return what ``git ls-files`` with *flags* lists of *paths*, run in *source*.
 
-    Every path comes back when Git cannot answer.
+    Git answers from the repository holding *source*: a Versioned Booley
+    Directory's own, or the RTL repository that tracks or ignores it. A nested
+    repository is listed as its directory. ``None`` means Git cannot answer.
     """
-    if not unclassified:
-        return []
-    argv = ["git", "--literal-pathspecs", "ls-files", "-z", "--others", "--exclude-standard"]
+    argv = ["git", "--literal-pathspecs", "ls-files", "-z", *flags, "--", *paths]
     try:
         result = run_captured_bounded(
-            [*argv, "--", *unclassified],
+            argv,
             timeout=_GIT_TIMEOUT_SECONDS,
             cwd=source,
             env=inherited_git_environment(),
             text=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return unclassified
+        return None
     if result.returncode != 0:
-        return unclassified
+        return None
     # A nested repository is listed as ``dir/``.
-    listed = [os.fsdecode(name).rstrip("/") for name in result.stdout.split(b"\0") if name]
-    return _covered(unclassified, listed)
+    return [os.fsdecode(name).rstrip("/") for name in result.stdout.split(b"\0") if name]
 
 
 def _covered(paths: list[str], listed: list[str]) -> list[str]:
@@ -88,30 +87,22 @@ def _covered(paths: list[str], listed: list[str]) -> list[str]:
     ]
 
 
-def _tracked(source: Path, paths: list[str]) -> list[str]:
-    """Return the *paths* with a file below them that Git tracks.
+def _left_behind(source: Path, unclassified: list[str]) -> list[str]:
+    """Return the *unclassified* paths with a file Git neither tracks nor ignores.
 
-    Git answers from the repository holding *source*: a Versioned Booley
-    Directory's own, or the RTL repository that tracks the Booley Directory.
-    None come back when Git cannot answer.
+    Every path comes back when Git cannot answer.
     """
+    if not unclassified:
+        return []
+    listed = _git_ls_files(source, ["--others", "--exclude-standard"], unclassified)
+    return unclassified if listed is None else _covered(unclassified, listed)
+
+
+def _tracked(source: Path, paths: list[str]) -> list[str]:
+    """Return the *paths* with a file below them that Git tracks; none when Git cannot answer."""
     if not paths:
         return []
-    argv = ["git", "--literal-pathspecs", "ls-files", "-z", "--cached", "--", *paths]
-    try:
-        result = run_captured_bounded(
-            argv,
-            timeout=_GIT_TIMEOUT_SECONDS,
-            cwd=source,
-            env=inherited_git_environment(),
-            text=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if result.returncode != 0:
-        return []
-    listed = [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
-    return _covered(paths, listed)
+    return _covered(paths, _git_ls_files(source, ["--cached"], paths) or [])
 
 
 def _snapshot_rows(source: Path) -> Mapping[str, BooleyDirClass]:
@@ -123,9 +114,10 @@ def _snapshot_rows(source: Path) -> Mapping[str, BooleyDirClass]:
 def unclassified_paths(source: Path) -> list[str]:
     """Return the paths of the Booley Directory *source* that no Snapshot row covers.
 
-    A path with a file below it that Git tracks is left out: Git carries it to
-    every checkout, through a Paired Checkout or the RTL repository, so it needs
-    no row. Unlike the Snapshot's own notice, paths Git ignores are returned: a
+    A path is left out when Git tracks a file below it and lists none below it
+    as neither tracked nor ignored. Its files then reach other checkouts through
+    Git, in a Paired Checkout or the RTL repository, so it needs no row. Unlike
+    the Snapshot's own notice, a path holding only ignored files is returned: a
     Stealth Booley Directory and the ``runtime/`` container are ignored, and an
     unclassified path there must still be noticed. Every unclassified path comes
     back when Git cannot answer.
@@ -138,8 +130,8 @@ def unclassified_paths(source: Path) -> list[str]:
         for path, booley_class in iter_booley_dir(source, rows=_snapshot_rows(source))
         if booley_class is None
     ]
-    tracked = set(_tracked(source, unclassified))
-    return [path for path in unclassified if path not in tracked]
+    versioned = set(_tracked(source, unclassified)) - set(_left_behind(source, unclassified))
+    return [path for path in unclassified if path not in versioned]
 
 
 def snapshot_entries(source: Path) -> tuple[list[str], list[str]]:

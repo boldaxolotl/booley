@@ -349,19 +349,23 @@ def test_unclassified_path_that_git_tracks_does_not_warn(tmp_path, monkeypatch, 
             tmp_path, "main", "main" if layout == "versioned" else None
         )
         repository = booley_dir if layout == "versioned" else checkout
+    if layout == "tracked-in-rtl":
+        # The fixture excludes .booley as Stealth does; a tracked one is not excluded.
+        (checkout / ".git" / "info" / "exclude").write_text("/.devcontainer\n", encoding="utf-8")
     for name in authored:
         _plant(booley_dir / name)
     _identify(repository)
     _git(repository, "add", "-f", *(str(booley_dir / name) for name in authored))
     _git(repository, "commit", "-m", "authored files")
-    # Neither tracked nor ignored, and ignored only: both still warn.
+    clean = _warnings(_doctor(monkeypatch, checkout), "project-data.unclassified-path")
+    # An untracked file beside a tracked one, and an ignored-only path, still warn.
     _plant(booley_dir / "sim" / "scratch.cc")
     _plant(booley_dir / "runtime" / "stray.json")
 
     warnings = _warnings(_doctor(monkeypatch, checkout), "project-data.unclassified-path")
 
-    # sim/ holds a tracked file, so its untracked neighbour is Git's to show.
-    assert sorted(warning.subject for warning in warnings) == ["runtime/stray.json"]
+    assert clean == []
+    assert sorted(warning.subject for warning in warnings) == ["runtime/stray.json", "sim"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="needs file names only Linux takes")

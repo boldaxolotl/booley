@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import subprocess
 from pathlib import Path, PurePath, PureWindowsPath
 
 import pytest
@@ -188,26 +189,24 @@ def test_copy_snapshot_names_every_unclassified_path_without_git(
 def test_unclassified_paths_names_every_path_when_git_cannot_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git: str
 ) -> None:
-    import subprocess
-
     from booley.runtime import worktree_snapshot
 
     for relative in ("README.md", "sim/main.cc", "cores/ip.core"):
         (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / relative).write_text("x\n", encoding="utf-8")
     if git == "missing":
-        no_tools = tmp_path / "no-tools"
+        no_tools = tmp_path.parent / f"{tmp_path.name}-no-tools"
         no_tools.mkdir()
         monkeypatch.setenv("PATH", str(no_tools))
     else:
         # A real Git exits 0 or 128 here depending on what encloses tmp_path; pin the failure.
-        def failing(argv, **_kwargs):
+        def failing(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
             return subprocess.CompletedProcess(argv, 128, b"", b"fatal: not a git repository")
 
         monkeypatch.setattr(worktree_snapshot, "run_captured_bounded", failing)
 
     # Untracked as far as Doctor can tell, so each one still warns.
-    assert set(worktree_snapshot.unclassified_paths(tmp_path)) >= {"README.md", "sim"}
+    assert worktree_snapshot.unclassified_paths(tmp_path) == ["README.md", "sim"]
 
 
 def test_a_configured_directory_never_reclassifies_booley_state(tmp_path: Path) -> None:
