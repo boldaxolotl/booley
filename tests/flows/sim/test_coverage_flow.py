@@ -796,7 +796,7 @@ def test_unmatched_coverage_failure_lists_completed_simulation_records(tmp_path,
     # `SimulateFlow` reaches the unmatched-failure card only for a failed request that matches no prepared plan; no Flow input does.
     monkeypatch.setattr(sim_flow, "_simulation_record_structured_details", lambda *_args: {})
     finished = SimpleNamespace(
-        manifest_path=tmp_path / "targets/sim_0/record/manifest.json", coverage_reference=object()
+        manifest_path=tmp_path / "targets/sim_0/record/manifest.json", coverage_reference={}
     )
 
     # `SimulateFlow` reaches the unmatched-failure card only for a failed request that matches no prepared plan; no Flow input does.

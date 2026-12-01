@@ -1355,7 +1355,10 @@ def test_cycle_card_fits_exact_stream_boundary_until_completion_append(
     from booley.flows.sim.record_presentation import _simulation_record_report_lines
     from booley.flows.test_runs import build_test_run
     from booley.runtime.endpoint_execution import EndpointOutcome, normalize_completion_error
-    from tests.flows.sim.simulation_record_test_support import _recorded_simulation_record
+    from tests.flows.sim.simulation_record_test_support import (
+        _recorded_simulation_record,
+        outcome_stub,
+    )
 
     manifest = Path("/manifest.json")
     pointer_bytes = len(f"  manifest: {manifest.resolve()}\n".encode())
@@ -1366,11 +1369,8 @@ def test_cycle_card_fits_exact_stream_boundary_until_completion_append(
     observation = _recorded_simulation_record(tmp_path, (smoke,)).fact(
         smoke, test="smoke", cycle_count=7, detail={"reason": "x" * 3870}
     )
-    outcome = SimpleNamespace(
-        target={"selector": "sim"},
-        manifest_path=manifest,
-        aggregate_grade="fail",
-        observations=[observation],
+    outcome = outcome_stub(
+        "sim", manifest_path=manifest, aggregate_grade="fail", observations=[observation]
     )
     card = "\n".join(_simulation_record_report_lines([outcome]))
     assert len(card.encode()) + 2 <= budget
