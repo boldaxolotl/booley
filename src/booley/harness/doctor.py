@@ -78,7 +78,7 @@ from booley.core.boundary import (
     require_str_value,
 )
 from booley.core.host_shell import quote_arg
-from booley.core.sandbox_layout import CHROME_VERSION_RECORD, T3_BROWSER_VERSION_RECORD
+from booley.core.sandbox_layout import CHROME_VERSION_RECORD, T3_BROWSER_VERSION_RECORD, WORK_DIR
 from booley.flows import execution, runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.fpga import vivado_startup
@@ -141,6 +141,7 @@ from booley.runtime.booley_dir import (
     linked_worktree_main,
     own_booley_dir,
     own_booley_dir_repo_path,
+    resolve_authoritative_booley_dir,
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
     sandbox_booley_dir,
@@ -152,6 +153,7 @@ from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
 from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
 from booley.runtime.image_provenance import ImageProvenanceError, is_local_image_id
 from booley.runtime.platform_paths import run_captured_bounded
+from booley.runtime.project_discovery import located_worktree_owner, sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
@@ -257,9 +259,55 @@ Warn = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
 
 
+def _sandbox_owner(checkout: Path) -> Path | None:
+    """Return the main checkout whose Sandbox serves *checkout*, or ``None`` for its own.
+
+    A Sandbox-created worktree, T3 Code's included, may record container paths in its
+    Git pointers; only its location then attributes it to its owner.
+    """
+    main = linked_worktree_main(checkout)
+    if main is not None or not (checkout / ".git").is_file():
+        return main
+    return located_worktree_owner(checkout.resolve(), ("worktrees", "t3-worktrees"))
+
+
+@dataclass(frozen=True)
+class _SandboxVenue:
+    """Which Sandbox serves a checkout on the host, and where the checkout is inside it."""
+
+    sandbox_root: Path
+    work_dir: str | None
+    booley_dir: str | None
+    skip: str | None
+
+
+def _sandbox_venue(checkout: Path) -> _SandboxVenue:
+    """Place *checkout* in the Sandbox that serves it, or say why its checks skip."""
+    main = _sandbox_owner(checkout)
+    if main is None:
+        return _SandboxVenue(checkout, WORK_DIR, dc.BOOLEY_DIR_TARGET, None)
+    local = resolve_checkout_booley_dir(checkout).resolve()
+    if not local.is_relative_to(checkout.resolve()):
+        reason = (
+            f"linked worktree {checkout} has no Booley Directory of its own; "
+            "run `booley worktree prepare` in it"
+        )
+        return _SandboxVenue(main, None, None, reason)
+    data = resolve_authoritative_booley_dir(main)
+    work_dir = sandbox_mount_path(main.resolve(), data, checkout.resolve())
+    booley_dir = sandbox_mount_path(main.resolve(), data, local)
+    if work_dir is None or booley_dir is None:
+        reason = (
+            f"linked worktree {checkout} is outside the issued Sandbox mounts; "
+            f"run `booley doctor` from the Project Root {main}"
+        )
+        return _SandboxVenue(main, None, None, reason)
+    return _SandboxVenue(main, work_dir, booley_dir, None)
+
+
 @dataclass
 class _DoctorFlowRuntime:
-    """Lazy, reusable entry into this Project's issued Sandbox."""
+    """Lazy, reusable entry into the issued Sandbox that serves this checkout."""
 
     project_root: Path
     docker_exe: str | None
@@ -274,6 +322,22 @@ class _DoctorFlowRuntime:
     def available(self) -> bool:
         return self.inside or self.docker_exe is not None
 
+    @functools.cached_property
+    def venue(self) -> _SandboxVenue:
+        return _sandbox_venue(self.project_root)
+
+    @property
+    def sandbox_root(self) -> Path:
+        """The Project Root whose Sandbox this run observes and repairs."""
+        return self.project_root if self.inside else self.venue.sandbox_root
+
+    def host_paths(self) -> tuple[str, str]:
+        """Return the checkout's and its Booley Directory's paths inside the Sandbox."""
+        venue = self.venue
+        if venue.work_dir is None or venue.booley_dir is None:
+            raise session_runtime.SandboxEntrySkippedError(venue.skip)
+        return venue.work_dir, venue.booley_dir
+
     def command(self, inner: list[str], *, env: Mapping[str, str] | None = None) -> list[str]:
         if self.inside:
             return inner
@@ -281,13 +345,16 @@ class _DoctorFlowRuntime:
             raise session_runtime.SessionError("Docker is not available on this host")
         if self.startup_error is not None:
             raise self.startup_error
+        work_dir, _booley_dir = self.host_paths()
         if self.container_name is None:
             try:
-                self.container_name = session_runtime.up_without_recovery(self.project_root)
+                self.container_name = session_runtime.up_without_recovery(self.sandbox_root)
             except session_runtime.SessionError as exc:
                 self.startup_error = exc
                 raise
-        argv = session_runtime.exec_argv(self.container_name, inner, tty=False, env=env)
+        argv = session_runtime.exec_argv(
+            self.container_name, inner, tty=False, env=env, cwd=work_dir
+        )
         argv[0] = self.docker_exe
         return argv
 
@@ -839,12 +906,15 @@ def run_doctor_result(
     result = reporter.result(reporter.finish())
     if project is not None and result.clean and result.health_evidence and record_clean:
         doctor_stamp.record_clean_run(project.common_booley_dir, project_root, deep=deep)
-    return _report_deep_currency(project_root, project, result, summary, record_clean)
+    sandbox_root = project_root if flow_runtime is None else flow_runtime.sandbox_root
+    return _report_deep_currency(
+        project_root, sandbox_root, project, result, summary, record_clean
+    )
 
 
 def _note_linked_worktree(project_root: Path, reporter: _Reporter) -> None:
     """Say where the Sandbox checks look and where a `booley init` remedy runs."""
-    main = linked_worktree_main(project_root)
+    main = _sandbox_owner(project_root)
     if main is not None:
         reporter.note_(
             f"this is a linked worktree of {main}: the Sandbox checks inspect that "
@@ -856,7 +926,7 @@ def _sandbox_project(project: ProjectAudit | None, reporter: _Reporter) -> Proje
     """The Project whose Sandbox this run inspects: the main checkout's (ADR 0082)."""
     if project is None:
         return None
-    main = linked_worktree_main(project.project_root)
+    main = _sandbox_owner(project.project_root)
     if main is None:
         return project
     sandbox = readiness.load_project(main).project
@@ -890,6 +960,7 @@ def _check_sandbox_recovery(flow_runtime: _DoctorFlowRuntime, reporter: _Reporte
 
 def _report_deep_currency(
     project_root: Path,
+    sandbox_root: Path,
     project: ProjectAudit | None,
     result: DoctorRunResult,
     summary: doctor_deep.DeepAttemptSummary | None,
@@ -931,19 +1002,19 @@ def _report_deep_currency(
     if summary is not None and not persist:
         # The status line below is the Project's record, not this run's.
         info("deep result was not saved: only a run in the main checkout records it")
-    status = observe_deep_status(project_root)
+    status = observe_deep_status(project_root, sandbox_root=sandbox_root)
     info(status.render())
     return replace(result, deep_status=status)
 
 
 def observe_deep_status(
-    project_root: Path, *, container: str | None = None
+    project_root: Path, *, container: str | None = None, sandbox_root: Path | None = None
 ) -> doctor_deep.DeepStatus:
     """Read and report currency without starting checks or modifying evidence."""
     record = None
     with contextlib.suppress(FileNotFoundError, OSError):
         record = doctor_deep.load_deep_record(resolve_common_booley_dir(project_root))
-    image_id, version = _observe_sandbox_identity(project_root, container)
+    image_id, version = _observe_sandbox_identity(sandbox_root or project_root, container)
     return doctor_deep.evaluate_deep_status(record, version=version, image_id=image_id)
 
 
@@ -1530,7 +1601,7 @@ def _run_deep_phase(
     assert flow_runtime is not None
     tracker = doctor_deep.DeepCheckTracker()
     image_id, sandbox_version = _observe_sandbox_identity(
-        project.project_root, flow_runtime.container_name
+        flow_runtime.sandbox_root, flow_runtime.container_name
     )
     _track_developer_probe(project, reporter, tracker)
     _run_deep_checks(
@@ -4366,6 +4437,7 @@ def _run_flow_runtime_inspection(
         flow_name=flow_name,
         targets=tuple(targets),
         project_root=project.project_root,
+        sandbox_root=flow_runtime.sandbox_root,
         runtime_available=flow_runtime.available,
         inside_sandbox=flow_runtime.inside,
         sandbox_command=flow_runtime.command,
@@ -5509,13 +5581,13 @@ def _prepare_selftest_invocation(
             test_override=case.test,
             doctor_selftest_kind=kind,
         )
-    except session_runtime.RecoveryPendingError as exc:
+    except session_runtime.SandboxEntrySkippedError as exc:
         _skip(f"{label} skipped - {exc}")
         return None
     except session_runtime.SessionError as exc:
         _fail(
             f"{label} could not enter the Sandbox: {exc}",
-            session_runtime.sandbox_entry_remedy(project.project_root, exc),
+            session_runtime.sandbox_entry_remedy(flow_runtime.sandbox_root, exc),
         )
         return None
     env = _doctor_subprocess_env(project)
@@ -6000,13 +6072,13 @@ def _doctor_flow_command(
         return _flow_command(
             project, flow_name, target, dry_run=dry_run, flow_runtime=flow_runtime
         )
-    except session_runtime.RecoveryPendingError as exc:
+    except session_runtime.SandboxEntrySkippedError as exc:
         findings.skip(f"{label} skipped - {exc}")
         return None
     except session_runtime.SessionError as exc:
         findings.fail(
             f"{label} could not enter the Sandbox: {exc}",
-            session_runtime.sandbox_entry_remedy(project.project_root, exc),
+            session_runtime.sandbox_entry_remedy(flow_runtime.sandbox_root, exc),
         )
         return None
 
@@ -6206,15 +6278,15 @@ def _flow_argv(
     target: str,
     *,
     dry_run: bool,
-    host_entry: bool,
+    flow_runtime: _DoctorFlowRuntime,
     test_override: str | None = None,
 ) -> list[str]:
-    work_dir = "/work" if host_entry else str(project.project_root)
-    report_dir = (
-        f"{dc.BOOLEY_DIR_TARGET}/{DOCTOR_TMP_DIR}/flow-reports"
-        if host_entry
-        else str(project.booley_dir / DOCTOR_TMP_DIR / "flow-reports")
-    )
+    if flow_runtime.inside:
+        work_dir = str(project.project_root)
+        report_dir = str(project.booley_dir / DOCTOR_TMP_DIR / "flow-reports")
+    else:
+        work_dir, booley_dir = flow_runtime.host_paths()
+        report_dir = f"{booley_dir}/{DOCTOR_TMP_DIR.as_posix()}/flow-reports"
     argv = ["--work-dir", work_dir, "--report-dir", report_dir, "--target", target]
     if dry_run:
         argv.extend(["--dry-run", "--timeout-ms", "30000"])
@@ -6248,7 +6320,7 @@ def _flow_command(
         flow_name,
         target,
         dry_run=dry_run,
-        host_entry=host_entry,
+        flow_runtime=flow_runtime,
         test_override=test_override,
     )
 
