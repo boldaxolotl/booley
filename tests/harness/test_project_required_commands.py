@@ -11,7 +11,11 @@ from booley.harness import booley as cli
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.docs_links import SITE_URL
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.harness.test_session_runtime import _linked_project
 from tests.sandbox_venue_fake import place
+from tests.subprocess_budget import run_bounded_child
+
+_NO_PROJECT = "ERROR: not a Booley Project; cd into one or run `booley init`.\n"
 
 
 def _command_paths(parser, prefix=()):
@@ -308,3 +312,32 @@ def test_session_without_owner_requires_project_root(tmp_path, monkeypatch, caps
     )
     assert result == 2
     assert "booley init" not in text and "Traceback" not in text
+
+
+@pytest.mark.parametrize("command", ["doctor", "targets"])
+@pytest.mark.parametrize(
+    "placement", ["outside", "outside-unprojected-main", "under-root", "under-root-unresolved"]
+)
+def test_linked_worktree_names_its_project_root(placement, command, tmp_path, monkeypatch, capsys):
+    place(monkeypatch, RuntimeLocation.HOST)
+    root, _ = _linked_project(tmp_path, monkeypatch, external=placement.startswith("outside"))
+    main = root.resolve()
+    hint = f"ERROR: this is a linked worktree of {main}; run from the Project Root {main}.\n"
+    expected = {"outside": (2, hint), "under-root": (0, "")}.get(placement, (2, _NO_PROJECT))
+    if placement == "outside-unprojected-main":
+        (root / ".booley").rmdir()
+    elif placement == "under-root-unresolved":
+        # A committed `[project].dir` stops the walk up from the worktree.
+        (root / ".booley").rename(root / "state")
+        linked = root / "sub" / "wt"
+        run_bounded_child(
+            ["git", "-C", str(root), "worktree", "add", "--detach", str(linked)], check=True
+        )
+        for checkout in (root, linked):
+            (checkout / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
+        monkeypatch.chdir(linked)
+    reset_cache()
+    monkeypatch.setattr(sys, "argv", ["booley", command])
+    # Private on purpose: only the shared precondition is under test, not the command.
+    monkeypatch.setitem(cli._EARLY_COMMANDS, command, lambda _args, _root: 0)
+    assert (cli.main(), capsys.readouterr().err) == expected

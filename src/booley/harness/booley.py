@@ -2219,6 +2219,14 @@ def _require_command_project(command: str, project_root: Path) -> None:
             raise
         present = True
     if not present:
+        from booley.runtime.project_discovery import linked_project_owner
+
+        main = linked_project_owner(project_root)
+        # A worktree under the Project Root keeps the generic refusal.
+        if main is not None and not project_root.resolve().is_relative_to(main):
+            raise ProjectRequiredError(
+                f"this is a linked worktree of {main}; run from the Project Root {main}."
+            )
         raise ProjectRequiredError(
             f"not a Booley Project; cd into one or run {runtime_context.booley_init_hint(code=True)}."
         )
