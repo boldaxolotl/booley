@@ -40,6 +40,11 @@ class PreSimFiring:
     def key(self) -> tuple[str, str, str, int]:
         return _firing_key(self.document)
 
+    @property
+    def target_root(self) -> Path:
+        """The Target's report directory, which holds the firing's Simulation Record."""
+        return self.manifest_path.parents[1]
+
 
 @dataclass(frozen=True)
 class PreSimFiringRecord(SimulationRecordDocument):
