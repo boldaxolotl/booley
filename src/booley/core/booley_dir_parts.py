@@ -101,6 +101,7 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "tb_style_guide.md": _VERSIONED,
         ".gitignore": _VERSIONED,
         ".gitattributes": _VERSIONED,
+        "reviews.toml": _VERSIONED,  # Declared Reviews
         # Generated (gitignored) Git hook bundle; hook adapters prefer the
         # checkout's own copy, so a Snapshot keeps it.
         ".managed/": _VERSIONED,
@@ -117,6 +118,12 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         ".runtime/prompts/": _SOURCE_TIED,
         # bwave's session store: its sessions name this checkout's traces (#3483).
         ".runtime/bwave/": _SOURCE_TIED,
+        # Records of runtime inputs staged into one checkout's run directories.
+        ".runtime/staged-runtime-inputs/": _SOURCE_TIED,
+        # Sandbox server logs, written in whichever Booley Directory the Sandbox start
+        # resolves: kept per checkout and never copied.
+        ".runtime/dashboard.log": _SOURCE_TIED,
+        ".runtime/t3-serve.log": _SOURCE_TIED,
         "tmp/fusesoc-isolated-cores/": _SOURCE_TIED,
         "tmp/core-projection-publication/": _SOURCE_TIED,
         # Common: ADR rows.
@@ -141,6 +148,7 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "docker/": _COMMON,
         # Common, written by other Booley modules.
         "runtime/upgrade_review.lock": _COMMON,
+        "reviews/": _COMMON,  # Review Runs, stored in the Main Booley Directory
         "runtime/doctor/": _COMMON,
         "runtime/developer_probe.json": _COMMON,
         "runtime/synth_probe.json": _COMMON,

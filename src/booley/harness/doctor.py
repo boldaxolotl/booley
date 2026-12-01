@@ -158,6 +158,7 @@ from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
 from booley.runtime.timefmt import format_clock, format_duration, format_human_datetime
 from booley.runtime.worktree_evidence import untracked_common_paths
+from booley.runtime.worktree_snapshot import unclassified_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
     LINT_EDA_TOOL_FAMILIES,
@@ -3793,6 +3794,7 @@ def _run_project_checks(project: ProjectAudit | None, reporter: _Reporter) -> No
         return
 
     _check_ticket_leftovers(project.common_booley_dir, reporter.warn_)
+    _check_unclassified_paths(project.booley_dir, project.common_booley_dir, reporter)
     _check_handle_map_size(project.common_booley_dir, project.project_root, reporter.warn_)
     _check_project_gitignore(
         project.booley_dir, project.common_booley_dir, reporter.pass_, reporter.warn_
@@ -3832,6 +3834,49 @@ _SHIPPED_TICKET_GUIDANCE_HASHES = frozenset(
 )
 
 
+_TICKET_GUIDANCE_NAMES = ("ticket_creation.md", "ticket_defaults.md")
+
+
+def _reported_leftovers(booley_dir: Path) -> set[str]:
+    """Return the top-level paths the retired-feature leftover checks report in *booley_dir*."""
+    reported = {name for name in _TICKET_GUIDANCE_NAMES if (booley_dir / name).is_file()}
+    if (booley_dir / _RETIRED_JOB_LOGS_DIR_NAME).is_dir():
+        reported.add(_RETIRED_JOB_LOGS_DIR_NAME)
+    return reported
+
+
+def _printable(text: str) -> str:
+    """Escape what a file name that is not UTF-8 would make unprintable."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _check_unclassified_paths(booley_dir: Path, common_dir: Path, reporter: _Reporter) -> None:
+    """Warn about each path of *booley_dir* that no classification row covers.
+
+    In the Main Booley Directory, paths a leftover check reports are left to it.
+    """
+    try:
+        named = unclassified_paths(booley_dir)
+    except OSError as exc:
+        reporter.skip_(f"Booley Directory classification check skipped - {exc}")
+        return
+    reported = (
+        _reported_leftovers(booley_dir) if booley_dir.resolve() == common_dir.resolve() else set()
+    )
+    unclassified = [path for path in named if path not in reported]
+    for path in unclassified:
+        # A warning subject must not be blank, and a file name can be.
+        subject = _printable(path) if path.strip() else repr(path)
+        _warning_sink(reporter.warn_, "project-data.unclassified-path", subject=subject)(
+            f"{_printable(str(booley_dir / path))} has no Booley Directory classification: "
+            "a Snapshot does not copy it, and it is not protected as Common Booley State",
+            "move it out of the Booley Directory if you put it there; if Booley wrote it, "
+            "report it with the booley-feedback skill",
+        )
+    if not unclassified:
+        reporter.pass_(f"every path in {booley_dir} has a Booley Directory classification")
+
+
 def _check_ticket_leftovers(booley_dir: Path, _warn: Check) -> None:
     """Warn about actionable board data and guidance; keep Ticket History inert."""
     _check_leftover_board(booley_dir, _warn)
@@ -3860,7 +3905,7 @@ def _check_leftover_board(booley_dir: Path, _warn: Check) -> None:
 
 
 def _check_leftover_guidance(booley_dir: Path, _warn: Check) -> None:
-    for name in ("ticket_creation.md", "ticket_defaults.md"):
+    for name in _TICKET_GUIDANCE_NAMES:
         path = booley_dir / name
         warning = _warning_sink(_warn, "tickets.leftover-guidance", subject=name)
         try:
