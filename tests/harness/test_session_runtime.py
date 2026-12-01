@@ -2094,8 +2094,9 @@ class TestT3CodeRelay:
         from booley.runtime import t3_relay
 
         with echo_listener() as echo:
-            # boundary: the Sandbox's loopback port 3773 cannot be bound by a host test
-            monkeypatch.setattr(t3_relay, "T3_PORT", echo.port)
+            monkeypatch.setattr(
+                t3_relay, "T3_PORT", echo.port
+            )  # boundary: a host test cannot bind the Sandbox's port 3773
             port, _ = relay_cli.up(workspace)
             with connect("127.0.0.1", port) as client:
                 client.sendall(b"ping")
@@ -2118,8 +2119,9 @@ class TestT3CodeRelay:
         from booley.runtime import t3_relay
 
         with echo_listener() as echo:
-            # boundary: the Sandbox's loopback port 3773 cannot be bound by a host test
-            monkeypatch.setattr(t3_relay, "T3_PORT", echo.port)
+            monkeypatch.setattr(
+                t3_relay, "T3_PORT", echo.port
+            )  # boundary: a host test cannot bind the Sandbox's port 3773
             port, _ = relay_cli.up(workspace)
             with socket.create_connection(("127.0.0.1", port), timeout=hang_guard_s()) as client:
                 client.sendall(b"ping")
@@ -2434,8 +2436,8 @@ def test_a_bad_pairing_reply_is_refused_without_its_token(
         return reply
 
     caplog.set_level(logging.DEBUG)
-    # boundary: runs the Docker CLI; no program can show its 60 s timeout in time
-    monkeypatch.setattr(sr, "run_captured_bounded", answer)
+    # No program can show the Docker CLI's 60 s timeout in time.
+    monkeypatch.setattr(sr, "run_captured_bounded", answer)  # boundary: runs the Docker CLI
 
     with pytest.raises(sr.SessionError, match=problem) as refused:
         sr.create_pairing_link("c", 3780)
@@ -3380,6 +3382,7 @@ def _container_matches_swap(fake, tmp_path, monkeypatch, memory_swap, swap_limit
         "HostConfig": {"Memory": 8 * 1024**3, "MemorySwap": memory_swap},
         "NetworkSettings": {"Networks": {dc.EGRESS_NETWORK: {}}},
     }
+    # Only the swap limit is under test: labels, hardening and mounts have their own tests.
     monkeypatch.setattr(runtime_spec, "labels", lambda _stamp: ())
     monkeypatch.setattr(sr, "_session_hardening_matches", lambda *_args: True)
     monkeypatch.setattr(sr, "_mounts_match_spec", lambda *_args, **_kwargs: True)
@@ -4632,8 +4635,6 @@ def test_verified_headless_container_ignores_calling_shell_env(
 def test_verified_headless_container_requires_running_relay(
     workspace, project_sandbox_resolution, monkeypatch
 ):
-    from booley.eda.provisioning.licensing import flexnet_docker
-
     fixture = project_sandbox_resolution
     _as_headless_sandbox(workspace, fixture)
     fixture.issuance.license_profile = "site"
@@ -4643,15 +4644,15 @@ def test_verified_headless_container_requires_running_relay(
     )
     fixture.place()
     monkeypatch.setattr(runtime_spec, "requested_license", lambda *_a, **_k: _LICENSE_PROFILE)
-    validate = Mock()
-    monkeypatch.setattr(flexnet_docker, "validate_relay", validate)
+    issued, name = fixture.issuance.relay_image_id, sr.session_container_name(workspace)
+    fixture.fake.images[issued] = {"Id": issued}
+    _healthy_relay(fixture.fake, workspace, name, fixture.issuance)
 
     assert sr.verified_headless_container(workspace, _refresh_image()) == fixture.state["Id"]
-    assert validate.call_args.args[:2] == (_relay(workspace), sr.session_container_name(workspace))
-    assert validate.call_args.kwargs["image"] == fixture.issuance.relay_image_id
 
     # A stopped (or otherwise drifted) relay makes the matching Sandbox not current.
-    validate.side_effect = flexnet_docker.RelayDockerError("license relay is not running")
+    relay = _relay(workspace).relay_container
+    fixture.fake.answer(f"inspect {relay} {{{{.State.Health.Status}}}}", stdout="unhealthy")
     assert sr.verified_headless_container(workspace, _refresh_image()) is None
 
 
@@ -4709,9 +4710,13 @@ def test_start_refreshed_sandbox_provisions_relay_for_new_issuance(
     from booley.eda.provisioning.licensing.flexnet_docker import RELAY_IMAGE
 
     request = _refresh_request(started, workspace, licensed=True)
-    started.images[RELAY_IMAGE] = {"Id": request.issuance.relay_image_id}
+    # The tag has moved since issuance, so only the issued ID passes.
+    issued = request.issuance.relay_image_id
+    started.images[issued] = {"Id": issued}
+    started.images[RELAY_IMAGE] = {"Id": "sha256:" + "b" * 64}
     _provisionable_relay(started, workspace)
     _healthy_relay(started, workspace, request.name, request.issuance)
+    # The host issuance store and its stamp lie outside this entry point.
     monkeypatch.setattr(runtime_spec, "validate", lambda *_a, **_k: request.issuance)
 
     container_id = sr.start_refreshed_sandbox(workspace, request, _refresh_image())
@@ -4720,7 +4725,7 @@ def test_start_refreshed_sandbox_provisions_relay_for_new_issuance(
     calls = started.calls
     relay = _relay(workspace)
     # Relay first, then the Sandbox, then the exact topology check.
-    provisioned = next(i for i, call in enumerate(calls) if call[:2] == ["container", "run"])
+    (provisioned,) = [i for i, call in enumerate(calls) if call[:2] == ["container", "run"]]
     created = next(i for i, call in enumerate(calls) if call[0] == "run")
     network = ["network", "inspect", relay.private_network, "--format", "{{json .}}"]
     joined = [
@@ -4737,6 +4742,7 @@ def test_start_refreshed_sandbox_provisions_relay_for_new_issuance(
 
 def test_start_refreshed_sandbox_skips_stopped_vscode_cleanup(workspace, started, monkeypatch):
     request = _refresh_request(started, workspace, licensed=False)
+    # The host issuance store and its stamp lie outside this entry point.
     monkeypatch.setattr(runtime_spec, "validate", lambda *_a, **_k: request.issuance)
     state = _vscode_container(workspace, running=False, spec_digest="older-spec")
     _place(started, "vscode-stale", state)
