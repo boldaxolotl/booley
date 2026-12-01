@@ -455,9 +455,7 @@ class _PreservingDependencyBuilder(TransactionBuilder):
         }:
             with adapter._role_context(node, directory) as (_, context):
                 assert (context / "requirements.txt").read_bytes() == before
-            _, contexts, _ = adapter._role_build_inputs(
-                None, node, None, kwargs["parent_reference"]
-            )
+            _, contexts, _ = adapter._role_build_inputs(node, None, kwargs["parent_reference"])
             assert contexts == (
                 (
                     node.manual_parent or lifecycle.project_image.MANAGED_PROJECT_PARENT,
