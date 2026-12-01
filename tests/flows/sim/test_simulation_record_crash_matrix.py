@@ -303,7 +303,13 @@ def test_serial_publication_boundary_resume_matrix(
     "crash_point",
     [
         f"{side}:{boundary}"
-        for boundary in ("simulation_attempt", "runtime_inputs")
+        for boundary in (
+            "simulation_attempt",
+            "build_attempt",
+            "bundle_evidence",
+            "build_result",
+            "runtime_inputs",
+        )
         for side in ("before", "after")
     ],
 )

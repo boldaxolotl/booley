@@ -51,12 +51,15 @@ class NativeExecution:
 
     @contextmanager
     def retaining_build_lease(self):
-        """Mirror the real execution's optional port method: the lease spans ``build``."""
+        """Mirror the real execution's port method: the lease spans ``build``."""
         self.lease_open = True
         try:
             yield
         finally:
             self.lease_open = False
+
+    def set_pre_sim_evidence_sink(self, sink):
+        self.pre_sim_sink = sink
 
     def build(self, request):
         return SimulationBuildResult(True, collector=PINNED_VERILATOR)
