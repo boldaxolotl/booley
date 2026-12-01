@@ -28,7 +28,7 @@ _State = dict[str, Any]
 _Result = tuple[int, str, str]
 _which = shutil.which  # tests patch ``shutil.which``; the Windows launcher lookup must not
 _LABEL_FIELD = re.compile(r'\{\{\.Label "([^"]+)"\}\}')
-_JSON_LABEL_OF_IMAGE = re.compile(r'\{\{json \(index \.Config\.Labels "([^"]+)"\)\}\}')
+_JSON_LABEL = re.compile(r'\{\{json \(index \.Config\.Labels "([^"]+)"\)\}\}')
 
 
 def _record(value: Any) -> _State:
@@ -102,7 +102,8 @@ def _container_document(name: str, record: _State) -> _State:
         "Name": f"/{name}",
         "Created": "2026-01-01T00:00:00Z",
         "Image": record["Image"],
-        "Config": {"Labels": record.get("Labels", {})},
+        "Config": {"Labels": record.get("Labels", {})}
+        | ({"Env": record["Env"]} if "Env" in record else {}),
         "Mounts": record.get("Mounts", []),
         **inspect,
         "State": {"StartedAt": "2026-01-01T00:00:01Z", **inspect.get("State", {}), **running},
@@ -110,7 +111,7 @@ def _container_document(name: str, record: _State) -> _State:
     }
 
 
-def _container_answers(name: str, value: Any, _template: str | None) -> dict[str | None, str]:
+def _container_answers(name: str, value: Any, template: str | None) -> dict[str | None, str]:
     record = _record(value)
     document = _container_document(name, record)
     image = record["Image"]
@@ -121,7 +122,14 @@ def _container_answers(name: str, value: Any, _template: str | None) -> dict[str
     labels = json.dumps(document["Config"].get("Labels", {}))
     answers |= {"{{.Image}}": image, "{{json .Image}}": json.dumps(image)}
     answers["{{.State.Running}}"] = json.dumps(document["State"]["Running"])
-    return answers | {"{{json .Config.Labels}}": labels}
+    answers["{{json .Config.Labels}}"] = labels
+    return answers | _label_answer(document["Config"], template)
+
+
+def _label_answer(config: _State, template: str | None) -> dict[str | None, str]:
+    """The answer to a one-label template; a raw map renders a missing key as ``null``."""
+    label = _JSON_LABEL.fullmatch(template or "")
+    return {template: json.dumps(config.get("Labels", {}).get(label.group(1)))} if label else {}
 
 
 def _image_answers(_key: str, value: Any, template: str | None) -> dict[str | None, str]:
@@ -137,10 +145,7 @@ def _image_answers(_key: str, value: Any, template: str | None) -> dict[str | No
         "{{len .RootFS.Layers}}": str(len(layers)),
         "{{json .RepoDigests}}": "[]",
     }
-    label = _JSON_LABEL_OF_IMAGE.fullmatch(template or "")
-    if label:  # a raw map renders a missing key as ``null``
-        answers[template] = json.dumps(config["Labels"].get(label.group(1)))
-    return answers
+    return answers | _label_answer(config, template)
 
 
 def _inspect(state: _State, args: list[str]) -> _Result:
@@ -276,6 +281,10 @@ def _run(state: _State, args: list[str]) -> _Result:
     record["Mounts"] = [
         {"Type": m["type"], "Source": m["source"], "Destination": m["target"]} for m in mounts
     ]
+    words = [word for flag, word in itertools.pairwise(args) if flag == "-e"]
+    env = [w if "=" in w else f"{w}={os.environ[w]}" for w in words if "=" in w or w in os.environ]
+    if env:
+        record["Env"] = env
     edits, state["after_run"] = state["after_run"], {}
     created = record | {"Networks": networks} | edits
     state["containers"][args[args.index("--name") + 1]] = created
@@ -441,6 +450,7 @@ def _exec(state: _State, args: list[str]) -> _Result:
     The options are ``-i``, ``-e KEY=VALUE``, ``--workdir DIR`` and ``--user NAME``. The
     command sees this program's environment plus the ``-e`` pairs and starts in the
     ``--workdir`` folder; ``--user`` is ignored. A container has no other command.
+    With ``-i`` the command is left in ``state["stream"]`` to run on this program's stdio.
     """
     environment, folder, at = dict(os.environ), None, 1
     while args[at] in {"-i", "-e", "--user", "--workdir"}:
@@ -460,6 +470,9 @@ def _exec(state: _State, args: list[str]) -> _Result:
         return 1, "", f"Error response from daemon: container {reference} is not running\n"
     if command[:1] != ["python3"]:
         return 2, "", f"fake docker: unsupported exec command: {shlex.join(command)}\n"
+    if "-i" in args[1:at]:
+        state["stream"] = {"command": command[1:], "env": environment, "cwd": folder}
+        return 0, "", ""
     # Kept on run: the fake is a stdlib-only program and cannot import the shared helper.
     done = subprocess.run(
         [sys.executable, *command[1:]],
@@ -471,6 +484,17 @@ def _exec(state: _State, args: list[str]) -> _Result:
         check=False,
     )
     return done.returncode, done.stdout, done.stderr
+
+
+def _stream(command: list[str], env: dict[str, str], cwd: str | None) -> int:
+    """Run an ``exec -i`` command on this program's stdin, stdout and stderr."""
+    argv = [sys.executable, *command]
+    if os.name != "nt":
+        if cwd:
+            os.chdir(cwd)
+        os.execve(sys.executable, argv, env)  # killing ``docker`` then ends the command too
+    # Windows has no exec that keeps the process.
+    return subprocess.run(argv, env=env, cwd=cwd, check=False).returncode
 
 
 def _disk_usage(state: _State, args: list[str]) -> _Result:
@@ -561,7 +585,10 @@ def _serve_call(here: Path, command: list[str]) -> int:
     pause = bool(state["pause"]) and _holds(" ".join(state["pause"]), command)
     if pause:
         state["pause"] = []
+    stream = state.pop("stream", None)
     state_path.write_bytes(json.dumps(state).encode("utf-8"))
+    if stream:
+        return _stream(**stream)
     # bytes: Docker's line ends on Windows too, and a reply may hold a byte that is not UTF-8
     sys.stdout.buffer.write(out.encode("utf-8", "surrogateescape"))
     sys.stderr.buffer.write(err.encode("utf-8", "surrogateescape"))
@@ -808,10 +835,11 @@ def install_fake_docker(
     does not model exits 2. The state serves image ``inspect``/``ls``/``tag``/``rm``/``pull``,
     ``build``, ``ps``, ``run`` (options, image, command), ``rename``, ``rm``, ``start``,
     ``stop``, ``exec`` (``-i``, ``-e``, ``--user``, ``--workdir``) of a ``python3`` command
-    (run here by this interpreter), container ``inspect`` (``{{json .Config.Labels}}`` and
-    ``{{.State.Running}}`` too)/``ls``/``create``/``cp``/``rm``, network
+    (run here by this interpreter; with ``-i`` on the program's own stdio), container ``inspect`` (``{{json .Config.Labels}}``,
+    one label of it and ``{{.State.Running}}`` too)/``ls``/``create``/``cp``/``rm``, network
     ``create``/``rm``/``connect``/``inspect`` (``{{.Internal}}`` too)/``ls``, volume ``ls``/``rm``
-    and ``system df``.
+    and ``system df``. ``run`` keeps its ``-e`` pairs, and each ``-e NAME`` set in the program's
+    environment, as the container's ``Config.Env``.
     ``after_build`` (reference -> fields, ``"<output>"`` for the built image) edits images once
     after the next build; ``FakeDocker.after_run`` holds fields merged once into the container
     the next ``run`` creates; after a call holding the ``remove_after`` words the program
