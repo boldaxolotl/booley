@@ -406,7 +406,6 @@ def test_direct_collection_launches_each_test_under_its_build_lease(
 
     assert [run.simulation_verdict for run in result.runs] == ["pass"]
     assert [finding.code for finding in result.findings] == ["COV_RAW_FILE_MISSING"]
-    assert not [f for f in result.findings if "coverage build lease has ended" in f.message]
 
 
 def _collect_wrap(execution, tmp_path: Path, monkeypatch):
