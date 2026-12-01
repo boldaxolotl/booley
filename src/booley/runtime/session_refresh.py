@@ -11,13 +11,16 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 
 from booley.runtime import host_docker as idk
 from booley.runtime import issuance_invalidation, license_relay
 from booley.runtime import session_runtime as sr
 from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
+
+if TYPE_CHECKING:
+    from booley.runtime import sandbox_up
 
 _T = TypeVar("_T")
 _UNCHANGED = "The running Sandbox is unchanged."
@@ -156,7 +159,7 @@ def _start_state(project: Path) -> str:
 
 def _replace_sandbox(
     project: Path, before_stop: Callable[[sr.Sandbox], None] | None
-) -> tuple[sr.UpRequest, str | None]:
+) -> tuple[sandbox_up.UpRequest, str | None]:
     """Remove the old headless Sandbox once the reissued spec is proven startable."""
     _reject_vscode_started(project)
     running = sr.require_only_canonical_sandbox(project)

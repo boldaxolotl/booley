@@ -35,7 +35,14 @@ import pytest
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import project_label_id
 from booley.runtime import devcontainer as dc
-from booley.runtime import health, issuance_invalidation, platform_paths
+from booley.runtime import (
+    health,
+    image_identity,
+    issuance_invalidation,
+    platform_paths,
+    project_image,
+    sandbox_up,
+)
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
 from booley.runtime.runtime_context import RuntimeLocation
@@ -687,8 +694,8 @@ class TestInitReconciliation:
         # These select the remedy text, above the Docker boundary.
         place(monkeypatch, RuntimeLocation.HOST)
         monkeypatch.setattr(runtime_spec, "load_issued_snapshot", snapshot)
-        monkeypatch.setattr(sr.project_image, "project_sandbox_image", lambda _root: "selected")
-        monkeypatch.setattr(sr.project_image, "is_managed_sandbox_image", lambda *_args: True)
+        monkeypatch.setattr(project_image, "project_sandbox_image", lambda _root: "selected")
+        monkeypatch.setattr(project_image, "is_managed_sandbox_image", lambda *_args: True)
         name = sr.session_container_name(workspace)
         _place(fake_docker, name, _headless_state(workspace, image=_OLD_IMAGE))
 
@@ -840,7 +847,7 @@ def _sandbox_state(
 def _issue_spec(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     """Give *root* a spec on disk that validates as `_test_issuance`; return the spec's image."""
     (root / ".booley").mkdir(exist_ok=True)
-    image = sr.project_image.project_image_name(root)
+    image = project_image.project_image_name(root)
     _write_spec(root, _spec(image=image))
     # The host-issued authority store and its licence record lie outside these entry points.
     monkeypatch.setattr(
@@ -1624,7 +1631,7 @@ class TestPreflight:
     def test_unproxied_spec_creates_routed_network_without_egress_network(
         self, workspace: Path, started: FakeDocker
     ) -> None:
-        image = sr.project_image.project_image_name(workspace)
+        image = project_image.project_image_name(workspace)
         _write_spec(workspace, _spec(egress="unproxied", image=image))
         started.networks = {}
 
@@ -1716,7 +1723,7 @@ class TestImageDriftWarning:
         warns: bool,
         moved: int,
     ) -> None:
-        project = sr.project_image.project_image_name(workspace)
+        project = project_image.project_image_name(workspace)
         if configured is not None:
             _configure_image(monkeypatch, workspace, configured)
         spec_image = issued or project
@@ -1724,7 +1731,7 @@ class TestImageDriftWarning:
         started.images = {spec_image: {"Id": _DIGEST}, **stored}
         _write_spec(workspace, _spec(image=spec_image))
 
-        with caplog.at_level("DEBUG", logger=sr.logger.name):
+        with caplog.at_level("DEBUG", logger=sandbox_up.logger.name):
             sr.check_refresh_start(workspace)
 
         expected = configured or project
@@ -1779,11 +1786,11 @@ class TestStaleBooleyBakeWarning:
     ) -> None:
         # The host installation's build identity is host environment, not Booley's own code.
         monkeypatch.setattr(
-            sr.image_identity,
+            image_identity,
             "current_host_build_identity",
-            lambda: sr.image_identity.BooleyBuildIdentity("1.0", "abc123", None, "current"),
+            lambda: image_identity.BooleyBuildIdentity("1.0", "abc123", None, "current"),
         )
-        image = sr.project_image.project_image_name(workspace)
+        image = project_image.project_image_name(workspace)
         started.images[image] = {"Id": _DIGEST, "Labels": labels}
 
         sr.check_refresh_start(workspace)
@@ -3253,10 +3260,10 @@ def test_spawn_passes_credential_in_child_env_without_secret_argv(
     spec = _spec(credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
     fake_docker.images[spec["image"]] = spec["image"]
     command = sr.docker_run_argv(spec, workspace, "test")
-    # Only `_run` handing `DockerRunArgv.environment` to the child can now carry the secret.
+    # Only `run_argv` handing `DockerRunArgv.environment` to the child can now carry the secret.
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "changed-after-build")
 
-    assert sr._run(command).returncode == 0
+    assert sr.run_argv(command).returncode == 0
 
     assert "SYNTHETIC_SECRET" not in str(fake_docker.calls)
     environment = fake_docker.containers["test"]["Env"]
@@ -3326,8 +3333,8 @@ def project_sandbox_resolution(workspace, monkeypatch, fake_docker):
     monkeypatch.setattr(
         session_admission, "running_project_sandboxes", real_running_project_sandboxes
     )
-    # Private: tests edit `fixture.spec` after setup, and no public entry takes a spec.
-    monkeypatch.setattr(sr, "_load_spec", lambda _: spec)
+    # Tests edit `fixture.spec` after setup, and no public entry takes a spec.
+    monkeypatch.setattr(sr, "load_spec", lambda _: spec)
     # The host issuance store and its stamp lie outside these entry points.
     validate = Mock(return_value=issuance)
     monkeypatch.setattr(runtime_spec, "validate", validate)
@@ -4310,7 +4317,7 @@ def test_require_only_canonical_sandbox(workspace, monkeypatch):
             assert sr.require_only_canonical_sandbox(workspace) is selected, label
 
 
-def _refresh_request(fake: FakeDocker, workspace: Path, *, licensed: bool) -> sr.UpRequest:
+def _refresh_request(fake: FakeDocker, workspace: Path, *, licensed: bool) -> sandbox_up.UpRequest:
     """A reissued spec, and a fake that runs the replacement Sandbox `start_refreshed_sandbox` wants."""
     spec = json.loads(dc.devcontainer_path(workspace).read_text(encoding="utf-8"))
     name = sr.session_container_name(workspace)
@@ -4326,7 +4333,7 @@ def _refresh_request(fake: FakeDocker, workspace: Path, *, licensed: bool) -> sr
     fake.after_run = _record(replacement)
     profile = _LICENSE_PROFILE if licensed else None
     labels = runtime_spec.labels(issuance)
-    return sr.UpRequest(spec, issuance, profile, name, labels, _relay(workspace))
+    return sandbox_up.UpRequest(spec, issuance, profile, name, labels, _relay(workspace))
 
 
 def test_start_refreshed_sandbox_provisions_relay_for_new_issuance(
@@ -4428,9 +4435,9 @@ def test_run_timeout_kills_the_tree_and_returns_promptly(tmp_path, monkeypatch):
         argv = parent_argv(tmp_path, sys.executable, paths, "live")
         started = start_deadline_after_tree_start(monkeypatch, paths)
         with pytest.raises(subprocess.TimeoutExpired):
-            sr._run(argv, timeout=scaled(2))
+            sr.run_argv(argv, timeout=scaled(2))
         elapsed = time.monotonic() - started[0]
-        assert elapsed < scaled(25), f"_run hung {elapsed:.1f}s on a pipe held by a grandchild"
+        assert elapsed < scaled(25), f"run_argv hung {elapsed:.1f}s on a pipe held by a grandchild"
         assert wait_until_heartbeat_stops(paths["heartbeat"]), (
             "grandchild still running after the timeout"
         )
@@ -4439,20 +4446,20 @@ def test_run_timeout_kills_the_tree_and_returns_promptly(tmp_path, monkeypatch):
 def test_run_keeps_its_result_contract():
     """Timed and untimed calls return text, return non-zero exits, and raise on a missing program."""
     for timeout in (None, hang_guard_s()):
-        ok = sr._run(
+        ok = sr.run_argv(
             [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"],
             timeout=timeout,
         )
         assert (ok.returncode, ok.stdout.strip(), ok.stderr.strip()) == (0, "out", "err"), timeout
-        failed = sr._run([sys.executable, "-c", "raise SystemExit(3)"], timeout=timeout)
+        failed = sr.run_argv([sys.executable, "-c", "raise SystemExit(3)"], timeout=timeout)
         assert failed.returncode == 3, timeout
         with pytest.raises(FileNotFoundError):
-            sr._run(["booley-no-such-program-3858"], timeout=timeout)
+            sr.run_argv(["booley-no-such-program-3858"], timeout=timeout)
         env = {**os.environ, "BOOLEY_TEST_3858": "seen"}
         argv = sr.DockerRunArgv(
             [sys.executable, "-c", "import os; print(os.environ['BOOLEY_TEST_3858'])"], env
         )
-        assert sr._run(argv, timeout=timeout).stdout.strip() == "seen", timeout
+        assert sr.run_argv(argv, timeout=timeout).stdout.strip() == "seen", timeout
 
 
 @pytest.mark.parametrize("key", ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
