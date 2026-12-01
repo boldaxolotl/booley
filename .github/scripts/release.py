@@ -10,9 +10,13 @@ and the notes. A failure names its step.
 with ``--notes-file``, also validates the changelog against those release notes.
 ``update-demo-pins --commit SHA`` rewrites every Booley pin of the demo commit.
 ``repin-demo --target X.Y.Z`` commits, in a temporary clone of the demo
-repository, a pin of its Sandbox Image to that release by digest; only with
-``--push`` does it push that branch and open a pull request (see
-``release_demo``). No other command needs the network.
+repository, a pin of the Fly demo image's Sandbox Image to that release by
+digest; only with ``--push`` does it push that branch and open a pull request
+(see ``release_demo``).
+``gather-readiness-evidence --event E [--requested-version V]`` prints the evidence
+record of the checkout and the published state, as JSON, and writes nothing (see
+``release_readiness_evidence``). Besides ``repin-demo`` and this command, no command
+needs the network.
 ``decide-readiness --event E [--requested-version V] --evidence FILE`` selects the
 version from the trigger and prints the outcome the evidence record in FILE decides
 (see ``release_readiness``). Exit status 0 on success, including every decided
@@ -47,6 +51,7 @@ sys.dont_write_bytecode = True
 import release_changelog
 import release_demo
 import release_readiness
+import release_readiness_evidence
 
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_layout import BooleyLayoutError, reject_retired_path
@@ -449,17 +454,26 @@ def _parser() -> argparse.ArgumentParser:
 
 def _add_readiness_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     decider = commands.add_parser("decide-readiness", help="decide whether a release proceeds")
-    decider.add_argument("--event", required=True, choices=["schedule", "workflow_dispatch"])
-    decider.add_argument(
-        "--requested-version", default="", help="dispatched version; empty selects the next patch"
+    gatherer = commands.add_parser(
+        "gather-readiness-evidence",
+        help="print the evidence record decide-readiness reads",
+        description=release_readiness_evidence.__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    for trigger in (decider, gatherer):
+        trigger.add_argument("--event", required=True, choices=["schedule", "workflow_dispatch"])
+        trigger.add_argument(
+            "--requested-version",
+            default="",
+            help="dispatched version; empty selects the next patch",
+        )
     decider.add_argument("--evidence", type=Path, required=True, help="evidence record JSON file")
 
 
 def _add_repin_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     repin = commands.add_parser(
         "repin-demo",
-        help="pin the demo's Sandbox Image to release --target by digest",
+        help="pin the Fly demo image's Sandbox Image to release --target by digest",
         description=release_demo.__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -518,13 +532,27 @@ def _decide_readiness(evidence: Path, event: str, requested: str) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _gather_readiness_evidence(
+    args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
+) -> int:
+    record = release_readiness_evidence.gather(
+        args.repo, args.event, args.requested_version, opener
+    )
+    print(json.dumps(record, indent=2))
+    return 0
+
+
+def main(
+    argv: list[str] | None = None, *, opener: release_readiness_evidence.Opener | None = None
+) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "check-sync":
             return _check_sync(args.repo, args.target, args.notes_file)
         if args.command == "decide-readiness":
             return _decide_readiness(args.evidence, args.event, args.requested_version)
+        if args.command == "gather-readiness-evidence":
+            return _gather_readiness_evidence(args, opener)
         if args.command == "prepare":
             _run_prepare(args)
         else:
@@ -535,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         ReleaseError,
         release_demo.RepinError,
         release_readiness.ReadinessError,
+        release_readiness_evidence.EvidenceError,
         OSError,
         UnicodeError,
     ) as exc:

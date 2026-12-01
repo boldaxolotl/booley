@@ -4,7 +4,9 @@ A run typed in a Sandbox shell is foreground and in-process, so it used to leave
 no Job record. :class:`StandaloneJob` gives it one: a Job record with no session
 under ``<common Booley Directory>/job_logs/standalone/.runtime/jobs`` (a
 root the Dashboard already scans) and a ``job.log`` copy of the run's output next
-to it. The terminal output is unchanged and the process exits exactly as before.
+to it. A command that builds its own report, such as ``measure``, keeps it as
+``<run_id>/report.json`` beside the record for the Dashboard to link. The terminal output
+is unchanged and the process exits exactly as before.
 
 Liveness of these records is judged by ``process_identity`` (Dashboard, directory
 migration). ``derive_status`` and ``is_active``, which compare ``argv`` with
@@ -21,7 +23,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
-from typing import BinaryIO, TextIO
+from typing import Any, BinaryIO, TextIO
 
 from booley.core.booley_layout import JOB_LOGS_DIR_NAME
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
@@ -174,6 +176,10 @@ class StandaloneJob:
         self._record.progress = {"finished": finished, "total": total}
         with contextlib.suppress(OSError):
             job_records.write_record(self._record, self._root)
+
+    def publish_report(self, document: dict[str, Any]) -> None:
+        """Keep *document* as the report the Dashboard links; best effort."""
+        job_records.publish_job_report(self.run_id, self._root, document)
 
     def discard(self) -> None:
         """Unexport the run id; the caller does this once the run, or its help path, is over."""

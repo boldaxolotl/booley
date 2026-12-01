@@ -891,10 +891,9 @@ def session_main(host_main, tmp_path, monkeypatch):
     ("command", "failure"),
     [
         ("up", SessionError("Sandbox start refused: host is at sandbox.max_sessions=1")),
-        ("prepare", SessionError("Sandbox start refused: host is at sandbox.max_sessions=1")),
         ("up", RuntimeError("image refresh failed")),
     ],
-    ids=["at-cap-up", "at-cap-prepare", "plain-runtime-error"],
+    ids=["at-cap-up", "plain-runtime-error"],
 )
 def test_session_start_failure_is_one_error_line(
     session_main, monkeypatch, capsys, command, failure

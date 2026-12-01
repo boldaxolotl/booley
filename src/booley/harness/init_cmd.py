@@ -2270,7 +2270,7 @@ def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
     Used for each worktree: the long-lived
     Docker objects are global (re-ensured idempotently here), but each session
     folder needs its own untracked ``.devcontainer/`` and exclude entry, since a
-    folder without the seeded config will not offer "Reopen in Container".
+    folder without the seeded config has no Sandbox spec.
     """
     observed = _step_image_lifecycle(ctx, intent=ImageLifecycleIntent.CHECK)
     if observed is None or observed.status is ImageLifecycleStatus.STALE:

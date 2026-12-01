@@ -29,6 +29,7 @@ from booley.harness.review_command import (
     key_of,
     load_live_settings,
     load_reviews,
+    publish_review_report,
     resolve_base_of,
     resolve_commit,
     run_reviewer,
@@ -287,6 +288,7 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
     document = verify_document(facts)
     chain = _chain(history, discovery, document)
     stored = store_review_run(main, document, markdown_report(chain))
+    publish_review_report(document)
     _print_report(chain, stored, as_json=request.as_json)
     return exit_code_of(document["outcome"])
 

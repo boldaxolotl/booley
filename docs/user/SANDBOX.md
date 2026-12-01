@@ -54,7 +54,7 @@ booley session up --no-ui               # the same without T3 Code, the Dashboar
 booley session pair                     # print a new pairing link, for a second browser
 booley session enter                    # open a shell inside it (starts it if needed)
 booley session enter -- booley doctor   # or run one command and exit
-booley session status                   # running, stopped, absent, or a pending start/recovery; whether T3 Code and the Dashboard run
+booley session status                   # running, stopped, absent, or a pending recovery; whether T3 Code and the Dashboard run
 booley session refresh                  # rebuild the image if needed and recreate the Sandbox
 booley session down                     # stop and remove the Sandbox
 ```
@@ -438,12 +438,45 @@ Booley runs T3 Code under a managed policy:
 - Threads run only with Claude or Codex, and only with those listed in
   [`[agent] clis`](#agent-cli-logins-in-the-sandbox).
 - A thread's runtime mode is capped at `auto`, below **Full access**.
-- **Start from remote** is off for a new thread you start: its new worktree
-  starts from the base branch as it is in your local repository, with no fetch.
-  A new scheduled task has it on, so turn it off there if the Sandbox cannot
-  reach the remote. A thread's agent cannot start a worktree from the remote.
+- **Start from remote** is off by default for a new thread you start, but not
+  for a scheduled task; see
+  [Starting a worktree from the remote](#starting-a-worktree-from-the-remote).
 
 Booley mounts the policy read-only, so the Developer Agent cannot change it.
+
+### Starting a worktree from the remote
+
+> **Warning: don't create a scheduled task with T3 Code's default settings.**
+> A new scheduled task starts every run in a new worktree with
+> **Start from remote** on. Under the default egress proxy, unless the proxy
+> allows your remote's host, every run then fails as described below. Booley
+> cannot prevent this: the T3 Code policy it manages can neither turn
+> scheduled tasks off nor change this default. Before you save a task, turn
+> **Start from remote** off, or allow the remote's host.
+
+A thread or scheduled task that works in a new worktree starts it from a base
+branch. T3 Code's **Start from remote** switch picks which copy of that
+branch: on, T3 Code first fetches it from your remote; off, it takes the
+branch as it is in your local repository.
+
+- **A thread you start** has the switch off. You can turn it on for that
+  thread before you send its first message.
+- **A scheduled task** has the switch on when you create it.
+- **A thread's agent** cannot start a worktree from the remote.
+
+Under the default [egress proxy](#host-configuration-configtoml), the Sandbox
+reaches your remote only if the proxy allows the remote's host. Otherwise,
+with the switch on, T3 Code reports "Worktree setup failed" at
+"Fetch base branch", and the thread or the scheduled run never starts. Fix it
+in one of two ways:
+
+- Turn **Start from remote** off. A thread keeps the setting it was sent
+  with, so start a new thread with the switch off; for a scheduled task,
+  edit the task.
+- If Git reaches the remote over HTTPS, add the remote's host, such as
+  `github.com`, to
+  [`egress_allowlist`](#host-configuration-configtoml). For an SSH remote,
+  turn the switch off.
 
 ### T3 Code tools turned off in the Sandbox
 

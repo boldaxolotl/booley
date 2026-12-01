@@ -41,6 +41,7 @@ issued = issuance_fixtures.issued
 issued_preview = issuance_fixtures.issued_preview
 docker = issuance_fixtures.docker
 trusted_validator = issuance_fixtures.trusted_validator
+issuable_project = issuance_fixtures.issuable_project
 
 OLD_IMAGE = "sha256:old"
 NEW_IMAGE = "sha256:new"
@@ -80,7 +81,6 @@ class _Host:
     container_image: str | None = None
     canonical_exists: bool = False
     relay_exists: bool = False
-    pending_claim: bool | Exception = False
     # Failure injections.
     check_error: BaseException | None = None
     start_error: Exception | None = None
@@ -111,11 +111,6 @@ class _Host:
         ]
 
     # -- fakes installed over the sr primitives ------------------------------------------
-
-    def has_pending_claim(self, _project: Path) -> bool:
-        if isinstance(self.pending_claim, Exception):
-            raise self.pending_claim
-        return self.pending_claim
 
     def resolve_running_sandbox(self, _project: Path):
         if self.lookup_broken:
@@ -182,7 +177,6 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) ->
     fake = _Host(project, docker)
     # The tests prove refresh orchestration (step order, messages, rerun convergence) above these
     # primitives; the Session runtime and Session Issuance tests cover their Docker calls.
-    monkeypatch.setattr(session_admission, "has_pending_claim", fake.has_pending_claim)
     monkeypatch.setattr(sr, "resolve_running_sandbox", fake.resolve_running_sandbox)
     monkeypatch.setattr(sr.idk, "container_exists", fake.container_exists)
     monkeypatch.setattr(sr, "verified_headless_container", fake.verified_headless_container)
@@ -484,26 +478,15 @@ def test_invalidation_cleanup_failure_reports_the_state_it_left(
     assert host.mutations() == []
 
 
-@pytest.mark.parametrize(
-    ("owner", "refusal"),
-    [
-        ("vscode", "VS Code owns the active Sandbox 'vscode-owned'; use 'Dev Containers: "),
-        ("claim", "VS Code is starting a Sandbox for this Project; wait for it, or run `booley"),
-        ("unreadable", "claim store unreadable"),
-    ],
-)
-def test_vscode_ownership_refuses_before_any_change(host: _Host, owner: str, refusal: str) -> None:
-    if owner == "vscode":
-        host.run_other_sandbox("vscode-owned", vscode=True)
-    else:
-        host.run_old_sandbox()
-        unreadable = session_admission.AdmissionError("claim store unreadable")
-        host.pending_claim = True if owner == "claim" else unreadable
+def test_vscode_ownership_refuses_before_any_change(host: _Host) -> None:
+    host.run_other_sandbox("vscode-owned", vscode=True)
 
     with pytest.raises(sr.SessionError) as caught:
         session_refresh.refresh(host.project, _images(host, _image()))
 
-    assert str(caught.value).startswith(refusal)
+    assert str(caught.value).startswith(
+        "VS Code owns the active Sandbox 'vscode-owned'; use 'Dev Containers: "
+    )
     assert host.events == []
 
 
