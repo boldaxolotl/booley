@@ -461,12 +461,20 @@ def test_prepare_leaves_the_worktrees_core_projections_current(layout: str, requ
     assert_current()
 
 
-def test_prepare_warns_when_a_foreign_file_blocks_a_projection(
-    versioned_project: Path, capsys
+@pytest.mark.parametrize("cause", ["foreign-file", "hook-breaks-config"])
+def test_prepare_warns_when_the_core_copies_cannot_be_refreshed(
+    cause: str, versioned_project: Path, capsys
 ) -> None:
+    if cause == "hook-breaks-config":
+        _commit_hook(
+            versioned_project / ".booley",
+            "import os, pathlib\n"
+            "pathlib.Path(os.environ['BOOLEY_DIR'], 'booley.toml').write_bytes(b'# \\xe9\\n')\n",
+        )
     worktree = _git_worktree(versioned_project, "t3-foreign")
     foreign = worktree / ".booley-projected-top.core"
     _write(foreign, "mine\n")
+    named = foreign.name if cause == "foreign-file" else "utf-8"
 
     assert _prepare(worktree) == 0
 
@@ -474,10 +482,10 @@ def test_prepare_warns_when_a_foreign_file_blocks_a_projection(
     warnings = [
         line
         for line in err.splitlines()
-        if line.startswith("WARNING: stealth core projections not written:")
+        if line.startswith("WARNING: stealth core copies not refreshed:")
     ]
     assert len(warnings) == 1, f"no projection warning in: {err}"
-    assert foreign.name in warnings[0]
+    assert named in warnings[0]
     assert (worktree / ".booley").is_dir()
     assert foreign.read_text(encoding="utf-8") == "mine\n"
 

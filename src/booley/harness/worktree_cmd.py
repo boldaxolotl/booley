@@ -202,10 +202,9 @@ def _reconcile_core_library(worktree: Path) -> None:
 
     try:
         reconcile_core_library(worktree)
-    except (CoreProjectionError, OSError) as exc:
+    except (CoreProjectionError, OSError, ValueError) as exc:  # ValueError: bad UTF-8 config
         print(
-            f"WARNING: stealth core projections not written: {exc}; "
-            "Doctor and the next Flow run report it",
+            f"WARNING: stealth core copies not refreshed: {exc}; the next Flow run reports it",
             file=sys.stderr,
         )
 
