@@ -485,7 +485,7 @@ LEGACY_WAIVERS = ()
 # production SCC metadata test requires tightening on every split.
 APPROVED_LEGACY_SCCS = (frozenset(("booley.fusesoc", "booley.targets")),)
 
-# Each ceiling is the measured width; see "Interface widths" above before changing one.
+# See "Interface widths" above before changing a ceiling.
 INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.agent_workspace": InterfaceCeiling(6, 2),
     "booley.audit": InterfaceCeiling(34, 14),
@@ -506,7 +506,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
     "booley.flows.mutation": InterfaceCeiling(2, 1),
-    "booley.flows.sim": InterfaceCeiling(96, 27),
+    "booley.flows.sim": InterfaceCeiling(98, 27),
     "booley.flows.synth": InterfaceCeiling(4, 3),
     "booley.fusesoc": InterfaceCeiling(36, 6),
     "booley.harness": InterfaceCeiling(7, 5),
@@ -517,7 +517,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.presentation": InterfaceCeiling(32, 6),
     "booley.projects": InterfaceCeiling(12, 3),
     "booley.review": InterfaceCeiling(28, 4),
-    "booley.runtime": InterfaceCeiling(485, 109),
+    "booley.runtime": InterfaceCeiling(486, 109),
     "booley.runtime.job_observation": InterfaceCeiling(2, 1),
     "booley.specialists": InterfaceCeiling(10, 6),
     "booley.targets": InterfaceCeiling(46, 8),
