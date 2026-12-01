@@ -15,18 +15,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar, cast
 
-from booley.flows.test_runs import SEED_SEPARATOR
+from booley.flows.test_runs import TestRun
+from booley.targets.domain import immutable_mapping
 
 from .codec import SimulationRecordIntegrityError
 from .manifest_view import ManifestTarget
-from .model import (
-    AssertionObservation,
-    ExecutionObservation,
-    FailureClass,
-    FrozenJson,
-    FunctionalObservation,
-    _freeze_json,
-)
+from .model import AssertionObservation, ExecutionObservation, FailureClass, FunctionalObservation
 from .test_run_report import test_run_grade
 
 if TYPE_CHECKING:
@@ -36,18 +30,14 @@ if TYPE_CHECKING:
 _EnumT = TypeVar("_EnumT", bound=StrEnum)
 
 
-def _frozen_document(document: Mapping[str, object]) -> Mapping[str, FrozenJson]:
-    return cast(Mapping[str, FrozenJson], _freeze_json(document))
-
-
-def _string(document: Mapping[str, FrozenJson], member: str) -> str:
+def _string(document: Mapping[str, object], member: str) -> str:
     value = document.get(member)
     if not isinstance(value, str):
         raise SimulationRecordIntegrityError(f"{member} must be a string")
     return value
 
 
-def _enum(document: Mapping[str, FrozenJson], member: str, enum: type[_EnumT]) -> _EnumT:
+def _enum(document: Mapping[str, object], member: str, enum: type[_EnumT]) -> _EnumT:
     try:
         return enum(_string(document, member))
     except ValueError as exc:
@@ -58,10 +48,10 @@ def _enum(document: Mapping[str, FrozenJson], member: str, enum: type[_EnumT]) -
 class OutcomeObservation:
     """One observed Test Run, as its Acceptance Facts recorded it."""
 
-    document: Mapping[str, FrozenJson]
+    document: Mapping[str, object]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "document", _frozen_document(self.document))
+        object.__setattr__(self, "document", immutable_mapping(self.document))
 
     @property
     def work_item_id(self) -> str:
@@ -82,12 +72,10 @@ class OutcomeObservation:
     @property
     def seed(self) -> int | None:
         """The Test Run's seed, read from its name; ``None`` when the name has none."""
-        _, separator, seed = self.test_run.rpartition(SEED_SEPARATOR)
-        if not separator:
-            return None
-        if not seed.isdecimal():
-            raise SimulationRecordIntegrityError("test_run seed must be a decimal")
-        return int(seed)
+        try:
+            return TestRun.seed_in_name(self.test_run)
+        except ValueError as exc:
+            raise SimulationRecordIntegrityError(str(exc)) from exc
 
     @property
     def execution(self) -> ExecutionObservation:
@@ -119,9 +107,11 @@ class OutcomeObservation:
         value = self.document.get("cycle_count")
         return value if type(value) is int else None
 
-    def _detail(self, member: str) -> FrozenJson:
+    def _detail(self, member: str) -> object:
         detail = self.document.get("detail")
-        return detail.get(member) if isinstance(detail, Mapping) else None
+        if not isinstance(detail, Mapping):
+            return None
+        return cast(Mapping[str, object], detail).get(member)
 
     @property
     def reason(self) -> str | None:
@@ -134,9 +124,9 @@ class OutcomeObservation:
         return value if isinstance(value, str) else None
 
     @property
-    def build_stage(self) -> Mapping[str, FrozenJson] | None:
+    def build_stage(self) -> Mapping[str, object] | None:
         value = self._detail("build_stage")
-        return value if isinstance(value, Mapping) else None
+        return cast(Mapping[str, object], value) if isinstance(value, Mapping) else None
 
     @property
     def passed(self) -> bool:
@@ -160,10 +150,10 @@ class OutcomeObservation:
 class OutcomeCoverageReference:
     """The outcome's reference to its public Coverage Record."""
 
-    document: Mapping[str, FrozenJson]
+    document: Mapping[str, object]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "document", _frozen_document(self.document))
+        object.__setattr__(self, "document", immutable_mapping(self.document))
 
     @property
     def simulation_record_id(self) -> str:
@@ -172,7 +162,7 @@ class OutcomeCoverageReference:
 
 @dataclass(frozen=True, slots=True)
 class SimulationRecordOutcomeView:
-    """Typed reads of one outcome; never touches storage."""
+    """Typed reads of one outcome; does not touch storage."""
 
     outcome: SimulationRecordOutcome
 
@@ -182,23 +172,20 @@ class SimulationRecordOutcomeView:
 
     @property
     def observations(self) -> tuple[OutcomeObservation, ...]:
-        return tuple(
-            OutcomeObservation(cast(Mapping[str, FrozenJson], item))
-            for item in self.outcome.observations
-        )
+        return tuple(OutcomeObservation(item) for item in self.outcome.observations)
 
     @property
     def coverage_reference(self) -> OutcomeCoverageReference | None:
         document = self.outcome.coverage_reference
         if document is None:
             return None
-        return OutcomeCoverageReference(cast(Mapping[str, FrozenJson], document))
+        return OutcomeCoverageReference(document)
 
     @property
     def simulation_record_id(self) -> str:
         """The record's id, which its Acceptance Facts name ``campaign_id``."""
         facts = self.outcome.acceptance_facts.document
-        return _string(cast(Mapping[str, FrozenJson], facts), "campaign_id")
+        return _string(facts, "campaign_id")
 
     @property
     def manifest_sha256(self) -> str:

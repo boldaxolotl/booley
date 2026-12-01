@@ -51,6 +51,24 @@ def test_view_types_a_coverage_outcome_and_leaves_its_documents_unchanged(
     assert (facts.canonical_bytes(), facts.sha256) == (bytes_before, digest_before)
 
 
+@pytest.mark.parametrize(
+    ("member", "value"),
+    [
+        ("work_item_id", None),
+        ("test", 1),
+        ("test_run", "reset@x"),
+        ("execution", "bogus"),
+        ("assertion_count", True),
+    ],
+)
+def test_view_rejects_a_malformed_observation_member(member: str, value: object) -> None:
+    from booley.flows.sim.record import OutcomeObservation, SimulationRecordIntegrityError
+
+    observation = OutcomeObservation({member: value})
+    with pytest.raises(SimulationRecordIntegrityError):
+        getattr(observation, "seed" if member == "test_run" else member)
+
+
 def test_consumers_read_outcome_mappings_only_through_the_view() -> None:
     root = Path(next(iter(sim_package.__path__)))
     found: list[str] = []
