@@ -1,4 +1,7 @@
-"""Repin the Codespaces demo repository to a released RISC-V Sandbox Image by digest.
+"""Repin the Fly demo image's Dockerfile to a released RISC-V Sandbox Image by digest.
+
+In the demo repository's ``fly/Dockerfile`` it rewrites the image reference of the one
+``FROM`` that names the Sandbox Image repository, and nothing else.
 
 Run as ``release.py repin-demo``. The caller provides, in the environment, what
 the tools it runs need; this module only hands the environment on to them:
@@ -29,18 +32,26 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
-from booley.core.boundary import require_dict, require_str
+from booley.core.boundary import require_dict
 from booley.runtime.changelog import parse_stable_version
 from booley.runtime.docker_base_contract import resolve_labeled_image_remote
 
 BOOLEY_REPOSITORY = "boldaxolotl/booley"
 DEMO_REPOSITORY = "boldaxolotl/booley-prj-picorv32"
 IMAGE_REPOSITORY = "ghcr.io/boldaxolotl/booley-sandbox-riscv"
-DEVCONTAINER = ".devcontainer/devcontainer.json"
+DEMO_DOCKERFILE = "fly/Dockerfile"
 DEMO_GUARD = ".github/scripts/confidential_content_guard.py"
 _BOOLEY_GUARD = Path(__file__).resolve().with_name("confidential_content_guard.py")
 _VERSION_LABEL = "org.opencontainers.image.version"
-_IMAGE_VALUE = re.compile(r'"image"\s*:\s*"(?P<value>[^"\\]*)"')
+# A FROM line whose image names the Sandbox Image repository, after any --flags.
+_SANDBOX_FROM = re.compile(
+    r"^[ \t]*FROM(?:[ \t]+--\S+)*[ \t]+(?P<image>"
+    + re.escape(IMAGE_REPOSITORY)
+    + r"(?:[:@]\S*)?)(?=\s|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+# A FROM line continued onto the next (``\`` or, under ``# escape=``, a backtick).
+_CONTINUED_FROM = re.compile(r"^[ \t]*FROM\b[^\r\n]*[\\`][ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
 # The demo's image, pinned by a tag, a digest, or both.
 _DEMO_IMAGE = re.compile(
     re.escape(IMAGE_REPOSITORY)
@@ -143,23 +154,26 @@ def released_image(version: str) -> str:
 
 
 def repin_image(text: str, image: str) -> tuple[str, str]:
-    """Return the old image value and *text* with only the top-level ``image`` replaced."""
-    document = require_dict(json.loads(text), field=DEVCONTAINER)
-    old = require_str(document, "image")
+    """Return the old reference and *text* with only the Sandbox Image ``FROM`` repinned."""
+    # A continued FROM could hide a second Sandbox Image reference from the line match.
+    if _CONTINUED_FROM.search(text):
+        raise ValueError(
+            f"{DEMO_DOCKERFILE} continues a FROM onto another line; write each FROM on one line"
+        )
+    matches = list(_SANDBOX_FROM.finditer(text))
+    if not matches:
+        raise ValueError(f"no FROM in {DEMO_DOCKERFILE} names {IMAGE_REPOSITORY}")
+    if len(matches) > 1:
+        raise ValueError(
+            f"{len(matches)} FROM lines in {DEMO_DOCKERFILE} name {IMAGE_REPOSITORY}; expected one"
+        )
+    old = matches[0]["image"]
     if _DEMO_IMAGE.fullmatch(old) is None:
         raise ValueError(f"image {old!r} is not a pin of {IMAGE_REPOSITORY}")
     if old == image:
         raise ValueError(f"the demo is already pinned to {image}")
-    expected = {**document, "image": image}
-    candidates: list[str] = []
-    for match in _IMAGE_VALUE.finditer(text):
-        start, end = match.span("value")
-        candidate = f"{text[:start]}{image}{text[end:]}"
-        if json.loads(candidate) == expected:
-            candidates.append(candidate)
-    if len(candidates) != 1:
-        raise ValueError(f"cannot locate the top-level image value in {DEVCONTAINER}")
-    return old, candidates[0]
+    start, end = matches[0].span("image")
+    return old, f"{text[:start]}{image}{text[end:]}"
 
 
 def _clone_demo(directory: Path, branch: str) -> tuple[Path, str, str]:
@@ -178,10 +192,12 @@ def _clone_demo(directory: Path, branch: str) -> tuple[Path, str, str]:
 
 
 def _rewrite(clone: Path, image: str) -> tuple[str, bytes]:
-    """Return the old image value and the new devcontainer bytes."""
-    path = clone / DEVCONTAINER
-    if path.resolve() != clone.resolve() / DEVCONTAINER:
-        raise ValueError(f"{DEVCONTAINER} is a symbolic link")
+    """Return the old image reference and the new Dockerfile bytes."""
+    path = clone / DEMO_DOCKERFILE
+    if path.resolve() != clone.resolve() / DEMO_DOCKERFILE:
+        raise ValueError(f"{DEMO_DOCKERFILE} is a symbolic link")
+    if not path.is_file():
+        raise ValueError(f"the demo holds no {DEMO_DOCKERFILE}")
     old, new = repin_image(path.read_bytes().decode("utf-8"), image)
     return old, new.encode("utf-8")
 
@@ -191,8 +207,8 @@ def _commit(
 ) -> str:
     """Commit *content* on a new branch and return the commit."""
     _git(clone, "switch", "--quiet", "-c", branch)
-    (clone / DEVCONTAINER).write_bytes(content)
-    _git(clone, "add", "--", DEVCONTAINER)
+    (clone / DEMO_DOCKERFILE).write_bytes(content)
+    _git(clone, "add", "--", DEMO_DOCKERFILE)
     # Environment variables, which outrank every configured or inherited identity.
     author = {
         "GIT_AUTHOR_NAME": identity.name,
@@ -202,9 +218,9 @@ def _commit(
     }
     _git(clone, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", title, env=author)
     changed = _git(clone, "diff", "--name-only", base, "HEAD").splitlines()
-    committed = _git(clone, "cat-file", "blob", f"HEAD:{DEVCONTAINER}")
-    if changed != [DEVCONTAINER] or committed.encode("utf-8") != content:
-        raise ValueError(f"the commit holds more or other than the new {DEVCONTAINER}")
+    committed = _git(clone, "cat-file", "blob", f"HEAD:{DEMO_DOCKERFILE}")
+    if changed != [DEMO_DOCKERFILE] or committed.encode("utf-8") != content:
+        raise ValueError(f"the commit holds more or other than the new {DEMO_DOCKERFILE}")
     return _git(clone, "rev-parse", "HEAD").strip()
 
 
@@ -227,8 +243,8 @@ def _booley_guard(repo: Path, *args: str) -> str:
 
 def _pr_files(directory: Path, version: str, change: _Change) -> tuple[Path, Path]:
     body = (
-        f"Pin the Sandbox Image to the release "
-        f"https://github.com/{BOOLEY_REPOSITORY}/releases/tag/v{version} by digest.\n\n"
+        f"Pin the Sandbox Image that the Fly demo image builds on (`{DEMO_DOCKERFILE}`) to the "
+        f"release https://github.com/{BOOLEY_REPOSITORY}/releases/tag/v{version} by digest.\n\n"
         f"- Old image: `{change.old_image}`\n"
         f"- New image: `{change.new_image}`\n"
     )
