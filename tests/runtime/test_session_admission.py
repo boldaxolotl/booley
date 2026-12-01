@@ -565,10 +565,10 @@ def _hung_docker(timeouts: list[float | None], hung: list[str]):
     def run(args: list[str], timeout: int):
         assert args[:1] == ["ps"], args
         timeouts.append(timeout)
-        # Private: the runner the Session runtime injects (`_docker_runner` wraps it).
+        # The runner the Session runtime injects (`docker_runner` wraps it).
         # Production's 30 s bound cannot elapse within a test, so no public entry point
         # shows a hung listing ending.
-        return session_runtime._run(hung, timeout=scaled(1) if timeout else None)
+        return session_runtime.run_argv(hung, timeout=scaled(1) if timeout else None)
 
     return run
 
