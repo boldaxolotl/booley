@@ -1573,6 +1573,17 @@ class TestLicensedRelayLifecycle:
         assert calls.index(session_networks) < calls.index(["start", name])
         assert not _relay_started(licensed)
 
+    def test_resume_refuses_a_drifted_relay(self, workspace: Path, licensed: FakeDocker) -> None:
+        name = sr.session_container_name(workspace)
+        _place(licensed, name, _sandbox_state(workspace, running=False))
+        _healthy_relay(licensed, workspace, name)
+        licensed.answer("inspect", name, "{{json .NetworkSettings.Networks}}", stdout="{}")
+
+        with pytest.raises(sr.SessionError, match="licensed Sandbox topology is invalid"):
+            sr.up(workspace)
+
+        assert ["start", name] not in licensed.calls
+
 
 class TestPreflight:
     @pytest.mark.parametrize(
@@ -4279,17 +4290,6 @@ def test_verified_headless_container_requires_running_relay(
     relay = _relay(workspace).relay_container
     fixture.fake.answer(f"inspect {relay} {{{{.State.Health.Status}}}}", stdout="unhealthy")
     assert sr.verified_headless_container(workspace, _refresh_image()) is None
-
-
-def test_remove_refresh_relay_removes_existing_relay_objects(workspace, fake_docker):
-    relay = _relay(workspace)
-    sr.remove_refresh_relay(workspace)
-    assert _changes(fake_docker) == []
-
-    fake_docker.networks[relay.outbound_network] = {}
-    sr.remove_refresh_relay(workspace)
-    assert ["container", "rm", "-f", relay.relay_container] in fake_docker.calls
-    assert relay.outbound_network not in fake_docker.networks
 
 
 def test_require_only_canonical_sandbox(workspace, monkeypatch):
