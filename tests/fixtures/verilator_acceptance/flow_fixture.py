@@ -4,10 +4,26 @@ import math
 from pathlib import Path
 
 import yaml
-from tests.time_budget import scaled
+from tests.time_budget import hang_guard_s, scaled
 
-# The custom timeout child must outlive the 2 s wall timeout the acceptance run sets, at any factor.
-_CUSTOM_TIMEOUT_SLEEP_S = math.ceil(15 * scaled(2))
+from booley.flows.sim.execution import SimulationOptions
+
+# Base wall limit that the ``timeout`` outcome asserts on.
+TIMEOUT_CASE_WALL_S = 2
+# The custom timeout child must outlive that limit, at any time scale factor.
+_CUSTOM_TIMEOUT_SLEEP_S = math.ceil(15 * scaled(TIMEOUT_CASE_WALL_S))
+
+
+def simulation_options(outcome: str) -> SimulationOptions:
+    """Return the simulation wall limit for one acceptance *outcome*.
+
+    The ``timeout`` outcome asserts on its short limit. The others only need a
+    hang guard: a loaded runner must not time out a run whose verdict is not
+    ``timeout``.
+    """
+    if outcome == "timeout":
+        return SimulationOptions(timeout_ms=math.ceil(scaled(TIMEOUT_CASE_WALL_S) * 1000))
+    return SimulationOptions(timeout_ms=hang_guard_s() * 1000)
 
 
 def write_project(root: Path, harness: str, outcome: str) -> None:
