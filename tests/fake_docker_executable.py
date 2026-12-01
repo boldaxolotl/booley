@@ -1,7 +1,9 @@
 """The shared fake of the Docker CLI boundary: a ``docker`` program on ``PATH``.
 
 Its per-test state holds images, tags,
-containers, networks and volumes. This module is also that program, run as
+containers, networks and volumes. A ``run`` container reports the ``Config.Image``,
+``User``, ``WorkingDir``, ``HostConfig`` hardening and memory, and mount ``RW`` and
+volume ``Name`` that Docker derives from its options. This module is also that program, run as
 ``python -I <module> <state folder> <docker arguments>``.
 """
 
@@ -103,7 +105,9 @@ def _container_document(name: str, record: _State) -> _State:
         "Created": "2026-01-01T00:00:00Z",
         "Image": record["Image"],
         "Config": {"Labels": record.get("Labels", {})}
+        | record.get("RunConfig", {})
         | ({"Env": record["Env"]} if "Env" in record else {}),
+        **({"HostConfig": record["HostConfig"]} if "HostConfig" in record else {}),
         "Mounts": record.get("Mounts", []),
         **inspect,
         "State": {"StartedAt": "2026-01-01T00:00:01Z", **inspect.get("State", {}), **running},
@@ -260,7 +264,15 @@ def _pairs(args: list[str], flag: str) -> dict[str, str]:
     return dict(a.split("=", 1) for p, a in itertools.pairwise(args) if p == flag)
 
 
-_RUN_FLAGS = {"-d", "--detach", "--rm", "--init", "-i", "-t"}  # `run` options without a value
+_RUN_FLAGS = {
+    "-d",
+    "--detach",
+    "--rm",
+    "--init",
+    "-i",
+    "-t",
+    "--privileged",
+}  # `run` options without a value
 
 
 def _run(state: _State, args: list[str]) -> _Result:
@@ -279,16 +291,52 @@ def _run(state: _State, args: list[str]) -> _Result:
         if p == "--mount"
     ]
     record["Mounts"] = [
-        {"Type": m["type"], "Source": m["source"], "Destination": m["target"]} for m in mounts
+        {"Type": m["type"], "Source": m["source"], "Destination": m["target"]}
+        | ({"Name": m["source"]} if m["type"] == "volume" else {})
+        | {"RW": "readonly" not in m}
+        for m in mounts
     ]
     words = [word for flag, word in itertools.pairwise(args) if flag == "-e"]
     env = [w if "=" in w else f"{w}={os.environ[w]}" for w in words if "=" in w or w in os.environ]
     if env:
         record["Env"] = env
+    record |= _run_configuration(args[1:at], args[at])
     edits, state["after_run"] = state["after_run"], {}
     created = record | {"Networks": networks} | edits
     state["containers"][args[args.index("--name") + 1]] = created
     return 0, "", ""
+
+
+_UNITS = {"b": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
+
+
+def _bytes(size: str) -> int:
+    """A ``--memory`` value such as ``8g`` in bytes."""
+    unit = size[-1].lower()
+    return int(size[:-1]) * _UNITS[unit] if unit in _UNITS else int(size)
+
+
+def _run_configuration(options: list[str], image: str) -> _State:
+    """The ``Config`` and ``HostConfig`` Docker derives from ``run`` options."""
+    values: dict[str, list[str]] = {}
+    for flag, value in itertools.pairwise(options):
+        if flag.startswith("--") and flag not in _RUN_FLAGS:
+            values.setdefault(flag, []).append(value)
+    config = {"Image": image}
+    for flag, key in (("--user", "User"), ("--workdir", "WorkingDir")):
+        if flag in values:
+            config[key] = values[flag][-1]
+    host: _State = {
+        "CapDrop": values.get("--cap-drop", []),
+        "SecurityOpt": values.get("--security-opt", []),
+        "Privileged": "--privileged" in options,
+        "PublishAllPorts": False,
+    }
+    for flag, key in (("--memory", "Memory"), ("--memory-swap", "MemorySwap")):
+        host[key] = _bytes(values[flag][-1]) if flag in values else 0
+    if "--pids-limit" in values:
+        host["PidsLimit"] = int(values["--pids-limit"][-1])
+    return {"RunConfig": config, "HostConfig": host}
 
 
 def _change_container(state: _State, args: list[str]) -> _Result:
