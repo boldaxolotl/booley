@@ -38,6 +38,7 @@ def test_view_types_a_coverage_outcome_and_leaves_its_documents_unchanged(
         ("wrap@1", "wrap", 1, "completed", "pass", 40),
     ]
     assert view.origin_invocation_id == 1
+    assert view.simulation_status == "pass"
     assert view.coverage_reference.simulation_record_id == view.simulation_record_id
     assert view.target_root.resolve() == target_root.resolve()
     assert view.coverage_report_path == view.target_root / "coverage.json"
@@ -72,8 +73,22 @@ def test_view_rejects_a_malformed_observation_member(member: str, value: object)
 def test_consumers_read_outcome_mappings_only_through_the_view() -> None:
     root = Path(next(iter(sim_package.__path__)))
     found: list[str] = []
-    for name in ("acceptance.py", "metrics.py", "bwave_registration.py", "flow.py"):
+    for name in (
+        "acceptance.py",
+        "metrics.py",
+        "bwave_registration.py",
+        "flow.py",
+        "record_presentation.py",
+    ):
         for node in ast.walk(ast.parse((root / name).read_bytes())):
+            receiver = getattr(node, "value", None)
+            if (
+                name == "record_presentation.py"
+                and isinstance(node, ast.Attribute)
+                and node.attr in {"parent", "parents"}
+                and getattr(receiver, "attr", "") == "manifest_path"
+            ):
+                found.append(f"{name}:{node.lineno}:manifest_path.{node.attr}")
             if isinstance(node, ast.Attribute) and node.attr in {
                 "target",
                 "observations",
@@ -81,7 +96,12 @@ def test_consumers_read_outcome_mappings_only_through_the_view() -> None:
             }:
                 receiver = node.value
                 bound = getattr(receiver, "id", getattr(receiver, "attr", ""))
-                if not bound.endswith("view"):
+                # A publication failure and a dry-run preview are not outcomes.
+                if not bound.endswith("view") and f"{bound}.{node.attr}" not in {
+                    "failure.observations",
+                    "failure.coverage_reference",
+                    "preview.target",
+                }:
                     found.append(f"{name}:{node.lineno}:{bound}.{node.attr}")
 
     assert found == []

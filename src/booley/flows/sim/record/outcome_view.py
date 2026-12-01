@@ -20,7 +20,13 @@ from booley.targets.domain import immutable_mapping
 
 from .codec import SimulationRecordIntegrityError
 from .manifest_view import ManifestTarget
-from .model import AssertionObservation, ExecutionObservation, FailureClass, FunctionalObservation
+from .model import (
+    AssertionObservation,
+    ExecutionObservation,
+    FailureClass,
+    FunctionalObservation,
+    simulation_status_from_observations,
+)
 from .test_run_report import test_run_grade
 
 if TYPE_CHECKING:
@@ -129,6 +135,12 @@ class OutcomeObservation:
         return cast(Mapping[str, object], value) if isinstance(value, Mapping) else None
 
     @property
+    def build_stage_infrastructure(self) -> bool:
+        """Whether the recorded build stage itself failed for infrastructure."""
+        stage = self.build_stage
+        return stage is not None and stage.get("failure_class") == "infrastructure"
+
+    @property
     def passed(self) -> bool:
         return (
             self.execution is ExecutionObservation.COMPLETED
@@ -186,6 +198,11 @@ class SimulationRecordOutcomeView:
         """The record's id, which its Acceptance Facts name ``campaign_id``."""
         facts = self.outcome.acceptance_facts.document
         return _string(facts, "campaign_id")
+
+    @property
+    def simulation_status(self) -> str:
+        """The record's one reduction of the observations to a simulation status."""
+        return simulation_status_from_observations(self.outcome.observations)
 
     @property
     def manifest_sha256(self) -> str:
