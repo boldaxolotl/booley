@@ -151,7 +151,11 @@ def test_sim_projection_drops_the_per_test_run_metrics_of_each_record():
         "flow": "sim",
         "detail": {
             "records": {
-                "dut": {"grade": "pass", "metrics": {"per_test": {"cycle_count": {"t": 1}}}}
+                "dut": {
+                    "grade": "pass",
+                    "metrics": {"per_test": {"cycle_count": {"t": 1}}},
+                    "sim_metrics": {"per_test": {"cycle_count": {"t": 1}}},
+                }
             }
         },
     }
