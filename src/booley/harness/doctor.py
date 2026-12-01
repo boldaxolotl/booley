@@ -3477,7 +3477,7 @@ def _declared_provider(project: ProjectAudit | None) -> str | None:
 
     Deliberately NOT env-aware: this exists to drift-check the on-disk devcontainer
     spec, so it must mirror exactly what re-seeding would decide --
-    ``init_cmd._select_agent_app`` consults booley.toml and nothing else.
+    ``sandbox_spec_sources._select_agent_app`` consults booley.toml and nothing else.
     An undeclared default means the seeder falls back to host detection, which no
     on-disk value can be compared against, so the caller skips the check.
     """
