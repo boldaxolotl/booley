@@ -3,7 +3,8 @@
 ``gather`` reads GitHub, PyPI and the container registry for one release ``X.Y.Z`` and
 its tag ``vX.Y.Z``. It writes nothing in the checkout or anywhere remote; it uses
 temporary directories for the tagged changelog and the B-Wave binary. A surface that is
-absent is recorded as absent; an answer it cannot read fails.
+absent is recorded as absent; an answer it cannot read fails, and so does a listed asset
+that cannot be downloaded.
 
 It runs the released ``bwave`` binary with ``--version`` and an empty environment, which
 needs Linux x86-64; elsewhere the record holds no reported version. A process of the same
@@ -17,7 +18,6 @@ import functools
 import hashlib
 import io
 import os
-import re
 import subprocess
 import tarfile
 import tempfile
@@ -38,7 +38,6 @@ from booley.runtime.changelog import StableVersion, parse_stable_version
 
 _DOWNLOADS = f"https://github.com/{release_demo.BOOLEY_REPOSITORY}/releases/download"
 _RAW = f"https://raw.githubusercontent.com/{release_demo.BOOLEY_REPOSITORY}"
-_PRINTABLE = re.compile(r"[!-~]+")  # Safe in a header.
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 _RUN: Runner = functools.partial(
@@ -48,7 +47,7 @@ _RUN: Runner = functools.partial(
 
 def _token() -> str:
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-    if _PRINTABLE.fullmatch(token) is None:
+    if sources.PRINTABLE.fullmatch(token) is None:
         raise EvidenceError(
             "gather-publication-evidence needs a printable GH_TOKEN or GITHUB_TOKEN"
         )

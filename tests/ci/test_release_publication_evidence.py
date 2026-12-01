@@ -265,6 +265,25 @@ def test_gather_fails_without_a_token_or_a_tagged_entry(
             _gather(fake)
 
 
+def test_gather_reads_a_lightweight_tag(fake: HttpsOpenerFake) -> None:
+    fake.answers[_REF] = Answer({"object": {"type": "commit", "sha": _COMMIT}})
+
+    assert _gather(fake)["tag_commit"] == _COMMIT
+    assert _TAG not in [request.url for request in fake.requests]
+
+
+def test_gather_falls_back_to_github_token(
+    fake: HttpsOpenerFake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GH_TOKEN")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_other")
+
+    _gather(fake)
+
+    [request] = [item for item in fake.requests if item.url == _REF]
+    assert request.headers["Authorization"] == "Bearer ghs_other"
+
+
 def test_gather_follows_a_download_redirect_without_the_token(fake: HttpsOpenerFake) -> None:
     archive = (_FIXTURES / _BWAVE).read_bytes()
     fake.answers[_ARCHIVE] = Answer(archive, final_url="https://objects.example.invalid/a")

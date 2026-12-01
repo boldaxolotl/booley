@@ -64,7 +64,7 @@ _MANIFEST_TYPES = ", ".join(
 )
 # GitHub token bodies are opaque (a ``ghs_`` one may be a JWT): only require printable ASCII.
 _TOKEN = re.compile(r"(?:ghs|ghp|gho)_[!-~]+")
-_BEARER = re.compile(r"[!-~]+")  # Printable ASCII, so it is safe in a header.
+PRINTABLE = re.compile(r"[!-~]+")  # Printable ASCII, so it is safe in a header.
 _RUN_STATUSES = ("completed", "in_progress", "queued", "requested", "waiting", "pending")
 _MAX_PAGES = 10
 _PAGE_SIZE = 100
@@ -444,7 +444,7 @@ def image_exists(http_: Http, name: str, version: StableVersion) -> bool:
     url = f"{_REGISTRY}/token?scope=repository:{name}:pull&service=ghcr.io"
     value, _ = http_.get_json(url)
     with reading(url):
-        token = matching(require_dict(value).get("token"), "token", _BEARER)
+        token = matching(require_dict(value).get("token"), "token", PRINTABLE)
     return http_.manifest_exists(f"{_REGISTRY}/v2/{name}/manifests/{version}", token)
 
 
