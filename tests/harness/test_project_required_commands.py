@@ -67,7 +67,9 @@ def _enter_empty_checkout(root, monkeypatch, *, git_checkout):
 
 def test_required_commands_refuse_outside_project(tmp_path, monkeypatch, capsys):
     place(monkeypatch, RuntimeLocation.HOST)
-    cases = [(path, git) for path in REQUIRED_PATHS for git in (False, True) if path[0] != "init"]
+    # `session prepare` refuses before Project selection, in any folder.
+    skipped = {("init",), ("session", "prepare")}
+    cases = [(path, git) for path in REQUIRED_PATHS for git in (False, True) if path not in skipped]
     for number, (path, git_checkout) in enumerate(cases):
         _enter_empty_checkout(tmp_path / f"case{number}", monkeypatch, git_checkout=git_checkout)
         monkeypatch.setattr(sys, "argv", ["booley", *path])

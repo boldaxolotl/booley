@@ -109,12 +109,6 @@ def test_every_session_down_hint_works_for_deleted_project(
     builders: dict[str, Callable[[Path], str]] = {
         "recreate remedy": lambda root: session_admission.recreate_remedy(sandbox(root)),
         "capacity refusal": lambda root: _capacity_refusal(tmp_path, root),
-        # Private: its public callers raise it only for a Sandbox whose identity disagrees,
-        # and `session down` for that Project refuses the same Sandbox, so no public call
-        # yields this hint for a Session the round trip can remove.
-        "identity recovery": lambda root: session_admission._identity_recovery(
-            sandbox(root), str(root.resolve())
-        ),
     }
     for label, build in builders.items():
         root = tmp_path / label.replace(" ", "-")
