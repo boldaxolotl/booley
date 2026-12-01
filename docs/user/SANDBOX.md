@@ -54,7 +54,7 @@ booley session up --no-ui               # the same without T3 Code, the Dashboar
 booley session pair                     # print a new pairing link, for a second browser
 booley session enter                    # open a shell inside it (starts it if needed)
 booley session enter -- booley doctor   # or run one command and exit
-booley session status                   # running, stopped, absent, or a pending start/recovery; whether T3 Code and the Dashboard run
+booley session status                   # running, stopped, absent, or a pending recovery; whether T3 Code and the Dashboard run
 booley session refresh                  # rebuild the image if needed and recreate the Sandbox
 booley session down                     # stop and remove the Sandbox
 ```

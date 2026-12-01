@@ -99,17 +99,13 @@ def _prune(capsys: pytest.CaptureFixture[str], confirm: str | None = None) -> tu
 
 
 def _write_session_files(project_root: str) -> None:
-    """Give a Project root both a Sandbox issuance stamp and an admission claim."""
+    """Give a Project root a Sandbox issuance stamp."""
     document = json.dumps({"project_root": project_root})
     session_issuance.stamp_store().write(project_root, document)
-    session_admission.claim_store().write(project_root, document)
 
 
 def _session_files_remain(project_root: str) -> bool:
-    return (
-        session_issuance.stamp_store().locate(project_root) is not None
-        or session_admission.claim_store().locate(project_root) is not None
-    )
+    return session_issuance.stamp_store().locate(project_root) is not None
 
 
 def test_discover_and_list_need_no_keeper_operations(

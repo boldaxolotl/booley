@@ -208,7 +208,7 @@ def test_host_doctor_notes_orphan_stamps_until_prune_stamps(tmp_path, monkeypatc
     """Orphan stamps of deleted Projects are a NOTE, and the stamp-only remedy clears it."""
     from booley.projects import cli as projects_cli
     from booley.projects import inventory
-    from booley.runtime import image_keepers, session_admission, session_issuance
+    from booley.runtime import image_keepers, session_issuance
 
     xdg_home = tmp_path / "config"
     xdg_home.mkdir(mode=0o700)
@@ -217,7 +217,6 @@ def test_host_doctor_notes_orphan_stamps_until_prune_stamps(tmp_path, monkeypatc
     for root in orphans:
         document = json.dumps({"project_root": root})
         session_issuance.stamp_store().write(root, document)
-        session_admission.claim_store().write(root, document)
     for name in ("project-a", "project-b"):
         (tmp_path / name).mkdir()
     first, _ = _run_host_doctor(monkeypatch, tmp_path / "project-a", egress="proxy", sandboxes={})

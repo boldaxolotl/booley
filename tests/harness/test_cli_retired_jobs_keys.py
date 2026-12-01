@@ -75,14 +75,9 @@ def test_the_heal_route_is_not_refused(
     root = _project(tmp_path / "proj", toml)
     place(monkeypatch, RuntimeLocation.HOST)
     calls = record_dispatch(monkeypatch, "doctor", "upgrade", "session")
-    for argv in (
-        ("doctor",),
-        ("upgrade", "status", "--json"),
-        ("session", "enter", "--", "true"),
-        ("session", "prepare"),
-    ):
+    for argv in (("doctor",), ("upgrade", "status", "--json"), ("session", "enter", "--", "true")):
         assert _run(root, monkeypatch, *argv) == 0, argv
-    assert [args.command for args, _ in calls] == ["doctor", "upgrade", "session", "session"]
+    assert [args.command for args, _ in calls] == ["doctor", "upgrade", "session"]
 
 
 def test_a_linked_worktree_copy_is_not_read(

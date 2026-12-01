@@ -889,7 +889,6 @@ _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
 _INIT_REMEDY = "on the host run `booley init`, then use Dev Containers: Rebuild Container"
 
 
-@pytest.mark.parametrize("entry", ["up", "prepare"])
 @pytest.mark.parametrize(
     ("damage", "tail"),
     [
@@ -919,7 +918,7 @@ _INIT_REMEDY = "on the host run `booley init`, then use Dev Containers: Rebuild 
     ],
 )
 def test_spec_refusal_names_the_repair_for_its_cause(
-    issued, monkeypatch, request, entry, damage, tail
+    issued, monkeypatch, request, damage, tail
 ) -> None:
     """A Project config error says to fix the file; drift keeps its refresh remedy."""
     project, _spec, path, _stamp = issued
@@ -928,7 +927,7 @@ def test_spec_refusal_names_the_repair_for_its_cause(
     request.addfinalizer(reset_cache)
     toml = project / ".booley" / "booley.toml"
     with pytest.raises(session_runtime.SessionError) as raised:
-        getattr(session_runtime, entry)(project)
+        session_runtime.up(project)
     message = str(raised.value)
     if tail is not None:
         assert message.endswith("; " + tail.format(toml=toml.resolve(), config=host_config_path()))
@@ -937,8 +936,6 @@ def test_spec_refusal_names_the_repair_for_its_cause(
         assert "session down" not in message
         if damage is _write_host_egress:
             assert "sandbox.egress" in message
-    elif entry == "prepare":
-        assert message.endswith("; " + _INIT_REMEDY)
     else:
         assert message.endswith(
             f"in VS Code, {_INIT_REMEDY}; headless, run `booley session refresh` on the host"
@@ -4083,25 +4080,6 @@ def test_default_change_without_clis_requires_refresh(issued, monkeypatch, reque
         match=r"without \[agent\] clis only \[agent\] default is allowed\)$",
     ):
         runtime_spec.validate(project, issued_spec, path)
-
-
-def test_vscode_prepare_agent_cli_refusal_names_vscode_steps(issued, monkeypatch, request):
-    project, spec, _ = _multi_cli_project(
-        issued, monkeypatch, request, '[agent]\ndefault = "claude"\n'
-    )
-    issued_spec, path = _issue_spec(project, spec)
-    runtime_spec.validate(project, issued_spec, path)
-    _set_toml(project, request, '[agent]\ndefault = "codex"\n')
-    monkeypatch.setattr(session_runtime, "_refuse_outdated_vscode_containers", lambda *_: None)
-
-    with pytest.raises(session_runtime.SessionError) as caught:
-        session_runtime._refuse_then_validate(project, issued_spec)
-
-    message = str(caught.value)
-    assert message.endswith(
-        "on the host run `booley init`, then use Dev Containers: Rebuild Container"
-    )
-    assert "session refresh" not in message
 
 
 def test_cli_set_change_requires_refresh(issued, monkeypatch, request):

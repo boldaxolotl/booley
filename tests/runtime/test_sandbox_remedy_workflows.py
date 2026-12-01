@@ -252,31 +252,6 @@ def test_hung_docker_inventory_times_out_to_the_connectivity_remedy(
     )
 
 
-def test_vscode_spec_refusal_keeps_the_external_image_prefix(host: SimpleNamespace) -> None:
-    _write_image(host.root, "registry.example/own:1")
-    error = session_issuance.RuntimeSpecError("stale stamp")
-
-    remedy = session_runtime._spec_refusal_remedy(host.root, error, vscode=True)
-
-    assert remedy == EXTERNAL + VSCODE_SEED
-
-
-def test_vscode_spec_refusal_starts_with_removing_a_misnamed_stamp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path / "MixedCase"
-    root.mkdir()
-    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
-    old = session_issuance.stamp_store().paths(str(root.resolve()))[1]
-    old.parent.mkdir(parents=True, exist_ok=True)
-    old.write_bytes(b"{}")
-    error = session_issuance.RuntimeSpecError("misnamed stamp")
-
-    remedy = session_runtime._spec_refusal_remedy(root, error, vscode=True)
-
-    assert remedy == f"remove {old}, then {VSCODE_INIT}"
-
-
 def test_unpinned_booley_link_does_not_break_the_remedy(
     host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
