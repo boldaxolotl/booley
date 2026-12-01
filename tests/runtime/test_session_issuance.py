@@ -1145,6 +1145,11 @@ def _rewrite_validator(project: Path, _stamp: runtime_spec.Issuance, _docker: Fa
     Path(spec["initializeCommand"][0]).write_bytes(b"#!/bin/sh\nexit 1\n")
 
 
+def _remove_validator(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker) -> None:
+    spec = json.loads(dc.devcontainer_path(project).read_text(encoding="utf-8"))
+    Path(spec["initializeCommand"][0]).unlink()
+
+
 def _swap_source_for_link(
     project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker
 ) -> None:
@@ -1186,6 +1191,7 @@ def _external_alias(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeD
         ),
         pytest.param(_move_keeper, "keeper points at different bytes", id="keeper-bytes"),
         pytest.param(_rewrite_validator, "validator has changed", id="validator-bytes"),
+        pytest.param(_remove_validator, "not a trusted absolute path", id="validator-removed"),
         pytest.param(
             _swap_source_for_link,
             "symlink",
