@@ -76,6 +76,7 @@ from booley.flows.mutation.score import default_min_detected
 from booley.flows.mutation.snippet import detection_snippet, tail, tail_snippet
 from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
 from booley.flows.prepared_invocation import PreparedInvocation
+from booley.flows.run_log import persist_run_log
 from booley.flows.sim.adapter_contract import AdapterKind, PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterTransportError,
@@ -1589,7 +1590,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         cpp, version = self._baseline_verilator_build(plan.work_dir, build_path)
         runs = self._run_target_test_suite(plan.target, plan.work_dir, build_path, plan.tb_top)
         output = self._suite_output(runs)
-        self._persist_baseline_log(output)
+        persist_run_log(
+            workspace.baseline_log_path(),
+            output,
+            root=self.args.work_dir,
+            max_bytes=_MUTANT_LOG_MAX_BYTES,
+        )
         paths = self._baseline_project_paths()
         output = paths.project_text(output)
         inconclusive = self._suite_inconclusive_reason(runs)
@@ -1774,8 +1780,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         The tail names each source by Project path; the raw output is kept in a log.
         """
         output = (elab.stdout or "") + (elab.stderr or "")
-        log = self._persist_capped_log(
-            workspace.baseline_build_log_path(), output, "baseline build"
+        log = persist_run_log(
+            workspace.baseline_build_log_path(),
+            output,
+            root=self.args.work_dir,
+            max_bytes=_MUTANT_LOG_MAX_BYTES,
         )
         log_tail = tail(self._baseline_project_paths().project_text(output), 50)
         if oom_kill:
@@ -2463,27 +2472,12 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
     def _persist_mutant_log(self, index: int, output: str) -> str:
         """Write one isolated variant's simulator output."""
-        return self._persist_capped_log(
-            workspace.mutant_logs_dir() / f"mutant_{index}.log", output, f"mutation {index}"
+        return persist_run_log(
+            workspace.mutant_logs_dir() / f"mutant_{index}.log",
+            output,
+            root=self.args.work_dir,
+            max_bytes=_MUTANT_LOG_MAX_BYTES,
         )
-
-    def _persist_baseline_log(self, output: str) -> str:
-        """Persist this invocation's pristine-baseline output."""
-        return self._persist_capped_log(workspace.baseline_log_path(), output, "baseline")
-
-    def _persist_capped_log(self, path: Path, output: str, label: str) -> str:
-        """Best-effort capped transcript persistence shared by all variants."""
-        from booley.flows.run_log import cap_log_bytes
-
-        try:
-            make_directories(path.parent)
-            path.write_bytes(
-                cap_log_bytes(output.encode("utf-8", errors="replace"), _MUTANT_LOG_MAX_BYTES)
-            )
-        except OSError:
-            logger.debug("could not persist %s log", label, exc_info=True)
-            return ""
-        return _artifacts.relative(path, self.args.work_dir) or ""
 
     def _reset_mutant_logs(self) -> None:
         """Drop the previous sweep's mutant logs before this one writes any.

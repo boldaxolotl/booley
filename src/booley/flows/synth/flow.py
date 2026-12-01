@@ -82,6 +82,7 @@ from booley.flows.plan import (
 )
 from booley.flows.reservation_phases import report_phase_end
 from booley.flows.result_table import MISSING, TARGET_WIDTH, note_line, status_cell
+from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth import openroad_reuse
 from booley.flows.synth.backends.pipeline import (
@@ -114,7 +115,6 @@ from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import fusesoc_registry
 from booley.presentation.terminal_table import render_table
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.platform_paths import posix_relpath
 from booley.runtime.timefmt import (
     format_clock,
@@ -1660,7 +1660,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         make_cmd = self._synth_boundary_cmd(plan)
         logger.info("Synth %s: running %s (timeout=%.0fs)", target, " ".join(make_cmd), timeout_s)
 
-        # F-26: _persist_synth_log only lands at the END of a multi-minute
+        # F-26: the full log only lands at the END of a multi-minute
         # synth, so claim the log now — a tail during the wait must not see
         # the previous run's area/timing tail as this run's progress.
         self._open_run_log(target, self._synth_work_root(target))
@@ -1979,7 +1979,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         project_paths: ProjectSourcePaths,
     ) -> None:
         """Persist output and surface terminal diagnostics without duplicating it."""
-        self._persist_synth_log(target, output)
+        log_path = self._synth_work_root(target) / RUN_LOG_NAME
+        persist_run_log(log_path, output, root=self.args.work_dir)
         metrics.log_path = ""
         if getattr(self, "_execution_role", "candidate") == "candidate":
             invocation_dir = self.reserve_invocation_dir()
@@ -2102,60 +2103,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if synth_mode is not None and synth_mode.runs_openroad:
             dirs["timing"] = build_dir / "reports" / "timing"
         return artifacts.artifacts_block(self.args.work_dir, dirs=dirs).get("dirs", {})  # type: ignore[return-value]
-
-    def _persist_synth_log(self, target: str, output: str) -> str:
-        """Write *target*'s full synth output to its Edalize work dir.
-
-        Lands as ``run.log`` in ``.booley/.runtime/edalize/
-        asic_synthesize/<target>/`` — the per-target dir the FuseSoC resolution
-        already uses. Reuses the Flow-neutral :func:`write_run_log` for its
-        tail-cap + atomic-write semantics (flows/ already depends on sim/ — see
-        simulate.py).
-
-        Returns the project-relative path, or ``""`` when the write failed —
-        a log-write problem must never fail an otherwise-finished synth run.
-        """
-        from booley.flows.run_log import write_run_log
-
-        log_dir = self._synth_work_root(target)
-        try:
-            make_directories(log_dir)
-            log_path = write_run_log(log_dir, output)
-        except OSError:
-            logger.debug(
-                "Synth %s: failed to persist run.log in %s", target, log_dir, exc_info=True
-            )
-            return ""
-        return posix_relpath(log_path, self.args.work_dir)
-
-    def _persist_baseline_log(self, target: str, output: str, project_root: Path) -> str:
-        """Persist a baseline run's output to the *real* project runtime.
-
-        The baseline run executes inside a throwaway worktree that is destroyed
-        on context exit, so its ``run.log`` (written under that worktree by
-        :meth:`_persist_synth_log`) would vanish. Re-write the captured output to
-        the real project's runtime under a ``-baseline`` variant dir — distinct
-        from the current run's ``run.log`` — and return that durable, project-
-        relative path. Best-effort: a write failure yields ``""``.
-        """
-        from booley.flows.run_log import write_run_log
-
-        log_dir = work_root_for(project_root, self.name, target, variant="baseline")
-        try:
-            make_directories(log_dir)
-            log_path = write_run_log(log_dir, output)
-        except OSError:
-            logger.debug(
-                "Synth %s: failed to persist baseline run.log in %s",
-                target,
-                log_dir,
-                exc_info=True,
-            )
-            return ""
-        # posix_relpath, not os.path.relpath: every other pointer Booley emits
-        # is POSIX-separated because it is read inside the Linux Session
-        # Runtime, where a Windows host's backslashes are meaningless.
-        return posix_relpath(log_path, project_root)
 
     # -- Formatting helpers ---------------------------------------------------
 
@@ -2330,7 +2277,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             # Whatever ran, a phase the Target never reached must not hold its estimate.
             self._end_phases(target, "sv2v", "yosys", "openroad", "synth")
         if baseline:
-            metrics.log_path = self._persist_baseline_log(target, output, self._project_root)
+            # The baseline worktree is deleted afterwards: keep its log in the real Project.
+            root = self._project_root
+            log_dir = work_root_for(root, self.name, target, variant="baseline")
+            metrics.log_path = persist_run_log(log_dir / RUN_LOG_NAME, output, root=root)
         return metrics
 
     def _result_text(
