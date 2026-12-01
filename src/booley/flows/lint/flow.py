@@ -56,7 +56,7 @@ from booley.flows.plan import (
     normalize_plan_path,
     stable_unit_id,
 )
-from booley.flows.run_log import write_run_log
+from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import ProgressText
 from booley.flows.tool_runs import setup_runner
@@ -731,14 +731,6 @@ class LintFlow(BuiltinFlow[LintRequest]):
         """A lint Job runs the linter in the Sandbox, so memory admission covers it (ADR 0087)."""
         return True
 
-    def _build_command(self) -> list[str]:
-        """Not used вЂ” LintFlow overrides _run() for multi-config logic."""
-        return []
-
-    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:  # noqa: ARG002 — overrides Flow._interpret_result
-        """Not used вЂ” LintFlow overrides _run()."""
-        return EndpointOutcome()
-
     def _no_target_text(self) -> str:
         """An empty ``--target`` selects nothing rather than linting every core (ADR 0030)."""
         return (
@@ -911,14 +903,9 @@ class LintFlow(BuiltinFlow[LintRequest]):
             raise ValueError(command[0])
         return command
 
-    def _persist_lint_output(self, selector: str, combined: str) -> str:
+    def _persist_lint_output(self, selector: str, combined: str, log_dir: Path) -> str:
         """Refresh the live tail and publish captured numbered evidence."""
-        try:
-            build_root = work_root_for(self.args.work_dir, "lint", selector)
-            make_directories(build_root)
-            write_run_log(build_root, combined)
-        except OSError:
-            logger.debug("could not persist lint run.log for %s", selector, exc_info=True)
+        persist_run_log(log_dir / RUN_LOG_NAME, combined, root=self.args.work_dir)
         invocation_dir = self._lint_invocation_dir
         try:
             return artifacts.publish_bytes(
@@ -947,7 +934,8 @@ class LintFlow(BuiltinFlow[LintRequest]):
         selector = target.selector
         # Claim this Target's run.log before preparation, so a concurrent tail
         # can never mistake a previous invocation's findings for current work.
-        self._open_run_log(selector, work_root_for(self.args.work_dir, "lint", selector))
+        log_dir = work_root_for(self.args.work_dir, "lint", selector)
+        self._open_run_log(selector, log_dir)
         result = prepared.result
         self.record_eda_tool(selector, prepared.resolved.configured_eda_tool)
         cmd = prepared.command
@@ -967,7 +955,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         # carries counts, but the actionable ``%Warning-...: file:line`` text
         # otherwise exists only on the transient stdout — an agent chasing a
         # lint regression had nothing on disk to act on.
-        result.log_path = self._persist_lint_output(selector, combined)
+        result.log_path = self._persist_lint_output(selector, combined, log_dir)
         evidence_log = self.args.work_dir / result.log_path if result.log_path else None
         if stopped := self._linter_stop_reason(proc):
             result.error, result.error_is_eda_tool_failure = stopped, True
