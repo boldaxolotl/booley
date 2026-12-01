@@ -317,13 +317,12 @@ def test_acquire_passes_capacity_plan_to_preflight(
 
 
 def test_bootstrap_and_maintenance_paths_build_the_same_base(fake, tmp_path, monkeypatch) -> None:
-    from booley.harness.setup import docker_image
-    from booley.harness.setup.common import InitContext
+    from booley.harness import image_lifecycle as harness_lifecycle
 
     docker = fake()
     # Public Project Initialization reaches this step only after its whole sandbox build
     # pipeline, which no test of the host base can run.
-    docker_image._acquire_runtime_base(InitContext(project_root=tmp_path), ROOT, rebuild=True)
+    harness_lifecycle._acquire_runtime_base(ROOT, rebuild=True, verbose=False)
     monkeypatch.setattr(sys, "argv", ["owner", "--repo", str(ROOT), "--refresh"])
     assert owner.main() == 0
 

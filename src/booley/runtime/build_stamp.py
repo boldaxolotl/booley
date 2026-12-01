@@ -8,7 +8,7 @@ transient) just before ``python -m build`` runs, which
 
 Both wheel builders go through this module — ``src/booley/data/docker/build.sh``
 and ``booley init``'s in-process build
-(``init_docker_image._docker_build_wheel``). init used to build unstamped, so
+(``booley.harness.image_lifecycle._docker_build_wheel``). init used to build unstamped, so
 every init-driven image reported a bare ``booley <version>`` and the prescribed
 "does the wheel match the commit?" freshness check was unanswerable exactly
 where it matters (F-3).
