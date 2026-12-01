@@ -29,15 +29,27 @@ def _module_name(relative_path: str) -> str:
     return relative_path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
 
 
+def _body(scope: ast.AST) -> list[ast.AST]:
+    if isinstance(scope, ast.Lambda):
+        return [scope.body]
+    assert isinstance(scope, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    return list(scope.body)
+
+
 def _scope_nodes(scope: ast.AST) -> tuple[list[ast.AST], list[ast.AST]]:
-    """One scope's own nodes, and the scopes it directly nests."""
+    """One scope's own nodes, and the scopes it directly nests.
+
+    A nested scope's header (decorators, defaults, annotations, bases) runs in this scope.
+    """
     own: list[ast.AST] = []
     nested: list[ast.AST] = []
-    pending = list(ast.iter_child_nodes(scope))
+    pending = _body(scope)
     while pending:
         node = pending.pop()
         if isinstance(node, _SCOPES):
             nested.append(node)
+            body = _body(node)
+            pending.extend(child for child in ast.iter_child_nodes(node) if child not in body)
         else:
             own.append(node)
             pending.extend(ast.iter_child_nodes(node))
@@ -165,7 +177,7 @@ _USER = "booley/pkg/user.py"
         ("import booley.pkg._helpers\nbooley.pkg._helpers._y()\n", _USER, [(2, "_y")]),
         (
             "def f():\n    import booley.pkg.owner as o\n    return o._x\n"
-            "def g():\n    import os as o\n",
+            "def g():\n    import os as o\n    return o._x\n",
             _USER,
             [(3, "_x")],
         ),
@@ -179,6 +191,12 @@ _USER = "booley/pkg/user.py"
             "class C:\n    import booley.pkg.owner as o\n    def f(self):\n        o._x\n",
             _USER,
             [],
+        ),
+        (
+            "class C:\n    import booley.pkg.owner as o\n"
+            "    @o._d\n    def f(self, x=o._x):\n        pass\n",
+            _USER,
+            [(3, "_d"), (4, "_x")],
         ),
     ],
     ids=[
@@ -195,6 +213,7 @@ _USER = "booley/pkg/user.py"
         "outside-source",
         "fallback-import",
         "class-body-import",
+        "class-body-header",
     ],
 )
 def test_detector_counts_private_name_uses(
