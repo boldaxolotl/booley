@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.architecture import contract as contract_module
+from tests.architecture import import_graph
 from tests.architecture.contract import (
     ArchitectureContract,
     CompositionPermission,
@@ -201,6 +203,101 @@ def test_scc_subset_gate_allows_splits_and_rejects_joining_or_merging() -> None:
     assert "booley.alpha, booley.beta, booley.delta, booley.epsilon" in format_problems(
         merged_problems
     )
+
+
+def test_interface_widths_count_imports_from_outside_each_unit(tmp_path: Path) -> None:
+    analysis = import_graph.analyze_source_tree(_write_unit_tree(tmp_path))
+
+    assert import_graph.interface_widths(analysis) == (
+        import_graph.InterfaceWidth("booley.alpha", 4, 1),
+        import_graph.InterfaceWidth("booley.alpha.inner", 1, 1),
+        import_graph.InterfaceWidth("booley.beta", 0, 0),
+    )
+
+
+def test_seeded_import_of_a_new_name_fails_its_unit_ceiling(tmp_path: Path) -> None:
+    root = _write_unit_tree(tmp_path)
+    ceilings = {
+        "booley.alpha": contract_module.InterfaceCeiling(4, 1),
+        "booley.alpha.inner": contract_module.InterfaceCeiling(1, 1),
+        "booley.beta": contract_module.InterfaceCeiling(0, 0),
+    }
+
+    def problems() -> str:
+        widths = import_graph.interface_widths(import_graph.analyze_source_tree(root))
+        return format_problems(contract_module.evaluate_interface_widths(widths, ceilings))
+
+    assert problems() == ""
+    with (root / "beta" / "use.py").open("a", encoding="utf-8", newline="\n") as seeded:
+        seeded.write("from booley.alpha.api import W\n")
+
+    assert problems() == (
+        "[interface-width] booley.alpha names width 5 exceeds its ceiling 4: reuse a name "
+        "booley.alpha already exposes, or put the need behind one, before raising the ceiling"
+    )
+
+
+@pytest.mark.parametrize(
+    ("ceilings", "expected"),
+    [
+        ({"booley.alpha": (24, 6)}, ""),
+        (
+            {"booley.alpha": (25, 5)},
+            "[interface-width] booley.alpha names ceiling 25 is more than 3 above its width 21: "
+            "record 21",
+        ),
+        (
+            {"booley.alpha": (21, 7)},
+            "[interface-width] booley.alpha modules ceiling 7 is more than 1 above its width 5: "
+            "record 5",
+        ),
+        (
+            {},
+            "[interface-width] booley.alpha has no interface ceiling: record names=21, modules=5",
+        ),
+        (
+            {"booley.alpha": (21, 5), "booley.gone": (0, 0)},
+            "[interface-width] interface ceiling for booley.gone names no unit of the source "
+            "tree: remove it",
+        ),
+    ],
+    ids=["within-slack", "loose-names", "loose-modules", "missing-ceiling", "stale-ceiling"],
+)
+def test_interface_ceiling_gate(ceilings: dict[str, tuple[int, int]], expected: str) -> None:
+    widths = (import_graph.InterfaceWidth("booley.alpha", 21, 5),)
+    recorded = {
+        unit: contract_module.InterfaceCeiling(*values) for unit, values in ceilings.items()
+    }
+
+    problems = contract_module.evaluate_interface_widths(widths, recorded)
+
+    assert format_problems(problems) == expected
+
+
+def _write_unit_tree(tmp_path: Path) -> Path:
+    sources = {
+        "__init__.py": "",
+        "alpha/__init__.py": "",
+        "alpha/api.py": "from booley.alpha.inner.peer import P\n",
+        "alpha/inner/__init__.py": "",
+        "alpha/inner/peer.py": (
+            "from booley.alpha.api import Z\nfrom booley.alpha.inner.deep import core\n"
+        ),
+        "alpha/inner/deep/__init__.py": "",
+        "alpha/inner/deep/core.py": "",
+        "beta/__init__.py": "",
+        "beta/use.py": (
+            "from booley.alpha.api import X, Y\n"
+            "from booley.alpha.api import X\n"
+            "import booley.alpha.api\n"
+        ),
+    }
+    root = tmp_path / "booley"
+    for relative, text in sources.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+    return root
 
 
 def _rule(identifier: str, source: str, target: str) -> DirectionRule:
