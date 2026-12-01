@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
@@ -29,7 +30,7 @@ from booley.flows.cli_help import SurfaceHelp
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.endpoint_context import EndpointContext
 from booley.flows.endpoint_state import EndpointState
-from booley.flows.invocation import resolve_timeout_ms
+from booley.flows.invocation import requested_timeout_ms, resolve_timeout_ms
 from booley.flows.job_estimates import JobRequest
 from booley.flows.job_resources import JobResourceMonitor
 from booley.flows.prepared_invocation import (
@@ -669,6 +670,33 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
     # True when the timeout budget is the whole run's, not each work unit's.
     timeout_covers_whole_run: ClassVar[bool] = False
     non_persisting_dry_run = True
+
+    @classmethod
+    def job_time_budget_s(
+        cls,
+        arguments: Mapping[str, Any],  # noqa: ARG003 — overridden by the shipped Flows
+        work_dir: Path | None,  # noqa: ARG003 — overridden by the shipped Flows
+    ) -> int:
+        """One call's Job time budget in seconds, before the ``default_timeout`` floor.
+
+        The outer watchdog never waits less than ``default_timeout``.
+
+        *arguments* are the call's tool arguments; *work_dir* is its explicit
+        ``work_dir`` (``None`` means the current directory). A Flow whose budget
+        does not depend on the call needs only its default timeout.
+        """
+        return cls.default_timeout
+
+    @classmethod
+    def _call_timeout_ms(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:
+        """The call's work-unit budget: ``timeout_ms`` > configured > default."""
+        return resolve_timeout_ms(cls.name, work_dir, requested_timeout_ms(arguments))
+
+    @staticmethod
+    def _requested_target_count(arguments: Mapping[str, Any]) -> int:
+        """Count comma-separated Target selectors without resolving Project state."""
+        raw_target = str(arguments.get("target") or "").strip()
+        return max(1, len([token for token in raw_target.split(",") if token.strip()]))
 
     def _dry_run_result(self, plan: object) -> EndpointOutcome:
         """Render and persist one normalized built-in Flow plan."""
