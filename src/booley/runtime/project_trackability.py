@@ -29,7 +29,7 @@ _INPUT_TREES = (
 )
 
 
-def fix() -> str:
+def fix(checkout: Path | None = None) -> str:
     """Return the repair hint, naming where `booley init` runs at the time of the call.
 
     Sandbox ``booley init`` never inspects trackability, so a hand-written Sandbox
@@ -38,7 +38,7 @@ def fix() -> str:
     if runtime_context.runtime_location() is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
         rerun = "booley doctor"
     else:
-        rerun = f"{runtime_context.booley_init_hint()} or booley doctor"
+        rerun = f"{runtime_context.booley_init_hint(checkout=checkout)} or booley doctor"
     return (
         "edit the reported exclusion (including excluded ancestors) to allow the named paths, "
         f"then rerun {rerun}"
@@ -49,10 +49,15 @@ STEALTH_UNSET = (
     "git info/exclude hides /{name}, but booley.toml leaves [stealth] enabled unset, "
     "so Stealth Mode is off (commit messages are not checked)"
 )
-STEALTH_UNSET_FIX = (
-    "keep Stealth Mode: add `[stealth] enabled = true` to booley.toml and rerun booley init; "
-    "or record it off with `enabled = false`"
-)
+
+
+def stealth_unset_fix(checkout: Path | None = None) -> str:
+    """Return how to record the Stealth Mode choice, naming where to rerun `booley init`."""
+    return (
+        "keep Stealth Mode: add `[stealth] enabled = true` to booley.toml and rerun "
+        f"{runtime_context.booley_init_command(checkout)}; "
+        "or record it off with `enabled = false`"
+    )
 
 
 @dataclass(frozen=True)

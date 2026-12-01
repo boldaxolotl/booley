@@ -20,6 +20,7 @@ from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
 from booley.runtime.booley_dir import contains
+from booley.runtime.runtime_context import located_worktree_owner
 
 
 class ProjectRootDiscoveryError(RuntimeError):
@@ -204,26 +205,6 @@ class SessionContext:
 
 def _session_error() -> ProjectRootDiscoveryError:
     return ProjectRootDiscoveryError("Cannot determine owning Project; run from the Project Root.")
-
-
-def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path | None:
-    """Return the Project whose Booley Directory holds *checkout* in one of *directories*.
-
-    Location alone proves it, so unreadable ``/work/...`` Git pointers do not matter.
-    """
-    for candidate in checkout.parents:
-        # Worktrees made before ``[project].dir`` was honored live under ``.booley``.
-        try:
-            configured = own_booley_dir(candidate)
-        except BooleyLayoutError:
-            configured = candidate / BOOLEY_DIR_NAME  # Unusable configuration: legacy name only.
-        data_dirs = (configured, candidate / BOOLEY_DIR_NAME)
-        if (
-            any(checkout.parent == (d / name).resolve() for d in data_dirs for name in directories)
-            and resolve_authoritative_booley_dir(candidate).is_dir()
-        ):
-            return candidate
-    return None
 
 
 def _session_owner(checkout: Path) -> Path:

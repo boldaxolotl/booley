@@ -18,12 +18,14 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
+from booley.core.host_shell import quote_arg
 from booley.flows.base import SubprocessResult
 from booley.flows.fpga.vivado_startup import inspect_vivado_startup
 from booley.flows.runtime_reality import FlowRuntimeInspectionRequest
 from booley.runtime import session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import Attachment
+from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.canned_process_support import canned_command
 from tests.runtime.test_sandbox_remedy_workflows import VSCODE_INIT
 from tests.sandbox_venue_fake import place
@@ -170,6 +172,32 @@ def test_sandbox_failure_is_a_finding(
     assert _summary(_inspect(tmp_path, command=failing_builder)) == [
         (severity, _LABEL + message, fix)
     ]
+
+
+def test_entry_remedy_names_the_main_checkout_from_a_linked_worktree(
+    tmp_path, monkeypatch, fake_sandbox_attachment
+):
+    isolate_git(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    main = main_project(tmp_path)
+    fake_sandbox_attachment(Attachment.VSCODE, main)
+
+    def refuse(_argv):
+        raise session_runtime.SessionError("sandbox did not start")
+
+    request = FlowRuntimeInspectionRequest(
+        flow_name="fpga",
+        targets=("fpga_board",),
+        project_root=snapshot(main),
+        sandbox_root=main,
+        runtime_available=True,
+        inside_sandbox=False,
+        sandbox_command=refuse,
+    )
+
+    (finding,) = inspect_vivado_startup(request).findings
+
+    assert f"`booley init --project {quote_arg(str(main.resolve()))}`" in finding.fix
 
 
 def test_sandbox_command_that_cannot_start_is_a_probe_error(tmp_path, monkeypatch):
