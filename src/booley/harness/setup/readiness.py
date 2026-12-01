@@ -152,7 +152,7 @@ def inspect_line_endings(request: LineEndingInspectionRequest) -> DiagnosticRepo
         report.skip("line endings: Project Root is not a git repo")
         return report.report()
     for repository in line_endings.repositories:
-        _report_repository_line_endings(repository, report)
+        _report_repository_line_endings(repository, report, request.project_root)
     for failure in line_endings.discovery_failures:
         display = line_ending_repository_display(failure.role, failure.candidate)
         report.warn(
@@ -198,7 +198,7 @@ def _report_unreadable_line_endings(
 
 
 def _report_autocrlf_risk(
-    repository: RepositoryLineEndingReport, identity: str, report: Findings
+    repository: RepositoryLineEndingReport, identity: str, report: Findings, project_root: Path
 ) -> bool:
     risk = _line_ending_observation(
         repository,
@@ -213,7 +213,7 @@ def _report_autocrlf_risk(
         message = "core.autocrlf is not set locally — the effective value is false today, but a global config change can re-create CRLF checkouts"
     report.warn(
         f"{identity}: {message}",
-        f"git -C {quote_arg(str(repository.repository.root))} config --local core.autocrlf false   (or re-run {runtime_context.booley_init_hint(code=True)})",
+        f"git -C {quote_arg(str(repository.repository.root))} config --local core.autocrlf false   (or re-run {runtime_context.booley_init_hint(code=True, checkout=project_root)})",
         check_id="git.autocrlf-risk",
         subject=repository.repository.role,
     )
@@ -221,21 +221,25 @@ def _report_autocrlf_risk(
 
 
 def _report_repository_line_endings(
-    repository: RepositoryLineEndingReport, report: Findings
+    repository: RepositoryLineEndingReport, report: Findings, project_root: Path
 ) -> None:
     identity = line_ending_repository_display(
         repository.repository.role, repository.repository.root
     )
+    init_checkout = runtime_context.booley_dir_init_checkout(
+        repository.repository.root, project_root
+    )
+    init = runtime_context.booley_init_hint(checkout=init_checkout)
     crlf = _line_ending_observation(repository, LineEndingObservationCode.CRLF_MISMATCH)
     if crlf is not None:
         report.fail(
             f"{identity}: {crlf.count} tracked file(s) are checked out with CRLF — the "
             "Sandbox sees every one as modified, which breaks the dirty-tree check, "
             "protected inputs, and worktrees",
-            f"{runtime_context.booley_init_hint()}   (automatically repairs a clean tree; commit or stash first)",
+            f"{init}   (automatically repairs a clean tree; commit or stash first)",
         )
         return
-    if _report_autocrlf_risk(repository, identity, report):
+    if _report_autocrlf_risk(repository, identity, report, project_root):
         return
     if _report_unreadable_line_endings(repository, identity, report):
         return
@@ -243,7 +247,7 @@ def _report_repository_line_endings(
     if stale is not None:
         report.fail(
             f"{identity}: tracked files have stale Git index metadata after line-ending repair — status reports modifications although staged and unstaged diffs are empty",
-            f"{runtime_context.booley_init_hint()}   (refreshes the affected tracked index entries)",
+            f"{init}   (refreshes the affected tracked index entries)",
         )
         return
     report.pass_(f"{identity}: working tree is container-safe (no CRLF checkouts, autocrlf off)")
@@ -261,7 +265,9 @@ def inspect_worktree_portability(request: WorktreePortabilityRequest) -> Diagnos
     }
     inferred_host = request.inside_runtime and policies[request.project.project_root] == "true"
     host_version, sandbox_version = _inspect_git_versions(request, report, inferred_host)
-    extensions = _inspect_repository_policies(repositories, report, policies, inferred_host)
+    extensions = _inspect_repository_policies(
+        repositories, report, policies, inferred_host, request.project.project_root
+    )
     minimum = RELATIVE_WORKTREE_MIN_GIT_VERSION
     known_old = any(
         version is not None and version < minimum for version in (host_version, sandbox_version)
@@ -357,6 +363,7 @@ def _inspect_repository_policies(
     report: Findings,
     policies: Mapping[Path, str | None],
     inferred_host: bool,
+    project_root: Path,
 ) -> tuple[bool, ...]:
     extensions: list[bool] = []
     for repository in repositories:
@@ -375,7 +382,7 @@ def _inspect_repository_policies(
                     if inferred_host
                     else ""
                 ),
-                f"run {runtime_context.booley_init_hint(code=True)}",
+                f"run {runtime_context.booley_init_hint(code=True, checkout=project_root)}",
                 check_id="git.worktree-portability",
                 subject=str(repository),
             )
@@ -511,11 +518,12 @@ def _check_project_setup(
             subject="configs.toml",
         )
 
-    booley_toml = _load_toml(booley_dir / "booley.toml", report)
+    init_checkout = runtime_context.booley_dir_init_checkout(booley_dir, project_root)
+    booley_toml = _load_toml(booley_dir / "booley.toml", report, init_checkout)
     if booley_toml is None:
         return None
 
-    valid = _validate_booley_toml(booley_toml, booley_dir, report)
+    valid = _validate_booley_toml(booley_toml, booley_dir, report, init_checkout)
     # Nothing reads the retired keys any more, so they fail without invalidating
     # the rest of the Project (Doctor keeps checking). Audit the Main Booley
     # Directory's file: the one every command's refusal reads, so a linked worktree's
@@ -551,9 +559,10 @@ def _first_target(project_root: Path) -> str:
     return targets[0].selector if targets else ""
 
 
-def _load_toml(path: Path, report: Findings) -> dict[str, Any] | None:
+def _load_toml(path: Path, report: Findings, init_checkout: Path | None) -> dict[str, Any] | None:
     if not path.is_file():
-        report.fail(f"{path.name} missing", runtime_context.booley_init_hint())
+        hint = runtime_context.booley_init_hint(checkout=init_checkout)
+        report.fail(f"{path.name} missing", hint)
         return None
     try:
         with path.open("rb") as handle:
@@ -568,12 +577,15 @@ def _load_toml(path: Path, report: Findings) -> dict[str, Any] | None:
     return data
 
 
-def _validate_booley_toml(data: dict[str, Any], booley_dir: Path, report: Findings) -> bool:
+def _validate_booley_toml(
+    data: dict[str, Any], booley_dir: Path, report: Findings, init_checkout: Path | None = None
+) -> bool:
     """Validate the project-level booley.toml schema used by doctor."""
     if not _add_config_audit(project_schema.audit_eda_config(data), report):
         return False
     valid = _add_config_audit(project_schema.audit_project_table(data), report)
-    valid &= _add_config_audit(agent_schema.audit_agent_table(data), report)
+    init = runtime_context.booley_init_command(init_checkout)
+    valid &= _add_config_audit(agent_schema.audit_agent_table(data, init=init), report)
     valid &= _add_config_audit(agent_schema.audit_models_table(data), report)
     valid &= _add_config_audit(project_schema.audit_feedback_table(data), report)
     valid &= _add_config_audit(project_schema.audit_stealth_table(data), report)
@@ -843,7 +855,7 @@ def _check_projection_exclude(project_root: Path, report: Findings) -> None:
     if pattern not in lines:
         report.fail(
             "stealth core projections are not excluded from host git status",
-            f"run {runtime_context.booley_init_hint()} to add the generated projection pattern to .git/info/exclude",
+            f"run {runtime_context.booley_init_hint(checkout=project_root)} to add the generated projection pattern to .git/info/exclude",
         )
     else:
         report.pass_("stealth core projections are excluded through .git/info/exclude")

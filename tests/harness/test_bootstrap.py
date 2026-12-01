@@ -58,8 +58,6 @@ def _prepare_empty_invalidation_store(config_root: Path, project: Path) -> Path:
 
 def _wire_current(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Fake each collaborator as current so the real steps run; return the consulted ones."""
-    from booley.config import editor
-
     calls: list[str] = []
     set_importable(monkeypatch, ensurepip=True)
     route_bounded_capture_through_subprocess_run(monkeypatch, bootstrap)
@@ -70,7 +68,6 @@ def _wire_current(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(bootstrap, "load_host_policy", lambda **_kwargs: SandboxHostPolicy())
     monkeypatch.setattr(bootstrap, "host_install_error", lambda _source: None)
     monkeypatch.setattr(bootstrap.shutil, "which", lambda name: "/fake/" + name)
-    monkeypatch.setattr(editor, "resolve_editor_management_command", lambda: "/fake/code")
 
     real_run = subprocess.run
 
@@ -81,9 +78,6 @@ def _wire_current(monkeypatch: pytest.MonkeyPatch) -> list[str]:
             output = "git version 2.48.0" if argv[0].endswith("git") else f"{argv[0]} 1.0"
         elif argv[-1] == "info":
             output = ""
-        elif argv == ["/fake/code", "--list-extensions"]:
-            calls.append("vscode-dev-containers")
-            output = bootstrap.DEV_CONTAINERS_EXTENSION_ID
         else:
             raise AssertionError(f"unexpected process: {argv}")
         return subprocess.CompletedProcess(argv, 0, output, "")
@@ -138,17 +132,22 @@ def _skill_event(outcome: Outcome, detail: str = "") -> SkillLinkEvent:
     return SkillLinkEvent("x", outcome, None, Path("x"), detail=detail)
 
 
-def test_bootstrap_reconciles_resources_in_fixed_order(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("vscode_on_path", [True, False])
+def test_bootstrap_reconciles_resources_in_fixed_order(
+    monkeypatch: pytest.MonkeyPatch, vscode_on_path: bool
+) -> None:
     calls = _wire_current(monkeypatch)
+    if not vscode_on_path:
+        monkeypatch.setattr(
+            bootstrap.shutil, "which", lambda name: None if name == "code" else "/fake/" + name
+        )
     result = bootstrap.reconcile_bootstrap(Intent.CHECK)
-    assert calls == ["vscode-dev-containers", "skills", "nangate45", "base-image", "sidecars"]
+    assert calls == ["skills", "nangate45", "base-image", "sidecars"]
     assert [finding.resource for finding in result.findings] == [
         "host-config",
         "git",
         "docker",
-        "vscode",
         "host-agent-cli",
-        "vscode-dev-containers",
         "skills",
         "nangate45",
         "base-image",
@@ -365,7 +364,6 @@ def test_opt_out_prunes_qa_before_failing_prerequisites(monkeypatch: pytest.Monk
         "qa-skills",
         "git",
         "docker",
-        "vscode",
         "host-agent-cli",
     ]
 
@@ -745,10 +743,9 @@ def test_skill_conflicts_name_each_entry_and_fix_in_bootstrap_and_doctor(
     ("failed_resource", "expected_calls"),
     [
         ("git", []),
-        ("vscode-dev-containers", ["vscode-dev-containers"]),
-        ("skills", ["vscode-dev-containers", "skills"]),
-        ("nangate45", ["vscode-dev-containers", "skills"]),
-        ("base-image", ["vscode-dev-containers", "skills", "nangate45", "base-image"]),
+        ("skills", ["skills"]),
+        ("nangate45", ["skills"]),
+        ("base-image", ["skills", "nangate45", "base-image"]),
     ],
 )
 def test_bootstrap_stops_after_each_failed_dependency(
@@ -756,10 +753,7 @@ def test_bootstrap_stops_after_each_failed_dependency(
 ) -> None:
     calls = _wire_current(monkeypatch)
     wired_run = subprocess.run
-    failing_probe = {
-        "git": ("git", "--version"),
-        "vscode-dev-containers": ("code", "--list-extensions"),
-    }
+    failing_probe = {"git": ("git", "--version")}
 
     def run(argv, **kwargs):
         completed = wired_run(argv, **kwargs)
@@ -777,7 +771,6 @@ def test_bootstrap_stops_after_each_failed_dependency(
 
     breakers = {
         "git": lambda: monkeypatch.setattr(bootstrap.subprocess, "run", run),
-        "vscode-dev-containers": lambda: monkeypatch.setattr(bootstrap.subprocess, "run", run),
         "skills": lambda: monkeypatch.setattr(
             bootstrap,
             "reconcile_host_skills",
@@ -877,23 +870,6 @@ _PROBE_ROWS = [
         "Docker daemon is not running or accessible",
         info=(1, "", ""),
     ),
-    _row("vscode-path-command", "vscode", _CURRENT, "codium available", command="/usr/bin/codium"),
-    _row(
-        "vscode-gui-app",
-        "vscode",
-        bootstrap.BootstrapState.WARNING,
-        ("Visual Studio Code.app", "shell command"),
-        command=None,
-        app=Path("Visual Studio Code.app"),
-    ),
-    _row(
-        "vscode-no-editor",
-        "vscode",
-        bootstrap.BootstrapState.WARNING,
-        ("optional",),
-        command=None,
-        app=None,
-    ),
     _row(
         "agent-cli-none",
         "host-agent-cli",
@@ -908,8 +884,6 @@ _PROBE_ROWS = [
 
 @pytest.mark.parametrize(("setup", "resource", "state", "expected"), _PROBE_ROWS)
 def test_prerequisite_probe_findings(monkeypatch, tmp_path, setup, resource, state, expected):
-    from booley.config import editor
-
     _inspection_environment(monkeypatch, tmp_path)
     missing = setup.get("missing", ())
     monkeypatch.setattr(
@@ -927,13 +901,6 @@ def test_prerequisite_probe_findings(monkeypatch, tmp_path, setup, resource, sta
         return subprocess.CompletedProcess(argv, *reply)
 
     monkeypatch.setattr(bootstrap.subprocess, "run", run)
-    for key, resolver in (
-        ("command", "resolve_editor_management_command"),
-        ("app", "resolve_editor_install"),
-    ):
-        if key in setup:
-            monkeypatch.setattr(editor, resolver, lambda value=setup[key]: value)
-
     result = bootstrap.inspect_bootstrap(include_images=False)
 
     finding = next(item for item in result.findings if item.resource == resource)
@@ -943,165 +910,6 @@ def test_prerequisite_probe_findings(monkeypatch, tmp_path, setup, resource, sta
     else:
         for fragment in expected:
             assert fragment in finding.detail
-
-
-def _editor_replies(monkeypatch: pytest.MonkeyPatch, *replies) -> list[list[str]]:
-    """Answer ``/fake/code`` calls in order with ``(rc, stdout, stderr)`` or an exception."""
-    seen: list[list[str]] = []
-    pending = iter(replies)
-    wired_run = subprocess.run
-
-    def run(argv, **kwargs):
-        if argv[0] != "/fake/code":
-            return wired_run(argv, **kwargs)
-        seen.append(argv[1:])
-        reply = next(pending)
-        if isinstance(reply, BaseException):
-            raise reply
-        return subprocess.CompletedProcess(argv, *reply)
-
-    monkeypatch.setattr(bootstrap.subprocess, "run", run)
-    return seen
-
-
-_EXTENSION = bootstrap.DEV_CONTAINERS_EXTENSION_ID
-_LISTING = ["--list-extensions"]
-_OTHER = (0, "ms-python.python\n", "")
-_INSTALLED = (0, "", "")
-_OFFLINE = (1, "", "marketplace offline\n")
-
-
-@pytest.mark.parametrize(
-    ("intent", "replies", "state", "expected", "argv"),
-    [
-        pytest.param(
-            Intent.CHECK,
-            [(0, "MS-VSCODE-REMOTE.REMOTE-CONTAINERS\n", "")],
-            bootstrap.BootstrapState.CURRENT,
-            (_EXTENSION,),
-            [_LISTING],
-            id="current-any-case",
-        ),
-        pytest.param(
-            Intent.CHECK,
-            [_OTHER],
-            bootstrap.BootstrapState.PENDING,
-            (_EXTENSION,),
-            [_LISTING],
-            id="check-pending-no-install",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, _INSTALLED, (0, f"{_EXTENSION}\n", "")],
-            bootstrap.BootstrapState.CHANGED,
-            (_EXTENSION,),
-            [_LISTING, ["--install-extension", _EXTENSION, "--force"], _LISTING],
-            id="install-and-verify",
-        ),
-        pytest.param(
-            Intent.ENSURE, [_OFFLINE], _ERROR, ("marketplace offline",), None, id="list-fails"
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, _OFFLINE],
-            _ERROR,
-            "Dev Containers extension installation failed: marketplace offline",
-            None,
-            id="install-fails",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [subprocess.TimeoutExpired("code", 30)],
-            _ERROR,
-            ("within 30 seconds",),
-            None,
-            id="list-timeout",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [OSError("denied")],
-            _ERROR,
-            ("cannot inspect",),
-            None,
-            id="list-oserror",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, subprocess.TimeoutExpired("code", 120)],
-            _ERROR,
-            ("within 120 seconds",),
-            None,
-            id="install-timeout",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, OSError("denied")],
-            _ERROR,
-            ("cannot install",),
-            None,
-            id="install-oserror",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, _INSTALLED, _OTHER],
-            _ERROR,
-            ("did not report the extension",),
-            None,
-            id="verify-missing",
-        ),
-        pytest.param(
-            Intent.ENSURE,
-            [_OTHER, _INSTALLED, OSError("verification denied")],
-            _ERROR,
-            ("verification denied",),
-            None,
-            id="verify-oserror",
-        ),
-    ],
-)
-def test_dev_containers_reconciliation(monkeypatch, intent, replies, state, expected, argv):
-    _wire_current(monkeypatch)
-    seen = _editor_replies(monkeypatch, *replies)
-
-    result = bootstrap.reconcile_bootstrap(intent, include_images=False)
-
-    finding = next(item for item in result.findings if item.resource == "vscode-dev-containers")
-    assert finding.state is state
-    if isinstance(expected, str):
-        assert finding.detail == expected
-    else:
-        assert all(fragment in finding.detail for fragment in expected)
-    if argv is not None:
-        assert seen == argv
-
-
-@pytest.mark.parametrize(
-    ("app", "fragment"),
-    [(None, "optional"), (Path("Visual Studio Code.app"), "shell command")],
-    ids=["no-editor", "app-without-cli"],
-)
-def test_bootstrap_without_editor_command_warns_and_continues(monkeypatch, app, fragment):
-    from booley.audit.diagnostic_results import Findings, Severity
-    from booley.config import editor
-    from booley.harness import host_diagnostics
-
-    calls = _wire_current(monkeypatch)
-    # Host boundary: these two are where Booley looks for an editor installed on this machine.
-    monkeypatch.setattr(editor, "resolve_editor_management_command", lambda: None)
-    monkeypatch.setattr(editor, "resolve_editor_install", lambda: app)
-
-    result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
-
-    assert result.exit_status == 0
-    assert calls == ["skills", "nangate45", "base-image", "sidecars"]
-    checked = bootstrap.inspect_bootstrap(include_images=False)  # the --check-only path
-    for findings in (result.findings, checked.findings):
-        assert [item.resource for item in findings if "vscode" in item.resource] == ["vscode"]
-    report = Findings()
-    # private: Doctor's public inspect_host also probes Python, the package and the install.
-    host_diagnostics._add_bootstrap(result, report)
-    (warning,) = (item for item in report.report().findings if item.severity is Severity.WARN)
-    assert warning.message.startswith("Host Bootstrap vscode:") and fragment in warning.message
 
 
 _CONFLICT = _skill_event("conflict", "`x` is not Booley's")
@@ -1549,8 +1357,6 @@ def test_cli_invalid_registration_never_prints_update_success(
 # These CLI regressions isolate external state while retaining real registration,
 # skill planning, cache validation, and sidecar orchestration.
 def _inspection_environment(monkeypatch, tmp_path, *, recorded=True, skills_current=False):
-    from booley.config import editor
-
     # Other modules' check-only tests call this helper: route the probes in any of them.
     set_importable(monkeypatch, ensurepip=True)
     route_bounded_capture_through_subprocess_run(monkeypatch, bootstrap)
@@ -1563,7 +1369,6 @@ def _inspection_environment(monkeypatch, tmp_path, *, recorded=True, skills_curr
     monkeypatch.setattr(
         issuance_invalidation, "shared_recovery_blocks_command", lambda **_kwargs: False
     )
-    monkeypatch.setattr(editor, "resolve_editor_management_command", lambda: "/fake/code")
     real_which = shutil.which  # the Windows fake's launcher shim looks docker up with path=
     monkeypatch.setattr(
         bootstrap.shutil,
@@ -1645,11 +1450,10 @@ def _inspection_cache(monkeypatch, tmp_path):
 def _inspection_subprocess(calls):
     def run(command, **kwargs):
         assert kwargs.get("timeout")
-        assert not any(arg in command for arg in ("--install-extension", "build", "pull", "run"))
+        forbidden = ("--list-extensions", "--install-extension", "build", "pull", "run")
+        assert not any(arg in command for arg in forbidden)
         calls.append(command)
         output = "git version 2.48.0" if command[0].endswith("git") else "available"
-        if "--list-extensions" in command:
-            output = ""
         return subprocess.CompletedProcess(command, 0, output, "")
 
     return run
@@ -1673,8 +1477,6 @@ def _assert_complete(output):
         "host-config",
         "git",
         "docker",
-        "vscode",
-        "vscode-dev-containers",
         "skills",
         "nangate45",
         "base-image",
@@ -1686,6 +1488,7 @@ def _assert_complete(output):
         "host-install",
     ):
         assert f" {resource}:" in output, f"missing resource {resource}"
+    assert " vscode" not in output
 
 
 def _tree_snapshot(root):
@@ -1733,20 +1536,15 @@ def _deny_cache_read(monkeypatch, environment):
     monkeypatch.setattr(Path, "open", denied)
 
 
-@pytest.mark.parametrize(
-    "resource",
-    ["host-install", "git", "vscode-dev-containers", "skills", "nangate45", "base-image"],
-)
+@pytest.mark.parametrize("resource", ["host-install", "git", "skills", "nangate45", "base-image"])
 def test_check_only_continues_after_resource_error(monkeypatch, tmp_path, capsys, resource):
     environment = _inspection_environment(monkeypatch, tmp_path)
     if resource == "host-install":
         environment.identity_path.write_text("{invalid", encoding="utf-8")
-    elif resource in {"git", "vscode-dev-containers"}:
+    elif resource == "git":
 
         def failed(command, **kwargs):
-            if (resource == "git" and command[0].endswith("git")) or (
-                resource == "vscode-dev-containers" and "--list-extensions" in command
-            ):
+            if command[0].endswith("git"):
                 return subprocess.CompletedProcess(command, 1, "", "probe denied")
             return environment.run(command, **kwargs)
 
@@ -1903,24 +1701,18 @@ def test_complete_inspection_all_current_and_warning_only(monkeypatch, tmp_path)
     (environment.cache / "member").write_bytes(b"ok")
     (environment.cache / nangate_pdk.LICENSE_FILENAME).write_bytes(b"license")
 
-    def current_extensions(command, **kwargs):
-        if "--list-extensions" in command:
-            return subprocess.CompletedProcess(
-                command, 0, bootstrap.DEV_CONTAINERS_EXTENSION_ID, ""
-            )
-        return environment.run(command, **kwargs)
-
-    monkeypatch.setattr(bootstrap.subprocess, "run", current_extensions)
     result = bootstrap.inspect_bootstrap(include_images=False)
     assert result.exit_status == 0
+    assert not [f.resource for f in result.findings if "vscode" in f.resource]
     assert not any("image" in finding.resource for finding in result.findings)
-    monkeypatch.setattr(
+    monkeypatch.setattr(  # no VS Code and no agent CLI on this host
         bootstrap.shutil,
         "which",
-        lambda name: None if name in {"claude", "codex"} else "/fake/" + name,
+        lambda name: "/fake/" + name if name in {"git", "docker"} else None,
     )
     result = bootstrap.inspect_bootstrap(include_images=False)
     assert result.exit_status == 0
+    assert not [f.resource for f in result.findings if "vscode" in f.resource]
     assert [f.state for f in result.findings if f.resource == "host-agent-cli"] == [
         bootstrap.BootstrapState.WARNING
     ]

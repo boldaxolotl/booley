@@ -289,8 +289,14 @@ class _MutatingExecution(NativeExecution):
             self._stray()
         return result
 
+    def command(self, request):
+        result = super().command(request)
+        if self.when == "after_exit":
+            self._stray()
+        return result
 
-@pytest.mark.parametrize("when", ["before_launch", "during_run"])
+
+@pytest.mark.parametrize("when", ["before_launch", "during_run", "after_exit"])
 def test_coverage_bundle_mutation_fails_closed(tmp_path: Path, when: str) -> None:
     native = _MutatingExecution(when)
 
@@ -300,6 +306,18 @@ def test_coverage_bundle_mutation_fails_closed(tmp_path: Path, when: str) -> Non
     # The integrity failure is the bundle's, not a coverage collection error, and no
     # Result is published for the attempt.
     assert (len(native.runs) == 0) is (when == "before_launch")
+    assert not list(tmp_path.glob("reports/1/targets/*/record/work-items/*/result.json"))
+
+
+class _UnreadableImageExecution(NativeExecution):
+    def authenticated_image(self):
+        raise PermissionError("image unreadable")
+
+
+def test_a_launch_preparation_error_surfaces_unchanged(tmp_path: Path) -> None:
+    with pytest.raises(PermissionError, match="image unreadable"):
+        _run_coverage_simulation_record(tmp_path, _UnreadableImageExecution())
+
     assert not list(tmp_path.glob("reports/1/targets/*/record/work-items/*/result.json"))
 
 
