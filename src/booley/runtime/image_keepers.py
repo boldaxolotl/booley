@@ -20,7 +20,7 @@ from booley.projects.image_keepers import (
     StampPrune,
 )
 from booley.runtime import host_docker as docker
-from booley.runtime import project_resources, session_admission
+from booley.runtime import project_resources
 from booley.runtime.image_lifecycle import sweep_absent_owned_images
 from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
@@ -67,8 +67,8 @@ def forget_project(
 
     ``purge`` also accepts an already-forgotten absolute root and then removes
     the root's unused images and state volumes, returning what it removed and kept.
-    Forgetting also withdraws the root's Sandbox issuance stamp and admission
-    claim, so a Session of a forgotten Project must be reissued before it runs.
+    Forgetting also withdraws the root's Sandbox issuance stamp, so a Session of a
+    forgotten Project must be reissued before it runs.
     """
     outcomes: list[KeeperRelease] = []
 
@@ -76,7 +76,6 @@ def forget_project(
         # Release first: a refused release leaves the stamp, so a retry starts clean.
         outcomes.append(_release_root(root))
         invalidate_project(str(root))
-        session_admission.withdraw_claims(str(root))
 
     try:
         with host_lifecycle_lock("projects forget"):
@@ -229,11 +228,10 @@ def orphan_stamp_roots(
 
 
 def prune_stamps(roots: tuple[str, ...]) -> StampPrune:
-    """List the orphan stamps; remove the stamp and claim of each named candidate.
+    """List the orphan stamps; remove the stamp of each named candidate.
 
     Runs no Docker command and leaves the Project Inventory alone. A named root that
-    is not a candidate is kept untouched. Claims go first: the stamp selects the
-    root, so a failed claim removal leaves it for a rerun to retry both.
+    is not a candidate is kept untouched.
     """
     try:
         with host_lifecycle_lock("projects prune-stamps"):
@@ -249,7 +247,6 @@ def prune_stamps(roots: tuple[str, ...]) -> StampPrune:
                     if candidate is None:
                         kept.append(root)
                         continue
-                    session_admission.withdraw_claims(candidate)
                     invalidate_project(candidate)
                     withdrawn.append(candidate)
                 return StampPrune(candidates, tuple(withdrawn), tuple(kept))

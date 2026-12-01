@@ -25,7 +25,7 @@ child rules](../../shared/DEVELOPER-CHILD.md).
 - Host: Docker with at least 6 GB free, plus artifact space; Verilator, Verible and Yosys come
   from the standard image. The evaluator needs cocotb 2.1.0 and Icarus outside the Sandbox.
 - Also: Codex or Claude signed in; the previous
-  published Booley release (upgrade and legacy cases); a digest-pinned
+  published Booley release (upgrade cases); a digest-pinned
   external image with the same Booley build and EDA tools. Optional: VS Code
   with Dev Containers, a run-owned Git server.
 - Hosts: written for Ubuntu and Windows (Docker Desktop WSL2) with Codex and
@@ -230,7 +230,7 @@ must follow the documented precedence. `booley init --auth auto` must be refused
 credentials are unchanged. Search the Project, logs and `evidence/` for credential material.
 Look for: secrets echoed in errors or logs, precedence that differs from the docs.
 
-### 10. runtime-lifecycle — Session runtime and legacy containers (~30 min)
+### 10. runtime-lifecycle — Session runtime and VS Code refusal (~30 min)
 Try:
 - From no runtime: `booley session up`, `status`, `validate`; `down` leaves no owned
   descendants. `session enter -- <cmd>` passes the command's exit code through (0 and
@@ -238,12 +238,11 @@ Try:
   descendants; then `up`/`enter` again.
 - `session refresh` after a permitted change gives a new immutable identity; an injected
   replacement failure names the failing step and what is still running, and
-  rerunning `session refresh` converges; refreshing a VS Code-owned runtime
-  is refused.
-- Legacy VS Code containers (`fixtures/legacy-client/README.md`): a running VS Code container
-  with an outdated Booley Directory layout is refused, never migrated: nothing stops or is
-  removed, and the message names the removal and `booley init --seed` repair. Following that
-  repair reopens cleanly. Headless, foreign, ambiguous and multiple candidates are refused.
+  rerunning `session refresh` converges; refreshing a runtime that VS Code
+  created before the candidate was installed is refused.
+- VS Code **Reopen in Container** (needs VS Code with Dev Containers)
+  stops at the host hook with a refusal naming `booley session up`; no
+  container, network or relay is created.
 Look for: orphaned processes, a container stopped or removed, a failure that
 names no step or leaves a rerun unable to converge.
 
