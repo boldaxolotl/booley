@@ -10,9 +10,9 @@ and the notes. A failure names its step.
 with ``--notes-file``, also validates the changelog against those release notes.
 ``update-demo-pins --commit SHA`` rewrites every Booley pin of the demo commit.
 ``repin-demo --target X.Y.Z`` commits, in a temporary clone of the demo
-repository, a pin of its Sandbox Image to that release by digest; only with
-``--push`` does it push that branch and open a pull request (see
-``release_demo``). No other command needs the network.
+repository, a pin of the Fly demo image's Sandbox Image to that release by
+digest; only with ``--push`` does it push that branch and open a pull request
+(see ``release_demo``). No other command needs the network.
 ``decide-readiness --event E [--requested-version V] --evidence FILE`` selects the
 version from the trigger and prints the outcome the evidence record in FILE decides
 (see ``release_readiness``). Exit status 0 on success, including every decided
@@ -459,7 +459,7 @@ def _add_readiness_parser(commands: argparse._SubParsersAction[argparse.Argument
 def _add_repin_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     repin = commands.add_parser(
         "repin-demo",
-        help="pin the demo's Sandbox Image to release --target by digest",
+        help="pin the Fly demo image's Sandbox Image to release --target by digest",
         description=release_demo.__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

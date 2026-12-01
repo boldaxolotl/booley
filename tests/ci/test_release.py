@@ -275,7 +275,7 @@ _PLATFORM_MANIFEST = "sha256:" + "c" * 64
 _PINNED = f"{_IMAGE}:1.2.3@{_INDEX}"
 _TAG_PIN = f"{_IMAGE}:0.5.1"
 _DIGEST_PIN = f"{_IMAGE}@sha256:" + "b" * 64
-_DEVCONTAINER = ".devcontainer/devcontainer.json"
+_DOCKERFILE = "fly/Dockerfile"
 _DEMO_GUARD = ".github/scripts/confidential_content_guard.py"
 _BRANCH = "repin/booley-1.2.3"
 _PR_URL = "https://github.com/boldaxolotl/booley-prj-picorv32/pull/7"
@@ -299,12 +299,13 @@ raise SystemExit({code})
 """
 
 
-def _devcontainer(image: str) -> str:
-    """CRLF, irregular spacing and a nested ``image`` key that must stay as it is."""
+def _dockerfile(image: str) -> str:
+    """CRLF, a comment, and an unrelated FROM around the pin's --platform and AS."""
     return (
-        '{\r\n  "name":   "demo",\r\n'
-        f'  "customizations": {{"image": "{_IMAGE}:0.0.1"}},\r\n'
-        f'  "image" :\t"{image}"\r\n}}\r\n'
+        "# syntax=docker/dockerfile:1\r\n"
+        f"FROM {_IMAGE}-tools:0.0.1 AS tools\r\n"
+        f"FROM --platform=linux/amd64 {image} AS demo\r\n"
+        "COPY --from=tools /bin/sh /bin/sh\r\n"
     )
 
 
@@ -376,7 +377,7 @@ def _demo(
     remote = repository(tmp_path / "demo")
     log = tmp_path / "demo-guard.jsonl"
     stub = _GUARD_STUB.format(log=str(log), code=guard_code)
-    commit_files(remote, {_DEVCONTAINER: _devcontainer(image), _DEMO_GUARD: stub})
+    commit_files(remote, {_DOCKERFILE: _dockerfile(image), _DEMO_GUARD: stub})
     # Only the fixture remote is reachable: any other URL needs a refused protocol.
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     add_git_command_config(monkeypatch, f"url.{remote.as_posix()}.insteadOf", _DEMO_URL)
@@ -385,7 +386,7 @@ def _demo(
         gh.answer("api", stdout=json.dumps({"tag_name": "v1.2.3"}))
     else:
         gh.answer("api", stderr="gh: Not Found (HTTP 404)\n", returncode=1)
-    gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code)
+    gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code, reads_input=True)
     docker = install_fake_docker(tmp_path / "docker", monkeypatch, _registry(not image_tag))
     return _Demo(booley, remote, log, gh, docker)
 
@@ -402,7 +403,7 @@ def _refs(demo: _Demo) -> str:
 
 
 def _blob(repo: Path, revision: str) -> bytes:
-    command = ["git", "-C", str(repo), "cat-file", "blob", f"{revision}:{_DEVCONTAINER}"]
+    command = ["git", "-C", str(repo), "cat-file", "blob", f"{revision}:{_DOCKERFILE}"]
     return subprocess.run(
         command, capture_output=True, check=True, timeout=SUBPROCESS_TIMEOUT_S
     ).stdout
@@ -422,8 +423,8 @@ def test_repin_demo_pins_only_the_image_by_digest(
     result = _repin(demo, "--push")
 
     assert result.returncode == 0, result.stderr
-    assert _blob(demo.remote, _BRANCH) == _devcontainer(_PINNED).encode()
-    assert git(demo.remote, "diff", "--name-only", "main", _BRANCH) == _DEVCONTAINER
+    assert _blob(demo.remote, _BRANCH) == _dockerfile(_PINNED).encode()
+    assert git(demo.remote, "diff", "--name-only", "main", _BRANCH) == _DOCKERFILE
     author = git(demo.remote, "log", "-1", "--format=%an <%ae>|%cn <%ce>", _BRANCH)
     assert author == "|".join(["Release Bot <bot@example.invalid>"] * 2)
     assert git(demo.remote, "rev-parse", "main") == main
@@ -433,11 +434,14 @@ def test_repin_demo_pins_only_the_image_by_digest(
     assert scan["records"] == f"refs/heads/{_BRANCH} {head} refs/heads/main {main}\n"
     assert scan["found"]
     assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64"} & set(scan["env"])
-    (created,) = [call.args for call in demo.gh.calls() if call.args[0] == "pr"]
+    (call,) = [call for call in demo.gh.calls() if call.args[0] == "pr"]
+    assert "Fly demo image" in (call.input or "")
+    created = call.args
     assert created[:2] == ["pr", "create"]
     assert created[created.index("--repo") + 1] == "boldaxolotl/booley-prj-picorv32"
     assert created[created.index("--head") + 1] == _BRANCH
-    assert f"pull_request={_PR_URL}" in result.stdout.splitlines()
+    lines = result.stdout.splitlines()
+    assert {f"old_image={image}", f"pull_request={_PR_URL}"} <= set(lines)
 
 
 @_TOOLS_BY_NAME
@@ -466,16 +470,27 @@ def _existing_branch(remote: Path) -> None:
     git(remote, "branch", _BRANCH)
 
 
-def _symlink_devcontainer(remote: Path) -> None:
-    (remote / _DEVCONTAINER).rename(remote / "elsewhere.json")
-    (remote / _DEVCONTAINER).symlink_to("../elsewhere.json")
+def _symlink_dockerfile(remote: Path) -> None:
+    (remote / _DOCKERFILE).rename(remote / "fly/elsewhere")
+    (remote / _DOCKERFILE).symlink_to("elsewhere")
     commit_files(remote, {})
+
+
+def _second_from(line: str) -> Callable[[Path], None]:
+    def change(remote: Path) -> None:
+        commit_files(remote, {_DOCKERFILE: _dockerfile(_TAG_PIN) + line})
+
+    return change
+
+
+def _missing_dockerfile(remote: Path) -> None:
+    commit_files(remote, {_DOCKERFILE: None})
 
 
 def _rewrite_line_endings(remote: Path) -> None:
     # The demo's own attribute makes ``git add`` rewrite every CRLF line. It is added
-    # alone, so the committed devcontainer keeps CRLF.
-    (remote / ".gitattributes").write_bytes(b"*.json text eol=lf\n")
+    # alone, so the committed Dockerfile keeps CRLF.
+    (remote / ".gitattributes").write_bytes(b"fly/Dockerfile text eol=lf\n")
     git(remote, "add", "--", ".gitattributes")
     git(remote, "commit", "-q", "-m", "attributes")
 
@@ -490,15 +505,41 @@ def _rewrite_line_endings(remote: Path) -> None:
         pytest.param(
             {"image_tag": False}, _unchanged, "resolve the Sandbox Image", id="missing-image-tag"
         ),
-        pytest.param({"image": _PINNED}, _unchanged, "rewrite the image", id="already-pinned"),
         pytest.param(
-            {"image": "ghcr.io/other/image:1"}, _unchanged, "rewrite the image", id="foreign-image"
+            {"image": _PINNED},
+            _unchanged,
+            "rewrite the image: the demo is already pinned to",
+            id="already-pinned",
         ),
         pytest.param(
-            {"image": _TAG_PIN.replace("/", "\\/")},
+            {"image": "ghcr.io/other/image:1"},
             _unchanged,
-            "rewrite the image",
-            id="escaped-image",
+            f"rewrite the image: no FROM in fly/Dockerfile names {_IMAGE}",
+            id="foreign-image",
+        ),
+        pytest.param(
+            {"image": _IMAGE},
+            _unchanged,
+            f"rewrite the image: image '{_IMAGE}' is not a pin",
+            id="not-a-pin",
+        ),
+        pytest.param(
+            {},
+            _second_from(f"FROM {_TAG_PIN} AS second\r\n"),
+            "rewrite the image: 2 FROM lines in fly/Dockerfile",
+            id="two-sandbox-froms",
+        ),
+        pytest.param(
+            {},
+            _second_from(f"FROM \\\r\n  {_TAG_PIN} AS second\r\n"),
+            "rewrite the image: fly/Dockerfile continues a FROM",
+            id="continued-from",
+        ),
+        pytest.param(
+            {},
+            _missing_dockerfile,
+            "rewrite the image: the demo holds no fly/Dockerfile",
+            id="missing-dockerfile",
         ),
         pytest.param({}, _rewrite_line_endings, "commit", id="rewritten-line-endings"),
         pytest.param({"guard_code": 1}, _unchanged, "scan the commit", id="demo-guard"),
@@ -509,7 +550,12 @@ def _rewrite_line_endings(remote: Path) -> None:
             id="booley-guard",
         ),
         pytest.param({}, _existing_branch, "clone the demo", id="existing-branch"),
-        pytest.param({}, _symlink_devcontainer, "rewrite the image", id="symlinked-devcontainer"),
+        pytest.param(
+            {},
+            _symlink_dockerfile,
+            "rewrite the image: fly/Dockerfile is a symbolic link",
+            id="symlinked-dockerfile",
+        ),
     ],
 )
 def test_repin_demo_failure_writes_nothing_remote(
@@ -525,7 +571,7 @@ def test_repin_demo_failure_writes_nothing_remote(
 
     result = _repin(demo, "--push")
 
-    assert f"repin demo failed at {step}: " in result.stderr, result.stderr
+    assert f"repin demo failed at {step}" in result.stderr, result.stderr
     assert result.returncode == 2
     assert _refs(demo) == before
     assert not [call for call in demo.gh.calls() if call.args[0] == "pr"]
@@ -543,8 +589,17 @@ def test_repin_demo_names_the_pushed_branch_when_the_pull_request_fails(
     assert "repin demo failed at open the pull request: " in result.stderr, result.stderr
     assert f"opened for {_BRANCH}, delete that branch" in result.stderr, result.stderr
     assert result.returncode == 2
-    assert _blob(demo.remote, _BRANCH) == _devcontainer(_PINNED).encode()
+    assert _blob(demo.remote, _BRANCH) == _dockerfile(_PINNED).encode()
     assert git(demo.remote, "rev-parse", "main") == main
+
+
+def test_repin_demo_help_names_the_fly_demo_image() -> None:
+    result = _release("repin-demo", "--help")
+
+    assert result.returncode == 0, result.stderr
+    assert "Fly demo image" in result.stdout
+    assert "fly/Dockerfile" in result.stdout
+    assert ".devcontainer" not in result.stdout
 
 
 def test_repin_demo_refuses_a_malformed_version_first(tmp_path: Path) -> None:
