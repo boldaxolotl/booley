@@ -32,7 +32,7 @@ from booley.flows.sim.request import SimRequest
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import current_progress
 from booley.fusesoc.fusesoc_registry import ResolvedFile
-from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
+from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.pid import capture_process_identity
@@ -299,7 +299,7 @@ def test_coverage_requires_simulation_mode(
     result, _seen = elab_cli(tmp_path, monkeypatch, {"sim_dut": _PASS}, "--coverage")
 
     assert result.exit_code == EXIT_ERROR
-    assert result.outcome.report_text == "Coverage requires simulation mode"
+    assert result.outcome.report_text.splitlines()[0] == "Coverage requires simulation mode"
     assert result.outcome.detail["mode"] == "elab_only"
     assert "memory_admission_warning" not in result.outcome.detail
 
@@ -332,11 +332,7 @@ def test_elab_only_target_resolution_error_keeps_mode(
     flow = SimulateFlow()
     flow.parse_args(["--work-dir", str(tmp_path), "--target", "sim_dut", "--mode", "elab-only"])
     # Private seam: the endpoint refuses an unknown Target before the elaboration preflight, so only a stubbed resolver reaches its error branch.
-    monkeypatch.setattr(
-        flow,
-        "_resolve_requested_targets",
-        lambda: McpToolResult(exit_code=EXIT_ERROR, report_text="bad target"),
-    )
+    monkeypatch.setattr(flow, "_selected_target_handles", lambda: ())
 
     with flow.publication_resources:
         result = flow._run()

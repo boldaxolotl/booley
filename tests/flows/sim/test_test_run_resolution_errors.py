@@ -40,7 +40,9 @@ def test_planning_reports_the_unresolvable_target_by_name(tmp_path, monkeypatch)
     monkeypatch.setattr(flow, "_simulation_execution", lambda: execution)
     monkeypatch.setattr(flow, "_target_handle", lambda _target: SimpleNamespace())
 
-    planned, errors = flow._preview_targets(["sim"], dict(_MAP))
+    planned, errors = flow._preview_targets(
+        ["sim"], lambda target: flow._test_run_selection(target, dict(_MAP))
+    )
 
     assert (planned, errors) == ([], ["sim: no core declares Target 'sim'"])
 
@@ -62,7 +64,6 @@ def test_coverage_reports_a_request_the_target_cannot_run(tmp_path, monkeypatch)
     with pytest.raises(UnseededTargetError, match="is unseeded"):
         flow._coverage_test_runs([handle])
 
-    monkeypatch.setattr(flow, "_flow_enabled", lambda: True)
     monkeypatch.setattr(
         flow, "_selected_target_selection", lambda: SimpleNamespace(handles=(handle,))
     )

@@ -724,16 +724,23 @@ def _simulation_record_preview_entry(preview: NewSimulationRecordPreview) -> dic
     }
 
 
-def _simulation_record_preview_outcome(previews: Sequence[dict[str, object]]) -> EndpointOutcome:
-    """Build the successful, non-mutating dry-run outcome for *previews*."""
+def _simulation_record_preview_outcome(
+    previews: Sequence[dict[str, object]], planning_errors: Sequence[str] = ()
+) -> EndpointOutcome:
+    """Build the non-mutating dry-run outcome for *previews* and any planning errors."""
+    detail: dict[str, Any] = {"record_preview": list(previews), "mutated": False}
+    lines = [
+        f"{cast(Mapping[str, object], item['target'])['selector']}: "
+        f"{item['work_items']} pending work item(s)"
+        for item in previews
+    ]
+    if planning_errors:
+        detail["aggregate_errors"] = list(planning_errors)
+        lines.append("Dry-run planning failed: " + "; ".join(planning_errors))
     return EndpointOutcome(
-        exit_code=EXIT_SUCCESS,
-        detail={"record_preview": list(previews), "mutated": False},
-        report_text="\n".join(
-            f"{cast(Mapping[str, object], item['target'])['selector']}: "
-            f"{item['work_items']} pending work item(s)"
-            for item in previews
-        ),
+        exit_code=EXIT_ERROR if planning_errors else EXIT_SUCCESS,
+        detail=detail,
+        report_text="\n".join(lines),
     )
 
 

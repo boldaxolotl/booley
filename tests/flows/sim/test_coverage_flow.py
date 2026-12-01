@@ -13,11 +13,13 @@ from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.coverage_progress import CoverageProgress
 from booley.flows.sim.coverage_record_store import load_coverage_record
 from booley.flows.sim.coverage_reference import REFERENCE_SCHEMA, resolve_coverage_record_reference
+from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import SimulationRecord, collect_pre_sim_firings
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
+from booley.fusesoc import fusesoc_registry
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.filesystem_utils import safe_rmtree
 from tests.flows.sim.fault_point_support import inject_faults
@@ -2001,8 +2003,9 @@ def _tree_snapshot(root: Path) -> dict[str, bytes | None]:
     }
 
 
+@pytest.mark.parametrize("failing", (None, "sim_1"))
 def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, failing
 ):
     """AC1-AC3: a coverage dry run previews per Target and changes nothing."""
     data = _coverage_project(
@@ -2018,6 +2021,14 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
         factory_calls.append(args)
         return NativeExecution()
 
+    preview = SimulationExecution.preview
+
+    def preview_or_fail(self, handle, *args):
+        if handle.selector == failing:
+            raise fusesoc_registry.FuseSocError("broken")
+        return preview(self, handle, *args)
+
+    monkeypatch.setattr(SimulationExecution, "preview", preview_or_fail)
     before = _tree_snapshot(tmp_path)
 
     result = SimulateFlow(coverage_execution=execution_factory).execute_cli(
@@ -2034,6 +2045,13 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
     )
 
     lines = ["sim_0: 1 pending work item(s)", "sim_1: 1 pending work item(s)"]
+    if failing:
+        lines[1] = "Dry-run planning failed: sim_1: broken"
+        assert result.exit_code == 2, result.outcome.report_text
+        assert result.outcome.report_text.splitlines() == lines
+        assert result.outcome.detail["aggregate_errors"] == ["sim_1: broken"]
+        assert _tree_snapshot(tmp_path) == before
+        return
     assert result.exit_code == 0, result.outcome.report_text
     assert result.outcome.report_text.splitlines() == lines
     printed = capsys.readouterr().out
