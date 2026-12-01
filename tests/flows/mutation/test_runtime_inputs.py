@@ -25,6 +25,7 @@ from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.flows.mutation.flow import run_tool
 from booley.flows.mutation.memory_claims import CampaignClaims
 from booley.flows.sim.backends import cocotb_results as cr
+from booley.flows.sim.execution import engine
 from booley.fusesoc.fusesoc_registry import ResolvedFile
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_SUCCESS, EndpointOutcome
 from tests.flows.mutation.test_flow import (
@@ -83,7 +84,7 @@ def _copyto_run(
     _patch_resolve_target(
         monkeypatch, eda_tool=tool, cocotb_module="tb_test" if adapter == "cocotb" else None
     )
-    fake_prepare = _flow_attr("prepare_simulation_build")
+    fake_prepare = engine.prepare_simulation_build
 
     def _prepare(handle, *, build_root, **kwargs):
         # Like FuseSoC, `copyto` places the file in the build root beside the binary.
@@ -97,7 +98,7 @@ def _copyto_run(
         )
         return replace(prepared, resolved=resolved, make_argv=(sys.executable, "-c", ""))
 
-    monkeypatch.setattr("booley.flows.mutation.flow.prepare_simulation_build", _prepare)
+    monkeypatch.setattr(engine, "prepare_simulation_build", _prepare)
     (tmp_path / ".booley").mkdir(exist_ok=True)
     (tmp_path / ".booley" / "booley.toml").write_text(
         '[project]\nname = "demo"\n\n[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
@@ -122,12 +123,6 @@ def _copyto_run(
         tmp_path, monkeypatch, target="default", scope=_SCOPE, count=1, min_detected=0, tb_top="tb"
     )
     return endpoint.run_with_claims(CampaignClaims()), run_dir
-
-
-def _flow_attr(name: str) -> Any:
-    from booley.flows.mutation import flow
-
-    return getattr(flow, name)
 
 
 def _overlays(root: Path) -> list[Path]:

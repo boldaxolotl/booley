@@ -1,5 +1,19 @@
 """Deep Simulation execution interface."""
 
+from booley.flows.sim.backends.cocotb_results import (
+    STATE_OK,
+    TIMEOUT_ACTIVE_DETAIL,
+    VERDICT_FAIL,
+    VERDICT_PASS,
+    CocotbResults,
+    parse_results_line,
+)
+from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
+from booley.flows.sim.config import literal_run_cwd_problem
+from booley.flows.sim.result import SIM_INFRA_ERROR_PREFIX, has_infra_error, has_simulation_timeout
+from booley.flows.sim.run_guard import unstaged_runtime_input_diagnostic
+
+from .attempt import ProcessInvoker
 from .contract import (
     DefaultSelection,
     InvalidSimulationRequestError,
@@ -21,18 +35,27 @@ from .engine import (
     SimulationBuildResult,
     SimulationExecution,
     SimulationLaunch,
-    adopt_simulation_build,
+    target_test_plan,
 )
 
 __all__ = [
+    "SIM_INFRA_ERROR_PREFIX",
+    "STATE_OK",
+    "TIMEOUT_ACTIVE_DETAIL",
+    "VERDICT_FAIL",
+    "VERDICT_PASS",
+    "CocotbResults",
     "DefaultSelection",
     "InvalidSimulationRequestError",
     "NamedTests",
     "PreSimEvidence",
     "PreparedOrdinaryGroup",
+    "PreparedSimulationBuild",
+    "ProcessInvoker",
     "SelectedTestRuns",
     "SimulationArtifactEvidence",
     "SimulationBuildHandle",
+    "SimulationBuildPreparationError",
     "SimulationBuildResult",
     "SimulationExecution",
     "SimulationInfrastructureFailure",
@@ -43,5 +66,10 @@ __all__ = [
     "SimulationTargetOutcome",
     "SimulationTestOutcome",
     "SimulationVerdict",
-    "adopt_simulation_build",
+    "has_infra_error",
+    "has_simulation_timeout",
+    "literal_run_cwd_problem",
+    "parse_results_line",
+    "target_test_plan",
+    "unstaged_runtime_input_diagnostic",
 ]
