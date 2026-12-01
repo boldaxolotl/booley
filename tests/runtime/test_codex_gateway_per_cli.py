@@ -1,7 +1,8 @@
 """A Booley-issued Sandbox can put Codex alone on the gateway (#2897).
 
 Specs are built through the real sources (``current_sandbox_spec_sources``) against a
-disposable host home holding a login for both Agent CLIs, as in ``test_multi_cli_sandbox``.
+disposable host home holding a login for both Agent CLIs, as in the multi-CLI section of
+``test_session_issuance``.
 """
 
 from __future__ import annotations
