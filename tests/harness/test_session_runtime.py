@@ -4437,7 +4437,7 @@ def test_run_timeout_kills_the_tree_and_returns_promptly(tmp_path, monkeypatch):
         with pytest.raises(subprocess.TimeoutExpired):
             sr.run_argv(argv, timeout=scaled(2))
         elapsed = time.monotonic() - started[0]
-        assert elapsed < scaled(25), f"_run hung {elapsed:.1f}s on a pipe held by a grandchild"
+        assert elapsed < scaled(25), f"run_argv hung {elapsed:.1f}s on a pipe held by a grandchild"
         assert wait_until_heartbeat_stops(paths["heartbeat"]), (
             "grandchild still running after the timeout"
         )
