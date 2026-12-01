@@ -4010,7 +4010,8 @@ def _check_unclassified_paths(booley_dir: Path, common_dir: Path, reporter: _Rep
         _warning_sink(reporter.warn_, "project-data.unclassified-path", subject=subject)(
             f"{_printable(str(booley_dir / path))} has no Booley Directory classification: "
             "a Snapshot does not copy it, and it is not protected as Common Booley State",
-            "move it out of the Booley Directory if you put it there; if Booley wrote it, "
+            "move it out of the Booley Directory if you put it there, or commit it if Git "
+            "versions the Booley Directory and it belongs there; if Booley wrote it, "
             "report it with the booley-feedback skill",
         )
     if not unclassified:
