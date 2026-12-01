@@ -433,12 +433,36 @@ Booley runs T3 Code under a managed policy:
 - Threads run only with Claude or Codex, and only with those listed in
   [`[agent] clis`](#agent-cli-logins-in-the-sandbox).
 - A thread's runtime mode is capped at `auto`, below **Full access**.
-- **Start from remote** is off for a new thread you start: its new worktree
-  starts from the base branch as it is in your local repository, with no fetch.
-  A new scheduled task has it on, so turn it off there if the Sandbox cannot
-  reach the remote.
+- **Start from remote** is off by default for a new thread you start; see
+  [Starting a worktree from the remote](#starting-a-worktree-from-the-remote).
 
 Booley mounts the policy read-only, so the Developer Agent cannot change it.
+
+### Starting a worktree from the remote
+
+A thread or scheduled task that works in a new worktree starts it from a base
+branch. T3 Code's **Start from remote** switch picks which copy of that
+branch: on, T3 Code first fetches it from your remote; off, it takes the
+branch as it is in your local repository.
+
+- **A thread you start** has the switch off. You can turn it on for that
+  thread before you send its first message.
+- **A scheduled task** has the switch on when you create it.
+
+Under the default [egress proxy](#host-configuration-configtoml), the Sandbox
+reaches your remote only if the proxy allows the remote's host. Otherwise,
+with the switch on, T3 Code reports "Worktree setup failed" at
+"Fetch base branch", and the thread or the scheduled run never starts.
+Booley cannot turn the switch off for you: its policy sets only the default
+for a new thread. Fix it in one of two ways:
+
+- Turn **Start from remote** off. A thread keeps the setting it was sent
+  with, so start a new thread with the switch off; for a scheduled task,
+  edit the task.
+- If Git reaches the remote over HTTPS, add the remote's host, such as
+  `github.com`, to
+  [`egress_allowlist`](#host-configuration-configtoml). The proxy cannot
+  carry an SSH remote, so turn the switch off for one.
 
 ### T3 Code tools turned off in the Sandbox
 
