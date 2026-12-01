@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -107,9 +108,7 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
     trusted_booley_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     trusted_booley_path.chmod(0o755)
     trusted_booley = str(trusted_booley_path)
-    monkeypatch.setattr(
-        init_cmd.shutil, "which", lambda name: trusted_booley if name == "booley" else None
-    )
+    monkeypatch.setattr(shutil, "which", lambda name: trusted_booley if name == "booley" else None)
 
     monkeypatch.setattr(
         init_cmd,

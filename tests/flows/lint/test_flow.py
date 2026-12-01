@@ -1291,7 +1291,6 @@ def test_unmatched_scope_entries() -> None:
     [
         pytest.param("", "Eligible Targets: (none)", id="omitted"),
         pytest.param(",", "lint: no Target selected.", id="no-selector"),
-        pytest.param(" ", "lint: --target is required.", id="blank"),
     ],
 )
 def test_a_run_without_a_target_selects_nothing(

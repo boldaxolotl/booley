@@ -196,52 +196,37 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         self._implementation_reports = {}
         self._execution_role = "candidate"
         self._project_root = Path(self.args.work_dir)
-        handles = self._selected_target_handles()
+        handles = self._refuse_before_planning()
+        if isinstance(handles, EndpointOutcome):
+            return handles
         self._target_handles = {handle.selector: handle for handle in handles}
         targets = [handle.selector for handle in handles]
-        if not targets:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    f"{self.name}: no Target selected. Pass --target <name> "
-                    "(bare name if unambiguous, else vlnv#name)."
-                ),
-            )
-        refusal = self._prepare_target_pairs(handles)
-        if refusal is None:
-            refusal = self._run_refusal()
-        if refusal is not None:
-            return refusal
         plan = self._plan_implementation(targets)
         self._flow_plan = plan
-        if self.args.dry_run:
-            return self._dry_run_result(plan)
-        if plan.aggregate_errors:
-            return self._planning_error(targets, plan)
+        outcome = self._finish_planning(
+            plan.aggregate_errors,
+            lambda: self._dry_run_result(plan),
+            self._planning_failure_detail(targets, plan) if plan.aggregate_errors else {},
+        )
+        if outcome is not None:
+            return outcome
         self._begin_run(targets)
         return self._run_planned(targets)
 
-    def _prepare_target_pairs(self, handles: Sequence[TargetHandle]) -> EndpointOutcome | None:
-        """Plan each candidate's baseline pair, or refuse the run."""
+    def _refuse_request(self, handles: tuple[TargetHandle, ...]) -> EndpointOutcome | None:
+        """Plan each candidate's baseline pair, then apply the Flow's run policy."""
         try:
             self._target_pairs = target_pair_plans_for_handles(handles, flow=self.name)
             self._target_execution_refs = candidate_execution_refs(handles, self._target_pairs)
         except ImplementationComparisonError as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=f"{self.name}: {exc}")
-        return None
-
-    def _run_refusal(self) -> EndpointOutcome | None:
-        """Refuse a disabled Flow, then whatever the Flow's run policy blocks."""
-        if not self._flow_enabled():
-            message: str | None = f"{self.name} is disabled ([flows.{self.name}].enabled = false)."
-        else:
-            message = self._run_policy_error()
+        message = self._run_policy_error()
         if message is None:
             return None
         return EndpointOutcome(exit_code=EXIT_ERROR, report_text=message, refused=True)
 
-    def _planning_error(self, targets: list[str], plan: FlowPlan) -> EndpointOutcome:
-        """Refuse the run, listing each failing candidate Target's error."""
+    def _planning_failure_detail(self, targets: list[str], plan: FlowPlan) -> dict[str, Any]:
+        """The plan, plus each failing candidate Target's error."""
         detail: dict[str, Any] = {"plan": plan.as_dict()}
         for target in targets:
             prefix = f"candidate {target}: "
@@ -255,14 +240,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             )
             if message is not None:
                 detail[target] = {"infra_error": message}
-        return EndpointOutcome(
-            exit_code=EXIT_ERROR,
-            report_text=(
-                f"{self.name}: infrastructure error during planning: "
-                + "; ".join(plan.aggregate_errors)
-            ),
-            detail=detail,
-        )
+        return detail
 
     def _run_planned(self, targets: list[str]) -> EndpointOutcome:
         """Run the baseline and current passes of a planned run under progress."""

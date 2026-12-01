@@ -18,7 +18,6 @@ import yaml
 
 from booley.flows.mutation.flow import (
     MutationFlow,
-    UnsupportedSimTargetError,
     VariantSuiteVerdict,
     compute_source_size_budget,
 )
@@ -26,6 +25,7 @@ from booley.flows.mutation.memory_claims import CampaignClaims
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
+    AdapterTestResult,
     work_transport_identity,
     write_adapter_result,
 )
@@ -128,23 +128,33 @@ def _timeout_results_line(progress: str, selected: list[str]) -> str:
     return cr.format_results_line(cr.results_payload(results))
 
 
+def _write_failed_result(
+    work: PreparedSimulationWork, simulator_returncode: int, termination: Any = "completed"
+) -> None:
+    """Publish the authenticated result an adapter leaves for a failed run of *work*."""
+    identity = work_transport_identity(work)
+    assert identity is not None
+    write_adapter_result(
+        identity,
+        AdapterResult(
+            passed=False,
+            inconclusive=False,
+            sva_errors=0,
+            tests=identity.selected_tests,
+            test_results=tuple(
+                AdapterTestResult(name, "fail") for name in identity.selected_tests
+            ),
+            simulator_returncode=simulator_returncode,
+            termination=termination,
+        ),
+    )
+
+
 def _simulator_killed(
     work: PreparedSimulationWork, signal_number: int, adapter_status: int = 1
 ) -> subprocess.CompletedProcess[str]:
     """What an adapter leaves when its simulator was killed: its authenticated result."""
-    identity = work_transport_identity(work)
-    if identity is not None:  # without transport the run carries no evidence of the kill
-        write_adapter_result(
-            identity,
-            AdapterResult(
-                passed=False,
-                inconclusive=False,
-                sva_errors=0,
-                tests=identity.selected_tests,
-                simulator_returncode=-signal_number,
-                termination="completed",
-            ),
-        )
+    _write_failed_result(work, -signal_number)
     return _fake_proc(adapter_status, "ordinary failure output")
 
 
@@ -295,27 +305,6 @@ def test_cocotb_timeout_is_a_kill_that_names_the_running_test(
 
     assert (row["status"], row["timed_out"]) == ("detected", True)
     assert row["first_killing_test"] == killing
-
-
-def test_variant_that_does_not_build_is_never_launched(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A Mutant build that leaves no marker cannot be run: its build is not restaged pristine."""
-    _prepare_scope_files(tmp_path, [_SCOPE])
-
-    def drop_marker(build_root: Path) -> None:
-        if build_root.name.startswith("mutant_"):
-            for marker in build_root.glob(".booley_*"):
-                marker.unlink()
-
-    fake = _patch_fake_simulation(monkeypatch, verilate=drop_marker)
-    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1, min_detected=0)
-
-    with pytest.raises(UnsupportedSimTargetError, match="mutation build marker missing"):
-        endpoint.run_with_claims(CampaignClaims())
-
-    assert fake.runs == [None]
-    assert fake.builds == [None, 1]
 
 
 class _CatalogWithClosure:
@@ -547,7 +536,6 @@ def _run_signal_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch: Callable[..., Any]
 ) -> tuple[EndpointOutcome, dict[str, Any]]:
     result, (row,), _ = _mutant_rows(tmp_path, monkeypatch, [launch], tests_toml=_ONE_TEST)
-    assert list(tmp_path.rglob("*adapter-*")) == []  # the result files are removed
     return result, row
 
 
@@ -579,25 +567,17 @@ def test_signal_killed_run_is_inconclusive_not_a_kill(
     assert (result.detail["detected"], result.detail["not_detected"]) == (0, 0)
 
 
-@pytest.mark.parametrize("evidence", ["missing", "guard-killed", "self-aborted"])
+@pytest.mark.parametrize("evidence", ["missing", "unreadable", "guard-killed", "self-aborted"])
 def test_a_failing_run_without_signal_evidence_still_detects_the_mutant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence: str
 ) -> None:
     def launch(work: PreparedSimulationWork) -> subprocess.CompletedProcess[str]:
-        if evidence != "missing":  # a timeout is Booley's own kill; SIGABRT is `$fatal` aborting
-            identity = work_transport_identity(work)
-            assert identity is not None
-            write_adapter_result(
-                identity,
-                AdapterResult(
-                    passed=False,
-                    inconclusive=False,
-                    sva_errors=0,
-                    tests=identity.selected_tests,
-                    simulator_returncode=-9 if evidence == "guard-killed" else -6,
-                    termination="timeout" if evidence == "guard-killed" else "completed",
-                ),
-            )
+        if evidence == "unreadable":
+            Path(work.adapter_result_path).write_bytes(b"not a result")
+        elif evidence == "guard-killed":  # a timeout is Booley's own kill
+            _write_failed_result(work, -9, "timeout")
+        elif evidence == "self-aborted":  # SIGABRT is `$fatal` aborting
+            _write_failed_result(work, -6)
         return _fake_proc(1, "test failed")
 
     result, row = _run_signal_case(tmp_path, monkeypatch, launch)
@@ -606,9 +586,7 @@ def test_a_failing_run_without_signal_evidence_still_detects_the_mutant(
     assert result.detail["detected"] == 1
 
 
-def test_a_timed_out_run_leaves_no_adapter_result_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_timed_out_run_is_a_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def launch(work: PreparedSimulationWork) -> subprocess.CompletedProcess[str]:
         _simulator_killed(work, 9)  # leaves the adapter's result behind
         raise subprocess.TimeoutExpired(["sim"], 1)

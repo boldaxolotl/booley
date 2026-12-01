@@ -78,7 +78,13 @@ from ..baseline_worktree import git_full_sha
 from ..invocation import default_timeout_ms
 from .build import SimulationBuildPreparationError
 from .elab_only import ElabOnlyMixin
-from .execution import SelectedTestRuns, SimulationExecution, SimulationOptions, SimulationPreview
+from .execution import (
+    SelectedTestRuns,
+    SimulationExecution,
+    SimulationOptions,
+    SimulationPreview,
+    SimulationSelection,
+)
 from .execution.engine import TRACE_CLEANUP_MARGIN_S
 from .flow_resume import SimulationRecordResumeMixin
 from .mode import SimulationMode
@@ -162,6 +168,7 @@ class OrdinarySimulationRecordPlanning:
 
     candidates: tuple[PlannedTarget, ...]
     test_names_map: dict[str, list[str]]
+    aggregate_errors: tuple[str, ...] = ()
 
 
 _DEFAULT_TIMEOUT_MS = default_timeout_ms("sim")
@@ -208,6 +215,7 @@ class SimulateFlow(
         self._test_runs = TestRunInvocation()
         self._current_published_pre_sim_keys: set[tuple[str, str, str, int]] = set()
         self._coverage_prepared: Any = None
+        self._test_names_map: dict[str, list[str]] = {}
         self._resolved_build_timeout_ms: int | None = None
         self._target_handles: dict[str, TargetHandle] = {}
         self._work_item_plans: dict[str, TargetTestPlan] = {}
@@ -423,37 +431,67 @@ class SimulateFlow(
     def prepare_simulation_endpoint(self) -> PreparedSimulationEndpoint | EndpointOutcome:
         """Resolve every Target before reservation or admission."""
         try:
-            prepared = self._prepare_simulation_record_targets()
-            if isinstance(prepared, EndpointOutcome):
-                return prepared
-            targets, resume, selected_targets, test_names_map = prepared
-            if resume is None:
-                self.set_report_targets(list(selected_targets))
-            if resume is not None:
-                if (refusal := self._refuse_coverage_resume(resume)) is not None:
-                    return refusal
-                selected_targets, test_names_map = self._replay_simulation_record(resume)
-            else:
-                selection_error = self._validate_prepared_selection(
-                    list(selected_targets), test_names_map
-                )
-                if selection_error is not None:
-                    return selection_error
-            self._effective_build_timeout_ms()
-            # A malformed conversion budget must refuse before any spawn too.
-            resolve_sim_trace_convert_timeout_ms(self.args.work_dir)
-            # A malformed Pre-Sim Commands knob must refuse here, before any
-            # admission, build or Pre-Sim spawn.
-            resolve_pre_sim_commands(self.args.work_dir)
-            if resume is None and getattr(self.args, "coverage", False):
-                coverage_error = self._prepare_coverage()
-                if coverage_error is not None:
-                    return coverage_error
+            if self.args.resume_from is not None:
+                return self._prepare_resume(self.args.resume_from)
+            handles = self._refuse_before_planning()
+            if isinstance(handles, EndpointOutcome):
+                handles.detail["mode"] = self._mode.value
+                return handles
+            selected = tuple(handle.selector for handle in handles)
+            return PreparedSimulationEndpoint(handles, None, selected, self._test_names_map)
         except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
             return EndpointOutcome(
                 exit_code=EXIT_ERROR, report_text=f"sim Simulation Record preflight failed: {exc}"
             )
-        return PreparedSimulationEndpoint(targets, resume, selected_targets, test_names_map)
+
+    def _prepare_resume(self, manifest: Path) -> PreparedSimulationEndpoint | EndpointOutcome:
+        """A resume replays its manifest instead of running the shared preamble."""
+        resume = validate_resume_manifest(manifest, project_root=Path(self.args.work_dir))
+        if (refusal := self._refuse_coverage_resume(resume)) is not None:
+            return refusal
+        selected, test_names_map = self._replay_simulation_record(resume)
+        self._validate_simulation_knobs()
+        return PreparedSimulationEndpoint(resume.target_handles, resume, selected, test_names_map)
+
+    def _validate_simulation_knobs(self) -> None:
+        """Raise on a malformed budget or Pre-Sim Commands knob before any spawn."""
+        self._effective_build_timeout_ms()
+        resolve_sim_trace_convert_timeout_ms(self.args.work_dir)
+        resolve_pre_sim_commands(self.args.work_dir)
+
+    def _selected_target_handles(self) -> tuple[TargetHandle, ...]:
+        """The selection, remembered for this checkout's per-Target lookups."""
+        handles = super()._selected_target_handles()
+        self._target_handles = {handle.selector: handle for handle in handles}
+        return handles
+
+    def _no_target_text(self) -> str:
+        return (
+            "sim: --target is required. Pass --target <name> (or a "
+            "comma-separated list); list available Targets with `booley targets`."
+        )
+
+    def _refuse_request(self, handles: tuple[TargetHandle, ...]) -> EndpointOutcome | None:
+        """Mode arguments, then a simulate run's test selection, knobs and coverage preflight."""
+        coverage = getattr(self.args, "coverage", False)
+        simulates = self._mode is SimulationMode.SIMULATE
+        if coverage and not simulates:
+            return EndpointOutcome(
+                exit_code=EXIT_ERROR, report_text="Coverage requires simulation mode", refused=True
+            )
+        if not coverage and (refusal := self._validate_mode_args()) is not None:
+            return refusal
+        if not simulates:
+            return None
+        targets = [handle.selector for handle in handles]
+        self.set_report_targets(targets)
+        self._test_names_map = _get_test_names(self.args.work_dir)
+        if (
+            refusal := self._validate_prepared_selection(targets, self._test_names_map)
+        ) is not None:
+            return refusal
+        self._validate_simulation_knobs()
+        return self._prepare_coverage() if coverage else None
 
     def run_prepared_simulation(
         self, prepared: PreparedSimulationEndpoint, admission: object | None
@@ -462,11 +500,7 @@ class SimulateFlow(
         if prepared.resume is not None:
             simulation_record = self._resume_simulation_record(prepared)
         elif getattr(self.args, "coverage", False):
-            simulation_record = (
-                self._preview_coverage_simulation_records()
-                if self.args.dry_run
-                else self._coverage_simulation_record_run()
-            )
+            simulation_record = self._coverage_simulation_record()
         else:
             simulation_record = self._ordinary_simulation_record(prepared)
         # Refusals and dry runs are answered first: they reserve no invocation.
@@ -541,30 +575,6 @@ class SimulateFlow(
         self._simulation_record_outcomes = ()
         return _pre_sim_integrity_failure(result, error, retain_hook_evidence=retained)
 
-    def _prepare_simulation_record_targets(
-        self,
-    ) -> (
-        tuple[
-            tuple[TargetHandle, ...],
-            ValidatedResumeManifest | None,
-            tuple[str, ...],
-            dict[str, list[str]],
-        ]
-        | EndpointOutcome
-    ):
-        if self.args.resume_from is not None:
-            resume = validate_resume_manifest(
-                self.args.resume_from, project_root=Path(self.args.work_dir)
-            )
-            return resume.target_handles, resume, (), {}
-        requested = self._resolve_requested_targets()
-        if isinstance(requested, EndpointOutcome):
-            return requested
-        if (missing := self._validate_call_args(requested)) is not None:
-            return missing
-        selected = [self._target_handle(target) for target in requested]
-        return tuple(selected), None, tuple(requested), _get_test_names(self.args.work_dir)
-
     # The definition's floor under ``job_time_budget_s``.
     default_timeout: ClassVar[int] = (_DEFAULT_TIMEOUT_MS // 1000) * 2 + TRACE_CLEANUP_MARGIN_S
 
@@ -635,68 +645,17 @@ class SimulateFlow(
         """True when *target* declares a ``cocotb_module`` (a Cocotb Target)."""
         return self._cocotb_module_for_target(target) is not None
 
-    def _validate_call_args(self, targets: list[str]) -> EndpointOutcome | None:
-        """Developer Agent session guard: a Target must be selected.
-
-        ``tb_top`` left the surface (ADR 0021) — a sim Target's ``toplevel`` is
-        its TB top, so it comes from the resolved Target (via
-        ``tb_top_for_target``), not a per-call ``--tb-top``. Nothing to validate
-        here beyond config selection; the Target resolution downstream raises a
-        clear error if a selected Target is malformed.
-        """
-        if not targets:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    "sim: --target is required when multiple or zero "
-                    "Targets are available. Pass --target <name>; available "
-                    "Targets are the .core sim Targets in .booley/."
-                ),
-            )
-        return None
-
-    def _plan_ordinary_run(
-        self, targets: list[str], test_names_map: dict[str, list[str]]
-    ) -> OrdinarySimulationRecordPlanning | EndpointOutcome:
-        """Validate the selection, then plan the run once; an outcome refuses it.
-
-        Validates ``--test`` the way ``--target`` is already validated
-        (``resolve_target_selection`` raises ``UnknownTargetError``) — an
-        unknown name here otherwise falls through to a plusarg-less run of
-        the TB's default test and reports a false PASS (a CI green on a typo).
-        """
-        test_error = self._validate_test_selector(targets, test_names_map)
-        if test_error is not None:
-            return test_error
-
-        cocotb_error = self._validate_cocotb_targets(targets)
-        if cocotb_error is not None:
-            return cocotb_error
-
-        plan_error = self._validate_test_plans(targets, test_names_map)
-        if plan_error is not None:
-            return plan_error
-        runnable_error = self._validate_runnable_tests(targets, test_names_map)
-        if runnable_error is not None:
-            return runnable_error
-
-        return self._plan_ordinary_simulation_records(targets, test_names_map)
-
     def _plan_ordinary_simulation_records(
         self, targets: list[str], test_names_map: dict[str, list[str]]
-    ) -> OrdinarySimulationRecordPlanning | EndpointOutcome:
+    ) -> OrdinarySimulationRecordPlanning:
         """Preview every Target before anything is reserved."""
-        candidates, errors = self._preview_targets(targets, test_names_map)
-        if errors:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text="sim planning failed: " + "; ".join(errors),
-                detail={"mode": self._mode.value},
-            )
-        return OrdinarySimulationRecordPlanning(tuple(candidates), test_names_map)
+        candidates, errors = self._preview_targets(
+            targets, lambda target: self._test_run_selection(target, test_names_map)
+        )
+        return OrdinarySimulationRecordPlanning(tuple(candidates), test_names_map, tuple(errors))
 
     def _preview_targets(
-        self, targets: list[str], test_names_map: dict[str, list[str]]
+        self, targets: Sequence[str], selection: Callable[[str], SimulationSelection]
     ) -> tuple[list[PlannedTarget], list[str]]:
         """Preview one checkout's selected Simulation Targets, once each."""
         planned: list[PlannedTarget] = []
@@ -705,9 +664,7 @@ class SimulateFlow(
         for target in targets:
             try:
                 handle = self._target_handle(target)
-                preview = execution.preview(
-                    handle, self._test_run_selection(target, test_names_map)
-                )
+                preview = execution.preview(handle, selection(target))
             except (
                 fusesoc_registry.FuseSocError,
                 SimulationBuildPreparationError,
@@ -723,13 +680,7 @@ class SimulateFlow(
         """Run an elaboration-only mode; simulate mode always runs a prepared Simulation Record."""
         # prepare_endpoint_invocation sends every simulate-mode coverage run to
         # run_prepared_simulation; only elaboration-only modes reach this path.
-        result = (
-            EndpointOutcome(
-                exit_code=2, report_text="Coverage requires simulation mode", refused=True
-            )
-            if getattr(self.args, "coverage", False)
-            else self._validate_mode_args() or self._run_elab_only()
-        )
+        result = self._run_elab_only()
         result.detail["mode"] = self._mode.value
         return result
 
@@ -756,8 +707,6 @@ class SimulateFlow(
             prepare_coverage_invocation,
         )
 
-        if not self._flow_enabled():
-            return EndpointOutcome(exit_code=2, report_text="sim is disabled")
         try:
             context = coverage_project_context(self.args.work_dir)
             selection = self._selected_target_selection()
@@ -799,24 +748,48 @@ class SimulateFlow(
                 resolved[handle.selector] = runs
         return resolved
 
-    def _preview_coverage_simulation_records(self) -> EndpointOutcome:
-        """Preview one coverage Simulation Record per prepared Target.
+    def _coverage_simulation_record(self) -> EndpointOutcome | _SimulationRecordRun:
+        """Plan the prepared coverage run: a refusal, a preview or the run."""
+        plans = {plan.handle.selector: plan for plan in self._coverage_prepared.targets}
+        # One aggregate work item records every Test Run the plan collects,
+        # in collection order, so each observation binds to its own run.
+        candidates, errors = self._preview_targets(
+            list(plans), lambda target: SelectedTestRuns(plans[target].test_runs)
+        )
+        planning = OrdinarySimulationRecordPlanning(tuple(candidates), {}, tuple(errors))
+        outcome = self._finish_planning(
+            planning.aggregate_errors,
+            lambda: self._preview_coverage_simulation_records(planning),
+            {},
+        )
+        return outcome or self._coverage_simulation_record_run(planning)
+
+    def _preview_coverage_simulation_records(
+        self, planning: OrdinarySimulationRecordPlanning
+    ) -> EndpointOutcome:
+        """Preview one coverage Simulation Record per planned Target.
 
         Reserves no invocation directory, publishes no manifest, registers no
         record with the execution adapter, and builds or simulates nothing.
         """
+        plans = {plan.handle.identity: plan for plan in self._coverage_prepared.targets}
         simulation_record = SimulationRecord()
         try:
             requests = [
                 NewSimulationRecordPreviewRequest(
                     # Placeholder ids: a preview reserves no invocation and
                     # starts no execution, so neither is ever read.
-                    self._coverage_simulation_record_plan(plan, invocation_id=1, execution_id=""),
+                    self._coverage_simulation_record_plan(
+                        plans[planned.handle.identity],
+                        planned.preview,
+                        invocation_id=1,
+                        execution_id="",
+                    ),
                     Path(self.args.work_dir),
                     self.args.report_dir,
                     self._simulation_record_policy(),
                 )
-                for plan in self._coverage_prepared.targets
+                for planned in planning.candidates
             ]
             previews = [
                 _simulation_record_preview_entry(simulation_record.preview(request))
@@ -835,11 +808,13 @@ class SimulateFlow(
             return _coverage_failure_outcome(
                 (), {}, [_coverage_request_selector(item) for item in requests], exc, None
             )
-        outcome = _simulation_record_preview_outcome(previews)
+        outcome = _simulation_record_preview_outcome(previews, planning.aggregate_errors)
         outcome.detail["coverage"] = True
         return outcome
 
-    def _coverage_simulation_record_run(self) -> _SimulationRecordRun:
+    def _coverage_simulation_record_run(
+        self, planning: OrdinarySimulationRecordPlanning
+    ) -> _SimulationRecordRun:
         """Describe running each native coverage selection as one durable aggregate item."""
         prepared = self._coverage_prepared
         assert self.args.report_dir is not None, "prepared Flow requires a report root"
@@ -856,7 +831,7 @@ class SimulateFlow(
             def run() -> EndpointOutcome:
                 progress.checkpoint()
                 simulation_record, requests = self._coverage_simulation_record_session(
-                    admission, invocation, manifest_published
+                    planning, admission, invocation, manifest_published
                 )
                 return self._execute_coverage_simulation_record_requests(
                     simulation_record, requests, progress
@@ -885,6 +860,7 @@ class SimulateFlow(
 
     def _coverage_simulation_record_session(
         self,
+        planning: OrdinarySimulationRecordPlanning,
         admission: AdmissionContext,
         invocation: Path,
         manifest_published: Callable[[Path], None] | None = None,
@@ -901,9 +877,12 @@ class SimulateFlow(
             work_item_request=self.work_item_job_request,
         )
         execution_id = str(admission.execution_id or "")
+        previews = {planned.handle.identity: planned.preview for planned in planning.candidates}
         requests = [
             NewSimulationRecordRunRequest(
-                self._coverage_simulation_record_plan(plan, int(invocation.name), execution_id),
+                self._coverage_simulation_record_plan(
+                    plan, previews[identity], int(invocation.name), execution_id
+                ),
                 Path(self.args.work_dir),
                 self.args.report_dir,
                 self._simulation_record_policy(),
@@ -911,7 +890,7 @@ class SimulateFlow(
                 admission,
                 pre_sim_firing_published=self._record_pre_sim_firing,
             )
-            for plan in prepared.targets
+            for identity, plan in plans.items()
         ]
         for request in requests:
             simulation_record.publish_new(request)
@@ -1039,13 +1018,13 @@ class SimulateFlow(
         )
 
     def _coverage_simulation_record_plan(
-        self, plan: CoverageTargetPlan, invocation_id: int, execution_id: str
+        self,
+        plan: CoverageTargetPlan,
+        preview: SimulationPreview,
+        invocation_id: int,
+        execution_id: str,
     ) -> SimulationRecordPlan:
         inspection = TargetCatalog.build(plan.handle.project_root).inspect(plan.handle)
-        execution = self._simulation_execution()
-        # One aggregate work item records every Test Run the plan collects,
-        # in collection order, so each observation binds to its own run.
-        preview = execution.preview(plan.handle, SelectedTestRuns(plan.test_runs))
         preview = replace(preview, groups=(plan.selected_tests,), run_groups=(plan.test_runs,))
         return plan_coarse_simulation_record(
             handle=plan.handle,
@@ -1066,16 +1045,16 @@ class SimulateFlow(
         self, prepared: PreparedSimulationEndpoint
     ) -> EndpointOutcome | _SimulationRecordRun:
         """Plan the prepared simulate-mode Simulation Record: a refusal, a preview or the run."""
-        mode_error = self._validate_mode_args()
-        if mode_error is not None:
-            return mode_error
-        planning = self._plan_ordinary_run(
+        planning = self._plan_ordinary_simulation_records(
             list(prepared.selected_targets), prepared.test_names_map
         )
-        if isinstance(planning, EndpointOutcome):
-            return planning
-        if self.args.dry_run:
-            return self._preview_ordinary_simulation_records(planning)
+        outcome = self._finish_planning(
+            planning.aggregate_errors,
+            lambda: self._preview_ordinary_simulation_records(planning),
+            {},
+        )
+        if outcome is not None:
+            return outcome
         assert self.args.report_dir is not None, "prepared Flow requires a report root"
         return self._ordinary_simulation_record_run(planning)
 
@@ -1384,7 +1363,7 @@ class SimulateFlow(
                 simulation_record.preflight(request)
         except (OSError, ValueError) as exc:
             return self._ordinary_simulation_record_failure(exc, [])
-        return _simulation_record_preview_outcome(previews)
+        return _simulation_record_preview_outcome(previews, planning.aggregate_errors)
 
     def _ordinary_simulation_record_plan(
         self,
@@ -1551,20 +1530,6 @@ class SimulateFlow(
                     refused=True,
                 )
         return None
-
-    def _resolve_requested_targets(self) -> list[str] | EndpointOutcome:
-        handles = self._selected_target_handles()
-        self._target_handles = {handle.selector: handle for handle in handles}
-        targets = [handle.selector for handle in handles]
-        if targets:
-            return targets
-        return EndpointOutcome(
-            exit_code=EXIT_ERROR,
-            report_text=(
-                "sim: --target is required. Pass --target <name> (or a "
-                "comma-separated list); list available Targets with `booley targets`."
-            ),
-        )
 
     def _target_identity(self, target: str) -> str:
         """The identity (``vlnv#name``) of the selected Target written *target*."""
