@@ -21,6 +21,10 @@ from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from booley.dev_support.demo_contract_codec import load_contract
 
 _REPOSITORY = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_REPOSITORY / ".github/scripts"))
+
+import release
+
 _SCRIPT = _REPOSITORY / ".github/scripts/release.py"
 _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 _NOTES = "\n- Fixed a thing.\n"
@@ -681,6 +685,12 @@ def test_update_demo_pins_finds_the_repository_pins(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert load_contract(tmp_path / _CONTRACT) == replace(before, project_ref=_NEW_COMMIT)
     assert (tmp_path / _MISSION).read_text(encoding="utf-8").count(_NEW_COMMIT) == 1
+
+
+def test_qa_upstream_pins_match_the_demo_contract() -> None:
+    expected = load_contract(_REPOSITORY / _CONTRACT).upstream_ref
+
+    assert release.disagreements(_REPOSITORY, expected, list(release.UPSTREAM_PINS)) == []
 
 
 _NEEDS_REFUSED_WRITES = pytest.mark.skipif(
