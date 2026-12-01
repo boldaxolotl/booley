@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import importlib
 import json
+import os
 import sys
 import urllib.error
 from collections.abc import Callable
@@ -47,6 +48,8 @@ _TOKEN_URL = (
 )
 _MANIFEST = "https://ghcr.io/v2/boldaxolotl/booley-sandbox/manifests/1.2.10"
 _RISCV_MANIFEST = "https://ghcr.io/v2/boldaxolotl/booley-sandbox-riscv/manifests/1.2.10"
+# The registry's content negotiation: without the index types it answers
+# ``MANIFEST_UNKNOWN`` for an image index that exists.
 _ACCEPT = (
     "application/vnd.oci.image.index.v1+json, "
     "application/vnd.docker.distribution.manifest.list.v2+json, "
@@ -125,8 +128,12 @@ def test_gather_records_the_evidence_of_a_release_ready_main(
     release = importlib.import_module("release")
     command = ["--repo", str(world.repo), "gather-readiness-evidence", "--event", "schedule"]
     before = _snapshot(world.repo)
+    # A stale stat entry makes ``git status`` rewrite the index unless told not to.
+    os.utime(world.repo / "VERSION", (1, 1))
+    index = (world.repo / ".git/index").read_bytes()
 
     assert release.main(command, opener=world.fake) == 0
+    assert (world.repo / ".git/index").read_bytes() == index
 
     record = json.loads(capsys.readouterr().out)
     scheduled = _run_record(_EARLIER, "2026-11-30T10:39:26Z")
@@ -206,16 +213,33 @@ def test_gather_records_each_collision_surface(
     assert world.gather()["collisions"] == _collisions(surface)
 
 
+@pytest.mark.parametrize(
+    ("token", "scopes"),
+    [("ghp_test", "public_repo, read:org"), ("gho_test", "gist, repo")],
+    ids=["classic public_repo", "oauth repo"],
+)
 def test_gather_accepts_a_classic_token_with_a_repository_scope(
-    world: _World, monkeypatch: pytest.MonkeyPatch
+    world: _World, monkeypatch: pytest.MonkeyPatch, token: str, scopes: str
 ) -> None:
     monkeypatch.delenv("GH_TOKEN")
-    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test")
+    monkeypatch.setenv("GITHUB_TOKEN", token)
     world.fake.answers[_G] = Answer(
-        {"permissions": {"push": True}}, headers={"x-oauth-scopes": "public_repo, read:org"}
+        {"permissions": {"push": True}}, headers={"x-oauth-scopes": scopes}
     )
 
     assert world.gather()["collisions"] == _collisions()
+
+
+def test_gather_accepts_an_installation_token_in_the_jwt_form(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # GitHub's ``ghs_APPID_JWT`` form, which Actions' ``GITHUB_TOKEN`` takes.
+    token = "ghs_123_eyJhbGci.eyJpc3Mi-x_y.c2ln"
+    monkeypatch.setenv("GH_TOKEN", token)
+
+    world.gather()
+
+    assert world.fake.requests[0].headers["Authorization"] == f"Bearer {token}"
 
 
 def _pull(number: int, ref: str, *labels: str) -> dict[str, Any]:
@@ -318,6 +342,13 @@ def _compare(status: str) -> Callable[[_World], None]:
             "commit",
             _EARLIER,
         ),
+        # The recorded push run was created at the same time with a lower ID.
+        (
+            _change_run(_CONTENT_DISPATCH, created_at="2026-11-30T11:00:00Z", id=10**12),
+            "confidential_content",
+            "commit",
+            _EARLIER,
+        ),
     ],
     ids=[
         "no scheduled",
@@ -330,6 +361,7 @@ def _compare(status: str) -> Callable[[_World], None]:
         "behind",
         "identical",
         "newer dispatch",
+        "same time, higher id",
     ],
 )
 def test_gather_records_each_run_as_github_lists_it(
@@ -466,6 +498,7 @@ _UNREADABLE: dict[str, _Arrange] = {
     "run without conclusion": _bad_run(_SCHEDULED, drop="conclusion"),
     "run time": _bad_run(_SCHEDULED, run_started_at="2026-11-30T10:00:00"),
     "run created_at": _bad_run(_CONTENT_DISPATCH, created_at="soon"),
+    "run id": _bad_run(_CONTENT_DISPATCH, id="14"),
     "no workflow_runs": _answering(_PUSH, Answer({})),
     "workflow_runs object": _answering(_PUSH, Answer({"workflow_runs": {}})),
     "compare status": _answering(
@@ -475,6 +508,7 @@ _UNREADABLE: dict[str, _Arrange] = {
     "ref item": _answering(_REFS, Answer([{}])),
     "pypi versions": _answering(_PYPI, Answer({})),
     "registry token": _answering(_TOKEN_URL, Answer({})),
+    "registry token line break": _answering(_TOKEN_URL, Answer({"token": "a\nb"})),
     "manifest name": _manifest_error(404, "NAME_UNKNOWN", "repository name not known"),
     "manifest accept": _manifest_error(
         404, "MANIFEST_UNKNOWN", "OCI index found, but Accept header does not support OCI indexes"

@@ -12,7 +12,8 @@ scope. Every other token is refused.
 
 For ``ghs_``, the reported push access is assumed, not verified, to be the token's own.
 Before relying on an Actions token, a caller must check live that with ``contents: read``
-this command refuses it or lists a draft release.
+this command refuses it, or reports ``collisions.github_release`` true for a version that
+has only a draft release.
 """
 
 from __future__ import annotations
@@ -60,7 +61,8 @@ _MANIFEST_TYPES = ", ".join(
         "application/vnd.docker.distribution.manifest.v2+json",
     )
 )
-_TOKEN = re.compile(r"(?:ghs|ghp|gho)_[A-Za-z0-9_]*")
+# GitHub token bodies are opaque (a ``ghs_`` one may be a JWT): only require printable ASCII.
+_TOKEN = re.compile(r"(?:ghs|ghp|gho)_[!-~]+")
 _BEARER = re.compile(r"[!-~]+")  # Printable ASCII, so it is safe in a header.
 _RUN_STATUSES = ("completed", "in_progress", "queued", "requested", "waiting", "pending")
 _MAX_PAGES = 10
