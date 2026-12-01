@@ -71,7 +71,7 @@ class _Tool:
         self.calls: list[tuple[list[str], dict[str, Any]]] = []
         self._effect = effect
         self._returncode = returncode
-        self._stderr = stderr
+        self.stderr_text = stderr
         self._raises = raises
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -80,7 +80,7 @@ class _Tool:
             self._effect(Path(kwargs["cwd"]))
         if self._raises is not None:
             raise self._raises
-        return subprocess.CompletedProcess(argv, self._returncode, "", self._stderr)
+        return subprocess.CompletedProcess(argv, self._returncode, "", self.stderr_text)
 
 
 def _repo(tmp_path: Path) -> Path:
