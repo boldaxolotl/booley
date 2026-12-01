@@ -28,8 +28,8 @@ from booley.runtime.changelog import StableVersion, parse_stable_version
 from booley.runtime.timefmt import rfc3339_from_datetime
 
 _MAX_SCHEDULED_AGE = timedelta(hours=26)
-_COMMIT = re.compile(r"[0-9a-f]{40}")
-_CONCLUSION = re.compile(r"[a-z_]+")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+CONCLUSION = re.compile(r"[a-z_]+")
 _PREFIX = "evidence record: "
 _RECORD_KEYS = (
     "version_at_base",
@@ -160,15 +160,25 @@ def _version(value: object, name: str) -> StableVersion:
         raise ReadinessError(f"{_PREFIX}{name}: {exc}") from exc
 
 
-def _time(value: object, name: str) -> datetime:
-    text = require_str_value(value, field=_PREFIX + name)
+def parse_time(text: str) -> datetime:
+    """Return the UTC time of an ISO 8601 *text* with an offset, or raise ``ValueError``."""
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if parsed.tzinfo is not None:
             return parsed.astimezone(UTC)
     except (ValueError, OverflowError):
         pass  # Refused below, like a time without an offset.
-    raise ReadinessError(f"{_PREFIX}{name} must be an ISO 8601 time with an offset, got {text!r}")
+    raise ValueError(f"not an ISO 8601 time with an offset: {text!r}")
+
+
+def _time(value: object, name: str) -> datetime:
+    text = require_str_value(value, field=_PREFIX + name)
+    try:
+        return parse_time(text)
+    except ValueError as exc:
+        raise ReadinessError(
+            f"{_PREFIX}{name} must be an ISO 8601 time with an offset, got {text!r}"
+        ) from exc
 
 
 def _numbers(value: object, name: str) -> list[int]:
@@ -182,14 +192,14 @@ def _read_run(value: object, name: str, extra: tuple[str, ...] = ()) -> _Run | N
     fields = _fields(value, name, _RUN_KEYS + extra)
     conclusion = fields["conclusion"]
     if conclusion is not None:
-        conclusion = _matching(conclusion, f"{name}.conclusion", _CONCLUSION)
+        conclusion = _matching(conclusion, f"{name}.conclusion", CONCLUSION)
     contained = "contained_in_base" in extra and require_bool_value(
         fields["contained_in_base"], field=f"{_PREFIX}{name}.contained_in_base"
     )
     return _Run(
         conclusion,
         _time(fields["started_at"], f"{name}.started_at"),
-        _matching(fields["commit"], f"{name}.commit", _COMMIT),
+        _matching(fields["commit"], f"{name}.commit", COMMIT),
         contained,
     )
 
@@ -210,7 +220,7 @@ def _read_record(record: object) -> _Record:
     return _Record(
         _version(fields["version_at_base"], "version_at_base"),
         _version(fields["selected_version"], "selected_version"),
-        _matching(fields["release_base"], "release_base", _COMMIT),
+        _matching(fields["release_base"], "release_base", COMMIT),
         _numbers(fields["release_blockers"], "release_blockers"),
         _numbers(fields["release_pull_requests"], "release_pull_requests"),
         [require_str_value(item, field=f"{_PREFIX}fragments") for item in fragments],
