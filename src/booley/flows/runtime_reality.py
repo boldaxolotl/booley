@@ -48,12 +48,14 @@ class FlowRuntimeInspectionRequest:
     ``inside_sandbox`` implies ``runtime_available``: the caller derives both
     from one runtime, whose availability is "inside, or a container CLI
     exists". ``sandbox_command`` maps an inner argv to the argv that runs it
-    in the Project's Sandbox.
+    in the Project's Sandbox, and ``sandbox_root`` is the Project Root that
+    owns that Sandbox (a linked worktree's main checkout).
     """
 
     flow_name: str
     targets: tuple[str, ...]
     project_root: Path
+    sandbox_root: Path
     runtime_available: bool
     inside_sandbox: bool
     sandbox_command: Callable[[list[str]], list[str]]
@@ -108,13 +110,13 @@ def _check_session_binary(
     try:
         command = request.sandbox_command(["sh", "-c", f"command -v {binary}"])
         result = run_captured_bounded(command, timeout=30)
-    except session_runtime.RecoveryPendingError as exc:
+    except session_runtime.SandboxEntrySkippedError as exc:
         findings.skip(f"{label} skipped - {exc}")
         return
     except (session_runtime.SessionError, subprocess.SubprocessError, FileNotFoundError) as exc:
         findings.fail(
             f"{label} (runtime/probe error: {exc})",
-            session_runtime.sandbox_entry_remedy(request.project_root, exc),
+            session_runtime.sandbox_entry_remedy(request.sandbox_root, exc),
         )
         return
     if result.returncode == 0:
@@ -135,6 +137,6 @@ def _bake_fix(request: FlowRuntimeInspectionRequest, binary: str) -> str:
     steps = (
         in_sandbox_steps()
         if request.inside_sandbox
-        else session_runtime.sandbox_remedy(request.project_root)
+        else session_runtime.sandbox_remedy(request.sandbox_root)
     )
     return f"bake {binary} into the Sandbox Image, then recreate the Sandbox: {steps}"

@@ -41,6 +41,7 @@ def _inspect(
         flow_name="fpga",
         targets=("fpga_board",),
         project_root=root,
+        sandbox_root=root / "main",
         runtime_available=available,
         inside_sandbox=available,
         sandbox_command=command,
@@ -153,11 +154,14 @@ _REMEDY = VSCODE_INIT + ", then retry"
     ],
     ids=["outer-timeout", "recovery-pending", "sandbox-start", "os-error"],
 )
-def test_sandbox_failure_is_a_finding(tmp_path, monkeypatch, error, finding):
+def test_sandbox_failure_is_a_finding(
+    tmp_path, monkeypatch, error, finding, fake_sandbox_attachment
+):
     # The remedy is the host's: tell the host from the Sandbox, and answer the Docker
     # inventory that names how the Project's Sandbox is entered.
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(session_runtime, "sandbox_attachment", lambda _root: Attachment.VSCODE)
+    (tmp_path / "main").mkdir()
+    fake_sandbox_attachment(Attachment.VSCODE, tmp_path / "main")
 
     def failing_builder(_argv):
         raise error

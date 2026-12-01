@@ -45,13 +45,13 @@ def inspect_vivado_startup(request: FlowRuntimeInspectionRequest) -> DiagnosticR
             "check Sandbox transport and Vivado startup",
         )
         return findings.report()
-    except session_runtime.RecoveryPendingError as exc:
+    except session_runtime.SandboxEntrySkippedError as exc:
         findings.skip(f"{label} skipped - {exc}")
         return findings.report()
     except (session_runtime.SessionError, subprocess.SubprocessError, OSError) as exc:
         findings.fail(
             f"{label}: runtime/probe error: {str(exc)[:500]}",
-            session_runtime.sandbox_entry_remedy(request.project_root, exc),
+            session_runtime.sandbox_entry_remedy(request.sandbox_root, exc),
         )
         return findings.report()
     if result.returncode == 0 and marker in result.stdout.splitlines():
