@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -316,7 +317,14 @@ def test_session_without_owner_requires_project_root(tmp_path, monkeypatch, caps
 
 @pytest.mark.parametrize("command", ["doctor", "targets"])
 @pytest.mark.parametrize(
-    "placement", ["outside", "outside-unprojected-main", "under-root", "under-root-unresolved"]
+    "placement",
+    [
+        "outside",
+        "outside-unprojected-main",
+        "outside-unreadable-main",
+        "under-root",
+        "under-root-unresolved",
+    ],
 )
 def test_linked_worktree_names_its_project_root(placement, command, tmp_path, monkeypatch, capsys):
     place(monkeypatch, RuntimeLocation.HOST)
@@ -326,6 +334,16 @@ def test_linked_worktree_names_its_project_root(placement, command, tmp_path, mo
     expected = {"outside": (2, hint), "under-root": (0, "")}.get(placement, (2, _NO_PROJECT))
     if placement == "outside-unprojected-main":
         (root / ".booley").rmdir()
+    elif placement == "outside-unreadable-main":
+        # Before Python 3.14, a `.booley/` without search permission raises here.
+        exists, marker = Path.exists, main / ".booley" / "project"
+
+        def denied(path, **kwargs):
+            if path == marker:
+                raise PermissionError(13, "Permission denied", str(path))
+            return exists(path, **kwargs)
+
+        monkeypatch.setattr(Path, "exists", denied)
     elif placement == "under-root-unresolved":
         # A committed `[project].dir` stops the walk up from the worktree.
         (root / ".booley").rename(root / "state")
@@ -338,6 +356,6 @@ def test_linked_worktree_names_its_project_root(placement, command, tmp_path, mo
         monkeypatch.chdir(linked)
     reset_cache()
     monkeypatch.setattr(sys, "argv", ["booley", command])
-    # Private on purpose: only the shared precondition is under test, not the command.
+    # Private on purpose: the real commands need a full Project; only the precondition is tested.
     monkeypatch.setitem(cli._EARLY_COMMANDS, command, lambda _args, _root: 0)
     assert (cli.main(), capsys.readouterr().err) == expected

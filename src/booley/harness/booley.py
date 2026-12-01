@@ -2221,8 +2221,11 @@ def _require_command_project(command: str, project_root: Path) -> None:
     if not present:
         from booley.runtime.project_discovery import linked_project_owner
 
-        main = linked_project_owner(project_root)
-        # A worktree under the Project Root keeps the generic refusal.
+        try:
+            main = linked_project_owner(project_root)
+        except PermissionError:
+            main = None  # An unreadable main checkout is not proven to be a Project.
+        # Under the Project Root, location is not the cause: keep the generic refusal.
         if main is not None and not project_root.resolve().is_relative_to(main):
             raise ProjectRequiredError(
                 f"this is a linked worktree of {main}; run from the Project Root {main}."
