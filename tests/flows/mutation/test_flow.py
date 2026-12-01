@@ -377,8 +377,6 @@ def _fake_inspection(work_dir) -> SimpleNamespace:
 
 
 _VERILATOR_VERSION = "Verilator 5.052 2025-01-01 rev v5.052"
-#: Where ``SimulationExecution.build`` looks the preparer up.
-_ENGINE_PREPARE = "booley.flows.sim.execution.engine.prepare_simulation_build"
 
 
 def _patch_resolve_target(
@@ -494,7 +492,9 @@ def _patch_resolve_target(
             )()
         ),
     )
-    monkeypatch.setattr(_ENGINE_PREPARE, _fake_prepare)
+    monkeypatch.setattr(
+        "booley.flows.sim.execution.engine.prepare_simulation_build", _fake_prepare
+    )
     # No faked test spawns a real `verilator`: the baseline build's version is `verilator`.
     monkeypatch.setattr(
         "booley.flows.mutation.flow.verilator_version",
@@ -730,6 +730,20 @@ def test_baseline_build_runs_the_exact_command_of_the_shared_preparer(
     assert probed[0]["PATH"] == os.environ["PATH"]
 
 
+def test_build_tools_read_the_checkouts_own_booley_dir(tmp_path: Path, monkeypatch) -> None:
+    """The FuseSoC setup of a build gets its checkout's ``BOOLEY_DIR``, not the ambient one."""
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    fake = _patch_fake_simulation(monkeypatch)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "ambient-main"))
+    (tmp_path / ".booley").mkdir(exist_ok=True)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1, min_detected=0)
+
+    result = endpoint.run_with_claims(CampaignClaims())
+
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert fake.build_environments[0]["BOOLEY_DIR"] == str(tmp_path / ".booley")
+
+
 @pytest.mark.parametrize(
     "message",
     (
@@ -746,7 +760,9 @@ def test_baseline_surfaces_shared_preparation_failures(
 
     _prepare_scope_files(tmp_path, [_SCOPE])
     fake = _patch_fake_simulation(monkeypatch)
-    monkeypatch.setattr(_ENGINE_PREPARE, failing_prepare)
+    monkeypatch.setattr(
+        "booley.flows.sim.execution.engine.prepare_simulation_build", failing_prepare
+    )
     endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1)
 
     result = endpoint.run_with_claims(CampaignClaims())

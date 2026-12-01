@@ -40,6 +40,7 @@ from typing import Any, ClassVar, Literal
 from urllib.parse import quote
 
 from booley.config.project_config import load_test_configuration_field
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
 from booley.flows import artifacts as _artifacts
 from booley.flows import tool_runs
@@ -2055,6 +2056,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         settled run is appended to *runs*.
         """
         launch = phase == "run"
+        environment = dict(os.environ)
+        if not launch:
+            # The FuseSoC setup reads this checkout's inputs, not the ambient checkout's (ADR 0082).
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                environment["BOOLEY_DIR"] = str(resolve_checkout_booley_dir(work_dir))
 
         def invoke(
             command: list[str], *, timeout: int, cwd: Path | None = None
@@ -2066,8 +2072,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                     phase_label=not launch,
                     cwd=work_dir if cwd is None else cwd,
                     env=relocate_python_artifacts(
-                        os.environ,
-                        python_artifact_root(os.environ, build_path / "python-artifacts"),
+                        environment,
+                        python_artifact_root(environment, build_path / "python-artifacts"),
                         pytest_scope=f"mutation-{phase}:{build_path.resolve()}",
                     ),
                     timeout=timeout + (_MUTANT_HARD_KILL_MARGIN_S if launch else 0),
