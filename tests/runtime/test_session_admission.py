@@ -112,8 +112,15 @@ def _inspected(docker: FakeDocker) -> list[str]:
     return [call[2] for call in docker.calls if call[:2] == ["container", "inspect"]]
 
 
+@pytest.mark.parametrize(
+    ("now", "age"),
+    [
+        (datetime(2026, 9, 27, 10, 0, tzinfo=UTC), "started 2h ago"),
+        (datetime(2026, 9, 27, 8, 0, 1, tzinfo=UTC), "started just now"),
+    ],
+)
 def test_new_sandbox_at_cap_is_refused_with_live_project_and_age(
-    tmp_path: Path, docker: FakeDocker
+    tmp_path: Path, docker: FakeDocker, now: datetime, age: str
 ) -> None:
     current = tmp_path / "current"
     current.mkdir()
@@ -123,14 +130,12 @@ def test_new_sandbox_at_cap_is_refused_with_live_project_and_age(
     _cap(1)
 
     with pytest.raises(session_admission.AdmissionError) as caught:
-        session_admission.admit_start(
-            current, target_name="new", now=datetime(2026, 9, 27, 10, 0, tzinfo=UTC)
-        )
+        session_admission.admit_start(current, target_name="new", now=now)
 
     message = str(caught.value)
     assert "max_sessions=1" in message
     assert f"Project {other}" in message
-    assert "started 2h ago" in message
+    assert age in message
     assert session_admission.shell_command(["booley", "session", "down", "--project"]) in message
     assert "existing" in message
 

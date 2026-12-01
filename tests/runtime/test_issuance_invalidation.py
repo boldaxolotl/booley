@@ -13,13 +13,21 @@ from pathlib import Path
 import pytest
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.lifecycle_lock_support import observe_lifecycle_contention
+from tests.session_issuance_support import (
+    SANDBOX_IMAGE_ID,
+    install_trusted_validator,
+    issue_built,
+    plain_builder,
+    sandbox_image,
+)
 from tests.time_budget import hang_guard_s
 
+from booley.audit.diagnostic_results import Findings, Severity
 from booley.core.host_shell import quote_arg
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing import flexnet_docker
-from booley.harness import eda_grants
+from booley.harness import eda_grants, host_diagnostics
 from booley.runtime import (
     issuance_invalidation,
     session_issuance,
@@ -223,6 +231,34 @@ def _leftover_refresh_journal(name: str) -> Path:
     leftover = directory / name
     leftover.write_bytes(b"not a journal")
     return leftover
+
+
+def test_leftover_refresh_journal_blocks_no_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = (tmp_path / "project").resolve()
+    (project / ".booley").mkdir(parents=True)
+    docker = install_fake_docker(
+        tmp_path / "image-bin",
+        monkeypatch,
+        # The image's Booley Directory layout probe reports the plain directory form.
+        {"run --rm --entrypoint=python3": (0, "directory")},
+        images={SANDBOX_IMAGE_ID: sandbox_image(SANDBOX_IMAGE_ID)},
+    )
+    validator = install_trusted_validator(tmp_path, monkeypatch)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
+    _, _, issuance = issue_built(project, plain_builder(project, image=SANDBOX_IMAGE_ID))
+    leftover = _leftover_refresh_journal(hashlib.sha256(str(project).encode()).hexdigest())
+
+    assert session_runtime.status(project) == "absent"
+    assert session_runtime.validate(project) == issuance.spec_sha256
+    assert not issuance_invalidation.shared_recovery_blocks_command(read_only=True)
+    report = Findings()
+    # Private: Doctor's public inspect_host also probes the host installation and the network
+    # clock, which only patches of Booley names could replace.
+    host_diagnostics._inspect_session_stores(project, report)
+    assert not [f for f in report.report().findings if f.severity is Severity.FAIL]
+    assert leftover.read_bytes() == b"not a journal"
 
 
 def _waiting_runtime_command(
