@@ -28,6 +28,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from email.message import Message
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol, Self
@@ -88,7 +89,7 @@ Opener = Callable[[urllib.request.Request], _Response]
 
 
 class _Run(NamedTuple):
-    order: tuple[object, int]  # Creation time, then run ID.
+    order: tuple[datetime, int]  # Creation time, then run ID.
     fields: dict[str, object]
 
 
