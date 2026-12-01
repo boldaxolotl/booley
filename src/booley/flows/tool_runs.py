@@ -45,8 +45,12 @@ class ToolRun(subprocess.CompletedProcess[str]):
         self.oom_kill: OomKill | None = oom_kill
 
 
-def oom_kill_of(process: subprocess.CompletedProcess[str] | None) -> OomKill | None:
+def oom_kill_of(
+    process: subprocess.CompletedProcess[str] | SubprocessResult | None,
+) -> OomKill | None:
     """The out-of-memory kill that ended *process*; ``None`` for none or a run that never started."""
+    if isinstance(process, SubprocessResult):
+        return _oom_kill(process)
     return process.oom_kill if isinstance(process, ToolRun) else None
 
 

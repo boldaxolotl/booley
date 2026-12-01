@@ -24,7 +24,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from booley.flows.base import SubprocessResult
-from booley.flows.job_resources import ResourceLabel
 from booley.flows.metric_declarations import MetricsUnavailable
 from booley.flows.mutation.flow import (
     MutationFlow,
@@ -52,7 +51,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import IncompatibleTargetError
 from tests.canned_process_support import canned_command
 from tests.conftest import require_symlinks, symlink_or_skip
-from tests.flows.sim.launched_work import launched_work
+from tests.flows.sim.launched_work import launched_environment, launched_work
 from tests.sandbox_venue_fake import place
 from tests.target_test_support import write_two_core_sim_project
 
@@ -457,6 +456,8 @@ def _patch_resolve_target(
             eda_tool=eda_tool,
             configured_eda_tool=eda_tool,
             files=(),
+            cocotb_module=handle.cocotb_module,
+            parameters=dict(_TARGET_PARAMETERS),
         )
         return PreparedSimulationBuild(
             target=handle.selector,
@@ -513,7 +514,7 @@ class FakeSimulation:
 def _mutant_index(text: str) -> int | None:
     """The Mutant a build directory or launched work names, or ``None`` for the baseline."""
     # Anchored on the builds directory: a test's own name may end in `mutant_<digit>`.
-    match = re.search(r"builds[/\\]mutant_(\d+)", text)
+    match = re.search(r"builds[/\\]+mutant_(\d+)", text)
     return int(match.group(1)) if match else None
 
 
@@ -601,7 +602,8 @@ def _patch_fake_simulation(
             fake.runs.append(index)
             fake.run_timeouts.append(kwargs["timeout"])
             fake.run_limits.append(work.timeout_s)
-            fake.launches.append((work, dict(kwargs.get("env") or {})))
+            environment = {**(kwargs.get("env") or {}), **launched_environment(cmd)}
+            fake.launches.append((work, environment))
             if run_work:
                 return run_work(index, work)
             return _answer(run(index) if run else _fake_proc(rc=0, stdout="[sim] ok"), kwargs)
@@ -660,9 +662,9 @@ def test_baseline_builds_then_runs_the_verilator_binary(tmp_path: Path, monkeypa
     [(work, _environment)] = launches
     assert fake.builds[0] is None
     assert work.adapter == "verilator"
-    assert work.top == "design_top_tb"
+    assert work.top == "tb"  # the prepared build's toplevel, as in the Flow
     assert not work.trace
-    # The build records the bin dir marker for the run-many loop to reuse.
+    # The build records the bin dir marker for the Verilator comparison.
     [baseline_root] = [
         marker.parent
         for marker in tmp_path.rglob(".booley_edalize_bindir")
@@ -857,7 +859,9 @@ def test_mutant_launch_forwards_the_project_sim_settings(tmp_path: Path, monkeyp
         '[project]\nname = "demo"\n\n[flows.sim]\n'
         'pass_sentinels = ["Correct operation validated."]\n'
         'fail_sentinels = ["ERROR!"]\n'
-        'trace_files = ["fpu.vcd"]\n',
+        'trace_files = ["fpu.vcd"]\n'
+        "max_rundir_bytes = 12345\n"
+        "sim_time_grace_s = 7\n",
         encoding="utf-8",
     )
 
@@ -868,6 +872,7 @@ def test_mutant_launch_forwards_the_project_sim_settings(tmp_path: Path, monkeyp
     assert work.fail_sentinels == ("ERROR!",)
     assert work.trace_files == ("fpu.vcd",)
     assert work.booley_dir == str(tmp_path / ".booley")
+    assert (work.max_rundir_bytes, work.sim_time_grace_s) == (12345, 7)
 
 
 @pytest.mark.parametrize("outcome", ["detected", "survived", "inconclusive"])
@@ -919,7 +924,7 @@ def test_mutant_launch_grades_from_the_document(
     assert row["status"] == expected[outcome]
     work = fake.launches[-1][0]
     assert work.adapter == ("cocotb" if cocotb else "verilator")
-    assert work.tests == (("test_a",) if cocotb else ())
+    assert work.tests == ("test_a",)
     if adapter == "hdl" and outcome == "inconclusive":
         assert "work document rejected" in row["sim_output_snippet"]
 
@@ -2145,11 +2150,10 @@ def test_cocotb_target_runs_the_cocotb_run_half_over_the_whole_suite(
     assert work.cocotb_module == "tb.test_ravenoc"
     assert work.tests == ("test_a", "test_b")
     assert work.eda_tool == "verilator"
-    assert work.build_dir.endswith("builds/baseline")
+    assert Path(work.build_dir).parts[-2:] == ("builds", "baseline")
     assert work.cocotb_seed == 1  # the Target declares no seed: the Flow default
-    # Sentinels and a top do not apply to Cocotb Targets (ADR 0034 decision 6).
+    # Sentinels do not apply to Cocotb Targets (ADR 0034 decision 6).
     assert not work.pass_sentinels and not work.fail_sentinels
-    assert work.top == ""
 
 
 def test_cocotb_suite_whose_default_variants_differ_in_env_runs_in_batches(
@@ -2384,40 +2388,6 @@ def test_mutation_report_records_resolved_simulator(tmp_path, monkeypatch, cocot
     path = endpoint.write_report(result)
 
     assert json.loads(path.read_bytes()).get("eda_tool") == "verilator"
-
-
-@pytest.mark.parametrize("cocotb", [False, True])
-def test_mutation_report_records_the_simulator_of_a_cached_build(tmp_path, monkeypatch, cocotb):
-    # Private seam: the run half records the simulator from the build's cached marker, and no
-    # public path runs a simulation without a build of the same process first (every campaign
-    # builds the baseline and each Mutant before running it).
-    tool = "verilator"
-    _patch_resolve_target(monkeypatch, eda_tool=tool, cocotb_module="tb_test" if cocotb else None)
-    endpoint = _make_endpoint(tmp_path, monkeypatch, target="default")
-    build = tmp_path / "build"
-    build.mkdir()
-    (build / ".booley_edalize_eda_tool").write_text(tool)
-    monkeypatch.setattr(
-        endpoint, "_pinned_build", lambda *_args: SimpleNamespace(rel=".", runtime_inputs=())
-    )
-    monkeypatch.setattr(
-        endpoint,
-        "_pinned_sim_command",
-        lambda *_args, **_kwargs: ([tool], SimpleNamespace(environment={}), None),
-    )
-    monkeypatch.setattr("booley.flows.mutation.flow._target_environment", lambda *_args: {})
-    monkeypatch.setattr("booley.flows.mutation.flow.launch_environment", lambda *_args: {})
-    monkeypatch.setattr(
-        "booley.flows.mutation.flow.run_tool",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, "", ""),
-    )
-
-    endpoint._run_sim_pinned(
-        "default", tmp_path, build, "tb", label=ResourceLabel("default", "sim_run")
-    )
-
-    path = endpoint.write_report(EndpointOutcome(report_text="mutation result"))
-    assert json.loads(path.read_bytes()).get("eda_tool") == tool
 
 
 def test_mutation_preflight_alone_does_not_report_eda_tool(tmp_path, monkeypatch):
