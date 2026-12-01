@@ -1,8 +1,8 @@
 name: Release
 
-# The App key is out of reach of pull request code: only schedule and dispatch trigger this;
-# the jobs that mint its token run in the `release` Environment, only on main, on main or the
-# release base readiness read from main, keep no credential and expand nothing in a script.
+# No pull request code reaches the App key: only schedule and dispatch trigger this, and token
+# jobs run main's code, keep no credential and expand nothing in a script. A dispatched branch
+# brings its own copy of this file, so the `release` Environment must deploy from main only.
 # Re-run all jobs, never only failed ones: `prepare` alone would reuse the old decision. A
 # "not release base" readiness failure means main moved; re-run. A newer run cancels a
 # waiting one (GitHub keeps one pending run per group), never the running one.

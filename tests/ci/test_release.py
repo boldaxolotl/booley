@@ -858,12 +858,19 @@ def _open_release_pr(publisher: _Publisher) -> subprocess.CompletedProcess[str]:
 
 
 def _notify(
-    publisher: _Publisher, stage: str, job_result: str, outcome: str, version: str, reason: str
+    publisher: _Publisher,
+    stage: str,
+    job_result: str,
+    outcome: str,
+    version: str,
+    reason: str,
+    *,
+    assignee: str = "maintainer",
 ) -> subprocess.CompletedProcess[str]:
     return _release(
         *("--repo", str(publisher.repo), "notify", "--stage", stage),
         *("--job-result", job_result, "--outcome", outcome, "--version", version),
-        *("--reason", reason, "--run-url", _RUN_URL, "--assignee", "maintainer"),
+        *("--reason", reason, "--run-url", _RUN_URL, "--assignee", assignee),
     )
 
 
@@ -1020,6 +1027,20 @@ def test_notify_reports_a_failure_or_skip_once_per_title(
     assert _option(write.args, "--title") == title
     assert _option(write.args, "--label") == "release"
     assert _option(write.args, "--assignee") == "maintainer"
+
+
+@_TOOLS_BY_NAME
+def test_notify_without_a_maintainer_opens_an_unassigned_issue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch)
+
+    result = _notify(publisher, "prepare", "failure", "", "1.2.3", "", assignee="")
+
+    assert result.returncode == 0, result.stderr
+    _, create = publisher.gh.calls()
+    assert create.args[:2] == ["issue", "create"]
+    assert "--assignee" not in create.args
 
 
 @_TOOLS_BY_NAME

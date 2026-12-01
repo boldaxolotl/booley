@@ -116,7 +116,7 @@ def open_release_pr(repo: Path, target: str) -> list[str]:
 def _report(stage: str, job_result: str, outcome: str, reason: str) -> tuple[str, str] | None:
     """What happened to the stage and why, if the maintainer must hear of it."""
     if job_result == "failure":
-        return f"{stage} failed", f"the {stage} job failed"
+        return f"{stage} failed", f"the {stage} job failed; its log says why"
     # The notifying job does not run in a cancelled run, so this is the job's own limit.
     if job_result == "cancelled":
         return f"{stage} failed", f"the {stage} job was cancelled, likely by its time limit"
