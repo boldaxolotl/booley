@@ -611,7 +611,6 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         """Return the immutable selection prepared for this invocation."""
         return self._selected_target_selection().handles
 
-    # -- Run preamble ---------------------------------------------------------
     # The fixed order of a run: select Targets, refuse an empty selection, refuse
     # a disabled Flow, validate the request, plan, answer a dry run, refuse
     # planning errors, reserve the invocation directory. A Flow calls these two

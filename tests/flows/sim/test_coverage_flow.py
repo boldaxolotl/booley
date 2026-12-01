@@ -2003,11 +2003,11 @@ def _tree_snapshot(root: Path) -> dict[str, bytes | None]:
     }
 
 
-@pytest.mark.parametrize("failing", (None, "sim_1"))
+@pytest.mark.parametrize(("failing", "dry_run"), ((None, True), ("sim_1", True), ("sim_1", False)))
 def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
-    tmp_path, monkeypatch, capsys, failing
+    tmp_path, monkeypatch, capsys, failing, dry_run
 ):
-    """AC1-AC3: a coverage dry run previews per Target and changes nothing."""
+    """AC1-AC3: a coverage dry run previews per Target; planning errors precede reservation."""
     data = _coverage_project(
         tmp_path,
         monkeypatch,
@@ -2023,6 +2023,7 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
 
     preview = SimulationExecution.preview
 
+    # Private seam: both Targets of the test Project always plan.
     def preview_or_fail(self, handle, *args):
         if handle.selector == failing:
             raise fusesoc_registry.FuseSocError("broken")
@@ -2040,10 +2041,17 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
             "--target",
             "sim_0,sim_1",
             "--coverage",
-            "--dry-run",
+            *(["--dry-run"] if dry_run else []),
         ]
     )
 
+    if not dry_run:
+        assert result.exit_code == 2, result.outcome.report_text
+        assert result.outcome.report_text.splitlines()[0] == "sim planning failed: sim_1: broken"
+        assert factory_calls == []
+        # The refusal publishes its report; no Simulation Record is started.
+        assert [path.name for path in (tmp_path / "reports/sim/1").iterdir()] == ["report.json"]
+        return
     lines = ["sim_0: 1 pending work item(s)", "sim_1: 1 pending work item(s)"]
     if failing:
         lines[1] = "Dry-run planning failed: sim_1: broken"

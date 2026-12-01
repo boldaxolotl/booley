@@ -43,7 +43,6 @@ def test_refusal_precedes_build_timeout(
         _legacy_standalone_without_elab=False,
     )
     monkeypatch.setattr(flow, "_selected_target_handles", lambda: (handle,))
-    monkeypatch.setattr(flow, "_flow_enabled", lambda: True)
     monkeypatch.setattr(
         "booley.flows.sim.flow.validate_resume_manifest", lambda *_args, **_kwargs: resume
     )
@@ -84,7 +83,6 @@ def test_invalid_pre_run_commands_refuse_in_preflight(
         _legacy_standalone_without_elab=False,
     )
     monkeypatch.setattr(flow, "_selected_target_handles", lambda: (handle,))
-    monkeypatch.setattr(flow, "_flow_enabled", lambda: True)
     monkeypatch.setattr(flow, "_validate_prepared_selection", lambda *_args: None)
     monkeypatch.setattr(flow, "_effective_build_timeout_ms", lambda: 1000)
     audit = audit_flow_tables({"flows": {"sim": {"pre_run_commands": "x"}}}, ())

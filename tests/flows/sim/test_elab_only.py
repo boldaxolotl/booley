@@ -326,13 +326,9 @@ def test_early_elab_error_names_available_report_destination(
     assert seen == []
 
 
-def test_elab_only_target_resolution_error_keeps_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_elab_only_empty_selection_refusal_keeps_mode(tmp_path: Path) -> None:
     flow = SimulateFlow()
-    flow.parse_args(["--work-dir", str(tmp_path), "--target", "sim_dut", "--mode", "elab-only"])
-    # Private seam: the endpoint refuses an unknown Target before the elaboration preflight, so only a stubbed resolver reaches its error branch.
-    monkeypatch.setattr(flow, "_selected_target_handles", lambda: ())
+    flow.parse_args(["--work-dir", str(tmp_path), "--target", ",", "--mode", "elab-only"])
 
     with flow.publication_resources:
         result = flow._run()

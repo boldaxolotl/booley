@@ -540,6 +540,7 @@ def _fail_planning(monkeypatch):
     """Make every planner report one error for ``chosen1``."""
     errors = ("chosen1: broken",)
 
+    # Private seam: the test Project's Targets always plan, so no request fails planning.
     def plan(self, targets):
         mode = "elab-only" if self.name == "sim" else "implementation"
         return FlowPlan(self.name, mode, (), aggregate_errors=errors)
@@ -548,6 +549,7 @@ def _fail_planning(monkeypatch):
     monkeypatch.setattr(LintFlow, "_plan_lint", plan)
     for cls in (AsicSynthesizeFlow, FpgaImplFlow):
         monkeypatch.setattr(cls, "_plan_implementation", plan)
+    # A simulate run plans by previewing; fail one Target so the other still shows.
     preview = SimulationExecution.preview
 
     def fail_chosen1(self, handle, *args):

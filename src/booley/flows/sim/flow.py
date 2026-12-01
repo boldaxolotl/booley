@@ -213,6 +213,7 @@ class SimulateFlow(
         self._test_runs = TestRunInvocation()
         self._current_published_pre_sim_keys: set[tuple[str, str, str, int]] = set()
         self._coverage_prepared: Any = None
+        self._test_names_map: dict[str, list[str]] = {}
         self._resolved_build_timeout_ms: int | None = None
         self._target_handles: dict[str, TargetHandle] = {}
         self._work_item_plans: dict[str, TargetTestPlan] = {}
@@ -429,9 +430,7 @@ class SimulateFlow(
                 handles.detail["mode"] = self._mode.value
                 return handles
             selected = tuple(handle.selector for handle in handles)
-            return PreparedSimulationEndpoint(
-                handles, None, selected, _get_test_names(self.args.work_dir)
-            )
+            return PreparedSimulationEndpoint(handles, None, selected, self._test_names_map)
         except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
             return EndpointOutcome(
                 exit_code=EXIT_ERROR, report_text=f"sim Simulation Record preflight failed: {exc}"
@@ -478,8 +477,10 @@ class SimulateFlow(
             return None
         targets = [handle.selector for handle in handles]
         self.set_report_targets(targets)
-        test_names_map = _get_test_names(self.args.work_dir)
-        if (refusal := self._validate_prepared_selection(targets, test_names_map)) is not None:
+        self._test_names_map = _get_test_names(self.args.work_dir)
+        if (
+            refusal := self._validate_prepared_selection(targets, self._test_names_map)
+        ) is not None:
             return refusal
         self._validate_simulation_knobs()
         return self._prepare_coverage() if coverage else None

@@ -8,10 +8,12 @@ from types import SimpleNamespace
 import pytest
 
 from booley.flows.builtin_cli import parse_request
+from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record.codec import canonical_json_bytes, decode_simulation_record_manifest
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.request import SimRequest
+from booley.fusesoc import fusesoc_registry
 from tests.flows.sim.simulation_record_test_support import prerequisite_documents
 from tests.flows.sim.test_coverage_invocation import project
 
@@ -281,6 +283,24 @@ def test_missing_input_distinguishes_source_planning_error_from_suite_comparison
         assert "record workload mismatch" not in result.outcome.report_text
     else:
         assert result.outcome.detail["mismatches"] == ["test suite"]
+    assert len(executions) == 1
+
+
+def test_resume_refuses_a_planning_failure_before_its_dry_run(tmp_path, monkeypatch):
+    reports, manifest, executions = _interrupted_simulation_record(tmp_path, monkeypatch)
+
+    def fail_preview(*_args):
+        raise fusesoc_registry.FuseSocError("broken")
+
+    # Private seam: manifest validation refuses a changed Project before planning can fail.
+    monkeypatch.setattr(SimulationExecution, "preview", fail_preview)
+    result = SimulateFlow().execute(
+        SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports, dry_run=True)
+    )
+
+    assert result.exit_code == 2
+    assert result.outcome.report_text == "sim planning failed: sim_0: broken"
+    assert result.outcome.detail["mode"] == "simulate"
     assert len(executions) == 1
 
 
