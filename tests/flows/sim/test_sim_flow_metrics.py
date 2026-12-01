@@ -15,10 +15,23 @@ import pytest
 
 from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.codec import canonical_json_bytes
+from booley.flows.sim.record.coordinator import (
+    NewSimulationRecordRunRequest,
+    SimulationRecord,
+    SimulationRecordPolicy,
+)
+from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.serial_execution import observation_document
+from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationBuildResult, SimulationRunResult
-from tests.flows.sim.simulation_record_test_support import _observation, _simulation_outcome
+from tests.flows.sim.simulation_record_test_support import (
+    _admission,
+    _coverage_simulation_record_plan,
+    _observation,
+    _simulation_outcome,
+)
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 
@@ -295,7 +308,7 @@ def test_coverage_run_with_timed_out_test_keeps_simulation_metrics(
     assert observed == [("reset@1", 40), ("wrap@1", None)]
     # Collection fails after a timeout: no coverage value, but the failing test is a value.
     assert values.plain == {"tests_failed": 1, "tests_total": 2}
-    assert values.counted_items == {"tests_failed": ["wrap@1: coverage simulation timeout"]}
+    assert values.counted_items == {"tests_failed": ["wrap@1"]}
     sim = coverage_run_sim_metric_values(detail)["sim_0"]
     assert sim.plain == values.plain
     assert sim.per_test == {"cycle_count": {"reset@1": 40}}  # the timed-out run has no count
@@ -338,7 +351,7 @@ class _InfrastructureCoverageExecution(_MixedCoverageExecution):
         pytest.param(
             _FailedBuildCoverageExecution,
             "the coverage-instrumented build failed, so no Test Run ran: "
-            "coverage simulation elab_error",
+            "%Error: coverage instrumentation failed",
             id="build-failure",
         ),
         # The abort leaves the Simulation Record unfinished: no entry for either table.
@@ -386,3 +399,51 @@ def test_unreadable_coverage_record_produces_no_metrics(
 
     with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
         simulation_flow_metrics(outcome)
+
+
+def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) -> None:
+    from booley.flows.sim.metrics import simulation_flow_metrics
+
+    plan, target = _coverage_simulation_record_plan(tmp_path)
+    execution = _TimedOutCoverageExecution(cycles=40)
+    record = SimulationRecord(
+        CoverageAggregateExecutor(
+            plans={target.handle.identity: target}, execution_factory=lambda *_args: execution
+        )
+    )
+    invocation = tmp_path / "reports" / "1"
+    invocation.mkdir(parents=True)
+    policy = SimulationRecordPolicy()
+    first = record.run(
+        NewSimulationRecordRunRequest(
+            plan, tmp_path, invocation.parent, policy, invocation, _admission()
+        )
+    )
+    assert [row["detail"]["reason"] for row in first.observations] == ["", ""]
+    # Rewrite the Result as a run before this wording change stored it.
+    store = SimulationRecordStore(invocation / "targets/sim_0/record")
+    (path,) = store.root.glob("work-items/*/result.json")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["observations"][1]["detail"]["reason"] = "coverage simulation timeout"
+    path.chmod(0o600)
+    path.write_bytes(canonical_json_bytes(document))
+
+    stored = record.run(
+        NewSimulationRecordRunRequest(
+            plan,
+            tmp_path,
+            invocation.parent,
+            policy,
+            record_directory=store.root,
+            invocation_directory=invocation,
+            admission=_admission(),
+        )
+    )
+
+    assert stored.complete is True
+    assert stored.aggregate_grade == first.aggregate_grade
+    reasons = [row["detail"]["reason"] for row in stored.observations]
+    assert reasons == ["", "coverage simulation timeout"]
+    assert simulation_flow_metrics(stored).counted_items == {
+        "tests_failed": ["wrap: coverage simulation timeout"]
+    }
