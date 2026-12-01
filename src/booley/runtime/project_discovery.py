@@ -307,18 +307,13 @@ def sandbox_mount_path(project_root: Path, booley_dir: Path, location: Path) -> 
     return None
 
 
-def linked_auth_error(selected: Path | None) -> str | None:
-    """Refuse host credential mutation only for a proven linked Project checkout."""
-    if os.environ.get("BOOLEY_CONTAINER") == "1":
-        return None
+def linked_project_owner(selected: Path | None) -> Path | None:
+    """Return the Project Root owning a linked worktree, or ``None`` if none is proven."""
     _current, checkouts = _checkout_candidates(selected)
     if not checkouts or not (checkouts[0] / ".git").is_file():
         return None
     try:
         context = discover_session_context(selected)
     except (ProjectRootDiscoveryError, SourceCheckoutProjectError):
-        # Not a Booley Project worktree: auth keeps its Project-independent behavior.
         return None
-    if context.project_root != context.checkout:
-        return "Auth mutation from a linked worktree is unsupported; run from the Project Root."
-    return None
+    return context.project_root if context.project_root != context.checkout else None
