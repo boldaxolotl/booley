@@ -435,6 +435,7 @@ def test_repin_demo_pins_only_the_image_by_digest(
     assert scan["found"]
     assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64"} & set(scan["env"])
     (call,) = [call for call in demo.gh.calls() if call.args[0] == "pr"]
+    # Acceptance contract of #6134: the public pull request body names the Fly demo image.
     assert "Fly demo image" in (call.input or "")
     created = call.args
     assert created[:2] == ["pr", "create"]
@@ -594,6 +595,7 @@ def test_repin_demo_names_the_pushed_branch_when_the_pull_request_fails(
 
 
 def test_repin_demo_help_names_the_fly_demo_image() -> None:
+    """Public CLI contract (#6134): ``repin-demo --help`` names the target it rewrites."""
     result = _release("repin-demo", "--help")
 
     assert result.returncode == 0, result.stderr
