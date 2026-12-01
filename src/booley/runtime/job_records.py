@@ -35,6 +35,7 @@ from pathlib import Path
 from time import time as wall_clock
 from typing import Any
 
+from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.boundary import (
     BoundaryError,
     require_dict,
@@ -189,6 +190,23 @@ def job_log_path(run_id: str, root: Path | None) -> Path | None:
     reader of the jobs root ignores. ``None`` without a root, like a record.
     """
     return (root / run_id / "job.log") if root is not None else None
+
+
+def job_report_path(run_id: str, root: Path) -> Path:
+    """Location of the report a Job without a Flow report directory keeps beside its record."""
+    return root / run_id / "report.json"
+
+
+def publish_job_report(run_id: str, root: Path, document: dict[str, Any]) -> None:
+    """Keep *document*, as ``--json`` prints it, as the Job's report; best effort.
+
+    ``OSError`` is suppressed: without the file the Job only has no Report link.
+    """
+    path = job_report_path(run_id, root)
+    content = (json.dumps(document, indent=2) + "\n").encode("utf-8")
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_replace_bytes(path, content, mode=None)
 
 
 def write_record_strict(rec: JobRecord, root: Path | None) -> None:

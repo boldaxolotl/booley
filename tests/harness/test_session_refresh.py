@@ -41,6 +41,7 @@ issued = issuance_fixtures.issued
 issued_preview = issuance_fixtures.issued_preview
 docker = issuance_fixtures.docker
 trusted_validator = issuance_fixtures.trusted_validator
+issuable_project = issuance_fixtures.issuable_project
 
 OLD_IMAGE = "sha256:old"
 NEW_IMAGE = "sha256:new"
