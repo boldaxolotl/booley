@@ -1186,7 +1186,14 @@ def _external_alias(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeD
         ),
         pytest.param(_move_keeper, "keeper points at different bytes", id="keeper-bytes"),
         pytest.param(_rewrite_validator, "validator has changed", id="validator-bytes"),
-        pytest.param(_swap_source_for_link, "symlink", id="source-symlink-swap"),
+        pytest.param(
+            _swap_source_for_link,
+            "symlink",
+            id="source-symlink-swap",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="directory symlink requires host privilege"
+            ),
+        ),
         pytest.param(_uncanonical_source, "no longer canonical", id="source-noncanonical"),
         pytest.param(
             _external_alias, "requires checkout-local Booley Directory", id="alias-external"
@@ -1567,9 +1574,14 @@ def test_project_data_source_refusals(
     refused = (
         "too broad|mount grammar|unavailable|must be an absolute host path|must not be a symlink"
     )
-    if case in ("root", "broad", "mount-grammar"):
-        source = {"root": "/", "broad": "/home", "mount-grammar": "/tmp/evil,data"}[case]
-        monkeypatch.setenv("BOOLEY_DIR", source)
+    if case in ("root", "broad"):
+        monkeypatch.setenv("BOOLEY_DIR", {"root": "/", "broad": "/home"}[case])
+    elif case == "mount-grammar":
+        # A real directory: only the grammar check may refuse it.
+        comma = tmp_path / "evil,data"
+        comma.mkdir()
+        monkeypatch.setenv("BOOLEY_DIR", str(comma.resolve()))
+        refused = "unsafe Docker mount grammar"
     elif case == "symlink":
         actual = tmp_path / "project-data"
         actual.mkdir()
