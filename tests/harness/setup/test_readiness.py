@@ -14,6 +14,7 @@ from booley.harness.setup.project_origin import record_scaffold_origin
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 from booley.runtime.booley_dir import reset_cache, resolve_booley_dir
 from booley.runtime.paths import skills_dir
+from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.git_command_fake import GitCommandFake
 from tests.harness.doctor_run_support import write_project
 from tests.subprocess_budget import run_bounded_child
@@ -288,6 +289,36 @@ def test_guidance_must_scope_booley_tools_to_the_sandbox(
     assert all((tmp_path / name).exists() is links for name in ("AGENTS.md", "CLAUDE.md"))
     unhealthy = [f for f in report.findings if f.check_id == "guidance.links-unhealthy"]
     assert all("booley init" in f.fix for f in unhealthy)
+
+
+@pytest.mark.parametrize(
+    ("check", "check_id", "remedy"),
+    [
+        ("guidance", "guidance.links-unhealthy", "`booley worktree prepare`"),
+        ("projections", "stealth.projections-not-current", "run any Booley Flow"),
+    ],
+    ids=["guidance", "projections"],
+)
+def test_linked_worktree_remedies_do_not_name_booley_init(
+    tmp_path: Path, monkeypatch, check: str, check_id: str, remedy: str
+):
+    isolate_git(tmp_path, monkeypatch)
+    worktree = snapshot(main_project(tmp_path))
+    booley_dir = worktree / ".booley"
+    if check == "guidance":
+        (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
+    else:
+        (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
+        (booley_dir / "cores").mkdir()
+        (booley_dir / "cores" / "top.core").write_text(_core("::top:0"), encoding="utf-8")
+    reset_cache()
+    audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
+    run = readiness.check_guidance if check == "guidance" else readiness.check_stealth_cores
+
+    [finding] = [f for f in run(audit).findings if f.check_id == check_id]
+
+    assert remedy in finding.fix
+    assert "booley init" not in finding.fix
 
 
 def test_project_audit_reports_a_missing_booley_directory(tmp_path, monkeypatch):
