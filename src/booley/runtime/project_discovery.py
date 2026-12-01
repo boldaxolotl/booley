@@ -336,13 +336,3 @@ def linked_project_owner(selected: Path | None) -> Path | None:
     except (ProjectRootDiscoveryError, SourceCheckoutProjectError):
         return None
     return context.project_root if context.project_root != context.checkout else None
-
-
-def linked_auth_error(selected: Path | None) -> str | None:
-    """Refuse host credential mutation only for a proven linked Project checkout."""
-    if os.environ.get("BOOLEY_CONTAINER") == "1":
-        return None
-    # Without a proven owner, auth keeps its Project-independent behavior.
-    if linked_project_owner(selected) is not None:
-        return "Auth mutation from a linked worktree is unsupported; run from the Project Root."
-    return None
