@@ -148,6 +148,14 @@ carries environment variables only.
 
 </details>
 
+<details markdown>
+<summary>With Verilator</summary>
+
+For a Variant that starts unreset state at random values, see
+[Reset and X checking](FLOW-SIM.md#reset-and-x-checking).
+
+</details>
+
 ## Seeds (`seed`, `default_seed`)
 
 Booley gives every run an explicit random seed and records it, so a failure
