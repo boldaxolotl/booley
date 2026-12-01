@@ -198,11 +198,12 @@ def _prepare(path: Path) -> int:
 
 def _reconcile_core_library(worktree: Path) -> None:
     """Write the core projections a Flow run would; a failure only warns."""
-    from booley.fusesoc.core_projection import CoreProjectionError, reconcile_core_library
+    from booley.fusesoc import core_projection
 
     try:
-        reconcile_core_library(worktree)
-    except (CoreProjectionError, OSError, ValueError) as exc:  # ValueError: bad UTF-8 config
+        core_projection.reconcile_core_library(worktree)
+    # ValueError: a config that is not UTF-8.
+    except (core_projection.CoreProjectionError, OSError, ValueError) as exc:
         print(
             f"WARNING: stealth core copies not refreshed: {exc}; the next Flow run reports it",
             file=sys.stderr,
