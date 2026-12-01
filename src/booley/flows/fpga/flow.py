@@ -56,6 +56,7 @@ from booley.flows.plan import (
 )
 from booley.flows.reservation_phases import report_phase_end
 from booley.flows.result_table import MISSING, TARGET_WIDTH, note_line, status_cell
+from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.target_parameters import vlogparam_specs
 from booley.flows.terminal_progress import ProgressText, observe_source_names
@@ -64,7 +65,6 @@ from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.core_projection import native_cores_ignored
 from booley.presentation import colors
 from booley.presentation.terminal_table import render_table
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.platform_paths import posix_relpath
 from booley.runtime.timefmt import format_duration, utc_now_rfc3339
 from booley.targets.parameter_integrity import validate_top_parameter_intent
@@ -595,7 +595,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         if fingerprint and "-B" not in run_cmd and "--always-make" not in run_cmd:
             run_cmd = [*run_cmd, "-B"]
 
-        # F-26: _persist_fpga_log only lands at the END of a long P&R run, so
+        # F-26: the full log only lands at the END of a long P&R run, so
         # claim the log now — a tail during the wait must not read the
         # previous run's utilization/timing tail as this run's progress.
         # The command is not path-remapped: ``make -C <rel>`` resolves from the
@@ -659,7 +659,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             combined = (
                 log_text + "\n" + stderr_text + (("\n" + report_text) if report_text else "")
             )
-            self._persist_fpga_log(target, combined)
+            persist_run_log(work_root / RUN_LOG_NAME, combined, root=self.args.work_dir)
             metrics.log_path = self._publish_numbered_fpga_log(target, combined)
         if metrics.passed and fingerprint:
             fpga_cache.store(
@@ -802,29 +802,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
 
         announce_unit("verified build reuse", target=target)
         return metrics
-
-    def _persist_fpga_log(self, target: str, text: str) -> str:
-        """Write *target*'s full combined run log to its Edalize work dir.
-
-        Lands as ``run.log`` in the per-target Edalize work root the FuseSoC
-        resolution already uses. Reuses the Flow-neutral :func:`write_run_log`
-        for its tail-cap + atomic-write semantics (mirrors asic's
-        ``_persist_synth_log``). Returns the project-relative path, or ``""``
-        when the write failed — a log-write problem must never fail an
-        otherwise-finished run.
-        """
-        from booley.flows.run_log import write_run_log
-
-        log_dir = work_root_for(self.args.work_dir, self.name, target)
-        try:
-            make_directories(log_dir)
-            log_path = write_run_log(log_dir, text)
-        except OSError:
-            logger.debug(
-                "fpga_impl %s: failed to persist run.log in %s", target, log_dir, exc_info=True
-            )
-            return ""
-        return posix_relpath(log_path, self.args.work_dir)
 
     def _publish_numbered_fpga_log(self, target: str, text: str) -> str:
         """Publish captured output as best-effort invocation evidence."""

@@ -23,7 +23,7 @@ from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.runtime.filesystem_utils import make_directories
 from booley.targets.domain import TargetHandle
 
-from .base import BuiltinFlow, RequestT, SubprocessResult
+from .base import BuiltinFlow, RequestT
 from .baseline_worktree import (
     BaselineWorktreeError,
     baseline_worktree,
@@ -98,19 +98,9 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             finalize_grace_s=120,
         ).outer_timeout_s
 
-    # -- BooleyFlow abstract methods (unused: _run handles Targets directly) ----
-
     def _resolve_job_class(self) -> str:
         """Implementation runs are memory-admitted Sandbox workloads."""
         return job_slots.CLASS_MEMORY
-
-    def _build_command(self) -> list[str]:
-        """Not used: _run drives the Targets."""
-        return []
-
-    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:  # noqa: ARG002 — overrides Flow._interpret_result
-        """Not used: _run interprets each Target."""
-        return EndpointOutcome()
 
     @contextlib.contextmanager
     def _dry_run_build_root(self, target: str) -> Iterator[Path]:

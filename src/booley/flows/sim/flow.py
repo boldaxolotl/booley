@@ -73,7 +73,7 @@ from booley.runtime.filesystem_utils import make_directories
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 
-from ..base import BuiltinFlow, SubprocessResult
+from ..base import BuiltinFlow
 from ..baseline_worktree import git_full_sha
 from ..invocation import default_timeout_ms
 from .build import SimulationBuildPreparationError
@@ -583,14 +583,6 @@ class SimulateFlow(
     def _mode(self) -> SimulationMode:
         """Effective mode without erasing whether the caller supplied it."""
         return self.args.mode or SimulationMode.SIMULATE
-
-    def _build_command(self) -> list[str]:
-        # Not used — _run() is overridden for multi-config logic
-        return []
-
-    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:  # noqa: ARG002 — overrides Flow._interpret_result
-        # Not used — _run() handles interpretation directly
-        return EndpointOutcome()
 
     def _effective_timeout_ms(self) -> int:
         """Resolve the per-test timeout in ms.
