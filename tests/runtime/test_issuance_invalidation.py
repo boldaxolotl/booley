@@ -247,17 +247,17 @@ def test_leftover_refresh_journal_blocks_no_command(
     )
     validator = install_trusted_validator(tmp_path, monkeypatch)
     monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
-    _, _, issuance = issue_built(project, plain_builder(project, image=SANDBOX_IMAGE_ID))
     leftover = _leftover_refresh_journal(hashlib.sha256(str(project).encode()).hexdigest())
-
-    assert session_runtime.status(project) == "absent"
-    assert session_runtime.validate(project) == issuance.spec_sha256
-    assert not issuance_invalidation.shared_recovery_blocks_command(read_only=True)
     report = Findings()
     # Private: Doctor's public inspect_host also probes the host installation and the network
     # clock, which only patches of Booley names could replace.
     host_diagnostics._inspect_session_stores(project, report)
     assert not [f for f in report.report().findings if f.severity is Severity.FAIL]
+    _, _, issuance = issue_built(project, plain_builder(project, image=SANDBOX_IMAGE_ID))
+
+    assert session_runtime.status(project) == "absent"
+    assert session_runtime.validate(project) == issuance.spec_sha256
+    assert not issuance_invalidation.shared_recovery_blocks_command(read_only=True)
     assert leftover.read_bytes() == b"not a journal"
 
 
