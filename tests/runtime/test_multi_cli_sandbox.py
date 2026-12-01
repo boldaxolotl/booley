@@ -1,6 +1,6 @@
 """A Booley-issued Sandbox seeds exactly the Agent CLIs ``[agent] clis`` allows.
 
-Specs are built through the real init path (``_sandbox_spec_sources``) against a
+Specs are built through the real sources (``current_sandbox_spec_sources``) against a
 disposable host home holding a login for both Agent CLIs.
 """
 
@@ -11,8 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.harness import init_cmd
-from booley.harness.setup.common import InitContext
+from booley.harness import sandbox_spec_sources
 from booley.runtime import auth_token, session_issuance
 from booley.runtime import devcontainer as dc
 
@@ -52,8 +51,11 @@ def _host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml: str) -> Path:
 
 def _issue(project: Path, app: str) -> dict:
     """The spec ``booley init`` would write for *app* (built, not sealed)."""
-    sources = init_cmd._sandbox_spec_sources(
-        InitContext(project_root=project), init_cmd._NANGATE_PDK_NOT_REQUESTED, app, None
+    sources = sandbox_spec_sources.current_sandbox_spec_sources(
+        project,
+        None,
+        agent_app=app,
+        nangate_pdk_root=sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED,
     )
     inputs = session_issuance.SessionSpecInputs(sources.project_data_source, (), (), None, None)
     return sources.build(inputs)
