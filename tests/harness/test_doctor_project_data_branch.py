@@ -337,6 +337,33 @@ def test_unclassified_path_in_worktree_booley_directory_warns(tmp_path, monkeypa
         assert passed == [f"every path in {booley_dir} has a Booley Directory classification"]
 
 
+@pytest.mark.parametrize("layout", ["versioned", "paired-checkout", "tracked-in-rtl"])
+def test_unclassified_path_that_git_tracks_does_not_warn(tmp_path, monkeypatch, layout):
+    # Files a Project versions in its Booley Directory, like the picorv32 demo's README.md.
+    authored = ("README.md", "LICENSE", "sim/main.cc", ".github/workflows/ci.yml")
+    if layout == "paired-checkout":
+        checkout = _linked_worktree(tmp_path, versioned=True, paired=True)
+        booley_dir, repository = checkout / ".booley", checkout / ".booley"
+    else:
+        checkout, booley_dir = _repositories(
+            tmp_path, "main", "main" if layout == "versioned" else None
+        )
+        repository = booley_dir if layout == "versioned" else checkout
+    for name in authored:
+        _plant(booley_dir / name)
+    _identify(repository)
+    _git(repository, "add", "-f", *(str(booley_dir / name) for name in authored))
+    _git(repository, "commit", "-m", "authored files")
+    # Neither tracked nor ignored, and ignored only: both still warn.
+    _plant(booley_dir / "sim" / "scratch.cc")
+    _plant(booley_dir / "runtime" / "stray.json")
+
+    warnings = _warnings(_doctor(monkeypatch, checkout), "project-data.unclassified-path")
+
+    # sim/ holds a tracked file, so its untracked neighbour is Git's to show.
+    assert sorted(warning.subject for warning in warnings) == ["runtime/stray.json"]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="needs file names only Linux takes")
 @pytest.mark.parametrize(
     ("name", "subject"), [(b"stray\xff", "stray\\udcff"), (b" ", "' '")], ids=["not-utf8", "blank"]
