@@ -3577,9 +3577,14 @@ def project_sandbox_resolution(workspace, monkeypatch, fake_docker):
     issuance.image_id = "sha256:" + "f" * 64
     spec, state = _project_resolution_data(workspace, issuance)
 
+    placed: list[str] = []
+
     def place_state() -> None:
-        """Put *state*, as a test has edited it, on the fake as its only container."""
-        fake_docker.containers = {state["Name"].removeprefix("/"): _record(state)}
+        """Put *state*, as a test has edited it, on the fake in place of its last copy."""
+        for name in placed:
+            fake_docker.containers.pop(name, None)
+        placed[:] = [state["Name"].removeprefix("/")]
+        _place(fake_docker, placed[0], state)
 
     place_state()
     fake_docker.images[spec["image"]] = spec["image"]
