@@ -787,6 +787,7 @@ def test_cancel_without_a_live_job_says_why(app, run_id, answer):
 def test_cancel_stops_a_live_child_of_an_earlier_server(app, monkeypatch, slot, answer):
     # The test owns the child, so a SIGTERMed child stays an unreaped zombie that a
     # liveness probe still sees: shorten the cleanup grace instead of waiting 5 s.
+    # No environment variable or tool argument sets that grace.
     monkeypatch.setattr(endpoint_process, "CANCEL_GRACE_SECONDS", 0.01)
     child = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(300)"],
