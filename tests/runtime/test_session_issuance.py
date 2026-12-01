@@ -3200,7 +3200,10 @@ def test_directory_alias_proof_refuses_missing_image_identity_before_docker(monk
 
 
 @pytest.mark.parametrize("section", ["remoteEnv", "containerEnv"])
-@pytest.mark.parametrize("key", ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"])
+@pytest.mark.parametrize(
+    "key",
+    ["ANTHROPIC_API_KEY", "ANTHROPIC_WORKSPACE_ID", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"],
+)
 def test_issued_spec_rejects_unplanned_credential_environment(issued, section, key):
     project, spec, path, _ = issued
     spec[section][key] = f"${{localEnv:{key}}}"
@@ -3228,7 +3231,15 @@ def test_old_credential_schema_requires_refresh(issued):
 
 
 @pytest.mark.parametrize(
-    "damage", ["other-provider", "wrong-placeholder", "subscription-bind", "subscription-hook"]
+    "damage",
+    [
+        "other-provider",
+        "wrong-placeholder",
+        "workspace-value",
+        "custom-headers",
+        "subscription-bind",
+        "subscription-hook",
+    ],
 )
 @pytest.mark.parametrize("vivado_requested", [False, True])
 def test_sealing_rejects_policy_violations_before_issuance(
@@ -3241,6 +3252,7 @@ def test_sealing_rejects_policy_violations_before_issuance(
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_SYNTHETIC")
     (project / ".booley" / "booley.toml").write_text(
         '[agent]\nprovider="claude"\nauth="api_key"\n'
         + ('[eda.vivado]\nprovisioning="image"\n' if vivado_requested else "")
@@ -3260,6 +3272,10 @@ def test_sealing_rejects_policy_violations_before_issuance(
         spec["remoteEnv"]["OPENAI_API_KEY"] = "${localEnv:OPENAI_API_KEY}"
     elif damage == "wrong-placeholder":
         spec["remoteEnv"]["ANTHROPIC_API_KEY"] = "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
+    elif damage == "workspace-value":
+        spec["remoteEnv"]["ANTHROPIC_WORKSPACE_ID"] = "wrkspc_SYNTHETIC"
+    elif damage == "custom-headers":
+        spec["remoteEnv"]["ANTHROPIC_CUSTOM_HEADERS"] = "${localEnv:ANTHROPIC_CUSTOM_HEADERS}"
     elif damage == "subscription-bind":
         spec["mounts"].insert(
             0,
@@ -3272,7 +3288,7 @@ def test_sealing_rejects_policy_violations_before_issuance(
             if ".claude-creds-seed.json" in fragment
         )
         spec["postStartCommand"] = f"{fragment}; {spec['postStartCommand']}"
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"credential|seed"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"credential|seed|unsupported"):
         runtime_spec.preview(project, fixed(spec))
 
 

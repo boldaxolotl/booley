@@ -176,6 +176,13 @@ Where each credential comes from:
   A Codex call stops and must be invoked again after the limit resets.
 - **API key:** you pay per token.
 
+With `auth = "api_key"`, export `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` before
+you run `booley init`, which reads the key from your shell. So does a command
+that creates or rebuilds the Sandbox (`booley session up`,
+`booley session enter` or `booley session refresh`). Once the Sandbox holds the
+key, later commands that reuse the Sandbox don't need it exported. A Codex key
+saved with `booley auth` needs no export.
+
 **For long runs, run `booley auth`.** The normal login renews itself
 periodically, and a renewal can sign out every running Developer Agent or
 Specialist in the middle of a run.
@@ -368,7 +375,8 @@ threads, and the [Dashboard](USAGE.md#the-dashboard) opens in its preview panel.
 2. Open the link in a browser on this machine within 5 minutes. T3 Code opens
    with your Project in its project list. The link holds a one-time token, so
    treat it like a password; `booley session pair` prints a new one, for
-   example for a second browser.
+   example for a second browser, or if T3 Code shows "Invalid pairing token"
+   because the link was used or expired.
 3. Start a thread on the main checkout and choose Claude or Codex. During
    Setup, this is where you run `/booley-setup` again.
 

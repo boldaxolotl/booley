@@ -5,12 +5,10 @@ import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.audit.doctor_waivers import DoctorWaiverError, load_doctor_waivers, warning
-from booley.harness import doctor, web_isolation
+from booley.harness import doctor
 from booley.presentation import colors
-from booley.runtime.runtime_context import RuntimeLocation
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import write_project
-from tests.sandbox_venue_fake import place
 
 
 def _write(tmp_path, body: str) -> None:
@@ -195,12 +193,3 @@ def test_doctor_waives_one_target_s_untagged_harness(tmp_path, monkeypatch):
         (f.severity, f.subject) for f in result.findings if f.check_id == "sim.harness-untagged"
     ]
     assert untagged == [(Severity.WAIVED, "sim_cpp")]
-
-
-def _run_inside_the_sandbox(monkeypatch, root, booley_dir) -> None:
-    """Make Doctor run as inside the Sandbox, with healthy web isolation."""
-    patch_doctor_environment(monkeypatch, root, booley_dir)
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    # The egress probe only runs in a marked Sandbox; keep these tests off real DNS.
-    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    monkeypatch.setattr(web_isolation, "policy_error", lambda: None)

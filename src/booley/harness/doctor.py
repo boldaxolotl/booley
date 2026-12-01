@@ -136,6 +136,8 @@ from booley.runtime.agent_errors import ModelUnavailableError
 from booley.runtime.booley_dir import (
     BOOLEY_DIR_NAME,
     contains,
+    is_main_checkout,
+    linked_worktree_main,
     own_booley_dir,
     own_booley_dir_repo_path,
     resolve_checkout_booley_dir,
@@ -149,7 +151,7 @@ from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
 from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
 from booley.runtime.image_provenance import ImageProvenanceError, is_local_image_id
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.project_gitignore import missing_gitignore_patterns
+from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
@@ -784,8 +786,11 @@ def run_doctor(args: argparse.Namespace, project_root: Path) -> int:
         print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
         return 2
     started_at = health.run_start_stamp()
-    result = run_doctor_result(args, project_root)
-    if runtime_context.inside_session_runtime():
+    # Common Booley State describes the main checkout: a worktree's findings
+    # would pass for the Project's (#5959).
+    publish = is_main_checkout(project_root)
+    result = run_doctor_result(args, project_root, record_clean=publish)
+    if publish and runtime_context.inside_session_runtime():
         # Advisory publication must never change the manual result.
         with contextlib.suppress(Exception):
             record_manual_result(project_root, result, started_at=started_at)
@@ -815,6 +820,7 @@ def run_doctor_result(
     if pin_failure is not None:
         return pin_failure
     reporter = _create_reporter(project_root, profile=profile, verbose=verbose, concise=concise)
+    _note_linked_worktree(project_root, reporter)
     report_progress = progress or (lambda _message: None)
     report_progress("host/project checks")
     docker_exe, project = _run_project_phase(project_root, reporter)
@@ -832,6 +838,32 @@ def run_doctor_result(
     if project is not None and result.clean and result.health_evidence and record_clean:
         doctor_stamp.record_clean_run(project.common_booley_dir, project_root, deep=deep)
     return _report_deep_currency(project_root, project, result, summary, record_clean)
+
+
+def _note_linked_worktree(project_root: Path, reporter: _Reporter) -> None:
+    """Say where the Sandbox checks look and where a `booley init` remedy runs."""
+    main = linked_worktree_main(project_root)
+    if main is not None:
+        reporter.note_(
+            f"this is a linked worktree of {main}: the Sandbox checks inspect that "
+            "checkout's Sandbox, and a remedy that names booley init runs there"
+        )
+
+
+def _sandbox_project(project: ProjectAudit | None, reporter: _Reporter) -> ProjectAudit | None:
+    """The Project whose Sandbox this run inspects: the main checkout's (ADR 0082)."""
+    if project is None:
+        return None
+    main = linked_worktree_main(project.project_root)
+    if main is None:
+        return project
+    sandbox = readiness.load_project(main).project
+    if sandbox is None:
+        reporter.fail_(
+            f"Sandbox checks skipped - the main checkout {main} has no valid project config",
+            f"run `booley doctor` in {main}",
+        )
+    return sandbox
 
 
 def _check_sandbox_recovery(flow_runtime: _DoctorFlowRuntime, reporter: _Reporter) -> None:
@@ -894,6 +926,9 @@ def _report_deep_currency(
             )
             if not doctor_deep.record_deep_attempt(booley_dir, attempt):
                 info("deep result was not saved")
+    if summary is not None and not persist:
+        # The status line below is the Project's record, not this run's.
+        info("deep result was not saved: only a run in the main checkout records it")
     status = observe_deep_status(project_root)
     info(status.render())
     return replace(result, deep_status=status)
@@ -1291,19 +1326,6 @@ def _outer_branch_for_project_data(
     return None
 
 
-def _common_booley_dir(root: Path, reporter: _Reporter) -> Path | None:
-    """The Main Booley Directory holding the Job handle map.
-
-    Reports a skip with the reason when it cannot be resolved, so the checks
-    that read it never vanish silently.
-    """
-    try:
-        return resolve_common_booley_dir(root)
-    except (OSError, ValueError, RuntimeError) as exc:
-        reporter.skip_(f"Main Booley Directory checks skipped - {exc}")
-        return None
-
-
 _GOAL_LEFTOVER_DIRECTORIES = (RETIRED_GOALS_DIR, RETIRED_GOALSETS_DIR)
 
 
@@ -1381,7 +1403,8 @@ def _run_runtime_phase(
 ) -> None:
     """Run runtime-location, container, MCP, and Project checks."""
     progress("Sandbox/auth checks")
-    sandbox_image = _sandbox_image(project)
+    sandbox = _sandbox_project(project, reporter)
+    sandbox_image = _sandbox_image(sandbox)
     if project is not None:
         request = readiness.WorktreePortabilityRequest(
             project=project,
@@ -1393,13 +1416,13 @@ def _run_runtime_phase(
     _check_runtime_location(
         docker_exe, sandbox_image, reporter.pass_, reporter.warn_, reporter.skip_, reporter.fail_
     )
-    _check_sandbox_memory(project, reporter.pass_, reporter.warn_, reporter.skip_, reporter.note_)
+    _check_sandbox_memory(sandbox, reporter.pass_, reporter.warn_, reporter.skip_, reporter.note_)
     _check_sandbox_swap(
-        project, docker_exe, sandbox_image, reporter.pass_, reporter.warn_, reporter.skip_
+        sandbox, docker_exe, sandbox_image, reporter.pass_, reporter.warn_, reporter.skip_
     )
-    _check_seat_caps(project, reporter.pass_, reporter.fail_)
+    _check_seat_caps(sandbox, reporter.pass_, reporter.fail_)
     _run_container_checks(
-        project,
+        sandbox,
         docker_exe,
         sandbox_image,
         verbose,
@@ -1407,10 +1430,11 @@ def _run_runtime_phase(
         reporter.warn_,
         reporter.skip_,
         reporter.fail_,
+        checkout=project,
     )
-    _run_mcp_checks(project, docker_exe, sandbox_image, reporter)
+    _run_mcp_checks(project, sandbox, docker_exe, sandbox_image, reporter)
     # Before the Flow phase, which can start a stopped Sandbox.
-    _run_t3_code_checks(project, docker_exe, sandbox_image, reporter)
+    _run_t3_code_checks(sandbox, docker_exe, sandbox_image, reporter)
     progress("Project checks")
     _run_project_checks(project, reporter)
 
@@ -2700,17 +2724,24 @@ def _check_current_runtime_web_isolation(_pass: Check, _fail: Fail) -> None:
 
 
 def _check_current_runtime_git_identity(
-    project: ProjectAudit | None, _pass: Check, _warn: Warn, _skip: Check
+    project: ProjectAudit | None,
+    checkout: ProjectAudit | None,
+    _pass: Check,
+    _warn: Warn,
+    _skip: Check,
 ) -> None:
     """Check Git would commit as ``[agent.git]`` and no gitconfig competes with it
-    or installs a credential helper."""
-    if project is None:
+    or installs a credential helper.
+
+    ``[agent.git]`` is the Sandbox *project*'s; Git is asked in *checkout*, whose
+    branch can select conditional configuration."""
+    if project is None or checkout is None:
         _skip("Sandbox Git identity checks skipped - project config invalid")
         return
     for result in (
-        sandbox_git_identity.inspect_override(project.project_root, project.booley_dir),
-        sandbox_git_identity.inspect_gitconfig_identity(project.project_root),
-        *sandbox_git_identity.inspect_credential_helpers(project.project_root),
+        sandbox_git_identity.inspect_override(checkout.project_root, project.booley_dir),
+        sandbox_git_identity.inspect_gitconfig_identity(checkout.project_root),
+        *sandbox_git_identity.inspect_credential_helpers(checkout.project_root),
     ):
         if result.warning is not None:
             _warn(result.warning, result.fix)
@@ -2793,14 +2824,19 @@ def _run_container_checks(
     _warn: Check,
     _skip: Check,
     _fail: Fail,
+    *,
+    checkout: ProjectAudit | None,
 ) -> None:
-    """Run container EDA tool and runtime checks."""
+    """Run container EDA tool and runtime checks.
+
+    *project* owns the Sandbox; *checkout*'s Git state and Targets are what runs in it.
+    """
     from booley.runtime import runtime_context
 
     _section("Container checks")
     if runtime_context.inside_session_runtime():
         _check_current_runtime_web_isolation(_pass, _fail)
-        _check_current_runtime_git_identity(project, _pass, _warn, _skip)
+        _check_current_runtime_git_identity(project, checkout, _pass, _warn, _skip)
         _check_current_runtime_egress(_pass, _warn, _fail)
         _skip(_no_docker_skip_reason())
         return
@@ -2821,7 +2857,7 @@ def _run_container_checks(
     _check_image_bakes_current_booley(project, docker_exe, image, _pass, _warn)
     _check_container_uid(project, docker_exe, image, _pass, _warn, _fail)
     container_check = _container_command_check(docker_exe, image, verbose, _pass, _fail)
-    _run_container_tool_checks(project, container_check)
+    _run_container_tool_checks(checkout, container_check)
     _check_riscv_toolchain(docker_exe, image, _pass, _skip, _fail)
 
 
@@ -2917,36 +2953,41 @@ def _expected_sandbox_spec(project_root: Path) -> Callable[[str | None], dict] |
 
 
 def _run_mcp_checks(
-    project: ProjectAudit | None, docker_exe: str | None, image: str, reporter: _Reporter
+    project: ProjectAudit | None,
+    sandbox: ProjectAudit | None,
+    docker_exe: str | None,
+    image: str,
+    reporter: _Reporter,
 ) -> None:
     """Validate the Sandbox: devcontainer spec, excludes, Docker objects,
     auth token, and in-container MCP server discovery (ADR 0018)."""
     _section("Sandbox setup checks")
     if runtime_context.inside_session_runtime():
         _check_sandbox_mcp_server(reporter)
-    if project is None:
+    if project is None or sandbox is None:
         reporter.skip_("Sandbox setup checks skipped - project config invalid")
         return
 
     request = inspection.RuntimeInspectionRequest(
-        project.project_root,
+        sandbox.project_root,
         image,
         docker_exe,
-        declared_provider=_declared_provider(project),
-        declared_clis=_declared_clis(project),
-        eda=project.eda,
-        fpga_enabled=_flow_enabled(project, "fpga"),
-        booley_dir=project.booley_dir,
-        expected_spec=_expected_sandbox_spec(project.project_root),
+        declared_provider=_declared_provider(sandbox),
+        declared_clis=_declared_clis(sandbox),
+        eda=sandbox.eda,
+        fpga_enabled=_flow_enabled(sandbox, "fpga"),
+        booley_dir=sandbox.booley_dir,
+        expected_spec=_expected_sandbox_spec(sandbox.project_root),
     )
     reporter.diagnostics(inspection.inspect_runtime(request).report)
     reporter.diagnostics(
         inspection.inspect_interactive_git(
+            # The worktree's own index, not the main checkout's.
             inspection.InteractiveGitRequest(project.project_root, project.booley_dir)
         )
     )
-    _run_agent_credential_checks(project, reporter)
-    reporter.diagnostics(inspection.inspect_retained_resources(project.project_root, docker_exe))
+    _run_agent_credential_checks(sandbox, reporter)
+    reporter.diagnostics(inspection.inspect_retained_resources(sandbox.project_root, docker_exe))
 
     if not docker_exe:
         reporter.skip_("MCP server probe skipped - container runtime unavailable")
@@ -2956,7 +2997,7 @@ def _run_mcp_checks(
         return
     reporter.diagnostics(
         server_inspection.inspect_mcp_server(
-            _mcp_server_inspection_request(project, docker_exe, image)
+            _mcp_server_inspection_request(sandbox, docker_exe, image)
         )
     )
 
@@ -3747,7 +3788,9 @@ def _run_project_checks(project: ProjectAudit | None, reporter: _Reporter) -> No
 
     _check_ticket_leftovers(project.common_booley_dir, reporter.warn_)
     _check_handle_map_size(project.common_booley_dir, project.project_root, reporter.warn_)
-    _check_project_gitignore(project.booley_dir, reporter.pass_, reporter.warn_)
+    _check_project_gitignore(
+        project.booley_dir, project.common_booley_dir, reporter.pass_, reporter.warn_
+    )
     _check_project_trackability(project.project_root, project.booley_dir, reporter.warn_)
     _check_git_state(project.project_root, reporter.pass_, reporter.note_, reporter.fail_)
     _check_repo_footprint(project.project_root, reporter.pass_, reporter.warn_)
@@ -3882,19 +3925,28 @@ def _check_handle_map_size(booley_dir: Path, project_root: Path, _warn: Check) -
         )
 
 
-def _check_project_gitignore(booley_dir: Path, _pass: Check, _warn: Warn) -> None:
+def _check_project_gitignore(
+    booley_dir: Path, main_booley_dir: Path, _pass: Check, _warn: Warn
+) -> None:
     """Warn when ``.booley/.gitignore`` lacks a transient-state pattern ``init`` adds.
 
     A missing ``tickets/board/`` pattern leaves closed Tickets' deletions in
-    the checkout, which blocks the next Ticket's completion.
+    the checkout, which blocks the next Ticket's completion. A linked worktree
+    holds no Common Booley State, so patterns for that state are skipped there,
+    and the fix goes through a commit in the main checkout.
     """
     _warn = _warning_sink(_warn, "project.gitignore")
+    main_dir = main_booley_dir.resolve()
+    linked = booley_dir.resolve() != main_dir
+    fix = (
+        f"add any missing pattern to .gitignore in {main_dir}, run `git add .gitignore` "
+        "and `git commit` there, then merge or rebase this branch"
+        if linked
+        else runtime_context.booley_init_hint()
+    )
     gitignore = booley_dir / ".gitignore"
     if not gitignore.is_file():
-        _warn(
-            ".booley/.gitignore missing; transient Booley state may be tracked",
-            runtime_context.booley_init_hint(),
-        )
+        _warn(".booley/.gitignore missing; transient Booley state may be tracked", fix)
         return
     try:
         content = gitignore.read_text(encoding="utf-8", errors="replace")
@@ -3902,10 +3954,11 @@ def _check_project_gitignore(booley_dir: Path, _pass: Check, _warn: Warn) -> Non
         _warn(f"could not read {gitignore}: {exc}")
         return
     missing = missing_gitignore_patterns(content)
+    if linked:
+        missing = [p for p in missing if not is_common_state_pattern(p)]
     if missing:
         _warn(
-            f".booley/.gitignore is missing {len(missing)} pattern(s): {', '.join(missing)}",
-            runtime_context.booley_init_hint(),
+            f".booley/.gitignore is missing {len(missing)} pattern(s): {', '.join(missing)}", fix
         )
         return
     _pass("transient Booley state is gitignored")

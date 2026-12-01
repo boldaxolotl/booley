@@ -79,6 +79,7 @@ from booley.flows.sim.config import (
     resolve_trace_args,
     resolve_trace_files,
 )
+from booley.flows.sim.coverage_overlay import write_coverage_overlay
 from booley.flows.sim.live_progress import (
     attempt_scope,
     end_phase,
@@ -112,6 +113,7 @@ from .attempt import (
 )
 from .composition import UnsupportedSimulationAdapterError, prepare_adapter_invocation
 from .contract import (
+    CoverageBuildVariant,
     DefaultSelection,
     NamedTests,
     SelectedTestRuns,
@@ -367,6 +369,11 @@ class PreparedOrdinaryGroup:
         self._build: BuildOutcome | None = None
         self._artifact_paths: tuple[Path, ...] = ()
         self._disclosure: dict[str, object] | None = None
+
+    @property
+    def prepared(self) -> PreparedSimulationBuild:
+        """The prepared build; after a reuse hit, the retained generation."""
+        return self._attempt.prepared
 
     @property
     def build_root(self) -> Path:
@@ -820,6 +827,7 @@ class SimulationExecution:
         self._invoke = invoke
         self._options = options
         self._build_session: SimulationBuildSession | None = None
+        self._coverage: CoverageBuildVariant | None = None
 
     @contextmanager
     def ordinary_group(
@@ -829,6 +837,7 @@ class SimulationExecution:
         test_runs: tuple[TestRun, ...] | None = None,
         *,
         planning: bool = False,
+        coverage: CoverageBuildVariant | None = None,
     ) -> Iterator[PreparedOrdinaryGroup]:
         """Observe preparation and compilation within one owned group.
 
@@ -836,10 +845,15 @@ class SimulationExecution:
         them each Test runs its default Variant at the Default Seed.
         Unless *planning*, the group repeats the preparation this Job's
         planning already recorded: only a failed repeat is recorded again.
+        With *coverage* the group builds that instrumented variant in its own
+        slot, and its setup is recorded like a first preparation, since
+        coverage planning runs none.
         """
         with (
             attempt_scope(handle.selector, identity=handle.identity, tests=test_names),
-            self._ordinary_group(handle, test_names, test_runs, planning=planning) as group,
+            self._ordinary_group(
+                handle, test_names, test_runs, planning=planning, coverage=coverage
+            ) as group,
         ):
             yield group
 
@@ -851,6 +865,7 @@ class SimulationExecution:
         test_runs: tuple[TestRun, ...] | None = None,
         *,
         planning: bool = False,
+        coverage: CoverageBuildVariant | None = None,
     ) -> Iterator[PreparedOrdinaryGroup]:
         """Prepare one ordinary-HDL group for separately controlled build and launch.
 
@@ -867,13 +882,14 @@ class SimulationExecution:
         sources_before = project_compile_surface(compile_surface)
         source_declarations = _source_declarations(handle)
         announce_unit("configure", target=handle.selector)
-        with SimulationBuildSession(
-            handle, _build_variant(self._options.trace), wait_s=self._build_timeout_s()
-        ) as session:
+        slot = coverage.slot if coverage is not None else _build_variant(self._options.trace)
+        with SimulationBuildSession(handle, slot, wait_s=self._build_timeout_s()) as session:
             self._build_session = session
+            self._coverage = coverage
             group: PreparedOrdinaryGroup | None = None
             try:
-                with nullcontext() if planning else repeated_commands():
+                repeats_planning = not planning and coverage is None
+                with repeated_commands() if repeats_planning else nullcontext():
                     attempt = self._prepare_attempt(handle, test_names, test_runs=test_runs)
                 _require_attempt_log(handle, attempt)
                 group = PreparedOrdinaryGroup(
@@ -894,6 +910,7 @@ class SimulationExecution:
                 if group is not None:
                     group._release_lease()
                 self._build_session = None
+                self._coverage = None
 
     def preview(self, handle: TargetHandle, selection: SimulationSelection) -> SimulationPreview:
         """Describe the same work grouping and adapter rendering without side effects."""
@@ -1064,9 +1081,10 @@ class SimulationExecution:
 
     def _prepare_build(self, handle: TargetHandle) -> tuple[PreparedSimulationBuild, TraceMode]:
         announce_unit("configure", target=handle.selector)
-        variant = _build_variant(self._options.trace)
+        coverage = self._coverage
+        variant = coverage.slot if coverage is not None else _build_variant(self._options.trace)
         build_root = self._leased_session().new_generation()
-        overlay = _trace_overlay(handle) if self._options.trace else None
+        overlay, mode = _build_overlay(handle, coverage, trace=self._options.trace)
         try:
             prepared = prepare_simulation_build(
                 handle,
@@ -1080,9 +1098,8 @@ class SimulationExecution:
                     timeout_s=setup_timeout_s(self._build_timeout_s()),
                 ),
             )
-            if overlay is not None and prepared.resolved.cocotb_module:
-                trace_overlay.validate_cocotb_trace_mode(handle.selector, overlay.mode)
-            mode = overlay.mode if overlay is not None else TraceMode.VCD_FIFO
+            if self._options.trace and prepared.resolved.cocotb_module:
+                trace_overlay.validate_cocotb_trace_mode(handle.selector, mode)
             return prepared, mode
         finally:
             if overlay is not None:
@@ -1210,6 +1227,21 @@ def _build_variant(trace: bool) -> str:
 
 def _trace_overlay(handle: TargetHandle) -> Any:
     return trace_overlay.write_trace_overlay(handle)
+
+
+def _build_overlay(
+    handle: TargetHandle, coverage: CoverageBuildVariant | None, *, trace: bool
+) -> tuple[Any, TraceMode]:
+    """The temporary core the build resolves instead of the authored one, and its trace mode."""
+    if coverage is not None:
+        overlay = write_coverage_overlay(
+            handle, instrumentation=coverage.instrumentation, trace=trace
+        )
+        return overlay, overlay.trace_mode
+    if not trace:
+        return None, TraceMode.VCD_FIFO
+    overlay = _trace_overlay(handle)
+    return overlay, overlay.mode
 
 
 def history_test_names(

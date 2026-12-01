@@ -59,6 +59,7 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
 from booley.runtime import host_docker, mount_history
+from booley.runtime.auth_token import WORKSPACE_ID_ENV
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.devcontainer import (
     BOOLEY_DIR_TARGET,
@@ -162,6 +163,7 @@ _ALLOWED_REMOTE_ENV = (
         "BOOLEY_CREDENTIAL_SCHEMA",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "OPENAI_API_KEY",
+        WORKSPACE_ID_ENV,
         LOCAL_TIMEZONE_ENV,
     }
 )

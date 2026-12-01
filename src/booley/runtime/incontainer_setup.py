@@ -1058,6 +1058,24 @@ def _apply_claude_credential(token: str | None, home: Path | None = None) -> str
     return "written"
 
 
+def _apply_claude_custom_headers(headers: str | None, home: Path | None = None) -> None:
+    """Set ``settings.json`` ``env.ANTHROPIC_CUSTOM_HEADERS``, like the credential above.
+
+    Without *headers* the settings are left alone, so a hand-written entry survives.
+    """
+    if headers is None:
+        return
+    path = claude_settings_path(home)
+    data = _read_json_object(path, "Claude settings")
+    env_map = data.get("env")
+    if not isinstance(env_map, dict):
+        env_map = {}
+        data["env"] = env_map
+    if env_map.get("ANTHROPIC_CUSTOM_HEADERS") != headers:
+        env_map["ANTHROPIC_CUSTOM_HEADERS"] = headers
+        _write_private_json(path, data)
+
+
 def is_registrar_codex_key_file(path: Path) -> bool:
     """Whether *path* is exactly the single-key ``auth.json`` this module writes.
 
@@ -1255,6 +1273,7 @@ def apply_stored_credential(app: str, home: Path | None = None) -> str:
     if not auth_token.defers_to_cli(policy):
         _validate_persisted_policy(app, policy, home)
     if app == auth_token.APP_CLAUDE:
+        _apply_claude_custom_headers(plan.custom_headers, home)
         return _apply_claude_credential(token, home)
     if app == auth_token.APP_CODEX:
         return _apply_codex_credential(token, home)

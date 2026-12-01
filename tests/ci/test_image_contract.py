@@ -5,15 +5,15 @@ import importlib.util
 import io
 import json
 import os
-import stat
-import subprocess
 import sys
 import tarfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
 
@@ -134,158 +134,30 @@ def test_riscv_gcc_link_matches_the_tooling_pin() -> None:
     assert f"/opt/riscv/bin/riscv-none-elf-gcc-{gcc_version}\n" in commands + "\n"
 
 
-def test_contract_rejects_single_path_hard_link_group(tmp_path: Path) -> None:
-    contract = tmp_path / "contract.toml"
-    contract.write_text(
-        'schema = 1\n[common]\nhard_link_groups = [["/one"]]\n[standard]\n', encoding="utf-8"
-    )
-
-    with pytest.raises(ValueError, match="at least two paths"):
-        image_contract.load_contract(contract, "standard")
+_PROBE = 'schema = 1\n[common]\n[[common.probe]]\nname = "probe"\ncommand = "true"\n'
 
 
-def test_contract_rejects_boolean_schema_version(tmp_path: Path) -> None:
-    contract = tmp_path / "contract.toml"
-    contract.write_text("schema = true\n[common]\n[standard]\n", encoding="utf-8")
+@pytest.mark.parametrize(
+    ("contract", "message"),
+    [
+        (
+            'schema = 1\n[common]\nhard_link_groups = [["/one"]]\n[standard]\n',
+            "at least two paths",
+        ),
+        ("schema = true\n[common]\n[standard]\n", "runtime contract schema"),
+        *(
+            (f"{_PROBE}timeout_seconds = {json.dumps(value)}\n[standard]\n", "timeout_seconds")
+            for value in (True, 0, -1, "5")
+        ),
+    ],
+    ids=["one-path-group", "boolean-schema", "bool-timeout", "zero-timeout", "negative", "string"],
+)
+def test_contract_rejects_invalid_definitions(tmp_path: Path, contract: str, message: str) -> None:
+    path = tmp_path / "contract.toml"
+    path.write_text(contract, encoding="utf-8")
 
-    with pytest.raises(ValueError, match="runtime contract schema"):
-        image_contract.load_contract(contract, "standard")
-
-
-@pytest.mark.parametrize("timeout", [True, 0, -1, "5"])
-def test_contract_rejects_invalid_probe_timeout(tmp_path: Path, timeout: object) -> None:
-    contract = tmp_path / "contract.toml"
-    contract.write_text(
-        "schema = 1\n[common]\n[[common.probe]]\n"
-        f'name = "probe"\ncommand = "true"\ntimeout_seconds = {json.dumps(timeout)}\n'
-        "[standard]\n",
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match="timeout_seconds"):
-        image_contract.load_contract(contract, "standard")
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
-def test_container_probe_records_absence_hard_links_and_behavior(tmp_path: Path) -> None:
-    first = tmp_path / "first"
-    second = tmp_path / "second"
-    first.write_text("same bytes", encoding="utf-8")
-    os.link(first, second)
-    contract = {
-        "required_commands": ["sh"],
-        "required_paths": [str(first)],
-        "absent_paths": [str(tmp_path / "absent")],
-        "stripped_elf": [],
-        "hard_link_groups": [[str(first), str(second)]],
-        "probes": [
-            {"name": "shell", "command": "test 2 -eq 2", "timeout_seconds": hang_guard_s()}
-        ],
-    }
-
-    # Kept on subprocess.run: feeds the contract on stdin.
-    result = subprocess.run(
-        [sys.executable, "-c", image_contract._CONTAINER_PROBE],
-        input=json.dumps(contract),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=2 * hang_guard_s(),
-    )
-    report = json.loads(result.stdout)
-
-    assert result.returncode == 0, result.stderr
-    assert report["errors"] == []
-    assert report["hard_links"][0]["same_inode"] is True
-    assert report["absent_paths"] == [{"path": str(tmp_path / "absent"), "absent": True}]
-    assert report["probes"][0]["returncode"] == 0
-
-
-def test_container_probe_reports_missing_hard_link_without_losing_evidence(tmp_path: Path) -> None:
-    first = tmp_path / "first"
-    first.write_text("bytes", encoding="utf-8")
-    missing = tmp_path / "missing"
-    contract = {
-        "required_commands": [],
-        "required_paths": [],
-        "absent_paths": [],
-        "stripped_elf": [],
-        "hard_link_groups": [[str(missing), str(first)]],
-        "probes": [],
-    }
-
-    # Kept on subprocess.run: feeds the contract on stdin.
-    result = subprocess.run(
-        [sys.executable, "-c", image_contract._CONTAINER_PROBE],
-        input=json.dumps(contract),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=hang_guard_s(),
-    )
-    report = json.loads(result.stdout)
-
-    assert result.returncode == 0, result.stderr
-    assert report["hard_links"][0]["same_inode"] is False
-    assert any("hard-link path is unavailable" in error for error in report["errors"])
-
-
-def test_layer_contract_requires_exact_base_diff_id_prefix() -> None:
-    base = {"reference": "base", "image_id": "sha256:base", "rootfs_diff_ids": ["one", "two"]}
-    child = {"rootfs_diff_ids": ["one", "two", "three"]}
-    wrong = {"rootfs_diff_ids": ["one", "different", "three"]}
-
-    assert image_contract._layer_contract(child, base) == {
-        "base_reference": "base",
-        "base_image_id": "sha256:base",
-        "prefix_match": True,
-        "additional_layer_count": 1,
-    }
-    assert image_contract._layer_contract(wrong, base)["prefix_match"] is False
-
-
-def test_validate_keeps_probe_and_layer_failures_in_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    identities = {
-        "candidate": {
-            "reference": "candidate",
-            "image_id": "sha256:candidate",
-            "os": "linux",
-            "architecture": "amd64",
-            "rootfs_diff_ids": ["wrong", "child"],
-        },
-        "base": {
-            "reference": "base",
-            "image_id": "sha256:base",
-            "os": "linux",
-            "architecture": "amd64",
-            "rootfs_diff_ids": ["base"],
-        },
-    }
-    monkeypatch.setattr(
-        image_contract, "load_contract", lambda *_args: {"hard_link_groups": [["/a", "/b"]]}
-    )
-    monkeypatch.setattr(image_contract, "_image_identity", identities.__getitem__)
-    monkeypatch.setattr(
-        image_contract, "_probe_image", lambda *_args: {"errors": ["missing command"]}
-    )
-    monkeypatch.setattr(
-        image_contract,
-        "_layer_link_audit",
-        lambda *_args: ([{"path": "/a"}], ["hard-link group is carried by 2 exported layers"]),
-    )
-    contract = tmp_path / "contract.toml"
-    contract.write_text("schema = 1\n", encoding="utf-8")
-
-    evidence = image_contract.validate("candidate", "riscv", contract, "base")
-
-    assert evidence["layer_links"] == [{"path": "/a"}]
-    assert evidence["errors"] == [
-        "missing command",
-        "hard-link group is carried by 2 exported layers",
-        "derived image RootFS layers do not prefix-match its base image",
-    ]
+    with pytest.raises(ValueError, match=message):
+        image_contract.load_contract(path, "standard")
 
 
 @pytest.mark.skipif(
@@ -390,139 +262,218 @@ def _archive(layers: list[tuple[list[Entry], str]], *, legacy: bool = False) -> 
     return outer
 
 
-def _audit(layers: list[tuple[list[Entry], str]], **kwargs: bool) -> tuple[list[dict], list[str]]:
-    return image_contract.audit_layer_links(_archive(layers, **kwargs), GROUP)
+def _tar_of(members: dict[str, bytes]) -> io.BytesIO:
+    outer = io.BytesIO()
+    with tarfile.open(fileobj=outer, mode="w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    outer.seek(0)
+    return outer
+
+
+def _blob_archive(name: str, blob: bytes) -> io.BytesIO:
+    """A `docker save` stream whose only layer is *blob* under *name*."""
+    manifest = json.dumps([{"Layers": [name]}]).encode()
+    return _tar_of({name: blob, "manifest.json": manifest})
+
+
+_LINKED: list[tuple[list[Entry], str]] = [([FILE_LIBEXEC, LINK_PACKAGE], "gzip")]
+_SPLIT = "carried by 2 exported layers (expected 1)"
+_NOT_ONE_SET = "not one tar hard-link set"
+
+
+def _layered(*layers: tuple[list[Entry], str], legacy: bool = False) -> Callable[[], io.BytesIO]:
+    return lambda: _archive(list(layers), legacy=legacy)
+
+
+def _row(case: str, archive: Callable[[], io.BytesIO], *errors: str) -> object:
+    return pytest.param(archive, list(errors), id=case)
+
+
+_AUDIT_CASES = [
+    _row("containerd-split", _layered(([FILE_LIBEXEC], "gzip"), ([FILE_PACKAGE], "gzip")), _SPLIT),
+    _row(
+        "classic-copy-up-split",
+        _layered(([FILE_LIBEXEC], "plain"), ([FILE_LIBEXEC, LINK_PACKAGE], "plain")),
+        _SPLIT,
+    ),
+    _row(
+        "hardlink-to-other-file",
+        _layered(([FILE_LIBEXEC, (PACKAGE, "hardlink", "usr/bin/other")], "gzip")),
+        "not one tar hard-link set in exported layer 0",
+    ),
+    _row(
+        "symlink-at-path",
+        _layered(([FILE_LIBEXEC, (PACKAGE, "symlink", LIBEXEC)], "gzip")),
+        _NOT_ONE_SET,
+    ),
+    _row("two-files", _layered(([FILE_LIBEXEC, FILE_PACKAGE], "gzip")), _NOT_ONE_SET),
+    _row(
+        "missing-everywhere",
+        _layered(([("etc/os-release", "file", "")], "gzip")),
+        "carried by 0 exported layers (expected 1)",
+    ),
+    _row(
+        "unreadable-layer",
+        lambda: _blob_archive("blobs/sha256/aa", b"this is not a tar archive" * 50),
+        "exported layer is unreadable: blobs/sha256/aa",
+    ),
+    _row("legacy-symlinked-layer", _layered((_LINKED[0][0], "plain"), legacy=True)),
+    pytest.param(
+        _layered((_LINKED[0][0], "zstd")),
+        [],
+        id="zstd-decodes",
+        marks=pytest.mark.skipif(sys.version_info < (3, 14), reason="zstd needs compression.zstd"),
+    ),
+    _row(
+        "no-manifest-entry",
+        lambda: _tar_of({"manifest.json": b"[]"}),
+        "exported archive must describe exactly one image (manifest.json has 0)",
+    ),
+]
+
+
+@pytest.mark.parametrize(("archive", "expected"), _AUDIT_CASES)
+def test_layer_audit_verdicts(archive: Callable[[], io.BytesIO], expected: list[str]) -> None:
+    _, errors = image_contract.audit_layer_links(archive(), GROUP)
+
+    assert len(errors) == len(expected), errors
+    assert all(want in error for want, error in zip(expected, errors, strict=True)), errors
 
 
 def test_layer_audit_accepts_group_carried_by_one_layer() -> None:
-    rows, errors = _audit(
-        [([("etc/os-release", "file", "")], "plain"), ([FILE_LIBEXEC, LINK_PACKAGE], "gzip")]
-    )
+    archive = _archive([([("etc/os-release", "file", "")], "plain"), *_LINKED])
+
+    rows, errors = image_contract.audit_layer_links(archive, GROUP)
 
     assert errors == []
     assert {row["type"] for row in rows} == {"file", "hardlink"}
     assert {row["layer"] for row in rows} == {rows[0]["layer"]}
 
 
-def test_layer_audit_rejects_containerd_split_group() -> None:
-    _, errors = _audit([([FILE_LIBEXEC], "gzip"), ([FILE_PACKAGE], "gzip")])
-
-    assert len(errors) == 1
-    assert "carried by 2 exported layers (expected 1)" in errors[0]
-
-
-def test_layer_audit_rejects_classic_copy_up_split_group() -> None:
-    _, errors = _audit([([FILE_LIBEXEC], "plain"), ([FILE_LIBEXEC, LINK_PACKAGE], "plain")])
-
-    assert len(errors) == 1
-    assert "carried by 2 exported layers (expected 1)" in errors[0]
-
-
-def test_layer_audit_rejects_hardlink_to_a_different_file() -> None:
-    other: Entry = (PACKAGE, "hardlink", "usr/bin/other")
-
-    _, errors = _audit([([FILE_LIBEXEC, other], "gzip")])
-
-    assert len(errors) == 1
-    assert "not one tar hard-link set in exported layer 0" in errors[0]
-
-
-def test_layer_audit_rejects_symlink_at_group_path() -> None:
-    _, errors = _audit([([FILE_LIBEXEC, (PACKAGE, "symlink", LIBEXEC)], "gzip")])
-
-    assert len(errors) == 1
-    assert "not one tar hard-link set" in errors[0]
-
-
-def test_layer_audit_rejects_two_regular_files_in_one_layer() -> None:
-    _, errors = _audit([([FILE_LIBEXEC, FILE_PACKAGE], "gzip")])
-
-    assert len(errors) == 1
-    assert "not one tar hard-link set" in errors[0]
-
-
-def test_layer_audit_rejects_group_missing_everywhere() -> None:
-    _, errors = _audit([([("etc/os-release", "file", "")], "gzip")])
-
-    assert len(errors) == 1
-    assert "carried by 0 exported layers (expected 1)" in errors[0]
-
-
-def test_layer_audit_fails_closed_on_unreadable_layer() -> None:
-    outer = io.BytesIO()
-    with tarfile.open(fileobj=outer, mode="w") as tar:
-        for name, data in (
-            ("blobs/sha256/aa", b"this is not a tar archive" * 50),
-            ("manifest.json", json.dumps([{"Layers": ["blobs/sha256/aa"]}]).encode()),
-        ):
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    outer.seek(0)
-
-    _, errors = image_contract.audit_layer_links(outer, GROUP)
-
-    assert "exported layer is unreadable: blobs/sha256/aa" in errors
-
-
-def test_layer_audit_resolves_legacy_symlinked_layer_member() -> None:
-    _, errors = _audit([([FILE_LIBEXEC, LINK_PACKAGE], "plain")], legacy=True)
-
-    assert errors == []
-
-
-@pytest.mark.skipif(sys.version_info < (3, 14), reason="zstd needs compression.zstd")
-def test_layer_audit_decodes_zstd_layers() -> None:
-    _, errors = _audit([([FILE_LIBEXEC, LINK_PACKAGE], "zstd")])
-
-    assert errors == []
-
-
 def test_layer_audit_names_zstd_when_it_cannot_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    # boundary: interpreter; it has compression.zstd and no input of the audit removes it
     monkeypatch.setattr(image_contract, "_zstd", None)
-    outer = io.BytesIO()
     layer = b"\x28\xb5\x2f\xfd" + b"\0" * 64
-    with tarfile.open(fileobj=outer, mode="w") as tar:
-        for name, data in (
-            ("blobs/sha256/bb", layer),
-            ("manifest.json", json.dumps([{"Layers": ["blobs/sha256/bb"]}]).encode()),
-        ):
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    outer.seek(0)
 
-    _, errors = image_contract.audit_layer_links(outer, GROUP)
+    _, errors = image_contract.audit_layer_links(_blob_archive("blobs/sha256/bb", layer), GROUP)
 
     assert errors == [
         "exported layer blobs/sha256/bb is zstd-compressed; auditing it needs Python >= 3.14"
     ]
 
 
-def test_layer_audit_requires_exactly_one_manifest_entry() -> None:
-    outer = io.BytesIO()
-    with tarfile.open(fileobj=outer, mode="w") as tar:
-        data = b"[]"
-        info = tarfile.TarInfo("manifest.json")
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
-    outer.seek(0)
-
-    _, errors = image_contract.audit_layer_links(outer, GROUP)
-
-    assert errors == ["exported archive must describe exactly one image (manifest.json has 0)"]
-
-
-# The adapter runs a fake `docker` from PATH so no daemon is involved.
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="fake docker is a shell script")
+# `validate` drives a fake `docker` found on PATH; a bare name does not reach a .cmd on Windows.
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="validate runs on Linux CI")
+_PASSING = {"errors": [], "hard_links": [], "absent_paths": [], "probes": []}
+# Runs the container's ``python3 -c`` argument on the contract fed on stdin.
+_RUN_PROBE = f"""import subprocess, sys
+done = subprocess.run(
+    [sys.executable, "-c", args[args.index("-c") + 1]],
+    input=text, capture_output=True, text=True, timeout={hang_guard_s()},
+)
+stdout, stderr, returncode = done.stdout, done.stderr, done.returncode
+"""
 
 
-def _fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
-    script = tmp_path / "bin" / "docker"
-    script.parent.mkdir()
-    script.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
+def _identity(name: str, layers: list[str]) -> str:
+    document = {"Id": f"sha256:{name}", "Os": "linux", "Architecture": "amd64"}
+    document["Config"] = {"User": "agent", "WorkingDir": "/work"}
+    document["RootFS"] = {"Layers": layers}
+    return json.dumps([document])
+
+
+def _save_answer(tmp_path: Path, archive: io.BytesIO, then: str = "") -> str:
+    """A ``docker save`` script streaming *archive*, then running *then*."""
+    fixture = tmp_path / "save.tar"
+    fixture.write_bytes(archive.getvalue())
+    return (
+        "import os, sys, time\n"
+        f"sys.stdout.buffer.write(open({str(fixture)!r}, 'rb').read())\n"
+        f"sys.stdout.flush()\n{then}"
+    )
+
+
+def _docker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    save: str,
+    probe: dict[str, object] | str = _PASSING,
+    layers: tuple[str, ...] = ("one", "two", "three"),
+) -> PathToolFake:
+    """A ``docker`` on PATH. A dict *probe* is the ``run`` report; a str is its script."""
+    docker = PathToolFake.install(tmp_path / "bin", "docker", monkeypatch)
+    docker.answer("image", "inspect", "base", stdout=_identity("base", ["one", "two"]))
+    docker.answer("image", "inspect", stdout=_identity("img", list(layers)))
+    if isinstance(probe, str):
+        docker.answer("run", reads_input=True, script=probe)
+    else:
+        docker.answer("run", stdout=json.dumps(probe))
+    docker.answer("save", script=save)
+    return docker
+
+
+def _contract(tmp_path: Path, groups: list[list[str]], extra: str = "") -> Path:
+    path = tmp_path / "contract.toml"
+    path.write_text(
+        f"schema = 1\n[common]\nhard_link_groups = {json.dumps(groups)}\n{extra}[standard]\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+@posix_only
+def test_validate_records_probe_absence_hard_links_and_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.write_text("same bytes", encoding="utf-8")
+    os.link(first, second)
+    absent, missing = tmp_path / "absent", tmp_path / "missing"
+    groups = [[str(first), str(second)], [str(missing), str(first)]]
+    extra = (
+        f'required_commands = ["sh"]\nabsent_paths = {json.dumps([str(absent)])}\n'
+        '[[common.probe]]\nname = "shell"\ncommand = "test 2 -eq 2"\n'
+    )
+    _docker(tmp_path, monkeypatch, save=_save_answer(tmp_path, _archive([])), probe=_RUN_PROBE)
+
+    evidence = image_contract.validate(
+        "img", "standard", _contract(tmp_path, groups, extra), "base"
+    )
+
+    report = evidence["assertions"]
+    assert [group["same_inode"] for group in report["hard_links"]] == [True, False]
+    assert report["absent_paths"] == [{"path": str(absent), "absent": True}]
+    assert report["probes"][0]["returncode"] == 0
+    assert any("hard-link path is unavailable" in error for error in report["errors"])
+    assert all(str(missing) in error for error in report["errors"])  # only that group
+    assert evidence["layers"]["prefix_match"] is True
+    assert evidence["layers"]["additional_layer_count"] == 1
+
+
+@posix_only
+def test_validate_keeps_probe_and_layer_failures_in_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    split = _archive([([FILE_LIBEXEC], "gzip"), ([FILE_PACKAGE], "gzip")])
+    _docker(
+        tmp_path,
+        monkeypatch,
+        save=_save_answer(tmp_path, split),
+        probe=_PASSING | {"errors": ["missing command"]},
+        layers=("one", "different", "three"),
+    )
+
+    evidence = image_contract.validate("img", "standard", _contract(tmp_path, GROUP), "base")
+
+    missing, split_error, prefix = evidence["errors"]
+    assert missing == "missing command"
+    assert split_error.startswith("hard-link group is carried by 2 exported layers")
+    assert prefix == "derived image RootFS layers do not prefix-match its base image"
+    assert len(evidence["layer_links"]) == 2
 
 
 def _non_daemon_threads() -> list[threading.Thread]:
@@ -530,85 +481,66 @@ def _non_daemon_threads() -> list[threading.Thread]:
 
 
 @posix_only
-@pytest.mark.docker_cli
-def test_layer_link_audit_returns_promptly_and_leaves_no_thread(
+def test_validate_audits_docker_save_promptly_and_leaves_no_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fixture = tmp_path / "save.tar"
-    fixture.write_bytes(_archive([([FILE_LIBEXEC, LINK_PACKAGE], "gzip")]).getvalue())
-    _fake_docker(tmp_path, monkeypatch, f'cat "{fixture}"')
-    monkeypatch.setattr(image_contract, "_DOCKER_SAVE_DEADLINE_SECONDS", hang_guard_s())
+    _docker(tmp_path, monkeypatch, save=_save_answer(tmp_path, _archive(_LINKED)))
+    contract = _contract(tmp_path, GROUP)
     before = _non_daemon_threads()
 
     started = time.monotonic()
-    rows, errors = image_contract._layer_link_audit("img", GROUP)
+    evidence = image_contract.validate("img", "standard", contract, None)
 
-    assert errors == []
-    assert rows
+    assert evidence["errors"] == []
+    assert evidence["layer_links"]
     assert time.monotonic() - started < scaled(10)
     assert _non_daemon_threads() == before
 
 
 @posix_only
-@pytest.mark.docker_cli
-def test_layer_link_audit_reports_docker_failure_with_stderr(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure", ["exit", "hung", "closed-output"])
+def test_validate_fails_on_a_failed_docker_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    _fake_docker(tmp_path, monkeypatch, "echo 'no such image' >&2; exit 3")
-
-    with pytest.raises(RuntimeError, match="no such image"):
-        image_contract._layer_link_audit("img", GROUP)
-
-
-@posix_only
-@pytest.mark.docker_cli
-def test_layer_link_audit_kills_a_hung_docker_save(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _fake_docker(tmp_path, monkeypatch, "exec sleep 60")
-    monkeypatch.setattr(image_contract, "_DOCKER_SAVE_DEADLINE_SECONDS", scaled(1))
+    if failure == "exit":
+        save = "import sys\nsys.stderr.write('no such image')\nreturncode = 3\n"
+        message = "no such image"
+    elif failure == "hung":
+        save, message = "import time\ntime.sleep(60)\n", "deadline"
+        # boundary: clock; no test can wait 900 s and no input of validate sets the bound
+        monkeypatch.setattr(image_contract, "_DOCKER_SAVE_DEADLINE_SECONDS", scaled(1))
+    else:
+        save = _save_answer(tmp_path, _archive(_LINKED), "os.close(1)\ntime.sleep(60)\n")
+        message = "did not exit"
+        # boundary: clock; no test can wait 60 s and no input of validate sets the bound
+        monkeypatch.setattr(image_contract, "_DOCKER_SAVE_EXIT_GRACE_SECONDS", scaled(1))
+    _docker(tmp_path, monkeypatch, save=save)
+    contract = _contract(tmp_path, GROUP)
 
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match="deadline"):
-        image_contract._layer_link_audit("img", GROUP)
+    with pytest.raises(RuntimeError, match=message):
+        image_contract.validate("img", "standard", contract, None)
 
     assert time.monotonic() - started < scaled(30)
 
 
 @posix_only
-@pytest.mark.docker_cli
-def test_layer_link_audit_names_a_docker_save_that_closes_output_but_hangs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fixture = tmp_path / "save.tar"
-    fixture.write_bytes(_archive([([FILE_LIBEXEC, LINK_PACKAGE], "gzip")]).getvalue())
-    _fake_docker(tmp_path, monkeypatch, f'cat "{fixture}"; exec 1>&-; exec sleep 60')
-    monkeypatch.setattr(image_contract, "_DOCKER_SAVE_DEADLINE_SECONDS", 2 * hang_guard_s())
-    monkeypatch.setattr(image_contract, "_DOCKER_SAVE_EXIT_GRACE_SECONDS", scaled(1))
-
-    with pytest.raises(RuntimeError, match="did not exit"):
-        image_contract._layer_link_audit("img", GROUP)
-
-
-@posix_only
-@pytest.mark.docker_cli
-def test_layer_link_audit_reaps_child_when_parser_fails(
+def test_validate_reaps_docker_save_when_the_parser_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pidfile = tmp_path / "pid"
-    _fake_docker(
-        tmp_path,
-        monkeypatch,
-        f'echo $$ > "{pidfile}"; head -c 4096 /dev/zero | tr "\\0" "x"; exec sleep 60',
+    save = (
+        "import os, sys, time\n"
+        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+        "sys.stdout.write('x' * 4096)\nsys.stdout.flush()\ntime.sleep(60)\n"
     )
-    monkeypatch.setattr(image_contract, "_DOCKER_SAVE_DEADLINE_SECONDS", 2 * hang_guard_s())
+    _docker(tmp_path, monkeypatch, save=save)
 
     with pytest.raises(tarfile.TarError):
-        image_contract._layer_link_audit("img", GROUP)
+        image_contract.validate("img", "standard", _contract(tmp_path, GROUP), None)
 
-    pid = int(pidfile.read_text())
     with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+        os.kill(int(pidfile.read_text()), 0)
 
 
 _HELPER_SOURCE = Path(__file__).parents[2] / "src/booley/data/docker/base_package_inventory.py"

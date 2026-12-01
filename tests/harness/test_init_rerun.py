@@ -45,6 +45,7 @@ from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
 from tests.conftest import symlink_or_skip, use_terminal_stdin
 from tests.docker_host_support import fake_docker_host
+from tests.git_support import git
 from tests.harness.test_project_initialization import _initialize
 from tests.session_issuance_support import SHIPPED_T3_POLICY
 from tests.subprocess_budget import run_bounded_child
@@ -772,6 +773,23 @@ def test_fresh_booley_dir_is_private_lf_and_valid(repo, monkeypatch, capsys):
     capsys.readouterr()
     assert _measure(monkeypatch, repo, "--validate") == 0
     assert "declares no `[<target>.<flow>]` table" in capsys.readouterr().out
+
+    with (booley_dir / "booley.toml").open("ab") as config:
+        config.write(b'\n[features]\nenable = ["coverage-test-metrics-removal"]\n')
+    (booley_dir / "metrics.toml").unlink()
+    _initialize(repo)
+
+    written = (booley_dir / "metrics.toml").read_bytes()
+    assert tomllib.loads(written.decode()) == {"defaults": {"sim": {"tests_failed_max": 0}}}
+    assert _measure(monkeypatch, repo, "--validate") == 0
+    _initialize(repo)
+    assert (booley_dir / "metrics.toml").read_bytes() == written
+
+    # Init runs over a [features] table that dispatch refuses: no flag is on there.
+    (booley_dir / "booley.toml").write_bytes(b'[features]\nenable = ["no-such-flag"]\n')
+    (booley_dir / "metrics.toml").unlink()
+    _initialize(repo)
+    assert (booley_dir / "metrics.toml").read_bytes() == init_cmd.METRICS_TOML_SKELETON.encode()
 
 
 @pytest.mark.parametrize("mode", [0o755, 0o700])
@@ -1514,3 +1532,33 @@ def test_full_init_output_order_is_unchanged(repo, monkeypatch, capsys):
 
     assert fresh == EXPECTED_FRESH_INIT
     assert rerun == EXPECTED_RERUN_INIT
+
+
+@pytest.mark.parametrize(
+    ("existing", "status"),
+    [(b"tmp/\n", "M .booley/.gitignore"), (None, "?? .booley/.gitignore")],
+    ids=["append", "create"],
+)
+def test_gitignore_backfill_asks_for_a_commit_and_commits_nothing(repo, capsys, existing, status):
+    ignore = repo / ".booley" / ".gitignore"
+    ignore.parent.mkdir(exist_ok=True)
+    (ignore.parent / "booley.toml").write_bytes(b"[project]\nname = 'test'\n")
+    if existing is None:
+        ignore.unlink(missing_ok=True)
+    else:
+        ignore.write_bytes(existing)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "baseline")
+    commits = git(repo, "rev-list", "--count", "HEAD")
+    capsys.readouterr()
+
+    _initialize(repo)
+
+    notice = f"review and commit {ignore}; linked worktrees see only its committed version"
+    assert notice in capsys.readouterr().out
+    assert git(repo, "diff", "--cached", "--name-only") == ""
+    assert git(repo, "rev-list", "--count", "HEAD") == commits
+    # `git` strips the output, so the leading space of " M" is gone.
+    assert git(repo, "status", "--porcelain", "--", ".booley/.gitignore") == status
+    _initialize(repo)
+    assert "review and commit" not in capsys.readouterr().out

@@ -530,6 +530,24 @@ def _warn_on_image_drift(spec: dict, workspace: Path) -> None:
         )
 
 
+def _warn_on_unforwarded_credentials(spec: dict) -> None:
+    """Warn for each exported credential the spec's Agent CLIs allow but do not forward.
+
+    The forwarded credentials are fixed when the spec is issued, so a key exported only
+    later does not reach this Sandbox.
+    """
+    issued = {*(spec.get("containerEnv") or {}), *(spec.get("remoteEnv") or {})}
+    for key in sorted(_allowed_credential_keys(spec) - issued):
+        if os.environ.get(key, "").strip():
+            logger.warning(
+                "%s is exported but this Sandbox was issued without it, so the Sandbox "
+                "cannot use it; to include it, re-run `booley init` with %s exported, "
+                "then rebuild the Sandbox",
+                key,
+                key,
+            )
+
+
 def _warn_on_stale_booley_bake(spec: dict, workspace: Path) -> None:
     """Warn only when the issued immutable image proves code drift."""
     image = spec.get("image")
@@ -886,6 +904,19 @@ def _run_main_checkout_setup(
         logger.warning("post-setup hook in the main checkout failed (exit %d)", result.returncode)
 
 
+def _require_resumable(workspace: Path, request: UpRequest) -> None:
+    """Refuse to resume an existing Sandbox that does not match the current issuance."""
+    # The match skips a gateway variable this shell lacks, so name it first.
+    _require_forwarded_gateway(request.spec)
+    if not container_matches_issuance(
+        request.name, request.issuance, spec=request.spec, workspace=workspace
+    ):
+        raise SessionError(
+            f"existing Sandbox {request.name!r} does not match the current host "
+            f"issuance; {sandbox_remedy(workspace)}"
+        )
+
+
 def _run_up_transaction(
     workspace: Path,
     request: UpRequest,
@@ -898,13 +929,8 @@ def _run_up_transaction(
 ) -> None:
     parked = _park_session_for_rebuild(workspace, request, before_stop) if rebuild else None
     exists = idk.container_exists(request.name)
-    if exists and not container_matches_issuance(
-        request.name, request.issuance, spec=request.spec, workspace=workspace
-    ):
-        raise SessionError(
-            f"existing Sandbox {request.name!r} does not match the current host "
-            f"issuance; {sandbox_remedy(workspace)}"
-        )
+    if exists:
+        _require_resumable(workspace, request)
     candidate_ready = False
     relay_created = False
     try:
@@ -1005,6 +1031,7 @@ def _ensure_unlocked(
 ) -> EnsureResult:
     """Reuse the selected Sandbox, or run the headless startup transaction."""
     request = replace(_validate_up_request(workspace), ui=ui)
+    _warn_on_unforwarded_credentials(request.spec)
     selected = resolve_running_sandbox(workspace)
     if rebuild:
         _refuse_editor(selected, "rebuild from the CLI")
@@ -1070,7 +1097,6 @@ def verified_headless_container(workspace: Path, image: RefreshImage) -> str | N
         spec=spec,
         workspace=workspace,
         expected_id=selected.container_id,
-        container_held_env=True,
     ):
         return None
     try:
@@ -1829,22 +1855,16 @@ def _writable_bind(raw: object) -> dict[str, object] | None:
 
 
 def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
-    name: str,
-    issuance: Issuance,
-    *,
-    spec: dict,
-    workspace: Path,
-    expected_id: str | None = None,
-    container_held_env: bool = False,
+    name: str, issuance: Issuance, *, spec: dict, workspace: Path, expected_id: str | None = None
 ) -> bool:
     """True when an existing container exactly matches its trusted issuance.
 
     Doctor inspection and the resume path both call this. Beyond the issuance
     labels it compares the immutable image, user/workdir, mounts, environment,
     hardening, and networks against the spec and workspace.
-    ``container_held_env`` leaves out the ``remoteEnv`` keys the spec fills from the
-    caller's shell (``${localEnv:KEY}``) only when the shell supplies nothing for them:
-    the container then holds its own values. An exported value is still compared.
+    A ``remoteEnv`` key the spec fills from the caller's shell (``${localEnv:KEY}``) is
+    left out when the shell supplies nothing for it: the container holds its own value.
+    An exported value is still compared.
     """
     from booley.runtime import session_issuance as runtime_spec
 
@@ -1887,26 +1907,20 @@ def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
     is_devcontainer = isinstance(devcontainer_workspace, str) and same_host_path(
         devcontainer_workspace, workspace
     )
-    if not _environment_matches(
-        spec, config, workspace, is_devcontainer, container_held_env=container_held_env
-    ):
+    if not _environment_matches(spec, config, workspace, is_devcontainer):
         return False
     return _mounts_match_spec(
         state.get("Mounts"), spec, workspace, allow_vscode_mounts=is_devcontainer
     )
 
 
-def _environment_matches(
-    spec: dict, config: dict, workspace: Path, is_devcontainer: bool, *, container_held_env: bool
-) -> bool:
+def _environment_matches(spec: dict, config: dict, workspace: Path, is_devcontainer: bool) -> bool:
     """True when the container's environment holds every variable the spec sets."""
-    remote_env = spec.get("remoteEnv") or {}
-    if container_held_env:
-        remote_env = {
-            key: value
-            for key, value in remote_env.items()
-            if not (_LOCAL_ENV_RE.search(str(value)) and not substitute(str(value), workspace))
-        }
+    remote_env = {
+        key: value
+        for key, value in (spec.get("remoteEnv") or {}).items()
+        if not (_LOCAL_ENV_RE.search(str(value)) and not substitute(str(value), workspace))
+    }
     env_sections = (spec.get("containerEnv") or {},)
     if not is_devcontainer:
         env_sections += (remote_env,)
@@ -2271,7 +2285,7 @@ def resolve_running_sandbox(workspace: Path) -> Sandbox | None:
 
 def _validate_selected_runtime(workspace: Path, request: UpRequest, selected: Sandbox) -> None:
     if not selected.vscode:
-        # Name a missing gateway export instead of the generic "does not match" below;
+        # The match skips a gateway variable this shell lacks, so name it first;
         # a VS Code-owned Sandbox is matched without reading ``localEnv``.
         _require_forwarded_gateway(request.spec)
     if not container_matches_issuance(

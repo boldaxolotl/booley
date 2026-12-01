@@ -16,12 +16,12 @@ The functions return data and print nothing; Doctor owns the presentation.
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from booley.audit.doctor_waivers import DoctorWarning, warning
+from booley.core.credential_mask import mask_credentials
 from booley.runtime.incontainer_git_identity import (
     DEFAULT_IDENTITY,
     GitIdentityError,
@@ -49,9 +49,6 @@ _GITCONFIG_FIX = (
     f"{GITCONFIG_CHECK} in doctor-waivers.toml, or remove the user.name/user.email "
     "entries from the gitconfig named above"
 )
-_USERINFO_RE = re.compile(r"(://)[^/\s]*@")
-_QUOTED_SECRET_RE = re.compile(r"""(['"])(password|username)=[^'"]*\1""")
-_INLINE_SECRET_RE = re.compile(r"\b(password|username)=\S+")
 _NEUTRAL_VALUES = {"user.name": DEFAULT_IDENTITY.name, "user.email": DEFAULT_IDENTITY.email}
 
 
@@ -188,11 +185,8 @@ def inspect_gitconfig_identity(checkout: Path) -> IdentityCheck:
 
 
 def _redacted(text: str) -> str:
-    """Drop URL userinfo and inline ``password=``/``username=`` values; collapse whitespace."""
-    text = _USERINFO_RE.sub(r"\1***@", text)
-    text = _QUOTED_SECRET_RE.sub(r"\1\2=***\1", text)
-    text = _INLINE_SECRET_RE.sub(r"\1=***", text)
-    return " ".join(text.split())
+    """Mask URL userinfo and inline ``password=``/``username=`` values; collapse whitespace."""
+    return " ".join(mask_credentials(text).split())
 
 
 def inspect_credential_helpers(checkout: Path) -> list[IdentityCheck]:

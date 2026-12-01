@@ -89,6 +89,85 @@ def test_validate_a_loadable_file_exits_zero_and_writes_nothing(
     assert _listing(tmp_path) == before
 
 
+# The four ways to name a test metric, in a coverage default and in a coverage table.
+_TEST_METRIC_FORMS = (
+    'tests_failed_max = 0\ntrack = ["tests_total"]\noff = ["tests_failed_max"]\n'
+    'notes = { tests_failed_max = "every test passes \U0001f600" }\n'
+)
+
+
+@pytest.mark.parametrize("flag_on", [False, True], ids=["flag-off", "flag-on"])
+def test_validate_lists_each_test_metric_of_a_coverage_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag_on: bool,
+) -> None:
+    write_metrics_project(
+        tmp_path,
+        "[defaults.sim]\ntests_failed_max = 0\n"
+        f"[defaults.coverage]\n{_TEST_METRIC_FORMS}[sim_core.coverage]\n{_TEST_METRIC_FORMS}"
+        '[sim_fifo.coverage]\nline_coverage_min = 90\n[sim_fifo.sim]\ntrack = ["tests_total"]\n',
+    )
+    if flag_on:  # not the feature_flags fixture: it would hide a missing registration
+        (tmp_path / ".booley" / "booley.toml").write_bytes(
+            b'[project]\n[features]\nenable = ["coverage-test-metrics-removal"]\n'
+        )
+    expected = [
+        f"[defaults.coverage] {key}: `[defaults.<flow>]` holds bounds only; "
+        "put it in a Target table"
+        for key in ("track", "off", "notes")
+    ]
+    if flag_on:
+        forms = [
+            ("defaults", "tests_failed_max", "tests_failed_max = 0"),
+            ("sim_core", "tests_failed_max", "tests_failed_max = 0"),
+            ("sim_core", "tests_total", 'track = ["tests_total"]'),
+            ("sim_core", "tests_failed_max", 'off = ["tests_failed_max"]'),
+            (
+                "sim_core",
+                "tests_failed_max",
+                'notes = { tests_failed_max = "every test passes \U0001f600" }',
+            ),
+        ]
+        expected += [
+            f"[{target}.coverage] {key}: a `coverage` table declares coverage metrics only\n"
+            f"  write instead: [{target}.sim]\n  write instead: {line}"
+            for target, key, line in forms
+        ]
+    expected.append(f"ERROR: metrics.toml has {8 if flag_on else 3} load errors")
+
+    assert _measure(monkeypatch, tmp_path, "--validate") == 2
+    assert capsys.readouterr().err == "\n".join(expected) + "\n"
+
+
+def test_validate_moves_a_coverage_test_metric_whatever_its_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_metrics_project(
+        tmp_path,
+        '[defaults.coverage]\ntests_failed_max = "0%"\n[sim_core.coverage]\n'
+        "tests_total_min = -1\nnotes = { tests_total_min = 1 }\n",
+    )
+    (tmp_path / ".booley" / "booley.toml").write_bytes(
+        b'[project]\n[features]\nenable = ["coverage-test-metrics-removal"]\n'
+    )
+    forms = [
+        ("defaults", "tests_failed_max", 'tests_failed_max = "0%"'),
+        ("sim_core", "tests_total_min", "tests_total_min = -1"),
+        ("sim_core", "tests_total_min", "notes = { tests_total_min = 1 }"),
+    ]
+    expected = [
+        f"[{target}.coverage] {key}: a `coverage` table declares coverage metrics only\n"
+        f"  write instead: [{target}.sim]\n  write instead: {line}"
+        for target, key, line in forms
+    ]
+    expected.append("ERROR: metrics.toml has 3 load errors")
+
+    assert _measure(monkeypatch, tmp_path, "--validate") == 2
+    assert capsys.readouterr().err == "\n".join(expected) + "\n"
+
+
 BOUND_IS_ABSOLUTE = "; a bound is an absolute number, not a percentage"
 
 
@@ -962,6 +1041,11 @@ def test_a_signal_while_storing_leaves_a_complete_run_and_a_matching_exit(
 
 class _BrokenPipe:
     """A stdout whose reader is gone."""
+
+    encoding = "utf-8"  # ``booley.main`` and the table renderer ask the stream about itself
+
+    def isatty(self) -> bool:
+        return False
 
     def write(self, _text: str) -> int:
         raise BrokenPipeError

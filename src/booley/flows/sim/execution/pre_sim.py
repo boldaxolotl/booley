@@ -6,7 +6,7 @@ import os
 import shutil
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from booley.core.file_lock import active_child_lease_fd
@@ -89,6 +89,28 @@ def run_pre_sim_commands(
         timeout_s,
         (ResourceLabel(handle.selector, "sim_pre_run"), resource_flags),
     )
+
+
+def run_immutable_pre_sim(
+    fire: Callable[..., PreSimEvidence | None],
+    *,
+    publish: Callable[[PreSimEvidence], object],
+    guard: Callable[[], Callable[[], None]],
+) -> PreSimEvidence | None:
+    """Fire Pre-Sim Commands once under immutable build access.
+
+    *fire* is the caller's :func:`run_pre_sim_commands` call, left to be told
+    that the build root is not exposed. *guard* snapshots the state the firing
+    must not change and returns the check, which raises when it did. *publish*
+    receives a firing that ran, before the check. The check also runs when
+    nothing fired, so it refuses protected state that is already bad.
+    """
+    check = guard()
+    evidence = fire(expose_build_root=False)
+    if evidence is not None:
+        publish(evidence)
+    check()
+    return evidence
 
 
 def _pre_sim_environment(
@@ -367,4 +389,4 @@ def _reap_pre_sim(process):
         return None, None
 
 
-__all__ = ["run_pre_sim_commands"]
+__all__ = ["run_immutable_pre_sim", "run_pre_sim_commands"]
