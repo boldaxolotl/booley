@@ -228,8 +228,8 @@ class VerilatorCoverageExecution:
         assert self._group is not None, "a coverage run follows a successful build"
         try:
             return self._run_prepared(request, self._group)
-        except (SimulationBuildSlotError, ArtifactValidationError) as exc:
-            return SimulationRunResult("inconclusive", str(exc), infrastructure_error=True)
+        except SimulationBuildSlotError as exc:
+            return _launch_failure(exc)
 
     def set_pre_sim_evidence_sink(self, sink: Callable[[PreSimEvidence], None]) -> None:
         """Install an attempt-owned publisher before any coverage run starts."""
@@ -274,8 +274,8 @@ class VerilatorCoverageExecution:
             # Pre-Sim Commands and the run before this one could change the bundle.
             self._verify_bundle()
         run_cwd = self._attempt_run_cwd or (self._handle.project_root / work.run_cwd).resolve()
-        outcome = group.launch_bundle(prepared.build_root, evidence_root, run_cwd)
-        return replace(_run_result(outcome), pre_sim=pre_sim)
+        result = _launch_run(group, prepared.build_root, evidence_root, run_cwd)
+        return replace(result, pre_sim=pre_sim)
 
     def _fire_pre_sim(
         self,
@@ -670,6 +670,20 @@ def _image_identity(root: Path, paths: tuple[Path, ...]) -> tuple[tuple[str, int
         return tuple(identities)
     except OSError as exc:
         raise SimulationBuildSlotError(f"cannot verify coverage image: {exc}") from exc
+
+
+def _launch_run(
+    group: PreparedOrdinaryGroup, bundle_root: Path, evidence_root: Path, run_cwd: Path
+) -> SimulationRunResult:
+    """Launch through the ordinary path; a launch it refuses is an infrastructure error."""
+    try:
+        return _run_result(group.launch_bundle(bundle_root, evidence_root, run_cwd))
+    except (SimulationBuildSlotError, ArtifactValidationError) as exc:
+        return _launch_failure(exc)
+
+
+def _launch_failure(exc: Exception) -> SimulationRunResult:
+    return SimulationRunResult("inconclusive", str(exc), infrastructure_error=True)
 
 
 def _run_result(outcome: SimulationTargetOutcome) -> SimulationRunResult:

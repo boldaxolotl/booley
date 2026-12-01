@@ -1033,6 +1033,41 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
     assert progress["pending_targets"] == []
 
 
+def _pre_change_execution(old: str, infrastructure: bool, stage: str):
+    """An execution that records *old* and its class, as a pre-change build or launch did.
+
+    A launch then had its own adapter result file.
+    """
+    from booley.flows.sim.verilator_coverage import SimulationBuildResult
+
+    class Stored(NativeExecution):
+        def build(self, request):
+            if stage == "run":
+                return super().build(request)
+            return SimulationBuildResult(False, old, infrastructure_error=infrastructure)
+
+        def run(self, request):
+            stale = self.evidence_root / f".booley-coverage-adapter-{'a' * 32}.json"
+            stale.write_text("{}", encoding="utf-8")
+            return SimulationRunResult("inconclusive", old, infrastructure_error=True)
+
+    return Stored()
+
+
+def _pre_change_record(invocation: Path, stage: str):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.record.store import SimulationRecordStore
+
+    store = SimulationRecordStore(invocation / "record")
+    # A failed launch leaves its coverage work item to be resumed; a failed build finishes it.
+    assert bool(store.scan().interrupted) is (stage == "run")
+    if stage == "build":
+        return read_coverage_record(invocation / "coverage.json").coverage_record
+    # A launch failure ends the collection before a Target projection is published.
+    (retained,) = (invocation / "record").rglob("coverage-record/coverage.json")
+    return load_coverage_record(retained).coverage_record
+
+
 @pytest.mark.parametrize(
     ("old", "infrastructure", "stage"),
     [
@@ -1045,7 +1080,6 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
 def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evaluates(
     tmp_path, monkeypatch, old: str, infrastructure: bool, stage: str
 ):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
     from booley.flows.sim.coverage_policy import (
         ApprovedWaiverSet,
         CoverageCriterion,
@@ -1053,36 +1087,11 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         evaluate_coverage_record,
     )
     from booley.flows.sim.coverage_record import DurableTargetIdentity
-    from booley.flows.sim.coverage_record_store import load_coverage_record
-    from booley.flows.sim.record.store import SimulationRecordStore
-    from booley.flows.sim.verilator_coverage import SimulationBuildResult
-
-    # *old* and its class are what a coverage build, or a launch with its own adapter result
-    # file, recorded before they used the ordinary path.
-    class Stored(NativeExecution):
-        def build(self, request):
-            if stage == "run":
-                return super().build(request)
-            return SimulationBuildResult(False, old, infrastructure_error=infrastructure)
-
-        def run(self, request):
-            stale = self.evidence_root / f".booley-coverage-adapter-{'a' * 32}.json"
-            stale.write_text("{}", encoding="utf-8")
-            return SimulationRunResult("inconclusive", old, infrastructure_error=True)
 
     data = _coverage_project(tmp_path, monkeypatch)
-    result = _coverage(tmp_path, Stored())
+    result = _coverage(tmp_path, _pre_change_execution(old, infrastructure, stage))
 
-    invocation = data.parent / "reports/sim/1/targets/sim_0"
-    store = SimulationRecordStore(invocation / "record")
-    # A failed launch leaves its coverage work item to be resumed; a failed build finishes it.
-    assert bool(store.scan().interrupted) is (stage == "run")
-    if stage == "build":
-        record = read_coverage_record(invocation / "coverage.json").coverage_record
-    else:
-        # A launch failure ends the collection before a Target projection is published.
-        (retained,) = (invocation / "record").rglob("coverage-record/coverage.json")
-        record = load_coverage_record(retained).coverage_record
+    record = _pre_change_record(data.parent / "reports/sim/1/targets/sim_0", stage)
     assert record.target.selector == "sim_0"
     assert result.exit_code == 2
     code = "COV_INFRASTRUCTURE_ERROR" if infrastructure else "COV_COVERAGE_BUILD_FAILED"

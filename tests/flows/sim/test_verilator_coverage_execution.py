@@ -1225,6 +1225,27 @@ def test_coverage_launch_failure_uses_the_ordinary_wording(
 
 
 @pytest.mark.parametrize(
+    "case",
+    [{"result": AdapterResult(False, True, 0, ("wrap",))}, {"process": SubprocessResult(1)}],
+    ids=["unauthenticated", "pass-contradicts-exit"],
+)
+def test_coverage_launch_failure_after_pre_sim_keeps_its_evidence(
+    tmp_path: Path, monkeypatch, case: dict
+) -> None:
+    _pre_sim_config(tmp_path, "[flows.sim]\npre_run_commands = ['printf ok']\n")
+    execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    captured.update(case)
+    with _built_coverage(execution, target) as built:
+        assert built.success
+
+        result = execution.run(_run_request(target, raw_path))
+
+    assert (result.verdict, result.infrastructure_error) == ("inconclusive", True)
+    assert result.pre_sim is not None
+    assert result.pre_sim.status == "passed"
+
+
+@pytest.mark.parametrize(
     "termination", ["disk_budget", "sim_time_stall", "trace_stall", "fatal_init"]
 )
 def test_coverage_infrastructure_guard_preserves_abort_evidence(
@@ -1446,10 +1467,24 @@ def test_each_harness_launches_one_process_per_test_run(
     assert len(captured["run_scripts"]) == 2
     assert [work.tests for work in captured["launched"]] == [("wrap",), ("wrap",)]
     names = [f"{number:03d}-{run.name}" for number, run in enumerate(runs, start=1)]
-    for script, work, name in zip(
-        captured["run_scripts"], captured["launched"], names, strict=True
+    raw_paths = [tmp_path / "coverage" / "native" / "raw" / f"{name}.dat" for name in names]
+    _assert_coverage_destinations(captured, raw_paths, harness, hooks_expected=bool(events))
+    assert [run.collection for run in result.runs] == ["included", "included"]
+    paths = [item.path for item in result.artifacts if item.kind == "raw_native"]
+    assert [path for path in paths if path.startswith("native/raw/")] == [
+        f"native/raw/{name}.dat" for name in names
+    ]
+    hooks = ("artifact:hook:001", "artifact:hook:002") if events else ()
+    assert result.coverage_window.hook_artifacts == hooks
+
+
+def _assert_coverage_destinations(
+    captured, raw_paths: list[Path], harness: str, *, hooks_expected: bool
+) -> None:
+    """Each launch names its own raw coverage file the way its harness reads it."""
+    for script, work, raw in zip(
+        captured["run_scripts"], captured["launched"], raw_paths, strict=True
     ):
-        raw = tmp_path / "coverage" / "native" / "raw" / f"{name}.dat"
         exports = _exports(script)
         plusargs = [arg for arg in work.plusargs if arg.startswith("+verilator+coverage")]
         if harness == "custom_main":
@@ -1458,14 +1493,7 @@ def test_each_harness_launches_one_process_per_test_run(
         else:
             assert plusargs == [f"+verilator+coverage+file+{raw}"]
             assert "BOOLEY_COVERAGE_FILE" not in exports
-        assert ("BOOLEY_COVERAGE_HOOK_EVIDENCE" in exports) == bool(events)
-    assert [run.collection for run in result.runs] == ["included", "included"]
-    paths = [item.path for item in result.artifacts if item.kind == "raw_native"]
-    assert [path for path in paths if path.startswith("native/raw/")] == [
-        f"native/raw/{name}.dat" for name in names
-    ]
-    hooks = ("artifact:hook:001", "artifact:hook:002") if events else ()
-    assert result.coverage_window.hook_artifacts == hooks
+        assert ("BOOLEY_COVERAGE_HOOK_EVIDENCE" in exports) == hooks_expected
 
 
 def _row(verdict: str, **fields) -> AdapterResult:
@@ -1536,6 +1564,21 @@ _OUTCOME_CASES = [
         ("inconclusive", _ABORTED),
         ["COV_INFRASTRUCTURE_ERROR"],
         id="unauthenticated",
+    ),
+    pytest.param(
+        {
+            "result": AdapterResult(False, True, 0, ("wrap",)),
+            "process": SubprocessResult(returncode=-9, timed_out=True),
+        },
+        ("inconclusive", _ABORTED),
+        ["COV_INFRASTRUCTURE_ERROR"],
+        id="unauthenticated-timeout",
+    ),
+    pytest.param(
+        {"process": SubprocessResult(returncode=1)},
+        ("inconclusive", _ABORTED),
+        ["COV_INFRASTRUCTURE_ERROR"],
+        id="pass-contradicts-exit",
     ),
 ]
 
