@@ -56,6 +56,7 @@ from booley.flows.sim.build import (
     simulation_build_script,
     simulation_setup_command,
 )
+from booley.flows.sim.build_parallelism import LaneKind
 from booley.flows.sim.build_session import (
     SimulationBuildSession,
     SimulationBuildSlotError,
@@ -369,18 +370,6 @@ class SimulationBuildHandle:
     _prepared: PreparedSimulationBuild
     _trace_mode: TraceMode
     _build: BuildOutcome
-
-
-def adopt_simulation_build(
-    handle: TargetHandle, prepared: PreparedSimulationBuild
-) -> SimulationBuildHandle:
-    """Wrap an untraced image the caller compiled itself.
-
-    For the Mutation Flow's build half only; it goes when that half uses
-    :meth:`SimulationExecution.build`.
-    """
-    build = BuildOutcome(ran=True, verdict="pass", failure_kind=None, returncode=0)
-    return SimulationBuildHandle(handle, prepared, TraceMode.VCD_FIFO, build)
 
 
 @dataclass(frozen=True)
@@ -990,6 +979,8 @@ class SimulationExecution:
         Target build lease covers preparation and compile only and is released
         before this returns. No shared build slot is taken and nothing is
         reused. A failed preparation or compile is returned, not raised.
+
+        The build has no admitted core share, so it prepares on the unreserved lane.
         """
         slot = simulation_build_slot(handle, _build_variant(self._options.trace))
         with (
@@ -997,7 +988,9 @@ class SimulationExecution:
             TargetBuildLease(slot, wait_s=self._build_timeout_s()),
         ):
             try:
-                prepared, trace_mode = self._prepare_build(handle, build_root=build_root)
+                prepared, trace_mode = self._prepare_build(
+                    handle, build_root=build_root, lane_kind="unreserved"
+                )
             except (SimulationBuildPreparationError, fusesoc_registry.FuseSocError) as exc:
                 failed = BuildOutcome(
                     ran=False, verdict=None, failure_kind="infrastructure", reason=str(exc)
@@ -1317,7 +1310,11 @@ class SimulationExecution:
         )
 
     def _prepare_build(
-        self, handle: TargetHandle, *, build_root: Path | None = None
+        self,
+        handle: TargetHandle,
+        *,
+        build_root: Path | None = None,
+        lane_kind: LaneKind = "admitted",
     ) -> tuple[PreparedSimulationBuild, TraceMode]:
         """Prepare into *build_root*, else into a new generation of the leased slot."""
         announce_unit("configure", target=handle.selector)
@@ -1332,6 +1329,7 @@ class SimulationExecution:
                 build_root=build_root,
                 resolution_vlnv=overlay.vlnv if overlay is not None else None,
                 environment=simulation_target_environment(handle),
+                lane_kind=lane_kind,
                 setup_runner=measured_setup_runner(
                     self._invoke,
                     target=handle.selector,

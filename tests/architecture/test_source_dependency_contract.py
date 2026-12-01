@@ -13,6 +13,7 @@ from tests.architecture import contract as contract_module
 from tests.architecture.booley_contract import BOOLEY_SOURCE_DEPENDENCY_CONTRACT
 from tests.architecture.contract import evaluate_contract, format_problems
 from tests.architecture.import_graph import (
+    Dependency,
     SourceModule,
     SourceTreeAnalysis,
     analyze_imports,
@@ -21,6 +22,7 @@ from tests.architecture.import_graph import (
 )
 
 _SOURCE_ROOT = Path(__file__).parents[2] / "src" / "booley"
+_SEED = Path("seed.py")
 
 _SIMULATION_RECORD_STORAGE_TYPES = frozenset(
     {
@@ -62,6 +64,14 @@ def test_production_source_dependencies_obey_approved_contract(
     production_source: SourceTreeAnalysis,
 ) -> None:
     dependencies = production_source.dependencies
+    mutation_import = Dependency(
+        "booley.flows.mutation.flow", "booley.flows.sim.build", _SEED, 1, 0
+    )
+    # The contract holds the Mutation Flow to the Simulation execution interface.
+    assert "D42" in {
+        problem.rule
+        for problem in evaluate_contract((mutation_import,), BOOLEY_SOURCE_DEPENDENCY_CONTRACT)
+    }
 
     problems = evaluate_contract(dependencies, BOOLEY_SOURCE_DEPENDENCY_CONTRACT)
 
@@ -426,12 +436,21 @@ def test_health_consumers_reach_shared_health_without_the_doctor_worker(
     assert (_SOURCE_ROOT / "harness" / "auto_doctor.py").is_file()
 
 
-def test_mutation_flow_may_compose_the_simulation_flow(tmp_path: Path) -> None:
-    """The one-way dependency the Mutation Flow is built on stays allowed."""
+@pytest.mark.parametrize(
+    ("seeded", "imported", "forbidden"),
+    (
+        ("flows/sim/execution/__init__.py", "booley.flows.sim.execution", False),
+        ("flows/sim/build.py", "booley.flows.sim.build", True),
+    ),
+)
+def test_mutation_flow_may_compose_the_simulation_flow(
+    tmp_path: Path, seeded: str, imported: str, forbidden: bool
+) -> None:
+    """The Mutation Flow imports only the Simulation execution interface."""
     root = tmp_path / "booley"
     for relative, text in (
-        ("flows/sim/build.py", "def prepare(): ...\n"),
-        ("flows/mutation/flow.py", "from booley.flows.sim.build import prepare\n"),
+        (seeded, "def prepare(): ...\n"),
+        ("flows/mutation/flow.py", f"from {imported} import prepare\n"),
     ):
         path = root / relative
         for package in (root, *(root / parent for parent in Path(relative).parents[:-1])):
@@ -439,11 +458,14 @@ def test_mutation_flow_may_compose_the_simulation_flow(tmp_path: Path) -> None:
             (package / "__init__.py").touch()
         path.write_text(text, encoding="utf-8")
 
-    report = format_problems(
-        evaluate_contract(analyze_imports(root), BOOLEY_SOURCE_DEPENDENCY_CONTRACT)
-    )
+    dependencies = analyze_imports(root)
+    report = format_problems(evaluate_contract(dependencies, BOOLEY_SOURCE_DEPENDENCY_CONTRACT))
 
-    assert "D42" not in report
+    assert any(
+        edge.source == "booley.flows.mutation.flow" and edge.target == imported
+        for edge in dependencies
+    )
+    assert ("D42" in report) is forbidden
     assert "D8" not in report
 
 

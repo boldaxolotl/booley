@@ -7,12 +7,14 @@ fake elaboration and simulation results.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.metadata
 import itertools
 import json
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -490,7 +492,9 @@ def _patch_resolve_target(
             )()
         ),
     )
-    monkeypatch.setattr("booley.flows.mutation.flow.prepare_simulation_build", _fake_prepare)
+    monkeypatch.setattr(
+        "booley.flows.sim.execution.engine.prepare_simulation_build", _fake_prepare
+    )
     # No faked test spawns a real `verilator`: the baseline build's version is `verilator`.
     monkeypatch.setattr(
         "booley.flows.mutation.flow.verilator_version",
@@ -509,6 +513,19 @@ class FakeSimulation:
     run_limits: list[int] = field(default_factory=list)  # the limit the simulator was given
     build_environments: list[dict[str, str]] = field(default_factory=list)  # each build's env
     launches: list[tuple[PreparedSimulationWork, dict[str, str]]] = field(default_factory=list)
+
+
+def _is_build_script(cmd: Any) -> bool:
+    """Whether *cmd* is the ``sh -c`` script of ``SimulationExecution.build``."""
+    return isinstance(cmd, list) and len(cmd) == 3 and "BOOLEY_BUILD_STAGE token=" in cmd[2]
+
+
+def answer_build(cmd: list[str], proc: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
+    """*proc*, the canned answer of a build, with the terminal record the build script prints."""
+    token = re.search(r"BOOLEY_BUILD_STAGE token=(\w+)", cmd[2])[1]
+    answered = copy.copy(proc)
+    answered.stdout = f"{proc.stdout or ''}\nBOOLEY_BUILD_STAGE token={token} rc={proc.returncode} duration_ms=1\n"
+    return answered
 
 
 def _mutant_index(text: str) -> int | None:
@@ -588,14 +605,17 @@ def _patch_fake_simulation(
         return real_run_tool(canned_command(replay), flow="mutation", **kwargs)
 
     def _fake(cmd, *args, **kwargs):
-        if isinstance(cmd, list) and cmd[:2] == ["make", "-C"]:
-            index = _mutant_index(" ".join(cmd))
+        if _is_build_script(cmd):
+            index = _mutant_index(cmd[2])
             fake.builds.append(index)
-            fake.build_environments.append(dict(kwargs.get("env") or {}))
+            fake.build_environments.append(
+                {**(kwargs.get("env") or {}), **launched_environment(cmd)}
+            )
             built = build(index) if build else _fake_proc(rc=0, stdout="[make] ok")
             if verilate and built.returncode == 0:
-                verilate(Path(cmd[2]))
-            return _answer(built, kwargs)
+                # The script quotes the directory when the platform's quoting needs it (Windows paths).
+                verilate(Path(re.search(r"make -C (\S+)", cmd[2])[1].strip("'\"")))
+            return _answer(answer_build(cmd, built), kwargs)
         if isinstance(cmd, list) and "booley.flows.sim.backends." in " ".join(cmd):
             work = launched_work(cmd)
             index = _mutant_index(repr(work))
@@ -622,24 +642,24 @@ _SMOKE_TESTS = '[default]\ntests = ["smoke"]\nselect = "+test={name}"\n'
 
 def _wrap_preparer(monkeypatch, **replaced: Any) -> list[tuple[Any, dict[str, Any]]]:
     """Record each ``prepare_simulation_build`` call; the result carries *replaced* fields."""
-    import booley.flows.mutation.flow as mutation_flow_module
+    import booley.flows.sim.execution.engine as engine_module
 
     calls: list[tuple[Any, dict[str, Any]]] = []
-    prepare = mutation_flow_module.prepare_simulation_build
+    prepare = engine_module.prepare_simulation_build
 
     def recording_prepare(handle, **kwargs):
         calls.append((handle, kwargs))
         return replace(prepare(handle, **kwargs), **replaced)
 
-    monkeypatch.setattr(mutation_flow_module, "prepare_simulation_build", recording_prepare)
+    monkeypatch.setattr(engine_module, "prepare_simulation_build", recording_prepare)
     return calls
 
 
 def _wrap_commands(
     monkeypatch, answers: dict[str, subprocess.CompletedProcess]
 ) -> list[list[str]]:
-    """Record every command; one whose program is in *answers* gets that answer, the rest
-    go to the simulation fake installed before."""
+    """Record every command; one whose program is in *answers* (or in a build script) gets
+    that answer, the rest go to the simulation fake installed before."""
     import booley.flows.mutation.flow as mutation_flow_module
 
     commands: list[list[str]] = []
@@ -649,6 +669,10 @@ def _wrap_commands(
         commands.append(list(cmd))
         if cmd[0] in answers:
             return answers[cmd[0]]
+        if _is_build_script(cmd):
+            for program, answer in answers.items():
+                if program in shlex.split(cmd[2]):
+                    return answer_build(cmd, answer)
         return fake_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", recording_run)
@@ -693,13 +717,32 @@ def test_baseline_build_runs_the_exact_command_of_the_shared_preparer(
     _handle, kwargs = prepares[0]
     assert kwargs.pop("build_root").name == "baseline"
     assert callable(kwargs.pop("setup_runner"))  # the measured FuseSoC setup
-    assert kwargs == {"lane_kind": "unreserved", "core_library": None, "environment": {}}
-    assert commands[0] == ["custom-build", "--exact-command"]
+    assert kwargs == {
+        "variant": "",
+        "resolution_vlnv": None,
+        "lane_kind": "unreserved",
+        "environment": {},
+    }
+    assert "\ncustom-build --exact-command\n" in commands[0][2]
     # The baseline build records the version of the Verilator it builds with.
     [version] = tmp_path.rglob(".booley_verilator_version")
     assert version.read_text(encoding="utf-8") == "Verilator 5.052"
     assert len(probed) == 1
     assert probed[0]["PATH"] == os.environ["PATH"]
+
+
+def test_build_tools_read_the_checkouts_own_booley_dir(tmp_path: Path, monkeypatch) -> None:
+    """The FuseSoC setup of a build gets its checkout's ``BOOLEY_DIR``, not the ambient one."""
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    fake = _patch_fake_simulation(monkeypatch)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "ambient-main"))
+    (tmp_path / ".booley").mkdir(exist_ok=True)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1, min_detected=0)
+
+    result = endpoint.run_with_claims(CampaignClaims())
+
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert fake.build_environments[0]["BOOLEY_DIR"] == str(tmp_path / ".booley")
 
 
 @pytest.mark.parametrize(
@@ -718,7 +761,9 @@ def test_baseline_surfaces_shared_preparation_failures(
 
     _prepare_scope_files(tmp_path, [_SCOPE])
     fake = _patch_fake_simulation(monkeypatch)
-    monkeypatch.setattr("booley.flows.mutation.flow.prepare_simulation_build", failing_prepare)
+    monkeypatch.setattr(
+        "booley.flows.sim.execution.engine.prepare_simulation_build", failing_prepare
+    )
     endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1)
 
     result = endpoint.run_with_claims(CampaignClaims())
@@ -1338,6 +1383,46 @@ def test_build_failure_is_replaced_by_the_next_candidate(
     assert (tmp_path / _SCOPE).read_bytes() == pristine  # a Mutant never stays in the live RTL
 
 
+@pytest.mark.parametrize("step", ["validate_mutation_closure", "materialize_build_mutation"])
+def test_mutant_whose_sources_cannot_be_prepared_does_not_build(
+    tmp_path: Path, monkeypatch, step: str
+) -> None:
+    """A failure before the compile drops the candidate like a build failure."""
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("no private copy")
+
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    fake = _patch_fake_simulation(monkeypatch)
+    monkeypatch.setattr(f"booley.flows.mutation.flow.{step}", refuse)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=1, min_detected=0)
+
+    result = endpoint.run_with_claims(CampaignClaims())
+
+    assert fake.builds == [None]  # only the baseline compiled
+    assert result.detail["invalid_dropped"]
+
+
+def test_timed_out_mutant_build_ends_the_run_without_a_replacement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A compile past its limit is not a build failure: no next candidate is built."""
+
+    def build(index: int | None) -> subprocess.CompletedProcess:
+        if index == 1:
+            raise subprocess.TimeoutExpired(["make"], 900)
+        return _fake_proc(rc=0)
+
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    fake = _patch_fake_simulation(monkeypatch, build=build)
+    endpoint = _make_endpoint(tmp_path, monkeypatch, scope=_SCOPE, count=2, min_detected=0)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        endpoint.run_with_claims(CampaignClaims())
+
+    assert fake.builds == [None, 1]
+
+
 @pytest.mark.parametrize("min_detected", [None, 3], ids=["default", "explicit"])
 def test_build_failure_cap_scores_the_kept_mutants(
     tmp_path: Path, monkeypatch, min_detected: int | None
@@ -1638,7 +1723,10 @@ def test_timed_out_mutant_counts_as_detected_timeout(tmp_path: Path, monkeypatch
 def test_mutation_run_records_its_setups_builds_and_simulations(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Every setup, build and simulation of the baseline and a Mutant is in the history."""
+    """Every setup, build and simulation of the baseline and a Mutant is in the history.
+
+    Each build handle serves its build's Test Runs: one build per build root, two runs each.
+    """
     _write_tests_toml(tmp_path, _MUTATION_VARIANTS)
 
     def run(index: int | None) -> subprocess.CompletedProcess:
@@ -1646,28 +1734,29 @@ def test_mutation_run_records_its_setups_builds_and_simulations(
             return _fake_proc(rc=0, stdout="[sim] ok")
         return _fake_proc(rc=1, stdout="ERROR: Verilator simulation timed out (30s)\n")
 
-    _campaign(
-        tmp_path,
-        monkeypatch,
-        target="default",
-        count=1,
-        min_detected=0,
-        run=run,
-        simulation={"measured": True},
+    _prepare_scope_files(tmp_path, [_SCOPE])
+    _patch_fake_simulation(monkeypatch, run=run, measured=True)
+    prepares = _wrap_preparer(monkeypatch)
+    endpoint = _make_endpoint(
+        tmp_path, monkeypatch, scope=_SCOPE, target="default", count=1, min_detected=0
     )
 
+    endpoint.run_with_claims(CampaignClaims())
+
+    assert [kwargs["build_root"].name for _handle, kwargs in prepares] == ["baseline", "mutant_1"]
     records = resource_history.load_records(tmp_path)
     assert {record["flow"] for record in records} == {"mutation"}
     assert {record["key"]["target"] for record in records} == {"default"}
     assert [record["key"]["flags"] for record in records] == [[]] * len(records)
-    assert [(r["key"]["phase"], r["key"]["test_run"], r["outcome"]) for r in records] == [
-        ("sim_prepare", "", "exit_zero"),
+    # Sorted: the engine's build records land before the setup's, which the campaign holds.
+    assert sorted((r["key"]["phase"], r["key"]["test_run"], r["outcome"]) for r in records) == [
         ("sim_build", "", "exit_zero"),
+        ("sim_build", "", "exit_zero"),
+        ("sim_prepare", "", "exit_zero"),
+        ("sim_prepare", "", "exit_zero"),
         ("sim_run", "reset", "exit_zero"),
-        ("sim_run", "stress", "exit_zero"),
-        ("sim_prepare", "", "exit_zero"),
-        ("sim_build", "", "exit_zero"),
         ("sim_run", "reset", "timeout"),
+        ("sim_run", "stress", "exit_zero"),
         ("sim_run", "stress", "timeout"),
     ]
     shown = [

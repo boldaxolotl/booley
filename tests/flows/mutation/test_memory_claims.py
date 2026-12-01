@@ -32,10 +32,12 @@ from booley.runtime.timefmt import utc_now_rfc3339
 from tests.flows.mutation.test_flow import (
     _SCOPE,
     _fake_proc,
+    _is_build_script,
     _make_endpoint,
     _patch_fake_simulation,
     _patch_resolve_target,
     _prepare_scope_files,
+    answer_build,
 )
 from tests.memory_budget_support import pin_budget
 from tests.oom_priority_support import FakeProc, inert_oom_proc  # noqa: F401  (fixture)
@@ -134,11 +136,16 @@ class _Observed:
     oom_adj: int | None
 
 
+def _answered(cmd: list[str], proc: Any) -> Any:
+    """*proc*, with the build record when *cmd* is a build."""
+    return answer_build(cmd, proc) if _is_build_script(cmd) else proc
+
+
 def _watch(monkeypatch: pytest.MonkeyPatch, managed: _Managed, proc: FakeProc) -> list[_Observed]:
     """Replace the tools' ``subprocess.run`` with one that records the memory class."""
     seen: list[_Observed] = []
 
-    def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         holders, waiters = managed.store.snapshot(job_slots.CLASS_MEMORY)
         seen.append(
             _Observed(
@@ -147,7 +154,7 @@ def _watch(monkeypatch: pytest.MonkeyPatch, managed: _Managed, proc: FakeProc) -
                 proc.values.get(os.getpid()),
             )
         )
-        return _fake_proc(rc=0, stdout="ok")
+        return _answered(cmd, _fake_proc(rc=0, stdout="ok"))
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", run)
     return seen
@@ -231,7 +238,7 @@ def test_a_job_queued_behind_a_build_or_simulation_names_the_mutation_job(
     managed.record_history()
     said: list[str] = []
 
-    def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         claim = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=900.0)
         waiter = managed.store.submit(job_slots.CLASS_MEMORY, pid=os.getpid(), memory=claim)
         try:
@@ -240,7 +247,7 @@ def test_a_job_queued_behind_a_build_or_simulation_names_the_mutation_job(
             said.append(wait.describe())
         finally:
             managed.store.release(waiter)
-        return _fake_proc(rc=0, stdout="ok")
+        return _answered(cmd, _fake_proc(rc=0, stdout="ok"))
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", run)
     job = job_slots.JobLabel("run-7", "mutation", _TARGET)
@@ -393,11 +400,11 @@ def _kill_runs(
     seen: list[_Observed] = []
     pending = list(kills)  # a copy: the parametrized list is shared by repeated runs
 
-    def run(*_args: object, **_kwargs: object) -> ToolRun:
+    def run(cmd: list[str], **_kwargs: object) -> ToolRun:
         holders, waiters = managed.store.snapshot(job_slots.CLASS_MEMORY)
         seen.append(_Observed([(h.pid, h.memory) for h in holders], len(waiters), None))
         kill = pending.pop(0) if len(seen) >= first_killed and pending else None
-        return ToolRun([], -9 if kill else 0, "ok", "", kill)
+        return _answered(cmd, ToolRun([], -9 if kill else 0, "ok", "", kill))
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", run)
     return seen
