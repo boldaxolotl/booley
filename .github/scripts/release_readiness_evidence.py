@@ -193,7 +193,7 @@ class Http:
 def _token() -> str:
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
-        raise EvidenceError("gather-readiness-evidence needs GH_TOKEN or GITHUB_TOKEN")
+        raise EvidenceError("the release tool needs GH_TOKEN or GITHUB_TOKEN")
     if _TOKEN.fullmatch(token) is None:
         raise EvidenceError(
             "the token cannot be shown to list draft releases (not a ghs_, ghp_ or gho_ token)"
@@ -243,6 +243,14 @@ def require_commit(kind: str, url: str) -> None:
     with reading(url):
         if kind != "commit":
             raise ValueError("object.type must be 'commit'")
+
+
+def connect(opener: Opener | None) -> Http:
+    """Return a GitHub client whose token is shown to list draft releases."""
+    token = _token()
+    http_ = Http(token, opener or functools.partial(urllib.request.urlopen, timeout=TIMEOUT))
+    _drafts_visible(http_, token)
+    return http_
 
 
 def _release_base(http_: Http) -> str:
@@ -381,7 +389,7 @@ def latest_run(http_: Http, workflow: str, event: str, branch: str = "main") -> 
         return _run_fields(runs[0], workflow, event, branch) if runs else None
 
 
-def _contained(http_: Http, commit: str, base: str) -> bool:
+def contained(http_: Http, commit: str, base: str) -> bool:
     url = f"{GITHUB}/compare/{commit}...{base}?per_page=1"
     value, _ = http_.github(url)
     with reading(url):
@@ -395,8 +403,8 @@ def _scheduled_tests(http_: Http, base: str) -> dict[str, object] | None:
     run = latest_run(http_, "test.yml", "schedule")
     if run is None:
         return None
-    contained = _contained(http_, str(run.fields["commit"]), base)
-    return {**run.fields, "contained_in_base": contained}
+    in_base = contained(http_, str(run.fields["commit"]), base)
+    return {**run.fields, "contained_in_base": in_base}
 
 
 def _push_tests(http_: Http) -> dict[str, object] | None:
@@ -448,7 +456,7 @@ def image_exists(http_: Http, name: str, version: StableVersion) -> bool:
     return http_.manifest_exists(f"{_REGISTRY}/v2/{name}/manifests/{version}", token)
 
 
-def _collisions(http_: Http, version: StableVersion) -> dict[str, bool]:
+def collisions(http_: Http, version: StableVersion) -> dict[str, bool]:
     return {
         "tag": _tag(http_, version),
         "github_release": _github_release(http_, version),
@@ -461,9 +469,7 @@ def gather(
     repo: Path, event: str, requested: str, opener: Opener | None = None
 ) -> dict[str, object]:
     """Return the evidence record for the release the trigger selects."""
-    token = _token()
-    http_ = Http(token, opener or functools.partial(urllib.request.urlopen, timeout=TIMEOUT))
-    _drafts_visible(http_, token)
+    http_ = connect(opener)
     base = _release_base(http_)
     _checkout(repo, base)
     current = parse_stable_version((repo / "VERSION").read_text(encoding="utf-8").strip())
@@ -479,5 +485,5 @@ def gather(
         "scheduled_tests": _scheduled_tests(http_, base),
         "push_tests": _push_tests(http_),
         "confidential_content": _confidential_content(http_),
-        "collisions": _collisions(http_, selected),
+        "collisions": collisions(http_, selected),
     }
