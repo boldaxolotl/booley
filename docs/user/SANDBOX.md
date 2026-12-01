@@ -453,16 +453,15 @@ Under the default [egress proxy](#host-configuration-configtoml), the Sandbox
 reaches your remote only if the proxy allows the remote's host. Otherwise,
 with the switch on, T3 Code reports "Worktree setup failed" at
 "Fetch base branch", and the thread or the scheduled run never starts.
-Booley cannot turn the switch off for you: its policy sets only the default
-for a new thread. Fix it in one of two ways:
+Booley cannot turn the switch off for you. Fix it in one of two ways:
 
 - Turn **Start from remote** off. A thread keeps the setting it was sent
   with, so start a new thread with the switch off; for a scheduled task,
   edit the task.
 - If Git reaches the remote over HTTPS, add the remote's host, such as
   `github.com`, to
-  [`egress_allowlist`](#host-configuration-configtoml). The proxy cannot
-  carry an SSH remote, so turn the switch off for one.
+  [`egress_allowlist`](#host-configuration-configtoml). For an SSH remote,
+  turn the switch off.
 
 ### T3 Code tools turned off in the Sandbox
 
