@@ -9,6 +9,7 @@ test starting ``docker`` is ``tests/docker_cli_guard_plugin.py``.
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from types import ModuleType
 
 import pytest
@@ -32,44 +33,46 @@ from booley.runtime import (
 )
 
 
-def docker_cli_absent(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """Make ``_run_docker`` fail as if no ``docker`` executable were installed.
-
-    Returns the argument list of every call, so a test can check what was asked.
-    """
+def _record_run_docker(
+    monkeypatch: pytest.MonkeyPatch, reply: Callable[..., subprocess.CompletedProcess[str]]
+) -> list[list[str]]:
+    """Replace ``_run_docker`` with *reply*; return the argument list of every call."""
     calls: list[list[str]] = []
 
-    def absent(args: list[str], *_args: object, **_kwargs: object):
+    def recorded(args: list[str], *rest: object, **options: object):
         calls.append(list(args))
+        return reply(args, *rest, **options)
+
+    # boundary: host_docker._run_docker starts the interactive Docker CLI; no public name does
+    monkeypatch.setattr(host_docker, "_run_docker", recorded)
+    return calls
+
+
+def docker_cli_absent(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Make ``_run_docker`` fail as if ``docker`` were not installed; return each call's arguments."""
+
+    def absent(*_args: object, **_kwargs: object):
         raise FileNotFoundError(2, "No such file or directory", "docker")
 
-    monkeypatch.setattr(host_docker, "_run_docker", absent)
-    return calls
+    return _record_run_docker(monkeypatch, absent)
 
 
 def docker_cli_answers(monkeypatch: pytest.MonkeyPatch, stdout: str) -> list[list[str]]:
     """Make every ``_run_docker`` call succeed with *stdout*; return each call's arguments."""
-    calls: list[list[str]] = []
 
     def answer(args: list[str], *_args: object, **_kwargs: object):
-        calls.append(list(args))
         return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(host_docker, "_run_docker", answer)
-    return calls
+    return _record_run_docker(monkeypatch, answer)
 
 
 def route_docker_helper_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run the shared Docker helper through ``subprocess.run`` (looked up at call time).
 
-    Many tests fake the Docker CLI by patching ``subprocess.run``.  The helper
-    itself now starts the CLI with ``Popen`` (so it can kill the whole process
-    tree on timeout), which those fakes cannot see.  Modules that fake
-    ``subprocess.run`` call this from an autouse fixture so the helper reaches
-    their fake again, exactly as it did before.  It also routes the session
-    runtime's and ``host_docker``'s bounded capture (see
-    :func:`route_session_helpers_through_subprocess_run`) and that of every other
-    host-side module that runs a timed Docker CLI command (``HOST_DOCKER_MODULES``).
+    For modules that fake the Docker CLI by patching ``subprocess.run``: the helper itself
+    starts it with ``Popen``, which those fakes cannot see.  It also routes the bounded
+    capture of the session runtime, ``host_docker``
+    (:func:`route_session_helpers_through_subprocess_run`) and ``HOST_DOCKER_MODULES``.
     """
 
     def routed(args: list[str], *, timeout: float = 30, executable: str = "docker"):
@@ -84,7 +87,7 @@ def route_docker_helper_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) 
             check=False,
         )
 
-    monkeypatch.setattr(host_docker, "_run_docker", routed)
+    _record_run_docker(monkeypatch, routed)
     route_session_helpers_through_subprocess_run(monkeypatch)
     route_bounded_capture_through_subprocess_run(monkeypatch, *HOST_DOCKER_MODULES)
 
@@ -125,11 +128,8 @@ def _routed_bounded_capture(
 ):
     """Stand in for ``platform_paths.run_captured_bounded`` using ``subprocess.run``.
 
-    Production starts the child with ``Popen`` so it can kill the whole process tree on
-    timeout; tests that fake ``subprocess.run`` cannot see that.  This looks
-    ``subprocess.run`` up at call time and takes the same ``timeout``, ``cwd``, ``env``,
-    ``errors`` (decoding mode), ``input``, ``stdin``, ``stdout`` (a redirect leaves
-    ``result.stdout`` ``None``) and ``text`` (``False`` returns bytes).
+    Production starts the child with ``Popen`` to kill its process tree on timeout, which
+    ``subprocess.run`` fakes cannot see; this looks ``subprocess.run`` up at call time.
     """
     codec = {"encoding": "utf-8", "errors": errors} if text else {}
     # Unbounded child on purpose: the tests' subprocess.run fakes must intercept this call.
@@ -169,7 +169,6 @@ def route_bounded_captures_through_subprocess_run(monkeypatch: pytest.MonkeyPatc
     """Run host-side Git captures (``platform_paths.run_captured_bounded``) through ``subprocess.run``.
 
     Those callers look the helper up on ``platform_paths`` at call time, so one patch
-    reaches all of them.  Tests that fake ``subprocess.run`` for Git call this so the
-    fake still sees the command.  The stand-in keeps each caller's ``errors`` mode.
+    reaches all of them and a ``subprocess.run`` fake for Git still sees the command.
     """
-    monkeypatch.setattr(platform_paths, "run_captured_bounded", _routed_bounded_capture)
+    route_bounded_capture_through_subprocess_run(monkeypatch, platform_paths)
