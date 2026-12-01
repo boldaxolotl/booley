@@ -1079,6 +1079,7 @@ def test_batch_timeout_preserves_authoritative_per_test_verdict(
     assert [finding.code for finding in collected.findings] == ["COV_SIMULATION_ABORTED"]
     assert collected.runs[0].simulation_verdict == verdict
     assert collected.runs[0].attributes["termination"] == "timeout"
+    assert "coverage batch timed out" in collected.findings[0].message
 
 
 @pytest.mark.parametrize(
@@ -1131,6 +1132,7 @@ def test_missing_per_test_evidence_is_rejected_without_losing_process_timeout(
 
         assert result.verdict == ("timeout" if process_timeout else "inconclusive")
         assert result.termination == ("timeout" if process_timeout else "completed")
+        assert result.failure_kind == ("timeout" if process_timeout else "")
         assert "omits required per-test verdicts" in result.output
         assert result.cycles is None
 
