@@ -246,8 +246,9 @@ def _infra_failure_reason(proc: SubprocessResult) -> str:
 
 
 # Marker files (under the build dir) record the edalize binary dir relative to
-# the Project Root and its resolved EDA-tool family. _run_elab writes them; the
-# per-mutant run-many loop reads them so it never has to re-resolve the Target.
+# the Project Root and its resolved EDA-tool family. _run_elab writes them; later
+# steps (the Verilator comparison, EDA-tool lookup) read them instead of
+# re-resolving the Target.
 _EDALIZE_BINDIR_MARKER = ".booley_edalize_bindir"
 _EDALIZE_EDA_TOOL_MARKER = ".booley_edalize_eda_tool"
 # First line of ``verilator --version``, probed in the baseline build's own environment.
@@ -274,7 +275,7 @@ def _unit_names(unit: CampaignUnit, batched: bool) -> tuple[str, ...]:
 def _unit_run(test_name: str, launch: SimulationLaunch, batched: bool) -> MutationTestRun:
     """The campaign's evidence of one launch, which its own classification judges."""
     process = launch.process
-    if process is None:  # only runtime-input staging stops a launch before it starts
+    if process is None:
         failure = launch.outcome.infrastructure_failure
         assert failure is not None, "a launch that started nothing reports why"
         why = f"Simulation runtime input setup failed: {failure.message}"

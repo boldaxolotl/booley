@@ -664,7 +664,7 @@ def test_baseline_builds_then_runs_the_verilator_binary(tmp_path: Path, monkeypa
     assert work.adapter == "verilator"
     assert work.top == "tb"  # the prepared build's toplevel, as in the Flow
     assert not work.trace
-    # The build records the bin dir marker for the run-many loop to reuse.
+    # The build records the bin dir marker for the Verilator comparison.
     [baseline_root] = [
         marker.parent
         for marker in tmp_path.rglob(".booley_edalize_bindir")

@@ -7,6 +7,7 @@ import importlib.metadata
 import os
 import re
 import shlex
+import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -334,14 +335,21 @@ def _export_line(name: str, value: str) -> str:
     return f"export {name}={shlex.quote(value)}"
 
 
-def _adapter_shell_command(attempt: _Attempt) -> tuple[str, str, str]:
-    """Preserve the Target environment when build and run use separate processes."""
+def _adapter_shell_command(attempt: _Attempt, *, in_place: bool = False) -> tuple[str, str, str]:
+    """Preserve the Target environment when build and run use separate processes.
+
+    *in_place* runs the adapter in this interpreter and in the shell's own
+    process, so a signal that kills it reaches the invoker as that signal and
+    not as the shell's ``128 + n`` exit status.
+    """
     pairs = _launch_environment(attempt.simulator_environment, attempt.work)
     if attempt.coverage is not None:
         pairs = (*pairs, *attempt.coverage.environment.items())  # last, so coverage wins
     exports = "".join(f"{_export_line(name, value)}\n" for name, value in pairs)
-    invocation = shlex.join(prepare_adapter_invocation(attempt.work))
-    return "sh", "-c", f"{exports}{invocation}"
+    command = prepare_adapter_invocation(attempt.work)
+    if in_place:
+        command = ["exec", sys.executable, *command[1:]]
+    return "sh", "-c", exports + shlex.join(command)
 
 
 class SimulationArtifactPersistenceError(RuntimeError):
@@ -388,7 +396,8 @@ class SimulationLaunch:
     """One launch's Test Run verdicts and the raw evidence behind them."""
 
     outcome: SimulationTargetOutcome
-    #: The launch process; ``None`` when nothing was launched.
+    #: The launch process; ``None`` only when staging the runtime inputs failed,
+    #: so nothing was launched.
     process: SubprocessResult | None = None
     #: The authenticated adapter result, kept when evidence processing fails.
     adapter: AdapterResult | None = None
@@ -1009,8 +1018,11 @@ class SimulationExecution:
         """Launch one simulator process of *test_runs* on a built image, without a lease.
 
         Each launch keeps its adapter result and run log in its own folder
-        under the build's root.
+        under the build's root. An HDL process runs one Test Run: raises
+        :class:`ValueError` for more, which would drop each one's arguments.
         """
+        if len(test_runs) > 1 and not build._prepared.resolved.cocotb_module:
+            raise ValueError("one HDL launch runs one Test Run; launch each separately")
         handle = build._target
         names = _group_names(test_runs)
         with attempt_scope(handle.selector, identity=handle.identity, tests=names):
@@ -1085,7 +1097,7 @@ class SimulationExecution:
                 attempt.work.runtime_inputs,
                 booley_dir=resolve_checkout_booley_dir(handle.project_root),
             ):
-                executed = self._launch_attempt(handle, attempt)
+                executed = self._launch_attempt(handle, attempt, in_place=True)
         except RuntimeInputError as exc:
             return SimulationLaunch(
                 _infrastructure_outcome(
@@ -1102,9 +1114,11 @@ class SimulationExecution:
             )
         return SimulationLaunch(outcome, executed.process, executed.result)
 
-    def _launch_attempt(self, handle: TargetHandle, attempt: _Attempt) -> AdapterAttemptOutcome:
+    def _launch_attempt(
+        self, handle: TargetHandle, attempt: _Attempt, *, in_place: bool = False
+    ) -> AdapterAttemptOutcome:
         request = AdapterAttemptRequest(
-            _adapter_shell_command(attempt),
+            _adapter_shell_command(attempt, in_place=in_place),
             attempt.wrapper_timeout_s,
             attempt.identity,
             attempt.identity.result_path.parent,

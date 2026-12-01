@@ -7,7 +7,9 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -48,6 +50,7 @@ from booley.flows.sim.build_session import (
     SimulationBuildSession,
     SimulationBuildSlotError,
     TargetCompileSurface,
+    preview_generation_root,
     simulation_build_slot,
 )
 from booley.flows.sim.execution import (
@@ -1650,7 +1653,23 @@ def test_private_build_releases_its_lease_and_launches_many_times(
     assert "OLD" in stale_icarus.source.read_text(encoding="utf-8")
     logs = {launch.outcome.tests[0].run_log_path for launch in launches}
     assert len(logs) == 2 and all(Path(log).is_file() for log in logs)
-    assert not (slot / "g").exists()  # no shared generation
+    assert not preview_generation_root(handle).parent.exists()  # no shared generation
+    two_runs = (*_default_runs(handle, "a"), *_default_runs(handle, "b"))
+    with pytest.raises(ValueError, match="one Test Run"):
+        execution.launch(result.handle, two_runs)
+    assert len(stale_icarus.launched) == 2
+    _assert_launch_runs_in_place(stale_icarus.commands[-1][-1])
+
+
+def _assert_launch_runs_in_place(script: str) -> None:
+    """The adapter replaces the launch shell, so a signal death is not ``128 + n``."""
+    last = script.splitlines()[-1]
+    prefix = f"exec {shlex.quote(sys.executable)} "
+    assert last.startswith(prefix)
+    if sys.platform != "win32":
+        dies = shlex.join(("-c", "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)"))
+        completed = subprocess.run(["sh", "-c", f"export A=1\n{prefix}{dies}"], check=False)
+        assert completed.returncode == -signal.SIGSEGV
 
 
 @pytest.mark.parametrize("broken", ["preparation", "compile"])
