@@ -403,6 +403,7 @@ def test_unreadable_coverage_record_produces_no_metrics(
 
 def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) -> None:
     from booley.flows.sim.metrics import simulation_flow_metrics
+    from booley.flows.sim.record import SimulationRecordOutcomeView
 
     plan, target = _coverage_simulation_record_plan(tmp_path)
     execution = _TimedOutCoverageExecution(cycles=40)
@@ -425,6 +426,7 @@ def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) 
     (path,) = store.root.glob("work-items/*/result.json")
     document = json.loads(path.read_text(encoding="utf-8"))
     document["observations"][1]["detail"]["reason"] = "coverage simulation timeout"
+    document["observations"][1]["detail"]["retired_member"] = {"kept": True}
     path.chmod(0o600)
     path.write_bytes(canonical_json_bytes(document))
 
@@ -444,6 +446,16 @@ def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) 
     assert stored.aggregate_grade == first.aggregate_grade
     reasons = [row["detail"]["reason"] for row in stored.observations]
     assert reasons == ["", "coverage simulation timeout"]
+    view = SimulationRecordOutcomeView(stored)
+    assert [
+        (o.test, o.seed, o.execution.value, o.reason, o.termination, o.build_stage)
+        for o in view.observations
+    ] == [
+        ("reset", None, "completed", "", None, None),
+        ("wrap", None, "timeout", "coverage simulation timeout", None, None),
+    ]
+    assert view.observations[1].document["detail"]["retired_member"] == {"kept": True}
+    assert view.target.selector == "sim_0" and view.coverage_reference is not None
     assert simulation_flow_metrics(stored).counted_items == {
         "tests_failed": ["wrap: coverage simulation timeout"]
     }
