@@ -19,6 +19,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.git_command_fake import GitCommandFake
 from tests.harness.doctor_run_support import write_project
+from tests.project_runtime_git_support import git
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 
@@ -302,14 +303,13 @@ def test_guidance_must_scope_booley_tools_to_the_sandbox(
     ],
     ids=["guidance", "projections"],
 )
-def test_linked_worktree_remedies_name_the_checkout_that_owns_them(
+def test_linked_worktree_remedies_do_not_name_booley_init(
     tmp_path: Path, monkeypatch, check: str, check_id: str, remedy: str
 ):
     isolate_git(tmp_path, monkeypatch)
     place(monkeypatch, RuntimeLocation.HOST)
     main = main_project(tmp_path)
     worktree = snapshot(main)
-    init = f"booley init --project {quote_arg(str(main.resolve()))}"
     booley_dir = worktree / ".booley"
     if check == "guidance":
         (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
@@ -326,14 +326,27 @@ def test_linked_worktree_remedies_name_the_checkout_that_owns_them(
     assert remedy in finding.fix
     assert "booley init" not in finding.fix
 
+
+def test_linked_worktree_remedies_name_the_checkout_that_owns_them(tmp_path: Path, monkeypatch):
+    isolate_git(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    main = main_project(tmp_path)
+    worktree = snapshot(main)
+    init = f"booley init --project {quote_arg(str(main.resolve()))}"
+    booley_dir = worktree / ".booley"
+    (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
+    (booley_dir / "cores").mkdir()
+    (booley_dir / "cores" / "top.core").write_text(_core("::top:0"), encoding="utf-8")
+    reset_cache()
+    audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
+
     # The shared exclude file and repository config belong to the main checkout.
     [exclude] = [
         f
         for f in readiness.check_stealth_cores(audit).findings
         if "not excluded from host git status" in f.message
-    ] or [None]
-    if check == "projections":
-        assert exclude is not None and exclude.fix.startswith(f"run {init} to add")
+    ]
+    assert exclude.fix.startswith(f"run {init} to add")
     request = readiness.WorktreePortabilityRequest(
         project=audit, docker_exe=None, sandbox_image="booley-sandbox", inside_runtime=False
     )
@@ -343,6 +356,40 @@ def test_linked_worktree_remedies_name_the_checkout_that_owns_them(
         if "worktree.useRelativePaths is unset" in f.message
     ]
     assert policy and set(policy) == {f"run `{init}`"}
+
+
+@pytest.mark.parametrize("own", [False, True], ids=["inherits-main", "own-directory"])
+@pytest.mark.parametrize(
+    ("toml", "message"),
+    [(None, "booley.toml missing"), ('[agent]\nclis = ["nope"]\n', "nope")],
+    ids=["missing", "invalid-agent"],
+)
+def test_booley_toml_remedies_name_main_only_when_the_worktree_reads_mains_directory(
+    tmp_path: Path, monkeypatch, own: bool, toml: str | None, message: str
+):
+    isolate_git(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    main = main_project(tmp_path)
+    if own:
+        worktree = snapshot(main)
+    else:
+        worktree = main / ".booley" / "t3-worktrees" / "t1"
+        git(main, "worktree", "add", "-q", "--detach", str(worktree))
+    config = (worktree if own else main) / ".booley" / "booley.toml"
+    if toml is None:
+        config.unlink()
+    else:
+        config.write_text(toml, encoding="utf-8")
+    reset_cache()
+
+    [finding] = [
+        f
+        for f in readiness.load_project(worktree).report.findings
+        if message in f.message and f.fix
+    ]
+
+    scope = "" if own else f" --project {quote_arg(str(main.resolve()))}"
+    assert finding.fix.endswith(f"booley init{scope}")
 
 
 def test_project_audit_reports_a_missing_booley_directory(tmp_path, monkeypatch):

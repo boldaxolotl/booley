@@ -156,12 +156,7 @@ from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
-from booley.runtime.sandbox_apply import (
-    OWN_IMAGE_STEPS,
-    UNKNOWN_SANDBOX_STEPS,
-    Attachment,
-    apply_steps,
-)
+from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment, unknown_sandbox_steps
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
 from booley.runtime.timefmt import format_clock, format_duration, format_human_datetime
 from booley.runtime.worktree_evidence import untracked_common_paths
@@ -1819,6 +1814,9 @@ def _check_worktree_core_shadow_guard(
     # Authored stealth cores (.booley/cores/, ADR 0036) are sources, not
     # shadow threats — they are scanned deliberately and must not be counted.
     stealth_root = booley_dir / STATE_CORES_SUBDIR
+    init = runtime_context.booley_init_hint(
+        code=True, checkout=runtime_context.booley_dir_init_checkout(booley_dir, project_root)
+    )
     worktrees = worktree_state_dir(project_root, booley_dir=booley_dir) / "worktrees"
     shadow_cores = [
         p
@@ -1831,12 +1829,12 @@ def _check_worktree_core_shadow_guard(
         _warn(
             f".booley/FUSESOC_IGNORE missing and {len(shadow_cores)} "
             "worktree .core copy/copies can shadow the source at the Project Root in "
-            f"FuseSoC's --cores-root scan; run {runtime_context.booley_init_hint(code=True)} to add the marker"
+            f"FuseSoC's --cores-root scan; run {init} to add the marker"
         )
     else:
         _warn(
             ".booley/FUSESOC_IGNORE missing; a future worktree's "
-            f".core could shadow the source at the Project Root — run {runtime_context.booley_init_hint(code=True)}"
+            f".core could shadow the source at the Project Root — run {init}"
         )
 
 
@@ -1850,10 +1848,9 @@ def _check_worktree_core_shadow_guard(
 # rebuild alone silently leaves per-project images stale.
 def _runtime_marker_fix(checkout: Path | None) -> str:
     """The recreate steps for an image without the marker, as read from *checkout*."""
-    steps = apply_steps(None, managed=True, checkout=checkout)
     return (
         "the image predates the Sandbox runtime marker; recreate the Sandbox: "
-        f"{steps}; {OWN_IMAGE_STEPS}"
+        f"{unknown_sandbox_steps(checkout)}"
     )
 
 
@@ -3937,7 +3934,11 @@ def _run_project_checks(project: ProjectAudit | None, reporter: _Reporter) -> No
     _check_unclassified_paths(project.booley_dir, project.common_booley_dir, reporter)
     _check_handle_map_size(project.common_booley_dir, project.project_root, reporter.warn_)
     _check_project_gitignore(
-        project.booley_dir, project.common_booley_dir, reporter.pass_, reporter.warn_
+        project.booley_dir,
+        project.common_booley_dir,
+        reporter.pass_,
+        reporter.warn_,
+        checkout=project.project_root,
     )
     _check_project_trackability(project.project_root, project.booley_dir, reporter.warn_)
     _check_git_state(project.project_root, reporter.pass_, reporter.note_, reporter.fail_)
@@ -4117,7 +4118,7 @@ def _check_handle_map_size(booley_dir: Path, project_root: Path, _warn: Check) -
 
 
 def _check_project_gitignore(
-    booley_dir: Path, main_booley_dir: Path, _pass: Check, _warn: Warn
+    booley_dir: Path, main_booley_dir: Path, _pass: Check, _warn: Warn, *, checkout: Path
 ) -> None:
     """Warn when ``.booley/.gitignore`` lacks a transient-state pattern ``init`` adds.
 
@@ -4133,7 +4134,9 @@ def _check_project_gitignore(
         f"add any missing pattern to .gitignore in {main_dir}, run `git add .gitignore` "
         "and `git commit` there, then merge or rebase this branch"
         if linked
-        else runtime_context.booley_init_hint()
+        else runtime_context.booley_init_hint(
+            checkout=runtime_context.booley_dir_init_checkout(booley_dir, checkout)
+        )
     )
     gitignore = booley_dir / ".gitignore"
     if not gitignore.is_file():

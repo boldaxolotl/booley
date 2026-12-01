@@ -581,7 +581,11 @@ def test_doctor_remedies_for_the_main_checkout_name_it_from_a_linked_worktree(
         monkeypatch, lambda cmd: "{{json .Config.Env}}" in cmd, stdout='["PATH=/usr/bin"]\n'
     )
     if image == "absent":
-        monkeypatch.setattr(doctor.idk, "image_exists", lambda *_a, **_kw: False)
+        monkeypatch.setattr(
+            doctor.idk,
+            "image_exists",  # boundary: asks Docker whether the Sandbox Image exists
+            lambda *_a, **_kw: False,
+        )
     else:
         answer_image_check(monkeypatch, lifecycle.Status.STALE)
 
@@ -6459,3 +6463,33 @@ def test_doctor_reports_a_t3_version_command_that_times_out(
 
     (message,) = [m for m in failures if m.startswith("T3 Code")]
     assert "installed check failed: t3 --version could not run: " in message
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["inherits-main", "own-directory"])
+def test_doctor_names_main_for_the_booley_directory_a_worktree_inherits(
+    tmp_path, monkeypatch, prepared
+):
+    isolate_git(tmp_path, monkeypatch)
+    main = tmp_path / "main"
+    _doctor_project(main)
+    location = main / ".booley" / "t3-worktrees" / "t1"
+    if prepared:
+        root = _prepared_worktree(main, location)
+    else:
+        root = location
+        add = ["git", "worktree", "add", "-q", "--detach", str(root)]
+        run_bounded_child(add, cwd=main, check=True)
+    booley_dir = (root if prepared else main) / ".booley"
+    (booley_dir / ".gitignore").unlink(missing_ok=True)
+    (booley_dir / "FUSESOC_IGNORE").unlink(missing_ok=True)
+    patch_doctor_environment(monkeypatch, root, booley_dir)
+    _forward_to_git(monkeypatch, "--show-toplevel")  # main's directory belongs to main
+
+    result = run_doctor(root)
+
+    scope = "" if prepared else f" --project {quote_arg(str(main.resolve()))}"
+    [marker] = [f for f in result.findings if "FUSESOC_IGNORE missing" in f.message]
+    assert f"run `booley init{scope}`" in marker.message
+    if not prepared:  # a prepared worktree's .gitignore fix is the commit in main
+        [ignore] = [f for f in result.findings if ".gitignore missing" in f.message]
+        assert ignore.fix == f"booley init{scope}"

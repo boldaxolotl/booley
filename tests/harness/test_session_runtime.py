@@ -43,7 +43,7 @@ from booley.runtime.session_admission import (
     running_project_sandboxes as real_running_project_sandboxes,
 )
 from booley.runtime.session_refresh import RefreshImage
-from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.devcontainer_spec_support import build_spec
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.flexnet_relay_topology import healthy_topology
@@ -61,7 +61,6 @@ from tests.pipe_holding_tree import (
     start_deadline_after_tree_start,
     wait_until_heartbeat_stops,
 )
-from tests.project_runtime_git_support import git
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 from tests.t3code_fake import TOKEN, echo_listener, serve_t3_code
@@ -342,18 +341,6 @@ def fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
     return install_fake_docker(tmp_path / "docker-bin", monkeypatch, replies, images={})
 
 
-def _linked_worktree(workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    isolate_git(tmp_path, monkeypatch)
-    linked = tmp_path / "linked-thread"
-    with monkeypatch.context() as patch:
-        patch.setenv("PATH", _PATH_WITH_GIT)  # the Docker fake replaced the search path
-        init_repo(workspace)
-        (workspace / "README.md").write_bytes(b"fixture\n")
-        commit_all(workspace)
-        git(workspace, "worktree", "add", "-q", "--detach", str(linked))
-    return linked
-
-
 def _record(state: dict) -> dict:
     """The shared fake's record of a `docker container inspect` document."""
     record = {
@@ -549,7 +536,9 @@ class TestIssuedRuntimeDriftFix:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         place(monkeypatch, RuntimeLocation.HOST)
-        linked = _linked_worktree(workspace, tmp_path, monkeypatch)
+        isolate_git(tmp_path, monkeypatch)
+        location = tmp_path / "linked-thread"
+        linked = committed_linked_worktree(workspace, location, monkeypatch, _PATH_WITH_GIT)
         issuance = _test_issuance(workspace)
         _place(fake_docker, "editor", _vscode_container(workspace, booley_dir_targets=()))
         canonical = sr.session_container_name(workspace)

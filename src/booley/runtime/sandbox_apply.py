@@ -30,6 +30,7 @@ __all__ = [
     "image_is_managed",
     "in_sandbox_steps",
     "shell_command",
+    "unknown_sandbox_steps",
 ]
 
 
@@ -120,7 +121,13 @@ def apply_steps(
 
 OWN_IMAGE_STEPS = f"with your own image, follow the steps in {APPLY_DOC_URL}"
 
-UNKNOWN_SANDBOX_STEPS = f"{apply_steps(None, managed=True)}; {OWN_IMAGE_STEPS}"
+
+def unknown_sandbox_steps(checkout: Path | None = None) -> str:
+    """Return the steps for a Sandbox whose owner is unknown, as read from *checkout*."""
+    return f"{apply_steps(None, managed=True, checkout=checkout)}; {OWN_IMAGE_STEPS}"
+
+
+UNKNOWN_SANDBOX_STEPS = unknown_sandbox_steps()
 
 HAND_WRITTEN_SANDBOX_STEPS = (
     "change this Sandbox's devcontainer spec, then rebuild the Sandbox from it"

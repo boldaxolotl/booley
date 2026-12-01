@@ -11,10 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.conftest import require_symlinks
 from tests.fake_docker_executable import install_fake_docker
-from tests.project_runtime_git_support import git
 from tests.sandbox_venue_fake import place
 from tests.time_budget import scaled
 
@@ -75,17 +74,6 @@ def _place(host: SimpleNamespace, owner: str | None, state: str) -> None:
     host.docker.containers["vscode-box"] = record
     if owner == "vscode":
         del host.docker.containers[name]
-
-
-def _linked_worktree(root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    isolate_git(tmp_path, monkeypatch)
-    worktree = tmp_path / "thread"
-    with monkeypatch.context() as patch:
-        patch.setenv("PATH", _PATH_WITH_GIT)  # the Docker fake replaced the search path
-        init_repo(root)
-        commit_all(root)
-        git(root, "worktree", "add", "-q", "--detach", str(worktree))
-    return worktree
 
 
 def _misname_stamp(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
@@ -156,7 +144,10 @@ def test_sandbox_remedy_names_owner_workflow(
     _place(host, owner, state)
     checkout = None
     if linked:
-        checkout = _linked_worktree(host.root, tmp_path, monkeypatch)
+        isolate_git(tmp_path, monkeypatch)
+        checkout = committed_linked_worktree(
+            host.root, tmp_path / "thread", monkeypatch, _PATH_WITH_GIT
+        )
         scope = f" --project {host_shell.quote_arg(str(host.root.resolve()))}`"
         for init in ("`booley init --seed", "`booley init"):
             expected = expected.replace(f"{init}`", f"{init}{scope}")

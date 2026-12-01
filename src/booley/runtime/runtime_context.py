@@ -12,7 +12,7 @@ import os
 from enum import Enum
 from pathlib import Path
 
-from booley.core.booley_dir import linked_worktree_owner
+from booley.core.booley_dir import linked_worktree_owner, resolve_authoritative_booley_dir
 from booley.core.egress_modes import EGRESS_MODES
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_detection import inside_session_runtime, issued_mount_points
@@ -60,6 +60,19 @@ def booley_init_command(
         if main is not None:
             command += f" --project {quote_arg(str(main))}"
     return f"`{command}`" if code else command
+
+
+def booley_dir_init_checkout(directory: Path, checkout: Path) -> Path | None:
+    """Return *checkout* when *directory* is its main checkout's Booley Directory.
+
+    A linked worktree without a Booley Directory of its own reads the main one, so an init
+    remedy for that directory takes the checkout and names main. For any other directory,
+    the worktree's own included, it is ``None`` and the remedy stays bare.
+    """
+    main = linked_worktree_owner(checkout)
+    if main is None or resolve_authoritative_booley_dir(main).resolve() != directory.resolve():
+        return None
+    return checkout
 
 
 def booley_init_hint(*, code: bool = False, checkout: Path | None = None) -> str:
