@@ -511,55 +511,6 @@ def test_a_running_flow_waiting_for_a_work_item_claim_is_not_withdrawn(
     assert STOPPED_REASON not in {r.detail for r in outcome.tables[1].run.results}
 
 
-def test_measure_tables_starts_children_cheapest_tier_first_and_reports_in_table_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    from booley.harness import measure_children
-
-    started: list[tuple[str, str]] = []
-
-    class Instant:
-        """A child that has already ended with a result."""
-
-        pid = 4242
-
-        def __init__(self, target: str, flow: str) -> None:
-            self.child = (target, flow)
-
-        def start(self) -> Instant:
-            started.append(self.child)
-            return self
-
-        def poll(self) -> bool:
-            return True
-
-        def settle(self) -> CheckoutFlowResult:
-            return MET
-
-    def prepare(request: object) -> Instant:
-        return Instant(request.target, request.flow)  # type: ignore[attr-defined]
-
-    # The real stub Flow declares one cost tier: only stand-in children span the three tiers.
-    monkeypatch.setattr(measure_children, "prepare_checkout_flow", prepare)
-    flows = ("synth", "sim", "lint") * 2
-    tables = [table(f"t{number}", flow, bounded=False) for number, flow in enumerate(flows)]
-
-    outcome = measure_children.measure_tables(
-        tables,
-        checkout=tmp_path,
-        main_booley_dir=tmp_path,
-        report_dir=tmp_path / "reports",
-        timeout_s=None,
-        all_tables=True,
-        cancelled=lambda: False,
-    )
-
-    # Cheapest tier first, table order within a tier, and each child runs its table's Flow.
-    cheapest_first = [("t2", "lint"), ("t5", "lint"), ("t1", "sim"), ("t4", "sim")]
-    assert started == [*cheapest_first, ("t0", "synth"), ("t3", "synth")]
-    assert [t.run.identity for t in outcome.tables] == [t.identity for t in tables]
-
-
 class Instant:
     """A child that has already ended with a result."""
 
@@ -579,28 +530,45 @@ class Instant:
 
 
 SIM_A, COVERAGE_A = table("a", "sim", bounded=False), table("a", "coverage", bounded=False)
+TIERS = [
+    table(f"t{number}", flow, bounded=False)
+    for number, flow in enumerate(("synth", "sim", "lint") * 2)
+]
 
 
 @pytest.mark.parametrize(
     ("tables", "children", "marks"),
     [
         pytest.param(
+            TIERS,
+            [
+                ("t2", "lint", False, {}),
+                ("t5", "lint", False, {}),
+                ("t1", "sim", False, {}),
+                ("t4", "sim", False, {}),
+                ("t0", "synth", False, {}),
+                ("t3", "synth", False, {}),
+            ],
+            [None] * 6,
+            id="tiers",
+        ),
+        pytest.param(
             [SIM_A, COVERAGE_A, table("b", "lint", bounded=False)],
-            [("lint", False, {}), ("sim", True, {})],
+            [("b", "lint", False, {}), ("a", "sim", True, {})],
             ["coverage", None, None],
             id="shared",
         ),
-        pytest.param([SIM_A], [("sim", False, {})], [None], id="sim-only"),
-        pytest.param([COVERAGE_A], [("sim", True, {})], [None], id="coverage-only"),
+        pytest.param([SIM_A], [("a", "sim", False, {})], [None], id="sim-only"),
+        pytest.param([COVERAGE_A], [("a", "sim", True, {})], [None], id="coverage-only"),
         pytest.param(
             [replace(SIM_A, settings={"seed": 1}), COVERAGE_A],
-            [("sim", False, {"seed": 1}), ("sim", True, {})],
+            [("a", "sim", False, {"seed": 1}), ("a", "sim", True, {})],
             [None, None],
             id="settings-differ",
         ),
         pytest.param(
             [SIM_A, table("b", "coverage", bounded=False)],
-            [("sim", False, {}), ("sim", True, {})],
+            [("a", "sim", False, {}), ("b", "sim", True, {})],
             [None, None],
             id="other-target",
         ),
@@ -610,17 +578,18 @@ def test_measure_tables_plans_one_child_per_table_except_a_targets_sim_and_cover
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tables: list[TableRules],
-    children: list[tuple[str, bool, dict[str, int]]],
+    children: list[tuple[str, str, bool, dict[str, int]]],
     marks: list[str | None],
 ):
     from booley.harness import measure_children
 
-    requests: list[tuple[str, bool, dict[str, int]]] = []
+    requests: list[tuple[str, str, bool, dict[str, int]]] = []
 
     def prepare(request: CheckoutFlowRequest) -> Instant:
-        requests.append((request.flow, request.coverage, dict(request.settings)))
+        requests.append((request.target, request.flow, request.coverage, dict(request.settings)))
         return Instant()
 
+    # The real stub Flow declares one cost tier: only stand-in children span the three tiers.
     monkeypatch.setattr(measure_children, "prepare_checkout_flow", prepare)
 
     outcome = measure_children.measure_tables(
