@@ -981,25 +981,29 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(
     assert call.kwargs["env"]["BOOLEY_SLOT_TIMEOUT_S"] == str(call.kwargs["timeout"])
 
 
+_FINISHED = {"status": "done", "exit_code": 0}
+
+
 @pytest.mark.parametrize(
-    ("nested", "pid", "report_s", "status", "exit_code"),
+    ("nested", "pid", "prior", "report_s", "status", "exit_code"),
     [
-        pytest.param(False, _FAKE_CHILD_PID, None, "failed", 2, id="dead"),
-        pytest.param(False, os.getpid(), None, "running", None, id="live"),
-        pytest.param(True, _FAKE_CHILD_PID, None, "running", None, id="nested"),
+        pytest.param(False, _FAKE_CHILD_PID, {}, None, "failed", 2, id="dead"),
+        pytest.param(False, os.getpid(), {}, None, "running", None, id="live"),
+        pytest.param(True, _FAKE_CHILD_PID, {}, None, "running", None, id="nested"),
         # A report with only a timestamp: the run finished before its server recorded it.
-        pytest.param(False, _FAKE_CHILD_PID, -5, "done", 0, id="legacy-report"),
+        pytest.param(False, _FAKE_CHILD_PID, {}, -5, "done", 0, id="legacy-report"),
+        pytest.param(False, _FAKE_CHILD_PID, _FINISHED, None, "done", 0, id="terminal"),
     ],
 )
 def test_startup_reconcile_fails_only_dead_jobs_of_the_outer_server(
-    app, monkeypatch, tmp_path, nested, pid, report_s, status, exit_code
+    app, monkeypatch, tmp_path, nested, pid, prior, report_s, status, exit_code
 ):
     """On server start, ghost 'running' records become terminal (ADR 0027)."""
     if nested:
         monkeypatch.setenv("BOOLEY_MCP_NESTED", "1")
     else:
         monkeypatch.delenv("BOOLEY_MCP_NESTED", raising=False)
-    _write_job("sim-x", pid=pid, started_s=-30)
+    _write_job("sim-x", pid=pid, started_s=-30, **prior)
     if report_s is not None:
         report = {"flow": "sim", "exit_code": 0, "timestamp": _utc_stamp(report_s)}
         _seed_report(tmp_path / "runtime", "sim", report)
@@ -1022,7 +1026,6 @@ def _write_report_files(reports: Path, files: dict[str, dict]) -> None:
         path.write_text(json.dumps(stamped), encoding="utf-8")
 
 
-_FINISHED = {"status": "done", "exit_code": 0}
 _OTHER = {"flow": "sim", "run_id": "sim-other", "passed": False}
 _OURS = {"flow": "sim", "run_id": "sim-i", "passed": True}
 _CHECKPOINT = {
@@ -1141,6 +1144,11 @@ def test_late_interactive_logging_and_job_completion_keep_the_selected_root(tmp_
     monkeypatch.setenv("BOOLEY_LOGS_DIR", logs)
     polled = mcp_runner_fake.call(restarted, "booley_poll", {"run_id": record.run_id})
     assert "EXIT_CODE: 0" in _text(polled)
+    # private: every application call passes its caller; only the caller-less path
+    # (used by the unused `server._attach_to_job`) reaches this branch.
+    jobs = mcp_server._JobManager(_FakeLifetime())
+    callerless = asyncio.run(mcp_server._dispatch_poll({"run_id": record.run_id}, jobs))
+    assert "EXIT_CODE: 0" in _text(callerless)
 
 
 def test_endpoint_child_relocates_initial_import_and_direct_run_caches(
@@ -1352,9 +1360,10 @@ def test_attached_untracked_poll_with_held_progress_is_an_error_result(monkeypat
     assert "run-1" in result.value[0].text
 
 
-def test_server_supervisor_writes_job_log(tmp_path):
+@pytest.mark.parametrize("logged", [True, False], ids=["log", "no-log"])
+def test_server_supervisor_writes_job_log(tmp_path, logged):
     """The production wrapper forwards ``log_path`` so every MCP Job tees its output."""
-    log = tmp_path / "run-1" / "job.log"
+    log = tmp_path / "run-1" / "job.log" if logged else None
     cmd = [sys.executable, "-c", "print('to-agent')"]
     # private: the shared endpoint-child fake replaces this wrapper, so only a direct
     # call shows that it forwards ``log_path``.
@@ -1362,7 +1371,10 @@ def test_server_supervisor_writes_job_log(tmp_path):
         mcp_server._run_subprocess(cmd, timeout=hang_guard_s(), log_path=log)
     )
     assert (exit_code, stdout.splitlines(), timed_out) == (0, ["to-agent"], False)
-    assert log.read_text(encoding="utf-8").splitlines() == ["to-agent"]
+    if log is None:
+        assert list(tmp_path.iterdir()) == []
+    else:
+        assert log.read_text(encoding="utf-8").splitlines() == ["to-agent"]
 
 
 @pytest.mark.parametrize(
