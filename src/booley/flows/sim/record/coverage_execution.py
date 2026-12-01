@@ -60,7 +60,7 @@ from .serial_execution import (
 )
 
 
-class _CoverageAggregateError(RuntimeError):
+class CoverageAggregateError(RuntimeError):
     """A nested Coverage Record failed with validated Target facts."""
 
     def __init__(self, message: str, detail: Mapping[str, object]) -> None:
@@ -68,7 +68,7 @@ class _CoverageAggregateError(RuntimeError):
         self.detail = _endpoint_failure_detail(detail)
 
 
-def _endpoint_collection(status: object) -> object:
+def endpoint_collection(status: object) -> object:
     """Name a collector failure with the endpoint's infrastructure vocabulary."""
     return "infrastructure_error" if status == "collector_error" else status
 
@@ -80,7 +80,7 @@ def _endpoint_failure_detail(detail: Mapping[str, object]) -> Mapping[str, objec
         "simulation": "fail"
         if detail.get("simulation") == "elab_error"
         else detail.get("simulation"),
-        "collection": _endpoint_collection(detail.get("collection")),
+        "collection": endpoint_collection(detail.get("collection")),
         "abort_remaining": True,
     }
     validated.pop("coverage_record", None)
@@ -144,7 +144,7 @@ def _raise_if_coverage_aborted(
     message = outcome.detail.get("error")
     if message is None and build_result is not None:
         message = build_result.output
-    raise _CoverageAggregateError(
+    raise CoverageAggregateError(
         str(message or "native coverage collection failed"), outcome.detail
     )
 
@@ -458,16 +458,4 @@ def _coverage_evidence(
     return references
 
 
-def _failure_test(item: Mapping[str, object]) -> dict[str, object]:
-    return {
-        "name": item["test"],
-        # Absent in a result written before observations named Test Runs.
-        **({"test_run": item["test_run"]} if "test_run" in item else {}),
-        "verdict": item["functional"],
-        "passed": item["functional"] == "pass",
-        "failure_kind": item["failure_class"] or "",
-        "error_tail": cast(Mapping[str, object], item["detail"]).get("reason", ""),
-    }
-
-
-__all__ = ["CoverageAggregateExecutor"]
+__all__ = ["CoverageAggregateError", "CoverageAggregateExecutor", "endpoint_collection"]

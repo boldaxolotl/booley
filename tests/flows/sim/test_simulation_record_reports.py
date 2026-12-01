@@ -16,10 +16,7 @@ from booley.flows.sim.record import collect_pre_sim_firings
 
 # Private seam: the card text and the MCP detail are built only by these functions, and the
 # public path (a full run) would need one run per hand-built observation set.
-from booley.flows.sim.record_presentation import (
-    _simulation_record_report_lines,
-    _simulation_record_structured_details,
-)
+from booley.flows.sim.record_presentation import _simulation_record_report_lines
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
 from booley.flows.test_runs import build_test_run
@@ -273,6 +270,7 @@ def test_resume_separates_historical_hooks_from_real_new_firings(
 ):
     # Private seam: the endpoint outcome is built inside `SimulateFlow.run_prepared_simulation`;
     # this regression needs the hook counts of a record resumed directly from the coordinator.
+    from booley.flows.sim.record_presentation import simulation_record_report
 
     original, resumed, counters, invocation = _resume_hook_simulation_record(
         tmp_path, monkeypatch, interrupted, external=external
@@ -285,10 +283,7 @@ def test_resume_separates_historical_hooks_from_real_new_firings(
     if not external:  # an external invocation reuses the durable build instead
         assert counters == {"compile": expected_runs, "durable_reuse": 0, "launch": expected_runs}
     assert len(resumed.pre_sim_firings) == 1 + expected_runs
-    flow = SimulateFlow()
-    flow._reserved_invocation_dir = invocation
-    flow._args = SimpleNamespace(target=["sim"])
-    result = flow._simulation_record_endpoint_outcome([resumed])
+    result = simulation_record_report([resumed], invocation=invocation)
     assert len(result.detail["pre_sim_lines"]) == expected_runs
     assert result.report_text.count("pre_run_commands") == expected_runs
     assert result.detail["pre_sim_current"] == expected_runs
@@ -302,15 +297,13 @@ def test_hook_reference_resolves_from_numbered_report_and_requires_external_cont
     # Private seam: the hook reference is built at publication for a destination directory the
     # public run cannot choose, so the test builds it for a numbered and an external
     # destination.
+    from booley.flows.sim.pre_sim_presentation import pre_sim_projection
     from booley.flows.sim.record import ArtifactReferenceError, resolve_artifact_reference
-    from booley.flows.sim.record_presentation import (
-        _pre_sim_projection,
-        _simulation_record_hook_inputs,
-    )
+    from booley.flows.sim.record_presentation import _simulation_record_hook_inputs
     from tests.flows.sim.test_endpoint_record_lifecycle import _successful_pre_sim_record
 
     invocation, outcome = _successful_pre_sim_record(tmp_path, monkeypatch, "immutable")
-    detail = _pre_sim_projection(
+    detail = pre_sim_projection(
         *_simulation_record_hook_inputs([outcome], invocation), invocation
     )[0]
     reference = detail["pre_sim_runs"][0]["reference"]
@@ -324,7 +317,7 @@ def test_hook_reference_resolves_from_numbered_report_and_requires_external_cont
     resolved = resolve_artifact_reference(reference, bases=bases, **options)
     assert resolved.path == outcome.pre_sim_firings[0].path
     destination = tmp_path / "external/reports/2"
-    external = _pre_sim_projection(
+    external = pre_sim_projection(
         *_simulation_record_hook_inputs([outcome], destination), destination
     )[0]["pre_sim_runs"][0]["reference"]
     assert external["path_base"] == "external_origin_target"
@@ -803,7 +796,7 @@ def test_resume_count_budget_uses_only_actual_current_hook_keys(
 ):
     # Private seam: `_simulation_record_report_lines` is wrapped to read the budget it is given
     # mid-run; the public report only shows the final text.
-    from booley.flows.sim import flow as module
+    from booley.flows.sim import record_presentation as module
     from tests.flows.sim.simulation_record_test_support import _admission
     from tests.flows.sim.test_simulation_record_dependency import _add_observed_cycles
 
@@ -1129,7 +1122,9 @@ def test_mcp_simulation_record_details_bound_observations_without_collapsing_axe
 
     # Private seam: the 32-observation preview is the MCP detail of a record; only a full
     # run's report.json reaches it, and each case needs 33 to 40 hand-built observations.
-    details = _simulation_record_structured_details((outcome,))["sim"]
+    from booley.flows.sim.record_presentation import simulation_record_detail
+
+    details = simulation_record_detail((outcome,))["sim"]
 
     assert details["observation_total"] == count
     assert details["observations_truncated"] is True

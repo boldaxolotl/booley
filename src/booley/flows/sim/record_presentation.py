@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 from booley.flows.metric_declarations import metrics_document
 from booley.flows.sim.coverage_json import FrozenJson
@@ -23,9 +23,9 @@ from booley.flows.sim.record.test_run_report import (
     simulation_record_test_run_lines,
     simulation_record_test_run_rows,
 )
-from booley.flows.sim.record_files import document_digest
 from booley.flows.test_runs import DEFAULT_SEED
 from booley.runtime.endpoint_execution import (
+    EXIT_CANCELLED,
     EXIT_ERROR,
     EXIT_FAILURE,
     EXIT_SUCCESS,
@@ -37,27 +37,22 @@ from .coverage_record_store import load_coverage_record
 from .coverage_reference import MAX_REFERENCE_BYTES, resolve_coverage_record_reference
 from .coverage_source_gaps import source_gap_report_lines
 from .metrics import sim_table_metrics, simulation_flow_metrics
+from .pre_sim_presentation import pre_sim_lines, pre_sim_projection
 from .record import (
-    ManifestTarget,
-    NewSimulationRecordPreview,
-    NewSimulationRecordPreviewRequest,
     OutcomeObservation,
-    SimulationRecordManifestView,
+    SimulationRecordCancellationError,
     SimulationRecordOutcome,
     SimulationRecordOutcomeView,
-    SimulationRecordRecoveryStatus,
-    build_artifact_reference,
-    encode_artifact_reference,
 )
+from .record.artifact_reference import report_artifact_reference
 from .record.codec import MANIFEST_MAX_BYTES
 from .record.coordinator import (
     SimulationRecordPublicationError,
     SimulationRecordPublicationFailure,
 )
-from .record.coverage_execution import _CoverageAggregateError, _endpoint_collection, _failure_test
+from .record.coverage_execution import CoverageAggregateError, endpoint_collection
 from .record.model import FailureClass, simulation_status_from_observations
 from .record.outcome_view import OutcomeCoverageReference
-from .record_reports import invocation_booley_dir
 
 
 def _simulation_record_observation_counts(
@@ -360,48 +355,6 @@ def _effective_default_seed(
     return (default_seeds or {}).get(selector, DEFAULT_SEED)
 
 
-def _append_missing_report_lines(result: EndpointOutcome, lines: list[str]) -> EndpointOutcome:
-    present = Counter(result.report_text.splitlines())
-    missing = []
-    for line in lines:
-        if present[line]:
-            present[line] -= 1
-        else:
-            missing.append(line)
-    if missing:
-        result.report_text += "\n" + "\n".join(missing)
-    return result
-
-
-_PRE_SIM_ROLE_LABELS = {"candidate": "Candidate", "cycle_count_baseline": "Cycle Count baseline"}
-_PRE_SIM_ROLE_HEADINGS = frozenset(f"{label}:" for label in _PRE_SIM_ROLE_LABELS.values())
-
-
-def _is_pre_sim_card_line(line: str) -> bool:
-    """Whether *line* belongs to the card's Pre-Sim block (firing line or role heading)."""
-    return line.startswith("pre_run_commands ") or line in _PRE_SIM_ROLE_HEADINGS
-
-
-def _pre_sim_integrity_failure(
-    result: EndpointOutcome, error: Exception, *, retain_hook_evidence: bool = False
-) -> EndpointOutcome:
-    result.exit_code = EXIT_ERROR
-    if not retain_hook_evidence:
-        references = [record.get("reference") for record in result.detail.get("pre_sim_runs", ())]
-        result.detail = {
-            key: value for key, value in result.detail.items() if not key.startswith("pre_sim_")
-        }
-        result.detail["pre_sim_unauthenticated_references"] = references
-        result.report_text = "\n".join(
-            line for line in result.report_text.splitlines() if not _is_pre_sim_card_line(line)
-        )
-    result.detail["record_integrity_error"] = str(error)
-    line = f"Simulation Record integrity failure: {error}"
-    if line not in result.report_text.splitlines():
-        result.report_text += f"\n{line}"
-    return result
-
-
 def _simulation_record_hook_inputs(outcomes, invocation):
     firings = {f.key: f for outcome in outcomes for f in outcome.pre_sim_firings}
     keys = frozenset(
@@ -412,143 +365,6 @@ def _simulation_record_hook_inputs(outcomes, invocation):
         for key in outcome.current_pre_sim_keys
     )
     return firings, keys
-
-
-def _pre_sim_lines(firings, current_keys) -> tuple[list[str], list[str]]:
-    """Render each current firing once: ``(flat, card)``.
-
-    *flat* keeps firing order (sim.json); *card* groups the same lines by role, with
-    role headings only when several roles are current.
-    """
-    from .execution.pre_sim_reporting import pre_sim_report_line
-
-    groups: dict[str, list[str]] = {}
-    flat: list[str] = []
-    for key, firing in firings.items():
-        if key in current_keys:
-            document = firing.document
-            line = pre_sim_report_line(document["target"]["selector"], document)
-            flat.append(line)
-            groups.setdefault(document["role"], []).append(line)
-    card = [
-        line
-        for role, lines in groups.items()
-        for line in ([_PRE_SIM_ROLE_LABELS[role] + ":"] if len(groups) > 1 else []) + lines
-    ]
-    return flat, card
-
-
-def _pre_sim_projection(
-    firings, current_keys, invocation: Path | None
-) -> tuple[dict[str, object], list[str]]:
-    """The sim.json Pre-Sim detail and the matching card lines, from one pass."""
-    lines, card = _pre_sim_lines(firings, current_keys)
-    manifest_refs = {}
-    preview = []
-    preview_full = False
-    roles: dict[str, dict[str, object]] = {}
-    for firing in firings.values():
-        _register_pre_sim_role(
-            roles, manifest_refs, firing, invocation, firing.key in current_keys
-        )
-        if not preview_full and len(preview) < 32:
-            record = _pre_sim_preview_record(firing, invocation)
-            if len(json.dumps([*preview, record]).encode("utf-8")) <= 16384:
-                preview.append(record)
-            else:
-                preview_full = True
-    detail = {
-        "pre_sim_lines": lines,
-        "pre_sim_runs": preview,
-        "pre_sim_total": len(firings),
-        "pre_sim_current": len(lines),
-        "pre_sim_historical": len(firings) - len(lines),
-        "pre_sim_preview_truncated": len(preview) != len(firings),
-        "pre_sim_roles": roles,
-    }
-    return detail, card
-
-
-def _register_pre_sim_role(roles, manifest_refs, firing, invocation, current) -> None:
-    document = firing.document
-    role = str(document["role"])
-    role_detail = roles.setdefault(role, {"total": 0, "current": 0, "manifests": []})
-    role_detail["total"] += 1
-    role_detail["current"] += int(current)
-    if firing.manifest_path not in manifest_refs:
-        manifest_refs[firing.manifest_path] = _report_artifact_reference(
-            firing.manifest_path,
-            report_invocation=invocation,
-            external_origin_target=firing.target_root,
-            kind="simulation_record_manifest",
-            owner=str(document["simulation_record_id"]),
-            maximum=16 * 1024 * 1024,
-        )
-    manifest_ref = manifest_refs[firing.manifest_path]
-    if manifest_ref not in role_detail["manifests"]:
-        role_detail["manifests"].append(manifest_ref)
-    role_detail["external_origin_requires_context"] = role_detail.get(
-        "external_origin_requires_context", False
-    ) or (manifest_ref is not None and manifest_ref["path_base"] == "external_origin_target")
-
-
-def _pre_sim_preview_record(firing, invocation: Path | None) -> dict[str, object]:
-    document = firing.document
-    record = {
-        key: value
-        for key, value in document.items()
-        if key not in {"stdout_tail", "stderr_tail", "detail", "target", "test_names"}
-    }
-    record.update(
-        target=dict(document["target"]),
-        test_count=len(document["test_names"]),
-        test_names=list(document["test_names"][:8]),
-        test_names_sha256=document_digest(list(document["test_names"])),
-        terminal=firing.terminal,
-        reference=_report_artifact_reference(
-            firing.path,
-            report_invocation=invocation,
-            external_origin_target=firing.target_root,
-            kind="pre_sim_commands",
-            owner=str(document["attempt_id"]),
-            maximum=16 * 1024 * 1024,
-        ),
-    )
-    return record
-
-
-def _coverage_preflight_findings_outcome(findings: Sequence[Any]) -> EndpointOutcome:
-    """Exit-2 outcome that reports every atomic coverage preflight finding."""
-    return EndpointOutcome(
-        exit_code=2,
-        report_text="\n".join(item.message for item in findings),
-        detail={
-            "findings": [
-                {"code": item.code, "pointer": item.pointer, "message": item.message}
-                for item in findings
-            ]
-        },
-    )
-
-
-def _simulation_record_structured_details(
-    outcomes: Sequence[SimulationRecordOutcome], report_invocation: Path | None = None
-) -> dict[str, object]:
-    """Expose one canonical artifact map based on the containing report."""
-    return {
-        view.target.selector: _simulation_record_report_detail(view.outcome, report_invocation)
-        for view in map(SimulationRecordOutcomeView, outcomes)
-    }
-
-
-def _coverage_request_target(request: NewSimulationRecordPreviewRequest) -> ManifestTarget:
-    """Expose the typed Target projection from one immutable record request."""
-    manifest_view = SimulationRecordManifestView(request.plan.manifest)
-    return manifest_view.target
-
-
-def _coverage_request_selector(request: NewSimulationRecordPreviewRequest) -> str:
-    return _coverage_request_target(request).selector
 
 
 def _simulation_record_report_detail(
@@ -652,7 +468,7 @@ def _simulation_record_report_artifacts(
 ) -> dict[str, object]:
     artifacts: dict[str, object] = {}
     for name, (path, kind, maximum) in paths.items():
-        reference = _report_artifact_reference(
+        reference = report_artifact_reference(
             path,
             report_invocation=report_invocation,
             external_origin_target=external_origin_target,
@@ -663,80 +479,6 @@ def _simulation_record_report_artifacts(
         if reference is not None:
             artifacts[name] = reference
     return artifacts
-
-
-def _report_artifact_reference(
-    path: Path,
-    *,
-    report_invocation: Path | None,
-    external_origin_target: Path,
-    kind: str,
-    owner: str,
-    maximum: int,
-) -> dict[str, object] | None:
-    if report_invocation is None or not path.is_file():
-        return None
-    reports_root = report_invocation.parent.parent
-    if path.is_relative_to(report_invocation):
-        base_name, base = "report_invocation", report_invocation
-    elif path.is_relative_to(reports_root):
-        base_name, base = "reports_root", reports_root
-    elif path.is_relative_to(external_origin_target):
-        base_name, base = "external_origin_target", external_origin_target
-    else:
-        return None
-    reference = build_artifact_reference(
-        path,
-        base_name=base_name,
-        base=base,
-        kind=kind,
-        owner=owner,
-        maximum=maximum,
-        booley_dir=invocation_booley_dir(report_invocation),
-    )
-    return encode_artifact_reference(reference)
-
-
-def _simulation_record_recovery_detail(
-    status: SimulationRecordRecoveryStatus,
-) -> dict[str, object]:
-    """Translate record-owned recovery state into the endpoint's flat shape."""
-    return {
-        "manifest_sha256": status.manifest_sha256,
-        "completed": list(status.completed),
-        "interrupted": list(status.interrupted),
-        "pending": list(status.pending),
-    }
-
-
-def _simulation_record_preview_entry(preview: NewSimulationRecordPreview) -> dict[str, object]:
-    """Summarize one new-record preview for the dry-run report and detail."""
-    return {
-        "target": dict(preview.target),
-        "work_items": len(preview.work_items),
-        "build_variants": len(preview.build_variants),
-        "prerequisites": len(preview.prerequisites),
-    }
-
-
-def _simulation_record_preview_outcome(
-    previews: Sequence[dict[str, object]], planning_errors: Sequence[str] = ()
-) -> EndpointOutcome:
-    """Build the non-mutating dry-run outcome for *previews* and any planning errors."""
-    detail: dict[str, Any] = {"record_preview": list(previews), "mutated": False}
-    lines = [
-        f"{cast(Mapping[str, object], item['target'])['selector']}: "
-        f"{item['work_items']} pending work item(s)"
-        for item in previews
-    ]
-    if planning_errors:
-        detail["aggregate_errors"] = list(planning_errors)
-        lines.append("Dry-run planning failed: " + "; ".join(planning_errors))
-    return EndpointOutcome(
-        exit_code=EXIT_ERROR if planning_errors else EXIT_SUCCESS,
-        detail=detail,
-        report_text="\n".join(lines),
-    )
 
 
 def _simulation_record_observation_preview(
@@ -874,7 +616,7 @@ def _simulation_record_passed(view: SimulationRecordOutcomeView) -> bool | None:
 def _coverage_reference_artifact(
     public: Path, report_invocation: Path | None, owner: str
 ) -> dict[str, object] | None:
-    return _report_artifact_reference(
+    return report_artifact_reference(
         public,
         report_invocation=report_invocation,
         external_origin_target=public.parent,
@@ -928,7 +670,7 @@ def _publication_failure_detail(
             pass  # No committed nested Coverage Record: keep infrastructure_error and the prepared policy.
         else:
             detail.update(
-                collection=_endpoint_collection(coverage_record.collection["status"]),
+                collection=endpoint_collection(coverage_record.collection["status"]),
                 evaluation=coverage_record.evaluation["status"],
                 coverage_metrics=coverage_metrics(coverage_record),
             )
@@ -950,7 +692,7 @@ def _coverage_failed_target(
     report_invocation: Path | None = None,
 ) -> dict[str, object]:
     """Use one failure precedence, retaining simulation truth without retrying retention."""
-    if isinstance(error, _CoverageAggregateError):
+    if isinstance(error, CoverageAggregateError):
         detail = {str(key): _structured_json(value) for key, value in error.detail.items()}
     elif isinstance(error, SimulationRecordPublicationError):
         detail = _publication_failure_detail(error.failure, evaluation, report_invocation)
@@ -975,7 +717,7 @@ def _unmatched_coverage_failure(
         exit_code=EXIT_ERROR,
         detail={
             "coverage": True,
-            "records": _simulation_record_structured_details(outcomes),
+            "records": simulation_record_detail(outcomes),
             "targets": dict(targets),
         },
         report_text="\n".join(
@@ -999,7 +741,7 @@ def _coverage_failure_outcome(
         exit_code=EXIT_ERROR,
         detail={
             "coverage": True,
-            "records": _simulation_record_structured_details(outcomes, report_invocation),
+            "records": simulation_record_detail(outcomes, report_invocation),
             "targets": dict(targets),
             "pending_targets": pending,
         },
@@ -1039,7 +781,77 @@ def _grade_exit_code(grade: str) -> int:
     return EXIT_SUCCESS if grade == "pass" else EXIT_FAILURE
 
 
-def _coverage_target_outcome(outcome: SimulationRecordOutcome) -> CoverageTargetOutcome:
+def _failure_test(item: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "name": item["test"],
+        # Absent in a result written before observations named Test Runs.
+        **({"test_run": item["test_run"]} if "test_run" in item else {}),
+        "verdict": item["functional"],
+        "passed": item["functional"] == "pass",
+        "failure_kind": item["failure_class"] or "",
+        "error_tail": cast(Mapping[str, object], item["detail"]).get("reason", ""),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class FailedCoverageTarget:
+    """The coverage Target whose Simulation Record stopped the run.
+
+    *evaluation* is ``None`` when the Target matches no prepared Coverage plan.
+    """
+
+    selector: str
+    evaluation: str | None
+    outcome: SimulationRecordOutcome | None = None
+
+
+def simulation_record_detail(
+    outcomes: Sequence[SimulationRecordOutcome], invocation: Path | None = None
+) -> dict[str, object]:
+    """Expose one canonical artifact map based on the containing report."""
+    return {
+        view.target.selector: _simulation_record_report_detail(view.outcome, invocation)
+        for view in map(SimulationRecordOutcomeView, outcomes)
+    }
+
+
+def simulation_record_report(
+    outcomes: Sequence[SimulationRecordOutcome],
+    *,
+    invocation: Path | None = None,
+    report_path: Path | None = None,
+    default_seeds: Mapping[str, int | None] | None = None,
+    published_pre_sim_keys: frozenset[tuple[str, str, str, int]] = frozenset(),
+) -> EndpointOutcome:
+    """The finished run's card: exit code, report lines (with Pre-Sim lines) and detail."""
+    coverage_records = _resolved_coverage_records(outcomes)
+    grades = [outcome.aggregate_grade for outcome in outcomes]
+    exit_code = _coverage_record_exit_code(outcomes, coverage_records) or max(
+        (_grade_exit_code(grade) for grade in grades), default=EXIT_SUCCESS
+    )
+    detail: dict[str, object] = {"records": simulation_record_detail(outcomes, invocation)}
+    coverage_targets = _coverage_compatibility_targets(outcomes, invocation, coverage_records)
+    firings, current_keys = _simulation_record_hook_inputs(outcomes, invocation)
+    pre_sim_detail, hook_lines = pre_sim_projection(firings, current_keys, invocation)
+    detail.update(pre_sim_detail)
+    detail.update(_simulation_record_build_infrastructure_detail(outcomes))
+    budget_lines: list[str] | None = None
+    if published_pre_sim_keys.issubset(firings):
+        _, budget_lines = pre_sim_lines(firings, published_pre_sim_keys)
+    lines = _simulation_record_report_lines(
+        outcomes,
+        coverage_records,
+        budget_lines,
+        report_path=report_path,
+        default_seeds=default_seeds,
+    )
+    lines.extend(hook_lines)
+    if coverage_targets:
+        detail.update(coverage=True, targets=coverage_targets, pending_targets=[])
+    return EndpointOutcome(exit_code=exit_code, detail=detail, report_text="\n".join(lines))
+
+
+def coverage_target_outcome(outcome: SimulationRecordOutcome) -> CoverageTargetOutcome:
     """Authenticate one completed Target's ``coverage.json`` and build its progress entry."""
     view = SimulationRecordOutcomeView(outcome)
     public = view.coverage_report_path
@@ -1050,4 +862,31 @@ def _coverage_target_outcome(outcome: SimulationRecordOutcome) -> CoverageTarget
         or _grade_exit_code(outcome.aggregate_grade),
         public,
         coverage_record.evaluation,
+    )
+
+
+def coverage_failure_outcome(
+    outcomes: Sequence[SimulationRecordOutcome],
+    error: Exception,
+    *,
+    invocation: Path | None = None,
+    pending: Sequence[str] = (),
+    failed: FailedCoverageTarget | None = None,
+) -> EndpointOutcome:
+    """The outcome of a coverage run that stopped early, after the finished *outcomes*."""
+    if isinstance(error, SimulationRecordCancellationError):
+        lines = _coverage_record_lines(outcomes)
+        return EndpointOutcome(
+            exit_code=EXIT_CANCELLED, report_text="\n".join([str(error), *lines])
+        )
+    targets = _coverage_compatibility_targets(outcomes, invocation)
+    if failed is None:
+        return _coverage_failure_outcome(outcomes, targets, list(pending), error, invocation)
+    if failed.evaluation is None:
+        return _unmatched_coverage_failure(outcomes, targets, error)
+    targets[failed.selector] = _coverage_failed_target(
+        failed.selector, error, failed.evaluation, failed.outcome, invocation
+    )
+    return _coverage_failure_outcome(
+        outcomes, targets, [failed.selector, *pending], error, invocation
     )
