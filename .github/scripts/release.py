@@ -13,10 +13,14 @@ with ``--notes-file``, also validates the changelog against those release notes.
 repository, a pin of its Sandbox Image to that release by digest; only with
 ``--push`` does it push that branch and open a pull request (see
 ``release_demo``).
+``open-release-pr --target X.Y.Z`` pushes the release commit at HEAD to ``release/X.Y.Z``
+and opens its pull request, described by the changelog entry; ``notify`` opens an issue
+for a release stage that failed or skipped for cause, or comments on the open one with
+that title (see ``release_github``).
 ``gather-readiness-evidence --event E [--requested-version V]`` prints the evidence
 record of the checkout and the published state, as JSON, and writes nothing (see
-``release_readiness_evidence``). Besides ``repin-demo`` and this command, no command
-needs the network.
+``release_readiness_evidence``). Of all the commands, only ``repin-demo``,
+``gather-readiness-evidence``, ``open-release-pr`` and ``notify`` need the network.
 ``decide-readiness --event E [--requested-version V] --evidence FILE`` selects the
 version from the trigger and prints the outcome the evidence record in FILE decides
 (see ``release_readiness``). Exit status 0 on success, including every decided
@@ -50,6 +54,7 @@ sys.dont_write_bytecode = True
 
 import release_changelog
 import release_demo
+import release_github
 import release_readiness
 import release_readiness_evidence
 
@@ -449,7 +454,23 @@ def _parser() -> argparse.ArgumentParser:
     pins.add_argument("--commit", required=True, help="full demo commit SHA")
     _add_repin_parser(commands)
     _add_readiness_parser(commands)
+    _add_github_parsers(commands)
     return parser
+
+
+def _add_github_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    opener = commands.add_parser("open-release-pr", help="push and open the release pull request")
+    opener.add_argument("--target", required=True)
+    notifier = commands.add_parser("notify", help="report a failed or skipped stage in an issue")
+    notifier.add_argument("--stage", required=True, help="release stage, such as prepare")
+    notifier.add_argument(
+        "--job-result", required=True, choices=["success", "failure", "cancelled", "skipped"]
+    )
+    notifier.add_argument("--outcome", default="", help="readiness outcome of a successful job")
+    notifier.add_argument("--reason", default="", help="reason for that outcome")
+    notifier.add_argument("--version", default="", help="release version, when one was decided")
+    notifier.add_argument("--run-url", required=True)
+    notifier.add_argument("--assignee", required=True, help="maintainer assigned to a new issue")
 
 
 def _add_readiness_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -492,6 +513,19 @@ def _write_command(args: argparse.Namespace) -> list[str]:
     if args.command == "repin-demo":
         identity = release_demo.Identity(args.git_name, args.git_email)
         return release_demo.repin_demo(args.repo, args.target, identity, push=args.push)
+    if args.command == "open-release-pr":
+        return release_github.open_release_pr(args.repo, args.target)
+    if args.command == "notify":
+        return release_github.notify(
+            args.repo,
+            args.stage,
+            args.job_result,
+            args.outcome,
+            args.reason,
+            args.version,
+            args.run_url,
+            args.assignee,
+        )
     if args.command == "update-demo-pins":
         return [f"set {path}" for path in update_demo_pins(args.repo, args.commit)]
     return [f"set {path}" for path in set_version(args.repo, args.target)]
@@ -562,6 +596,7 @@ def main(
         ChangelogError,
         ReleaseError,
         release_demo.RepinError,
+        release_github.GitHubWriteError,
         release_readiness.ReadinessError,
         release_readiness_evidence.EvidenceError,
         OSError,

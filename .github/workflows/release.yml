@@ -1,0 +1,186 @@
+name: Release
+
+# The App key is out of reach of pull request code: only schedule and dispatch trigger this;
+# the jobs that mint its token run in the `release` Environment, only on main, on main or the
+# release base readiness read from main, keep no credential and expand nothing in a script.
+# Re-run all jobs, never only failed ones: `prepare` alone would reuse the old decision. A
+# "not release base" readiness failure means main moved; re-run. A newer run cancels a
+# waiting one (GitHub keeps one pending run per group), never the running one.
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Monday 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      version: {type: string, required: false, default: ""} # empty: the next patch
+      dry_run: {type: boolean, default: false}
+
+permissions: {} # each job declares its own; the App token writes
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  PIP_RETRIES: "10"
+
+defaults:
+  run:
+    # -eo pipefail, so a pipe into the summary hides no failed command.
+    shell: bash
+
+jobs:
+  readiness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {contents: read, actions: read, issues: read, pull-requests: read}
+    outputs:
+      outcome: ${{ steps.decide.outputs.outcome }}
+      version: ${{ steps.decide.outputs.version }}
+      release_base: ${{ steps.decide.outputs.release_base }}
+      reason: ${{ steps.decide.outputs.reason }}
+      fragments: ${{ steps.decide.outputs.fragments }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: main, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Decide readiness
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          evidence="${RUNNER_TEMP}/evidence.json"
+          decision="${RUNNER_TEMP}/decision"
+          python .github/scripts/release.py gather-readiness-evidence \
+            --event "${EVENT}" --requested-version "${VERSION}" > "${evidence}"
+          python .github/scripts/release.py decide-readiness \
+            --event "${EVENT}" --requested-version "${VERSION}" \
+            --evidence "${evidence}" > "${decision}"
+          cat "${decision}" >> "${GITHUB_OUTPUT}"
+          python -c 'import json, sys; record = json.load(open(sys.argv[1], encoding="utf-8")); print("fragments=%d" % len(record["fragments"]))' \
+            "${evidence}" >> "${GITHUB_OUTPUT}"
+          {
+            sed 's/^/- /' "${decision}"
+            printf '\n```json\n'
+            cat "${evidence}"
+            printf '```\n'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  prepare-dry-run:
+    needs: readiness
+    # With no fragment there is nothing to prepare.
+    if: ${{ inputs.dry_run == true && needs.readiness.outputs.fragments != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ needs.readiness.outputs.release_base }}", persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Preview the release
+        env:
+          VERSION: ${{ needs.readiness.outputs.version }}
+        run: |
+          {
+            printf '````text\n'
+            python .github/scripts/release.py prepare --target "${VERSION}" --dry-run
+            printf '````\n'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  prepare:
+    needs: readiness
+    if: ${{ github.ref == 'refs/heads/main' && inputs.dry_run != true && needs.readiness.outputs.outcome == 'proceed' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions: {contents: read} # only the checkout; the App token writes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ needs.readiness.outputs.release_base }}", persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      # Before anything is installed and before any token exists.
+      - name: Commit the release
+        env:
+          VERSION: ${{ needs.readiness.outputs.version }}
+          NAME: booley-release[bot]
+          EMAIL: 363449203+booley-release[bot]@users.noreply.github.com
+        run: |
+          git switch -c "release/${VERSION}"
+          python .github/scripts/release.py prepare \
+            --target "${VERSION}" --notes-file "${RUNNER_TEMP}/notes.md"
+          git add -A
+          git -c "user.name=${NAME}" -c "user.email=${EMAIL}" commit -m "chore: release ${VERSION}"
+      - name: Install the text scanner dependency
+        run: python -m pip install -r .github/ci/requirements-scanner.txt
+      - name: Create the release App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      # A failure after the pull request opens leaves it open.
+      - name: Push the branch and open the pull request
+        env:
+          VERSION: ${{ needs.readiness.outputs.version }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
+        run: python .github/scripts/release.py open-release-pr --target "${VERSION}"
+
+  notify:
+    needs: [readiness, prepare]
+    # Off for a hold, a quiet skip and a successful run, which only write the summary. In
+    # a run that was not cancelled, a cancelled job is one that hit its time limit.
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.dry_run != true &&
+      (contains(fromJSON('["failure","cancelled"]'), needs.readiness.result) ||
+      contains(fromJSON('["failure","cancelled"]'), needs.prepare.result) ||
+      contains(fromJSON('["skip-for-cause","fail"]'), needs.readiness.outputs.outcome)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions: {contents: read}
+    env:
+      VERSION: ${{ needs.readiness.outputs.version }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      MAINTAINER: ${{ vars.RELEASE_MAINTAINER }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: main, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Install the text scanner dependency
+        run: python -m pip install -r .github/ci/requirements-scanner.txt
+      - name: Create the release App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-issues: write
+      # One step per stage; the command decides whether there is anything to report.
+      - name: Report readiness
+        env:
+          JOB_RESULT: ${{ needs.readiness.result }}
+          OUTCOME: ${{ needs.readiness.outputs.outcome }}
+          REASON: ${{ needs.readiness.outputs.reason }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
+        run: >-
+          python .github/scripts/release.py notify --stage readiness
+          --job-result "${JOB_RESULT}" --outcome "${OUTCOME}" --reason "${REASON}"
+          --version "${VERSION}" --run-url "${RUN_URL}" --assignee "${MAINTAINER}"
+      - name: Report prepare
+        env:
+          JOB_RESULT: ${{ needs.prepare.result }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
+        run: >-
+          python .github/scripts/release.py notify --stage prepare
+          --job-result "${JOB_RESULT}" --version "${VERSION}"
+          --run-url "${RUN_URL}" --assignee "${MAINTAINER}"
