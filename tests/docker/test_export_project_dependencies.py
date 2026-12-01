@@ -2,32 +2,29 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from tests.subprocess_budget import run_bounded_child
 
+from booley.data.docker import export_project_dependencies as exporter
 from booley.runtime import docker_base_contract
 
 _EXPORTER = Path(__file__).parents[2] / "src/booley/data/docker/export_project_dependencies.py"
 
 
-def _export(tmp_path: Path, text: str | None) -> tuple[subprocess.CompletedProcess[str], Path]:
-    """Run the exporter script on *text* (``None``: no input file); return it and its output."""
-    pyproject = tmp_path / "pyproject.toml"
+def _run_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[int, Path]:
+    """Run ``main`` here (coverage does not measure the script as a child); return its output."""
     requirements = tmp_path / "requirements.txt"
-    if text is not None:
-        pyproject.write_bytes(text.encode())
-    argv = [sys.executable, str(_EXPORTER), str(pyproject), str(requirements)]
-    return run_bounded_child(argv), requirements
+    argv = ["exporter", str(tmp_path / "pyproject.toml"), str(requirements)]
+    monkeypatch.setattr(sys, "argv", argv)
+    return exporter.main(), requirements
 
 
-def test_exporter_writes_each_requirement_unchanged_with_lf_endings(tmp_path: Path) -> None:
-    result, requirements = _export(
-        tmp_path,
-        """\
+def test_exporter_writes_each_requirement_unchanged_with_lf_endings(tmp_path, monkeypatch) -> None:
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_bytes(b"""\
 [project]
 dependencies = [
   "plain>=1.2",
@@ -37,21 +34,27 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
-""",
-    )
+""")
 
-    assert result.returncode == 0, result.stderr
+    status, requirements = _run_main(tmp_path, monkeypatch)
+
+    assert status == 0
     assert requirements.read_bytes() == (
         b"plain>=1.2\n"
         b"platform-pkg==3.4; sys_platform == 'win32'\n"
         b"extra-pkg[feature]~=5.0; python_version >= '3.13'\n"
     )
     # The base compatibility contract hashes exactly what the image build installs.
-    pyproject = (tmp_path / "pyproject.toml").read_bytes()
-    assert (
-        docker_base_contract.contract_contents("pyproject.toml", pyproject)
-        == requirements.read_bytes()
-    )
+    contents = docker_base_contract.contract_contents("pyproject.toml", pyproject.read_bytes())
+    assert contents == requirements.read_bytes()
+
+
+def test_exporter_reports_unreadable_input(tmp_path, monkeypatch, capsys) -> None:
+    status, requirements = _run_main(tmp_path, monkeypatch)
+
+    assert status == 2
+    assert "error:" in capsys.readouterr().err
+    assert not requirements.exists()
 
 
 @pytest.mark.parametrize(
@@ -59,12 +62,15 @@ dev = ["pytest"]
     [
         ("[project]\ndependencies = [42]\n", "project.dependencies must be a list of strings"),
         ('project = "invalid"\n', "project must be a table"),
-        (None, "error:"),
     ],
-    ids=["non-string", "non-table", "missing-input"],
+    ids=["non-string", "non-table"],
 )
-def test_exporter_refuses_unusable_input(tmp_path: Path, text: str | None, message: str) -> None:
-    result, requirements = _export(tmp_path, text)
+def test_exporter_script_refuses_unusable_input(tmp_path: Path, text: str, message: str) -> None:
+    pyproject = tmp_path / "pyproject.toml"
+    requirements = tmp_path / "requirements.txt"
+    pyproject.write_bytes(text.encode())
+
+    result = run_bounded_child([sys.executable, str(_EXPORTER), str(pyproject), str(requirements)])
 
     assert result.returncode == 2, result.stderr
     assert message in result.stderr
