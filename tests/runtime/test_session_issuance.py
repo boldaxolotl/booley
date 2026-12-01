@@ -251,32 +251,34 @@ def _fail_directory_sync(monkeypatch: pytest.MonkeyPatch, directory: Path) -> No
     monkeypatch.setattr(os, "fsync", failing)
 
 
+_POSIX_SYNC = pytest.mark.skipif(os.name == "nt", reason="the directory sync is POSIX")
+
+
 @pytest.mark.parametrize(
-    "reissue",
+    "failure",
     [
-        pytest.param(False, id="first-issue"),
-        pytest.param(
-            True,
-            id="reissue",
-            marks=pytest.mark.skipif(os.name == "nt", reason="the stamp directory sync is POSIX"),
-        ),
+        "first-issue",
+        pytest.param("spec-sync", marks=_POSIX_SYNC),
+        pytest.param("stamp-sync", marks=_POSIX_SYNC),
     ],
 )
 def test_failed_issuance_restores_the_prior_issuance(
-    issuable_project: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, reissue: bool
+    issuable_project: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     project = issuable_project
     path = dc.devcontainer_path(project)
     stamp = runtime_spec.stamp_path(project)
     keeper = runtime_spec.keeper_image(project)
+    reissue = failure != "first-issue"
     if reissue:
         _, _, previous = issue_built(project, plain_builder(project))
         before = path.read_bytes(), stamp.read_bytes()
         docker.images[dc.SANDBOX_IMAGE] = sandbox_image("sha256:new")
     prepared = runtime_spec.preview(project, plain_builder(project))
     if reissue:
-        # Fails after the keeper retag and after the new stamp replaced the old one.
-        _fail_directory_sync(monkeypatch, stamp.parent)
+        # Fails after the new file replaced the old one: the spec before the keeper
+        # retag, or the stamp after it.
+        _fail_directory_sync(monkeypatch, (path if failure == "spec-sync" else stamp).parent)
     else:
         docker.answer("image", "tag", prepared.spec["image"], code=1, stderr="disk full")
     docker.forget_calls()
@@ -286,7 +288,8 @@ def test_failed_issuance_restores_the_prior_issuance(
 
     if reissue:
         assert (path.read_bytes(), stamp.read_bytes()) == before
-        assert ["image", "tag", "sha256:new", keeper] in docker.calls
+        retagged = ["image", "tag", "sha256:new", keeper] in docker.calls
+        assert retagged == (failure == "stamp-sync")
         assert docker.images[keeper]["Id"] == previous.image_id
     else:
         assert not path.exists()
@@ -341,8 +344,9 @@ def test_builder_issuance_serializes_with_concurrent_grant_revoke(
         assert not revoke_done.wait(0.2)
     finally:
         docker.resume()
-    issuer.join(hang_guard_s())
-    revoker.join(hang_guard_s())
+        for thread in (issuer, revoker):
+            if thread.ident is not None:
+                thread.join(hang_guard_s())
 
     assert not issuer.is_alive() and revoke_done.is_set()
     assert errors == []
@@ -862,21 +866,16 @@ def test_recovery_snapshot_uses_sealed_issuance_without_current_authority(
 
 
 @pytest.mark.parametrize(
-    ("field", "foreign", "match"),
-    [
-        pytest.param("project_root", "/elsewhere/other", "different Project", id="project_root"),
-        pytest.param(
-            "keeper_image",
-            "booley-issued-" + "0" * 64 + ":session",
-            "keeper differs from this Project",
-            id="keeper_image",
-        ),
-    ],
+    ("field", "match"),
+    [("project_root", "different Project"), ("keeper_image", "keeper differs from this Project")],
 )
-def test_recovery_snapshot_rejects_a_foreign_stamp(
-    issued, field: str, foreign: str, match: str
-) -> None:
+def test_recovery_snapshot_rejects_a_foreign_stamp(issued, field: str, match: str) -> None:
     project, _spec, _path, _stamp = issued
+    foreign = {
+        # Absolute on every host: a stamp with a relative root is rejected as corrupt.
+        "project_root": str(project.parent / "other"),
+        "keeper_image": "booley-issued-" + "0" * 64 + ":session",
+    }[field]
     _rewrite_stamp(project, lambda document: document.__setitem__(field, foreign))
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
@@ -1043,6 +1042,9 @@ def test_missing_vivado_bind_names_source_and_target(
     installation = authority.Installation(
         "site-vivado", "vivado", vivado_source, "2025.2", "linux-x86_64", POLICY_REVISION
     )
+    # Host provisioning is rejected on Windows and a registered installation needs a real
+    # Vivado tree, so no public entry point reaches this on every host: the Flow, its EDA
+    # config and (below) the authority lease are replaced.
     monkeypatch.setattr(runtime_spec, "flow_enabled", lambda *_args: True)
     monkeypatch.setattr(
         eda_requirements,
@@ -2158,14 +2160,8 @@ def test_seal_requires_canonical_hash_scoped_state_volume(
 
 
 def test_image_contract_is_inspected_without_starting_candidate_code(docker: FakeDocker) -> None:
-    library = "\x7fELFfixture"
-    files = {
-        "/usr/local/bin/vivado": wrapper_path().read_bytes().decode("utf-8"),
-        "/usr/lib/x86_64-linux-gnu/libudev.so.1": library,
-        "/usr/lib/x86_64-linux-gnu/libpixman-1.so.0": library,
-        "/usr/lib/locale/locale-archive": "archive:en_US.utf8",
-    }
-    docker.images["sha256:trusted"] = {"Id": "sha256:trusted", "Files": files}
+    image = sandbox_image("sha256:trusted", None, vivado=True)
+    docker.images["sha256:trusted"] = image
 
     runtime_spec._validate_image_contract("sha256:trusted")
 
@@ -2176,7 +2172,7 @@ def test_image_contract_is_inspected_without_starting_candidate_code(docker: Fak
     assert {"--network", "none", "--read-only", "--cap-drop", "ALL"}.issubset(create)
     # Image libraries are symlinks: every copy must follow them.
     copies = [call for call in calls if call[:2] == ["container", "cp"]]
-    assert [call[2] for call in copies] == ["-L"] * len(files)
+    assert [call[2] for call in copies] == ["-L"] * len(image["Files"])
     assert calls[-1][:3] == ["container", "rm", "-f"]
 
 
