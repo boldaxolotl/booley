@@ -677,7 +677,9 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         arguments: Mapping[str, Any],  # noqa: ARG003 — overridden by the shipped Flows
         work_dir: Path | None,  # noqa: ARG003 — overridden by the shipped Flows
     ) -> int:
-        """Seconds one call's Job may run before its outer watchdog kills it.
+        """One call's Job time budget in seconds, before the ``default_timeout`` floor.
+
+        The outer watchdog never waits less than ``default_timeout``.
 
         *arguments* are the call's tool arguments; *work_dir* is its explicit
         ``work_dir`` (``None`` means the current directory). A Flow whose budget

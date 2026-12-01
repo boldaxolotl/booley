@@ -558,8 +558,7 @@ class SimulateFlow(
         selected = [self._target_handle(target) for target in requested]
         return tuple(selected), None, tuple(requested), _get_test_names(self.args.work_dir)
 
-    # ``job_time_budget_s`` computes mode-aware build, hook, execution, and
-    # finalization headroom. This class default is only the definition's floor.
+    # The definition's floor under ``job_time_budget_s``.
     default_timeout: ClassVar[int] = (_DEFAULT_TIMEOUT_MS // 1000) * 2 + TRACE_CLEANUP_MARGIN_S
 
     @classmethod

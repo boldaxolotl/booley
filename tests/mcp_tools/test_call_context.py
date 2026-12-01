@@ -100,7 +100,14 @@ def test_requested_timeout_budget_never_reads_cwd(
     # resolve_timeout_ms applies the cwd default itself, and only for config lookup.
     monkeypatch.setattr(Path, "cwd", staticmethod(_deleted_cwd))
 
-    assert flow.job_time_budget_s({"timeout_ms": 1_000}, None) == expected
+    # Private seam: the server chooses which of the context's directories the budget gets.
+    arguments = {"timeout_ms": 1_000}
+    definition = {"default_timeout": 10, "job_time_budget": flow.job_time_budget_s}
+    context = resolve_call_context(arguments)
+
+    timeout = mcp_server._mcp_tool_timeout_seconds(arguments, definition, context=context)
+
+    assert timeout == expected
 
 
 @pytest.mark.parametrize(
