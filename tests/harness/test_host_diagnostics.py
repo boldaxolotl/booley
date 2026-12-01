@@ -17,9 +17,8 @@ from booley.eda.provisioning import authority
 from booley.harness import host_diagnostics
 from booley.harness.eda_grants import COORDINATOR
 from booley.projects import inventory
-from booley.runtime import host_install, issuance_invalidation, session_admission, session_issuance
+from booley.runtime import host_install, issuance_invalidation, session_issuance
 from booley.runtime.host_install import HostInstallationIdentity
-from booley.runtime.private_store import session_store_repair
 from booley.runtime.runtime_context import RuntimeLocation
 from tests import eda_grant_support
 from tests.conftest import symlink_or_skip
@@ -295,7 +294,6 @@ def test_host_doctor_reports_session_store_file_named_for_another_root(
     misnamed = []
     for module, attribute in (
         (session_issuance, "stamp_store"),
-        (session_admission, "claim_store"),
         (issuance_invalidation, "journal_store"),
     ):
         store = getattr(module, attribute)()
@@ -320,17 +318,12 @@ def test_host_doctor_reports_session_store_file_named_for_another_root(
     assert str(stamp_path) in notes[0].message
     assert "booley init --seed --project" in notes[0].message
     assert "run any Docker commands it names" in notes[0].fix
-    claim_failure, journal_failure = failures
-    for (path, before), failure in zip(
-        misnamed, (None, claim_failure, journal_failure), strict=True
-    ):
+    (journal_failure,) = failures
+    for (path, before), failure in zip(misnamed, (None, journal_failure), strict=True):
         assert path.read_bytes() == before
         if failure is not None:
             assert str(path) in failure.message
             assert "booley init --seed --project" in failure.message
-    claim_path = misnamed[1][0]
-    assert claim_failure.message.endswith(session_store_repair(claim_path, held_root))
-    assert "docker" not in claim_failure.message
     assert stamp_path.read_bytes() == stamp_before
     assert "docker container rm -f" in journal_failure.message
     assert "run any Docker commands it names" in journal_failure.fix
@@ -373,11 +366,7 @@ def test_host_doctor_fails_for_this_projects_unusable_stamp_only(
 def test_host_doctor_passes_healthy_session_stores(tmp_path: Path, offline_host):
     """Doctor counts per-Project Session store files named for their Project Roots."""
     project_root = str(tmp_path / "project")
-    stores = (
-        session_issuance.stamp_store(),
-        session_admission.claim_store(),
-        issuance_invalidation.journal_store(),
-    )
+    stores = (session_issuance.stamp_store(), issuance_invalidation.journal_store())
     for store in stores:
         store.write(project_root, json.dumps({"project_root": project_root}))
     findings = host_diagnostics.inspect_host(tmp_path).report.findings

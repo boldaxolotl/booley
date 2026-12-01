@@ -1,7 +1,7 @@
 """Generate the untracked ``.devcontainer/devcontainer.json`` for the Sandbox.
 
-ADR 0018: the Sandbox is entered by opening the repo folder in VS Code and
-accepting "Reopen in Container". The runtime is described by a single,
+The Sandbox is entered with ``booley session up``; the spec's host hook refuses
+VS Code's "Reopen in Container". The runtime is described by a single,
 Booley-generated ``.devcontainer/devcontainer.json`` that lives in the repo but
 is never tracked by git (hidden via ``.git/info/exclude``, not ``.gitignore``).
 
@@ -998,10 +998,9 @@ def build_devcontainer_spec(
             :func:`legacy_subscription_clis`); a CLI listed here and still on
             ``subscription`` keeps that volume.
 
-    The spec uses only Booley's fixed ``initializeCommand``.  It validates the
-    host-issued spec and, when licensed EDA is granted, prepares the fixed relay
-    topology before Dev Containers asks Docker to create the runtime.  No
-    Project-controlled command or argument participates in that host action.
+    The spec uses only Booley's fixed ``initializeCommand``.  That host hook
+    refuses, which stops Dev Containers' Reopen in Container before Docker creates
+    anything.  No Project-controlled command or argument participates in it.
     """
     if app not in SUPPORTED_APPS:
         raise ValueError(f"unknown app {app!r}; expected one of {SUPPORTED_APPS}")
@@ -1045,8 +1044,8 @@ def build_devcontainer_spec(
         # Survive window close (ADR 0028 Decision 11): Jobs may still be
         # running when the last VS Code window disconnects, so VS Code must
         # never stop the container itself — the idle reaper is the sole
-        # lifecycle owner for idle shutdown; admission enforces the host cap
-        # before VS Code starts another Sandbox.
+        # lifecycle owner for idle shutdown. The initializeCommand above refuses, so
+        # Dev Containers starts no new Sandbox from this spec.
         "shutdownAction": "none",
         # The issued image ID is immutable.  Letting Dev Containers synthesize
         # an update-UID derivative would both fail for an ID-only FROM and run
