@@ -22,7 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from booley.core.build_paths import work_root_for
-from booley.core.file_lock import acquire_file_lock
+from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.flows import run_log
 from booley.flows.base import SubprocessResult
 from booley.flows.memory_admission import JOB_THREADS_ENV
@@ -56,7 +56,7 @@ from booley.flows.sim.execution import (
     SimulationOptions,
     SimulationTargetOutcome,
 )
-from booley.flows.sim.execution.engine import PreparedOrdinaryGroup
+from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, target_test_plan
 from booley.flows.sim.execution.freshness import ArtifactValidationError
 from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
 from booley.flows.sim.live_progress import LiveProgressSink, install_progress
@@ -1611,6 +1611,66 @@ def test_changed_input_with_failed_rebuild_never_launches_prior_image(
     outcome = run_prepared_group(execution, handle, ("smoke",))
     assert not outcome.passed
     assert len(stale_icarus.launched) == 1
+
+
+def _default_runs(handle: TargetHandle, name: str) -> tuple[Any, ...]:
+    return target_test_plan(handle, "icarus", {}).default_runs_for((name,))
+
+
+def test_private_build_releases_its_lease_and_launches_many_times(
+    stale_icarus: _StaleIcarus,
+) -> None:
+    handle = stale_icarus.select()
+    execution = stale_icarus.execution()
+    slot = simulation_build_slot(handle)
+
+    def edit_staged_source(prepared: PreparedSimulationBuild) -> None:
+        with (slot / "lease.lock").open("a+") as lock, pytest.raises(LockContentionError):
+            acquire_file_lock(lock)
+        staged = next(prepared.build_root.rglob("tb.sv"))
+        staged.write_text("module tb; // NEW\nendmodule\n", encoding="utf-8")
+
+    result = execution.build(
+        handle,
+        build_root=stale_icarus.project / ".booley" / "private",
+        prepare_sources=edit_staged_source,
+    )
+    with (slot / "lease.lock").open("a+") as lock:
+        acquire_file_lock(lock)  # released before any launch
+        release_file_lock(lock)
+    assert result.handle is not None, result.build
+    launches = [
+        execution.launch(result.handle, _default_runs(handle, name)) for name in ("a", "b")
+    ]
+
+    assert all(launch.outcome.passed for launch in launches)
+    assert stale_icarus.builds() == 1
+    assert len(stale_icarus.launched) == 2
+    assert all("NEW" in item and "OLD" not in item for item in stale_icarus.launched)
+    assert "OLD" in stale_icarus.source.read_text(encoding="utf-8")
+    logs = {launch.outcome.tests[0].run_log_path for launch in launches}
+    assert len(logs) == 2 and all(Path(log).is_file() for log in logs)
+    assert not (slot / "g").exists()  # no shared generation
+
+
+@pytest.mark.parametrize("broken", ["preparation", "compile"])
+def test_failed_private_build_is_returned_and_never_launched(
+    stale_icarus: _StaleIcarus, broken: str
+) -> None:
+    handle = stale_icarus.select()
+    if broken == "preparation":
+        stale_icarus.source.unlink()
+    else:
+        _edit_keeping_mtime(stale_icarus.source, "module tb; // BAD\nendmodule\n")
+
+    result, launch = stale_icarus.execution().build_and_launch(
+        handle,
+        _default_runs(handle, "smoke"),
+        build_root=stale_icarus.project / ".booley" / "private",
+    )
+
+    assert not result.build.passed and result.handle is None and launch is None
+    assert stale_icarus.launched == []
 
 
 def test_missing_new_image_refuses_the_build_and_never_launches(

@@ -398,24 +398,16 @@ def preview_generation_root(handle: TargetHandle, variant: str = "") -> Path:
     return simulation_build_slot(handle, variant) / _GENERATION_DIR / "<generation>"
 
 
-class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
-    """Hold one Target slot across preparation, selected tests, and artifact capture."""
+class TargetBuildLease(AbstractContextManager["TargetBuildLease"]):
+    """Hold the Target build lease of one slot, marked for child processes to inherit."""
 
-    def __init__(self, handle: TargetHandle, variant: str = "", *, wait_s: float) -> None:
-        """Lease one slot; leaving the lease deletes every generation the pointer does not name."""
-        self.handle = handle
+    def __init__(self, slot: Path, *, wait_s: float) -> None:
+        self.slot = slot
         self._wait_s = wait_s
-        self.variant = variant
-        self.slot = simulation_build_slot(handle, variant)
         self._lock: IO[str] | None = None
         self._lease_token: contextvars.Token[int | None] | None = None
-        self.cache_decision: CacheDecision = CacheDecision.UNEXAMINED
-        # Set by the last Verilator ``reusable_key``; scopes read-closure paths.
-        self._verilator_identity: build_reuse.VerilatorIdentity | None = None
-        # Wall-clock time each generation's inputs were first captured.
-        self._captured_ns: dict[Path, int] = {}
 
-    def __enter__(self) -> SimulationBuildSession:
+    def __enter__(self) -> TargetBuildLease:
         try:
             make_directories(self.slot)
             lock = (self.slot / "lease.lock").open("a+", encoding="utf-8")
@@ -460,9 +452,42 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
                     "(the build timeout)"
                 )
 
+    def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
+        lock, self._lock = self._lock, None
+        token, self._lease_token = self._lease_token, None
+        if token is not None:
+            reset_child_lease_fd(token)
+        if lock is not None:
+            try:
+                release_file_lock(lock)
+            finally:
+                lock.close()
+
+
+class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
+    """Hold one Target slot across preparation, selected tests, and artifact capture."""
+
+    def __init__(self, handle: TargetHandle, variant: str = "", *, wait_s: float) -> None:
+        """Lease one slot; leaving the lease deletes every generation the pointer does not name."""
+        self.handle = handle
+        self.variant = variant
+        self.slot = simulation_build_slot(handle, variant)
+        self._lease = TargetBuildLease(self.slot, wait_s=wait_s)
+        self._leased = False
+        self.cache_decision: CacheDecision = CacheDecision.UNEXAMINED
+        # Set by the last Verilator ``reusable_key``; scopes read-closure paths.
+        self._verilator_identity: build_reuse.VerilatorIdentity | None = None
+        # Wall-clock time each generation's inputs were first captured.
+        self._captured_ns: dict[Path, int] = {}
+
+    def __enter__(self) -> SimulationBuildSession:
+        self._lease.__enter__()
+        self._leased = True
+        return self
+
     def new_generation(self) -> Path:
         """Allocate an empty, never-reused FuseSoC output root under the lease."""
-        if self._lock is None:
+        if not self._leased:
             raise SimulationBuildSlotError("Simulation slot is not leased")
         generations = self.slot / _GENERATION_DIR
         try:
@@ -681,18 +706,12 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         temporary.replace(self.slot / "current.json")
 
     def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
-        lock = self._lock
-        self._lock = None
-        token = self._lease_token
-        self._lease_token = None
-        if token is not None:
-            reset_child_lease_fd(token)
-        if lock is not None:
+        if self._leased:
+            self._leased = False
             try:
                 self._prune_generations()
-                release_file_lock(lock)
             finally:
-                lock.close()
+                self._lease.__exit__(None, None, None)
 
     def _prune_generations(self) -> None:
         """Delete every generation ``current.json`` does not name; log what cannot go."""
