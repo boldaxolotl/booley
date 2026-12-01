@@ -107,6 +107,9 @@ They run in parallel while their memory reservations fit the Memory Budget
 
 ## Reset and X checking
 
+<details markdown>
+<summary>With Verilator</summary>
+
 A reset and X check can find state that the design reads before it writes it,
 typically a flop missing from the reset. A normal Verilator run starts every
 variable at zero, so the bug stays hidden when zero is also the reset value. A
@@ -156,6 +159,8 @@ The Sandbox Image's
 [Verilator 5.054](SUPPORTED-EDA-TOOLS.md#versions-in-the-sandbox-image)
 defaults to `--x-assign fast`,
 `--x-initial unique` and `+verilator+rand+reset+0` (all zeros).
+
+</details>
 
 ## Cocotb Targets (Python testbenches)
 
