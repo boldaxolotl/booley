@@ -3011,6 +3011,7 @@ def test_refresh_observes_sources_and_preview_once(issued, monkeypatch):
         observed["preview"] += 1
         return preview(*args, **kwargs)
 
+    # No public result shows how often the sources are built, so the calls are counted.
     monkeypatch.setattr(sandbox_spec_sources, "current_sandbox_spec_sources", count_sources)
     monkeypatch.setattr(runtime_spec, "preview", count_preview)
     _RuntimeImages().prepare_spec(project, image)

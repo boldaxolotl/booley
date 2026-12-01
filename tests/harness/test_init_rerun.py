@@ -79,8 +79,9 @@ def _filesystem_snapshot(root: Path) -> dict[Path, tuple[bytes, int]]:
 
 def _unknown_sandbox_git_version(monkeypatch) -> None:
     """Init's Sandbox git-version probe answers ``None``, as without the image."""
-    # private: the version probe starts Docker; no public input makes it answer without it.
-    monkeypatch.setattr(init_cmd, "sandbox_git_version", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(  # boundary: the Sandbox Git version probe runs Docker
+        init_cmd, "sandbox_git_version", lambda *_args, **_kwargs: None
+    )
 
 
 @pytest.fixture(autouse=True)

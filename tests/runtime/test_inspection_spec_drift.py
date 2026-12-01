@@ -674,6 +674,7 @@ def test_current_interactive_spec_reports_build_failures_as_spec_errors(
     def refuse(*_args: object, **_kwargs: object) -> object:
         raise OSError("unreadable")
 
+    # No public input raises these errors from the sources, so the shared operation refuses.
     monkeypatch.setattr(sandbox_spec_sources, "current_sandbox_spec_sources", refuse)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="unreadable"):
         init_cmd.current_interactive_spec(project, _IMAGE_A)

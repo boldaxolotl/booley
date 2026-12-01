@@ -3344,7 +3344,7 @@ def test_runtime_image_stamp_recovery_reaches_consumers(
                     "reconcile_planned",
                     lambda *_a, **_kw: harness_lifecycle.prepare(plan),
                 )
-                monkeypatch.setattr(
+                monkeypatch.setattr(  # boundary: the requirements report queries Docker
                     init_cmd, "report_project_requirements", lambda *_a, **_k: None
                 )
                 harness_refresh._RuntimeImages().converge(tmp_path, verbose=False)

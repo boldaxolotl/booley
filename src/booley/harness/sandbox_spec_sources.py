@@ -93,9 +93,9 @@ def mask_source_dir() -> Path:
 
     Lives under Booley's per-user config dir (beside the ``booley auth``
     store) so it is host-global, never inside a workspace, and can never
-    accumulate content of its own. Pure path math — ``init_cmd._step_sandbox``
-    mkdirs it right before writing the spec, because docker's ``--mount``
-    (unlike ``-v``) refuses a missing bind source at container create.
+    accumulate content of its own. Pure path math: whoever writes a spec that
+    binds it creates it first, because docker's ``--mount`` (unlike ``-v``)
+    refuses a missing bind source at container create.
     """
     return auth_token.config_dir() / "empty-mask"
 
@@ -106,8 +106,6 @@ def _select_agent_app(project_root: Path, project_data_source: Path | None = Non
     if config_path.is_file():
         import tomllib
 
-        # `_credential_plans` read this file first, so an unreadable or malformed one
-        # has already stopped the step.
         with config_path.open("rb") as config_file:
             config = tomllib.load(config_file)
         agent = config.get("agent", {})

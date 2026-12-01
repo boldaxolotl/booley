@@ -41,9 +41,10 @@ def _make_skill(dir_: Path, name: str) -> Path:
 
 
 def _mounted(project_root: Path) -> list[tuple[str, str]]:
-    # private: the only caller builds the Sandbox spec, which the public
-    # current_interactive_spec previews through Docker.
-    return sandbox_spec_sources._resolve_host_skills_sources(project_root)
+    sources = sandbox_spec_sources.current_sandbox_spec_sources(
+        project_root, None, nangate_pdk_root=sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED
+    )
+    return list(sources.host_skills)
 
 
 def test_host_skills_mount_each_real_personal_skill_once(
