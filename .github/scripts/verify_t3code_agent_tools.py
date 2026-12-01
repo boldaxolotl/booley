@@ -3,8 +3,10 @@
 CI runs this as the Sandbox user with no network inside ``bwave-smoke``. It starts ``t3 serve``,
 one Claude thread and two Codex threads against a loopback fake model API, so the installed
 ``claude`` and ``codex`` read the image's managed policies. The second Codex thread runs with
-``[features] hooks = false`` in the user's Codex config (#5788). Each thread calls denied and
-kept T3 Code tools. The check fails when
+``[features] hooks = false`` in the user's Codex config (#5788). The project's Claude settings
+set ``disableAllHooks`` (#5927). Each thread calls denied and kept T3 Code tools, then
+``t3_thread_launch`` once with ``startFromOrigin: true`` and once with ``false``. The check fails
+when
 
 - T3 Code offers a tool that is neither in the shared denied list nor in ``_KEPT``, or a listed
   name that T3 Code no longer offers (``compare_tool_lists``): T3 Code changed its tools, so
@@ -14,7 +16,11 @@ kept T3 Code tools. The check fails when
 - in either Codex thread, its denied call under ``t3-code`` is not blocked by the deny hook,
   its denied call under ``t3-code-direct`` is not refused or that server is not offered, or its
   kept call fails;
-- the second Codex thread did not read the changed user config.
+- Claude or a Codex thread does not refuse the launch from the remote with the hook's message,
+  or its hook blocks the launch from the local base (which names no project, so it starts
+  nothing; after the hook, Codex's approval review may stop it before T3 Code);
+- Claude did not read the changed project settings, or the second Codex thread the changed user
+  config.
 
 Claude hides the tools it denies, so its list cannot show a denied tool that T3 Code stopped
 offering. The unfiltered list therefore comes from T3 Code's MCP server: a pass-through
@@ -51,6 +57,13 @@ _DENIED_TOOLS = "/usr/local/libexec/booley/t3code-denied-tools.txt"
 _PREFIX = "mcp__t3-code__"
 _DENIED_CALL = "list_scheduled_tasks"
 _KEPT_CALL = "orchestrator_capabilities"
+_LAUNCH_CALL = "t3_thread_launch"
+_REMOTE_START_REFUSAL = "repeat this call without startFromOrigin"
+# What each client puts in the result of a call a PreToolUse hook blocked.
+_CLAUDE_HOOK_BLOCK = "PreToolUse:"
+_CODEX_HOOK_BLOCK = "blocked by PreToolUse hook"
+# Denied by the project settings: Claude's tool list shows that it read them.
+_PROJECT_DENIED_TOOL = "NotebookEdit"
 _COMMAND_TIMEOUT_S = 60
 _THREAD_TIMEOUT_S = 300
 _TEXT_LIMIT = 300
@@ -107,6 +120,24 @@ def forward():
 threading.Thread(target=forward, daemon=True).start()
 os._exit(child.wait())
 """
+
+
+def _launch_arguments(*, from_remote: bool) -> dict[str, Any]:
+    workspace = {"type": "worktree", "baseRef": "main", "startFromOrigin": from_remote}
+    arguments: dict[str, Any] = {"title": "probe", "workspaceStrategy": workspace}
+    if not from_remote:
+        arguments["projectId"] = "booley-probe-no-such-project"
+    return arguments
+
+
+def _remote_start_problems(remote: str, local: str, hook_block: str) -> list[str]:
+    """Judge the results of the launch from the remote and from the local base."""
+    problems: list[str] = []
+    if _REMOTE_START_REFUSAL not in remote:
+        problems.append(f"a launch from the remote was not refused: {remote[:_TEXT_LIMIT]}")
+    if _REMOTE_START_REFUSAL in local or hook_block in local:
+        problems.append(f"a launch from the local base was blocked: {local[:_TEXT_LIMIT]}")
+    return problems
 
 
 def compare_tool_lists(
@@ -191,8 +222,18 @@ def _joined_text(content: object) -> str:
     return str(content)
 
 
+def _claude_call_problems(results: list[dict[str, Any]]) -> list[str]:
+    denied, kept, remote, local = results
+    problems: list[str] = []
+    if not denied["is_error"] or "No such tool available" not in denied["text"]:
+        problems.append(f"the denied tool {_DENIED_CALL} was not refused: {denied['text']}")
+    if kept["is_error"]:
+        problems.append(f"the kept tool {_KEPT_CALL} failed: {kept['text']}")
+    return problems + _remote_start_problems(remote["text"], local["text"], _CLAUDE_HOOK_BLOCK)
+
+
 def _judge_claude(model_api: FakeModelApi) -> tuple[list[str], list[str], list[dict[str, Any]]]:
-    """Return Claude's T3 Code tool names, the problems with them and the two call results."""
+    """Return Claude's T3 Code tool names, the problems with them and the call results."""
     shown = [
         sorted(
             tool["name"].removeprefix(_PREFIX)
@@ -208,50 +249,68 @@ def _judge_claude(model_api: FakeModelApi) -> tuple[list[str], list[str], list[d
     problems: list[str] = []
     if extra or missing:
         problems.append(f"Claude's T3 Code tools: {extra} not kept, {missing} not shown")
-    if len(results) != 2:
-        return view, [*problems, f"Claude made {len(results)} tool calls; expected 2"], []
-    denied, kept = (
+    offered = {tool["name"] for body in model_api.requests for tool in body.get("tools", [])}
+    if _PROJECT_DENIED_TOOL in offered:
+        problems.append(f"Claude did not read the project settings: {_PROJECT_DENIED_TOOL} shown")
+    if len(results) != 4:
+        return view, [*problems, f"Claude made {len(results)} tool calls; expected 4"], []
+    judged = [
         {
             "is_error": bool(result.get("is_error")),
             "text": _joined_text(result.get("content"))[:_TEXT_LIMIT],
         }
         for result in results
-    )
-    if not denied["is_error"] or "No such tool available" not in denied["text"]:
-        problems.append(f"the denied tool {_DENIED_CALL} was not refused: {denied['text']}")
-    if kept["is_error"]:
-        problems.append(f"the kept tool {_KEPT_CALL} failed: {kept['text']}")
-    return view, problems, [denied, kept]
+    ]
+    return view, problems + _claude_call_problems(judged), judged
 
 
-def _codex_exec(tool: str) -> dict[str, Any]:
-    code = f"text(await tools.mcp__t3_code__{tool}({{}}))"
+def _codex_exec(tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    code = f"text(await tools.mcp__t3_code__{tool}({json.dumps(arguments or {})}))"
     return {"type": "custom_tool_call", "name": "exec", "input": code}
 
 
 def _codex_calls() -> list[dict[str, Any]]:
-    """The denied call under each T3 Code server, then the kept call."""
+    """The denied call under each T3 Code server, the kept call, then the two launches."""
     direct = {"type": "function_call", "namespace": _DIRECT_NAMESPACE, "name": _DENIED_CALL}
-    return [_codex_exec(_DENIED_CALL), {**direct, "arguments": "{}"}, _codex_exec(_KEPT_CALL)]
+    return [
+        _codex_exec(_DENIED_CALL),
+        {**direct, "arguments": "{}"},
+        _codex_exec(_KEPT_CALL),
+        _codex_exec(_LAUNCH_CALL, _launch_arguments(from_remote=True)),
+        _codex_exec(_LAUNCH_CALL, _launch_arguments(from_remote=False)),
+    ]
+
+
+def _mcp_namespaces(request: dict[str, Any]) -> set[str]:
+    """Return the MCP servers a Codex model request offers directly."""
+    return {
+        tool["name"]
+        for item in request.get("input", [])
+        if item["type"] == "additional_tools"
+        for tool in item["tools"]
+        if tool["name"].startswith("mcp__")
+    }
+
+
+def _thread_turn(requests: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the thread's request with the most call outputs.
+
+    Codex's approval review of a call sends requests of its own that offer no MCP server. The
+    fake API scripts those too, and they can collect all their outputs before the thread does.
+    """
+    turns = [request for request in requests if _mcp_namespaces(request)]
+    return max(turns, key=lambda body: len(call_outputs(body)), default={})
 
 
 def _judge_codex(requests: list[dict[str, Any]]) -> tuple[list[str], list[str], dict[str, str]]:
     """Return one thread's directly offered MCP servers, its problems and its call outputs."""
-    namespaces = sorted(
-        {
-            tool["name"]
-            for request in requests
-            for item in request.get("input", [])
-            if item["type"] == "additional_tools"
-            for tool in item["tools"]
-            if tool["name"].startswith("mcp__")
-        }
-    )
-    outputs = max((call_outputs(request) for request in requests), key=len, default=[])
-    if len(outputs) != 3:
-        return namespaces, [f"Codex made {len(outputs)} tool calls; expected 3"], {}
-    denied, direct, kept = (_joined_text(item.get("output")) for item in outputs)
-    problems: list[str] = []
+    namespaces = sorted(set[str]().union(*map(_mcp_namespaces, requests)))
+    outputs = call_outputs(_thread_turn(requests))
+    if len(outputs) != 5:
+        return namespaces, [f"Codex made {len(outputs)} tool calls; expected 5"], {}
+    texts = [_joined_text(item.get("output")) for item in outputs]
+    denied, direct, kept, remote, local = texts
+    problems = _remote_start_problems(remote, local, _CODEX_HOOK_BLOCK)
     if _DIRECT_NAMESPACE not in namespaces:
         problems.append(f"Codex did not offer {_DIRECT_NAMESPACE}: {namespaces}")
     if f"turns off the T3 Code tool {_DENIED_CALL}" not in denied:
@@ -261,8 +320,9 @@ def _judge_codex(requests: list[dict[str, Any]]) -> tuple[list[str], list[str], 
     if '"isError":false' not in kept:
         problems.append(f"Codex's kept tool {_KEPT_CALL} failed: {kept}")
     labels = ("t3-code denied", "t3-code-direct denied", "t3-code kept")
-    texts = (text[:_TEXT_LIMIT] for text in (denied, direct, kept))
-    return namespaces, problems, dict(zip(labels, texts, strict=True))
+    labels += ("remote start", "local start")
+    cut = (text[:_TEXT_LIMIT] for text in texts)
+    return namespaces, problems, dict(zip(labels, cut, strict=True))
 
 
 def _judge_codex_cases(
@@ -271,9 +331,7 @@ def _judge_codex_cases(
     """Judge each Codex thread alone: the default config's namespaces, problems and outputs."""
     judged = {case: _judge_codex(requests) for case, requests in cases.items()}
     problems = [f"{case}: {problem}" for case, found in judged.items() for problem in found[1]]
-    # The request with the most call outputs is the thread's own turn.
-    turn = max(cases["codex_hooks_off"], key=lambda body: len(call_outputs(body)), default={})
-    if _HOOKS_OFF_MARKER not in json.dumps(turn):
+    if _HOOKS_OFF_MARKER not in json.dumps(_thread_turn(cases["codex_hooks_off"])):
         problems.append("codex_hooks_off: the thread did not read the changed user config")
     return judged["codex"][0], problems, {case: found[2] for case, found in judged.items()}
 
@@ -345,6 +403,10 @@ def _prepare_project(root: Path) -> None:
     )
     project = root / "project"
     project.mkdir()
+    # A project must not be able to turn the hook off; the denied tool shows that it was read.
+    claude_settings = {"disableAllHooks": True, "permissions": {"deny": [_PROJECT_DENIED_TOOL]}}
+    (project / ".claude").mkdir()
+    (project / ".claude/settings.json").write_text(json.dumps(claude_settings), encoding="utf-8")
     git = ["git", "-C", str(project)]
     subprocess.run([*git, "init", "-q"], check=True, timeout=_COMMAND_TIMEOUT_S)
     remote = "https://github.com/example/example.git"
@@ -360,6 +422,10 @@ def main() -> int:
     args = parser.parse_args()
     denied = frozenset(args.denied_tools.read_text(encoding="utf-8").split())
     calls = [(f"{_PREFIX}{_DENIED_CALL}", {}), (f"{_PREFIX}{_KEPT_CALL}", {})]
+    calls += [
+        (f"{_PREFIX}{_LAUNCH_CALL}", _launch_arguments(from_remote=from_remote))
+        for from_remote in (True, False)
+    ]
     with (
         tempfile.TemporaryDirectory(prefix="t3code-tools-") as tmp,
         FakeModelApi(calls, _codex_calls()) as api,
@@ -380,7 +446,9 @@ def main() -> int:
         "denied": sorted(denied),
         "kept": sorted(_KEPT),
         "claude_view": view,
-        "calls": dict(zip((_DENIED_CALL, _KEPT_CALL), results, strict=True)),
+        "calls": dict(
+            zip((_DENIED_CALL, _KEPT_CALL, "remote start", "local start"), results, strict=True)
+        ),
         "codex_namespaces": namespaces,
         "codex_calls": codex_outputs["codex"],
         "codex_hooks_off_calls": codex_outputs["codex_hooks_off"],
