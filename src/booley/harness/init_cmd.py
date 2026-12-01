@@ -42,11 +42,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import tomllib
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext, suppress
@@ -86,13 +84,6 @@ from booley.fusesoc.core_projection import (
     projection_issues,
     reconcile_projected_cores,
 )
-
-# --- Re-exported for backward compatibility (Single Responsibility split) ---
-# These symbols were relocated into sibling init_* modules so this file is just
-# the top-level `init` coordinator + a thin facade. They are re-exported here so
-# existing importers (booley.harness.doctor, tests) and this module's own steps
-# keep resolving them by their original ``init_cmd`` names. F401 is suppressed
-# for this file (see pyproject) because a facade re-exports names it may not use.
 from booley.harness import image_lifecycle, nangate_pdk
 from booley.harness.bootstrap import (
     BootstrapResult,
@@ -117,24 +108,6 @@ from booley.harness.setup.common import (
     skip,
     warn,
 )
-from booley.harness.setup.docker_image import (
-    DOCKER_IMAGE,
-    FLAVOR_IMAGES,
-    GHCR_IMAGE,
-    LABEL_FINGERPRINT,
-    _docker_build_image,
-    _docker_build_wheel,
-    _docker_check_only,
-    _docker_image_exists,
-    _docker_local_build,
-    _image_build_fingerprint,
-    _image_is_stale,
-    _image_label,
-    _iter_fingerprint_files,
-    _read_version,
-    _step_docker_image,
-    source_fingerprint_mismatch,
-)
 from booley.harness.setup.git_hooks import (
     _step_git_hooks,
     _step_line_endings,
@@ -151,13 +124,12 @@ from booley.harness.setup.line_endings import (
     pending_normalization_paths,
     sample_worktree_cleanliness,
 )
-from booley.harness.setup.plan import InitPlan, InitPlanBlockedError, InitPreconditionError
+from booley.harness.setup.plan import InitPlan, InitPreconditionError
 from booley.harness.setup.project_git_hook_reconcile import (
     step_project_git_hooks as _step_project_git_hooks,
 )
 from booley.harness.setup.project_origin import read_project_origin
 from booley.harness.setup.scaffold import existing_design_files, step_scaffold
-from booley.harness.setup.skills import _deploy_skills
 from booley.harness.terminal_status import LineStatus, section_header, status_line
 from booley.presentation.colors import bold_amber, green, red, yellow
 from booley.projects.inventory import ProjectInventoryError, remember_project
@@ -182,10 +154,8 @@ from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_fil
 from booley.runtime.image_lifecycle import (
     ImageLifecycleError,
     ImageRole,
-    InstalledImageContractError,
     LifecycleResult,
     PlanAction,
-    PreparedConvergence,
     ProjectImageScope,
     baked_project_requirements,
 )
@@ -210,11 +180,6 @@ from booley.runtime.timefmt import detect_host_timezone
 # ---------------------------------------------------------------------------
 
 MIN_PY = (3, 11)
-
-# Output helpers (info/ok/skip/warn/err/banner), StepResult and InitContext now
-# live in booley.harness.setup.common and are re-exported at the top of this
-# module. DOCKER_IMAGE / GHCR_IMAGE / LABEL_FINGERPRINT moved to
-# booley.harness.setup.docker_image (likewise re-exported).
 
 
 # ---------------------------------------------------------------------------
