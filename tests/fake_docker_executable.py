@@ -46,6 +46,32 @@ def image_row(repository: str, tag: str, image_id: str, eol: str = "\n") -> str:
     return row.replace("<", "\\u003c").replace(">", "\\u003e") + eol
 
 
+def registry_image(
+    reference: str, labels: Mapping[str, str], *, index: str = "a" * 64, image: str = "b" * 64
+) -> dict[str, Any]:
+    """``imagetools inspect`` documents of one image by reply words: index, manifest, config."""
+    name = reference.partition("@")[0]
+    repository = name.rpartition(":")[0] if ":" in name.rpartition("/")[2] else name
+    child_reference = f"{repository}@sha256:{image}"
+    oci, platform = "application/vnd.oci.image", {"os": "linux", "architecture": "amd64"}
+    child = {"mediaType": f"{oci}.manifest.v1+json", "digest": f"sha256:{image}"}
+    top = {"schemaVersion": 2, "mediaType": f"{oci}.index.v1+json", "digest": f"sha256:{index}"}
+    config = {"mediaType": f"{oci}.config.v1+json", "digest": f"sha256:{'c' * 64}"}
+    manifest = {"schemaVersion": 2, "mediaType": f"{oci}.manifest.v1+json", "config": config}
+    return {
+        f"imagetools inspect {reference} {{{{json .Manifest}}}}": top
+        | {"manifests": [child | {"platform": platform}]},
+        f"imagetools inspect {child_reference} --raw": manifest,
+        f"imagetools inspect {child_reference} {{{{json .Image}}}}": platform
+        | {"config": {"Labels": dict(labels)}},
+    }
+
+
+def registry_replies(documents: Mapping[str, Any]) -> dict[str, tuple[int, str]]:
+    """``install_fake_docker`` rules serving *documents*; a ``str`` is served as it is."""
+    return {k: (0, v if isinstance(v, str) else json.dumps(v)) for k, v in documents.items()}
+
+
 def _id(value: Any) -> str:
     return value if isinstance(value, str) else value["Id"]
 
