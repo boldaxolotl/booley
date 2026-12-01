@@ -2660,6 +2660,30 @@ def test_refresh_reissue_refuses_config_changed_since_preparation(
     assert (path.read_bytes(), runtime_spec.stamp_path(project).read_bytes()) == before
 
 
+def test_refresh_reissue_refuses_config_changed_while_taking_the_lease(
+    issued, init_host: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _spec, path, stamp = issued
+    adapter = _HeldImages(stamp.image_id)
+    adapter.prepare_spec(project, adapter.image)
+    before = path.read_bytes(), runtime_spec.stamp_path(project).read_bytes()
+    lease = eda_requirements.lease_requirements
+
+    # The authority lease blocks on a host lock that no public input can time to a config write,
+    # so the write is injected as the lease is taken.
+    @contextmanager
+    def changing_lease(*args, **kwargs):
+        with lease(*args, **kwargs) as requirements:
+            _set_toml(project, request, _SOURCE_TOMLS["memory"])
+            yield requirements
+
+    monkeypatch.setattr(eda_requirements, "lease_requirements", changing_lease)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="inputs changed"):
+        adapter.reissue(project)
+
+    assert (path.read_bytes(), runtime_spec.stamp_path(project).read_bytes()) == before
+
+
 # `init_host` comes first: `licensed_project` then writes the Vivado settings over its own.
 def test_refresh_sees_relay_drift_behind_an_unchanged_spec(
     init_host: Path, licensed_project: Path, docker: FakeDocker
