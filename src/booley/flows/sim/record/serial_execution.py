@@ -13,8 +13,8 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -108,6 +108,8 @@ from .run_directory import (
 from .test_run_binding import observation_test_runs, work_item_test_runs
 from .test_run_files import TRACE_WARNING_CODE
 
+#: The failure text of a build that reported neither a reason nor any output.
+BUILD_FAILED_REASON = "build failed"
 #: Where a build directory keeps its Simulator Bundle manifest.
 _BUNDLE_MANIFEST_PATH = "evidence/bundle.json"
 # Bundle artifacts are read-only; only the simulator executable stays executable.
@@ -124,7 +126,7 @@ _ARTIFACT_MODES = {
 class _ReadyLaunch:
     build: tuple[BundleBuildResult, SimulatorBundle, object]
     simulation: tuple[object, tuple[str, ...], SimulationOptions]
-    policy: tuple[Mapping[str, object], str, RunDirectory, float]
+    policy: tuple[str, RunDirectory, float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +199,182 @@ class BuildScope:
         return cls("private_work_item", request.attempt_id, 1, owner)
 
 
+class PreparedAttempts:
+    """Simulation Attempts published ahead of execution, with their run directories."""
+
+    def __init__(self) -> None:
+        self._run_directories: dict[Path, RunDirectory] = {}
+        self._gate = threading.Lock()
+
+    def prepare(self, request: WorkExecutionRequest) -> None:
+        """Publish the Simulation Attempt of *request* between its boundaries."""
+        attempt, run_directory = simulation_attempt(request)
+        faults.fault_point("before:simulation_attempt")
+        request.store.publish_attempt(request.attempt_directory, attempt)
+        faults.fault_point("after:simulation_attempt")
+        with self._gate:
+            self._run_directories[request.attempt_directory] = run_directory
+
+    def take(self, request: WorkExecutionRequest) -> RunDirectory:
+        """Return the attempt's run directory, publishing the attempt first if needed."""
+        with self._gate:
+            run_directory = self._run_directories.pop(request.attempt_directory, None)
+        if run_directory is None:
+            self.prepare(request)
+            with self._gate:
+                run_directory = self._run_directories.pop(request.attempt_directory)
+        return run_directory
+
+
+def refuse_stopped_pre_sim_scope(request: WorkExecutionRequest) -> None:
+    """Refuse a work item with Pre-Sim Commands once its execution scope stopped."""
+    scope = current_supervised_execution()
+    if frozen_pre_sim_commands(request.manifest) and scope is not None and scope.cancelled():
+        raise PreSimScopeStoppedError("execution scope stopped before Pre-Sim Commands")
+
+
+def publish_build_attempt(
+    request: WorkExecutionRequest, directory: Path, scope: BuildScope
+) -> BundleBuildAttempt:
+    """Publish the build attempt of *scope* between its publication boundaries."""
+    attempt = bundle_build_attempt(request, scope)
+    faults.fault_point("before:build_attempt")
+    request.store.publish_build_attempt(directory, attempt)
+    faults.fault_point("after:build_attempt")
+    return attempt
+
+
+def publish_private_build_attempt(
+    request: WorkExecutionRequest,
+) -> tuple[Path, BundleBuildAttempt]:
+    """Create the attempt's private build directory and publish its build attempt."""
+    directory = request.attempt_directory / "private-build"
+    durable_directory(directory)
+    directory.chmod(0o700)
+    return directory, publish_build_attempt(request, directory, BuildScope.private(request))
+
+
+def capture_bundle_evidence(
+    paths: tuple[Path, ...], source_root: Path, directory: Path, workload: Mapping[str, object]
+) -> list[dict[str, object]]:
+    """Capture a built image into *directory* between its publication boundaries."""
+    faults.fault_point("before:bundle_evidence")
+    artifacts = capture_private_image(
+        paths,
+        source_root,
+        directory,
+        cast(tuple[Mapping[str, str], ...], workload["runtime_inputs"]),
+    )
+    faults.fault_point("after:bundle_evidence")
+    return artifacts
+
+
+def publish_ready(
+    request: WorkExecutionRequest,
+    directory: Path,
+    attempt: BundleBuildAttempt,
+    artifacts: list[dict[str, object]],
+    execution_ref: dict[str, object] | None,
+    elapsed: float,
+) -> tuple[BundleBuildResult, SimulatorBundle]:
+    """Publish the ready build result between its publication boundaries."""
+    faults.fault_point("before:build_result")
+    published = publish_ready_build_result(
+        request, directory, attempt, artifacts, execution_ref, elapsed
+    )
+    faults.fault_point("after:build_result")
+    return published
+
+
+def publish_build_failure(
+    request: WorkExecutionRequest,
+    directory: Path,
+    attempt: BundleBuildAttempt,
+    outcome: SimulationTargetOutcome,
+    elapsed: float,
+    *,
+    evidence: list[dict[str, object]] | None = None,
+) -> SimulationResult:
+    """Publish the failed build result and return the work item's blocked Result."""
+    infrastructure = outcome.infrastructure_failure is not None
+    result = publish_failed_build_result(
+        request, directory, attempt, outcome, elapsed, infrastructure=infrastructure
+    )
+    return blocked_result(
+        request,
+        directory,
+        result,
+        outcome,
+        elapsed,
+        infrastructure=infrastructure,
+        evidence=evidence,
+    )
+
+
+@contextmanager
+def claimed_attempt_run_directory(
+    request: WorkExecutionRequest, run_directory: RunDirectory
+) -> Iterator[Path]:
+    """Claim the run directory for the attempt of *request*; yield its path."""
+    identity = {
+        "simulation_record_id": cast(str, request.manifest.document["simulation_record_id"]),
+        "work_item_id": cast(str, request.work_item["work_item_id"]),
+        "attempt_id": request.attempt_id,
+    }
+    require_run_directory_outside(run_directory, request.attempt_directory / "execution-evidence")
+    with claimed_run_directory(run_directory, identity=identity) as run_cwd:
+        yield run_cwd
+
+
+@contextmanager
+def staged_runtime_inputs(
+    request: WorkExecutionRequest,
+    build_directory: Path,
+    run_cwd: Path,
+    run_directory: RunDirectory,
+) -> Iterator[tuple[RuntimeInputBinding, ...]]:
+    """Stage the bundle's runtime inputs into *run_cwd* for the span of the context."""
+    workload = cast(Mapping[str, object], request.manifest.document["workload"])
+    declarations = cast(tuple[dict[str, str], ...], workload["runtime_inputs"])
+    faults.fault_point("before:runtime_inputs")
+    with materialize_simulation_record_runtime_inputs(
+        bundle_root=build_directory,
+        attempt_root=request.attempt_directory,
+        run_cwd=run_cwd,
+        declarations=declarations,
+        owned_run_directory=run_directory.owned,
+        booley_dir=resolve_checkout_booley_dir(request.project_root),
+    ) as bindings:
+        faults.fault_point("after:runtime_inputs")
+        yield bindings
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedBundle:
+    """A Simulator Bundle that passed its in-place check before launch."""
+
+    directory: Path
+    result: BundleBuildResult
+    bundle: SimulatorBundle
+    pre_launch_sha256: str
+
+    def verify(self) -> str:
+        """Check the bundle in place; return its inventory digest."""
+        return verify_bundle_in_place(self.bundle, self.result, self.directory)
+
+    def after_exit(self) -> dict[str, object]:
+        """Check again once the process tree is dead; return the Result's record."""
+        return bundle_verification(self.result, self.pre_launch_sha256, self.verify())
+
+
+def verified_before_launch(
+    directory: Path, result: BundleBuildResult, bundle: SimulatorBundle
+) -> VerifiedBundle:
+    """Verify the bundle in place before anything launches from it."""
+    pre_launch = verify_bundle_in_place(bundle, result, directory)
+    return VerifiedBundle(directory, result, bundle, pre_launch)
+
+
 class _OrdinaryGroup(Protocol):
     @property
     def build_root(self) -> Path: ...
@@ -231,17 +409,11 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         self._shared_failure: dict[tuple[Path, str, int], _SharedFailure] = {}
         self._shared_locks: dict[tuple[Path, str, int], threading.Lock] = {}
         self._shared_locks_gate = threading.Lock()
-        self._prepared_attempts: dict[Path, RunDirectory] = {}
-        self._prepared_attempts_gate = threading.Lock()
+        self._attempts = PreparedAttempts()
 
     def prepare_attempt(self, request: WorkExecutionRequest) -> None:
         """Publish the child-bound attempt before its slot waiter becomes visible."""
-        attempt, run_directory = simulation_attempt(request)
-        faults.fault_point("before:simulation_attempt")
-        request.store.publish_attempt(request.attempt_directory, attempt)
-        faults.fault_point("after:simulation_attempt")
-        with self._prepared_attempts_gate:
-            self._prepared_attempts[request.attempt_directory] = run_directory
+        self._attempts.prepare(request)
 
     def execute(self, request: WorkExecutionRequest) -> SimulationResult:
         """Bind lifecycle observations to this durable work item's attempt."""
@@ -254,29 +426,17 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             return self._execute_observed(request)
 
     def _execute_observed(self, request: WorkExecutionRequest) -> SimulationResult:
-        scope = current_supervised_execution()
-        if frozen_pre_sim_commands(request.manifest) and scope is not None and scope.cancelled():
-            raise PreSimScopeStoppedError("execution scope stopped before Pre-Sim Commands")
+        refuse_stopped_pre_sim_scope(request)
         item = request.work_item
         if item["kind"] not in {"ordinary_hdl", "cocotb_batch"}:
             raise SimulationRecordIntegrityError(
                 "HDL record executor supports only ordinary or Cocotb work items"
             )
-        with self._prepared_attempts_gate:
-            run_directory = self._prepared_attempts.pop(request.attempt_directory, None)
-        if run_directory is None:
-            self.prepare_attempt(request)
-            with self._prepared_attempts_gate:
-                run_directory = self._prepared_attempts.pop(request.attempt_directory)
+        run_directory = self._attempts.take(request)
         workload = cast(Mapping[str, object], request.manifest.document["workload"])
         if workload["pre_sim_build_access"] == "immutable":
             return self._execute_shared(request, run_directory)
-        build_directory = request.attempt_directory / "private-build"
-        durable_directory(build_directory)
-        build_directory.chmod(0o700)
-        build_attempt = self._publish_build_attempt(
-            request, build_directory, BuildScope.private(request)
-        )
+        build_directory, build_attempt = publish_private_build_attempt(request)
         return self._execute_group(request, build_directory, build_attempt, run_directory)
 
     def _execute_shared(
@@ -361,15 +521,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         self, request, run_directory, build_directory, build, inputs, started
     ) -> SimulationResult:
         """Claim the run directory and launch *build* (a ``(result, bundle, group)``) in it."""
-        identity = {
-            "simulation_record_id": cast(str, request.manifest.document["simulation_record_id"]),
-            "work_item_id": cast(str, request.work_item["work_item_id"]),
-            "attempt_id": request.attempt_id,
-        }
-        require_run_directory_outside(
-            run_directory, request.attempt_directory / "execution-evidence"
-        )
-        with claimed_run_directory(run_directory, identity=identity) as run_cwd:
+        with claimed_attempt_run_directory(request, run_directory) as run_cwd:
             return self._run_ready_group(
                 request,
                 build_directory,
@@ -377,7 +529,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
                 _ReadyLaunch(
                     build,
                     (inputs.handle, inputs.names, inputs.options),
-                    (inputs.workload, inputs.access, run_directory, started),
+                    (inputs.access, run_directory, started),
                 ),
             )
 
@@ -412,9 +564,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
     ) -> tuple[_SharedReady, _OrdinaryGroup] | SimulationResult:
         build_id = str(uuid.uuid4())
         ordinal, directory = request.store.allocate_build_attempt_directory(key[1], build_id)
-        attempt = self._publish_build_attempt(
-            request, directory, BuildScope.shared(build_id, ordinal)
-        )
+        attempt = publish_build_attempt(request, directory, BuildScope.shared(build_id, ordinal))
         with execution.ordinary_group(
             handle, names, work_item_test_runs(request.work_item)
         ) as group:
@@ -422,22 +572,17 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             captured = self._compile_and_capture(directory, attempt, group, workload)
             if captured is None:
                 return self._shared_build_failure(request, key, directory, attempt, group, started)
-        result, bundle = self._publish_ready(
-            request, directory, attempt, captured.artifacts, captured.execution_ref, started
+        result, bundle = publish_ready(
+            request,
+            directory,
+            attempt,
+            captured.artifacts,
+            captured.execution_ref,
+            time.monotonic() - started,
         )
         ready = _SharedReady(directory, result, bundle, captured.build_execution, group)
         self._shared_ready[key] = ready
         return ready, group
-
-    def _publish_build_attempt(
-        self, request: WorkExecutionRequest, directory: Path, scope: BuildScope
-    ) -> BundleBuildAttempt:
-        """Publish the build attempt of *scope* between its publication boundaries."""
-        attempt = bundle_build_attempt(request, scope)
-        faults.fault_point("before:build_attempt")
-        request.store.publish_build_attempt(directory, attempt)
-        faults.fault_point("after:build_attempt")
-        return attempt
 
     def _compile_and_capture(
         self,
@@ -453,33 +598,10 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         execution_ref = _capture_build_execution(
             directory, cast(str, attempt.document["build_attempt_id"]), build_execution
         )
-        faults.fault_point("before:bundle_evidence")
-        artifacts = capture_private_image(
-            group.artifact_paths,
-            group.build_root,
-            directory,
-            cast(tuple[Mapping[str, str], ...], workload["runtime_inputs"]),
+        artifacts = capture_bundle_evidence(
+            group.artifact_paths, group.build_root, directory, workload
         )
-        faults.fault_point("after:bundle_evidence")
         return _CapturedBuild(artifacts, execution_ref, build_execution)
-
-    def _publish_ready(
-        self,
-        request: WorkExecutionRequest,
-        directory: Path,
-        attempt: BundleBuildAttempt,
-        artifacts: list[dict[str, object]],
-        execution_ref: dict[str, object],
-        started: float,
-    ) -> tuple[BundleBuildResult, SimulatorBundle]:
-        """Publish the ready build result between its publication boundaries."""
-        elapsed = time.monotonic() - started
-        faults.fault_point("before:build_result")
-        published = publish_ready_build_result(
-            request, directory, attempt, artifacts, execution_ref, elapsed
-        )
-        faults.fault_point("after:build_result")
-        return published
 
     def _shared_build_failure(
         self, request, key, directory, attempt, group, started
@@ -525,13 +647,13 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             )
             if isinstance(prepared, SimulationResult):
                 return prepared
-        build_result, bundle = self._publish_ready(
+        build_result, bundle = publish_ready(
             request,
             build_directory,
             build_attempt,
             prepared.artifacts,
             prepared.execution_ref,
-            started,
+            time.monotonic() - started,
         )
         return self._claim_and_launch(
             request, run_directory, build_directory, (build_result, bundle, group), inputs, started
@@ -622,38 +744,16 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             return None
         outcome = _hook_failure_outcome(handle.selector, names, pre_sim)
         elapsed = time.monotonic() - started
-        infrastructure = pre_sim.status == "spawn_error"
-        if infrastructure:
+        if pre_sim.status == "spawn_error":
             outcome = _hook_infrastructure_outcome(outcome, pre_sim.detail)
-        result = publish_failed_build_result(
-            request,
-            build_directory,
-            build_attempt,
-            outcome,
-            elapsed,
-            infrastructure=infrastructure,
-        )
-        return blocked_result(
-            request, build_directory, result, outcome, elapsed, infrastructure=infrastructure
-        )
+        return publish_build_failure(request, build_directory, build_attempt, outcome, elapsed)
 
     def _compile_failure(
         self, request, build_directory, build_attempt, group, started
     ) -> SimulationResult:
         outcome = group.finish_build_failure()
         elapsed = time.monotonic() - started
-        infrastructure = outcome.infrastructure_failure is not None
-        result = publish_failed_build_result(
-            request,
-            build_directory,
-            build_attempt,
-            outcome,
-            elapsed,
-            infrastructure=infrastructure,
-        )
-        return blocked_result(
-            request, build_directory, result, outcome, elapsed, infrastructure=infrastructure
-        )
+        return publish_build_failure(request, build_directory, build_attempt, outcome, elapsed)
 
     def _run_ready_group(
         self, request, build_directory, run_cwd, ready: _ReadyLaunch
@@ -672,18 +772,8 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
     ) -> SimulationResult:
         build_result, bundle, group = ready.build
         handle, names, options = ready.simulation
-        workload, access, run_directory, started = ready.policy
-        declarations = cast(tuple[dict[str, str], ...], workload["runtime_inputs"])
-        faults.fault_point("before:runtime_inputs")
-        with materialize_simulation_record_runtime_inputs(
-            bundle_root=build_directory,
-            attempt_root=request.attempt_directory,
-            run_cwd=run_cwd,
-            declarations=declarations,
-            owned_run_directory=run_directory.owned,
-            booley_dir=resolve_checkout_booley_dir(request.project_root),
-        ) as bindings:
-            faults.fault_point("after:runtime_inputs")
+        access, run_directory, started = ready.policy
+        with staged_runtime_inputs(request, build_directory, run_cwd, run_directory) as bindings:
             failure = _immutable_hook_failure(
                 request,
                 build_directory,
@@ -916,7 +1006,7 @@ def _fresh_shared_failure(
             for test in outcome.tests
             if test.reason or test.error_tail
         ),
-        "build failed",
+        BUILD_FAILED_REASON,
     )
     return _SharedFailure(
         directory,
@@ -1195,7 +1285,7 @@ def _failed_build_result(
     detail = (
         failure.detail or failure.message
         if failure is not None
-        else next((test.error_tail for test in outcome.tests if test.error_tail), "build failed")
+        else next((t.error_tail for t in outcome.tests if t.error_tail), BUILD_FAILED_REASON)
     )
     state = "infrastructure_error" if infrastructure else "design_failure"
     document = {
@@ -1342,22 +1432,15 @@ def _launch_bundle(
     started: float,
 ) -> SimulationResult:
     """Launch the record's bundle in place, verifying it before launch and after exit."""
-    pre_launch = verify_bundle_in_place(bundle, build_result, build_directory)
+    checked = verified_before_launch(build_directory, build_result, bundle)
     evidence_root = request.attempt_directory / "execution-evidence"
     # The run's recorded outcome waits for the post-exit check: a bundle changed
     # by the run is refused there, after the run's own verdict.
     with judged_commands_failing_on_error(joinable=True):
         outcome = group.launch_bundle(build_directory, evidence_root, run_cwd)  # type: ignore[attr-defined]
-        post_exit = verify_bundle_in_place(bundle, build_result, build_directory)
+        verification = checked.after_exit()
     return _bundle_result(
-        request,
-        build_directory,
-        build_result,
-        bundle,
-        bundle_verification(build_result, pre_launch, post_exit),
-        outcome,
-        bindings,
-        started,
+        request, build_directory, build_result, bundle, verification, outcome, bindings, started
     )
 
 
@@ -1946,18 +2029,23 @@ def _now() -> str:
 
 
 __all__ = [
-    "BuildScope",
+    "BUILD_FAILED_REASON",
     "OrdinaryHdlSerialExecutor",
-    "blocked_result",
-    "bundle_build_attempt",
-    "bundle_verification",
+    "PreparedAttempts",
+    "VerifiedBundle",
+    "capture_bundle_evidence",
     "capture_private_image",
+    "claimed_attempt_run_directory",
     "observation_document",
-    "publish_failed_build_result",
-    "publish_ready_build_result",
+    "publish_build_failure",
+    "publish_private_build_attempt",
+    "publish_ready",
     "record_reference",
+    "refuse_stopped_pre_sim_scope",
     "runtime_input_documents",
     "settled_state",
     "simulation_attempt",
     "simulation_result",
+    "staged_runtime_inputs",
+    "verified_before_launch",
 ]

@@ -160,7 +160,7 @@ def _cocotb_adapter_result(
     test_results = _apply_batch_termination(_adapter_test_results(results, names), termination)
     test_results = _apply_design_evidence(test_results, sva_errors, failure_kind, detail)
     test_results, detail, trace_failed, functional_failed = _cocotb_evidence(
-        test_results, trace, detail, failure_kind
+        test_results, trace, detail, failure_kind, termination.aborted
     )
     inconclusive = _cocotb_inconclusive(test_results, termination, passed, results)
     timed_out = any(test.verdict == "timeout" for test in test_results)
@@ -190,9 +190,10 @@ def _cocotb_adapter_result(
     )
 
 
-def _cocotb_evidence(test_results, trace, detail, failure_kind):
+def _cocotb_evidence(test_results, trace, detail, failure_kind, aborted):
     functional_failed = any(test.verdict == "fail" for test in test_results)
-    preserve_failure = functional_failed or failure_kind in {"design", "timeout"}
+    # An abort ends the batch, not the tests that already finished: keep their verdicts.
+    preserve_failure = functional_failed or aborted or failure_kind == "design"
     test_results, detail, trace_failed = _apply_trace_evidence(
         test_results, trace, detail, preserve_failure=preserve_failure
     )
@@ -945,8 +946,10 @@ def _pending_trace_publisher(
 ) -> Callable[[AdapterTraceResult], None] | None:
     """Publish the simulation's verdict plus a trace incident before conversion starts.
 
-    A kill or crash during conversion then still leaves the verdict (never
-    ``timeout``) behind. Written in addition to the mid-simulation progress partial.
+    It uses the terminal publish's failure kind for the run's real *termination*,
+    so a kill or crash during conversion still leaves that verdict behind, a test
+    passed before an abort included. Written in addition to the mid-simulation
+    progress partial.
     """
     if transport is None:
         return None
@@ -956,13 +959,13 @@ def _pending_trace_publisher(
         results = _load_cocotb_results(
             run.results_file, output, termination.aborted, run.tests, run.skip_log.text()
         )
-        ran_clean = returncode == 0 and not count_sva_errors(output)
+        failure_kind = _failure_kind(termination, returncode, output)
         _publish_adapter_result(
             partial,
             output,
-            ran_clean and results.state == STATE_OK,
+            not failure_kind and results.state == STATE_OK,
             results=results,
-            failure_kind="" if ran_clean else "design",
+            failure_kind=failure_kind,
             trace=pending,
             termination=termination,
             simulator_returncode=returncode,
