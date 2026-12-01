@@ -321,6 +321,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/mcp_tools/test_target_campaign_aggregation.py",
     "tests/measurement/test_protected_set.py",
     "tests/measurement/test_toolchain.py",
+    "tests/measurement/test_waiver_report.py",
     "tests/presentation/test_colors.py",
     "tests/qa/test_coverage_fault_boundaries.py",
     "tests/qa/test_coverage_measurements.py",
