@@ -69,8 +69,7 @@ from booley.fusesoc.core_projection import (
     native_cores_ignored,
     projected_core_path,
     projection_enabled,
-    reconcile_isolated_registry,
-    reconcile_projected_cores,
+    reconcile_core_library,
     render_private_mirror,
     stealth_core_relative,
     stealth_core_root,
@@ -323,10 +322,8 @@ def prepare_core_library_plan(project_root: Path | str) -> CoreLibraryPlan:
     root = Path(project_root).resolve()
     cores = tuple(path.resolve() for path in discover_cores(root))
     stealth_root = stealth_core_root(root).resolve()
-    if projection_enabled(root):
-        reconcile_projected_cores(root)
+    reconcile_core_library(root)
     if native_cores_ignored(root):
-        reconcile_isolated_registry(root)
         library_roots = (isolated_registry_root(root).resolve(),)
         operational = tuple((core, isolated_core_path(root, core).resolve()) for core in cores)
     elif projection_enabled(root):

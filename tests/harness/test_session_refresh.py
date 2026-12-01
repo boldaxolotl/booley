@@ -19,7 +19,7 @@ import pytest
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
 from booley.runtime import devcontainer as dc
-from booley.runtime import issuance_invalidation, session_admission, session_refresh
+from booley.runtime import issuance_invalidation, license_relay, session_admission, session_refresh
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
 from booley.runtime.image_lifecycle import (
@@ -149,9 +149,10 @@ class _Host:
             self.run_other_sandbox("vscode-owned", vscode=True)
         return removed
 
-    def remove_refresh_relay(self, _project: Path) -> None:
+    def remove_relay(self, _relay: object) -> bool:
         self.events.append("remove_relay")
         self.relay_exists = False
+        return True
 
     def start_refreshed_sandbox(self, _project: Path, _request, image) -> str:
         self.events.append("start")
@@ -182,7 +183,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) ->
     monkeypatch.setattr(sr, "verified_headless_container", fake.verified_headless_container)
     monkeypatch.setattr(sr, "check_refresh_start", fake.check_refresh_start)
     monkeypatch.setattr(sr, "remove_refresh_predecessor", fake.remove_refresh_predecessor)
-    monkeypatch.setattr(sr, "remove_refresh_relay", fake.remove_refresh_relay)
+    monkeypatch.setattr(license_relay, "remove", fake.remove_relay)
     monkeypatch.setattr(sr, "start_refreshed_sandbox", fake.start_refreshed_sandbox)
     return fake
 
