@@ -101,14 +101,14 @@ def _inspect_session_stores(project_root: Path, report: Findings) -> None:
     except stamp_store.private.error_type as exc:
         report.fail(f"Session store check: {exc}", _STORE_REPAIR)
         healthy = False
-    # The claim and journal stores are scanned host-wide at use, so a bad file of any
-    # Project fails this Project's commands too.
-    for store in (session_admission.claim_store(), issuance_invalidation.journal_store()):
-        try:
-            count += len(store.scan())
-        except store.private.error_type as exc:
-            report.fail(f"Session store check: {exc}", _STORE_REPAIR)
-            healthy = False
+    # The journal store is scanned host-wide at use, so a bad file of any Project
+    # fails this Project's commands too.
+    journals = issuance_invalidation.journal_store()
+    try:
+        count += len(journals.scan())
+    except journals.private.error_type as exc:
+        report.fail(f"Session store check: {exc}", _STORE_REPAIR)
+        healthy = False
     if healthy:
         report.pass_(f"Session stores: {count} per-Project file(s) match their Project Roots")
     if stamps:  # a failing sibling store must not hide stamps that scanned cleanly

@@ -264,7 +264,6 @@ def test_real_handlers_run_in_the_selected_checkout(projects, monkeypatch, capsy
         (["-C../b", "session", "status"], 1, 0),
         (["session", "status", "--project=../b"], 1, 0),
         (["session", "down", "--project-root", "../b"], 1, 1),
-        (["session", "prepare", "--project-root", "../b"], 1, 1),
         (["doctor", "--project-r", "../b"], 1, 1),
         (["cleanup", "preview", "--run-id", "r", "-C", "../b/rtl"], 1, 0),
         (["feedback", "list", "-C", "../b/rtl"], 1, 0),

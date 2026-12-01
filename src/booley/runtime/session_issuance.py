@@ -460,7 +460,7 @@ def keeper_image_for_identity(project_root: str) -> str:
 
 
 def initialize_command(executable: str = "booley") -> list[str]:
-    """Fixed host-side validator/topology preparer used before VS Code create."""
+    """Fixed host hook that refuses Reopen in Container."""
     return [executable, "session", "prepare", "--project", "${localWorkspaceFolder}"]
 
 
