@@ -48,11 +48,10 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET, POLICY_REVISION, wrapper_path
-from booley.harness import booley, eda_grants, init_cmd
+from booley.harness import booley, eda_grants, init_cmd, sandbox_spec_sources
 
 # private: see `_HeldImages`.
 from booley.harness.session_refresh import _RuntimeImages
-from booley.harness.setup.common import InitContext
 from booley.runtime import (
     auth_token,
     image_lifecycle,
@@ -2791,10 +2790,11 @@ def test_issuance_file_access_retries_a_sharing_error(
 
 def _init_path_spec(project: Path, app: str) -> dict:
     """The unsealed spec ``booley init`` builds for *app*."""
-    # private: the init path's unsealed spec has no public builder (`current_interactive_spec`
-    # returns it sealed, and `preview` refuses a sealed spec).
-    sources = init_cmd._sandbox_spec_sources(
-        InitContext(project_root=project), init_cmd._NANGATE_PDK_NOT_REQUESTED, app, None
+    sources = sandbox_spec_sources.current_sandbox_spec_sources(
+        project,
+        None,
+        agent_app=app,
+        nangate_pdk_root=sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED,
     )
     return sources.build(
         runtime_spec.SessionSpecInputs(sources.project_data_source, (), (), None, None)

@@ -21,6 +21,7 @@ from booley.runtime import host_install, issuance_invalidation, session_issuance
 from booley.runtime.host_install import HostInstallationIdentity
 from booley.runtime.runtime_context import RuntimeLocation
 from tests import eda_grant_support
+from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.conftest import symlink_or_skip
 from tests.path_tool_fake import PathToolFake
 from tests.sandbox_venue_fake import place
@@ -286,8 +287,36 @@ def test_host_diagnostics_preserves_environment_failures_and_warning_identity(
     assert (actual.fix, actual.check_id) == (observation.fix, observation.check_id)
 
 
+def _assert_store_repairs(findings, count: int, main: Path | None) -> None:
+    """From a linked worktree the repair points at the message's command, naming no Project."""
+    reissue = "`booley init --seed`"
+    if main is not None:
+        reissue = "the `booley init --seed --project` command it names"
+    fixes = [f.fix for f in findings if "reissue with" in f.fix]
+    assert len(fixes) == count
+    for fix in fixes:
+        assert f"then remove the file and reissue with {reissue}); " in fix
+        assert main is None or str(main) not in fix
+
+
+@pytest.fixture
+def own_checkout(tmp_path: Path, monkeypatch, checkout: str) -> tuple[Path, Path | None]:
+    """This Project's root and, for a linked worktree, the main checkout that owns it.
+
+    Request it before ``offline_host``, which takes Git off the search path.
+    """
+    if checkout == "linked":
+        isolate_git(tmp_path, monkeypatch)
+        main = main_project(tmp_path)
+        return snapshot(main), main.resolve()
+    root = tmp_path / "own"
+    root.mkdir()
+    return root, None
+
+
+@pytest.mark.parametrize("checkout", ["main", "linked"])
 def test_host_doctor_reports_session_store_file_named_for_another_root(
-    tmp_path: Path, offline_host
+    tmp_path: Path, own_checkout, offline_host
 ):
     """A Session store file not named for the Project Root it holds fails Doctor read-only."""
     held_root = str(tmp_path / "project")
@@ -302,12 +331,12 @@ def test_host_doctor_reports_session_store_file_named_for_another_root(
         store.private.atomic_write_text(path.name, json.dumps({"project_root": held_root}))
         misnamed.append((path, path.read_bytes()))
 
-    own_root = tmp_path / "own"
-    own_root.mkdir()
+    own_root, main = own_checkout
 
     result = host_diagnostics.inspect_host(own_root)
 
     findings = result.report.findings
+    _assert_store_repairs(findings, len(misnamed), main)
     failures = [f for f in findings if f.severity is Severity.FAIL]
     notes = [f for f in findings if f.severity is Severity.NOTE]
     # Another Project's stamp never fails this Project: stamps are read per Project only.

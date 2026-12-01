@@ -2219,6 +2219,17 @@ def _require_command_project(command: str, project_root: Path) -> None:
             raise
         present = True
     if not present:
+        from booley.runtime.project_discovery import linked_project_owner
+
+        try:
+            main = linked_project_owner(project_root)
+        except PermissionError:
+            main = None  # An unreadable main checkout is not proven to be a Project.
+        # Under the Project Root, location is not the cause: keep the generic refusal.
+        if main is not None and not project_root.resolve().is_relative_to(main):
+            raise ProjectRequiredError(
+                f"this is a linked worktree of {main}; run from the Project Root {main}."
+            )
         raise ProjectRequiredError(
             f"not a Booley Project; cd into one or run {runtime_context.booley_init_hint(code=True)}."
         )
@@ -2256,6 +2267,16 @@ def _optional_project_root(args: argparse.Namespace) -> Path | None:
         return None
 
 
+def _linked_auth_error(selected: Path | None) -> str | None:
+    """Refuse host credential mutation only for a proven linked Project checkout."""
+    from booley.runtime.project_discovery import linked_project_owner
+
+    # Without a proven owner, auth keeps its Project-independent behavior.
+    if os.environ.get("BOOLEY_CONTAINER") == "1" or linked_project_owner(selected) is None:
+        return None
+    return "Auth mutation from a linked worktree is unsupported; run from the Project Root."
+
+
 def _auth_project_root(args: argparse.Namespace) -> Path | None:
     """Keep optional auth authority within the selected checkout's own state."""
     from booley.runtime.booley_dir import resolve_authoritative_booley_dir
@@ -2271,11 +2292,9 @@ def _auth_project_root(args: argparse.Namespace) -> Path | None:
         if (candidate / ".git").exists():
             break
     if hasattr(args, "_cli_selection") or getattr(args, "project_root", None):
-        from booley.runtime.project_discovery import linked_auth_error
-
         # A linked worktree needs the Project Root, not `booley init`.
         raise ProjectRootDiscoveryError(
-            linked_auth_error(root)
+            _linked_auth_error(root)
             or "not a Booley Project; cd into one or run "
             f"{runtime_context.booley_init_hint(code=True)}."
         )
@@ -2318,13 +2337,12 @@ def _host_session_selection(
     from booley.runtime.project_discovery import (
         ProjectRootDiscoveryError,
         discover_session_context,
-        linked_auth_error,
     )
 
     if (
         command == "auth"
         and not getattr(args, "status", False)
-        and (message := linked_auth_error(selected))
+        and (message := _linked_auth_error(selected))
     ):
         raise ProjectRequiredError(message)
     if command != "session":

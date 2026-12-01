@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -263,6 +264,14 @@ class SimulationExecutionPort(Protocol):
 
 class AuthenticatedSimulationExecutionPort(SimulationExecutionPort, Protocol):
     """A Simulation execution seam that also binds one authenticated build image."""
+
+    def retaining_build_lease(self) -> AbstractContextManager[None]:
+        """Keep a build's slot lease until the context ends, so its image can be copied."""
+        ...
+
+    def set_pre_sim_evidence_sink(self, sink: Callable[[PreSimEvidence], None]) -> None:
+        """Publish the evidence of every Pre-Sim Commands firing through *sink*."""
+        ...
 
     def authenticated_image(self) -> tuple[Path, tuple[Path, ...]]:
         """Return the exact authorized simulator image used by subsequent runs."""

@@ -20,6 +20,7 @@ from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
 from booley.runtime.booley_dir import contains
+from booley.runtime.runtime_context import located_worktree_owner
 
 
 class ProjectRootDiscoveryError(RuntimeError):
@@ -206,26 +207,6 @@ def _session_error() -> ProjectRootDiscoveryError:
     return ProjectRootDiscoveryError("Cannot determine owning Project; run from the Project Root.")
 
 
-def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path | None:
-    """Return the Project whose Booley Directory holds *checkout* in one of *directories*.
-
-    Location alone proves it, so unreadable ``/work/...`` Git pointers do not matter.
-    """
-    for candidate in checkout.parents:
-        # Worktrees made before ``[project].dir`` was honored live under ``.booley``.
-        try:
-            configured = own_booley_dir(candidate)
-        except BooleyLayoutError:
-            configured = candidate / BOOLEY_DIR_NAME  # Unusable configuration: legacy name only.
-        data_dirs = (configured, candidate / BOOLEY_DIR_NAME)
-        if (
-            any(checkout.parent == (d / name).resolve() for d in data_dirs for name in directories)
-            and resolve_authoritative_booley_dir(candidate).is_dir()
-        ):
-            return candidate
-    return None
-
-
 def _session_owner(checkout: Path) -> Path:
     """Return the Project that owns a linked worktree, or refuse.
 
@@ -326,18 +307,13 @@ def sandbox_mount_path(project_root: Path, booley_dir: Path, location: Path) -> 
     return None
 
 
-def linked_auth_error(selected: Path | None) -> str | None:
-    """Refuse host credential mutation only for a proven linked Project checkout."""
-    if os.environ.get("BOOLEY_CONTAINER") == "1":
-        return None
+def linked_project_owner(selected: Path | None) -> Path | None:
+    """Return the Project Root owning a linked worktree, or ``None`` if none is proven."""
     _current, checkouts = _checkout_candidates(selected)
     if not checkouts or not (checkouts[0] / ".git").is_file():
         return None
     try:
         context = discover_session_context(selected)
     except (ProjectRootDiscoveryError, SourceCheckoutProjectError):
-        # Not a Booley Project worktree: auth keeps its Project-independent behavior.
         return None
-    if context.project_root != context.checkout:
-        return "Auth mutation from a linked worktree is unsupported; run from the Project Root."
-    return None
+    return context.project_root if context.project_root != context.checkout else None
