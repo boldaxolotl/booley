@@ -70,6 +70,7 @@ from booley.runtime import resource_history
 from booley.runtime.booley_dir import reset_cache
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
+from tests.bwave.native_binary import fake_native_binary
 from tests.canned_process_support import canned_command, measured_flow
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session, split_invoker
@@ -1801,18 +1802,6 @@ def _assert_queryable_trace(outcome: SimulationTargetOutcome, cache_root: Path) 
     assert inspection.artifact.total_ticks == 1
 
 
-def _write_failing_trace_converter(root: Path) -> Path:
-    converter = root / ("bwave-failed.bat" if os.name == "nt" else "bwave-failed")
-    converter.write_text(
-        "@echo off\necho fixture conversion unavailable 1>&2\nexit /b 1\n"
-        if os.name == "nt"
-        else "#!/bin/sh\necho fixture conversion unavailable >&2\nexit 1\n",
-        encoding="utf-8",
-    )
-    converter.chmod(0o755)
-    return converter
-
-
 def _assert_execution_trace(
     outcome: SimulationTargetOutcome, cache_root: Path, *, queryable: bool
 ) -> None:
@@ -1857,7 +1846,9 @@ def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
     _isolate_native_cores(stale_icarus.project, core="multi.core")
     _write_fake_trace_tools(tmp_path)
     if not queryable:
-        monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(_write_failing_trace_converter(tmp_path)))
+        fake_native_binary(tmp_path / "bwave", monkeypatch).answer(
+            "build", stderr="fixture conversion unavailable\n", returncode=1
+        )
     handle = stale_icarus.select()
     execution = stale_icarus.execution(trace=True, timeout_ms=None)
     for _ in range(2):
