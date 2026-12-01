@@ -1666,9 +1666,9 @@ def _project_mask_paths(
     read-only bind of an always-empty host dir over the path's container view
     (both views, for a ``.booley/`` subtree — see
     :func:`booley.runtime.devcontainer._mask_mounts`). An invalid knob is
-    reported (as the returned warning) and ignored AS A WHOLE. A partially applied mask list would leave
-    the user believing a path is
-    hidden when it is not, which is worse than masking nothing loudly.
+    reported (as the returned warning) and ignored AS A WHOLE. A partially applied
+    mask list would leave the user believing a path is hidden when it is not,
+    which is worse than masking nothing loudly.
     """
     toml_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
     raw = _load_sandbox_config(toml_path).get("mask_paths")
@@ -2392,8 +2392,8 @@ def _create_mask_source(spec: dict[str, Any]) -> None:
     bound = docker_mount_path(empty)
     if not any(_mount_fields(raw).get("source") == bound for raw in spec.get("mounts", ())):
         return
-    stamp_store().private.ensure_directory()  # private config chain first: mkdir would open it up
     try:
+        stamp_store().private.ensure_directory()  # private config chain first: mkdir would open it up
         empty.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise RuntimeSpecError(f"cannot create the empty mask source {empty}: {exc}") from exc

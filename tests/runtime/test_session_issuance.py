@@ -1000,6 +1000,17 @@ def test_issue_creates_the_empty_mask_source_its_spec_binds(issuable_project: Pa
     assert empty.is_dir() and not any(empty.iterdir())
 
 
+def test_issue_reports_an_uncreatable_empty_mask_source(issuable_project: Path) -> None:
+    empty = config_dir() / "empty-mask"
+    runtime_spec.stamp_store().private.ensure_directory()
+    empty.write_bytes(b"")
+    builder = plain_builder(
+        issuable_project, mask_paths=["private"], mask_source=docker_mount_path(empty)
+    )
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot create the empty mask"):
+        issue_built(issuable_project, builder)
+
+
 @pytest.mark.parametrize("missing", ["source", "target"])
 def test_issue_rejects_a_bind_without_source_or_target(
     issued_preview, tmp_path: Path, missing: str

@@ -312,7 +312,7 @@ def test_spec_applies_the_host_egress_mode(project: Path) -> None:
 
 
 def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
-    # Each entry hides its /work view, and the /booley view of a .booley subtree; init
+    # Each entry hides its /work view, and the /booley view of a .booley subtree; issuance
     # creates the empty source dir (docker --mount refuses a missing bind source).
     (project / ".booley" / "booley.toml").write_text(
         '[sandbox]\nmask_paths = ["secret/oracle", ".booley/lanes/b"]\n',
