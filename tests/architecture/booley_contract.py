@@ -41,8 +41,8 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   and its half of FIFO streaming. The Simulation Flow owns attempt freshness, stall policy,
   manifests, publication, and the decision that a store is a Trace Artifact.
 - Simulation Record storage (D31): callers use the public `booley.flows.sim.record` package
-  (`authenticate_work_item()`, `inspect_retained_simulation_record()`), which returns immutable
-  results and hides store layout, recovery, and storage errors. Only the coordinator and the
+  (`authenticate_work_item()`, `read_durable_results()`, `collect_pre_sim_firings()`), which
+  return immutable results and hide store layout and recovery. Only the coordinator and the
   inspection module touch the store; an AST check keeps `SimulationRecordStore`,
   `SimulationRecordRecovery`, `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
 - Commit policy and Feedback (D32-D34): `booley.commit_policy` is the one commit-policy

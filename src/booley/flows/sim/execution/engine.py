@@ -114,6 +114,7 @@ from .attempt import (
 from .composition import UnsupportedSimulationAdapterError, prepare_adapter_invocation
 from .contract import (
     CoverageBuildVariant,
+    CoverageRunStep,
     DefaultSelection,
     NamedTests,
     SelectedTestRuns,
@@ -135,6 +136,7 @@ _CYCLE_COUNT_RE = re.compile(r"[0-9]+")
 # Fixed seconds added under --trace after the simulation timeout and the
 # conversion budget: FIFO closure, publishing the converted store, and reports.
 TRACE_CLEANUP_MARGIN_S = 90
+BUILD_LEASE_ENDED = "ordinary Simulation build lease has ended"
 _NO_SENTINEL = "no pass/fail sentinel detected, simulation exited cleanly"
 _NO_WAVEFORM = "the simulation passed, but --trace produced no queryable waveform"
 _NO_WAVEFORM_REMEDY = (
@@ -258,6 +260,21 @@ class _Attempt:
     project_paths: source_paths.ProjectSourcePaths = field(
         default_factory=source_paths.ProjectSourcePaths
     )
+    #: Set only for one coverage Test Run's launch.
+    coverage: CoverageRunStep | None = None
+
+
+def _wrapper_timeout_s(
+    work: PreparedSimulationWork, trace: bool, coverage: CoverageRunStep | None
+) -> int:
+    """The launch wrapper's deadline: the simulation, any trace conversion, and the margin.
+
+    A coverage launch keeps the margin without a trace, because its simulator
+    writes the raw coverage file as it exits.
+    """
+    conversion = work.trace_convert_timeout_s if trace else 0
+    margin = TRACE_CLEANUP_MARGIN_S if trace or coverage is not None else 0
+    return work.timeout_s + conversion + margin
 
 
 def _open_preparation_log(
@@ -312,10 +329,10 @@ def _export_line(name: str, value: str) -> str:
 
 def _adapter_shell_command(attempt: _Attempt) -> tuple[str, str, str]:
     """Preserve the Target environment when build and run use separate processes."""
-    exports = "".join(
-        f"{_export_line(name, value)}\n"
-        for name, value in _launch_environment(attempt.simulator_environment, attempt.work)
-    )
+    pairs = _launch_environment(attempt.simulator_environment, attempt.work)
+    if attempt.coverage is not None:
+        pairs = (*pairs, *attempt.coverage.environment.items())  # last, so coverage wins
+    exports = "".join(f"{_export_line(name, value)}\n" for name, value in pairs)
     invocation = shlex.join(prepare_adapter_invocation(attempt.work))
     return "sh", "-c", f"{exports}{invocation}"
 
@@ -481,14 +498,18 @@ class PreparedOrdinaryGroup:
         """Describe this preparation using the record planning contract.
 
         The first call, made under the lease, is kept: a group made by
-        :meth:`for_work_item` reports the disclosure of the preparation it came from.
+        :meth:`for_work_item` reports its parent's disclosure when the parent computed one.
         """
         if self._disclosure is None:
             self._disclosure = _planning_disclosure(self.prepared_source_entries())
         return self._disclosure
 
     def for_work_item(
-        self, test_names: tuple[str, ...], test_runs: tuple[TestRun, ...] | None
+        self,
+        test_names: tuple[str, ...],
+        test_runs: tuple[TestRun, ...] | None,
+        *,
+        coverage: CoverageRunStep | None = None,
     ) -> PreparedOrdinaryGroup:
         """Prepare another work item's launch from this retained preparation, without the lease.
 
@@ -508,6 +529,7 @@ class PreparedOrdinaryGroup:
                 ),
                 test_runs=test_runs,
                 open_log=False,
+                coverage=coverage,
             )
         # Measured while the generation existed; stat-ing it now would find it pruned.
         attempt = replace(attempt, source_bytes=self._attempt.source_bytes)
@@ -528,13 +550,13 @@ class PreparedOrdinaryGroup:
         derived._build_process = build_process
         derived._build = build
         derived._artifact_paths = self._artifact_paths
-        derived._disclosure = self.planning_disclosure()
+        derived._disclosure = self._disclosure
         return derived
 
     def compile(self) -> BuildOutcome:
         """Compile and authenticate this group while its build lease is held."""
         if not self._lease_active:
-            raise SimulationBuildSlotError("ordinary Simulation build lease has ended")
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
         if self._build is not None:
             raise SimulationBuildSlotError("ordinary Simulation group was already compiled")
         attempt = self._attempt
@@ -652,7 +674,7 @@ class PreparedOrdinaryGroup:
         so only the test-specific adapter preparation is reconstructed.
         """
         if not self._lease_active:
-            raise SimulationBuildSlotError("ordinary Simulation build lease has ended")
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
         if self._build is not None:
             raise SimulationBuildSlotError("ordinary Simulation group already has a build")
         process = evidence["process"]
@@ -1029,6 +1051,7 @@ class SimulationExecution:
         prepared_override: tuple[PreparedSimulationBuild, TraceMode] | None = None,
         test_runs: tuple[TestRun, ...] | None = None,
         open_log: bool = True,
+        coverage: CoverageRunStep | None = None,
     ) -> _Attempt:
         """Prepare a fresh candidate, or rebind *prepared_override*'s retained image.
 
@@ -1051,6 +1074,7 @@ class SimulationExecution:
             trace=self._options.trace,
             trace_mode=trace_mode.value,
             configured_run_cwd=configured_run_cwd,
+            plusargs_suffix=() if coverage is None else coverage.plusargs,
             test_runs=test_runs,
         )
         _adapter_invocation(work)  # fail unsupported adapters before any build starts
@@ -1065,10 +1089,7 @@ class SimulationExecution:
             adapter=adapter,
             trace_requested=self._options.trace,
             work=work,
-            wrapper_timeout_s=work.timeout_s
-            + (
-                work.trace_convert_timeout_s + TRACE_CLEANUP_MARGIN_S if self._options.trace else 0
-            ),
+            wrapper_timeout_s=_wrapper_timeout_s(work, self._options.trace, coverage),
             pre_sim_commands=tuple(resolve_pre_sim_commands(handle.project_root)),
             simulator_environment=tuple(simulation_target_environment(handle).items()),
             cycle_sentinels=tuple(resolve_cycle_sentinels(handle.project_root)),
@@ -1077,6 +1098,7 @@ class SimulationExecution:
             history_tests=history_test_names(handle, prepared, work.test_runs),
             source_bytes=resolved_source_bytes(prepared.resolved),
             project_paths=paths,
+            coverage=coverage,
         )
 
     def _prepare_build(self, handle: TargetHandle) -> tuple[PreparedSimulationBuild, TraceMode]:
@@ -1983,6 +2005,9 @@ def _run_log_for(
 
 
 def _persist_run_logs(attempt: _Attempt, output: str) -> tuple[SimulationArtifactEvidence, ...]:
+    """Keep the final run log of a plain launch; a coverage Test Run keeps none."""
+    if attempt.coverage is not None:
+        return ()
     build_root = attempt.prepared.build_root
     try:
         live_path = write_run_log(build_root, output)
