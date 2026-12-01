@@ -507,6 +507,7 @@ _UNREADABLE: dict[str, _Arrange] = {
     "refs object": _answering(_REFS, Answer({"ref": "refs/tags/v1.2.10"})),
     "ref item": _answering(_REFS, Answer([{}])),
     "pypi versions": _answering(_PYPI, Answer({})),
+    "pypi version item": _answering(_PYPI, Answer({"versions": [1]})),
     "registry token": _answering(_TOKEN_URL, Answer({})),
     "registry token line break": _answering(_TOKEN_URL, Answer({"token": "a\nb"})),
     "manifest name": _manifest_error(404, "NAME_UNKNOWN", "repository name not known"),
@@ -514,6 +515,10 @@ _UNREADABLE: dict[str, _Arrange] = {
         404, "MANIFEST_UNKNOWN", "OCI index found, but Accept header does not support OCI indexes"
     ),
     "manifest 401": _manifest_error(401, "UNAUTHORIZED", "authentication required"),
+    "manifest two errors": _answering(
+        _MANIFEST,
+        Answer({"errors": [{"code": "MANIFEST_UNKNOWN", "message": "manifest unknown"}] * 2}, 404),
+    ),
     "manifest redirected": _manifest_error(
         404, "MANIFEST_UNKNOWN", "manifest unknown", "https://ghcr.io/moved"
     ),
