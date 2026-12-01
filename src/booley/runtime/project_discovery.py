@@ -301,12 +301,18 @@ def discover_session_context(
         location = checkout
         if invocation_cwd is not None and invocation_cwd.resolve().is_relative_to(checkout):
             location = invocation_cwd.resolve()
-        for source, target in ((owner, WORK_DIR), (data.resolve(), BOOLEY_DIR_TARGET)):
-            if location.is_relative_to(source):
-                # Container paths are POSIX even when the host is Windows.
-                cwd = PurePosixPath(target, *location.relative_to(source).parts).as_posix()
-                break
+        cwd = sandbox_mount_path(owner, data, location)
     return SessionContext(owner, checkout, data, cwd)
+
+
+def sandbox_mount_path(project_root: Path, booley_dir: Path, location: Path) -> str | None:
+    """Map resolved host *location* into the Project's Sandbox mounts, or ``None`` outside them."""
+    mounts = ((project_root, WORK_DIR), (booley_dir.resolve(), BOOLEY_DIR_TARGET))
+    for source, target in mounts:
+        if location.is_relative_to(source):
+            # Container paths are POSIX even when the host is Windows.
+            return PurePosixPath(target, *location.relative_to(source).parts).as_posix()
+    return None
 
 
 def linked_auth_error(selected: Path | None) -> str | None:

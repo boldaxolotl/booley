@@ -28,10 +28,12 @@ _BAKE_FIX_VSCODE = _BAKE + VSCODE_INIT
 
 
 @pytest.fixture
-def vscode_owner(monkeypatch):
-    """The Project's Sandbox is a VS Code container on the host."""
+def vscode_owner(monkeypatch, tmp_path):
+    """The Sandbox of the request's ``sandbox_root`` is a VS Code container on the host."""
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(session_runtime, "sandbox_attachment", lambda _root: Attachment.VSCODE)
+    (tmp_path / "main").mkdir()
+    attached = {tmp_path / "main": Attachment.VSCODE}
+    monkeypatch.setattr(session_runtime, "sandbox_attachment", attached.get)  # boundary: Docker
 
 
 @pytest.fixture
@@ -64,6 +66,7 @@ def _request(
         flow_name=flow_name,
         targets=targets,
         project_root=root,
+        sandbox_root=root / "main",
         runtime_available=available,
         inside_sandbox=inside,
         sandbox_command=command if command is not None else (lambda argv: argv),
