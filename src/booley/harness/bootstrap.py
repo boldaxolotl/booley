@@ -7,7 +7,6 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
 
 from booley.config.host_config import (
     HostConfigError,
@@ -40,7 +39,6 @@ from booley.runtime.skill_links import SkillLinkReport
 
 MIN_GIT_VERSION = (2, 37, 2)
 RELATIVE_WORKTREE_MIN_GIT_VERSION = (2, 48, 0)
-DEV_CONTAINERS_EXTENSION_ID = "ms-vscode-remote.remote-containers"
 _GIT_VERSION_LINE = re.compile(
     r"^git version (?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
     r"(?P<suffix>[^\s]*)(?:\s.*)?$"
@@ -96,8 +94,6 @@ def inspect_bootstrap(*, verbose: bool = False, include_images: bool = True) -> 
     findings.append(installation)
     prerequisites = _prerequisite_findings()
     findings.extend(prerequisites)
-    if dev_containers := _reconcile_vscode_dev_containers(Intent.CHECK):
-        findings.append(dev_containers)
     findings.append(
         BootstrapFinding(
             "skills",
@@ -254,12 +250,9 @@ def reconcile_bootstrap(  # noqa: PLR0911 - fixed-order failures stop dependent 
     if any(finding.state is BootstrapState.ERROR for finding in prerequisites):
         return BootstrapResult(intent, tuple(findings), policy)
 
-    for reconcile in (_reconcile_vscode_dev_containers, _reconcile_skills):
-        if (finding := reconcile(intent)) is None:
-            continue
-        findings.append(finding)
-        if finding.state is BootstrapState.ERROR:
-            return BootstrapResult(intent, tuple(findings), policy)
+    findings.append(_reconcile_skills(intent))
+    if findings[-1].state is BootstrapState.ERROR:
+        return BootstrapResult(intent, tuple(findings), policy)
 
     if not qa_opt_out and (qa := _reconcile_qa_skills(intent, opt_out=False)):
         findings.append(qa)
@@ -332,7 +325,7 @@ def _prerequisite_findings() -> tuple[BootstrapFinding, ...]:
         daemon_error = _docker_daemon_error()
         if daemon_error:
             docker = BootstrapFinding("docker", BootstrapState.ERROR, daemon_error)
-    return git, docker, _vscode_finding(), _host_agent_cli_finding()
+    return git, docker, _host_agent_cli_finding()
 
 
 def _host_agent_cli_finding() -> BootstrapFinding:
@@ -430,115 +423,6 @@ def _docker_daemon_error() -> str | None:
     lines = docker_cli.failure_detail(result, "").splitlines()
     detail = f": {lines[0][:200]}" if lines else ""
     return f"Docker daemon is not running or accessible{detail}"
-
-
-def _vscode_finding() -> BootstrapFinding:
-    from booley.config.editor import resolve_editor_install, resolve_editor_management_command
-
-    command = resolve_editor_management_command()
-    if command:
-        return BootstrapFinding(
-            "vscode", BootstrapState.CURRENT, f"{Path(command).name} available"
-        )
-    application = resolve_editor_install()
-    if application is not None:
-        return BootstrapFinding(
-            "vscode",
-            BootstrapState.WARNING,
-            f"{application.name} application found without its shell command; "
-            "install it so Bootstrap can install the Dev Containers extension",
-        )
-    return BootstrapFinding(
-        "vscode",
-        BootstrapState.WARNING,
-        "no VS Code or supported compatible editor found; "
-        "it is optional and only opens the Sandbox in an editor",
-    )
-
-
-def _vscode_extension_ids(command: str) -> tuple[frozenset[str] | None, str | None]:
-    """List local editor extensions, returning a user-facing failure when unavailable."""
-    try:
-        result = subprocess.run(
-            [command, "--list-extensions"], capture_output=True, text=True, timeout=30, check=False
-        )
-    except subprocess.TimeoutExpired:
-        return None, "VS Code did not list extensions within 30 seconds"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"cannot inspect VS Code extensions: {exc}"
-    if result.returncode:
-        lines = (result.stderr or result.stdout).strip().splitlines()
-        detail = f": {lines[0][:200]}" if lines else ""
-        return None, f"VS Code extension probe failed{detail}"
-    return frozenset(line.strip().lower() for line in result.stdout.splitlines()), None
-
-
-def _install_vscode_dev_containers(command: str) -> str | None:
-    """Install the desktop Dev Containers extension and return an error, if any."""
-    try:
-        result = subprocess.run(
-            [command, "--install-extension", DEV_CONTAINERS_EXTENSION_ID, "--force"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return "Dev Containers extension installation did not finish within 120 seconds"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f"cannot install the Dev Containers extension: {exc}"
-    if result.returncode == 0:
-        return None
-    lines = (result.stderr or result.stdout).strip().splitlines()
-    detail = f": {lines[0][:200]}" if lines else ""
-    return f"Dev Containers extension installation failed{detail}"
-
-
-def _vscode_dev_containers_finding(command: str) -> BootstrapFinding:
-    """Inspect the Dev Containers extension in one resolved desktop editor."""
-    installed, error = _vscode_extension_ids(command)
-    if error:
-        return BootstrapFinding("vscode-dev-containers", BootstrapState.ERROR, error)
-    assert installed is not None
-    if DEV_CONTAINERS_EXTENSION_ID in installed:
-        return BootstrapFinding(
-            "vscode-dev-containers",
-            BootstrapState.CURRENT,
-            f"{DEV_CONTAINERS_EXTENSION_ID} installed",
-        )
-    return BootstrapFinding(
-        "vscode-dev-containers",
-        BootstrapState.PENDING,
-        f"{DEV_CONTAINERS_EXTENSION_ID} is not installed",
-    )
-
-
-def _reconcile_vscode_dev_containers(intent: Intent) -> BootstrapFinding | None:
-    """Ensure the Dev Containers extension in the resolved desktop editor, if any."""
-    from booley.config.editor import resolve_editor_management_command
-
-    command = resolve_editor_management_command()
-    if command is None:
-        return None
-    finding = _vscode_dev_containers_finding(command)
-    if finding.state is not BootstrapState.PENDING or intent is Intent.CHECK:
-        return finding
-    if error := _install_vscode_dev_containers(command):
-        return BootstrapFinding("vscode-dev-containers", BootstrapState.ERROR, error)
-    verified = _vscode_dev_containers_finding(command)
-    if verified.state is BootstrapState.CURRENT:
-        return BootstrapFinding(
-            "vscode-dev-containers",
-            BootstrapState.CHANGED,
-            f"installed {DEV_CONTAINERS_EXTENSION_ID}",
-        )
-    if verified.state is BootstrapState.PENDING:
-        return BootstrapFinding(
-            "vscode-dev-containers",
-            BootstrapState.ERROR,
-            "VS Code did not report the extension after installation",
-        )
-    return verified
 
 
 def _reconcile_skills(intent: Intent) -> BootstrapFinding:
