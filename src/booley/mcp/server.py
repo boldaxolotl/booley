@@ -502,27 +502,6 @@ def _params_to_argv(
     return argv
 
 
-# Watchdog sampling interval while a child may be queued for memory admission.
-# Queue-state reads are a handful of small file stats/reads per tick; 5s keeps
-# the budget accounting within one tick of the truth without measurable IO.
-
-
-async def _wait_with_queue_credit(
-    proc: asyncio.subprocess.Process,
-    timeout: float,
-    is_queued: Callable[[], bool],
-    on_first_active: Callable[[], None] | None,
-) -> bool:
-    """Compatibility delegate to the queue-aware supervisor."""
-    return await endpoint_process._wait_with_queue_credit(
-        proc,
-        timeout,
-        is_queued,
-        on_first_active,
-        tick_seconds=endpoint_process._WATCHDOG_TICK_SECONDS,
-    )
-
-
 async def _run_subprocess(
     cmd: list[str],
     *,
@@ -1054,20 +1033,6 @@ class _JobManager(JobLifecycle):
         return _dispatch_result(rendered, is_error=exit_code != 0)
 
 
-# Re-check cadence while long-polling a disk-only (adopted) job. Each check
-# is a couple of small file reads; 5s keeps the answer prompt without churn.
-
-
-async def _poll_from_disk(
-    run_id: str, jobs: _JobManager, wait_seconds: float = 0.0
-) -> McpToolContent:
-    """Compose an adopted Job's SDK-independent poll outcome."""
-    state = await jobs.poll_from_disk(
-        run_id, wait_seconds, disk_tick=job_lifecycle._DISK_POLL_TICK_SECONDS
-    )
-    return _render_job_poll(state, jobs)
-
-
 def _render_job_poll(
     state: JobPoll, jobs: _JobManager, caller: Caller | None = None
 ) -> McpToolContent:
@@ -1291,10 +1256,6 @@ async def _dispatch_async_job(
         else _format_job_running(name, state.run_id)
     )
     return _running_handoff_content(text, state.run_id)
-
-
-def _find_attachable_job(name: str, cmd: list[str]) -> str | None:
-    return job_results._find_attachable_job(name, cmd, roots=job_roots())
 
 
 async def _attach_to_job(name: str, run_id: str, jobs: _JobManager) -> McpToolContent:

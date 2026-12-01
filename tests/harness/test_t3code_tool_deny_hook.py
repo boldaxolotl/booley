@@ -1,4 +1,4 @@
-"""The managed Codex hook that blocks the T3 Code tools the Sandbox turns off (#5511)."""
+"""The managed hook that blocks the T3 Code calls the Sandbox does not allow (#5511, #5927)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import shutil
 import sys
 import tomllib
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -29,15 +30,23 @@ def _denied() -> list[str]:
     return (DATA / "t3code-denied-tools.txt").read_text(encoding="utf-8").split()
 
 
-def _event(tool_name: str) -> bytes:
-    return json.dumps({"tool_name": tool_name}).encode()
+def _event(tool_name: str, tool_input: object = None) -> bytes:
+    event: dict[str, object] = {"tool_name": tool_name}
+    if tool_input is not None:
+        event["tool_input"] = tool_input
+    return json.dumps(event).encode()
 
 
-def _run_hook(script: Path, payload: bytes, monkeypatch: pytest.MonkeyPatch) -> int:
+def _load_hook(script: Path) -> ModuleType:
     spec = importlib.util.spec_from_file_location("t3code_tool_deny_hook", script)
     assert spec is not None and spec.loader is not None
     hook = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hook)
+    return hook
+
+
+def _run_hook(script: Path, payload: bytes, monkeypatch: pytest.MonkeyPatch) -> int:
+    hook = _load_hook(script)
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(payload)))
     return hook.main()
 
@@ -58,6 +67,46 @@ def test_hook_blocks_listed_t3code_tools(
         assert capsys.readouterr().err == ""
 
 
+# Claude's name for ``t3-code`` too: it runs the hook on the two worktree tools.
+@pytest.mark.parametrize("prefix", [*PREFIXES, "mcp__t3-code__"])
+def test_hook_refuses_a_worktree_start_from_the_remote(
+    prefix: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    suffixes = ["", "_0123456789ab"] if prefix in PREFIXES else [""]
+    launch: dict[str, object] = {"type": "worktree"}
+    cases = [
+        ("t3_thread_launch", {"workspaceStrategy": {**launch, "startFromOrigin": True}}, 2),
+        ("t3_thread_launch", {"workspaceStrategy": {**launch, "startFromOrigin": None}}, 2),
+        ("t3_thread_launch", {"workspaceStrategy": {**launch, "startFromOrigin": False}}, 0),
+        ("t3_thread_launch", {"workspaceStrategy": launch}, 0),
+        ("t3_thread_launch", {"title": "t"}, 0),
+        ("t3_worktree_handoff", {"branch": "b", "startFromOrigin": True}, 2),
+        ("t3_worktree_handoff", {"branch": "b", "startFromOrigin": False}, 0),
+        ("t3_worktree_handoff", {"branch": "b"}, 0),
+    ]
+    for suffix in suffixes:
+        for tool, tool_input, expected in cases:
+            payload = _event(prefix + tool + suffix, tool_input)
+            assert _run_hook(SCRIPT, payload, monkeypatch) == expected
+            err = capsys.readouterr().err
+            assert "without startFromOrigin" in err if expected else err == ""
+
+
+def test_claude_policy_runs_the_hook_on_the_worktree_tools() -> None:
+    policy = json.loads((DATA / "claude-managed-settings.json").read_text(encoding="utf-8"))
+    (group,) = [
+        group
+        for group in policy["hooks"]["PreToolUse"]
+        if any(SCRIPT.name in handler["command"] for handler in group["hooks"])
+    ]
+    (handler,) = group["hooks"]
+    matcher = re.compile(group["matcher"])
+
+    assert handler["command"].startswith("/usr/bin/python3 -I -S ")
+    for tool in _load_hook(SCRIPT).REMOTE_START_TOOLS:
+        assert matcher.search("mcp__t3-code__" + tool)
+
+
 def test_codex_policy_runs_the_hook_on_both_t3code_servers() -> None:
     policy = tomllib.loads((DATA / "codex-requirements.toml").read_text(encoding="utf-8"))
     (group,) = [
@@ -71,7 +120,8 @@ def test_codex_policy_runs_the_hook_on_both_t3code_servers() -> None:
     assert policy["features"] == {"hooks": True}
 
     for prefix in PREFIXES:
-        assert all(matcher.search(prefix + name) for name in _denied())
+        names = [*_denied(), *_load_hook(SCRIPT).REMOTE_START_TOOLS]
+        assert all(matcher.search(prefix + name) for name in names)
     assert not matcher.search("mcp__booley__sim")
 
 
@@ -85,7 +135,17 @@ def test_hook_blocks_when_it_cannot_read_the_list(
     assert "t3code-denied-tools.txt" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("payload", [b"not json", b"{}", b"[]"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"not json",
+        b"{}",
+        b"[]",
+        _event("mcp__t3_code__t3_worktree_handoff"),
+        _event("mcp__t3-code__t3_thread_launch", {"workspaceStrategy": "worktree"}),
+        _event("mcp__t3-code__t3_worktree_handoff", []),
+    ],
+)
 def test_hook_blocks_an_event_it_cannot_read(
     payload: bytes, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
