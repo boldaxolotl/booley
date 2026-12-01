@@ -36,6 +36,7 @@ from booley.eda.provisioning.licensing.flexnet_docker import resources_for_sessi
 from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
+from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness.setup import docker_image, readiness
 from booley.mcp import server_inspection
 from booley.runtime import host_docker, license_relay
@@ -127,8 +128,8 @@ def _sandbox_probe_returncode() -> int:
 
 def _build_cache_messages() -> list[str]:
     messages: list[str] = []
-    with mock.patch.object(docker_image, "info", messages.append):
-        docker_image._report_build_cache()
+    with mock.patch.object(harness_lifecycle, "info", messages.append):
+        harness_lifecycle._report_build_cache()
     return messages
 
 
@@ -315,18 +316,8 @@ def _sites() -> list[_Site]:
             {"ok": "returned:'v1'"} | _same("returned:None"),
         ),
         _Site(
-            "docker_image tag pulled image",
-            docker_image,
-            ["docker", "tag"],
-            30,
-            lambda _root: docker_image._tag_pulled_image("src", "dst"),
-            "",
-            {"ok": "returned:True"} | _same("returned:False"),
-            kwargs={"text": False},
-        ),
-        _Site(
             "docker_image build cache",
-            docker_image,
+            harness_lifecycle,
             ["docker", "system", "df"],
             15,
             lambda _root: _build_cache_messages(),
