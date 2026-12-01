@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim import record
-from tests.architecture import booley_contract
+from tests.architecture import booley_contract, import_graph
+from tests.architecture import contract as contract_module
 from tests.architecture.booley_contract import BOOLEY_SOURCE_DEPENDENCY_CONTRACT
 from tests.architecture.contract import evaluate_contract, format_problems
 from tests.architecture.import_graph import (
@@ -81,6 +82,23 @@ def test_production_source_dependencies_obey_approved_contract(
         if dependency.source.startswith("booley.flows")
         and dependency.target.startswith("booley.harness")
     ]
+
+
+def test_production_source_interface_widths_match_their_ceilings(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    widths = import_graph.interface_widths(production_source)
+
+    problems = contract_module.evaluate_interface_widths(
+        widths, booley_contract.INTERFACE_CEILINGS
+    )
+
+    assert not problems, (
+        "Interface width failures:\n"
+        + format_problems(problems)
+        + "\nSee 'Interface widths' in the module docstring of"
+        " tests/architecture/booley_contract.py."
+    )
 
 
 def test_job_and_report_owners_have_no_dependency_path_to_mcp_adapter(
