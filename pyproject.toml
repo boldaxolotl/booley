@@ -228,11 +228,6 @@ split-on-trailing-comma = false
 #   PLR0915 (init_cmd) — _step_sandbox is a linear Step-12 setup flow
 #             (tracked-guard, build spec, check-only branch, write, docker
 #             provisioning); the sequential guards are one cohesive step.
-#   F401 (init_cmd) — after the Single-Responsibility split, init_cmd is a
-#             facade that re-exports names moved into harness.setup modules
-#             (common/docker_image/git_hooks/skills) so
-#             existing importers and tests keep resolving them by their old
-#             ``init_cmd`` names; some re-exports are intentionally unused here.
 #   PLR0915 (gen_xcelium_dialect_vcd) — main() is a standalone fixture-generator
 #             script emitting a VCD header + value blocks; intrinsically a long
 #             linear emit sequence, not shared production logic.
@@ -250,7 +245,7 @@ split-on-trailing-comma = false
 "src/booley/mcp/base.py" = ["B027"]
 "src/booley/specialists/reviewer.py" = ["PLR0912"]
 "src/booley/bwave/cli.py" = ["PLR0911", "PLR0912", "PLR0915"]
-"src/booley/harness/init_cmd.py" = ["PLR0915", "F401"]
+"src/booley/harness/init_cmd.py" = ["PLR0915"]
 "src/booley/flows/synth/backends/openroad/timing.py" = ["PLR0911"]
 "crates/bwave/tests/gen_xcelium_dialect_vcd.py" = ["PLR0915"]
 
