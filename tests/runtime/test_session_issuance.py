@@ -868,6 +868,7 @@ def test_recovery_snapshot_uses_sealed_issuance_without_current_authority(
 @pytest.mark.parametrize(
     ("field", "match"),
     [("project_root", "different Project"), ("keeper_image", "keeper differs from this Project")],
+    ids=["project_root", "keeper_image"],
 )
 def test_recovery_snapshot_rejects_a_foreign_stamp(issued, field: str, match: str) -> None:
     project, _spec, _path, _stamp = issued
