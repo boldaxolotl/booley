@@ -153,21 +153,26 @@ not the coverage ones. `windows-test-timings.json` holds only tests of
 `shard-windows-<index>` files. `flake-stress` estimates a changed module's run
 time from both models.
 
-`.github/scripts/ci_linux_timing_model.py` writes `linux-test-timings.json`: the
-median call time of each test over the runs it is given, rounded to
-milliseconds and kept only above the one-second default. A test absent from all
-of those runs gets no entry. Build it from the 10 latest successful `Tests` runs
-of merge queue branches that ran the two default Ubuntu 3.11 shards:
+`.github/scripts/ci_linux_timing_model.py` writes `linux-test-timings.json` from
+the runs it is given, with weights rounded to milliseconds. A test absent from
+all of those runs gets no entry. Build it from the 10 latest successful `Tests`
+runs of merge queue branches that ran the two default Ubuntu 3.11 shards. This
+command passes over a run whose shard artifacts it cannot download, and builds
+only when it has 10:
 
 ```bash
 timings="$(mktemp -d)"
+count=0
 for run in $(gh run list --workflow test.yml --status success --limit 100 \
-  --json databaseId,headBranch --jq '[.[]
+  --json databaseId,headBranch --jq '.[]
     | select(.headBranch | startswith("mergify/merge-queue/"))
-    | .databaseId][:10][]'); do
-  gh run download "$run" --pattern 'shard-linux-3.11-*' --dir "$timings/$run"
+    | .databaseId'); do
+  gh run download "$run" --pattern 'shard-linux-3.11-*' --dir "$timings/$run" ||
+    continue
+  count=$((count + 1))
+  [ "$count" -eq 10 ] && break
 done
-python .github/scripts/ci_linux_timing_model.py \
+[ "$count" -eq 10 ] && python .github/scripts/ci_linux_timing_model.py \
   --output .github/ci/linux-test-timings.json "$timings"/*
 ```
 
@@ -177,8 +182,9 @@ Each directory argument holds one run, as
 exits 2 and leaves the output unchanged when one of those files is missing,
 unreadable, or not a schema-1 timing file.
 
-Refresh the model when the two Ubuntu 3.11 shard steps of a `Tests` run differ
-by more than 20%, and after a change that adds or removes many slow tests.
+Refresh the model when, in a `Tests` run, the slower Ubuntu 3.11 shard step
+takes more than 1.2 times as long as the faster one, and after a change that
+adds or removes many slow tests.
 
 ## Shard counts and benchmarks
 
@@ -331,8 +337,12 @@ step stays: it is not a shard, and its slowest run among the 47 latest `Tests`
 runs of 2026-11-15 to 2026-11-16 took 1.15 minutes. To re-derive after a
 [model refresh](#shard-safety-and-timing-models), take `Tests` runs that used
 the new model, read each job's step times from
-`gh api repos/{owner}/{repo}/actions/runs/<id>/jobs`, and take the largest
-Ubuntu `completed_at - started_at` of that step.
+`gh api 'repos/{owner}/{repo}/actions/runs/<id>/jobs?per_page=100'`, and take
+1.3 times the largest Ubuntu `completed_at - started_at` of
+`Run duration-balanced shard`, rounded up to a whole minute. The Windows shard
+legs share the limit: use that value for both only when it is also at least 1.3
+times their slowest step in the same runs. Otherwise set it for Linux alone with
+a `runner.os` expression and keep the Windows value.
 
 ## Performance telemetry
 
