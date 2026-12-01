@@ -158,6 +158,7 @@ def _runtime_request(root: Path, flow: str) -> runtime_reality.FlowRuntimeInspec
         flow_name=flow,
         targets=(),
         project_root=root,
+        sandbox_root=root,
         runtime_available=True,
         inside_sandbox=False,
         sandbox_command=lambda inner: ["docker", "exec", "c", *inner],

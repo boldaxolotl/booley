@@ -1233,7 +1233,11 @@ def up(workspace: Path, *, rebuild: bool = False, expected_image_id: str | None 
         return _up_unlocked(workspace, rebuild=rebuild, expected_image_id=expected_image_id)
 
 
-class RecoveryPendingError(SessionError):
+class SandboxEntrySkippedError(SessionError):
+    """A diagnostic check skips the Sandbox; the Sandbox itself is not at fault."""
+
+
+class RecoveryPendingError(SandboxEntrySkippedError):
     """Sandbox recovery is pending; only a lifecycle command completes it."""
 
     def __init__(self) -> None:
