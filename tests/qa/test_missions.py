@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.dev_support.demo_contract_codec import load_contract
 from booley.measurement.metrics_file import parse_metrics_as_written
 from booley.runtime.paths import skills_dir
 from booley.runtime.qa_skill_selection import QA_SKILL_NAMES
@@ -208,24 +207,3 @@ def test_qa_text_never_starts_developer_agents_through_retired_launchers() -> No
     assert not offenders, "QA text starts an agent through a retired launcher:\n" + "\n".join(
         offenders
     )
-
-
-DEMO_CONTRACT = QA_ROOT.parent / ".github/contracts/picorv32-demo.toml"
-# A full commit SHA on the same line as the upstream repository's name or on the next one,
-# as in "picorv32 @\n  `<sha>`" or "git clone .../picorv32 ...\ngit switch ... <sha>".
-UPSTREAM_PIN = re.compile(r"YosysHQ/picorv32\b[^\n]*(?:\n[^\n]*)?")
-FULL_SHA = re.compile(r"\b[0-9a-f]{40}\b")
-
-
-def test_qa_pins_the_upstream_picorv32_commit_the_demo_contract_verifies() -> None:
-    """QA must test the upstream RTL that CI verifies; Renovate bumps only the contract."""
-    expected = load_contract(DEMO_CONTRACT).upstream_ref
-    pins = {
-        f"{path.relative_to(QA_ROOT)}: {sha}"
-        for path in _qa_text_files()
-        for window in UPSTREAM_PIN.findall(path.read_text(encoding="utf-8"))
-        for sha in FULL_SHA.findall(window)
-    }
-    assert "missions/picorv32/MISSION.md: " + expected in pins
-    stale = sorted(pin for pin in pins if not pin.endswith(expected))
-    assert not stale, f"QA pins upstream PicoRV32 at a commit other than {expected}: {stale}"

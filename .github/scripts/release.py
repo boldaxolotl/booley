@@ -180,6 +180,21 @@ DEMO_PINS = (
     ),
 )
 
+# QA's pins of the upstream PicoRV32 commit. Each must equal the demo contract's
+# ``upstream_ref``, which Renovate bumps alone; ``tests/ci/test_release.py`` checks it.
+UPSTREAM_PINS = (
+    Surface(
+        "QA mission upstream RTL pin",
+        "qa/missions/picorv32/MISSION.md",
+        re.compile(r"YosysHQ/picorv32 @\s+`(?P<version>[0-9a-f]{40})`"),
+    ),
+    Surface(
+        "QA runbook upstream RTL checkout",
+        "qa/shared/t3/RUNBOOK.md",
+        re.compile(r"switch -q -c qa/<short> (?P<version>[0-9a-f]{40})$", re.MULTILINE),
+    ),
+)
+
 
 def _schema_url_files(repo: Path) -> list[str]:
     """Tracked files carrying a tag-pinned schema URL; release history is excluded."""
