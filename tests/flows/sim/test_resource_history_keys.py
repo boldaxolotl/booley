@@ -31,7 +31,7 @@ from tests.canned_process_support import measured_flow
 from tests.flows.sim.test_verilator_build_reuse_engine import _select
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project  # noqa: F401 -- fixture
 from tests.flows.sim.test_verilator_coverage_execution import (
-    _build_coverage,
+    _built_coverage,
     _declare_variants,
     _execution_fixture,
     _run_request,
@@ -235,19 +235,19 @@ def test_coverage_request_maps_to_recorded_keys(tmp_path: Path, monkeypatch) -> 
     labels: list[job_resources.ResourceLabel | None] = []
     invoke = execution._invoke
 
-    def spy(command, *, timeout):
+    def spy(command, *, timeout, cwd=None):
         labels.append(job_resources.current_label())
         return invoke(command, timeout=timeout)
 
     execution._invoke = spy
     job_resources.clear_label()
-    _build_coverage(execution, target)
-    execution.run(
-        replace(_run_request(target, raw_path), test=SelectedCoverageRun("wrap", runs[0]))
-    )
-    execution.command(
-        SimulationCommandRequest(("verilator_coverage", "--version"), tmp_path, raw_path)
-    )
+    with _built_coverage(execution, target):
+        execution.run(
+            replace(_run_request(target, raw_path), test=SelectedCoverageRun("wrap", runs[0]))
+        )
+        execution.command(
+            SimulationCommandRequest(("verilator_coverage", "--version"), tmp_path, raw_path)
+        )
     job_resources.clear_label()
 
     result = SimpleNamespace(returncode=0, timed_out=False, duration_s=1.0, oom_killed=False)

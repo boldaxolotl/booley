@@ -185,8 +185,12 @@ _CREDENTIAL_CASES = {
             "BOOLEY_PRIMARY_AUTH": "subscription",
             "ANTHROPIC_API_KEY": "SYNTHETIC_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_OAUTH",
+            "ANTHROPIC_WORKSPACE_ID": "wrkspc_SYNTHETIC",
         },
-        env_file=["ANTHROPIC_API_KEY=SYNTHETIC_KEY"],
+        env_file=[
+            "ANTHROPIC_API_KEY=SYNTHETIC_KEY",
+            "ANTHROPIC_CUSTOM_HEADERS=anthropic-workspace-id: wrkspc_SYNTHETIC",
+        ],
         absent=[".credentials.json", "SYNTHETIC"],
         absent_env=["CLAUDE_CODE_OAUTH_TOKEN"],
     ),

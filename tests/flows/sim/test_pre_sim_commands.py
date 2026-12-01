@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -13,8 +14,18 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from booley.flows import job_resources
+from booley.flows.sim import verilator_coverage_execution
+from booley.flows.sim.build_session import SimulationBuildSlotError, resolve_target_compile_surface
+from booley.flows.sim.execution.contract import PreSimEvidence
 from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
+from booley.flows.sim.record import serial_execution
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.targets.domain import TargetHandle
+from tests.flows.sim.test_verilator_coverage_execution import (
+    _built_coverage,
+    _execution_fixture,
+    _run_request,
+)
 from tests.subprocess_budget import STALL_DUMP_S
 from tests.time_budget import hang_guard_s
 
@@ -211,6 +222,49 @@ def test_immutable_simulation_record_hook_runs_from_project_root_without_build_a
     environment = run.call_args.kwargs["env"]
     assert environment["BOOLEY_RUN_CWD"] == str(actual_cwd)
     assert "BOOLEY_BUILD_ROOT" not in environment
+
+
+def test_immutable_step_coverage_guard_changes_only_coverage_firings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A firing that edits the raw database passes the plain guard, not coverage's."""
+    from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim
+
+    execution, target, raw_path, _ = _execution_fixture(tmp_path, monkeypatch)
+    handle = execution._handle
+    surface = resolve_target_compile_surface(handle)
+    plain_guard = partial(serial_execution._compile_surface_guard, surface)
+    raw_path.parent.mkdir(parents=True)
+    published: list[PreSimEvidence] = []
+
+    def step(edited: Path, guard) -> None:
+        fire = partial(
+            run_pre_sim_commands,
+            handle,
+            test_names=("wrap",),
+            build_root=tmp_path / "evidence",
+            eda_tool="verilator",
+            timeout_s=hang_guard_s(),
+            commands=(f"echo changed >> {shlex.quote(edited.as_posix())}",),
+            resource_flags=(),
+        )
+        run_immutable_pre_sim(fire, publish=published.append, guard=guard)
+
+    with _built_coverage(execution, target):
+        coverage_guard = partial(
+            verilator_coverage_execution._coverage_pre_sim_guard,
+            handle,
+            execution._prepared,
+            _run_request(target, raw_path),
+            execution._artifact_paths,
+        )
+        step(raw_path, plain_guard)
+        with pytest.raises(SimulationBuildSlotError, match="native coverage database changed"):
+            step(raw_path, coverage_guard)
+        with pytest.raises(SimulationRecordIntegrityError, match="changed during immutable"):
+            step(tmp_path / "rtl" / "counter.sv", plain_guard)
+
+    assert [evidence.status for evidence in published] == ["passed"] * 3
 
 
 @pytest.mark.parametrize(

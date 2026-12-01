@@ -17,7 +17,7 @@ from booley.runtime import booley_dir as booley_dir_module
 from booley.runtime import job_records, session_admission
 from booley.runtime.pid import capture_process_identity
 from tests.fake_docker_executable import install_fake_docker
-from tests.harness.session_docker_fake import isolate_session_cli, run_cli
+from tests.harness.session_support import isolate_session_cli, run_cli
 from tests.time_budget import scaled
 
 linux_only = pytest.mark.skipif(

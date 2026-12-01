@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import subprocess
 import sys
 import threading
@@ -60,6 +61,17 @@ def _spawn_sleeper() -> subprocess.Popen:
         stderr=subprocess.DEVNULL,
         **process_group.new_group_kwargs(),
     )
+
+
+def _spawn_orphaning_launcher() -> subprocess.Popen:
+    """An exited launcher that left a sleeper on its stdout, in its own group (POSIX)."""
+    sleeper = f"[sys.executable, '-c', 'import time; time.sleep({_SLEEPER_LIFETIME_S})']"
+    command = [sys.executable, "-c", f"import subprocess, sys; subprocess.Popen({sleeper})"]
+    launcher = subprocess.Popen(
+        command, stdout=subprocess.PIPE, **process_group.new_group_kwargs()
+    )
+    launcher.wait(timeout=hang_guard_s())
+    return launcher
 
 
 class _Killable(Protocol):
@@ -224,6 +236,25 @@ class TestStallKill:
             _kill_all(sim_proc, bwave_proc)
             _stop_monitor_within(ts, _CLEANUP_STOP_S)
 
+    @pytest.mark.skipif(os.name != "posix", reason="select on a pipe needs POSIX")
+    def test_kills_a_descendant_that_outlived_the_simulator_launcher(self, tmp_path):
+        ts = TraceSession(work_dir=tmp_path)
+        launcher, bwave = _spawn_orphaning_launcher(), _spawn_sleeper()
+        stream = _StreamStub(bwave, ts.bwave_path)
+        try:
+            ts.start_monitor(
+                stream, launcher, stall_timeout=0.2, poll_interval=0.05, kill_after_stalls=2
+            )
+            _await_monitor_kill(ts, bwave)
+            # Nothing is ever written, so a readable stdout is end of file: the sleeper died.
+            closed = select.select([launcher.stdout], [], [], hang_guard_s())[0]
+            assert closed, "the descendant survived the stall kill"
+        finally:
+            platform_paths.kill_process_tree(launcher)
+            _kill_all(bwave)
+            _stop_monitor_within(ts, _CLEANUP_STOP_S)
+            launcher.stdout.close()
+
     def test_stall_kill_wait_fails_when_the_tree_survives(self, tmp_path, monkeypatch):
         # The monitor reports the kill but never kills the process tree: the wait
         # must fail instead of passing on the report alone.
@@ -254,7 +285,7 @@ class TestStallKill:
         self, tmp_path, monkeypatch
     ):
         class Proc:
-            pid = 123
+            pid = 4_194_305  # above the kernel's PID limit
             exited = False
 
             def poll(self):
@@ -426,11 +457,14 @@ def test_spare_simulator_monitor_ignores_idle_pipe(tmp_path, monkeypatch):
 
 
 @_posix_only
-def test_spare_simulator_monitor_kills_only_stalled_converter(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "spawn", [_spawn_sleeper, _spawn_orphaning_launcher], ids=["leader-alive", "launcher-exited"]
+)
+def test_spare_simulator_monitor_kills_only_stalled_converter(tmp_path, monkeypatch, spawn):
     """A converter that stopped reading is killed; the blocked writer is then drained."""
     fake_native_binary(tmp_path / "bwave", monkeypatch).answer("build", hang_s=hang_guard_s())
     conversion = _declared_stream(tmp_path)
-    sim_proc = _spawn_sleeper()
+    sim_proc = spawn()
     session = TraceSession(tmp_path / "work")
 
     def write_a_megabyte() -> None:
@@ -456,11 +490,12 @@ def test_spare_simulator_monitor_kills_only_stalled_converter(tmp_path, monkeypa
         )
         writer.join(timeout=_MONITOR_KILL_DEADLINE_S)
         assert not writer.is_alive(), "the writer must be drained, not left blocked"
-        assert sim_proc.poll() is None
+        assert process_group.owned_tree_running(sim_proc), "the simulator was not spared"
         assert session.stall_killed is False
     finally:
-        sim_proc.kill()
-        sim_proc.wait(timeout=hang_guard_s())
+        platform_paths.kill_process_tree(sim_proc)
+        if sim_proc.stdout is not None:
+            sim_proc.stdout.close()
         _stop_monitor_within(session, _CLEANUP_STOP_S)
         conversion.kill()
         conversion.finish(timeout_s=hang_guard_s())

@@ -13,10 +13,16 @@ from, so launching a stale image is visible.
 
 from __future__ import annotations
 
+import io
+import itertools
 import json
 import os
+import re
+import shlex
 import subprocess
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -24,8 +30,13 @@ import pytest
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import build_reuse
-from booley.flows.sim.build_session import simulation_build_slot
+from booley.flows.sim.build_session import (
+    SimulationBuildSlotError,
+    resolve_target_compile_surface,
+    simulation_build_slot,
+)
 from booley.flows.sim.execution.contract import SimulationOptions
+from booley.flows.sim.execution.engine import SimulationExecution
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     VERILATOR_COVERAGE_INSTRUMENTATION,
@@ -37,17 +48,20 @@ from booley.flows.sim.verilator_coverage import (
     SimulationRunRequest,
 )
 from booley.flows.sim.verilator_coverage_execution import VerilatorCoverageExecution
+from booley.flows.terminal_progress import TerminalProgress
+from booley.runtime import resource_history
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
+from tests.canned_process_support import measured_flow
 from tests.flows.sim import test_verilator_build_reuse_engine as engine
-from tests.time_budget import hang_guard_s
+from tests.time_budget import hang_guard_s, scaled
 
 pytestmark = pytest.mark.skipif(
     os.name == "nt", reason="Verilator build reuse is proven in the POSIX Sandbox"
 )
 
 _ADAPTER_MODULE = "booley.flows.sim.backends.verilator"
-_HIT = "verified Simulation build reuse (hit)"
+_HIT = "verified Simulation build reuse"
 _PLAIN = SimulationBuildVariant(trace=False, coverage=True)
 _TRACED = SimulationBuildVariant(trace=True, coverage=True)
 
@@ -63,6 +77,9 @@ class _Invoker:
         )
         self.builds = 0
         self.launches: list[str] = []
+        # Stands in for the compiler's answer to a build stage.
+        self.build_stage: Callable[[str], SubprocessResult] | None = None
+        self.after_setup: Callable[[], None] | None = None
 
     def __call__(
         self, command: list[str], *, timeout: int, cwd: Path | None = None
@@ -72,6 +89,8 @@ class _Invoker:
                 returncode=0,
                 stdout=f"Verilator {PINNED_VERILATOR.tag.removeprefix('v')} 2026-09-05\n",
             )
+        if self.build_stage is not None and "BOOLEY_BUILD_STAGE" in command[-1]:
+            return self.build_stage(command[-1])
         started = time.monotonic()
         result = subprocess.run(
             command,
@@ -85,6 +104,8 @@ class _Invoker:
         self.builds += "BOOLEY_BUILD_STAGE" in command[-1]
         if _ADAPTER_MODULE in command[-1]:
             self.launches.append(result.stdout)
+        if self.after_setup is not None and "fusesoc" in command[0]:
+            self.after_setup()
         return SubprocessResult(
             returncode=result.returncode,
             stdout=result.stdout,
@@ -118,13 +139,21 @@ def _handle(project: Path) -> TargetHandle:
     return TargetCatalog.build(project).select("sim", for_flow="sim")
 
 
-def _execution(project: Path, invoker: _Invoker) -> VerilatorCoverageExecution:
+def _execution(
+    project: Path,
+    invoker: _Invoker,
+    *,
+    pre_sim_commands: tuple[str, ...] = (),
+    build_timeout_ms: int | None = None,
+) -> VerilatorCoverageExecution:
     return VerilatorCoverageExecution(
         _handle(project),
         invoke=invoker,
-        options=SimulationOptions(timeout_ms=hang_guard_s() * 1000),
+        options=SimulationOptions(
+            timeout_ms=hang_guard_s() * 1000, build_timeout_ms=build_timeout_ms
+        ),
         provenance_path=project.parent / "BOOLEY-SOURCE.txt",
-        pre_sim_commands=(),
+        pre_sim_commands=pre_sim_commands,
     )
 
 
@@ -182,8 +211,9 @@ def test_unchanged_coverage_target_reuses_its_verified_image(coverage_env: Path)
     assert any(key.endswith("inc/defs.svh") for key in closure)
     assert any(key.endswith("dpi/helper.cpp") for key in closure)
 
-    second = _build(execution, coverage_env)
-    run = execution.run(_run_request(coverage_env))
+    with execution.retaining_build_lease():
+        second = _build(execution, coverage_env)
+        run = execution.run(_run_request(coverage_env))
 
     assert _HIT in second.output
     assert invoker.builds == 1
@@ -195,16 +225,69 @@ def test_unchanged_coverage_target_reuses_its_verified_image(coverage_env: Path)
     assert len(invoker.launches) == 1 and "IMAGE=OLD" in invoker.launches[0]
 
 
+def _build_plain(project: Path, invoker: _Invoker) -> bool:
+    """Build the Target without coverage; return whether it reused a build."""
+    execution = SimulationExecution(invoke=invoker, options=SimulationOptions())
+    with execution.ordinary_group(_handle(project), ()) as group:
+        build = group.compile()
+    assert build.passed, build.output
+    return build.reason == _HIT
+
+
+class _Stages(TerminalProgress):
+    """Terminal progress that also records every stage it is told about."""
+
+    def __init__(self, directory: Path) -> None:
+        super().__init__("sim", "sim", directory, stream=io.StringIO())
+        self.stages: list[str] = []
+
+    def stage_changed(self, stage: str, *, target: str | None = None) -> None:
+        self.stages.append(stage)
+        super().stage_changed(stage, target=target)
+
+    def of(self, action: Callable[[], object]) -> list[str]:
+        """The stages *action* announces."""
+        start = len(self.stages)
+        action()
+        return self.stages[start:]
+
+
 def test_coverage_variants_each_reuse_their_own_slot(coverage_env: Path) -> None:
     invoker = _Invoker(coverage_env)
-    execution = _execution(coverage_env, invoker)
-    sequence = (_PLAIN, _TRACED, _PLAIN, _TRACED)
-    results, roots = [], []
-    for variant in sequence:
+    execution = _execution(coverage_env, invoker, pre_sim_commands=("true",))
+    progress = _Stages(coverage_env.parent / "progress")
+    results: list[SimulationBuildResult] = []
+    roots: list[Path] = []
+    plain_hits: list[bool] = []
+
+    def cover(variant: SimulationBuildVariant) -> None:
         results.append(_build(execution, coverage_env, variant))
         roots.append(execution.authenticated_image()[0])
 
-    assert invoker.builds == 2
+    def plain() -> None:
+        plain_hits.append(_build_plain(coverage_env, invoker))
+
+    with progress.installed():
+        first = [progress.of(lambda v=variant: cover(v)) for variant in (_PLAIN, _TRACED)]
+        # A plain build of the Target shares no slot with either coverage build.
+        fresh = progress.of(plain)
+        assert first == [fresh, fresh]
+        assert not [stage for stage in progress.stages if stage.startswith("coverage: ")]
+        reused = progress.of(plain)
+        assert progress.of(lambda: cover(_PLAIN)) == reused
+        with execution.retaining_build_lease():
+            assert progress.of(lambda: cover(_TRACED)) == reused
+            run_stages = progress.of(
+                lambda: results.append(execution.run(_run_request(coverage_env)))
+            )
+
+    run = results.pop()
+    assert run.verdict == "pass", run.output
+    assert "Pre-Sim Commands: smoke" in run_stages
+    assert not [stage for stage in progress.stages if stage.startswith("coverage: ")]
+    assert plain_hits == [False, True]
+    assert invoker.builds == 3
+    assert progress.stages.count("verified build reuse") == 3
     assert [_HIT in result.output for result in results] == [False, False, True, True]
     assert roots[2] == roots[0] and roots[3] == roots[1]
     handle = _handle(coverage_env)
@@ -214,6 +297,153 @@ def test_coverage_variants_each_reuse_their_own_slot(coverage_env: Path) -> None
     assert roots[0].is_relative_to(plain_slot) and roots[1].is_relative_to(traced_slot)
     assert _current_build_root(coverage_env, _PLAIN) == roots[0]
     assert _current_build_root(coverage_env, _TRACED) == roots[1]
+
+
+def test_coverage_build_records_its_setup_as_sim_prepare(
+    coverage_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Coverage planning runs no FuseSoC setup, so the build's setup is no repeat."""
+    booley_dir = coverage_env / ".booley"
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
+    invoker = _Invoker(coverage_env)
+    flow = measured_flow(coverage_env)
+
+    def measured(command: list[str], *, timeout: int, cwd: Path | None = None):
+        if command == ["verilator", "--version"]:
+            return invoker(command, timeout=timeout)
+        return flow._execute_boundary(command, timeout=timeout, cwd=cwd or coverage_env)
+
+    _build(_execution(coverage_env, measured), coverage_env)
+
+    records = resource_history.load_records(booley_dir)
+    assert [r["key"]["phase"] for r in records] == ["sim_prepare", "sim_build"]
+
+
+@contextmanager
+def _held_lease(slot: Path) -> Iterator[None]:
+    """Hold a build slot as another Job would."""
+    slot.mkdir(parents=True, exist_ok=True)
+    with (slot / "lease.lock").open("a+", encoding="utf-8") as holder:
+        acquire_file_lock(holder)
+        yield
+
+
+def _tokenless(text: str) -> str:
+    return re.sub(r"token=[0-9a-f]+", "token=T", text)
+
+
+def _canned_build_stage(case: str, script: str) -> SubprocessResult:
+    if case == "timeout":
+        stdout = "z" * 2_000 + "\nlast line before kill\n"
+        return SubprocessResult(returncode=-9, stdout=stdout, timed_out=True)
+    token = re.search(r"token=([0-9a-f]+)", script)
+    assert token is not None
+    stdout = f"%Error: rtl/tb.sv:1:8: bad\nBOOLEY_BUILD_STAGE token={token[1]} rc=1\n"
+    return SubprocessResult(returncode=1, stdout=stdout)
+
+
+def _provoke(case: str, invoker: _Invoker, project: Path) -> None:
+    """Arrange for the next builds to fail as *case*; a busy slot is held by the test."""
+    if case in ("compile-error", "timeout"):
+        invoker.build_stage = lambda script: _canned_build_stage(case, script)
+    if case == "changed-input":
+        edits = itertools.count()
+        source = project / "rtl" / "tb.sv"
+        invoker.after_setup = lambda: source.write_text(
+            f"module tb; // edit {next(edits)}\nendmodule\n", encoding="utf-8"
+        )
+
+
+@pytest.mark.parametrize("case", ["compile-error", "timeout", "busy-slot", "changed-input"])
+def test_coverage_build_failure_matches_the_plain_run(coverage_env: Path, case: str) -> None:
+    invoker = _Invoker(coverage_env)
+    build_timeout_ms = 1000 if case == "busy-slot" else None
+    execution = _execution(coverage_env, invoker, build_timeout_ms=build_timeout_ms)
+    options = SimulationOptions(build_timeout_ms=build_timeout_ms)
+    plain = SimulationExecution(invoke=invoker, options=options)
+    handle = _handle(coverage_env)
+    plain_slot, coverage_slot = (simulation_build_slot(handle, v) for v in ("", "coverage"))
+    _provoke(case, invoker, coverage_env)
+
+    def plain_build():
+        with plain.ordinary_group(handle, ()) as group:
+            assert not group.compile().passed
+            return group.finish_build_failure()
+
+    def coverage_build() -> SimulationBuildResult:
+        return execution.build(
+            SimulationBuildRequest(
+                _target(coverage_env), _PLAIN, VERILATOR_COVERAGE_INSTRUMENTATION
+            )
+        )
+
+    if case == "busy-slot":
+        with _held_lease(plain_slot), pytest.raises(SimulationBuildSlotError) as refused:
+            plain_build()
+        with _held_lease(coverage_slot):
+            started = time.monotonic()
+            build = coverage_build()
+            # The configured 1 s wait, not a longer fixed one (#4843).
+            assert time.monotonic() - started < scaled(30)
+    elif case == "changed-input":
+        with pytest.raises(SimulationBuildSlotError) as refused:
+            plain_build()
+        build = coverage_build()
+    else:
+        outcome = plain_build()
+        build = coverage_build()
+
+    assert build.success is False
+    if case in ("busy-slot", "changed-input"):
+        # The plain run raises this text with no design verdict.
+        message = str(refused.value).replace(str(plain_slot), str(coverage_slot))
+        assert (build.output, build.infrastructure_error) == (message, True)
+        assert ("busy for 1s" if case == "busy-slot" else "changed during setup") in message
+        return
+    failure = outcome.infrastructure_failure
+    assert build.infrastructure_error is (failure is not None) is (case == "timeout")
+    if failure is None:
+        assert _tokenless(build.output) == _tokenless(outcome.tests[0].error_tail)
+        assert build.reason == ""
+    else:
+        assert (build.output, build.reason) == (failure.detail, failure.message)
+        assert build.output.splitlines()[0] == build.reason
+        assert len(build.output) < 1_000
+
+
+def test_killed_compiler_with_a_passing_record_authorizes_no_image(coverage_env: Path) -> None:
+    def killed_after_record(script: str) -> SubprocessResult:
+        token = re.search(r"token=([0-9a-f]+)", script)
+        assert token is not None
+        stdout = f"BOOLEY_BUILD_STAGE token={token[1]} rc=0\n"
+        return SubprocessResult(returncode=-9, stdout=stdout, timed_out=True)
+
+    invoker = _Invoker(coverage_env)
+    invoker.build_stage = killed_after_record
+
+    build = _execution(coverage_env, invoker).build(
+        SimulationBuildRequest(_target(coverage_env), _PLAIN, VERILATOR_COVERAGE_INSTRUMENTATION)
+    )
+
+    assert (build.success, build.infrastructure_error) == (False, True)
+    assert build.output == "successful build has no authenticated image"
+
+
+def test_pre_sim_change_to_an_operational_core_is_refused(coverage_env: Path) -> None:
+    engine._isolate_native_cores(coverage_env)
+    operational = resolve_target_compile_surface(_handle(coverage_env)).operational_paths
+    assert operational
+    invoker = _Invoker(coverage_env)
+    command = f"echo '# changed' >> {shlex.quote(str(operational[0]))}"
+    execution = _execution(coverage_env, invoker, pre_sim_commands=(command,))
+
+    with execution.retaining_build_lease():
+        _build(execution, coverage_env)
+        run = execution.run(_run_request(coverage_env))
+
+    assert (run.verdict, run.infrastructure_error) == ("inconclusive", True), run.output
+    assert "Project compile inputs changed during Pre-Sim Commands" in run.output
+    assert invoker.launches == []
 
 
 @pytest.mark.parametrize(
@@ -234,9 +464,10 @@ def test_coverage_source_edit_rebuilds_and_never_launches_old_image(
     old_root = execution.authenticated_image()[0]
     engine._edit_keeping_mtime(coverage_env / name, text)
 
-    rebuilt = _build(execution, coverage_env)
-    new_root, artifacts = execution.authenticated_image()
-    run = execution.run(_run_request(coverage_env))
+    with execution.retaining_build_lease():
+        rebuilt = _build(execution, coverage_env)
+        new_root, artifacts = execution.authenticated_image()
+        run = execution.run(_run_request(coverage_env))
 
     assert _HIT not in rebuilt.output
     assert invoker.builds == 2
@@ -281,9 +512,10 @@ def test_isolated_coverage_source_edit_rebuilds_and_never_launches_old_image(
         coverage_env / "rtl" / "tb.sv", '`include "defs.svh"\nmodule tb; // NEW\nendmodule\n'
     )
 
-    rebuilt = _build(execution, coverage_env, variant)
-    new_root, artifacts = execution.authenticated_image()
-    run = execution.run(_run_request(coverage_env))
+    with execution.retaining_build_lease():
+        rebuilt = _build(execution, coverage_env, variant)
+        new_root, artifacts = execution.authenticated_image()
+        run = execution.run(_run_request(coverage_env))
 
     assert _HIT not in rebuilt.output
     assert invoker.builds == 2

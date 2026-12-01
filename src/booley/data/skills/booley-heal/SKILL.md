@@ -68,11 +68,12 @@ Never describe one of those partial outcomes as healed.
    vice versa.
 2. Run plain `booley doctor` and retain its complete output. Doctor changes no
    Project file. Repair `guidance.links-unhealthy` with the command its `→` hint
-   names (`booley init`; as an external action when the hint says "on the
-   host"). Refresh `stealth.projections-not-current` (missing or stale root
-   copies of stealth cores) by running any Booley Flow in place, for example a
-   lint of one Target, never by handing it to the user. When that WARN names
-   copies that outlive their authored cores, delete the files its hint names
+   names (`booley init`, or `booley worktree prepare` in a linked worktree;
+   as an external action when the hint says "on the host"). Refresh
+   `stealth.projections-not-current` (missing or stale root copies of
+   stealth cores) by running any Booley Flow in place, for example a lint of
+   one Target, never by handing it to the user. When that WARN names copies
+   that outlive their authored cores, delete the files its hint names
    yourself; no Flow removes them while no Target is left. The `✗` projection
    rows need the action their hint names: ask the user before moving or
    deleting a foreign file, fix an authored core that cannot be read, and hand

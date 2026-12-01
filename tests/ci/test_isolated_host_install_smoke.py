@@ -28,16 +28,15 @@ def test_install_guide_commands_are_the_smoke_input():
         ("<!-- booley-smoke:upgrade -->", "<!-- booley-smoke:unexpected -->"),
         ("<!-- booley-smoke:install -->", ""),
         ("<!-- /booley-smoke:install -->", ""),
+        (
+            "<!-- /booley-smoke:install -->",
+            "<!-- /booley-smoke:install --><!-- booley-smoke:install -->",
+        ),
     ],
 )
 def test_command_or_block_drift_fails_explicitly(old, new):
     with pytest.raises(ValueError):
         smoke.read_commands(GUIDE.replace(old, new))
-
-
-def test_duplicate_blocks_are_refused():
-    with pytest.raises(ValueError, match="duplicate"):
-        smoke.read_commands(GUIDE + "\n<!-- booley-smoke:install -->")
 
 
 def test_installed_probe_uses_resolved_launcher_interpreter(monkeypatch):

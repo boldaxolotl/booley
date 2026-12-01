@@ -150,6 +150,7 @@ async def test_backend_swaps_keep_options_independent_and_parent_env_unchanged(
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_SYNTHETIC")
     auth_token.store_token("SYNTHETIC_OAUTH", "claude")
     monkeypatch.delenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", raising=False)
@@ -166,6 +167,9 @@ async def test_backend_swaps_keep_options_independent_and_parent_env_unchanged(
     assert getattr(api_key, "cli_path", None) is None
     assert subscription.env["ANTHROPIC_API_KEY"] == ""
     assert "ANTHROPIC_API_KEY" not in api_key.env
+    assert api_key.env["ANTHROPIC_CUSTOM_HEADERS"] == "anthropic-workspace-id: wrkspc_SYNTHETIC"
+    assert subscription.env["ANTHROPIC_WORKSPACE_ID"] == ""
+    assert "ANTHROPIC_CUSTOM_HEADERS" not in subscription.env
     assert "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK" not in os.environ
     assert "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" not in os.environ
 
@@ -426,6 +430,31 @@ async def test_claude_model_refusal_is_terminal_and_actionable(
         detail_fragment="selected model",
     )
     assert [options.model for options in attempts] == [_REFUSED_CLAUDE_MODEL]
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_claude_unscoped_api_key_names_the_workspace_variable(tmp_path, monkeypatch):
+    attempts = replay_sdk_stream(
+        monkeypatch,
+        _refusal_error(
+            'API Error: 400 {"type":"error","error":{"type":"invalid_request_error",'
+            '"message":"This API key is not scoped to a workspace, so this request '
+            'must include the anthropic-workspace-id header"}}'
+        ),
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr(anyio, "sleep", sleep)
+
+    with pytest.raises(AgentProviderError) as raised:
+        await ClaudeSDKBackend(auth_mode="visitor").call(
+            AgentCallParams(prompt="work", model=_MODEL, cwd=tmp_path)
+        )
+
+    assert raised.value.provider == "claude"
+    assert "ANTHROPIC_WORKSPACE_ID" in str(raised.value)
+    assert "booley session refresh" in str(raised.value)
+    assert len(attempts) == 1
     sleep.assert_not_awaited()
 
 

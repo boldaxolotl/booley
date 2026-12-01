@@ -394,13 +394,20 @@ def test_pre_sim_spawn_error_aborts_later_tests(tmp_path: Path) -> None:
     assert "missing-generator" in result.findings[-1].message
 
 
-def test_design_abort_retains_termination_without_reading_coverage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("database", [False, True])
+@pytest.mark.parametrize("termination", ["fatal_init", "timeout"])
+def test_design_abort_retains_termination_without_reading_coverage(
+    tmp_path: Path, database: bool, termination: str
+) -> None:
     class MissingInputExecution(_GeneratedMainExecution):
         def run(self, request) -> SimulationRunResult:
+            if database:
+                request.raw_path.parent.mkdir(parents=True, exist_ok=True)
+                request.raw_path.write_bytes((_HEADER + _LINE_POINT).encode())
             return SimulationRunResult(
                 "fail",
                 "$readmemh could not open vectors.hex",
-                termination="fatal_init",
+                termination=termination,
                 failure_kind="missing_input",
             )
 
@@ -411,8 +418,9 @@ def test_design_abort_retains_termination_without_reading_coverage(tmp_path: Pat
 
     assert result.infrastructure_error is False
     assert result.status == "collector_error"
-    assert result.runs[0].attributes["termination"] == "fatal_init"
+    assert result.runs[0].attributes["termination"] == termination
     assert result.runs[0].attributes["failure_kind"] == "missing_input"
+    assert result.merge.status == "not_run" and not result.artifacts
     assert result.findings[0].code == "COV_SIMULATION_ABORTED"
 
 

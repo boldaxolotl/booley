@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.flows.sim.backends.shared import RunTermination
+from booley.runtime.process_group import owned_tree_running
 
 logger = logging.getLogger(__name__)
 
@@ -524,11 +525,11 @@ class DiskBudgetGuard:
         # the moment stop() is called, so a finished run tears the thread down
         # promptly instead of sleeping out the last interval.
         while not self._stop.wait(self.interval):
-            if self.proc.poll() is not None:
-                return  # run already exited — nothing to guard
+            if not owned_tree_running(self.proc):
+                return  # the whole tree exited — nothing to guard
             used = dir_size_bytes(self.rundir)
             with self._state_lock:
-                if self._stop.is_set() or self._finalized or self.proc.poll() is not None:
+                if self._stop.is_set() or self._finalized or not owned_tree_running(self.proc):
                     return
                 self._measure(used)
                 if not self.tripped:
@@ -706,10 +707,10 @@ class SimTimeStallGuard:
         from booley.runtime.platform_paths import kill_process_tree
 
         while not self._stop.wait(self.interval):
-            if self.proc.poll() is not None:
-                return  # run already exited — nothing to guard
+            if not owned_tree_running(self.proc):
+                return  # the whole tree exited — nothing to guard
             if self.stalled():
-                if self.proc.poll() is not None:
+                if not owned_tree_running(self.proc):
                     return
                 self.tripped = True
                 kill_process_tree(self.proc)

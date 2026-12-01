@@ -18,6 +18,16 @@ def test_the_policy_reports_nothing_missing_from_itself() -> None:
     assert missing_gitignore_patterns(PROJECT_GITIGNORE) == []
 
 
+def test_managed_patterns_classify_through_the_booley_directory_table() -> None:
+    from booley.runtime.project_gitignore import is_common_state_pattern
+
+    # Raises, so fails, for an anchored managed pattern the table does not classify.
+    common = {p for p in PROJECT_GITIGNORE_PATTERNS if is_common_state_pattern(p)}
+
+    assert {"/t3-worktrees/", "/measurements/", "tickets/board/"} <= common
+    assert common.isdisjoint({"flow-reports/", "job_logs/", "__pycache__/"})
+
+
 @pytest.fixture
 def verbose_ignore(tmp_path, isolated_git_attributes):
     import shutil
