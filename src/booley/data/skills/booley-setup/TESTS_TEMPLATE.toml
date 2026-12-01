@@ -47,6 +47,17 @@ select = "+test_id={index}"  # exactly one plusarg; {index} (0-based) or {name}
 # short = ["+iters=1000"]
 # soak  = ["+iters=100000"]
 # fault = { args = ["+err_rate=5"], env = { FAULT_MODE = "1" } }
+# xinit = ["+verilator+rand+reset+2"]
+#
+# `xinit` starts unreset state at random values (reset and X checking). Add it
+# only on a Verilator Target with an HDL testbench (not Cocotb or Icarus). A
+# Test that has Variants keeps its default and gains `xinit`, as above; a Test
+# without Variants gets this table:
+#
+#   [sim_dut.variants.reset]
+#   default = "plain"
+#   plain = []
+#   xinit = ["+verilator+rand+reset+2"]
 
 [sim_fast]
 test_list = "smoke"          # reference a shared list instead of inlining
