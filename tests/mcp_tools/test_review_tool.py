@@ -28,6 +28,7 @@ from booley.runtime.paths import skills_dir
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
 from tests.conftest import FeatureFlagHelper
+from tests.harness.test_measure_cli import dashboard_results, dashboard_session
 from tests.mcp_tools.reviewer_support import ScriptedAgent
 from tests.mcp_tools.test_mcp_dispatch import _FakeLifetime, _run_id_from
 from tests.mcp_tools.test_measure_tool import mcp_job_environment
@@ -195,6 +196,15 @@ def run_as_job(
     return review(monkeypatch, root, *argv_of(arguments)), seen
 
 
+def finalize(run_id: str, exit_code: int, second: int) -> None:
+    """End the Job's record as the server does, *second* seconds into the fixed day."""
+    record = jobrec.read_record(run_id, session_jobs_dir())
+    assert record is not None
+    record.status = jobrec.terminal_status(exit_code, False)
+    record.exit_code, record.ended_at = exit_code, f"2026-01-01T00:00:0{second}Z"
+    jobrec.write_record(record, session_jobs_dir())
+
+
 def test_a_review_job_polls_progress_then_the_cli_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -206,6 +216,7 @@ def test_a_review_job_polls_progress_then_the_cli_result(
     write(root / "rtl" / "a.sv", A_V2)
     commit = commit_all(root, "Edit a")
     agent.answer({"bugs-hunt": {"issues": [finding()]}, "*": {"issues": []}})
+    dashboard_session(monkeypatch, root)
 
     code, seen = run_as_job(monkeypatch, agent, root, "review-1", {})
 
@@ -217,11 +228,7 @@ def test_a_review_job_polls_progress_then_the_cli_result(
         assert all("0 of 2 reviews finished; running: rtl bugs" in text for text in polls)
     assert all("1 of 2 reviews finished; running: rtl code_style" in text for text in code_style)
     assert "Still running" in bugs[0][1]  # the argument-free poll
-    record = jobrec.read_record("review-1", session_jobs_dir())
-    assert record is not None
-    record.status, record.exit_code = jobrec.STATUS_FAILED, code
-    record.ended_at = "2026-01-01T00:00:00Z"
-    jobrec.write_record(record, session_jobs_dir())
+    finalize("review-1", code, 1)
     jobs = _JobManager(_FakeLifetime())
     jobs._results["review-1"] = (code, captured.out, captured.err, False)  # as the server holds it
 
@@ -241,11 +248,17 @@ def test_a_review_job_polls_progress_then_the_cli_result(
     )
     assert code == 0
     assert all("0 of 1 reviews finished; running: rtl bugs" in text for text in seen[0])
+    finalize("review-2", code, 2)
 
     capsys.readouterr()
     code, seen = run_as_job(monkeypatch, agent, root, "review-3", {"status": True})
     assert (code, seen) == (0, [])
     assert "Reviewed" in capsys.readouterr().out
+    finalize("review-3", code, 3)
+
+    (verify,) = [run for run in stored_runs(root, commit) if run != discovery]
+    served = [report for _result, report in dashboard_results(root, "review")]
+    assert served == [None, verify, discovery]  # newest first; --status stores nothing
 
 
 @pytest.mark.parametrize(
