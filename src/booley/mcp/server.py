@@ -55,9 +55,6 @@ from mcp.types import (
 )
 from mcp.types import Tool as McpSdkTool
 
-if TYPE_CHECKING:
-    from booley.flows.invocation import BudgetPlan
-
 from booley import __version__
 from booley.config.feature_flags import FeatureConfigError, enabled_features, readable_features
 from booley.config.retired import RetiredConfigError, refuse_retired_config
@@ -500,27 +497,6 @@ def _params_to_argv(
         emit(flag, str(value))
 
     return argv
-
-
-# Watchdog sampling interval while a child may be queued for memory admission.
-# Queue-state reads are a handful of small file stats/reads per tick; 5s keeps
-# the budget accounting within one tick of the truth without measurable IO.
-
-
-async def _wait_with_queue_credit(
-    proc: asyncio.subprocess.Process,
-    timeout: float,
-    is_queued: Callable[[], bool],
-    on_first_active: Callable[[], None] | None,
-) -> bool:
-    """Compatibility delegate to the queue-aware supervisor."""
-    return await endpoint_process._wait_with_queue_credit(
-        proc,
-        timeout,
-        is_queued,
-        on_first_active,
-        tick_seconds=endpoint_process._WATCHDOG_TICK_SECONDS,
-    )
 
 
 async def _run_subprocess(
@@ -1054,20 +1030,6 @@ class _JobManager(JobLifecycle):
         return _dispatch_result(rendered, is_error=exit_code != 0)
 
 
-# Re-check cadence while long-polling a disk-only (adopted) job. Each check
-# is a couple of small file reads; 5s keeps the answer prompt without churn.
-
-
-async def _poll_from_disk(
-    run_id: str, jobs: _JobManager, wait_seconds: float = 0.0
-) -> McpToolContent:
-    """Compose an adopted Job's SDK-independent poll outcome."""
-    state = await jobs.poll_from_disk(
-        run_id, wait_seconds, disk_tick=job_lifecycle._DISK_POLL_TICK_SECONDS
-    )
-    return _render_job_poll(state, jobs)
-
-
 def _render_job_poll(
     state: JobPoll, jobs: _JobManager, caller: Caller | None = None
 ) -> McpToolContent:
@@ -1293,10 +1255,6 @@ async def _dispatch_async_job(
     return _running_handoff_content(text, state.run_id)
 
 
-def _find_attachable_job(name: str, cmd: list[str]) -> str | None:
-    return job_results._find_attachable_job(name, cmd, roots=job_roots())
-
-
 async def _attach_to_job(name: str, run_id: str, jobs: _JobManager) -> McpToolContent:
     """Compose an attached live Job after the lifecycle's inline wait."""
     state = await jobs.poll(
@@ -1426,9 +1384,7 @@ async def _dispatch_booley_mcp_tool(
     cmd = _endpoint_command(name, arguments, mcp_tool_def, mcp_tool_call_counts)
 
     try:
-        mcp_tool_timeout = _mcp_tool_timeout_seconds(
-            name, arguments, mcp_tool_def, context=context
-        )
+        mcp_tool_timeout = _mcp_tool_timeout_seconds(arguments, mcp_tool_def, context=context)
     except ValueError as exc:
         return _error_result(f"ERROR: invalid Flow timeout: {exc}")
     logger.info("Dispatching %s (timeout=%ds): %s", name, mcp_tool_timeout, " ".join(cmd))
@@ -1466,175 +1422,19 @@ async def _dispatch_booley_mcp_tool(
     return _dispatch_result(rendered, is_error=exit_code != 0)
 
 
-def _sim_mcp_tool_timeout_seconds(
-    arguments: dict[str, Any], default: int, context: CallContext
-) -> int:
-    """Whole-invocation Simulation watchdog with mode-aware stage budgets."""
-    from booley.flows.invocation import requested_timeout_ms, resolve_timeout_ms
-    from booley.flows.sim.config import (
-        resolve_sim_build_timeout_ms,
-        resolve_sim_timeout_ms,
-        resolve_sim_trace_convert_timeout_ms,
-    )
-    from booley.flows.sim.mode import SimulationMode, normalize_simulation_mode
-    from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
-
-    work_dir = context.work_dir
-    requested = requested_timeout_ms(arguments)
-    if requested is None:
-        timeout_ms = resolve_sim_timeout_ms(work_dir)
-    else:
-        timeout_ms = resolve_timeout_ms("sim", None, requested)
-    build_timeout_ms = resolve_sim_build_timeout_ms(work_dir)
-    run_s = max(1, timeout_ms // 1000)
-    build_s = max(1, build_timeout_ms // 1000)
-    convert_s = max(1, resolve_sim_trace_convert_timeout_ms(work_dir) // 1000)
-    raw_target = str(arguments.get("target") or "").strip()
-    target_count = _target_count(arguments)
-    mode = normalize_simulation_mode(str(arguments.get("mode") or SimulationMode.SIMULATE.value))
-    try:
-        work_units = (
-            1
-            if arguments.get("resume_from") is not None
-            else resolve_simulation_record_work_units(
-                work_dir, raw_target, arguments.get("test"), None, mode, seed=arguments.get("seed")
-            )
-        )
-    except Exception:  # noqa: BLE001 — malformed project input is graded by the child
-        work_units = target_count
-    planned_s = _sim_planned_timeout_seconds(
-        arguments,
-        mode=mode,
-        target_count=target_count,
-        work_units=work_units,
-        run_s=run_s,
-        build_s=build_s,
-        convert_s=convert_s,
-    )
-    return max(default, planned_s)
-
-
-def _sim_planned_timeout_seconds(
-    arguments: dict[str, Any],
-    *,
-    mode: Any,
-    target_count: int,
-    work_units: int,
-    run_s: int,
-    build_s: int,
-    convert_s: int,
-) -> int:
-    """Sum child stage limits plus finalization slack for one Simulation call."""
-    from booley.flows.base import DEFAULT_TIMEOUT_S
-    from booley.flows.sim.execution.engine import TRACE_CLEANUP_MARGIN_S
-    from booley.flows.sim.mode import SimulationMode
-
-    if mode.elaborates_only:
-        sweep_s = run_s if mode is SimulationMode.ELAB_ONLY_STANDALONE else 0
-        return target_count * build_s + sweep_s + 30
-    if arguments.get("coverage"):
-        trace_s = convert_s if arguments.get("trace") else 0
-        runs_s = work_units * (run_s + DEFAULT_TIMEOUT_S + TRACE_CLEANUP_MARGIN_S + trace_s)
-        targets_s = target_count * (build_s + 30 + DEFAULT_TIMEOUT_S)
-        return runs_s + targets_s + 30
-    planned_s = target_count * build_s + work_units * (DEFAULT_TIMEOUT_S + run_s)
-    if arguments.get("trace"):
-        planned_s += (convert_s + TRACE_CLEANUP_MARGIN_S) * work_units
-    return planned_s + 30
-
-
-def _target_count(arguments: dict[str, Any]) -> int:
-    """Count comma-separated selectors without resolving project state."""
-    raw_target = str(arguments.get("target") or "").strip()
-    return max(1, len([token for token in raw_target.split(",") if token.strip()]))
-
-
-def _implementation_budget_plan(
-    name: str, arguments: dict[str, Any], default: int, context: CallContext
-) -> BudgetPlan:
-    """Plan the pre-spawn watchdog for synthesis or FPGA implementation."""
-    from booley.flows.invocation import BudgetPlan, requested_timeout_ms, resolve_timeout_ms
-
-    timeout_ms = resolve_timeout_ms(
-        name, context.explicit_work_dir, requested_timeout_ms(arguments)
-    )
-    has_baseline = bool(arguments.get("baseline"))
-    work_units = _target_count(arguments) * (2 if has_baseline else 1)
-    return BudgetPlan(
-        timeout_ms=timeout_ms,
-        work_units=work_units,
-        setup_grace_per_unit_s=60,
-        finalize_grace_s=120,
-        outer_floor_s=default,
-    )
-
-
-def _lint_budget_plan(arguments: dict[str, Any], default: int, context: CallContext) -> BudgetPlan:
-    """Plan one active timeout budget for every selected lint Target."""
-    from booley.flows.invocation import BudgetPlan, requested_timeout_ms, resolve_timeout_ms
-
-    timeout_ms = resolve_timeout_ms(
-        "lint", context.explicit_work_dir, requested_timeout_ms(arguments)
-    )
-    work_units = _target_count(arguments)
-    return BudgetPlan(
-        timeout_ms=timeout_ms,
-        work_units=work_units,
-        setup_grace_per_unit_s=0,
-        finalize_grace_s=30,
-        outer_floor_s=default,
-    )
-
-
-def _mutation_mcp_tool_timeout_seconds(
-    arguments: dict[str, Any], default: int, context: CallContext
-) -> int:
-    """Outer MCP wait for a mutation run: its time budget, never less than *default*.
-
-    The budget also sizes ``--count auto``, so a caller who raises ``timeout_ms``
-    must not be cut off at the default wait.
-    """
-    from booley.flows.invocation import requested_timeout_ms, resolve_timeout_ms
-
-    timeout_ms = resolve_timeout_ms(
-        "mutation", context.explicit_work_dir, requested_timeout_ms(arguments)
-    )
-    return max(default, -(-timeout_ms // 1000))
-
-
 def _mcp_tool_timeout_seconds(
-    name: str,
-    arguments: dict[str, Any],
-    mcp_tool_def: dict[str, Any],
-    *,
-    context: CallContext | None = None,
+    arguments: dict[str, Any], mcp_tool_def: dict[str, Any], *, context: CallContext
 ) -> int:
-    """Outer MCP kill budget for a endpoint subprocess.
+    """Outer kill budget for an endpoint subprocess.
 
-    For simulate, the user-facing ``timeout`` argument is the simulator
-    budget in milliseconds. The Flow still needs time after that to
-    close FIFO trace writers, reap bwave, and write reports, so the MCP
-    watchdog must be larger than the sim budget. Dispatch passes the call's
-    resolved *context*; without one it is resolved from *arguments*.
+    The Flow's Job time budget for this call, never less than the definition's
+    default timeout; an endpoint that declares no budget gets that default.
     """
-    from booley.targets.flow_names import canonical
-
-    if context is None:
-        context = resolve_call_context(arguments)
-    name = canonical(name)
     default = int(mcp_tool_def.get("default_timeout") or 600)
-    if name in {"synth", "fpga"}:
-        return _implementation_budget_plan(name, arguments, default, context).outer_timeout_s
-
-    if name == "lint":
-        return _lint_budget_plan(arguments, default, context).outer_timeout_s
-
-    if name == "mutation":
-        return _mutation_mcp_tool_timeout_seconds(arguments, default, context)
-
-    if name != "sim":
+    budget = mcp_tool_def.get("job_time_budget")
+    if budget is None:
         return default
-    return _sim_mcp_tool_timeout_seconds(arguments, default, context)
+    return max(default, budget(arguments, context.explicit_work_dir))
 
 
 def _dispatch_coverage_evidence(arguments: dict[str, Any]) -> McpToolContent:

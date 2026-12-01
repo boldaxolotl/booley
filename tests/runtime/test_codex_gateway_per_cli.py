@@ -1,6 +1,6 @@
 """A Booley-issued Sandbox can put Codex alone on the gateway (#2897).
 
-Specs are built through the real init path (``_sandbox_spec_sources``) against a
+Specs are built through the real sources (``current_sandbox_spec_sources``) against a
 disposable host home holding a login for both Agent CLIs, as in ``test_multi_cli_sandbox``.
 """
 
@@ -17,8 +17,7 @@ from tests.sandbox_venue_fake import place
 
 from booley.config import agent as agent_config
 from booley.core.models import AgentCallParams
-from booley.harness import init_cmd
-from booley.harness.setup.common import InitContext
+from booley.harness import sandbox_spec_sources
 from booley.runtime import auth_token, session_issuance
 from booley.runtime import devcontainer as dc
 from booley.runtime._claude_backend import ClaudeSDKBackend
@@ -73,12 +72,14 @@ def _host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex: str = "gateway
 def _issue(project: Path) -> dict:
     """The spec ``booley init`` would write for Claude (built, not sealed).
 
-    ``init_cmd._sandbox_spec_sources`` and ``_NANGATE_PDK_NOT_REQUESTED`` stay: the public
-    ``current_interactive_spec`` seals the spec and probes the image through Docker, while
-    these tests read the unsealed build.
+    Not ``current_interactive_spec``: it seals the spec and probes the image through
+    Docker, while these tests read the unsealed build.
     """
-    sources = init_cmd._sandbox_spec_sources(
-        InitContext(project_root=project), init_cmd._NANGATE_PDK_NOT_REQUESTED, "claude", None
+    sources = sandbox_spec_sources.current_sandbox_spec_sources(
+        project,
+        None,
+        agent_app="claude",
+        nangate_pdk_root=sandbox_spec_sources.NANGATE_PDK_NOT_REQUESTED,
     )
     inputs = session_issuance.SessionSpecInputs(sources.project_data_source, (), (), None, None)
     return sources.build(inputs)

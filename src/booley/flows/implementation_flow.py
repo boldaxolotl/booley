@@ -13,7 +13,7 @@ import contextlib
 import copy
 import os
 import tempfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar, cast
 
@@ -52,6 +52,7 @@ from .implementation_report import (
     build_implementation_aggregate,
     implementation_context,
 )
+from .invocation import BudgetPlan
 from .plan import FlowPlan
 from .progress_lifecycle import ProgressPublicationError
 from .result_table import compose_result, note_line, tty_text
@@ -85,6 +86,17 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     # The initially selected checkout: it tells primary-run artifacts from the
     # temporary baseline ones while ``args.work_dir`` points at a baseline worktree.
     _project_root: Path
+
+    @classmethod
+    def job_time_budget_s(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:
+        """Every Target run, doubled by ``--baseline``, plus setup and finalize grace."""
+        revisions = 2 if arguments.get("baseline") else 1
+        return BudgetPlan(
+            timeout_ms=cls._call_timeout_ms(arguments, work_dir),
+            work_units=cls._requested_target_count(arguments) * revisions,
+            setup_grace_per_unit_s=60,
+            finalize_grace_s=120,
+        ).outer_timeout_s
 
     def _resolve_job_class(self) -> str:
         """Implementation runs are memory-admitted Sandbox workloads."""

@@ -108,7 +108,6 @@ _BASELINE: tuple[str, ...] = (
     "fail - harness/doctor.py::_run_flow_check_subprocess \"f'{label} timed out after {timeout_s}s'\"",
     'fail - harness/host_diagnostics.py::_inspect_host_installation "current Booley process does not match th"',
     'fail - harness/host_diagnostics.py::_inspect_package "booley package not importable"',
-    "fail - harness/setup/readiness.py::_load_toml \"f'{path.name} missing'\"",
     "fail - harness/setup/readiness.py::_load_toml \"f'{path.name} unreadable: {exc}'\"",
     'fail - harness/setup/readiness.py::_report_repository_format "f\'{repository}: extensions.relativeWorkt"',
     'fail - harness/setup/readiness.py::_report_repository_line_endings "Project Root ("',
@@ -155,8 +154,6 @@ _BASELINE: tuple[str, ...] = (
     'warn interactive.mcp-tool-advisory-missing mcp/server_inspection.py::_grade_payload "MCP missing documented interactive endpo"',
     'warn project-data.destination-branch-unreadable harness/doctor.py::_warn_project_data_branch_unreadable "could not inspect"',
     'warn project.git-excludes-missing runtime/inspection.py::_check_devcontainer_excludes "git info/exclude missing Booley entry:"',
-    'warn project.gitignore harness/doctor.py::_check_project_gitignore ".booley/.gitignore is missing"',
-    'warn project.gitignore harness/doctor.py::_check_project_gitignore ".booley/.gitignore missing; transient Bo"',
     'warn project.gitignore harness/doctor.py::_check_project_gitignore "could not read"',
     'warn sandbox.image-stale harness/doctor.py::_check_custom_image_freshness "custom sandbox image \'"',
     'warn sandbox.uid-probe harness/doctor.py::_check_container_uid "could not probe container uid"',
@@ -184,7 +181,15 @@ _UPGRADE_PRESENTATION = (
 )
 _SKIPPED_ENDPOINT = "fix is SkippedEndpoint.fix, built at runtime by endpoint validation"
 
+_INIT_COMMAND = (
+    "init command built by runtime_context.booley_init_command; on the host outside a linked "
+    "worktree the text is still the unquoted `booley init` the baseline listed"
+)
+
 _UNRESOLVED: dict[str, str] = {
+    "fail - harness/setup/readiness.py::_load_toml \"f'{path.name} missing'\"": _INIT_COMMAND,
+    'warn project.gitignore harness/doctor.py::_check_project_gitignore ".booley/.gitignore is missing"': _INIT_COMMAND,
+    'warn project.gitignore harness/doctor.py::_check_project_gitignore ".booley/.gitignore missing; transient Bo"': _INIT_COMMAND,
     'fail - audit/core_tree_inspection.py::inspect_core_security ".core security ["': "fix is CoreViolation.fix, built per violation by core_security",
     'warn core.security-scope-advisory audit/core_tree_inspection.py::inspect_core_security ".core security ["': "fix is CoreViolation.fix, built per violation by core_security",
     'fail - runtime/bundled_extensions.py::_report_per_root "message"': "message joins the per-root findings built at runtime",

@@ -24,8 +24,11 @@ from booley.config.gateway import GatewayConfigError
 from booley.core.boundary import as_dict
 
 
-def audit_agent_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Audit the Agent CLI set, default, and authentication selection."""
+def audit_agent_table(data: Mapping[str, Any], *, init: str = "booley init") -> ConfigTableAudit:
+    """Audit the Agent CLI set, default, and authentication selection.
+
+    *init* is the init command the caller's checkout needs.
+    """
     raw_agent = data.get("agent")
     if raw_agent is None:
         return ConfigTableAudit()
@@ -50,7 +53,7 @@ def audit_agent_table(data: Mapping[str, Any]) -> ConfigTableAudit:
             str(exc),
             'set [agent] clis/default to "claude" or "codex"; auth to "subscription", '
             '"api_key", alone or per CLI in [agent.auth], '
-            "or re-run booley init",
+            f"or re-run {init}",
         )
     if declared.default is None and declared.auth is None:
         return ConfigTableAudit()

@@ -129,3 +129,21 @@ def enter_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     monkeypatch.chdir(worktree)
     reset_cache()
     return main / ".booley", worktree
+
+
+def committed_linked_worktree(
+    root: Path, location: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> Path:
+    """Commit *root* as a Git checkout and add a detached linked worktree at *location*.
+
+    *path* is the search path with Git, for tests whose Docker fake replaced it.
+    """
+    from tests.project_runtime_git_support import git
+
+    with monkeypatch.context() as patch:
+        patch.setenv("PATH", path)
+        init_repo(root)
+        (root / "README.md").write_bytes(b"fixture\n")
+        commit_all(root)
+        git(root, "worktree", "add", "-q", "--detach", str(location))
+    return location

@@ -1326,8 +1326,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     _baseline_selfcompare_msg: str | None = None
     # Candidate selector -> published baseline timing dir (None: publishing failed).
     _baseline_timing: dict[str, str | None]
-    # Minimum outer MCP kill budget (seconds). mcp_server scales this floor by
-    # per-target timeout, matrix width, and baseline/current pass count.
+    # Minimum outer MCP kill budget (seconds).
     default_timeout: ClassVar[int] = 7200
 
     # The built-in flow is make-driven: run_yosys_syn renders the build tree,

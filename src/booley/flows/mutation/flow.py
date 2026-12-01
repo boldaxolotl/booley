@@ -926,6 +926,15 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     default_timeout: ClassVar[int] = 1800
     timeout_covers_whole_run: ClassVar[bool] = True
 
+    @classmethod
+    def job_time_budget_s(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:
+        """The run's time budget in whole seconds.
+
+        The budget also sizes ``--count auto``, so a caller who raises ``timeout_ms``
+        must not be cut off at the default wait.
+        """
+        return -(-cls._call_timeout_ms(arguments, work_dir) // 1000)
+
     def _memory_admission_plan(
         self,
         project: Path | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
