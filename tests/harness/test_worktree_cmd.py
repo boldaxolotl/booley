@@ -439,6 +439,8 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
 
 @pytest.mark.parametrize("layout", ["snapshot", "versioned", "ignore-native", "stealth-off"])
 def test_prepare_leaves_the_worktrees_core_projections_current(layout: str, request) -> None:
+    from tests.git_support import git
+
     versioned = layout in ("versioned", "ignore-native")
     root = request.getfixturevalue("versioned_project" if versioned else "project")
     config = root / ".booley/booley.toml"
@@ -447,7 +449,7 @@ def test_prepare_leaves_the_worktrees_core_projections_current(layout: str, requ
     if layout == "ignore-native":
         text = config.read_text(encoding="utf-8")
         _write(config, text.replace("enabled=true", "enabled=true\nignore_native_cores=true"))
-        assert _git(root / ".booley", "commit", "-am", "ignore native").returncode == 0
+        git(root / ".booley", "commit", "-qam", "ignore native")
     worktree = _git_worktree(root, "t3-cores")
 
     def assert_current() -> None:
