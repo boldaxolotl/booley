@@ -545,10 +545,10 @@ def _fail_planning(monkeypatch):
         mode = "elab-only" if self.name == "sim" else "implementation"
         return FlowPlan(self.name, mode, (), aggregate_errors=errors)
 
-    monkeypatch.setattr(SimulateFlow, "_plan_elaboration", plan)
-    monkeypatch.setattr(LintFlow, "_plan_lint", plan)
+    monkeypatch.setattr(SimulateFlow, "_plan_elaboration", plan)  # boundary: planner failure seam
+    monkeypatch.setattr(LintFlow, "_plan_lint", plan)  # boundary: planner failure seam
     for cls in (AsicSynthesizeFlow, FpgaImplFlow):
-        monkeypatch.setattr(cls, "_plan_implementation", plan)
+        monkeypatch.setattr(cls, "_plan_implementation", plan)  # boundary: planner failure seam
     # A simulate run plans by previewing; fail one Target so the other still shows.
     preview = SimulationExecution.preview
 
@@ -557,7 +557,9 @@ def _fail_planning(monkeypatch):
             raise FuseSocError("broken")
         return preview(self, handle, *args)
 
-    monkeypatch.setattr(SimulationExecution, "preview", fail_chosen1)
+    monkeypatch.setattr(
+        SimulationExecution, "preview", fail_chosen1
+    )  # boundary: planner failure seam
 
 
 @pytest.mark.parametrize(

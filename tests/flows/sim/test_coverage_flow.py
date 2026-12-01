@@ -2029,7 +2029,9 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
             raise fusesoc_registry.FuseSocError("broken")
         return preview(self, handle, *args)
 
-    monkeypatch.setattr(SimulationExecution, "preview", preview_or_fail)
+    monkeypatch.setattr(  # boundary: the test Project's Targets always plan, so planning cannot fail otherwise
+        SimulationExecution, "preview", preview_or_fail
+    )
     before = _tree_snapshot(tmp_path)
 
     result = SimulateFlow(coverage_execution=execution_factory).execute_cli(

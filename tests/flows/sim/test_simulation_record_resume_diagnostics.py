@@ -293,7 +293,9 @@ def test_resume_refuses_a_planning_failure_before_its_dry_run(tmp_path, monkeypa
         raise fusesoc_registry.FuseSocError("broken")
 
     # Private seam: manifest validation refuses a changed Project before planning can fail.
-    monkeypatch.setattr(SimulationExecution, "preview", fail_preview)
+    monkeypatch.setattr(  # boundary: the planner is the failure under test; a real Project always plans
+        SimulationExecution, "preview", fail_preview
+    )
     result = SimulateFlow().execute(
         SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports, dry_run=True)
     )
