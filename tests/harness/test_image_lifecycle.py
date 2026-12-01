@@ -698,8 +698,9 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
         return env.results.get(lifecycle.ImageRole(labels[lifecycle.LABEL_ARTIFACT_ROLE]), 0)
 
     def refresh_plan(root: Path) -> lifecycle.LifecyclePlan:
-        """Plan a REFRESH of *root* with only the runtime base installed; planning installs the
-        Docker build stand-ins, so a test that builds plans first."""
+        """Plan a REFRESH of *root* with only the runtime base installed.
+
+        Installs the Docker build stand-ins first, because the planned graph is built from them."""
         # Private seam for planning above the build: ``FakeDocker`` has no build port, and
         # the Docker commands themselves are tested on the shared fake.
         monkeypatch.setattr(harness_lifecycle, "_docker_build_wheel", build_wheel)
@@ -3132,7 +3133,9 @@ def _layout_build_probe(probe: SimpleNamespace, spec) -> int:
 
         probe.monkeypatch.setattr(probe.docker, "remove_tag", refuse_cleanup)
     probe.docker.images[spec.image] = ("candidate-id", dict(spec.labels))
-    return 1 if probe.failure == "build" else 0
+    if probe.failure == "build":
+        raise lifecycle.ImageLifecycleError("build timed out")
+    return 0
 
 
 def _layout_builder_probe(
@@ -3191,7 +3194,8 @@ def test_layout_builder_pins_parent_and_cleans_temporary_reference(
     probe = _layout_builder_probe(tmp_path, monkeypatch, failure)
     adapter = probe.adapter
     if failure in {"build", "parent", "verify"}:
-        with pytest.raises(lifecycle.ImageLifecycleError):
+        expected = "changed runtime" if failure == "verify" else "layout build failed or parent"
+        with pytest.raises(lifecycle.ImageLifecycleError, match=expected):
             adapter.prepare(probe.node, candidate_reference="candidate", parent_reference="parent")
         assert adapter._next_request_index == 0
     else:

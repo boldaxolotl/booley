@@ -859,7 +859,10 @@ class _IncrementalBuildAdapter:
                 spec, matching = self._layout_build_spec(
                     node, candidate, parent_id, user, tag, directory
                 )
-                result = _docker_build_image(spec, verbose=self.verbose)
+                try:
+                    result = _docker_build_image(spec, verbose=self.verbose)
+                except ImageLifecycleError:
+                    result = None  # the build step already printed why
                 if result != 0 or self.docker.image_id(tag) != parent_id:
                     raise ImageLifecycleError(
                         "local-only Booley Directory layout build failed or parent was substituted"
