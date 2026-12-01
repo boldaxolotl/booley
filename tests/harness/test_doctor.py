@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import asyncio
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -19,14 +21,25 @@ import pytest
 
 from booley.audit import design_size, eda_environment, host_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
+from booley.config.agent import AgentSettings
 from booley.core.host_shell import quote_arg
+from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import core_projection, selftest_overlay, target_inspection
-from booley.harness import developer_probe, doctor, doctor_deep, host_diagnostics, web_isolation
+from booley.harness import (
+    developer_probe,
+    doctor,
+    doctor_deep,
+    host_diagnostics,
+    web_isolation,
+    worktree_cmd,
+)
 from booley.harness.setup import readiness
+from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.presentation import colors
 from booley.runtime import (
+    agent_config,
     auth_token,
     doctor_stamp,
     incontainer_setup,
@@ -42,12 +55,19 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
 from booley.targets.catalog import TargetCatalog
 from tests.agent_call_fake import install_agent
-from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
+from tests.booley_checkouts_support import (
+    LAYOUTS,
+    RUNTIMES,
+    commit_all,
+    init_repo,
+    isolate_git,
+    linked_worktree,
+)
 from tests.conftest import add_git_command_config
 from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
-from tests.docker_host_support import fake_docker_host
+from tests.docker_host_support import fake_docker_host, fake_sandbox_meminfo
 from tests.git_command_fake import REAL_RUN
 from tests.harness import test_session_runtime as resolution_fixtures
 from tests.harness.doctor_environment_support import (
@@ -57,7 +77,9 @@ from tests.harness.doctor_environment_support import (
     t3_pin,
 )
 from tests.harness.doctor_run_support import (
+    enter_sandbox,
     finding_messages,
+    findings,
     git_init,
     run_doctor,
     runtime_setup,
@@ -473,6 +495,107 @@ def test_doctor_warns_when_devcontainer_missing(tmp_path, monkeypatch, capsys):
     assert rc == 1
     assert "Sandbox host issuance is invalid" in output
     assert "no .devcontainer/devcontainer.json" in output
+
+
+def _doctor_project(root: Path) -> Path:
+    """Commit a Project with a drifted Sandbox spec and guidance; return its booley.toml."""
+    init_repo(root)
+    booley_dir = write_project(root)
+    toml = booley_dir / "booley.toml"
+    toml.write_text(toml.read_text(encoding="utf-8") + 'default = "claude"\n', encoding="utf-8")
+    spec_path = dc.devcontainer_path(root)
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    spec.setdefault("remoteEnv", {})["BOOLEY_AGENT_APP"] = "auto"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
+    ensure_guidance_links(root, booley_dir)
+    commit_all(root)
+    return toml
+
+
+def _prepared_worktree(main: Path, root: Path) -> Path:
+    add = ["git", "worktree", "add", "-q", "-b", "t3", str(root)]
+    run_bounded_child(add, cwd=main, check=True)
+    prepare = argparse.Namespace(worktree_command="prepare", path=root)
+    assert worktree_cmd.run(prepare, root) == 0
+    return root
+
+
+@pytest.mark.parametrize("checkout", ["main", "worktree", "invalid-main"])
+def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
+    tmp_path, monkeypatch, checkout
+):
+    isolate_git(tmp_path, monkeypatch)  # also unsets BOOLEY_DIR, which prepare refuses
+    main = tmp_path / "main"
+    toml = _doctor_project(main)
+    root = main if checkout == "main" else _prepared_worktree(main, tmp_path / "thread")
+    if checkout == "invalid-main":
+        toml.write_text("sandbox = 1\n", encoding="utf-8")
+    patch_doctor_environment(monkeypatch, root, root / ".booley")
+    git = subprocess.run.__self__  # the Git fake that environment installed
+
+    result = run_doctor(root)
+
+    if checkout == "invalid-main":
+        [skipped] = [
+            f for f in result.findings if "Sandbox checks skipped - the main" in f.message
+        ]
+        assert skipped.severity is Severity.FAIL
+        assert "run `booley doctor` in" in skipped.fix
+        # No Sandbox check falls back to the worktree's own configuration.
+        messages = finding_messages(result)
+        assert "T3 Code checks skipped - project config invalid" in messages
+        assert not any("provenance matches" in message for message in messages)
+        return
+    # Interactive Git reads the checkout's own Booley Directory, not the main checkout's.
+    assert [o["cwd"] for _, o in git.calls("job_logs")] == [root / ".booley"]
+    drift = findings(result, "interactive.devcontainer-drift")
+    assert [Path(f.subject) for f in drift] == [dc.devcontainer_path(main)]
+    assert findings(result, "guidance.links-unhealthy") == []
+    assert not any("no .devcontainer/devcontainer.json" in f.message for f in result.findings)
+    notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
+    assert len(notes) == (checkout == "worktree")
+
+
+@pytest.mark.parametrize("inside", [True, False], ids=["sandbox", "host"])
+def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_targets(
+    tmp_path, monkeypatch, inside
+):
+    isolate_git(tmp_path, monkeypatch)
+    main = tmp_path / "main"
+    toml = _doctor_project(main)
+    root = _prepared_worktree(main, tmp_path / "thread")
+    config = toml.read_text(encoding="utf-8")
+    config = config.replace('memory = "16g"', 'memory = "8g"\nswap = "3g"\nimage = "main-sandbox"')
+    toml.write_text(
+        config + '[flows.fpga]\n[eda.vivado]\nprovisioning = "image"\n', encoding="utf-8"
+    )
+    core = root / "unit.core"
+    core.write_text(
+        core.read_text(encoding="utf-8")
+        + "  sim_cocotb:\n    flow: sim\n"
+        + "    flow_options: {tool: verilator, cocotb_module: test_dut}\n"
+        + "    filesets: [rtl]\n    toplevel: dut\n",
+        encoding="utf-8",
+    )
+    commands = patch_doctor_environment(monkeypatch, root, root / ".booley")
+    if inside:
+        enter_sandbox(monkeypatch)
+        fake_sandbox_meminfo(monkeypatch, tmp_path)
+
+    result = run_doctor(root)
+
+    # The memory, swap and Seat Cap settings are the main checkout's, not the worktree's.
+    messages = "\n".join(finding_messages(result))
+    assert "memory = '8g'" in messages or "memory = 8g" in messages
+    assert "up to 3g beyond" in messages
+    assert "vivado has no Seat Cap" in messages
+    if inside:
+        helpers = [c for c in commands if r"^credential\.(.+\.)?helper$" in c]
+        assert [c[c.index("-C") + 1] for c in helpers] == [str(root)]
+        return
+    probes = [c[c.index("main-sandbox") + 1] for c in commands if "main-sandbox" in c[1:-1]]
+    assert {"verilator", "cocotb-config", "t3"} <= set(probes)
 
 
 def test_doctor_fails_when_devcontainer_tracked(tmp_path, monkeypatch, capsys):
@@ -3236,6 +3359,29 @@ class TestDeveloperProbe:
         monkeypatch.setattr(config_mod, "load_backend_config", lambda root: None)
         monkeypatch.setattr(config_mod, "get_backend_config", _Cfg)
         return lambda script: install_agent(monkeypatch, script)
+
+    def test_agent_call_reaches_the_live_backend_config_after_the_probe_fake_is_undone(
+        self, tmp_path, monkeypatch, probe_backend
+    ):
+        """#5931: a first import of the agent-call module under the fake must not keep it."""
+        spec = importlib.util.find_spec("booley.runtime.agent")
+        first_import = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(first_import)
+        monkeypatch.undo()
+        calls = []
+
+        class _Recorder:
+            async def call(self, params, **_callbacks):
+                calls.append(params)
+                return AgentResult(output="OK")
+
+        agent_config.set_backend_config(agent_config.BackendConfig(AgentSettings(), _Recorder()))
+        try:
+            params = AgentCallParams(prompt="p", model="m", cwd=str(tmp_path))
+            asyncio.run(first_import.call_agent(params))
+        finally:
+            agent_config.set_backend_config(None)
+        assert calls == [params]
 
     @pytest.mark.parametrize(
         ("row", "expected", "summary"),

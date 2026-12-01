@@ -458,3 +458,31 @@ def test_analysis_input_carries_recomputed_rollups_and_evaluation(tmp_path):
     assert evidence["rollups"] == honest_manifest["rollups"]
     assert evidence["evaluation"] == honest_manifest["evaluation"]
     assert report["closure_recommendation"] == "coverage_ready"
+
+
+def test_flag_on_candidates_carry_no_approval_or_proof_reference():
+    coverage_record = decode_document(
+        _valid_document(), DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
+    )
+    candidate = {"point_id": coverage_record.points[0].id, "reason": "excluded", "evidence": "x"}
+    unknown = {**candidate, "point_id": "cp1:unknown"}
+
+    def analyze(*candidates):
+        response = {"hypotheses": [], "recommendations": [], "waiver_candidates": list(candidates)}
+        analyzer = CoverageAnalyzer(lambda prompt: response, waiver_entries=True)
+        return analyzer.analyze_coverage_record(coverage_record, None, "").to_dict()
+
+    screened = analyze(candidate, unknown)["waiver_candidates"]
+
+    assert [item["screening"] for item in screened] == ["investigate", "forbidden"]
+    assert screened[0]["screening_reason"] == (
+        "Verified sources and supporting evidence are required before writing a waiver entry"
+    )
+    for item in screened:
+        assert item["source_lines_sha256"] is None
+        assert "approval" not in item and "proof_reference" not in item
+    assert analyze({**candidate, "reason": "other"})["waiver_candidates"][0][
+        "screening_reason"
+    ] == ("Point is not eligible or reason is not an allowed waiver reason")
+    with pytest.raises(CoverageAnalysisError, match="Malformed waiver candidate"):
+        analyze({**candidate, "proof_reference": ""})

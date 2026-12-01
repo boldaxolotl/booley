@@ -87,10 +87,7 @@ test = [
     # Exact pin: pytest-cov owns xdist data collection/combining, while its
     # subprocess support depends on coverage.py's configured patch mechanism.
     "pytest-cov==7.1.0",
-    # coverage.py 7.17.1 breaks SIGINT exit codes under patch = ["subprocess"]
-    # (tests expecting 130 get 1); hold 7.17.0 until upstream is fixed.
-    # The coverage rule in .github/renovate.json repeats this hold.
-    "coverage==7.17.0",
+    "coverage==7.17.5",
     # CI quality gate (changed-line coverage). Exact pin keeps hosted results reproducible.
     "diff-cover==11.0.1",
     # The Mutant generator tests parse real Verilog.
@@ -207,6 +204,7 @@ max-statements = 40
 
 [tool.ruff.lint.isort]
 known-first-party = ["booley"]
+split-on-trailing-comma = false
 
 [tool.ruff.lint.per-file-ignores]
 # Deliberate design choices, not style violations:
@@ -323,6 +321,9 @@ source = [
 ]
 
 [tool.coverage.report]
+# Report the canonical source tree after path mapping. Subprocess coverage can
+# discover a test's temporary shadow package even when no code in it runs.
+include = ["src/booley/*"]
 # Measured on origin/main at batch-2 start: 82.84% statements, 74.40%
 # branches, 80.72% combined. Keep modest environment headroom while ratcheting
 # the former 60% statement-only floor.

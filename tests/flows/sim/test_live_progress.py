@@ -354,7 +354,7 @@ def test_reap_removes_active_pointers(tmp_path, origin_phase):
 def test_coverage_build_and_launch_stages_survive_observation_failure(tmp_path, monkeypatch):
     from booley.flows.sim import live_progress
     from tests.flows.sim.test_verilator_coverage_execution import (
-        _build_coverage,
+        _built_coverage,
         _execution_fixture,
         _run_request,
     )
@@ -365,7 +365,7 @@ def test_coverage_build_and_launch_stages_survive_observation_failure(tmp_path, 
     original_invoke = execution._invoke
     seen = []
 
-    def invoke(command, *, timeout):
+    def invoke(command, *, timeout, cwd=None):
         if command != ["verilator", "--version"]:
             document = json.loads(path.read_text())
             active = document["active"][0]
@@ -378,18 +378,18 @@ def test_coverage_build_and_launch_stages_survive_observation_failure(tmp_path, 
     sink = LiveProgressSink(path, tmp_path, "current-run")
     with install_progress(sink), attempt_scope("sim", identity=target.identity):
         _checkpoint(path, coverage=True)
-        build = _build_coverage(execution, target)
-        run = execution.run(_run_request(target, raw))
-        original_write = live_progress.write_progress_json
+        with _built_coverage(execution, target) as build:
+            run = execution.run(_run_request(target, raw))
+            original_write = live_progress.write_progress_json
 
-        def failing_write(path, document, **kwargs):
-            if kwargs.get("lock_timeout_s") == 0.05:
-                raise ValueError("nonregular observational lock")
-            original_write(path, document, **kwargs)
+            def failing_write(path, document, **kwargs):
+                if kwargs.get("lock_timeout_s") == 0.05:
+                    raise ValueError("nonregular observational lock")
+                original_write(path, document, **kwargs)
 
-        monkeypatch.setattr(live_progress, "write_progress_json", failing_write)
-        execution._invoke = original_invoke
-        retry = execution.run(_run_request(target, raw))
+            monkeypatch.setattr(live_progress, "write_progress_json", failing_write)
+            execution._invoke = original_invoke
+            retry = execution.run(_run_request(target, raw))
         _checkpoint(path, phase="complete", coverage=True)
     assert build.success is True
     assert run == retry

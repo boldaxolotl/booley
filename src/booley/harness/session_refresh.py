@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from booley.harness import image_lifecycle, init_cmd
@@ -10,6 +11,7 @@ from booley.runtime import session_issuance as issuance
 from booley.runtime import session_refresh as runtime_refresh
 from booley.runtime.image_lifecycle import Intent, ProjectImageScope
 from booley.runtime.lifecycle_lock import LifecycleLockError, host_lifecycle_lock
+from booley.runtime.session_admission import Sandbox
 from booley.runtime.session_runtime import SessionError
 
 
@@ -91,8 +93,15 @@ def _initialize_refreshed_project(
         raise SessionError(f"{prefix}: {'; '.join(failed)}; run `booley init` on the host")
 
 
-def refresh(project_root: Path, *, verbose: bool = False) -> runtime_refresh.RefreshResult:
+def refresh(
+    project_root: Path,
+    *,
+    verbose: bool = False,
+    before_stop: Callable[[Sandbox], None] | None = None,
+) -> runtime_refresh.RefreshResult:
     """Refresh the selected image and replace its Sandbox, then re-apply Project files."""
-    result = runtime_refresh.refresh(project_root, _RuntimeImages(), verbose=verbose)
+    result = runtime_refresh.refresh(
+        project_root, _RuntimeImages(), verbose=verbose, before_stop=before_stop
+    )
     _initialize_refreshed_project(project_root, result)
     return result

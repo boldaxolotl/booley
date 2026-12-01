@@ -39,10 +39,10 @@ def scaffold_native_binary(monkeypatch):
     monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(binary))
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setattr(
-        "booley.runtime.paths.native_bwave_binary", lambda: require_exact_binary(binary)
+        "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
     )
     monkeypatch.setattr(
-        "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
+        "booley.runtime.paths.native_bwave_binary", lambda: require_exact_binary(binary)
     )
     return binary
 
@@ -141,6 +141,34 @@ def _assert_trace(tmp_path, reports, scaffold_native_binary):
             [str(scaffold_native_binary), "list", str(store), "--format", "json"], check=True
         )
         assert json.loads(query.stdout)["data"]["signal_count"] > 0
+
+
+def test_real_scaffold_xinit_test_runs(tmp_path, monkeypatch, scaffold_native_binary):
+    """Both scaffold Tests pass plain and with unreset state started at random values."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    reset_cache()
+    _write_project(tmp_path)
+    reports = tmp_path / "reports"
+    result = SimulateFlow().execute(
+        SimRequest(
+            target="sim_wave_counter",
+            work_dir=tmp_path,
+            test=(
+                "reset",
+                "count",
+                *(
+                    f"{name}+xinit@{seed}"
+                    for name in ("reset", "count")
+                    for seed in (11, 22, 33, 44)
+                ),
+            ),
+            timeout_ms=2 * hang_guard_s() * 1000,
+            report_dir=reports,
+        )
+    )
+    assert result.exit_code == 0, result.outcome
+    logs = "\n".join(path.read_text() for path in reports.rglob("*run.log"))
+    assert logs.count("[SIM_RESULT] PASSED") == 10
 
 
 def test_real_stealth_scaffold_simulation(tmp_path, monkeypatch, scaffold_native_binary):

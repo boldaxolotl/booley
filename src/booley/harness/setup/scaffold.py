@@ -721,7 +721,10 @@ def _sim_flow_options(c: ScaffoldChoices) -> tuple[str, str]:
         if c.sim_eda_tool == "verilator":
             sim_opts.extend(["        coverage:", "          custom_main_hooks: [write_hook]"])
             # The SV TB owns timing; the authored main owns tracing and cleanup.
-            sim_opts.append("      verilator_options: [--timing, --exe]")
+            sim_opts.append("      # The x-assign/x-initial options serve `xinit` in tests.toml.")
+            sim_opts.append(
+                "      verilator_options: [--timing, --exe, --x-assign, unique, --x-initial, unique]"
+            )
         elif c.sim_eda_tool == "icarus":
             sim_opts.append("      iverilog_options: [-g2012]")
         sim_toplevel = f"tb_{c.name}"  # a sim target's toplevel is its TB top
@@ -974,7 +977,30 @@ select = "+test_id={{index}}"
 # Each Test Run is seeded: Verilator receives +verilator+seed+<seed>, and a
 # run that names no seed uses the Default Seed, 1. Rerun one seed with
 # `--test reset@42`; set `default_seed = <n>` here to change the default.
+{_xinit_variants(c)}"""
+
+
+def _xinit_variants(c: ScaffoldChoices) -> str:
+    """The `xinit` Test Variant of each scaffold Test, for a Verilator HDL testbench."""
+    if not _owns_sim_main(c):
+        return ""
+    tables = "".join(
+        f"""
+[sim_{c.name}.variants.{test}]
+default = "plain"
+plain = []
+xinit = ["+verilator+rand+reset+2"]
 """
+        for test in ("reset", "count")
+    )
+    return f"""
+# `xinit` starts every variable the design does not reset (and the
+# testbench's own) at a random value instead of zero, so state missing from
+# reset can make a Test fail. Run it at several seeds:
+# `--test reset+xinit@x4`; each seed is recorded and replays exactly.
+# The bare Test name runs `plain`, which adds no argument.
+# More: {docs_url("FLOW-SIM.md", "reset-and-x-checking")}
+{tables}"""
 
 
 def _sdc_file(c: ScaffoldChoices) -> str:

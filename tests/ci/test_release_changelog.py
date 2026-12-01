@@ -22,57 +22,35 @@ def _load():
     return module
 
 
-def _text() -> str:
-    return (
-        "# Changelog\n\n## Unreleased\n\n## 1.2.0 - 31 AUG 2026\n\n### Bug fixes\n\n- Fixed it.\n"
-    )
+checker = _load()
+
+_RELEASE = "## 1.2.0 - 31 AUG 2026\n\n### Bug fixes\n\n- Fixed it.\n"
+_CHANGELOG = f"# Changelog\n\n## Unreleased\n\n{_RELEASE}"
 
 
 def test_target_and_supplied_notes_must_match_exactly(tmp_path: Path) -> None:
-    checker = _load()
-    root = tmp_path / "CHANGELOG.md"
+    root, _fragments = _layout(tmp_path)
     notes = tmp_path / "notes.md"
-    root.write_text(_text(), encoding="utf-8")
-    (tmp_path / "VERSION").write_text("1.2.0\n", encoding="utf-8")
     notes.write_text("different\n", encoding="utf-8")
 
     with pytest.raises(checker.ChangelogError, match="differ"):
         checker.validate(root, target="1.2.0", notes_file=notes)
 
-    notes.write_text(checker.release_entry(_text(), "1.2.0").body, encoding="utf-8")
+    notes.write_text(checker.release_entry(_CHANGELOG, "1.2.0").body, encoding="utf-8")
     checker.validate(root, target="1.2.0", notes_file=notes)
 
 
 def test_extract_preserves_crlf_body_bytes(tmp_path: Path, monkeypatch) -> None:
-    checker = _load()
-    root = tmp_path / "CHANGELOG.md"
+    root, _fragments = _layout(tmp_path, text=_CHANGELOG.replace("\n", "\r\n"))
     output = tmp_path / "notes.md"
-    raw = _text().replace("\n", "\r\n").encode()
-    root.write_bytes(raw)
-    (tmp_path / "VERSION").write_text("1.2.0\n", encoding="utf-8")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            str(SCRIPT),
-            "--root",
-            str(root),
-            "extract",
-            "--target",
-            "1.2.0",
-            "--output",
-            str(output),
-        ],
-    )
+    args = ("extract", "--target", "1.2.0", "--output", str(output))
 
-    assert checker.main() == 0
+    assert _main(monkeypatch, root, *args) == 0
     assert output.read_bytes() == b"\r\n### Bug fixes\r\n\r\n- Fixed it.\r\n"
 
 
 def test_validate_rejects_dated_heading_above_version(tmp_path: Path) -> None:
-    checker = _load()
-    root = tmp_path / "CHANGELOG.md"
-    root.write_text(_text(), encoding="utf-8")
+    root, _fragments = _layout(tmp_path)
     (tmp_path / "VERSION").write_text("1.1.0\n", encoding="utf-8")
 
     with pytest.raises(checker.ChangelogError, match=r"1\.2\.0 - 31 AUG 2026.*VERSION 1\.1\.0"):
@@ -82,21 +60,18 @@ def test_validate_rejects_dated_heading_above_version(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        pytest.param(_text().replace("## Unreleased\n\n", ""), id="removed"),
+        pytest.param(_CHANGELOG.replace("## Unreleased\n\n", ""), id="removed"),
         pytest.param(
-            _text()
-            .replace("## Unreleased\n\n", "")
-            .replace("- Fixed it.\n", "- Fixed it.\n\n## Unreleased\n"),
+            _CHANGELOG.replace("## Unreleased\n\n", "").replace(
+                "- Fixed it.\n", "- Fixed it.\n\n## Unreleased\n"
+            ),
             id="below-release",
         ),
     ],
 )
 def test_validate_requires_unreleased_as_first_section(tmp_path: Path, text: str) -> None:
     """Release 0.4.0 dropped the empty heading, which broke a changelog test on main."""
-    checker = _load()
-    root = tmp_path / "CHANGELOG.md"
-    root.write_text(text, encoding="utf-8")
-    (tmp_path / "VERSION").write_text("1.2.0\n", encoding="utf-8")
+    root, _fragments = _layout(tmp_path, text=text)
 
     with pytest.raises(
         checker.ChangelogError, match=r"first changelog section must be '## Unreleased'"
@@ -105,19 +80,16 @@ def test_validate_requires_unreleased_as_first_section(tmp_path: Path, text: str
 
 
 def test_real_changelogs_validate_against_version() -> None:
-    _load().validate()
+    checker.validate()
 
 
 # ---------------------------------------------------------------------------
 # Changelog fragments: ``cut`` and the ``validate --target`` guard.
 # ---------------------------------------------------------------------------
 
-_RELEASE = "## 1.2.0 - 31 AUG 2026\n\n### Bug fixes\n\n- Fixed it.\n"
 
-
-def _layout(tmp_path: Path, unreleased: str = "") -> tuple[Path, Path]:
+def _layout(tmp_path: Path, text: str = _CHANGELOG) -> tuple[Path, Path]:
     """Write a changelog, VERSION and an empty fragment directory."""
-    text = f"# Changelog\n\n## Unreleased\n\n{unreleased}{_RELEASE}"
     root = tmp_path / "CHANGELOG.md"
     root.write_bytes(text.encode())
     (tmp_path / "VERSION").write_text("1.2.0\n", encoding="utf-8")
@@ -140,7 +112,7 @@ def _snapshot(*roots: Path) -> dict[str, tuple[bytes | None, int]]:
 
 def _main(monkeypatch: pytest.MonkeyPatch, root: Path, *args: str) -> int:
     monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--root", str(root), *args])
-    return _load().main()
+    return checker.main()
 
 
 def _write(fragments: Path, name: str, text: str) -> None:
@@ -152,7 +124,6 @@ def _write(fragments: Path, name: str, text: str) -> None:
 def test_cut_without_selected_fragments_changes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    checker = _load()
     root, fragments = _layout(tmp_path)
     (fragments / ".DS_Store").write_bytes(b"\x00")
     _write(fragments, "next-minor/5.major.md", "- Held.\n")
@@ -180,7 +151,6 @@ def test_cut_without_selected_fragments_changes_nothing(
 def test_cut_writes_minor_entry_by_section(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    checker = _load()
     root, fragments = _layout(tmp_path)
     _write(fragments, "next-minor/5.major.md", "- Five.\n")
     _write(fragments, "12.feature.md", "- Twelve.\n  More twelve.\n\n  Twelve again.\n")
@@ -240,7 +210,6 @@ def test_cut_writes_minor_entry_by_section(
 def test_cut_patch_target_keeps_held_fragments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    checker = _load()
     root, fragments = _layout(tmp_path)
     _write(fragments, "4.fix.md", "- Fix four.\n")
     _write(fragments, "next-minor/5.major.md", "- Five.\n")
@@ -267,18 +236,7 @@ def test_cut_patch_target_keeps_held_fragments(
     checker.validate(root, target="1.2.1")
 
 
-def test_cut_uses_a_given_date_object(tmp_path: Path) -> None:
-    checker = _load()
-    root, fragments = _layout(tmp_path)
-    _write(fragments, "1.fix.md", "- One.\n")
-
-    checker.cut(root, target="1.2.1", released=date(2027, 1, 31))
-
-    assert b"## 1.2.1 - 31 JAN 2027\n" in root.read_bytes()
-
-
 def test_cut_preserves_crlf_changelog(tmp_path: Path) -> None:
-    checker = _load()
     root, fragments = _layout(tmp_path)
     root.write_bytes(b"# Changelog\r\n\r\n## Unreleased\r\n")  # Unreleased is the last section
     _write(fragments, "9.fix.md", "- New.\n  Cont.\n")
@@ -289,10 +247,13 @@ def test_cut_preserves_crlf_changelog(tmp_path: Path) -> None:
     assert root.read_bytes() == expected.replace("\n", "\r\n").encode()
 
 
-def test_cut_accepts_bullet_markers_and_lazy_continuation(tmp_path: Path) -> None:
-    checker = _load()
+def test_cut_accepts_bullet_markers_lazy_continuation_and_code_spans(tmp_path: Path) -> None:
     root, fragments = _layout(tmp_path)
-    _write(fragments, "1.fix.md", "* Star.\n+ Plus.\n- Dash\nlazily continued.\n")
+    _write(
+        fragments,
+        "1.fix.md",
+        "* Star `\\n`.\n+ Plus ``a`\\n``.\n- Dash `wrapped\n\\n` lazily continued.\n",
+    )
 
     checker.cut(root, target="1.3.0", released=date(2026, 12, 1))
 
@@ -301,7 +262,7 @@ def test_cut_accepts_bullet_markers_and_lazy_continuation(tmp_path: Path) -> Non
         .decode()
         .startswith(
             "# Changelog\n\n## Unreleased\n\n## 1.3.0 - 01 DEC 2026\n\n### Bug fixes\n\n"
-            "* Star.\n+ Plus.\n- Dash\nlazily continued.\n\n## 1.2.0"
+            "* Star `\\n`.\n+ Plus ``a`\\n``.\n- Dash `wrapped\n\\n` lazily continued.\n\n## 1.2.0"
         )
     )
 
@@ -318,6 +279,51 @@ _MALFORMED = [
     pytest.param("7.fix.md", b"Just prose.\n", "bullet", id="prose"),
     pytest.param("7.fix.md", b"- a\n\nprose\n", "bullet", id="prose-after-blank"),
     pytest.param("7.fix.md", b"- a\n===\n", "underline", id="setext"),
+    pytest.param(
+        "7.fix.md", b"\n- a\n  `\\n` then b\\n\n", "line 3 has a literal", id="literal-backslash-n"
+    ),
+    pytest.param(
+        "7.fix.md",
+        b"- \\`b\\n\\`\n",
+        "line 1 has a literal",
+        id="literal-backslash-n-escaped-backticks",
+    ),
+    pytest.param(
+        "7.fix.md",
+        b"- `a\r\n\r\n  \\n`\r\n",
+        "line 3 has a literal",
+        id="literal-backslash-n-after-crlf-blank",
+    ),
+    pytest.param(
+        "7.fix.md",
+        b"- a\n  ```c\n  \\n\n  ```\n",
+        "line 3 has a literal",
+        id="literal-backslash-n-fenced",
+    ),
+    pytest.param(
+        "7.fix.md", b"- `a\n- b\\n`\n", "line 2 has a literal", id="literal-backslash-n-new-item"
+    ),
+    pytest.param(
+        "7.fix.md",
+        b"- `a\n  1. b\\n`\n",
+        "line 2 has a literal",
+        id="literal-backslash-n-ordered-item",
+    ),
+    pytest.param(
+        "7.fix.md",
+        b"- `a\r\r  b\\n`\r",
+        "line 3 has a literal",
+        id="literal-backslash-n-after-cr-blank",
+    ),
+    pytest.param(
+        "7.fix.md", b"- `a\n  > b\\n`\n", "line 2 has a literal", id="literal-backslash-n-quote"
+    ),
+    pytest.param(
+        "7.fix.md",
+        b"- a ` b\n  ~~~\n  \\n `\n  ~~~\n",
+        "line 3 has a literal",
+        id="literal-backslash-n-fence-after-backtick",
+    ),
     pytest.param("7.md", b"- a\n", "missing kind", id="missing-kind"),
     pytest.param("7.bogus.md", b"- a\n", "unknown kind", id="unknown-kind"),
     pytest.param("7.major.md", b"- a\n", "next-minor", id="major-not-held"),
@@ -341,7 +347,6 @@ def test_cut_rejects_malformed_fragment(
     content: bytes | None,
     reason: str,
 ) -> None:
-    checker = _load()
     root, fragments = _layout(tmp_path)
     _write(fragments, "1.fix.md", "- Valid sibling.\n")
     target = fragments / name
@@ -361,11 +366,6 @@ def test_cut_rejects_malformed_fragment(
     assert reason in error
     assert "1.fix.md" not in error  # the valid sibling is not blamed
     assert _snapshot(tmp_path) == before
-    with pytest.raises(checker.ChangelogError, match=reason):
-        checker.cut(root, target="1.2.1")
-    with pytest.raises(checker.ChangelogError, match=reason):
-        checker.read_fragments(fragments)  # the fragment format test's entry point
-    assert _snapshot(tmp_path) == before
 
 
 def test_cut_names_every_malformed_fragment(
@@ -383,11 +383,17 @@ def test_cut_names_every_malformed_fragment(
 
 
 @pytest.mark.parametrize(
-    ("target", "unreleased", "reason"),
+    ("target", "changelog", "reason"),
     [
-        pytest.param("1.2.0", "", "not greater than VERSION", id="not-above-version"),
-        pytest.param("1.3", "", "unsupported version", id="not-a-version"),
-        pytest.param("1.3.0", "- Pending.\n\n", "Unreleased", id="unreleased-content"),
+        pytest.param("1.2.0", _CHANGELOG, "not greater than VERSION", id="not-above-version"),
+        pytest.param("1.3", _CHANGELOG, "unsupported version", id="not-a-version"),
+        pytest.param(
+            "1.3.0",
+            _CHANGELOG.replace("## Unreleased\n\n", "## Unreleased\n\n- Pending.\n\n"),
+            "Unreleased",
+            id="unreleased-content",
+        ),
+        pytest.param("1.3.0", _RELEASE, "first changelog section", id="no-unreleased-section"),
     ],
 )
 def test_cut_rejects_invalid_target_or_unreleased_content(
@@ -395,11 +401,10 @@ def test_cut_rejects_invalid_target_or_unreleased_content(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     target: str,
-    unreleased: str,
+    changelog: str,
     reason: str,
 ) -> None:
-    checker = _load()
-    root, fragments = _layout(tmp_path, unreleased=unreleased)
+    root, fragments = _layout(tmp_path, text=changelog)
     _write(fragments, "1.fix.md", "- Valid.\n")
     before = _snapshot(tmp_path)
 
@@ -407,27 +412,10 @@ def test_cut_rejects_invalid_target_or_unreleased_content(
 
     assert reason in capsys.readouterr().err
     assert _snapshot(tmp_path) == before
-    with pytest.raises(checker.ChangelogError, match=reason):
-        checker.cut(root, target=target)
-    assert _snapshot(tmp_path) == before
-
-
-def test_cut_requires_unreleased_section_before_touching_anything(tmp_path: Path) -> None:
-    checker = _load()
-    root, fragments = _layout(tmp_path)
-    root.write_bytes(_RELEASE.encode())
-    _write(fragments, "1.fix.md", "- a\n")
-    before = _snapshot(tmp_path)
-
-    with pytest.raises(checker.ChangelogError, match="first changelog section"):
-        checker.cut(root, target="1.3.0")
-
-    assert _snapshot(tmp_path) == before
 
 
 def test_cut_reports_a_partial_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A failure after the changelog changed tells the operator to restore it and the fragments."""
-    checker = _load()
     root, fragments = _layout(tmp_path)
     _write(fragments, "1.fix.md", "- a\n")
     fragment = fragments / "1.fix.md"
@@ -450,7 +438,6 @@ def test_cut_reports_a_partial_write(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_cut_leaves_nothing_behind_when_the_first_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    checker = _load()
     root, fragments = _layout(tmp_path)
     _write(fragments, "1.fix.md", "- a\n")
     before = _snapshot(tmp_path)
@@ -470,7 +457,6 @@ def test_cut_leaves_nothing_behind_when_the_first_write_fails(
 def test_validate_target_fails_while_fragments_remain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    checker = _load()
     root, fragments = _layout(tmp_path)
     (fragments / ".DS_Store").write_bytes(b"\x00")  # hidden files are not fragments
     checker.validate(root, target="1.2.0")

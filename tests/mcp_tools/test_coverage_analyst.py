@@ -469,14 +469,14 @@ def test_wrapper_rejects_noncanonical_or_unfinished_report_before_model(tmp_path
     assert model.calls == []
 
 
-def source_project(root):
+def source_project(root, rtl=b"module counter; endmodule\n"):
     from booley.flows.sim.coverage_json import content_digest
     from booley.flows.sim.coverage_provenance import coverage_digest
 
     path = persist_coverage_record(root)
     (root / "rtl").mkdir()
     (root / "tb").mkdir()
-    (root / "rtl/counter.sv").write_bytes(b"module counter; endmodule\n")
+    (root / "rtl/counter.sv").write_bytes(rtl)
     (root / "tb/counter_tb.sv").write_bytes(b"module counter_tb; endmodule\n")
     core = root / "counter.core"
     core.write_text(
@@ -649,8 +649,71 @@ def test_verified_candidate_is_ready_only_for_human_review(
     assert candidate["approval"] == "not_approved"
 
 
+# The fixture point sits on line 10, "  // line 10".
+TEN_LINE_RTL = b"".join(b"  // line %d\n" % number for number in range(1, 13))
+LINE_10_SHA256 = "sha256:1839c8e0c78b4cb262b995d9076d6086f63510ab1bdf5a887af9a15814c67315"
+
+
+def test_flag_on_candidate_is_advice_with_its_source_line_digest(
+    tmp_path, monkeypatch, fresh_evidence_session
+):
+    from booley.mcp import coverage_evidence
+
+    path = source_project(tmp_path, TEN_LINE_RTL)
+    (tmp_path / ".booley").mkdir()
+    # Written directly: the feature_flags fixture would hide a missing registration.
+    (tmp_path / ".booley/booley.toml").write_bytes(
+        b'[features]\nenable = ["coverage-waivers-v2"]\n'
+    )
+    seen = []
+
+    def model(params):
+        for key, value in params.nested_mcp_env.items():
+            monkeypatch.setenv(key, value)
+        point = coverage_evidence.query_active_coverage_evidence({"view": "points"})["points"][0]
+        seen.append((params, point))
+        candidate = {
+            "point_ref": point["point_ref"],
+            "reason": "excluded",
+            "evidence": "Project scope excludes this hardware",
+        }
+        return AgentResult(
+            structured={"hypotheses": [], "recommendations": [], "waiver_candidates": [candidate]}
+        )
+
+    result = CoverageAnalystSpecialist(model=model).execute_cli(
+        [
+            "--work-dir",
+            str(tmp_path),
+            "--record",
+            str(path),
+            "--report-dir",
+            str(tmp_path / "analysis-reports"),
+        ]
+    )
+
+    assert result.exit_code == 0, result.outcome.report_text
+    params, delivered = seen[0]
+    assert delivered["source_lines_sha256"] == LINE_10_SHA256
+    candidates = params.output_format["properties"]["waiver_candidates"]["items"]
+    assert candidates["required"] == ["point_ref", "reason", "evidence"]
+    assert "proof_reference" not in params.system_prompt
+    report = tmp_path / "analysis-reports/coverage_analyst/1/report.json"
+    persisted = json.loads(report.read_text(encoding="utf-8"))["detail"]
+    for document in (result.outcome.detail, persisted):
+        candidate = document["waiver_candidates"][0]
+        assert candidate["point_id"] == _valid_document()["points"][0]["id"]
+        assert candidate["source_lines_sha256"] == LINE_10_SHA256
+        assert candidate["screening"] == "ready_for_human_review"
+        assert candidate["screening_reason"] == (
+            "A person or the Developer Agent may write this waiver entry"
+        )
+        assert "approval" not in candidate and "proof_reference" not in candidate
+
+
 def test_cli_analysis_never_loads_or_saves_harness_criteria(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
     path = persist_coverage_record(tmp_path)
     state = tmp_path / "state.json"
     state.write_text("intentionally not a Harness state")
@@ -671,6 +734,7 @@ def test_cli_analysis_never_loads_or_saves_harness_criteria(tmp_path, monkeypatc
 
 def test_cli_analysis_writes_no_development_state(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
     monkeypatch.delenv("BOOLEY_STATE_FILE", raising=False)
     path = persist_coverage_record(tmp_path)
     result = CoverageAnalystSpecialist(model=Model()).execute_cli(

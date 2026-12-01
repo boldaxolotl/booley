@@ -30,13 +30,13 @@ from booley.config.agent import (
     wire_auth,
 )
 from booley.config.gateway import VISITOR_AUTH
-from booley.core import docker_cli
+from booley.core import docker_cli, sandbox_layout
+from booley.core.credential_mask import mask_credentials
 from booley.core.project_identity import project_name_id
 from booley.core.sandbox_layout import (
     BOOLEY_DIR_TARGET,
     T3_BASE_DIR,
     T3_BASE_DIR_ENV,
-    WORK_DIR,
     t3_project_base_dir,
 )
 from booley.runtime import auth_token, bundled_extensions
@@ -49,7 +49,7 @@ from booley.runtime.incontainer_git_identity import (
     load_git_identity,
 )
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
-from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV
+from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
 
 # --- Supported agent apps (mirrors the init wizard's app selection) ---
 APP_CLAUDE = "claude"
@@ -465,15 +465,21 @@ def sandbox_visible(spec: dict) -> dict:
     }
 
 
-def _flatten_spec(value: object, path: str = "") -> list[str]:
-    """Render *value* as ``"<key.path>: <json>"`` lines; dict keys sorted, list order kept."""
+def _flatten_spec(value: object, path: str = "", *, mask: bool = False) -> list[str]:
+    """Render *value* as ``"<key.path>: <json>"`` lines; dict keys sorted, list order kept.
+
+    *mask* masks credentials in string leaves, before JSON escapes their quotes.
+    """
     if isinstance(value, dict) and value:
         lines: list[str] = []
         for key in sorted(value, key=str):
-            lines += _flatten_spec(value[key], f"{path}.{key}" if path else str(key))
+            child = f"{path}.{key}" if path else str(key)
+            lines += _flatten_spec(value[key], child, mask=mask)
         return lines
     if isinstance(value, list) and value:
-        return [line for item in value for line in _flatten_spec(item, f"{path}[]")]
+        return [line for item in value for line in _flatten_spec(item, f"{path}[]", mask=mask)]
+    if mask and isinstance(value, str):
+        value = mask_credentials(value, to_end=True)
     return [f"{path}: {json.dumps(value, sort_keys=True)}"]
 
 
@@ -482,11 +488,19 @@ def spec_differences(expected: dict, actual: dict) -> list[str]:
 
     Each spec is flattened to one ``<key.path>: <json value>`` line per leaf (list items
     as ``path[]``), so every line names the key it concerns. Dict key order is ignored;
-    list order is kept. Empty when the specs are equal.
+    list order is kept. Empty when the specs are equal. Lines are compared unmasked and
+    shown with credentials masked, so a change inside a secret still counts.
     """
-    diff = difflib.unified_diff(_flatten_spec(actual), _flatten_spec(expected), n=0, lineterm="")
+    old, new = _flatten_spec(actual), _flatten_spec(expected)
+    masked = _flatten_spec(actual, mask=True) + _flatten_spec(expected, mask=True)
+    shown = dict(zip(old + new, masked, strict=True))
+    diff = difflib.unified_diff(old, new, n=0, lineterm="")
     # Drop the two file-header lines and the hunk markers; keep only changed lines.
-    return [line for line in itertools.islice(diff, 2, None) if not line.startswith("@@")]
+    return [
+        line[0] + shown[line[1:]]
+        for line in itertools.islice(diff, 2, None)
+        if not line.startswith("@@")
+    ]
 
 
 def mask_paths_error(value: object) -> str | None:
@@ -568,7 +582,9 @@ def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[str]:
         parts = PurePosixPath(rel).parts
         if not parts:
             continue  # belt-and-braces: validation already rejects "" / "."
-        mounts.append(_bind_mount(mask_source, f"{WORK_DIR}/{'/'.join(parts)}", readonly=True))
+        mounts.append(
+            _bind_mount(mask_source, f"{sandbox_layout.WORK_DIR}/{'/'.join(parts)}", readonly=True)
+        )
         if parts[0] == BOOLEY_DIR_BASENAME and len(parts) > 1:
             rest = "/".join(parts[1:])
             mounts.append(_bind_mount(mask_source, f"{BOOLEY_DIR_TARGET}/{rest}", readonly=True))
@@ -699,7 +715,11 @@ def _build_mounts(
     mounts.extend(_mask_mounts(mask_paths, mask_source))
     if protected_devcontainer_source:
         mounts.append(
-            _bind_mount(protected_devcontainer_source, f"{WORK_DIR}/.devcontainer", readonly=True)
+            _bind_mount(
+                protected_devcontainer_source,
+                f"{sandbox_layout.WORK_DIR}/.devcontainer",
+                readonly=True,
+            )
         )
     return mounts
 
@@ -862,10 +882,22 @@ def _git_environment(project_source: str | None, fixed: dict[str, str] | None) -
 
 
 def _build_container_env(
-    base: dict[str, str], egress: str, seeds: Sequence[_Seed], project_id: str
+    fixed: dict[str, str] | None,
+    identity: dict[str, str],
+    egress: str,
+    seeds: Sequence[_Seed],
+    project_id: str,
+    local_timezone: str,
 ) -> dict[str, str]:
     """The ``containerEnv`` block, which bare ``docker exec`` calls see too."""
-    environment = {**base, COMPILER_CACHE_ROOT_ENV: ISSUED_COMPILER_CACHE_ROOT}
+    environment = {
+        **(fixed or {}),
+        **identity,
+        COMPILER_CACHE_ROOT_ENV: ISSUED_COMPILER_CACHE_ROOT,
+    }
+    if is_iana_zone(local_timezone):
+        # Overrides the image's TZ=UTC; an offset keeps UTC (see is_iana_zone).
+        environment["TZ"] = local_timezone
     if egress == "unproxied":
         environment["BOOLEY_EGRESS"] = "unproxied"
     if _runs_t3_code(seeds):
@@ -952,7 +984,9 @@ def build_devcontainer_spec(
             caller owns creating the dir before the container is created.
         local_timezone: host IANA timezone name (or fixed ``+HH:MM`` fallback)
             passed into the runtime so human-visible timestamps use the user's
-            local time rather than the container image's UTC default.
+            local time rather than the container image's UTC default. An IANA
+            name also becomes ``containerEnv`` ``TZ``; an offset leaves the
+            image's ``UTC``.
         egress: host ``[sandbox] egress`` mode. ``"proxy"`` (the default)
             joins :data:`EGRESS_NETWORK` with the proxy environment and leaves
             the spec byte-identical to before the setting existed;
@@ -995,8 +1029,8 @@ def build_devcontainer_spec(
     spec: dict = {
         "name": spec_name([seed.app for seed in seeds], app),
         "image": image,
-        "workspaceMount": _bind_mount("${localWorkspaceFolder}", WORK_DIR),
-        "workspaceFolder": WORK_DIR,
+        "workspaceMount": _bind_mount("${localWorkspaceFolder}", sandbox_layout.WORK_DIR),
+        "workspaceFolder": sandbox_layout.WORK_DIR,
         "remoteUser": "agent",
         "runArgs": _build_run_args(memory, memory_swap, egress),
         "mounts": mounts,
@@ -1020,7 +1054,7 @@ def build_devcontainer_spec(
         "updateRemoteUserUID": False,
     }
     spec["containerEnv"] = _build_container_env(
-        {**(fixed_container_env or {}), **identity_env}, egress, seeds, project_id
+        fixed_container_env, identity_env, egress, seeds, project_id, local_timezone
     )
 
     config_command, creds_commands = _seed_commands(seeds)

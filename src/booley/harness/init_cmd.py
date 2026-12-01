@@ -49,7 +49,7 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -71,6 +71,7 @@ from booley.config.agent import (
     required_agent_clis,
     visitor_mode_honoured,
 )
+from booley.config.feature_flags import directory_features, feature_enabled
 from booley.config.gateway import GATEWAY_AUTH, GatewayConfigError, gateway_forwarded_keys
 from booley.config.host_config import retired_project_policy_message
 from booley.core.booley_dir_pin import BooleyDirPinError, EntryPin
@@ -132,7 +133,6 @@ from booley.harness.setup.docker_image import (
     _iter_fingerprint_files,
     _read_version,
     _step_docker_image,
-    _try_pull_image,
     source_fingerprint_mismatch,
 )
 from booley.harness.setup.git_hooks import (
@@ -272,10 +272,34 @@ tests_failed_max = 0
 tests_failed_max = 0
 """
 
+# With `coverage-test-metrics-removal` on; replaces METRICS_TOML_SKELETON when the
+# flag is deleted.
+SIM_ONLY_METRICS_TOML_SKELETON = """\
+# metrics.toml - the Target Metrics that `booley measure` checks.
+#
+# Written by `booley init` with the default bounds only: they apply to a
+# `[<target>.sim]` table, and there is none yet, so nothing is measured.
+# `booley cheat --metrics` explains the file.
+
+[defaults.sim]
+tests_failed_max = 0
+"""
+
 
 # ---------------------------------------------------------------------------
 # Init step: Booley Directory (record key: booley_dir)
 # ---------------------------------------------------------------------------
+
+
+def _metrics_skeleton(booley_dir: Path) -> str:
+    """The ``metrics.toml`` init writes, chosen by the Feature Flags already in *booley_dir*."""
+    features: frozenset[str] = frozenset()
+    # Init also runs over a booley.toml that dispatch would refuse: no flag is on there.
+    with suppress(OSError, ValueError):
+        features = directory_features(booley_dir)
+    if feature_enabled("coverage-test-metrics-removal", features):
+        return SIM_ONLY_METRICS_TOML_SKELETON
+    return METRICS_TOML_SKELETON
 
 
 def _backfill_config_skeletons(
@@ -286,7 +310,7 @@ def _backfill_config_skeletons(
     skeletons = {
         "booley.toml": content,
         "tests.toml": TESTS_TOML_SKELETON,
-        "metrics.toml": METRICS_TOML_SKELETON,
+        "metrics.toml": _metrics_skeleton(booley_dir),
     }
     added = [
         name
@@ -301,6 +325,12 @@ def _backfill_config_skeletons(
         ctx.record("booley_dir", "warn", "would add " + ", ".join(added))
         return
     ok(f"added {len(added)} config skeleton file(s) under {booley_dir}")
+
+
+def _report_gitignore_written(message: str, gitignore: Path) -> None:
+    """Report a write to *gitignore* and ask for the commit init does not make."""
+    ok(message)
+    hint(f"review and commit {gitignore}; linked worktrees see only its committed version")
 
 
 def _backfill_project_gitignore(booley_dir: Path, ctx: InitContext) -> None:
@@ -327,7 +357,8 @@ def _backfill_project_gitignore(booley_dir: Path, ctx: InitContext) -> None:
             ctx.record("booley_dir", "warn", "would add .gitignore")
             return
         guarded_write(gitignore, PROJECT_GITIGNORE, newline="\n")
-        ok(f"added {gitignore} (ignores {', '.join(PROJECT_GITIGNORE_PATTERNS)})")
+        added = f"added {gitignore} (ignores {', '.join(PROJECT_GITIGNORE_PATTERNS)})"
+        _report_gitignore_written(added, gitignore)
         return
 
     # File present — append only the patterns it's missing.  Compare against
@@ -352,7 +383,8 @@ def _backfill_project_gitignore(booley_dir: Path, ctx: InitContext) -> None:
         + "".join(f"{p}\n" for p in missing)
     )
     replace_regular_file(gitignore, (existing + addition).encode("utf-8"))
-    ok(f"added {len(missing)} missing ignore pattern(s) to {gitignore}: {', '.join(missing)}")
+    added = f"added {len(missing)} missing ignore pattern(s) to {gitignore}: {', '.join(missing)}"
+    _report_gitignore_written(added, gitignore)
 
 
 FUSESOC_IGNORE_BODY = (
@@ -1738,7 +1770,7 @@ def _print_configured_advisory(ctx: InitContext) -> None:
     if read_project_origin(booley_dir_for_init(ctx.project_root) / "booley.toml") == "scaffold":
         info("This scaffold Project is already configured; every enabled Flow is wired.")
         info("Optional guide: AGENTS.md. Verify with `booley doctor --deep` in a")
-        info("T3 Code thread's terminal.")
+        info("T3 Code thread's terminal on the main checkout.")
     else:
         info("This project is already configured — booley.toml is populated, AGENTS.md is")
         info(

@@ -55,6 +55,19 @@ _HEADING_LINE = re.compile(r"^\s*(?:[-*+]\s+)?#{1,6}(?:\s|$)")
 _BULLET_LINE = re.compile(r"^[-*+] ")
 # A column-0 setext underline or rule would turn the line above into a heading.
 _SETEXT_UNDERLINE = re.compile(r"^(?:=+|-+)\s*$")
+# The opening line of a fenced code block.
+_FENCE = r"(?:`{3,}(?=[^`\n]*$)|~{3,})"
+# Either a whole fenced block (``fence``), whose text is checked like prose, or an inline
+# code span (CommonMark): a backtick run no backslash escapes, up to the next run of the
+# same length. A span may wrap, but not past a blank line, list item, quote or fence.
+_CODE = re.compile(
+    rf"^[ \t]*(?:(?:[-*+]|\d{{1,9}}[.)])[ \t]+)*(?P<fence>{_FENCE})"
+    r"[\s\S]*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)"
+    r"|(?<![`\\])(?P<ticks>`+)(?!`)"
+    rf"(?:[^\n]|\n(?![ \t]*(?:$|[-*+][ \t]|\d{{1,9}}[.)][ \t]|>|{_FENCE})))*?"
+    r"(?<!`)(?P=ticks)(?!`)",
+    re.MULTILINE,
+)
 
 
 def _require_unreleased_first(text: str) -> None:
@@ -88,6 +101,17 @@ def _fragment_order(name: str) -> tuple[int, int, str]:
     if _ISSUE_NUMBER.fullmatch(prefix):
         return (0, int(prefix), name)
     return (1, 0, name)
+
+
+def _literal_newline_line(text: str) -> int | None:
+    """Return the line of the first literal ``\\n`` outside a code span, or ``None``."""
+    # Blank each span but keep its line breaks, so offsets still map to lines.
+    prose = _CODE.sub(
+        lambda code: code.group() if code["fence"] else re.sub(r"[^\n]", " ", code.group()),
+        re.sub(r"\r\n?", "\n", text),
+    )
+    found = prose.find("\\n")
+    return None if found < 0 else prose.count("\n", 0, found) + 1
 
 
 def _fragment_candidates(directory: Path) -> list[tuple[Path, bool]]:
@@ -146,6 +170,11 @@ def _fragment_lines(path: Path) -> list[str]:
         lines.pop()
     if not lines:
         raise ChangelogError(f"{path}: empty (no non-blank line)")
+    literal = _literal_newline_line(text)
+    if literal is not None:
+        raise ChangelogError(
+            f"{path}: line {literal} has a literal '\\n' outside a code span; break the line instead"
+        )
     for number, line in enumerate(lines, start=1):
         if _HEADING_LINE.match(line):
             raise ChangelogError(f"{path}: line {number} is a Markdown heading: {line.strip()!r}")

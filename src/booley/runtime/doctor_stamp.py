@@ -5,7 +5,7 @@ between diagnoses: an environment could drift for weeks (stale sandbox wheel,
 regenerated devcontainer, edited ``booley.toml``) and burn a multi-hour ticket
 sweep before anyone thought to re-run doctor. The stamp closes that gap cheaply.
 
-On every doctor run that ends with **zero FAILs and zero active WARNs**, doctor
+On every doctor run in the main checkout that ends with **zero FAILs and zero active WARNs**, doctor
 records a timestamp plus an environment fingerprint into the Main Booley Directory
 at ``<booley_dir>/runtime/doctor_stamp.json`` (beside the developer probe and
 the slot store -- the same ADR 0028 bookkeeping home, bind-mounted into the

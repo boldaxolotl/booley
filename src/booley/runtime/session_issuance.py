@@ -35,6 +35,7 @@ from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.core.booley_dir_pin import BooleyDirPinError, require_pinned_entry
 from booley.core.boundary import (
     BoundaryError,
+    as_str,
     require_dict,
     require_int,
     require_opt_str,
@@ -58,6 +59,7 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
 from booley.runtime import host_docker, mount_history
+from booley.runtime.auth_token import WORKSPACE_ID_ENV
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.devcontainer import (
     BOOLEY_DIR_TARGET,
@@ -79,7 +81,7 @@ from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy
-from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV
+from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
 
 _IS_WINDOWS = os.name == "nt"
 STAMP_VERSION = 5
@@ -164,6 +166,7 @@ _ALLOWED_REMOTE_ENV = (
         "BOOLEY_CREDENTIAL_SCHEMA",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "OPENAI_API_KEY",
+        WORKSPACE_ID_ENV,
         LOCAL_TIMEZONE_ENV,
     }
 )
@@ -1501,6 +1504,11 @@ def _validate_environment(
     if cli_record:  # T3 Code's state volume is issued; checked before the key set, as above
         _validate_t3_base_dir(container, project)
         allowed_container.add(T3_BASE_DIR_ENV)
+    if "TZ" in container:
+        zone = as_str(container["TZ"])
+        if zone is None or not is_iana_zone(zone):
+            raise RuntimeSpecError("devcontainer.json TZ is not an IANA zone name")
+        allowed_container.add("TZ")
     if set(container) != allowed_container:
         raise RuntimeSpecError(
             "devcontainer.json contains unsupported container environment: "

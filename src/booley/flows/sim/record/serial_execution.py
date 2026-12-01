@@ -51,7 +51,7 @@ from booley.flows.sim.execution.engine import (
     SimulationExecution,
     simulation_target_environment,
 )
-from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
+from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
 from booley.flows.sim.live_progress import attempt_scope, end_phase
 from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record_files import document_digest
@@ -65,7 +65,7 @@ from booley.flows.test_runs import TestRun
 from booley.runtime.endpoint_execution import work_item_attempt_requeues
 from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.supervised_execution import current_supervised_execution
-from booley.targets.catalog import TargetCatalog
+from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle
 
 from ..build import build_output_tail
@@ -736,24 +736,22 @@ def _immutable_hook_failure(
 ) -> SimulationResult | None:
     if access != "immutable":
         return None
-    surface = project_compile_surface(group.compile_surface)
-    pre_sim = _run_hook(
+    fire = functools.partial(
+        _run_hook,
         handle,
         group.build_root,
         names,
         options,
         run_cwd,
-        False,
         commands=frozen_pre_sim_commands(request.manifest),
         test_runs=work_item_test_runs(request.work_item),
         resource_flags=frozen_resource_flags(request.manifest),
     )
-    if pre_sim is not None:
-        publish_pre_sim_firing(request, pre_sim)
-    if project_compile_surface(group.compile_surface) != surface:
-        raise SimulationRecordIntegrityError(
-            "Project compile inputs changed during immutable Pre-Sim Commands"
-        )
+    pre_sim = run_immutable_pre_sim(
+        fire,
+        publish=functools.partial(publish_pre_sim_firing, request),
+        guard=functools.partial(_compile_surface_guard, group.compile_surface),
+    )
     if pre_sim is None or pre_sim.status == "passed":
         return None
     if pre_sim.status == "spawn_error":
@@ -768,6 +766,19 @@ def _immutable_hook_failure(
         pre_sim.detail,
         time.monotonic() - started,
     )
+
+
+def _compile_surface_guard(surface: TargetCompileSurface) -> Callable[[], None]:
+    """Snapshot the compile inputs an immutable firing must leave unchanged."""
+    before = project_compile_surface(surface)
+
+    def check() -> None:
+        if project_compile_surface(surface) != before:
+            raise SimulationRecordIntegrityError(
+                "Project compile inputs changed during immutable Pre-Sim Commands"
+            )
+
+    return check
 
 
 def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt, RunDirectory]:

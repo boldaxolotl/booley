@@ -368,14 +368,15 @@ def _native_source_test_binary(
 
         binary = native_test_binary(_SOURCE_ROOT)
         monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(binary))
+        from tests.bwave.native_binary import require_exact_binary
+
+        # Wrapper first, so its first import binds the real resolver (#5931).
+        monkeypatch.setattr(
+            "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
+        )
         monkeypatch.setattr(
             "booley.runtime.paths.native_bwave_binary",
             lambda: binary if binary.is_file() else None,
-        )
-        from tests.bwave.native_binary import require_exact_binary
-
-        monkeypatch.setattr(
-            "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
         )
 
 

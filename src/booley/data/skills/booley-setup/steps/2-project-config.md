@@ -72,8 +72,10 @@ Two project-side extension points:
 
 - **`post-setup` hook** — `.booley/hooks/post-setup.sh`, `….py`, or
   extensionless `post-setup` runs in each worktree that
-  `booley worktree prepare` prepares, and a failure removes what the run
-  created; make it idempotent. It may install/build dependencies, copy
+  `booley worktree prepare` prepares, and in the main checkout when
+  `booley session up` starts the Sandbox; make it idempotent. A failure in a
+  worktree removes what the run created; in the main checkout it warns and
+  the Sandbox still starts. It may install/build dependencies, copy
   files, create symlinks, or prepare generated inputs. `booley measure` also
   runs it in its Git-less checkout of a commit, so it must not call `git`.
 - **Project image** — to add open-source tools and project dependencies that
@@ -262,6 +264,14 @@ Authoring rules:
   `flow_options: {tool: verilator, verilator_options: [--timing, --main, --exe]}`
   (`--main`/`--exe` generate and build the C++ main wrapper — there is no
   Booley-injected default). Icarus needs none of this.
+- **Reset and X checking (Verilator, HDL testbench).** To every Verilator sim
+  Target with an HDL testbench that you write or adapt, add
+  `--x-assign, unique, --x-initial, unique` to `verilator_options`, and the
+  `xinit` Test Variant of §2b. Check the Target's main first: `--main` and
+  `--binary` qualify; a Target's own C++ main (a `cppSource` file, no `--main`)
+  qualifies only when it calls `commandArgs(argc, argv)` before it constructs
+  the model. If it does not, add neither the options nor the Variant, and log a
+  §3 deviation naming the file. Skip Cocotb and Icarus Targets.
 - **Verilator 5 also promotes warning classes to hard errors** that the RTL's
   own era never tripped — `%Error-ENUMVALUE` (assigning a non-enum value to an
   enum) is the common one, and it hits **lint** Targets as well as sim. Nothing
@@ -537,10 +547,10 @@ staged into the build tree at that name.
        `[sandbox].image` at it. Tag it with a name *other* than the
        auto-generated `<slug>-booley-sandbox` (which `booley init` regenerates
        and would overwrite).
-  2. Regenerate the artifact per worktree from a
+  2. Regenerate the artifact in each checkout from a
      `.booley/hooks/post-setup` hook (or a `.core` build step), e.g.
      `make TOOLCHAIN_PREFIX=riscv64-unknown-elf- firmware/firmware.hex`, so
-     every run builds it fresh from source rather than reading a stale
+     each checkout builds it from source rather than reading a stale
      committed blob.
 
   Reach for vendoring only for genuinely **static** inputs the upstream repo
@@ -702,6 +712,13 @@ run. Full rules: `/booley-docs/TESTS.md`.
   `args` and `env`. A Variant argument cannot set the `select` option, the
   `seed` option, `+verilator+seed+`, or a plusarg the `.core` Target declares
   as a parameter. On a Cocotb Target a Variant carries `env` only.
+- **The `xinit` Variant.** For each Target that got the x-init options (§2a),
+  add `xinit = ["+verilator+rand+reset+2"]` to the Variants of its reset Test
+  and its smoke Test (plan row 6) where you can identify them, otherwise of its
+  first registered Test. A Test without Variants also gets `default = "plain"`
+  and `plain = []`; a Test that already has Variants keeps its default and
+  gains `xinit`. Add no all-ones Variant. See `/booley-docs/FLOW-SIM.md` →
+  "Reset and X checking".
 - An `env` table (Target or Variant) cannot set `MODULE`, `TESTCASE`,
   `TOPLEVEL`, `TOPLEVEL_LANG`, `RANDOM_SEED`, `LIBPYTHON_LOC`, `PYTHONPATH`,
   `LD_LIBRARY_PATH`, or any `BOOLEY_*`, `COCOTB_*`, `PYGPI_*` or `GPI_*` name. A

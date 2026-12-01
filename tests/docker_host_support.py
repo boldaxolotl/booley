@@ -1,11 +1,13 @@
-"""A fake of the Docker CLI boundary's host memory probe, for Sandbox specs with ``[sandbox].memory``."""
+"""Fakes of the Docker host's memory readings, for Sandbox specs with ``[sandbox].memory``."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from booley.harness import doctor
 from booley.runtime import project_image as pi
 
 _GIB = 1024**3
@@ -23,3 +25,15 @@ def fake_docker_host(
 
     monkeypatch.setattr(pi, "probe_docker_host_memory", probe, raising=False)
     return images
+
+
+def fake_sandbox_meminfo(
+    monkeypatch: pytest.MonkeyPatch, directory: Path, *, memory_gib: int = 32, swap_gib: int = 16
+) -> None:
+    """Answer the memory reading Doctor takes inside the Sandbox, from a file in *directory*."""
+    meminfo = directory / "meminfo"
+    kib = _GIB // 1024
+    meminfo.write_bytes(
+        f"MemTotal: {memory_gib * kib} kB\nSwapTotal: {swap_gib * kib} kB\n".encode()
+    )
+    monkeypatch.setattr(doctor, "_PROC_MEMINFO", meminfo)  # boundary: the host's /proc/meminfo
