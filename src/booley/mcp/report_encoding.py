@@ -382,7 +382,8 @@ def _enforce_structured_budget(payload: dict[str, Any]) -> None:
 
 
 def _simulation_transport_report(report: dict[str, Any]) -> dict[str, Any]:
-    """Drop the per-Test-Run maps (``cycle_counts``, ``records.*.metrics``) from a ``sim`` report.
+    """Drop the per-Test-Run maps (``cycle_counts``, ``records.*.metrics`` and
+    ``records.*.sim_metrics``) from a ``sim`` report.
 
     They grow with the Test Run count; the full values stay in ``report.json``.
     """
@@ -397,7 +398,7 @@ def _simulation_transport_report(report: dict[str, Any]) -> dict[str, Any]:
             **detail,
             "records": {
                 selector: (
-                    {key: value for key, value in record.items() if key != "metrics"}
+                    {k: v for k, v in record.items() if k not in ("metrics", "sim_metrics")}
                     if isinstance(record, dict)
                     else record
                 )

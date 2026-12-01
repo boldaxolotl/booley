@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from booley.flows.metric_declarations import FlowMetricValues
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.standalone_job import (
     STANDALONE_TIMEOUT_S,
@@ -63,8 +64,8 @@ FLOW = "checkout_stub"
 # report, ``wait`` (or any target starting with ``wait``) waits (bounded) for the ``release``
 # marker, ``linger`` is a ``wait`` that takes 7 s to stop once interrupted, and ``env`` records
 # what it saw. Every run appends its target to ``order`` when it
-# starts, and a target starting with ``metrics`` returns a typed detail. Its control
-# directory is written into the source.
+# starts, a target starting with ``metrics`` returns a typed detail, and ``shared`` a
+# coverage run's ``sim`` table entries. Its control directory is written into the source.
 STUB_FLOW = """
 import json, os, signal, time
 from pathlib import Path
@@ -113,6 +114,10 @@ class CheckoutStub(BooleyFlow):
             os._exit(3)  # dies without writing a report or a terminal record
         if target.startswith("metrics"):
             return EndpointOutcome(detail={{"marker": 7}})
+        if target == "shared":
+            top = {{"sim_metrics": {{"plain": {{"tests_failed": 0}}}}}}
+            gone = {{"sim_metrics": {{"unavailable": "no verdict"}}}}
+            return EndpointOutcome(detail={{"records": {{"top": top, "gone": gone}}}})
         if target == "presim":
             # Pre-Sim Commands of core Target ``probe``, then the run evidence's Git lookup.
             from booley.flows.baseline_worktree import git_full_sha
@@ -349,6 +354,16 @@ def test_checkout_flow_returns_outcome_and_reports(
     assert record.report_root == str(world.report_dir.resolve())
     assert len(records_in(world.main)) == 1  # the CLI wrote no second record
     assert result.elapsed_s is not None and result.elapsed_s == document["elapsed_s"]
+
+
+@linux_only
+def test_a_coverage_run_returns_its_sim_table_values(world: World) -> None:
+    from booley.harness.checkout_flow import run_checkout_flow
+
+    result = run_checkout_flow(world.request("shared", coverage=True))
+
+    assert result.sim_metrics == {"top": FlowMetricValues(plain={"tests_failed": 0}, per_clock={})}
+    assert result.sim_unavailable == {"gone": "no verdict"}
 
 
 @linux_only

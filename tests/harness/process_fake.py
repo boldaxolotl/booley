@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
 
 
 @dataclass(eq=False)  # hashed by identity, as a ``Popen`` is
@@ -26,3 +30,18 @@ class FakeProcess:
         if self.returncode is None:
             self.returncode = 0
         return self.returncode
+
+
+def record_module_launches(monkeypatch: pytest.MonkeyPatch, module: str) -> list[list[str]]:
+    """Record each ``python -m <module>`` launch instead of starting it; other commands run."""
+    launches: list[list[str]] = []
+    real = subprocess.Popen
+
+    def popen(args: Any, **kwargs: Any) -> Any:
+        if list(args[1:3]) != ["-m", module]:
+            return real(args, **kwargs)
+        launches.append(list(args))
+        return FakeProcess()
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    return launches

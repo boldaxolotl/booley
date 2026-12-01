@@ -165,11 +165,15 @@ def _start_state(project: Path) -> str:
     return _state_after(project, describe)
 
 
-def _replace_sandbox(project: Path) -> tuple[sr.UpRequest, str | None]:
+def _replace_sandbox(
+    project: Path, before_stop: Callable[[sr.Sandbox], None] | None
+) -> tuple[sr.UpRequest, str | None]:
     """Remove the old headless Sandbox once the reissued spec is proven startable."""
     _reject_vscode_started(project)
-    sr.require_only_canonical_sandbox(project)
+    running = sr.require_only_canonical_sandbox(project)
     request = sr.check_refresh_start(project)
+    if running is not None and before_stop is not None:
+        before_stop(running)
     return request, sr.remove_refresh_predecessor(project)
 
 
@@ -178,9 +182,16 @@ def _complete_invalidations() -> None:
 
 
 def refresh(
-    project_root: Path, images: RuntimeImageOperations, *, verbose: bool = False
+    project_root: Path,
+    images: RuntimeImageOperations,
+    *,
+    verbose: bool = False,
+    before_stop: Callable[[sr.Sandbox], None] | None = None,
 ) -> RefreshResult:
-    """Converge the selected image, then replace the headless Sandbox or keep a current one."""
+    """Converge the selected image, then replace the headless Sandbox or keep a current one.
+
+    ``before_stop`` is called before a running Sandbox is stopped for replacement.
+    """
     project = project_root.resolve(strict=True)
     with host_lifecycle_lock("session refresh"):
         # A withdrawn stamp is what refresh repairs, so it completes pending invalidations
@@ -209,17 +220,20 @@ def refresh(
             _step("reconciling Project files", _UNCHANGED, lambda: images.finalize(project))
             return RefreshResult(image, "kept", current, current)
         _step("reissuing the Sandbox spec", _UNCHANGED, lambda: images.reissue(project))
-        return _replace_and_start(project, image, images)
+        return _replace_and_start(project, image, images, before_stop)
 
 
 def _replace_and_start(
-    project: Path, image: RefreshImage, images: RuntimeImageOperations
+    project: Path,
+    image: RefreshImage,
+    images: RuntimeImageOperations,
+    before_stop: Callable[[sr.Sandbox], None] | None,
 ) -> RefreshResult:
     """Remove the previous Sandbox and relay, then start, verify and finalize the new one."""
     request, previous = _step(
         "removing the previous Sandbox",
         lambda: _replacement_state(project),
-        lambda: _replace_sandbox(project),
+        lambda: _replace_sandbox(project, before_stop),
     )
     _step(
         "removing the license relay",

@@ -105,6 +105,63 @@ Tests run in the order you name them; with `--coverage`, in order of Test name.
 They run in parallel while their memory reservations fit the Memory Budget
 (see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)).
 
+## Reset and X checking
+
+<details markdown>
+<summary>With Verilator</summary>
+
+A reset and X check can find state that the design reads before it writes it,
+typically a flop missing from the reset. A normal Verilator run starts every
+variable at zero, so the bug stays hidden when zero is also the reset value. A
+run with the `xinit` [Test Variant](TESTS.md#test-variants-variants) starts
+unreset state at random values instead.
+
+It works on Verilator Targets with an HDL testbench. On such a Target, a new
+scaffold gives each Test an `xinit` Variant, and Project Setup gives one to the
+reset and smoke Tests (or to the first Test, when it can't identify either).
+Both also add `--x-assign unique` and `--x-initial unique` to the Target's
+Verilator options.
+
+1. Ask the agent, for example:
+
+    > *"Run the `reset` test with `xinit` at 8 seeds on the `sim_soc` Target."*
+
+2. Each seed is recorded. When a Test Run fails, rerun its name, such as
+   `reset+xinit@42`, and Booley repeats it exactly.
+
+Inside the Sandbox:
+
+```bash
+booley flow sim --target sim_soc --test reset+xinit@x8   # 8 random seeds
+```
+
+To check another Test, ask the agent to add `xinit` to it.
+
+Limits:
+
+- The check is probabilistic: at one seed, missing reset state can happen to
+  start at a value that passes. Run several seeds.
+- It is not X-propagation, and it does not model X-optimism in `if` and `case`.
+- Testbench variables and memories start at random values too, so a testbench
+  that relies on them starting at zero must initialize them.
+- A custom C++ `main()` must pass the command-line arguments to Verilator
+  (`commandArgs`) before it builds the model.
+- It is not available on [Cocotb Targets](#cocotb-targets-python-testbenches),
+  whose Variants carry environment variables only.
+- With `--x-assign unique`, an explicit `X` in the design or testbench takes a
+  value picked from the run's seed in every run, plain runs included.
+
+A Project may also add an all-ones Variant, which passes
+`+verilator+rand+reset+1`. The Verilator guide reports that all-ones
+initialization finds the most problems.
+
+The Sandbox Image's
+[Verilator 5.054](SUPPORTED-EDA-TOOLS.md#versions-in-the-sandbox-image)
+defaults to `--x-assign fast`,
+`--x-initial unique` and `+verilator+rand+reset+0` (all zeros).
+
+</details>
+
 ## Cocotb Targets (Python testbenches)
 
 A **Cocotb Target** is a sim Target whose testbench is a
@@ -585,7 +642,7 @@ If a command must write into the build tree, set
 `pre_sim_build_access = "legacy-per-test"`. Each test then gets its own build,
 exposed as `BOOLEY_BUILD_ROOT`, which is slower.
 
-For a setup step that runs once per worktree rather than before every test, use
+For a setup step that runs per checkout rather than before every test, use
 the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyhooks) instead.
 
 ## Sim working directory (`[flows.sim].run_cwd`)

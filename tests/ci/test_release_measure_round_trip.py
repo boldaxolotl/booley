@@ -1,28 +1,28 @@
-"""The measurement round trip on real Git repositories, with ``booley measure`` stubbed."""
+"""The measurement round trip on real Git repositories, with ``booley measure`` scripted."""
 
 from __future__ import annotations
 
 import json
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.git_command_fake import REAL_RUN, GitCommandFake
+from tests.git_support import commit_files, git, repository
+
+from booley.dev_support.demo_contract_codec import load_contract
 
 ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
 
-
-def _trip() -> Any:
-    """Import lazily: the module under test is not part of the test patch's base."""
-    from release_validation import measure_round_trip
-
-    return measure_round_trip
-
+from release_validation import measure_round_trip as trip
 
 CONTRACT = ROOT / ".github/contracts/picorv32-demo.toml"
 METRICS = {"lint_core": {"lint": {"errors_max": 0, "track": ["warnings"]}}}
+PIN_METRICS = "[lint_pin.lint]\nerrors_max = 0\n"
 ALREADY = "abcdef123456 is already Measured by run r-1; showing it (--again measures it again)"
 
 
@@ -50,313 +50,285 @@ def _document(
     }
 
 
-def _head(path: Path) -> str:
-    return _trip()._git(path, "rev-parse", "HEAD")
+# The second demo measure: the report of the already Measured Commit.
+_AGAIN = _completed(0, "Measurement Report\n1 of 1 enforced met\n", ALREADY)
 
 
-def _repository(path: Path, name: str, content: str = "x\n") -> Path:
-    path.mkdir(parents=True)
-    _trip()._git(path, "init", "--quiet", "-b", "main")
-    (path / name).write_bytes(content.encode())
-    _trip()._commit_all(path, "Initial")
-    return path
+@dataclass
+class _Run:
+    """One ``booley measure`` call and what its Project showed at that moment."""
+
+    command: list[str]
+    project: Path
+    env: dict[str, str]
+    metrics: str
+    pin: str = ""  # the submodule commit the Project's HEAD records
+    live: str = ""  # the commit checked out in the submodule's tree
 
 
-class _Demo:
-    """The demo source checkout and its Booley Directory, plus a scripted ``booley measure``."""
+class _Booley:
+    """A scripted ``booley measure``; Git still runs for real.
 
-    def __init__(self, tmp_path: Path) -> None:
-        self.source = _repository(tmp_path / "source", "README")
-        self.state = _repository(tmp_path / "state", "booley.toml", "[project]\n")
-        self.workspace = tmp_path / "workspace"
-        self.workspace.mkdir()
-        self.calls: list[tuple[Path, Path, tuple[str, ...]]] = []
-        self.first: subprocess.CompletedProcess[str] | None = None
-        self.second = _completed(0, "Measurement Report\n1 of 1 enforced met\n", ALREADY)
+    Each call gets the next reply. ``None`` answers with a Measured run of the checked-out
+    commit.
+    """
 
-    def measure(
-        self, project: Path, booley_dir: Path, *args: str
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append((project, booley_dir, args))
-        if args == ("--json",):
-            return self.first or _completed(0, json.dumps(_document(_head(project))))
-        return self.second
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, *replies: subprocess.CompletedProcess[str] | None
+    ) -> None:
+        self.replies = list(replies)
+        self.runs: list[_Run] = []
+        GitCommandFake.install(monkeypatch).others = self.answer
 
-    def run(self) -> dict[str, Any]:
-        return _trip().demo_leg(self.source, self.state, METRICS, self.workspace)
+    def answer(self, command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if command[0] == "git":
+            return REAL_RUN(command, **kwargs)
+        project = Path(kwargs["cwd"])
+        env = kwargs["env"]
+        metrics = (Path(env["BOOLEY_DIR"]) / "metrics.toml").read_text(encoding="utf-8")
+        run = _Run(command, project, env, metrics)
+        if (project / ".gitmodules").is_file():
+            run.pin = git(project, "rev-parse", "HEAD:rtl")
+            run.live = git(project / "rtl", "rev-parse", "HEAD")
+        self.runs.append(run)
+        reply = self.replies[len(self.runs) - 1]
+        if reply is not None:
+            return reply
+        return _completed(0, json.dumps(_document(git(project, "rev-parse", "HEAD"))))
 
 
-def _demo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Demo:
-    scripted = _Demo(tmp_path)
-    monkeypatch.setattr(_trip(), "_measure", scripted.measure)
-    return scripted
+def _demo_sources(root: Path) -> tuple[Path, Path]:
+    """The demo source checkout and its Booley Directory."""
+    source, state = repository(root / "source"), repository(root / "state")
+    commit_files(source, {"README": "x\n"})
+    commit_files(state, {"booley.toml": "[project]\n"})
+    return source, state
+
+
+def _demo_leg(root: Path, source: Path, state: Path) -> dict[str, Any]:
+    workspace = root / "workspace"
+    workspace.mkdir()
+    return trip.demo_leg(source, state, METRICS, workspace)
 
 
 def test_demo_round_trip_commits_contract_metrics_and_requires_a_measured_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    demo = _demo(tmp_path, monkeypatch)
-    source_head, source_state_head = _head(demo.source), _head(demo.state)
-    evidence = demo.run()
+    source, source_state = _demo_sources(tmp_path)
+    heads = [git(path, "rev-parse", "HEAD") for path in (source, source_state)]
+    booley = _Booley(monkeypatch, None, _AGAIN)
 
-    clone, state = demo.workspace / "demo", demo.workspace / "demo" / ".booley"
-    committed = _trip()._git(state, "show", "HEAD:metrics.toml")
-    assert committed == _trip().render_metrics(METRICS).strip()
+    evidence = _demo_leg(tmp_path, source, source_state)
+
+    clone = tmp_path / "workspace" / "demo"
+    state = clone / ".booley"
+    committed = git(state, "show", "HEAD:metrics.toml")
+    assert committed == trip.render_metrics(METRICS).strip()
     assert "[lint_core.lint]" in committed and "errors_max = 0" in committed
     assert evidence == {
-        "commit": _head(clone),
-        "booley_directory_commit": _head(state),
+        "commit": git(clone, "rev-parse", "HEAD"),
+        "booley_directory_commit": git(state, "rev-parse", "HEAD"),
         "run_id": "r-1",
         "verdict": "1 of 1 enforced met",
         "exit_code": 0,
         "measured": True,
     }
-    assert [(call[0], call[1]) for call in demo.calls] == [(clone, state)] * 2
-    assert [call[2] for call in demo.calls] == [("--json",), ()]
+    measure = [sys.executable, "-m", "booley.harness.booley", "measure"]
+    assert [run.command for run in booley.runs] == [[*measure, "--json"], measure]
+    for run in booley.runs:
+        assert (run.project, run.env["BOOLEY_DIR"], run.env["NO_COLOR"]) == (
+            clone,
+            str(state),
+            "1",
+        )
     # The caller's checkouts are only cloned.
-    assert (_head(demo.source), _head(demo.state)) == (source_head, source_state_head)
-    assert not (demo.state / "metrics.toml").exists()
-    assert "/.booley" in (clone / ".git/info/exclude").read_text()
+    assert [git(path, "rev-parse", "HEAD") for path in (source, source_state)] == heads
+    assert not (source_state / "metrics.toml").exists()
+    assert "/.booley" in (clone / ".git/info/exclude").read_text(encoding="utf-8")
 
 
 def test_demo_round_trip_commits_even_when_the_demo_declares_the_same_metrics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    demo = _demo(tmp_path, monkeypatch)
-    (demo.state / "metrics.toml").write_bytes(_trip().render_metrics(METRICS).encode())
-    _trip()._commit_all(demo.state, "Declare the metrics already")
-    before = _head(demo.state)
-    evidence = demo.run()
+    source, state = _demo_sources(tmp_path)
+    before = commit_files(state, {"metrics.toml": trip.render_metrics(METRICS)})
+    _Booley(monkeypatch, None, _AGAIN)
+
+    evidence = _demo_leg(tmp_path, source, state)
+
     assert evidence["booley_directory_commit"] != before
 
 
-def test_demo_round_trip_fails_when_measure_exits_nonzero(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+_OTHER_SHA = "0" * 40
+_FAILED = r"(?s)exited {}\nstdout:\nreport on stdout\nstderr:\nreason on stderr"
+
+
+def _first(**changes: Any) -> subprocess.CompletedProcess[str]:
+    return _completed(0, json.dumps(_document(_OTHER_SHA, **changes)))
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "message"),
+    [
+        *(
+            pytest.param(
+                _completed(code, "report on stdout", "reason on stderr"),
+                _AGAIN,
+                _FAILED.format(code),
+                id=f"exit-{code}",
+            )
+            for code in (1, 2)
+        ),
+        pytest.param(_first(status="stopped"), _AGAIN, "not Measured", id="stopped"),
+        pytest.param(_first(verdict="unmet"), _AGAIN, "not Measured", id="unmet"),
+        pytest.param(_first(), _AGAIN, "measured '0000", id="other-commit"),
+        pytest.param(_completed(0, "not json"), _AGAIN, "unreadable run document", id="not-json"),
+        pytest.param(_completed(0, "[]"), _AGAIN, "not an object", id="not-an-object"),
+        pytest.param(None, _completed(1, "", "unmet"), r"second measure.*exited 1", id="again-1"),
+        pytest.param(
+            None,
+            _completed(0, "Measurement Report\nok\n", "ran again"),
+            "not a Measured Commit",
+            id="measured-again",
+        ),
+        pytest.param(None, _completed(0, "", ALREADY), "no verdict line", id="no-output"),
+        pytest.param(
+            None,
+            _completed(0, "Measurement Report\n \n", ALREADY),
+            "no verdict line",
+            id="blank-verdict",
+        ),
+    ],
+)
+def test_demo_round_trip_fails_without_two_measured_reports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: subprocess.CompletedProcess[str] | None,
+    second: subprocess.CompletedProcess[str],
+    message: str,
 ) -> None:
-    demo = _demo(tmp_path, monkeypatch)
-    for code in (1, 2):
-        demo.first = _completed(code, "report on stdout", "reason on stderr")
-        with pytest.raises(_trip().RoundTripError, match=f"exited {code}") as error:
-            _trip().demo_leg(demo.source, demo.state, METRICS, _fresh(tmp_path))
-        assert "report on stdout" in str(error.value)
-        assert "reason on stderr" in str(error.value)
+    source, state = _demo_sources(tmp_path)
+    _Booley(monkeypatch, first, second)
 
-
-def test_demo_round_trip_fails_when_the_second_measure_exits_nonzero(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    demo = _demo(tmp_path, monkeypatch)
-    demo.second = _completed(1, "", "unmet")
-    with pytest.raises(_trip().RoundTripError, match=r"second measure.*exited 1"):
-        demo.run()
-
-
-def test_demo_round_trip_refuses_exit_zero_without_a_measured_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    demo = _demo(tmp_path, monkeypatch)
-    head = _head(demo.source)
-    cases = [
-        (_completed(0, json.dumps(_document(head, status="stopped"))), "not Measured"),
-        (_completed(0, json.dumps(_document(head, verdict="unmet"))), "not Measured"),
-        (_completed(0, json.dumps(_document("0" * 40))), "measured '0000"),
-        (_completed(0, "not json"), "unreadable run document"),
-        (_completed(0, "[]"), "not an object"),
-    ]
-    for first, message in cases:
-        demo.first = first
-        with pytest.raises(_trip().RoundTripError, match=message):
-            _trip().demo_leg(demo.source, demo.state, METRICS, _fresh(tmp_path))
-    demo.first = None
-    for second, message in [
-        (_completed(0, "Measurement Report\nok\n", "ran again"), "not a Measured Commit"),
-        (_completed(0, "", ALREADY), "no verdict line"),
-        (_completed(0, "Measurement Report\n \n", ALREADY), "no verdict line"),
-    ]:
-        demo.second = second
-        with pytest.raises(_trip().RoundTripError, match=message):
-            _trip().demo_leg(demo.source, demo.state, METRICS, _fresh(tmp_path))
-
-
-def _fresh(tmp_path: Path) -> Path:
-    root = tmp_path / f"fresh-{len(list(tmp_path.glob('fresh-*')))}"
-    root.mkdir()
-    return root
-
-
-class _Pins:
-    """A scripted ``booley measure`` that records which commit each run could see."""
-
-    def __init__(self) -> None:
-        self.seen: list[tuple[str, str]] = []
-        self.replies: list[subprocess.CompletedProcess[str]] = []
-
-    def measure(
-        self, project: Path, booley_dir: Path, *args: str
-    ) -> subprocess.CompletedProcess[str]:
-        assert booley_dir == project / ".booley" and args == ("--json",)
-        pin = _trip()._git(project, "rev-parse", "HEAD:rtl")
-        self.seen.append((pin, _trip()._git(project / "rtl", "rev-parse", "HEAD")))
-        assert (project / ".booley/metrics.toml").read_text() == (
-            "[lint_pin.lint]\nerrors_max = 0\n"
-        )
-        return self.replies[len(self.seen) - 1]
+    with pytest.raises(trip.RoundTripError, match=message):
+        _demo_leg(tmp_path, source, state)
 
 
 def _good() -> subprocess.CompletedProcess[str]:
     return _completed(0, json.dumps(_document("a" * 40, target="lint_pin")))
 
 
-def _bad(**changes: Any) -> subprocess.CompletedProcess[str]:
-    document = _document("b" * 40, target="lint_pin", value=1, verdict="unmet")
-    return _completed(changes.pop("code", 1), json.dumps(document | changes))
-
-
-def _pins(monkeypatch: pytest.MonkeyPatch) -> _Pins:
-    scripted = _Pins()
-    monkeypatch.setattr(_trip(), "_measure", scripted.measure)
-    return scripted
+def _bad(code: int = 1, **changes: Any) -> subprocess.CompletedProcess[str]:
+    """The bad pin's run; *changes* override ``_document``'s arguments."""
+    arguments: dict[str, Any] = {"target": "lint_pin", "value": 1, "verdict": "unmet"}
+    return _completed(code, json.dumps(_document("b" * 40, **(arguments | changes))))
 
 
 def test_submodule_leg_measures_the_pin_while_the_live_tree_differs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pins = _pins(monkeypatch)
-    pins.replies = [_good(), _bad()]
-    evidence = _trip().submodule_leg(tmp_path)
+    booley = _Booley(monkeypatch, _good(), _bad())
 
-    (first_pin, first_live), (second_pin, second_live) = pins.seen
-    assert first_pin != first_live  # the live tree is ahead of the pin
-    assert second_pin == first_live and second_live == first_pin  # the pin moved, the tree did not
+    evidence = trip.submodule_leg(tmp_path)
+
+    project = tmp_path / "project"
+    for run in booley.runs:
+        assert (run.command[-2:], run.project) == (["measure", "--json"], project)
+        assert (run.env["BOOLEY_DIR"], run.metrics) == (str(project / ".booley"), PIN_METRICS)
+    first, second = booley.runs
+    assert first.pin != first.live  # the live tree is ahead of the pin
+    assert (second.pin, second.live) == (first.live, first.pin)  # the pin moved, the tree did not
     assert evidence == {
-        "pinned": first_pin,
-        "live": first_live,
+        "pinned": first.pin,
+        "live": first.live,
         "exit_code": 0,
         "measured": True,
         "bad_pin": {"exit_code": 1, "errors": 1, "verdict": "unmet"},
     }
     # The pinned commit is the clean RTL; the other holds the lint error.
     ip = tmp_path / "ip"
-    assert "undeclared_net" not in _trip()._git(ip, "show", f"{first_pin}:pin.sv")
-    assert "undeclared_net" in _trip()._git(ip, "show", f"{first_live}:pin.sv")
-    assert "default_nettype none" in _trip()._git(ip, "show", f"{first_live}:pin.sv")
+    assert "undeclared_net" not in git(ip, "show", f"{first.pin}:pin.sv")
+    assert "undeclared_net" in git(ip, "show", f"{first.live}:pin.sv")
+    assert "default_nettype none" in git(ip, "show", f"{first.live}:pin.sv")
 
 
-def test_submodule_leg_fails_when_the_bad_pin_still_passes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pins = _pins(monkeypatch)
-    pins.replies = [_good(), _good()]
-    with pytest.raises(_trip().RoundTripError, match=r"pin at the bad RTL.*exited 0"):
-        _trip().submodule_leg(tmp_path)
+_NO_LINT_TABLE = "did not complete a lint_pin lint table"
 
 
-def test_submodule_leg_fails_when_the_clean_pin_is_not_measured(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pins = _pins(monkeypatch)
-    pins.replies = [_bad(), _bad()]
-    with pytest.raises(_trip().RoundTripError, match="pin at the clean RTL"):
-        _trip().submodule_leg(tmp_path)
-
-
-def test_submodule_leg_rejects_a_bad_pin_run_that_did_not_lint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cases = [
-        (_bad(code=2), "exited 2"),
-        (_bad(code=130), "exited 130"),
-        (_bad(tables=[]), "did not complete a lint_pin lint table"),
-        (_bad(status="stopped"), "did not complete"),
-        (
-            _completed(
-                1, json.dumps(_document("b" * 40, target="other", value=1, verdict="unmet"))
-            ),
-            "did not complete a lint_pin lint table",
+@pytest.mark.parametrize(
+    ("replies", "message"),
+    [
+        pytest.param((_good(), _good()), r"pin at the bad RTL.*exited 0", id="bad-pin-passes"),
+        pytest.param((_bad(), _bad()), "pin at the clean RTL", id="clean-pin-unmet"),
+        *(
+            pytest.param((_good(), reply), message, id=name)
+            for name, reply, message in [
+                ("exit-2", _bad(code=2), "exited 2"),
+                ("exit-130", _bad(code=130), "exited 130"),
+                ("no-tables", _bad(with_table=False), _NO_LINT_TABLE),
+                ("stopped", _bad(status="stopped"), "did not complete"),
+                ("other-target", _bad(target="other"), _NO_LINT_TABLE),
+                ("no-errors-result", _bad(key="x", verdict="met"), "no errors_max result"),
+                ("zero-errors", _bad(value=0), "errors=0"),
+                ("error-verdict", _bad(verdict="error"), "verdict is 'error'"),
+                ("not-json", _completed(1, "not json"), "unreadable run document"),
+            ]
         ),
-        (
-            _completed(1, json.dumps(_document("b" * 40, target="lint_pin", key="x", value=1))),
-            "no errors_max result",
-        ),
-        (
-            _completed(
-                1, json.dumps(_document("b" * 40, target="lint_pin", value=0, verdict="unmet"))
-            ),
-            "errors=0",
-        ),
-        (
-            _completed(
-                1, json.dumps(_document("b" * 40, target="lint_pin", value=1, verdict="error"))
-            ),
-            "verdict is 'error'",
-        ),
-        (_completed(1, "not json"), "unreadable run document"),
-    ]
-    pins = _pins(monkeypatch)
-    for reply, message in cases:
-        pins.seen.clear()
-        pins.replies = [_good(), reply]
-        with pytest.raises(_trip().RoundTripError, match=message):
-            _trip().submodule_leg(_fresh(tmp_path))
-
-
-def test_round_trip_runs_both_legs_on_the_contract_metrics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ],
+)
+def test_submodule_leg_requires_the_pin_to_decide_the_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replies: tuple[subprocess.CompletedProcess[str], ...],
+    message: str,
 ) -> None:
-    seen: dict[str, Any] = {}
+    _Booley(monkeypatch, *replies)
 
-    def demo_leg(project: Path, state: Path, metrics: Any, workspace: Path) -> dict[str, Any]:
-        seen.update(project=project, state=state, metrics=metrics, workspace=workspace)
-        return {"demo": True}
+    with pytest.raises(trip.RoundTripError, match=message):
+        trip.submodule_leg(tmp_path)
 
-    monkeypatch.setattr(_trip(), "demo_leg", demo_leg)
-    monkeypatch.setattr(_trip(), "submodule_leg", lambda workspace: {"workspace": workspace.name})
-    evidence = _trip().round_trip(
-        project=tmp_path / "p", project_state=tmp_path / "s", contract=CONTRACT, image_digest="d"
-    )
-    assert evidence == {
-        "schema": 1,
-        "image_digest": "d",
-        "demo": {"demo": True},
-        "submodule": {"workspace": "submodule-leg"},
+
+def _cli(tmp_path: Path, project: Path, state: Path, image_digest: str) -> list[str]:
+    arguments = {
+        "--project": project,
+        "--project-state": state,
+        "--contract": CONTRACT,
+        "--image-digest": image_digest,
+        "--evidence": tmp_path / "out" / "measurement.json",
     }
-    assert seen["metrics"] == METRICS and seen["project"] == (tmp_path / "p").resolve()
-    assert seen["workspace"].name == "demo-leg" and not seen["workspace"].exists()
+    return [str(word) for pair in arguments.items() for word in pair]
 
 
-def _cli(tmp_path: Path, *extra: str) -> list[str]:
-    return [
-        "--project",
-        str(tmp_path),
-        "--project-state",
-        str(tmp_path),
-        "--contract",
-        str(CONTRACT),
-        "--evidence",
-        str(tmp_path / "out" / "measurement.json"),
-        *extra,
-    ]
-
-
-def test_main_writes_the_evidence_atomically(
+def test_main_runs_both_legs_and_writes_the_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(_trip(), "round_trip", lambda **kwargs: {"digest": kwargs["image_digest"]})
-    assert _trip().main(_cli(tmp_path, "--image-digest", "sha256:x")) == 0
+    source, state = _demo_sources(tmp_path)
+    booley = _Booley(monkeypatch, None, _AGAIN, _good(), _bad())
+
+    assert trip.main(_cli(tmp_path, source, state, "sha256:x")) == 0
+
     written = tmp_path / "out" / "measurement.json"
-    assert json.loads(written.read_text()) == {"digest": "sha256:x"}
+    evidence = json.loads(written.read_text(encoding="utf-8"))
+    assert (evidence["schema"], evidence["image_digest"]) == (1, "sha256:x")
+    assert evidence["demo"]["verdict"] == "1 of 1 enforced met"
+    assert evidence["submodule"]["bad_pin"] == {"exit_code": 1, "errors": 1, "verdict": "unmet"}
     assert [path.name for path in written.parent.iterdir()] == ["measurement.json"]
     assert "passed" in capsys.readouterr().out
+    demo_run, _, pin_run, _ = booley.runs
+    assert demo_run.metrics == trip.render_metrics(load_contract(CONTRACT).target_metrics)
+    assert pin_run.metrics == PIN_METRICS
+    assert pin_run.project.parent.name == "submodule-leg"
+    workspace = demo_run.project.parent
+    assert workspace.name == "demo-leg" and not workspace.exists()
 
 
 def test_main_fails_without_writing_evidence_when_the_round_trip_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def fail(**_kwargs: Any) -> dict[str, Any]:
-        raise _trip().RoundTripError("demo: booley measure exited 1")
+    source, state = _demo_sources(tmp_path)
+    _Booley(monkeypatch, _completed(1, "", "unmet"))
 
-    monkeypatch.setattr(_trip(), "round_trip", fail)
-    assert _trip().main(_cli(tmp_path, "--image-digest", "sha256:x")) == 1
+    assert trip.main(_cli(tmp_path, source, state, "sha256:x")) == 1
     assert "exited 1" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
 
@@ -364,28 +336,15 @@ def test_main_fails_without_writing_evidence_when_the_round_trip_fails(
 def test_main_refuses_a_blank_image_digest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(_trip(), "round_trip", lambda **_kwargs: pytest.fail("ran"))
-    assert _trip().main(_cli(tmp_path, "--image-digest", " ")) == 2
+    booley = _Booley(monkeypatch)
+
+    assert trip.main(_cli(tmp_path, tmp_path, tmp_path, " ")) == 2
     assert "must not be blank" in capsys.readouterr().err
+    assert booley.runs == []
 
 
 def test_git_failure_names_the_command(tmp_path: Path) -> None:
-    with pytest.raises(_trip().RoundTripError, match="git rev-parse HEAD failed"):
-        _trip()._git(tmp_path, "rev-parse", "HEAD")
+    missing = tmp_path / "missing"
 
-
-def test_measure_runs_booley_measure_in_the_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    seen: dict[str, Any] = {}
-
-    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        seen.update(command=command, **kwargs)
-        return _completed(0)
-
-    monkeypatch.setattr(subprocess, "run", run)
-    _trip()._measure(tmp_path, tmp_path / ".booley", "--json")
-    assert seen["command"][1:] == ["-m", "booley.harness.booley", "measure", "--json"]
-    assert seen["cwd"] == tmp_path
-    assert seen["env"]["BOOLEY_DIR"] == str(tmp_path / ".booley")
-    assert seen["env"]["NO_COLOR"] == "1"
+    with pytest.raises(trip.RoundTripError, match=r"git clone --quiet .* failed"):
+        _demo_leg(tmp_path, missing, missing)

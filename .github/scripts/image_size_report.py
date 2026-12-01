@@ -72,15 +72,6 @@ def _manifest_entry(document: object, os_name: str, architecture: str) -> dict:
     raise ValueError(f"manifest has no {os_name}/{architecture} entry")
 
 
-def compressed_layers(
-    document: object, *, os_name: str = "linux", architecture: str = "amd64"
-) -> dict[str, int]:
-    """Return unique compressed layer sizes from verbose manifest JSON."""
-    return _unique_layers(
-        _compressed_layer_rows(document, os_name=os_name, architecture=architecture)
-    )
-
-
 def _compressed_layer_rows(
     document: object, *, os_name: str, architecture: str
 ) -> tuple[LayerMeasurement, ...]:

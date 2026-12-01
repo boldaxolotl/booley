@@ -150,13 +150,22 @@ def _evidence_case(kind):
     return report
 
 
-def _setup(tmp_path, monkeypatch, *, tests='["smoke", "full"]', overlay=True, sim_enabled=True):
+def _setup(
+    tmp_path,
+    monkeypatch,
+    *,
+    tests='["smoke", "full"]',
+    variants="",
+    overlay=True,
+    sim_enabled=True,
+):
     """A healthy whole-run Project; *tests* is the `sim_fast` list `tests.toml` selects from."""
     git_init(tmp_path)
     booley_dir = write_project(tmp_path)
     serve_healthy_doctor_host(monkeypatch, tmp_path)
     if tests is not None:
-        (booley_dir / "tests.toml").write_text(f"[sim_fast]\ntests = {tests}\n", encoding="utf-8")
+        text = f"[sim_fast]\ntests = {tests}\n{variants}"
+        (booley_dir / "tests.toml").write_text(text, encoding="utf-8")
     if overlay:
         write_bad_overlay(booley_dir)
     if not sim_enabled:
@@ -325,24 +334,31 @@ def test_sim_bad_case_accepts_the_unselected_test_identity(tmp_path, monkeypatch
     assert "sim.selftest.bad" not in _reasons(booley_dir)
 
 
+_DEFAULT_VARIANT = '[sim_fast.variants.hello_world]\ndefault = "plain"\nplain = []\n'
+
+
 @pytest.mark.parametrize(
-    ("selected", "test", "variant", "accepted"),
-    [("cocotb_test", "cocotb_test", None, True), ("hello_world", "hello_world", "fast", False)],
-    ids=["test", "variant-not-selected"],
+    ("declared", "variants", "selector", "variant", "accepted"),
+    [
+        ("cocotb_test", "", "cocotb_test", None, True),
+        ("hello_world", "", "hello_world", "fast", False),
+        ("hello_world", _DEFAULT_VARIANT, "hello_world+plain", "plain", True),
+    ],
+    ids=["test", "variant-not-selected", "default-variant"],
 )
 def test_sim_bad_case_grades_the_selected_test_and_variant(
-    tmp_path, monkeypatch, selected, test, variant, accepted
+    tmp_path, monkeypatch, declared, variants, selector, variant, accepted
 ):
     """The bad case is graded on the run carrying the selected Test and its Variant."""
-    booley_dir = _setup(tmp_path, monkeypatch, tests=json.dumps([selected]))
+    booley_dir = _setup(tmp_path, monkeypatch, tests=json.dumps([declared]), variants=variants)
 
     def on_bad(_argv, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(_simulation_failure_report(test=test, variant=variant)))
+        path.write_text(json.dumps(_simulation_failure_report(test=declared, variant=variant)))
 
     result, launches = _deep_run(booley_dir, monkeypatch, on_bad)
 
-    assert [argv[argv.index("--test") + 1] for _f, _k, argv, _p in launches] == [selected] * 2
+    assert [argv[argv.index("--test") + 1] for _f, _k, argv, _p in launches] == [selector] * 2
     assert _sim_rows(result)[1:] == [("pass", None) if accepted else _UNVALIDATED]
     assert ("sim.selftest.bad" in _reasons(booley_dir)) is not accepted
 

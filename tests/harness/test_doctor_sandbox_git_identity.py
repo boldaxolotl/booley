@@ -1,13 +1,15 @@
 """In-Sandbox Doctor warns when Git would not commit as ``[agent.git]`` (#2122).
 
 Real ``git`` runs with ``GIT_CONFIG_SYSTEM`` / ``GIT_CONFIG_GLOBAL`` pointed at temp files
-(a GitHub Codespaces gitconfig layering), and the Sandbox's ``GIT_CONFIG_COUNT`` override is
-set (or not) in the environment.
+(standing in for a Sandbox's system and global gitconfig), and the Sandbox's
+``GIT_CONFIG_COUNT`` override is set (or not) in the environment.
 """
 
 from __future__ import annotations
 
+import re
 import shutil
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -15,7 +17,6 @@ import pytest
 from booley.audit.diagnostic_results import Severity
 from booley.harness import sandbox_git_identity
 from booley.harness.sandbox_git_identity import IdentityCheck
-from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
 from tests.subprocess_budget import run_bounded_child
@@ -112,8 +113,11 @@ def _subjects(checks: dict[str, list[IdentityCheck]]) -> list[str | None]:
 
 _VISITOR = ("Visitor", "v@example.com")
 _RECREATE = (
-    f"recreate the Sandbox so it picks up the current [agent.git] ({UNKNOWN_SANDBOX_STEPS})"
+    "recreate the Sandbox so it picks up the current [agent.git] "
+    "(run `booley session refresh` on the host; with your own image, follow the steps in "
+    "https://booley.dev/docs/sandbox/#applying-sandbox-changes)"
 )
+_NO_EDITOR = re.compile(r"VS\s?Code|Dev\s+Containers?|Codespaces?|dev\.containers|editor")
 
 
 _NAME_ONLY = ({"system": ("Visitor", "visitor@example.com")}, [("user.name", AGENT_NAME)])
@@ -148,6 +152,7 @@ def test_override_warning_names_the_problem(sandbox_git, identities, pairs, toml
     assert not lacks or lacks not in check.warning
     if not toml:
         assert _RECREATE in check.fix
+        assert _NO_EDITOR.search(check.fix) is None
         assert "refresh and recreate" not in check.fix
 
 
@@ -181,12 +186,22 @@ def test_gitconfig_identity_is_foreign_unless_it_is_the_image_default(
 
 
 _GH = "!f() {\n /usr/bin/gh auth git-credential; }; f"
+_QUOTED = '!f() { echo "a\\b"; }; f'
+_STORE_FIX = (
+    "remove this credential helper line from the gitconfig named above (if your image "
+    "sets it, remove it there and follow the steps in "
+    "https://booley.dev/docs/sandbox/#applying-sandbox-changes); or, to accept this "
+    "helper, add a [[waiver]] to doctor-waivers.toml (version = 1) with check = "
+    '"sandbox.git-credential-helper", subject = "credential.helper=store", '
+    'reason = "<why>", and permanent = true or expires = <YYYY-MM-DD>'
+)
 
 
 def test_each_credential_helper_warns_with_its_own_subject_and_file(sandbox_git):
     sandbox_git.add_credential_helper("system", "store")
     for helper in ("store", _GH):
         sandbox_git.add_credential_helper("global", helper, "https://github.com")
+    sandbox_git.add_credential_helper("global", _QUOTED)
     sandbox_git.set_full_override()
 
     checks = _inspect(sandbox_git)[CREDENTIAL_ID]
@@ -195,18 +210,28 @@ def test_each_credential_helper_warns_with_its_own_subject_and_file(sandbox_git)
         "credential.helper=store",
         "credential.https://github.com.helper=store",
         "credential.https://github.com.helper=!f() { /usr/bin/gh auth git-credential; }; f",
+        f"credential.helper={_QUOTED}",
+    ]
+    literals = [  # each subject as the TOML string the user copies
+        '"credential.helper=store"',
+        '"credential.https://github.com.helper=store"',
+        '"credential.https://github.com.helper=!f() { /usr/bin/gh auth git-credential; }; f"',
+        r'"credential.helper=!f() { echo \"a\\b\"; }; f"',
     ]
     system, global_ = (sandbox_git.config_files[s].as_posix() for s in ("system", "global"))
-    for check, file in zip(checks, (system, global_, global_), strict=True):
+    files = (system, global_, global_, global_)
+    for check, file, literal in zip(checks, files, literals, strict=True):
         assert check.warning is not None
         assert check.warning.check_id == CREDENTIAL_ID
         # Git echoes the path as given for some scopes and slash-normalized for others.
         message = check.warning.replace("\\", "/")
         assert file in message
         assert (system if file == global_ else global_) not in message
-        assert "editor attach" in message
-        assert "dev.containers.gitCredentialHelperConfigLocation" in check.fix
-        assert "with this warning's subject" in check.fix
+        assert _NO_EDITOR.search(message + check.fix) is None
+        assert "remove this credential helper line" in check.fix
+        assert f'check = "{CREDENTIAL_ID}", subject = {literal},' in check.fix
+        assert tomllib.loads(f"subject = {literal}")["subject"] == check.warning.subject
+    assert checks[0].fix == _STORE_FIX
 
 
 @pytest.mark.parametrize(
@@ -242,6 +267,12 @@ def test_credential_helper_is_listed_not_run(sandbox_git, tmp_path):
     add("global", "!f() { echo username=SECRET3; }; f")
     add("global", "!f() { echo 'password=SECRET4 SECRET5'; }; f")
     add("global", "store", "https://user:SEC@RET6@example.com")
+    quoted = ('password="my secret pw"', "username='my secret pw'", r'password="my \"secret\" pw"')
+    mid_word = ('password=my"secret pw"', "'password=my'", 'https://x?password="my@secret pw"')
+    both_sides = ("""'password="my secret" pw'""", """\"password=''my secret' pw\"""")
+    for arg in quoted + mid_word + both_sides:
+        add("global", f"!f() {{ echo {arg}; }}; f")
+    add("global", '!f() { echo username="my secret pw')
     before = global_file.read_bytes()
     sandbox_git.set_full_override()
 
@@ -253,6 +284,15 @@ def test_credential_helper_is_listed_not_run(sandbox_git, tmp_path):
         f"credential.helper=!sh {script.as_posix()}",
         "credential.helper=!f() { echo username=*** }; f",
         "credential.helper=!f() { echo 'password=*** }; f",
+        "credential.helper=!f() { echo password=*** }; f",
+        "credential.helper=!f() { echo username=*** }; f",
+        "credential.helper=!f() { echo password=*** }; f",
+        "credential.helper=!f() { echo password=*** }; f",
+        "credential.helper=!f() { echo 'password=*** }; f",
+        "credential.helper=!f() { echo https://x?password=*** }; f",
+        "credential.helper=!f() { echo 'password=***",
+        'credential.helper=!f() { echo "password=***',
+        "credential.helper=!f() { echo username=***",
         "credential.https://***@example.com.helper=store",
         "credential.https://***@example.com.helper=store",
     ]
@@ -263,7 +303,7 @@ def test_credential_helper_is_listed_not_run(sandbox_git, tmp_path):
     everything = "".join(
         c.passed + str(c.warning) + c.fix for results in checks.values() for c in results
     ) + "".join(map(str, subjects))
-    for secret in ("SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5", "RET6"):
+    for secret in ("SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5", "RET6", "secret"):
         assert secret not in everything
     assert global_file.read_bytes() == before
 
@@ -327,7 +367,7 @@ def test_doctor_helper_waiver_reaches_only_its_subject(sandbox_git, monkeypatch,
     sandbox_git.set_full_override()
     sandbox_git.add_credential_helper("system", "store")
     # Two helpers that redact identically must stay two warnings.
-    for secret in ("alpha", "beta"):
+    for secret in ("alpha", '"beta gamma"'):
         sandbox_git.add_credential_helper("global", f"!f() {{ echo password={secret}; }}; f")
     target = f'subject = "{subject}"\n' if subject else ""
     waiver = f'version = 1\n[[waiver]]\ncheck = "{CREDENTIAL_ID}"\n{target}'

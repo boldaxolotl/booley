@@ -2,8 +2,9 @@
 
 The command composes the measurement building blocks: it exports the commit, reads the
 checkout's own ``metrics.toml``, runs the Project's post-setup hook there (an input the Project
-builds is not in the export), preflights and runs one child Flow per rules table inside
-the admission queue (:mod:`booley.harness.measure_children`), stores the Measurement Run in
+builds is not in the export), preflights and runs one child Flow per rules table (a
+Target's ``sim`` and ``coverage`` tables share one) inside the admission queue
+(:mod:`booley.harness.measure_children`), stores the Measurement Run in
 the Main Booley Directory, writes the Markdown report and prints the report. A commit that is
 already Measured is not measured again: its stored run is shown, unless ``--again`` or
 ``--target`` is given. The run is a Standalone Job of its own, so the Dashboard shows it like
@@ -49,6 +50,7 @@ from booley.config.feature_flags import feature_enabled, readable_features
 from booley.flows.sim.coverage_waiver_entries import WAIVER_ENTRIES_FLAG
 from booley.harness.checkout_flow import CheckoutFlowError, run_post_setup_hook
 from booley.harness.measure_children import (
+    ChildPlan,
     ChildrenOutcome,
     PreparedChild,
     prepare_children,
@@ -62,7 +64,6 @@ from booley.measurement.metrics_file import (
     METRICS_FILE,
     MetricsFileError,
     MetricsRules,
-    TableRules,
     load_metrics_rules,
 )
 from booley.measurement.protected_set import protected_set
@@ -270,7 +271,7 @@ class _Preflight:
     protected: tuple[str, ...]
     toolchain: ToolchainFingerprint
     targets: list[str]
-    prepared: list[tuple[TableRules, PreparedChild]]
+    prepared: list[tuple[ChildPlan, PreparedChild]]
 
 
 def _run_hook(checkout: Path, main: Path, run_id: str) -> None:

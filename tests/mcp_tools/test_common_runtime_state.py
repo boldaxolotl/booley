@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
-import json
 import os
+import time
 from collections.abc import Iterator
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 
-from booley.runtime import job_records
+from booley.mcp import handle_pruning
+from booley.mcp import server as mcp_server
+from booley.runtime import handles, job_records, job_slots
 from booley.runtime.booley_dir import reset_cache
+from booley.runtime.handles import HandleStore, register_job
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session_paths import project_job_roots, session_jobs_dir
+from booley.runtime.session_paths import session_jobs_dir
 from booley.runtime.timefmt import rfc3339_from_epoch
+from tests import mcp_runner_fake
 from tests.booley_checkouts_support import enter_worktree
+from tests.harness.doctor_environment_support import patch_doctor_environment
+from tests.harness.doctor_run_support import findings, run_doctor
+from tests.mcp_tools.reviewer_support import install_agent
+from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 from tests.sandbox_venue_fake import place
+from tests.time_budget import hang_guard_s
 
 
 @pytest.fixture
@@ -31,33 +38,36 @@ def worktree(tmp_path, monkeypatch) -> Iterator[tuple[Path, Path]]:
     reset_cache()
 
 
-def test_worktree_mcp_server_jobs_are_visible_from_main(worktree, monkeypatch):
-    from booley.mcp import handle_pruning
-    from booley.mcp.server import _maybe_configure_job_logs_dir
+def _configure_server_logs() -> None:
+    # Private: only `_main` and `_run_http` call it, and both serve until the client leaves.
+    mcp_server._maybe_configure_job_logs_dir()
 
+
+def test_start_prune_keeps_main_handles_of_jobs_a_worktree_server_wrote(worktree, monkeypatch):
     main, _worktree = worktree
-    _maybe_configure_job_logs_dir()
-    record = job_records.JobRecord("run-1", "sim", rfc3339_from_epoch(1_800_000_000.0), 60)
-    root = session_jobs_dir()
-    job_records.write_record(record, root)
+    _configure_server_logs()
+    live = job_records.JobRecord("run-1", "sim", rfc3339_from_epoch(time.time()), 60)
+    job_records.write_record(live, session_jobs_dir())
+    register_job(main, "run-1", "sim")
+    register_job(main, "gone-1", "sim")
 
-    # Another server (or the Dashboard) reading the Project's Main Booley Directory.
+    # Another server reading the Project's Main Booley Directory.
     monkeypatch.delenv("BOOLEY_LOGS_DIR")
-    assert root in project_job_roots(main)
-    found, _unreadable = handle_pruning._read_job_records(main, {"run-1"})
-    assert "run-1" in found
+    thread = handle_pruning.prune_at_start()
+    assert thread is not None
+    thread.join(timeout=hang_guard_s())
+
+    assert set(HandleStore(main).load().entries) == {"run-1"}
 
 
 def test_servers_of_different_checkouts_keep_separate_logs(worktree, monkeypatch):
-    from booley.mcp.server import _maybe_configure_job_logs_dir
-
     main, _tree = worktree
-    _maybe_configure_job_logs_dir()
+    _configure_server_logs()
     worktree_logs = Path(os.environ["BOOLEY_LOGS_DIR"])
     monkeypatch.setenv("BOOLEY_LOGS_DIR", "")
     monkeypatch.chdir(main.parent)
     reset_cache()
-    _maybe_configure_job_logs_dir()
+    _configure_server_logs()
     main_logs = Path(os.environ["BOOLEY_LOGS_DIR"])
     # Both servers share the host's name, yet neither sees the other's Jobs or sessions.
     assert worktree_logs.parent == main_logs.parent == main / "job_logs"
@@ -72,9 +82,8 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(worktree, monkeypa
     if sandbox_like:
         monkeypatch.setenv("BOOLEY_DIR", str(main))
         reset_cache()
-    monkeypatch.delenv("BOOLEY_STATE_FILE", raising=False)
     (tree / "rtl").mkdir()
-    (tree / "rtl/dut.sv").write_text("module dut; endmodule\n")
+    (tree / "rtl/dut.sv").write_bytes(b"module dut; endmodule\n")
     issue = {
         "severity": "MAJOR",
         "confidence": "HIGH",
@@ -86,28 +95,13 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(worktree, monkeypa
         "disposition": "current",
         "ticket_clause": "Reset clears output",
     }
-    argv = [
-        "--work-dir",
-        str(tree),
-        "--scope",
-        "rtl/dut.sv",
-        "--category",
-        "rtl",
-        "--focus",
-        "bugs",
-    ]
+    argv = ["--work-dir", str(tree), "--scope", "rtl/dut.sv", "--category", "rtl"]
+    argv += ["--focus", "bugs"]
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
-    monkeypatch.setattr(
-        ReviewerSpecialist,
-        "_invoke_agent",
-        lambda _self, _params: MagicMock(
-            output=json.dumps({"issues": [issue]}), captured_agent_capability_calls={}
-        ),
-    )
+    install_agent(monkeypatch).answer({"issues": [issue]})
     for _ in range(2):
-        endpoint = ReviewerSpecialist()
-        result = endpoint.execute_cli(argv)
+        result = ReviewerSpecialist().execute_cli(argv)
         assert result.exit_code == 0, result.outcome.report_text
         assert "RESULT: REVIEWED WITH FINDINGS" in result.outcome.report_text
     evidence = sorted((main / "reviewer-evidence").glob("*.json"))
@@ -115,83 +109,43 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(worktree, monkeypa
     assert not (main / "reviewer-state").exists()
 
 
-def test_handle_prune_uses_main(worktree, monkeypatch):
-    from booley.mcp import handle_pruning
-
-    main, _worktree = worktree
-    pruned: list[Path] = []
-
-    def spy(directory: Path, *, now: float) -> None:
-        pruned.append(directory)
-
-    monkeypatch.setattr(handle_pruning, "prune_project_handles", spy)
-    handle_pruning._prune_quietly()
-    assert pruned == [main]
-
-
 def test_unbound_job_handle_registers_in_main(worktree, monkeypatch):
-    from booley.mcp import job_lifecycle
+    main, tree = worktree
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tree.parent / "slots"))
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")
+    mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False))
+    app = mcp_runner_fake.application(monkeypatch, tree)
 
-    main, _worktree = worktree
-    registered: list[Path] = []
-    monkeypatch.setattr(
-        job_lifecycle, "register_job", lambda project, *_args, **_kw: registered.append(project)
-    )
-    context = SimpleNamespace(work_dir=None, explicit_work_dir=None)
-    record = job_records.JobRecord("run-1", "sim", rfc3339_from_epoch(1_800_000_000.0), 60)
-    job_lifecycle.JobLifecycle._stamp_context(record, context)
-    assert registered == [main]
+    payload = mcp_runner_fake.call(app, "reviewer", {})
+
+    run_id = _run_id_from("\n".join(block.text for block in payload.content))
+    assert set(HandleStore(main).load().entries) == {run_id}
+    assert not HandleStore(tree / ".booley").path.exists()
 
 
 def test_job_slot_store_is_in_main(worktree, monkeypatch):
-    from booley.runtime import job_slots
-
-    main, _worktree = worktree
+    main, tree = worktree
     root = main / "runtime" / "jobs" / "slots"
     assert job_slots.slots_dir() == root
+    # Private: the public claim path verifies an inherited execution against a live
+    # supervisor's recorded process identity, which no test fake provides.
     verifier = job_slots._default_inherited_execution_verifier
     # Only the Main Booley Directory's root is canonical; verification itself is stubbed.
     monkeypatch.setattr(
         job_slots, "verify_inherited_execution_id", lambda *_a, booley_dir, **_kw: booley_dir
     )
     assert verifier("anything", root, 1) == main
-    assert verifier("anything", worktree[1] / ".booley/runtime/jobs/slots", 1) is None
+    assert verifier("anything", tree / ".booley/runtime/jobs/slots", 1) is None
 
 
-def test_doctor_reads_session_state_from_main(worktree, monkeypatch):
-    from booley.harness import doctor
-
+def test_doctor_warns_about_main_handle_map_from_a_worktree(worktree, monkeypatch):
     main, tree = worktree
-    handle_maps: list[Path] = []
-    monkeypatch.setattr(
-        doctor, "_check_handle_map_size", lambda d, _root, _warn: handle_maps.append(d)
-    )
-    for name in (
-        "_check_ticket_leftovers",
-        "_check_project_gitignore",
-        "_check_project_trackability",
-        "_check_git_state",
-        "_check_repo_footprint",
-        "_check_custom_endpoints",
-        "_check_disabled_endpoints",
-    ):
-        monkeypatch.setattr(doctor, name, lambda *_a, **_kw: None)
-    project = SimpleNamespace(
-        project_root=tree, booley_dir=tree / ".booley", common_booley_dir=main
-    )
-    reporter = doctor._Reporter.create()
-    reporter.agent_check_enabled = lambda _name: False
-    doctor._run_project_checks(project, reporter)
-    assert handle_maps == [main]
+    handle_map = HandleStore(main).path
+    handle_map.parent.mkdir(parents=True, exist_ok=True)
+    with handle_map.open("wb") as stream:
+        stream.truncate(handles.MAP_WARN_BYTES + 1)
+    patch_doctor_environment(monkeypatch, tree, tree / ".booley")
 
+    found = findings(run_doctor(tree), "handles.map-size")
 
-def test_doctor_reports_a_skip_when_the_main_directory_is_unresolvable(tmp_path, monkeypatch):
-    from booley.harness import doctor
-
-    def broken(_root):
-        raise RuntimeError("malformed .git marker")
-
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", broken)
-    reporter = doctor._Reporter.create()
-    assert doctor._common_booley_dir(tmp_path, reporter) is None
-    assert reporter.counts["skip"] == 1
+    assert found and str(handle_map) in found[0].message
