@@ -581,6 +581,11 @@ def preview(
 def inspect_prepared(project_root: Path, prepared: PreparedSessionSpec) -> Issuance:
     """Authenticate an issued spec and require exact prepared document content."""
     project = project_root.resolve(strict=True)
+    return validate(project, prepared.spec, _prepared_document(project, prepared))
+
+
+def _prepared_document(project: Path, prepared: PreparedSessionSpec) -> Path:
+    """The issued ``devcontainer.json`` when it holds exactly the prepared spec."""
     path = devcontainer_path(project)
     if not path.is_file():
         raise RuntimeSpecError("prepared Sandbox specification is missing")
@@ -592,7 +597,7 @@ def inspect_prepared(project_root: Path, prepared: PreparedSessionSpec) -> Issua
         raise RuntimeSpecError("prepared Sandbox specification digest is inconsistent")
     if actual != render_devcontainer_json(prepared.spec):
         raise RuntimeSpecError("devcontainer.json differs from the prepared specification")
-    return validate(project, prepared.spec, path)
+    return path
 
 
 def _prepare_spec(
@@ -722,6 +727,146 @@ def issue_prepared(
             return _persist_prepared(project, prepared, requirements=requirements)
     except (FlowConfigError, eda_requirements.SessionRequirementsError) as exc:
         raise RuntimeSpecError(str(exc)) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class IssuanceRequest:
+    """The narrow inputs one Sandbox Issuance preview or issue reads."""
+
+    project_root: Path
+    sandbox_image_id: str | None
+    nangate_pdk_root: Path | None = None
+    agent_app: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxMounts:
+    """What a sealed spec mounts, for the Harness to report."""
+
+    agent_app: str
+    login_seeds: tuple[str, ...]
+    config_seed: bool
+    host_skills: tuple[str, ...]
+    mask_paths: tuple[str, ...]
+    mask_paths_warning: str
+
+
+@dataclass(frozen=True, slots=True)
+class IssuancePreview:
+    """The sealed spec Runtime would issue, and whether the issued one already is it."""
+
+    spec: dict[str, Any]
+    digest: str
+    prospective_issuance: Issuance
+    issued: Issuance | None
+    mismatch: str
+    mounts: SandboxMounts
+
+
+@dataclass(frozen=True, slots=True)
+class IssuedSandbox:
+    issuance: Issuance
+    mounts: SandboxMounts
+
+
+def _request_sources(request: IssuanceRequest) -> SandboxSpecSources:
+    return current_sandbox_spec_sources(
+        request.project_root,
+        request.sandbox_image_id,
+        agent_app=request.agent_app,
+        nangate_pdk_root=request.nangate_pdk_root,
+    )
+
+
+def _mounts(sources: SandboxSpecSources) -> SandboxMounts:
+    plans = sources.credential_plans
+    return SandboxMounts(
+        agent_app=sources.app,
+        login_seeds=tuple(plan.app for plan in plans if plan.subscription_seed),
+        config_seed=any(plan.config_seed for plan in plans),
+        host_skills=tuple(name for name, _ in sources.host_skills),
+        mask_paths=sources.mask_paths,
+        mask_paths_warning=sources.mask_paths_warning,
+    )
+
+
+def _sealed(prepared: PreparedSessionSpec) -> tuple[dict[str, Any], str, Issuance]:
+    return prepared.spec, prepared.digest, prepared.prospective_issuance
+
+
+def preview_issuance(request: IssuanceRequest) -> IssuancePreview:
+    """Build the sealed spec and judge the issued one against it, writing nothing."""
+    project = request.project_root.resolve(strict=True)
+    sources = _request_sources(request)
+    try:
+        requirements = eda_requirements.inspect_build_requirements(
+            project, vivado_enabled=flow_enabled("fpga", project)
+        )
+        prepared = _prepare_spec(
+            project, sources.build, requirements, expected_image_id=request.sandbox_image_id
+        )
+        issued, mismatch = _issued_match(project, prepared, requirements)
+    except (FlowConfigError, eda_requirements.SessionRequirementsError) as exc:
+        raise RuntimeSpecError(str(exc)) from exc
+    return IssuancePreview(
+        prepared.spec,
+        prepared.digest,
+        prepared.prospective_issuance,
+        issued,
+        mismatch,
+        _mounts(sources),
+    )
+
+
+def _issued_match(
+    project: Path,
+    prepared: PreparedSessionSpec,
+    requirements: eda_requirements.SessionEdaRequirements,
+) -> tuple[Issuance | None, str]:
+    """The issued stamp when it matches *prepared*, else why not, without the EDA lease."""
+    try:
+        path = _prepared_document(project, prepared)
+        stamp = authenticate(project, prepared.spec, path)
+        with _authority_errors(prepared.spec):
+            relayed = eda_requirements.with_relay_identity(
+                requirements, runner=host_docker.relay_docker
+            )
+            _validate_issued(project, prepared.spec, stamp, relayed, prepared.inputs.egress)
+    except RuntimeSpecError as exc:
+        return None, str(exc)
+    return stamp, ""
+
+
+def issue(
+    request: IssuanceRequest, *, force: bool = False, expected: IssuancePreview | None = None
+) -> IssuedSandbox:
+    """Prepare, revalidate and persist the Sandbox spec of the inputs at issue time.
+
+    *expected* is compared with the freshly prepared spec and never issued: a
+    difference refuses the issuance.
+    """
+    project = request.project_root.resolve(strict=True)
+    try:
+        with eda_requirements.lease_requirements(
+            project, vivado_enabled=flow_enabled("fpga", project)
+        ) as leased:
+            sources = _request_sources(request)
+            prepared = _prepare_spec(
+                project, sources.build, leased, expected_image_id=request.sandbox_image_id
+            )
+            if expected is not None and _sealed(prepared) != (
+                expected.spec,
+                expected.digest,
+                expected.prospective_issuance,
+            ):
+                raise RuntimeSpecError("Sandbox inputs changed after specification preparation")
+            requirements = eda_requirements.prepare_runtime_dependencies(
+                leased, runner=host_docker.relay_docker, force_relay=force
+            )
+            issuance = _persist_prepared(project, prepared, requirements=requirements)
+    except (FlowConfigError, eda_requirements.SessionRequirementsError) as exc:
+        raise RuntimeSpecError(str(exc)) from exc
+    return IssuedSandbox(issuance, _mounts(sources))
 
 
 def _persist_prepared(
@@ -939,19 +1084,35 @@ def validate(project_root: Path, spec: dict[str, Any], spec_path: Path) -> Issua
     project = project_root.resolve(strict=True)
     egress = _host_egress_mode()
     stamp = authenticate(project, spec, spec_path)
+    with _authority_errors(spec), _issuance_requirements(project, spec, stamp) as requirements:
+        _validate_issued(project, spec, stamp, requirements, egress)
+        return stamp
+
+
+@contextlib.contextmanager
+def _authority_errors(spec: dict[str, Any]) -> Iterator[None]:
+    """Report host authority and configuration failures as ``RuntimeSpecError``."""
     try:
-        with _issuance_requirements(project, spec, stamp) as requirements:
-            _validate_generated_spec(project, spec, requirements, stamp, egress)
-            _validate_bind_sources(spec["mounts"])
-            _validate_image_identity(project, spec, stamp)
-            _validate_grant_identity(stamp, requirements)
-            return stamp
+        yield
     except (
         FlowConfigError,
         authority.AuthorityError,
         eda_requirements.SessionRequirementsError,
     ) as exc:
         raise _project_config_error(exc) or _runtime_authority_error(spec, exc) from exc
+
+
+def _validate_issued(
+    project: Path,
+    spec: dict[str, Any],
+    stamp: Issuance,
+    requirements: eda_requirements.SessionEdaRequirements,
+    egress: str,
+) -> None:
+    _validate_generated_spec(project, spec, requirements, stamp, egress)
+    _validate_bind_sources(spec["mounts"])
+    _validate_image_identity(project, spec, stamp)
+    _validate_grant_identity(stamp, requirements)
 
 
 def authenticate(project_root: Path, spec: dict[str, Any], spec_path: Path) -> Issuance:

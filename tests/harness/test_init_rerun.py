@@ -277,7 +277,7 @@ class TestFullInitRerun:
         before = _filesystem_snapshot(repo)
         monkeypatch.setattr(
             runtime_spec,
-            "issue_prepared",
+            "issue",
             lambda *_args, **_kwargs: pytest.fail("check-only issued Runtime state"),
         )
         monkeypatch.setattr(
