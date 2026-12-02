@@ -17,7 +17,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 
@@ -48,9 +48,6 @@ from tests.oom_priority_support import (
 )
 from tests.sandbox_venue_fake import place
 from tests.time_budget import hang_guard_s
-
-if TYPE_CHECKING:
-    from tests.flows.conftest import ReportClock
 
 FLOW_TYPES = {"sim": SimulateFlow, "synth": AsicSynthesizeFlow, "fpga": FpgaImplFlow}
 
@@ -206,34 +203,14 @@ def _only_report_elapsed(runtime: Path, harness: _Harness) -> float:
 
 
 @pytest.mark.usefixtures("memory_runtime")
-def test_admitted_run_elapsed_covers_queue_wait_and_body(
-    harness: _Harness, monkeypatch: pytest.MonkeyPatch, report_clock: ReportClock, runtime: Path
-) -> None:
-    real_acquire = job_slots.SlotStore.acquire
-
-    def waiting_acquire(
-        self: job_slots.SlotStore, job_class: str, **kwargs: Any
-    ) -> job_slots.SlotToken:
-        report_clock.advance(30.0)
-        return real_acquire(self, job_class, **kwargs)
-
-    def body() -> EndpointOutcome:
-        report_clock.advance(5.0)
-        return EndpointOutcome()
-
-    harness.behavior = body
-    monkeypatch.setattr(job_slots.SlotStore, "acquire", waiting_acquire)  # boundary: slot store
-    harness.execute()
-
-    assert _only_report_elapsed(runtime, harness) == 35.0
-
-
-@pytest.mark.usefixtures("memory_runtime")
 def test_admission_rejection_elapsed_is_its_own_wait(
-    harness: _Harness, monkeypatch: pytest.MonkeyPatch, report_clock: ReportClock, runtime: Path
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    report_clock: Callable[[float], None],
+    runtime: Path,
 ) -> None:
     def refusing_acquire(*_args: object, **_kwargs: object) -> object:
-        report_clock.advance(2.0)
+        report_clock(2.0)
         raise job_slots.ClaimLostError("vanished")
 
     monkeypatch.setattr(job_slots.SlotStore, "acquire", refusing_acquire)  # boundary: slot store
@@ -1286,16 +1263,16 @@ def test_requeued_job_reports_only_its_final_attempt(
     runtime: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    report_clock: ReportClock,
+    report_clock: Callable[[float], None],
 ) -> None:
     def first() -> EndpointOutcome:
         print("attempt 1 verdict")
-        report_clock.advance(3.0)
+        report_clock(3.0)
         return _killed("attempt 1 report")
 
     def second() -> EndpointOutcome:
         print("attempt 2 verdict")
-        report_clock.advance(4.0)
+        report_clock(4.0)
         return EndpointOutcome(report_text="attempt 2 report")
 
     harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)

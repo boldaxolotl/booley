@@ -5,6 +5,7 @@ Stand-in: the Sandbox venue check.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -31,23 +32,14 @@ def session_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return tmp_path
 
 
-class ReportClock:
-    """A frozen monotonic clock far from zero, moved only by ``advance``."""
-
-    def __init__(self) -> None:
-        self.now = 1_000_000.0
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
-
-
 @pytest.fixture
-def report_clock(monkeypatch: pytest.MonkeyPatch) -> ReportClock:
-    """The endpoint report's clock, reading a host that has been up for a long time."""
-    clock = ReportClock()
+def report_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Freeze the endpoint report's clock on a long-running host; return its ``advance``."""
+    now = [1_000_000.0]
     # boundary: the endpoint report's clock
-    monkeypatch.setattr(endpoint_reporting, "monotonic", clock)
-    return clock
+    monkeypatch.setattr(endpoint_reporting, "monotonic", lambda: now[0])
+
+    def advance(seconds: float) -> None:
+        now[0] += seconds
+
+    return advance

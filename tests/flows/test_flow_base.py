@@ -12,8 +12,9 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -27,9 +28,6 @@ from tests.memory_budget_support import fail_budget
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import STALL_DUMP_S
 from tests.time_budget import hang_guard_s, scaled
-
-if TYPE_CHECKING:
-    from tests.flows.conftest import ReportClock
 
 # A grandchild must outlive the tree wait, the flow timeout, the kill and the death poll,
 # so a broken kill cannot pass because the grandchild exited on its own.
@@ -137,7 +135,10 @@ class TestBooleyFlowExecution:
             assert seen[0].returncode != 0
 
     def test_reused_flow_reports_only_its_own_invocation(
-        self, session_runtime: Path, monkeypatch: pytest.MonkeyPatch, report_clock: ReportClock
+        self,
+        session_runtime: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        report_clock: Callable[[float], None],
     ) -> None:
         fail_budget(monkeypatch)
         monkeypatch.setenv("BOOLEY_DIR", str(session_runtime))
@@ -147,7 +148,7 @@ class TestBooleyFlowExecution:
         args += ["--report-dir", str(session_runtime / "reports")]
 
         flow.execute_cli(args)
-        report_clock.advance(1000.0)
+        report_clock(1000.0)
         flow.execute_cli(args)
 
         report = json.loads((session_runtime / "reports" / "command_tool.json").read_text())
