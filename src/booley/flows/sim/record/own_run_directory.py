@@ -1,0 +1,93 @@
+"""Fill a claimed run directory with links that make it look like the Project Root (#6423).
+
+The directory itself is created, marked, and removed by ``claimed_run_directory``;
+this module only fills it. Every link is absolute and points at the Project entry.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from booley.runtime.worktree_snapshot import git_ls_files
+
+
+class OwnRunDirectoryError(RuntimeError):
+    """The directory cannot be built as asked."""
+
+
+@dataclass(frozen=True, slots=True)
+class OwnRunDirectory:
+    """One attempt directory that mirrors *project_root* except for the *written* paths."""
+
+    directory: Path  # the claimed, marked attempt directory
+    project_root: Path  # absolute
+    booley_dir: Path  # the Booley Directory; never linked
+    written: frozenset[PurePosixPath] = frozenset()  # Project-Root-relative
+
+    def __post_init__(self) -> None:
+        for path in self.written:
+            if (
+                not path.parts
+                or path.is_absolute()
+                or ".." in path.parts
+                or any("\\" in part or ":" in part for part in path.parts)
+            ):
+                raise ValueError(f"written path must stay inside the Project Root: {path}")
+
+    def build(self) -> None:
+        """Link the top-level entries, then make each written path's ancestors real directories."""
+        self.link_new_entries()
+        ancestors = {parent for path in self.written for parent in path.parents if parent.parts}
+        for ancestor in sorted(ancestors, key=lambda item: len(item.parts)):
+            target = self.directory / ancestor
+            if target.is_symlink():
+                raise OwnRunDirectoryError(
+                    f"written path runs through a link to the Project: {target}"
+                )
+            target.mkdir(exist_ok=True)
+            self._link_entries(ancestor)
+
+    def link_new_entries(self) -> None:
+        """Link the top-level Project entries that the directory does not have yet."""
+        self._link_entries(PurePosixPath())
+
+    def _link_entries(self, relative: PurePosixPath) -> None:
+        source = self.project_root / relative
+        if not source.is_dir():
+            return
+        private = {
+            os.path.normcase(path.parts[len(relative.parts)])
+            for path in self.written
+            if len(path.parts) > len(relative.parts)
+            and path.parts[: len(relative.parts)] == relative.parts
+        }
+        entries = [
+            entry
+            for entry in sorted(source.iterdir())
+            if os.path.normcase(entry.name) not in private
+            and not os.path.lexists(self.directory / relative / entry.name)
+            and not (not relative.parts and self._is_booley_dir(entry))
+        ]
+        if not relative.parts:
+            entries = self._without_untracked_files(entries)
+        for entry in entries:
+            (self.directory / relative / entry.name).symlink_to(
+                entry, target_is_directory=entry.is_dir()
+            )
+
+    def _is_booley_dir(self, entry: Path) -> bool:
+        try:
+            return entry.samefile(self.booley_dir)
+        except OSError:  # a dangling or cyclic link is not the Booley Directory
+            return False
+
+    def _without_untracked_files(self, entries: list[Path]) -> list[Path]:
+        files = [entry.name for entry in entries if not entry.is_dir()]
+        listed = git_ls_files(self.project_root, ["--others"], files) if files else []
+        if listed is None:
+            raise OwnRunDirectoryError(
+                f"Git cannot list the untracked files of the Project Root: {self.project_root}"
+            )
+        return [entry for entry in entries if entry.name not in listed]
