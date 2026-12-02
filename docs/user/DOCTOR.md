@@ -84,21 +84,12 @@ To fix a problem yourself, follow the `→` hint under it.
 | `config.retired-goals` | `✗` | `booley.toml` has a `[goals]` section. Delete its tables, or ask the Developer Agent to run `/booley-heal`. |
 | `goals.leftover` | `!` | A `goals/` or `goalsets/` directory is still there. Booley does not read or delete it; delete it once you do not need its records. |
 
-### Stealth Mode core copies
-
-| Check ID | Level | Meaning and fix |
-|---|---|---|
-| `stealth.projections-not-current` | `!` | A root copy of a core in `.booley/cores/` is missing or out of date: any Flow run refreshes it; so does `booley init`, where its hint says to run it. Or a root copy outlived its deleted core: delete the file the hint names. |
-| none | `✗` | A foreign file sits where Booley writes a copy: move or delete it. Or a core in `.booley/cores/` cannot be read or lacks its leading `CAPI=2:` line: fix the core, then run any Flow. Or the copies are not excluded from Git status: run `booley init` on the host. |
-
-While a copy is missing, out of date, blocked or left over from a deleted
-core, Doctor skips the Flow dry-runs, the `.core` audit and the deep checks.
-
 ### Stealth Mode core files
 
 | Check ID | Level | Meaning and fix |
 |---|---|---|
 | none | `✗` | A core in `.booley/cores/` names a file path that exists both beside that core and at the Project Root, so different runs would read different files: remove or rename the file beside the core. |
+| none | `✗` | A core in `.booley/cores/` cannot be read, for example because it is not UTF-8: fix or replace the file. |
 
 ## Automatic checks
 

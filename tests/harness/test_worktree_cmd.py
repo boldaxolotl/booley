@@ -17,7 +17,6 @@ from booley.core.host_shell import quote_arg
 from booley.fusesoc.core_projection import PROJECTED_CORE_GLOB
 from booley.harness import booley as tlr
 from booley.harness import worktree_cmd
-from booley.harness.dashboard.targets import inspection_blocker
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.project_runtime_git_support import NEW_RUNTIME_PATHS
 from tests.sandbox_venue_fake import place
@@ -453,13 +452,9 @@ def test_prepare_and_resolution_leave_no_core_copies(layout: str, request) -> No
         _write(config, text.replace("enabled=true", "enabled=true\nignore_native_cores=true"))
         git(root / ".booley", "commit", "-qam", "ignore native")
     worktree = _git_worktree(root, "t3-cores")
-    older = worktree / ".booley-projected-older.core"
-    _write(older, "CAPI=2:\n# Booley stealth core projection: .booley/cores/older.core\n")
 
     assert _prepare(worktree) == 0
 
-    assert not older.exists()
-    assert inspection_blocker(worktree) == ""
     _write(
         worktree / ".booley/cores/added.core",
         "CAPI=2:\nname: ::added:0\ntargets:\n  added: {toplevel: added, default_tool: verilator}\n",
@@ -469,9 +464,22 @@ def test_prepare_and_resolution_leave_no_core_copies(layout: str, request) -> No
     assert not list(worktree.glob(PROJECTED_CORE_GLOB))
 
 
-def test_prepare_warns_when_the_core_copies_cannot_be_refreshed(
-    versioned_project: Path, capsys
+def test_prepared_worktree_runs_every_flow_dry_run(
+    versioned_project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    from tests.git_support import git
+    from tests.harness.doctor_environment_support import patch_doctor_environment
+    from tests.harness.doctor_run_support import run_doctor
+
+    _write(
+        versioned_project / "lint.core",
+        "CAPI=2:\nname: ::lintme:0\nfilesets:\n  rtl: {files: [rtl.v], file_type: verilogSource}\n"
+        "targets:\n  lint_fast:\n    flow: lint\n"
+        "    flow_options: {tool: verilator, booley: {doctor: [lint]}}\n"
+        "    filesets: [rtl]\n    toplevel: top\n",
+    )
+    git(versioned_project, "add", "lint.core")
+    git(versioned_project, "commit", "-qm", "Lint core")
     _commit_hook(
         versioned_project / ".booley",
         "import os, pathlib\n"
@@ -479,19 +487,25 @@ def test_prepare_warns_when_the_core_copies_cannot_be_refreshed(
         "(state / 'lock').mkdir(parents=True)\n"
         "(state / 'pending.json').write_text('{}')\n",
     )
-    worktree = _git_worktree(versioned_project, "t3-foreign")
+    # Doctor serves a linked worktree only inside the Sandbox mounts.
+    worktree = versioned_project / ".booley" / "t3-worktrees" / "thread"
+    assert (
+        _git(versioned_project, "worktree", "add", "-b", "t3/doc", str(worktree)).returncode == 0
+    )
+    _write(
+        worktree / ".booley-projected-old.core",
+        "CAPI=2:\n# Booley stealth core projection: x\nname: ::old:0\n",
+    )
 
     assert _prepare(worktree) == 0
 
-    err = capsys.readouterr().err
-    warnings = [
-        line
-        for line in err.splitlines()
-        if line.startswith("WARNING: stealth core copies not refreshed:")
+    assert "WARNING:" not in capsys.readouterr().err
+    patch_doctor_environment(monkeypatch, worktree, worktree / ".booley")
+    messages = [finding.message for finding in run_doctor(worktree).findings]
+    assert "lint dry-run [lint_fast] passed" in messages
+    assert not [
+        m for m in messages if "projection" in m.lower() or ("skipped - " in m and "dry" in m)
     ]
-    assert len(warnings) == 1, f"no projection warning in: {err}"
-    assert "lock" in warnings[0]
-    assert (worktree / ".booley").is_dir()
 
 
 @pytest.mark.parametrize("outcome", ["ok", "external", "fails"])

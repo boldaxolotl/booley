@@ -17,7 +17,7 @@ from typing import Any
 
 import yaml
 
-from booley.flows.sim.staged_input_ledger import StagedInputLedger, sweep_cancelled_run_inputs
+from booley.flows.sim.staged_input_ledger import StagedInputLedger
 from booley.flows.sim.trace_recipe import (
     TraceMode,
     TraceRecipeError,
@@ -26,10 +26,8 @@ from booley.flows.sim.trace_recipe import (
 )
 from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
 from booley.fusesoc.core_projection import (
-    CoreProjectionError,
     lexical_stealth_path,
     projection_enabled,
-    reconcile_projected_cores,
     stealth_core_relative,
 )
 from booley.fusesoc.fusesoc_registry import (
@@ -339,18 +337,6 @@ def write_trace_overlay(
     except BaseException:
         ledger.remove_created()
         raise
-
-
-def sweep_cancelled_run_leftovers(project_root: Path, booley_dir: Path) -> None:
-    """Remove what cancelled runs left, then the owned root copies older versions wrote."""
-    sweep_cancelled_run_inputs(booley_dir)
-    if not projection_enabled(project_root):
-        return
-    try:
-        reconcile_projected_cores(project_root)
-    except (CoreProjectionError, OSError) as exc:
-        # Best effort like the sweep itself: Target resolution reports the same error.
-        logger.warning("Could not reconcile projected cores: %s", exc)
 
 
 def _write_trace_overlay(

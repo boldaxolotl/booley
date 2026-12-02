@@ -12,9 +12,8 @@ from booley.fusesoc.core_projection import (
     native_cores_ignored,
     projected_core_path,
     projection_enabled,
-    projection_issues,
-    reconcile_projected_cores,
 )
+from tests.conftest import symlink_or_skip
 
 _CORE = "CAPI=2:\nname: booley::demo:0\nfilesets: {}\ntargets: {}\n"
 _ISOLATED = "[stealth]\nenabled = true\nignore_native_cores = true\n"
@@ -60,19 +59,41 @@ def test_stealth_toggles_require_explicit_true(
 
 
 @pytest.mark.parametrize("stealth", ["true", "false"], ids=["enabled", "disabled"])
-def test_reconcile_removes_only_owned_root_copies(tmp_path: Path, stealth: str) -> None:
+def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: str) -> None:
+    from booley.fusesoc.core_projection import leftover_paths, sweep_leftovers
+
     root, core = _project(tmp_path, stealth=stealth)
+    bd = root / ".booley"
     owned = projected_core_path(root, core)
     owned.write_bytes(_OWNED)
     foreign = root / ".booley-projected-foreign.core"
     foreign.write_bytes(b"user data\n")
-    assert [str(issue) for issue in projection_issues(root)] == [f"orphaned {owned.name}"]
+    gone = [
+        bd / "tmp" / "fusesoc-isolated-cores",
+        bd / "tmp" / "core-projection-publication",
+        bd / ".runtime/edalize/lint/demo/core-mirror",
+        bd / ".runtime/edalize/sim/demo/g/0a/core-mirror",
+        bd / ".runtime/edalize/lint/.plan-1/demo/core-mirror",
+        bd / ".runtime/mutation/campaign/builds/baseline/core-mirror",
+        bd / "job_logs/s1/.runtime/mutation/campaign/builds/baseline/core-mirror",
+    ]
+    deeper = bd / ".runtime/edalize/lint/demo/src/x/core-mirror"
+    outside = tmp_path / "outside"
+    linked = bd / ".runtime/edalize/synth/linked"
+    for directory in (*gone, deeper, outside / "core-mirror"):
+        directory.mkdir(parents=True)
+        (directory / "keep.sv").write_bytes(b"x\n")
+    linked.parent.mkdir(parents=True)
+    symlink_or_skip(linked, outside, target_is_directory=True)
 
-    result = reconcile_projected_cores(root)
+    assert set(leftover_paths(root)) == {owned, *gone}
+    assert set(sweep_leftovers(root)) == {owned, *gone}
 
-    assert (result.written, result.removed) == ((), (owned,))
     assert sorted(path.name for path in root.iterdir()) == [".booley", foreign.name]
-    assert projection_issues(root) == ()
+    assert foreign.read_bytes() == b"user data\n"
+    assert deeper.is_dir()
+    assert (outside / "core-mirror" / "keep.sv").is_file()
+    assert leftover_paths(root) == ()
 
 
 def test_unrecorded_file_named_like_a_temporary_is_kept(tmp_path: Path) -> None:
@@ -107,14 +128,14 @@ def test_unremovable_temporary_keeps_its_claim_until_it_can_be_removed(
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "unlink", busy)
-        core_projection.sweep_cancelled_publication(root / ".booley")
+        core_projection.sweep_leftovers(root)
         assert leftover.exists()
         assert (state / "pending.json").exists()
 
-    core_projection.sweep_cancelled_publication(root / ".booley")
+    core_projection.sweep_leftovers(root)
 
     assert not leftover.exists()
-    assert not (state / "pending.json").exists()
+    assert not state.exists()
 
 
 def test_unreadable_record_is_dropped_without_deleting_anything(tmp_path: Path) -> None:

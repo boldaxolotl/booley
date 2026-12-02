@@ -192,6 +192,10 @@ class PatchedEdalizer(fusesoc.edalizer.Edalizer):
         self._option_patch.apply(self.edam)
 
 
+# Mirrors booley.fusesoc.core_projection.PROJECTED_CORE_PREFIX: this file imports no Booley.
+_PROJECTED_CORE_PREFIX = ".booley-projected-"
+
+
 class StealthCoreDB(CoreDB):
     """A core database that roots local Stealth cores' filesets at the Project Root."""
 
@@ -202,6 +206,8 @@ class StealthCoreDB(CoreDB):
         self._stealth_names: set[str] = set()
 
     def add(self, core: Any, library: Any) -> None:
+        if Path(str(core.core_file)).name.startswith(_PROJECTED_CORE_PREFIX):
+            return  # a copy older Booley versions left in the Project Root; never a core
         stealth = core.provider is None and self._under_stealth_core_root(core.core_file)
         if stealth:
             core.files_root = self._project_root
