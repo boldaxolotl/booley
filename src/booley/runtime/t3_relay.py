@@ -21,11 +21,11 @@ from pathlib import Path
 
 from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import BoundaryError, require_int, require_str
-from booley.core.directories import path_is_gone
 from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.process_identity import ProcessIdentity
 from booley.core.user_paths import config_dir
 from booley.runtime.incontainer_setup import T3_PORT
+from booley.runtime.path_absence import path_is_gone
 from booley.runtime.pid import ProcessState, capture_process_identity, observe_process
 from booley.runtime.process_group import (
     ProcessGroup,

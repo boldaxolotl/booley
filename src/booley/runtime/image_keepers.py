@@ -9,7 +9,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict
 from pathlib import Path
 
-from booley.core.directories import path_is_gone
 from booley.core.private_store import ProjectStoreEntry
 from booley.projects import inventory
 from booley.projects.image_keepers import (
@@ -25,6 +24,7 @@ from booley.runtime import project_resources
 from booley.runtime.image_lifecycle import sweep_absent_owned_images
 from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
+from booley.runtime.path_absence import path_is_gone
 from booley.runtime.session_issuance import (
     invalidate_project,
     keeper_image_for_identity,

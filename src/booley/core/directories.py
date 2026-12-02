@@ -1,4 +1,4 @@
-"""``mkdir -p`` that never recreates a run root or a removed checkout, and absence checks."""
+"""``mkdir -p`` that never recreates a run root or a removed checkout."""
 
 from __future__ import annotations
 
@@ -71,14 +71,3 @@ def make_directories(path: Path) -> None:
     """
     for directory in missing_directories(path):
         directory.mkdir(exist_ok=True)
-
-
-def path_is_gone(path: Path) -> bool:
-    """Whether *path* is positively absent; an unreadable path is not proof it is gone."""
-    try:
-        path.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:
-        return False  # EACCES, ESTALE, an unmounted drive: it may still exist
-    return False
