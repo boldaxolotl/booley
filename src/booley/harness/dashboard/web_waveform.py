@@ -10,9 +10,9 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from booley.bwave.contract import decode_trace_info
-from booley.bwave.sessions import named_traces
-from booley.bwave.waveform_store import inspect_store, native_bwave_binary
+from booley.bwave import waveform_store
+from booley.bwave.sessions import session_store
+from booley.bwave.waveform_store import inspect_store
 
 _LIST_TIMEOUT_S = 60
 # A listing cut here cannot say a row is absent, so it is refused.
@@ -37,7 +37,7 @@ def _named_store(worktree: Path, trace: str | None) -> Path:
         real = Path(trace).resolve()
     except (OSError, RuntimeError):  # a symlink loop
         real = None
-    if real is None or real not in named_traces(worktree):
+    if real is None or real not in session_store(worktree).named_traces():
         raise TraceInfoRefusedError(404, "trace is not named by a B-Wave session of this worktree")
     if not inspect_store(real, probe_reader=False).structurally_usable:
         raise TraceInfoRefusedError(
@@ -73,11 +73,11 @@ def trace_info(worktree: Path, trace: str | None, rows: list[str]) -> dict[str, 
     store = _named_store(worktree, trace)
     if not rows:
         raise TraceInfoRefusedError(400, "row is required: name a signal of the trace")
-    binary = native_bwave_binary()
+    binary = waveform_store.native_bwave_binary()
     if binary is None:
         raise TraceInfoRefusedError(503, "the native B-Wave binary is not installed")
     try:
-        info = decode_trace_info(_listing(binary, store))
+        info = waveform_store.decode_trace_info(_listing(binary, store))
     except ValueError as exc:
         raise TraceInfoRefusedError(500, f"B-Wave could not list the trace: {exc}") from exc
     return {

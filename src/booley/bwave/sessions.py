@@ -89,6 +89,29 @@ class SessionStore:
             return path
         return self.checkout / path
 
+    def named_traces(self) -> frozenset[Path]:
+        """The traces this store's sessions name, symlinks resolved.
+
+        Empty for the temporary-directory store: it is shared by every checkout outside a
+        Project, so it grants nothing.
+        """
+        if self.checkout is None:
+            return frozenset()
+        entries: object = _load_sessions(self)  # a hand-edited file may hold any JSON
+        sessions = as_dict(entries)
+        if sessions is None:
+            return frozenset()
+        named: set[Path] = set()
+        for entry in sessions.values():
+            trace = (as_dict(entry) or {}).get("trace")
+            if not isinstance(trace, str) or not trace:
+                continue
+            try:
+                named.add(self.trace_path(trace).resolve())
+            except (OSError, RuntimeError):  # one unresolvable alias must not refuse the others
+                continue
+        return frozenset(named)
+
 
 def _temporary_store() -> SessionStore:
     """The store outside any Project, in the temporary directory current at call time."""
@@ -132,31 +155,6 @@ def _load_sessions(store: SessionStore | None = None) -> dict:
         return json.loads(session_file.read_text())
     except (json.JSONDecodeError, OSError):
         return {}
-
-
-def named_traces(checkout: Path) -> frozenset[Path]:
-    """The traces *checkout*'s own sessions name, symlinks resolved.
-
-    Empty without a store of its own: the temporary-directory store is shared by
-    every checkout outside a Project, so it grants nothing.
-    """
-    store = session_store(checkout)
-    if store.checkout is None:
-        return frozenset()
-    entries: object = _load_sessions(store)  # a hand-edited file may hold any JSON
-    sessions = as_dict(entries)
-    if sessions is None:
-        return frozenset()
-    named: set[Path] = set()
-    for entry in sessions.values():
-        trace = (as_dict(entry) or {}).get("trace")
-        if not isinstance(trace, str) or not trace:
-            continue
-        try:
-            named.add(store.trace_path(trace).resolve())
-        except (OSError, RuntimeError):  # one unresolvable alias must not refuse the others
-            continue
-    return frozenset(named)
 
 
 def _sessions_for_update(store: SessionStore) -> dict:

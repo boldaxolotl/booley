@@ -27,8 +27,8 @@ from booley.bwave.contract import (
     SCOPE_LINE_PREFIX,
     BWaveListMetadata,
     decode_list_metadata,
-    decode_trace_info,
 )
+from booley.bwave.waveform_store import decode_trace_info
 from booley.flows.sim.trace_session import TraceSession
 from tests.bwave.native_binary import require_native_binary as _native_bwave_binary
 from tests.subprocess_budget import run_bounded_child
