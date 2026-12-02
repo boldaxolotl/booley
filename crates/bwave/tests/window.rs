@@ -2,8 +2,10 @@
 //! in a tick window, thinned to columns. Runs the compiled binary on stores
 //! built from the fixture VCDs.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -526,4 +528,210 @@ fn window_is_hidden_from_help() {
     let (out, _, code) = run(&["window", "--help"]);
     assert_eq!(code, 0);
     assert!(out.contains("--columns"));
+}
+
+/// Build `vcd` into `<dir>/<name>.fst` with the hidden size overrides.
+fn build_sized(dir: &tempfile::TempDir, vcd: &Path, name: &str, bytes: &str) -> PathBuf {
+    let fst = dir.path().join(format!("{name}.fst"));
+    let args = [
+        "build",
+        vcd.to_str().unwrap(),
+        "-o",
+        fst.to_str().unwrap(),
+        "--chunk-bytes",
+        bytes,
+        "--section-bytes",
+        bytes,
+    ];
+    let (_, err, code) = run(&args);
+    assert_eq!(code, 0, "{err}");
+    fst
+}
+
+/// Start and end tick of every value-change block of a store, from its block
+/// headers (type byte, big-endian length, then the block's start and end).
+fn blocks(store: &Path) -> Vec<(u64, u64)> {
+    let bytes = std::fs::read(store).unwrap();
+    let be = |at: usize| u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap());
+    let (mut at, mut found) = (0, Vec::new());
+    while at < bytes.len() {
+        if matches!(bytes[at], 1 | 5 | 8) {
+            found.push((be(at + 9), be(at + 17)));
+        }
+        at += 1 + be(at + 1) as usize;
+    }
+    found
+}
+
+#[test]
+fn window_seeking_matches_a_single_block_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vcd = String::from(
+        "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n\
+         $var wire 32 \" cnt [31:0] $end\n$var wire 1 # slow $end\n$var real 64 $ volt $end\n\
+         $var real 64 % unset $end\n$var wire 32 \" alias [31:0] $end\n$upscope $end\n\
+         $enddefinitions $end\n#0\n0!\nb0 \"\n0#\nr1.5 $\n",
+    );
+    for step in 1..6000u32 {
+        vcd += &format!("#{}\n{}!\n", step * 5, step % 2);
+        if step % 2 == 0 {
+            vcd += &format!("b{:b} \"\n", step * 7);
+        }
+        if step == 7 {
+            vcd += "1#\n";
+        }
+    }
+    let source = dir.path().join("many.vcd");
+    std::fs::write(&source, vcd.as_bytes()).unwrap();
+    let one = build_sized(&dir, &source, "one", "1073741824");
+    let many = build_sized(&dir, &source, "many", "4096");
+    assert_eq!(blocks(&one).len(), 1);
+    let ranges = blocks(&many);
+    assert!(ranges.len() >= 4, "{ranges:?}");
+    let ticks: Vec<u64> = ranges.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let mut windows: Vec<(u64, Option<u64>)> = vec![(0, None), (ranges[3].0 + 1, None)];
+    for pair in ticks.windows(2).filter(|p| p[0] < p[1]) {
+        windows.push((pair[0], Some(pair[1])));
+    }
+    for &b in &ticks {
+        windows.push((b, Some(b + 7)));
+        windows.push((b.saturating_sub(7), Some(b.max(7))));
+    }
+    let last = ranges.last().unwrap();
+    windows.push((last.0, Some(last.1)));
+    windows.push((last.1 + 100, Some(last.1 + 200)));
+    let names =
+        ["clk", "cnt[31:0]", "slow", "volt", "unset", "alias[31:0]"].map(|n| format!("tb.{n}"));
+    let selection: Vec<&str> = names.iter().flat_map(|n| ["-s", n]).collect();
+    for (lo, hi) in windows {
+        let text = format!("{lo}t:{}", hi.map_or(String::new(), |h| format!("{h}t")));
+        for columns in ["3", "1000"] {
+            let mut args = selection.clone();
+            args.extend(["--columns", columns, "-t", &text]);
+            assert_eq!(
+                window(&many, &args),
+                window(&one, &args),
+                "{text} columns {columns}"
+            );
+        }
+    }
+    // Both stores agree on a lost frame only by accident, so pin the values.
+    let inside = format!("{}t:{}t", last.0 + 1, last.0 + 8);
+    let w = window(
+        &many,
+        &[
+            "-s",
+            "tb.slow",
+            "-s",
+            "tb.volt",
+            "-t",
+            &inside,
+            "--columns",
+            "9",
+        ],
+    );
+    assert_eq!(row(&w, 0)["initial"]["value"], "1");
+    assert_eq!(row(&w, 1)["initial"]["value"], "1.5");
+}
+
+/// Run `args`, wait up to two minutes, and return the child's peak resident
+/// set in bytes, its wall time, and what it printed.
+// `wait4` below reaps the child, which `std` cannot report the usage of.
+#[allow(clippy::zombie_processes)]
+fn measure(args: &[&str], out: &Path) -> (u64, Duration, String) {
+    let file = std::fs::File::create(out).unwrap();
+    let began = Instant::now();
+    let child = Command::new(env!("CARGO_BIN_EXE_bwave"))
+        .args(args)
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as libc::pid_t;
+    loop {
+        let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
+        if unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) } == pid {
+            assert_eq!(status, 0, "{args:?} failed");
+            let text = std::fs::read_to_string(out).unwrap();
+            return (usage.ru_maxrss as u64 * 1024, began.elapsed(), text);
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "{args:?} hung");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Windows of a large store stay bounded and never run the clock probe
+/// (a probe decodes the whole `clk` stream). `BWAVE_WINDOW_STEPS` sets the
+/// trace length: 4,000,000 steps by default (about 100 MB of VCD), and
+/// 40,000,000 (about 1 GB) for a manual run.
+#[cfg(target_os = "linux")]
+#[test]
+fn window_reads_of_a_large_store_stay_bounded() {
+    let steps: u64 = std::env::var("BWAVE_WINDOW_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4_000_000);
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("large.vcd");
+    let mut vcd = std::io::BufWriter::new(std::fs::File::create(&source).unwrap());
+    vcd.write_all(
+        b"$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n\
+          $var wire 32 \" cnt [31:0] $end\n$upscope $end\n$enddefinitions $end\n",
+    )
+    .unwrap();
+    for step in 0..steps {
+        writeln!(vcd, "#{}\n{}!\nb{:b} \"", step * 5, step % 2, step).unwrap();
+    }
+    vcd.flush().unwrap();
+    drop(vcd);
+    let store = build_sized(&dir, &source, "large", "1048576");
+    let end = steps * 5 - 5;
+    let names = ["-s", "tb.clk", "-s", "tb.cnt[31:0]"];
+    let at = format!("{end}t");
+    let mut value = vec!["value", store.to_str().unwrap(), "--async", "--at", &at];
+    value.extend(names);
+    let (base_rss, base_time, _) = measure(&value, &dir.path().join("value.json"));
+    let spans = [
+        ("start", "0t:1000t".to_string()),
+        ("middle", format!("{}t:{}t", end / 2, end / 2 + 1000)),
+        ("end", format!("{}t:{end}t", end - 1000)),
+        ("whole", "0t:".to_string()),
+    ];
+    for (label, span) in spans {
+        let mut args = vec!["window", store.to_str().unwrap(), "-t", &span];
+        args.extend(names);
+        args.extend(["--columns", "1000"]);
+        let (rss, time, text) = measure(&args, &dir.path().join("window.json"));
+        let rows = &serde_json::from_str::<Value>(text.trim_end()).unwrap()["rows"];
+        assert_eq!(rows.as_array().unwrap().len(), 2, "{label}");
+        eprintln!(
+            "{label}: {} KiB, {time:?}; baseline {} KiB, {base_time:?}",
+            rss / 1024,
+            base_rss / 1024
+        );
+        assert!(rss <= 64 << 20, "{label} window used {rss} bytes");
+        if label != "whole" {
+            assert!(
+                time <= Duration::from_secs(2),
+                "{label} window took {time:?}"
+            );
+        }
+        if label == "end" || label == "whole" {
+            assert!(
+                rss <= base_rss / 4,
+                "{label} window used {rss} of {base_rss}"
+            );
+        }
+        if label == "end" {
+            assert!(
+                time <= base_time / 4,
+                "{label} window took {time:?} of {base_time:?}"
+            );
+        } else if label == "whole" {
+            assert!(
+                time <= base_time,
+                "{label} window took {time:?} of {base_time:?}"
+            );
+        }
+    }
 }
