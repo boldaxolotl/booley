@@ -29,7 +29,6 @@ from booley.fusesoc.core_projection import (
     CoreProjectionError,
     lexical_stealth_path,
     native_cores_ignored,
-    projected_core_path,
     projection_enabled,
     reconcile_projected_cores,
     stealth_core_relative,
@@ -242,25 +241,9 @@ class TraceOverlay:
     """The overlay-*supplied* dump module, empty when the design's own fileset
     carried it."""
 
-    projection: Path | None = None
-    """The Stealth Mode root-level projection of the overlay ``.core``, if any."""
-
     def cleanup(self) -> None:
-        """Remove the files this overlay created and its projection (idempotent)."""
+        """Remove the files this overlay created (idempotent)."""
         self.ledger.remove_created()
-        if self.projection is not None:
-            _unlink_quietly((self.projection,))
-
-
-def _unlink_quietly(paths: Sequence[Path]) -> None:
-    """Best-effort removal of overlay files; a missing file is already clean."""
-    for path in paths:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            logger.debug("trace overlay cleanup failed for %s: %s", path, exc)
 
 
 def _inject_runtime_dump_trace(
@@ -311,7 +294,7 @@ def _write_overlay_core_file(
 def _rebase_injected_dump_to_root(
     overlay_doc: dict, project_root: Path | str, injected: Path
 ) -> None:
-    """Declare *injected* relative to the Project Root, where the projection lives."""
+    """Declare *injected* relative to the Project Root, where the FuseSoC launcher roots a Stealth core's files."""
     files = overlay_doc["filesets"][_INJECTED_DUMP_FILESET]["files"]
     attrs = next(iter(files[0].values()))
     relative = lexical_stealth_path(project_root, injected).relative_to(Path(project_root))
@@ -371,7 +354,7 @@ def write_trace_overlay(
 
 
 def sweep_cancelled_run_leftovers(project_root: Path, booley_dir: Path) -> None:
-    """Remove what cancelled runs left, then the projection of a swept stealth overlay core."""
+    """Remove what cancelled runs left, then the owned root copies older versions wrote."""
     sweep_cancelled_run_inputs(booley_dir)
     if not projection_enabled(project_root):
         return
@@ -420,14 +403,14 @@ def _write_trace_overlay(
             ledger, overlay_doc, doc, target, handle, flow_options, project_root
         )
 
-    # Only stealth cores (under `.booley/cores/`) get a root-level projection.
-    # A repository-native core keeps its overlay beside it, where FuseSoC
+    # The launcher roots a stealth core's files (under `.booley/cores/`) at the
+    # Project Root, so the injected dump module is declared relative to it. A
+    # repository-native core keeps its overlay beside it, where FuseSoC
     # already discovers it and resolves its relative fileset paths.
     projects_overlay = (
         projection_enabled(project_root)
         and stealth_core_relative(project_root, handle.core_file) is not None
     )
-    projected_overlay: Path | None = None
     if projects_overlay and injected is not None:
         _rebase_injected_dump_to_root(overlay_doc, project_root, injected)
 
@@ -435,13 +418,10 @@ def _write_trace_overlay(
         f"{handle.core_file.stem}{TRACE_OVERLAY_MARKER}{handle.core_file.suffix}"
     )
     _write_overlay_core_file(ledger, overlay_path, overlay_doc, "trace overlay")
-    if projects_overlay:
-        projected_overlay = projected_core_path(project_root, overlay_path)
     return TraceOverlay(
         core_file=overlay_path,
         vlnv=overlay_vlnv,
         ledger=ledger,
         mode=mode,
         extra_files=(injected,) if injected is not None else (),
-        projection=projected_overlay,
     )

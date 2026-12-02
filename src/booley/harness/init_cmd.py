@@ -548,7 +548,9 @@ def _step_core_projections(ctx: InitContext) -> None:
         note = "stealth disabled" if not enabled else "no authored stealth cores"
         skip(f"core projection inactive ({note})")
     else:
-        ok(f"projected {len(cores)} stealth core(s) into the repository root")
+        ok(
+            f"using {len(cores)} stealth core(s) in place; removed {len(result.removed)} old root copies"
+        )
     ctx.record("core_projections", "ok", f"{changed} change(s)")
 
 

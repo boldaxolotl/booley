@@ -54,7 +54,7 @@ The grill covers:
   with Booley: commit `.booley/`, use native cores, row 20 =
   `enabled = false`. Explain that Yes/hidden keeps `.booley/` untracked
   and enables stealth mode (`enabled = true`), including the commit-message
-  scrub and hidden-core projection when Booley authors cores. Record both rows
+  scrub. Record both rows
   `user-confirmed` from this single answer; preserve hand-set `[stealth]` as
   `pre-set`. Use `../GLOSSARY.md` definitions verbatim on first use. Follow
   Step 0 row 16 for volunteered scrub exceptions, explicit hybrid requests,
