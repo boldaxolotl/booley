@@ -918,6 +918,41 @@ def _edam_at(build_root: Path) -> tuple[Path, str]:
 
 
 class TestResolveTargetHandleMocked:
+    @pytest.mark.parametrize("case", ["unpatched", "stale"])
+    def test_unconfirmed_option_patch_fails_naming_the_target(self, tmp_path: Path, case: str):
+        from booley.fusesoc.launcher import OptionPatch
+
+        project = tmp_path / "proj"
+        _write_core(project / "ip")
+        build_root = tmp_path / "build"
+        patch = OptionPatch({"verilator_options": ("--trace",)}, {}, ())
+        edam_path, text = _edam_at(build_root)
+        runner = fusesoc_setup_runner(edam=(edam_path, text) if case == "unpatched" else None)
+        if case == "stale":  # a reused work root holds an EDAM that already has the patch
+            edam_path.parent.mkdir(parents=True)
+            edam_path.write_text(
+                text.replace(
+                    "flatten: false\n", "flatten: false\n  verilator_options: [--trace]\n"
+                ),
+                encoding="utf-8",
+            )
+        calls: list[dict[str, object]] = []
+
+        with pytest.raises(TargetResolutionError, match="Target 'sim'"):
+            resolve_target_handle(
+                _handle(project),
+                build_root=build_root,
+                runner=lambda cmd, **kw: (calls.append({"cmd": cmd}), runner(cmd, **kw))[1],
+                option_patch=patch,
+            )
+
+        cmd = calls[0]["cmd"]
+        assert Path(cmd[2]).name == "launcher.py"
+        assert [a for a in cmd if a.startswith("--option-patch=")] == [
+            f"--option-patch={patch.to_json()}"
+        ]
+        assert not any(a.startswith("--stealth-core-root") for a in cmd)
+
     def test_builds_expected_cli_and_parses_edam(self, tmp_path: Path):
         project = tmp_path / "proj"
         _write_core(project / "ip")
