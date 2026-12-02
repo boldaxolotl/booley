@@ -312,8 +312,11 @@ def _verilator_reuse_key(
         python_recipe = _python_recipe_identity()
         if identity is None or python_recipe is None:
             return None
+        keyed_inputs = _jobs_neutral_inputs(prepared, inputs)
+        if keyed_inputs is None:
+            return None
         record = _verilator_key_record(
-            prepared, inputs, identity, python_recipe, build_environment
+            prepared, keyed_inputs, identity, python_recipe, build_environment
         )
         return _json_digest(record), identity
     except (OSError, UnicodeError, yaml.YAMLError, importlib.metadata.PackageNotFoundError):
@@ -366,6 +369,44 @@ def _generation_neutral(prepared: PreparedSimulationBuild) -> dict[str, str]:
         name: value.replace(generation, "<generation>")
         for name, value in prepared.environment.items()
     }
+
+
+def _jobs_neutral_inputs(
+    prepared: PreparedSimulationBuild, inputs: Mapping[str, str]
+) -> dict[str, str] | None:
+    """Return *inputs* with Booley's own make jobs count left out of the key.
+
+    The count follows the Job's core share, so it differs between otherwise
+    identical runs. FuseSoC writes it into the Makefile's compile line and the
+    EDAM's ``make_options`` list; each carrier is keyed by the text around that
+    one token. ``None`` when a carrier does not hold Booley's options exactly
+    once, so reuse declines instead of keying something unproven.
+    """
+    keyed = dict(inputs)
+    if not prepared.booley_make_options:
+        return keyed
+    jobs, *rest = (re.escape(option) for option in prepared.booley_make_options)
+    patterns = {
+        prepared.build_root / "Makefile": re.compile(
+            rf"(?m) (?P<jobs>{jobs})" + "".join(f" {option}" for option in rest) + "$"
+        ),
+        prepared.resolved.edam_path: re.compile(
+            rf"(?m)^(?P<indent>[ \t]*)- (?P<jobs>{jobs})"
+            + "".join(rf"\n(?P=indent)- {option}" for option in rest)
+            + "$"
+        ),
+    }
+    for path, pattern in patterns.items():
+        text = path.read_text(encoding="utf-8")
+        matches = list(pattern.finditer(text))
+        if len(matches) != 1:
+            return None
+        start, end = matches[0].span("jobs")
+        # The prefix keeps a neutral digest distinct from any raw SHA-256.
+        keyed[path.relative_to(prepared.work_root).as_posix()] = "booley-jobs-neutral:" + (
+            _json_digest([text[:start], text[end:]])
+        )
+    return keyed
 
 
 def _ambient_environment(prepared: PreparedSimulationBuild) -> dict[str, str]:
