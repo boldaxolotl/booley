@@ -5069,6 +5069,44 @@ def test_doctor_fails_on_booley_dir_pin_mismatch(tmp_path, monkeypatch, capsys):
     assert run_cli("doctor", cwd=inner)[0] == 2
 
 
+@pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
+@pytest.mark.parametrize(
+    ("venue", "layout"),
+    [("host", "linked"), ("host", "directory"), ("sandbox", "linked")],
+    ids=["host-linked", "host-directory", "sandbox-linked"],
+)
+def test_doctor_warns_that_a_linked_booley_dir_is_deprecated(tmp_path, monkeypatch, venue, layout):
+    from booley.core import booley_dir_pin
+
+    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+    project = tmp_path / "project"
+    project.mkdir()
+    write_project(project)
+    entry, ext = project / ".booley", project / "ext"
+    if layout == "linked":
+        entry.rename(ext)
+        entry.symlink_to(ext, target_is_directory=True)
+        booley_dir_pin.write_pin(project, booley_dir_pin.current_target(entry))
+    patch_doctor_environment(monkeypatch, project, entry)
+    if venue == "sandbox":
+        enter_sandbox(monkeypatch)
+        fake_sandbox_meminfo(monkeypatch, tmp_path)
+
+    result = run_doctor(project)
+
+    got = {f.check_id: f for f in result.findings}
+    assert "project.booley-dir-pin" not in got
+    if layout == "directory":
+        assert "project.booley-dir-link" not in got
+        return
+    assert "project.booley-dir-link" in got
+    warn = got["project.booley-dir-link"]
+    assert warn.severity is Severity.WARN
+    assert str(entry) in warn.message and str(ext) in warn.message
+    assert all(s in warn.fix for s in ("booley init", "Versioned", "recreate"))
+    assert venue == "sandbox" or result.exit_code == 0
+
+
 class TestDoctorCommonStateFromWorktree:
     """Doctor's Common Booley State (probes, Dockerfile, Ticket Board) lives in main."""
 

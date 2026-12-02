@@ -1063,6 +1063,7 @@ def _run_project_phase(
     _check_legacy_source_stashes(project_root, reporter)
     _check_goal_leftovers(common_dir, booley_dir, reporter)
     _check_job_logs_leftover(common_dir, reporter)
+    _check_booley_dir_link(project_root, reporter)
     if project is None:
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
@@ -1436,6 +1437,20 @@ def _check_job_logs_leftover(main_booley_dir: Path | None, reporter: _Reporter) 
     _warning_sink(reporter.warn_, "job-logs.leftover", subject=str(leftover))(
         f"{leftover} holds session logs from an earlier Booley version; Booley no longer reads it",
         f"delete it: `{command}`",
+    )
+
+
+def _check_booley_dir_link(project_root: Path, reporter: _Reporter) -> None:
+    """Warn that a symlinked Booley Directory entry is deprecated (#6372)."""
+    entry = project_root / BOOLEY_DIR_NAME
+    if not entry.is_symlink():
+        return
+    _warning_sink(reporter.warn_, "project.booley-dir-link")(
+        f"{entry} is a symlink to {os.path.realpath(entry)}; a symlinked "
+        f"{BOOLEY_DIR_NAME} is deprecated and a coming minor release refuses it",
+        f"on the host, remove the link; move its target to {entry}, or, if the target is "
+        "its own Git repository, clone that repository there as a Versioned Booley "
+        "Directory; rerun `booley init`; then recreate a running Sandbox",
     )
 
 
