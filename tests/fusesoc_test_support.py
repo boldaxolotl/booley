@@ -168,3 +168,8 @@ def fusesoc_setup_runner(
         return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr=stderr)
 
     return run
+
+
+def is_fusesoc_command(command: list[str]) -> bool:
+    """Whether *command* is ``fusesoc`` or Booley's launcher (ADR 0099); it must not import FuseSoC."""
+    return any(Path(arg).stem in {"fusesoc", "launcher"} for arg in command[:3])
