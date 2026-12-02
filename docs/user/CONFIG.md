@@ -129,9 +129,12 @@ same Target, then anywhere in the Project. ASIC synthesis and FPGA
 implementation borrow only from the same Target, because their memory grows
 with the design: the first run of such a Target runs alone, and Booley says
 it has no measurement yet. A step with no record at all also runs alone. A
-Simulation Record runs independent tests in parallel while their reservations
-fit. A physical-mode ASIC synthesis Job lowers its reservation to what OpenROAD
-needs once Yosys finishes. A Target's
+Simulation Record runs its tests in parallel while their reservations fit, if
+each test has its own
+[run directory](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd); in the
+default, the Project Root, they run one at a time. A physical-mode ASIC
+synthesis Job lowers its reservation to what OpenROAD needs once Yosys
+finishes. A Target's
 [Pre-Sim Commands](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands)
 reserve as much as that Target's build until Booley has measured them.
 
