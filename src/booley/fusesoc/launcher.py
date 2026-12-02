@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 
 import fusesoc.coremanager
-import fusesoc.main
 from fusesoc.coremanager import CoreDB
 
 LAUNCHER = Path(__file__).resolve()
@@ -84,7 +83,9 @@ def main(argv: Sequence[str]) -> None:
         project_root=options.project_root,
     )
     sys.argv = ["fusesoc", *argv[_OPTION_ARGS:]]
-    fusesoc.main.main()
+    from fusesoc.main import main as run_fusesoc  # late: importing it takes over SIGINT
+
+    run_fusesoc()
 
 
 if __name__ == "__main__":
