@@ -573,12 +573,15 @@ def test_resume_under_the_flag_keeps_the_own_run_directory(
     (manifest,) = (tmp_path / "reports").rglob("manifest.json")
     sim_runs = tmp_path / ".booley/.runtime/sim-runs"
     assert json.loads(manifest.read_text())["workload"]["run_cwd"]["kind"] == "own"
-    assert not any(sim_runs.rglob("*"))  # cancelling removed the interrupted attempt's directory
+    assert not any(
+        path.is_dir() for path in sim_runs.glob("*/*/*")
+    )  # cancelling removed the interrupted attempt's directory
     resumed = run_simulation_record_sim(
         tmp_path, monkeypatch, targets, PASS_PROCESS, flow=flow, resume_from=manifest
     )
 
     assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
     assert resumed.launched == [("sim", ("t1",))]
-    assert Path(resumed.launches[0].work.run_cwd).is_relative_to(sim_runs.resolve())
-    assert not any(sim_runs.rglob("*"))
+    resumed_run = Path(resumed.launches[0].work.run_cwd)
+    assert resumed_run.is_relative_to(sim_runs.resolve())
+    assert [p.resolve() for p in sim_runs.glob("*/*/*") if p.is_dir()] == [resumed_run]

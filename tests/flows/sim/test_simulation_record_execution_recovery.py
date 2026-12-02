@@ -388,7 +388,7 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
         # Booley-created parents of the templated attempt directory are cleaned up.
         assert list((project / "runs").iterdir()) == []
     if own:
-        assert not any((project / ".booley/.runtime/sim-runs").rglob("*"))
+        assert run.is_dir()  # the coordinator, not this executor, keeps or discards it
     builds = list(store.root.rglob("build-result.json"))
     assert len(builds) == 1
     assert result.document["build_result"]["sharing"] == (
