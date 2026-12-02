@@ -518,7 +518,7 @@ def _step_stealth_excludes(ctx: InitContext) -> None:
             ctx.record("stealth_excludes", "err", str(exc))
             return
         if leftovers:
-            warn(f"would remove {len(leftovers)} file(s) older Booley versions left")
+            warn(f"would remove {len(leftovers)} item(s) older Booley versions left")
             ctx.record("stealth_excludes", "warn", f"{len(leftovers)} change(s)")
         else:
             current("no files left by older Booley versions")
@@ -540,7 +540,7 @@ def _step_stealth_excludes(ctx: InitContext) -> None:
         ctx.record("stealth_excludes", "err", str(exc))
         return
     if removed:
-        ok(f"removed {len(removed)} file(s) older Booley versions left")
+        ok(f"removed {len(removed)} item(s) older Booley versions left")
     else:
         current("no files left by older Booley versions")
     ctx.record("stealth_excludes", "ok", f"{len(removed)} change(s)")

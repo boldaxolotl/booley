@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -83,6 +84,9 @@ def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: st
     for directory in (*gone, deeper, outside / "core-mirror"):
         directory.mkdir(parents=True)
         (directory / "keep.sv").write_bytes(b"x\n")
+    (gone[2] / "pending.json").write_bytes(
+        b"x\n"
+    )  # a mirrored user file, not a publication record
     linked.parent.mkdir(parents=True)
     symlink_or_skip(linked, outside, target_is_directory=True)
 
@@ -94,6 +98,12 @@ def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: st
     assert deeper.is_dir()
     assert (outside / "core-mirror" / "keep.sv").is_file()
     assert leftover_paths(root) == ()
+
+
+def test_launcher_names_match_the_projection_module() -> None:
+    launcher = import_module("booley.fusesoc.launcher")
+    assert launcher._PROJECTED_CORE_PREFIX == core_projection.PROJECTED_CORE_PREFIX
+    assert core_projection._MARKER_PREFIX.encode() == launcher._PROJECTION_MARKER
 
 
 def test_unrecorded_file_named_like_a_temporary_is_kept(tmp_path: Path) -> None:

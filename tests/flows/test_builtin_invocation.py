@@ -618,3 +618,20 @@ def test_flow_start_sweeps_what_older_versions_left(
     assert not registry.parent.exists()
     assert not mirror.exists()
     assert foreign.read_bytes() == b"CAPI=2:\nname: ::x:0\n"
+
+
+def test_flow_start_survives_a_sweep_that_cannot_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    _write_config(tmp_path, "[stealth]\nenabled = true\n")
+
+    def refuse(_root: Path) -> tuple[Path, ...]:
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr("booley.flows.base.sweep_leftovers", refuse)
+
+    with caplog.at_level("WARNING"):
+        LintFlow().execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
+
+    assert "Could not remove files older Booley versions left" in caplog.text

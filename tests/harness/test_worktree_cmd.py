@@ -480,13 +480,6 @@ def test_prepared_worktree_runs_every_flow_dry_run(
     )
     git(versioned_project, "add", "lint.core")
     git(versioned_project, "commit", "-qm", "Lint core")
-    _commit_hook(
-        versioned_project / ".booley",
-        "import os, pathlib\n"
-        "state = pathlib.Path(os.environ['BOOLEY_DIR'], 'tmp', 'core-projection-publication')\n"
-        "(state / 'lock').mkdir(parents=True)\n"
-        "(state / 'pending.json').write_text('{}')\n",
-    )
     # Doctor serves a linked worktree only inside the Sandbox mounts.
     worktree = versioned_project / ".booley" / "t3-worktrees" / "thread"
     assert (

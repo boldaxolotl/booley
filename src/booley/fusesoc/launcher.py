@@ -192,8 +192,21 @@ class PatchedEdalizer(fusesoc.edalizer.Edalizer):
         self._option_patch.apply(self.edam)
 
 
-# Mirrors booley.fusesoc.core_projection.PROJECTED_CORE_PREFIX: this file imports no Booley.
+# Mirror booley.fusesoc.core_projection's constants: this file imports no Booley.
 _PROJECTED_CORE_PREFIX = ".booley-projected-"
+_PROJECTION_MARKER = b"# Booley stealth core projection: "
+
+
+def _is_owned_projection(path: Path) -> bool:
+    """Whether *path* is a copy older Booley versions wrote: that name, then the marker line."""
+    if not path.name.startswith(_PROJECTED_CORE_PREFIX):
+        return False
+    try:
+        with path.open("rb") as stream:
+            stream.readline()
+            return stream.readline().startswith(_PROJECTION_MARKER)
+    except OSError:
+        return False
 
 
 class StealthCoreDB(CoreDB):
@@ -206,7 +219,7 @@ class StealthCoreDB(CoreDB):
         self._stealth_names: set[str] = set()
 
     def add(self, core: Any, library: Any) -> None:
-        if Path(str(core.core_file)).name.startswith(_PROJECTED_CORE_PREFIX):
+        if _is_owned_projection(Path(str(core.core_file))):
             return  # a copy older Booley versions left in the Project Root; never a core
         stealth = core.provider is None and self._under_stealth_core_root(core.core_file)
         if stealth:

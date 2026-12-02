@@ -1424,6 +1424,9 @@ def test_stealth_step_excludes_booley_dirs_and_sweeps_leftovers(tmp_path, monkey
     owned.write_bytes(b"CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n")
     registry = project / "tmp" / "fusesoc-isolated-cores"
     registry.mkdir(parents=True)
+    init_cmd._step_stealth_excludes(InitContext(project_root=root, check_only=True))
+    assert owned.exists()
+    assert registry.exists()
     init_cmd._step_stealth_excludes(InitContext(project_root=root))
 
     exclude = (root / ".git/info/exclude").read_text(encoding="utf-8").splitlines()

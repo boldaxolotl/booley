@@ -148,8 +148,8 @@ _LEFTOVER_MIRROR_GLOBS = (
 def leftover_paths(project_root: Path | str) -> tuple[Path, ...]:
     """List what older Booley versions left: owned root copies and the retired state directories.
 
-    A foreign file named like a copy is not listed. No symbolic link is followed:
-    a path below a linked directory inside the Booley Directory is not listed.
+    A foreign file named like a copy is not listed, nor is the publication state while its
+    record still claims a temporary. No link is followed: a path below a linked directory inside the Booley Directory is not listed.
     """
     root = Path(project_root)
     booley_dir = in_checkout_booley_dir(root)
@@ -157,7 +157,12 @@ def leftover_paths(project_root: Path | str) -> tuple[Path, ...]:
     candidates = [booley_dir / "tmp" / "fusesoc-isolated-cores", _publication_state(booley_dir)]
     for pattern in _LEFTOVER_MIRROR_GLOBS:
         candidates.extend(booley_dir.glob(pattern))
-    found.extend(path for path in candidates if _unlinked_below(path, booley_dir))
+    state = _publication_state(booley_dir)
+    found.extend(
+        path
+        for path in candidates
+        if _unlinked_below(path, booley_dir) and not (path == state and (path / _PENDING).exists())
+    )
     return tuple(sorted(found))
 
 
@@ -168,7 +173,7 @@ def _unlinked_below(path: Path, booley_dir: Path) -> bool:
     for part in (path, *path.parents):
         if part == booley_dir:
             return True
-        if part.is_symlink():
+        if part.is_symlink() or getattr(part, "is_junction", lambda: False)():
             return False
     return True
 
@@ -184,8 +189,6 @@ def sweep_leftovers(project_root: Path | str) -> tuple[Path, ...]:
     removed: list[Path] = []
     for path in leftover_paths(root):
         if path.is_dir():
-            if (path / _PENDING).exists():
-                continue
             with contextlib.suppress(FileNotFoundError):  # a concurrent run removed it first
                 shutil.rmtree(path)
         else:
