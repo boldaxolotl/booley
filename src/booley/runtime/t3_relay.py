@@ -2,7 +2,8 @@
 
 ``start`` spawns a detached process (``python -m booley.runtime.t3_relay``) that listens
 on ``127.0.0.1`` and splices each connection into the Sandbox through ``docker exec``
-stdio. A per-Project record keeps its port stable across ``stop`` and ``start``.
+stdio. A per-Project record keeps its port stable across ``stop`` and ``start``;
+``start`` drops the records of Projects that are gone.
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import BoundaryError, require_int, require_str
+from booley.core.directories import path_is_gone
 from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.process_identity import ProcessIdentity
 from booley.core.user_paths import config_dir
@@ -168,6 +171,40 @@ def running_port(workspace: Path, container: str) -> int | None:
     return relay.port if relay is not None and relay.running else None
 
 
+# A Project with none of these files is gone; a root `booley.toml` may relocate `.booley`.
+_PROJECT_FILES = (
+    Path(BOOLEY_DIR_NAME, "booley.toml"),
+    Path(BOOLEY_DIR_NAME, "pipeline.toml"),
+    Path("booley.toml"),
+)
+
+
+def _project_is_gone(root: str) -> bool:
+    return all(path_is_gone(Path(root, name)) for name in _PROJECT_FILES)
+
+
+def _other_ports(store: ProjectStore, root: str) -> set[int]:
+    """The ports other Projects keep, after dropping the records of Projects that are gone.
+
+    A record stays while its relay runs or cannot be observed. The caller holds the host
+    lifecycle lock, which every ``start`` and ``stop`` caller takes, so no two prune at once.
+    """
+    ports: set[int] = set()
+    for entry in store.scan():
+        if entry.project_root == root:
+            continue
+        record = _parse(entry.path, entry.document)
+        if _project_is_gone(entry.project_root) and (
+            record.identity is None
+            or observe_process(record.identity).state
+            not in (ProcessState.RUNNING, ProcessState.UNKNOWN)
+        ):
+            entry.path.unlink()
+        else:
+            ports.add(record.port)
+    return ports
+
+
 def start(workspace: Path, container: str) -> RelayStart:
     """Ensure this Project's relay into *container* runs; return its port."""
     store = relay_store()
@@ -182,11 +219,7 @@ def start(workspace: Path, container: str) -> RelayStart:
         if state is ProcessState.RUNNING:
             _terminate(record.identity.pid)
     recorded = None if record is None else record.port
-    others = {
-        _parse(entry.path, entry.document).port
-        for entry in store.scan()
-        if entry.project_root != root
-    }
+    others = _other_ports(store, root)
     port, identity = _spawn(container, _candidates(recorded, others))
     try:
         _write(store, root, _Record(port, container, identity))

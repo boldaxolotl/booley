@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict
 from pathlib import Path
 
+from booley.core.directories import path_is_gone
 from booley.core.private_store import ProjectStoreEntry
 from booley.projects import inventory
 from booley.projects.image_keepers import (
@@ -196,17 +197,6 @@ def prune_keepers(confirm: str | None = None) -> PruneResult:
         raise inventory.ProjectInventoryError(str(exc)) from exc
 
 
-def _root_is_gone(root: str) -> bool:
-    """Return whether *root* is positively absent; an unreadable path is not proof it is gone."""
-    try:
-        Path(root).stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:
-        return False  # EACCES, ESTALE, an unmounted drive: the Project may still exist
-    return False
-
-
 def orphan_stamp_roots(
     stamps: Iterable[ProjectStoreEntry], known: Iterable[str]
 ) -> tuple[str, ...]:
@@ -222,7 +212,7 @@ def orphan_stamp_roots(
             entry.project_root
             for entry in stamps
             if store.filename(entry.project_root) not in remembered
-            and _root_is_gone(entry.project_root)
+            and path_is_gone(Path(entry.project_root))
         )
     )
 
