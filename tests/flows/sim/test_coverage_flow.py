@@ -358,6 +358,7 @@ def _frozen_hook_execution(tmp_path, data, received):
                 timeout_s=SUBPROCESS_TIMEOUT_S,
                 resource_flags=(),
                 commands=received[-1][1],
+                run_cwd=Path("run"),
             )
             self.pre_sim_sink(evidence)
             return SimulationRunResult(result.verdict, result.output, evidence)
@@ -417,7 +418,7 @@ def _publish_real_hook_series(request, handle, commands, count):
             timeout_s=SUBPROCESS_TIMEOUT_S,
             resource_flags=(),
             commands=commands,
-            run_cwd=".",
+            run_cwd=Path(),
         )
         assert evidence is not None
         publish_pre_sim_firing(request, evidence, ordinal=ordinal)

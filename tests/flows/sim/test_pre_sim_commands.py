@@ -93,6 +93,7 @@ def _fire_with(
         "eda_tool": "icarus",
         "timeout_s": 5,
         "resource_flags": (),
+        "run_cwd": handle.project_root / "util" / "sim",
         **overrides,
     }
     with (
@@ -164,6 +165,7 @@ def test_invalid_pre_run_commands_spawn_nothing(tmp_path: Path, value: str) -> N
             eda_tool="icarus",
             timeout_s=5,
             resource_flags=(),
+            run_cwd=Path("run"),
         )
 
     spawn.assert_not_called()
@@ -197,13 +199,6 @@ def test_uninitialized_checkout_uses_build_cache_fallback(
     assert environment["PYTHONPYCACHEPREFIX"] == str(build_root / "python-artifacts" / "bytecode")
 
 
-def test_explicit_run_cwd_overrides_live_project_configuration(tmp_path: Path) -> None:
-    evidence, run = _fire(_handle(tmp_path), run_cwd="frozen/sim")
-
-    assert evidence is not None and evidence.status == "passed"
-    assert run.call_args.kwargs["env"]["BOOLEY_RUN_CWD"] == str(tmp_path / "frozen" / "sim")
-
-
 def test_immutable_simulation_record_hook_runs_from_project_root_without_build_access(
     tmp_path: Path,
 ) -> None:
@@ -213,7 +208,7 @@ def test_immutable_simulation_record_hook_runs_from_project_root_without_build_a
     evidence, run = _fire(
         _handle(tmp_path),
         build_root=tmp_path / "private-build",
-        run_cwd=str(actual_cwd),
+        run_cwd=actual_cwd,
         expose_build_root=False,
     )
 
@@ -247,6 +242,7 @@ def test_immutable_step_coverage_guard_changes_only_coverage_firings(
             timeout_s=hang_guard_s(),
             commands=(f"echo changed >> {shlex.quote(edited.as_posix())}",),
             resource_flags=(),
+            run_cwd=Path("run"),
         )
         run_immutable_pre_sim(fire, publish=published.append, guard=guard)
 
@@ -387,6 +383,7 @@ def test_python_and_pytest_caches_stay_under_project_runtime(tmp_path: Path, mon
             f'"{sys.executable}" -c "import project_helper; assert project_helper.VALUE == 42"',
             f'"{sys.executable}" -m pytest -o faulthandler_timeout={STALL_DUMP_S:g} --lf -q "{nested}"',
         ),
+        run_cwd=Path("run"),
     )
 
     assert evidence is not None and evidence.status == "passed", evidence
@@ -441,6 +438,7 @@ def test_pre_cancelled_scope_does_not_spawn_or_fabricate_a_firing(tmp_path: Path
             eda_tool="icarus",
             timeout_s=5,
             resource_flags=(),
+            run_cwd=Path("run"),
         )
     spawn.assert_not_called()
 
@@ -464,6 +462,7 @@ def test_pre_sim_spawn_failure_records_no_command_start(tmp_path: Path) -> None:
             eda_tool="icarus",
             timeout_s=5,
             resource_flags=(),
+            run_cwd=Path("run"),
         )
     assert evidence is not None and evidence.status == "failed"
     assert "command started" not in sink.stream.getvalue(), (
@@ -482,6 +481,7 @@ def test_actual_hook_normalizes_invalid_utf8_output(tmp_path: Path) -> None:
         timeout_s=hang_guard_s(),
         resource_flags=(),
         commands=("printf '\\377hook-out\\n'; printf '\\376hook-err\\n' >&2",),
+        run_cwd=Path("run"),
     )
     assert evidence is not None and evidence.returncode == 0
     assert evidence.stdout_tail == "�hook-out\n"
@@ -506,6 +506,7 @@ def test_pre_sim_commands_do_not_run_after_the_jobs_oom_kill(tmp_path: Path) -> 
             timeout_s=hang_guard_s(),
             resource_flags=(),
             commands=(touch,),
+            run_cwd=Path("run"),
         )
 
     with job_attempt(stop_on_oom=True):
@@ -584,6 +585,7 @@ def test_a_monitor_that_cannot_start_does_not_leave_the_hook_running(tmp_path: P
             eda_tool="icarus",
             timeout_s=5,
             resource_flags=(),
+            run_cwd=Path("run"),
         )
 
     kill.assert_called_once_with(hook)
@@ -613,6 +615,7 @@ def test_a_firing_records_the_peak_of_a_child_that_exited_between_samples(
             timeout_s=hang_guard_s(),
             resource_flags=(),
             commands=(child,),
+            run_cwd=Path("run"),
         )
 
     assert evidence is not None and evidence.status == "passed"

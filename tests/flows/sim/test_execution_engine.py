@@ -2034,6 +2034,7 @@ def test_hook_editing_generated_isolated_core_cannot_launch_image(
                 ".booley/tmp/fusesoc-isolated-cores/booley-isolated-multi.core",
             ),
             expose_build_root=True,
+            run_cwd=Path("run"),
         )
         assert evidence is not None and evidence.status == "passed"
         with pytest.raises(
@@ -2164,6 +2165,26 @@ def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
 
     assert launched_work(preview.commands[0]).run_cwd == "<attempt>"
     assert not tuple(tmp_path.rglob(".booley-doctor-run-cwd-*"))
+
+
+@pytest.mark.parametrize(
+    ("configured", "shown"),
+    [("runs/{target}/{attempt}", "runs/<target>/<attempt>"), ("tests/work", "tests/work")],
+)
+def test_preview_shows_unfilled_run_cwd_placeholders(
+    tmp_path: Path, configured: str, shown: str
+) -> None:
+    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley/booley.toml").write_text(
+        f'[flows.sim]\nrun_cwd = "{configured}"\n', encoding="utf-8"
+    )
+
+    script = _preview(_handle(tmp_path), NamedTests(("smoke",))).commands[0][2]
+
+    assert launched_work(script).run_cwd == shown
+    exported = shlex.quote(str((tmp_path.resolve() / shown).resolve()))
+    assert f"BOOLEY_RUN_CWD={exported}" in script
+    assert not (tmp_path / "runs").exists()
 
 
 def test_preview_resolves_configuration_from_each_handle_root(tmp_path: Path) -> None:

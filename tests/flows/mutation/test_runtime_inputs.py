@@ -71,11 +71,12 @@ def _copyto_run(
     launch: Any = None,
     staged_before: str | None = None,
     staged_inode: list[int] | None = None,
+    run_cwd: str = "run",
 ) -> tuple[EndpointOutcome, Path]:
     """Run a whole one-Mutant campaign whose Target ``copyto``s ``vectors.hex`` (issue #2061).
 
     The adapter's run half is real and starts the stand-in ``Vtb`` of *binary* in the
-    configured ``run_cwd`` (``run``); *launch(cmd, original)* may replace a launch of the
+    configured *run_cwd* (``run``); *launch(cmd, original)* may replace a launch of the
     run half.  Returns the campaign result and the ``run`` directory.
     """
     # The real run half is a child `python -m booley...` started in the checkout.
@@ -101,10 +102,11 @@ def _copyto_run(
     monkeypatch.setattr(engine, "prepare_simulation_build", _prepare)
     (tmp_path / ".booley").mkdir(exist_ok=True)
     (tmp_path / ".booley" / "booley.toml").write_text(
-        '[project]\nname = "demo"\n\n[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
+        '[project]\nname = "demo"\n\n[flows.sim]\nrun_cwd = "' + run_cwd + '"\n', encoding="utf-8"
     )
     run_dir = tmp_path / "run"
-    run_dir.mkdir(exist_ok=True)
+    if "{" not in run_cwd:
+        run_dir.mkdir(exist_ok=True)
     if staged_before is not None:
         (run_dir / "vectors.hex").write_text(staged_before, encoding="utf-8")
         if staged_inode is not None:
@@ -149,12 +151,13 @@ def test_a_run_stages_the_copyto_input_for_baseline_and_mutant(
     assert _ledger_records(tmp_path) == []
 
 
+@pytest.mark.parametrize("run_cwd", ["run", "runs/{attempt}"])
 @pytest.mark.parametrize("adapter", _ADAPTERS)
 def test_pinned_runs_stage_inputs_for_every_adapter(
-    tmp_path: Path, monkeypatch, adapter: str
+    tmp_path: Path, monkeypatch, adapter: str, run_cwd: str
 ) -> None:
     seen: list[tuple[tuple[str, ...], str | None]] = []
-    run_dir = tmp_path / "run"
+    launched_in: list[Path] = []
     passing_line = cr.format_results_line(
         cr.results_payload(
             cr.CocotbResults(state=cr.STATE_OK, tests=(cr.CocotbTest("t", "tb", cr.VERDICT_PASS),))
@@ -162,17 +165,53 @@ def test_pinned_runs_stage_inputs_for_every_adapter(
     )
 
     def _launch(cmd):
-        staged = run_dir / "vectors.hex"
+        work = launched_work(cmd)
+        launched_in.append(Path(work.run_cwd))
+        staged = Path(work.run_cwd) / "vectors.hex"
         text = staged.read_text(encoding="utf-8") if staged.is_file() else None
-        seen.append((launched_work(cmd).runtime_inputs, text))
+        seen.append((work.runtime_inputs, text))
         return _fake_proc(rc=0, stdout=passing_line if adapter == "cocotb" else "passed")
 
-    result, _ = _copyto_run(tmp_path, monkeypatch, adapter, launch=_launch)
+    result, run_dir = _copyto_run(tmp_path, monkeypatch, adapter, launch=_launch, run_cwd=run_cwd)
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     assert seen == [(("vectors.hex",), _PAYLOAD)] * 2  # the baseline and the Mutant
-    assert list(run_dir.iterdir()) == []
     assert _overlays(tmp_path) == []
+    assert [p for p in tmp_path.rglob("*") if "{" in p.name or "}" in p.name] == []
+    if run_cwd == "run":
+        assert launched_in == [run_dir] * 2
+        assert list(run_dir.iterdir()) == []
+        return
+    # A templated run_cwd: each launch ran in its own filled directory, removed afterwards.
+    assert len(set(launched_in)) == 2
+    assert all(p.parent == tmp_path / "runs" for p in launched_in)
+    assert list((tmp_path / "runs").iterdir()) == []
+
+
+def test_unusable_templated_run_directory_is_an_infrastructure_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A claim that fails (``runs`` is a link) ends the baseline without launching anything."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "foreign.txt").write_text("keep\n", encoding="utf-8")
+    (tmp_path / "runs").symlink_to(elsewhere, target_is_directory=True)
+    launches: list[object] = []
+
+    result, _ = _copyto_run(
+        tmp_path,
+        monkeypatch,
+        launch=lambda cmd: launches.append(cmd) or _fake_proc(),
+        run_cwd="runs/{attempt}",
+    )
+
+    assert result.exit_code == EXIT_ERROR
+    assert "RESULT: ERROR (baseline:" in result.report_text
+    assert "contains a link" in result.report_text
+    assert launches == []
+    assert [p.name for p in elsewhere.iterdir()] == ["foreign.txt"]
+    locks = resolve_checkout_booley_dir(tmp_path) / ".runtime/simulation-run-locks"
+    assert list(locks.glob("*.lock")) == []
 
 
 def test_staged_input_is_removed_after_timeout(tmp_path: Path, monkeypatch) -> None:

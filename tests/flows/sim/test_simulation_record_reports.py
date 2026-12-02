@@ -520,7 +520,7 @@ def _observed_hook_request(tmp_path, observer):
         timeout_s=hang_guard_s(),
         resource_flags=(),
         commands=commands,
-        run_cwd=".",
+        run_cwd=Path(),
     )
     return request, evidence
 

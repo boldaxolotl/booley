@@ -52,6 +52,7 @@ def _fire_supervised(tmp_path: Path, monkeypatch, scope, popen):
         timeout_s=1,
         resource_flags=(),
         commands=("true",),
+        run_cwd=Path("run"),
     )
 
 

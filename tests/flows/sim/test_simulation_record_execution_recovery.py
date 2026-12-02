@@ -307,8 +307,11 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
     project.mkdir()
     (project / "hook.py").write_text(
         "import json, os\n"
+        "run = os.environ['BOOLEY_RUN_CWD']\n"
+        "existed = os.path.isdir(run)\n"
+        "os.makedirs(run, exist_ok=True)\n"
         "print(json.dumps(dict(cwd=os.getcwd(), root=os.environ['BOOLEY_PROJECT_ROOT'], "
-        "run=os.environ['BOOLEY_RUN_CWD'])))\n",
+        "run=run, existed=existed)))\n",
         encoding="utf-8",
     )
     command = shlex.quote(sys.executable) + " hook.py"
@@ -362,14 +365,14 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     assert Path(captured["cwd"]).resolve() == project.resolve()
     assert Path(captured["root"]).resolve() == project.resolve()
     run = Path(captured["run"])
-    if route != "legacy-per-test":
+    assert captured["existed"] is True
+    assert [p for p in project.rglob("*") if "{" in p.name or "}" in p.name] == []
+    if route != "legacy-per-test" or "{" in configured:
         attempt = json.loads((request.attempt_directory / "attempt.json").read_text())
         assert run.resolve() == Path(attempt["run_directory"]["resolved"]).resolve()
         assert run.resolve() != project.resolve()
-    elif "{" not in configured:
-        assert run.resolve() == (project / configured).resolve()
     else:
-        assert run.is_absolute() and run.resolve().is_relative_to(project.resolve())
+        assert run.resolve() == (project / configured).resolve()
     assert result.document["grade"] == "pass"
     assert counters["launch"] == 1
     if "{" in configured:

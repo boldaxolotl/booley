@@ -44,6 +44,16 @@ def resolve_run_cwd(work_dir: Path | str | None = None) -> str:
     return str(value) if value else "."
 
 
+def unfilled_run_cwd(configured: str) -> str:
+    """Show each placeholder of *configured* as ``<name>``; a literal value is unchanged.
+
+    For a run directory no attempt has filled yet, so no path carries a brace.
+    """
+    for name in sorted(_RUN_CWD_FIELDS):
+        configured = configured.replace("{" + name + "}", f"<{name}>")
+    return configured
+
+
 def parse_run_cwd_template(configured: str) -> tuple[str, ...]:
     """Validate and return first-occurrence ordered ``run_cwd`` placeholders."""
     if not configured or "\0" in configured:
