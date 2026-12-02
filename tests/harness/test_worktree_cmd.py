@@ -437,7 +437,7 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
     assert worktree.as_posix() in _listed(root)
 
 
-@pytest.mark.parametrize("layout", ["snapshot", "versioned", "ignore-native"])
+@pytest.mark.parametrize("layout", ["snapshot", "versioned", "ignore-native", "stealth-off"])
 def test_prepare_and_resolution_leave_no_core_copies(layout: str, request) -> None:
     from booley.fusesoc.fusesoc_registry import setup_command_for_handle
     from booley.targets.catalog import TargetCatalog

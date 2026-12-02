@@ -226,12 +226,11 @@ def reconcile_isolated_registry(project_root: Path | str) -> ProjectionResult:
 def reconcile_core_library(project_root: Path | str) -> None:
     """Refresh what FuseSoC's library view reads from the authored cores.
 
-    Deletes owned root copies older versions wrote while Stealth is on, and
-    refreshes the private registry when native cores are ignored. Flow runs and ``booley worktree
+    Deletes owned root copies older versions wrote, and refreshes the private
+    registry when native cores are ignored. Flow runs and ``booley worktree
     prepare`` share it. Raises CoreProjectionError or OSError.
     """
-    if projection_enabled(project_root):
-        reconcile_projected_cores(project_root)
+    reconcile_projected_cores(project_root)
     if native_cores_ignored(project_root):
         reconcile_isolated_registry(project_root)
 

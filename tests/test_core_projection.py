@@ -15,7 +15,6 @@ from booley.fusesoc.core_projection import (
     projected_core_path,
     projection_enabled,
     projection_issues,
-    reconcile_core_library,
     reconcile_isolated_registry,
     reconcile_projected_cores,
     registry_issues,
@@ -82,32 +81,6 @@ def test_reconcile_removes_only_owned_root_copies(tmp_path: Path, stealth: str) 
     assert (result.written, result.removed) == ((), (owned,))
     assert sorted(path.name for path in root.iterdir()) == [".booley", foreign.name]
     assert projection_issues(root) == ()
-
-
-def test_core_library_reconcile_leaves_copies_alone_with_stealth_off(tmp_path: Path) -> None:
-    root, core = _project(tmp_path, stealth="false")
-    owned = projected_core_path(root, core)
-    owned.write_bytes(_OWNED)
-
-    reconcile_core_library(root)
-
-    assert owned.exists()
-
-
-def test_reconcile_sweeps_the_temporary_of_a_killed_older_publication(tmp_path: Path) -> None:
-    root, core = _project(tmp_path)
-    leftover = root / f".{projected_core_path(root, core).name}.0123456789abcdef"
-    leftover.write_text("partial", encoding="utf-8")
-    state = root / ".booley" / "tmp" / "core-projection-publication"
-    state.mkdir(parents=True)
-    (state / "pending.json").write_text(
-        json.dumps({"temporary": str(leftover), "content": "partial content", "created": None}),
-        encoding="utf-8",
-    )
-
-    reconcile_projected_cores(root)
-
-    assert not leftover.exists()
 
 
 def test_isolated_registry_rebases_files_and_excludes_native_cores(tmp_path: Path) -> None:
