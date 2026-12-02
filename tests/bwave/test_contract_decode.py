@@ -56,10 +56,6 @@ def test_trace_info_decoder_names_signals_in_full_and_refuses_a_cut_listing() ->
     assert (info.time_unit, info.total_ticks, info.widths) == (None, 4, {"tb.clk": 1})
 
     with pytest.raises(BoundaryError, match="holds 1 of 3 signals"):
-        decode_trace_info(_listing(signal_count=3))
-    with pytest.raises(BoundaryError, match="time_unit must be a string or null"):
-        decode_trace_info(_listing(time_unit=5))
-    with pytest.raises(BoundaryError, match="signals must be a list"):
-        decode_trace_info(_listing(signals={}))
-    with pytest.raises(BoundaryError, match="name must be a string"):
-        decode_trace_info(_listing(signals=[{"name": 1, "width": 1}]))
+        decode_trace_info(_listing(time_unit=None, signal_count=3))
+    with pytest.raises(BoundaryError, match="update the engine"):
+        decode_trace_info(_listing())

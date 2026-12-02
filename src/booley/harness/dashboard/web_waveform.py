@@ -33,8 +33,11 @@ def _named_store(worktree: Path, trace: str | None) -> Path:
         raise TraceInfoRefusedError(400, "trace is required: pass an absolute path as ?trace=")
     if not Path(trace).is_absolute():
         raise TraceInfoRefusedError(400, "trace must be an absolute path")
-    real = Path(trace).resolve()
-    if real not in named_traces(worktree):
+    try:
+        real = Path(trace).resolve()
+    except (OSError, RuntimeError):  # a symlink loop
+        real = None
+    if real is None or real not in named_traces(worktree):
         raise TraceInfoRefusedError(404, "trace is not named by a B-Wave session of this worktree")
     if not inspect_store(real, probe_reader=False).structurally_usable:
         raise TraceInfoRefusedError(

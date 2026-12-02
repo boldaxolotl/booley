@@ -43,7 +43,6 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
 from booley.bwave.contract import decode_list_metadata
 from booley.bwave.contract import exit_usage as _exit_usage
@@ -51,7 +50,7 @@ from booley.bwave.waveform_store import ExistingStorePolicy, convert_vcd, inspec
 from booley.core.booley_dir import resolve_authoritative_booley_dir
 from booley.core.booley_dir_pin import BooleyDirPinError
 from booley.core.booley_layout import BooleyLayoutError
-from booley.core.boundary import BoundaryError
+from booley.core.boundary import BoundaryError, as_dict
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.core.host_shell import quote_arg
@@ -145,16 +144,19 @@ def named_traces(checkout: Path) -> frozenset[Path]:
     if store.checkout is None:
         return frozenset()
     entries: object = _load_sessions(store)  # a hand-edited file may hold any JSON
-    if not isinstance(entries, dict):
+    sessions = as_dict(entries)
+    if sessions is None:
         return frozenset()
-    traces = [
-        cast("dict[str, object]", entry).get("trace")
-        for entry in cast("dict[str, object]", entries).values()
-        if isinstance(entry, dict)
-    ]
-    return frozenset(
-        store.trace_path(trace).resolve() for trace in traces if isinstance(trace, str) and trace
-    )
+    named: set[Path] = set()
+    for entry in sessions.values():
+        trace = (as_dict(entry) or {}).get("trace")
+        if not isinstance(trace, str) or not trace:
+            continue
+        try:
+            named.add(store.trace_path(trace).resolve())
+        except (OSError, RuntimeError):  # one unresolvable alias must not refuse the others
+            continue
+    return frozenset(named)
 
 
 def _sessions_for_update(store: SessionStore) -> dict:
