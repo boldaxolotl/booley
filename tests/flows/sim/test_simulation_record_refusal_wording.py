@@ -211,7 +211,7 @@ def test_flow_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
     # and complete=True for a non-final phase, which SimulateFlow never passes.
     # _attach_published_pre_sim and _write_simulation_record_progress are the
     # guarded methods; _reserved_invocation_dir, _retain_pre_sim_after_scan_error,
-    # _simulation_record_structured_details and _mode are stubbed so only the
+    # simulation_record_detail and _mode are stubbed so only the
     # guard runs.
     class Many:
         def glob(self, _pattern: str) -> list[Path]:
@@ -235,7 +235,9 @@ def test_flow_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(flow, "reserve_invocation_dir", Path, raising=False)
     monkeypatch.setattr(sim_flow, "progress_document", lambda **_kwargs: {"complete": True})
-    monkeypatch.setattr(sim_flow, "_simulation_record_structured_details", lambda *_a: {})
+    monkeypatch.setattr(
+        sim_flow, "simulation_record_detail", lambda *_a: {}
+    )  # boundary: unreachable detail shape
     monkeypatch.setattr(
         sim_flow.SimulateFlow, "_mode", property(lambda _self: SimpleNamespace(value="run"))
     )

@@ -794,7 +794,9 @@ def test_unmatched_coverage_failure_lists_completed_simulation_records(tmp_path,
     from booley.flows.sim import record_presentation as sim_flow
 
     # `SimulateFlow` reaches the unmatched-failure card only for a failed request that matches no prepared plan; no Flow input does.
-    monkeypatch.setattr(sim_flow, "_simulation_record_structured_details", lambda *_args: {})
+    monkeypatch.setattr(
+        sim_flow, "simulation_record_detail", lambda *_args: {}
+    )  # boundary: no Flow input reaches the unmatched card
     finished = SimpleNamespace(
         manifest_path=tmp_path / "targets/sim_0/record/manifest.json", coverage_reference={}
     )
@@ -1444,7 +1446,7 @@ def test_failure_reference_encoding_cannot_mask_original_error(tmp_path, monkeyp
 
     monkeypatch.setattr(
         # No input makes reference encoding fail after the coverage reference checkpoint.
-        "booley.flows.sim.record_presentation._report_artifact_reference",
+        "booley.flows.sim.record_presentation.report_artifact_reference",  # boundary: no input fails reference encoding
         fail_reference,
     )
     _public, result = _crash_coverage_publication(
@@ -1725,15 +1727,17 @@ def test_coverage_hook_publication_integrity_failure_keeps_error_category(tmp_pa
 
     original = SimulationRecordStore.publish_pre_sim_evidence
     # The integrity error and its record carrier render the same text; only the type passed here tells them apart.
-    failure_outcome = flow_module._coverage_failure_outcome
+    failure_outcome = flow_module.coverage_failure_outcome
     categories = []
 
     def preserve_category(*args, **kwargs):
-        categories.append(type(args[3]))
+        categories.append(type(args[1]))
         return failure_outcome(*args, **kwargs)
 
     # The integrity error and its record carrier render the same text; only the type passed here tells them apart.
-    monkeypatch.setattr(flow_module, "_coverage_failure_outcome", preserve_category)
+    monkeypatch.setattr(
+        flow_module, "coverage_failure_outcome", preserve_category
+    )  # boundary: spy on the error type passed
 
     def fail_after_publication(store, directory, ordinal, raw, **kwargs):
         original(store, directory, ordinal, raw, **kwargs)
@@ -1760,11 +1764,11 @@ def test_coverage_hook_publication_integrity_failure_keeps_error_category(tmp_pa
 
 
 def _observe_pre_sim_projection(monkeypatch):
-    from booley.flows.sim import record_presentation as flow_module
+    from booley.flows.sim import pre_sim_presentation as flow_module
 
     reads = {"manifest": 0, "preview": 0}
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
-    artifact = flow_module._report_artifact_reference
+    artifact = flow_module.report_artifact_reference
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
     preview = flow_module._pre_sim_preview_record
 
@@ -1777,7 +1781,9 @@ def _observe_pre_sim_projection(monkeypatch):
         return preview(*args)
 
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
-    monkeypatch.setattr(flow_module, "_report_artifact_reference", reference)
+    monkeypatch.setattr(
+        flow_module, "report_artifact_reference", reference
+    )  # boundary: spy on bounded readers
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
     monkeypatch.setattr(flow_module, "_pre_sim_preview_record", record)
     return reads

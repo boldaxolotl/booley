@@ -88,7 +88,10 @@ from .execution import (
 from .execution.engine import TRACE_CLEANUP_MARGIN_S
 from .flow_resume import SimulationRecordResumeMixin
 from .mode import SimulationMode
+from .pre_sim_presentation import pre_sim_integrity_failure, published_pre_sim_outcome
 from .record import (
+    ManifestTarget,
+    NewSimulationRecordPreview,
     NewSimulationRecordPreviewRequest,
     NewSimulationRecordRunRequest,
     SimulationRecord,
@@ -103,36 +106,18 @@ from .record import (
     ValidatedResumeManifest,
     validate_resume_manifest,
 )
-from .record.coverage_execution import CoverageAggregateExecutor, _CoverageAggregateError
+from .record.coverage_execution import CoverageAggregateError, CoverageAggregateExecutor
 from .record.flow_planning import (
     plan_coarse_simulation_record,
     plan_ordinary_hdl_simulation_record,
 )
 from .record.serial_execution import OrdinaryHdlSerialExecutor
 from .record_presentation import (
-    _append_missing_report_lines,
-    _coverage_compatibility_targets,
-    _coverage_failed_target,
-    _coverage_failure_outcome,
-    _coverage_preflight_findings_outcome,
-    _coverage_record_exit_code,
-    _coverage_record_lines,
-    _coverage_request_selector,
-    _coverage_request_target,
-    _coverage_target_outcome,
-    _grade_exit_code,
-    _is_pre_sim_card_line,
-    _pre_sim_integrity_failure,
-    _pre_sim_lines,
-    _pre_sim_projection,
-    _resolved_coverage_records,
-    _simulation_record_build_infrastructure_detail,
-    _simulation_record_hook_inputs,
-    _simulation_record_preview_entry,
-    _simulation_record_preview_outcome,
-    _simulation_record_report_lines,
-    _simulation_record_structured_details,
-    _unmatched_coverage_failure,
+    FailedCoverageTarget,
+    coverage_failure_outcome,
+    coverage_target_outcome,
+    simulation_record_detail,
+    simulation_record_report,
 )
 from .record_scaffold import _group_disclosures, _SimulationRecordRun, _SimulationRecordSteps
 from .standalone import StandaloneMixin
@@ -141,6 +126,60 @@ from .test_selection import SimulationTestSelectionMixin, _get_test_names, _get_
 from .watchdog_sizing import simulation_job_time_budget_s
 
 logger = logging.getLogger(__name__)
+
+
+def _coverage_request_target(request: NewSimulationRecordPreviewRequest) -> ManifestTarget:
+    """Expose the typed Target projection from one immutable record request."""
+    manifest_view = SimulationRecordManifestView(request.plan.manifest)
+    return manifest_view.target
+
+
+def _coverage_request_selector(request: NewSimulationRecordPreviewRequest) -> str:
+    return _coverage_request_target(request).selector
+
+
+def _coverage_preflight_findings_outcome(findings: Sequence[Any]) -> EndpointOutcome:
+    """Exit-2 outcome that reports every atomic coverage preflight finding."""
+    return EndpointOutcome(
+        exit_code=2,
+        report_text="\n".join(item.message for item in findings),
+        detail={
+            "findings": [
+                {"code": item.code, "pointer": item.pointer, "message": item.message}
+                for item in findings
+            ]
+        },
+    )
+
+
+def _simulation_record_preview_entry(preview: NewSimulationRecordPreview) -> dict[str, object]:
+    """Summarize one new-record preview for the dry-run report and detail."""
+    return {
+        "target": dict(preview.target),
+        "work_items": len(preview.work_items),
+        "build_variants": len(preview.build_variants),
+        "prerequisites": len(preview.prerequisites),
+    }
+
+
+def _simulation_record_preview_outcome(
+    previews: Sequence[dict[str, object]], planning_errors: Sequence[str] = ()
+) -> EndpointOutcome:
+    """Build the non-mutating dry-run outcome for *previews* and any planning errors."""
+    detail: dict[str, Any] = {"record_preview": list(previews), "mutated": False}
+    lines = [
+        f"{cast(Mapping[str, object], item['target'])['selector']}: "
+        f"{item['work_items']} pending work item(s)"
+        for item in previews
+    ]
+    if planning_errors:
+        detail["aggregate_errors"] = list(planning_errors)
+        lines.append("Dry-run planning failed: " + "; ".join(planning_errors))
+    return EndpointOutcome(
+        exit_code=EXIT_ERROR if planning_errors else EXIT_SUCCESS,
+        detail=detail,
+        report_text="\n".join(lines),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,7 +406,7 @@ class SimulateFlow(
         outcomes = self._simulation_record_outcomes
         invocation = self._reserved_invocation_dir
         if outcomes and invocation is not None:
-            result.detail["records"] = _simulation_record_structured_details(outcomes, invocation)
+            result.detail["records"] = simulation_record_detail(outcomes, invocation)
 
     def prepare_endpoint_invocation(self) -> PreparedInvocation | EndpointOutcome:
         """Prepare a Simulation Record; elaboration-only modes keep the Target-selection invocation."""
@@ -547,12 +586,7 @@ class SimulateFlow(
             return result
         firings = {firing.key: firing for firing in firings}
         keys = frozenset(self._current_published_pre_sim_keys)
-        detail, card = _pre_sim_projection(firings, keys, invocation)
-        result.detail.update(detail)
-        result.report_text = "\n".join(
-            line for line in result.report_text.splitlines() if not _is_pre_sim_card_line(line)
-        )
-        return _append_missing_report_lines(result, card)
+        return published_pre_sim_outcome(result, firings, keys, invocation)
 
     def _retain_pre_sim_after_scan_error(
         self, result: EndpointOutcome, error: Exception
@@ -573,7 +607,7 @@ class SimulateFlow(
             except (OSError, ValueError):
                 pass
         self._simulation_record_outcomes = ()
-        return _pre_sim_integrity_failure(result, error, retain_hook_evidence=retained)
+        return pre_sim_integrity_failure(result, error, retain_hook_evidence=retained)
 
     # The definition's floor under ``job_time_budget_s``.
     default_timeout: ClassVar[int] = (_DEFAULT_TIMEOUT_MS // 1000) * 2 + TRACE_CLEANUP_MARGIN_S
@@ -805,8 +839,8 @@ class SimulateFlow(
                 simulation_record.preflight(request)
         except (OSError, ValueError) as exc:
             # The real run's failure, with every Target still pending.
-            return _coverage_failure_outcome(
-                (), {}, [_coverage_request_selector(item) for item in requests], exc, None
+            return coverage_failure_outcome(
+                (), exc, pending=[_coverage_request_selector(item) for item in requests]
             )
         outcome = _simulation_record_preview_outcome(previews, planning.aggregate_errors)
         outcome.detail["coverage"] = True
@@ -909,15 +943,13 @@ class SimulateFlow(
                 outcome = simulation_record.run(request)
             except SimulationRecordCancellationError as exc:
                 self._capture_cycle_report(outcomes)
-                return self._with_coverage_record_lines(
-                    self._simulation_record_cancelled_outcome(exc), outcomes
-                )
+                return coverage_failure_outcome(outcomes, exc)
             except (OSError, ValueError, RuntimeError) as exc:
                 return self._coverage_simulation_record_failure(
                     outcomes, requests, index, request, exc
                 )
             try:
-                target = _coverage_target_outcome(outcome)
+                target = coverage_target_outcome(outcome)
             except (OSError, ValueError) as exc:
                 return self._coverage_simulation_record_failure(
                     outcomes, requests, index, request, exc, failed_outcome=outcome
@@ -942,16 +974,6 @@ class SimulateFlow(
                 )
         return self._simulation_record_endpoint_outcome(outcomes)
 
-    @staticmethod
-    def _with_coverage_record_lines(
-        result: EndpointOutcome, outcomes: Sequence[SimulationRecordOutcome]
-    ) -> EndpointOutcome:
-        """Append the finished Targets' ``Coverage Record:`` lines to a stopped run's card."""
-        lines = _coverage_record_lines(outcomes)
-        if lines:
-            result.report_text = "\n".join([result.report_text, *lines])
-        return result
-
     def _coverage_simulation_record_failure(
         self,
         outcomes: list[SimulationRecordOutcome],
@@ -967,24 +989,24 @@ class SimulateFlow(
         self._capture_cycle_report(
             (*outcomes, failed_outcome) if failed_outcome is not None else outcomes
         )
-        targets = _coverage_compatibility_targets(outcomes, self._reserved_invocation_dir)
-        failed = _coverage_request_selector(request)
-        evaluation = self._coverage_failure_evaluation(request, error)
-        if evaluation is None:
-            return _unmatched_coverage_failure(outcomes, targets, error)
-        targets[failed] = _coverage_failed_target(
-            failed, error, evaluation, failed_outcome, self._reserved_invocation_dir
+        failed = FailedCoverageTarget(
+            _coverage_request_selector(request),
+            self._coverage_failure_evaluation(request, error),
+            failed_outcome,
         )
-        pending = [failed, *[_coverage_request_selector(item) for item in requests[index + 1 :]]]
-        return _coverage_failure_outcome(
-            outcomes, targets, pending, error, self._reserved_invocation_dir
+        return coverage_failure_outcome(
+            outcomes,
+            error,
+            invocation=self._reserved_invocation_dir,
+            pending=[_coverage_request_selector(item) for item in requests[index + 1 :]],
+            failed=failed,
         )
 
     def _coverage_failure_evaluation(
         self, request: NewSimulationRecordRunRequest, error: Exception
     ) -> str | None:
         """Preserve nested evaluation or derive policy before an outcome exists."""
-        if isinstance(error, _CoverageAggregateError):
+        if isinstance(error, CoverageAggregateError):
             return cast(str, error.detail["evaluation"])
         identity = _coverage_request_target(request).identity
         matches = [
@@ -1237,7 +1259,7 @@ class SimulateFlow(
         if isinstance(error, SimulationRecordCancellationError):
             return self._simulation_record_cancelled_outcome(error)
         detail: dict[str, object] = (
-            {"records": _simulation_record_structured_details(outcomes)} if outcomes else {}
+            {"records": simulation_record_detail(outcomes)} if outcomes else {}
         )
         return EndpointOutcome(
             exit_code=EXIT_ERROR,
@@ -1325,7 +1347,7 @@ class SimulateFlow(
             phase=phase,
             targets=targets,
             completed_targets=completed,
-            detail=_simulation_record_structured_details(outcomes),
+            detail=simulation_record_detail(outcomes),
             extra={"mode": self._mode.value},
         )
         if complete != bool(payload["complete"]):
@@ -1459,38 +1481,17 @@ class SimulateFlow(
     ) -> EndpointOutcome:
         self._simulation_record_outcomes = tuple(outcomes)
         self._capture_cycle_report(outcomes)
-        coverage_records = _resolved_coverage_records(outcomes)
-        grades = [outcome.aggregate_grade for outcome in outcomes]
-        exit_code = _coverage_record_exit_code(outcomes, coverage_records) or max(
-            (_grade_exit_code(grade) for grade in grades), default=EXIT_SUCCESS
+        report_path = self._report_destination()
+        result = simulation_record_report(
+            outcomes,
+            invocation=self._reserved_invocation_dir,
+            report_path=report_path,
+            default_seeds=self._test_runs.default_seeds,
+            published_pre_sim_keys=frozenset(self._current_published_pre_sim_keys),
         )
-        report: dict[str, Any] = {
-            "report_path": self._report_destination(),
-            "default_seeds": self._test_runs.default_seeds,
-        }
-        invocation = self._reserved_invocation_dir
-        simulation_records = _simulation_record_structured_details(outcomes, invocation)
-        coverage_targets = _coverage_compatibility_targets(outcomes, invocation, coverage_records)
-        detail: dict[str, object] = {"records": simulation_records}
-        firings, current_keys = _simulation_record_hook_inputs(outcomes, invocation)
-        pre_sim_detail, hook_lines = _pre_sim_projection(firings, current_keys, invocation)
-        detail.update(pre_sim_detail)
-        detail.update(_simulation_record_build_infrastructure_detail(outcomes))
-        keys = frozenset(self._current_published_pre_sim_keys)
-        budget_lines: list[str] | None = None
-        if keys.issubset(firings):
-            _, budget_lines = _pre_sim_lines(firings, keys)
-        lines = _simulation_record_report_lines(outcomes, coverage_records, budget_lines, **report)
-        lines.extend(hook_lines)
-        if coverage_targets:
-            detail.update(coverage=True, targets=coverage_targets, pending_targets=[])
-        return EndpointOutcome(
-            exit_code=exit_code,
-            cycle_report_json=self.cycle_report_json or "{}",
-            detail=detail,
-            report_text="\n".join(lines),
-            display_label=self._simulation_record_completed_display_label(outcomes),
-        )
+        result.cycle_report_json = self.cycle_report_json or "{}"
+        result.display_label = self._simulation_record_completed_display_label(outcomes)
+        return result
 
     def _simulation_record_completed_display_label(
         self, outcomes: Sequence[SimulationRecordOutcome]

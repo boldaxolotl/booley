@@ -33,7 +33,6 @@ from .record.planning import (
     WorkloadDiagnostic,
     workload_diagnostic,
 )
-from .record_presentation import _simulation_record_recovery_detail
 from .record_scaffold import _SimulationRecordRun, _SimulationRecordSteps
 from .test_selection import _get_test_names
 
@@ -53,6 +52,18 @@ if TYPE_CHECKING:
 def _manifest_run_groups(manifest: SimulationRecordManifest) -> tuple[tuple[TestRun, ...], ...]:
     """The Test Runs of each work item, exactly as the manifest froze them."""
     return SimulationRecordManifestView(manifest).test_run_groups
+
+
+def _simulation_record_recovery_detail(
+    status: SimulationRecordRecoveryStatus,
+) -> dict[str, object]:
+    """Translate record-owned recovery state into the endpoint's flat shape."""
+    return {
+        "manifest_sha256": status.manifest_sha256,
+        "completed": list(status.completed),
+        "interrupted": list(status.interrupted),
+        "pending": list(status.pending),
+    }
 
 
 def _fresh_simulation_record_recovery_detail(
