@@ -1700,8 +1700,7 @@ def test_a_queued_job_is_planned_again_from_the_history(
         def __init__(self, root: Path, **kwargs: Any) -> None:
             super().__init__(root, sleep=finish_first_run, **kwargs)
 
-    # boundary: the store sleeps between polls; the first poll is where the earlier Job ends
-    monkeypatch.setattr(job_slots, "SlotStore", ReleasingStore)
+    monkeypatch.setattr(job_slots, "SlotStore", ReleasingStore)  # boundary: store poll sleep
     flow = AsicSynthesizeFlow()
     alone = job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True)
     with _holding(memory_runtime, alone) as tokens:
