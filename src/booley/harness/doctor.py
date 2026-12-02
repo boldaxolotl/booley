@@ -2483,16 +2483,6 @@ def _probe_model_list(
     return True
 
 
-def _booley_dockerfile() -> Path | None:
-    """Locate the Booley sandbox Dockerfile shipped with the package."""
-    try:
-        import booley
-    except ImportError:
-        return None
-    path = Path(booley.__file__).resolve().parent / "data" / "docker" / "Dockerfile"
-    return path if path.is_file() else None
-
-
 def _parse_docker_created(value: str) -> float | None:
     """Parse a docker ``.Created`` RFC3339 timestamp into a UTC epoch."""
     match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?", value.strip())
@@ -2579,42 +2569,6 @@ def _check_sandbox_image_provenance(
         _pass(f"Sandbox Image '{image}' provenance matches the current settings")
 
 
-def _check_image_freshness(
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    image: str,
-    _pass: Check,
-    _warn: Check,
-    *,
-    checkout: Path | None,
-) -> None:
-    """Warn when the built sandbox image predates the Booley Dockerfile.
-
-    A Dockerfile edit (e.g. the agent-uid fix) reaches a Sandbox only once the
-    Sandbox is recreated on the rebuilt image.
-    """
-    _warn = _warning_sink(_warn, "sandbox.image-stale", subject=image, dedupe=image)
-    if not docker_exe or image != DOCKER_IMAGE:
-        return
-    dockerfile = _booley_dockerfile()
-    if dockerfile is None:
-        return
-    created = _image_created_epoch(docker_exe, image)
-    if created is None:
-        return
-    try:
-        dockerfile_mtime = dockerfile.stat().st_mtime
-    except OSError:
-        return
-    if dockerfile_mtime > created:
-        _warn(
-            f"sandbox image '{image}' predates {dockerfile.name}; "
-            f"recreate the Sandbox: {_image_stale_remedy(project, checkout)}"
-        )
-    else:
-        _pass(f"sandbox image '{image}' is newer than {dockerfile.name}")
-
-
 def _check_derived_image_freshness(
     project: ProjectAudit | None,
     docker_exe: str | None,
@@ -2636,7 +2590,7 @@ def _check_derived_image_freshness(
 
     Scoped to the *auto-generated* derived image only: a user-managed
     ``[sandbox].image`` (which need not derive from the base at all) is left
-    alone, as is the base image itself (handled by ``_check_image_freshness``).
+    alone, as is the base image itself.
     """
     _warn = _warning_sink(_warn, "sandbox.image-stale", subject=image, dedupe=image)
     if not docker_exe or project is None:
@@ -2668,8 +2622,7 @@ def _check_custom_image_freshness(
 ) -> None:
     """Warn when a hand-named ``[sandbox].image`` predates its project Dockerfile.
 
-    ``_check_image_freshness`` guards the base image and
-    ``_check_derived_image_freshness`` the auto-generated ``<slug>-booley-sandbox``.
+    ``_check_derived_image_freshness`` guards the auto-generated ``<slug>-booley-sandbox``.
     A *custom* ``[sandbox].image`` (e.g. ``openc910-booley-sandbox``, built from a
     hand-maintained ``.booley/docker/Dockerfile``) falls through both — so
     the classic "edited the Dockerfile, forgot to rebuild, container runs the old
@@ -2976,7 +2929,6 @@ def _run_container_checks(
         return
 
     _check_sandbox_image_provenance(project, image, _pass, _warn, _skip, checkout=checkout_root)
-    _check_image_freshness(project, docker_exe, image, _pass, _warn, checkout=checkout_root)
     _check_derived_image_freshness(
         project, docker_exe, image, _pass, _warn, checkout=checkout_root
     )

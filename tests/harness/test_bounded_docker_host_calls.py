@@ -37,7 +37,7 @@ from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
 from booley.harness import image_lifecycle as harness_lifecycle
-from booley.harness.setup import docker_image, readiness
+from booley.harness.setup import readiness
 from booley.mcp import server_inspection
 from booley.runtime import host_docker, license_relay
 from booley.runtime.session_admission import Sandbox
@@ -305,15 +305,6 @@ def _sites() -> list[_Site]:
             {"ok": "returned:0", "nonzero": "returned:1"}
             | {"missing": "FileNotFoundError", "timeout": "TimeoutExpired"},
             kwargs={"stdin": subprocess.DEVNULL},
-        ),
-        _Site(
-            "docker_image image label",
-            docker_image,
-            ["docker", "image", "inspect", "img"],
-            15,
-            lambda _root: docker_image._image_label("img", "label"),
-            '"v1"',
-            {"ok": "returned:'v1'"} | _same("returned:None"),
         ),
         _Site(
             "docker_image build cache",

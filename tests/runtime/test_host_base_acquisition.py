@@ -316,9 +316,7 @@ def test_acquire_passes_capacity_plan_to_preflight(
         owner.acquire(ROOT, capacity_plan=plan)
 
 
-def test_bootstrap_and_maintenance_paths_build_the_same_base(fake, tmp_path, monkeypatch) -> None:
-    from booley.harness import image_lifecycle as harness_lifecycle
-
+def test_bootstrap_and_maintenance_paths_build_the_same_base(fake, monkeypatch) -> None:
     docker = fake()
 
     class Clock(datetime):  # boundary: the wall clock
@@ -329,9 +327,7 @@ def test_bootstrap_and_maintenance_paths_build_the_same_base(fake, tmp_path, mon
             return cls.moment
 
     monkeypatch.setattr(timefmt, "datetime", Clock)
-    # Public Project Initialization reaches this step only after its whole sandbox build
-    # pipeline, which no test of the host base can run.
-    harness_lifecycle._acquire_runtime_base(ROOT, rebuild=True, verbose=False)
+    owner.acquire(ROOT, rebuild=True)  # the call Host Bootstrap makes
     Clock.moment = datetime(2027, 6, 7, 8, 9, 10, tzinfo=UTC)
     monkeypatch.setattr(sys, "argv", ["owner", "--repo", str(ROOT), "--refresh"])
     assert owner.main() == 0
