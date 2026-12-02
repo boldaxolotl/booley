@@ -361,7 +361,7 @@ wants you to break these; it doesn't.
   uses the core in place; do not create source symlinks. (The
   `booley_vcd_dump.sv` trace
   module is **not** one of them: Booley adds it from its
-  `refs/` when it builds a traced Target.) Notes for the next Developer
+  `refs/` when it builds a traced Icarus Target.) Notes for the next Developer
   Agent or the user go in `.booley/handoffs/`, not the repo. Whether
   `.booley/` **itself** is tracked is the plan's row-16 call: **hidden**
   (default) keeps it out via the

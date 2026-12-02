@@ -517,7 +517,7 @@ def _build_run_cmd(
 
     Plusargs follow SETUP-7: a ``+…`` token is a plusarg, a ``-…`` token is
     forwarded verbatim. Trace flags are owned here (mirroring the other
-    run-halves): Icarus gets ``+trace`` (fires the overlay's dump module),
+    run-halves): Icarus gets ``+trace`` (fires the traced build's dump module),
     Verilator gets cocotb's ``--trace --trace-file`` main flags.
     """
     plus = [pa if pa.startswith(("+", "-")) else f"+{pa}" for pa in plusargs]

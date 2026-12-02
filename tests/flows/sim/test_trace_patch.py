@@ -87,6 +87,15 @@ def test_icarus_dump_module_is_added_only_when_the_target_lacks_it(
     assert patch.mode is TraceMode.VCD_FIFO
 
 
+@pytest.mark.usefixtures("real_fusesoc")
+def test_legacy_target_without_a_flow_is_traced(tmp_path: Path) -> None:
+    """A ``default_tool`` Target that declares no ``flow`` traces like a ``flow: sim`` one."""
+    patch, edam = _resolved_edam(tmp_path, _ICARUS_CORE.replace("        flow: sim\n", ""))
+
+    assert patch.mode is TraceMode.VCD_FIFO
+    assert "-sbooley_vcd_dump" in edam["flow_options"]["iverilog_options"]
+
+
 _VERILATOR_FST = ["--trace-fst", "-CFLAGS", "-DVM_TRACE_FMT_FST"]
 
 

@@ -235,6 +235,22 @@ def test_isolated_traced_sim_resolves_in_place(tmp_path: Path, relocated: bool) 
 
 
 @pytest.mark.usefixtures("real_fusesoc")
+def test_isolated_traced_verilator_sim_resolves_in_place(tmp_path: Path) -> None:
+    """AC1 for traced Verilator in a Stealth Project: the trace options reach the build."""
+    from booley.flows.sim.trace_patch import trace_option_patch
+
+    root = _write_project(tmp_path / "proj")
+    handle = _handle(root, "sim_verilator")
+    prepared = prepare_simulation_build(
+        handle,
+        build_root=work_root_for(root, "sim", "sim_verilator", variant="trace"),
+        option_patch=trace_option_patch(handle).option_patch,
+    )
+    assert "--trace" in prepared.resolved.edam_path.read_text(encoding="utf-8")
+    assert_resolved_in_place(tmp_path)
+
+
+@pytest.mark.usefixtures("real_fusesoc")
 def test_isolated_absolute_include_keeps_reuse_off(tmp_path: Path) -> None:
     """An author-written absolute include keeps its real folder, so Verilator reuse declines."""
     root = _write_project(tmp_path / "proj")

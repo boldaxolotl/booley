@@ -109,7 +109,8 @@ def trace_option_patch(handle: TargetHandle) -> TracePatch:
     is written anywhere.
     """
     require_current_target_handle(handle)
-    if handle.flow != "sim" or handle.eda_tool not in ("verilator", "icarus"):
+    # A legacy Target (``default_tool``, no ``flow``) is a Simulation Target too.
+    if handle.flow not in ("sim", None) or handle.eda_tool not in ("verilator", "icarus"):
         raise FuseSocError(
             f"trace unsupported for Target {handle.name!r} "
             f"(flow={handle.flow!r}, EDA tool={handle.eda_tool!r}); only Verilator/Icarus "
