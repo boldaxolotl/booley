@@ -22,11 +22,11 @@ from booley.flows.sim.trace_recipe import (
 )
 from booley.fusesoc.fusesoc_registry import (
     OptionPatch,
+    PatchFile,
     read_core,
     require_current_target_handle,
     target_fileset_names,
 )
-from booley.fusesoc.launcher import PatchFile
 from booley.targets.domain import FuseSocError, TargetHandle
 
 # The fixed trace depth of every traced build. ``--trace-scope`` left the Booley Flow

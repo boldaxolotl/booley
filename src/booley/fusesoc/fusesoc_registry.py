@@ -68,7 +68,12 @@ from booley.fusesoc.core_projection import (
     stealth_core_relative,
     stealth_core_root,
 )
-from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
+from booley.fusesoc.launcher import (
+    OptionPatch,
+    PatchFile,  # noqa: F401 -- re-exported: simulation trace patching reaches it here
+    launcher_command,
+    launcher_options,
+)
 from booley.targets.domain import (
     CoreCollisionError,
     CoreSources,
