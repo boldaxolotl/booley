@@ -31,7 +31,6 @@ _BASE_REQUIREMENTS_IN_IMAGE = "/tmp/booley-build/base-python-requirements.txt"
 _PIN_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _PIN_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)+")
 _SANDBOX_DOCKERFILES = (
-    "Dockerfile",
     "Dockerfile.base",
     "Dockerfile.riscv",
     "Dockerfile.substrate",

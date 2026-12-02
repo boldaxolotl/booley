@@ -2263,7 +2263,6 @@ def _staleness_run(
     *,
     created: dict[str, str | None],
     image: str | None = None,
-    invalid: bool = False,
     dockerfile_mtime: float | None = None,
     bakes: doctor.image_identity.Comparison | None = None,
     owner: Attachment | None = None,
@@ -2275,8 +2274,6 @@ def _staleness_run(
     ``None`` makes that image absent.
     """
     booley_dir = write_project(tmp_path, sandbox_image=image)
-    if invalid:
-        (booley_dir / "booley.toml").write_text("[project\n", encoding="utf-8")
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     names = {"base": doctor.DOCKER_IMAGE, "derived": doctor.pi.project_image_name(tmp_path)}
     for role, stamp in created.items():
@@ -2301,9 +2298,6 @@ _UNKNOWN = doctor.image_identity.Comparison(doctor.image_identity.Status.UNKNOWN
 _CUSTOM = {"image": "openc910-booley-sandbox"}
 # row: (image build times, run options, warn | pass | silent, text the check's row has or lacks)
 _STALENESS_ROWS = {
-    # An invalid Project is the only way a run reaches the base image check.
-    "base-stale": ({"base": _OLD}, {"invalid": True}, "warn", "predates Dockerfile"),
-    "base-fresh": ({"base": _NEW}, {"invalid": True}, "pass", "is newer than Dockerfile"),
     "derived-stale": ({"base": _NEW, "derived": _OLD}, {}, "warn", "predates its base"),
     "derived-fresh": ({"base": _OLD, "derived": _NEW}, {}, "pass", "newer than its base"),
     "derived-base-absent": ({"base": None, "derived": _OLD}, {}, "silent", "its base"),
@@ -2342,7 +2336,7 @@ _STALENESS_ROWS = {
 @pytest.mark.parametrize("row", _STALENESS_ROWS)
 def test_sandbox_image_staleness(row, tmp_path, monkeypatch):
     created, options, kind, text = _STALENESS_ROWS[row]
-    bound = kind == "warn" and row != "base-stale"
+    bound = kind == "warn"
     result = _staleness_run(
         tmp_path,
         monkeypatch,
@@ -2361,13 +2355,8 @@ def test_sandbox_image_staleness(row, tmp_path, monkeypatch):
     else:
         (warning,) = warns
         assert text in warning
-        if row == "base-stale":
-            assert warning.endswith(UNKNOWN_SANDBOX_STEPS)
-        else:
-            assert _REBUILD in warning
-            assert not any(
-                w in warning for w in ("--force", "session refresh", "will not rebuild")
-            )
+        assert _REBUILD in warning
+        assert not any(w in warning for w in ("--force", "session refresh", "will not rebuild"))
 
 
 @pytest.mark.parametrize(

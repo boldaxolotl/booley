@@ -212,9 +212,9 @@ def test_validation_reports_missing_and_changed_members(tmp_path: Path, monkeypa
 
 def test_sandbox_sources_do_not_redistribute_nangate_files() -> None:
     docker_root = docker_data_dir()
-    dockerfile = (docker_root / "Dockerfile").read_text(encoding="utf-8")
+    dockerfiles = [path.read_text(encoding="utf-8") for path in docker_root.glob("Dockerfile*")]
 
-    assert "COPY src/booley/data/docker/pdk" not in dockerfile
+    assert not any("COPY src/booley/data/docker/pdk" in text for text in dockerfiles)
     pdk_root = docker_root / "pdk"
     assert not pdk_root.exists() or not any(path.is_file() for path in pdk_root.rglob("*"))
 

@@ -60,8 +60,9 @@ detail.
 Every EDA tool executes inside the Sandbox. The standard image is
 `booley-sandbox`; it mounts the worktree at `/work`, and `fusesoc` is pinned in
 the image. Its
-authoritative build recipe is Booley's bundled `data/docker/Dockerfile` —
-there is **no** `.booley/` directory in a target project; the file ships
+authoritative build recipes are Booley's bundled `data/docker/Dockerfile.base`,
+`Dockerfile.substrate`, and `Dockerfile.wheel` —
+there is **no** `.booley/` directory in a target project; the files ship
 inside the installed `booley` package. Find the data dir with:
 
 ```
@@ -169,10 +170,11 @@ instead of silently widening the mapping.
   compile it once and vendor the prebuilt blob.
 - Inspect `.booley/hooks/post-setup.*` if present — evidence of
   project-specific sandbox setup.
-- Inspect the sandbox build recipe (the bundled `data/docker/Dockerfile`
-  above) and `/booley-docs/SANDBOX.md` when considering image provisioning or the
-  Linux x86-64 host-provisioned Vivado policy. Treat floating FlexNet behavior
-  as experimental until the required paid-site evidence exists.
+- Inspect the sandbox build recipes (the bundled `data/docker/Dockerfile.*`
+  files above) and `/booley-docs/SANDBOX.md` when considering image
+  provisioning or the Linux x86-64 host-provisioned Vivado policy. Treat
+  floating FlexNet behavior as experimental until the required paid-site
+  evidence exists.
 - Read representative RTL/testbench headers only as needed to identify source
   dirs, include dirs, top modules, packages, and testbench tops.
 - Read any existing `.core`, `.booley/tests.toml`, and
