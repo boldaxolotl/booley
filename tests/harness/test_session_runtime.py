@@ -2115,7 +2115,7 @@ class TestT3CodeRelay:
         assert port != relay_ports[0]
         assert t3_relay.relay_store().path(str((locked / "project").resolve())).exists()
 
-    def test_session_up_keeps_the_relay_record_of_a_running_relay(
+    def test_session_up_keeps_the_relay_record_of_a_running_relay_whose_root_is_gone(
         self,
         workspace: Path,
         tmp_path: Path,
@@ -2127,14 +2127,65 @@ class TestT3CodeRelay:
         gone = tmp_path / "gone"
         gone.mkdir()
         t3_relay.start(gone, "c")
+        key = str(gone.resolve())
+        gone.rmdir()
         try:
             relay_cli.up(workspace)
-            record = t3_relay.relay_store().read(str(gone.resolve()))
+            record = t3_relay.relay_store().read(key)
         finally:
             assert t3_relay.stop(gone)
 
         assert record is not None
         assert record["process"] is not None
+
+    def test_session_up_drops_the_relay_record_whose_process_has_exited(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from booley.core.process_identity import ProcessIdentity
+
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        t3_relay.start(gone, "c")
+        key = str(gone.resolve())
+        document = t3_relay.relay_store().read(key)
+        assert document is not None
+        identity = ProcessIdentity.from_payload(document["process"])
+        assert identity is not None
+        t3_relay._terminate(identity.pid)  # the relay dies; its record still names it
+
+        assert relay_cli.up(workspace) == (relay_ports[0], "")
+
+        assert not t3_relay.relay_store().path(key).exists()
+
+    def test_session_up_keeps_the_relay_record_of_a_project_with_an_external_booley_dir(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        external = tmp_path / "external"
+        external.mkdir()
+        (external / "booley.toml").write_text('[project]\nname = "ext"\n', newline="\n")
+        stopped = tmp_path / "stopped"
+        stopped.mkdir()
+        with monkeypatch.context() as scoped:
+            scoped.setenv("BOOLEY_DIR", str(external))
+            kept = t3_relay.start(stopped, "c").port
+            t3_relay.stop(stopped)
+
+        port, _ = relay_cli.up(workspace)
+
+        assert port != kept
+        assert t3_relay.relay_store().path(str(stopped.resolve())).exists()
 
     def test_a_held_recorded_port_moves_to_the_next_port_up_not_the_first_free_one(
         self, workspace: Path, relay_cli: SimpleNamespace, relay_ports: range

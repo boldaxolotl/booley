@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -79,6 +80,7 @@ class _Record:
     port: int
     container: str
     identity: ProcessIdentity | None
+    booley_dir: str | None = None  # the `BOOLEY_DIR` the Project started under, if any
 
 
 def relay_store() -> ProjectStore:
@@ -104,6 +106,9 @@ def _parse(path: Path, document: dict[str, object]) -> _Record:
         identity = None if raw is None else ProcessIdentity.from_payload(raw)
         if raw is not None and identity is None:
             raise BoundaryError("process is not a process identity")
+        booley_dir = document.get("booley_dir")
+        if booley_dir is not None and not isinstance(booley_dir, str):
+            raise BoundaryError("booley_dir is not a path")
         if document.get("schema_version") != 1:
             raise BoundaryError("schema_version must be 1")
         if port not in PORTS:
@@ -112,7 +117,7 @@ def _parse(path: Path, document: dict[str, object]) -> _Record:
         raise T3RelayError(
             f"T3 Code relay record {path} is invalid: {exc}; {_repair(path, '')}"
         ) from exc
-    return _Record(port, container, identity)
+    return _Record(port, container, identity, booley_dir)
 
 
 def _read(store: ProjectStore, root: str) -> _Record | None:
@@ -128,6 +133,7 @@ def _write(store: ProjectStore, root: str, record: _Record) -> None:
         "port": record.port,
         "container": record.container,
         "process": process,
+        "booley_dir": record.booley_dir,
     }
     store.write(root, json.dumps(document, indent=2) + "\n")
 
@@ -171,16 +177,14 @@ def running_port(workspace: Path, container: str) -> int | None:
     return relay.port if relay is not None and relay.running else None
 
 
-# A Project with none of these files is gone; a root `booley.toml` may relocate `.booley`.
-_PROJECT_FILES = (
-    Path(BOOLEY_DIR_NAME, "booley.toml"),
-    Path(BOOLEY_DIR_NAME, "pipeline.toml"),
-    Path("booley.toml"),
-)
-
-
-def _project_is_gone(root: str) -> bool:
-    return all(path_is_gone(Path(root, name)) for name in _PROJECT_FILES)
+def _project_is_gone(root: str, booley_dir: str | None) -> bool:
+    """Whether the Project holds none of its files; `BOOLEY_DIR` or `booley.toml` may move them."""
+    data_dirs = [Path(root, BOOLEY_DIR_NAME)]
+    if booley_dir is not None:
+        data_dirs.append(Path(booley_dir))
+    files = [Path(root, "booley.toml")]
+    files += [d / name for d in data_dirs for name in ("booley.toml", "pipeline.toml")]
+    return all(path_is_gone(file) for file in files)
 
 
 def _other_ports(store: ProjectStore, root: str) -> set[int]:
@@ -194,7 +198,7 @@ def _other_ports(store: ProjectStore, root: str) -> set[int]:
         if entry.project_root == root:
             continue
         record = _parse(entry.path, entry.document)
-        if _project_is_gone(entry.project_root) and (
+        if _project_is_gone(entry.project_root, record.booley_dir) and (
             record.identity is None
             or observe_process(record.identity).state
             not in (ProcessState.RUNNING, ProcessState.UNKNOWN)
@@ -219,10 +223,12 @@ def start(workspace: Path, container: str) -> RelayStart:
         if state is ProcessState.RUNNING:
             _terminate(record.identity.pid)
     recorded = None if record is None else record.port
+    configured = os.environ.get("BOOLEY_DIR")
+    booley_dir = str(Path(configured).expanduser().resolve()) if configured else None
     others = _other_ports(store, root)
     port, identity = _spawn(container, _candidates(recorded, others))
     try:
-        _write(store, root, _Record(port, container, identity))
+        _write(store, root, _Record(port, container, identity, booley_dir))
     except BaseException:
         _terminate(identity.pid)
         raise
@@ -242,7 +248,7 @@ def stop(workspace: Path) -> bool:
         return False
     if state is ProcessState.RUNNING:
         _terminate(record.identity.pid)
-    _write(store, root, _Record(record.port, record.container, None))
+    _write(store, root, _Record(record.port, record.container, None, record.booley_dir))
     return state is ProcessState.RUNNING
 
 
