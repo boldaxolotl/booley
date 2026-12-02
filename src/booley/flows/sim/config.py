@@ -34,14 +34,19 @@ def _sim_config(work_dir: Path | str | None) -> Mapping[str, Any]:
     return config_section(flows, "sim") if isinstance(flows, Mapping) else {}
 
 
+def configured_run_cwd(work_dir: Path | str | None = None) -> str | None:
+    """Return the ``[flows.sim].run_cwd`` ``booley.toml`` sets, or ``None`` when unset or empty."""
+    value = _sim_config(work_dir).get("run_cwd")
+    return str(value) if value else None
+
+
 def resolve_run_cwd(work_dir: Path | str | None = None) -> str:
     """Return the configured simulation cwd relative to the Project Root.
 
     ``.`` is explicit when unset so every run-half uses the Project Root rather
     than falling back to its simulator build directory.
     """
-    value = _sim_config(work_dir).get("run_cwd")
-    return str(value) if value else "."
+    return configured_run_cwd(work_dir) or "."
 
 
 def parse_run_cwd_template(configured: str) -> tuple[str, ...]:

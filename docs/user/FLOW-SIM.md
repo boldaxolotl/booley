@@ -574,6 +574,8 @@ booley flow sim --resume-from <manifest.json>
   run. For uncommitted changes the refusal names what changed and, like the
   coverage refusal above, prints the command. A moved checkout or a changed
   simulator refuses too.
+- If you remove `run_cwd` from `booley.toml`, a resume still runs in the run
+  directory the original run used.
 - Don't edit Simulation Record files by hand: resume checks that they are
   intact.
 

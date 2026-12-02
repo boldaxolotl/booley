@@ -14,6 +14,12 @@ from booley.flows.sim.record.codec import canonical_json_bytes, decode_simulatio
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.request import SimRequest
 from booley.fusesoc import fusesoc_registry
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+from tests.flows.sim.simulation_record_boundary import (
+    PASS_PROCESS,
+    Launch,
+    run_simulation_record_sim,
+)
 from tests.flows.sim.simulation_record_test_support import prerequisite_documents
 from tests.flows.sim.test_coverage_invocation import project
 
@@ -477,3 +483,93 @@ def test_cli_resume_announces_validated_origin_before_execution(
             in result.outcome.report_text
         )
         assert result.outcome.report_text.count("  manifest:") == 1
+
+
+_RUN_CWD_TOML = '[flows.sim]\nrun_cwd = "runs/{}/{{attempt}}"\n'
+_RUN_CWD_REFUSAL = (
+    "Simulation Record resume failed: record workload mismatch: "
+    "work items, other workload settings changed since the original run"
+)
+
+
+@pytest.mark.parametrize(
+    ("planned_toml", "planned_default", "resumed_toml", "resumed_default", "run_parent"),
+    [
+        pytest.param(None, ".", None, "runs/{attempt}", ".", id="default-changed"),
+        pytest.param(None, "runs/{attempt}", None, ".", "runs", id="default-restored"),
+        pytest.param(
+            _RUN_CWD_TOML.format("a"), ".", None, ".", "runs/a", id="configured-key-removed"
+        ),
+        pytest.param(
+            _RUN_CWD_TOML.format("a"),
+            ".",
+            _RUN_CWD_TOML.format("b"),
+            ".",
+            None,
+            id="configured-changed",
+        ),
+    ],
+)
+def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    planned_toml: str | None,
+    planned_default: str,
+    resumed_toml: str | None,
+    resumed_default: str,
+    run_parent: str | None,
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / "tracked.txt").write_text("x", encoding="utf-8")
+    commit_all(tmp_path)
+    # The default is "." in every release so far; simulate a release that changes it.
+    default = [planned_default]
+    if planned_toml is None:
+        monkeypatch.setattr(
+            "booley.flows.sim.record.flow_planning.resolve_run_cwd", lambda _root: default[0]
+        )
+    flow = SimulateFlow()
+    targets = {"sim": ["t0", "t1"]}
+    files = {} if planned_toml is None else {".booley/booley.toml": planned_toml}
+
+    def interrupt(launch: Launch):
+        if launch.tests == ("t1",):
+            raise KeyboardInterrupt("interrupted at t1")
+        return PASS_PROCESS
+
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(
+            tmp_path, monkeypatch, targets, interrupt, flow=flow, files=files
+        )
+    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    stored = manifest.read_bytes()
+    configuration = tmp_path / ".booley/booley.toml"
+    if resumed_toml is None:
+        configuration.unlink(missing_ok=True)
+    else:
+        configuration.write_text(resumed_toml, encoding="utf-8", newline="\n")
+    default[0] = resumed_default
+    refused = run_parent is None
+
+    preview = run_simulation_record_sim(
+        tmp_path, monkeypatch, targets, PASS_PROCESS, flow=flow, resume_from=manifest, dry_run=True
+    )
+    assert preview.result.outcome.detail["mismatches"] == (
+        ["work items", "other workload settings"] if refused else []
+    )
+    resumed = run_simulation_record_sim(
+        tmp_path, monkeypatch, targets, PASS_PROCESS, flow=flow, resume_from=manifest
+    )
+
+    if refused:
+        assert resumed.result.exit_code == 2
+        assert resumed.launched == []
+        assert resumed.result.outcome.report_text.splitlines()[0] == _RUN_CWD_REFUSAL
+    else:
+        assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
+        assert resumed.launched == [("sim", ("t1",))]
+        run_cwd = Path(resumed.launches[0].work.run_cwd)
+        expected = (tmp_path / run_parent).resolve()
+        assert (run_cwd if run_parent == "." else run_cwd.parent) == expected
+    assert manifest.read_bytes() == stored

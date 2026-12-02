@@ -257,6 +257,7 @@ class SimulateFlow(
         self._test_names_map: dict[str, list[str]] = {}
         self._resolved_build_timeout_ms: int | None = None
         self._target_handles: dict[str, TargetHandle] = {}
+        self._resumed_run_cwd: str | None = None
         self._work_item_plans: dict[str, TargetTestPlan] = {}
         self._standalone_plan_recipe = None
 
@@ -1421,6 +1422,7 @@ class SimulateFlow(
             trace=self.args.trace,
             planning_disclosures=inputs[2],
             required_suite_catalog_backed=inputs[4],
+            recorded_run_cwd=self._resumed_run_cwd,
         )
 
     def _ordinary_simulation_record_inputs(self, planned: PlannedTarget, test_names_map):
@@ -1462,6 +1464,7 @@ class SimulateFlow(
             kind="cocotb_batch",
             planning_disclosures=planning_disclosures,
             required_suite_catalog_backed=catalog_backed,
+            recorded_run_cwd=self._resumed_run_cwd,
         )
 
     def _record_simulation_record_tool(self, manifest: SimulationRecordManifest) -> None:
