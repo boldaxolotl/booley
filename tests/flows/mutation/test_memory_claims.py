@@ -478,3 +478,29 @@ def test_a_killed_baseline_blames_the_kill_not_the_source(
     assert len(seen) == killed_run  # a host kill is not retried, and nothing runs after it
     assert outcome.exit_code == EXIT_ERROR
     assert result in outcome.report_text
+
+
+@pytest.mark.parametrize("alone", [False, True], ids=["queued", "requeued-after-oom"])
+def test_a_queued_run_is_planned_again_unless_it_runs_alone_after_oom(
+    tmp_path: Path, managed: _Managed, alone: bool
+) -> None:
+    """A run waiting with no estimate is sized by the history the wait produced; a requeued one is not."""
+    context = managed.context()
+    budget_holder = managed.hold_budget()
+
+    def finish_first_run(_seconds: float) -> None:
+        managed.record_history()
+        managed.store.release(budget_holder)
+
+    store = job_slots.SlotStore(tmp_path / "slots", sleep=finish_first_run)
+    claims = CampaignClaims(replace(context, slot_store=store))
+
+    with claims.hold(
+        lambda: JobRequest("sim", _TARGET, test_runs=()), build=False, target=_TARGET, alone=alone
+    ):
+        holders = store.observe(job_slots.CLASS_MEMORY)[0]
+        (holder,) = [token for token in holders if not token.memory.companion]
+        assert holder.memory.run_alone is alone
+        assert holder.memory.reservation_mb == (None if alone else 125.0)
+        if alone:
+            assert holder.queue_reason == "requeued after out-of-memory"

@@ -53,7 +53,7 @@ from booley.flows.sim.record.scheduler import ScheduledAttempt
 from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.runtime import job_slots, oom_priority
+from booley.runtime import job_slots, oom_priority, resource_history
 from booley.runtime.endpoint_execution import (
     EndpointOutcome,
     job_attempt,
@@ -70,6 +70,7 @@ from booley.runtime.job_slots import (
 )
 from booley.runtime.resource_history import SCHEMA
 from booley.runtime.supervised_execution import current_supervised_execution
+from booley.runtime.timefmt import utc_now_rfc3339
 from tests.flows.sim.simulation_record_test_support import (
     _PARALLEL_SYNC_TIMEOUT_S,
     _failed_shared_outcome,
@@ -842,7 +843,7 @@ def test_flow_claim_waits_only_for_the_running_simulation_records_builds(
         assert claim.release(other)  # idempotent, once dropped
         # Its building item reserves the build nobody settled (the Flow is zero now).
         building = claim.item_claim(other, manifest, items[0])
-        assert building is not None and building.reservation_mb == 500.0
+        assert building is not None and building.claim.reservation_mb == 500.0
         # A drop the store refuses (the Flow's lease is gone) leaves items under the Flow.
         scenario.store.release(scenario.flow_token)
         assert not _flow_claim(scenario).release(tmp_path)
@@ -891,10 +892,10 @@ def test_item_reserves_its_build_when_the_shared_build_does_not_cover_it(
         varied_manifest, varied_item = variant(manifest, item)
         varied = claim.item_claim(tmp_path, varied_manifest, varied_item)  # type: ignore[arg-type]
 
-    assert plain is not None and plain.reservation_mb == 125.0
-    assert varied is not None and varied.run_alone is run_alone
+    assert plain is not None and plain.claim.reservation_mb == 125.0
+    assert varied is not None and varied.claim.run_alone is run_alone
     if reservation is not None:
-        assert varied.reservation_mb == reservation
+        assert varied.claim.reservation_mb == reservation
 
 
 @pytest.mark.parametrize(
@@ -912,7 +913,7 @@ def test_item_with_pre_sim_commands_reserves_their_estimate_not_the_build(
     sized: list[tuple[JobRequest, bool]] = []
     original = MemorySizing.plan_work_item
 
-    def spy(self: MemorySizing, request: JobRequest | None, *, build: bool) -> MemoryClaim:
+    def spy(self: MemorySizing, request: JobRequest | None, *, build: bool) -> Any:
         assert request is not None
         sized.append((request, build))
         return original(self, request, build=build)
@@ -929,8 +930,8 @@ def test_item_with_pre_sim_commands_reserves_their_estimate_not_the_build(
         with_hook_manifest, with_hook_item = _with_pre_sim_commands(manifest, item)
         claimed = claim.item_claim(tmp_path, with_hook_manifest, with_hook_item)  # type: ignore[arg-type]
 
-    assert claimed is not None and not claimed.run_alone
-    assert claimed.reservation_mb == reservation
+    assert claimed is not None and not claimed.claim.run_alone
+    assert claimed.claim.reservation_mb == reservation
     # The settled build is not the item's; its Pre-Sim Commands are.
     ((request, build),) = sized
     assert request.pre_sim_commands and not build
@@ -969,6 +970,44 @@ def _sized(names: Sequence[str], run_peak: float, cores: int) -> dict[str, Any]:
 
 def _simulation_record_lanes(scenario: _Scenario) -> set[str]:
     return {name for name in scenario.lanes if name.startswith("booley-record-")}
+
+
+@_machine
+def test_stepped_items_after_the_first_measurement_run_together(
+    machine: LaneStepMachine, stepped: _Stepped
+) -> None:
+    """With no history, the claim waiting behind the first item is sized once it is measured."""
+    with stepped(flow_requests=FLOW_REQUESTS, cores=3) as scenario:
+        for name in NAMES:
+            scenario.hooks[name] = _idle_until_closed(machine, scenario, name)
+        run = _start_record(machine, scenario, [_manifest_for(NAMES)])
+        _step(machine, lambda: "alpha" in scenario.idle and _waiting(scenario) == 1)
+        # Beta was planned before any measurement existed, so it waits to run alone.
+        (beta,) = scenario.store.observe(CLASS_MEMORY)[1]
+        assert beta.memory.run_alone
+        # The first item's commands record their peaks, as they do while it runs.
+        measured = [_record("sim", "sim_prepare", 50.0), _record("sim", "sim_build", 100.0)]
+        measured += [_record("sim", "sim_run", 100.0, test_run=name) for name in NAMES]
+        resource_history.append_records(
+            scenario.project / ".booley",
+            [{**record, "finished_at": utc_now_rfc3339()} for record in measured],
+        )
+
+        # Beta's entry is resized in place while alpha still holds its own.
+        def resized_in_place() -> bool:
+            queued = scenario.store.observe(CLASS_MEMORY)[1]
+            return bool(queued) and not any(t.memory.run_alone for t in queued)
+
+        _step(machine, resized_in_place)
+        (resized,) = scenario.store.observe(CLASS_MEMORY)[1]
+        assert resized.lease_id == beta.lease_id
+        # Alpha is the only one that ran alone: once it is done, beta and gamma run together.
+        _close(machine, scenario, "alpha")
+        _step(machine, lambda: {"beta", "gamma"} <= set(scenario.idle))
+        assert scenario.active == 2
+        assert not any(token.memory.run_alone for token in scenario.store.observe(CLASS_MEMORY)[0])
+        _close(machine, scenario, "beta", "gamma")
+        _finish(machine, run)
 
 
 @_machine
