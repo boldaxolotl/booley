@@ -11,6 +11,7 @@ from typing import IO
 from booley.core.file_lock import LockTimeoutError, release_file_lock, wait_for_file_lock
 from booley.flows.sim.config import resolve_pre_sim_concurrency
 from booley.runtime.booley_dir import checkout_runtime_dir
+from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.domain import TargetHandle
 
@@ -73,7 +74,7 @@ def pre_sim_turn(handle: TargetHandle, test_names: tuple[str, ...]) -> Iterator[
     with ExitStack() as stack:
         for key in _lock_keys(handle, test_names, mode):
             path = _lock_path(handle.project_root, key)
-            path.parent.mkdir(parents=True, exist_ok=True)
+            make_directories(path.parent)
             lock = stack.enter_context(path.open("a+", encoding="utf-8"))
             _take(lock, announce_wait)
             stack.callback(release_file_lock, lock)  # runs before the close above
