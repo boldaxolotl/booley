@@ -251,7 +251,6 @@ def _prepare_simulation_build(
         )
         core_closure = capture_core_closure(resolved.edam_path, root, generation=work_root)
     _stage_doctor_overlay(root, resolved.build_root)
-    fileset = {"rtl": tuple(inspection.rtl_files), "tb": tuple(inspection.tb_files)}
     rel = edam_layer.relpath_for_make(resolved.build_root, root)
     return PreparedSimulationBuild(
         target=target,
@@ -264,7 +263,7 @@ def _prepare_simulation_build(
         make_argv=tuple(edam_layer.make_command(rel)),
         environment=build_environment,
         compiler_cache=cache_policy,
-        fileset=fileset,
+        fileset={"rtl": tuple(inspection.rtl_files), "tb": tuple(inspection.tb_files)},
         core_closure=core_closure,
         booley_make_options=tuple(backend_arguments),
     )
