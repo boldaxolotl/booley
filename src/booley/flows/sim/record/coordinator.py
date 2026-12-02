@@ -458,13 +458,12 @@ class SimulationRecord:
         project_root = request.project_root
         project_data = resolve_checkout_booley_dir(project_root)
         main_dir = main_booley_dir_of(project_root)  # records are Common Booley State
-        interrupted = {
-            work_item_id: attempt.document
-            for work_item_id in recovery.interrupted
-            if (attempt := store.latest_attempt(work_item_id)) is not None
-        }
         recover_interrupted_attempts(
-            manifest, interrupted, project_data, booley_dir=project_data, main_booley_dir=main_dir
+            manifest,
+            store.interrupted_attempts(recovery),
+            project_data,
+            booley_dir=project_data,
+            main_booley_dir=main_dir,
         )
         sweep_cancelled_run_inputs(project_data)
         items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
