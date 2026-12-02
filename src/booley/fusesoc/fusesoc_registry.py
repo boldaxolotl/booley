@@ -1814,6 +1814,10 @@ def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -
     with an actionable message instead of FuseSoC's first-file-only
     ``Cannot find <file> in .`` — or worse, a confusing downstream EDA-tool error.
 
+    In a Stealth Project it also raises :class:`TargetResolutionError` when a fileset
+    path of a Stealth core in the Target's closure names different files beside the
+    core and at the Project Root (:func:`shadowed_core_sources`).
+
     Raises :class:`MissingSourceError` listing **all** missing literal paths;
     paths under a ``worktrees/`` directory get a ``git worktree add`` fix-hint
     (the motivating incident: a baseline Target pointing at a worktree checkout
@@ -1822,6 +1826,85 @@ def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -
     missing = missing_target_sources_for_ref(project_root, ref)
     if missing:
         _raise_missing_target_sources(ref.name, ref, missing)
+    root = Path(project_root)
+    if _stealth_cores_rooted_at_project(root):
+        closure, unprovided = _walk_core_closure(root, [ref])
+        # An unprovided ``depend:`` is met by a ``virtual:`` provider the name-keyed
+        # walk cannot see (or FuseSoC fails anyway), so check every Project core.
+        cores = discover_cores(root) if unprovided else sorted(closure)
+        pairs = [pair for core in cores for pair in shadowed_core_sources(root, core)]
+        if pairs:
+            _raise_shadowed_target_sources(ref.name, pairs)
+
+
+def _stealth_cores_rooted_at_project(root: Path) -> bool:
+    """Whether a Stealth core's files root is the Project Root, not its own directory.
+
+    With ``ignore_native_cores`` the isolated registry names every Stealth path
+    absolutely, so FuseSoC has one root and nothing is ambiguous.
+    """
+    return projection_enabled(root) and not native_cores_ignored(root)
+
+
+def shadowed_core_sources(project_root: Path, core_file: Path) -> list[tuple[Path, Path]]:
+    """Pairs ``(beside the core, at the Project Root)`` of one Stealth core's fileset paths.
+
+    FuseSoC exports a local core's file from beside the ``.core`` first, but a
+    run without export reads the files root, which is the Project Root. A
+    relative path that is a different file in both places reads different bytes
+    in different runs. A core that is not Stealth, or unreadable, has none.
+    """
+    if not _stealth_cores_rooted_at_project(project_root) or not is_stealth_core(
+        project_root, core_file
+    ):
+        return []
+    try:
+        doc = read_core(core_file)
+    except FuseSocError:
+        return []  # the core audit reports it
+    filesets = doc.get("filesets") if doc else None
+    pairs: list[tuple[Path, Path]] = []
+    for fileset in filesets.values() if isinstance(filesets, Mapping) else ():
+        if not isinstance(fileset, Mapping):
+            continue
+        entries = [*_fileset_file_attrs(fileset)]
+        entries += _fileset_file_attrs({"files": fileset.get("files_append")})
+        for declared, _attrs in entries:
+            for path in _possible_expression_values(declared):
+                pair = _shadowed_pair(project_root, core_file, path)
+                if pair is not None and pair not in pairs:
+                    pairs.append(pair)
+    return pairs
+
+
+def _shadowed_pair(project_root: Path, core_file: Path, path: str) -> tuple[Path, Path] | None:
+    if _NON_LITERAL_PATH_CHARS.intersection(path) or "$" in path:
+        return None
+    if PurePosixPath(path).is_absolute() or PurePath(path).is_absolute():
+        return None
+    beside, rooted = core_file.parent / path, project_root / path
+    try:
+        if beside.is_file() and rooted.is_file() and not beside.samefile(rooted):
+            return beside, rooted
+    except OSError:
+        return None
+    return None
+
+
+def shadowed_source_problem(beside: Path, rooted: Path) -> str:
+    """One sentence naming both files, shared by the refusal and Doctor."""
+    return (
+        f"{beside} beside its .core and {rooted} at the Project Root share one fileset path; "
+        "FuseSoC exports the first but resolves the second without export"
+    )
+
+
+def _raise_shadowed_target_sources(target: str, pairs: list[tuple[Path, Path]]) -> None:
+    lines = [f"cannot resolve Target '{target}':"]
+    for beside, rooted in pairs:
+        lines.append(f"  - {shadowed_source_problem(beside, rooted)}")
+        lines.append(f"    fix: remove or rename {beside}")
+    raise TargetResolutionError("\n".join(lines))
 
 
 def _raise_missing_target_sources(target: str, ref: TargetRef, missing: list[str]) -> None:

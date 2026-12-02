@@ -110,6 +110,38 @@ def write_core(directory: Path, text: str = CORE_TEXT, *, create_sources: bool =
     return core
 
 
+def shadowed_stealth_project(
+    project: Path, shape: str, *, beside: bool = True, rooted: bool = True
+) -> Path:
+    """A Stealth Project whose core names ``rtl/x.sv`` in the way *shape* says.
+
+    The file sits beside the core, at the Project Root, or both. Returns the
+    core directory, ``.booley/cores``.
+    """
+    cores = project / ".booley" / "cores"
+    cores.mkdir(parents=True)
+    (project / ".booley" / "booley.toml").write_text(
+        "[stealth]\nenabled = true\n", encoding="utf-8"
+    )
+    fileset = "files_append: ['tool_verilator ? (rtl/x.sv)']"
+    if shape != "conditional-append":
+        fileset = "files: [rtl/x.sv]"
+    name = {"dependency-core": "dep", "virtual-provider": "impl"}.get(shape, "top")
+    stealth = f"CAPI=2:\nname: ::{name}:0\n"
+    if shape == "virtual-provider":
+        stealth += "virtual: ['::dep:0']\n"
+    stealth += f"filesets:\n  rtl: {{{fileset}}}\ntargets:\n  sim: {{filesets: [rtl]}}\n"
+    (cores / "stealth.core").write_text(stealth, encoding="utf-8")
+    if shape in {"dependency-core", "virtual-provider"}:
+        top = "CAPI=2:\nname: ::top:0\ntargets:\n  sim: {depend: ['::dep:0']}\n"
+        (project / "top.core").write_text(top, encoding="utf-8")
+    for there, make in ((cores, beside), (project, rooted)):
+        if make:
+            (there / "rtl").mkdir(exist_ok=True)
+            (there / "rtl" / "x.sv").write_text(f"// {there.name}\n", encoding="utf-8")
+    return cores
+
+
 def symlinked_booley_dir(project: Path, external: Path) -> Path:
     """Make ``<project>/.booley`` a directory symlink to *external* (#2157).
 

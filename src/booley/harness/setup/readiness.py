@@ -696,6 +696,7 @@ def _check_stealth_cores(
     elif stealth_enabled is True:
         _check_core_projections(project_root, report)
         _check_scaffold_root_cores(project_root, booley_dir, report)
+        _check_shadowed_sources(project_root, report)
 
     stranded = [
         p
@@ -723,6 +724,21 @@ def _check_stealth_cores(
         return
     else:
         report.pass_("no VLNV collision between repo-tree and .booley/cores/ cores")
+
+
+def _check_shadowed_sources(project_root: Path, report: Findings) -> None:
+    """Fail a Stealth core whose fileset path also exists at the Project Root."""
+    pairs = [
+        pair
+        for core in fusesoc_registry.discover_cores(project_root)
+        for pair in fusesoc_registry.shadowed_core_sources(project_root, core)
+    ]
+    for beside, rooted in pairs:
+        report.fail(
+            fusesoc_registry.shadowed_source_problem(beside, rooted), f"remove or rename {beside}"
+        )
+    if not pairs:
+        report.pass_("no Stealth core fileset path exists both beside the core and at the root")
 
 
 def _tracked_core_paths(project_root: Path) -> list[str] | None:

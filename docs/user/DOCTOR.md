@@ -94,6 +94,12 @@ To fix a problem yourself, follow the `→` hint under it.
 While a copy is missing, out of date, blocked or left over from a deleted
 core, Doctor skips the Flow dry-runs, the `.core` audit and the deep checks.
 
+### Stealth Mode core files
+
+| Check ID | Level | Meaning and fix |
+|---|---|---|
+| none | `✗` | A core in `.booley/cores/` names a file path that exists both beside that core and at the Project Root, so Booley would not read the same file in every run: remove or rename the file beside the core. |
+
 ## Automatic checks
 
 Booley runs plain Doctor in the background when the Sandbox starts, if the
