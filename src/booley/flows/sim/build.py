@@ -24,7 +24,6 @@ from booley.flows import job_resources
 from booley.flows.eda_failures import classify_eda_failure
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.launcher import OptionPatch
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
@@ -119,7 +118,7 @@ class PreparedSimulationBuild:
     # The reuse key leaves their jobs count out.
     booley_make_options: tuple[str, ...] = ()
     # The launcher's option patch of this build, part of the Verilator reuse key.
-    option_patch: OptionPatch | None = None
+    option_patch: fusesoc_registry.OptionPatch | None = None
 
 
 @dataclass(frozen=True)
@@ -160,7 +159,7 @@ def prepare_simulation_build(
     lane_kind: LaneKind = "admitted",
     core_library: fusesoc_registry.CoreLibraryPlan | None = None,
     setup_runner: SetupRunner | None = None,
-    option_patch: OptionPatch | None = None,
+    option_patch: fusesoc_registry.OptionPatch | None = None,
 ) -> PreparedSimulationBuild:
     """Resolve and prepare the simulator image used by normal Simulation.
 
@@ -203,7 +202,7 @@ def _resolve_judged_setup(
     backend_arguments: Sequence[str],
     core_library: fusesoc_registry.CoreLibraryPlan | None,
     setup_runner: SetupRunner | None,
-    option_patch: OptionPatch | None,
+    option_patch: fusesoc_registry.OptionPatch | None,
 ) -> fusesoc_registry.ResolvedTarget:
     """Resolve the Target; its FuseSoC setup records a failure when the Flow refuses its output."""
     with job_resources.judged_commands_failing_on_error() as setup:
@@ -231,7 +230,7 @@ def _prepare_simulation_build(
     lane_kind: LaneKind,
     core_library: fusesoc_registry.CoreLibraryPlan | None,
     setup_runner: SetupRunner | None,
-    option_patch: OptionPatch | None,
+    option_patch: fusesoc_registry.OptionPatch | None,
 ) -> PreparedSimulationBuild:
     """Prepare one supported simulator Target after boundary normalization."""
     root, inspection, backend_arguments = _simulation_recipe_inputs(handle, lane_kind=lane_kind)
