@@ -97,7 +97,7 @@ def test_windows_exe_on_path_is_accepted(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     ("name", "content", "expected"),
     [
-        # What the sandbox Dockerfile writes to /usr/local/bin/bwave.
+        # What Dockerfile.substrate writes to /usr/local/bin/bwave.
         ("bwave", b'#!/bin/bash\nexec python3 -m booley.bwave.cli "$@"\n', True),
         # What `pip install booley-rtl` generates: a python shebang and import shim.
         ("bwave", b"#!/usr/bin/python3\nimport sys\nfrom booley.bwave.cli import main\n", True),

@@ -22,7 +22,6 @@ EXPECTED_ENTRY_POINTS = {
 }
 EXPECTED_RESOURCES = {
     "booley/data/refs/CHANGELOG.md",
-    "booley/data/docker/Dockerfile",
     "booley/data/docker/Dockerfile.base",
     "booley/data/docker/Dockerfile.project-overlay",
     "booley/data/docker/build.sh",

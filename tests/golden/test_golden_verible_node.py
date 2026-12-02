@@ -28,7 +28,7 @@ pytest.importorskip("edalize")
 
 def _load_verible_node():
     """Import the vendored node from booley's data dir (its install target is
-    the sandbox image's ``site-packages/edalize/tools/`` — see Dockerfile)."""
+    the sandbox image's ``site-packages/edalize/tools/`` — see Dockerfile.substrate)."""
     import booley
 
     src = Path(booley.__file__).parent / "data" / "edalize" / "verible.py"

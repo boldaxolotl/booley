@@ -29,9 +29,7 @@ from booley.core.user_paths import config_dir
 from booley.runtime import host_docker, project_image
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.build_stamp import (
-    embedded_payload_fingerprint,
     embedded_wheel_source_fingerprint,
-    resolve_payload_fingerprint,
     resolve_wheel_source_fingerprint,
 )
 from booley.runtime.filesystem_utils import unlink_file
@@ -69,6 +67,7 @@ from booley.runtime.paths import docker_data_dir
 from booley.runtime.platform_paths import run_captured_bounded
 
 BASE_IMAGE = "booley-sandbox"
+HOST_IDENTITY = "host"  # ownership record identity of the host plan
 STABLE_RUNTIME_BASE_IMAGE = "booley-runtime-base:local"
 STANDARD_SUBSTRATE_IMAGE = "booley-sandbox-standard-substrate:local"
 RISCV_SUBSTRATE_IMAGE = "booley-sandbox-riscv-substrate:local"
@@ -159,6 +158,15 @@ class ProjectImageScope:
     """One Project's selected Sandbox Image."""
 
     project_root: Path
+
+
+@dataclass(frozen=True, slots=True)
+class HostImageScope:
+    """The daemon-wide host chain (runtime base, standard substrate, ``booley-sandbox``).
+
+    Host Bootstrap owns it. It plans local builds only; the official-release host path
+    stays on ``reconcile``.
+    """
 
 
 @dataclass(frozen=True)
@@ -255,7 +263,7 @@ class LifecyclePlan:
     steps: tuple[PlanStep, ...]
     selected_reference: str
     input_snapshot: InputSnapshot
-    project_root: Path
+    project_root: Path | None  # None marks the host plan
     acquisition_policy: ArtifactPolicy = ArtifactPolicy.LOCAL_ONLY
     layout_topology: project_image.LayoutTopology | None = None
 
@@ -378,10 +386,8 @@ def _candidate_reference_is_transactional(reference: str) -> bool:
     )
 
 
-def _discard_orphaned_candidates(docker: DockerPort, project: Path | None = None) -> None:
+def _discard_orphaned_candidates(docker: DockerPort, project: Path | str) -> None:
     """Release only transaction refs explicitly recorded for this Project."""
-    if project is None:
-        return
     refs = OwnedImages(project).refs
     orphans = [ref for ref in refs if _candidate_reference_is_transactional(ref)]
     _discard_candidate_references(orphans, docker, refs)
@@ -506,7 +512,7 @@ def _build_adapter(_project_root: Path, _docker: DockerPort, *, verbose: bool) -
 
 
 def _transaction_build_adapter(
-    _project_root: Path, _docker: DockerPort, *, verbose: bool
+    _project_root: Path | None, _docker: DockerPort, *, verbose: bool
 ) -> TransactionBuildPort:
     del verbose
     raise TypeError("incremental convergence requires a transaction build adapter")
@@ -516,15 +522,6 @@ def _expected_version() -> str:
     import booley
 
     return booley.version_attribution.version
-
-
-def _expected_payload_fingerprint() -> str | None:
-    import booley
-
-    root = booley.version_attribution.source_root
-    return (
-        resolve_payload_fingerprint(root) if root is not None else embedded_payload_fingerprint()
-    )
 
 
 def _expected_wheel_source_fingerprint() -> str | None:
@@ -692,16 +689,6 @@ def _manual_parent(project_root: Path) -> str | None:
     return None
 
 
-def _base_node(payload: PayloadProvenance) -> ImageNode:
-    recipe = docker_data_dir() / "Dockerfile"
-    return ImageNode(
-        reference=BASE_IMAGE,
-        recipe=recipe,
-        payload=payload,
-        build=BuildProvenance(resolve_recipe_fingerprint((recipe,)), None),
-    )
-
-
 def _project_recipe_fingerprint(
     project_root: Path, requirements_body: str | None, *, parent_image: str = BASE_IMAGE
 ) -> str:
@@ -720,24 +707,6 @@ def _project_recipe_fingerprint(
         if project_image.is_managed_generated_file(requirements):
             overrides["requirements.txt"] = requirements_content.encode()
     return resolve_build_context_fingerprint(docker_dir, overrides)
-
-
-def _with_parent_artifacts(
-    nodes: tuple[ImageNode, ...], docker: DockerPort
-) -> tuple[ImageNode, ...]:
-    resolved = []
-    for node in nodes:
-        parent_id = docker.image_id(node.parent) if node.parent else None
-        resolved.append(
-            ImageNode(
-                reference=node.reference,
-                recipe=node.recipe,
-                payload=node.payload,
-                build=BuildProvenance(node.build.recipe_fingerprint, parent_id),
-                parent=node.parent,
-            )
-        )
-    return tuple(resolved)
 
 
 def _compatibility_key(node: ImageNode) -> str:
@@ -816,16 +785,35 @@ def _source_graph(project_root: Path, selected: str) -> tuple[ImageNode, ...]:
         project_node = _source_graph_project(project_root, selected, substrate)
         nodes.append(project_node)
         substrate = project_node
-    wheel_source = _expected_wheel_source_fingerprint()
-    if wheel_source is None:
-        raise ImageLifecycleError("could not determine the Booley wheel-source fingerprint")
     overlay = _wheel_overlay_node(
-        f"{selected}-wheel" if manual else selected, docker_dir, substrate, wheel_source, contracts
+        f"{selected}-wheel" if manual else selected,
+        docker_dir,
+        substrate,
+        _required_wheel_source_fingerprint(),
+        contracts,
     )
     nodes.append(overlay)
     if manual:
         nodes.append(_manual_overlay(project_root, selected, overlay, manual))
     return _stamp_logical_selection(_logical_reference(project_root), tuple(nodes))
+
+
+def _required_wheel_source_fingerprint() -> str:
+    wheel_source = _expected_wheel_source_fingerprint()
+    if wheel_source is None:
+        raise ImageLifecycleError("could not determine the Booley wheel-source fingerprint")
+    return wheel_source
+
+
+def _host_graph() -> tuple[ImageNode, ...]:
+    """The chain a default Project plans, under the host's own references."""
+    docker_dir = docker_data_dir()
+    contracts = _expected_image_build_contracts()
+    runtime, standard = _source_graph_base(contracts, docker_dir)
+    overlay = _wheel_overlay_node(
+        BASE_IMAGE, docker_dir, standard, _required_wheel_source_fingerprint(), contracts
+    )
+    return _stamp_logical_selection(BASE_IMAGE, (runtime, standard, overlay))
 
 
 def _wheel_overlay_node(
@@ -963,11 +951,6 @@ def _complete_release_node(selected: str, contracts: ImageBuildContracts) -> Ima
     node = _published_release_node(selected, contracts)
     fingerprint = _release_selection_fingerprint(selected, contracts)
     return replace(node, logical_selection_fingerprint=fingerprint)
-
-
-def _release_only(shipped_sources: tuple[ArtifactSource, ...]) -> bool:
-    """Official releases may only adopt verified published images."""
-    return ArtifactSource.LOCAL_BUILD not in shipped_sources
 
 
 def _release_selection_fingerprint(selected: str, contracts: ImageBuildContracts) -> str:
@@ -1157,16 +1140,18 @@ def _node_ancestry_reason(
 
 
 def plan(
-    scope: ProjectImageScope,
+    scope: ProjectImageScope | HostImageScope,
     *,
     docker: DockerPort | None = None,
     artifact_policy: ArtifactPolicy = ArtifactPolicy.LOCAL_ONLY,
     intent: Intent = Intent.ENSURE,
 ) -> LifecyclePlan:
-    """Observe and purely plan the minimal invalid closure for one Project."""
-    if not isinstance(scope, ProjectImageScope):
-        raise TypeError("incremental planning requires a ProjectImageScope")
+    """Observe and purely plan the minimal invalid closure for one Project or the host."""
     resolved_docker = docker or _docker_adapter()
+    if isinstance(scope, HostImageScope):
+        return _plan_host(resolved_docker, intent)
+    if not isinstance(scope, ProjectImageScope):
+        raise TypeError("incremental planning requires a ProjectImageScope or HostImageScope")
     root = scope.project_root.resolve()
     selected = _selected_reference(root)
     nodes = _planned_nodes(root, selected, resolved_docker, artifact_policy)
@@ -1186,15 +1171,33 @@ def plan(
     return LifecyclePlan(nodes, steps, selected, snapshot, root, artifact_policy, topology)
 
 
-def _input_snapshot(nodes: tuple[ImageNode, ...], docker: DockerPort) -> InputSnapshot:
-    """Snapshot the mutable upstream inputs, resolving the runtime base to its current ID."""
+def _plan_host(docker: DockerPort, intent: Intent) -> LifecyclePlan:
+    nodes = _host_graph()
+    return LifecyclePlan(
+        nodes,
+        _plan_steps(nodes, docker, intent, owns_runtime_base=True),
+        BASE_IMAGE,
+        _input_snapshot(nodes, docker, pin_runtime_base=False),
+        None,
+    )
+
+
+def _input_snapshot(
+    nodes: tuple[ImageNode, ...], docker: DockerPort, *, pin_runtime_base: bool = True
+) -> InputSnapshot:
+    """Snapshot the mutable upstream inputs, resolving the runtime base to its current ID.
+
+    The host plan does not pin it: the host transaction may itself rebuild the base.
+    """
     return InputSnapshot(
         tuple(
             (
                 ref,
                 inputs,
                 recipe,
-                docker.image_id(ref) if ref == STABLE_RUNTIME_BASE_IMAGE else parent,
+                docker.image_id(ref)
+                if pin_runtime_base and ref == STABLE_RUNTIME_BASE_IMAGE
+                else parent,
             )
             for ref, inputs, recipe, parent in _snapshot(nodes).identities
         )
@@ -1240,7 +1243,7 @@ def _planned_nodes(root, selected, resolved_docker, artifact_policy):
     return nodes
 
 
-def _plan_steps(nodes, docker, intent) -> tuple[PlanStep, ...]:
+def _plan_steps(nodes, docker, intent, *, owns_runtime_base=False) -> tuple[PlanStep, ...]:
     invalid = False
     steps = []
     sources = {}
@@ -1257,7 +1260,7 @@ def _plan_steps(nodes, docker, intent) -> tuple[PlanStep, ...]:
             continue
         observed = replace(node, parent=sources.get(node.parent, node.parent))
         reason = _planned_reason(observed, docker, parent_invalid=invalid)
-        if node.role is ImageRole.RUNTIME_BASE:
+        if node.role is ImageRole.RUNTIME_BASE and not owns_runtime_base:
             if reason is not None:
                 raise ImageLifecycleError(
                     f"Host runtime base {node.reference!r} is missing or stale ({reason.message}); "
@@ -1412,18 +1415,19 @@ def prepare(
 ) -> PreparedConvergence:
     """Acquire and verify candidates without changing any managed image tag."""
     resolved_docker = docker or _docker_adapter()
-    _discard_orphaned_candidates(resolved_docker, lifecycle_plan.project_root)
+    identity = lifecycle_plan.project_root or HOST_IDENTITY
+    _discard_orphaned_candidates(resolved_docker, identity)
     resolved_builder = builder or _transaction_build_adapter(
         lifecycle_plan.project_root, resolved_docker, verbose=verbose
     )
     transaction = uuid4().hex
-    owned = OwnedImages(lifecycle_plan.project_root)
+    owned = OwnedImages(identity)
     try:
         return _prepare_graph(
             lifecycle_plan, transaction, resolved_docker, resolved_builder, owned
         )
     except BaseException:
-        cleanup_owned_images(lifecycle_plan.project_root, docker=resolved_docker)
+        cleanup_owned_images(identity, docker=resolved_docker)
         raise
 
 
@@ -1545,10 +1549,13 @@ def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None)
     """Revalidate inputs and candidate identities before external downtime."""
     resolved_docker = docker or _docker_adapter()
     root = prepared.plan.project_root
-    nodes = _planned_nodes(
-        root, _selected_reference(root), resolved_docker, prepared.plan.acquisition_policy
-    )
-    current = _input_snapshot(nodes, resolved_docker)
+    if root is None:
+        nodes = _host_graph()
+    else:
+        nodes = _planned_nodes(
+            root, _selected_reference(root), resolved_docker, prepared.plan.acquisition_policy
+        )
+    current = _input_snapshot(nodes, resolved_docker, pin_runtime_base=root is not None)
     if current != prepared.plan.input_snapshot:
         raise ImageLifecycleError(
             "image inputs changed while candidates were being prepared: "
@@ -1557,7 +1564,7 @@ def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None)
                 _input_snapshot_mapping(current),
             )
         )
-    if project_image.layout_topology(root) != prepared.plan.layout_topology:
+    if root is not None and project_image.layout_topology(root) != prepared.plan.layout_topology:
         raise ImageLifecycleError(
             "Booley Directory topology or layout recipe changed while candidates were prepared"
         )
@@ -1584,7 +1591,7 @@ def abort(prepared: PreparedConvergence, *, docker: DockerPort | None = None) ->
     }
     releases = [ref for ref in expected if ref.startswith("booley-lifecycle-")]
     _discard_candidate_references(releases, resolved_docker, expected, checked=expected)
-    cleanup_owned_images(prepared.plan.project_root, docker=resolved_docker)
+    cleanup_owned_images(prepared.plan.project_root or HOST_IDENTITY, docker=resolved_docker)
 
 
 def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> LifecycleResult:
@@ -1626,6 +1633,10 @@ def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -
         wheel_source_fingerprint=prepared.plan.nodes[-1].wheel_source_fingerprint,
         wheel_sha256=final.wheel_sha256,
     )
+    if prepared.plan.project_root is None:
+        return _with_cleanup(
+            result, _reconcile_release_tag_cleanup(BASE_IMAGE, Intent.ENSURE, resolved_docker)
+        )
     return _cleanup_layout_result(
         prepared.plan.project_root, result, Intent.ENSURE, resolved_docker
     )
@@ -1798,7 +1809,7 @@ def _mutate(
             if current and not refresh:
                 continue
             existed = metadata is not None
-            _build_node(node, intent, docker, builder, sources, refresh, existed)
+            _build_node(node, docker, builder, sources, refresh, existed)
             changed.append(node.reference)
         cleanup_backups = True
     except BaseException as exc:
@@ -1820,7 +1831,6 @@ def _mutate(
 
 def _build_node(
     node: ImageNode,
-    intent: Intent,
     docker: DockerPort,
     builder: BuildPort,
     sources: tuple[ArtifactSource, ...],
@@ -1838,16 +1848,6 @@ def _build_node(
         inspected = candidate or node.reference
         if _adopt_current_candidate(node, inspected, source, docker):
             return
-        if (
-            source is ArtifactSource.LOCAL_BUILD
-            and len(sources) == 1
-            and node.payload.fingerprint
-            and not existed
-            and intent is Intent.ENSURE
-        ):
-            retry = builder.build(node, force=True, source=source) or node.reference
-            if _adopt_current_candidate(node, retry, source, docker):
-                return
         failures.append(
             f"{source.value} for {node.reference} completed without the expected provenance"
         )
@@ -1991,12 +1991,12 @@ def reconcile(
     verbose: bool = False,
     docker: DockerPort | None = None,
     builder: BuildPort | None = None,
-    artifact_policy: ArtifactPolicy = ArtifactPolicy.LOCAL_ONLY,
+    artifact_policy: ArtifactPolicy = ArtifactPolicy.VERIFIED_RELEASE_ONLY,
 ) -> LifecycleResult:
-    """Reconcile the host base image under an explicit artifact-selection policy.
+    """Reconcile the host base image from a verified published release.
 
-    A Project image converges through ``plan``, ``prepare`` and ``commit`` (or
-    ``planned_result`` for a check).
+    A Project image, and a locally built host chain, converge through ``plan``,
+    ``prepare`` and ``commit`` (or ``planned_result`` for a check).
     """
     resolved_docker = docker or _docker_adapter()
     if intent is not Intent.CHECK and builder is None:
@@ -2006,6 +2006,8 @@ def reconcile(
 
 def planned_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> LifecycleResult:
     """Project an observed plan without builds, pulls, or file writes."""
+    if lifecycle_plan.project_root is None:
+        return _planned_host_result(lifecycle_plan, docker)
     stale = tuple(step for step in lifecycle_plan.steps if step.action is not PlanAction.REUSE)
     external = lifecycle_plan.nodes[0].role is ImageRole.EXTERNAL
     metadata = docker.inspect(
@@ -2021,20 +2023,36 @@ def planned_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> Lifecyc
     )
 
 
+def _planned_host_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> LifecycleResult:
+    """Name every reference a real host run builds or adopts, and the release tags it removes."""
+    pending = tuple(
+        Diagnostic(
+            step.reason.code,
+            f"{step.reference}: would adopt the compatible image {step.source_reference}"
+            if step.source_reference
+            else f"{step.reference}: {step.reason.message}; would build locally",
+        )
+        for step in lifecycle_plan.steps
+        if step.action is not PlanAction.REUSE or step.source_reference
+    )
+    metadata = docker.inspect(lifecycle_plan.steps[-1].source_reference or BASE_IMAGE)
+    result = LifecycleResult(
+        BASE_IMAGE,
+        metadata.image_id if metadata else None,
+        Status.STALE if pending else Status.CURRENT,
+        diagnostics=pending,
+        payload_fingerprint=lifecycle_plan.nodes[-1].wheel_source_fingerprint,
+    )
+    return _with_cleanup(result, _reconcile_release_tag_cleanup(BASE_IMAGE, Intent.CHECK, docker))
+
+
 def _reconcile_host(
     intent: Intent,
     docker: DockerPort,
     builder: BuildPort | None,
     shipped_sources: tuple[ArtifactSource, ...],
 ) -> LifecycleResult:
-    payload = PayloadProvenance(
-        PROVENANCE_SCHEMA, _expected_version(), _expected_payload_fingerprint()
-    )
-    nodes = (
-        (_published_release_node(BASE_IMAGE, _expected_image_build_contracts()),)
-        if _release_only(shipped_sources)
-        else _with_parent_artifacts((_base_node(payload),), docker)
-    )
+    nodes = (_published_release_node(BASE_IMAGE, _expected_image_build_contracts()),)
     stale, selected_id = _inspect_nodes(nodes, docker, shipped_sources)
     if intent is Intent.CHECK:
         result = _check_result(BASE_IMAGE, selected_id, nodes, stale, shipped_sources)

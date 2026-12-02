@@ -1748,7 +1748,7 @@ class TestImageDriftWarning:
 
 
 class TestStaleBooleyBakeWarning:
-    """The stale-wheel guard: `up` compares the image's build-fingerprint label
+    """The stale-wheel guard: `up` compares the image's wheel-source fingerprint label
     against the current checkout and warns when the session would run stale
     Booley code. Advisory only — no verdict (pip install, unlabeled image) must
     stay silent."""
