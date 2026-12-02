@@ -2569,48 +2569,6 @@ def _check_sandbox_image_provenance(
         _pass(f"Sandbox Image '{image}' provenance matches the current settings")
 
 
-def _check_derived_image_freshness(
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    image: str,
-    _pass: Check,
-    _warn: Check,
-    *,
-    checkout: Path | None,
-) -> None:
-    """Warn when a project's derived sandbox image predates its base image.
-
-    The auto-generated project image (``<slug>-booley-sandbox``) is built
-    ``FROM booley-sandbox`` and freezes the base layers present at *its* build
-    time. Rebuilding the base alone (e.g. after a Booley upgrade that adds a
-    new flow stage) does **not** propagate — the derived image keeps running the
-    old baked-in Booley wheel until it too is rebuilt. That drift is invisible:
-    the container silently executes stale code. Flag it so a base rebuild can't
-    orphan project images unnoticed.
-
-    Scoped to the *auto-generated* derived image only: a user-managed
-    ``[sandbox].image`` (which need not derive from the base at all) is left
-    alone, as is the base image itself.
-    """
-    _warn = _warning_sink(_warn, "sandbox.image-stale", subject=image, dedupe=image)
-    if not docker_exe or project is None:
-        return
-    if image != pi.project_image_name(project.project_root):
-        return  # user-managed or base image — not ours to judge
-    base_created = _image_created_epoch(docker_exe, DOCKER_IMAGE)
-    derived_created = _image_created_epoch(docker_exe, image)
-    if base_created is None or derived_created is None:
-        return  # base absent or unreadable — nothing to compare against
-    if derived_created < base_created:
-        _warn(
-            f"project image '{image}' predates its base '{DOCKER_IMAGE}'; it "
-            "carries a stale Booley build (e.g. missing a newer flow stage). "
-            f"Recreate the Sandbox: {_image_stale_remedy(project, checkout)}."
-        )
-    else:
-        _pass(f"project image '{image}' is newer than its base '{DOCKER_IMAGE}'")
-
-
 def _check_custom_image_freshness(
     project: ProjectAudit | None,
     docker_exe: str | None,
@@ -2622,7 +2580,7 @@ def _check_custom_image_freshness(
 ) -> None:
     """Warn when a hand-named ``[sandbox].image`` predates its project Dockerfile.
 
-    ``_check_derived_image_freshness`` guards the auto-generated ``<slug>-booley-sandbox``.
+    The provenance check judges the base and the auto-generated ``<slug>-booley-sandbox``.
     A *custom* ``[sandbox].image`` (e.g. ``openc910-booley-sandbox``, built from a
     hand-maintained ``.booley/docker/Dockerfile``) falls through both — so
     the classic "edited the Dockerfile, forgot to rebuild, container runs the old
@@ -2633,7 +2591,7 @@ def _check_custom_image_freshness(
     if not docker_exe or project is None:
         return
     if image == DOCKER_IMAGE or image == pi.project_image_name(project.project_root):
-        return  # base / auto-generated derived — covered by the sibling checks
+        return  # base / auto-generated derived — judged by provenance
     dockerfile = project.common_booley_dir / "docker" / "Dockerfile"
     if not dockerfile.is_file():
         return  # no project Dockerfile to compare against (e.g. externally built)
@@ -2929,9 +2887,6 @@ def _run_container_checks(
         return
 
     _check_sandbox_image_provenance(project, image, _pass, _warn, _skip, checkout=checkout_root)
-    _check_derived_image_freshness(
-        project, docker_exe, image, _pass, _warn, checkout=checkout_root
-    )
     _check_custom_image_freshness(project, docker_exe, image, _pass, _warn, checkout=checkout_root)
     _check_image_bakes_current_booley(
         project, docker_exe, image, _pass, _warn, checkout=checkout_root
