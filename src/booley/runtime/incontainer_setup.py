@@ -51,7 +51,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,6 +75,9 @@ from booley.runtime.mcp_config import (
     DEVELOPER_AGENT_ENV,
     GATEWAY_PROVIDER_ID,
     HTTP_ENDPOINT_PATH,
+    HTTP_IDENTITY_PATH,
+    HTTP_IDENTITY_SERVER,
+    HTTP_PORT_ENV,
     _codex_editor,
     gateway_provider_toml,
     http_port,
@@ -97,8 +100,8 @@ _T3_START_TIMEOUT_SECONDS = 30.0
 PAIRING_TTL = "5m"
 NO_UI_ENV = "BOOLEY_NO_UI"  # "1" in a hook's environment: start no T3 Code or Dashboard
 _T3_SERVER_NOT_READY = 78  # `t3 project add` before the server published its runtime record
-_T3_IDENTITY_TIMEOUT_SECONDS = 1.0  # the whole descriptor exchange
-_T3_DESCRIPTOR_LIMIT = 1 << 20  # reply bytes
+_IDENTITY_TIMEOUT_SECONDS = 1.0  # the whole identity exchange
+_IDENTITY_REPLY_LIMIT = 1 << 20  # reply bytes
 T3_LOG_CAP_BYTES = 200_000_000  # decimal MB, so the cap also holds read as MiB
 _T3_LOG_NAME = re.compile(r"\.(?:log|ndjson)(?:\.\d+)?$")  # T3 Code's logs and rotations
 _T3_BROWSER_PLATFORM = "linux64"  # the image ships only linux-x64 T3 Code and Chrome
@@ -107,6 +110,16 @@ T3_PORT_TAKEN_MESSAGE = (
     f"127.0.0.1:{T3_PORT} in the Sandbox is held by another process; "
     "stop it, then run `booley session up`"
 )
+
+
+_MCP_PORT_TAKEN_FIX = (
+    f"stop that process, or set {HTTP_PORT_ENV} to a free port and run "
+    "`python -m booley.harness.incontainer_register` again"
+)
+
+
+def _mcp_port_taken(port: int) -> str:
+    return f"127.0.0.1:{port} is held by another process, not Booley's MCP server"
 
 
 def http_url() -> str:
@@ -132,6 +145,19 @@ def _port_is_serving(port: int, *, timeout: float = 0.5) -> bool:
         return False
 
 
+def _http_server_state(port: int) -> str:
+    """``"off"`` (nothing accepts), ``"running"`` (Booley's identity answers) or ``"port-taken"``."""
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=_IDENTITY_TIMEOUT_SECONDS)
+    except OSError:
+        return "off"
+    with sock:
+        reply = _loopback_json(sock, port, HTTP_IDENTITY_PATH)
+    if isinstance(reply, dict) and reply.get("server") == HTTP_IDENTITY_SERVER:
+        return "running"
+    return "port-taken"
+
+
 @dataclass(frozen=True, slots=True)
 class HttpServerInspectionRequest:
     """What Doctor's Sandbox-side check needs: the allowed Agent CLIs and the log."""
@@ -151,10 +177,10 @@ def _not_serving_fix() -> str:
 
 
 def inspect_http_server(request: HttpServerInspectionRequest) -> DiagnosticReport:
-    """Report whether this Sandbox's HTTP MCP server accepts connections.
+    """Report whether Booley's HTTP MCP server answers on this Sandbox's port.
 
-    Proves a TCP accept on the loopback port the start hook probes, not MCP
-    protocol health. Skips when no Agent CLI is allowed: the start hook then
+    Proves that Booley's identity route answers on the loopback port the start
+    hook probes, not MCP protocol health. Skips when no Agent CLI is allowed: the start hook then
     never starts the server.
     """
     findings = Findings()
@@ -165,11 +191,17 @@ def inspect_http_server(request: HttpServerInspectionRequest) -> DiagnosticRepor
         )
         return findings.report()
     port = http_port()
-    if _port_is_serving(port):
+    state = _http_server_state(port)
+    if state == "running":
         findings.pass_(
-            f"Sandbox MCP server accepts connections on 127.0.0.1:{port}; if your Agent CLI "
+            f"Sandbox MCP server answers on 127.0.0.1:{port}; if your Agent CLI "
             "does not list `booley`, exit the CLI and start it again so it rereads its "
             "MCP configuration"
+        )
+        return findings.report()
+    if state == "port-taken":
+        findings.fail(
+            f"Sandbox MCP server cannot serve: {_mcp_port_taken(port)}", _MCP_PORT_TAKEN_FIX
         )
         return findings.report()
     findings.fail(f"Sandbox MCP server not serving on 127.0.0.1:{port}", _not_serving_fix())
@@ -203,13 +235,21 @@ def ensure_http_server(
 
     The server is detached (own session, no stdio inheritance) so it outlives
     this registrar and the ``postStartCommand`` shell; it then runs for the
-    container's lifetime. Returns ``"running"`` (already up), ``"started"``,
-    or ``"failed"`` — a failure is reported but never raises, so registration
+    container's lifetime. Returns ``"running"`` (Booley's server already answers),
+    ``"port-taken"`` (another process holds the port: nothing is started),
+    ``"started"``, or ``"failed"`` — a failure is reported but never raises, so registration
     still proceeds (the client will surface the connection error).
     """
     port = http_port()
-    if _port_is_serving(port):
+    state = _http_server_state(port)
+    if state == "running":
         return "running"
+    if state == "port-taken":
+        reason = _mcp_port_taken(port)
+        print(
+            f"booley mcp http server not started: {reason}; {_MCP_PORT_TAKEN_FIX}", file=sys.stderr
+        )
+        return "port-taken"
     child_env = os.environ.copy()
     child_env[DEVELOPER_AGENT_ENV] = "1"
     for variable in ("BOOLEY_NESTED_AGENT", "BOOLEY_NESTED_MCP_TOOLS", "BOOLEY_MCP_TOOLS"):
@@ -219,7 +259,7 @@ def ensure_http_server(
             return _start_detached(
                 _SERVER_CMD,
                 label="booley mcp http server",
-                port=port,
+                ready=lambda: _http_server_state(port) == "running",
                 log_path=log_path,
                 stdout=log,
                 stderr=log,
@@ -245,7 +285,7 @@ def ensure_dashboard_server(project_root: Path) -> str:
             return _start_detached(
                 [sys.executable, "-m", "booley.harness.booley", "dashboard"],
                 label="Booley Dashboard",
-                port=DASHBOARD_PORT,
+                ready=lambda: _port_is_serving(DASHBOARD_PORT),
                 log_path=str(log_path),
                 stdout=log,
                 stderr=log,
@@ -266,7 +306,7 @@ def _start_detached(
     cmd: Sequence[str],
     *,
     label: str,
-    port: int,
+    ready: Callable[[], bool],
     log_path: str,
     stdout: int | IO[bytes],
     stderr: int | IO[bytes],
@@ -274,7 +314,7 @@ def _start_detached(
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
 ) -> str:
-    """Spawn *cmd* detached and wait until *port* serves: ``"started"`` or ``"failed"``.
+    """Spawn *cmd* detached and wait until *ready* holds: ``"started"`` or ``"failed"``.
 
     The child gets its own session and no stdin, so it outlives this process.
     A spawn failure raises ``OSError`` to the caller, which owns the log file.
@@ -290,13 +330,13 @@ def _start_detached(
     )
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
-        if _port_is_serving(port):
+        if ready():
             return "started"
         if proc.poll() is not None:  # died during startup; see the log
             print(f"{label} exited with {proc.returncode} (see {log_path})", file=sys.stderr)
             return "failed"
         time.sleep(0.2)
-    print(f"{label} not serving after {timeout_seconds:.0f}s", file=sys.stderr)
+    print(f"{label} not ready after {timeout_seconds:.0f}s", file=sys.stderr)
     return "failed"
 
 
@@ -349,40 +389,50 @@ def _t3_identity_proven(base: Path) -> bool:
 def _t3_environment_id() -> str | None:
     """The environment ID the listener on T3 Code's port describes, or ``None``."""
     try:
-        reply = _t3_descriptor_reply()
+        sock = socket.create_connection(("127.0.0.1", T3_PORT), timeout=_IDENTITY_TIMEOUT_SECONDS)
+    except OSError:
+        return None
+    with sock:
+        reply = _loopback_json(sock, T3_PORT, "/.well-known/t3/environment")
+    try:
+        return require_str(require_dict(reply), "environmentId")
+    except ValueError:
+        return None
+
+
+def _loopback_json(sock: socket.socket, port: int, path: str) -> object | None:
+    """The JSON of a 200 reply to ``GET path`` over *sock*, or ``None``, within one deadline.
+
+    A raw loopback socket never consults the Sandbox's ``HTTP_PROXY``. A reply that
+    is slow, too large, malformed or not 200 gives ``None``.
+    """
+    try:
+        reply = _raw_reply(sock, port, path)
         received = SimpleNamespace(makefile=lambda _mode: io.BytesIO(reply))
         response = http.client.HTTPResponse(cast("socket.socket", received))
         response.begin()
         if response.status != 200:
             return None
-        return require_str(require_dict(json.loads(response.read())), "environmentId")
+        return json.loads(response.read())
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
         return None
 
 
-def _t3_descriptor_reply() -> bytes:
-    """The raw reply to T3 Code's descriptor request, within one deadline for all of it.
-
-    A raw loopback socket never consults the Sandbox's ``HTTP_PROXY``.
-    """
-    deadline = time.monotonic() + _T3_IDENTITY_TIMEOUT_SECONDS
-    request = (
-        "GET /.well-known/t3/environment HTTP/1.1\r\n"
-        f"Host: 127.0.0.1:{T3_PORT}\r\nConnection: close\r\n\r\n"
-    )
+def _raw_reply(sock: socket.socket, port: int, path: str) -> bytes:
+    """The raw reply to ``GET path`` over *sock*, within one deadline for all of it."""
+    deadline = time.monotonic() + _IDENTITY_TIMEOUT_SECONDS
+    request = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     reply = bytearray()
-    address = ("127.0.0.1", T3_PORT)
-    with socket.create_connection(address, timeout=_T3_IDENTITY_TIMEOUT_SECONDS) as sock:
-        sock.sendall(request.encode("ascii"))
-        while (left := deadline - time.monotonic()) > 0:
-            sock.settimeout(left)
-            chunk = sock.recv(65536)
-            if not chunk:
-                return bytes(reply)
-            reply += chunk
-            if len(reply) > _T3_DESCRIPTOR_LIMIT:
-                raise ValueError("T3 Code descriptor reply is too large")
-    raise TimeoutError("T3 Code descriptor reply took too long")
+    sock.sendall(request.encode("ascii"))
+    while (left := deadline - time.monotonic()) > 0:
+        sock.settimeout(left)
+        chunk = sock.recv(65536)
+        if not chunk:
+            return bytes(reply)
+        reply += chunk
+        if len(reply) > _IDENTITY_REPLY_LIMIT:
+            raise ValueError("identity reply is too large")
+    raise TimeoutError("identity reply took too long")
 
 
 def create_t3_pairing(base_url: str) -> subprocess.CompletedProcess[str]:
@@ -514,7 +564,7 @@ def _serve_t3(project_root: Path, base: str) -> str:
                     str(project_root),
                 ],
                 label="T3 Code server",
-                port=T3_PORT,
+                ready=lambda: _port_is_serving(T3_PORT),
                 log_path=str(runtime / "t3-serve.log"),
                 stdout=subprocess.DEVNULL,
                 stderr=log,
