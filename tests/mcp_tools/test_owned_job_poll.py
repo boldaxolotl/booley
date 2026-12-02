@@ -310,8 +310,11 @@ def test_argument_free_poll_finds_the_threads_jobs(monkeypatch, tmp_path, client
     assert (_read(run_id).client, _read(run_id).thread) == (client, "th-1")
 
 
-def _stub_http_server(monkeypatch, build=None):
-    """Stub everything but the bind and announcement of ``_run_http``; return the served list."""
+def _stub_http_server(monkeypatch, build=None, *, real_app=False):
+    """Stub everything but the bind and announcement of ``_run_http``; return the served list.
+
+    ``real_app`` keeps the app the listener really serves instead of a placeholder.
+    """
     # Private seams: ``_run_http`` is the HTTP entry ``main()`` calls only after the
     # container, proxy and scratch guards, so no public call reaches it alone.
     monkeypatch.setattr(mcp_server, "_interactive_session_id", lambda: "box")
@@ -319,7 +322,8 @@ def _stub_http_server(monkeypatch, build=None):
     monkeypatch.setattr(mcp_server, "_load_agent_settings_from_toml", lambda: None)
     monkeypatch.setattr(mcp_server, "_build_server", build or (lambda *_a, **_k: (object(), [])))
     monkeypatch.setattr(mcp_server.handle_pruning, "prune_at_start", lambda: None)
-    monkeypatch.setattr(mcp_server, "_streamable_http_app", lambda _server: object())
+    if not real_app:
+        monkeypatch.setattr(mcp_server, "_streamable_http_app", lambda _server: object())
     return capture_serving(monkeypatch)
 
 
@@ -337,9 +341,7 @@ def test_http_server_passes_stable_owner(monkeypatch, caplog):
         seen["identity"] = server_identity
         return Server("owner-test"), []
 
-    real_app = mcp_server._streamable_http_app  # private: the app the listener serves
-    served = _stub_http_server(monkeypatch, build)
-    monkeypatch.setattr(mcp_server, "_streamable_http_app", real_app)
+    served = _stub_http_server(monkeypatch, build, real_app=True)
 
     with caplog.at_level(logging.INFO, logger="booley.mcp.server"):
         mcp_server._run_http(0)  # private: see _stub_http_server
