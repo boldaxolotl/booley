@@ -1443,8 +1443,8 @@ def test_stealth_step_reports_a_leftover_sweep_that_fails(tmp_path, monkeypatch,
     def refuse(_root):
         raise PermissionError("sharing violation")
 
-    monkeypatch.setattr(init_cmd, "leftover_paths", refuse)
-    monkeypatch.setattr(init_cmd, "sweep_leftovers", refuse)
+    monkeypatch.setattr(init_cmd, "leftover_paths", refuse)  # boundary: file lock
+    monkeypatch.setattr(init_cmd, "sweep_leftovers", refuse)  # boundary: file lock
     (tmp_path / ".git").mkdir()
     ctx = InitContext(project_root=tmp_path, check_only=check_only)
 

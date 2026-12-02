@@ -629,7 +629,7 @@ def test_flow_start_survives_a_sweep_that_cannot_run(
     def refuse(_root: Path) -> tuple[Path, ...]:
         raise PermissionError("sharing violation")
 
-    monkeypatch.setattr("booley.flows.base.sweep_leftovers", refuse)
+    monkeypatch.setattr("booley.flows.base.sweep_leftovers", refuse)  # boundary: file lock
 
     with caplog.at_level("WARNING"):
         LintFlow().execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
