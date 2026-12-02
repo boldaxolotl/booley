@@ -310,7 +310,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/mcp_tools/test_live_catalog.py",
     "tests/mcp_tools/test_mcp_dispatch.py",
     "tests/mcp_tools/test_mcp_server_inspection.py",
-    "tests/mcp_tools/test_peer_checkout.py",
+    "tests/mcp_tools/test_caller_checkout.py",
     "tests/mcp_tools/test_review_change.py",
     "tests/mcp_tools/test_review_tool.py",
     "tests/mcp_tools/test_session_attribution.py",

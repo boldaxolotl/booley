@@ -142,7 +142,9 @@ One container also suits T3 Code, which runs in it and holds every thread
 of the Project in one app. Every thread shares one MCP server, one EDA
 stack, and one Sandbox configuration; the MCP server routes a call that
 names no `work_dir` to the calling thread's checkout
-([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md)), so another
+([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md); Claude names it in the
+`X-Booley-Checkout` request header, and another HTTP client passes `work_dir`
+or sends that header), so another
 parallel session is just another thread. The cost is that every worktree
 in the container shares one trust domain.
 
