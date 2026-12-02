@@ -27,6 +27,7 @@ from booley.bwave.contract import (
     SCOPE_LINE_PREFIX,
     BWaveListMetadata,
     decode_list_metadata,
+    decode_trace_info,
 )
 from booley.flows.sim.trace_session import TraceSession
 from tests.bwave.native_binary import require_native_binary as _native_bwave_binary
@@ -87,6 +88,16 @@ def test_native_list_metadata_crosses_single_root_python_decoder(store: Path) ->
     assert metadata.signal_count == 3
     assert metadata.total_ticks == 200
     assert len(signals) == 1
+
+
+def test_native_list_crosses_trace_info_python_decoder(store: Path) -> None:
+    result = _run("list", str(store), "--format", "json")
+    assert result.returncode == EXIT_OK, result.stderr
+
+    info = decode_trace_info(result.stdout)
+
+    assert (info.time_unit, info.total_ticks) == ("1ns", 200)
+    assert info.widths["tb.data[7:0]"] == 8
 
 
 def test_native_list_metadata_crosses_multi_root_python_decoder(multi_root_store: Path) -> None:

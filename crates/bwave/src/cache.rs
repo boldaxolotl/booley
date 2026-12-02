@@ -4340,6 +4340,9 @@ pub fn list_signals_from_cache(
             Some(cache.clock_id.clone())
         };
         let total_ticks = cache.sim_end_tick;
+        let time_unit = cache
+            .timescale_exponent
+            .map(|_| cache.timescale_str.clone());
         // An empty *store* (not an empty match) rides along as a warning so
         // JSON consumers can tell "bad pattern" from "bad trace". It ALSO
         // goes to stderr like the text path does — stderr is free in JSON
@@ -4381,6 +4384,7 @@ pub fn list_signals_from_cache(
                 signal_count,
                 clock,
                 total_ticks,
+                time_unit,
                 signals,
             },
             crate::output::merge_warnings(warnings, &clock_cfg.warnings),

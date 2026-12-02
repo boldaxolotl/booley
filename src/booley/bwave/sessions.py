@@ -43,6 +43,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from booley.bwave.contract import decode_list_metadata
 from booley.bwave.contract import exit_usage as _exit_usage
@@ -132,6 +133,28 @@ def _load_sessions(store: SessionStore | None = None) -> dict:
         return json.loads(session_file.read_text())
     except (json.JSONDecodeError, OSError):
         return {}
+
+
+def named_traces(checkout: Path) -> frozenset[Path]:
+    """The traces *checkout*'s own sessions name, symlinks resolved.
+
+    Empty without a store of its own: the temporary-directory store is shared by
+    every checkout outside a Project, so it grants nothing.
+    """
+    store = session_store(checkout)
+    if store.checkout is None:
+        return frozenset()
+    entries: object = _load_sessions(store)  # a hand-edited file may hold any JSON
+    if not isinstance(entries, dict):
+        return frozenset()
+    traces = [
+        cast("dict[str, object]", entry).get("trace")
+        for entry in cast("dict[str, object]", entries).values()
+        if isinstance(entry, dict)
+    ]
+    return frozenset(
+        store.trace_path(trace).resolve() for trace in traces if isinstance(trace, str) and trace
+    )
 
 
 def _sessions_for_update(store: SessionStore) -> dict:

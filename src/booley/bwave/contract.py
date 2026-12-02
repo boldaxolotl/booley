@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import sys
 from dataclasses import dataclass
-from typing import NoReturn
+from typing import NoReturn, cast
 
 from booley.core.boundary import (
     BoundaryError,
@@ -110,6 +110,39 @@ def decode_list_metadata(text: str) -> BWaveListMetadata:
         signal_count=_require_non_negative_int(data, "signal_count"),
         total_ticks=_require_non_negative_int(data, "total_ticks"),
     )
+
+
+@dataclass(frozen=True)
+class BWaveTraceInfo:
+    """A trace's time unit, end tick and listed signal widths by full name."""
+
+    time_unit: str | None
+    total_ticks: int
+    widths: dict[str, int]
+
+
+def decode_trace_info(text: str) -> BWaveTraceInfo:
+    """Decode a complete ``list`` response; refuse one cut by ``--limit``."""
+    payload = require_dict(json.loads(text), field="B-Wave list response")
+    data = require_dict(payload.get("data"), field="B-Wave list response.data")
+    metadata = decode_list_metadata(text)
+    time_unit = data.get("time_unit")
+    if time_unit is not None and not isinstance(time_unit, str):
+        raise BoundaryError("B-Wave list response.data.time_unit must be a string or null")
+    signals = data.get("signals")
+    if not isinstance(signals, list):
+        raise BoundaryError("B-Wave list response.data.signals must be a list")
+    widths: dict[str, int] = {}
+    for entry in cast("list[object]", signals):
+        signal = require_dict(entry, field="B-Wave list response.data.signals[]")
+        name = signal.get("name")
+        if not isinstance(name, str):
+            raise BoundaryError("B-Wave list response.data.signals[].name must be a string")
+        full = f"{metadata.scope_prefix}.{name}" if metadata.scope_prefix else name
+        widths[full] = require_int(signal.get("width"), field="B-Wave list response.signals.width")
+    if metadata.signal_count > len(signals):
+        raise BoundaryError(f"the listing holds {len(signals)} of {metadata.signal_count} signals")
+    return BWaveTraceInfo(time_unit, metadata.total_ticks, widths)
 
 
 def _require_non_negative_int(data: dict, key: str) -> int:
