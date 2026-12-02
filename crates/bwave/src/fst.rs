@@ -638,10 +638,15 @@ pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
     // -- signal directory from the raw FST hierarchy -----------------------
     let mut vars: Vec<VarEntry> = Vec::new();
     let mut scope_stack: Vec<String> = Vec::new();
+    let mut scopes = crate::scope_index::ScopeIndex::new();
     reader
         .read_hierarchy(|entry| match entry {
-            FstHierarchyEntry::Scope { name, .. } => scope_stack.push(name),
+            FstHierarchyEntry::Scope { name, .. } => {
+                scopes.enter(&name);
+                scope_stack.push(name);
+            }
             FstHierarchyEntry::UpScope => {
+                scopes.leave();
                 scope_stack.pop();
             }
             FstHierarchyEntry::Var {
@@ -688,6 +693,7 @@ pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
                         is_real = first.is_real;
                     }
                 }
+                scopes.add_signal(vars.len());
                 vars.push(VarEntry {
                     name: full,
                     width,
@@ -839,6 +845,7 @@ pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
         clock_id,
         clock_table,
         backing,
+        scopes,
     );
     cache.set_reset(reset_index, false);
     Ok(cache)

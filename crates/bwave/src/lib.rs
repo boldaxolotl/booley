@@ -7,6 +7,7 @@ pub mod output;
 pub mod parser;
 mod profile;
 pub mod reset;
+pub mod scope_index;
 pub mod signal;
 pub mod slice;
 pub mod vcd_chunk;

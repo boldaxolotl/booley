@@ -124,6 +124,8 @@ pub struct ColumnCache {
     pub clock_table: Vec<ClockEntry>,
     /// Stored signals first, then the slice rows `add_slices` appends.
     pub signals: Vec<CachedSignal>,
+    /// The declared scope hierarchy, recorded while the store loaded.
+    pub scopes: crate::scope_index::ScopeIndex,
     stored: usize,
     fst: crate::fst::FstBacking,
     clock_analysis: std::sync::OnceLock<crate::clock::ClockAnalysis>,
@@ -226,6 +228,7 @@ impl ColumnCache {
         clock_id: String,
         clock_table: Vec<ClockEntry>,
         backing: crate::fst::FstBacking,
+        scopes: crate::scope_index::ScopeIndex,
     ) -> ColumnCache {
         ColumnCache {
             sim_end_tick,
@@ -241,6 +244,7 @@ impl ColumnCache {
             clock_table,
             stored: signals.len(),
             signals,
+            scopes,
             fst: backing,
             clock_analysis: std::sync::OnceLock::new(),
             scope_prefix: std::sync::OnceLock::new(),

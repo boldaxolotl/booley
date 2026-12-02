@@ -285,6 +285,14 @@ struct ListArgs {
     #[arg(long, hide = true)]
     no_bit_slices: bool,
 
+    /// List one scope's child scopes and signals as JSON (hidden mode)
+    #[arg(long, hide = true, conflicts_with_all = ["signals", "tree", "no_bit_slices"])]
+    children: bool,
+
+    /// With --children, the full dotted scope path; the top level when absent
+    #[arg(long, hide = true, requires = "children", value_name = "PATH")]
+    scope: Option<String>,
+
     #[command(flatten)]
     global: GlobalOpts,
 }
@@ -1075,6 +1083,26 @@ fn run_overview(args: OverviewArgs) {
     }
 }
 
+/// `list --children`: one scope's direct children as one JSON line. An
+/// unknown scope is caller input, exit 2.
+fn print_scope_children_or_exit(cache: &ColumnCache, scope: Option<&str>) {
+    // No slice rows exist yet, so every signal is a stored one.
+    let listing = cache.scopes.list(scope, |i| {
+        let signal = &cache.signals[i];
+        (signal.name.as_str(), signal.width)
+    });
+    match listing {
+        Ok(listing) => println!(
+            "{}",
+            serde_json::to_string(&listing).expect("a scope listing serializes")
+        ),
+        Err(error) => {
+            eprintln!("ERROR: {error}");
+            process::exit(2);
+        }
+    }
+}
+
 fn run_list(args: ListArgs) {
     let g = args.global;
     reject_sample_mode("list", &g);
@@ -1087,7 +1115,11 @@ fn run_list(args: ListArgs) {
     require_bwave(&args.bwave, "bwave list");
     let mut cache = load_store_or_exit(&args.bwave);
     select_reset_or_exit(&mut cache, g.reset.as_deref());
-    select_clock_or_exit(&mut cache, g.clock.as_deref(), json_format);
+    select_clock_or_exit(&mut cache, g.clock.as_deref(), json_format || args.children);
+    if args.children {
+        print_scope_children_or_exit(&cache, args.scope.as_deref());
+        return;
+    }
     if args.no_bit_slices {
         for pattern in &patterns {
             if let Err(error) = cache.refuse_slice(pattern, "bwave gui") {
