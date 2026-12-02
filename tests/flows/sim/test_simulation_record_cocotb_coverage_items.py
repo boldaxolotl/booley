@@ -40,6 +40,7 @@ from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
+from tests.booley_checkouts_support import isolate_git
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
@@ -233,6 +234,7 @@ class _RuntimeCheckingExecution(NativeExecution):
         self, bundle_root: Path, evidence_root: Path, run_cwd: Path, verify_bundle
     ) -> None:
         super().bind_authenticated_attempt(bundle_root, evidence_root, run_cwd, verify_bundle)
+        self.run_cwd = run_cwd
         assert (run_cwd / "data/stimulus.bin").read_bytes() == (b"authenticated runtime input")
         assert self.lease_open
         self.bound = True
@@ -465,11 +467,16 @@ def test_coverage_timeout_before_design_abort_publishes_aborted_fail(tmp_path: P
         ) == ("aborted", "design", "fail", "not_observed", None)
 
 
+@pytest.mark.parametrize("own", [False, True], ids=["root", "own"])
 def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_time(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: bool
 ) -> None:
+    isolate_git(tmp_path, monkeypatch)
     native = _RuntimeCheckingExecution()
-    outcome, store = _run_coverage_simulation_record(tmp_path, native, runtime_input=True)
+    outcome, store = _run_coverage_simulation_record(tmp_path, native, runtime_input=True, own=own)
+    if own:  # the tracked file the input is staged over stays as it was (#6424)
+        assert (tmp_path / ".booley/.runtime/sim-runs").resolve() in native.run_cwd.parents
+        assert (tmp_path / "data/stimulus.bin").read_bytes() == b"tracked"
 
     assert outcome.complete is True
     result = store.scan().items[0].result

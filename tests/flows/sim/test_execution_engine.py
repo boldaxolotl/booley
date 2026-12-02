@@ -2025,14 +2025,22 @@ def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
 
 @pytest.mark.parametrize(
     ("configured", "shown"),
-    [("runs/{target}/{attempt}", "runs/<target>/<attempt>"), ("tests/work", "tests/work")],
+    [
+        ("runs/{target}/{attempt}", "runs/<target>/<attempt>"),
+        ("tests/work", "tests/work"),
+        pytest.param(
+            None, ".booley/.runtime/sim-runs/<record>/<test>/<attempt>", id="own"
+        ),  # sim-run-view (#6424)
+    ],
 )
 def test_preview_shows_unfilled_run_cwd_placeholders(
-    tmp_path: Path, configured: str, shown: str
+    tmp_path: Path, configured: str | None, shown: str
 ) -> None:
     (tmp_path / ".booley").mkdir()
+    toml = '[features]\nenable = ["sim-run-view"]\n'
     (tmp_path / ".booley/booley.toml").write_text(
-        f'[flows.sim]\nrun_cwd = "{configured}"\n', encoding="utf-8"
+        toml if configured is None else f'[flows.sim]\nrun_cwd = "{configured}"\n',
+        encoding="utf-8",
     )
 
     script = _preview(_handle(tmp_path), NamedTests(("smoke",))).commands[0][2]

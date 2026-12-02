@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
@@ -9,10 +10,17 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from booley.flows.base import SubprocessResult
 from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import require_symlinks
+from tests.flows.sim.simulation_record_boundary import (
+    PASS_PROCESS,
+    Launch,
+    run_simulation_record_sim,
+)
 from tests.project_runtime_git_support import git
+from tests.target_test_support import write_sim_preview_project
 
 if TYPE_CHECKING:
     from booley.flows.sim.record.own_run_directory import OwnRunDirectory
@@ -182,3 +190,113 @@ def test_written_path_hides_its_project_entry_whatever_the_case(
     monkeypatch.setattr("os.path.normcase", str.lower)  # a case-insensitive filesystem
     _view(project, attempt, "BOOT.hex").build()
     assert "boot.hex" not in _links(attempt)
+
+
+def test_written_paths_hide_matches_and_keep_the_glob_prefix(project: Path) -> None:
+    from booley.flows.sim.record.own_run_directory import written_paths
+
+    (project / "waves").mkdir()
+    (project / "waves" / "old.fst").write_bytes(b"old")
+    paths = written_paths(project, ["in/vec.hex"], ["waves/*.fst", "/abs/x.fst", "../up/*.fst"])
+    assert paths == {
+        PurePosixPath(name) for name in ("dump.vcd", "in/vec.hex", "waves/*.fst", "waves/old.fst")
+    }
+
+
+def test_a_recursive_trace_pattern_makes_the_existing_directories_private(
+    project: Path, attempt: Path
+) -> None:
+    from booley.flows.sim.record.own_run_directory import written_paths
+
+    (project / "waves" / "sub").mkdir(parents=True)
+    (project / "waves" / "sub" / "input.hex").write_bytes(b"in\n")
+    paths = written_paths(project, [], ["waves/**/*.fst"])
+    assert {PurePosixPath("waves/sub/*.fst"), PurePosixPath("waves/**")} <= paths
+
+    _view(project, attempt, *map(str, paths)).build()
+
+    assert (attempt / "waves" / "sub").is_dir() and not (attempt / "waves" / "sub").is_symlink()
+    assert (attempt / "waves" / "sub" / "input.hex").is_symlink()
+    (attempt / "waves" / "sub" / "out.fst").write_bytes(b"new\n")
+    assert not (project / "waves" / "sub" / "out.fst").exists()
+
+
+def test_link_new_entries_links_inputs_a_hook_made_beside_a_private_output(
+    project: Path, attempt: Path
+) -> None:
+    view = _view(project, attempt, "gen/out.fst")
+    view.build()
+    (project / "gen").mkdir()
+    (project / "gen" / "input.hex").write_bytes(b"in\n")
+
+    view.link_new_entries()
+
+    assert (attempt / "gen").is_dir() and not (attempt / "gen").is_symlink()
+    assert (attempt / "gen" / "input.hex").is_symlink()
+
+
+@pytest.mark.parametrize("traced", [False, True], ids=["plain", "traced"])
+def test_flag_runs_each_attempt_in_its_own_run_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, traced: bool
+) -> None:
+    require_symlinks(tmp_path)
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    data = write_sim_preview_project(tmp_path, {"sim": ["t0", "t1"]})
+    (data / "booley.toml").write_bytes(
+        b'[flows.sim]\ntrace_files = ["waves/*.fst"]\n[features]\nenable = ["sim-run-view"]\n'
+    )
+    for name in ("data/vec.hex", "waves/old.fst"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_bytes(b"tracked\n")
+    (tmp_path / ".gitignore").write_bytes(b".booley/\nreports/\n")
+    commit_all(tmp_path)
+    seen: list[tuple[Path, bytes]] = []
+
+    def simulate(launch: Launch) -> SubprocessResult:
+        run, test = Path(launch.work.run_cwd), launch.tests[0]
+        seen.append((run, (run / "data/vec.hex").read_bytes()))
+        (run / "top.out").write_bytes(b"out")
+        output = "[SIM_RESULT] PASSED\n"
+        if traced:
+            for name in (f"{test}.fst", f"{test}-extra.fst"):
+                (run / "waves" / name).write_bytes(name.encode())
+            output += f"TRACE_OK: {run / 'waves' / f'{test}.fst'}\n"
+        return SubprocessResult(returncode=0, stdout=output, duration_s=0.1)
+
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": ["t0", "t1"]}, simulate, target="sim", trace=traced
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    runs = sorted(path for path, _ in seen)
+    assert len(runs) == 2 and {raw for _, raw in seen} == {b"tracked\n"}
+    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    assert all(path.is_relative_to(sim_runs.resolve()) for path in runs)
+    keys = {
+        json.loads(path.read_bytes())["run_directory"]["collision_key"]
+        for path in (tmp_path / "reports").rglob("attempt.json")
+    }
+    assert len(keys) == 2
+    assert not (tmp_path / "top.out").exists()
+    assert git(tmp_path, "status", "--porcelain").strip() == ""
+    assert not any(sim_runs.rglob("*"))
+    assert (tmp_path / "waves/old.fst").read_bytes() == b"tracked\n"
+    kept = {path.name.split("-", 1)[1] for path in (tmp_path / "reports").rglob("evidence/*.fst")}
+    assert kept == ({"t0.fst", "t0-extra.fst", "t1.fst", "t1-extra.fst"} if traced else set())
+    for path in (tmp_path / "reports").rglob("result.json"):
+        assert "sim-runs" not in path.read_text("utf-8")
+
+
+def test_flag_outside_a_git_project_fails_the_attempt_naming_the_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    files = {".booley/booley.toml": '[features]\nenable = ["sim-run-view"]\n'}
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", files=files
+    )
+
+    assert run.launched == []
+    assert run.result.exit_code != 0
+    assert "Git cannot list the untracked files" in run.result.outcome.report_text
