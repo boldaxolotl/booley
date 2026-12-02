@@ -1,0 +1,456 @@
+//! `bwave window`, the hidden mode that lists every change of exact signals
+//! in a tick window, thinned to columns. Runs the compiled binary on stores
+//! built from the fixture VCDs.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+
+fn run(args: &[&str]) -> (String, String, i32) {
+    let out = Command::new(env!("CARGO_BIN_EXE_bwave"))
+        .args(args)
+        .output()
+        .expect("bwave runs");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+/// Build a store from a fixture VCD name, or from VCD text (it has newlines).
+fn store(dir: &tempfile::TempDir, vcd: &str) -> PathBuf {
+    let (source, name) = if vcd.contains('\n') {
+        let path = dir.path().join("generated.vcd");
+        std::fs::write(&path, vcd.as_bytes()).unwrap();
+        (path, "generated".to_string())
+    } else {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(vcd);
+        (path, vcd.to_string())
+    };
+    let fst = dir.path().join(format!("{name}.fst"));
+    let (_, err, code) = run(&[
+        "build",
+        source.to_str().unwrap(),
+        "-o",
+        fst.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{err}");
+    fst
+}
+
+fn window(store: &Path, args: &[&str]) -> Value {
+    let mut all = vec!["window", store.to_str().unwrap()];
+    all.extend_from_slice(args);
+    let (out, err, code) = run(&all);
+    assert_eq!(code, 0, "{err}");
+    serde_json::from_str(out.trim_end()).expect("one JSON object")
+}
+
+fn ch(tick: u64, count: u64, bits: &str, value: &str) -> Value {
+    json!({"tick": tick, "count": count, "bits": bits, "value": value})
+}
+
+fn row(w: &Value, index: usize) -> &Value {
+    &w["rows"][index]
+}
+
+#[test]
+fn window_shows_every_change_from_inside_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "test_xz.vcd");
+    let w = window(
+        &s,
+        &[
+            "-s",
+            "data[7:0]",
+            "-s",
+            "tb.tristate",
+            "-t",
+            "8t:45t",
+            "--columns",
+            "1000",
+        ],
+    );
+    assert_eq!(
+        (&w["start"], &w["end"], &w["columns"]),
+        (&json!(8), &json!(45), &json!(1000))
+    );
+    let data = row(&w, 0);
+    assert_eq!(
+        (&data["name"], &data["width"]),
+        (&json!("tb.data[7:0]"), &json!(8))
+    );
+    assert_eq!(data["initial"], json!({"bits": "xxxxxxxx", "value": "x"}));
+    assert_eq!(
+        data["changes"],
+        json!([
+            ch(10, 1, "zzzzzzz0", "z0"),
+            ch(20, 1, "00000001", "1"),
+            ch(30, 1, "0000001x", "1x"),
+            ch(40, 1, "00000011", "3"),
+        ])
+    );
+    let tri = row(&w, 1);
+    assert_eq!(
+        (&tri["name"], &tri["width"]),
+        (&json!("tb.tristate"), &json!(1))
+    );
+    assert_eq!(tri["initial"], json!({"bits": "x", "value": "x"}));
+    let values: Vec<_> = tri["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["value"].clone())
+        .collect();
+    assert_eq!(values, [json!("z"), json!("0"), json!("1"), json!("x")]);
+}
+
+#[test]
+fn window_edges_on_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = window(
+        &store(&dir, "test_basic.vcd"),
+        &["-s", "data[7:0]", "-t", "20t:40t", "--columns", "100"],
+    );
+    assert_eq!(row(&w, 0)["initial"]["value"], "1");
+    assert_eq!(
+        row(&w, 0)["changes"],
+        json!([ch(30, 1, "00000010", "2"), ch(40, 1, "00000011", "3")])
+    );
+}
+
+#[test]
+fn window_thins_changes_to_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = window(
+        &store(&dir, "test_basic.vcd"),
+        &["-s", "clk", "-t", "0t:100t", "--columns", "4"],
+    );
+    assert_eq!(row(&w, 0)["initial"]["value"], "0");
+    assert_eq!(
+        row(&w, 0)["changes"],
+        json!([
+            ch(25, 5, "1", "1"),
+            ch(50, 5, "0", "0"),
+            ch(75, 5, "1", "1"),
+            ch(100, 5, "0", "0")
+        ])
+    );
+}
+
+#[test]
+fn window_output_is_bounded_by_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "medium_async.vcd");
+    let names = ["-s", "sig_04[15:0]", "-s", "sig_18", "-t", "0t:"];
+    let thin = window(&s, &[names.as_slice(), &["--columns", "3"]].concat());
+    let full = window(&s, &[names.as_slice(), &["--columns", "1000000"]].concat());
+    for i in 0..2 {
+        let (t, f) = (
+            row(&thin, i)["changes"].as_array().unwrap(),
+            row(&full, i)["changes"].as_array().unwrap(),
+        );
+        assert!(t.len() <= 3 && f.len() > 100, "{} {}", t.len(), f.len());
+        let sum = |c: &Vec<Value>| c.iter().map(|e| e["count"].as_u64().unwrap()).sum::<u64>();
+        assert_eq!(sum(t), sum(f));
+        assert_eq!(t.last().unwrap()["value"], f.last().unwrap()["value"]);
+    }
+    assert!(thin.to_string().len() < 1500);
+}
+
+#[test]
+fn window_formats_each_radix() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "test_basic.vcd");
+    for (suffix, initial, changed) in [
+        ("", "10", "FF"),
+        ("%h", "10", "FF"),
+        ("%d", "16", "255"),
+        ("%b", "10000", "11111111"),
+    ] {
+        let name = format!("data[7:0]{suffix}");
+        let w = window(&s, &["-s", &name, "-t", "170t:190t", "--columns", "9"]);
+        assert_eq!(row(&w, 0)["initial"]["value"], initial);
+        assert_eq!(row(&w, 0)["changes"][0]["value"], changed);
+        assert_eq!(row(&w, 0)["changes"][0]["bits"], "11111111");
+    }
+    let reals = window(
+        &store(&dir, "test_real_values.vcd"),
+        &["-s", "voltage", "-t", "5t:30t", "--columns", "9"],
+    );
+    assert_eq!(
+        row(&reals, 0)["initial"],
+        json!({"bits": null, "value": "0.0"})
+    );
+    let values: Vec<_> = row(&reals, 0)["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["bits"].clone(), c["value"].clone()))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            (Value::Null, json!("1.5")),
+            (Value::Null, json!("3.3")),
+            (Value::Null, json!("-1.2"))
+        ]
+    );
+}
+
+/// The text `wave --async` (its column at `tick`, which a marker adds) and
+/// `value --at` print for `name`.
+fn printed(s: &Path, name: &str, tick: u64, end: u64) -> (String, String) {
+    let at = format!("{tick}t");
+    let range = format!("{at}:{end}t");
+    let path = s.to_str().unwrap();
+    let (out, err, code) = run(&[
+        "wave", path, "--async", "-t", &range, "--marker", "m", &at, "--format", "json", "-s", name,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let wave: Value = serde_json::from_str(&out).unwrap();
+    let column = wave["data"]["ticks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|t| *t == tick)
+        .unwrap();
+    let (out, err, code) = run(&["value", path, "--async", "--at", &at, "-s", name]);
+    assert_eq!(code, 0, "{err}");
+    let shown = out
+        .lines()
+        .last()
+        .unwrap()
+        .split_once("= ")
+        .unwrap()
+        .1
+        .trim()
+        .to_string();
+    (
+        wave["data"]["values"][0][column]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        shown,
+    )
+}
+
+#[test]
+fn window_values_match_wave_and_value() {
+    let dir = tempfile::tempdir().unwrap();
+    for (vcd, name, range) in [
+        ("test_xz.vcd", "tb.data[7:0]", "8t:45t"),
+        ("test_xz.vcd", "tb.tristate", "8t:45t"),
+        ("test_basic.vcd", "tb.data[7:0]", "12t:200t"),
+    ] {
+        let s = store(&dir, vcd);
+        for radix in ["%h", "%d", "%b"] {
+            let w = window(
+                &s,
+                &[
+                    "-s",
+                    &format!("{name}{radix}"),
+                    "-t",
+                    range,
+                    "--columns",
+                    "1000",
+                ],
+            );
+            let start = w["start"].as_u64().unwrap();
+            let mut points = vec![(start, row(&w, 0)["initial"]["value"].clone())];
+            points.extend(
+                row(&w, 0)["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| (c["tick"].as_u64().unwrap(), c["value"].clone())),
+            );
+            for (tick, value) in points {
+                let (wave, at) = printed(
+                    &s,
+                    &format!("{name}{radix}"),
+                    tick,
+                    w["end"].as_u64().unwrap(),
+                );
+                assert_eq!(
+                    (value.as_str().unwrap(), value.as_str().unwrap()),
+                    (wave.as_str(), at.as_str()),
+                    "{name}{radix} at {tick}"
+                );
+            }
+        }
+    }
+}
+
+const GLITCH_VCD: &str = "$timescale 1ns $end\n$scope module tb $end\n$scope module a $end\n$var wire 1 ! sig $end\n$upscope $end\n$scope module gen[0] $end\n$var wire 1 \" x $end\n$upscope $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n0\"\n#15\n1!\n0!\n#20\n1\"\n#40\n0!\n";
+
+#[test]
+fn window_takes_exact_names_and_counts_glitches() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, GLITCH_VCD);
+    let w = window(
+        &s,
+        &[
+            "-s",
+            "tb.a.sig",
+            "-s",
+            "tb.gen[0].x",
+            "-t",
+            "10t:30t",
+            "--columns",
+            "100",
+        ],
+    );
+    assert_eq!(row(&w, 0)["initial"]["value"], "0");
+    assert_eq!(row(&w, 0)["changes"], json!([ch(15, 2, "0", "0")]));
+    assert_eq!(
+        (&row(&w, 1)["name"], &row(&w, 1)["changes"]),
+        (&json!("tb.gen[0].x"), &json!([ch(20, 1, "1", "1")]))
+    );
+    let at = window(&s, &["-s", "tb.a.sig", "-t", "15t:30t", "--columns", "100"]);
+    assert_eq!(
+        (&row(&at, 0)["initial"]["value"], &row(&at, 0)["changes"]),
+        (&json!("0"), &json!([]))
+    );
+    let late = window(&s, &["-s", "tb.a.sig", "-t", "100t:200t", "--columns", "5"]);
+    assert_eq!(
+        (
+            &row(&late, 0)["initial"]["value"],
+            &row(&late, 0)["changes"]
+        ),
+        (&json!("0"), &json!([]))
+    );
+    let many = store(&dir, "test_many_signals.vcd");
+    let w = window(
+        &many,
+        &["-s", "dut.misc.pc[31:0]", "-t", "0t:30t", "--columns", "3"],
+    );
+    assert_eq!(w["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(row(&w, 0)["name"], "tb.dut.misc.pc[31:0]");
+}
+
+#[test]
+fn window_rejects_bad_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let basic = store(&dir, "test_basic.vcd");
+    let amb = store(&dir, "test_ambiguous_names.vcd");
+    let cases: [(&Path, &[&str], &str); 11] = [
+        (
+            &amb,
+            &["-s", "addr", "-t", "0t:9t"],
+            "no signal is named 'addr'",
+        ),
+        (
+            &basic,
+            &["-s", "data", "-t", "0t:9t"],
+            "no signal is named 'data'",
+        ),
+        (
+            &basic,
+            &["-s", "nope", "-t", "0t:9t"],
+            "no signal is named 'nope'",
+        ),
+        (
+            &basic,
+            &["-s", "data[7:0]%u", "-t", "0t:9t"],
+            "unknown radix suffix '%u'",
+        ),
+        (
+            &basic,
+            &["-s", "da*", "-t", "0t:9t"],
+            "window 'da*' is a glob; window takes exact signal names",
+        ),
+        (
+            &basic,
+            &["-s", "data[3:0]", "-t", "0t:9t"],
+            "window 'data[3:0]' selects bits [3:0] of 'tb.data[7:0]'; window takes a whole signal",
+        ),
+        (
+            &basic,
+            &["-s", "clk", "-t", "40t:20t"],
+            "start (40) is after end (20)",
+        ),
+        (
+            &basic,
+            &["-s", "clk", "-t", "20t:20t"],
+            "empty range: start and end are both tick 20",
+        ),
+        (
+            &basic,
+            &["-s", "clk", "-t", "20:40"],
+            "bare integer '20' is ambiguous",
+        ),
+        (
+            &basic,
+            &["-s", "clk", "-t", "2c:4c"],
+            "cycle token requires clock-aware resolution",
+        ),
+        (&basic, &["-t", "0t:9t"], "--signals"),
+    ];
+    for (s, args, fragment) in cases {
+        let mut all = vec!["window", s.to_str().unwrap()];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--columns", "4"]);
+        let (out, err, code) = run(&all);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+        assert!(err.contains(fragment), "{args:?}: {err}");
+    }
+    let (_, err, code) = run(&[
+        "window",
+        basic.to_str().unwrap(),
+        "-s",
+        "clk",
+        "-t",
+        "0t:9t",
+        "--columns",
+        "0",
+    ]);
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("--columns must be a positive integer"),
+        "{err}"
+    );
+    let (_, err, code) = run(&[
+        "window",
+        dir.path().join("none.fst").to_str().unwrap(),
+        "-s",
+        "clk",
+        "-t",
+        "0t:9t",
+        "--columns",
+        "4",
+    ]);
+    assert_eq!(code, 1);
+    assert!(err.contains("cannot load waveform store"), "{err}");
+    let (_, err, code) = run(&[
+        "window",
+        "trace.vcd",
+        "-s",
+        "clk",
+        "-t",
+        "0t:9t",
+        "--columns",
+        "4",
+    ]);
+    assert_eq!(code, 2);
+    assert!(err.contains("requires a built waveform store"), "{err}");
+}
+
+#[test]
+fn window_is_hidden_from_help() {
+    for args in [["--help"], ["help"]] {
+        let (out, _, code) = run(&args);
+        assert_eq!(code, 0);
+        assert!(
+            !out.lines().any(|l| l.trim_start().starts_with("window")),
+            "{out}"
+        );
+    }
+    let (out, _, code) = run(&["window", "--help"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("--columns"));
+}
