@@ -73,7 +73,7 @@ from booley.fusesoc.core_projection import (
     stealth_core_relative,
     stealth_core_root,
 )
-from booley.fusesoc.launcher import launcher_command, launcher_options
+from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
 from booley.targets.domain import (
     CoreCollisionError,
     CoreSources,
@@ -2404,10 +2404,7 @@ def _find_edam(build_root: Path, target: str, vlnv: str) -> Path:
     accepted, so a build root shared by several cores never yields another
     core's EDAM; when it is missing the lookup raises instead.
     """
-    core = Vlnv(vlnv).sanitized_name
-    matches = sorted(build_root.glob(f"{core}/{target}/{core}.eda.yml"))
-    if not matches:
-        matches = sorted(build_root.glob(f"{core}/{target}-*/{core}.eda.yml"))
+    matches = _edam_candidates(build_root, target, vlnv)
     if matches:
         return matches[0]
     others = len(list(build_root.rglob("*.eda.yml")))
@@ -2415,6 +2412,13 @@ def _find_edam(build_root: Path, target: str, vlnv: str) -> Path:
     raise TargetResolutionError(
         f"no .eda.yml for {vlnv} Target '{target}' under {build_root}{detail}"
     )
+
+
+def _edam_candidates(build_root: Path, target: str, vlnv: str) -> list[Path]:
+    """The EDAMs FuseSoC may have written for *vlnv*'s Target, best match first."""
+    core = Vlnv(vlnv).sanitized_name
+    matches = sorted(build_root.glob(f"{core}/{target}/{core}.eda.yml"))
+    return matches + sorted(build_root.glob(f"{core}/{target}-*/{core}.eda.yml"))
 
 
 def setup_command_for_handle(
@@ -2426,12 +2430,14 @@ def setup_command_for_handle(
     backend_arguments: Sequence[str] = (),
     library_plan: CoreLibraryPlan | None = None,
     export: bool = True,
+    option_patch: OptionPatch | None = None,
 ) -> list[str]:
     """Build FuseSoC setup argv from catalog-authorized Target facts.
 
     *library_plan* replaces the Project's own prepared library view, e.g. with
     a per-build private mirror. ``export=False`` adds ``--no-export``: the EDAM then
     names each file at its original place instead of a copy under the work root.
+    An *option_patch* runs FuseSoC through the launcher, which applies it.
     """
     root = require_current_target_handle(handle)
     try:
@@ -2450,6 +2456,7 @@ def setup_command_for_handle(
         fusesoc_cmd=fusesoc_cmd,
         backend_arguments=backend_arguments,
         export=export,
+        option_patch=option_patch,
     )
 
 
@@ -2470,6 +2477,25 @@ def require_current_target_handle(
     return root
 
 
+def _fusesoc_prefix(
+    roots: tuple[Path, Path] | None,
+    fusesoc_cmd: Sequence[str] | None,
+    option_patch: OptionPatch | None,
+) -> list[str]:
+    """The command that starts FuseSoC: plain, or through the launcher when it has options."""
+    stealth_root, project_root = roots or (None, None)
+    options = launcher_options(
+        stealth_core_root=stealth_root, project_root=project_root, option_patch=option_patch
+    )
+    if not options:
+        return list(fusesoc_cmd or DEFAULT_FUSESOC_CMD)
+    if fusesoc_cmd is None:
+        return launcher_command(
+            stealth_core_root=stealth_root, project_root=project_root, option_patch=option_patch
+        )
+    return [*fusesoc_cmd, *options]
+
+
 def _setup_argv(
     library_plan: CoreLibraryPlan,
     *,
@@ -2481,19 +2507,9 @@ def _setup_argv(
     fusesoc_cmd: Sequence[str] | None,
     backend_arguments: Sequence[str] = (),
     export: bool = True,
+    option_patch: OptionPatch | None = None,
 ) -> list[str]:
-    roots = library_plan.launcher_roots
-    if roots is None:
-        prefix = list(fusesoc_cmd or DEFAULT_FUSESOC_CMD)
-    else:
-        stealth_root, project_root = roots
-        if fusesoc_cmd is None:
-            prefix = launcher_command(stealth_core_root=stealth_root, project_root=project_root)
-        else:
-            prefix = [
-                *fusesoc_cmd,
-                *launcher_options(stealth_core_root=stealth_root, project_root=project_root),
-            ]
+    prefix = _fusesoc_prefix(library_plan.launcher_roots, fusesoc_cmd, option_patch)
     flag_args = ["--flag", f"tool_{eda_tool}"] if flow and eda_tool else []
     library_args = [
         argument
@@ -2527,8 +2543,14 @@ def _run_setup_command(
     source_ref: TargetRef,
     env: Mapping[str, str] | None,
     runner: Callable[..., subprocess.CompletedProcess[str]],
+    option_patch: OptionPatch | None = None,
 ) -> ResolvedTarget:
     logger.debug("resolving target via: %s", " ".join(cmd))
+    if option_patch is not None:
+        # FuseSoC rewrites an unchanged EDAM only when it differs: delete the old ones so the
+        # EDAM confirmed below is this run's own.
+        for stale in _edam_candidates(build_root, target, vlnv):
+            stale.unlink()
     child_env = dict(env) if env is not None else {**os.environ}
     if env is None:
         # Generators and core hooks read this checkout's inputs (ADR 0082); a failed
@@ -2552,7 +2574,20 @@ def _run_setup_command(
 
     edam_path = _find_edam(build_root, target, vlnv)
     resolved = parse_edam(edam_path, target=target, vlnv=vlnv)
+    if option_patch is not None:
+        _confirm_option_patch(option_patch, edam_path, target)
     return _restore_tb_tags(resolved, project_root=project_root, source_ref=source_ref)
+
+
+def _confirm_option_patch(option_patch: OptionPatch, edam_path: Path, target: str) -> None:
+    """Fail unless the parsed build description carries *option_patch*."""
+    edam = as_dict(yaml.safe_load(edam_path.read_text(encoding="utf-8"))) or {}
+    problems = option_patch.unconfirmed(edam)
+    if problems:
+        raise TargetResolutionError(
+            f"Target {target!r}: the option patch is not in the resolved build description "
+            f"{edam_path}: {'; '.join(problems)}"
+        )
 
 
 def resolve_target_handle(
@@ -2566,10 +2601,12 @@ def resolve_target_handle(
     backend_arguments: Sequence[str] = (),
     library_plan: CoreLibraryPlan | None = None,
     export: bool = True,
+    option_patch: OptionPatch | None = None,
 ) -> ResolvedTarget:
     """Resolve a catalog-authorized handle without selecting its token again.
 
     ``export=False`` resolves without FuseSoC's copy of the sources (``--no-export``).
+    An *option_patch* is applied by the launcher and confirmed in the parsed build description.
     """
     root = require_current_target_handle(handle)
     build = Path(build_root)
@@ -2582,6 +2619,7 @@ def resolve_target_handle(
         backend_arguments=backend_arguments,
         library_plan=library_plan,
         export=export,
+        option_patch=option_patch,
     )
     source_ref = TargetRef(
         name=handle.name,
@@ -2604,4 +2642,5 @@ def resolve_target_handle(
         source_ref=source_ref,
         env=env,
         runner=runner,
+        option_patch=option_patch,
     )
