@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,6 @@ from fusesoc.config import Config
 from fusesoc.coremanager import CoreManager
 from fusesoc.library import Library
 
-from booley.fusesoc import launcher
 from tests.conftest import symlink_or_skip
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
@@ -53,6 +53,7 @@ class Project(NamedTuple):
     cores: Path
 
     def fusesoc(self, *args: str, launched: bool = True) -> subprocess.CompletedProcess[str]:
+        launcher = import_module("booley.fusesoc.launcher")  # absent before the change
         cmd = launcher.launcher_command(stealth_core_root=self.cores, project_root=self.root)
         base = cmd if launched else [sys.executable, "-P", "-m", "fusesoc.main"]
         config = ["--config", str(self.tmp / "fusesoc.conf"), "--cores-root", str(self.cores)]
@@ -126,7 +127,7 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
         path.with_suffix(".core").write_bytes(text.encode())
     (tmp_path / "fusesoc.conf").write_bytes(f"[main]\ncache_root = {tmp_path / 'c'}\n".encode())
     manager = CoreManager(Config(str(tmp_path / "fusesoc.conf")))
-    manager.db = launcher.StealthCoreDB(
+    manager.db = import_module("booley.fusesoc.launcher").StealthCoreDB(
         stealth_core_root=spelled if spelled.exists() else core_root, project_root=project
     )
     for place in (core_root, ip):
@@ -140,12 +141,14 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
 
 
 def test_fusesoc_is_the_pinned_version() -> None:
-    assert (v := version("fusesoc")) == "2.4.7", f"FuseSoC {v}: re-check the launcher (ADR 0099)"
+    launcher, v = import_module("booley.fusesoc.launcher"), version("fusesoc")
+    assert v == "2.4.7", f"FuseSoC {v}: re-check {launcher.LAUNCHER.name} (ADR 0099)"
 
 
 def test_main_roots_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "fusesoc.main", SimpleNamespace(main=lambda: None))
     monkeypatch.setattr(coremanager, "CoreDB", coremanager.CoreDB)
     monkeypatch.setattr(sys, "argv", sys.argv)
+    launcher = import_module("booley.fusesoc.launcher")
     launcher.main(["--stealth-core-root", ".", "--project-root", str(tmp_path), "run"])
     assert sys.argv == ["fusesoc", "run"] and coremanager.CoreDB is not launcher.CoreDB
