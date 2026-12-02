@@ -13,7 +13,6 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
-from booley.flows.memory_admission import PlannedClaim
 from booley.flows.sim.build_session import SimulationBuildLeaseTimeoutError
 from booley.flows.terminal_progress import progress_lane
 from booley.runtime import oom_priority
@@ -21,7 +20,7 @@ from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON, job_attempt
 from booley.runtime.job_slots import short_test_list
 from booley.runtime.supervised_execution import supervised_execution_scope
 
-from .capacity import ChildPermit, LeaseLostError, SimulationRecordCapacity
+from .capacity import ChildPermit, LeaseLostError, PlannedMemory, SimulationRecordCapacity
 from .child_protocol import PreparedChild
 
 logger = logging.getLogger(__name__)
@@ -396,7 +395,7 @@ class BoundedSimulationRecordScheduler:
     def _run_own_claim(
         self,
         attempt: ScheduledAttempt,
-        memory: PlannedClaim,
+        memory: PlannedMemory,
         hold: _TurnHold | None,
         *,
         requeued: bool,
