@@ -618,6 +618,12 @@ fn check_block_lengths(file: &mut File, size: u64) -> Result<(), String> {
 /// Load a plain FST file behind the `ColumnCache` interface.
 /// Returns the cause if the file is missing, truncated or not a readable FST.
 pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
+    load_fst_with(path, true)
+}
+
+/// `load_fst`, and with `probe` off no signal is read at load: no clock
+/// period, no reset.
+pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, StoreLoadError> {
     let mut file = File::open(path).map_err(|error| {
         let cause = error_chain(&error);
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -638,10 +644,15 @@ pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
     // -- signal directory from the raw FST hierarchy -----------------------
     let mut vars: Vec<VarEntry> = Vec::new();
     let mut scope_stack: Vec<String> = Vec::new();
+    let mut scopes = crate::scope_index::ScopeIndex::new();
     reader
         .read_hierarchy(|entry| match entry {
-            FstHierarchyEntry::Scope { name, .. } => scope_stack.push(name),
+            FstHierarchyEntry::Scope { name, .. } => {
+                scopes.enter(&name);
+                scope_stack.push(name);
+            }
             FstHierarchyEntry::UpScope => {
+                scopes.leave();
                 scope_stack.pop();
             }
             FstHierarchyEntry::Var {
@@ -688,6 +699,7 @@ pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
                         is_real = first.is_real;
                     }
                 }
+                scopes.add_signal(vars.len());
                 vars.push(VarEntry {
                     name: full,
                     width,
@@ -720,7 +732,7 @@ pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
     // reset rule in `crate::reset`.
     let mut clock_candidates: Vec<usize> = Vec::new();
     for (i, v) in vars.iter().enumerate() {
-        if v.width == 1 && !v.is_real {
+        if probe && v.width == 1 && !v.is_real {
             let stripped = v.name.split('[').next().unwrap_or(&v.name).to_lowercase();
             if stripped.contains("clk") {
                 clock_candidates.push(i);
@@ -733,7 +745,11 @@ pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
         da.cmp(&db).then(vars[*a].name.cmp(&vars[*b].name))
     };
     clock_candidates.sort_by(by_depth_then_name);
-    let reset_index = crate::reset::candidate(&signals, None);
+    let reset_index = if probe {
+        crate::reset::candidate(&signals, None)
+    } else {
+        None
+    };
 
     // one batched read for every candidate signal
     let mut probe_handles: Vec<usize> = Vec::new();
@@ -839,6 +855,7 @@ pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
         clock_id,
         clock_table,
         backing,
+        scopes,
     );
     cache.set_reset(reset_index, false);
     Ok(cache)

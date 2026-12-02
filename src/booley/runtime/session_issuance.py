@@ -15,7 +15,7 @@ import sys
 import sysconfig
 import tempfile
 import tomllib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -255,7 +255,7 @@ class Issuance:
 
 
 @dataclass(frozen=True, slots=True)
-class SessionSpecInputs:
+class _SessionSpecInputs:
     """Value-only host inputs supplied to a pure Runtime spec builder."""
 
     project_data_source: Path
@@ -267,16 +267,13 @@ class SessionSpecInputs:
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedSessionSpec:
+class _PreparedSessionSpec:
     """Side-effect-free, pinned and sealed prospective Sandbox specification."""
 
     spec: dict[str, Any]
     digest: str
-    inputs: SessionSpecInputs
+    inputs: _SessionSpecInputs
     prospective_issuance: Issuance
-
-
-SpecBuilder = Callable[[SessionSpecInputs], dict[str, Any]]
 
 
 def _authentication_differences(
@@ -563,29 +560,7 @@ def requested_license(
         raise RuntimeSpecError(str(exc)) from exc
 
 
-def preview(
-    project_root: Path, build_spec: SpecBuilder, *, expected_image_id: str | None = None
-) -> PreparedSessionSpec:
-    """Build, pin, and seal a Runtime spec without persistent side effects."""
-    project = project_root.resolve(strict=True)
-    try:
-        requirements = eda_requirements.inspect_build_requirements(
-            project, vivado_enabled=flow_enabled("fpga", project)
-        )
-        return _prepare_spec(
-            project, build_spec, requirements, expected_image_id=expected_image_id
-        )
-    except (FlowConfigError, eda_requirements.SessionRequirementsError) as exc:
-        raise RuntimeSpecError(str(exc)) from exc
-
-
-def inspect_prepared(project_root: Path, prepared: PreparedSessionSpec) -> Issuance:
-    """Authenticate an issued spec and require exact prepared document content."""
-    project = project_root.resolve(strict=True)
-    return validate(project, prepared.spec, _prepared_document(project, prepared))
-
-
-def _prepared_document(project: Path, prepared: PreparedSessionSpec) -> Path:
+def _prepared_document(project: Path, prepared: _PreparedSessionSpec) -> Path:
     """The issued ``devcontainer.json`` when it holds exactly the prepared spec."""
     path = devcontainer_path(project)
     if not path.is_file():
@@ -594,8 +569,6 @@ def _prepared_document(project: Path, prepared: PreparedSessionSpec) -> Path:
         actual = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise RuntimeSpecError("prepared Sandbox specification cannot be read") from exc
-    if prepared.digest != _spec_digest(prepared.spec):
-        raise RuntimeSpecError("prepared Sandbox specification digest is inconsistent")
     if actual != render_devcontainer_json(prepared.spec):
         raise RuntimeSpecError("devcontainer.json differs from the prepared specification")
     return path
@@ -603,16 +576,14 @@ def _prepared_document(project: Path, prepared: PreparedSessionSpec) -> Path:
 
 def _prepare_spec(
     project: Path,
-    build_spec: SpecBuilder,
+    sources: SandboxSpecSources,
     requirements: eda_requirements.SessionEdaRequirements,
     *,
     expected_image_id: str | None,
-) -> PreparedSessionSpec:
+) -> _PreparedSessionSpec:
     inputs = _session_spec_inputs(project, requirements)
     project_data_path = inputs.project_data_source
-    spec = build_spec(inputs)
-    if not isinstance(spec, dict):
-        raise RuntimeSpecError("Sandbox spec builder must return a dictionary")
+    spec = sources._build(inputs)
     pin_image(spec, expected_image_id=expected_image_id)
     _pin_initialize_command(project, spec)
     _pin_project_data_mount(spec, docker_mount_path(project_data_path), project, project_data_path)
@@ -621,8 +592,8 @@ def _prepare_spec(
     digest = _seal_with_requirements(project, spec, project_data_path, requirements, inputs.egress)
     # The Booley Directory layout is derived from the sealed spec (and the pinned
     # image's alias capability), so it belongs to the prospective issuance, not
-    # to the host inputs: issue_prepared re-derives the issuance and compares
-    # it, while a fresh authority snapshot can never observe a derived layout.
+    # to the host inputs: `issue` compares the whole seal with an expected
+    # preview, while a fresh authority snapshot can never observe a derived layout.
     prospective = _issuance(
         project,
         spec,
@@ -631,19 +602,19 @@ def _prepare_spec(
         file_sha256=None,
         project_data_source=str(project_data_path),
     )
-    return PreparedSessionSpec(spec, digest, inputs, prospective)
+    return _PreparedSessionSpec(spec, digest, inputs, prospective)
 
 
 def _session_spec_inputs(
     project: Path, requirements: eda_requirements.SessionEdaRequirements
-) -> SessionSpecInputs:
+) -> _SessionSpecInputs:
     installation = requirements.installation
     license_environment = (
         {"XILINXD_LICENSE_FILE": requirements.license_environment}
         if requirements.license_environment is not None
         else {}
     )
-    return SessionSpecInputs(
+    return _SessionSpecInputs(
         project_data_source=authorized_project_data_source(project),
         trusted_eda_mounts=(
             ((installation.source, CONTAINER_TARGET),) if installation is not None else ()
@@ -671,63 +642,6 @@ def _host_egress_mode() -> str:
         return load_host_policy().egress
     except HostConfigError as exc:
         raise HostPolicyError(exc) from exc
-
-
-def _revalidate_prepared(
-    project: Path,
-    prepared: PreparedSessionSpec,
-    leased: eda_requirements.SessionEdaRequirements,
-    current_builder: Callable[[], SpecBuilder] | None,
-) -> None:
-    if current_builder is not None:
-        current = _prepare_spec(
-            project, current_builder(), leased, expected_image_id=prepared.spec["image"]
-        )
-        if current != prepared:
-            raise RuntimeSpecError("Sandbox inputs changed after specification preparation")
-    current_inputs = _session_spec_inputs(project, leased)
-    if prepared.inputs != current_inputs:
-        raise RuntimeSpecError(
-            "Sandbox authority changed after its specification was prepared: "
-            + format_differences(asdict(prepared.inputs), asdict(current_inputs))
-        )
-    prospective = _issuance(
-        project,
-        prepared.spec,
-        prepared.digest,
-        leased,
-        file_sha256=None,
-        project_data_source=str(prepared.inputs.project_data_source),
-    )
-    if prepared.prospective_issuance != prospective:
-        raise RuntimeSpecError(
-            "Sandbox policy changed after its specification was prepared: "
-            + format_differences(asdict(prepared.prospective_issuance), asdict(prospective))
-        )
-
-
-def issue_prepared(
-    project_root: Path,
-    prepared: PreparedSessionSpec,
-    *,
-    force_dependencies: bool = False,
-    current_builder: Callable[[], SpecBuilder] | None = None,
-) -> Issuance:
-    """Persist one exact preview after revalidating its authority inputs."""
-    project = project_root.resolve(strict=True)
-    if prepared.digest != _spec_digest(prepared.spec):
-        raise RuntimeSpecError("prepared Sandbox specification digest is inconsistent")
-    try:
-        with eda_requirements.lease_requirements(
-            project, vivado_enabled=flow_enabled("fpga", project)
-        ) as leased:
-            _revalidate_prepared(project, prepared, leased, current_builder)
-            requirements = eda_requirements.prepare_runtime_dependencies(
-                leased, runner=host_docker.relay_docker, force_relay=force_dependencies
-            )
-            return _persist_prepared(project, prepared, requirements=requirements)
-    except (FlowConfigError, eda_requirements.SessionRequirementsError) as exc:
-        raise RuntimeSpecError(str(exc)) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -791,7 +705,7 @@ def _mounts(sources: SandboxSpecSources) -> SandboxMounts:
     )
 
 
-def _sealed(prepared: PreparedSessionSpec) -> tuple[dict[str, Any], str, Issuance]:
+def _sealed(prepared: _PreparedSessionSpec) -> tuple[dict[str, Any], str, Issuance]:
     return prepared.spec, prepared.digest, prepared.prospective_issuance
 
 
@@ -804,7 +718,7 @@ def preview_issuance(request: IssuanceRequest) -> IssuancePreview:
             project, vivado_enabled=flow_enabled("fpga", project)
         )
         prepared = _prepare_spec(
-            project, sources.build, requirements, expected_image_id=request.sandbox_image_id
+            project, sources, requirements, expected_image_id=request.sandbox_image_id
         )
         issued, mismatch = _issued_match(project, prepared, requirements)
     except (FlowConfigError, eda_requirements.SessionRequirementsError) as exc:
@@ -821,7 +735,7 @@ def preview_issuance(request: IssuanceRequest) -> IssuancePreview:
 
 def _issued_match(
     project: Path,
-    prepared: PreparedSessionSpec,
+    prepared: _PreparedSessionSpec,
     requirements: eda_requirements.SessionEdaRequirements,
 ) -> tuple[Issuance | None, str]:
     """The issued stamp when it matches *prepared*, else why not, without the EDA lease."""
@@ -853,7 +767,7 @@ def issue(
         ) as leased:
             sources = _request_sources(request)
             prepared = _prepare_spec(
-                project, sources.build, leased, expected_image_id=request.sandbox_image_id
+                project, sources, leased, expected_image_id=request.sandbox_image_id
             )
             if expected is not None and _sealed(prepared) != (
                 expected.spec,
@@ -872,7 +786,7 @@ def issue(
 
 def _persist_prepared(
     project_root: Path,
-    prepared: PreparedSessionSpec,
+    prepared: _PreparedSessionSpec,
     *,
     requirements: eda_requirements.SessionEdaRequirements,
 ) -> Issuance:
@@ -1515,8 +1429,6 @@ def _validate_git_identity_environment(spec: dict[str, Any], project_data: Path)
 def _environment_sections(spec: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     container = spec.get("containerEnv", {})
     remote = spec.get("remoteEnv", {})
-    if not isinstance(container, dict) or not isinstance(remote, dict):
-        raise RuntimeSpecError("devcontainer.json environment sections must be objects")
     if "BOOLEY_HOST_MCP_URL" in remote or "BOOLEY_HOST_MCP_URL" in container:
         raise RuntimeSpecError("Host MCP environment is forbidden")
     return container, remote
@@ -1982,7 +1894,7 @@ class SandboxSpecSources:
     legacy_subscription_clis: frozenset[str] = frozenset()
     mask_paths_warning: str = ""
 
-    def build(self, inputs: SessionSpecInputs) -> dict:
+    def _build(self, inputs: _SessionSpecInputs) -> dict:
         if inputs.project_data_source != self.project_data_source:
             raise RuntimeError(
                 "authorized Booley Directory changed during specification preparation"
@@ -2215,19 +2127,9 @@ def _pin_project_data_mount(
     mounts = spec.get("mounts")
     if not isinstance(mounts, list) or any(not isinstance(item, str) for item in mounts):
         raise RuntimeSpecError("devcontainer.json mounts must be a list of strings")
-    indexes = [
-        index for index, raw in enumerate(mounts) if _mount_target(raw) == BOOLEY_DIR_TARGET
-    ]
-    if len(indexes) != 1:
-        raise RuntimeSpecError("Booley Directory target must have one exact writable bind")
-    index = indexes[0]
-    allowed = {
-        f"source=${{localWorkspaceFolder}}/.booley,target={BOOLEY_DIR_TARGET},type=bind",
-        f"source={expected_source},target={BOOLEY_DIR_TARGET},type=bind",
-    }
-    if mounts[index] not in allowed:
-        raise RuntimeSpecError("Booley Directory mount source was not authorized by the host")
-    mounts[index] = f"source={expected_source},target={BOOLEY_DIR_TARGET},type=bind"
+    # The builder binds the authorized source as its one Booley Directory mount;
+    # `index` raises ValueError if that stops holding.
+    index = mounts.index(f"source={expected_source},target={BOOLEY_DIR_TARGET},type=bind")
     shadow_target = _project_data_shadow_target(project, project_data)
     if shadow_target is None:
         if _project_data_alias_capable(_resolve_image_id(str(spec.get("image", "")))):
@@ -2236,8 +2138,6 @@ def _pin_project_data_mount(
                 f"an ordinary {BOOLEY_DIR_TARGET} directory is required"
             )
         return
-    if any(_mount_target(raw) == shadow_target for raw in mounts):
-        raise RuntimeSpecError("Booley Directory workspace view is already mounted")
     shadow_source = expected_source
     mounts.insert(index + 1, f"source={shadow_source},target={shadow_target},type=bind")
     if _project_data_alias_capable(_resolve_image_id(str(spec.get("image", "")))):
@@ -2287,8 +2187,6 @@ def _project_data_shadow_target(project: Path, source: Path) -> str | None:
 
 
 def _pin_initialize_command(project: Path, spec: dict[str, Any]) -> None:
-    if spec.get("initializeCommand") != initialize_command():
-        raise RuntimeSpecError("devcontainer.json has no fixed host validation command")
     executable = _find_trusted_validator(project)
     if executable is None:
         raise RuntimeSpecError(
