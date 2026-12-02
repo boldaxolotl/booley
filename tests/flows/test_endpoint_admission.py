@@ -200,8 +200,13 @@ def test_withdrawn_queued_run_reports_cancelled(
     assert harness.invocations == []
 
 
+def _only_report_elapsed(runtime: Path, harness: _Harness) -> float:
+    (path,) = (runtime / "reports" / harness.flow.name).glob("*/report.json")
+    return json.loads(path.read_text(encoding="utf-8"))["elapsed_s"]
+
+
 @pytest.mark.usefixtures("memory_runtime")
-def test_report_elapsed_covers_the_whole_invocation(
+def test_admitted_run_elapsed_covers_queue_wait_and_body(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch, report_clock: ReportClock, runtime: Path
 ) -> None:
     real_acquire = job_slots.SlotStore.acquire
@@ -209,29 +214,34 @@ def test_report_elapsed_covers_the_whole_invocation(
     def waiting_acquire(
         self: job_slots.SlotStore, job_class: str, **kwargs: Any
     ) -> job_slots.SlotToken:
-        # The queue wait is reachable only through the slot store.
         report_clock.advance(30.0)
         return real_acquire(self, job_class, **kwargs)
-
-    def refusing_acquire(*_args: object, **_kwargs: object) -> object:
-        report_clock.advance(2.0)
-        raise job_slots.ClaimLostError("vanished")
 
     def body() -> EndpointOutcome:
         report_clock.advance(5.0)
         return EndpointOutcome()
 
     harness.behavior = body
+    # No public entry point reaches the queue wait: only the slot store's acquire blocks.
     monkeypatch.setattr(job_slots.SlotStore, "acquire", waiting_acquire)
     harness.execute()
-    report_clock.advance(1000.0)
+
+    assert _only_report_elapsed(runtime, harness) == 35.0
+
+
+@pytest.mark.usefixtures("memory_runtime")
+def test_admission_rejection_elapsed_is_its_own_wait(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, report_clock: ReportClock, runtime: Path
+) -> None:
+    def refusing_acquire(*_args: object, **_kwargs: object) -> object:
+        report_clock.advance(2.0)
+        raise job_slots.ClaimLostError("vanished")
+
+    # No public entry point makes the claim vanish mid-wait: only the slot store's acquire does.
     monkeypatch.setattr(job_slots.SlotStore, "acquire", refusing_acquire)
     harness.execute()
 
-    reports = sorted((runtime / "reports" / harness.flow.name).glob("*/report.json"))
-    elapsed = [json.loads(path.read_text(encoding="utf-8"))["elapsed_s"] for path in reports]
-    # Admitted run: wait and body. Rejected run: its own wait only, not the gap before it.
-    assert sorted(elapsed) == [2.0, 35.0]
+    assert _only_report_elapsed(runtime, harness) == 2.0
 
 
 @pytest.mark.usefixtures("memory_runtime")
