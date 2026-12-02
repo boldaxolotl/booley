@@ -5076,18 +5076,17 @@ def test_doctor_warns_that_a_linked_booley_dir_is_deprecated(tmp_path, monkeypat
 
     venue, layout = case.split("-")
     monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    project = tmp_path
-    write_project(project)
-    entry, ext = project / ".booley", project / "ext"
+    write_project(tmp_path)
+    entry, ext = tmp_path / ".booley", tmp_path / "ext"
     if layout == "linked":
         entry.rename(ext)
         entry.symlink_to(ext, target_is_directory=True)
-        booley_dir_pin.write_pin(project, booley_dir_pin.current_target(entry))
-    patch_doctor_environment(monkeypatch, project, entry)
+        booley_dir_pin.write_pin(tmp_path, booley_dir_pin.current_target(entry))
+    patch_doctor_environment(monkeypatch, tmp_path, entry)
     if venue == "sandbox":
         enter_sandbox(monkeypatch)
         fake_sandbox_meminfo(monkeypatch, tmp_path)
-    got = {f.check_id: f for f in run_doctor(project).findings}
+    got = {f.check_id: f for f in run_doctor(tmp_path).findings}
     assert "project.booley-dir-pin" not in got
     warn = got.get("project.booley-dir-link")
     assert (warn is None) == (layout == "directory")
