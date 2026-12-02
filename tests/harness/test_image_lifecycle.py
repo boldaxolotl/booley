@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,8 +15,8 @@ import pytest
 import booley
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness.setup.docker_image import remote_tag
+from booley.runtime import host_base_acquisition, project_image, timefmt
 from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime import project_image
 from booley.runtime.docker_capacity import BuildEstimateClass, DockerBuildRequest
 from booley.runtime.image_identity import ImageMetadata
 from booley.runtime.image_provenance import ENV_SANDBOX_FLAVOR
@@ -498,6 +500,65 @@ def test_incremental_plan_propagates_standard_change_only_to_descendants(
     assert all(step.reason.code == "parent-changed" for step in refreshed.steps[2:])
 
 
+def test_wheel_overlay_build_args_ignore_the_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Clock(datetime):  # boundary: the wall clock
+        moment = datetime(2026, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.moment
+
+    monkeypatch.setattr(timefmt, "datetime", Clock)
+    # private: the provenance arguments are the only part of the overlay build the clock could reach.
+    first = harness_lifecycle._image_build_metadata_args(tmp_path)
+    Clock.moment = datetime(2027, 6, 7, tzinfo=UTC)
+    assert harness_lifecycle._image_build_metadata_args(tmp_path) == first
+
+
+@pytest.mark.parametrize("same_id", [True, False], ids=["same_id", "new_id"])
+def test_rebuilt_runtime_base_keeps_project_nodes_current_only_at_the_same_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_id: bool
+) -> None:
+    if os.name == "nt":
+        pytest.skip("the fake Docker CLI is a .cmd launcher that the bare name docker misses")
+    monkeypatch.setenv("BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT", "1")
+    cli = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})
+
+    class Clock(datetime):  # boundary: the wall clock
+        moment = datetime(2026, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.moment
+
+    monkeypatch.setattr(timefmt, "datetime", Clock)
+    for moment in (Clock.moment, datetime(2027, 6, 7, tzinfo=UTC)):
+        Clock.moment = moment
+        host_base_acquisition.acquire(Path(__file__).resolve().parents[2], rebuild=True)
+    first, second = (call for call in cli.calls if call[0] == "build")
+
+    root = _project(tmp_path, "booley-sandbox-riscv")
+    docker = FakeDocker({})
+    _wire(monkeypatch, docker)
+    initial = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
+    _install_planned_graph(docker, initial.nodes)
+    base_id, labels = docker.images[initial.nodes[0].reference]
+    # BuildKit keeps an image ID when the build command is identical and its layers are cached.
+    rebuilt_id = base_id if same_id and first == second else f"sha256:{'e' * 64}"
+    docker.images[initial.nodes[0].reference] = (rebuilt_id, dict(labels))
+
+    refreshed = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
+
+    assert refreshed.steps[0].action is lifecycle.PlanAction.REUSE
+    for step in refreshed.steps[1:]:
+        assert step.action is (
+            lifecycle.PlanAction.REUSE if same_id else lifecycle.PlanAction.BUILD
+        )
+        assert step.reason.code == ("current" if same_id else "parent-changed")
+
+
 def test_prepare_uses_realized_parent_ids_and_commit_adopts_after_verification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -773,6 +834,13 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
         assert spec.build_contexts == ((key, "docker-image://" + parent.candidate_reference),)
         assert spec.parent_artifact == parent.image_id
     assert specs[-1].build_args[-2:] == ("--build-arg", "BOOLEY_WHEEL_SHA256=" + _WHEEL_SHA256)
+    assert {arg.partition("=")[0] for arg in specs[-1].build_args[1::2]} == {
+        "BOOLEY_PAYLOAD_FINGERPRINT",
+        "BOOLEY_SOURCE_REVISION",
+        "BOOLEY_SOURCE_UPDATED_AT",
+        "BOOLEY_VERSION",
+        "BOOLEY_WHEEL_SHA256",
+    }
     assert (lifecycle.LABEL_WHEEL_SHA256, _WHEEL_SHA256) in specs[-1].labels
     assert candidates[-1].wheel_sha256 == _WHEEL_SHA256
     recipe = root / ".booley" / "docker" / "Dockerfile"

@@ -16,7 +16,6 @@ class BuildMetadata:
     version: str
     revision: str
     source_updated_at: str
-    image_built_at: str
     payload_fingerprint: str
 
 
@@ -55,7 +54,6 @@ def current_build_metadata() -> BuildMetadata:
             checkout_updated_at
             or (image_updated_at if is_distribution and package_matches_image else "")
         ),
-        image_built_at=os.environ.get("BOOLEY_IMAGE_BUILT_AT", ""),
         payload_fingerprint=(
             (build_stamp.embedded_payload_fingerprint() if is_distribution else "")
             or (
@@ -83,6 +81,5 @@ def format_status_line() -> str:
     revision = f" ({metadata.revision})" if metadata.revision else ""
     return (
         f"Booley: {metadata.version}{revision}; last updated "
-        f"{_format_timestamp(metadata.source_updated_at)}; sandbox image built "
-        f"{_format_timestamp(metadata.image_built_at)}."
+        f"{_format_timestamp(metadata.source_updated_at)}."
     )

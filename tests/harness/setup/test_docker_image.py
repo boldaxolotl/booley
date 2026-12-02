@@ -226,6 +226,7 @@ def _build_tags(docker: FakeDocker, since: int = 0) -> list[str]:
             [["--build-context", "booley-runtime-base=docker-image://base-image"]],
             id="build-contexts",
         ),
+        pytest.param({"network": "none"}, [["--network", "none"]], id="layout"),
     ],
 )
 def test_build_command_carries_provenance_labels_and_contexts(tmp_path, fields, expected) -> None:
@@ -239,6 +240,7 @@ def test_build_command_carries_provenance_labels_and_contexts(tmp_path, fields, 
     pairs = [command[i : i + 2] for i in range(len(command) - 1)]
     for fragment in expected:
         assert fragment in pairs
+    assert command[:3] == ["docker", "build", "--provenance=false"]
 
 
 @pytest.mark.parametrize(
