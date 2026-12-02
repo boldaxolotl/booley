@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
 from tests.mcp_server_launch_fake import McpServerLaunchFake
 from tests.t3code_fake import serve_t3_code, t3_listener, write_t3_runtime
+from tests.time_budget import scaled
 
 _GATEWAY_KEYS = (
     "BOOLEY_GATEWAY_URL",
@@ -550,6 +552,7 @@ def test_the_start_step_starts_the_dashboard_once_unless_no_ui(
     first_run, tmp_path, monkeypatch, capsys, no_ui
 ):
     t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")
+    first_run.server.serve()
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     if no_ui:
         monkeypatch.setenv("BOOLEY_NO_UI", "1")
@@ -633,11 +636,32 @@ def test_claude_entry_is_upserted_once_keeping_other_servers(tmp_path, servers):
 # ===========================================================================
 
 
-def test_a_serving_server_is_not_started_again(first_run):
-    first_run.server.serve()
+@pytest.mark.parametrize(
+    ("holder", "status"),
+    [("booley", "running"), ("http", "port-taken"), ("silent", "port-taken")],
+    ids=["booley", "http", "silent"],
+)
+def test_only_booley_on_the_port_counts_as_running(first_run, monkeypatch, capsys, holder, status):
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    if holder == "booley":
+        first_run.server.serve()
+    else:
+        first_run.server.occupy(holder)
 
-    assert reg.ensure_http_server() == "running"
+    start = time.monotonic()
+    code, err = _main(capsys)
+
+    assert time.monotonic() - start < scaled(5)
+    assert code == 0
+    assert f"server:{status}" in err
+    assert " claude:written" in err
     assert first_run.server.launches == []
+    # One identity request; a silent listener never records it.
+    assert first_run.server.requests == ([] if holder == "silent" else ["/.well-known/booley/mcp"])
+    if status == "port-taken":
+        assert (
+            f"127.0.0.1:{first_run.server.port.getsockname()[1]} is held by another process" in err
+        )
 
 
 def test_started_server_is_the_developer_agents_detached_surface(first_run, tmp_path, monkeypatch):
@@ -648,6 +672,7 @@ def test_started_server_is_the_developer_agents_detached_surface(first_run, tmp_
     assert reg.ensure_http_server(log_path=str(tmp_path / "server.log")) == "started"
 
     [(argv, options)] = first_run.server.launches
+    assert "/.well-known/booley/mcp" in first_run.server.requests  # ready once it answered
     assert argv[-2:] == ["--transport", "http"]
     # Detached: it must outlive the postStartCommand shell.
     assert options["start_new_session"] is True
@@ -660,14 +685,21 @@ def test_started_server_is_the_developer_agents_detached_surface(first_run, tmp_
 
 
 @pytest.mark.parametrize(
-    ("outcome", "reason"), [("exits", "exited with 3"), ("unlaunchable", "spawn failed: no exec")]
+    ("outcome", "reason"),
+    [
+        ("exits", "exited with 3"),
+        ("unlaunchable", "spawn failed: no exec"),
+        ("accepts", "not ready after"),
+    ],
+    ids=["exits", "unlaunchable", "accepts"],
 )
 def test_a_server_that_cannot_start_is_failed_not_raised(
     first_run, tmp_path, capsys, outcome, reason
 ):
     first_run.server.outcome = outcome
 
-    assert reg.ensure_http_server(log_path=str(tmp_path / "server.log")) == "failed"
+    result = reg.ensure_http_server(log_path=str(tmp_path / "server.log"), timeout_seconds=0.5)
+    assert result == "failed"
     assert reason in capsys.readouterr().err
 
 
