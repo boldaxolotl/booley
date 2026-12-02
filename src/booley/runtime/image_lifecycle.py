@@ -164,8 +164,8 @@ class ProjectImageScope:
 class HostImageScope:
     """The daemon-wide host chain (runtime base, standard substrate, ``booley-sandbox``).
 
-    Host Bootstrap owns it. It plans local builds only; the official-release host path
-    stays on ``reconcile``.
+    Host Bootstrap owns it. The installation's artifact policy decides the plan: a
+    local chain, or the published ``booley-sandbox`` on an official release.
     """
 
 
@@ -365,12 +365,6 @@ class DockerPort(Protocol):
     def remove_tag(self, image: str) -> None: ...
 
 
-class BuildPort(Protocol):
-    """Acquire a node and optionally return a staged reference for validation."""
-
-    def build(self, node: ImageNode, *, force: bool, source: ArtifactSource) -> str | None: ...
-
-
 class TransactionBuildPort(Protocol):
     """Role-aware builder which never writes a managed image tag directly."""
 
@@ -503,12 +497,6 @@ def sweep_absent_owned_images(
         if (ids, refs) != (record.ids, record.refs):
             record.ids, record.refs = ids, refs
             record.record({})
-
-
-def _build_adapter(_project_root: Path, _docker: DockerPort, *, verbose: bool) -> BuildPort:
-    """Require an orchestration layer to provide image-building policy."""
-    del verbose
-    raise TypeError("mutating image reconciliation requires a build adapter")
 
 
 def _transaction_build_adapter(
@@ -805,10 +793,12 @@ def _required_wheel_source_fingerprint() -> str:
     return wheel_source
 
 
-def _host_graph() -> tuple[ImageNode, ...]:
-    """The chain a default Project plans, under the host's own references."""
-    docker_dir = docker_data_dir()
+def _host_graph(policy: ArtifactPolicy) -> tuple[ImageNode, ...]:
+    """The published image on an official release, else the chain a default Project plans."""
     contracts = _expected_image_build_contracts()
+    if policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
+        return (_complete_release_node(BASE_IMAGE, contracts),)
+    docker_dir = docker_data_dir()
     runtime, standard = _source_graph_base(contracts, docker_dir)
     overlay = _wheel_overlay_node(
         BASE_IMAGE, docker_dir, standard, _required_wheel_source_fingerprint(), contracts
@@ -925,17 +915,17 @@ def _source_graph_project(project_root: Path, selected: str, substrate: ImageNod
     return replace(node, generated_files=files)
 
 
-def _published_release_node(selected: str, contracts: ImageBuildContracts) -> ImageNode:
+def _complete_release_node(selected: str, contracts: ImageBuildContracts) -> ImageNode:
     """Model a shipped Sandbox Image exactly as the release workflow publishes it.
 
     Published images are complete wheel overlays on a registry substrate. They
-    carry no payload or logical-selection label, so verification matches the
-    planned path's verified-pull provenance (``_prepared_provenance``).
+    carry no payload label, so verification matches the planned path's
+    verified-pull provenance (``_prepared_provenance``).
     """
     wheel_source = _expected_wheel_source_fingerprint()
     if wheel_source is None:
         raise ImageLifecycleError("installed release has no wheel-source fingerprint")
-    return _graph_node(
+    node = _graph_node(
         reference=selected,
         role=ImageRole.WHEEL_OVERLAY,
         recipe=docker_data_dir() / "Dockerfile.wheel",
@@ -945,10 +935,6 @@ def _published_release_node(selected: str, contracts: ImageBuildContracts) -> Im
         policy=ArtifactPolicy.VERIFIED_RELEASE_ONLY,
         image_build_contracts=contracts,
     )
-
-
-def _complete_release_node(selected: str, contracts: ImageBuildContracts) -> ImageNode:
-    node = _published_release_node(selected, contracts)
     fingerprint = _release_selection_fingerprint(selected, contracts)
     return replace(node, logical_selection_fingerprint=fingerprint)
 
@@ -1064,6 +1050,11 @@ def _node_provenance_reason(  # noqa: PLR0911 -- ordered provenance mismatches
         return Diagnostic("inputs-changed", "node-owned compatibility inputs changed")
     if metadata.label(LABEL_RECIPE_FINGERPRINT) != node.build.recipe_fingerprint:
         return Diagnostic("recipe-changed", "the node build recipe changed")
+    if (
+        node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY
+        and metadata.label(LABEL_VERSION) != node.payload.version
+    ):
+        return Diagnostic("version-changed", "the published release version differs")
     identity_reason = _node_identity_reason(node, metadata)
     if identity_reason is not None:
         return identity_reason
@@ -1149,7 +1140,7 @@ def plan(
     """Observe and purely plan the minimal invalid closure for one Project or the host."""
     resolved_docker = docker or _docker_adapter()
     if isinstance(scope, HostImageScope):
-        return _plan_host(resolved_docker, intent)
+        return _plan_host(resolved_docker, intent, artifact_policy)
     if not isinstance(scope, ProjectImageScope):
         raise TypeError("incremental planning requires a ProjectImageScope or HostImageScope")
     root = scope.project_root.resolve()
@@ -1171,14 +1162,15 @@ def plan(
     return LifecyclePlan(nodes, steps, selected, snapshot, root, artifact_policy, topology)
 
 
-def _plan_host(docker: DockerPort, intent: Intent) -> LifecyclePlan:
-    nodes = _host_graph()
+def _plan_host(docker: DockerPort, intent: Intent, policy: ArtifactPolicy) -> LifecyclePlan:
+    nodes = _host_graph(policy)
     return LifecyclePlan(
         nodes,
         _plan_steps(nodes, docker, intent, owns_runtime_base=True),
         BASE_IMAGE,
         _input_snapshot(nodes, docker, pin_runtime_base=False),
         None,
+        policy,
     )
 
 
@@ -1367,6 +1359,8 @@ def _prepared_provenance(node: ImageNode, parent_artifact: str | None) -> dict[s
             else "local"
         ),
     }
+    if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
+        required[LABEL_VERSION] = node.payload.version
     if node.wheel_source_fingerprint is not None:
         required[LABEL_WHEEL_SOURCE_FINGERPRINT] = node.wheel_source_fingerprint
     if (
@@ -1550,7 +1544,7 @@ def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None)
     resolved_docker = docker or _docker_adapter()
     root = prepared.plan.project_root
     if root is None:
-        nodes = _host_graph()
+        nodes = _host_graph(prepared.plan.acquisition_policy)
     else:
         nodes = _planned_nodes(
             root, _selected_reference(root), resolved_docker, prepared.plan.acquisition_policy
@@ -1642,17 +1636,6 @@ def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -
     )
 
 
-def _node_current(node: ImageNode, metadata: ImageMetadata, docker: DockerPort) -> bool:
-    return (
-        metadata.label(LABEL_SCHEMA) == PROVENANCE_SCHEMA
-        and _schema_two_parent_current(node, metadata, docker)
-        and all(
-            name == LABEL_PARENT_ARTIFACT or metadata.label(name) == expected
-            for name, expected in node.expected_labels
-        )
-    )
-
-
 def _node_artifact_source(metadata: ImageMetadata) -> ArtifactSource | None:
     origin = metadata.label(LABEL_BUILD_ORIGIN)
     if origin == "local":
@@ -1662,116 +1645,11 @@ def _node_artifact_source(metadata: ImageMetadata) -> ArtifactSource | None:
     return None
 
 
-def _metadata_current_from(
-    node: ImageNode,
-    metadata: ImageMetadata | None,
-    docker: DockerPort,
-    sources: tuple[ArtifactSource, ...],
-) -> bool:
-    """Whether already-read *metadata* proves *node* current from an allowed source."""
-    return (
-        metadata is not None
-        and _node_current(node, metadata, docker)
-        and _node_artifact_source(metadata) in sources
-    )
-
-
-def _node_current_from(
-    node: ImageNode,
-    docker: DockerPort,
-    sources: tuple[ArtifactSource, ...],
-    reference: str | None = None,
-) -> bool:
-    """Inspect *reference* (default: the node's tag) once and judge whether it is current."""
-    return _metadata_current_from(
-        node, docker.inspect(reference or node.reference), docker, sources
-    )
-
-
-def _sources_for_node(
-    node: ImageNode, shipped_sources: tuple[ArtifactSource, ...]
-) -> tuple[ArtifactSource, ...]:
-    if node.reference == BASE_IMAGE or node.reference in FLAVOR_RECIPES:
-        return shipped_sources
-    return (ArtifactSource.LOCAL_BUILD,)
-
-
-def _schema_two_parent_current(
-    node: ImageNode, metadata: ImageMetadata, docker: DockerPort
-) -> bool:
-    """Validate typed schema-two parent provenance."""
-    origin = metadata.label(LABEL_BUILD_ORIGIN)
-    kind = metadata.label(LABEL_PARENT_ARTIFACT_KIND)
-    recorded_parent = metadata.label(LABEL_PARENT_ARTIFACT)
-    expected_kind = {
-        "local": PARENT_ARTIFACT_LOCAL_IMAGE_ID,
-        "registry": PARENT_ARTIFACT_REGISTRY_DIGEST,
-    }.get(origin or "")
-    if expected_kind is None or kind != expected_kind or not recorded_parent:
-        return False
-    if node.reference == BASE_IMAGE:
-        return _base_parent_current(origin or "", recorded_parent, docker)
-    if node.parent is None:
-        # A complete published image's parent is its registry substrate digest.
-        return (
-            node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY
-            and origin == "registry"
-            and normalize_registry_digest(recorded_parent) is not None
-        )
-    if kind == PARENT_ARTIFACT_LOCAL_IMAGE_ID:
-        return (
-            is_local_image_id(recorded_parent) and docker.image_id(node.parent) == recorded_parent
-        )
-    normalized = normalize_registry_digest(recorded_parent)
-    return normalized is not None and normalized in docker.repo_digests(node.parent)
-
-
-def _base_parent_current(origin: str, recorded_parent: str, docker: DockerPort) -> bool:
-    """Validate the build-only parent of the base Sandbox Image."""
-    if origin == "registry":
-        return normalize_registry_digest(recorded_parent) is not None
-    if not is_local_image_id(recorded_parent):
-        return False
-    expected_contract = _expected_image_build_contracts().runtime_base
-    stable = docker.inspect(STABLE_RUNTIME_BASE_IMAGE)
-    return (
-        stable is not None
-        and stable.label(LABEL_RUNTIME_BASE_CONTRACT) == expected_contract
-        and stable.image_id == recorded_parent
-    )
-
-
-def _backup_tag(scope_identity: str, reference: str) -> str:
-    identity = hashlib.sha256(f"{scope_identity}\0{reference}".encode()).hexdigest()[:16]
-    return f"booley-lifecycle-backup-{identity}:prior"
-
-
-def _retain_prior_tags(
-    scope_identity: str, nodes: tuple[ImageNode, ...], docker: DockerPort
-) -> list[tuple[str, str | None]]:
-    backups = []
-    try:
-        for node in nodes:
-            prior_id = docker.image_id(node.reference)
-            if prior_id is None:
-                backups.append((node.reference, None))
-                continue
-            backup = _backup_tag(scope_identity, node.reference)
-            docker.tag(prior_id, backup)
-            backups.append((node.reference, backup))
-    except BaseException:
-        for _reference, backup in backups:
-            if backup is not None:
-                docker.remove_tag(backup)
-        raise
-    return backups
-
-
 def _restore_prior_tags(priors: Sequence[tuple[str, str | None]], docker: DockerPort) -> list[str]:
     """Restore tags in reverse order and return one message per failed reference.
 
-    Each pair is ``(reference, prior)`` where ``prior`` is the image ID or backup
-    tag the reference pointed at before the transaction, or ``None`` when it did
+    Each pair is ``(reference, prior)`` where ``prior`` is the image ID the
+    reference pointed at before the transaction, or ``None`` when it did
     not exist and must be untagged again.
     """
     failures = []
@@ -1785,141 +1663,6 @@ def _restore_prior_tags(priors: Sequence[tuple[str, str | None]], docker: Docker
         except ImageLifecycleError as exc:
             failures.append(f"{reference}: {exc}")
     return failures
-
-
-def _mutate(
-    scope_identity: str,
-    nodes: tuple[ImageNode, ...],
-    intent: Intent,
-    docker: DockerPort,
-    builder: BuildPort,
-    *,
-    shipped_sources: tuple[ArtifactSource, ...] = (ArtifactSource.LOCAL_BUILD,),
-) -> tuple[str, ...]:
-    changed = []
-    backups: list[tuple[str, str | None]] = []
-    cleanup_backups = False
-    try:
-        backups = _retain_prior_tags(scope_identity, nodes, docker)
-        for node in nodes:
-            sources = _sources_for_node(node, shipped_sources)
-            metadata = docker.inspect(node.reference)
-            current = _metadata_current_from(node, metadata, docker, sources)
-            refresh = intent is Intent.REFRESH
-            if current and not refresh:
-                continue
-            existed = metadata is not None
-            _build_node(node, docker, builder, sources, refresh, existed)
-            changed.append(node.reference)
-        cleanup_backups = True
-    except BaseException as exc:
-        restore_failures = _restore_prior_tags(backups, docker)
-        if restore_failures:
-            raise ImageLifecycleError(
-                "image reconciliation failed and prior tags remain under their "
-                "booley-lifecycle-backup-* recovery names: " + "; ".join(restore_failures)
-            ) from exc
-        cleanup_backups = True
-        raise
-    finally:
-        if cleanup_backups:
-            for _reference, backup in backups:
-                if backup is not None:
-                    docker.remove_tag(backup)
-    return tuple(changed)
-
-
-def _build_node(
-    node: ImageNode,
-    docker: DockerPort,
-    builder: BuildPort,
-    sources: tuple[ArtifactSource, ...],
-    refresh: bool,
-    existed: bool,
-) -> None:
-    failures = []
-    for index, source in enumerate(sources):
-        force = refresh or existed or index > 0
-        try:
-            candidate = builder.build(node, force=force, source=source)
-        except ImageLifecycleError as exc:
-            failures.append(f"{source.value} failed for {node.reference}: {exc}")
-            continue
-        inspected = candidate or node.reference
-        if _adopt_current_candidate(node, inspected, source, docker):
-            return
-        failures.append(
-            f"{source.value} for {node.reference} completed without the expected provenance"
-        )
-    raise ImageLifecycleError("; ".join(failures))
-
-
-def _adopt_current_candidate(
-    node: ImageNode, candidate: str, source: ArtifactSource, docker: DockerPort
-) -> bool:
-    sources = (source,)
-    metadata = docker.inspect(candidate)
-    if metadata is None or not _metadata_current_from(node, metadata, docker, sources):
-        return False
-    if candidate == node.reference:
-        return True
-    docker.tag(metadata.image_id, node.reference)
-    if not _node_current_from(node, docker, sources):
-        raise ImageLifecycleError(
-            f"verified candidate {candidate} changed during adoption as {node.reference}"
-        )
-    return True
-
-
-def _inspect_nodes(
-    nodes: tuple[ImageNode, ...], docker: DockerPort, shipped_sources: tuple[ArtifactSource, ...]
-) -> tuple[tuple[str, ...], str | None]:
-    """Stale references and the last node's ID, from one read per node."""
-    observed = [(node, docker.inspect(node.reference)) for node in nodes]
-    stale = tuple(
-        node.reference
-        for node, metadata in observed
-        if not _metadata_current_from(
-            node, metadata, docker, _sources_for_node(node, shipped_sources)
-        )
-    )
-    last_metadata = observed[-1][1]
-    return stale, last_metadata.image_id if last_metadata else None
-
-
-def _check_result(
-    selected: str,
-    selected_id: str | None,
-    nodes: tuple[ImageNode, ...],
-    stale: tuple[str, ...],
-    shipped_sources: tuple[ArtifactSource, ...],
-) -> LifecycleResult:
-    def pending_action(reference: str) -> str:
-        source = (
-            shipped_sources[0]
-            if reference == BASE_IMAGE or reference in FLAVOR_RECIPES
-            else ArtifactSource.LOCAL_BUILD
-        )
-        return {
-            ArtifactSource.LOCAL_BUILD: "would build locally",
-            ArtifactSource.VERIFIED_RELEASE_PULL: "would pull verified release",
-        }[source]
-
-    return LifecycleResult(
-        selected,
-        selected_id,
-        Status.STALE if stale else Status.CURRENT,
-        diagnostics=(
-            *(
-                Diagnostic(
-                    "stale",
-                    f"{reference} is missing or has stale provenance; {pending_action(reference)}",
-                )
-                for reference in stale
-            ),
-        ),
-        payload_fingerprint=nodes[-1].payload.fingerprint or nodes[-1].wheel_source_fingerprint,
-    )
 
 
 def _published_release_repository(reference: str) -> str:
@@ -1985,25 +1728,6 @@ def _with_cleanup(result: LifecycleResult, cleanup: ImageCleanup) -> LifecycleRe
     return replace(result, status=status, cleanup=combined)
 
 
-def reconcile(
-    intent: Intent,
-    *,
-    verbose: bool = False,
-    docker: DockerPort | None = None,
-    builder: BuildPort | None = None,
-    artifact_policy: ArtifactPolicy = ArtifactPolicy.VERIFIED_RELEASE_ONLY,
-) -> LifecycleResult:
-    """Reconcile the host base image from a verified published release.
-
-    A Project image, and a locally built host chain, converge through ``plan``,
-    ``prepare`` and ``commit`` (or ``planned_result`` for a check).
-    """
-    resolved_docker = docker or _docker_adapter()
-    if intent is not Intent.CHECK and builder is None:
-        builder = _build_adapter(docker_data_dir().parents[3], resolved_docker, verbose=verbose)
-    return _reconcile_host(intent, resolved_docker, builder, artifact_policy.sources)
-
-
 def planned_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> LifecycleResult:
     """Project an observed plan without builds, pulls, or file writes."""
     if lifecycle_plan.project_root is None:
@@ -2030,6 +1754,8 @@ def _planned_host_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> L
             step.reason.code,
             f"{step.reference}: would adopt the compatible image {step.source_reference}"
             if step.source_reference
+            else f"{step.reference}: {step.reason.message}; would pull verified release"
+            if step.action is PlanAction.PULL
             else f"{step.reference}: {step.reason.message}; would build locally",
         )
         for step in lifecycle_plan.steps
@@ -2044,49 +1770,6 @@ def _planned_host_result(lifecycle_plan: LifecyclePlan, docker: DockerPort) -> L
         payload_fingerprint=lifecycle_plan.nodes[-1].wheel_source_fingerprint,
     )
     return _with_cleanup(result, _reconcile_release_tag_cleanup(BASE_IMAGE, Intent.CHECK, docker))
-
-
-def _reconcile_host(
-    intent: Intent,
-    docker: DockerPort,
-    builder: BuildPort | None,
-    shipped_sources: tuple[ArtifactSource, ...],
-) -> LifecycleResult:
-    nodes = (_published_release_node(BASE_IMAGE, _expected_image_build_contracts()),)
-    stale, selected_id = _inspect_nodes(nodes, docker, shipped_sources)
-    if intent is Intent.CHECK:
-        result = _check_result(BASE_IMAGE, selected_id, nodes, stale, shipped_sources)
-        cleanup = _reconcile_release_tag_cleanup(BASE_IMAGE, intent, docker)
-        return _with_cleanup(result, cleanup)
-    if builder is None:
-        raise TypeError("mutating image reconciliation requires a build adapter")
-    changed = _mutate("host", nodes, intent, docker, builder, shipped_sources=shipped_sources)
-    result = _verified_result(BASE_IMAGE, nodes[-1], changed, docker, shipped_sources)
-    cleanup = _reconcile_release_tag_cleanup(BASE_IMAGE, intent, docker)
-    return _with_cleanup(result, cleanup)
-
-
-def _verified_result(
-    selected: str,
-    selected_node: ImageNode,
-    changed: tuple[str, ...],
-    docker: DockerPort,
-    shipped_sources: tuple[ArtifactSource, ...],
-) -> LifecycleResult:
-    selected_metadata = docker.inspect(selected)
-    sources = _sources_for_node(selected_node, shipped_sources)
-    if not _metadata_current_from(selected_node, selected_metadata, docker, sources):
-        raise ImageLifecycleError(f"selected Sandbox Image {selected!r} did not verify")
-    assert selected_metadata is not None  # established by _metadata_current_from
-    return LifecycleResult(
-        selected,
-        selected_metadata.image_id,
-        Status.CHANGED if changed else Status.CURRENT,
-        changed_images=changed,
-        payload_fingerprint=(
-            selected_node.payload.fingerprint or selected_node.wheel_source_fingerprint
-        ),
-    )
 
 
 class _DockerCli:
