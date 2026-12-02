@@ -38,6 +38,7 @@ def _interrupted_simulation_record(
     *,
     tests_toml='[sim_0]\ntests=["reset", "wrap"]\n',
     booley_toml: str | None = None,
+    report_dir: Path | None = None,
 ):
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setattr("booley.flows.sim.flow.git_full_sha", lambda *_args: "a" * 40)
@@ -57,7 +58,7 @@ def _interrupted_simulation_record(
     (data / "tests.toml").write_text(tests_toml, newline="\n")
     if booley_toml is not None:
         (data / "booley.toml").write_text(booley_toml, newline="\n")
-    reports = root / "reports"
+    reports = report_dir or root / "reports"
 
     executions = []
 
