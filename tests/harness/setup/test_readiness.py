@@ -8,7 +8,6 @@ import pytest
 
 from booley.audit.diagnostic_results import Severity
 from booley.core.host_shell import quote_arg
-from booley.fusesoc import core_projection
 from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.harness.setup.project_origin import record_scaffold_origin
@@ -123,7 +122,6 @@ def test_stealth_cores_live_only_in_booley_cores(
         (root / rel).write_text(_core(name), encoding="utf-8")
     if stealth:
         (root / ".booley/booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-        core_projection.reconcile_projected_cores(root)
     audit = readiness.ProjectAudit(root, root / ".booley", {"stealth": {"enabled": stealth}}, "")
 
     report = readiness.check_stealth_cores(audit)
@@ -299,7 +297,7 @@ def test_guidance_must_scope_booley_tools_to_the_sandbox(
     ("check", "check_id", "remedy"),
     [
         ("guidance", "guidance.links-unhealthy", "`booley worktree prepare`"),
-        ("projections", "stealth.projections-not-current", "run any Booley Flow"),
+        ("projections", "stealth.projections-not-current", "delete .booley-projected-old.core"),
     ],
     ids=["guidance", "projections"],
 )
@@ -317,6 +315,9 @@ def test_linked_worktree_remedies_do_not_name_booley_init(
         (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
         (booley_dir / "cores").mkdir()
         (booley_dir / "cores" / "top.core").write_text(_core("::top:0"), encoding="utf-8")
+        (worktree / ".booley-projected-old.core").write_text(
+            "CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n", encoding="utf-8"
+        )
     reset_cache()
     audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
     run = readiness.check_guidance if check == "guidance" else readiness.check_stealth_cores

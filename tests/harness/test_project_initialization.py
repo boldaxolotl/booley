@@ -122,19 +122,14 @@ def test_project_initialization_runs_without_docker_or_host_private_state(
         ]
 
     before = readiness_findings(ignore_exclude=True)
-    assert [check_id for check_id, _fix in before] == [
-        "guidance.links-unhealthy",
-        "stealth.projections-not-current",
-    ]
+    assert [check_id for check_id, _fix in before] == ["guidance.links-unhealthy"]
     assert all("booley init" in fix for _check_id, fix in before)
 
     results = _initialize(project, agent=CLAUDE)
 
-    assert (
-        readiness_findings(ignore_exclude=False) == []
-    )  # the named command cleared both findings
+    assert readiness_findings(ignore_exclude=False) == []  # the named command cleared the finding
     assert [result for result in results if result.status == "err"] == []
-    assert len(list(project.glob(PROJECTED_CORE_GLOB))) == 1  # the Stealth core was projected
+    assert not list(project.glob(PROJECTED_CORE_GLOB))  # the Stealth core is used in place
     assert (project / "AGENTS.md").exists()  # the guidance link was created
     for name in HOST_PRIVATE_ENVIRONMENT:
         assert not (tmp_path / "absent" / name).exists()

@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from booley.flows.base import SubprocessResult
 from booley.flows.memory_admission import JOB_THREADS_ENV
@@ -347,15 +348,32 @@ def _current_manifest(project: Path) -> dict[str, object]:
     return json.loads((build_root / ".booley-build-manifest.json").read_text(encoding="utf-8"))
 
 
+def _edam_core_file(project: Path) -> Path:
+    """Where the current generation's EDAM places ``acme:lib:demo:1``'s core file."""
+    slot = simulation_build_slot(_select(project))
+    pointer = json.loads((slot / "current.json").read_text(encoding="utf-8"))
+    build_root = slot / "g" / pointer["generation"] / pointer["build_root"]
+    (edam,) = build_root.rglob("*.eda.yml")
+    core = yaml.safe_load(edam.read_bytes())["cores"]["acme:lib:demo:1"]["core_file"]
+    return (edam.parent / core).resolve()
+
+
 def _flags_line(stdout: str) -> str:
     return next(line for line in stdout.splitlines() if "FLAGS=" in line)
 
 
+@pytest.mark.parametrize("layout", ["native", "stealth"])
 @pytest.mark.parametrize("authored", ["", "-j2"], ids=["booley-jobs", "authored-jobs"])
 def test_unchanged_verilator_target_reuses_verified_image(
-    verilator_env: Path, monkeypatch: pytest.MonkeyPatch, authored: str
+    verilator_env: Path, monkeypatch: pytest.MonkeyPatch, authored: str, layout: str
 ) -> None:
     _write_core(verilator_env, options="--timing", make_options=authored)
+    if layout == "stealth":
+        (verilator_env / ".booley" / "booley.toml").write_text(
+            "[stealth]\nenabled = true\n", encoding="utf-8"
+        )
+        (verilator_env / ".booley" / "cores").mkdir()
+        (verilator_env / "demo.core").rename(verilator_env / ".booley" / "cores" / "demo.core")
     recorder = _Recorder(verilator_env)
     # The Job's core share differs between runs; it must not change the reuse key.
     monkeypatch.setenv(JOB_THREADS_ENV, "24")
@@ -376,6 +394,12 @@ def test_unchanged_verilator_target_reuses_verified_image(
     assert any(key.endswith("rtl/tb.sv") for key in closure)
     assert any(key.endswith("inc/defs.svh") for key in closure)
     assert any(key.endswith("dpi/helper.cpp") for key in closure)
+    if layout == "stealth":
+        assert (
+            _edam_core_file(verilator_env)
+            == (verilator_env / ".booley" / "cores" / "demo.core").resolve()
+        )
+        assert not list(verilator_env.glob(".booley-projected-*"))
 
 
 def test_failed_rebuild_after_edit_never_launches_prior_image(verilator_env: Path) -> None:

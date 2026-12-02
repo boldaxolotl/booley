@@ -83,7 +83,7 @@ def test_guidance_read_error_retains_scope_warning_identity(tmp_path, monkeypatc
     assert "could not read" in scope.message
 
 
-def test_stealth_inspection_reports_stale_projection_without_creating_it(tmp_path):
+def test_stealth_inspection_reports_an_orphan_copy_without_removing_it(tmp_path):
     booley_dir = write_project(tmp_path)
     with (booley_dir / "booley.toml").open("a") as stream:
         stream.write("\n[stealth]\nenabled = true\n")
@@ -93,6 +93,8 @@ def test_stealth_inspection_reports_stale_projection_without_creating_it(tmp_pat
     subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
     project = readiness.load_project(tmp_path).project
     assert project is not None
+    orphan = tmp_path / ".booley-projected-old.core"
+    orphan.write_text("CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n")
     first = readiness.check_stealth_cores(project)
     failures = [f.message for f in first.findings if f.severity is Severity.FAIL]
     assert [m for m in failures if "stealth core projections" in m] == [
@@ -101,37 +103,15 @@ def test_stealth_inspection_reports_stale_projection_without_creating_it(tmp_pat
     assert [f.check_id for f in first.findings if f.severity is Severity.WARN] == [
         "stealth.projections-not-current"
     ]
-    projected = tmp_path / ".booley-projected-hidden.core"
-    assert not projected.exists()
     assert readiness.check_stealth_cores(project) == first
-    assert not projected.exists()
+    assert orphan.exists()
     assert not readiness.stealth_projections_current(project)
-    # Init owns both repairs: it reconciles the projections and adds the Git exclusion.
+    # Init adds the Git exclusion; any Flow run deletes the owned leftover copy.
     core_projection.reconcile_projected_cores(tmp_path)
     (tmp_path / ".git/info/exclude").write_text(f"/{core_projection.PROJECTED_CORE_GLOB}\n")
-    before = projected.read_bytes(), projected.stat().st_mtime_ns
     inspected = readiness.check_stealth_cores(project)
     assert all(f.severity is Severity.PASS for f in inspected.findings)
     assert readiness.stealth_projections_current(project)
-    assert (projected.read_bytes(), projected.stat().st_mtime_ns) == before
-
-
-def test_non_utf8_stealth_core_fails_as_unreadable(tmp_path):
-    booley_dir = write_project(tmp_path)
-    with (booley_dir / "booley.toml").open("a") as stream:
-        stream.write("\n[stealth]\nenabled = true\n")
-    core = booley_dir / "cores" / "a.core"
-    core.parent.mkdir()
-    core.write_bytes(b"CAPI=2:\nname: ::a:\xff\n")
-    project = readiness.load_project(tmp_path).project
-    assert project is not None
-    report = readiness.check_stealth_cores(project)
-    unreadable = (
-        f"could not inspect stealth core projections: could not read authoritative core {core}: "
-    )
-    assert [f.fix for f in report.findings if f.message.startswith(unreadable)] == [
-        "fix the authored core, then run any Booley Flow to refresh the projections, or run booley init"
-    ]
 
 
 def test_uninspectable_projections_are_not_current(tmp_path, monkeypatch):

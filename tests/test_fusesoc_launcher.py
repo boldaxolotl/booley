@@ -118,7 +118,7 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
     symlink_or_skip(core_root / "vendor", out, target_is_directory=True)  # leads outside the root
     provider = "provider: {name: github, user: a, repo: b, version: v}\n"
     spelled = Path(str(core_root).swapcase())
-    for path in (core_root / "toy", core_root / "prov", ip / "native", out / "linked"):
+    for path in (core_root / "toy", core_root / "prov", ip / "native", out / "linked", ip / "toy"):
         text = f"CAPI=2:\nname: ::{path.name}:0\n" + (provider if path.name == "prov" else "")
         path.with_suffix(".core").write_bytes(text.encode())
     (tmp_path / "fusesoc.conf").write_bytes(f"[main]\ncache_root = {tmp_path / 'c'}\n".encode())
@@ -131,6 +131,9 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
     cores = manager.get_cores()
     toy = cores["::toy:0"]
     assert (Path(toy.files_root), Path(toy.core_root)) == (project.resolve(), core_root)
+    assert (
+        Path(toy.core_file).parent == core_root
+    )  # not replaced by ``ip/toy.core``, scanned later
     assert Path(cores["::prov:0"].files_root) == tmp_path / "c" / "prov_0"
     assert Path(cores["::native:0"].files_root) == ip
     assert Path(cores["::linked:0"].files_root) == core_root / "vendor"
@@ -146,5 +149,5 @@ def test_main_roots_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(coremanager, "CoreDB", coremanager.CoreDB)
     monkeypatch.setattr(sys, "argv", sys.argv)
     launcher = import_module("booley.fusesoc.launcher")
-    launcher.main(["--stealth-core-root", ".", "--project-root", str(tmp_path), "run"])
+    launcher.main(["--stealth-core-root=.", f"--project-root={tmp_path}", "run"])
     assert sys.argv == ["fusesoc", "run"] and coremanager.CoreDB is not launcher.CoreDB
