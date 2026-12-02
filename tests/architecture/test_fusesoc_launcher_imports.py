@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 def test_launcher_imports_only_fusesoc_and_the_standard_library() -> None:
-    launcher = Path(__file__).parents[2] / "src/booley/fusesoc/launcher.py"
-    nodes = list(ast.walk(ast.parse(launcher.read_bytes())))
+    source = (Path(__file__).parents[2] / "src/booley/fusesoc/launcher.py").read_bytes()
+    nodes = list(ast.walk(ast.parse(source)))
     names = [a.name for n in nodes if isinstance(n, ast.Import) for a in n.names]
     names += ["." * n.level + (n.module or "") for n in nodes if isinstance(n, ast.ImportFrom)]
     stray = [n for n in names if n.split(".")[0] not in {"fusesoc", *sys.stdlib_module_names}]

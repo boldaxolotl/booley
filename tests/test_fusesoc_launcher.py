@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import pytest
@@ -18,6 +18,7 @@ from fusesoc.config import Config
 from fusesoc.coremanager import CoreManager
 from fusesoc.library import Library
 
+from booley.fusesoc import launcher
 from tests.conftest import symlink_or_skip
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
@@ -47,17 +48,13 @@ pathlib.Path('hook.txt' if 'FILES_ROOT' in os.environ else 'files_root.txt').wri
 _FILES = {"rtl/top.v": "module top;\n", "inc/defs.vh": "`define W 8\n", "rtl/data.hex": "ab\n"}
 
 
-def _launcher() -> ModuleType:  # imported late: it does not exist before the change
-    return importlib.import_module("booley.fusesoc.launcher")
-
-
 class Project(NamedTuple):
     tmp: Path
     root: Path
     cores: Path
 
     def fusesoc(self, *args: str, launched: bool = True) -> subprocess.CompletedProcess[str]:
-        cmd = _launcher().launcher_command(stealth_core_root=self.cores, project_root=self.root)
+        cmd = launcher.launcher_command(stealth_core_root=self.cores, project_root=self.root)
         base = cmd if launched else [sys.executable, "-P", "-m", "fusesoc.main"]
         config = ["--config", str(self.tmp / "fusesoc.conf"), "--cores-root", str(self.cores)]
         command = [*base, *config, "run", "--build-root", "build", *args, "::toy:0"]
@@ -105,18 +102,17 @@ def test_launcher_resolves_a_stealth_core_in_place(
         assert (work / "src/toy_0/rtl/top.v").read_bytes() == (real / "rtl/top.v").read_bytes()
     else:
         assert {real / "rtl/top.v", real / "inc/defs.vh"} <= {(work / n).resolve() for n in names}
-        assert {(work / f["include_path"]).resolve() for f in files if "include_path" in f} == {
-            real / "inc"
-        }
+        incs = {(work / f["include_path"]).resolve() for f in files if "include_path" in f}
+        assert incs == {real / "inc"}
     assert (work / "data.hex").read_bytes() == (real / "rtl/data.hex").read_bytes()
     assert [Path(p.read_text()) for p in work.rglob("files_root.txt")] == [real]
-    expected = (work / "src/toy_0").resolve() if not extra else real
+    expected = real if extra else (work / "src/toy_0").resolve()
     assert (work / (work / "hook.txt").read_text()).resolve() == expected
 
 
 def test_fusesoc_without_the_launcher_cannot_find_stealth_core_files(project: Project) -> None:
-    result = project.fusesoc("--setup", "--target", "plain", launched=False)
-    assert "Cannot find rtl/top.v" in result.stderr, "the launcher may be obsolete (ADR 0099)"
+    stderr = project.fusesoc("--setup", "--target", "plain", launched=False).stderr
+    assert "Cannot find rtl/top.v" in stderr, "the launcher may be obsolete (ADR 0099)"
 
 
 def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
@@ -131,7 +127,7 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
         path.with_suffix(".core").write_bytes(f"CAPI=2:\nname: ::{path.name}:0\n{extra}".encode())
     (tmp_path / "fusesoc.conf").write_bytes(f"[main]\ncache_root = {tmp_path / 'c'}\n".encode())
     manager = CoreManager(Config(str(tmp_path / "fusesoc.conf")))
-    manager.db = _launcher().StealthCoreDB(
+    manager.db = launcher.StealthCoreDB(
         stealth_core_root=spelled if spelled.exists() else core_root, project_root=project
     )
     for place in (core_root, ip):
@@ -145,7 +141,7 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
 
 
 def test_fusesoc_is_the_pinned_version() -> None:
-    launcher, version = _launcher(), importlib.metadata.version("fusesoc")
+    version = importlib.metadata.version("fusesoc")
     assert version == "2.4.7", f"FuseSoC {version}: re-check {launcher.LAUNCHER.name} (ADR 0099)"
 
 
@@ -153,5 +149,5 @@ def test_main_roots_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setitem(sys.modules, "fusesoc.main", SimpleNamespace(main=lambda: None))
     monkeypatch.setattr(coremanager, "CoreDB", coremanager.CoreDB)
     monkeypatch.setattr(sys, "argv", sys.argv)
-    _launcher().main(["--stealth-core-root", ".", "--project-root", str(tmp_path), "run"])
-    assert sys.argv == ["fusesoc", "run"] and coremanager.CoreDB is not _launcher().CoreDB
+    launcher.main(["--stealth-core-root", ".", "--project-root", str(tmp_path), "run"])
+    assert sys.argv == ["fusesoc", "run"] and coremanager.CoreDB is not launcher.CoreDB

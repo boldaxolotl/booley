@@ -14,12 +14,6 @@ from booley.fusesoc.fusesoc_registry import read_core
 from booley.targets.domain import FuseSocError
 from tests.conftest import symlink_or_skip
 
-
-def is_fusesoc_command(command: Sequence[str]) -> bool:
-    """Whether *command* is ``fusesoc`` or Booley's launcher (ADR 0099); it must not import FuseSoC."""
-    return any(Path(arg).stem in {"fusesoc", "launcher"} for arg in command[:3])
-
-
 CORE_TEXT = textwrap.dedent(
     """\
     CAPI=2:
@@ -174,3 +168,8 @@ def fusesoc_setup_runner(
         return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr=stderr)
 
     return run
+
+
+def is_fusesoc_command(command: Sequence[str]) -> bool:
+    """Whether *command* is ``fusesoc`` or Booley's launcher (ADR 0099); it must not import FuseSoC."""
+    return any(Path(arg).stem in {"fusesoc", "launcher"} for arg in command[:3])
