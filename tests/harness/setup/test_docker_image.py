@@ -16,7 +16,6 @@ import subprocess
 import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -27,7 +26,7 @@ from booley.harness import init_cmd
 from booley.harness.setup import docker_image as init_docker_image
 from booley.runtime import host_base_acquisition as owner
 from booley.runtime import image_lifecycle as runtime_lifecycle
-from booley.runtime import project_image, timefmt
+from booley.runtime import project_image
 from booley.runtime.build_stamp import resolve_wheel_source_fingerprint
 from booley.runtime.docker_build import DockerBuildResult
 from booley.runtime.docker_capacity import (
@@ -230,9 +229,7 @@ def _build_tags(docker: FakeDocker, since: int = 0) -> list[str]:
         pytest.param({"network": "none"}, [["--network", "none"]], id="layout"),
     ],
 )
-def test_build_command_carries_provenance_labels_and_contexts(
-    tmp_path, monkeypatch, fields, expected
-) -> None:
+def test_build_command_carries_provenance_labels_and_contexts(tmp_path, fields, expected) -> None:
     fields = {"image": "project-image", **fields}
     # private: the command is built from the spec directly; each field comes from a plan node.
     spec = harness_lifecycle._DockerBuildSpec(
@@ -244,14 +241,6 @@ def test_build_command_carries_provenance_labels_and_contexts(
     for fragment in expected:
         assert fragment in pairs
     assert command[:3] == ["docker", "build", "--provenance=false"]
-
-    class Clock(datetime):  # boundary: the wall clock
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2031, 5, 6, 7, 8, 9, tzinfo=UTC)
-
-    monkeypatch.setattr(timefmt, "datetime", Clock)
-    assert harness_lifecycle._docker_build_command(spec) == command
 
 
 @pytest.mark.parametrize(

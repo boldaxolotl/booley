@@ -500,6 +500,23 @@ def test_incremental_plan_propagates_standard_change_only_to_descendants(
     assert all(step.reason.code == "parent-changed" for step in refreshed.steps[2:])
 
 
+def test_wheel_overlay_build_args_ignore_the_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Clock(datetime):  # boundary: the wall clock
+        moment = datetime(2026, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.moment
+
+    monkeypatch.setattr(timefmt, "datetime", Clock)
+    # private: the provenance arguments are the only part of the overlay build the clock could reach.
+    first = harness_lifecycle._image_build_metadata_args(tmp_path)
+    Clock.moment = datetime(2027, 6, 7, tzinfo=UTC)
+    assert harness_lifecycle._image_build_metadata_args(tmp_path) == first
+
+
 @pytest.mark.parametrize("same_id", [True, False], ids=["same_id", "new_id"])
 def test_rebuilt_runtime_base_keeps_project_nodes_current_only_at_the_same_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_id: bool
@@ -817,6 +834,13 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
         assert spec.build_contexts == ((key, "docker-image://" + parent.candidate_reference),)
         assert spec.parent_artifact == parent.image_id
     assert specs[-1].build_args[-2:] == ("--build-arg", "BOOLEY_WHEEL_SHA256=" + _WHEEL_SHA256)
+    assert {arg.partition("=")[0] for arg in specs[-1].build_args[1::2]} == {
+        "BOOLEY_PAYLOAD_FINGERPRINT",
+        "BOOLEY_SOURCE_REVISION",
+        "BOOLEY_SOURCE_UPDATED_AT",
+        "BOOLEY_VERSION",
+        "BOOLEY_WHEEL_SHA256",
+    }
     assert (lifecycle.LABEL_WHEEL_SHA256, _WHEEL_SHA256) in specs[-1].labels
     assert candidates[-1].wheel_sha256 == _WHEEL_SHA256
     recipe = root / ".booley" / "docker" / "Dockerfile"

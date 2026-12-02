@@ -22,8 +22,8 @@ Keyed, in order:
    post`` is the only guard against an edit made and undone during one run.
 6. ``openroad_identity``: resolved path, ``-version``, SHA-256 of the binary and
    of each library ``ldd`` resolves; a non-ELF ``openroad`` declines.
-   ``dlopen``ed code (Tcl packages, Qt plugins) is covered by the dpkg inventory
-   in record 7.
+   ``dlopen``ed code (Tcl packages, Qt plugins) installed with dpkg is covered by
+   the inventory in record 7; code added to the image by other means is not keyed.
 7. ``image_identity``: the image's ``BOOLEY_*`` build values and dpkg inventory;
    outside a Sandbox, or when the payload fingerprint or version is empty or
    ``unknown``, reuse declines.
@@ -291,7 +291,10 @@ def _ldd_paths(output: str) -> list[Path]:
 
 
 def _image_identity() -> str | None:
-    """Sandbox image build values plus the package inventory; ``None`` outside a Sandbox."""
+    """Sandbox image build values plus the package inventory.
+
+    ``None`` outside a Sandbox or when its payload fingerprint or version is unknown.
+    """
     identifying = (
         os.environ.get(name, "") for name in ("BOOLEY_PAYLOAD_FINGERPRINT", "BOOLEY_VERSION")
     )
