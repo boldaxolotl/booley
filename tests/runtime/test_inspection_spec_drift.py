@@ -25,7 +25,14 @@ from booley.config.agent import RetiredAuthError
 from booley.config.host_config import host_config_path
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
-from booley.runtime import auth_token, inspection, project_image, sandbox_apply, session_runtime
+from booley.runtime import (
+    auth_token,
+    inspection,
+    project_image,
+    sandbox_apply,
+    session_argv,
+    session_runtime,
+)
 from booley.runtime import devcontainer as dc
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.runtime_context import RuntimeLocation
@@ -241,7 +248,7 @@ def _assert_seeded_swap_limit(
         "--memory-swap",
         expected,
     ]
-    argv = session_runtime.docker_run_argv(seeded, tmp_path, "sandbox")
+    argv = session_argv.docker_run_argv(seeded, tmp_path, "sandbox")
     assert argv[argv.index("--memory-swap") + 1] == expected
     findings = _inspect(project, monkeypatch, expected_spec=_host(project))
     assert [f.severity.value for f in findings] == ["pass"]

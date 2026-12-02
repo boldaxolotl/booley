@@ -156,6 +156,7 @@ from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment, unknown_sandbox_steps
+from booley.runtime.session_argv import exec_argv
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
 from booley.runtime.timefmt import format_clock, format_duration, format_human_datetime
 from booley.runtime.worktree_evidence import untracked_common_paths
@@ -339,9 +340,7 @@ class _DoctorFlowRuntime:
             except session_runtime.SessionError as exc:
                 self.startup_error = exc
                 raise
-        argv = session_runtime.exec_argv(
-            self.container_name, inner, tty=False, env=env, cwd=work_dir
-        )
+        argv = exec_argv(self.container_name, inner, tty=False, env=env, cwd=work_dir)
         argv[0] = self.docker_exe
         return argv
 
@@ -1028,9 +1027,7 @@ def _observe_sandbox_identity(
         if selected is None:
             return None, None
         container = selected.container_id
-    argv = session_runtime.exec_argv(
-        container, ["python3", "-I", "-c", _IDENTITY_PROBE], tty=False
-    )
+    argv = exec_argv(container, ["python3", "-I", "-c", _IDENTITY_PROBE], tty=False)
     try:
         # exec_argv keeps stdin open (-i); never forward the caller's stdin into the probe.
         result = run_captured_bounded(argv, timeout=15, stdin=subprocess.DEVNULL)

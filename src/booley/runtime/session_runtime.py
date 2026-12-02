@@ -2,8 +2,8 @@
 
 This is the supported way into the Sandbox: the spec's host hook refuses VS
 Code's "Reopen in Container". The module reads the generated
-``.devcontainer/devcontainer.json`` and derives the ``docker run`` argv from it:
-mounts, env, network, user, and the ``postCreateCommand``. It is emphatically
+``.devcontainer/devcontainer.json`` and derives the ``docker run`` argv from it through
+:mod:`session_argv`: mounts, env, network, user, and the ``postCreateCommand``. It is emphatically
 *not* the ``booley up`` daemon the lineage rejected (see ``host_docker``):
 nothing is supervised here.
 The container carries the same ``booley.role=interactive`` label as one VS Code
@@ -31,7 +31,13 @@ from booley.core.boundary import BoundaryError, require_dict, require_str, requi
 from booley.core.differences import format_differences
 from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, DASHBOARD_PORT
-from booley.runtime import auth_token, image_identity, incontainer_setup, project_image
+from booley.runtime import (
+    auth_token,
+    image_identity,
+    incontainer_setup,
+    project_image,
+    session_argv,
+)
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime.filesystem_utils import read_file_bytes
@@ -50,6 +56,7 @@ from booley.runtime.sandbox_apply import (
     image_is_managed,
     in_sandbox_steps,
 )
+from booley.runtime.session_argv import SessionError
 
 if TYPE_CHECKING:
     from booley.eda.provisioning.authority import LicenseProfile
@@ -60,25 +67,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The command that keeps the container alive. "Reopen in Container" leaves the
-# VS Code server running as PID 1's child; headlessly there is no server, so the
-# container needs a process that never exits or `docker run -d` would return an
-# immediately-exited container.
-KEEPALIVE_CMD = ("sleep", "infinity")
-
-# Shell used to run the devcontainer lifecycle hooks. They are `;`-joined shell
-# strings (see devcontainer.build_devcontainer_spec), not argv, so they need one.
-_HOOK_SHELL = ("bash", "-lc")
-
 # The in-Sandbox entry of the UI controls, followed by a verb.
 _T3_ENTRY = "python -m booley.harness.incontainer_t3 "
 _MAIN_CHECKOUT_SETUP = "python -m booley.harness.incontainer_post_setup"
-
-_LOCAL_ENV_RE = re.compile(r"\$\{localEnv:([^}:]+)\}")
-
-
-class SessionError(RuntimeError):
-    """A precondition for running the Sandbox is missing."""
 
 
 def _requested_issued_license(workspace: Path, issuance: Issuance) -> LicenseProfile | None:
@@ -232,217 +223,6 @@ def sessions_on_stale_image(workspace: Path, image: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Spec -> docker run argv
-# ---------------------------------------------------------------------------
-
-
-def _local_env(name: str) -> str:
-    """Resolve one ``${localEnv:NAME}``; a stored credential backs its own var.
-
-    Works for either agent app: the var name identifies the app (Claude's
-    CLAUDE_CODE_OAUTH_TOKEN, Codex's OPENAI_API_KEY).
-    """
-    value = os.environ.get(name, "")
-    if not value:
-        credential = auth_token.credential_for_env_var(name)
-        if credential is not None:
-            value = auth_token.resolve_token(credential.app) or ""
-    return value
-
-
-def substitute(value: str, workspace: Path) -> str:
-    """Resolve the devcontainer variables Booley's own spec uses.
-
-    The Dev Containers CLI resolves these at container-create time; headlessly we
-    do it ourselves. Only the three forms :mod:`devcontainer` emits are handled —
-    an unknown ``${...}`` is left alone rather than silently blanked, so a spec
-    using a variable this function does not model fails loudly at ``docker run``
-    instead of quietly mounting the wrong path.
-
-    ``${localEnv:VAR}`` resolves to the empty string when unset, matching the Dev
-    Containers CLI (that is how an absent ``CLAUDE_CODE_OAUTH_TOKEN`` is meant to
-    fall through to the mounted subscription credentials). The one exception is
-    that token itself: when it is not exported, a credential stored by
-    ``booley auth`` resolves instead. Booley's own paths therefore work with no
-    export at all — unlike VS Code, which only ever reads its own process env.
-    """
-    # Basename first: it is a prefix-extension of localWorkspaceFolder, so the
-    # shorter key would otherwise consume the front of the longer one.
-    value = value.replace("${localWorkspaceFolderBasename}", workspace.name)
-    value = value.replace("${localWorkspaceFolder}", docker_mount_path(workspace))
-    return _LOCAL_ENV_RE.sub(lambda m: _local_env(m.group(1)), value)
-
-
-class DockerRunArgv(list[str]):
-    """Docker arguments plus an explicit secret-bearing child environment."""
-
-    def __init__(self, arguments: list[str], environment: dict[str, str]) -> None:
-        super().__init__(arguments)
-        self.environment = environment
-
-
-def _spec_record(spec: dict) -> dict[str, str]:
-    """The spec's Agent CLI record, or a ``SessionError`` when it is malformed."""
-    try:
-        return dc.spec_cli_policies(spec)
-    except ValueError as exc:
-        raise SessionError(
-            f"Sandbox Agent CLI record is malformed ({exc}); refresh the Sandbox"
-        ) from exc
-
-
-def _allowed_credential_keys(spec: dict) -> frozenset[str]:
-    """Credential env keys the spec may forward: those of every CLI in its record."""
-    # Issuance (``_validate_credential_policy``) requires the record to list the CLI app,
-    # so an app absent from it earns no key.
-    return frozenset().union(
-        *(auth_token.allowed_credential_keys(c, p) for c, p in _spec_record(spec).items())
-    )
-
-
-def _forwarded_gateway_keys(spec: dict) -> tuple[str, ...]:
-    """Gateway variables the spec forwards from the host: empty unless Codex is on the gateway.
-
-    A hand-written spec (no ``BOOLEY_AGENT_CLIS`` record, or no ``codex=gateway`` in it)
-    keeps its literal environment.
-    """
-    recorded = dc.AGENT_CLIS_ENV in (spec.get("remoteEnv") or {})
-    if not recorded or _spec_record(spec).get("codex") != gateway.GATEWAY_AUTH:
-        return ()
-    named = {*(spec.get("containerEnv") or {}), *(spec.get("remoteEnv") or {})}
-    return tuple(key for key in gateway.GATEWAY_FORWARDED_ENV if key in named)
-
-
-def _require_forwarded_gateway(spec: dict) -> None:
-    """Refuse a ``codex=gateway`` spec whose gateway settings this process cannot supply.
-
-    The host's gateway variables are resolved from *this* process's environment. An
-    empty forwarded variable (including a token source other than the one issued) or
-    an invalid gateway configuration would start a Sandbox whose registrar and MCP
-    server lack the gateway, so name it instead.
-    """
-    keys = _forwarded_gateway_keys(spec)
-    for key in keys:
-        if not os.environ.get(key, "").strip():
-            raise SessionError(
-                f"the Sandbox routes Codex through the gateway but {key} is not set in this "
-                "environment; export it (VS Code: reopen it from a shell that exports it)"
-            )
-    if keys:
-        try:
-            gateway.gateway_forwarded_keys(os.environ)
-        except gateway.GatewayConfigError as exc:
-            raise SessionError(str(exc)) from exc
-
-
-def _append_environment(
-    argv: DockerRunArgv, spec: dict, workspace: Path, forwarded: frozenset[str]
-) -> None:
-    """Add ``-e`` for ``containerEnv`` and ``remoteEnv``; secrets ride the child env only.
-
-    A credential or forwarded-gateway key must be its own ``${localEnv:KEY}`` reference:
-    the resolved value goes into ``argv.environment`` and the argv carries a bare ``-e KEY``.
-    """
-    credential_keys = auth_token.CREDENTIAL_ENV_KEYS | forwarded
-    allowed = _allowed_credential_keys(spec) | forwarded
-    remote = spec.get("remoteEnv") or {}
-    for section in (spec.get("containerEnv") or {}, remote):
-        for key, value in section.items():
-            resolved = substitute(str(value), workspace)
-            if key in credential_keys:
-                if key not in allowed or str(value) != f"${{localEnv:{key}}}":
-                    raise SessionError("credential environment violates Sandbox policy")
-                argv.environment[key] = resolved
-                argv += ["-e", key]
-            else:
-                argv += ["-e", f"{key}={resolved}"]
-
-
-def docker_run_argv(spec: dict, workspace: Path, name: str) -> DockerRunArgv:
-    """Derive the ``docker run`` argv for *spec*.
-
-    Mirrors how the Dev Containers CLI consumes the spec:
-    ``workspaceMount`` + ``mounts`` -> ``--mount`` (used over ``-v`` because a
-    Windows source path contains a colon, which ``-v`` would mis-split),
-    ``remoteEnv`` -> ``-e``, ``remoteUser`` -> ``--user``, ``workspaceFolder`` ->
-    ``--workdir``, and ``runArgs`` verbatim (that is where the network, label,
-    and hardening flags live). ``customizations``/``shutdownAction`` are VS Code
-    concerns with no ``docker run`` analog and are ignored.
-    """
-    image = spec.get("image")
-    if not image:
-        raise SessionError("devcontainer.json has no 'image' key")
-
-    argv = DockerRunArgv(["docker", "run", "-d", "--name", name], dict(os.environ))
-    remote = spec.get("remoteEnv") or {}
-    policy = remote.get("BOOLEY_PRIMARY_AUTH")
-    _require_forwarded_gateway(spec)
-
-    for mount in [spec.get("workspaceMount"), *(spec.get("mounts") or [])]:
-        if mount:
-            argv += ["--mount", substitute(str(mount), workspace)]
-
-    _append_environment(argv, spec, workspace, frozenset(_forwarded_gateway_keys(spec)))
-    if policy == "api_key":
-        key = auth_token.API_KEY_ENV.get(remote.get("BOOLEY_AGENT_APP", ""))
-        if key and (
-            (key not in remote and key not in (spec.get("containerEnv") or {}))
-            or not argv.environment.get(key)
-        ):
-            raise SessionError(
-                "API-key policy requires the launching process credential; refresh the Sandbox"
-            )
-
-    if spec.get("remoteUser"):
-        argv += ["--user", str(spec["remoteUser"])]
-    if spec.get("workspaceFolder"):
-        argv += ["--workdir", str(spec["workspaceFolder"])]
-
-    argv += [substitute(str(a), workspace) for a in (spec.get("runArgs") or [])]
-    argv += [str(image), *KEEPALIVE_CMD]
-    return argv
-
-
-def hook_argv(name: str, hook: str, env: Mapping[str, str] | None = None) -> list[str]:
-    """``docker exec`` argv running a devcontainer lifecycle *hook* in *name*.
-
-    ``docker exec`` inherits the container's configured user and env, so the hook
-    sees exactly what ``docker run --user/-e`` established — the same environment
-    the Dev Containers CLI gives it, plus *env* for this run.
-    """
-    pairs = [f"{key}={value}" for key, value in (env or {}).items()]
-    return [
-        "docker",
-        "exec",
-        *(arg for pair in pairs for arg in ("-e", pair)),
-        name,
-        *_HOOK_SHELL,
-        hook,
-    ]
-
-
-def exec_argv(
-    name: str,
-    command: list[str],
-    *,
-    tty: bool = True,
-    env: Mapping[str, str] | None = None,
-    cwd: str | None = None,
-) -> list[str]:
-    """Build a ``docker exec`` argv for an already-issued Sandbox."""
-    argv = ["docker", "exec"]
-    if tty:
-        argv.append("-t")
-    else:
-        argv += ["-e", "TERM=dumb"]
-    for key, value in (env or {}).items():
-        argv += ["-e", f"{key}={value}"]
-    if cwd is not None:
-        argv += ["--workdir", cwd]
-    return [*argv, "-i", name, *command]
-
-
-# ---------------------------------------------------------------------------
 # Lifecycle
 # ---------------------------------------------------------------------------
 
@@ -534,7 +314,7 @@ def _warn_on_unforwarded_credentials(spec: dict) -> None:
     later does not reach this Sandbox.
     """
     issued = {*(spec.get("containerEnv") or {}), *(spec.get("remoteEnv") or {})}
-    for key in sorted(_allowed_credential_keys(spec) - issued):
+    for key in sorted(session_argv.allowed_credential_keys(spec) - issued):
         if os.environ.get(key, "").strip():
             logger.warning(
                 "%s is exported but this Sandbox was issued without it, so the Sandbox "
@@ -604,7 +384,7 @@ def _run(
     ``subprocess.run``'s timeout, which kills only the direct child.
     """
     logger.debug("running: %s", " ".join(argv))
-    env = argv.environment if isinstance(argv, DockerRunArgv) else None
+    env = argv.environment if isinstance(argv, session_argv.DockerRunArgv) else None
     if capture and timeout is not None:
         # subprocess.run kills only the direct child on timeout and, on Windows,
         # then waits on the output pipes with no limit.
@@ -891,7 +671,9 @@ def _run_main_checkout_setup(
     if find_post_setup_hook(workspace) is None:
         return
     try:
-        result = _run(hook_argv(request.name, _MAIN_CHECKOUT_SETUP, env), capture=False)
+        result = _run(
+            session_argv.hook_argv(request.name, _MAIN_CHECKOUT_SETUP, env), capture=False
+        )
     except BaseException:
         # The next `session up` reuses a running Sandbox without its lifecycle commands.
         if created:
@@ -904,7 +686,7 @@ def _run_main_checkout_setup(
 def _require_resumable(workspace: Path, request: UpRequest) -> None:
     """Refuse to resume an existing Sandbox that does not match the current issuance."""
     # The match skips a gateway variable this shell lacks, so name it first.
-    _require_forwarded_gateway(request.spec)
+    session_argv.require_forwarded_gateway(request.spec)
     if not container_matches_issuance(
         request.name, request.issuance, spec=request.spec, workspace=workspace
     ):
@@ -1135,7 +917,7 @@ def check_refresh_start(workspace: Path) -> UpRequest:
     """Prove the reissued spec can start a Sandbox here, before the old one is removed."""
     request = _validate_up_request(workspace)
     # Built and discarded: it checks the gateway export and credential policy with no Docker call.
-    docker_run_argv(request.spec, workspace, request.name)
+    session_argv.docker_run_argv(request.spec, workspace, request.name)
     return request
 
 
@@ -1716,13 +1498,16 @@ def _environment_matches(spec: dict, config: dict, workspace: Path, is_devcontai
     remote_env = {
         key: value
         for key, value in (spec.get("remoteEnv") or {}).items()
-        if not (_LOCAL_ENV_RE.search(str(value)) and not substitute(str(value), workspace))
+        if not (
+            session_argv.LOCAL_ENV_RE.search(str(value))
+            and not session_argv.substitute(str(value), workspace)
+        )
     }
     env_sections = (spec.get("containerEnv") or {},)
     if not is_devcontainer:
         env_sections += (remote_env,)
     expected_env = {
-        f"{key}={substitute(str(value), workspace)}"
+        f"{key}={session_argv.substitute(str(value), workspace)}"
         for section in env_sections
         for key, value in section.items()
     }
@@ -1806,7 +1591,7 @@ def _mounts_match_spec(
             return False
         fields = dict(
             field.split("=", 1)
-            for field in substitute(value, workspace).split(",")
+            for field in session_argv.substitute(value, workspace).split(",")
             if "=" in field
         )
         target = fields.get("target")
@@ -1913,7 +1698,7 @@ def _create_session_container(
     relay_image_id: str | None,
 ) -> None:
     """Create the issued Session and roll back every owned relay on failure."""
-    result = _run(docker_run_argv(spec, workspace, name))
+    result = _run(session_argv.docker_run_argv(spec, workspace, name))
     if result.returncode != 0:
         if relay_created:
             _remove_license_relay(relay)
@@ -2025,7 +1810,7 @@ def _run_hook(name: str, hook: str, label: str, env: Mapping[str, str] | None = 
     container with no MCP endpoint, which is worth a loud warning but not a
     teardown: the user can re-run `booley session up` once the cause is fixed.
     """
-    result = _run(hook_argv(name, hook, env))
+    result = _run(session_argv.hook_argv(name, hook, env))
     if result.returncode != 0:
         logger.warning(
             "%s failed (exit %d): %s", label, result.returncode, docker_cli.failure_detail(result)
@@ -2084,7 +1869,7 @@ def _validate_selected_runtime(workspace: Path, request: UpRequest, selected: Sa
     if not selected.vscode:
         # The match skips a gateway variable this shell lacks, so name it first;
         # a VS Code-owned Sandbox is matched without reading ``localEnv``.
-        _require_forwarded_gateway(request.spec)
+        session_argv.require_forwarded_gateway(request.spec)
     if not container_matches_issuance(
         selected.container_id,
         request.issuance,
@@ -2367,7 +2152,10 @@ def create_pairing_link(container: str, port: int) -> PairingLink:
     """
     prefix = f"http://127.0.0.1:{port}/"
     try:
-        result = _run(hook_argv(container, f"{_T3_ENTRY}pair {port}"), timeout=_PAIRING_TIMEOUT_S)
+        result = _run(
+            session_argv.hook_argv(container, f"{_T3_ENTRY}pair {port}"),
+            timeout=_PAIRING_TIMEOUT_S,
+        )
     except subprocess.TimeoutExpired:
         raise SessionError(
             f"T3 Code gave no pairing link in {_PAIRING_TIMEOUT_S} seconds"
@@ -2419,7 +2207,9 @@ def ui_state(workspace: Path) -> UiState | None:
     if selected is None:
         return None
     try:
-        state = _run(hook_argv(selected.name, f"{_T3_ENTRY}state"), timeout=_PAIRING_TIMEOUT_S)
+        state = _run(
+            session_argv.hook_argv(selected.name, f"{_T3_ENTRY}state"), timeout=_PAIRING_TIMEOUT_S
+        )
         reply = _last_line(state.stdout) if state.returncode == 0 else ""
     except subprocess.TimeoutExpired:
         reply = ""
