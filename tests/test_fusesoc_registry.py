@@ -1431,7 +1431,11 @@ class TestResolveTargetHandleReal:
             top["filesets"]["rtl"]["depend"] = ["::dep:0"]
             dep = {
                 "name": "::dep:0",
-                "provider": {"name": "url", "url": upstream.as_uri(), "filetype": "simple"},
+                "provider": {
+                    "name": "url",
+                    "url": f"file:{upstream.as_posix()}",
+                    "filetype": "simple",
+                },
                 "filesets": {"rtl": {"files": ["dep.v"], "file_type": "verilogSource"}},
                 "targets": {"default": {"filesets": ["rtl"]}},
             }
@@ -2325,14 +2329,16 @@ class TestSymlinkedBooleyDirectory:
         if mode == "isolated":
             with pytest.raises(
                 CoreProjectionError,
-                match=r"cores/foreign\.core points outside the stealth core root",
+                match=r"cores[\\/]foreign\.core points outside the stealth core root",
             ):
                 fusesoc_registry.prepare_core_library_plan(project)
             # FuseSoC's scan also walks below a directory the Booley scan prunes.
             (external / "cores" / "foreign.core").unlink()
             (external / "cores" / "build").mkdir()
             symlink_or_skip(external / "cores" / "build" / "foreign.core", foreign)
-            with pytest.raises(CoreProjectionError, match=r"build/foreign\.core points outside"):
+            with pytest.raises(
+                CoreProjectionError, match=r"build[\\/]foreign\.core points outside"
+            ):
                 fusesoc_registry.prepare_core_library_plan(project)
             # A link inside the root to a folder the scan prunes is walked, and a
             # directory link to a folder holding no core stays accepted.
