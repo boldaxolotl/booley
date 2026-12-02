@@ -31,12 +31,7 @@ from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext, AdmissionGate
 from booley.flows.endpoint_session import _attach_memory_warning
 from booley.flows.job_estimates import JobRequest
-from booley.flows.memory_admission import (
-    MemorySizing,
-    PlannedClaim,
-    job_thread_count,
-    measure_memory_claim,
-)
+from booley.flows.memory_admission import MemorySizing, job_thread_count, measure_memory_claim
 from booley.flows.sim import build_session
 from booley.flows.sim.build_session import (
     SimulationBuildLeaseStoppedError,
@@ -918,7 +913,7 @@ def test_item_with_pre_sim_commands_reserves_their_estimate_not_the_build(
     sized: list[tuple[JobRequest, bool]] = []
     original = MemorySizing.plan_work_item
 
-    def spy(self: MemorySizing, request: JobRequest | None, *, build: bool) -> PlannedClaim:
+    def spy(self: MemorySizing, request: JobRequest | None, *, build: bool) -> Any:
         assert request is not None
         sized.append((request, build))
         return original(self, request, build=build)
