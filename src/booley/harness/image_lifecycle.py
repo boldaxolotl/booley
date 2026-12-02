@@ -56,8 +56,6 @@ from booley.runtime.image_lifecycle import (
     BASE_IMAGE,
     FLAVOR_RECIPES,
     ArtifactPolicy,
-    ArtifactSource,
-    BuildPort,
     DockerPort,
     HostImageScope,
     ImageLifecycleError,
@@ -407,22 +405,8 @@ def _report_build_timeout(timeout_seconds: int) -> NoReturn:
     raise ImageLifecycleError("build timed out")
 
 
-class _LegacyBuildAdapter:
-    """Pull the published release image; the lifecycle verifies it before adopting it."""
-
-    def build(self, node: ImageNode, *, force: bool, source: ArtifactSource) -> str | None:
-        del force, source  # BuildPort contract; the release policy only ever pulls
-        if node.reference != BASE_IMAGE:
-            raise ImageLifecycleError("legacy builder is restricted to Host Bootstrap")
-        if not _try_pull_image(node.payload.version, node.reference):
-            raise ImageLifecycleError(
-                f"could not pull current packaged Sandbox Image {node.reference}"
-            )
-        return remote_tag(node.reference, node.payload.version)
-
-
 def _built_role(node: ImageNode) -> ImageRole:
-    """A built image node always has a role; only legacy-built host nodes lack one."""
+    """A built image node always has a role."""
     assert node.role is not None, "a built image node has a role"
     return node.role
 
@@ -837,10 +821,6 @@ def _docker_adapter() -> DockerPort:
     return runtime_lifecycle._docker_adapter()
 
 
-def _build_adapter() -> BuildPort:
-    return _LegacyBuildAdapter()
-
-
 def _transaction_build_adapter(
     project_root: Path | None,
     docker: DockerPort,
@@ -886,20 +866,14 @@ def reconcile(
 ) -> LifecycleResult:
     """Reconcile the host base image with Project Initialization build adapters.
 
-    A verified official release is pulled; anything else converges through the host
-    plan. Project images converge through ``reconcile_planned``.
+    The host plan pulls and verifies the published image on an official release and
+    builds the local chain otherwise. Project images converge through
+    ``reconcile_planned``.
     """
     docker = _docker_adapter()
-    policy = _artifact_policy()
-    if policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
-        return runtime_lifecycle.reconcile(
-            intent,
-            verbose=verbose,
-            docker=docker,
-            builder=None if intent is Intent.CHECK else _build_adapter(),
-            artifact_policy=policy,
-        )
-    observed = runtime_lifecycle.plan(HostImageScope(), docker=docker, intent=intent)
+    observed = runtime_lifecycle.plan(
+        HostImageScope(), docker=docker, artifact_policy=_artifact_policy(), intent=intent
+    )
     if intent is Intent.CHECK:
         return runtime_lifecycle.planned_result(observed, docker)
     host_nodes = {node.reference for node in observed.nodes}
@@ -908,7 +882,8 @@ def reconcile(
         for request in (capacity_plan.requests if capacity_plan is not None else ())
         if request.output_tag not in host_nodes
     )
-    if not any(step.action is PlanAction.BUILD for step in observed.steps):
+    builds = any(step.action is PlanAction.BUILD for step in observed.steps)
+    if not builds:
         future = ()
     prepared = prepare(observed, verbose=verbose, future_requests=future)
     try:
@@ -916,7 +891,7 @@ def reconcile(
     except BaseException:
         abort(prepared)
         raise
-    if result.status is Status.CHANGED:
+    if result.status is Status.CHANGED and builds:
         _report_build_cache()
     return result
 
@@ -931,9 +906,12 @@ def plan(scope: ProjectImageScope, *, intent: Intent = Intent.ENSURE) -> Lifecyc
 
 def host_capacity_requests(intent: Intent) -> tuple[DockerBuildRequest, ...]:
     """Return the local Host Bootstrap build sequence the host plan makes, without mutation."""
-    if _artifact_policy() is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
-        return ()
-    observed = runtime_lifecycle.plan(HostImageScope(), docker=_docker_adapter(), intent=intent)
+    observed = runtime_lifecycle.plan(
+        HostImageScope(),
+        docker=_docker_adapter(),
+        artifact_policy=_artifact_policy(),
+        intent=intent,
+    )
     planned = capacity_plan(observed)
     return planned.requests if planned is not None else ()
 
