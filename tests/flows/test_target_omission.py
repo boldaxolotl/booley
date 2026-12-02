@@ -271,7 +271,11 @@ def test_omitted_target_with_resume_is_accepted(entry, project, monkeypatch):
     handle = TargetCatalog.build(project).select("chosen", for_flow="sim")
     target = dict.fromkeys(("vlnv", "name", "role", "revision"), "") | {"selector": "chosen"}
     manifest = SimpleNamespace(
-        document={"target": target, "workload": {"trace": False}, "work_items": ()}
+        document={
+            "target": target,
+            "workload": {"trace": False, "run_cwd": {"configured": "."}},
+            "work_items": (),
+        }
         | {"required_suite": {"names": [], "default_invocation": True}}
     )
     validated = SimpleNamespace(

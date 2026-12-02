@@ -135,6 +135,10 @@ class SimulationRecordManifestView:
         return cast(bool, self._workload["trace"])
 
     @property
+    def run_cwd(self) -> str:
+        return cast(str, _mapping(self._workload["run_cwd"])["configured"])
+
+    @property
     def no_waivers(self) -> bool:
         """Whether the workload asked for raw coverage; absent means waivers apply."""
         value = self._workload.get("no_waivers", False)

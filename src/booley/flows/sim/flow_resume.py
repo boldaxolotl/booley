@@ -89,6 +89,7 @@ class SimulationRecordResumeMixin:
         endpoint_kind: str
         _args: SimRequest
         _target_handles: dict[str, TargetHandle]
+        _resumed_run_cwd: str | None
         _test_runs: TestRunInvocation
 
         @property
@@ -285,6 +286,7 @@ class SimulationRecordResumeMixin:
         # frozen Test is a changed workload, not a selection error.
         self._test_runs.resolved[(str(Path(request.work_dir)), selector)] = runs
         self._target_handles = {selector: validated.target_handles[0]}
+        self._resumed_run_cwd = view.run_cwd
         return (selector,), _get_test_names(request.work_dir)
 
     def _resume_simulation_record(
