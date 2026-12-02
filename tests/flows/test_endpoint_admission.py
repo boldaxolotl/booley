@@ -197,6 +197,28 @@ def test_withdrawn_queued_run_reports_cancelled(
     assert harness.invocations == []
 
 
+def _only_report_elapsed(runtime: Path, harness: _Harness) -> float:
+    (path,) = (runtime / "reports" / harness.flow.name).glob("*/report.json")
+    return json.loads(path.read_text(encoding="utf-8"))["elapsed_s"]
+
+
+@pytest.mark.usefixtures("memory_runtime")
+def test_admission_rejection_elapsed_is_its_own_wait(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    report_clock: Callable[[float], None],
+    runtime: Path,
+) -> None:
+    def refusing_acquire(*_args: object, **_kwargs: object) -> object:
+        report_clock(2.0)
+        raise job_slots.ClaimLostError("vanished")
+
+    monkeypatch.setattr(job_slots.SlotStore, "acquire", refusing_acquire)  # boundary: slot store
+    harness.execute()
+
+    assert _only_report_elapsed(runtime, harness) == 2.0
+
+
 @pytest.mark.usefixtures("memory_runtime")
 def test_invalid_runtime_identity_names_endpoint(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch
@@ -1241,13 +1263,16 @@ def test_requeued_job_reports_only_its_final_attempt(
     runtime: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    report_clock: Callable[[float], None],
 ) -> None:
     def first() -> EndpointOutcome:
         print("attempt 1 verdict")
+        report_clock(3.0)
         return _killed("attempt 1 report")
 
     def second() -> EndpointOutcome:
         print("attempt 2 verdict")
+        report_clock(4.0)
         return EndpointOutcome(report_text="attempt 2 report")
 
     harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
@@ -1261,6 +1286,8 @@ def test_requeued_job_reports_only_its_final_attempt(
     assert "attempt 2 report" in report["report_text"]
     assert "attempt 1" not in report_path.read_text(encoding="utf-8")
     assert report["detail"]["oom_requeue"]["attempts"] == 2
+    # The Job's time from the start of the invocation: both attempts.
+    assert report["elapsed_s"] == 7.0
     assert "attempt 1" not in result.outcome.report_text
     # The streams keep the killed attempt's output, with the marker line before attempt 2's.
     assert capsys.readouterr().out.splitlines() == [

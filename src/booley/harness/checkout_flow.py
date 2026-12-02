@@ -187,8 +187,8 @@ class CheckoutFlowResult:
     # Why the run failed or measured nothing: the Flow's own failure text, bounded; ``None``
     # when the run passed with values for every Target.
     excerpt: str | None = None
-    # The last report's ``elapsed_s``: the Flow's own time after admission; ``None`` when
-    # the run left no readable report.
+    # The last report's ``elapsed_s``: the Flow's whole invocation, its wait for admission
+    # included; ``None`` when the run left no readable report.
     elapsed_s: float | None = None
 
 

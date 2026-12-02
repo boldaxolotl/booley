@@ -385,9 +385,7 @@ def test_an_item_that_ran_alone_over_budget_warns_in_the_campaign_result(
     )
     invocation = endpoint.prepare_endpoint_invocation()
 
-    outcome = endpoint.invoke_endpoint(
-        PreparedExecution(False, invocation), admission=context, started=0.0
-    )
+    outcome = endpoint.invoke_endpoint(PreparedExecution(False, invocation), admission=context)
 
     assert "exceeds the Memory Budget of 1000 MiB; this Job ran alone." in outcome.report_text
     assert "memory_admission_warning" in outcome.detail

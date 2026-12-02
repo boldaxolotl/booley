@@ -5,9 +5,12 @@ Stand-in: the Sandbox venue check.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+
+from booley.flows import endpoint_reporting
 
 
 @pytest.fixture(autouse=True)
@@ -27,3 +30,16 @@ def session_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
     return tmp_path
+
+
+@pytest.fixture
+def report_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Freeze the endpoint report's clock on a long-running host; return its ``advance``."""
+    now = [1_000_000.0]
+    # boundary: the endpoint report's clock
+    monkeypatch.setattr(endpoint_reporting, "monotonic", lambda: now[0])
+
+    def advance(seconds: float) -> None:
+        now[0] += seconds
+
+    return advance

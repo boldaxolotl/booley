@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -108,9 +109,11 @@ def test_duplicate_target_fails_before_admission(
     extra_args: tuple[str, ...],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    report_clock: Callable[[float], None],
 ) -> None:
     class DuplicateCatalog:
         def select_many(self, target: str, *, for_flow: str):
+            report_clock(0.5)
             raise DuplicateTargetError(
                 "Target selector 'a' resolves to 'acme:ip:dut:1#a', "
                 "which was already selected by 'a'"
@@ -148,6 +151,7 @@ def test_duplicate_target_fails_before_admission(
     report = json.loads((tmp_path / "reports" / f"{flow.name}.json").read_text())
     assert report["exit_code"] == 2
     assert "already selected" in report["report_text"]
+    assert report["elapsed_s"] == 0.5
 
 
 @pytest.mark.parametrize("flow_type", FLOW_TYPES)
