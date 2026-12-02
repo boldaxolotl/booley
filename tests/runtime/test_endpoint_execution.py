@@ -88,12 +88,9 @@ class _Endpoint:
     def begin_requeued_attempt(self) -> None:
         self.events.append("begin-requeued-attempt")
 
-    def invoke_endpoint(
-        self, prepared: object, *, admission: object, started: float
-    ) -> EndpointOutcome:
+    def invoke_endpoint(self, prepared: object, *, admission: object) -> EndpointOutcome:
         assert prepared == "prepared"
         assert admission is self.borrowed
-        assert started > 0
         self.events.append("invoke")
         if self.unexpected_failure:
             raise RuntimeError("unexpected adapter failure")
@@ -187,9 +184,7 @@ class _RequeueEndpoint(_Endpoint):
         super().__init__(requeue_after_oom=True)
         self.attempts = list(attempts)
 
-    def invoke_endpoint(
-        self, prepared: object, *, admission: object, started: float
-    ) -> EndpointOutcome:
+    def invoke_endpoint(self, prepared: object, *, admission: object) -> EndpointOutcome:
         self.events.append("invoke")
         return self.attempts[self.events.count("invoke") - 1]()
 
