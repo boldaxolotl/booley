@@ -644,9 +644,8 @@ def test_sweep_leaves_a_record_without_interrupted_attempts_alone(
     from booley.flows.sim.record import run_directory_sweep as sweep_module
 
     current, leftover = _sweep_beside_killed_record(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        sweep_module.SimulationRecordStore, "interrupted_attempts", lambda _self, _scan: {}
-    )
+    for attempt in current.parent.rglob("attempt.json"):
+        attempt.unlink()
 
     sweep_module.sweep_dead_run_directories(current, tmp_path)
 
