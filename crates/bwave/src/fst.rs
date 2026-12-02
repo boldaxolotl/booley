@@ -377,8 +377,9 @@ impl FstBacking {
                 if time <= end {
                     // The empty marker is a never-initialized real's frame
                     // slot, which `strip_real_frame_garbage` drops.
-                    let canon = canon_value(&value, self.handle_is_real(index));
-                    if let Some(v) = canon.filter(|v| !v.is_empty()) {
+                    let is_real = self.handle_is_real(index);
+                    let canon = canon_value(&value, is_real);
+                    if let Some(v) = canon.filter(|v| !(is_real && v.is_empty())) {
                         sink(index, time, v);
                     }
                 }

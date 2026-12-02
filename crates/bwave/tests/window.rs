@@ -2,9 +2,13 @@
 //! in a tick window, thinned to columns. Runs the compiled binary on stores
 //! built from the fixture VCDs.
 
+#[cfg(target_os = "linux")]
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -637,11 +641,12 @@ fn window_seeking_matches_a_single_block_store() {
 /// Run `args`, wait up to two minutes, and return the child's peak resident
 /// set in bytes, its wall time, and what it printed.
 // `wait4` below reaps the child, which `std` cannot report the usage of.
+#[cfg(target_os = "linux")]
 #[allow(clippy::zombie_processes)]
 fn measure(args: &[&str], out: &Path) -> (u64, Duration, String) {
     let file = std::fs::File::create(out).unwrap();
     let began = Instant::now();
-    let child = Command::new(env!("CARGO_BIN_EXE_bwave"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bwave"))
         .args(args)
         .stdout(Stdio::from(file))
         .stderr(Stdio::null())
@@ -650,12 +655,18 @@ fn measure(args: &[&str], out: &Path) -> (u64, Duration, String) {
     let pid = child.id() as libc::pid_t;
     loop {
         let (mut status, mut usage) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
-        if unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) } == pid {
+        let reaped = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
+        assert!(reaped >= 0, "{args:?}: wait4 failed");
+        if reaped == pid {
             assert_eq!(status, 0, "{args:?} failed");
             let text = std::fs::read_to_string(out).unwrap();
             return (usage.ru_maxrss as u64 * 1024, began.elapsed(), text);
         }
-        assert!(began.elapsed() < Duration::from_secs(120), "{args:?} hung");
+        if began.elapsed() >= Duration::from_secs(120) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{args:?} hung");
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
