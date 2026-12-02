@@ -36,6 +36,7 @@ from booley.flows import edam as edam_layer
 from booley.flows.run_log import RUN_LOG_NAME
 from booley.flows.terminal_progress import announce_unit
 from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc.core_projection import projection_enabled
 from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
@@ -111,7 +112,7 @@ _RESERVED_PREFIXES = (".booley-adapter-", ".a-")
 def _has_unhashed_source_name(prepared: PreparedSimulationBuild) -> bool:
     """Report a generation file the build-input snapshot skips by its name or folder.
 
-    An isolated Project exports its sources and headers into the generation, where
+    A Stealth Project exports its sources and headers into the generation, where
     a listed file named like one Booley writes (a reserved prefix, ``run.log`` or a
     file under the runtime-input folder) would escape the reuse key, so its edit
     would reuse a stale build. Only Booley's own run log and overlay are exempt.
@@ -562,7 +563,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             hooks
             or prepared.eda_tool != "verilator"
             or (
-                fusesoc_registry.native_cores_ignored(self.handle.project_root)
+                projection_enabled(self.handle.project_root)
                 and _has_unhashed_source_name(prepared)
             )
         ):

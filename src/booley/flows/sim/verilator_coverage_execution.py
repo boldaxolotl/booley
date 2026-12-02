@@ -15,8 +15,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
-from fusesoc.vlnv import Vlnv
-
 from booley.flows.base import DEFAULT_TIMEOUT_S, SubprocessResult
 from booley.flows.job_estimates import sim_resource_flags
 from booley.flows.job_resources import resolved_source_bytes
@@ -30,7 +28,6 @@ from booley.flows.sim.build_session import (
     verify_existing_build_inputs,
 )
 from booley.flows.sim.config import resolve_pre_sim_build_access, resolve_pre_sim_commands
-from booley.flows.sim.coverage_overlay import coverage_overlay_vlnv
 from booley.flows.sim.coverage_record import CoverageFinding
 from booley.flows.sim.execution.attempt import ProcessInvoker
 from booley.flows.sim.execution.contract import (
@@ -62,8 +59,6 @@ from booley.fusesoc.fusesoc_registry import (
     FuseSocError,
     core_target_coverage_errors,
     coverage_target_metadata_errors,
-    mirrored_export_name,
-    native_cores_ignored,
 )
 from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
@@ -447,7 +442,6 @@ def prepare_coverage_collection(
             harness=harness,
             sources=tuple(_coverage_source(item) for item in inspection.inputs if _is_hdl(item)),
             custom_main_hooks=hooks,
-            foreign_paths=MappingProxyType(_mirror_export_paths(handle, inspection, trace=trace)),
         ),
         selected_tests=_selected_runs(handle, inspection, selected_tests, test_runs),
         artifact_root=artifact_root,
@@ -542,27 +536,6 @@ def _is_hdl(item: TargetInput) -> bool:
         item.file_type in {"verilogSource", "systemVerilogSource", "vhdlSource", "vhdlSource-2008"}
         and not item.is_include
     )
-
-
-def _mirror_export_paths(
-    handle: TargetHandle, inspection: TargetInspection, *, trace: bool
-) -> dict[str, str]:
-    """Map each input's private-mirror export name to its Project-relative path.
-
-    Empty unless the Project isolates native cores. The coverage build resolves
-    the Target's own core under the coverage overlay VLNV, so its files export
-    under that name; dependency cores keep their own.
-    """
-    if not native_cores_ignored(handle.project_root):
-        return {}
-    target_core = str(Vlnv(handle.vlnv))
-    overlay_core = coverage_overlay_vlnv(handle.vlnv, trace=trace)
-    return {
-        mirrored_export_name(
-            overlay_core if str(Vlnv(item.core)) == target_core else item.core, item.path
-        ): item.path
-        for item in inspection.inputs
-    }
 
 
 def _coverage_source(item: TargetInput) -> CoverageSource:

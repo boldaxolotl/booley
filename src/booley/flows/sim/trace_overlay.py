@@ -28,7 +28,6 @@ from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
 from booley.fusesoc.core_projection import (
     CoreProjectionError,
     lexical_stealth_path,
-    native_cores_ignored,
     projection_enabled,
     reconcile_projected_cores,
     stealth_core_relative,
@@ -100,20 +99,14 @@ def _inject_dump_module(
     target: str,
     base_core_file: Path,
     marker: str,
-    project_root: Path | str,
-) -> Path | None:
+) -> Path:
     """Supply the dump module from Booley's ``refs/`` so the design repo needn't.
 
     Normally the overlay copies the source beside its ephemeral ``.core`` so
     FuseSoC stages it into the build before :meth:`TraceOverlay.cleanup` removes
     the copy. The design's tracked files remain untouched (ADR 0017/0018).
 
-    In a native-core-isolated Project the dump module keeps its absolute
-    packaged path: it lies outside the Project, so the private mirror never
-    copies it and nothing is staged. That branch references the persistent
-    packaged source directly so cleanup cannot delete a later Makefile
-    dependency. Returns the ephemeral copy to clean, or ``None`` for the
-    packaged-source branch.
+    Returns the ephemeral copy to clean.
     """
     src = packaged_vcd_dump_source()
     try:
@@ -121,15 +114,11 @@ def _inject_dump_module(
     except OSError as exc:
         raise FuseSocError(f"could not read packaged trace dump module {src}: {exc}") from exc
 
-    injected: Path | None = None
-    declared_path = str(src.resolve())
-    if not native_cores_ignored(project_root):
-        injected = base_core_file.with_name(f"{_VCD_DUMP_MODULE}{marker}.sv")
-        _create_overlay_file(ledger, injected, content, "trace dump module")
-        declared_path = injected.name
+    injected = base_core_file.with_name(f"{_VCD_DUMP_MODULE}{marker}.sv")
+    _create_overlay_file(ledger, injected, content, "trace dump module")
     filesets = overlay_doc.setdefault("filesets", {})
     filesets[_INJECTED_DUMP_FILESET] = {
-        "files": [{declared_path: {"file_type": "systemVerilogSource"}}],
+        "files": [{injected.name: {"file_type": "systemVerilogSource"}}],
         "tags": ["tb"],
     }
     overlay_doc["targets"][target].setdefault("filesets", []).append(_INJECTED_DUMP_FILESET)
@@ -253,7 +242,6 @@ def _inject_runtime_dump_trace(
     target: str,
     ref: TargetHandle,
     flow_options: dict,
-    project_root: Path | str,
 ) -> Path | None:
     """Wire the runtime ``+trace`` dump module for Icarus.
 
@@ -271,7 +259,7 @@ def _inject_runtime_dump_trace(
     injected: Path | None = None
     if _target_dump_module_entry(doc, target) is None:
         injected = _inject_dump_module(
-            ledger, overlay_doc, target, ref.core_file, TRACE_OVERLAY_MARKER, project_root
+            ledger, overlay_doc, target, ref.core_file, TRACE_OVERLAY_MARKER
         )
     flow_options["iverilog_options"] = _with_icarus_dump_root(
         flow_options.get("iverilog_options") or []
@@ -400,7 +388,7 @@ def _write_trace_overlay(
     else:  # Icarus — runtime +trace via an explicitly rooted dump module
         mode = TraceMode.VCD_FIFO
         injected = _inject_runtime_dump_trace(
-            ledger, overlay_doc, doc, target, handle, flow_options, project_root
+            ledger, overlay_doc, doc, target, handle, flow_options
         )
 
     # The launcher roots a stealth core's files (under `.booley/cores/`) at the

@@ -34,7 +34,7 @@ class ResolvedFpgaRecipe:
     recipe_snapshot: dict[str, Any]
     recipe_fingerprint: str
     source_evidence: FlowSourceEvidence
-    # Folders Vivado resolves relative includes in; set only in isolated
+    # Folders Vivado resolves relative includes in; set only in Stealth
     # Projects, where they widen the cache key (see cache.input_fingerprint).
     reachable_dirs: tuple[Path, ...] = ()
 

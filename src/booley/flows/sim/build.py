@@ -155,15 +155,9 @@ def prepare_simulation_build(
     resolution_vlnv: str | None = None,
     environment: Mapping[str, str] | None = None,
     lane_kind: LaneKind = "admitted",
-    core_library: fusesoc_registry.CoreLibraryPlan | None = None,
     setup_runner: SetupRunner | None = None,
 ) -> PreparedSimulationBuild:
     """Resolve and prepare the simulator image used by normal Simulation.
-
-    *core_library* replaces the Project's prepared FuseSoC library view, e.g.
-    with a private per-build mirror that a build may edit. Without it, an
-    ``ignore_native_cores`` Project resolves through a fresh private mirror
-    under the build root, which holds only fileset-listed files.
 
     *setup_runner* runs the FuseSoC setup command (see
     :func:`measured_setup_runner`); without one the setup runs unmeasured.
@@ -176,7 +170,6 @@ def prepare_simulation_build(
             resolution_vlnv=resolution_vlnv,
             environment=environment,
             lane_kind=lane_kind,
-            core_library=core_library,
             setup_runner=setup_runner,
         )
     except (
@@ -195,7 +188,6 @@ def _resolve_judged_setup(
     work_root: Path,
     resolution_vlnv: str | None,
     backend_arguments: Sequence[str],
-    core_library: fusesoc_registry.CoreLibraryPlan | None,
     setup_runner: SetupRunner | None,
 ) -> fusesoc_registry.ResolvedTarget:
     """Resolve the Target; its FuseSoC setup records a failure when the Flow refuses its output."""
@@ -205,7 +197,6 @@ def _resolve_judged_setup(
             build_root=work_root,
             resolution_vlnv=resolution_vlnv,
             backend_arguments=backend_arguments,
-            library_plan=core_library,
             # Without a measured runner FuseSoC setup runs unmeasured.
             runner=setup_runner or subprocess.run,
         )
@@ -221,23 +212,17 @@ def _prepare_simulation_build(
     resolution_vlnv: str | None,
     environment: Mapping[str, str] | None,
     lane_kind: LaneKind,
-    core_library: fusesoc_registry.CoreLibraryPlan | None,
     setup_runner: SetupRunner | None,
 ) -> PreparedSimulationBuild:
     """Prepare one supported simulator Target after boundary normalization."""
     root, inspection, backend_arguments = _simulation_recipe_inputs(handle, lane_kind=lane_kind)
     target = handle.selector
     work_root = build_root or work_root_for(root, "sim", target, variant=variant)
-    if core_library is None:
-        # Isolated Projects resolve through a private mirror so the build reads
-        # only fileset-listed headers; ``None`` elsewhere (shared view).
-        core_library = fusesoc_registry.build_library_plan(root, work_root)
     resolved = _resolve_judged_setup(
         handle,
         work_root=work_root,
         resolution_vlnv=resolution_vlnv,
         backend_arguments=backend_arguments,
-        core_library=core_library,
         setup_runner=setup_runner,
     )
     validate_top_parameter_intent(resolved, flow="sim")
@@ -305,16 +290,12 @@ def simulation_setup_command(
 ) -> list[str]:
     """Preview the exact FuseSoC setup command used by Simulation preparation."""
     try:
-        root, _, backend_arguments = _simulation_recipe_inputs(
+        _, _, backend_arguments = _simulation_recipe_inputs(
             handle, lane_kind=lane_kind, inspection=inspection
         )
-        # Isolated Projects name the private mirror the run will render.
-        library_plan = fusesoc_registry.describe_build_library_plan(root, build_root)
     except (fusesoc_registry.FuseSocError, OSError) as exc:
         raise SimulationBuildPreparationError(str(exc)) from exc
     kwargs: dict[str, Any] = {"build_root": build_root}
-    if library_plan is not None:
-        kwargs["library_plan"] = library_plan
     if resolution_vlnv is not None:
         kwargs["resolution_vlnv"] = resolution_vlnv
     if backend_arguments:
