@@ -69,6 +69,11 @@ def _view(project: Path, attempt: Path, *written: str) -> OwnRunDirectory:
     )
 
 
+def _target(link: Path) -> str:
+    """The link's target without the Windows extended-length prefix."""
+    return os.path.normcase(str(link.readlink()).removeprefix("\\\\?\\"))
+
+
 def _links(directory: Path) -> set[str]:
     return {e.name for e in directory.iterdir() if e.is_symlink()}
 
@@ -88,7 +93,7 @@ def test_build_links_each_top_level_entry_git_tracks_or_that_is_a_directory(
 
     expected = {".git", ".gitignore", "boot.hex", "build", "data", "loop", "scratch", "top.sv"}
     assert _links(attempt) == expected
-    assert all((attempt / name).readlink() == project / name for name in expected)
+    assert all(_target(attempt / name) == os.path.normcase(project / name) for name in expected)
 
 
 def test_link_new_entries_adds_late_entries_through_the_same_filter(
