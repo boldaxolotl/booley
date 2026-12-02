@@ -7,12 +7,19 @@ from __future__ import annotations
 
 import subprocess
 import textwrap
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from booley.fusesoc import launcher
 from booley.fusesoc.fusesoc_registry import read_core
 from booley.targets.domain import FuseSocError
 from tests.conftest import symlink_or_skip
+
+
+def is_fusesoc_command(command: Sequence[str]) -> bool:
+    """Whether *command* is ``fusesoc`` or Booley's launcher (ADR 0099)."""
+    return Path(command[0]).stem == "fusesoc" or str(launcher.LAUNCHER) in command[:3]
+
 
 CORE_TEXT = textwrap.dedent(
     """\

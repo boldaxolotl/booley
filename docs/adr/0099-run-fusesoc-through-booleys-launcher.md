@@ -8,29 +8,31 @@ first step of [#6321](https://github.com/boldaxolotl/booley/issues/6321).
 ## Context
 
 FuseSoC resolves a local core's fileset paths against the directory of its
-`.core` file. A Stealth core lives in the Booley Directory (`cores/`, the
-Stealth core root) but names files of the Project, so FuseSoC fails with
-`Cannot find <path>`. FuseSoC has no option to root a core's files elsewhere,
-and a copy of the Project into the Booley Directory would be stale and large.
+`.core` file (the core root; the directory its file paths resolve against is
+the fileset root, which defaults to the same). A Stealth core lives in the
+Booley Directory (the Stealth core root) but names files of the Project, so
+FuseSoC fails with `Cannot find <path>`. FuseSoC has no option to root a
+core's files elsewhere, and a copy of the Project into the Booley Directory
+would be stale and large.
 
 ## Decision
 
 - **Booley runs FuseSoC through its own launcher** (`booley.fusesoc.launcher`),
-  a script run by path in Python's isolated-path mode. A local core found under
-  the Stealth core root gets its fileset root at the Project Root and keeps its
-  core root. A `provider:` core and a core outside the Stealth core root keep
-  FuseSoC's roots.
+  a script run by path with `python -P`, so its directory is not put on
+  `sys.path`. A local core found under the Stealth core root gets its fileset
+  root at the Project Root and keeps its core root. A `provider:` core and a
+  core outside the Stealth core root keep FuseSoC's roots.
 - **The roots are leading command-line options**, not environment variables:
   a recorded command explains itself, and nothing leaks into generators or
   hooks. The rest of the command line is FuseSoC's own.
-- **The rule is a core-database subclass.** The launcher replaces FuseSoC's
-  `CoreDB` with it for the process; in-process callers assign the subclass
-  to their `CoreManager` instead. Directories are compared by identity,
-  not spelling, so a symlinked Booley Directory and a case-insensitive file
-  system behave as the plain case.
+- **The rule is a subclass of FuseSoC's `CoreDB`**, its registry of cores. The
+  launcher replaces `CoreDB` with it for the process; in-process callers
+  assign the subclass to their `CoreManager` instead. Directories are compared
+  by identity, not spelling, so a symlinked Booley Directory and a
+  case-insensitive file system behave as the plain case.
 - **The launcher imports only FuseSoC and the standard library**: it runs
-  where `booley` cannot be imported (a Measured Commit's environment, a
-  checkout-run preflight). An architecture test enforces it.
+  where `booley` cannot be imported (a Measured Commit's environment, the
+  preflight of a checkout run). An architecture test enforces it.
 - **Running `fusesoc` by hand against Stealth cores is unsupported.**
 
 ## Consequences

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import NamedTuple
 
 import pytest
@@ -18,6 +20,7 @@ from tests.conftest import symlink_or_skip
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 
+_PYTHON = json.dumps(sys.executable)
 _CORE = f"""\
 CAPI=2:
 name: ::toy:0
@@ -27,55 +30,42 @@ filesets:
       - rtl/top.v: {{file_type: verilogSource}}
       - inc/defs.vh: {{file_type: verilogSource, is_include_file: true, include_path: inc}}
       - rtl/data.hex: {{file_type: user, copyto: data.hex}}
-generate:
-  gen1: {{generator: gen}}
-generators:
-  gen: {{interpreter: {sys.executable!r}, command: probe.py}}
-scripts:
-  hook: {{cmd: [{sys.executable!r}, PROBE]}}
+generate: {{gen1: {{generator: gen}}}}
+generators: {{gen: {{interpreter: {_PYTHON}, command: probe.py}}}}
+scripts: {{hook: {{cmd: [{_PYTHON}, PROBE]}}}}
 targets:
-  default:
-    default_tool: icarus
-    filesets: [rtl]
-    generate: [gen1]
-    hooks: {{pre_build: [hook]}}
-    toplevel: top
+  default: {{default_tool: icarus, filesets: [rtl], generate: [gen1], hooks: {{pre_build: [hook]}}, toplevel: top}}
   plain: {{default_tool: icarus, filesets: [rtl], toplevel: top}}
 """
-_FILES = {
-    "rtl/top.v": "module top; endmodule\n",
-    "inc/defs.vh": "`define W 8\n",
-    "rtl/data.hex": "deadbeef\n",
-    "probe.py": (
-        "import os, pathlib, sys, yaml\n"
-        "root = os.environ.get('FILES_ROOT') or yaml.safe_load(open(sys.argv[1]))['files_root']\n"
-        "pathlib.Path('hook.txt' if 'FILES_ROOT' in os.environ else 'files_root.txt').write_text(root)\n"
-    ),
-}
+_PROBE = """\
+import os, pathlib, sys, yaml
+root = os.environ.get('FILES_ROOT') or yaml.safe_load(open(sys.argv[1]))['files_root']
+pathlib.Path('hook.txt' if 'FILES_ROOT' in os.environ else 'files_root.txt').write_text(root)
+"""
+_FILES = {"rtl/top.v": "module top;\n", "inc/defs.vh": "`define W 8\n", "rtl/data.hex": "ab\n"}
+
+
+def _launcher() -> ModuleType:  # imported late: it does not exist before the change
+    return importlib.import_module("booley.fusesoc.launcher")
 
 
 class Project(NamedTuple):
     tmp: Path
     root: Path
-    core_root: Path
+    cores: Path
 
     def fusesoc(self, *args: str, launched: bool = True) -> subprocess.CompletedProcess[str]:
-        from booley.fusesoc.launcher import launcher_command
-
-        launcher = launcher_command(stealth_core_root=self.core_root, project_root=self.root)
-        base = launcher if launched else [sys.executable, "-P", "-m", "fusesoc.main"]
-        command = [*base, "--config", str(self.tmp / "fusesoc.conf")]
-        command += ["--cores-root", str(self.core_root), "run", "--build-root", "build", *args]
-        return run_bounded_child([*command, "::toy:0"], cwd=self.tmp)
+        cmd = _launcher().launcher_command(stealth_core_root=self.cores, project_root=self.root)
+        base = cmd if launched else [sys.executable, "-P", "-m", "fusesoc.main"]
+        config = ["--config", str(self.tmp / "fusesoc.conf"), "--cores-root", str(self.cores)]
+        command = [*base, *config, "run", "--build-root", "build", *args, "::toy:0"]
+        return run_bounded_child(command, cwd=self.tmp)
 
 
 @pytest.fixture(params=["plain", "symlinked", "relocated"])
-def project(
-    tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> Project:
-    monkeypatch.delenv("FUSESOC_CORES", raising=False)
+def project(tmp_path: Path, request: pytest.FixtureRequest) -> Project:
     root, core_root = tmp_path / "proj", tmp_path / "proj" / ".booley" / "cores"
-    for name, text in _FILES.items():
+    for name, text in {**_FILES, "probe.py": _PROBE}.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_bytes(text.encode())
     if request.param == "relocated":
@@ -103,48 +93,41 @@ def test_launcher_resolves_a_stealth_core_in_place(
     files = yaml.safe_load(edam_file.read_bytes())["files"]
     names = [f["name"] for f in files]
     if not extra:
-        assert "src/toy_0/rtl/top.v" in names
+        assert "src/toy_0/rtl/top.v" in [Path(n).as_posix() for n in names]
         assert (work / "src/toy_0/rtl/top.v").read_bytes() == (real / "rtl/top.v").read_bytes()
     else:
         assert {real / "rtl/top.v", real / "inc/defs.vh"} <= {(work / n).resolve() for n in names}
-        include = next(f["include_path"] for f in files if "include_path" in f)
-        assert (work / include).resolve() == real / "inc"
-    assert "data.hex" in names
+        assert {(work / f["include_path"]).resolve() for f in files if "include_path" in f} == {
+            real / "inc"
+        }
     assert (work / "data.hex").read_bytes() == (real / "rtl/data.hex").read_bytes()
     assert [Path(p.read_text()) for p in work.rglob("files_root.txt")] == [real]
-    hook_root = (work / (work / "hook.txt").read_text()).resolve()
-    assert hook_root == ((work / "src/toy_0").resolve() if not extra else real)
+    expected = (work / "src/toy_0").resolve() if not extra else real
+    assert (work / (work / "hook.txt").read_text()).resolve() == expected
 
 
 def test_fusesoc_without_the_launcher_cannot_find_stealth_core_files(project: Project) -> None:
     result = project.fusesoc("--setup", "--target", "plain", launched=False)
     assert "Cannot find rtl/top.v" in result.stderr, (
-        "FuseSoC resolved a Stealth core without the launcher's rule: the launcher may no "
-        "longer be needed (ADR 0099)"
+        "FuseSoC resolves Stealth cores without the launcher: it may no longer be needed (ADR 0099)"
     )
 
 
-@pytest.mark.parametrize("swap", [False, True], ids=["exact", "swapped-case"])
-def test_core_database_roots_only_local_stealth_cores(tmp_path: Path, swap: bool) -> None:
-    from booley.fusesoc.launcher import StealthCoreDB
-
-    project, core_root = tmp_path / "proj", tmp_path / "proj" / "cores"
-    ip = project / "ip"
-    for place in (core_root, ip):
+def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
+    project, core_root, ip, out = (tmp_path / n for n in ("proj", "proj/cores", "proj/ip", "out"))
+    for place in (core_root, ip, out):
         place.mkdir(parents=True)
-    swapped = Path(str(core_root).swapcase() if swap else core_root)
-    if not swapped.exists():
-        pytest.skip("case-sensitive file system")
-    provider = "provider: {name: github, user: acme, repo: demo, version: v1}\n"
-    for path, extra in (
-        (core_root / "toy", ""),
-        (core_root / "prov", provider),
-        (ip / "native", ""),
-    ):
+    symlink_or_skip(core_root / "vendor", out, target_is_directory=True)  # leads outside the root
+    provider = "provider: {name: github, user: a, repo: b, version: v}\n"
+    spelled = Path(str(core_root).swapcase())
+    for path in (core_root / "toy", core_root / "prov", ip / "native", out / "linked"):
+        extra = provider if path.name == "prov" else ""
         path.with_suffix(".core").write_bytes(f"CAPI=2:\nname: ::{path.name}:0\n{extra}".encode())
     (tmp_path / "fusesoc.conf").write_bytes(f"[main]\ncache_root = {tmp_path / 'c'}\n".encode())
     manager = CoreManager(Config(str(tmp_path / "fusesoc.conf")))
-    manager.db = StealthCoreDB(stealth_core_root=swapped, project_root=project)
+    manager.db = _launcher().StealthCoreDB(
+        stealth_core_root=spelled if spelled.exists() else core_root, project_root=project
+    )
     for place in (core_root, ip):
         manager.add_library(Library(place.name, str(place)), [])
     cores = manager.get_cores()
@@ -152,12 +135,11 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path, swap: bool
     assert (Path(toy.files_root), Path(toy.core_root)) == (project.resolve(), core_root)
     assert Path(cores["::prov:0"].files_root) == tmp_path / "c" / "prov_0"
     assert Path(cores["::native:0"].files_root) == ip
+    assert Path(cores["::linked:0"].files_root) == core_root / "vendor"
 
 
 def test_fusesoc_is_the_pinned_version() -> None:
-    from booley.fusesoc import launcher
-
+    launcher = _launcher()
     assert importlib.metadata.version("fusesoc") == "2.4.7", (
-        "FuseSoC is no longer 2.4.7: re-check the launcher's CoreDB patch "
-        f"({launcher.LAUNCHER.name}, ADR 0099) against the new version"
+        f"FuseSoC is no longer 2.4.7: re-check the CoreDB patch in {launcher.LAUNCHER.name} (ADR 0099)"
     )

@@ -82,6 +82,7 @@ from tests.flows.sim.test_verilator_build_reuse_engine import (
     _edit_keeping_mtime,
     _isolate_native_cores,
 )
+from tests.fusesoc_test_support import is_fusesoc_command
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
@@ -1967,7 +1968,7 @@ def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
 
 def _non_setup_commands(stale_icarus: _StaleIcarus) -> list[list[str]]:
     # Only FuseSoC setup ran: no build or launch.
-    return [command for command in stale_icarus.commands if command[0] != "fusesoc"]
+    return [command for command in stale_icarus.commands if not is_fusesoc_command(command)]
 
 
 def test_hook_editing_project_source_after_setup_cannot_launch_staged_old_copy(

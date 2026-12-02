@@ -59,12 +59,10 @@ class StealthCoreDB(CoreDB):
     def _under_stealth_core_root(self, core_file: str | Path) -> bool:
         # Directory identity, not spelling: a case-insensitive file system names one
         # directory several ways, and a symlink names another.
-        for parent in Path(core_file).absolute().parents:
-            try:
-                if os.path.samestat(parent.stat(), self._stealth_stat):
-                    return True
-            except OSError:
-                continue
+        # The core file's real path: a symlink under the root that leaves it is outside.
+        for parent in Path(os.path.realpath(core_file)).parents:
+            if os.path.samestat(parent.stat(), self._stealth_stat):
+                return True
         return False
 
 
