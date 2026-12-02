@@ -102,8 +102,23 @@ with a `--test` that already names a seed, with an elaboration check, or with
 `--resume-from`.
 
 Tests run in the order you name them; with `--coverage`, in order of Test name.
-They run in parallel while their memory reservations fit the Memory Budget
-(see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)).
+By default they run one at a time, because they all run in the Project Root.
+With the `{attempt}` placeholder in
+[`run_cwd`](#sim-working-directory-flowssimrun_cwd), each attempt gets its own
+directory, and they run in parallel, up to one per CPU core, while their memory
+reservations fit the Memory Budget (see
+[Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)). A `--coverage` run
+always runs its Tests one at a time.
+
+<details markdown>
+<summary>With a cocotb testbench</summary>
+
+On a [Cocotb Target](#cocotb-targets-python-testbenches), Tests with the same
+seed and environment, Test Variants included, run as one batch in one simulator
+process, one after another. Separate batches follow the same run-directory
+rule.
+
+</details>
 
 ## Reset and X checking
 
@@ -662,12 +677,19 @@ run_cwd = "tests/work"   # relative to the Project Root
 running. Paths the testbench opens from there, such as `../fw/…`, are fine.
 
 The directory must already exist in every checkout: Booley doesn't create it.
-Commit a placeholder file such as `.gitkeep` so it does. Tests that share it run
-one at a time. If the directory only receives per-run output, add the
-`{attempt}` placeholder instead (`run_cwd = "runs/{attempt}"`): Booley then
-creates a private directory for each attempt and removes it afterwards, and
-tests can run in parallel. `{target}`, `{test}` and `{record}` are also
-available.
+Commit a placeholder file such as `.gitkeep` so it does.
+
+Tests that share a run directory run one at a time, so they don't overwrite
+each other's files. The default, the Project Root, is shared too, so by default
+a run's Tests run one after another. To run them in parallel (never with
+`--coverage`), add the `{attempt}` placeholder
+(`run_cwd = "runs/{attempt}"`): Booley then creates a fresh directory for each
+attempt and removes it afterwards. Of the Project's files, Booley copies only
+the Target's
+[`copyto` files](TARGETS.md#design-description-core) into it. That suits a
+testbench that writes its per-run output there; one that reads other files by
+paths relative to the Project Root or another fixed directory can't use
+`{attempt}` as is. `{target}`, `{test}` and `{record}` are also available.
 
 ## Build reuse
 
