@@ -89,6 +89,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _named_manifest,
     _own_attempt_run_directory,
     _pinned_lanes,
+    _planned,
     _scheduled_attempt,
 )
 from tests.job_slot_steps import (
@@ -139,13 +140,6 @@ _OUTCOMES = (
     SimulationRecordIntegrityError,
     OSError,
 )
-
-
-def _planned(claim: Any) -> Any:
-    """The claim as an item takes it: planned once, never planned again."""
-    from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
-
-    return PlannedClaim(lambda: MemoryAdmissionPlan(claim), None)
 
 
 @functools.cache
