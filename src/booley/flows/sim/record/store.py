@@ -346,6 +346,16 @@ class SimulationRecordStore:
             self._read(attempts[-1] / "attempt.json", limit=RECORD_MAX_BYTES)
         )
 
+    def interrupted_attempts(
+        self, recovery: SimulationRecordRecovery
+    ) -> dict[str, Mapping[str, object]]:
+        """The latest attempt document of each interrupted work item."""
+        return {
+            work_item_id: attempt.document
+            for work_item_id in recovery.interrupted
+            if (attempt := self.latest_attempt(work_item_id)) is not None
+        }
+
     def read_attempt(self, directory: Path) -> SimulationAttempt:
         """Read one immutable contained attempt through the storage boundary."""
         return decode_simulation_attempt(
