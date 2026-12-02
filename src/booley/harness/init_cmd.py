@@ -1083,26 +1083,21 @@ def inspect_refreshable_runtime_image(project_root: Path) -> None:
         )
 
 
-def _report_seeded_mounts(
-    auth_apps: list[str],
-    seeding_config: bool,
-    host_skills: list[tuple[str, str]],
-    mask_paths: list[str],
-) -> None:
+def _report_seeded_mounts(mounts: session_issuance.SandboxMounts) -> None:
     """Print the ``ok`` lines for what the seeded devcontainer spec mounts."""
-    for app in auth_apps:
+    for app in mounts.login_seeds:
         ok(f"mounting {app} auth token read-only")
-    if seeding_config:
+    if mounts.config_seed:
         ok("seeding ~/.claude.json (carries feature-gate grants, e.g. Fable)")
-    if host_skills:
+    if mounts.host_skills:
         ok(
-            f"mounting {len(host_skills)} host skill(s) read-only "
-            f"({', '.join(name for name, _ in host_skills)})"
+            f"mounting {len(mounts.host_skills)} host skill(s) read-only "
+            f"({', '.join(mounts.host_skills)})"
         )
-    if mask_paths:
+    if mounts.mask_paths:
         ok(
-            f"masking {len(mask_paths)} path(s) from the container: "
-            f"{', '.join(mask_paths)} (read-only empty binds over /work — and "
+            f"masking {len(mounts.mask_paths)} path(s) from the container: "
+            f"{', '.join(mounts.mask_paths)} (read-only empty binds over /work — and "
             f"over {dc.BOOLEY_DIR_TARGET} for .booley subtrees)"
         )
 
@@ -1122,41 +1117,31 @@ def _devcontainer_is_tracked(project_root: Path) -> bool:
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
-def sandbox_spec_sources(
-    project_root: Path,
-    image_id: str | None,
-    *,
-    agent_app: str | None = None,
-    nangate_pdk_root: Path | None,
-) -> session_issuance.SandboxSpecSources:
-    """The current Sandbox spec sources; reports an ignored ``mask_paths`` knob."""
-    sources = session_issuance.current_sandbox_spec_sources(
-        project_root, image_id, agent_app=agent_app, nangate_pdk_root=nangate_pdk_root
-    )
-    if sources.mask_paths_warning:
-        err(sources.mask_paths_warning)
-    return sources
+def report_mask_paths_warning(mounts: session_issuance.SandboxMounts) -> None:
+    """Report an ignored ``mask_paths`` knob."""
+    if mounts.mask_paths_warning:
+        err(mounts.mask_paths_warning)
 
 
 def current_interactive_spec(project_root: Path, image_id: str | None) -> dict:
     """The sealed spec ``booley init`` would write now, pinned to *image_id*.
 
-    It writes nothing: it builds through the same sources and ``preview`` as init and
-    refresh, so it may probe the image with a short-lived container. Every failure to
-    build it is reported as ``RuntimeSpecError``.
+    It writes nothing: it builds through the same preview as init and refresh, so
+    it may probe the image with a short-lived container. Every failure to build it
+    is reported as ``RuntimeSpecError``.
     """
     try:
-        sources = sandbox_spec_sources(
-            project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
-        )
-        prepared = session_issuance.preview(
-            project_root, sources.build, expected_image_id=image_id
+        preview = session_issuance.preview_issuance(
+            session_issuance.IssuanceRequest(
+                project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
+            )
         )
     except RuntimeSpecError:
         raise
     except (RuntimeError, OSError, ValueError) as exc:
         raise RuntimeSpecError(str(exc)) from exc
-    return prepared.spec
+    report_mask_paths_warning(preview.mounts)
+    return preview.spec
 
 
 def _report_sandbox_state(ctx: InitContext, plan: interactive_init.InteractiveInitPlan) -> None:
@@ -1170,30 +1155,24 @@ def _report_sandbox_state(ctx: InitContext, plan: interactive_init.InteractiveIn
 
 
 def _report_sandbox_changes(
-    ctx: InitContext,
-    sources: session_issuance.SandboxSpecSources,
-    changes: interactive_init.InteractiveInitChanges,
+    ctx: InitContext, changes: interactive_init.InteractiveInitChanges
 ) -> None:
     if not changes.changed:
         current("Sandbox specification, issuance, and exclusions are current")
         ctx.record("interactive", "current", "current")
         return
+    mounts = changes.mounts
     if changes.issued:
         path = dc.devcontainer_path(ctx.project_root)
-        ok(f"wrote {path.relative_to(ctx.project_root)} (app={sources.app})")
-        _report_seeded_mounts(
-            [plan.app for plan in sources.credential_plans if plan.subscription_seed],
-            any(plan.config_seed for plan in sources.credential_plans),
-            list(sources.host_skills),
-            list(sources.mask_paths),
-        )
+        ok(f"wrote {path.relative_to(ctx.project_root)} (app={mounts.agent_app})")
+        _report_seeded_mounts(mounts)
     if changes.relay_removed:
         ok("removed orphaned license relay from unlicensed Project")
     if changes.runtime_reconciled:
         ok("reconciled stopped Sandbox resources from their prior issuance")
     if changes.exclusions_changed:
         ok("reconciled Sandbox git exclusions (info/exclude); existing exclusions retained")
-    notes = [f"app={sources.app}"]
+    notes = [f"app={mounts.agent_app}"]
     if changes.issuance.license_profile is not None:
         notes.append("license-relay-image:present")
     ctx.record("interactive", "ok", ", ".join(notes))
@@ -1242,7 +1221,7 @@ def _init_owned_booley_dir_missing(ctx: InitContext, *, init_will_create_booley_
 
 
 def _inspect_sandbox_plan(
-    ctx: InitContext, request: interactive_init.InteractiveInitRequest
+    ctx: InitContext, request: session_issuance.IssuanceRequest
 ) -> interactive_init.InteractiveInitPlan | None:
     from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
     from booley.runtime import session_issuance, session_runtime
@@ -1251,7 +1230,7 @@ def _inspect_sandbox_plan(
         return interactive_init.inspect(request)
     except (session_issuance.RuntimeSpecError, RelayDockerError) as exc:
         detail = str(exc)
-        err(f"commercial EDA authorization failed closed: {detail}")
+        err(f"Sandbox authorization failed closed: {detail}")
     except session_runtime.SessionError as exc:
         detail = str(exc)
         err(f"could not reconcile the Sandbox: {detail}")
@@ -1291,31 +1270,23 @@ def _step_sandbox(
     ):
         return
 
-    try:
-        sources = sandbox_spec_sources(
-            ctx.project_root,
-            runtime_image_id,
-            agent_app=agent_app,
-            nangate_pdk_root=nangate_pdk_root if isinstance(nangate_pdk_root, Path) else None,
-        )
-    except RuntimeSpecError as exc:
-        detail = str(exc)
-        err(f"Sandbox authorization failed closed: {detail}")
-        ctx.record("interactive", "err", detail)
-        return
-    request = interactive_init.InteractiveInitRequest(
-        project_root=ctx.project_root, build_spec=sources.build, expected_image_id=runtime_image_id
+    request = session_issuance.IssuanceRequest(
+        ctx.project_root,
+        runtime_image_id,
+        nangate_pdk_root=nangate_pdk_root if isinstance(nangate_pdk_root, Path) else None,
+        agent_app=agent_app,
     )
     plan = _inspect_sandbox_plan(ctx, request)
     if plan is None:
         return
+    report_mask_paths_warning(plan.preview.mounts)
     if ctx.check_only or (not plan.pending_details and not ctx.force):
         _report_sandbox_state(ctx, plan)
         return
     changes = _apply_sandbox_plan(ctx, plan)
     if changes is None:
         return
-    _report_sandbox_changes(ctx, sources, changes)
+    _report_sandbox_changes(ctx, changes)
 
 
 def _step_sandbox_files(ctx: InitContext) -> None:
