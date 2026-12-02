@@ -103,3 +103,5 @@ def test_registered_flags_are_well_formed() -> None:
     ] == 4387
     # Contract of #6423 (ADR 0095): #6401 tracks this flag. Delete with the flag.
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["sim-run-view"] == 6401
+    # Contract of #6439 (ADR 0098): #4373 tracks this flag. Delete with the flag.
+    assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["waveform-view"] == 4373
