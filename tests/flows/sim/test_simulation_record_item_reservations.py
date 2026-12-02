@@ -31,7 +31,12 @@ from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext, AdmissionGate
 from booley.flows.endpoint_session import _attach_memory_warning
 from booley.flows.job_estimates import JobRequest
-from booley.flows.memory_admission import MemorySizing, job_thread_count, measure_memory_claim
+from booley.flows.memory_admission import (
+    MemorySizing,
+    PlannedClaim,
+    job_thread_count,
+    measure_memory_claim,
+)
 from booley.flows.sim import build_session
 from booley.flows.sim.build_session import (
     SimulationBuildLeaseStoppedError,
@@ -843,7 +848,7 @@ def test_flow_claim_waits_only_for_the_running_simulation_records_builds(
         assert claim.release(other)  # idempotent, once dropped
         # Its building item reserves the build nobody settled (the Flow is zero now).
         building = claim.item_claim(other, manifest, items[0])
-        assert building is not None and building.reservation_mb == 500.0
+        assert building is not None and building.claim.reservation_mb == 500.0
         # A drop the store refuses (the Flow's lease is gone) leaves items under the Flow.
         scenario.store.release(scenario.flow_token)
         assert not _flow_claim(scenario).release(tmp_path)
@@ -892,10 +897,10 @@ def test_item_reserves_its_build_when_the_shared_build_does_not_cover_it(
         varied_manifest, varied_item = variant(manifest, item)
         varied = claim.item_claim(tmp_path, varied_manifest, varied_item)  # type: ignore[arg-type]
 
-    assert plain is not None and plain.reservation_mb == 125.0
-    assert varied is not None and varied.run_alone is run_alone
+    assert plain is not None and plain.claim.reservation_mb == 125.0
+    assert varied is not None and varied.claim.run_alone is run_alone
     if reservation is not None:
-        assert varied.reservation_mb == reservation
+        assert varied.claim.reservation_mb == reservation
 
 
 @pytest.mark.parametrize(
@@ -913,7 +918,7 @@ def test_item_with_pre_sim_commands_reserves_their_estimate_not_the_build(
     sized: list[tuple[JobRequest, bool]] = []
     original = MemorySizing.plan_work_item
 
-    def spy(self: MemorySizing, request: JobRequest | None, *, build: bool) -> MemoryClaim:
+    def spy(self: MemorySizing, request: JobRequest | None, *, build: bool) -> PlannedClaim:
         assert request is not None
         sized.append((request, build))
         return original(self, request, build=build)
@@ -930,8 +935,8 @@ def test_item_with_pre_sim_commands_reserves_their_estimate_not_the_build(
         with_hook_manifest, with_hook_item = _with_pre_sim_commands(manifest, item)
         claimed = claim.item_claim(tmp_path, with_hook_manifest, with_hook_item)  # type: ignore[arg-type]
 
-    assert claimed is not None and not claimed.run_alone
-    assert claimed.reservation_mb == reservation
+    assert claimed is not None and not claimed.claim.run_alone
+    assert claimed.claim.reservation_mb == reservation
     # The settled build is not the item's; its Pre-Sim Commands are.
     ((request, build),) = sized
     assert request.pre_sim_commands and not build

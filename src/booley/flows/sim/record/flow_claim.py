@@ -16,9 +16,9 @@ from typing import cast
 
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.job_estimates import JobRequest
-from booley.flows.memory_admission import MemorySizing
+from booley.flows.memory_admission import MemorySizing, PlannedClaim
 from booley.flows.test_runs import TestRun
-from booley.runtime.job_slots import MemoryClaim, SlotToken
+from booley.runtime.job_slots import SlotToken
 
 from .model import SimulationRecordManifest, frozen_resource_flags
 from .test_run_binding import work_item_test_runs
@@ -97,7 +97,7 @@ class FlowClaim:
 
     def item_claim(
         self, store_root: Path, manifest: SimulationRecordManifest, item: Mapping[str, object]
-    ) -> MemoryClaim | None:
+    ) -> PlannedClaim | None:
         """The claim *item* takes before it runs; ``None`` while it runs under the Flow's.
 
         An item reserves its build when it builds inside itself: a private build,

@@ -50,6 +50,7 @@ from hypothesis.stateful import precondition, rule, run_state_machine_as_test
 from booley.core.atomic_files import atomic_write_json
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext
+from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
 from booley.flows.sim.execution.contract import PreSimScopeStoppedError
 from booley.flows.sim.record import coordinator
 from booley.flows.sim.record.capacity import (
@@ -397,7 +398,7 @@ class LaneStepMachine(JobSlotStepMachine):
                 attempt_ordinal=lane.number,
                 attempt_directory=Path("attempt"),
                 publish=lane.bind,
-                memory=_CLAIM,
+                memory=PlannedClaim(lambda: MemoryAdmissionPlan(_CLAIM), None),
             ) as permit:
                 lane.permit = permit
                 while (name := self.scheduler.await_command()) != "close":

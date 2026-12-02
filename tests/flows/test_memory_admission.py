@@ -405,30 +405,30 @@ def test_work_item_claim_reserves_its_build_only_when_it_builds() -> None:
             request, build=build, records=records, budget_mb=budget, budget_error=error
         )
 
-    settled, _ = size(request, build=False)
-    building, _ = size(request, build=True)
+    settled = size(request, build=False).claim
+    building = size(request, build=True).claim
     assert (settled.reservation_mb, settled.run_alone) == (125.0, False)
     assert (building.reservation_mb, building.run_alone) == (500.0, False)
     # An item whose Target does not resolve, or whose run has no estimate, runs alone.
-    unknown, no_warning = size(None, build=False)
-    assert (unknown, no_warning) == (
+    unknown = size(None, build=False)
+    assert (unknown.claim, unknown.warning) == (
         job_slots.MemoryClaim(budget_mb=BUDGET_MIB, run_alone=True),
         None,
     )
-    unestimated, _ = size(
+    unestimated = size(
         request,
         build=False,
         records=[_record("top", "sim_prepare", 50), _record("top", "sim_build", 400)],
     )
-    assert unestimated.run_alone
+    assert unestimated.claim.run_alone and unestimated.unsized
     # Over the budget it runs alone, with the warning a Job gets; without a budget too.
     huge = [_record("top", "sim_prepare", 50), _record("top", "sim_run", 2000, test_run="smoke")]
-    over, warning = size(request, build=False, records=huge)
-    assert over.run_alone
-    assert warning == (
+    over = size(request, build=False, records=huge)
+    assert over.claim.run_alone and not over.unsized
+    assert over.warning == (
         "Memory estimate 2500 MiB exceeds the Memory Budget of 1200 MiB; this Job ran alone."
     )
-    _, unavailable = size(request, build=False, budget=None, error="no MemTotal")
+    unavailable = size(request, build=False, budget=None, error="no MemTotal").warning
     assert unavailable == "Memory Budget unavailable (no MemTotal); this Job ran alone."
 
 
@@ -437,10 +437,10 @@ def test_settled_work_item_reserves_sim_prepare_with_its_run() -> None:
     request = JobRequest("sim", "top", test_runs=("smoke",))
 
     def size(records):
-        claim, _ = admission.plan_work_item_claim(
+        plan = admission.plan_work_item_claim(
             request, build=False, records=records, budget_mb=BUDGET_MIB, budget_error=None
         )
-        return claim
+        return plan.claim
 
     with_setup = size(
         [
@@ -564,7 +564,7 @@ def test_estimate_margin_follows_the_sandbox_swap_allowance(
 
     assert _measure(booley_dir, _synth("a")).claim.reservation_mb == pytest.approx(synth_mib)
     sized = admission.MemorySizing(booley_dir).plan_work_item(JobRequest("synth", "a"), build=True)
-    assert sized.reservation_mb == pytest.approx(synth_mib)
+    assert sized.claim.reservation_mb == pytest.approx(synth_mib)
     specialist_claim = admission.measure_specialist_claim(booley_dir, "reviewer").claim
     assert specialist_claim.reservation_mb == pytest.approx(specialist_mib)
 
@@ -609,3 +609,32 @@ def test_job_threads_leave_companion_holders_out(slots: tuple[FakeWorld, Any]) -
 
     # Two Flow claims and two Specialists over 8 cores: only the Flows divide them.
     assert admission.job_threads_at_start(store, 8) == 4
+
+
+def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_budget(monkeypatch, 1200)
+    booley_dir = _booley_dir(tmp_path)
+    request = JobRequest("synth", "a")
+    sizing = admission.MemorySizing(booley_dir)
+    path = booley_dir / "runtime" / "resources" / "history.json"
+
+    def write(peak: float) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        document = {"$schema": SCHEMA, "records": _history(("a", peak))}
+        path.write_text(json.dumps(document), encoding="utf-8")
+
+    item = sizing.plan_work_item(request, build=True)
+    requeued = item.alone()
+    assert item.claim.run_alone and "No memory measurement yet" in sizing.warnings[0]
+
+    # The same (missing) file: nothing is read again.
+    assert item.replan(item.claim) is item.claim
+    write(400)
+    assert item.replan(item.claim).reservation_mb == 500.0
+    assert sizing.warnings == []
+    # A sized claim is final, and a requeued one never leaves the whole budget.
+    write(800)
+    assert item.replan(item.claim).reservation_mb == 500.0
+    assert requeued.replan(requeued.claim).run_alone

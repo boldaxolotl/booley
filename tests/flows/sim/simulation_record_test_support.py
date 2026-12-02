@@ -25,6 +25,7 @@ import pytest
 
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext, _Claim
+from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
 from booley.flows.sim.build_session import TargetCompileSurface
 from booley.flows.sim.coverage_invocation import (
     CoverageInvocationRequest,
@@ -1043,8 +1044,8 @@ class _FixedSizing:
         self.claim = claim
         self.warnings: list[str] = []
 
-    def plan_work_item(self, _request: object, *, build: bool) -> MemoryClaim:
-        return self.claim
+    def plan_work_item(self, _request: object, *, build: bool) -> PlannedClaim:
+        return PlannedClaim(lambda: MemoryAdmissionPlan(self.claim), None)
 
 
 def _managed(store: SlotStore, outer, *, holders: int = 2, **overrides: Any) -> AdmissionContext:
@@ -1081,7 +1082,8 @@ def _item_capacity(
     """Capacity whose every work item takes the admission's claim for itself."""
     sizing = admission.memory_sizing
     claim = sizing.claim if isinstance(sizing, _FixedSizing) else _holder_claim(lanes)
-    return _pinned_lanes(admission, manifest, project_data, lambda _item: claim, lanes=lanes)
+    planned = PlannedClaim(lambda: MemoryAdmissionPlan(claim), None)
+    return _pinned_lanes(admission, manifest, project_data, lambda _item: planned, lanes=lanes)
 
 
 def _capacity(
