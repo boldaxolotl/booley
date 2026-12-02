@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from booley.runtime import incontainer_setup, mcp_config
+from booley.runtime import incontainer_setup
 from tests.time_budget import hang_guard_s
 
 TOKEN = "pairing-token-0123"
@@ -56,8 +56,6 @@ class T3CodeFake:
     dashboard_cwds: list[object] = field(default_factory=list)
 
     def serving(self, port: int, **_kwargs: object) -> bool:
-        if port == mcp_config.http_port():
-            return True
         if port == incontainer_setup.T3_PORT:
             return self.running
         return port == _DASHBOARD_PORT and self.dashboard_running

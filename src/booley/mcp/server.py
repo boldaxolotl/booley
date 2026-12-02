@@ -116,7 +116,9 @@ from booley.runtime.mcp_config import (
     DEFAULT_HTTP_PORT,
     DEVELOPER_AGENT_ENV,
     HTTP_ENDPOINT_PATH,
+    HTTP_IDENTITY_PATH,
     HTTP_PORT_ENV,
+    http_identity,
     http_port,
 )
 from booley.runtime.owned_scratch import sweep_stale_scratch
@@ -2120,6 +2122,25 @@ def _run_http(port: int) -> None:
     loopback_http.serve(app, sock)
 
 
+def _identity_route(security: Any) -> Any:
+    """A read-only route naming this server as Booley's, under the host and origin checks of ``/mcp``.
+
+    It never touches the session manager, so it opens no MCP session.
+    """
+    from mcp.server.transport_security import TransportSecurityMiddleware
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, Response
+    from starlette.routing import Route
+
+    middleware = TransportSecurityMiddleware(security)
+
+    async def identity(request: Request) -> Response:
+        refusal = await middleware.validate_request(request, False)
+        return refusal or JSONResponse(http_identity())
+
+    return Route(HTTP_IDENTITY_PATH, identity, methods=["GET"])
+
+
 def _streamable_http_app(server: Server):
     """Build Booley's JSON-response HTTP adapter with loopback-only headers."""
     from mcp.server.transport_security import TransportSecuritySettings
@@ -2135,6 +2156,7 @@ def _streamable_http_app(server: Server):
             max_request_body_size=4 * 1024 * 1024,
             transport_security=security,
             host=_HTTP_HOST,
+            custom_starlette_routes=[_identity_route(security)],
         )
     )
 
