@@ -992,11 +992,13 @@ def test_stepped_items_after_the_first_measurement_run_together(
             scenario.project / ".booley",
             [{**record, "finished_at": utc_now_rfc3339()} for record in measured],
         )
+
         # Beta's entry is resized in place while alpha still holds its own.
-        _step(
-            machine,
-            lambda: not any(t.memory.run_alone for t in scenario.store.observe(CLASS_MEMORY)[1]),
-        )
+        def resized_in_place() -> bool:
+            queued = scenario.store.observe(CLASS_MEMORY)[1]
+            return bool(queued) and not any(t.memory.run_alone for t in queued)
+
+        _step(machine, resized_in_place)
         (resized,) = scenario.store.observe(CLASS_MEMORY)[1]
         assert resized.lease_id == beta.lease_id
         # Alpha is the only one that ran alone: once it is done, beta and gamma run together.
