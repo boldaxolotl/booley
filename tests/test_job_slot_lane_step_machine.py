@@ -142,6 +142,13 @@ _OUTCOMES = (
 
 
 @functools.cache
+def _planned(claim: Any) -> Any:
+    """The claim as an item takes it: planned once, never planned again."""
+    from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
+
+    return PlannedClaim(lambda: MemoryAdmissionPlan(claim), None)
+
+
 def _manifest() -> Any:
     return _named_manifest(("alpha", "beta"))
 
@@ -281,9 +288,10 @@ class RecordProcess(Actor):
         timeout: float | None = None,
         cancellation: Callable[[], bool] = lambda: False,
         cause: Callable[[], str | None] | None = None,
-        claim: Callable[[Any], Any] = lambda _item: _CLAIM,
+        claim: Callable[[Any], Any] | None = None,
     ) -> None:
         """A capacity under the Flow's claim, with *lanes* pinned."""
+        claim = claim or (lambda _item: _planned(_CLAIM))
         self.manifest = manifest or _manifest()
         if self.flow_token is None:
             # As ``flow_claim.py`` does before items take their own claims: admitted, then zero.
@@ -389,8 +397,6 @@ class LaneStepMachine(JobSlotStepMachine):
         return lane
 
     def _run_lane(self, lane: Lane) -> None:
-        from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
-
         record = self.record
         try:
             with record.capacity.child_permit(
@@ -399,7 +405,7 @@ class LaneStepMachine(JobSlotStepMachine):
                 attempt_ordinal=lane.number,
                 attempt_directory=Path("attempt"),
                 publish=lane.bind,
-                memory=PlannedClaim(lambda: MemoryAdmissionPlan(_CLAIM), None),
+                memory=_planned(_CLAIM),
             ) as permit:
                 lane.permit = permit
                 while (name := self.scheduler.await_command()) != "close":
