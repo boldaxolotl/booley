@@ -96,6 +96,11 @@ pub struct CachedSignal {
 }
 
 impl CachedSignal {
+    /// Whether the signal holds real numbers rather than bit vectors.
+    pub fn is_real(&self) -> bool {
+        self.var_type == "real" || self.var_type == "realtime"
+    }
+
     /// Whether any of `patterns` selects this signal: a stored signal by its
     /// name, a slice row by its exact name (see `SignalPattern::selects`).
     pub fn matches(&self, patterns: &[crate::signal::SignalPattern]) -> bool {
@@ -142,6 +147,38 @@ impl ColumnCache {
     /// if the file is missing, truncated or not a readable FST.
     pub fn load_from_file(store_path: &Path) -> Result<ColumnCache, crate::fst::StoreLoadError> {
         crate::fst::load_fst(store_path)
+    }
+
+    /// Like `load_from_file`, but reads no signal at load: the store has no
+    /// clock period and no reset.
+    pub fn load_without_probe(
+        store_path: &Path,
+    ) -> Result<ColumnCache, crate::fst::StoreLoadError> {
+        crate::fst::load_fst_with(store_path, false)
+    }
+
+    /// The first stored signal named exactly `name`, as stored or without the
+    /// store-wide scope (the form `list` prints). Unlike `-s` patterns, a
+    /// bare name does not match the end of a longer one. A miss names why: a
+    /// bit slice and a glob are refused, anything else is unknown.
+    pub fn exact_signal(&self, name: &str, option: &str) -> Result<usize, String> {
+        let prefix = self.scope_prefix();
+        let found = self.signals[..self.stored].iter().position(|s| {
+            s.name == name || s.name.strip_prefix(prefix).is_some_and(|rest| rest == name)
+        });
+        if let Some(index) = found {
+            return Ok(index);
+        }
+        self.refuse_slice(name, option)?;
+        // Only `*` and `?` mark a glob: a `[` in a scope is part of the name.
+        if name.contains(['*', '?']) {
+            return Err(format!(
+                "{option} '{name}' is a glob; {option} takes exact signal names"
+            ));
+        }
+        Err(format!(
+            "{option}: no signal is named '{name}'; {option} takes exact names as `bwave list` prints them"
+        ))
     }
 
     /// Distinct signals in the store, deduplicated by `group_id` the same
@@ -5558,6 +5595,13 @@ mod tests {
     /// Build an FST store from VCD text via the streaming build handler and
     /// load it back through the query-facing `ColumnCache` interface.
     fn build_cache(vcd_text: &str) -> ColumnCache {
+        build_cache_with(vcd_text, ColumnCache::load_from_file)
+    }
+
+    fn build_cache_with(
+        vcd_text: &str,
+        load: fn(&Path) -> Result<ColumnCache, crate::fst::StoreLoadError>,
+    ) -> ColumnCache {
         let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("bwave_cache_test_{}_{}.fst", std::process::id(), n));
@@ -5567,7 +5611,7 @@ mod tests {
             crate::fst::FstBuildHandler::new(&header, None, &path).expect("open fst for writing");
         h.parse_bytes(&mut reader, None).unwrap();
         h.finalize_and_write().unwrap();
-        let cache = ColumnCache::load_from_file(&path).expect("load fst");
+        let cache = load(&path).expect("load fst");
         let _ = std::fs::remove_file(&path);
         cache
     }
@@ -5613,6 +5657,17 @@ b00001010 #
         assert_eq!(cache.first_rise_tick, 5);
         assert_eq!(cache.sim_end_tick, 30);
         assert_eq!(cache.timescale_str, "1ns");
+    }
+
+    #[test]
+    fn load_without_probe_reads_no_clock_or_reset() {
+        let probed = build_cache(BASIC_VCD);
+        assert_eq!(probed.clock_period_ticks, 10);
+        assert!(probed.reset.is_some());
+        let bare = build_cache_with(BASIC_VCD, ColumnCache::load_without_probe);
+        assert_eq!(bare.clock_period_ticks, 0);
+        assert!(bare.reset.is_none());
+        assert_eq!(bare.read_transitions(0).len(), 7);
     }
 
     #[test]

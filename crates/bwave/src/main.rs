@@ -7,7 +7,7 @@
 //! moved to embedded docs (`bwave docs`) in Phase 3.
 
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
 use std::path::Path;
 use std::process;
 
@@ -59,6 +59,9 @@ enum Command {
     /// Horizontal waveform table (rows=signals, cols=cycles)
     #[command(long_about = include_str!("../docs/public/commands/wave.md"))]
     Wave(WaveArgs),
+    /// Every change of exact signals in a tick window, thinned to columns
+    #[command(hide = true)]
+    Window(WindowArgs),
     /// Snapshot all signals at a single time point
     #[command(long_about = include_str!("../docs/public/commands/value.md"))]
     Value(ValueArgs),
@@ -150,12 +153,20 @@ struct GlobalOpts {
     wrapper_warning: Vec<String>,
 }
 
-fn positive_limit(value: &str) -> Result<usize, String> {
+fn positive_count(value: &str, flag: &str) -> Result<usize, String> {
     value
         .parse::<usize>()
         .ok()
         .filter(|&n| n > 0)
-        .ok_or_else(|| "--limit must be a positive integer".to_string())
+        .ok_or_else(|| format!("{flag} must be a positive integer"))
+}
+
+fn positive_limit(value: &str) -> Result<usize, String> {
+    positive_count(value, "--limit")
+}
+
+fn positive_columns(value: &str) -> Result<usize, String> {
+    positive_count(value, "--columns")
 }
 
 fn text_format_only(command: &str, g: &GlobalOpts) {
@@ -287,6 +298,30 @@ struct ListArgs {
 
     #[command(flatten)]
     global: GlobalOpts,
+}
+
+#[derive(Args, Debug)]
+struct WindowArgs {
+    #[arg(value_name = "STORE_FILE")]
+    bwave: String,
+
+    /// Exact signal name (repeatable), as `list` prints it. Append %d/%b/%h for radix.
+    #[arg(short = 's', long = "signals", required = true, action = clap::ArgAction::Append,
+          value_name = "NAME[%RADIX]")]
+    signals: Vec<String>,
+
+    /// Tick window START:END (Nt ticks or physical units; an open side is the trace bound)
+    #[arg(
+        short = 't',
+        long = "time",
+        allow_hyphen_values = true,
+        value_name = "START:END"
+    )]
+    time: String,
+
+    /// Number of columns the window's changes are thinned to
+    #[arg(long, value_parser = positive_columns)]
+    columns: usize,
 }
 
 #[derive(Args, Debug)]
@@ -542,6 +577,16 @@ struct StuckArgs {
 //   Patterns / values shared parsing helpers
 // ===================================================================
 
+/// Split the radix suffix from a raw -s value. Exit rather than skip: a
+/// mistyped radix used to silently remove that signal from the query's
+/// result set.
+fn parse_radix_or_exit(raw: &str) -> (String, bwave::format::Radix) {
+    parse_radix_suffix(raw).unwrap_or_else(|error| {
+        eprintln!("ERROR: {error}");
+        process::exit(2);
+    })
+}
+
 /// Build (patterns, signal_radixes) from a raw -s list. Empty list defaults
 /// to the wildcard pattern.
 fn split_patterns_and_radixes(
@@ -550,18 +595,7 @@ fn split_patterns_and_radixes(
     if signals.is_empty() {
         return (vec!["*".to_string()], Vec::new());
     }
-    let pairs: Vec<_> = signals
-        .iter()
-        .map(|s| match parse_radix_suffix(s) {
-            Ok(pair) => pair,
-            // Exit rather than skip: a mistyped radix used to silently
-            // remove that signal from the query's result set.
-            Err(e) => {
-                eprintln!("ERROR: {}", e);
-                process::exit(2);
-            }
-        })
-        .collect();
+    let pairs: Vec<_> = signals.iter().map(|s| parse_radix_or_exit(s)).collect();
     let pats = pairs.iter().map(|(p, _)| p.clone()).collect();
     let rads = pairs
         .into_iter()
@@ -927,7 +961,14 @@ fn run_build(args: BuildArgs) {
 /// to get a loadable store, and exit 1. One line (not ERROR plus a hint line)
 /// so a caller that keeps only the last stderr line still sees both.
 fn load_store_or_exit(store_path: &str) -> ColumnCache {
-    ColumnCache::load_from_file(Path::new(store_path)).unwrap_or_else(|error| {
+    load_store_with_or_exit(store_path, ColumnCache::load_from_file)
+}
+
+fn load_store_with_or_exit(
+    store_path: &str,
+    load: fn(&Path) -> Result<ColumnCache, bwave::fst::StoreLoadError>,
+) -> ColumnCache {
+    load(Path::new(store_path)).unwrap_or_else(|error| {
         let hint = match error {
             bwave::fst::StoreLoadError::Missing(_) => "build it with",
             // A simulator-written FST has no VCD to rebuild from, so the
@@ -1130,6 +1171,46 @@ fn run_signal(args: SignalArgs) {
         ..Default::default()
     };
     query_bwave(&args.bwave, cfg);
+}
+
+fn run_window(args: WindowArgs) {
+    require_bwave(&args.bwave, "bwave window");
+    let radixes: Vec<_> = args
+        .signals
+        .iter()
+        .map(|s| parse_radix_or_exit(s))
+        .collect();
+    let cache = load_store_with_or_exit(&args.bwave, ColumnCache::load_without_probe);
+    if cache.signals.is_empty() {
+        eprintln!("ERROR: {}", bwave::cache::no_signals_in_store_message());
+        process::exit(2);
+    }
+    let fail = |error: String| -> ! {
+        eprintln!("ERROR: {error}");
+        process::exit(2);
+    };
+    let rows: Vec<_> = radixes
+        .into_iter()
+        .map(|(name, radix)| {
+            let index = cache
+                .exact_signal(&name, "window")
+                .unwrap_or_else(|error| fail(error));
+            (index, radix)
+        })
+        .collect();
+    let (start, end) =
+        bwave::window::resolve_window(&args.time, &cache).unwrap_or_else(|error| fail(error));
+    let window = bwave::window::window_rows(&cache, &rows, start, end, args.columns as u64);
+    let mut out = io::stdout().lock();
+    let written = serde_json::to_writer(&mut out, &window)
+        .map_err(io::Error::from)
+        .and_then(|()| writeln!(out));
+    if let Err(error) = written {
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            eprintln!("ERROR: cannot write the window: {error}");
+            process::exit(1);
+        }
+    }
 }
 
 fn run_wave(args: WaveArgs) {
@@ -1542,6 +1623,7 @@ fn main() {
         Command::List(a) => run_list(a),
         Command::Signal(a) => run_signal(a),
         Command::Wave(a) => run_wave(a),
+        Command::Window(a) => run_window(a),
         Command::Value(a) => run_value(a),
         Command::Find(a) => run_find(a),
         Command::Sample(a) => run_sample(a),

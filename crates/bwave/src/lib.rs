@@ -11,6 +11,7 @@ pub mod signal;
 pub mod slice;
 pub mod vcd_chunk;
 pub mod virtual_signal;
+pub mod window;
 
 use format::{Radix, TimeToken, VerilogLiteral};
 
@@ -185,10 +186,7 @@ impl ExtractConfig {
             // worse than an upfront error.
             if let Some(hi) = self.time_max {
                 if self.time_min > hi {
-                    return Err(format!(
-                        "-t '{}': start ({}) is after end ({}) — did you mean `{}:{}`?",
-                        s, self.time_min, hi, hi, self.time_min,
-                    ));
+                    return Err(format::reversed_range_message(&s, self.time_min, hi));
                 }
             }
         }
