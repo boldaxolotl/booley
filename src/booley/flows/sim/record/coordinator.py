@@ -55,6 +55,7 @@ from .model import (
 )
 from .planning import manifest_digest, verify_workload
 from .pre_sim_evidence import PreSimFiring, PreSimFiringDecoder
+from .project_writes import ProjectWriteWatch
 from .resume import ValidatedResumeManifest
 from .run_directory import (
     expand_run_directory,
@@ -320,7 +321,7 @@ class SimulationRecord:
     ) -> SimulationRecordOutcome:
         self._raise_if_cancelled(request)
         recovery = store.scan(manifest)
-        self._run_pending(store, manifest, recovery, request)
+        warnings = self._run_pending(store, manifest, recovery, request)
         self._raise_if_cancelled(request)
         target = cast(Mapping[str, str], manifest.document["target"])
         coverage = cast(Mapping[str, object], manifest.document["workload"])["coverage"] is True
@@ -355,7 +356,7 @@ class SimulationRecord:
                 str(exc), replace(failure, coverage_reference=reference)
             ) from exc
         final = store.scan(manifest)
-        return _outcome(store, manifest, summary, final, reference)
+        return _outcome(store, manifest, summary, final, reference, warnings)
 
     @staticmethod
     def _raise_if_cancelled(request: NewSimulationRecordRunRequest) -> None:
@@ -454,7 +455,7 @@ class SimulationRecord:
         manifest: SimulationRecordManifest,
         recovery: SimulationRecordRecovery,
         request: NewSimulationRecordRunRequest,
-    ) -> None:
+    ) -> tuple[str, ...]:
         project_root = request.project_root
         project_data = resolve_checkout_booley_dir(project_root)
         main_dir = main_booley_dir_of(project_root)  # records are Common Booley State
@@ -487,18 +488,28 @@ class SimulationRecord:
             if flow_claim is None
             else lambda item: flow_claim.item_claim(store.root, manifest, item),
         )
-        self._scheduler(capacity, store, manifest, project_root, invocation, request).run(pending)
+        watch = ProjectWriteWatch.begin(
+            manifest,
+            pending,
+            project_root,
+            (project_data, main_dir, store.root, request.invocation_directory),
+        )
+        self._scheduler(capacity, store, manifest, project_root, invocation, request, watch).run(
+            pending
+        )
         self._raise_if_cancelled(request)
+        return () if watch is None else watch.warnings()
 
     def _scheduler(
-        self, capacity, store, manifest, project_root, invocation, request
+        self, capacity, store, manifest, project_root, invocation, request, watch
     ) -> BoundedSimulationRecordScheduler:
+        def execute(attempt: ScheduledAttempt, child_id: str | None) -> bool | None:
+            return self._execute_scheduled(store, manifest, attempt, invocation, request, child_id)
+
         return BoundedSimulationRecordScheduler(
             capacity,
             allocate=lambda item: self._allocate_scheduled(store, manifest, project_root, item),
-            execute=lambda attempt, child_id: self._execute_scheduled(
-                store, manifest, attempt, invocation, request, child_id
-            ),
+            execute=execute if watch is None else watch.timed(execute),
             prepare_child=lambda attempt, child_id: self._prepare_child(
                 store, manifest, attempt, invocation, request, child_id
             ),
@@ -773,6 +784,7 @@ def _outcome(
     summary: Mapping[str, object],
     recovery: SimulationRecordRecovery,
     coverage_reference: CoverageRecordReference | None = None,
+    warnings: tuple[str, ...] = (),
 ) -> SimulationRecordOutcome:
     facts, observations = _acceptance_facts(store, manifest, recovery, coverage_reference)
     complete = cast(bool, summary["complete"])
@@ -788,6 +800,7 @@ def _outcome(
         facts,
         _acceptance_ready(manifest, observations, complete, grade),
         _recovery_status(store.manifest_path, manifest_digest(manifest), recovery),
+        diagnostics=warnings,
         pre_sim_firings=collect_pre_sim_firings(store.manifest_path, booley_dir=store.booley_dir),
     )
 

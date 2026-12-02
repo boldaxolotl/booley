@@ -8,12 +8,21 @@ from __future__ import annotations
 
 import glob
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import cast
 
 from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
 from booley.runtime.worktree_snapshot import git_ls_files
+
+from .model import SimulationRecordManifest
+
+
+def plans_own_run_directory(manifest: SimulationRecordManifest) -> bool:
+    """Whether the record froze an own run directory per attempt (``sim-run-view``)."""
+    workload = cast(Mapping[str, object], manifest.document["workload"])
+    return cast(Mapping[str, object], workload["run_cwd"])["kind"] == "own"
 
 
 class OwnRunDirectoryError(RuntimeError):
