@@ -673,6 +673,7 @@ def test_parent_artifact_kind_is_part_of_reuse_ancestry(
     refreshed = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
 
     assert refreshed.steps[1].reason.code == "parent-changed"
+    assert lifecycle.planned_result(refreshed, docker).status is lifecycle.Status.STALE
 
 
 def test_validate_rejects_candidates_changed_after_preparation(
