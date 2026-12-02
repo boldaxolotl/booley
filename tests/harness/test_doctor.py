@@ -782,7 +782,7 @@ def test_doctor_fails_when_devcontainer_tracked(tmp_path, monkeypatch, capsys):
     inner = doctor.subprocess.run
 
     def fake_run(cmd, **kwargs):
-        if cmd[:2] == ["git", "ls-files"] and ".devcontainer" in cmd:
+        if cmd[0] == "git" and "ls-files" in cmd and ".devcontainer" in cmd:
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=".devcontainer/devcontainer.json\n", stderr=""
             )

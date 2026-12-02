@@ -2965,6 +2965,44 @@ def test_issuance_refuses_an_image_without_a_usable_t3_code_policy(
     assert not (project / ".devcontainer" / "t3code-policy.json").exists()
 
 
+def _loosen(policy: Path, _project: Path) -> None:
+    loosened = policy.read_bytes().replace(b'"connect": false', b'"connect": true')
+    assert loosened != policy.read_bytes()
+    policy.write_bytes(loosened)
+
+
+def _relink(policy: Path, project: Path) -> None:
+    # Same bytes, but no longer the regular file issuance wrote.
+    writable = project / ".booley" / "policy.json"
+    writable.write_bytes(policy.read_bytes())
+    policy.unlink()
+    symlink_or_skip(policy, writable)
+
+
+@pytest.mark.parametrize("tamper", [_loosen, _relink], ids=["rewritten", "symlinked"])
+def test_validate_refuses_a_t3_code_policy_changed_since_issuance(
+    issued, monkeypatch, request, tamper
+):
+    project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_ONLY)
+    issued_spec, path = _issue_spec(project, spec)
+    runtime_spec.validate(project, issued_spec, path)
+    tamper(runtime_spec.t3_policy_path(project), project)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
+        runtime_spec.validate(project, issued_spec, path)
+
+
+def test_validate_refuses_a_devcontainer_folder_tracked_by_git(issued, monkeypatch) -> None:
+    assert _HOST_GIT is not None, "real Git is required to track the folder"
+    project, spec, path, _stamp = issued
+    run_bounded_child([_HOST_GIT, "-C", str(project), "init", "-q"], check=True)
+    run_bounded_child(
+        [_HOST_GIT, "-C", str(project), "add", "-f", ".devcontainer/devcontainer.json"], check=True
+    )
+    monkeypatch.setenv("PATH", os.pathsep.join((os.environ["PATH"], str(Path(_HOST_GIT).parent))))
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="tracked by git"):
+        runtime_spec.validate(project, spec, path)
+
+
 _GATEWAY_TOML = (
     '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n\n'
     '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n'

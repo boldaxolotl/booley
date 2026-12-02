@@ -10,6 +10,7 @@ import posixpath
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import sysconfig
 import tempfile
@@ -63,7 +64,7 @@ from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
-from booley.runtime import auth_token, host_docker, mount_history
+from booley.runtime import auth_token, host_docker, mount_history, platform_paths
 from booley.runtime import devcontainer as dc
 from booley.runtime import project_image as pi
 from booley.runtime.auth_token import WORKSPACE_ID_ENV
@@ -1082,6 +1083,11 @@ def _validate_grant_identity(
 def validate(project_root: Path, spec: dict[str, Any], spec_path: Path) -> Issuance:
     """Validate every authority-bearing field against the current host issuance."""
     project = project_root.resolve(strict=True)
+    if devcontainer_tracked(project):
+        raise RuntimeSpecError(
+            ".devcontainer/ is tracked by git, so a checkout can replace issued files; "
+            "remove it from git and keep it untracked"
+        )
     egress = _host_egress_mode()
     stamp = authenticate(project, spec, spec_path)
     with _authority_errors(spec), _issuance_requirements(project, spec, stamp) as requirements:
@@ -1112,7 +1118,45 @@ def _validate_issued(
     _validate_generated_spec(project, spec, requirements, stamp, egress)
     _validate_bind_sources(spec["mounts"])
     _validate_image_identity(project, spec, stamp)
+    _validate_t3_policy_file(project, spec)
     _validate_grant_identity(stamp, requirements)
+
+
+def devcontainer_tracked(project_root: Path) -> bool:
+    """Whether Git tracks anything under the Project's ``.devcontainer/``.
+
+    An unanswerable probe (no Git, not a repository, a timeout) counts as untracked.
+    """
+    try:
+        result = platform_paths.run_captured_bounded(
+            # Listing the index needs no file-system monitor.
+            ["git", "-c", "core.fsmonitor=false", "ls-files", "--", ".devcontainer"],
+            timeout=10,
+            cwd=project_root,
+            errors="strict",
+        )
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def _validate_t3_policy_file(project: Path, spec: dict[str, Any]) -> None:
+    """Require the mounted T3 Code policy to hold exactly what issuance writes.
+
+    The expected bytes are derived again from the pinned image, not read from the stamp,
+    so a Sandbox issued before this check needs no reissue.
+    """
+    expected = _narrowed_t3_policy(spec)
+    if expected is None:
+        return
+    path = t3_policy_path(project)
+    try:
+        # The issued policy is a regular file; issuance never writes a link.
+        actual = None if path.is_symlink() else path.read_bytes()
+    except OSError:
+        actual = None
+    if actual != expected:
+        raise RuntimeSpecError(f"{path} differs from the issued T3 Code policy")
 
 
 def authenticate(project_root: Path, spec: dict[str, Any], spec_path: Path) -> Issuance:
