@@ -269,7 +269,11 @@ def _planned_run_cwd(
     if recorded is not None and (
         set_cwd is None or (recorded["kind"] == "literal" and recorded["configured"] == set_cwd)
     ):
-        return cast(str, recorded["configured"]), cast(str, recorded["kind"]), None
+        return (
+            cast(str, recorded["configured"]),
+            cast(str, recorded["kind"]),
+            cast("str | None", recorded.get("cwd")),
+        )
     own = own_run_cwd(root)
     if own is not None:
         return own, "own", run_view_cwd(root)

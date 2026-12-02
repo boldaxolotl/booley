@@ -552,12 +552,21 @@ def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
 
 
 @pytest.mark.parametrize(
-    ("run_cwd", "planned_with_flag"),
-    [(None, True), ("tests/work", True), ("tests/work", False)],
-    ids=["own", "literal", "literal-planned-without-flag"],
+    ("run_cwd", "planned_with_flag", "keep_run_cwd"),
+    [
+        (None, True, True),
+        ("tests/work", True, True),
+        ("tests/work", False, True),
+        ("tests/work", True, False),
+    ],
+    ids=["own", "literal", "literal-planned-without-flag", "literal-removed-on-resume"],
 )
 def test_resume_under_the_flag_keeps_the_own_run_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str | None, planned_with_flag: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_cwd: str | None,
+    planned_with_flag: bool,
+    keep_run_cwd: bool,
 ) -> None:
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
@@ -579,7 +588,8 @@ def test_resume_under_the_flag_keeps_the_own_run_directory(
             tmp_path, monkeypatch, targets, interrupt, flow=flow, files=files
         )
     (manifest,) = (tmp_path / "reports").rglob("manifest.json")
-    (tmp_path / ".booley/booley.toml").write_text(cwd_line + flag, encoding="utf-8", newline="\n")
+    resumed_toml = (cwd_line if keep_run_cwd else "") + flag
+    (tmp_path / ".booley/booley.toml").write_text(resumed_toml, encoding="utf-8", newline="\n")
     sim_runs = tmp_path / ".booley/.runtime/sim-runs"
     planned = json.loads(manifest.read_text())["workload"]["run_cwd"]
     assert planned["kind"] == ("own" if planned_with_flag else "literal")
