@@ -22,6 +22,7 @@ from booley.flows.sim.adapter_transport import (
     AdapterTestResult,
     AdapterTraceResult,
     AdapterTransportIdentity,
+    partial_result_identity,
     write_adapter_result,
 )
 from booley.flows.sim.build import PreparedSimulationBuild
@@ -986,6 +987,8 @@ def _fake_simulator(captured, script: str) -> None:
             selected_tests=work.tests,
             result_path=Path(work.adapter_result_path),
         )
+        if captured.get("partial"):
+            identity = partial_result_identity(identity)
         write_adapter_result(identity, result)
     if "hook_events" in captured and "BOOLEY_COVERAGE_HOOK_EVIDENCE" in exports:
         document = {
@@ -1517,6 +1520,19 @@ _OUTCOME_CASES = [
         ("timeout", _ABORTED),
         ["COV_SIMULATION_ABORTED"],
         id="timeout",
+    ),
+    pytest.param(
+        {
+            "result": replace(
+                _row("timeout", detail="t", termination="timeout", failure_kind="timeout"),
+                trace=AdapterTraceResult("incident", detail="trace conversion had not finished"),
+            ),
+            "partial": True,
+            "process": SubprocessResult(returncode=1),
+        },
+        ("timeout", _ABORTED),
+        ["COV_SIMULATION_ABORTED"],
+        id="pending-partial-timeout",
     ),
     pytest.param(
         {
