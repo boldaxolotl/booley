@@ -72,19 +72,27 @@ runs.
    Sandbox Image from scratch (see Measurements). Bootstrap warns that no
    `claude` or `codex` is on PATH, which only affects Project Setup on the QA
    Host.
-5. Create the Project and its Sandbox:
+5. For agent work in the Sandbox, copy a credential into the QA config home
+   and give it to `qa`, for example:
+
+   ```bash
+   docker cp ~/.config/booley/claude-oauth-token qa-host:/home/qa/.config/booley/
+   docker exec qa-host chown qa:qa /home/qa/.config/booley/claude-oauth-token
+   docker exec qa-host chmod 600 /home/qa/.config/booley/claude-oauth-token
+   ```
+
+   Do this before `booley init`: init reads the stored token only when it
+   runs, so a token added after it takes effect only after
+   `qa$ booley session refresh`.
+6. Create the Project and its Sandbox:
 
    ```bash
    qa$ mkdir -p /home/qa/<project> && cd /home/qa/<project> && git init -q && booley init
    qa$ booley session up
    ```
 
-   For agent work in the Sandbox, first copy a credential into the QA config
-   home, for example
-   `docker cp ~/.config/booley/claude-oauth-token qa-host:/home/qa/.config/booley/`,
-   then `chown qa:qa` and `chmod 600` it. `booley session up` prints
-   `T3 Code relay: 127.0.0.1:<port>`.
-6. Pair a browser on the outer host. In the Project, get a pairing link, which
+   `booley session up` prints `T3 Code relay: 127.0.0.1:<port>`.
+7. Pair a browser on the outer host. In the Project, get a pairing link, which
    is valid for 5 minutes:
 
    ```bash
