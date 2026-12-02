@@ -65,6 +65,7 @@ from tests.fusesoc_test_support import (
     INHERITED_CORE_TEXT,
     fusesoc_setup_runner,
     relocated_project,
+    shadowed_stealth_project,
     symlinked_booley_dir,
     touch_declared_sources,
 )
@@ -1183,6 +1184,82 @@ class TestMissingSourcePreflight:
             "baseline; create it with: git worktree add "
             f"{quote_arg('worktrees/scalar_1bfe1733')} <commit-ish>"
         ) in msg
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            "own-core",
+            "dependency-core",
+            "conditional-append",
+            "virtual-provider",
+            "literal-bracket",
+            "root-only",
+            "isolated-registry",
+        ],
+    )
+    def test_stealth_path_beside_core_and_at_root_is_refused(self, tmp_path: Path, shape: str):
+        kept = shape in {"root-only", "isolated-registry"}
+        name = "x[0].sv" if shape == "literal-bracket" else "x.sv"
+        cores = shadowed_stealth_project(
+            tmp_path,
+            "own-core" if kept or name != "x.sv" else shape,
+            beside=shape != "root-only",
+            name=name,
+        )
+        if shape == "isolated-registry":
+            (tmp_path / ".booley" / "booley.toml").write_text(
+                "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"
+            )
+        handle = _handle(tmp_path, "top#sim" if shape.endswith(("core", "provider")) else "sim")
+        if kept:
+            preflight_target_sources_for_ref(
+                tmp_path, TargetRef(handle.name, handle.vlnv, handle.core_file)
+            )
+            return
+        calls: list[dict[str, object]] = []
+        with pytest.raises(TargetResolutionError) as exc_info:
+            resolve_target_handle(
+                handle, build_root=tmp_path / "build", runner=fusesoc_setup_runner(calls=calls)
+            )
+        message = str(exc_info.value)
+        assert str(cores / "rtl" / name) in message
+        assert str(tmp_path / "rtl" / name) in message
+        assert f"remove or rename {cores / 'rtl' / name}" in message
+        assert calls == []
+
+    def test_stealth_path_only_beside_core_is_a_missing_source_not_a_shadow(self, tmp_path: Path):
+        # A Stealth core's files root is the Project Root, so the existing check owns this case.
+        shadowed_stealth_project(tmp_path, "own-core", rooted=False)
+        handle = _handle(tmp_path, "sim")
+        with pytest.raises(MissingSourceError, match=r"rtl/x\.sv") as exc_info:
+            preflight_target_sources_for_ref(
+                tmp_path, TargetRef(handle.name, handle.vlnv, handle.core_file)
+            )
+        assert "remove or rename" not in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "core_text",
+        [
+            "CAPI=2:\nname: [unclosed\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: 3}\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: {files: ['$ROOT/x.sv']}}\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: {files: ['/abs/x.sv']}}\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: {files: ['rtl/x.sv']}}\n",
+        ],
+        ids=["unreadable", "bad-fileset", "variable", "absolute", "unreadable-path"],
+    )
+    def test_stealth_shadowed_scan_skips_what_it_cannot_compare(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, core_text: str
+    ):
+        cores = shadowed_stealth_project(tmp_path, "own-core")
+        core = cores / "stealth.core"
+        core.write_text(core_text, encoding="utf-8")
+
+        def fail(_self: Path, _other: Path) -> bool:
+            raise OSError("unreadable")
+
+        monkeypatch.setattr(Path, "samefile", fail)
+        assert fusesoc_registry.shadowed_core_sources(tmp_path, core) == []
 
     def test_worktree_hint_quotes_the_root(self, tmp_path: Path):
         root = "worktrees/it's base"
@@ -2412,7 +2489,10 @@ def _relocated_stealth_project(tmp_path: Path, mode: str = "") -> tuple[Path, Pa
     project = tmp_path / "proj"
     state = relocated_project(project)
     (state / "booley.toml").write_text(mode, encoding="utf-8")
-    _write_core(state / "cores", _CORE_TEXT.replace("::demo_core:0", "::stealth:0"))
+    # Sources only at the Project Root: a copy beside the core would be refused (#6324).
+    _write_core(
+        state / "cores", _CORE_TEXT.replace("::demo_core:0", "::stealth:0"), create_sources=False
+    )
     for relative in ("rtl/counter_pkg.sv", "rtl/counter.sv", "tb/tb_counter.sv"):
         (project / relative).parent.mkdir(parents=True, exist_ok=True)
         (project / relative).write_text("// fixture\n", encoding="utf-8")
