@@ -22,6 +22,7 @@ from tests.architecture.import_graph import (
 )
 
 _SOURCE_ROOT = Path(__file__).parents[2] / "src" / "booley"
+_TESTS_ROOT = Path(__file__).parents[1]
 _SEED = Path("seed.py")
 
 _SIMULATION_RECORD_STORAGE_TYPES = frozenset(
@@ -98,7 +99,7 @@ def test_production_source_dependencies_obey_approved_contract(
 def _assert_callers_issue_through_requests() -> None:
     """Only Sandbox Issuance uses the prepared steps, and it prints nothing itself."""
     steps = re.compile(
-        r"inspect_prepared|issue_prepared|SpecBuilder|PreparedSessionSpec"
+        r"inspect_prepared|issue_prepared|SpecBuilder|PreparedSessionSpec|SessionSpecInputs"
         r"|current_sandbox_spec_sources|(?:session_issuance|issuance|runtime_spec)\.preview\("
     )
     issuance = _SOURCE_ROOT / "runtime" / "session_issuance.py"
@@ -109,6 +110,16 @@ def _assert_callers_issue_through_requests() -> None:
         if path != issuance and steps.search(path.read_text(encoding="utf-8"))
     ]
     assert users == [], "prepared steps used outside Sandbox Issuance"
+    retired = re.compile(
+        r"\b(inspect_prepared|issue_prepared|SpecBuilder|_?PreparedSessionSpec|_?SessionSpecInputs)\b"
+        r"|\._build\(|(?:session_issuance|runtime_spec)\.preview\("
+    )
+    test_users = [
+        path.relative_to(_TESTS_ROOT).as_posix()
+        for path in _TESTS_ROOT.rglob("*.py")
+        if path != Path(__file__) and retired.search(path.read_text(encoding="utf-8"))
+    ]
+    assert test_users == [], "Sandbox Issuance's prepared steps used outside it"
     printed = [
         node.lineno
         for node in ast.walk(ast.parse(source))

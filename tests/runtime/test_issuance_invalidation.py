@@ -17,8 +17,7 @@ from tests.lifecycle_lock_support import observe_lifecycle_contention
 from tests.session_issuance_support import (
     SANDBOX_IMAGE_ID,
     install_trusted_validator,
-    issue_built,
-    plain_builder,
+    issue_project,
     sandbox_image,
 )
 from tests.time_budget import hang_guard_s
@@ -254,7 +253,7 @@ def test_leftover_refresh_journal_blocks_no_command(
     # clock, which only patches of Booley names could replace.
     host_diagnostics._inspect_session_stores(project, report)
     assert not [f for f in report.report().findings if f.severity is Severity.FAIL]
-    _, _, issuance = issue_built(project, plain_builder(project, image=SANDBOX_IMAGE_ID))
+    _, _, issuance = issue_project(project, sandbox_image_id=SANDBOX_IMAGE_ID)
 
     assert session_runtime.status(project) == "absent"
     assert session_runtime.validate(project) == issuance.spec_sha256
