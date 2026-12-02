@@ -1,4 +1,4 @@
-"""Test-only helpers that issue Runtime specs through ``preview``/``issue_prepared``.
+"""Test-only helpers that issue Runtime specs through ``issue`` and reseal them.
 
 ``install_trusted_validator`` fakes the Runtime spec validator prefix seam; the Docker
 CLI is the shared fake of ``tests/fake_docker_executable.py``, which ``sandbox_image``
@@ -7,7 +7,6 @@ describes a Sandbox Image to.
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 from collections.abc import Callable
@@ -17,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from booley.core.file_hash import file_sha256
 from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.sandbox_layout import T3_POLICY_TARGET
 from booley.core.user_paths import config_dir
@@ -24,7 +24,6 @@ from booley.eda.provisioning.policies.vivado import wrapper_path
 from booley.runtime import devcontainer as dc
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.private_store import session_store_repair
-from tests.devcontainer_spec_support import build_spec
 
 SHIPPED_T3_POLICY = (Path(dc.__file__).parents[1] / "data/docker/t3code-policy.json").read_bytes()
 
@@ -45,63 +44,51 @@ def install_trusted_validator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     return executable
 
 
-def plain_builder(
-    project: Path, app: str = dc.APP_NONE, **spec_options: Any
-) -> runtime_spec.SpecBuilder:
-    """Return a builder for the unlicensed Sandbox spec most tests issue."""
+def issue_project(
+    project: Path, *, sandbox_image_id: str | None = None, **options: Any
+) -> tuple[dict[str, Any], Path, runtime_spec.Issuance]:
+    """Issue *project* as production does; return the issued spec, its path and its stamp.
 
-    def build(_inputs: runtime_spec.SessionSpecInputs) -> dict[str, Any]:
-        return build_spec(
-            app,
-            mcp_start_command=dc.mcp_post_start_command(),
-            protected_devcontainer_source=str(project / ".devcontainer"),
-            **spec_options,
-        )
-
-    return build
-
-
-def fixed(spec: dict[str, Any]) -> runtime_spec.SpecBuilder:
-    """Return a builder that hands out a deep copy of an already built spec."""
-    return lambda _inputs: copy.deepcopy(spec)
-
-
-def issue_built(
-    project: Path, build: runtime_spec.SpecBuilder
-) -> tuple[runtime_spec.PreparedSessionSpec, Path, runtime_spec.Issuance]:
-    """Preview *build* and issue it, as production does; return prepared, path and stamp."""
-    prepared = runtime_spec.preview(project, build)
-    stamp = runtime_spec.issue_prepared(project, prepared)
-    return prepared, dc.devcontainer_path(project), stamp
-
-
-def damaged(
-    prepared: runtime_spec.PreparedSessionSpec,
-    mutate: Callable[[dict[str, Any]], None],
-    **prospective_overrides: Any,
-) -> runtime_spec.PreparedSessionSpec:
-    """Return *prepared* with its spec tampered with after pinning.
-
-    The digest, the prospective issuance and its run-argument labels follow the damaged
-    spec, so revalidation accepts it and the guard under test is the one that fires at
-    issue time. Digest and label damage cannot be injected this way, and a mutation that
-    changes the project-data layout must pass the matching ``project_data_layout``
-    override. The label rebuild mirrors `_seal_with_requirements`.
+    *options* are the other `IssuanceRequest` fields (``agent_app``, ...).
     """
-    spec = copy.deepcopy(prepared.spec)
+    request = runtime_spec.IssuanceRequest(project, sandbox_image_id, **options)
+    outcome = runtime_spec.issue(request)
+    path = dc.devcontainer_path(project)
+    return json.loads(path.read_text(encoding="utf-8")), path, outcome.issuance
+
+
+def rewrite_stamp(project: Path, mutate: Callable[[dict[str, Any]], None]) -> None:
+    """Rewrite the persisted stamp document in place, keeping its private mode."""
+    path = runtime_spec.stamp_path(project)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    mutate(document)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    path.chmod(0o600)
+
+
+def reseal(project: Path, mutate: Callable[[dict[str, Any]], None]) -> tuple[dict[str, Any], Path]:
+    """Replace the issued spec by *mutate*'s result, sealed as a Booley that issued it would.
+
+    The digest, the run-argument labels, the document and the stamp follow the tampered
+    spec, so ``validate`` reaches the guard under test, not the authentication.
+    """
+    path = dc.devcontainer_path(project)
+    spec = json.loads(path.read_text(encoding="utf-8"))
     mutate(spec)
-    # private: the seal a tampered spec must carry; `preview` would refuse the tampering.
+    # private: the seal a forged spec must carry; `issue` seals only what its own builder makes.
     digest = runtime_spec._spec_digest(spec)
-    prospective = replace(
-        prepared.prospective_issuance, spec_sha256=digest, **prospective_overrides
-    )
-    assert runtime_spec.spec_project_data_layout(spec) == prospective.project_data_layout, (
-        "pass the new project_data_layout: revalidation would refuse it before the guard under test"
-    )
+    stamp = replace(runtime_spec.load_issued_snapshot(project), spec_sha256=digest)
     spec["runArgs"] = runtime_spec.without_issuance_labels(spec)["runArgs"]
-    for label in runtime_spec.labels(prospective):
+    for label in runtime_spec.labels(stamp):
         spec["runArgs"] += ["--label", label]
-    return replace(prepared, spec=spec, digest=digest, prospective_issuance=prospective)
+    written = dc.write_devcontainer(project, spec)
+
+    def restamp(document: dict[str, Any]) -> None:
+        document["spec_sha256"] = digest
+        document["file_sha256"] = file_sha256(written)
+
+    rewrite_stamp(project, restamp)
+    return spec, path
 
 
 SANDBOX_IMAGE_ID = "sha256:" + "a" * 64
