@@ -1596,6 +1596,7 @@ def _wire_distribution_pull(
     docker = FakeDocker({})
     if stamped:
         _wire_official_release(monkeypatch, docker)
+        # boundary: official-release install attribution has no public entry point
         monkeypatch.setattr(harness_lifecycle, "embedded_official_release", lambda: True)
     else:
         _wire(monkeypatch, docker)
@@ -1772,14 +1773,11 @@ def _fail(docker_cli: FakeDockerCli, words: tuple[str, ...], reply) -> AbstractC
 
 
 def _host_release_check() -> lifecycle.LifecycleResult:
-    docker = lifecycle._docker_adapter()
-    observed = lifecycle.plan(
-        lifecycle.HostImageScope(),
-        docker=docker,
-        artifact_policy=lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY,
-        intent=lifecycle.Intent.CHECK,
+    return _reconcile_host(
+        lifecycle._docker_adapter(),
+        lifecycle.Intent.CHECK,
+        lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY,
     )
-    return lifecycle.planned_result(observed, docker)
 
 
 _DAEMON = _fails("Cannot connect to the Docker daemon", 125)
@@ -2609,6 +2607,25 @@ def test_official_host_check_accepts_only_a_release_for_the_current_wheel_source
         assert not docker.mutations
 
 
+@pytest.mark.parametrize("version", ["0.2.5", None], ids=["other-version", "no-version"])
+def test_official_host_check_rejects_a_release_image_of_another_version(
+    monkeypatch, version: str | None
+) -> None:
+    labels = _published_release_labels()
+    if version is None:
+        del labels[lifecycle.LABEL_VERSION]
+    else:
+        labels[lifecycle.LABEL_VERSION] = version
+    docker = FakeDocker({lifecycle.BASE_IMAGE: ("sha256:" + "8" * 64, labels)})
+    _wire_official_release(monkeypatch, docker)
+
+    result = _reconcile_host(
+        docker, lifecycle.Intent.CHECK, lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
+    )
+
+    assert result.status is lifecycle.Status.STALE
+
+
 def _stale_release_labels() -> dict[str, str]:
     labels = _published_release_labels()
     labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = "0" * 64
@@ -2656,6 +2673,7 @@ def test_official_host_bootstrap_keeps_the_previous_image_when_the_pull_fails(
 
     assert docker.image_id(lifecycle.BASE_IMAGE) == previous
     assert not [m for m in docker.mutations if m[0] == "tag"]
+    assert docker.image_id(remote_tag(lifecycle.BASE_IMAGE, "0.2.6")) is None
 
 
 @pytest.mark.parametrize("held_by", ["project-tag", "published-name"])

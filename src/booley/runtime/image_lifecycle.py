@@ -1050,6 +1050,11 @@ def _node_provenance_reason(  # noqa: PLR0911 -- ordered provenance mismatches
         return Diagnostic("inputs-changed", "node-owned compatibility inputs changed")
     if metadata.label(LABEL_RECIPE_FINGERPRINT) != node.build.recipe_fingerprint:
         return Diagnostic("recipe-changed", "the node build recipe changed")
+    if (
+        node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY
+        and metadata.label(LABEL_VERSION) != node.payload.version
+    ):
+        return Diagnostic("version-changed", "the published release version differs")
     identity_reason = _node_identity_reason(node, metadata)
     if identity_reason is not None:
         return identity_reason
@@ -1354,6 +1359,8 @@ def _prepared_provenance(node: ImageNode, parent_artifact: str | None) -> dict[s
             else "local"
         ),
     }
+    if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
+        required[LABEL_VERSION] = node.payload.version
     if node.wheel_source_fingerprint is not None:
         required[LABEL_WHEEL_SOURCE_FINGERPRINT] = node.wheel_source_fingerprint
     if (

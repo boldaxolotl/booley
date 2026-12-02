@@ -864,7 +864,7 @@ def _uses_managed_project_overlay(project_root: Path) -> bool:
 def reconcile(
     intent: Intent, *, verbose: bool = False, capacity_plan: DockerBuildPlan | None = None
 ) -> LifecycleResult:
-    """Reconcile the host base image with Project Initialization build adapters.
+    """Plan, prepare, and commit the host chain under the installation's artifact policy.
 
     The host plan pulls and verifies the published image on an official release and
     builds the local chain otherwise. Project images converge through
