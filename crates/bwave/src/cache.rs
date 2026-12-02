@@ -451,6 +451,35 @@ impl ColumnCache {
         self.fst.prefetch_to(&sources, tick_max);
     }
 
+    /// Stream the writes of window rows to `sink(row, tick, value)`, where
+    /// `row` indexes `indices` (stored signals only): one pass from the block
+    /// holding `start`, with nothing kept. A window past the trace end is read
+    /// from its last block, so the final value still reaches `sink`.
+    pub fn read_window(
+        &self,
+        indices: &[usize],
+        start: u64,
+        end: u64,
+        mut sink: impl FnMut(usize, u64, &str),
+    ) {
+        let mut rows_of: rustc_hash::FxHashMap<usize, Vec<usize>> =
+            rustc_hash::FxHashMap::default();
+        for (row, &index) in indices.iter().enumerate() {
+            rows_of
+                .entry(self.fst.handle_of(index))
+                .or_default()
+                .push(row);
+        }
+        let handles: Vec<usize> = rows_of.keys().copied().collect();
+        let seek = start.min(self.sim_end_tick);
+        self.fst
+            .read_window(&handles, seek, end, |handle, tick, value| {
+                for &row in &rows_of[&handle] {
+                    sink(row, tick, &value);
+                }
+            });
+    }
+
     /// Read all transitions for a signal by index.
     pub fn read_transitions(&self, sig_idx: usize) -> Vec<(u64, String)> {
         match self.signals[sig_idx].slice {
