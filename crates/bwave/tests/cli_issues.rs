@@ -593,6 +593,11 @@ fn list_children_of_one_scope_ignores_other_scopes() {
     let (all, _, _) = children(f, Some("top"));
     assert_eq!(listed(&all, "scopes").len(), 300);
     assert_eq!(listed(&all, "signals").len(), 0);
+    assert!(all["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| !c["path"].as_str().unwrap().ends_with(".inner")));
 }
 
 #[test]

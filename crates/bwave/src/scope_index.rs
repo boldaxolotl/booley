@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use crate::output::{ChildScope, ScopeListing, ScopeSignal};
 
 struct Node {
-    name: String,
     path: String,
-    scopes: Vec<usize>,
+    /// Child scopes as (name under this parent, node).
+    scopes: Vec<(String, usize)>,
     /// Indices into the cache's signals, in declaration order.
     signals: Vec<usize>,
 }
@@ -30,7 +30,6 @@ impl Default for ScopeIndex {
 impl ScopeIndex {
     pub fn new() -> Self {
         let root = Node {
-            name: String::new(),
             path: String::new(),
             scopes: Vec::new(),
             signals: Vec::new(),
@@ -46,8 +45,9 @@ impl ScopeIndex {
         self.open.last().copied().unwrap_or(0)
     }
 
-    /// Open a scope under the current one; a scope declared again under the
-    /// same parent reuses its node.
+    /// Open a scope under the current one. Signal names join scope names with
+    /// `.`, so a scope whose path was declared before reuses that node, and
+    /// the new parent lists it under its own name.
     pub fn enter(&mut self, name: &str) {
         let parent = self.current();
         let path = if parent == 0 {
@@ -56,16 +56,21 @@ impl ScopeIndex {
             format!("{}.{name}", self.nodes[parent].path)
         };
         let node = match self.by_path.get(&path) {
-            Some(&node) => node,
+            Some(&node) => {
+                let edge = (name.to_string(), node);
+                if !self.nodes[parent].scopes.contains(&edge) {
+                    self.nodes[parent].scopes.push(edge);
+                }
+                node
+            }
             None => {
                 let node = self.nodes.len();
                 self.nodes.push(Node {
-                    name: name.to_string(),
                     path: path.clone(),
                     scopes: Vec::new(),
                     signals: Vec::new(),
                 });
-                self.nodes[parent].scopes.push(node);
+                self.nodes[parent].scopes.push((name.to_string(), node));
                 self.by_path.insert(path, node);
                 node
             }
@@ -106,10 +111,10 @@ impl ScopeIndex {
         let mut scopes: Vec<ChildScope> = node
             .scopes
             .iter()
-            .map(|&child| {
-                let child = &self.nodes[child];
+            .map(|(name, child)| {
+                let child = &self.nodes[*child];
                 ChildScope {
-                    name: child.name.clone(),
+                    name: name.clone(),
                     path: child.path.clone(),
                     has_children: !child.scopes.is_empty() || !child.signals.is_empty(),
                 }
@@ -214,5 +219,47 @@ mod tests {
             "no scope named 'top.s0' in the store; list its parent to see the scopes it holds"
         );
         assert!(index.list(Some(""), read).is_err());
+    }
+
+    #[test]
+    fn empty_index_lists_an_empty_top_level() {
+        let listing = ScopeIndex::new().list(None, |_| ("", 0)).unwrap();
+        assert_eq!(
+            (listing.scope, listing.scopes, listing.signals),
+            (None, vec![], vec![])
+        );
+    }
+
+    #[test]
+    fn dotted_scope_name_does_not_hide_the_nested_scope() {
+        let mut index = ScopeIndex::new();
+        index.enter("top");
+        index.enter("a.b");
+        index.add_signal(0);
+        index.leave();
+        index.enter("a");
+        index.enter("b");
+        index.add_signal(1);
+        for _ in 0..3 {
+            index.leave();
+        }
+        let names = |scope| {
+            let listing = index.list(Some(scope), |i| (["x", "y"][i], 1)).unwrap();
+            let scopes: Vec<_> = listing
+                .scopes
+                .iter()
+                .map(|s| (s.name.clone(), s.path.clone()))
+                .collect();
+            (scopes, listing.signals.len())
+        };
+        let ab = ("a.b".to_string(), "top.a.b".to_string());
+        let b = ("b".to_string(), "top.a.b".to_string());
+        assert_eq!(names("top").0, [("a".to_string(), "top.a".to_string()), ab]);
+        assert_eq!(names("top.a"), (vec![b], 0));
+        assert_eq!(
+            names("top.a.b").1,
+            2,
+            "equal paths share one node, as the signal names do"
+        );
     }
 }
