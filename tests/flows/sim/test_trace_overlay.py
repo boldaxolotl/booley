@@ -2,30 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
-import subprocess
 import textwrap
 from pathlib import Path
 
 import pytest
 
-from booley.flows.base import SubprocessResult
-from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.sim.coverage_overlay import write_coverage_overlay
-from booley.flows.sim.execution import SimulationExecution, SimulationOptions
-from booley.flows.sim.execution.contract import NamedTests
-from booley.flows.sim.execution.engine import PreparedOrdinaryGroup
-from booley.flows.sim.record.coordinator import (
-    NewSimulationRecordRunRequest,
-    SimulationRecord,
-    SimulationRecordPolicy,
-)
-from booley.flows.sim.record.flow_planning import (
-    plan_coarse_simulation_record,
-    plan_ordinary_hdl_simulation_record,
-)
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.staged_input_ledger import StagedInputLedger, sweep_cancelled_run_inputs
 from booley.flows.sim.trace_overlay import (
     packaged_vcd_dump_source,
@@ -65,11 +48,7 @@ def _stealth_booley_dir(directory: Path, *, isolated: bool = False) -> Path:
     return cores
 
 
-class _PlanningDisclosureAuthenticatedError(RuntimeError):
-    pass
-
-
-def _isolated_icarus_target(tmp_path: Path, core_text: str, *, cocotb: bool):
+def _isolated_icarus_target(tmp_path: Path, core_text: str):
     project = tmp_path / "project"
     cores = _stealth_booley_dir(project / ".booley", isolated=True)
     (project / "rtl").mkdir()
@@ -81,53 +60,8 @@ def _isolated_icarus_target(tmp_path: Path, core_text: str, *, cocotb: bool):
     core = core_text.replace(
         "      - sim/booley_vcd_dump.sv: {file_type: systemVerilogSource}\n", ""
     )
-    if cocotb:
-        core = core.replace(
-            "      tool: icarus\n", "      tool: icarus\n      cocotb_module: test_demo\n"
-        )
     _write_core(cores, core, create_sources=False)
     return TargetCatalog.build(project).select("sim")
-
-
-def _run_locally(
-    command: list[str], *, timeout: float | None = None, cwd: Path | None = None
-) -> SubprocessResult:
-    """Run planning's FuseSoC setup for real; nothing here builds or launches."""
-    done = subprocess.run(
-        command, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False
-    )
-    return SubprocessResult(returncode=done.returncode, stdout=done.stdout, stderr=done.stderr)
-
-
-def _trace_simulation_record_plan(handle, execution: SimulationExecution, *, cocotb: bool):
-    names = ("smoke",)
-    catalog = TargetCatalog.build(handle.project_root)
-    inspection = catalog.inspect(handle)
-    preview = execution.preview(handle, NamedTests(names))
-    disclosure = execution.plan_ordinary_group(handle, names)
-    common = {
-        "handle": handle,
-        "inspection": inspection,
-        "preview": preview,
-        "required_suite": (),
-        "revision": "abc123",
-        "invocation_id": 1,
-        "execution_id": "",
-        "trace": True,
-        "planning_disclosures": (disclosure,),
-        "required_suite_catalog_backed": False,
-    }
-    if cocotb:
-        return plan_coarse_simulation_record(**common, selected_tests=names, kind="cocotb_batch")
-    return plan_ordinary_hdl_simulation_record(**common, groups=(names,))
-
-
-def _stop_after_planning_authentication(_group: PreparedOrdinaryGroup):
-    raise _PlanningDisclosureAuthenticatedError
-
-
-def _admission() -> AdmissionContext:
-    return AdmissionContext("unmanaged", None, None, "interactive", "", None, lambda: False)
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +341,7 @@ class TestWriteTraceOverlay:
 
     def test_native_core_isolation_keeps_icarus_dump_source_after_cleanup(self, tmp_path: Path):
         pytest.importorskip("fusesoc")
-        handle = _isolated_icarus_target(tmp_path, self._ICARUS_CORE, cocotb=False)
+        handle = _isolated_icarus_target(tmp_path, self._ICARUS_CORE)
         project = handle.project_root
         overlay = write_trace_overlay(handle)
         try:
@@ -420,60 +354,13 @@ class TestWriteTraceOverlay:
         dumps = [
             resolved.build_root / file.name
             for file in resolved.files
-            if Path(file.name).name == "booley_vcd_dump.sv"
+            if Path(file.name).name.startswith("booley_vcd_dump")
         ]
         assert len(dumps) == 1
         assert dumps[0].is_file()
         assert not (
             project / ".booley" / "cores" / f"booley_vcd_dump{TRACE_OVERLAY_MARKER}.sv"
         ).exists()
-
-    @pytest.mark.parametrize("cocotb", [False, True], ids=["ordinary", "cocotb"])
-    def test_native_core_isolation_discloses_packaged_dump_source_for_simulation_record(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cocotb: bool
-    ) -> None:
-        pytest.importorskip("fusesoc")
-        handle = _isolated_icarus_target(tmp_path, self._ICARUS_CORE, cocotb=cocotb)
-        execution = SimulationExecution(invoke=_run_locally, options=SimulationOptions(trace=True))
-        plan = _trace_simulation_record_plan(handle, execution, cocotb=cocotb)
-        disclosure = plan.manifest.document["planning_disclosures"][0]
-
-        raw = packaged_vcd_dump_source().read_bytes()
-        dump_entries = [
-            item
-            for item in disclosure["generated_files"]
-            if item["path"] == "booley-package/refs/booley_vcd_dump.sv"
-        ]
-        assert dump_entries == [
-            {
-                "path": "booley-package/refs/booley_vcd_dump.sv",
-                "bytes": len(raw),
-                "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
-                "kind": "generated_input",
-            }
-        ]
-        assert packaged_vcd_dump_source().is_file()
-        monkeypatch.setattr(PreparedOrdinaryGroup, "compile", _stop_after_planning_authentication)
-        executor = OrdinaryHdlSerialExecutor(
-            invoke=lambda *_args, **_kwargs: None,
-            execution_factory=lambda options: SimulationExecution(
-                invoke=_run_locally, options=options
-            ),
-        )
-        invocation = tmp_path / "reports" / "000001"
-        invocation.mkdir(parents=True)
-
-        with pytest.raises(_PlanningDisclosureAuthenticatedError):
-            SimulationRecord(executor).run(
-                NewSimulationRecordRunRequest(
-                    plan,
-                    handle.project_root,
-                    invocation.parent,
-                    SimulationRecordPolicy(),
-                    invocation,
-                    _admission(),
-                )
-            )
 
     def test_stealth_icarus_overlay_resolves_in_place(self, tmp_path: Path):
         pytest.importorskip("fusesoc")
@@ -545,12 +432,8 @@ class TestWriteTraceOverlay:
             assert overlay.vlnv in argv
             entry = read_core(overlay.core_file)["filesets"]["booley_trace_dump"]["files"][0]
             declared = next(iter(entry))
-            # The launcher roots the dump module under `.booley/cores/`; isolated
-            # mode declares the packaged source instead.
-            if isolated:
-                assert Path(declared).is_absolute()
-            else:
-                assert declared.startswith(".booley/cores/")
+            # The launcher roots the dump module under `.booley/cores/`.
+            assert declared.startswith(".booley/cores/")
             assert (project / declared).is_file()
         finally:
             overlay.cleanup()

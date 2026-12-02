@@ -61,7 +61,6 @@ from booley.flows.sim.execution import (
 )
 from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, target_test_plan
 from booley.flows.sim.execution.freshness import ArtifactValidationError
-from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
 from booley.flows.sim.live_progress import LiveProgressSink, install_progress
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.trace_session import TraceSession
@@ -82,7 +81,7 @@ from tests.flows.sim.test_verilator_build_reuse_engine import (
     _edit_keeping_mtime,
     _isolate_native_cores,
 )
-from tests.fusesoc_test_support import is_fusesoc_command
+from tests.fusesoc_test_support import assert_resolved_in_place, is_fusesoc_command
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
@@ -1042,121 +1041,6 @@ def test_prepared_source_entries_reject_absolute_source_outside_project(tmp_path
         group.prepared_source_entries()
 
 
-@pytest.fixture
-def packaged_dump(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
-    """A project and a packaged trace dump source the engine accepts as its own."""
-    project = tmp_path / "project"
-    project.mkdir()
-    packaged = tmp_path / "package" / "refs" / "booley_vcd_dump.sv"
-    packaged.parent.mkdir(parents=True)
-    packaged.write_bytes(b"trusted")
-    monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.trace_overlay.packaged_vcd_dump_source",
-        MagicMock(return_value=packaged.resolve()),
-    )
-    return project, packaged
-
-
-def test_prepared_source_entries_accept_exact_packaged_trace_source(
-    packaged_dump: tuple[Path, Path],
-) -> None:
-    project, packaged = packaged_dump
-    packaged.write_bytes(b"module booley_vcd_dump; endmodule\n")
-    group = _prepared_group_with_sources(_handle(project), packaged, trace_requested=True)
-
-    assert group.prepared_source_entries() == (
-        {
-            "path": "booley-package/refs/booley_vcd_dump.sv",
-            "bytes": len(packaged.read_bytes()),
-            "sha256": "sha256:ff3f002ecdd71580a204971585b494799950bb71d14dda0439f37e41972c1119",
-            "kind": "generated_input",
-        },
-    )
-
-
-def test_prepared_source_entries_do_not_require_package_for_project_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    source = project / "sim" / "booley_vcd_dump.sv"
-    source.parent.mkdir()
-    source.write_bytes(b"module booley_vcd_dump; endmodule\n")
-    monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.trace_overlay.packaged_vcd_dump_source",
-        MagicMock(
-            side_effect=fusesoc_registry.FuseSocError(
-                "packaged trace dump module is not a regular file"
-            )
-        ),
-    )
-    group = _prepared_group_with_sources(_handle(project), source, trace_requested=True)
-
-    assert group.prepared_source_entries()[0]["path"] == "sim/booley_vcd_dump.sv"
-
-
-def test_prepared_source_entries_fail_closed_when_packaged_authority_is_invalid(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    missing = tmp_path / "package" / "refs" / "booley_vcd_dump.sv"
-    monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.trace_overlay.packaged_vcd_dump_source",
-        MagicMock(
-            side_effect=fusesoc_registry.FuseSocError(
-                f"packaged trace dump module is not a regular file: {missing}"
-            )
-        ),
-    )
-    group = _prepared_group_with_sources(_handle(project), missing, trace_requested=True)
-
-    with pytest.raises(
-        SimulationBuildSlotError, match="packaged trace dump module is not a regular file"
-    ):
-        group.prepared_source_entries()
-
-
-def test_prepared_source_entries_reject_packaged_sibling_and_external_symlink(
-    tmp_path: Path, packaged_dump: tuple[Path, Path]
-) -> None:
-    project, packaged = packaged_dump
-    sibling = packaged.parent / "other.sv"
-    sibling.write_bytes(b"untrusted")
-    external = tmp_path / "external.sv"
-    external.write_bytes(b"external")
-    alias = tmp_path / "external-alias.sv"
-    alias.symlink_to(external)
-
-    for source in (sibling, alias):
-        group = _prepared_group_with_sources(_handle(project), source, trace_requested=True)
-        with pytest.raises(SimulationBuildSlotError, match="unsafe prepared Simulation source"):
-            group.prepared_source_entries()
-
-
-def test_prepared_source_entries_treat_packaged_alias_as_same_identity(
-    tmp_path: Path, packaged_dump: tuple[Path, Path]
-) -> None:
-    project, packaged = packaged_dump
-    alias = tmp_path / "dump-alias.sv"
-    alias.symlink_to(packaged)
-
-    group = _prepared_group_with_sources(_handle(project), alias, trace_requested=True)
-    assert group.prepared_source_entries()[0]["path"] == ("booley-package/refs/booley_vcd_dump.sv")
-
-
-def test_prepared_source_entries_reject_duplicate_mapped_identity(
-    tmp_path: Path, packaged_dump: tuple[Path, Path]
-) -> None:
-    project, packaged = packaged_dump
-    alias = tmp_path / "dump-alias.sv"
-    alias.symlink_to(packaged)
-    group = _prepared_group_with_sources(_handle(project), packaged, alias, trace_requested=True)
-
-    with pytest.raises(SimulationBuildSlotError, match="duplicate prepared Simulation source"):
-        group.prepared_source_entries()
-
-
 def test_declared_staged_runtime_input_is_available_at_run_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1964,6 +1848,7 @@ def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
         assert stale_icarus.launched
         stale_icarus.commands.clear()
         stale_icarus.launched.clear()
+    assert_resolved_in_place(tmp_path)
 
 
 def _non_setup_commands(stale_icarus: _StaleIcarus) -> list[list[str]]:
@@ -2010,35 +1895,6 @@ def test_hook_editing_authored_core_cannot_launch_image(stale_icarus: _StaleIcar
         with pytest.raises(
             SimulationBuildSlotError,
             match="compile inputs changed during setup or Pre-Sim Commands",
-        ):
-            group.compile()
-    assert _non_setup_commands(stale_icarus) == []
-
-
-def test_hook_editing_generated_isolated_core_cannot_launch_image(
-    stale_icarus: _StaleIcarus,
-) -> None:
-    _isolate_native_cores(stale_icarus.project, core="multi.core")
-    handle = stale_icarus.select()
-    with stale_icarus.execution().ordinary_group(handle, ("smoke",)) as group:
-        # A real Pre-Sim Command, run as a record's legacy hook runs, edits the generated core.
-        evidence = run_pre_sim_commands(
-            handle,
-            test_names=("smoke",),
-            build_root=group.build_root,
-            eda_tool="icarus",
-            timeout_s=hang_guard_s(),
-            resource_flags=(),
-            commands=(
-                "printf '\\n# mutation\\n' >> "
-                ".booley/tmp/fusesoc-isolated-cores/booley-isolated-multi.core",
-            ),
-            expose_build_root=True,
-            run_cwd=Path("run"),
-        )
-        assert evidence is not None and evidence.status == "passed"
-        with pytest.raises(
-            SimulationBuildSlotError, match="compile inputs changed during Pre-Sim Commands"
         ):
             group.compile()
     assert _non_setup_commands(stale_icarus) == []

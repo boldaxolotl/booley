@@ -121,6 +121,12 @@ def symlinked_booley_dir(project: Path, external: Path) -> Path:
     return external
 
 
+def assert_resolved_in_place(base: Path) -> None:
+    """Nothing below *base* is a source mirror or an isolated core registry."""
+    assert not list(base.rglob("core-mirror"))
+    assert not list(base.rglob("fusesoc-isolated-cores"))
+
+
 def relocated_project(project: Path, directory: str = "state") -> Path:
     """Relocate *project*'s Booley Directory to ``<project>/<directory>`` (#2917).
 

@@ -33,6 +33,7 @@ from tests.flows.sim.test_verilator_build_reuse_engine import (
     _write_fake_verilator,
     _write_project,
 )
+from tests.fusesoc_test_support import assert_resolved_in_place
 from tests.time_budget import hang_guard_s
 
 pytestmark = pytest.mark.skipif(
@@ -135,23 +136,28 @@ def _edit_flag(project: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("isolated", "edit"),
+    ("isolated", "relocated", "edit"),
     [
-        (False, _edit_rtl),
-        (False, _edit_include),
-        (False, _edit_flag),
-        (True, _edit_rtl),
-        (True, _edit_include),
+        (False, False, _edit_rtl),
+        (False, False, _edit_include),
+        (False, False, _edit_flag),
+        (True, False, _edit_rtl),
+        (True, False, _edit_include),
+        (True, True, _edit_rtl),
     ],
-    ids=["rtl", "include", "flag", "isolated-rtl", "isolated-include"],
+    ids=["rtl", "include", "flag", "isolated-rtl", "isolated-include", "isolated-relocated"],
 )
 def test_flow_sim_input_edit_misses_then_hits(
-    flow_project: Path, tmp_path: Path, isolated: bool, edit: Callable[[Path], None]
+    flow_project: Path,
+    tmp_path: Path,
+    isolated: bool,
+    relocated: bool,
+    edit: Callable[[Path], None],
 ) -> None:
     """An edit to a source, listed header or flag prevents reuse; an isolated build is reused."""
     reports = tmp_path / "reports"
     if isolated:
-        _isolate_native_cores(flow_project)
+        _isolate_native_cores(flow_project, relocated=relocated)
         _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
         _assert_hit(_flow_sim(flow_project, reports, "first"))
     else:
@@ -163,6 +169,7 @@ def test_flow_sim_input_edit_misses_then_hits(
     assert [path.name for path in _generations(flow_project)] == [
         _current_generation(flow_project)
     ]
+    assert_resolved_in_place(tmp_path)
 
 
 def test_isolated_flow_sim_unlisted_header_edit_is_not_an_input(
@@ -281,7 +288,7 @@ def test_symlinked_booley_directory_accepts_declared_source_below_entry(
     The picorv32 demo keeps its Verilator C++ main in ``.booley/sim/``, and its
     ``.booley`` is a symlink to a sibling Project repo. The declaration is spelled
     through the entry, so it must not be refused as escaping the Project. With
-    ``ignore_native_cores`` the isolated core copy used to resolve it through the link.
+    ``ignore_native_cores`` the Stealth core is read in place.
     """
     entry = flow_project / ".booley"
     (entry / "sim").mkdir()
@@ -310,22 +317,18 @@ def test_symlinked_booley_directory_accepts_declared_source_below_entry(
     document = json.loads(manifest.read_text(encoding="utf-8"))
     closure = [item["path"] for item in document["build_variants"][0]["source_closure"]]
     assert ".booley/sim/helper.cpp" in closure
-    # AC3: no report names the build's private mirror, and the planned sources
-    # keep their Project-relative names (so a resumed Simulation Record authenticates).
+    # The planned sources are named as in any Stealth Project: the export name,
+    # with the Project path beside it (so a resumed Simulation Record authenticates).
     generated = document["planning_disclosures"][0]["generated_files"]
     assert {item["path"] for item in generated} == {
+        "src/acme_lib_demo_1/rtl/tb.sv",
+        "src/acme_lib_demo_1/inc/defs.svh",
+        "src/acme_lib_demo_1/.booley/sim/helper.cpp",
+    }
+    assert {item["source_path"] for item in generated} == {
         "rtl/tb.sv",
         "inc/defs.svh",
         ".booley/sim/helper.cpp",
     }
-    assert all(item["source_path"] == item["path"] for item in generated)
-    run = manifest.parents[3]
-    assert not [p for p in run.rglob("*") if p.is_file() and b"core-mirror" in p.read_bytes()]
-    # The second identical run reuses the image in the plain layout. A linked
-    # ``.booley`` still misses: FuseSoC writes the EDAM ``core_file`` through
-    # the link, which names the generation (#2853 owns that gap).
-    second = _flow_sim(flow_project, reports, "first")
-    if linked:
-        _assert_built(second, "changed source, recipe, or tool")
-    else:
-        _assert_hit(second)
+    # The second identical run reuses the image in both layouts: the core is read in place.
+    _assert_hit(_flow_sim(flow_project, reports, "first"))
