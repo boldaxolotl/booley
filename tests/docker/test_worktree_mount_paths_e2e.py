@@ -251,10 +251,8 @@ def test_layout_probe_reads_real_images(docker_image):
 def _canonical_alias_recipe() -> str:
     recipe_root = Path(__file__).resolve().parents[2] / "src/booley/data/docker"
     wheel = (recipe_root / "Dockerfile.wheel").read_text()
-    legacy = (recipe_root / "Dockerfile").read_text()
     start = wheel.index("RUN if test -e /booley")
     alias = wheel[start : wheel.index("USER agent", start)]
-    assert alias in legacy
     return alias
 
 

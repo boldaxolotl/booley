@@ -422,7 +422,7 @@ def test_package_inventory_inputs_select_their_image_gates(path: str, stable_bas
     ("paths", "categories", "jobs"),
     [
         pytest.param(
-            ["docs/setup.md", "src/booley/data/docker/Dockerfile"],
+            ["docs/setup.md", "src/booley/data/docker/Dockerfile.wheel"],
             {"docs", "docker_toolchain"},
             {"docs-check", "package-artifacts", "bwave-smoke"},
             id="docker-and-docs",
@@ -739,8 +739,8 @@ def test_rename_classifies_both_old_and_new_paths(tmp_path: Path) -> None:
         RISCV_IMAGE_FILES
         | {
             ".dockerignore",
-            "src/booley/data/docker/Dockerfile",
             "src/booley/data/docker/Dockerfile.riscv",
+            "src/booley/data/docker/Dockerfile.substrate",
             # The tooling key and its publisher decide which toolchain the
             # RISC-V candidate composes, so they must run the full lane.
             ".github/scripts/riscv_tooling.py",

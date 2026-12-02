@@ -85,7 +85,7 @@ SESSION_PIDS_LIMIT = 4096
 # --- Container-side paths (must match the booley-sandbox image) ---
 # BOOLEY_DIR_TARGET (imported above from ``sandbox_layout``) is where
 # ``.booley`` mounts; it is re-exported here for existing callers.
-AGENT_HOME = "/home/agent"  # non-root ``agent`` user (see data/docker/Dockerfile)
+AGENT_HOME = "/home/agent"  # non-root ``agent`` user (see data/docker/Dockerfile.base)
 
 # Workspace-relative basename of the Booley Directory. ``[sandbox] mask_paths``
 # needs it to notice entries that are visible through TWO container mounts:

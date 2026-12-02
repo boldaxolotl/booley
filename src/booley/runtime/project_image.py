@@ -355,7 +355,7 @@ def consolidated_requirements(
 def _dockerfile_body(parent_image: str = BASE_IMAGE) -> str:
     # Install as root into SYSTEM site-packages, not the agent's ~/.local — the
     # base image's booley-pip-local named volume shadows /home/agent/.local at
-    # runtime (see data/docker/Dockerfile), which would hide a --user install.
+    # runtime (see data/docker/Dockerfile.base), which would hide a --user install.
     return (
         f"{_GENERATED_HEADER}\n"
         "# Extends the base sandbox with this project's Python deps. Set\n"

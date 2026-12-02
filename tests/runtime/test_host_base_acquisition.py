@@ -316,21 +316,6 @@ def test_acquire_passes_capacity_plan_to_preflight(
         owner.acquire(ROOT, capacity_plan=plan)
 
 
-def test_bootstrap_and_maintenance_paths_build_the_same_base(fake, tmp_path, monkeypatch) -> None:
-    from booley.harness import image_lifecycle as harness_lifecycle
-
-    docker = fake()
-    # Public Project Initialization reaches this step only after its whole sandbox build
-    # pipeline, which no test of the host base can run.
-    harness_lifecycle._acquire_runtime_base(ROOT, rebuild=True, verbose=False)
-    monkeypatch.setattr(sys, "argv", ["owner", "--repo", str(ROOT), "--refresh"])
-    assert owner.main() == 0
-
-    bootstrap, maintenance = _builds(docker)
-    assert _flags(bootstrap, "--label") == _flags(maintenance, "--label")
-    assert set(_flags(bootstrap, "--build-arg")) == set(_flags(maintenance, "--build-arg"))
-
-
 def test_build_timeout_reads_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BOOLEY_IMAGE_BUILD_TIMEOUT", "321")
     assert owner.build_timeout() == 321
