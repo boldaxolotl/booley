@@ -480,7 +480,11 @@ fn children(store: &str, scope: Option<&str>) -> (serde_json::Value, String, i32
     let mut args = vec!["list", store, "--children"];
     args.extend(scope.map(|s| ["--scope", s]).into_iter().flatten());
     let (out, err, code) = run(&args);
-    (serde_json::from_str(&out).unwrap_or_default(), err, code)
+    (
+        serde_json::from_str(&out).expect("stdout is JSON"),
+        err,
+        code,
+    )
 }
 
 /// Names and widths of a listing's signals, or its child scope names.
