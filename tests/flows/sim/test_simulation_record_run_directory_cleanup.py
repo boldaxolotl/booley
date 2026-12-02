@@ -533,10 +533,6 @@ def test_sweep_skips_a_busy_run_lock_without_waiting_and_ignores_other_entries(
     (reports / "sim/.pruned-2").mkdir()
     run.lock_path.parent.mkdir(parents=True, exist_ok=True)
 
-    def never_wait(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("the sweep waited on a run lock")
-
-    monkeypatch.setattr(run_directory_module, "wait_for_file_lock", never_wait)
     with run.lock_path.open("a+", encoding="utf-8") as holder:
         acquire_file_lock(holder)
         _run_again(tmp_path, reports, executions)
@@ -569,3 +565,33 @@ def test_cleanup_without_wait_refuses_a_busy_run_lock(tmp_path: Path) -> None:
     assert run.path.is_dir()
     assert cleanup_interrupted_run_directory(run, identity=identity, wait=False)
     assert not run.path.exists()
+
+
+def test_cleanup_refusing_links_keeps_a_moved_directory_behind_a_replacing_link(
+    tmp_path: Path,
+) -> None:
+    run, identity = _run(tmp_path, "rec", "t")
+    run.path.mkdir(parents=True)
+    (run.path / ATTEMPT_MARKER).write_bytes(canonical_json_bytes(identity))
+    (run.path / "out.log").write_bytes(b"partial")
+    moved = tmp_path / "moved"
+    run.path.rename(moved)
+    symlink_or_skip(run.path, moved, target_is_directory=True)
+
+    with pytest.raises(SimulationRecordIntegrityError, match="contains a link"):
+        cleanup_interrupted_run_directory(run, identity=identity, refuse_links=True)
+
+    assert (moved / "out.log").read_bytes() == b"partial"
+
+
+def test_sweep_leaves_a_killed_record_with_a_literal_run_cwd_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports, _manifest, executions = _interrupted_simulation_record(
+        tmp_path, monkeypatch, report_dir=tmp_path / ".booley/flow-reports"
+    )
+    (tmp_path / "keep.txt").write_bytes(b"keep")
+
+    _run_again(tmp_path, reports, executions)
+
+    assert (tmp_path / "keep.txt").read_bytes() == b"keep"

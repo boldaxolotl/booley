@@ -185,14 +185,22 @@ def _claimed_run_directory(run: RunDirectory, *, identity: Mapping[str, str]) ->
 
 
 def cleanup_interrupted_run_directory(
-    run: RunDirectory, *, identity: Mapping[str, str], wait: bool = True
+    run: RunDirectory,
+    *,
+    identity: Mapping[str, str],
+    wait: bool = True,
+    refuse_links: bool = False,
 ) -> bool:
     """Clean one surviving owned cwd only when its marker matches exactly.
 
     With ``wait=False`` a busy per-path lock raises ``LockContentionError`` at once
-    instead of waiting for its holder.
+    instead of waiting for its holder. With ``refuse_links`` a link on the path
+    raises ``SimulationRecordIntegrityError``, checked under the lock just before
+    anything is removed: Booley never creates a link there.
     """
     with _held_path_lock(run.lock_path, discard=run.owned, wait=wait):
+        if refuse_links and run.owned:
+            _require_no_links(run.path, run.booley_dir)
         return _cleanup_interrupted_run_directory(run, identity=identity)
 
 
