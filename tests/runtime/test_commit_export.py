@@ -98,11 +98,14 @@ def listing(root: Path) -> set[str]:
     }
 
 
-def assert_refused(repo: Path, head: str, destination: Path, match: str) -> None:
+def assert_refused(
+    repo: Path, head: str, destination: Path, match: str, booley_dir_commit: str | None = None
+) -> None:
     """The export raises *match* and leaves no destination behind."""
     with pytest.raises(CommitExportError, match=match):
-        export_commit(repo, head, destination)
+        export_commit(repo, head, destination, booley_dir_commit=booley_dir_commit)
     assert not destination.exists()
+    assert not [p for p in destination.parent.iterdir() if ".export-" in p.name]
 
 
 @pytest.fixture(autouse=True)
@@ -311,6 +314,47 @@ def test_versioned_booley_directory_exported_at_committed_head(
     assert result.paired_commit == paired_head
     assert not (result.root / "unselected").exists()
     assert result.drift == ()
+
+
+@pytest.mark.parametrize("layout", ["standalone", "paired-checkout"])
+def test_named_booley_directory_commit_is_exported_and_reported(
+    tmp_path: Path, layout: str
+) -> None:
+
+    checkout, booley = make_versioned_booley_directory(tmp_path, layout)
+    head = git(checkout, "rev-parse", "HEAD")
+    past = git(booley, "rev-parse", "HEAD")
+    commit_all(booley, "later")
+
+    result = export_commit(checkout, head, tmp_path / "out", booley_dir_commit=past)
+
+    committed = "paired committed\n" if layout == "paired-checkout" else "committed\n"
+    assert (result.root / ".booley" / "cores" / "x.core").read_text() == committed
+    assert not (result.root / ".booley" / "new.core").exists()
+    assert not (result.root / "unselected").exists()
+    assert result.paired_commit == past
+
+
+@pytest.mark.parametrize(
+    "case", ["unknown-commit", "unreachable-commit", "no-versioned-booley-directory"]
+)
+def test_named_booley_directory_commit_refused(tmp_path: Path, case: str) -> None:
+
+    if case == "no-versioned-booley-directory":
+        repo = new_repository(tmp_path / "repo")
+        write(repo / "a.v", "x")
+        head = commit_all(repo)
+        assert_refused(
+            repo, head, tmp_path / "out", "no Versioned Booley Directory", booley_dir_commit=head
+        )
+        return
+    checkout, booley = make_versioned_booley_directory(tmp_path, "standalone")
+    head = git(checkout, "rev-parse", "HEAD")
+    named, match = FAKE_OID, FAKE_OID
+    if case == "unreachable-commit":
+        named = git(booley, "commit-tree", "HEAD^{tree}", "-m", "orphan")
+        match = f"{named}.*not reachable"
+    assert_refused(checkout, head, tmp_path / "out", match, booley_dir_commit=named)
 
 
 def test_filesystem_failure_is_a_commit_export_error(
