@@ -59,6 +59,9 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "booley flow sim: each attempt runs in its own run directory that looks like the Project Root",
         6401,
     ),
+    FeatureFlag(
+        "waveform-view", "booley dashboard: scoped waveform views drawn from B-Wave data", 4373
+    ),
 )
 
 
