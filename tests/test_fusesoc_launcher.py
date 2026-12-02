@@ -39,6 +39,10 @@ scripts: {{hook: {{cmd: [{_PYTHON}, PROBE]}}}}
 targets:
   default: {{default_tool: icarus, filesets: [rtl], generate: [gen1], hooks: {{pre_build: [hook]}}, toplevel: top}}
   plain: {{default_tool: icarus, filesets: [rtl], toplevel: top}}
+  tool_verilator: {{default_tool: verilator, filesets: [rtl], toplevel: top, tools: {{verilator: {{verilator_options: [--coverage, -Wall]}}}}}}
+  flow_verilator: {{flow: sim, filesets: [rtl], toplevel: top, flow_options: {{tool: verilator, verilator_options: [--coverage, -Wall]}}}}
+  tool_icarus: {{default_tool: icarus, filesets: [rtl], toplevel: top, tools: {{icarus: {{iverilog_options: [-g2012]}}}}}}
+  flow_icarus: {{flow: sim, filesets: [rtl], toplevel: top, flow_options: {{tool: icarus, iverilog_options: [-g2012]}}}}
 """
 _PROBE = """\
 import os, pathlib, sys, yaml; root = os.environ.get('FILES_ROOT') or yaml.safe_load(open(sys.argv[1]))['files_root']
@@ -52,9 +56,14 @@ class Project(NamedTuple):
     root: Path
     cores: Path
 
-    def fusesoc(self, *args: str, launched: bool = True) -> subprocess.CompletedProcess[str]:
+    def fusesoc(
+        self, *args: str, launched: bool = True, option_patch: object = None
+    ) -> subprocess.CompletedProcess[str]:
         launcher = import_module("booley.fusesoc.launcher")  # absent before the change
-        cmd = launcher.launcher_command(stealth_core_root=self.cores, project_root=self.root)
+        extra = {} if option_patch is None else {"option_patch": option_patch}
+        cmd = launcher.launcher_command(
+            stealth_core_root=self.cores, project_root=self.root, **extra
+        )
         base = cmd if launched else [sys.executable, "-P", "-m", "fusesoc.main"]
         config = ["--config", str(self.tmp / "fusesoc.conf"), "--cores-root", str(self.cores)]
         command = [*base, *config, "run", "--build-root", "build", *args, "::toy:0"]
@@ -151,3 +160,70 @@ def test_main_roots_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     launcher = import_module("booley.fusesoc.launcher")
     launcher.main(["--stealth-core-root=.", f"--project-root={tmp_path}", "run"])
     assert sys.argv == ["fusesoc", "run"] and coremanager.CoreDB is not launcher.CoreDB
+
+
+def _snapshot(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("project", ["plain"], indirect=True)
+@pytest.mark.parametrize("api", ["tool", "flow"])
+@pytest.mark.parametrize("simulator", ["verilator", "icarus"])
+def test_launcher_applies_an_option_patch(project: Project, api: str, simulator: str) -> None:
+    launcher = import_module("booley.fusesoc.launcher")
+    spaced = project.tmp / "booley refs"  # a space in the path must survive into the EDAM
+    if simulator == "verilator":
+        files = (
+            launcher.PatchFile(str(spaced / "bridge.cpp"), "cppSource"),
+            launcher.PatchFile(str(spaced / "bridge.h"), "cppSource", str(spaced)),
+        )
+        patch = launcher.OptionPatch(
+            add_options={"verilator_options": ("--trace",)},
+            remove_options={"verilator_options": ("--coverage",)},
+            files=files,
+        )
+        key, expected = "verilator_options", ["-Wall", "--trace"]
+    else:
+        files = (launcher.PatchFile(str(spaced / "dump.sv"), "systemVerilogSource"),)
+        patch = launcher.OptionPatch(
+            add_options={"iverilog_options": ("-sbooley_vcd_dump",)},
+            remove_options={},
+            files=files,
+        )
+        key, expected = "iverilog_options", ["-g2012", "-sbooley_vcd_dump"]
+    before = _snapshot(project.root)
+    result = project.fusesoc("--setup", "--target", f"{api}_{simulator}", option_patch=patch)
+    assert result.returncode == 0, result.stderr
+    edam = yaml.safe_load(next(project.tmp.glob("build/**/*.eda.yml")).read_bytes())
+    options = edam["flow_options"] if api == "flow" else edam["tool_options"][simulator]
+    assert options[key] == expected
+    for patched in files:
+        assert any(patched.entry().items() <= f.items() for f in edam["files"])
+    assert patch.unconfirmed(edam) == []
+    assert _snapshot(project.root) == before  # the Project tree stays unchanged
+
+
+@pytest.mark.parametrize(
+    "argument", ["--stealth-core-root=.", '--option-patch={"add_options":{}}'], ids=["lone", "bad"]
+)
+def test_main_rejects_malformed_leading_options(argument: str) -> None:
+    with pytest.raises(SystemExit):
+        import_module("booley.fusesoc.launcher").main([argument, "run"])
+
+
+def test_option_patch_boundary_and_confirmation() -> None:
+    launcher = import_module("booley.fusesoc.launcher")
+    root = Path(sys.executable).anchor
+    patch = launcher.OptionPatch({"o": ("-a",)}, {"o": ("-b",)}, (launcher.PatchFile(root, "x"),))
+    assert launcher.OptionPatch.from_json(patch.to_json()) == patch
+    for text in ("[]", '{"add_options":{"o":"-a"},"remove_options":{},"files":[]}'):
+        with pytest.raises(ValueError, match="malformed option patch"):
+            launcher.OptionPatch.from_json(text)
+    relative = patch.to_json().replace(json.dumps(root)[1:-1], "rel")
+    with pytest.raises(ValueError, match="not absolute"):
+        launcher.OptionPatch.from_json(relative)
+    edam = {"tool_options": {"t": {"o": ["-b"]}}}
+    assert len(patch.unconfirmed(edam)) == 3  # no -a, still -b, no file
+    assert patch.unconfirmed({}) == ["the build description has no single tool to patch"]
+    with pytest.raises(RuntimeError, match="no single tool"):
+        patch.apply({})

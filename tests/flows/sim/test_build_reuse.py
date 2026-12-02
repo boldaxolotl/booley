@@ -646,6 +646,7 @@ def _keyed_generation(
         environment={},
         core_closure={},
         booley_make_options=(),
+        option_patch=None,
     )
     inputs = dict(session.capture_inputs(prepared))
     # Private seam: capture_inputs stamps time.time_ns(), and the race guard distrusts
@@ -677,6 +678,29 @@ def test_generation_path_never_reaches_the_target_environment_key(
 
     assert keys[0] is not None
     assert keys[0] == keys[1] != keys[2]
+
+
+@posix_only
+def test_option_patch_enters_the_reuse_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.fusesoc.launcher import OptionPatch
+
+    def patch(option: str) -> OptionPatch:
+        return OptionPatch(
+            add_options={"verilator_options": (option,)}, remove_options={}, files=()
+        )
+
+    session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
+    keys: list[str | None] = []
+    with session:
+        for option in (None, "--a", "--a", "--b"):
+            prepared, inputs = _keyed_generation(tmp_path, monkeypatch, session)
+            prepared.option_patch = option and patch(option)
+            keys.append(session.reusable_key(prepared, inputs, hooks=False))
+
+    assert None not in keys
+    assert keys[0] != keys[1] == keys[2] != keys[3]
 
 
 @posix_only
