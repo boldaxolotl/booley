@@ -1237,6 +1237,30 @@ class TestMissingSourcePreflight:
             )
         assert "remove or rename" not in str(exc_info.value)
 
+    @pytest.mark.parametrize(
+        "core_text",
+        [
+            "CAPI=2:\nname: [unclosed\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: 3}\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: {files: ['$ROOT/x.sv']}}\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: {files: ['/abs/x.sv']}}\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: {files: ['rtl/x.sv']}}\n",
+        ],
+        ids=["unreadable", "bad-fileset", "variable", "absolute", "unreadable-path"],
+    )
+    def test_stealth_shadowed_scan_skips_what_it_cannot_compare(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, core_text: str
+    ):
+        cores = shadowed_stealth_project(tmp_path, "own-core")
+        core = cores / "stealth.core"
+        core.write_text(core_text, encoding="utf-8")
+
+        def fail(_self: Path, _other: Path) -> bool:
+            raise OSError("unreadable")
+
+        monkeypatch.setattr(Path, "samefile", fail)
+        assert fusesoc_registry.shadowed_core_sources(tmp_path, core) == []
+
     def test_worktree_hint_quotes_the_root(self, tmp_path: Path):
         root = "worktrees/it's base"
         core = self._BASELINE_CORE.replace("worktrees/scalar_1bfe1733", root)
