@@ -17,7 +17,7 @@ from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulateFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots
 from booley.runtime.job_slots import HOLDING, QUEUED, TokenState
-from booley.runtime.resource_history import SCHEMA
+from booley.runtime.resource_history import SCHEMA, history_path
 from booley.targets.catalog import TargetCatalog
 from tests.memory_budget_support import fail_budget, pin_budget
 from tests.test_job_slots import FakeWorld, make_store, spawn
@@ -210,7 +210,7 @@ def _booley_dir(tmp_path: Path) -> Path:
 
 
 def _write_history(booley_dir: Path, document: object) -> None:
-    path = booley_dir / "runtime" / "resources" / "history.json"
+    path = history_path(booley_dir)
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(document), encoding="utf-8")
 
@@ -638,3 +638,20 @@ def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(
     write(800)
     assert item.replan(item.claim).reservation_mb == 500.0
     assert requeued.replan(requeued.claim).run_alone
+
+
+def test_an_unsized_item_over_the_budget_warns_once_the_history_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_budget(monkeypatch, 1200)
+    booley_dir = _booley_dir(tmp_path)
+    sizing = admission.MemorySizing(booley_dir)
+    item = sizing.plan_work_item(JobRequest("synth", "a"), build=True)
+    path = history_path(booley_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {"$schema": SCHEMA, "records": _history(("a", 2000))}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    assert item.replan(item.claim).run_alone
+    assert len(sizing.warnings) == 1
+    assert "No memory measurement yet" not in sizing.warnings[0]

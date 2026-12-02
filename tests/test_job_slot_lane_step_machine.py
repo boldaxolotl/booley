@@ -141,7 +141,6 @@ _OUTCOMES = (
 )
 
 
-@functools.cache
 def _planned(claim: Any) -> Any:
     """The claim as an item takes it: planned once, never planned again."""
     from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
@@ -149,6 +148,7 @@ def _planned(claim: Any) -> Any:
     return PlannedClaim(lambda: MemoryAdmissionPlan(claim), None)
 
 
+@functools.cache
 def _manifest() -> Any:
     return _named_manifest(("alpha", "beta"))
 
