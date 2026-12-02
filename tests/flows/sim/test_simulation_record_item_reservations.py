@@ -53,7 +53,7 @@ from booley.flows.sim.record.scheduler import ScheduledAttempt
 from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.runtime import job_slots, oom_priority
+from booley.runtime import job_slots, oom_priority, resource_history
 from booley.runtime.endpoint_execution import (
     EndpointOutcome,
     job_attempt,
@@ -70,6 +70,7 @@ from booley.runtime.job_slots import (
 )
 from booley.runtime.resource_history import SCHEMA
 from booley.runtime.supervised_execution import current_supervised_execution
+from booley.runtime.timefmt import utc_now_rfc3339
 from tests.flows.sim.simulation_record_test_support import (
     _PARALLEL_SYNC_TIMEOUT_S,
     _failed_shared_outcome,
@@ -969,6 +970,34 @@ def _sized(names: Sequence[str], run_peak: float, cores: int) -> dict[str, Any]:
 
 def _simulation_record_lanes(scenario: _Scenario) -> set[str]:
     return {name for name in scenario.lanes if name.startswith("booley-record-")}
+
+
+@_machine
+def test_stepped_items_after_the_first_measurement_run_together(
+    machine: LaneStepMachine, stepped: _Stepped
+) -> None:
+    """With no history, the claim waiting behind the first item is sized once it is measured."""
+    with stepped(flow_requests=FLOW_REQUESTS, cores=3) as scenario:
+        for name in NAMES:
+            scenario.hooks[name] = _idle_until_closed(machine, scenario, name)
+        run = _start_record(machine, scenario, [_manifest_for(NAMES)])
+        _step(machine, lambda: "alpha" in scenario.idle and _waiting(scenario) == 1)
+        # Beta was planned before any measurement existed, so it waits to run alone.
+        (beta,) = scenario.store.observe(CLASS_MEMORY)[1]
+        assert beta.memory.run_alone
+        # The first item's commands record their peaks, as they do while it runs.
+        measured = [_record("sim", "sim_prepare", 50.0), _record("sim", "sim_build", 100.0)]
+        measured += [_record("sim", "sim_run", 100.0, test_run=name) for name in NAMES]
+        resource_history.append_records(
+            scenario.project / ".booley",
+            [{**record, "finished_at": utc_now_rfc3339()} for record in measured],
+        )
+        _step(machine, lambda: {"beta", "gamma"} <= set(scenario.idle))
+        # Beta and gamma run beside each other, each on a claim sized from the measurement.
+        assert scenario.active == 3
+        assert not any(token.memory.run_alone for token in scenario.store.observe(CLASS_MEMORY)[0])
+        _close(machine, scenario, *NAMES)
+        _finish(machine, run)  # the idle items outlive their unrenewed leases: not judged here
 
 
 @_machine
