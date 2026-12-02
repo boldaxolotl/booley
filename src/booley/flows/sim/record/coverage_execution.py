@@ -46,6 +46,7 @@ from .serial_execution import (
     VerifiedBundle,
     capture_bundle_evidence,
     claimed_attempt_run_directory,
+    link_hook_entries,
     observation_document,
     publish_build_failure,
     publish_private_build_attempt,
@@ -302,9 +303,12 @@ def _launch_ready(
     checked = verified_before_launch(directory, result, bundle)
     evidence_root = request.attempt_directory / "execution-evidence"
     evidence_root.mkdir(mode=0o700, exist_ok=True)
-    execution.bind_authenticated_attempt(
-        directory, evidence_root, run_cwd, lambda: _verify_or_carry(checked)
-    )
+
+    def verify_bundle() -> None:
+        _verify_or_carry(checked)
+        link_hook_entries(request, run_cwd)
+
+    execution.bind_authenticated_attempt(directory, evidence_root, run_cwd, verify_bundle)
     return _Launch(checked, bindings)
 
 

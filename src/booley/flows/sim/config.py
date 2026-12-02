@@ -9,6 +9,8 @@ from string import Formatter
 from typing import Any, Final
 
 from booley.config import flow_knobs
+from booley.config.feature_flags import feature_enabled, readable_features
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError, require_bool, require_dict, require_str_value
 from booley.flows.invocation import default_timeout_ms, resolve_timeout_ms
 from booley.flows.sim.record_reports import is_report_link
@@ -40,13 +42,34 @@ def configured_run_cwd(work_dir: Path | str | None = None) -> str | None:
     return str(value) if value else None
 
 
+def own_run_cwd(work_dir: Path | str | None = None) -> str | None:
+    """Return the per-attempt template of the ``sim-run-view`` Feature Flag, or ``None``.
+
+    ``None`` unless *work_dir* is given, ``[flows.sim].run_cwd`` is unset, and the flag is on.
+    The template is spelled relative to the Project Root when the Booley Directory lies
+    inside it, absolute otherwise. No directory is created.
+    """
+    if work_dir is None or configured_run_cwd(work_dir) is not None:
+        return None
+    root = Path(work_dir)
+    if not feature_enabled("sim-run-view", readable_features(root)):
+        return None
+    runs = resolve_checkout_booley_dir(root) / ".runtime" / "sim-runs"
+    for base in (root, root.resolve()):
+        if runs.is_relative_to(base):
+            runs = runs.relative_to(base)
+            break
+    return (runs / "{record}" / "{test}" / "{attempt}").as_posix()
+
+
 def resolve_run_cwd(work_dir: Path | str | None = None) -> str:
-    """Return the configured simulation cwd relative to the Project Root.
+    """Return the simulation cwd relative to the Project Root.
 
     ``.`` is explicit when unset so every run-half uses the Project Root rather
-    than falling back to its simulator build directory.
+    than falling back to its simulator build directory; the ``sim-run-view``
+    Feature Flag makes the unset default a per-attempt directory.
     """
-    return configured_run_cwd(work_dir) or "."
+    return configured_run_cwd(work_dir) or own_run_cwd(work_dir) or "."
 
 
 def unfilled_run_cwd(configured: str) -> str:

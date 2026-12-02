@@ -28,6 +28,7 @@ from booley.flows.sim.backends import cocotb_results as cr
 from booley.flows.sim.execution import engine
 from booley.fusesoc.fusesoc_registry import ResolvedFile
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_SUCCESS, EndpointOutcome
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.flows.mutation.test_flow import (
     _SCOPE,
     _fake_proc,
@@ -71,13 +72,14 @@ def _copyto_run(
     launch: Any = None,
     staged_before: str | None = None,
     staged_inode: list[int] | None = None,
-    run_cwd: str = "run",
+    run_cwd: str | None = "run",
 ) -> tuple[EndpointOutcome, Path]:
     """Run a whole one-Mutant campaign whose Target ``copyto``s ``vectors.hex`` (issue #2061).
 
     The adapter's run half is real and starts the stand-in ``Vtb`` of *binary* in the
-    configured *run_cwd* (``run``); *launch(cmd, original)* may replace a launch of the
-    run half.  Returns the campaign result and the ``run`` directory.
+    configured *run_cwd* (``run``; ``None`` leaves it unset under ``sim-run-view``, in a Git
+    Project that tracks a ``vectors.hex`` of other bytes); *launch(cmd, original)* may
+    replace a launch of the run half.  Returns the campaign result and the ``run`` directory.
     """
     # The real run half is a child `python -m booley...` started in the checkout.
     monkeypatch.setenv("PYTHONPATH", str(Path(booley.__file__).resolve().parents[1]))
@@ -101,11 +103,18 @@ def _copyto_run(
 
     monkeypatch.setattr(engine, "prepare_simulation_build", _prepare)
     (tmp_path / ".booley").mkdir(exist_ok=True)
-    (tmp_path / ".booley" / "booley.toml").write_text(
-        '[project]\nname = "demo"\n\n[flows.sim]\nrun_cwd = "' + run_cwd + '"\n', encoding="utf-8"
-    )
+    toml = '[project]\nname = "demo"\n\n[flows.sim]\n'
+    if run_cwd is None:
+        isolate_git(tmp_path, monkeypatch)
+        init_repo(tmp_path)
+        (tmp_path / "vectors.hex").write_bytes(b"other\n")
+        commit_all(tmp_path)
+        toml += '\n[features]\nenable = ["sim-run-view"]\n'
+    else:
+        toml += f'run_cwd = "{run_cwd}"\n'
+    (tmp_path / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
     run_dir = tmp_path / "run"
-    if "{" not in run_cwd:
+    if run_cwd is not None and "{" not in run_cwd:
         run_dir.mkdir(exist_ok=True)
     if staged_before is not None:
         (run_dir / "vectors.hex").write_text(staged_before, encoding="utf-8")
@@ -151,7 +160,9 @@ def test_a_run_stages_the_copyto_input_for_baseline_and_mutant(
     assert _ledger_records(tmp_path) == []
 
 
-@pytest.mark.parametrize("run_cwd", ["run", "runs/{attempt}"])
+@pytest.mark.parametrize(
+    "run_cwd", ["run", "runs/{attempt}", None], ids=["fixed", "templated", "own"]
+)
 @pytest.mark.parametrize("adapter", _ADAPTERS)
 def test_pinned_runs_stage_inputs_for_every_adapter(
     tmp_path: Path, monkeypatch, adapter: str, run_cwd: str
@@ -184,6 +195,13 @@ def test_pinned_runs_stage_inputs_for_every_adapter(
         return
     # A templated run_cwd: each launch ran in its own filled directory, removed afterwards.
     assert len(set(launched_in)) == 2
+    if run_cwd is None:  # the own directory leaves the tracked file as it was (#6424)
+        assert all(
+            tmp_path.joinpath(".booley/.runtime/sim-runs") in p.parents for p in launched_in
+        )
+        assert not any(tmp_path.joinpath(".booley/.runtime/sim-runs").rglob("*"))
+        assert (tmp_path / "vectors.hex").read_bytes() == b"other\n"
+        return
     assert all(p.parent == tmp_path / "runs" for p in launched_in)
     assert list((tmp_path / "runs").iterdir()) == []
 
