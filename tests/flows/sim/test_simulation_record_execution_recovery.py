@@ -33,7 +33,7 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
     WorkExecutionRequest,
 )
-from booley.flows.sim.record.coverage_execution import _CoverageAggregateError
+from booley.flows.sim.record.coverage_execution import CoverageAggregateError
 from booley.flows.sim.record.model import SimulationResult, create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.run_directory import (
@@ -541,8 +541,8 @@ def test_coverage_aggregate_preserves_pre_sim_failure_observation(tmp_path: Path
 
 
 def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Path) -> None:
-    # Private: `detail["evaluation"]` is only on this exception type, which no public path re-exports.
-    with pytest.raises(_CoverageAggregateError, match="missing-vector-generator") as raised:
+    # `detail["evaluation"]` is only on this exception type.
+    with pytest.raises(CoverageAggregateError, match="missing-vector-generator") as raised:
         _run_coverage_simulation_record(
             tmp_path,
             _pre_sim_adapter(
