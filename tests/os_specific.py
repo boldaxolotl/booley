@@ -170,6 +170,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/flows/sim/test_simulation_record_large_build_output.py",
     "tests/flows/sim/test_simulation_record_manifest_codec.py",
     "tests/flows/sim/test_simulation_record_names.py",
+    "tests/flows/sim/test_simulation_record_own_run_directory.py",
     "tests/flows/sim/test_simulation_record_parallel_capacity.py",
     "tests/flows/sim/test_simulation_record_protocol_rejections.py",
     "tests/flows/sim/test_simulation_record_reports.py",

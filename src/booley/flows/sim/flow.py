@@ -50,6 +50,7 @@ from booley.flows.sim.live_progress import (
     install_progress,
     publish_checkpoint,
 )
+from booley.flows.sim.record.run_directory_sweep import sweep_dead_run_directories
 from booley.flows.sim.record_invocation import SimulationRecordInvocation
 from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.sim.record_reports import invocation_booley_dir
@@ -257,6 +258,7 @@ class SimulateFlow(
         self._test_names_map: dict[str, list[str]] = {}
         self._resolved_build_timeout_ms: int | None = None
         self._target_handles: dict[str, TargetHandle] = {}
+        self._resumed_run_cwd: str | None = None
         self._work_item_plans: dict[str, TargetTestPlan] = {}
         self._standalone_plan_recipe = None
 
@@ -1100,6 +1102,7 @@ class SimulateFlow(
             )
         invocation = self.reserve_invocation_dir()
         assert invocation is not None
+        sweep_dead_run_directories(invocation, Path(self.args.work_dir))
         published: list[Path] = []
         result: EndpointOutcome | None = None
         try:
@@ -1421,6 +1424,7 @@ class SimulateFlow(
             trace=self.args.trace,
             planning_disclosures=inputs[2],
             required_suite_catalog_backed=inputs[4],
+            recorded_run_cwd=self._resumed_run_cwd,
         )
 
     def _ordinary_simulation_record_inputs(self, planned: PlannedTarget, test_names_map):
@@ -1462,6 +1466,7 @@ class SimulateFlow(
             kind="cocotb_batch",
             planning_disclosures=planning_disclosures,
             required_suite_catalog_backed=catalog_backed,
+            recorded_run_cwd=self._resumed_run_cwd,
         )
 
     def _record_simulation_record_tool(self, manifest: SimulationRecordManifest) -> None:

@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "bwave"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "fst-reader",
@@ -249,8 +249,6 @@ checksum = "d45db016d36b838f563236e9193d0ee6ce38f3f68b6c94e914b4929c96bbb890"
 [[package]]
 name = "fst-reader"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9875223756618df05c8e7aae5e6a704fab17940337eb5b2fb962ed03853b4ce"
 dependencies = [
  "lz4_flex 0.13.1",
  "miniz_oxide 0.9.1",

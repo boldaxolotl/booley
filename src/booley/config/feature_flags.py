@@ -54,6 +54,11 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "booley init writes the test bound under [defaults.sim]",
         4387,
     ),
+    FeatureFlag(
+        "sim-run-view",
+        "booley flow sim: each attempt runs in its own run directory that looks like the Project Root",
+        6401,
+    ),
 )
 
 

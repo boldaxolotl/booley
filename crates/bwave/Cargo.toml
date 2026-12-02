@@ -9,7 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-fst-reader = "0.17"
+fst-reader = { path = "vendor/fst-reader" }
 fst-writer = { path = "vendor/fst-writer" }
 globset = "0.4"
 include_dir = "0.7"

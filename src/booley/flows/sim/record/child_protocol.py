@@ -33,6 +33,7 @@ from .codec import (
 from .model import SimulationRecordManifest
 from .planning import manifest_digest
 from .run_directory import (
+    RunDirectory,
     cleanup_interrupted_run_directory,
     restore_run_directory_from_project_data,
 )
@@ -255,6 +256,51 @@ def _publish_or_verify(path: Path, raw: bytes, *, booley_dir: Path | None = None
 
 
 @reads_simulation_record_documents
+def recover_interrupted_lanes(
+    manifest: SimulationRecordManifest,
+    attempts: Mapping[str, Mapping[str, object]],
+    project_data: Path,
+    *,
+    booley_dir: Path | None = None,
+    main_booley_dir: Path,
+) -> None:
+    """Make the lane of every interrupted attempt terminal, or raise when one cannot be proven."""
+    # Lanes are in main; releases before #5913 recorded them in the checkout's own directory.
+    for data, entry in dict.fromkeys(
+        ((main_booley_dir, main_booley_dir), (project_data, booley_dir))
+    ):
+        registry = ChildExecutionRegistry.from_project_data(manifest, data, booley_dir=entry)
+        for document in attempts.values():
+            if document["child_execution_id"] is not None:
+                registry.recover_lane(ExecutionId(cast(str, document["child_execution_id"])))
+
+
+@reads_simulation_record_documents
+def interrupted_run_directories(
+    attempts: Mapping[str, Mapping[str, object]],
+    project_data: Path,
+    *,
+    booley_dir: Path | None = None,
+) -> list[tuple[RunDirectory, dict[str, str]]]:
+    """Each interrupted attempt's recorded run directory with the identity that marks it."""
+    return [
+        (
+            restore_run_directory_from_project_data(
+                cast(Mapping[str, object], document["run_directory"]),
+                project_data=project_data,
+                booley_dir=booley_dir,
+            ),
+            {
+                "simulation_record_id": cast(str, document["simulation_record_id"]),
+                "work_item_id": work_item_id,
+                "attempt_id": cast(str, document["attempt_id"]),
+            },
+        )
+        for work_item_id, document in attempts.items()
+    ]
+
+
+@reads_simulation_record_documents
 def recover_interrupted_attempts(
     manifest: SimulationRecordManifest,
     attempts: Mapping[str, Mapping[str, object]],
@@ -270,28 +316,19 @@ def recover_interrupted_attempts(
     run directory goes: a lane that cannot be proven terminal raises and leaves every
     run directory in place, since a live lane may still use one.
     """
-    # Lanes are in main; releases before #5913 recorded them in the checkout's own directory.
-    for data, entry in dict.fromkeys(
-        ((main_booley_dir, main_booley_dir), (project_data, booley_dir))
+    recover_interrupted_lanes(
+        manifest, attempts, project_data, booley_dir=booley_dir, main_booley_dir=main_booley_dir
+    )
+    for run, identity in interrupted_run_directories(
+        attempts, project_data, booley_dir=booley_dir
     ):
-        registry = ChildExecutionRegistry.from_project_data(manifest, data, booley_dir=entry)
-        for document in attempts.values():
-            if document["child_execution_id"] is not None:
-                registry.recover_lane(ExecutionId(cast(str, document["child_execution_id"])))
-    for work_item_id, document in attempts.items():
-        run = restore_run_directory_from_project_data(
-            cast(Mapping[str, object], document["run_directory"]),
-            project_data=project_data,
-            booley_dir=booley_dir,
-        )
-        cleanup_interrupted_run_directory(
-            run,
-            identity={
-                "simulation_record_id": cast(str, document["simulation_record_id"]),
-                "work_item_id": work_item_id,
-                "attempt_id": cast(str, document["attempt_id"]),
-            },
-        )
+        cleanup_interrupted_run_directory(run, identity=identity)
 
 
-__all__ = ["ChildExecutionRegistry", "PreparedChild", "recover_interrupted_attempts"]
+__all__ = [
+    "ChildExecutionRegistry",
+    "PreparedChild",
+    "interrupted_run_directories",
+    "recover_interrupted_attempts",
+    "recover_interrupted_lanes",
+]
