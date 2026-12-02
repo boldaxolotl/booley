@@ -10,12 +10,16 @@ import socket
 import pytest
 
 try:
+    from mcp.server import Server
+
     from booley.mcp import server as mcp_server
 
     # Private seam: ``_poll`` below serves importers that drive their own ``_JobManager``.
     from booley.mcp.server import _dispatch_poll
 except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
+
+from starlette.testclient import TestClient
 
 from booley.mcp import job_ownership
 from booley.mcp.agent_thread import AgentThread
@@ -331,16 +335,22 @@ def test_http_server_passes_stable_owner(monkeypatch, caplog):
 
     def build(lifetime, *, server_identity=None):
         seen["identity"] = server_identity
-        return object(), []
+        return Server("owner-test"), []
 
+    real_app = mcp_server._streamable_http_app  # private: the app the listener serves
     served = _stub_http_server(monkeypatch, build)
+    monkeypatch.setattr(mcp_server, "_streamable_http_app", real_app)
 
     with caplog.at_level(logging.INFO, logger="booley.mcp.server"):
         mcp_server._run_http(0)  # private: see _stub_http_server
 
     assert seen["identity"] == job_ownership.http_server_identity("box", 0)
-    ((_app, (_host, port)),) = served
+    ((app, (host, port)),) = served
+    assert host == "127.0.0.1"
     assert port != 0
+    # The one loopback listener also answers Booley's identity route.
+    identity = TestClient(app, base_url="http://127.0.0.1:8814").get("/.well-known/booley/mcp")
+    assert identity.json()["server"] == "booley-mcp"
     assert f"Interactive MCP server (HTTP) on 127.0.0.1:{port}" in caplog.messages
 
 

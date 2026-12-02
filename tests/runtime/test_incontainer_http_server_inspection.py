@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import socket
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from tests.mcp_server_launch_fake import McpServerLaunchFake
 from tests.sandbox_venue_fake import place
+from tests.time_budget import scaled
 
 from booley.audit.diagnostic_results import Severity
 from booley.runtime import incontainer_setup as reg
@@ -17,21 +19,16 @@ from booley.runtime.runtime_context import RuntimeLocation
 @pytest.fixture
 def closed_port(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
     """A loopback port that is bound, so nobody else takes it, but never listened on."""
-    with socket.socket() as bound:
-        bound.bind(("127.0.0.1", 0))
-        port = bound.getsockname()[1]
-        monkeypatch.setenv("BOOLEY_MCP_HTTP_PORT", str(port))
-        yield port
+    with McpServerLaunchFake.installed(monkeypatch) as server:
+        yield server.port.getsockname()[1]
 
 
 def test_serving_port_passes_with_restart_hint(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        server.listen()
-        port = server.getsockname()[1]
-        monkeypatch.setenv("BOOLEY_MCP_HTTP_PORT", str(port))
+    with McpServerLaunchFake.installed(monkeypatch) as server:
+        server.serve()
+        port = server.port.getsockname()[1]
         report = reg.inspect_http_server(
             reg.HttpServerInspectionRequest(("claude",), tmp_path / "absent.log")
         )
@@ -39,8 +36,30 @@ def test_serving_port_passes_with_restart_hint(
     assert [finding.severity for finding in report.findings] == [Severity.PASS]
     message = report.findings[0].message
     assert f"127.0.0.1:{port}" in message
+    assert "answers" in message
     assert "booley" in message
     assert "start it again" in message
+    assert report.details == ()
+
+
+@pytest.mark.parametrize("kind", ["http", "silent"])
+def test_a_foreign_listener_fails_as_held_by_another_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+) -> None:
+    with McpServerLaunchFake.installed(monkeypatch) as server:
+        server.occupy(kind)
+        port = server.port.getsockname()[1]
+        start = time.monotonic()
+        report = reg.inspect_http_server(
+            reg.HttpServerInspectionRequest(("claude",), tmp_path / "absent.log")
+        )
+
+    assert time.monotonic() - start < scaled(5)
+    assert [finding.severity for finding in report.findings] == [Severity.FAIL]
+    finding = report.findings[0]
+    assert f"127.0.0.1:{port} is held by another process" in finding.message
+    assert "BOOLEY_MCP_HTTP_PORT" in finding.fix
+    assert "incontainer_register" in finding.fix
     assert report.details == ()
 
 
