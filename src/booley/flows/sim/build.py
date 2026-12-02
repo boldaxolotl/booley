@@ -117,6 +117,8 @@ class PreparedSimulationBuild:
     # empty when the Target authors a jobs option or the build is not Verilator.
     # The reuse key leaves their jobs count out.
     booley_make_options: tuple[str, ...] = ()
+    # The launcher's option patch of this build, part of the Verilator reuse key.
+    option_patch: fusesoc_registry.OptionPatch | None = None
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,7 @@ def prepare_simulation_build(
     lane_kind: LaneKind = "admitted",
     core_library: fusesoc_registry.CoreLibraryPlan | None = None,
     setup_runner: SetupRunner | None = None,
+    option_patch: fusesoc_registry.OptionPatch | None = None,
 ) -> PreparedSimulationBuild:
     """Resolve and prepare the simulator image used by normal Simulation.
 
@@ -167,6 +170,7 @@ def prepare_simulation_build(
 
     *setup_runner* runs the FuseSoC setup command (see
     :func:`measured_setup_runner`); without one the setup runs unmeasured.
+    *option_patch* edits the resolved build description (see ``booley.fusesoc.launcher``).
     """
     try:
         return _prepare_simulation_build(
@@ -178,6 +182,7 @@ def prepare_simulation_build(
             lane_kind=lane_kind,
             core_library=core_library,
             setup_runner=setup_runner,
+            option_patch=option_patch,
         )
     except (
         fusesoc_registry.FuseSocError,
@@ -197,6 +202,7 @@ def _resolve_judged_setup(
     backend_arguments: Sequence[str],
     core_library: fusesoc_registry.CoreLibraryPlan | None,
     setup_runner: SetupRunner | None,
+    option_patch: fusesoc_registry.OptionPatch | None,
 ) -> fusesoc_registry.ResolvedTarget:
     """Resolve the Target; its FuseSoC setup records a failure when the Flow refuses its output."""
     with job_resources.judged_commands_failing_on_error() as setup:
@@ -208,6 +214,7 @@ def _resolve_judged_setup(
             library_plan=core_library,
             # Without a measured runner FuseSoC setup runs unmeasured.
             runner=setup_runner or subprocess.run,
+            option_patch=option_patch,
         )
         setup.judge(True)
     return resolved
@@ -223,6 +230,7 @@ def _prepare_simulation_build(
     lane_kind: LaneKind,
     core_library: fusesoc_registry.CoreLibraryPlan | None,
     setup_runner: SetupRunner | None,
+    option_patch: fusesoc_registry.OptionPatch | None,
 ) -> PreparedSimulationBuild:
     """Prepare one supported simulator Target after boundary normalization."""
     root, inspection, backend_arguments = _simulation_recipe_inputs(handle, lane_kind=lane_kind)
@@ -239,17 +247,13 @@ def _prepare_simulation_build(
         backend_arguments=backend_arguments,
         core_library=core_library,
         setup_runner=setup_runner,
+        option_patch=option_patch,
     )
     validate_top_parameter_intent(resolved, flow="sim")
     eda_tool = _validated_simulator(handle, resolved)
-    cache_policy = None
-    core_closure = None
-    build_environment = dict(environment or {})
-    if eda_tool == "verilator":
-        cache_policy, build_environment = _verilator_cache_environment(
-            root, build_environment, Path(resolved.build_root), inspection
-        )
-        core_closure = capture_core_closure(resolved.edam_path, root, generation=work_root)
+    cache_policy, build_environment, core_closure = _verilator_build_inputs(
+        eda_tool, root, dict(environment or {}), resolved, inspection, work_root
+    )
     _stage_doctor_overlay(root, resolved.build_root)
     rel = edam_layer.relpath_for_make(resolved.build_root, root)
     return PreparedSimulationBuild(
@@ -266,6 +270,28 @@ def _prepare_simulation_build(
         fileset={"rtl": tuple(inspection.rtl_files), "tb": tuple(inspection.tb_files)},
         core_closure=core_closure,
         booley_make_options=tuple(backend_arguments),
+        option_patch=option_patch,
+    )
+
+
+def _verilator_build_inputs(
+    eda_tool: str,
+    root: Path,
+    environment: dict[str, str],
+    resolved: fusesoc_registry.ResolvedTarget,
+    inspection: TargetInspection,
+    work_root: Path,
+) -> tuple[CompilerCachePolicy | None, dict[str, str], Mapping[str, str] | None]:
+    """The compiler-cache policy, build environment, and core closure; Verilator only."""
+    if eda_tool != "verilator":
+        return None, environment, None
+    policy, environment = _verilator_cache_environment(
+        root, environment, Path(resolved.build_root), inspection
+    )
+    return (
+        policy,
+        environment,
+        capture_core_closure(resolved.edam_path, root, generation=work_root),
     )
 
 

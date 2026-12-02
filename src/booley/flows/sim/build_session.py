@@ -354,6 +354,7 @@ def _verilator_key_record(
             build_environment, prepared.build_root, identity
         ),
         "target_environment": sorted(_generation_neutral(prepared).items()),
+        "option_patch": prepared.option_patch.to_json() if prepared.option_patch else None,
     }
 
 
