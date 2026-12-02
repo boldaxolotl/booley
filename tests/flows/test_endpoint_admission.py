@@ -222,10 +222,7 @@ def test_admitted_run_elapsed_covers_queue_wait_and_body(
         return EndpointOutcome()
 
     harness.behavior = body
-    # No public entry point reaches the queue wait: only the slot store's acquire blocks.
-    monkeypatch.setattr(  # boundary: the queue wait blocks only inside the slot store
-        job_slots.SlotStore, "acquire", waiting_acquire
-    )
+    monkeypatch.setattr(job_slots.SlotStore, "acquire", waiting_acquire)  # boundary: slot store
     harness.execute()
 
     assert _only_report_elapsed(runtime, harness) == 35.0
@@ -239,10 +236,7 @@ def test_admission_rejection_elapsed_is_its_own_wait(
         report_clock.advance(2.0)
         raise job_slots.ClaimLostError("vanished")
 
-    # No public entry point makes the claim vanish mid-wait: only the slot store's acquire does.
-    monkeypatch.setattr(  # boundary: a claim vanishes mid-wait only inside the slot store
-        job_slots.SlotStore, "acquire", refusing_acquire
-    )
+    monkeypatch.setattr(job_slots.SlotStore, "acquire", refusing_acquire)  # boundary: slot store
     harness.execute()
 
     assert _only_report_elapsed(runtime, harness) == 2.0
