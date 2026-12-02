@@ -407,11 +407,11 @@ def _write_trace_overlay(
     # Project Root, so the injected dump module is declared relative to it. A
     # repository-native core keeps its overlay beside it, where FuseSoC
     # already discovers it and resolves its relative fileset paths.
-    projects_overlay = (
+    rooted_at_project = (
         projection_enabled(project_root)
         and stealth_core_relative(project_root, handle.core_file) is not None
     )
-    if projects_overlay and injected is not None:
+    if rooted_at_project and injected is not None:
         _rebase_injected_dump_to_root(overlay_doc, project_root, injected)
 
     overlay_path = handle.core_file.with_name(

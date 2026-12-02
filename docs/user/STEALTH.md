@@ -48,11 +48,9 @@ already has commits.
 
 `.devcontainer/`, `.claude/`, and the root `AGENTS.md` and `CLAUDE.md` links are
 excluded either way. With Stealth on, Booley uses the cores in `.booley/cores/`
-in place. Running `fusesoc` by hand against them isn't supported, because their
-file paths name files at the repository root. Check a Target with
-`booley targets <name>` or `booley flow <flow> --dry-run`. A Paired Checkout
-takes only committed files, so commit Booley changes in `.booley/` before you
-create a worktree.
+in place. Running `fusesoc` by hand against them isn't supported. A Paired
+Checkout takes only committed files, so commit Booley changes in `.booley/`
+before you create a worktree.
 
 With Stealth on, `.booley/` lives only on your machine unless you commit it in
 its own repository or back it up. That includes `booley.toml`, `tests.toml`,

@@ -454,7 +454,8 @@ def test_prepare_and_resolution_leave_no_core_copies(layout: str, request) -> No
         git(root / ".booley", "commit", "-qam", "ignore native")
     worktree = _git_worktree(root, "t3-cores")
     older = worktree / ".booley-projected-older.core"
-    _write(older, "CAPI=2:\n# Booley stealth core projection: .booley/cores/older.core\n")
+    if layout != "stealth-off":  # without Stealth no reconcile touches a root copy
+        _write(older, "CAPI=2:\n# Booley stealth core projection: .booley/cores/older.core\n")
 
     assert _prepare(worktree) == 0
 

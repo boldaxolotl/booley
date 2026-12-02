@@ -176,11 +176,14 @@ def reconcile_projected_cores(project_root: Path | str) -> ProjectionResult:
     """Delete the owned root copies older versions wrote; a foreign file stays.
 
     Nothing is written: Stealth cores are used in place through the FuseSoC launcher.
+    A temporary a killed older publication left behind is swept too.
     """
+    root = Path(project_root)
+    sweep_cancelled_publication(in_checkout_booley_dir(root))
     removed: list[Path] = []
-    for candidate in Path(project_root).glob(PROJECTED_CORE_GLOB):
+    for candidate in root.glob(PROJECTED_CORE_GLOB):
         if _is_owned_projection(candidate):
-            candidate.unlink()
+            candidate.unlink(missing_ok=True)  # a concurrent run may delete it first
             removed.append(candidate)
     return ProjectionResult((), tuple(sorted(removed)))
 
@@ -223,11 +226,12 @@ def reconcile_isolated_registry(project_root: Path | str) -> ProjectionResult:
 def reconcile_core_library(project_root: Path | str) -> None:
     """Refresh what FuseSoC's library view reads from the authored cores.
 
-    Deletes owned root copies older versions wrote, and refreshes the private
-    registry when native cores are ignored. Flow runs and ``booley worktree
+    Deletes owned root copies older versions wrote while Stealth is on, and
+    refreshes the private registry when native cores are ignored. Flow runs and ``booley worktree
     prepare`` share it. Raises CoreProjectionError or OSError.
     """
-    reconcile_projected_cores(project_root)
+    if projection_enabled(project_root):
+        reconcile_projected_cores(project_root)
     if native_cores_ignored(project_root):
         reconcile_isolated_registry(project_root)
 
