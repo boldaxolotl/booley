@@ -203,6 +203,38 @@ def test_written_paths_hide_matches_and_keep_the_glob_prefix(project: Path) -> N
     }
 
 
+def test_a_recursive_trace_pattern_makes_the_existing_directories_private(
+    project: Path, attempt: Path
+) -> None:
+    from booley.flows.sim.record.own_run_directory import written_paths
+
+    (project / "waves" / "sub").mkdir(parents=True)
+    (project / "waves" / "sub" / "input.hex").write_bytes(b"in\n")
+    paths = written_paths(project, [], ["waves/**/*.fst"])
+    assert {PurePosixPath("waves/sub/*.fst"), PurePosixPath("waves/**")} <= paths
+
+    _view(project, attempt, *map(str, paths)).build()
+
+    assert (attempt / "waves" / "sub").is_dir() and not (attempt / "waves" / "sub").is_symlink()
+    assert (attempt / "waves" / "sub" / "input.hex").is_symlink()
+    (attempt / "waves" / "sub" / "out.fst").write_bytes(b"new\n")
+    assert not (project / "waves" / "sub" / "out.fst").exists()
+
+
+def test_link_new_entries_links_inputs_a_hook_made_beside_a_private_output(
+    project: Path, attempt: Path
+) -> None:
+    view = _view(project, attempt, "gen/out.fst")
+    view.build()
+    (project / "gen").mkdir()
+    (project / "gen" / "input.hex").write_bytes(b"in\n")
+
+    view.link_new_entries()
+
+    assert (attempt / "gen").is_dir() and not (attempt / "gen").is_symlink()
+    assert (attempt / "gen" / "input.hex").is_symlink()
+
+
 @pytest.mark.parametrize("traced", [False, True], ids=["plain", "traced"])
 def test_flag_runs_each_attempt_in_its_own_run_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, traced: bool

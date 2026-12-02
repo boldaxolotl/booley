@@ -42,8 +42,7 @@ class OwnRunDirectory:
     def build(self) -> None:
         """Link the top-level entries, then make each written path's ancestors real directories."""
         self.link_new_entries()
-        ancestors = {parent for path in self.written for parent in path.parents if parent.parts}
-        for ancestor in sorted(ancestors, key=lambda item: len(item.parts)):
+        for ancestor in self._ancestors():
             target = self.directory / ancestor
             if target.is_symlink():
                 raise OwnRunDirectoryError(
@@ -52,9 +51,20 @@ class OwnRunDirectory:
             target.mkdir(exist_ok=True)
             self._link_entries(ancestor)
 
+    def _ancestors(self) -> list[PurePosixPath]:
+        ancestors = {parent for path in self.written for parent in path.parents if parent.parts}
+        return sorted(ancestors, key=lambda item: len(item.parts))
+
     def link_new_entries(self) -> None:
-        """Link the top-level Project entries that the directory does not have yet."""
+        """Link the Project entries that the directory does not have yet.
+
+        That is the top level and each real ancestor directory of a written path, where a
+        Pre-Sim Command may have created an input beside an output.
+        """
         self._link_entries(PurePosixPath())
+        for ancestor in self._ancestors():
+            if (self.directory / ancestor).is_dir():
+                self._link_entries(ancestor)
 
     def _link_entries(self, relative: PurePosixPath) -> None:
         source = self.project_root / relative
@@ -114,8 +124,9 @@ def written_paths(
 
     These are the simulator dump, every ``copyto`` destination, and each relative
     ``trace_files`` entry: cut after its first glob component (the literal prefix becomes a
-    real directory) and every Project path it matches now (an existing file is hidden, not
-    linked, so the run writes a fresh private one).
+    real directory), every Project path it matches now (an existing file is hidden, not
+    linked, so the run writes a fresh private one), and each existing directory a glob
+    component can match above its last component (so a new file there is written privately).
     """
     paths = {PurePosixPath(BOOLEY_DUMP_VCD_NAME), *map(PurePosixPath, destinations)}
     for entry in trace_files:
@@ -130,4 +141,13 @@ def written_paths(
             PurePosixPath(match.relative_to(project_root).as_posix())
             for match in project_root.glob(pattern.as_posix())
         )
+        for index in range(1, len(pattern.parts)):
+            prefix = pattern.parts[:index]
+            if not any(glob.has_magic(part) for part in prefix):
+                continue
+            paths.update(
+                PurePosixPath(match.relative_to(project_root).as_posix(), pattern.parts[-1])
+                for match in project_root.glob(PurePosixPath(*prefix).as_posix())
+                if match.is_dir()
+            )
     return frozenset(paths)
