@@ -1867,18 +1867,20 @@ def shadowed_core_sources(project_root: Path, core_file: Path) -> list[tuple[Pat
     for fileset in filesets.values() if isinstance(filesets, Mapping) else ():
         if not isinstance(fileset, Mapping):
             continue
-        entries = [*_fileset_file_attrs(fileset)]
-        entries += _fileset_file_attrs({"files": fileset.get("files_append")})
-        for declared, _attrs in entries:
-            for path in _possible_expression_values(declared):
-                pair = _shadowed_pair(project_root, core_file, path)
-                if pair is not None and pair not in pairs:
-                    pairs.append(pair)
+        for key in ("files", "files_append"):
+            entries = fileset.get(key)  # a malformed shape is left to the core audit
+            for declared, _attrs in _fileset_file_attrs(
+                {"files": entries if isinstance(entries, list) else []}
+            ):
+                for path in _possible_expression_values(declared):
+                    pair = _shadowed_pair(project_root, core_file, path)
+                    if pair is not None and pair not in pairs:
+                        pairs.append(pair)
     return pairs
 
 
 def _shadowed_pair(project_root: Path, core_file: Path, path: str) -> tuple[Path, Path] | None:
-    if _NON_LITERAL_PATH_CHARS.intersection(path) or "$" in path:
+    if "$" in path:
         return None
     if PurePosixPath(path).is_absolute() or PurePath(path).is_absolute():
         return None
@@ -1887,7 +1889,7 @@ def _shadowed_pair(project_root: Path, core_file: Path, path: str) -> tuple[Path
         if beside.is_file() and rooted.is_file() and not beside.samefile(rooted):
             return beside, rooted
     except OSError:
-        return None
+        return None  # an unreadable path cannot be compared; FuseSoC reports it itself
     return None
 
 

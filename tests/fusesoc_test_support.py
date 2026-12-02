@@ -111,9 +111,9 @@ def write_core(directory: Path, text: str = CORE_TEXT, *, create_sources: bool =
 
 
 def shadowed_stealth_project(
-    project: Path, shape: str, *, beside: bool = True, rooted: bool = True
+    project: Path, shape: str, *, beside: bool = True, rooted: bool = True, name: str = "x.sv"
 ) -> Path:
-    """A Stealth Project whose core names ``rtl/x.sv`` in the way *shape* says.
+    """A Stealth Project whose core names ``rtl/<name>`` in the way *shape* says.
 
     The file sits beside the core, at the Project Root, or both. Returns the
     core directory, ``.booley/cores``.
@@ -123,11 +123,11 @@ def shadowed_stealth_project(
     (project / ".booley" / "booley.toml").write_text(
         "[stealth]\nenabled = true\n", encoding="utf-8"
     )
-    fileset = "files_append: ['tool_verilator ? (rtl/x.sv)']"
+    fileset = f"files_append: ['tool_verilator ? (rtl/{name})']"
     if shape != "conditional-append":
-        fileset = "files: [rtl/x.sv]"
-    name = {"dependency-core": "dep", "virtual-provider": "impl"}.get(shape, "top")
-    stealth = f"CAPI=2:\nname: ::{name}:0\n"
+        fileset = f"files: ['rtl/{name}']"
+    core_name = {"dependency-core": "dep", "virtual-provider": "impl"}.get(shape, "top")
+    stealth = f"CAPI=2:\nname: ::{core_name}:0\n"
     if shape == "virtual-provider":
         stealth += "virtual: ['::dep:0']\n"
     stealth += f"filesets:\n  rtl: {{{fileset}}}\ntargets:\n  sim: {{filesets: [rtl]}}\n"
@@ -138,7 +138,7 @@ def shadowed_stealth_project(
     for there, make in ((cores, beside), (project, rooted)):
         if make:
             (there / "rtl").mkdir(exist_ok=True)
-            (there / "rtl" / "x.sv").write_text(f"// {there.name}\n", encoding="utf-8")
+            (there / "rtl" / name).write_text(f"// {there.name}\n", encoding="utf-8")
     return cores
 
 

@@ -1192,14 +1192,19 @@ class TestMissingSourcePreflight:
             "dependency-core",
             "conditional-append",
             "virtual-provider",
+            "literal-bracket",
             "root-only",
             "isolated-registry",
         ],
     )
     def test_stealth_path_beside_core_and_at_root_is_refused(self, tmp_path: Path, shape: str):
         kept = shape in {"root-only", "isolated-registry"}
+        name = "x[0].sv" if shape == "literal-bracket" else "x.sv"
         cores = shadowed_stealth_project(
-            tmp_path, "own-core" if kept else shape, beside=shape != "root-only"
+            tmp_path,
+            "own-core" if kept or name != "x.sv" else shape,
+            beside=shape != "root-only",
+            name=name,
         )
         if shape == "isolated-registry":
             (tmp_path / ".booley" / "booley.toml").write_text(
@@ -1217,9 +1222,9 @@ class TestMissingSourcePreflight:
                 handle, build_root=tmp_path / "build", runner=fusesoc_setup_runner(calls=calls)
             )
         message = str(exc_info.value)
-        assert str(cores / "rtl" / "x.sv") in message
-        assert str(tmp_path / "rtl" / "x.sv") in message
-        assert f"remove or rename {cores / 'rtl' / 'x.sv'}" in message
+        assert str(cores / "rtl" / name) in message
+        assert str(tmp_path / "rtl" / name) in message
+        assert f"remove or rename {cores / 'rtl' / name}" in message
         assert calls == []
 
     def test_worktree_hint_quotes_the_root(self, tmp_path: Path):
@@ -2450,6 +2455,7 @@ def _relocated_stealth_project(tmp_path: Path, mode: str = "") -> tuple[Path, Pa
     project = tmp_path / "proj"
     state = relocated_project(project)
     (state / "booley.toml").write_text(mode, encoding="utf-8")
+    # Sources only at the Project Root: a copy beside the core would be refused (#6324).
     _write_core(
         state / "cores", _CORE_TEXT.replace("::demo_core:0", "::stealth:0"), create_sources=False
     )

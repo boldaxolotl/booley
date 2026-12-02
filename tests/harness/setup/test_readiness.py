@@ -153,6 +153,22 @@ def test_stealth_path_beside_core_and_at_root_fails(tmp_path: Path, beside: bool
     assert fail.fix == f"remove or rename {cores / 'rtl' / 'x.sv'}"
 
 
+def test_stealth_malformed_files_do_not_crash_the_shadow_check(tmp_path: Path):
+    cores = shadowed_stealth_project(tmp_path, "own-core", beside=False, rooted=False)
+    core = cores / "stealth.core"
+    core.write_text(
+        core.read_text(encoding="utf-8").replace("files: ['rtl/x.sv']", "files: 42"),
+        encoding="utf-8",
+    )
+    audit = readiness.ProjectAudit(
+        tmp_path, tmp_path / ".booley", {"stealth": {"enabled": True}}, ""
+    )
+
+    findings = readiness.check_stealth_cores(audit).findings
+
+    assert [f for f in findings if f.severity is Severity.FAIL] == []
+
+
 _SCAFFOLD_CHECK = "stealth.scaffold-core-tracked"
 _SCAFFOLD_TEXT = "CAPI=2:\nname: ::my_ip:0\ndescription: {}\n"
 _SCAFFOLD_DESCRIPTION = "my_ip starter IP (scaffolded by booley init --scaffold)"
