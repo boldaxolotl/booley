@@ -16,7 +16,13 @@ from typing import IO
 from booley.flows.sim.config import literal_run_cwd_error
 from booley.flows.sim.record_reports import is_report_link, report_link_ancestor
 from booley.runtime.booley_dir import checkout_runtime_dir
-from booley.runtime.file_lock import LockTimeoutError, release_file_lock, wait_for_file_lock
+from booley.runtime.file_lock import (
+    LockContentionError,
+    LockTimeoutError,
+    acquire_file_lock,
+    release_file_lock,
+    wait_for_file_lock,
+)
 from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.mount_history import MountHistoryError, translate_stored_path
 
@@ -178,9 +184,15 @@ def _claimed_run_directory(run: RunDirectory, *, identity: Mapping[str, str]) ->
             )
 
 
-def cleanup_interrupted_run_directory(run: RunDirectory, *, identity: Mapping[str, str]) -> bool:
-    """Clean one surviving owned cwd only when its marker matches exactly."""
-    with _held_path_lock(run.lock_path, discard=run.owned):
+def cleanup_interrupted_run_directory(
+    run: RunDirectory, *, identity: Mapping[str, str], wait: bool = True
+) -> bool:
+    """Clean one surviving owned cwd only when its marker matches exactly.
+
+    With ``wait=False`` a busy per-path lock raises ``LockContentionError`` at once
+    instead of waiting for its holder.
+    """
+    with _held_path_lock(run.lock_path, discard=run.owned, wait=wait):
         return _cleanup_interrupted_run_directory(run, identity=identity)
 
 
@@ -356,14 +368,29 @@ def _acquire_current_lock(lock_path: Path) -> IO[str]:
     raise LockTimeoutError(f"timed out waiting for run-directory lock: {lock_path}")
 
 
+def _try_current_lock(lock_path: Path) -> IO[str]:
+    """Lock ``lock_path`` without waiting; ``LockContentionError`` when it is busy."""
+    make_directories(lock_path.parent)
+    lock = lock_path.open("a+", encoding="utf-8")
+    try:
+        acquire_file_lock(lock)
+        if not _lock_is_current(lock, lock_path):  # a holder just discarded it: it was busy
+            release_file_lock(lock)
+            raise LockContentionError(f"run-directory lock is busy: {lock_path}")
+    except BaseException:
+        lock.close()
+        raise
+    return lock
+
+
 @contextmanager
-def _held_path_lock(lock_path: Path, *, discard: bool) -> Iterator[None]:
+def _held_path_lock(lock_path: Path, *, discard: bool, wait: bool = True) -> Iterator[None]:
     """Hold the lock at ``lock_path``; with ``discard`` unlink it again on exit.
 
     Discarding keeps one lock file per live attempt path instead of one per path
     ever used. The unlink follows a successful acquisition only.
     """
-    lock = _acquire_current_lock(lock_path)
+    lock = _acquire_current_lock(lock_path) if wait else _try_current_lock(lock_path)
     try:
         yield
     finally:

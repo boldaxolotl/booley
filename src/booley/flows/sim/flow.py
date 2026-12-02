@@ -50,6 +50,7 @@ from booley.flows.sim.live_progress import (
     install_progress,
     publish_checkpoint,
 )
+from booley.flows.sim.record.run_directory_sweep import sweep_dead_run_directories
 from booley.flows.sim.record_invocation import SimulationRecordInvocation
 from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.sim.record_reports import invocation_booley_dir
@@ -1100,6 +1101,7 @@ class SimulateFlow(
             )
         invocation = self.reserve_invocation_dir()
         assert invocation is not None
+        sweep_dead_run_directories(invocation, Path(self.args.work_dir))
         published: list[Path] = []
         result: EndpointOutcome | None = None
         try:

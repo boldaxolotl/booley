@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import run_directory as run_directory_module
-from booley.flows.sim.record.codec import SimulationRecordIntegrityError
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
 from booley.flows.sim.record.run_directory import (
     RunDirectory,
     claimed_run_directory,
@@ -17,7 +19,15 @@ from booley.flows.sim.record.run_directory import (
     expand_run_directory,
     restore_run_directory_from_project_data,
 )
+from booley.flows.sim.record_reports import simulation_record_invocation_lock
+from booley.flows.sim.request import SimRequest
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
+from booley.runtime.file_lock import LockContentionError, acquire_file_lock
+from tests.conftest import symlink_or_skip
+from tests.flows.sim.test_simulation_record_resume_diagnostics import (
+    _interrupted_simulation_record,
+    _resume_until_execution,
+)
 from tests.job_slot_steps import (
     FINISH_STEP_CAP,
     Actor,
@@ -400,3 +410,162 @@ def test_canonical_collision_keys_serialize_aliased_claims(
     _drain_ok(scheduler)
     assert first.collision_key == alias.collision_key
     assert events == ["A in", "A out", "B in", "B out"]
+
+
+_TEMPLATED = '[flows.sim]\nrun_cwd = "runs/{record}/{test}/{attempt}"\n'
+
+
+def _killed_with_leftover(root: Path, monkeypatch: pytest.MonkeyPatch, reports: Path):
+    """A killed record plus the owned run directory a SIGKILL during its simulation leaves."""
+    reports, manifest, executions = _interrupted_simulation_record(
+        root, monkeypatch, booley_toml=_TEMPLATED, report_dir=reports
+    )
+    attempt = next(manifest.parent.rglob("attempt.json"))
+    document = json.loads(attempt.read_bytes())
+    leftover = Path(document["run_directory"]["resolved"])
+    leftover.mkdir(parents=True)
+    (leftover / ATTEMPT_MARKER).write_bytes(
+        canonical_json_bytes(
+            {
+                "simulation_record_id": document["simulation_record_id"],
+                "work_item_id": document["work_item_id"],
+                "attempt_id": document["attempt_id"],
+            }
+        )
+    )
+    (leftover / "out.log").write_bytes(b"partial")
+    return reports, manifest, executions, leftover
+
+
+def _run_again(root: Path, reports: Path, executions: list[str]) -> None:
+    """Start the next run of the same Target; it stops when it reaches execution."""
+    before = len(executions)
+    with pytest.raises(KeyboardInterrupt, match="durable ordinary interruption"):
+        SimulateFlow().execute(SimRequest(target="sim_0", work_dir=root, report_dir=reports))
+    assert len(executions) == before + 1
+
+
+def test_next_run_removes_a_killed_records_owned_directory_and_resume_still_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports, manifest, executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+    )
+
+    _run_again(tmp_path, reports, executions)
+
+    assert not leftover.exists()
+    _resume_until_execution(monkeypatch)
+    with pytest.raises(KeyboardInterrupt, match="resume reached execution"):
+        SimulateFlow().execute(
+            SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports)
+        )
+
+
+@pytest.mark.parametrize("where", ["inside", "replaced"])
+def test_sweep_never_follows_a_link_out_of_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    reports, _manifest, executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_bytes(b"keep")
+    if where == "inside":
+        symlink_or_skip(leftover / "link", outside, target_is_directory=True)
+    else:
+        moved = tmp_path / "moved"
+        leftover.rename(moved)
+        symlink_or_skip(leftover, moved, target_is_directory=True)
+
+    _run_again(tmp_path, reports, executions)
+
+    assert (outside / "keep.txt").read_bytes() == b"keep"
+    assert leftover.exists() is (where == "replaced")
+    if where == "replaced":
+        assert (moved / "out.log").read_bytes() == b"partial"
+
+
+@pytest.mark.parametrize("owner", ["unmarked", "foreign"])
+def test_sweep_keeps_a_directory_booley_does_not_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str
+) -> None:
+    reports, _manifest, executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+    )
+    marker = leftover / ATTEMPT_MARKER
+    if owner == "unmarked":
+        marker.unlink()
+    else:
+        marker.write_bytes(canonical_json_bytes({"attempt_id": "another"}))
+
+    _run_again(tmp_path, reports, executions)
+
+    assert (leftover / "out.log").read_bytes() == b"partial"
+
+
+def test_sweep_skips_a_running_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reports, _manifest, executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+    )
+
+    with simulation_record_invocation_lock(reports / "sim/1", booley_dir=tmp_path / ".booley"):
+        _run_again(tmp_path, reports, executions)
+
+    assert (leftover / "out.log").read_bytes() == b"partial"
+
+
+def test_sweep_skips_a_busy_run_lock_without_waiting_and_ignores_other_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports, manifest, executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+    )
+    document = json.loads(next(manifest.parent.rglob("attempt.json")).read_bytes())
+    data = resolve_checkout_booley_dir(tmp_path)
+    run = restore_run_directory_from_project_data(
+        document["run_directory"], project_data=data, booley_dir=data
+    )
+    finished = reports / "sim/0/targets/sim_0/record"
+    finished.mkdir(parents=True)
+    (finished / "summary.json").write_bytes(b"{}")
+    (reports / "sim/.pruned-2").mkdir()
+    run.lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def never_wait(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("the sweep waited on a run lock")
+
+    monkeypatch.setattr(run_directory_module, "wait_for_file_lock", never_wait)
+    with run.lock_path.open("a+", encoding="utf-8") as holder:
+        acquire_file_lock(holder)
+        _run_again(tmp_path, reports, executions)
+
+    assert (leftover / "out.log").read_bytes() == b"partial"
+
+
+def test_sweep_leaves_a_custom_report_root_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports, _manifest, executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, tmp_path / "reports"
+    )
+
+    _run_again(tmp_path, reports, executions)
+
+    assert (leftover / "out.log").read_bytes() == b"partial"
+
+
+def test_cleanup_without_wait_refuses_a_busy_run_lock(tmp_path: Path) -> None:
+    run, identity = _run(tmp_path, "rec", "t")
+    run.path.mkdir(parents=True)
+    (run.path / ATTEMPT_MARKER).write_bytes(canonical_json_bytes(identity))
+    run.lock_path.parent.mkdir(parents=True)
+    with run.lock_path.open("a+", encoding="utf-8") as holder:
+        acquire_file_lock(holder)
+        with pytest.raises(LockContentionError):
+            cleanup_interrupted_run_directory(run, identity=identity, wait=False)
+
+    assert run.path.is_dir()
+    assert cleanup_interrupted_run_directory(run, identity=identity, wait=False)
+    assert not run.path.exists()
