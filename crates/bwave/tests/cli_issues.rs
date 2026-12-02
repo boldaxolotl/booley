@@ -473,6 +473,190 @@ fn issue_5_tree_flag_suppresses_leaves() {
     );
 }
 
+// -- Issue 6352: hidden `list --children` scope listing ---------------
+
+/// `list STORE --children [--scope PATH]`: (parsed stdout, stderr, exit code).
+fn children(store: &str, scope: Option<&str>) -> (serde_json::Value, String, i32) {
+    let mut args = vec!["list", store, "--children"];
+    args.extend(scope.map(|s| ["--scope", s]).into_iter().flatten());
+    let (out, err, code) = run(&args);
+    (
+        serde_json::from_str(&out).expect("stdout is JSON"),
+        err,
+        code,
+    )
+}
+
+/// Names and widths of a listing's signals, or its child scope names.
+fn listed(listing: &serde_json::Value, key: &str) -> Vec<String> {
+    let name = |e: &serde_json::Value| e["name"].as_str().unwrap().to_string();
+    let width = |e: &serde_json::Value| format!("{}:{}", name(e), e["width"]);
+    let entries = listing[key].as_array().unwrap();
+    entries
+        .iter()
+        .map(|e| if key == "signals" { width(e) } else { name(e) })
+        .collect()
+}
+
+#[test]
+fn list_children_lists_top_nested_and_leaf_scopes() {
+    let deep = build_bwave("test_deep_hierarchy.vcd", "6352-levels");
+    let d = deep.to_str().unwrap();
+    let (top, err, code) = children(d, None);
+    assert_eq!(code, 0, "{err}");
+    let want =
+        r#"{"scope":null,"scopes":[{"name":"tb","path":"tb","has_children":true}],"signals":[]}"#;
+    assert_eq!(
+        top,
+        serde_json::from_str::<serde_json::Value>(want).unwrap()
+    );
+    let (tb, _, _) = children(d, Some("tb"));
+    assert_eq!(listed(&tb, "scopes"), ["dut"]);
+    assert_eq!(listed(&tb, "signals"), ["tb.tb_done:1"]);
+    let (core, _, _) = children(d, Some("tb.dut.core"));
+    assert_eq!(listed(&core, "scopes"), ["ctrl"]);
+    assert_eq!(core["scopes"][0]["path"], "tb.dut.core.ctrl");
+    assert_eq!(listed(&core, "signals"), ["tb.dut.core.data_bus[31:0]:32"]);
+    let (leaf, _, _) = children(d, Some("tb.dut.core.ctrl.fsm.subunit"));
+    assert_eq!(listed(&leaf, "scopes"), Vec::<String>::new());
+    // byte order by name, the reverse of declaration order
+    let sub = "tb.dut.core.ctrl.fsm.subunit";
+    let want = [
+        format!("{sub}.counter[7:0]:8"),
+        format!("{sub}.state_bit:1"),
+    ];
+    assert_eq!(listed(&leaf, "signals"), want);
+    let _ = std::fs::remove_file(deep);
+
+    let fst = fixture("native_verilator_counter.fst");
+    let f = fst.to_str().unwrap();
+    let (top, _, _) = children(f, None);
+    assert_eq!(listed(&top, "scopes"), ["counter_4bit_tb"]);
+    let (tb, _, _) = children(f, Some("counter_4bit_tb"));
+    assert_eq!(listed(&tb, "scopes"), ["dut"]);
+    assert_eq!(tb["scopes"][0]["has_children"], true);
+    let (dut, _, _) = children(f, Some("counter_4bit_tb.dut"));
+    assert_eq!(listed(&dut, "scopes"), Vec::<String>::new());
+    let leaves = [
+        "carry_out:1",
+        "clk:1",
+        "count[3:0]:4",
+        "enable:1",
+        "rst_n:1",
+    ];
+    let want: Vec<String> = leaves
+        .iter()
+        .map(|l| format!("counter_4bit_tb.dut.{l}"))
+        .collect();
+    assert_eq!(listed(&dut, "signals"), want);
+}
+
+#[test]
+fn list_children_refuses_unknown_scope() {
+    let deep = build_bwave("test_deep_hierarchy.vcd", "6352-unknown");
+    let d = deep.to_str().unwrap();
+    for scope in ["tb.nope", "tb.du", "tb.tb_done", ""] {
+        let (stdout, err, code) = run(&["list", d, "--children", "--scope", scope]);
+        assert_eq!(code, 2, "{scope}: {err}");
+        assert_eq!(stdout, "", "{scope}");
+        let want = format!(
+            "ERROR: no scope named '{scope}' in the store; list its parent to see the scopes it holds"
+        );
+        assert_eq!(err.trim_end(), want);
+    }
+    assert_eq!(run(&["list", d, "--scope", "tb"]).2, 2);
+    assert_eq!(run(&["list", d, "--children", "--tree"]).2, 2);
+    let _ = std::fs::remove_file(deep);
+}
+
+#[test]
+fn list_children_of_one_scope_ignores_other_scopes() {
+    let mut vcd = String::from("$timescale 1ns $end\n$scope module top $end\n");
+    for n in 0..300 {
+        vcd += &format!("$scope module s{n:03} $end\n$var wire 1 ! v $end\n");
+        vcd += "$scope module inner $end\n$var wire 1 \" a $end\n$upscope $end\n$upscope $end\n";
+    }
+    vcd += "$upscope $end\n$enddefinitions $end\n#0\n0!\n0\"\n";
+    let dir = tempfile::tempdir().unwrap();
+    let (vcd_path, fst_path) = (dir.path().join("many.vcd"), dir.path().join("many.fst"));
+    std::fs::write(&vcd_path, vcd).unwrap();
+    let (_, err, code) = run(&[
+        "build",
+        vcd_path.to_str().unwrap(),
+        "-o",
+        fst_path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let f = fst_path.to_str().unwrap();
+    let (one, _, _) = children(f, Some("top.s001"));
+    let want = r#"{"scope":"top.s001","scopes":[{"name":"inner","path":"top.s001.inner","has_children":true}],"signals":[{"name":"top.s001.v","width":1}]}"#;
+    assert_eq!(
+        one,
+        serde_json::from_str::<serde_json::Value>(want).unwrap()
+    );
+    let (all, _, _) = children(f, Some("top"));
+    assert_eq!(listed(&all, "scopes").len(), 300);
+    assert_eq!(listed(&all, "signals").len(), 0);
+    assert!(all["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| !c["path"].as_str().unwrap().ends_with(".inner")));
+}
+
+#[test]
+fn list_children_names_select_exactly_one_signal() {
+    let deep = build_bwave("test_deep_hierarchy.vcd", "6352-exact");
+    for store in [deep.clone(), fixture("native_verilator_counter.fst")] {
+        let s = store.to_str().unwrap();
+        let mut found: Vec<String> = Vec::new();
+        let mut pending: Vec<Option<String>> = vec![None];
+        while let Some(scope) = pending.pop() {
+            let (listing, err, code) = children(s, scope.as_deref());
+            assert_eq!(code, 0, "{err}");
+            found.extend(
+                listed(&listing, "signals")
+                    .iter()
+                    .map(|n| n.rsplit_once(':').unwrap().0.to_string()),
+            );
+            pending.extend(
+                listing["scopes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| Some(c["path"].as_str().unwrap().to_string())),
+            );
+        }
+        let (out, _, _) = run(&["list", s, "--format", "json"]);
+        let all: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let prefix = all["data"]["scope_prefix"].as_str().unwrap();
+        let full = |name: &str| format!("{prefix}.{name}");
+        let mut stored: Vec<String> = all["data"]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| full(e["name"].as_str().unwrap()))
+            .collect();
+        stored.sort();
+        found.sort();
+        assert_eq!(found, stored);
+        for name in &found {
+            let (out, err, code) = run(&["list", s, "-s", name, "--format", "json"]);
+            assert_eq!(code, 0, "{name}: {err}");
+            let one: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(one["data"]["signal_count"], 1, "{name}");
+            let got = &one["data"];
+            let got = format!(
+                "{}.{}",
+                got["scope_prefix"].as_str().unwrap(),
+                got["signals"][0]["name"].as_str().unwrap()
+            );
+            assert_eq!(&got, name);
+        }
+    }
+    let _ = std::fs::remove_file(deep);
+}
+
 // -- Issue 6: `value --at N` single-cycle snapshot -------------------
 
 #[test]
@@ -5276,6 +5460,11 @@ fn issue_3648_help_matches_json_support() {
     );
     let (_, err, code) = run(&["list", p, "--tree", "--format", "json"]);
     assert_eq!(code, 2, "{err}");
+    // The hidden scope listing stays out of help.
+    assert!(
+        !help.contains("--children") && !help.contains("--scope"),
+        "{help}"
+    );
     let _ = std::fs::remove_file(store);
 }
 
