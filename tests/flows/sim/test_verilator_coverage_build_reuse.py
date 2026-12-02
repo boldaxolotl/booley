@@ -54,6 +54,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.canned_process_support import measured_flow
 from tests.flows.sim import test_verilator_build_reuse_engine as engine
+from tests.fusesoc_test_support import is_fusesoc_command
 from tests.time_budget import hang_guard_s, scaled
 
 pytestmark = pytest.mark.skipif(
@@ -104,7 +105,7 @@ class _Invoker:
         self.builds += "BOOLEY_BUILD_STAGE" in command[-1]
         if _ADAPTER_MODULE in command[-1]:
             self.launches.append(result.stdout)
-        if self.after_setup is not None and "fusesoc" in command[0]:
+        if self.after_setup is not None and is_fusesoc_command(command):
             self.after_setup()
         return SubprocessResult(
             returncode=result.returncode,
