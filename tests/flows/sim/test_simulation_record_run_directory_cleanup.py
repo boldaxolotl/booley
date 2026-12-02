@@ -595,3 +595,59 @@ def test_sweep_leaves_a_killed_record_with_a_literal_run_cwd_alone(
     _run_again(tmp_path, reports, executions)
 
     assert (tmp_path / "keep.txt").read_bytes() == b"keep"
+
+
+def _sweep_beside_killed_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    reports, _manifest, _executions, leftover = _killed_with_leftover(
+        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+    )
+    current = reports / "sim/2"
+    current.mkdir()
+    return current, leftover
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [
+        ("resolve_checkout_booley_dir", OSError("unreadable")),
+        ("_sweep_invocation", ValueError("bad invocation")),
+        ("_sweep_record", RuntimeError("bad record")),
+    ],
+)
+def test_sweep_logs_a_failure_and_keeps_the_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    error: Exception,
+) -> None:
+    from booley.flows.sim.record import run_directory_sweep as sweep_module
+
+    current, leftover = _sweep_beside_killed_record(tmp_path, monkeypatch)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(sweep_module, name, fail)
+    with caplog.at_level("WARNING"):
+        sweep_module.sweep_dead_run_directories(current, tmp_path)
+
+    assert str(error) in caplog.text
+    assert (leftover / "out.log").read_bytes() == b"partial"
+
+
+def test_sweep_leaves_a_record_without_interrupted_attempts_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim.record import run_directory_sweep as sweep_module
+
+    current, leftover = _sweep_beside_killed_record(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sweep_module.SimulationRecordStore, "interrupted_attempts", lambda _self, _scan: {}
+    )
+
+    sweep_module.sweep_dead_run_directories(current, tmp_path)
+
+    assert (leftover / "out.log").read_bytes() == b"partial"
