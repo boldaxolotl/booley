@@ -36,7 +36,7 @@ from booley.flows.job_resources import (
     resolved_source_bytes,
 )
 from booley.flows.run_log import RunLogIdentity, write_run_log
-from booley.flows.sim import trace_overlay
+from booley.flows.sim import trace_patch
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
@@ -85,7 +85,7 @@ from booley.flows.sim.config import (
     resolve_trace_files,
     unfilled_run_cwd,
 )
-from booley.flows.sim.coverage_overlay import write_coverage_overlay
+from booley.flows.sim.coverage_overlay import CoverageOverlay, write_coverage_overlay
 from booley.flows.sim.live_progress import (
     attempt_scope,
     end_phase,
@@ -1326,13 +1326,14 @@ class SimulationExecution:
         coverage = self._coverage
         variant = coverage.slot if coverage is not None else _build_variant(self._options.trace)
         build_root = build_root or self._leased_session().new_generation()
-        overlay, mode = _build_overlay(handle, coverage, trace=self._options.trace)
+        overlay, option_patch, mode = _build_inputs(handle, coverage, trace=self._options.trace)
         try:
             prepared = prepare_simulation_build(
                 handle,
                 variant=variant,
                 build_root=build_root,
                 resolution_vlnv=overlay.vlnv if overlay is not None else None,
+                option_patch=option_patch,
                 environment=simulation_target_environment(handle),
                 lane_kind=lane_kind,
                 setup_runner=measured_setup_runner(
@@ -1342,7 +1343,7 @@ class SimulationExecution:
                 ),
             )
             if self._options.trace and prepared.resolved.cocotb_module:
-                trace_overlay.validate_cocotb_trace_mode(handle.selector, mode)
+                trace_patch.validate_cocotb_trace_mode(handle.selector, mode)
             return prepared, mode
         finally:
             if overlay is not None:
@@ -1468,23 +1469,19 @@ def _build_variant(trace: bool) -> str:
     return "-".join(variants)
 
 
-def _trace_overlay(handle: TargetHandle) -> Any:
-    return trace_overlay.write_trace_overlay(handle)
-
-
-def _build_overlay(
+def _build_inputs(
     handle: TargetHandle, coverage: CoverageBuildVariant | None, *, trace: bool
-) -> tuple[Any, TraceMode]:
-    """The temporary core the build resolves instead of the authored one, and its trace mode."""
+) -> tuple[CoverageOverlay | None, fusesoc_registry.OptionPatch | None, TraceMode]:
+    """The coverage overlay core the build resolves, the trace patch it applies, the trace mode."""
     if coverage is not None:
         overlay = write_coverage_overlay(
             handle, instrumentation=coverage.instrumentation, trace=trace
         )
-        return overlay, overlay.trace_mode
+        return overlay, None, overlay.trace_mode
     if not trace:
-        return None, TraceMode.VCD_FIFO
-    overlay = _trace_overlay(handle)
-    return overlay, overlay.mode
+        return None, None, TraceMode.VCD_FIFO
+    patch = trace_patch.trace_option_patch(handle)
+    return None, patch.option_patch, patch.mode
 
 
 def history_test_names(

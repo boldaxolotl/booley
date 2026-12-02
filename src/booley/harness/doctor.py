@@ -4988,7 +4988,7 @@ _VERILATOR_AUTO_MAIN_FLAGS = frozenset({"--main", "--binary"})
 def _check_sim_traceable(refs: dict, _pass: Check, _warn: Check) -> None:
     """Warn when a Verilator sim Target cannot produce a waveform under --trace.
 
-    Booley traces a Verilator Target through a generated overlay ``.core``. It
+    Booley traces a Verilator Target through a launcher option patch. It
     preserves an authored VCD/FST recipe, or injects VCD tracing when no format
     is authored, and never *synthesises* a tracer. A Target built with Verilator's
     auto ``--main`` (or ``--binary``) has no C++ main to construct a
@@ -5002,9 +5002,9 @@ def _check_sim_traceable(refs: dict, _pass: Check, _warn: Check) -> None:
     ``+trace``/``+tracefile=<file>`` (or the project's declared
     ``[flows.sim].trace_args``), and drop ``--main``/``--binary``.
 
-    Verilator-only by design: for Icarus/Xcelium/VCS the trace overlay
+    Verilator-only by design: for Icarus/Xcelium/VCS the traced build
     *auto-supplies* the ``booley_vcd_dump`` module from Booley's ``refs/`` when
-    the design lacks it (:func:`booley.flows.sim.trace_overlay._inject_dump_module`),
+    the design lacks it (:func:`booley.flows.sim.trace_patch.trace_option_patch`),
     so those EDA tools self-heal — a pre-flight check earns nothing there. The
     findings are aggregated into a single WARN: a project with many untraced unit
     TBs (each independently fixable) should not spray one WARN per Target and
@@ -5069,7 +5069,7 @@ def _check_sim_dump_declared(
     """Warn when an owned C++ main's hardcoded dump is not in ``trace_files``.
 
     ``sim --trace`` adopts a Verilator owned-main dump only when
-    ``[flows.sim].trace_files`` declares it (the trace overlay injects nothing for
+    ``[flows.sim].trace_files`` declares it (the trace patch adds no dump module for
     Verilator), so an undeclared ``tfp->open("sim.vcd")`` makes every traced run
     inconclusive. The C++ sources are scanned textually
     (:mod:`booley.harness.doctor_sim_dump`): a non-literal open, a macro or a

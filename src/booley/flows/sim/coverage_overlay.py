@@ -7,13 +7,16 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
-from booley.targets.domain import TargetHandle
+from booley.targets.domain import FuseSocError, TargetHandle
 
 from .staged_input_ledger import StagedInputLedger
-from .trace_overlay import DEFAULT_TRACE_DEPTH, _with_trace_options, _write_overlay_core_file
+from .trace_patch import DEFAULT_TRACE_DEPTH
 from .trace_recipe import TraceMode, TraceRecipeError, resolve_verilator_trace_mode
 
 logger = logging.getLogger(__name__)
@@ -21,6 +24,57 @@ logger = logging.getLogger(__name__)
 _COVERAGE_VLNV_SUFFIX = "-booleycoverage"
 _TRACE_COVERAGE_VLNV_SUFFIX = "-booleytracecoverage"
 _BRIDGE_FILESET = "booley_verilator_coverage_bridge"
+
+
+def _create_overlay_file(ledger: StagedInputLedger, path: Path, content: bytes, what: str) -> None:
+    """Create *path* beside the Target's core through *ledger*; never replace a file."""
+    try:
+        ledger.create_file(Path(path.name), content)
+    except FileExistsError as exc:
+        if ledger.is_leftover(Path(path.name)):
+            raise FuseSocError(
+                f"cannot write {what} {path}: a cancelled Booley run left a file there "
+                "and it is safe to delete"
+            ) from exc
+        raise FuseSocError(
+            f"cannot write {what} {path}: a file this run did not create is already there, "
+            "and Booley will not overwrite it"
+        ) from exc
+    except OSError as exc:
+        raise FuseSocError(f"could not write {what} {path}: {exc}") from exc
+
+
+def _with_trace_options(verilator_options: Sequence[Any], trace_depth: int) -> list[str]:
+    """Return *verilator_options* with a single canonical ``--trace``/``--trace-depth``.
+
+    Used only when the Target has no authored trace format, so the overlay's
+    fixed VCD pair can be appended without rewriting project-owned options.
+    """
+    out: list[str] = []
+    skip_value = False
+    for raw_opt in verilator_options:
+        opt = str(raw_opt)
+        if skip_value:  # consume the value that followed a dropped --trace-depth
+            skip_value = False
+            continue
+        if opt == "--trace-depth":
+            skip_value = True
+            continue
+        out.append(opt)
+    out += ["--trace", "--trace-depth", str(trace_depth)]
+    return out
+
+
+def _write_overlay_core_file(
+    ledger: StagedInputLedger, overlay_path: Path, overlay_doc: dict, what: str
+) -> None:
+    """Serialize *overlay_doc* to *overlay_path* as a CAPI2 ``.core`` file."""
+    # A ``.core`` is YAML with a leading ``CAPI=2:`` marker line; read_core parses
+    # that marker into a harmless ``CAPI=2`` key on read, so re-emit it
+    # explicitly and drop the round-tripped key from the body.
+    body = {k: v for k, v in overlay_doc.items() if k != "CAPI=2"}
+    text = "CAPI=2:\n" + yaml.safe_dump(body, sort_keys=False)
+    _create_overlay_file(ledger, overlay_path, text.encode("utf-8"), what)
 
 
 def coverage_overlay_vlnv(base_vlnv: str, *, trace: bool) -> str:

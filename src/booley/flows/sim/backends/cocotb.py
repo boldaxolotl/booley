@@ -38,9 +38,9 @@ XML cannot see: ``count_sva_errors`` still runs (the RTL under a cocotb TB can
 pass** — the exit code alone decides nothing (a failing cocotb test exits 0).
 
 **Trace** (decision 12, spikes S2/S3): file → postprocess, no FIFO. Icarus
-reuses the trace-overlay ``booley_vcd_dump`` second top (``+trace`` plusarg →
+reuses Booley's ``booley_vcd_dump`` second top (``+trace`` plusarg →
 ``dump.vcd`` in the run cwd); Verilator uses cocotb's built-in main flags
-(``--trace --trace-file dump.vcd`` — the overlay's ``--trace`` build enables
+(``--trace --trace-file dump.vcd`` — Booley's ``--trace`` build enables
 ``VM_TRACE``). Both feed the same ``TraceSession`` VCD→bwave postprocess the
 Icarus run-half already uses.
 """
