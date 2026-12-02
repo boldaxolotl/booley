@@ -279,6 +279,9 @@ def test_missing_literal_run_cwd_blocks_every_publication_across_the_invocation(
 def test_missing_literal_run_cwd_fails_coverage_before_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        "booley.flows.sim.record.flow_planning.resolve_run_cwd", lambda _root: "missing-run"
+    )
     builds: list[object] = []
 
     class CountingNative(NativeExecution):
@@ -287,7 +290,7 @@ def test_missing_literal_run_cwd_fails_coverage_before_attempt(
             return SimulationBuildResult(True)
 
     with pytest.raises(SimulationRecordIntegrityError, match=_MISSING):
-        _run_coverage_simulation_record(tmp_path, CountingNative(), run_cwd="missing-run")
+        _run_coverage_simulation_record(tmp_path, CountingNative())
 
     store = tmp_path / "reports/1/targets/sim_0/record"
     assert builds == []

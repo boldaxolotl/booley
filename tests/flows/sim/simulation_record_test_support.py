@@ -1496,11 +1496,7 @@ def _coverage_runtime_input(root: Path) -> None:
 
 
 def _coverage_simulation_record_plan(
-    root: Path,
-    *,
-    runtime_input: bool = False,
-    pre_sim_commands: tuple[str, ...] = (),
-    run_cwd: str | None = None,
+    root: Path, *, runtime_input: bool = False, pre_sim_commands: tuple[str, ...] = ()
 ):
     context = project(root)
     if runtime_input:
@@ -1508,11 +1504,7 @@ def _coverage_simulation_record_plan(
     project_data = root / ".booley"
     project_data.mkdir()
     (project_data / "booley.toml").write_text(
-        "[flows.sim]\npre_run_commands = "
-        + json.dumps(pre_sim_commands)
-        + "\n"
-        + ("" if run_cwd is None else f"run_cwd = {json.dumps(run_cwd)}\n"),
-        encoding="utf-8",
+        "[flows.sim]\npre_run_commands = " + json.dumps(pre_sim_commands) + "\n", encoding="utf-8"
     )
     (project_data / "tests.toml").write_text(
         '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
@@ -1553,10 +1545,9 @@ def _run_coverage_simulation_record(
     *,
     runtime_input: bool = False,
     pre_sim_commands: tuple[str, ...] = (),
-    run_cwd: str | None = None,
 ):
     plan, target = _coverage_simulation_record_plan(
-        root, runtime_input=runtime_input, pre_sim_commands=pre_sim_commands, run_cwd=run_cwd
+        root, runtime_input=runtime_input, pre_sim_commands=pre_sim_commands
     )
     assert tuple(plan.manifest.document["workload"]["source_recipe"]["pre_sim_commands"]) == (
         pre_sim_commands
