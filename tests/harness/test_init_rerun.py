@@ -1438,6 +1438,21 @@ def test_stealth_step_excludes_booley_dirs_and_sweeps_leftovers(tmp_path, monkey
     reset_cache()
 
 
+@pytest.mark.parametrize("check_only", [True, False])
+def test_stealth_step_reports_a_leftover_sweep_that_fails(tmp_path, monkeypatch, check_only):
+    def refuse(_root):
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr(init_cmd, "leftover_paths", refuse)
+    monkeypatch.setattr(init_cmd, "sweep_leftovers", refuse)
+    (tmp_path / ".git").mkdir()
+    ctx = InitContext(project_root=tmp_path, check_only=check_only)
+
+    init_cmd._step_stealth_excludes(ctx)
+
+    assert [r.status for r in ctx.results] == ["err"]
+
+
 EXPECTED_FRESH_INIT = (
     [
         "Host Bootstrap",

@@ -106,6 +106,11 @@ def test_launcher_names_match_the_projection_module() -> None:
     assert core_projection._MARKER_PREFIX.encode() == launcher._PROJECTION_MARKER
 
 
+def test_unreadable_candidate_is_not_an_owned_copy(tmp_path: Path) -> None:
+    launcher = import_module("booley.fusesoc.launcher")
+    assert not launcher._is_owned_projection(tmp_path / ".booley-projected-gone.core")
+
+
 def test_unrecorded_file_named_like_a_temporary_is_kept(tmp_path: Path) -> None:
     root, core = _project(tmp_path)
     destination = projected_core_path(root, core)

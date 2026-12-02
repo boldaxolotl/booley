@@ -172,7 +172,7 @@ def _unlinked_below(path: Path, booley_dir: Path) -> bool:
         return False
     for part in (path, *path.parents):
         if part == booley_dir:
-            return True
+            break
         if part.is_symlink() or getattr(part, "is_junction", lambda: False)():
             return False
     return True
