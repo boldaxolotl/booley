@@ -373,9 +373,7 @@ async def test_codex_call_routes_by_the_workspace_in_its_turn_metadata(
     assert [result["isError"] for result in results] == [False] * 4 + [True, False, True]
     assert "Retry the call" in results[4]["content"][0]["text"]
     assert "must declare `work_dir`" in results[6]["content"][0]["text"]
-
-
-def test_a_checkout_header_never_routes_codex(repos: SimpleNamespace) -> None:
+    # A checkout header never routes Codex: its metadata does.
     from booley.mcp import caller_checkout
 
     request = request_with(x_booley_checkout=str(repos.main_wt))
