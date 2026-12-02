@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import cast
 
 from booley.config.feature_flags import feature_enabled, readable_features
+from booley.core.atomic_files import atomic_replace_bytes
 from booley.flows.sim.record_reports import (
     is_report_link,
     simulation_booley_dir,
@@ -127,9 +128,7 @@ def _advance_ledger(root: Path, selector: str, record: str) -> str | None:
     if latest != record:
         ledger[selector] = (record, latest)
         make_directories(root)
-        scratch = path.with_name(path.name + ".tmp")
-        scratch.write_bytes(canonical_json_bytes({k: list(v) for k, v in ledger.items()}))
-        scratch.replace(path)
+        atomic_replace_bytes(path, canonical_json_bytes({k: list(v) for k, v in ledger.items()}))
         return latest
     return previous
 
