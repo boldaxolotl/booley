@@ -12,7 +12,7 @@ reach Booley's egress proxy, as in a Codespace. Booley never guesses it from the
 platform, and it must match the host `[sandbox] egress` setting
 ([ADR 0077](../adr/0077-declare-unproxied-sandboxes-explicitly.md) has the modes).
 
-A `proxy` spec whose proxy runs in the same Machine passes its loopback proxy
+A `proxy` spec whose proxy runs in the same container passes its loopback proxy
 URL in `HTTPS_PROXY`/`HTTP_PROXY` and blocks direct egress with its own rules,
 for example root-owned firewall rules that let only the proxy's user out. With
 the `egress-probes` Feature Flag on, Doctor connects to the proxy and FAILs

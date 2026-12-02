@@ -90,7 +90,7 @@ def _proxy(host: str, port: int, deadline: float) -> str | None:
     """None when the proxy accepts a connection, else why it does not."""
     try:
         infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
-    except OSError:
+    except Exception:  # noqa: BLE001 - any lookup error (e.g. an IDNA UnicodeError) is a failed lookup
         return "does not resolve"
     addresses = [str(info[4][0]) for info in infos]
     seen = "is not reachable"

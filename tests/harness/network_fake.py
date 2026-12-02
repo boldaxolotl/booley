@@ -56,6 +56,8 @@ class NetworkFake:
         if isinstance(answer, threading.Event):
             self._wait(answer)
             answer = [host]
+        if isinstance(answer, Exception):
+            raise answer
         if answer is None:
             raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, port or 0)) for a in answer]

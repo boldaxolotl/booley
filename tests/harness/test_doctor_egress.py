@@ -235,6 +235,14 @@ _BLOCK_OPEN = os.strerror(errno.EADDRNOTAVAIL)
         ),
         (
             "http://proxy.corp:3128",
+            {"proxy.corp": UnicodeError("label too long")},
+            {},
+            "sandbox.egress-proxy",
+            "does not resolve",
+            "HTTPS_PROXY",
+        ),
+        (
+            "http://proxy.corp:3128",
             {},
             {_PROXY: ConnectionRefusedError()},
             "sandbox.egress-proxy",
@@ -302,6 +310,7 @@ _BLOCK_OPEN = os.strerror(errno.EADDRNOTAVAIL)
     ],
     ids=[
         "unresolved",
+        "lookup-error",
         "refused",
         "proxy-timeout",
         "no-port",

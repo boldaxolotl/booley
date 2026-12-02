@@ -20,8 +20,8 @@ servers inherit none.
 - The variable is read only inside a Sandbox (`BOOLEY_CONTAINER=1`).
 - The mode is chosen explicitly, never inferred from platform signals such as
   `CODESPACES`. Booley writes the variable only when host `config.toml
-  [sandbox] egress = "unproxied"` issues the spec (with a non-empty
-  `egress_allowlist` that is invalid).
+  [sandbox] egress = "unproxied"` issues the spec; `unproxied` with a
+  non-empty `egress_allowlist` is invalid.
 - An invalid value makes `booley` and `booley-mcp` refuse to start. `booley
   doctor` is exempt so it can report the invalid value as a FAIL.
 - Two issued spec shapes. `proxy` joins the internal egress network and
@@ -34,8 +34,8 @@ servers inherit none.
   so an accepted Unproxied Sandbox stays visible without failing Doctor.
 - Under `proxy`, the Sandbox's enforcement layer blocks direct egress: the
   internal network in an issued Sandbox, the spec's own rules (such as
-  root-owned firewall rules) in a hand-written one. Doctor probes both, as the
-  user Doctor runs as, so the rules must block that user:
+  root-owned firewall rules) in a hand-written one. Doctor probes the proxy and
+  direct egress as the user Doctor runs as, so the rules must block that user:
   - It connects to the effective proxy. An unresolved or unreachable proxy
     FAILs `sandbox.egress-proxy`.
   - It connects to public literals, two operators per family: Cloudflare

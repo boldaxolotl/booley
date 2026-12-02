@@ -257,6 +257,7 @@ _CONTAINER_CLI = "doc" + "ker"
 Check = Callable[[str], None]
 Fail = Callable[[str, str], None]
 Warn = Callable[..., None]
+FailWithId = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
 
 
@@ -2812,7 +2813,7 @@ def _effective_proxy_url() -> str:
 
 
 def _check_current_runtime_egress(
-    _pass: Check, _warn: Check, _fail: Warn, *, probes: bool = False
+    _pass: Check, _warn: Check, _fail: FailWithId, *, probes: bool = False
 ) -> None:
     """Report the declared Sandbox egress mode and whether the proxy answers.
 
@@ -2865,7 +2866,7 @@ def _proxy_port(parts: SplitResult) -> int | None:
     return port if port is not None else _DEFAULT_PROXY_PORTS.get(parts.scheme)
 
 
-def _check_egress_probes(proxy_url: str, _pass: Check, _fail: Warn) -> None:
+def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> None:
     """FAIL a `proxy` Sandbox whose proxy does not answer or whose direct egress is open.
 
     Neither FAIL is waivable: `_fail` never consults the Project's waivers."""
@@ -2875,7 +2876,7 @@ def _check_egress_probes(proxy_url: str, _pass: Check, _fail: Warn) -> None:
     failed = port is None
     if port is None:
         _fail(
-            f"proxy URL {proxy_url} names no valid port; agent and model-service calls cannot leave this Sandbox",
+            f"proxy URL for host {host} names no valid port; agent and model-service calls cannot leave this Sandbox",
             "set a port in the proxy URL that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv",
             check_id="sandbox.egress-proxy",
         )
