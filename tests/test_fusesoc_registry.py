@@ -2334,6 +2334,20 @@ class TestSymlinkedBooleyDirectory:
             symlink_or_skip(external / "cores" / "build" / "foreign.core", foreign)
             with pytest.raises(CoreProjectionError, match=r"build/foreign\.core points outside"):
                 fusesoc_registry.prepare_core_library_plan(project)
+            # A link inside the root to a folder the scan prunes is walked, and a
+            # directory link to a folder holding no core stays accepted.
+            (external / "cores" / "build" / "foreign.core").unlink()
+            hidden = external / "cores" / ".git" / "hidden"
+            hidden.mkdir(parents=True)
+            symlink_or_skip(hidden / "foreign.core", foreign)
+            symlink_or_skip(external / "cores" / "imported", hidden)
+            with pytest.raises(CoreProjectionError, match=r"foreign\.core points outside"):
+                fusesoc_registry.prepare_core_library_plan(project)
+            (hidden / "foreign.core").unlink()
+            include = tmp_path / "outside" / "inc"
+            include.mkdir()
+            symlink_or_skip(external / "cores" / "inc", include)
+            assert fusesoc_registry.prepare_core_library_plan(project).roots
             return
         plan = fusesoc_registry.prepare_core_library_plan(project)
         assert plan.launcher_roots == (

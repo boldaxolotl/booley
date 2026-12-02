@@ -199,9 +199,7 @@ With an enabled `[flows.fpga]` table, Doctor fails until some Target is marked
 
 To leave a vendored repository untouched, set `ignore_native_cores = true` and
 keep your own cores in `.booley/cores/`: Booley then ignores every other
-`.core` file. Generators, `scripts:` entries and `provider:` cores in
-`.booley/cores/` work as in any Stealth core. See
-[STEALTH.md](STEALTH.md#what-changes).
+`.core` file. See [STEALTH.md](STEALTH.md#what-changes).
 
 </details>
 

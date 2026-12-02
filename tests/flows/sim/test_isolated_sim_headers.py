@@ -217,11 +217,12 @@ def _prepare_coverage(
 
 
 @pytest.mark.usefixtures("real_fusesoc")
-def test_isolated_traced_sim_resolves_in_place(tmp_path: Path) -> None:
+@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
+def test_isolated_traced_sim_resolves_in_place(tmp_path: Path, relocated: bool) -> None:
     """AC1 for traced Simulation: the injected dump module is named like any Stealth source."""
     from booley.flows.sim.trace_overlay import write_trace_overlay
 
-    root = _write_project(tmp_path / "proj")
+    root = _write_project(tmp_path / "proj", relocated=relocated)
     handle = _handle(root, "sim_icarus")
     overlay = write_trace_overlay(handle)
     try:

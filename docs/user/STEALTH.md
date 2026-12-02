@@ -64,12 +64,10 @@ fixture, belongs next to your sources (`verif/lint_bad.sv`), not in `.booley/`;
 
 If your repository ships `.core` files that are broken, obsolete, or that you
 don't want Booley to see, add `ignore_native_cores = true`. Booley then reads
-only the cores in `.booley/cores/` and ignores every other `.core` file. Those
-cores resolve from the repository root like any Stealth core, generators,
-`scripts:` entries and `provider:` cores included. A `.core` link in
-`.booley/cores/` that points outside it is refused. The setting works only
-together with `enabled = true`. FuseSoC run by hand still sees the native
-cores, so run Flows through Booley.
+only the cores in `.booley/cores/` and ignores every other `.core` file.
+Generators, `scripts:` entries and `provider:` cores in `.booley/cores/` work.
+The setting works only together with `enabled = true`. FuseSoC run by hand
+still sees the native cores, so run Flows through Booley.
 
 ## Commit messages
 

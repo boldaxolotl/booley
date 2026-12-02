@@ -307,24 +307,37 @@ def _core_library_ignored_dirs(root: Path) -> frozenset[str]:
 
 
 def _refuse_outward_core_links(stealth_root: Path) -> None:
-    """Refuse a ``.core`` file or directory link under *stealth_root* that leaves it.
+    """Refuse a ``.core`` file under *stealth_root* whose real path leaves it.
 
-    FuseSoC's library scan follows a directory link and loads the cores behind it,
-    and the launcher treats a core whose real path is outside the Stealth core
-    root as an ordinary core, so ``ignore_native_cores`` would load a core of the
-    repository. The walk prunes only what the scan prunes (``.git``, a directory
-    holding ``FUSESOC_IGNORE``).
+    A link to a ``.core`` file, or a directory link to a folder holding a core,
+    ends here; a directory link to a folder with no core stays accepted. The
+    library scan follows a directory link and loads the cores behind it, and the
+    launcher treats a core whose real path is outside the Stealth core root as an
+    ordinary core, so ``ignore_native_cores`` would load a core of the
+    repository. The walk repeats the scan: it follows links and prunes ``.git``,
+    a directory holding ``FUSESOC_IGNORE`` and a directory it already visited, so
+    a link inside the root to a pruned folder is walked too.
     """
     real_root = Path(os.path.realpath(stealth_root))
-    for current, dirnames, filenames in os.walk(stealth_root, followlinks=False):
+    visited: set[tuple[int, int]] = set()
+    for current, dirnames, filenames in os.walk(stealth_root, followlinks=True):
         directory = Path(current)
         if "FUSESOC_IGNORE" in filenames:
             dirnames.clear()
             continue
-        dirnames[:] = [name for name in dirnames if name != ".git"]
-        entries = [directory / name for name in dirnames if (directory / name).is_symlink()]
-        entries += [directory / name for name in filenames if name.endswith(".core")]
-        for entry in entries:
+        kept: list[str] = []
+        for name in dirnames:
+            if name == ".git":
+                continue
+            stat = (directory / name).stat()
+            if (stat.st_dev, stat.st_ino) not in visited:
+                visited.add((stat.st_dev, stat.st_ino))
+                kept.append(name)
+        dirnames[:] = kept
+        for name in filenames:
+            if not name.endswith(".core"):
+                continue
+            entry = directory / name
             target = Path(os.path.realpath(entry))
             if not target.is_relative_to(real_root):
                 raise CoreProjectionError(
