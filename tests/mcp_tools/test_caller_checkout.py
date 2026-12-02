@@ -13,8 +13,9 @@ import httpx
 import pytest
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import TextContent
+from starlette.requests import Request
 
-from booley.mcp import server
+from booley.mcp import caller_checkout, server
 from booley.mcp.application import McpApplication, McpDispatchResult, McpRequestContext
 from tests.conftest import symlink_or_skip
 from tests.git_support import git
@@ -44,8 +45,6 @@ def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 def request_with(**headers: str) -> Any:
     """A request carrying *headers*, keyed by header name with ``_`` for ``-``."""
-    from starlette.requests import Request
-
     raw = [
         (key.replace("_", "-").lower().encode(), value.encode()) for key, value in headers.items()
     ]
@@ -62,8 +61,6 @@ def checkout_request(value: str | Path) -> Any:
 def test_claude_checkout_header_routes_like_the_callers_cwd(
     tmp_path: Path, repos: SimpleNamespace
 ) -> None:
-    from booley.mcp import caller_checkout
-
     symlink_to_worktree, symlink_to_main = tmp_path / "wt-link", tmp_path / "main-link"
     symlink_or_skip(symlink_to_worktree, repos.main_wt)
     symlink_or_skip(symlink_to_main, repos.main)
@@ -109,8 +106,6 @@ def test_claude_checkout_header_routes_like_the_callers_cwd(
 def test_server_inside_a_linked_worktree_routes_only_to_other_worktrees(
     tmp_path: Path, repos: SimpleNamespace
 ) -> None:
-    from booley.mcp import caller_checkout
-
     sibling = tmp_path / "sibling"
     git(repos.main, "worktree", "add", "-q", "-b", "sibling-work", str(sibling))
     assert caller_checkout.routable_checkout(repos.main_wt, server_cwd=repos.main_wt) is None
@@ -119,16 +114,12 @@ def test_server_inside_a_linked_worktree_routes_only_to_other_worktrees(
 
 
 def test_server_outside_git_never_routes(repos: SimpleNamespace) -> None:
-    from booley.mcp import caller_checkout
-
     assert caller_checkout.routable_checkout(repos.main_wt, server_cwd=repos.elsewhere) is None
 
 
 def test_caller_checkout_falls_back_to_the_server_cwd_on_unreadable_state(
     repos: SimpleNamespace,
 ) -> None:
-    from booley.mcp import caller_checkout
-
     # A malformed Git marker is unreadable metadata, not a reason to fail the call.
     marker = repos.main_wt / ".git"
     marker.unlink()  # Git may mark the file hidden on Windows, which forbids truncating it.
@@ -146,8 +137,6 @@ def test_caller_checkout_falls_back_to_the_server_cwd_on_unreadable_state(
 def test_codex_workspace_with_an_unreadable_git_marker_does_not_hide_a_later_worktree(
     tmp_path: Path, repos: SimpleNamespace
 ) -> None:
-    from booley.mcp import caller_checkout
-
     broken = tmp_path / "broken"
     broken.mkdir()
     (broken / ".git").write_bytes(b"not a gitdir marker\n")
@@ -373,9 +362,9 @@ async def test_codex_call_routes_by_the_workspace_in_its_turn_metadata(
     assert [result["isError"] for result in results] == [False] * 4 + [True, False, True]
     assert "Retry the call" in results[4]["content"][0]["text"]
     assert "must declare `work_dir`" in results[6]["content"][0]["text"]
-    # A checkout header never routes Codex: its metadata does.
-    from booley.mcp import caller_checkout
 
+
+def test_a_checkout_header_never_routes_codex(repos: SimpleNamespace) -> None:
     request = request_with(x_booley_checkout=str(repos.main_wt))
     header_only = caller_checkout.caller_checkout(request, client_name="codex", metadata={})
     assert header_only.checkout is None and header_only.refusal is not None
@@ -410,9 +399,8 @@ async def test_boundary_lookup_failure_degrades_to_the_server_cwd(
     def broken(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("lookup exploded")
 
-    from booley.mcp import caller_checkout
-
     async with sdk_calls(application) as call:
+        # No input makes the resolver raise, so only a patched failure reaches the fallback.
         monkeypatch.setattr(caller_checkout, "caller_checkout", broken)
         response = await call("tool0", {}, checkout=repos.main_wt)
     assert response.status_code == 200, response.text

@@ -191,6 +191,19 @@ def _run_cases(root: Path, recorder: _Recorder, flag: Path) -> dict[str, Any]:
     return cases
 
 
+def _judge(
+    checkouts: dict[str, list[str | None]], threads: dict[str, list[str | None]], project: Path
+) -> list[str]:
+    """Problems with the launcher case, and with the control: it must show a drifting PWD."""
+    problems = checkout_header_problems(checkouts["launcher"], project)
+    problems += thread_header_problems(threads["launcher"])
+    control = checkouts["no-pwd"]
+    # No request at all would pass for "detected", so the control must have sent one.
+    if not control or not checkout_header_problems(control, project):
+        problems.append("the guard did not detect a launcher that does not set PWD")
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", type=Path)
@@ -227,10 +240,7 @@ def main() -> int:
         seen_pwd = seen.read_text(encoding="utf-8").splitlines() if seen.exists() else []
     checkouts = {case: _values(records, CHECKOUT_HEADER) for case, records in cases.items()}
     threads = {case: _values(records, T3_THREAD_HEADER) for case, records in cases.items()}
-    problems = checkout_header_problems(checkouts["launcher"], project)
-    problems += thread_header_problems(threads["launcher"])
-    if not checkout_header_problems(checkouts["no-pwd"], project):
-        problems.append("the guard did not detect a launcher that does not set PWD")
+    problems = _judge(checkouts, threads, project)
     if problems:
         fail(
             "T3 Code's Claude launcher does not give Booley the headers it routes by",
