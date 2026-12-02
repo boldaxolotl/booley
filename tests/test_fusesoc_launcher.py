@@ -85,13 +85,9 @@ def test_launcher_resolves_a_stealth_core_in_place(
     project: Project, extra: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     toolbin = project.tmp / "toolbin"
-    if os.name != "nt":
-        PathToolFake.install(toolbin, "make", monkeypatch).answer()
-    else:  # CreateProcess finds only make.exe, so the real make runs: stub the compiler it calls
-        toolbin.mkdir()
-        (toolbin / "iverilog.cmd").write_bytes(b"@exit /b 0\r\n")
+    PathToolFake.install(toolbin, "iverilog" if os.name == "nt" else "make", monkeypatch).answer()
+    if os.name == "nt":  # CreateProcess skips make.cmd, so the real make runs: fake its compiler
         (toolbin / "iverilog").write_bytes(b"#!/bin/sh\nexit 0\n")  # for make's sh
-        monkeypatch.setenv("PATH", os.pathsep.join((str(toolbin), os.environ["PATH"])))
     result = project.fusesoc("--build", "--target", "default", *extra)
     assert result.returncode == 0, result.stderr
     work, real = project.tmp / "build/toy_0/default-icarus", project.root.resolve()
