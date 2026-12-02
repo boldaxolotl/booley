@@ -21,7 +21,7 @@ from tests.conftest import symlink_or_skip
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 
-_PYTHON = json.dumps(sys.executable)
+_PYTHON = json.dumps(Path(sys.executable).as_posix())  # FuseSoC expressions reject backslashes
 _CORE = f"""\
 CAPI=2:
 name: ::toy:0
