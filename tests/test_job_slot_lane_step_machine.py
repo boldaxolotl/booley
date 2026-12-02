@@ -50,7 +50,6 @@ from hypothesis.stateful import precondition, rule, run_state_machine_as_test
 from booley.core.atomic_files import atomic_write_json
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext
-from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
 from booley.flows.sim.execution.contract import PreSimScopeStoppedError
 from booley.flows.sim.record import coordinator
 from booley.flows.sim.record.capacity import (
@@ -390,6 +389,8 @@ class LaneStepMachine(JobSlotStepMachine):
         return lane
 
     def _run_lane(self, lane: Lane) -> None:
+        from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
+
         record = self.record
         try:
             with record.capacity.child_permit(
