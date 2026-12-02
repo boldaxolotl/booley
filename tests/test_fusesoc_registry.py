@@ -1227,6 +1227,16 @@ class TestMissingSourcePreflight:
         assert f"remove or rename {cores / 'rtl' / name}" in message
         assert calls == []
 
+    def test_stealth_path_only_beside_core_is_a_missing_source_not_a_shadow(self, tmp_path: Path):
+        # A Stealth core's files root is the Project Root, so the existing check owns this case.
+        shadowed_stealth_project(tmp_path, "own-core", rooted=False)
+        handle = _handle(tmp_path, "sim")
+        with pytest.raises(MissingSourceError, match=r"rtl/x\.sv") as exc_info:
+            preflight_target_sources_for_ref(
+                tmp_path, TargetRef(handle.name, handle.vlnv, handle.core_file)
+            )
+        assert "remove or rename" not in str(exc_info.value)
+
     def test_worktree_hint_quotes_the_root(self, tmp_path: Path):
         root = "worktrees/it's base"
         core = self._BASELINE_CORE.replace("worktrees/scalar_1bfe1733", root)
