@@ -1448,9 +1448,9 @@ def _check_booley_dir_link(project_root: Path, reporter: _Reporter) -> None:
     _warning_sink(reporter.warn_, "project.booley-dir-link")(
         f"{entry} is a symlink to {os.path.realpath(entry)}; a symlinked "
         f"{BOOLEY_DIR_NAME} is deprecated and a coming minor release refuses it",
-        f"on the host, remove the link; move its target to {entry}, or, if the target is "
-        "its own Git repository, clone that repository there as a Versioned Booley "
-        "Directory; rerun `booley init`; then recreate a running Sandbox",
+        "on the host, remove the link; move its target to .booley at the Project Root, or, "
+        "if the target is its own Git repository, clone that repository there as a "
+        "Versioned Booley Directory; rerun `booley init`; then recreate a running Sandbox",
     )
 
 

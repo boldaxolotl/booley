@@ -5104,6 +5104,7 @@ def test_doctor_warns_that_a_linked_booley_dir_is_deprecated(tmp_path, monkeypat
     assert warn.severity is Severity.WARN
     assert str(entry) in warn.message and str(ext) in warn.message
     assert all(s in warn.fix for s in ("booley init", "Versioned", "recreate"))
+    assert "at the Project Root" in warn.fix and str(entry) not in warn.fix
     assert venue == "sandbox" or result.exit_code == 0
 
 
