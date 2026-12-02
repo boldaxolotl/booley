@@ -37,10 +37,11 @@ from booley.runtime.docker_capacity import (
 )
 from booley.runtime.image_lifecycle import (
     BASE_IMAGE,
-    ArtifactSource,
+    ArtifactPolicy,
     BuildProvenance,
     ImageLifecycleError,
     ImageNode,
+    ImageRole,
     Intent,
     LifecycleResult,
     PayloadProvenance,
@@ -139,10 +140,14 @@ def _host_pull(monkeypatch: pytest.MonkeyPatch, root: Path) -> str | None:
         root / "Dockerfile",
         PayloadProvenance("1", VERSION, "payload"),
         BuildProvenance("recipe", None),
+        role=ImageRole.WHEEL_OVERLAY,
+        acquisition_policy=ArtifactPolicy.VERIFIED_RELEASE_ONLY,
     )
-    return harness_lifecycle._build_adapter().build(
-        node, force=False, source=ArtifactSource.VERIFIED_RELEASE_PULL
+    # The pull deadline's public path needs an official-release install, so reach its adapter.
+    adapter = harness_lifecycle._transaction_build_adapter(
+        None, runtime_lifecycle._docker_adapter(), verbose=False
     )
+    return adapter.prepare(node, candidate_reference=BASE_IMAGE, parent_reference=None)
 
 
 def _use_checkout(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
