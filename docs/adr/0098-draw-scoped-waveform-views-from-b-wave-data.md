@@ -33,9 +33,9 @@ a browser.
   while the trace exists.
 - **The Developer Agent opens the view.** `bwave gui` prints the view's
   URL. The agent opens it with T3 Code's `preview_open` when its client
-  offers that MCP tool, and otherwise gives the engineer the link: `bwave`
+  offers that tool, and otherwise gives the engineer the link: `bwave`
   cannot reach the preview panel, and the agent can.
-- **One call, one view.** `--append` is dropped: each `bwave gui` call
+- **One call, one view.** `bwave gui` takes no `--append`: each call
   yields one complete view, so its URL alone says what the page shows.
 - **Result cards may link a view**, so an engineer can reopen a run's
   waveform from its result while the trace exists. The link is one of those
