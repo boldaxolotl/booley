@@ -209,3 +209,21 @@ def test_launcher_applies_an_option_patch(project: Project, api: str, simulator:
 def test_main_rejects_malformed_leading_options(argument: str) -> None:
     with pytest.raises(SystemExit):
         import_module("booley.fusesoc.launcher").main([argument, "run"])
+
+
+def test_option_patch_boundary_and_confirmation() -> None:
+    launcher = import_module("booley.fusesoc.launcher")
+    root = Path(sys.executable).anchor
+    patch = launcher.OptionPatch({"o": ("-a",)}, {"o": ("-b",)}, (launcher.PatchFile(root, "x"),))
+    assert launcher.OptionPatch.from_json(patch.to_json()) == patch
+    for text in ("[]", '{"add_options":{"o":"-a"},"remove_options":{},"files":[]}'):
+        with pytest.raises(ValueError, match="malformed option patch"):
+            launcher.OptionPatch.from_json(text)
+    relative = patch.to_json().replace(json.dumps(root)[1:-1], "rel")
+    with pytest.raises(ValueError, match="not absolute"):
+        launcher.OptionPatch.from_json(relative)
+    edam = {"tool_options": {"t": {"o": ["-b"]}}}
+    assert len(patch.unconfirmed(edam)) == 3  # no -a, still -b, no file
+    assert patch.unconfirmed({}) == ["the build description has no single tool to patch"]
+    with pytest.raises(RuntimeError, match="no single tool"):
+        patch.apply({})

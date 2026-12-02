@@ -68,7 +68,7 @@ def _option_lists(edam: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def _strings(value: object) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):  # pyright: ignore[reportUnknownVariableType]
-        raise ValueError("malformed option patch: expected a list of strings")
+        raise ValueError("expected a list of strings")
     return tuple(value)  # pyright: ignore[reportUnknownArgumentType]
 
 
@@ -101,12 +101,12 @@ class OptionPatch:
                 {str(k): _strings(v) for k, v in document[name].items()}
                 for name in ("add_options", "remove_options")
             )
-        except (TypeError, AttributeError, KeyError) as exc:
+            for f in files:
+                _strings([f.name, f.file_type, *([f.include_path] if f.include_path else [])])
+                if not all(Path(x).is_absolute() for x in (f.name, f.include_path or f.name)):
+                    raise ValueError(f"{f.name} is not absolute")
+        except (TypeError, AttributeError, KeyError, ValueError) as exc:
             raise ValueError(f"malformed option patch: {exc}") from exc
-        for f in files:
-            _strings([f.name, f.file_type, *([f.include_path] if f.include_path else [])])
-            if not all(Path(x).is_absolute() for x in (f.name, f.include_path or f.name)):
-                raise ValueError(f"malformed option patch: {f.name} is not absolute")
         return cls(add, remove, files)
 
     def apply(self, edam: dict[str, Any]) -> None:
