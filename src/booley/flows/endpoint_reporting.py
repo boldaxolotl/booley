@@ -284,6 +284,15 @@ def _process_resources() -> dict[str, float] | None:
     }
 
 
+def start_elapsed_clock(endpoint: EndpointState) -> None:
+    """Start counting ``elapsed_s`` at the beginning of this invocation's preparation.
+
+    A report written at any later stage (Target selection, admission, a requeued
+    attempt, the finish) measures this invocation only.
+    """
+    endpoint._start_time = monotonic()
+
+
 def _report_document(endpoint: EndpointState, result: EndpointOutcome) -> dict[str, Any]:
     elapsed_s = round(monotonic() - endpoint._start_time, 2)
     passed = result.exit_code == EXIT_SUCCESS

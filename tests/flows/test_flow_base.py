@@ -136,7 +136,6 @@ class TestBooleyFlowExecution:
         if command == ["nonexistent_binary_12345"]:
             assert seen[0].returncode != 0
 
-
     def test_reused_flow_reports_only_its_own_invocation(
         self, session_runtime: Path, monkeypatch: pytest.MonkeyPatch, report_clock: ReportClock
     ) -> None:
