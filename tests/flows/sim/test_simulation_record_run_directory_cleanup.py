@@ -415,10 +415,15 @@ def test_canonical_collision_keys_serialize_aliased_claims(
 _TEMPLATED = '[flows.sim]\nrun_cwd = "runs/{record}/{test}/{attempt}"\n'
 
 
-def _killed_with_leftover(root: Path, monkeypatch: pytest.MonkeyPatch, reports: Path):
+_OWN = '[features]\nenable = ["sim-run-view"]\n'
+
+
+def _killed_with_leftover(
+    root: Path, monkeypatch: pytest.MonkeyPatch, reports: Path, booley_toml: str = _TEMPLATED
+):
     """A killed record plus the owned run directory a SIGKILL during its simulation leaves."""
     reports, manifest, executions = _interrupted_simulation_record(
-        root, monkeypatch, booley_toml=_TEMPLATED, report_dir=reports
+        root, monkeypatch, booley_toml=booley_toml, report_dir=reports
     )
     attempt = next(manifest.parent.rglob("attempt.json"))
     document = json.loads(attempt.read_bytes())
@@ -434,6 +439,8 @@ def _killed_with_leftover(root: Path, monkeypatch: pytest.MonkeyPatch, reports: 
         )
     )
     (leftover / "out.log").write_bytes(b"partial")
+    if booley_toml == _OWN:  # a built own directory: links to the Project's entries
+        symlink_or_skip(leftover / "tracked.txt", root / "tracked.txt")
     return reports, manifest, executions, leftover
 
 
@@ -445,16 +452,19 @@ def _run_again(root: Path, reports: Path, executions: list[str]) -> None:
     assert len(executions) == before + 1
 
 
+@pytest.mark.parametrize("booley_toml", [_TEMPLATED, _OWN], ids=["templated", "own"])
 def test_next_run_removes_a_killed_records_owned_directory_and_resume_still_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, booley_toml: str
 ) -> None:
+    (tmp_path / "tracked.txt").write_bytes(b"tracked")
     reports, manifest, executions, leftover = _killed_with_leftover(
-        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
+        tmp_path, monkeypatch, tmp_path / ".booley/flow-reports", booley_toml
     )
 
     _run_again(tmp_path, reports, executions)
 
     assert not leftover.exists()
+    assert (tmp_path / "tracked.txt").read_bytes() == b"tracked"  # the link, not its target, went
     _resume_until_execution(monkeypatch)
     with pytest.raises(KeyboardInterrupt, match="resume reached execution"):
         SimulateFlow().execute(

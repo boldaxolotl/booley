@@ -549,3 +549,36 @@ def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
         run_cwd = Path(resumed.launches[0].work.run_cwd)
         expected = (tmp_path / run_parent).resolve()
         assert (run_cwd if run_parent == "." else run_cwd.parent) == expected
+
+
+def test_resume_under_the_flag_keeps_the_own_run_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / "tracked.txt").write_text("x", encoding="utf-8")
+    commit_all(tmp_path)
+    flow, targets = SimulateFlow(), {"sim": ["t0", "t1"]}
+    files = {".booley/booley.toml": '[features]\nenable = ["sim-run-view"]\n'}
+
+    def interrupt(launch: Launch):
+        if launch.tests == ("t1",):
+            raise KeyboardInterrupt("interrupted at t1")
+        return PASS_PROCESS
+
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(
+            tmp_path, monkeypatch, targets, interrupt, flow=flow, files=files
+        )
+    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    assert json.loads(manifest.read_text())["workload"]["run_cwd"]["kind"] == "own"
+    assert not any(sim_runs.rglob("*"))  # cancelling removed the interrupted attempt's directory
+    resumed = run_simulation_record_sim(
+        tmp_path, monkeypatch, targets, PASS_PROCESS, flow=flow, resume_from=manifest
+    )
+
+    assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
+    assert resumed.launched == [("sim", ("t1",))]
+    assert Path(resumed.launches[0].work.run_cwd).is_relative_to(sim_runs.resolve())
+    assert not any(sim_runs.rglob("*"))
