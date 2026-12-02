@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import subprocess
 import textwrap
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from booley.fusesoc.fusesoc_registry import read_core
@@ -170,6 +170,6 @@ def fusesoc_setup_runner(
     return run
 
 
-def is_fusesoc_command(command: Sequence[str]) -> bool:
+def is_fusesoc_command(command: list[str]) -> bool:
     """Whether *command* is ``fusesoc`` or Booley's launcher (ADR 0099); it must not import FuseSoC."""
     return any(Path(arg).stem in {"fusesoc", "launcher"} for arg in command[:3])

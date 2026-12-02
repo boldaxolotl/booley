@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import json
 import os
 import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -41,8 +41,7 @@ targets:
   plain: {{default_tool: icarus, filesets: [rtl], toplevel: top}}
 """
 _PROBE = """\
-import os, pathlib, sys, yaml
-root = os.environ.get('FILES_ROOT') or yaml.safe_load(open(sys.argv[1]))['files_root']
+import os, pathlib, sys, yaml; root = os.environ.get('FILES_ROOT') or yaml.safe_load(open(sys.argv[1]))['files_root']
 pathlib.Path('hook.txt' if 'FILES_ROOT' in os.environ else 'files_root.txt').write_text(root)
 """
 _FILES = {"rtl/top.v": "module top;\n", "inc/defs.vh": "`define W 8\n", "rtl/data.hex": "ab\n"}
@@ -123,8 +122,8 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
     provider = "provider: {name: github, user: a, repo: b, version: v}\n"
     spelled = Path(str(core_root).swapcase())
     for path in (core_root / "toy", core_root / "prov", ip / "native", out / "linked"):
-        extra = provider if path.name == "prov" else ""
-        path.with_suffix(".core").write_bytes(f"CAPI=2:\nname: ::{path.name}:0\n{extra}".encode())
+        text = f"CAPI=2:\nname: ::{path.name}:0\n" + (provider if path.name == "prov" else "")
+        path.with_suffix(".core").write_bytes(text.encode())
     (tmp_path / "fusesoc.conf").write_bytes(f"[main]\ncache_root = {tmp_path / 'c'}\n".encode())
     manager = CoreManager(Config(str(tmp_path / "fusesoc.conf")))
     manager.db = launcher.StealthCoreDB(
@@ -141,8 +140,7 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
 
 
 def test_fusesoc_is_the_pinned_version() -> None:
-    version = importlib.metadata.version("fusesoc")
-    assert version == "2.4.7", f"FuseSoC {version}: re-check {launcher.LAUNCHER.name} (ADR 0099)"
+    assert (v := version("fusesoc")) == "2.4.7", f"FuseSoC {v}: re-check the launcher (ADR 0099)"
 
 
 def test_main_roots_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
