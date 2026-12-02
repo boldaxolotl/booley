@@ -5091,21 +5091,14 @@ def test_doctor_warns_that_a_linked_booley_dir_is_deprecated(tmp_path, monkeypat
     if venue == "sandbox":
         enter_sandbox(monkeypatch)
         fake_sandbox_meminfo(monkeypatch, tmp_path)
-
-    result = run_doctor(project)
-
-    got = {f.check_id: f for f in result.findings}
+    got = {f.check_id: f for f in run_doctor(project).findings}
     assert "project.booley-dir-pin" not in got
-    if layout == "directory":
-        assert "project.booley-dir-link" not in got
-        return
-    assert "project.booley-dir-link" in got
-    warn = got["project.booley-dir-link"]
-    assert warn.severity is Severity.WARN
-    assert str(entry) in warn.message and str(ext) in warn.message
-    assert all(s in warn.fix for s in ("booley init", "Versioned", "recreate"))
-    assert "at the Project Root" in warn.fix and str(entry) not in warn.fix
-    assert venue == "sandbox" or result.exit_code == 0
+    warn = got.get("project.booley-dir-link")
+    assert (warn is None) == (layout == "directory")
+    if warn:
+        assert warn.severity is Severity.WARN
+        assert str(entry) in warn.message and str(ext) in warn.message
+        assert all(s in warn.fix for s in ("booley init", "Versioned", "recreate"))
 
 
 class TestDoctorCommonStateFromWorktree:

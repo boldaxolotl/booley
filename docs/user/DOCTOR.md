@@ -94,12 +94,6 @@ To fix a problem yourself, follow the `→` hint under it.
 While a copy is missing, out of date, blocked or left over from a deleted
 core, Doctor skips the Flow dry-runs, the `.core` audit and the deep checks.
 
-### Symlinked Booley Directory
-
-| Check ID | Level | Meaning and fix |
-|---|---|---|
-| `project.booley-dir-link` | `!` | `.booley` is a symlink, a deprecated layout that a coming minor release refuses. On the host, remove the link, move its target to `.booley` (or clone the target's repository there), run `booley init`, then recreate a running Sandbox. [Details](CONFIG.md#booleytoml) |
-
 ## Automatic checks
 
 Booley runs plain Doctor in the background when the Sandbox starts, if the

@@ -41,23 +41,12 @@ and [`/booley-feedback`](#feedback-feedback) replaces it with a placeholder in
 the copy it writes for you to share.
 
 `.booley` can be a symlink to a Booley Directory kept elsewhere, for example in
-a separate repository, but that layout is deprecated and a coming minor release
-refuses it. `booley doctor` warns with `project.booley-dir-link`. Until then,
-Booley follows the link on the host and mounts its target into the Sandbox
-separately. `booley init` remembers where the link points. If you move the link
-on purpose, run `booley init --repin-booley-dir`; otherwise point it back.
-Until the two agree, `booley doctor` fails with `project.booley-dir-pin`.
+a separate repository. Booley follows the link on the host and mounts its
+target into the Sandbox separately. `booley init` remembers where the link
+points. If you move the link on purpose, run `booley init --repin-booley-dir`;
+otherwise point it back. Until the two agree, `booley doctor` fails with `project.booley-dir-pin`.
 A running Sandbox keeps using the location it started with until you
 [recreate it](SANDBOX.md#applying-sandbox-changes).
-
-To replace the link with a real Booley Directory, run these steps on the host:
-
-1. Remove the `.booley` link.
-2. Move its target directory to `.booley` at the top of the repository. If the
-   target is its own Git repository, clone that repository there instead, as a
-   Versioned Booley Directory.
-3. Run `booley init`.
-4. [Recreate](SANDBOX.md#applying-sandbox-changes) a running Sandbox.
 
 ### Additional Protected Inputs: `[project].protected_inputs`
 
