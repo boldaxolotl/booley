@@ -92,6 +92,11 @@ def require_literal_run_directory(path: Path) -> None:
         raise SimulationRecordIntegrityError(message)
 
 
+def target_run_key(selector: str) -> str:
+    """Return *selector* as the one path component that fills ``{target}``."""
+    return selector.replace("/", "%2F")
+
+
 def expand_run_directory(
     configured: str,
     *,

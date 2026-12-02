@@ -569,6 +569,7 @@ def test_pre_sim_observed_without_changing_evidence(tmp_path):
             timeout_s=SUBPROCESS_TIMEOUT_S,
             resource_flags=(),
             commands=("printf 'hook out\\n'; printf 'hook err\\n' >&2",),
+            run_cwd=Path("run"),
         )
         assert evidence is not None
         return (evidence.status, evidence.returncode, evidence.stdout_tail, evidence.stderr_tail)

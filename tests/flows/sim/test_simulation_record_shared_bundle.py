@@ -665,14 +665,14 @@ def test_legacy_mode_builds_and_discloses_each_work_item_privately(
     plan = create_simulation_record_plan(manifest)
     project, build_root = _project_with_build(tmp_path)
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
-    hooks: list[tuple[tuple[str, ...], bool, Path | None]] = []
+    hooks: list[tuple[tuple[str, ...], bool, Path]] = []
     launched: list[Path] = []
 
     def record_hook(
         _handle: object,
         *,
         test_names: tuple[str, ...],
-        run_cwd: str | None,
+        run_cwd: Path,
         expose_build_root: bool,
         commands: tuple[str, ...],
         test_runs: tuple[object, ...],
@@ -717,7 +717,10 @@ def _assert_private_legacy_results(outcome, store, counters, hooks, launched) ->
     assert outcome.complete is True
     assert counters["compile"] == 2
     assert counters["durable_reuse"] == 0
-    assert hooks == [(("alpha",), True, None), (("beta",), True, None)]
+    assert [hook[:2] for hook in hooks] == [(("alpha",), True), (("beta",), True)]
+    # Each hook ran in its own filled, claimed attempt directory.
+    assert len({hook[2] for hook in hooks}) == 2
+    assert {hook[2].parent.parent.name for hook in hooks} == {"runs"}
     private_results = tuple(
         store.root.glob("work-items/*/attempts/*/private-build/build-result.json")
     )

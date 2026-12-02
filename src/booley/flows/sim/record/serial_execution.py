@@ -104,6 +104,7 @@ from .run_directory import (
     claimed_run_directory,
     expand_run_directory,
     require_run_directory_outside,
+    target_run_key,
 )
 from .test_run_binding import observation_test_runs, work_item_test_runs
 from .test_run_files import TRACE_WARNING_CODE
@@ -518,20 +519,21 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         )
 
     def _claim_and_launch(
-        self, request, run_directory, build_directory, build, inputs, started
+        self, request, run_directory, build_directory, build, inputs, started, claimed=None
     ) -> SimulationResult:
-        """Claim the run directory and launch *build* (a ``(result, bundle, group)``) in it."""
+        """Launch *build* (a ``(result, bundle, group)``) in the run directory.
+
+        The directory is claimed here unless the caller already holds *claimed*.
+        """
+        ready = _ReadyLaunch(
+            build,
+            (inputs.handle, inputs.names, inputs.options),
+            (inputs.access, run_directory, started),
+        )
+        if claimed is not None:
+            return self._run_ready_group(request, build_directory, claimed, ready)
         with claimed_attempt_run_directory(request, run_directory) as run_cwd:
-            return self._run_ready_group(
-                request,
-                build_directory,
-                run_cwd,
-                _ReadyLaunch(
-                    build,
-                    (inputs.handle, inputs.names, inputs.options),
-                    (inputs.access, run_directory, started),
-                ),
-            )
+            return self._run_ready_group(request, build_directory, run_cwd, ready)
 
     def _shared_lock(self, key: tuple[Path, str, int]) -> threading.Lock:
         with self._shared_locks_gate:
@@ -638,12 +640,36 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         build_attempt: BundleBuildAttempt,
         run_directory: RunDirectory,
     ) -> SimulationResult:
+        """Build one work item privately and launch it; an owned run directory spans both.
+
+        The Pre-Sim Command writes into the run directory, so an owned one is claimed before
+        it runs. A literal one is only claimed around the launch.
+        """
+        if not run_directory.owned:
+            return self._execute_claimed_group(
+                request, build_directory, build_attempt, run_directory, None
+            )
+        with claimed_attempt_run_directory(request, run_directory) as run_cwd:
+            return self._execute_claimed_group(
+                request, build_directory, build_attempt, run_directory, run_cwd
+            )
+
+    def _execute_claimed_group(
+        self, request, build_directory, build_attempt, run_directory, claimed_run_cwd
+    ) -> SimulationResult:
+        """Build and launch; *claimed_run_cwd* is the claimed owned directory, else ``None``."""
         started = time.monotonic()
         inputs = self._group_inputs(request)
         runs = work_item_test_runs(request.work_item)
         with inputs.execution.ordinary_group(inputs.handle, inputs.names, runs) as group:
             prepared = self._prepare_bundle_artifacts(
-                request, build_directory, build_attempt, group, inputs, started
+                request,
+                build_directory,
+                build_attempt,
+                group,
+                inputs,
+                started,
+                claimed_run_cwd or run_directory.path,
             )
             if isinstance(prepared, SimulationResult):
                 return prepared
@@ -656,7 +682,13 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             time.monotonic() - started,
         )
         return self._claim_and_launch(
-            request, run_directory, build_directory, (build_result, bundle, group), inputs, started
+            request,
+            run_directory,
+            build_directory,
+            (build_result, bundle, group),
+            inputs,
+            started,
+            claimed_run_cwd,
         )
 
     def _prepare_bundle_artifacts(
@@ -667,6 +699,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         group: _OrdinaryGroup,
         inputs: _GroupInputs,
         started: float,
+        run_cwd: Path,
     ) -> _CapturedBuild | SimulationResult:
         """Compile the private build; return its captured evidence or the terminal failure."""
         _authenticate_planning_disclosure(request, group)
@@ -680,6 +713,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
                 inputs.names,
                 inputs.options,
                 started,
+                run_cwd,
             )
             if failure is not None:
                 return failure
@@ -725,14 +759,23 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         )
 
     def _legacy_hook_failure(
-        self, request, build_directory, build_attempt, handle, group, names, options, started
+        self,
+        request,
+        build_directory,
+        build_attempt,
+        handle,
+        group,
+        names,
+        options,
+        started,
+        run_cwd,
     ) -> SimulationResult | None:
         pre_sim = _run_hook(
             handle,
             group.build_root,
             names,
             options,
-            None,
+            run_cwd,
             True,
             commands=frozen_pre_sim_commands(request.manifest),
             test_runs=work_item_test_runs(request.work_item),
@@ -881,7 +924,7 @@ def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt
         configured,
         project_root=request.project_root,
         simulation_record_id=cast(str, request.manifest.document["simulation_record_id"]),
-        target_key=target["selector"].replace("/", "%2F"),
+        target_key=target_run_key(target["selector"]),
         work_item_key=request.store.work_item_directory(
             cast(str, request.work_item["work_item_id"])
         ).name,
@@ -922,7 +965,7 @@ def _run_hook(
     build_root: Path,
     names: tuple[str, ...],
     _options: SimulationOptions,
-    run_cwd: Path | None,
+    run_cwd: Path,
     expose_build_root: bool,
     *,
     resource_flags: tuple[str, ...],
@@ -936,7 +979,7 @@ def _run_hook(
         eda_tool=cast(str, getattr(handle, "eda_tool", "")),
         timeout_s=DEFAULT_TIMEOUT_S,
         simulator_environment=simulation_target_environment(handle),  # type: ignore[arg-type]
-        run_cwd=str(run_cwd) if run_cwd is not None else None,
+        run_cwd=run_cwd,
         expose_build_root=expose_build_root,
         commands=commands,
         test_runs=test_runs,

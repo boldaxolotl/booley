@@ -296,7 +296,7 @@ class VerilatorCoverageExecution:
             timeout_s=DEFAULT_TIMEOUT_S,
             simulator_environment=simulation_target_environment(self._handle),
             commands=self._commands(),
-            run_cwd=work.run_cwd,
+            run_cwd=Path(work.run_cwd),
             working_directory=self._handle.project_root,
             resource_flags=sim_resource_flags(coverage=True, trace=work.trace),
         )

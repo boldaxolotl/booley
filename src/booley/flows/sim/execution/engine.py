@@ -10,7 +10,7 @@ import shlex
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -72,6 +72,7 @@ from booley.flows.sim.build_session import (
 )
 from booley.flows.sim.config import (
     DEFAULT_SIM_BUILD_TIMEOUT_MS,
+    parse_run_cwd_template,
     resolve_cycle_sentinels,
     resolve_max_rundir_bytes,
     resolve_pre_sim_commands,
@@ -82,6 +83,7 @@ from booley.flows.sim.config import (
     resolve_sim_trace_convert_timeout_ms,
     resolve_trace_args,
     resolve_trace_files,
+    unfilled_run_cwd,
 )
 from booley.flows.sim.coverage_overlay import write_coverage_overlay
 from booley.flows.sim.live_progress import (
@@ -1081,6 +1083,36 @@ class SimulationExecution:
     def _launch_private(
         self, build: SimulationBuildHandle, attempt: _Attempt, started: float
     ) -> SimulationLaunch:
+        """Launch in the attempt's run directory, claimed (and removed after) when templated."""
+        handle = build._target
+        stack = ExitStack()
+        try:
+            run_cwd = stack.enter_context(_private_run_directory(handle, attempt))
+        except (ValueError, OSError) as exc:  # an unusable run directory, not a Target defect
+            return SimulationLaunch(
+                _infrastructure_outcome(
+                    handle, attempt, build._build, "run_directory", str(exc), started
+                )
+            )
+        work = replace(attempt.work, run_cwd=str(run_cwd))
+        launch: SimulationLaunch | None = None
+        try:
+            with stack:
+                launch = self._launch_in_run_directory(build, replace(attempt, work=work), started)
+        except (ValueError, OSError) as exc:
+            if launch is None:
+                raise
+            # Removing the owned directory failed after the launch finished; do not lose it.
+            return SimulationLaunch(
+                _infrastructure_outcome(
+                    handle, attempt, build._build, "run_directory", str(exc), started
+                )
+            )
+        return launch
+
+    def _launch_in_run_directory(
+        self, build: SimulationBuildHandle, attempt: _Attempt, started: float
+    ) -> SimulationLaunch:
         handle = build._target
         policies = _artifact_policies(handle, attempt)
         try:
@@ -1639,8 +1671,47 @@ def _parameter_plusargs(parameters: Mapping[str, Any]) -> list[str]:
 
 
 def _configured_run_cwd(root: Path) -> Path:
-    """Freeze the configured source runtime directory for one attempt."""
-    return (root / resolve_run_cwd(root)).resolve()
+    """Freeze the configured source runtime directory for one attempt.
+
+    A templated value keeps its placeholders as ``<name>``: the attempt that
+    launches claims the filled directory.
+    """
+    return (root / unfilled_run_cwd(resolve_run_cwd(root))).resolve()
+
+
+@contextmanager
+def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[Path]:
+    """Yield the directory a private launch runs in; claim and later remove a templated one.
+
+    ``{target}`` is filled as for a Simulation Record; ``{record}``, ``{test}`` and
+    ``{attempt}`` take the launch's attempt token, which keeps each launch's directory its own.
+    """
+    root = handle.project_root
+    configured = resolve_run_cwd(root)
+    if selftest_overlay.bad_selftest_requested(os.environ) or not parse_run_cwd_template(
+        configured
+    ):
+        yield root / attempt.work.run_cwd
+        return
+    # Imported here: ``booley.flows.sim.record`` imports this module.
+    from booley.flows.sim.record.run_directory import (
+        claimed_run_directory,
+        expand_run_directory,
+        target_run_key,
+    )
+
+    token = attempt.identity.attempt_token
+    run = expand_run_directory(
+        configured,
+        project_root=root,
+        simulation_record_id=token,
+        target_key=target_run_key(handle.selector),
+        work_item_key=token,
+        attempt_key=token,
+    )
+    identity = {"simulation_record_id": token, "work_item_id": token, "attempt_id": token}
+    with claimed_run_directory(run, identity=identity) as path:
+        yield path
 
 
 def _simulation_run_cwd(
@@ -1659,7 +1730,7 @@ def _simulation_run_cwd(
             .as_posix()
         )
     if configured_run_cwd is None:
-        return resolve_run_cwd(root)
+        return unfilled_run_cwd(resolve_run_cwd(root))
     try:
         return configured_run_cwd.relative_to(root).as_posix() or "."
     except ValueError:
@@ -1806,7 +1877,7 @@ def _preview_exports(
         "BOOLEY_TARGET": handle.selector,
         "BOOLEY_TEST_NAMES": " ".join(names),
         "BOOLEY_PROJECT_ROOT": str(root),
-        "BOOLEY_RUN_CWD": str((root / resolve_run_cwd(root)).resolve()),
+        "BOOLEY_RUN_CWD": str(_configured_run_cwd(root)),
         "BOOLEY_BUILD_ROOT": str(build_root),
     }
     if len(names) == 1:

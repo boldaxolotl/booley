@@ -17,7 +17,7 @@ from booley.flows.job_resources import (
     ResourceLabel,
     record_command,
 )
-from booley.flows.sim.config import resolve_pre_sim_commands, resolve_run_cwd
+from booley.flows.sim.config import resolve_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
 from booley.flows.test_runs import TestRun
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
@@ -51,7 +51,7 @@ def run_pre_sim_commands(
     resource_flags: tuple[str, ...],
     simulator_environment: Mapping[str, str] | None = None,
     commands: tuple[str, ...] | None = None,
-    run_cwd: str | None = None,
+    run_cwd: Path,
     working_directory: Path | None = None,
     expose_build_root: bool = True,
     test_runs: tuple[TestRun, ...] = (),
@@ -120,13 +120,13 @@ def _pre_sim_environment(
     build_root: Path,
     eda_tool: str,
     simulator_environment: Mapping[str, str] | None,
-    run_cwd: str | None,
+    run_cwd: Path,
     expose_build_root: bool,
     test_runs: tuple[TestRun, ...] = (),
 ) -> dict[str, str]:
     """Build the Project-scoped environment for one hook firing."""
     root = handle.project_root
-    resolved_run_cwd = (root / (run_cwd or resolve_run_cwd(root))).resolve()
+    resolved_run_cwd = (root / run_cwd).resolve()
     environment = os.environ.copy()
     environment.update(simulator_environment or {})
     environment.update(
