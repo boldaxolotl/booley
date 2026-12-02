@@ -113,9 +113,10 @@ always runs its Tests one at a time.
 <details markdown>
 <summary>With a cocotb testbench</summary>
 
-On a [Cocotb Target](#cocotb-targets-python-testbenches), the Tests that share
-a seed and Test Variant run as one batch in one simulator process, one after
-another. Separate batches can run in parallel.
+On a [Cocotb Target](#cocotb-targets-python-testbenches), Tests with the same
+seed and environment, Test Variants included, run as one batch in one simulator
+process, one after another. Separate batches follow the same run-directory
+rule.
 
 </details>
 
@@ -680,10 +681,11 @@ Commit a placeholder file such as `.gitkeep` so it does.
 
 Tests that share a run directory run one at a time, so they don't overwrite
 each other's files. The default, the Project Root, is shared too, so by default
-a run's Tests run one after another. To run them in parallel, add the
-`{attempt}` placeholder (`run_cwd = "runs/{attempt}"`): Booley then creates a
-fresh directory for each attempt and removes it afterwards. Of the Project's
-files, Booley copies only the Target's
+a run's Tests run one after another. To run them in parallel (never with
+`--coverage`), add the `{attempt}` placeholder
+(`run_cwd = "runs/{attempt}"`): Booley then creates a fresh directory for each
+attempt and removes it afterwards. Of the Project's files, Booley copies only
+the Target's
 [`copyto` files](TARGETS.md#design-description-core) into it. That suits a
 testbench that writes its per-run output there; one that reads other files by
 paths relative to the Project Root or another fixed directory can't use

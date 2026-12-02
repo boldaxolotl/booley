@@ -150,7 +150,7 @@ lines instead: one per new step, plus one every five seconds with any new
 output.
 
 Simulation runs tests one at a time by default. When it runs several in
-parallel (each has its own
+parallel (each Test Run has its own
 [run directory](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) and their
 memory reservations fit the
 [Memory Budget](CONFIG.md#jobs--concurrency-jobs)), each running test gets its

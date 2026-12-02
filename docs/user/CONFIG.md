@@ -130,7 +130,7 @@ implementation borrow only from the same Target, because their memory grows
 with the design: the first run of such a Target runs alone, and Booley says
 it has no measurement yet. A step with no record at all also runs alone. A
 Simulation Record runs its tests in parallel while their reservations fit, if
-each test has its own
+each Test Run has its own
 [run directory](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd); in the
 default, the Project Root, they run one at a time. A physical-mode ASIC
 synthesis Job lowers its reservation to what OpenROAD needs once Yosys
