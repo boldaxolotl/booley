@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
@@ -1105,6 +1105,7 @@ def test_native_entry_in_the_authored_source_matches_through_the_export_name(
     (point,) = result.points
     assert point.identity.source == "rtl/counter.sv"
     # No mapping step: the target carries no export-name table.
+    assert "foreign_paths" not in {field.name for field in fields(request.target)}
 
 
 def test_run_stems_and_ids_name_the_raw_files_collect_asks_for(tmp_path: Path) -> None:
