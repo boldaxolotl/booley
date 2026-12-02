@@ -31,7 +31,6 @@ from booley.core.boundary import require_dict, require_str, require_str_value
 from booley.core.differences import format_differences
 from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, DASHBOARD_PORT
-from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import auth_token, incontainer_setup, license_relay
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
@@ -58,7 +57,6 @@ if TYPE_CHECKING:
     from booley.runtime import sandbox_up
     from booley.runtime.session_admission import Sandbox
     from booley.runtime.session_issuance import Issuance
-    from booley.runtime.session_refresh import RefreshImage
     from booley.runtime.t3_relay import RelayObservation, RelayStart
 
 logger = logging.getLogger(__name__)
@@ -98,10 +96,6 @@ def session_container_name(workspace: Path) -> str:
     """
     return f"booley-session-{dc.project_name_id(str(workspace.resolve()))}"
 
-
-# Label the Dev Containers CLI stamps on the container it creates, naming the
-# host folder it was opened from. Our own container never carries it.
-_DEVCONTAINER_FOLDER_LABEL = "devcontainer.local_folder"
 
 _T = TypeVar("_T")
 
@@ -170,7 +164,9 @@ def _running_sandbox_containers() -> list[str]:
 
 def _vscode_local_folder(name: str) -> str | None:
     """Host folder the Dev Containers CLI opened *name* from, if it stamped one."""
-    return _probe_container(name, docker_cli.inspect_label, label=_DEVCONTAINER_FOLDER_LABEL)
+    return _probe_container(
+        name, docker_cli.inspect_label, label=docker_cli.DEVCONTAINER_FOLDER_LABEL
+    )
 
 
 def _serves_workspace(name: str, workspace: Path) -> bool:
@@ -489,26 +485,6 @@ def stale_image_advice(workspace: Path, name: str) -> str:
     return REBUILD_CONTAINER
 
 
-def _warn_on_stale_session_containers(spec: dict, workspace: Path) -> None:
-    """Warn when a live Sandbox was created from a superseded image.
-
-    A rebuild moves the tag but never touches running containers, so a fresh
-    build is silently not what the open session executes. Uses
-    :func:`sessions_on_stale_image`, which compares resolved image IDs.
-    """
-    image = spec.get("image")
-    if not isinstance(image, str) or not image:
-        return
-    for name in sessions_on_stale_image(workspace, image):
-        logger.warning(
-            "container '%s' is running an image superseded by a rebuild of "
-            "'%s'; to pick up the new image, %s.",
-            name,
-            image,
-            stale_image_advice(workspace, name),
-        )
-
-
 def run_argv(
     argv: list[str], *, capture: bool = True, timeout: int | None = None
 ) -> subprocess.CompletedProcess:
@@ -664,136 +640,7 @@ def _ensure_unlocked(
     )
     for name in stale_vscode:
         _remove_stopped_session_container(name)
-    # Last, so it judges the container that actually ended up running (a
-    # just-created one trivially matches its image and stays silent).
-    _warn_on_stale_session_containers(request.spec, workspace)
     return EnsureResult(request.name, False, True)
-
-
-def verified_headless_container(workspace: Path, image: RefreshImage) -> str | None:
-    """Return the running canonical Sandbox's ID when it already matches *image*; else None.
-
-    Read-only. It compares the container with the issued spec. A credential or gateway
-    variable the calling shell does not export is skipped (the container holds its own);
-    an exported one must match, as for ``session up``. A licensed Sandbox also needs its
-    relay running as issued.
-    """
-    from booley.runtime import session_issuance as runtime_spec
-
-    try:
-        spec = load_spec(workspace)
-        issuance = runtime_spec.validate(workspace, spec, dc.devcontainer_path(workspace))
-        profile = requested_issued_license(workspace, issuance)
-    except runtime_spec.RuntimeSpecError:
-        return None
-    selected = resolve_running_sandbox(workspace)
-    if selected is None or selected.vscode or selected.name != session_container_name(workspace):
-        return None
-    if not container_matches_issuance(
-        selected.container_id,
-        issuance,
-        spec=spec,
-        workspace=workspace,
-        expected_id=selected.container_id,
-    ):
-        return None
-    try:
-        if profile is not None:
-            license_relay.validate(
-                license_relay.resources(workspace),
-                selected.name,
-                profile,
-                runtime_spec.labels(issuance),
-                issuance.relay_image_id or "",
-            )
-        verify_refreshed_session(
-            workspace,
-            image.selected_id,
-            expected_wheel_source_fingerprint=image.wheel_source_fingerprint,
-            expected_wheel_sha256=image.wheel_sha256,
-        )
-    except (SessionError, RelayDockerError):
-        return None
-    return selected.container_id
-
-
-def require_only_canonical_sandbox(workspace: Path) -> Sandbox | None:
-    """Refuse while a running Sandbox other than the canonical headless one serves the Project.
-
-    Refresh replaces the shared per-Project relay, which that other Sandbox would lose.
-    Return the running canonical Sandbox, or ``None`` when none runs.
-    """
-    selected = resolve_running_sandbox(workspace)
-    if selected is not None and (
-        selected.vscode or selected.name != session_container_name(workspace)
-    ):
-        raise SessionError(
-            f"Sandbox {selected.name!r} is running and is not this Project's canonical "
-            "headless Sandbox; stop it before refreshing"
-        )
-    return selected
-
-
-def check_refresh_start(workspace: Path) -> sandbox_up.UpRequest:
-    """Prove the reissued spec can start a Sandbox here, before the old one is removed."""
-    from booley.runtime import sandbox_up
-
-    request = sandbox_up.prepare_up_request(workspace)
-    # Built and discarded: it checks the gateway export and credential policy with no Docker call.
-    docker_run_argv(request.spec, workspace, request.name)
-    return request
-
-
-def remove_refresh_predecessor(workspace: Path) -> str | None:
-    """Stop and remove this Project's headless Sandbox; return its container ID, or None."""
-    name = session_container_name(workspace)
-    from booley.runtime import sandbox_up
-
-    found = sandbox_up.probe_headless_container(workspace)
-    if found is None:
-        return None
-    if (
-        not found.is_project_sandbox(project_label_id(str(workspace.resolve())))
-        or _DEVCONTAINER_FOLDER_LABEL in found.labels
-    ):
-        raise SessionError(
-            f"container {name!r} is not this Project's headless Sandbox; it was not "
-            "modified; inspect it, then remove or rename it"
-        )
-    container_id = found.state.get("Id")
-    if not isinstance(container_id, str) or not container_id:
-        raise SessionError(f"Sandbox {name!r} has no immutable container identity")
-    for argv in (["docker", "stop", container_id], ["docker", "rm", "-f", container_id]):
-        result = run_argv(argv)
-        if result.returncode:
-            detail = docker_cli.failure_detail(result, f"docker {argv[1]} failed")
-            raise SessionError(f"cannot remove headless Sandbox {name!r}: {detail}")
-    return container_id
-
-
-def start_refreshed_sandbox(
-    workspace: Path, request: sandbox_up.UpRequest, image: RefreshImage
-) -> str:
-    """Start and verify the replacement Sandbox; return its immutable container ID.
-
-    Unlike ``session up`` this skips the stopped-VS-Code container cleanup, so a refresh
-    removes only the proven headless Sandbox.
-    """
-    from booley.runtime import sandbox_up
-
-    running = resolve_running_sandbox(workspace)
-    if running is not None:
-        raise SessionError(f"Sandbox {running.name!r} started before the replacement")
-    sandbox_up.run_up_transaction(
-        workspace,
-        request,
-        rebuild=False,
-        expected_image_id=image.selected_id,
-        expected_wheel_source_fingerprint=image.wheel_source_fingerprint,
-        expected_wheel_sha256=image.wheel_sha256,
-    )
-    _warn_on_stale_session_containers(request.spec, workspace)
-    return refresh_container_id(workspace)
 
 
 def _recover_before_lifecycle(retry_command: str | None) -> None:
@@ -915,7 +762,7 @@ def _vscode_runtime_labels_for_workspace(
     labels = config.get("Labels") if isinstance(config, dict) else None
     if not isinstance(labels, dict):
         return None
-    local_folder = labels.get(_DEVCONTAINER_FOLDER_LABEL)
+    local_folder = labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL)
     if (
         labels.get(docker_cli.PROJECT_ID_LABEL) != expected[docker_cli.PROJECT_ID_LABEL]
         or not isinstance(local_folder, str)
@@ -1269,7 +1116,7 @@ def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
     expected_networks = flag_values(spec.get("runArgs", []), "--network")
     if set(networks) != set(expected_networks):
         return False
-    devcontainer_workspace = labels.get("devcontainer.local_folder")
+    devcontainer_workspace = labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL)
     is_devcontainer = isinstance(devcontainer_workspace, str) and same_host_path(
         devcontainer_workspace, workspace
     )
@@ -1547,7 +1394,6 @@ def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str
     if resolve_running_sandbox(workspace) is not None:
         raise SessionError("Sandbox appeared before startup; retry")
     sandbox_up.run_up_transaction(workspace, request, rebuild=False, expected_image_id=None)
-    _warn_on_stale_session_containers(request.spec, workspace)
     selected = resolve_running_sandbox(workspace)
     if selected is None:
         raise SessionError("Sandbox disappeared after startup; retry")

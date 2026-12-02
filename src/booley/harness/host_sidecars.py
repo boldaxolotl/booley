@@ -45,7 +45,6 @@ LABEL_SOURCE_FINGERPRINT = "io.booley.sidecar.source-fingerprint"
 LABEL_BOOLEY_VERSION = "io.booley.sidecar.booley-version"
 LABEL_POLICY_FINGERPRINT = "io.booley.sidecar.policy-fingerprint"
 SESSION_ROLE = "interactive"
-_DEVCONTAINER_FOLDER_LABEL = "devcontainer.local_folder"
 _WORKSPACE_MOUNT_TARGET = "/work"
 # Host ``[sandbox] egress`` modes; under unproxied no Sandbox uses the egress proxy.
 _PROXY, _UNPROXIED = EGRESS_MODES
@@ -1040,7 +1039,7 @@ def _project_root_from_inspection(
     document: dict[str, Any], labels: dict[str, str], name: str
 ) -> str | None:
     """Return the host Project mounted by a Sandbox container."""
-    if folder := labels.get(_DEVCONTAINER_FOLDER_LABEL):
+    if folder := labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL):
         return folder
     mounts = require_list(document.get("Mounts"), field=f"container {name}.Mounts")
     for index, raw in enumerate(mounts):
@@ -1119,7 +1118,7 @@ def _active_sessions(docker: _DockerPort) -> tuple[_ActiveSession, ...]:
             raise SidecarError(f"cannot prove active Session ownership for {name}")
         if state.project_root is None:
             raise SidecarError(f"cannot identify owning Project for active Session {name}")
-        vscode = _DEVCONTAINER_FOLDER_LABEL in (state.labels or {})
+        vscode = docker_cli.DEVCONTAINER_FOLDER_LABEL in (state.labels or {})
         sessions.append(_ActiveSession(name, state.project_root, vscode))
     return tuple(sorted(sessions, key=lambda session: session.name))
 

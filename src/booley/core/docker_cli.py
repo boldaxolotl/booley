@@ -12,6 +12,9 @@ from booley.core.boundary import BoundaryError, require_dict, require_str_value
 ROLE_LABEL = "booley.role"
 PROJECT_ID_LABEL = "booley.project-id"
 PROJECT_NAME_LABEL = "booley.project"
+# Label the Dev Containers CLI stamps on the container it creates, naming the
+# host folder it was opened from. Our own container never carries it.
+DEVCONTAINER_FOLDER_LABEL = "devcontainer.local_folder"
 
 #: Runs ``docker <args>`` within *timeout* seconds; a non-zero exit is returned, not raised.
 Runner = Callable[[list[str], int], subprocess.CompletedProcess[str]]

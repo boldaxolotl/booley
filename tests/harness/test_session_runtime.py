@@ -42,6 +42,7 @@ from booley.runtime import (
     platform_paths,
     project_image,
     sandbox_up,
+    session_refresh,
 )
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
@@ -796,7 +797,8 @@ class TestRefreshContainerTransactions:
             _place(fake_docker, name, state)
 
         with pytest.raises(sr.SessionError, match=message):
-            sr.remove_refresh_predecessor(workspace)
+            found = sandbox_up.probe_headless_container(workspace)
+            assert found is not None and found.labels  # the labels are checked when read
 
         assert _changes(fake_docker) == []
 
@@ -1732,7 +1734,7 @@ class TestImageDriftWarning:
         _write_spec(workspace, _spec(image=spec_image))
 
         with caplog.at_level("DEBUG", logger=sandbox_up.logger.name):
-            sr.check_refresh_start(workspace)
+            sandbox_up.prepare_up_request(workspace)
 
         expected = configured or project
         message = f"!= [sandbox].image '{expected}'"
@@ -1793,7 +1795,7 @@ class TestStaleBooleyBakeWarning:
         image = project_image.project_image_name(workspace)
         started.images[image] = {"Id": _DIGEST, "Labels": labels}
 
-        sr.check_refresh_start(workspace)
+        sandbox_up.prepare_up_request(workspace)
 
         assert ("stale Booley code" in caplog.text) is warns
         if warns:
@@ -4216,7 +4218,7 @@ def test_enter_running_headless_gateway_sandbox_without_exports_names_variable(
 
 
 # ---------------------------------------------------------------------------
-# Refresh roll-forward primitives (issue #3644)
+# Refresh steps, through session refresh (issue #3644)
 # ---------------------------------------------------------------------------
 
 _REFRESH_IMAGE_ID = "sha256:" + "f" * 64
@@ -4247,7 +4249,20 @@ def _as_headless_sandbox(workspace: Path, fixture: SimpleNamespace) -> None:
     fixture.place()
 
 
-def test_verified_headless_container_ignores_calling_shell_env(
+def _kept_container(workspace: Path, image: RefreshImage | None = None) -> str | None:
+    """The ID refresh keeps for the running Sandbox, or None when it went on to reissue."""
+    images = Mock(spec=session_refresh.RuntimeImageOperations)
+    images.converge.return_value = image or _refresh_image()
+    images.spec_is_current.return_value = True
+    images.reissue.side_effect = RuntimeError("reissue reached")
+    try:
+        return session_refresh.refresh(workspace, images).container_id
+    except sr.SessionError as exc:
+        assert "failed while reissuing the Sandbox spec: reissue reached" in str(exc)
+        return None
+
+
+def test_refresh_keeps_sandbox_ignoring_calling_shell_env(
     workspace, project_sandbox_resolution, monkeypatch
 ):
     fixture = project_sandbox_resolution
@@ -4256,26 +4271,26 @@ def test_verified_headless_container_ignores_calling_shell_env(
 
     # A key the calling shell does not export is skipped: the container holds its own.
     monkeypatch.delenv(_CREDENTIAL_KEY, raising=False)
-    assert sr.verified_headless_container(workspace, _refresh_image()) == container_id
+    assert _kept_container(workspace) == container_id
     # An exported value must match, as `session up` requires; a changed one is not current.
     monkeypatch.setenv(_CREDENTIAL_KEY, "container-held-secret")
-    assert sr.verified_headless_container(workspace, _refresh_image()) == container_id
+    assert _kept_container(workspace) == container_id
     monkeypatch.setenv(_CREDENTIAL_KEY, "a-different-shell-value")
-    assert sr.verified_headless_container(workspace, _refresh_image()) is None
+    assert _kept_container(workspace) is None
     monkeypatch.delenv(_CREDENTIAL_KEY)
 
     # A drifted non-`localEnv` key or another image is not current.
     fixture.state["Config"]["Env"][1] = "BOOLEY_DIR=/elsewhere"
     fixture.place()
-    assert sr.verified_headless_container(workspace, _refresh_image()) is None
+    assert _kept_container(workspace) is None
     fixture.state["Config"]["Env"][1] = "BOOLEY_DIR=/booley"
     fixture.place()
-    assert sr.verified_headless_container(workspace, _refresh_image()) == container_id
+    assert _kept_container(workspace) == container_id
     other_image = RefreshImage("sha256:" + "e" * 64, None, None, False)
-    assert sr.verified_headless_container(workspace, other_image) is None
+    assert _kept_container(workspace, other_image) is None
 
 
-def test_verified_headless_container_requires_running_relay(
+def test_refresh_keeps_licensed_sandbox_only_with_running_relay(
     workspace, project_sandbox_resolution, monkeypatch
 ):
     fixture = project_sandbox_resolution
@@ -4291,34 +4306,16 @@ def test_verified_headless_container_requires_running_relay(
     fixture.fake.images[issued] = {"Id": issued}
     _healthy_relay(fixture.fake, workspace, name, fixture.issuance)
 
-    assert sr.verified_headless_container(workspace, _refresh_image()) == fixture.state["Id"]
+    assert _kept_container(workspace) == fixture.state["Id"]
 
     # A stopped (or otherwise drifted) relay makes the matching Sandbox not current.
     relay = _relay(workspace).relay_container
     fixture.fake.answer(f"inspect {relay} {{{{.State.Health.Status}}}}", stdout="unhealthy")
-    assert sr.verified_headless_container(workspace, _refresh_image()) is None
-
-
-def test_require_only_canonical_sandbox(workspace, monkeypatch):
-    canonical = sr.session_container_name(workspace)
-    cases = {
-        "none": (None, False),
-        "canonical": (SimpleNamespace(name=canonical, vscode=False), False),
-        "pre-refresh": (SimpleNamespace(name=f"{canonical}-pre-refresh", vscode=False), True),
-        "vscode": (SimpleNamespace(name="editor", vscode=True), True),
-        "vscode-with-canonical-name": (SimpleNamespace(name=canonical, vscode=True), True),
-    }
-    for label, (selected, refuses) in cases.items():
-        monkeypatch.setattr(sr, "resolve_running_sandbox", lambda _workspace, s=selected: s)
-        if refuses:
-            with pytest.raises(sr.SessionError, match="not this Project's canonical"):
-                sr.require_only_canonical_sandbox(workspace)
-        else:
-            assert sr.require_only_canonical_sandbox(workspace) is selected, label
+    assert _kept_container(workspace) is None
 
 
 def _refresh_request(fake: FakeDocker, workspace: Path, *, licensed: bool) -> sandbox_up.UpRequest:
-    """A reissued spec, and a fake that runs the replacement Sandbox `start_refreshed_sandbox` wants."""
+    """A reissued spec, and a fake that runs the replacement Sandbox the refresh transaction wants."""
     spec = json.loads(dc.devcontainer_path(workspace).read_text(encoding="utf-8"))
     name = sr.session_container_name(workspace)
     issuance = _test_issuance(workspace)
@@ -4336,9 +4333,7 @@ def _refresh_request(fake: FakeDocker, workspace: Path, *, licensed: bool) -> sa
     return sandbox_up.UpRequest(spec, issuance, profile, name, labels, _relay(workspace))
 
 
-def test_start_refreshed_sandbox_provisions_relay_for_new_issuance(
-    workspace, started, monkeypatch
-):
+def test_refresh_transaction_provisions_relay_for_new_issuance(workspace, started, monkeypatch):
     from booley.eda.provisioning.licensing.flexnet_docker import RELAY_IMAGE
 
     request = _refresh_request(started, workspace, licensed=True)
@@ -4351,9 +4346,11 @@ def test_start_refreshed_sandbox_provisions_relay_for_new_issuance(
     # The host issuance store and its stamp lie outside this entry point.
     monkeypatch.setattr(runtime_spec, "validate", lambda *_a, **_k: request.issuance)
 
-    container_id = sr.start_refreshed_sandbox(workspace, request, _refresh_image())
+    sandbox_up.run_up_transaction(
+        workspace, request, rebuild=False, expected_image_id=_REFRESH_IMAGE_ID
+    )
 
-    assert container_id == "new-id"
+    assert sr.refresh_container_id(workspace) == "new-id"
     calls = started.calls
     relay = _relay(workspace)
     # Relay first, then the Sandbox, then the exact topology check.
@@ -4372,54 +4369,22 @@ def test_start_refreshed_sandbox_provisions_relay_for_new_issuance(
     assert {request.issuance.relay_image_id, *request.labels} <= set(calls[provisioned])
 
 
-def test_start_refreshed_sandbox_skips_stopped_vscode_cleanup(workspace, started, monkeypatch):
+def test_refresh_transaction_skips_stopped_vscode_cleanup(workspace, started, monkeypatch):
     request = _refresh_request(started, workspace, licensed=False)
     # The host issuance store and its stamp lie outside this entry point.
     monkeypatch.setattr(runtime_spec, "validate", lambda *_a, **_k: request.issuance)
     state = _vscode_container(workspace, running=False, spec_digest="older-spec")
     _place(started, "vscode-stale", state)
 
-    assert sr.start_refreshed_sandbox(workspace, request, _refresh_image()) == "new-id"
+    sandbox_up.run_up_transaction(
+        workspace, request, rebuild=False, expected_image_id=_REFRESH_IMAGE_ID
+    )
+
+    assert sr.refresh_container_id(workspace) == "new-id"
 
     assert not _relay_started(started)
     assert [call[0] for call in started.calls if call[0] == "run"] == ["run"]
     assert not any("vscode-stale" in call for call in _changes(started))
-
-
-@pytest.mark.parametrize(
-    ("labels", "message"),
-    [
-        ({"booley.project-id": "someone-else"}, "not this Project's headless Sandbox"),
-        ({"booley.role": None}, "not this Project's headless Sandbox"),
-        ({"devcontainer.local_folder": "/work"}, "not this Project's headless Sandbox"),
-        (None, "no immutable container identity"),
-    ],
-    ids=["other-project", "missing-role", "vscode-folder", "no-identity"],
-)
-def test_remove_refresh_predecessor_refuses_unproven_container(
-    workspace, fake_docker, labels, message
-):
-    state = _headless_state(workspace, **(labels or {}))
-    if labels is None:
-        del state["Id"]
-    _place(fake_docker, sr.session_container_name(workspace), state)
-    if labels is None:
-        _answer_document(fake_docker, state)
-
-    with pytest.raises(sr.SessionError, match=message):
-        sr.remove_refresh_predecessor(workspace)
-
-    assert [argv[0] for argv in fake_docker.calls] == ["container"]
-
-
-def test_remove_refresh_predecessor_stops_then_removes_by_immutable_id(workspace, fake_docker):
-    assert sr.remove_refresh_predecessor(workspace) is None
-    assert [argv[0] for argv in fake_docker.calls] == ["container"]
-    _place(fake_docker, sr.session_container_name(workspace), _headless_state(workspace))
-    fake_docker.forget_calls()
-
-    assert sr.remove_refresh_predecessor(workspace) == "c" * 64
-    assert fake_docker.calls[1:] == [["stop", "c" * 64], ["rm", "-f", "c" * 64]]
 
 
 # ---------------------------------------------------------------------------
