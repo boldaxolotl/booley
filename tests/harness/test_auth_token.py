@@ -973,15 +973,16 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     issued = SimpleNamespace(license_profile=None, project_data_layout="legacy")
     monkeypatch.setattr(session_issuance, "_issuance", lambda *a, **k: issued)
 
-    # No public entry point persists a spec here: `_issuance` and `_seal_with_requirements`
-    # are replaced above, so capture the fresh prepared spec the reseed persists.
+    # Capture the fresh prepared spec the reseed would persist.
     def issue(_root, prepared, **kwargs):
         if issue_error:
             raise session_issuance.RuntimeSpecError(issue_error)
         captured.append(prepared)
         return issued
 
-    monkeypatch.setattr(session_issuance, "_persist_prepared", issue)
+    monkeypatch.setattr(  # boundary: the real persist needs Docker and a signed stamp
+        session_issuance, "_persist_prepared", issue
+    )
     _auth_sandbox_ports(project, monkeypatch)
     return bootstrap_calls, captured
 

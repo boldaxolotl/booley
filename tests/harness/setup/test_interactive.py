@@ -115,8 +115,9 @@ def test_refresh_preview_does_not_plan_or_apply_stopped_runtime_cleanup(tmp_path
     monkeypatch.setattr(interactive, "inspect", forbidden)
     monkeypatch.setattr(interactive, "apply", forbidden)
     adapter = _RuntimeImages()
-    # Host cache state the request reads; the Nangate45 cache is not set up here.
-    monkeypatch.setattr(session_refresh.nangate_pdk, "ready_cache_root", lambda: None)
+    monkeypatch.setattr(  # boundary: host Nangate45 cache, not set up here
+        session_refresh.nangate_pdk, "ready_cache_root", lambda: None
+    )
     preview = Mock(return_value=_preview())
     monkeypatch.setattr(session_issuance, "preview_issuance", preview)
     adapter.prepare_spec(tmp_path, RefreshImage("sha256:prepared", None, None, True))
