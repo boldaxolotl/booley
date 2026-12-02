@@ -167,7 +167,7 @@ from booley.runtime.project_gitignore import (
     PROJECT_GITIGNORE_PATTERNS,
     missing_gitignore_patterns,
 )
-from booley.runtime.session_issuance import RuntimeSpecError
+from booley.runtime.session_issuance import RuntimeSpecError, devcontainer_tracked
 
 # ---------------------------------------------------------------------------
 # Layout constants
@@ -1102,21 +1102,6 @@ def _report_seeded_mounts(mounts: session_issuance.SandboxMounts) -> None:
         )
 
 
-def _devcontainer_is_tracked(project_root: Path) -> bool:
-    """True if ``.devcontainer/`` is tracked by git (must not be clobbered)."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(project_root), "ls-files", "--", ".devcontainer"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return False
-    return result.returncode == 0 and bool(result.stdout.strip())
-
-
 def report_mask_paths_warning(mounts: session_issuance.SandboxMounts) -> None:
     """Report an ignored ``mask_paths`` knob."""
     if mounts.mask_paths_warning:
@@ -1184,7 +1169,7 @@ def _sandbox_precondition_failed(
     *,
     init_will_create_booley_dir: bool = False,
 ) -> bool:
-    if _devcontainer_is_tracked(ctx.project_root):
+    if devcontainer_tracked(ctx.project_root):
         err(".devcontainer/ is tracked by git — refusing to clobber it")
         info("  the Sandbox is unavailable for this repo until it is removed")
         ctx.record("interactive", "err", "tracked .devcontainer")
