@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -61,6 +62,15 @@ def test_a_foreign_listener_fails_as_held_by_another_process(
     assert "BOOLEY_MCP_HTTP_PORT" in finding.fix
     assert "incontainer_register" in finding.fix
     assert report.details == ()
+
+
+def test_a_negative_chunk_length_is_not_an_identity_answer() -> None:
+    reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-10000000000000000\r\n"
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        writer.sendall(reply)
+        writer.shutdown(socket.SHUT_WR)
+        assert reg._loopback_json(reader, 1, "/") is None  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize("hand_written", [False, True])

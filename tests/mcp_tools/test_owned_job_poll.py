@@ -349,7 +349,7 @@ def test_http_server_passes_stable_owner(monkeypatch, caplog):
     assert host == "127.0.0.1"
     assert port != 0
     # The one loopback listener also answers Booley's identity route.
-    identity = TestClient(app, base_url="http://127.0.0.1:8814").get("/.well-known/booley/mcp")
+    identity = TestClient(app, base_url=f"http://127.0.0.1:{port}").get("/.well-known/booley/mcp")
     assert identity.json()["server"] == "booley-mcp"
     assert f"Interactive MCP server (HTTP) on 127.0.0.1:{port}" in caplog.messages
 

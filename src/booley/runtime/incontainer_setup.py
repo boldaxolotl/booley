@@ -137,7 +137,7 @@ def _agent_home() -> Path:
 
 
 def _port_is_serving(port: int, *, timeout: float = 0.5) -> bool:
-    """True if something accepts TCP connections on loopback *port*."""
+    """True if something accepts TCP connections on loopback *port* (the Dashboard and T3 Code check)."""
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout):
             return True
@@ -180,8 +180,8 @@ def inspect_http_server(request: HttpServerInspectionRequest) -> DiagnosticRepor
     """Report whether Booley's HTTP MCP server answers on this Sandbox's port.
 
     Proves that Booley's identity route answers on the loopback port the start
-    hook probes, not MCP protocol health. Skips when no Agent CLI is allowed: the start hook then
-    never starts the server.
+    hook probes, not MCP protocol health. Skips when no Agent CLI is allowed:
+    the start hook then never starts the server.
     """
     findings = Findings()
     if not request.agent_clis:
@@ -414,7 +414,7 @@ def _loopback_json(sock: socket.socket, port: int, path: str) -> object | None:
         if response.status != 200:
             return None
         return json.loads(response.read())
-    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+    except (OSError, http.client.HTTPException, ValueError, OverflowError, RecursionError):
         return None
 
 
