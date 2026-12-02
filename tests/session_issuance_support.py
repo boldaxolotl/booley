@@ -70,7 +70,8 @@ def reseal(project: Path, mutate: Callable[[dict[str, Any]], None]) -> tuple[dic
     """Replace the issued spec by *mutate*'s result, sealed as a Booley that issued it would.
 
     The digest, the run-argument labels, the document and the stamp follow the tampered
-    spec, so ``validate`` reaches the guard under test, not the authentication.
+    spec, so ``validate`` reaches the guard under test, not the authentication. This mirrors
+    ``_seal_with_requirements``: change them together.
     """
     path = dc.devcontainer_path(project)
     spec = json.loads(path.read_text(encoding="utf-8"))

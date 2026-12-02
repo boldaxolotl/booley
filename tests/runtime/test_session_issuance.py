@@ -340,6 +340,76 @@ def test_issuance_serializes_with_concurrent_grant_revoke(
     assert not runtime_spec.stamp_path(project).exists()
 
 
+def _skill_mounts_enabled(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    (project / ".booley" / "booley.toml").write_text("[sandbox]\nmount_host_skills = true\n")
+    reset_cache()
+    home = tmp_path / "home"
+    skill = home / ".agents" / "skills" / "example-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# Example skill\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return skill
+
+
+@pytest.mark.parametrize(
+    ("operation", "paused_at", "change", "match"),
+    [
+        pytest.param(
+            "preview",
+            "sha256:image",
+            "agent-config",
+            "not in the Project.s Agent CLIs",
+            id="seal-time",
+        ),
+        pytest.param("issue", "", "egress", "egress mode", id="persist-egress"),
+        pytest.param("issue", "", "skill", "generated bind source", id="persist-bind"),
+    ],
+)
+def test_issuance_revalidates_what_changed_while_it_ran(
+    issuable_project: Path,
+    docker: FakeDocker,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    paused_at: str,
+    change: str,
+    match: str,
+) -> None:
+    project = issuable_project
+    skill = _skill_mounts_enabled(project, tmp_path, monkeypatch)
+    docker.pause_after("image", "inspect", paused_at or runtime_spec.keeper_image(project))
+    ask = runtime_spec.IssuanceRequest(project, None, agent_app="claude")
+    run = runtime_spec.preview_issuance if operation == "preview" else runtime_spec.issue
+    errors: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            run(ask)
+        except runtime_spec.RuntimeSpecError as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=work)
+    worker.start()
+    try:
+        docker.wait_until_paused()
+        if change == "agent-config":
+            (project / ".booley" / "booley.toml").write_text('[agent]\nprovider="codex"\n')
+            reset_cache()
+        elif change == "egress":
+            _set_host_egress("unproxied")
+        else:
+            skill.joinpath("SKILL.md").unlink()
+            skill.rmdir()
+    finally:
+        docker.resume()
+        worker.join(hang_guard_s())
+
+    assert len(errors) == 1
+    assert re.search(match, str(errors[0]))
+    assert not runtime_spec.stamp_path(project).exists()
+
+
 @pytest.fixture
 def issued(issuable_project: Path):
     project = issuable_project
@@ -1235,6 +1305,13 @@ _CREDENTIALS = "credential environment has drifted"
                 "postStartCommand",
                 f"{dc.git_identity_command()} && sh /work/owned.sh "
                 f"&& {dc.mcp_post_start_command()}",
+            ),
+            "postStartCommand",
+        ),
+        (  # a stale spec that still registers through the retired Runtime module
+            lambda spec: spec.__setitem__(
+                "postStartCommand",
+                f"{dc.git_identity_command()} && python -m booley.runtime.incontainer_register",
             ),
             "postStartCommand",
         ),
