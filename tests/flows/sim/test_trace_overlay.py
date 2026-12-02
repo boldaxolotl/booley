@@ -12,7 +12,6 @@ import pytest
 
 from booley.flows.base import SubprocessResult
 from booley.flows.endpoint_admission import AdmissionContext
-from booley.flows.sim import trace_overlay as trace_overlay_module
 from booley.flows.sim.coverage_overlay import write_coverage_overlay
 from booley.flows.sim.execution import SimulationExecution, SimulationOptions
 from booley.flows.sim.execution.contract import NamedTests
@@ -476,55 +475,28 @@ class TestWriteTraceOverlay:
                 )
             )
 
-    def test_projected_icarus_overlay_rebases_injected_dump(self, tmp_path: Path):
+    def test_stealth_icarus_overlay_resolves_in_place(self, tmp_path: Path):
+        pytest.importorskip("fusesoc")
         cores = _stealth_booley_dir(tmp_path / ".booley")
         _write_core(cores, self._ICARUS_CORE_NO_DUMP, create_sources=False)
+        for source in ("rtl/dut.sv", "tb/tb_dut.sv"):
+            (tmp_path / source).parent.mkdir(exist_ok=True)
+            (tmp_path / source).touch()
         handle = TargetCatalog.build(tmp_path).select("sim")
         overlay = write_trace_overlay(handle)
         try:
-            argv = setup_command_for_handle(
-                handle, build_root=tmp_path / "build", resolution_vlnv=overlay.vlnv
+            resolved = resolve_target_handle(
+                handle, build_root=tmp_path / "build", resolution_vlnv=overlay.vlnv, export=False
             )
-            assert overlay.vlnv in argv
-            projected = overlay.projection
-            assert projected is not None
-            doc = read_core(projected)
-            entry = doc["filesets"]["booley_trace_dump"]["files"][0]
-            assert next(iter(entry)).startswith(".booley/cores/")
-        finally:
-            overlay.cleanup()
-        assert not projected.exists()
-
-    @pytest.mark.parametrize("tool", ["verilator", "icarus"])
-    def test_stealth_overlay_of_native_core_is_not_projected(self, tmp_path: Path, tool: str):
-        # Stealth Mode with a repository-native core (e.g. a scaffolded
-        # `rbg.core` at the Project Root): only `.booley/cores/` cores are
-        # projected, so the overlay must stay beside the native core instead of
-        # failing with "core is outside the stealth core root".
-        booley_dir = tmp_path / ".booley"
-        booley_dir.mkdir(exist_ok=True)
-        (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-        if tool == "icarus":
-            core_text = self._ICARUS_CORE_NO_DUMP
-            base = _write_core(tmp_path / "ip", core_text, create_sources=False)
-        else:
-            base = _write_core(tmp_path / "ip")
-        overlay = write_trace_overlay(TargetCatalog.build(tmp_path).select("sim"))
-        try:
-            assert overlay.core_file.parent == base.parent
-            assert overlay.projection is None
-            if tool == "icarus":
-                entry = read_core(overlay.core_file)["filesets"]["booley_trace_dump"]["files"][0]
-                declared = next(iter(entry))
-                # Declared relative to the overlay `.core`, which FuseSoC resolves against.
-                assert (overlay.core_file.parent / declared).is_file()
+            (dump,) = (f for f in resolved.files if "booley_vcd_dump" in f.name)
+            assert (resolved.build_root / dump.name).resolve() == overlay.extra_files[0].resolve()
+            assert not list(tmp_path.glob(".booley-projected-*"))
         finally:
             overlay.cleanup()
         assert not overlay.core_file.exists()
 
-    @pytest.mark.parametrize("fails_at", ["core_write", "projection"])
     def test_failed_overlay_write_leaves_no_files(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails_at: str
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         # A failure after the injected dump module or the overlay `.core` is
         # written must remove them, or they linger untracked in the Project.
@@ -538,25 +510,19 @@ class TestWriteTraceOverlay:
 
         before = tree()
 
-        def fail(*_args: object) -> None:
-            raise FuseSocError("injected failure")
+        real_created = StagedInputLedger.created
+        calls: list[Path] = []
 
-        if fails_at == "core_write":
-            real_created = StagedInputLedger.created
-            calls: list[Path] = []
+        def fail_second_confirmation(
+            ledger: StagedInputLedger, relative: Path, *rest: object
+        ) -> None:
+            # No public entry point reaches a failure between create and confirm.
+            calls.append(relative)
+            if len(calls) == 2:
+                raise OSError("injected failure")
+            real_created(ledger, relative, *rest)
 
-            def fail_second_confirmation(
-                ledger: StagedInputLedger, relative: Path, *rest: object
-            ) -> None:
-                # No public entry point reaches a failure between create and confirm.
-                calls.append(relative)
-                if len(calls) == 2:
-                    raise OSError("injected failure")
-                real_created(ledger, relative, *rest)
-
-            monkeypatch.setattr(StagedInputLedger, "created", fail_second_confirmation)
-        else:
-            monkeypatch.setattr(trace_overlay_module, "projected_core_path", fail)
+        monkeypatch.setattr(StagedInputLedger, "created", fail_second_confirmation)
 
         with pytest.raises(FuseSocError, match="injected failure"):
             write_trace_overlay(handle)
@@ -573,15 +539,13 @@ class TestWriteTraceOverlay:
         handle = TargetCatalog.build(project).select("sim")
         overlay = write_trace_overlay(handle)
         try:
-            projected = overlay.projection
-            assert projected is not None
             argv = setup_command_for_handle(
                 handle, build_root=project / "build", resolution_vlnv=overlay.vlnv
             )
             assert overlay.vlnv in argv
-            entry = read_core(projected)["filesets"]["booley_trace_dump"]["files"][0]
+            entry = read_core(overlay.core_file)["filesets"]["booley_trace_dump"]["files"][0]
             declared = next(iter(entry))
-            # Projection roots the dump module under `.booley/cores/`; isolated
+            # The launcher roots the dump module under `.booley/cores/`; isolated
             # mode declares the packaged source instead.
             if isolated:
                 assert Path(declared).is_absolute()
@@ -590,7 +554,7 @@ class TestWriteTraceOverlay:
             assert (project / declared).is_file()
         finally:
             overlay.cleanup()
-        assert not projected.exists()
+        assert not overlay.core_file.exists()
 
 
 def test_dump_module_added_by_filesets_append_is_not_injected_again(tmp_path: Path):
@@ -798,23 +762,21 @@ def test_swept_stealth_overlay_loses_its_projection(tmp_path: Path) -> None:
     _write_core(cores, TestWriteTraceOverlay._ICARUS_CORE_NO_DUMP, create_sources=False)
     handle = TargetCatalog.build(project).select("sim")
     from booley.flows.sim.trace_overlay import sweep_cancelled_run_leftovers
-    from booley.fusesoc.fusesoc_registry import prepare_core_library_plan
 
-    def worker() -> None:
-        write_trace_overlay(handle)
-        prepare_core_library_plan(project)
-
-    _die_writing(worker, tmp_path / "trace.txt")
-    projected = project / ".booley-projected-design.booleytrace.core"
-    assert projected.exists()
+    _die_writing(lambda: write_trace_overlay(handle), tmp_path / "trace.txt")
+    older = b"CAPI=2:\n# Booley stealth core projection: .booley/cores/design.core\n"
+    owned = [project / ".booley-projected-design.core", project / ".booley-projected-trace.core"]
+    foreign = project / ".booley-projected-foreign.core"
+    for copy in owned:
+        copy.write_bytes(older)
+    foreign.write_bytes(b"user data\n")
+    assert _overlay_files(project)
 
     sweep_cancelled_run_leftovers(project, project / ".booley")
-    assert not projected.exists()
-    assert _overlay_files(project) == []
-    assert (project / ".booley-projected-design.core").exists()
 
-    (cores / "broken.core").write_text("not a core\n", encoding="utf-8")
-    sweep_cancelled_run_leftovers(project, project / ".booley")  # reports nothing, raises nothing
+    assert not any(copy.exists() for copy in owned)
+    assert foreign.read_bytes() == b"user data\n"
+    assert _overlay_files(project) == []
 
 
 @pytest.mark.parametrize("fail", [False, True])

@@ -207,8 +207,8 @@ versioning them. The plan's row 16 says which of the two outcomes applies. Do
 this once, at the end, when the config has stopped moving.
 
 Row 16 decides the git footprint. If it places authored cores under
-`.booley/cores/`, row 20 must enable stealth so Booley projects those
-cores into the repository root. An open footprint uses tracked native cores.
+`.booley/cores/`, row 20 must enable stealth so Booley uses those
+cores in place. An open footprint uses tracked native cores.
 
 **Hybrid port/integration footprint.** When row 16 explicitly selected the
 hybrid, follow the hidden procedure for `.booley/`, but commit only the
@@ -245,7 +245,7 @@ allowlist exactly—hybrid does not authorize committing operational state.
   repo** (`git init` inside it, commit) — this keeps hidden
   authored cores under `.booley/cores/`, which are versioned nowhere
   otherwise. Hidden authored cores require `[stealth] enabled = true`; with
-  it, `booley init` creates the inner repo and ignored root-level projections.
+  it, `booley init` creates the inner repo.
   Its `.gitignore` (written by `booley init`) already keeps the
   transient state — `tmp/`, `.runtime/`, `worktrees/`, and logs and locks —
   out. The inner repo is invisible to the parent, which sees only an excluded

@@ -13,11 +13,7 @@ import pytest
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.flows.synth.recipe import synth_target_tools
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.core_projection import (
-    CoreProjectionError,
-    projected_core_path,
-    reconcile_projected_cores,
-)
+from booley.fusesoc.core_projection import projected_core_path
 from booley.harness import targets_view
 from booley.targets import target_surface
 from booley.targets.catalog import TargetCatalog
@@ -257,17 +253,6 @@ class TestTargetInterface:
         assert [item.path for item in inspection.inputs] == ["rtl/demo.sv"]
         assert inspection.rtl_files == ("rtl/demo.sv",)
 
-    def test_inspection_refreshes_owned_stale_projection(self, tmp_path: Path):
-        authored = _stealth_core(tmp_path, _synth_core("old"))
-        _rtl(tmp_path, "fresh")
-        reconcile_projected_cores(tmp_path)
-        authored.write_text(_synth_core("fresh"), encoding="utf-8")
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "synth"))
-
-        assert inspection.toplevel == "fresh"
-        assert [item.path for item in inspection.inputs] == ["rtl/fresh.sv"]
-
     def test_inspection_uses_state_core_as_second_library_when_projection_is_disabled(
         self, tmp_path: Path
     ):
@@ -296,7 +281,6 @@ class TestTargetInterface:
 
     def test_inspection_ignores_state_worktree_core_copies(self, tmp_path: Path):
         authored = _stealth_core(tmp_path, _lint_core("authored"), ignore=False)
-        reconcile_projected_cores(tmp_path)
         for state_copy in (
             tmp_path / ".booley" / "worktrees" / "ticket" / "stale.core",
             tmp_path / ".booley" / ".baseline-wt-old" / "stale.core",
@@ -345,26 +329,23 @@ class TestTargetInterface:
         with pytest.raises(fusesoc_registry.FuseSocError, match="could not inspect Target"):
             inspect_target(tmp_path, select_target(tmp_path, "lint"))
 
-    def test_inspection_refuses_foreign_expected_projection(self, tmp_path: Path):
+    def test_inspection_keeps_a_foreign_root_file(self, tmp_path: Path):
         authored = _stealth_core(tmp_path, _lint_core("demo"), ignore=False)
-        projected = projected_core_path(tmp_path, authored)
+        foreign = projected_core_path(tmp_path, authored)
         foreign_content = "CAPI=2:\nname: foreign::core:0\n"
-        projected.write_text(foreign_content, encoding="utf-8")
+        foreign.write_text(foreign_content, encoding="utf-8")
 
-        with pytest.raises(
-            fusesoc_registry.FuseSocError, match="refusing to overwrite non-Booley file"
-        ) as failure:
-            inspect_target(tmp_path, select_target(tmp_path, "lint"))
+        inspection = inspect_target(tmp_path, select_target(tmp_path, "lint"))
 
-        assert isinstance(failure.value.__cause__, CoreProjectionError)
-        assert projected.read_text(encoding="utf-8") == foreign_content
+        assert inspection.handle.core_file == authored
+        assert inspection.toplevel == "demo"
+        assert foreign.read_text(encoding="utf-8") == foreign_content
 
     def test_inspection_uses_isolated_registry_when_native_cores_are_ignored(self, tmp_path: Path):
         authored = _stealth_core(
             tmp_path, _synth_core("demo"), "enabled = true\nignore_native_cores = true"
         )
         (tmp_path / "native.core").write_text("not valid CAPI2\n", encoding="utf-8")
-        reconcile_projected_cores(tmp_path)
 
         inspection = inspect_target(tmp_path, select_target(tmp_path, "synth"))
 
