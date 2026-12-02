@@ -560,6 +560,7 @@ def test_host_bootstrap_adopts_a_compatible_image_a_project_built(
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
     builder = TransactionBuilder(docker)
+    # private: no public entry point takes a builder; the host reconcile reads this adapter.
     monkeypatch.setattr(lifecycle, "_transaction_build_adapter", lambda *_a, **_k: builder)
     project = lifecycle.plan(lifecycle.ProjectImageScope(_project(tmp_path)), docker=docker)
     lifecycle.commit(lifecycle.prepare(project, docker=docker, builder=builder), docker=docker)
@@ -1837,7 +1838,7 @@ def test_packaged_refresh_uses_pull_capable_builder(
     _docker, pulls = _wire_distribution_pull(tmp_path, monkeypatch)
     monkeypatch.setattr(harness_lifecycle, "embedded_official_release", lambda: True)
     # Private seam: a source build is the bug; it runs only through the host planner.
-    monkeypatch.setattr(  # boundary: the local host plan
+    monkeypatch.setattr(
         lifecycle,
         "_plan_host",
         lambda *_args, **_kwargs: pytest.fail("packaged refresh planned a source build"),

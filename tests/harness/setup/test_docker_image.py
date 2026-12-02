@@ -417,11 +417,27 @@ def test_bootstrap_check_predicts_the_run_and_a_rerun_builds_nothing(
     assert not [call for call in docker.calls[calls:] if call[0] in {"build", "tag"}]
 
 
+def test_forced_bootstrap_rebuilds_every_host_image_and_an_unforced_one_builds_nothing(
+    source_checkout, monkeypatch, docker
+) -> None:
+    _host_build(monkeypatch, source_checkout)
+    first = len(docker.calls)
+
+    _host_build(monkeypatch, source_checkout)
+    assert not _build_tags(docker, first)
+
+    _host_build(monkeypatch, source_checkout, force=True)
+    tags = _build_tags(docker, first)
+    assert len(tags) == 3
+    assert BASE in tags
+
+
 @pytest.mark.parametrize("recipe", ["default", "manual-recipe"])
 def test_project_after_bootstrap_builds_only_its_own_recipe(
     source_checkout, tmp_path, monkeypatch, docker, recipe
 ) -> None:
     _host_build(monkeypatch, source_checkout)
+    # private: the data-alias probe asks the daemon; no public entry point swaps its answer.
     monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: False)
     project = tmp_path / "project"
     (project / ".booley" / "docker").mkdir(parents=True)
