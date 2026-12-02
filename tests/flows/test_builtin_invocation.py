@@ -8,7 +8,7 @@ import os
 import sys
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import pytest
@@ -37,6 +37,9 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import DuplicateTargetError
 from tests.flows.invocation_doubles import prepare_as, replace_run
 from tests.sandbox_venue_fake import place
+
+if TYPE_CHECKING:
+    from tests.flows.conftest import ReportClock
 
 BUILTINS = (
     (SimulateFlow, "sim", 600_000),
@@ -108,6 +111,7 @@ def test_duplicate_target_fails_before_admission(
     extra_args: tuple[str, ...],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    report_clock: ReportClock,
 ) -> None:
     class DuplicateCatalog:
         def select_many(self, target: str, *, for_flow: str):
@@ -148,6 +152,7 @@ def test_duplicate_target_fails_before_admission(
     report = json.loads((tmp_path / "reports" / f"{flow.name}.json").read_text())
     assert report["exit_code"] == 2
     assert "already selected" in report["report_text"]
+    assert report["elapsed_s"] == 0.0
 
 
 @pytest.mark.parametrize("flow_type", FLOW_TYPES)

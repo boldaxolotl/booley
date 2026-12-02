@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import logging
 import math
 import os
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -26,6 +27,9 @@ from tests.memory_budget_support import fail_budget
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import STALL_DUMP_S
 from tests.time_budget import hang_guard_s, scaled
+
+if TYPE_CHECKING:
+    from tests.flows.conftest import ReportClock
 
 # A grandchild must outlive the tree wait, the flow timeout, the kill and the death poll,
 # so a broken kill cannot pass because the grandchild exited on its own.
@@ -131,6 +135,24 @@ class TestBooleyFlowExecution:
         assert ("memory_admission_warning" in result.outcome.detail) == bool(command)
         if command == ["nonexistent_binary_12345"]:
             assert seen[0].returncode != 0
+
+
+    def test_reused_flow_reports_only_its_own_invocation(
+        self, session_runtime: Path, monkeypatch: pytest.MonkeyPatch, report_clock: ReportClock
+    ) -> None:
+        fail_budget(monkeypatch)
+        monkeypatch.setenv("BOOLEY_DIR", str(session_runtime))
+        flow = CommandFlow()
+        flow.command = ["true"]
+        args = ["--work-dir", str(session_runtime), "--target", "t"]
+        args += ["--report-dir", str(session_runtime / "reports")]
+
+        flow.execute_cli(args)
+        report_clock.advance(1000.0)
+        flow.execute_cli(args)
+
+        report = json.loads((session_runtime / "reports" / "command_tool.json").read_text())
+        assert report["elapsed_s"] == 0.0
 
 
 class TestResourceEvidence:

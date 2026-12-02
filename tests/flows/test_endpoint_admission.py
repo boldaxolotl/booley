@@ -17,7 +17,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -48,6 +48,9 @@ from tests.oom_priority_support import (
 )
 from tests.sandbox_venue_fake import place
 from tests.time_budget import hang_guard_s
+
+if TYPE_CHECKING:
+    from tests.flows.conftest import ReportClock
 
 FLOW_TYPES = {"sim": SimulateFlow, "synth": AsicSynthesizeFlow, "fpga": FpgaImplFlow}
 
@@ -195,6 +198,40 @@ def test_withdrawn_queued_run_reports_cancelled(
         "withdrawn (booley_cancel) before it started."
     )
     assert harness.invocations == []
+
+
+@pytest.mark.usefixtures("memory_runtime")
+def test_report_elapsed_covers_the_whole_invocation(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, report_clock: ReportClock, runtime: Path
+) -> None:
+    real_acquire = job_slots.SlotStore.acquire
+
+    def waiting_acquire(
+        self: job_slots.SlotStore, job_class: str, **kwargs: Any
+    ) -> job_slots.SlotToken:
+        # The queue wait is reachable only through the slot store.
+        report_clock.advance(30.0)
+        return real_acquire(self, job_class, **kwargs)
+
+    def refusing_acquire(*_args: object, **_kwargs: object) -> object:
+        report_clock.advance(2.0)
+        raise job_slots.ClaimLostError("vanished")
+
+    def body() -> EndpointOutcome:
+        report_clock.advance(5.0)
+        return EndpointOutcome()
+
+    harness.behavior = body
+    monkeypatch.setattr(job_slots.SlotStore, "acquire", waiting_acquire)
+    harness.execute()
+    report_clock.advance(1000.0)
+    monkeypatch.setattr(job_slots.SlotStore, "acquire", refusing_acquire)
+    harness.execute()
+
+    reports = sorted((runtime / "reports" / harness.flow.name).glob("*/report.json"))
+    elapsed = [json.loads(path.read_text(encoding="utf-8"))["elapsed_s"] for path in reports]
+    # Admitted run: wait and body. Rejected run: its own wait only, not the gap before it.
+    assert sorted(elapsed) == [2.0, 35.0]
 
 
 @pytest.mark.usefixtures("memory_runtime")
@@ -1241,13 +1278,16 @@ def test_requeued_job_reports_only_its_final_attempt(
     runtime: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    report_clock: ReportClock,
 ) -> None:
     def first() -> EndpointOutcome:
         print("attempt 1 verdict")
+        report_clock.advance(3.0)
         return _killed("attempt 1 report")
 
     def second() -> EndpointOutcome:
         print("attempt 2 verdict")
+        report_clock.advance(4.0)
         return EndpointOutcome(report_text="attempt 2 report")
 
     harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
@@ -1261,6 +1301,8 @@ def test_requeued_job_reports_only_its_final_attempt(
     assert "attempt 2 report" in report["report_text"]
     assert "attempt 1" not in report_path.read_text(encoding="utf-8")
     assert report["detail"]["oom_requeue"]["attempts"] == 2
+    # The Job's time from the start of the invocation: both attempts.
+    assert report["elapsed_s"] == 7.0
     assert "attempt 1" not in result.outcome.report_text
     # The streams keep the killed attempt's output, with the marker line before attempt 2's.
     assert capsys.readouterr().out.splitlines() == [
