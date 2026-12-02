@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 import pytest
 
 from booley.flows.base import SubprocessResult
-from booley.flows.sim.config import own_run_cwd, run_view_cwd
 from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import require_symlinks
@@ -362,6 +361,8 @@ def test_flag_runs_each_attempt_in_its_own_run_directory(
 def test_flag_places_only_a_relative_literal_run_cwd_in_the_attempt_directory(
     tmp_path: Path, run_cwd: str | None, own: bool, view: str | None
 ) -> None:
+    from booley.flows.sim.config import own_run_cwd, run_view_cwd
+
     (tmp_path / ".booley").mkdir()
     toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
     toml += '[features]\nenable = ["sim-run-view"]\n'
