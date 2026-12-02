@@ -74,8 +74,8 @@ class McpRequestContext:
     form_capability: bool = False
     resume_state: str | None = None
     input_responses: Mapping[str, Any] | None = None
-    # Checkout of the calling agent's own process, resolved at the SDK boundary (see
-    # peer_checkout); never read from arguments. ``None`` means the server cwd.
+    # Checkout the caller declared (see caller_checkout), resolved at the SDK boundary;
+    # never read from arguments. ``None`` means the server cwd.
     checkout: Path | None = None
     # The agent client and thread behind the call, resolved at the SDK boundary.
     agent: AgentThread | None = None

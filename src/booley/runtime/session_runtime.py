@@ -432,7 +432,8 @@ def exec_argv(
     for key, value in (env or {}).items():
         argv += ["-e", f"{key}={value}"]
     if cwd is not None:
-        argv += ["--workdir", cwd]
+        # A shell would set PWD; without one, Claude's checkout header would stay unexpanded.
+        argv += ["-e", f"PWD={cwd}", "--workdir", cwd]
     return [*argv, "-i", name, *command]
 
 

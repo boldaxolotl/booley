@@ -3866,6 +3866,10 @@ def test_enter_passes_worktree_cwd_to_docker_exec(tmp_path, monkeypatch):
     argv = runs[0].argv
     assert argv[argv.index("--workdir") + 1] == cwd, "linked worktree cwd must reach docker exec"
     assert argv.index("--workdir") < argv.index(container)
+    # No shell starts the command, so Booley sets the PWD a shell would (Claude's header).
+    at = argv.index(f"PWD={cwd}")
+    assert argv[at - 1] == "-e"
+    assert at < argv.index(container)
     assert argv[-2:] == ["printf", "a b;$HOME"]
     assert any(argv[i : i + 3] == ["python3", "-P", "-m"] for i in range(len(argv))), (
         "supervisor bootstrap must ignore worktree import shadowing"
