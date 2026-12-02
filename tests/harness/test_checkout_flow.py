@@ -1327,6 +1327,7 @@ def test_preflight_resolution_runs_in_the_measurement_environment(
     )
     # After ``make_world``, which clears the caller variables it knows of.
     monkeypatch.setenv("CALLER_ONLY_VARIABLE", "x")
+    monkeypatch.setenv("BOOLEY_IMAGE_BUILT_AT", "2026-01-01T00:00:00Z")
 
     # The stub Flow resolves nothing, so the generator's record comes from the preflight.
     result = run_checkout_flow(world.request("probe"))
@@ -1334,6 +1335,7 @@ def test_preflight_resolution_runs_in_the_measurement_environment(
     assert result.status is CheckoutFlowStatus.PASSED
     seen = json.loads((world.ctl / "generator.json").read_text(encoding="utf-8"))
     assert "CALLER_ONLY_VARIABLE" not in seen["env"]
+    assert "BOOLEY_IMAGE_BUILT_AT" not in seen["env"]
     flow_env = world.seen()["env"]
     assert isinstance(flow_env, dict)
     assert "PRJ_LIB_DIR" not in flow_env

@@ -115,12 +115,10 @@ BASE_RECIPE="$(recipe_fingerprint "$SCRIPT_DIR/Dockerfile.base")"
 STANDARD_RECIPE="$(recipe_fingerprint "$SCRIPT_DIR/Dockerfile.substrate")"
 OVERLAY_RECIPE="$(recipe_fingerprint "$SCRIPT_DIR/Dockerfile.wheel")"
 SOURCE_UPDATED_AT="$(git -C "$BOOLEY_ROOT" log -1 --format=%cI HEAD 2>/dev/null || true)"
-IMAGE_BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 BUILD_METADATA_ARGS=(
   --build-arg "BOOLEY_VERSION=$(cat "$BOOLEY_ROOT/VERSION")"
   --build-arg "BOOLEY_SOURCE_REVISION=${COMMIT:-unknown}"
   --build-arg "BOOLEY_SOURCE_UPDATED_AT=${SOURCE_UPDATED_AT:-unknown}"
-  --build-arg "BOOLEY_IMAGE_BUILT_AT=$IMAGE_BUILT_AT"
   --build-arg "BOOLEY_PAYLOAD_FINGERPRINT=${WHEEL_SOURCE_FINGERPRINT:-unknown}"
   --build-arg "BOOLEY_WHEEL_SHA256=$WHEEL_SHA256"
 )

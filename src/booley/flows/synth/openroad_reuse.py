@@ -22,9 +22,11 @@ Keyed, in order:
    post`` is the only guard against an edit made and undone during one run.
 6. ``openroad_identity``: resolved path, ``-version``, SHA-256 of the binary and
    of each library ``ldd`` resolves; a non-ELF ``openroad`` declines.
-   ``dlopen``ed code (Tcl packages, Qt plugins) is covered by record 7.
+   ``dlopen``ed code (Tcl packages, Qt plugins) is covered by the dpkg inventory
+   in record 7.
 7. ``image_identity``: the image's ``BOOLEY_*`` build values and dpkg inventory;
-   outside a Sandbox or with an unknown build time, reuse declines.
+   outside a Sandbox, or when the payload fingerprint or version is empty or
+   ``unknown``, reuse declines.
 8. ``booley_version``: version, revision, payload fingerprint.
 9. ``cpu_identity``: first CPU's vendor, model, flags (shared checkouts).
 10. ``environment``: names OpenROAD, Tcl, the loader, libc, Qt, Kokkos, OpenMP
@@ -80,10 +82,11 @@ _ENV_PREFIXES = (
     "PYTHON",
 )
 _IMAGE_ENV = (
-    "BOOLEY_IMAGE_BUILT_AT", "BOOLEY_PAYLOAD_FINGERPRINT", "BOOLEY_SOURCE_REVISION",
-    "BOOLEY_VERSION", "BOOLEY_SANDBOX_FLAVOR",
+    "BOOLEY_PAYLOAD_FINGERPRINT", "BOOLEY_SOURCE_REVISION", "BOOLEY_VERSION",
+    "BOOLEY_SANDBOX_FLAVOR",
 )
 # fmt: on
+_DPKG_STATUS = Path("/var/lib/dpkg/status")
 
 
 @dataclass(frozen=True)
@@ -289,11 +292,13 @@ def _ldd_paths(output: str) -> list[Path]:
 
 def _image_identity() -> str | None:
     """Sandbox image build values plus the package inventory; ``None`` outside a Sandbox."""
-    built_at = os.environ.get("BOOLEY_IMAGE_BUILT_AT", "")
-    if os.environ.get("BOOLEY_CONTAINER") != "1" or built_at in {"", "unknown"}:
+    identifying = (
+        os.environ.get(name, "") for name in ("BOOLEY_PAYLOAD_FINGERPRINT", "BOOLEY_VERSION")
+    )
+    if os.environ.get("BOOLEY_CONTAINER") != "1" or any(v in {"", "unknown"} for v in identifying):
         logger.info("OpenROAD reuse declined: no identifiable Sandbox image")
         return None
-    status = Path("/var/lib/dpkg/status")
+    status = _DPKG_STATUS
     packages = file_sha256(status) if status.is_file() else "absent"
     values = [f"{name}={os.environ.get(name, '')}" for name in _IMAGE_ENV]
     return "\n".join([*values, f"dpkg={packages}"])

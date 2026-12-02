@@ -16,6 +16,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness import init_cmd
 from booley.harness.setup import docker_image as init_docker_image
 from booley.runtime import host_base_acquisition as owner
+from booley.runtime import timefmt
 from booley.runtime.build_stamp import (
     resolve_payload_fingerprint,
     resolve_wheel_source_fingerprint,
@@ -234,6 +236,7 @@ def _build_tags(docker: FakeDocker, since: int = 0) -> list[str]:
             [["--build-context", "booley-runtime-base=docker-image://base-image"]],
             id="build-contexts",
         ),
+        pytest.param({"network": "none"}, [["--network", "none"]], id="layout"),
         pytest.param(
             {"image": SANDBOX},
             [
@@ -271,8 +274,15 @@ def test_build_command_carries_provenance_labels_and_contexts(
     pairs = [command[i : i + 2] for i in range(len(command) - 1)]
     for fragment in expected:
         assert [part.format(**facts) for part in fragment] in pairs
-    built_at = [pair for pair in pairs if pair[1].startswith("BOOLEY_IMAGE_BUILT_AT=")]
-    assert bool(built_at) is (fields["image"] == SANDBOX)
+    assert command[:3] == ["docker", "build", "--provenance=false"]
+
+    class Clock(datetime):  # boundary: the wall clock
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2031, 5, 6, 7, 8, 9, tzinfo=UTC)
+
+    monkeypatch.setattr(timefmt, "datetime", Clock)
+    assert harness_lifecycle._docker_build_command(spec) == command
 
 
 @pytest.mark.parametrize(
