@@ -61,18 +61,26 @@ def test_refusal_precedes_build_timeout(
 
 
 @pytest.mark.parametrize(
-    "value", ['"make -C tests build"', '["make", 3]'], ids=["bare-string", "non-string-entry"]
+    "toml",
+    [
+        pytest.param('[flows.sim]\npre_run_commands = "make -C tests build"\n', id="bare-string"),
+        pytest.param('[flows.sim]\npre_run_commands = ["make", 3]\n', id="non-string-entry"),
+        pytest.param(
+            '[features]\nenable = ["sim-run-view"]\n[flows.sim]\npre_sim_concurrency = "bogus"\n',
+            id="pre-sim-concurrency",
+        ),
+    ],
 )
 def test_invalid_pre_run_commands_refuse_in_preflight(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml: str
 ) -> None:
     """A malformed Pre-Sim Commands knob fails the preflight with Doctor's message."""
+    import tomllib
+
     from booley.audit.flow_schema import audit_flow_tables
 
     (tmp_path / ".booley").mkdir()
-    (tmp_path / ".booley" / "booley.toml").write_text(
-        f"[flows.sim]\npre_run_commands = {value}\n", encoding="utf-8"
-    )
+    (tmp_path / ".booley" / "booley.toml").write_bytes(toml.encode())
     handle = _handle("sim", "acme:lib:dut:1#sim", tmp_path)
     flow = SimulateFlow()
     # Private seam: Target preparation needs a resolved FuseSoC core; the stubs keep the test
@@ -89,7 +97,7 @@ def test_invalid_pre_run_commands_refuse_in_preflight(
     )
     monkeypatch.setattr(flow, "_validate_prepared_selection", lambda *_args: None)
     monkeypatch.setattr(flow, "_effective_build_timeout_ms", lambda: 1000)
-    audit = audit_flow_tables({"flows": {"sim": {"pre_run_commands": "x"}}}, ())
+    audit = audit_flow_tables(tomllib.loads(toml), ())
     (doctor_finding,) = audit.findings
 
     outcome = flow.prepare_simulation_endpoint()

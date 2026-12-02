@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import math
+import os
 import shlex
+import signal
 import subprocess
 import sys
+import threading
+import time
+import tomllib
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,8 +32,9 @@ from tests.flows.sim.test_verilator_coverage_execution import (
     _execution_fixture,
     _run_request,
 )
+from tests.flows.test_terminal_progress import Screen, observer
 from tests.subprocess_budget import STALL_DUMP_S
-from tests.time_budget import hang_guard_s
+from tests.time_budget import hang_guard_s, scaled
 
 
 def _handle(root: Path) -> TargetHandle:
@@ -621,3 +628,246 @@ def test_a_firing_records_the_peak_of_a_child_that_exited_between_samples(
     assert evidence is not None and evidence.status == "passed"
     measurement = record.call_args.args[3]
     assert measurement.peak_rss_mb is not None and measurement.peak_rss_mb >= mib
+
+
+_WAITING = "Pre-Sim Commands: {test} waiting for another firing of {selector}"
+# Holds `busy` until `release` exists, then fails unless `release` made it end.
+_HOLD = (
+    "mkdir busy; n=0; until [ -e release ] || [ $n -ge {limit} ]; do sleep 0.1; n=$((n+1)); done; "
+    "rmdir busy; [ -e release ]"
+)
+_HOLDER_SCRIPT = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
+root = Path(sys.argv[1])
+handle = SimpleNamespace(project_root=root, selector="lite", identity="lite-id")
+evidence = run_pre_sim_commands(
+    handle, test_names=(sys.argv[2],), build_root=root / "build", eda_tool="icarus",
+    timeout_s=int(sys.argv[4]), resource_flags=(), commands=(sys.argv[3],), run_cwd=Path("run"),
+)
+sys.exit(0 if evidence is not None and evidence.status == "passed" else 1)
+"""
+
+
+def _turn_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, *, flag: bool = True
+) -> Path:
+    """A Project with ``pre_sim_concurrency = setting``, ``sim-run-view`` on or off."""
+    from booley.runtime.booley_dir import reset_cache
+
+    root = tmp_path / "project"
+    (root / ".booley").mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
+    reset_cache()
+    _write_turn_setting(root, setting, flag=flag)
+    return root
+
+
+def _write_turn_setting(root: Path, setting: str, *, flag: bool = True) -> None:
+    flags = '[features]\nenable = ["sim-run-view"]\n' if flag else ""
+    text = f'{flags}[flows.sim]\npre_sim_concurrency = "{setting}"\n'
+    (root / ".booley" / "booley.toml").write_bytes(text.encode())
+
+
+def _turn_handle(root: Path, selector: str = "lite") -> TargetHandle:
+    return cast(
+        TargetHandle,
+        SimpleNamespace(project_root=root, selector=selector, identity=f"{selector}-id"),
+    )
+
+
+def _turn_fire(root: Path, test: str, hook: str, *, selector: str = "lite", timeout_s: int):
+    return run_pre_sim_commands(
+        _turn_handle(root, selector),
+        test_names=(test,),
+        build_root=root / "build",
+        eda_tool="icarus",
+        timeout_s=timeout_s,
+        resource_flags=(),
+        commands=(hook,),
+        run_cwd=Path("run"),
+    )
+
+
+class _Firing(threading.Thread):
+    """A firing in its own thread under its own progress observer; ``result()`` joins it."""
+
+    def __init__(
+        self, root: Path, test: str, hook: str, *, timeout_s: int, **options: Any
+    ) -> None:
+        super().__init__(daemon=True)
+        self.stream = Screen()
+        self.stopped = threading.Event()
+        self._root, self._arguments = root, (test, hook, timeout_s, options)
+        self._outcome: Any = None
+        self.start()
+
+    def run(self) -> None:
+        from booley.runtime.supervised_execution import (
+            SupervisedExecutionScope,
+            supervised_execution_scope,
+        )
+
+        test, hook, timeout_s, options = self._arguments
+        scope = SupervisedExecutionScope(None, self._root / ".booley", self.stopped.is_set)
+        try:
+            with (
+                observer(self._root, stream=self.stream).installed(),
+                supervised_execution_scope(scope),
+            ):
+                self._outcome = _turn_fire(self._root, test, hook, timeout_s=timeout_s, **options)
+        except BaseException as exc:  # noqa: BLE001 - reported to the test thread by result()
+            self._outcome = exc
+
+    def waiting(self, test: str, selector: str = "lite") -> bool:
+        return _WAITING.format(test=test, selector=selector) in self.stream.getvalue()
+
+    def result(self) -> Any:
+        self.join(hang_guard_s())
+        assert not self.is_alive()
+        if isinstance(self._outcome, BaseException):
+            raise self._outcome
+        return self._outcome
+
+
+def _wait_for(condition, what: str) -> None:
+    deadline = time.monotonic() + hang_guard_s()
+    while not condition():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.02)
+
+
+def _hold_turn(root: Path, test: str, via: str) -> Any:
+    """Start a firing that holds `busy` until `release` exists; return it once `busy` exists."""
+    hook = _HOLD.format(limit=hang_guard_s() * 10)
+    limit = hang_guard_s() * 2
+    if via == "thread":
+        holder: Any = _Firing(root, test, hook, timeout_s=limit)
+    else:
+        source = Path(sys.modules["booley"].__file__).resolve().parents[1]
+        env = {**os.environ, "PYTHONPATH": str(source), "BOOLEY_DIR": str(root / ".booley")}
+        holder = subprocess.Popen(
+            [sys.executable, "-c", _HOLDER_SCRIPT, str(root), test, hook, str(limit)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    _wait_for((root / "busy").exists, "the holder's hook to start")
+    return holder
+
+
+def _release(root: Path, holder: Any) -> None:
+    """Let the holder end; its firing (or child process) must have passed."""
+    (root / "release").write_bytes(b"")
+    if isinstance(holder, subprocess.Popen):
+        holder.wait(hang_guard_s())
+    else:
+        assert holder.result().status == "passed"
+
+
+_TURN_CASES = [  # (holder via, holder's setting, second Test, setting when the second fires)
+    pytest.param("thread", "per-target", "t2", "per-target", id="thread-per-target"),
+    pytest.param("process", "per-target", "t2", "per-target", id="process-per-target"),
+    pytest.param("thread", "per-test", "t1", "per-test", id="thread-per-test-same-test"),
+    pytest.param("thread", "per-target", "t1", "per-test", id="mode-change"),
+    pytest.param(
+        "process",
+        "per-target",
+        "t2",
+        "per-target",
+        id="process-killed",
+        marks=pytest.mark.skipif(
+            sys.platform == "win32", reason="msvcrt locks are not inherited by the hook"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(("via", "first", "second", "then"), _TURN_CASES)
+def test_a_second_firing_waits_for_the_turn_then_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    via: str,
+    first: str,
+    second: str,
+    then: str,
+) -> None:
+    root = _turn_project(tmp_path, monkeypatch, first)
+    holder = _hold_turn(root, "t1", via)
+    killed = request.node.callspec.id == "process-killed"
+    if killed:
+        os.kill(holder.pid, signal.SIGKILL)  # the hook keeps running and keeps the turn
+        holder.wait(hang_guard_s())
+    _write_turn_setting(root, then)
+    limit = math.ceil(scaled(3))
+
+    waiter = _Firing(root, second, "mkdir busy && rmdir busy", timeout_s=limit)
+    _wait_for(lambda: waiter.waiting(second), "the waiting line")
+    time.sleep(limit + 0.5)  # longer than the hook's own time limit
+    assert (root / "busy").exists()
+    _release(root, holder)
+
+    assert waiter.result().status == "passed"
+    if via == "process":
+        assert holder.returncode == (-signal.SIGKILL if killed else 0)
+    assert not (root / "busy").exists()
+
+
+@pytest.mark.parametrize(
+    ("flag", "setting", "second_target", "second_test"),
+    [
+        pytest.param(True, "per-target", "other", "t1", id="other-target"),
+        pytest.param(True, "per-test", "lite", "t2", id="other-test"),
+        pytest.param(False, "per-target", "lite", "t1", id="flag-off"),
+    ],
+)
+def test_firings_that_need_no_turn_overlap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: bool,
+    setting: str,
+    second_target: str,
+    second_test: str,
+) -> None:
+    from booley.audit.flow_schema import audit_flow_tables
+
+    root = _turn_project(tmp_path, monkeypatch, setting, flag=flag)
+    holder = _hold_turn(root, "t1", "thread")
+    # The control shares the holder's key, so it proves the turn exists where the others skip it.
+    control = _Firing(root, "t1", "true", timeout_s=hang_guard_s()) if flag else None
+    if control is not None:
+        _wait_for(lambda: control.waiting("t1"), "the control's waiting line")
+
+    other = _Firing(
+        root, second_test, "touch release", selector=second_target, timeout_s=hang_guard_s()
+    )
+
+    assert other.result().status == "passed"  # the holder is still holding when this hook runs
+    assert not other.waiting(second_test, second_target)
+    assert holder.result().status == "passed"
+    assert control is None or control.result().status == "passed"
+    if not flag:  # the key is ignored without the flag, and Doctor says so
+        config = tomllib.loads((root / ".booley" / "booley.toml").read_text(encoding="utf-8"))
+        (finding,) = audit_flow_tables(config, ()).findings
+        assert finding.check_id == "config.flow-knob-ignored"
+
+
+def test_a_waiting_firing_stops_with_its_scope_without_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim.execution.contract import PreSimScopeStoppedError
+
+    root = _turn_project(tmp_path, monkeypatch, "per-target")
+    holder = _hold_turn(root, "t1", "thread")
+    waiter = _Firing(root, "t2", "touch ran", timeout_s=hang_guard_s())
+    _wait_for(lambda: waiter.waiting("t2"), "the waiting line")
+
+    waiter.stopped.set()
+    with pytest.raises(PreSimScopeStoppedError):
+        waiter.result()
+
+    assert not (root / "ran").exists()
+    _release(root, holder)
