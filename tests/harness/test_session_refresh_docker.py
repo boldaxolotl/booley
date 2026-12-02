@@ -15,7 +15,7 @@ from uuid import uuid4
 import pytest
 
 from booley.core.private_store import PrivateStore
-from booley.runtime import image_lifecycle, session_runtime
+from booley.runtime import image_lifecycle, session_refresh, session_runtime
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 from tests.docker_cli_guard import route_session_helpers_through_subprocess_run
 from tests.time_budget import hang_guard_s
@@ -136,8 +136,9 @@ def _roll_forward_replacement(workspace, token, name, tags, containers, old_imag
     """Replace an old container on tag A with one on tag B, refusing a foreign owner."""
     foreign = _start(name, tags[0], "foreign-" + token)
     containers.append(foreign)
+    # Private seam: a full refresh would acquire the production image graph and host authority.
     with pytest.raises(session_runtime.SessionError, match="not this Project's headless Sandbox"):
-        session_runtime.remove_refresh_predecessor(workspace)
+        session_refresh._remove_refresh_predecessor(workspace)
     assert foreign in _inventory()[2], "a container with a foreign token must survive"
     _docker("rm", "-f", foreign)
 
@@ -147,9 +148,9 @@ def _roll_forward_replacement(workspace, token, name, tags, containers, old_imag
         session_runtime.verify_refreshed_session(workspace, new_image)
     session_runtime.verify_refreshed_session(workspace, old_image)
 
-    assert session_runtime.remove_refresh_predecessor(workspace) == old
+    assert session_refresh._remove_refresh_predecessor(workspace) == old
     assert old not in _inventory()[2]
-    assert session_runtime.remove_refresh_predecessor(workspace) is None
+    assert session_refresh._remove_refresh_predecessor(workspace) is None
 
     new = _start(name, tags[1], token)
     containers.append(new)
@@ -168,7 +169,7 @@ def _failed_start_convergence(workspace, token, name, tags, containers, new_imag
     )
     assert failed.returncode == 7  # the start hook failed; nothing cleaned the candidate up
 
-    assert session_runtime.remove_refresh_predecessor(workspace) == candidate
+    assert session_refresh._remove_refresh_predecessor(workspace) == candidate
     assert candidate not in _inventory()[2]
     fresh = _start(name, tags[1], token)
     containers.append(fresh)
@@ -201,6 +202,7 @@ def test_real_roll_forward_replacement_and_failed_start_convergence(tmp_path: Pa
     workspace = tmp_path.resolve()
     monkeypatch.setattr(session_runtime, "session_container_name", lambda _workspace: name)
     monkeypatch.setattr(session_runtime, "project_label_id", lambda _root: token)
+    monkeypatch.setattr(session_refresh, "project_label_id", lambda _root: token)
     # Private seam: no setting relocates the owned-image store without the host lock,
     # which must stay real. Isolate only private authority/provenance.
     anchor = tmp_path / "private"
