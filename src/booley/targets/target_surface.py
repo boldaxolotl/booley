@@ -327,7 +327,7 @@ def detail_payload(
     token: str,
     *,
     resolve: bool = True,
-    fusesoc_cmd: Sequence[str] = fusesoc_registry.DEFAULT_FUSESOC_CMD,
+    fusesoc_cmd: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     synth_tools: SynthToolsResolver,

@@ -39,7 +39,7 @@ already has commits.
 | | Stealth off | Stealth on |
 |---|---|---|
 | `.booley/` | An ordinary folder you commit with your RTL | Hidden in `.git/info/exclude`, your clone's private ignore list, and kept in its own Git repository |
-| Cores Booley writes | At the repository root, tracked | In `.booley/cores/`, with ignored `.booley-projected-*.core` copies at the root for FuseSoC |
+| Cores Booley writes | At the repository root, tracked | In `.booley/cores/`, used in place |
 | Commit messages | Not checked | Checked, see [Commit messages](#commit-messages) |
 | Pushes | Not checked | Checked, see [Push checks](#push-checks) |
 | `.booley/` in a worktree | A Snapshot copy | A Paired Checkout of its last commit ([Worktrees](WORKTREES.md#preparing-a-worktree)) |
@@ -47,10 +47,10 @@ already has commits.
 | A fresh clone gets | Your RTL and the Booley setup | Your RTL, `.core` files, and constraints; no Booley |
 
 `.devcontainer/`, `.claude/`, and the root `AGENTS.md` and `CLAUDE.md` links are
-excluded either way. With Stealth on, edit cores under `.booley/cores/`, not
-the root copies; Booley refreshes those before each Flow. A Paired Checkout
-takes only committed files, so commit Booley changes in `.booley/` before you
-create a worktree.
+excluded either way. With Stealth on, Booley uses the cores in `.booley/cores/`
+in place. Running `fusesoc` by hand against them isn't supported. A Paired
+Checkout takes only committed files, so commit Booley changes in `.booley/`
+before you create a worktree.
 
 With Stealth on, `.booley/` lives only on your machine unless you commit it in
 its own repository or back it up. That includes `booley.toml`, `tests.toml`,

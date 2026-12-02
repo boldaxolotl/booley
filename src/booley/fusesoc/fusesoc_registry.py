@@ -67,13 +67,13 @@ from booley.fusesoc.core_projection import (
     isolated_core_path,
     isolated_registry_root,
     native_cores_ignored,
-    projected_core_path,
     projection_enabled,
     reconcile_core_library,
     render_private_mirror,
     stealth_core_relative,
     stealth_core_root,
 )
+from booley.fusesoc.launcher import launcher_command, launcher_options
 from booley.targets.domain import (
     CoreCollisionError,
     CoreSources,
@@ -281,6 +281,9 @@ class CoreLibraryPlan:
     roots: tuple[Path, ...]
     ignored_dirs: tuple[frozenset[str], ...]
     _operational_cores: tuple[tuple[Path, Path], ...]
+    # (resolved Stealth core root, resolved Project Root) when FuseSoC runs through the
+    # launcher that roots Stealth cores' filesets at the Project Root; else None.
+    launcher_roots: tuple[Path, Path] | None = None
 
     def operational_core(self, authored_core: Path | str) -> Path:
         """Return the prepared operational view of one canonical authored core."""
@@ -326,17 +329,6 @@ def prepare_core_library_plan(project_root: Path | str) -> CoreLibraryPlan:
     if native_cores_ignored(root):
         library_roots = (isolated_registry_root(root).resolve(),)
         operational = tuple((core, isolated_core_path(root, core).resolve()) for core in cores)
-    elif projection_enabled(root):
-        library_roots = (root,)
-        operational = tuple(
-            (
-                core,
-                projected_core_path(root, core).resolve()
-                if core.is_relative_to(stealth_root)
-                else core,
-            )
-            for core in cores
-        )
     else:
         library_roots = (root, stealth_root) if stealth_root.is_dir() else (root,)
         operational = tuple((core, core) for core in cores)
@@ -344,7 +336,12 @@ def prepare_core_library_plan(project_root: Path | str) -> CoreLibraryPlan:
         _core_library_ignored_dirs(root) if library_root == root else frozenset()
         for library_root in library_roots
     )
-    return CoreLibraryPlan(library_roots, ignored, operational)
+    launcher_roots = (
+        (stealth_root, root)
+        if not native_cores_ignored(root) and projection_enabled(root) and stealth_root.is_dir()
+        else None
+    )
+    return CoreLibraryPlan(library_roots, ignored, operational, launcher_roots)
 
 
 def prepare_private_mirror_plan(project_root: Path | str, mirror_root: Path) -> CoreLibraryPlan:
@@ -1870,8 +1867,8 @@ def core_files_root(core_file: Path, project_root: Path) -> Path:
 def _core_files_root(core_file: Path, project_root: Path) -> Path:
     """Effective fileset root for an authoritative core.
 
-    Explicit stealth mode projects cores from ``.booley/cores`` into
-    the repository root before FuseSoC resolution.  Cheap YAML readers keep
+    Explicit stealth mode roots a core's filesets in ``.booley/cores`` at the
+    repository root: the FuseSoC launcher does it.  Cheap YAML readers keep
     reading the authoritative file, so they must apply the same root semantics.
     Legacy hidden cores retain core-directory-relative behavior.
     """
@@ -2340,7 +2337,7 @@ def setup_command_for_handle(
     *,
     build_root: Path | str,
     resolution_vlnv: str | None = None,
-    fusesoc_cmd: Sequence[str] = DEFAULT_FUSESOC_CMD,
+    fusesoc_cmd: Sequence[str] | None = None,
     backend_arguments: Sequence[str] = (),
     library_plan: CoreLibraryPlan | None = None,
     export: bool = True,
@@ -2396,10 +2393,22 @@ def _setup_argv(
     flow: str | None,
     eda_tool: str | None,
     build_root: Path,
-    fusesoc_cmd: Sequence[str],
+    fusesoc_cmd: Sequence[str] | None,
     backend_arguments: Sequence[str] = (),
     export: bool = True,
 ) -> list[str]:
+    roots = library_plan.launcher_roots
+    if roots is None:
+        prefix = list(fusesoc_cmd or DEFAULT_FUSESOC_CMD)
+    else:
+        stealth_root, project_root = roots
+        if fusesoc_cmd is None:
+            prefix = launcher_command(stealth_core_root=stealth_root, project_root=project_root)
+        else:
+            prefix = [
+                *fusesoc_cmd,
+                *launcher_options(stealth_core_root=stealth_root, project_root=project_root),
+            ]
     flag_args = ["--flag", f"tool_{eda_tool}"] if flow and eda_tool else []
     library_args = [
         argument
@@ -2408,7 +2417,7 @@ def _setup_argv(
     ]
     backend_args = [f"--make_options={' '.join(backend_arguments)}"] if backend_arguments else []
     return [
-        *fusesoc_cmd,
+        *prefix,
         *library_args,
         "run",
         "--build-root",
@@ -2431,7 +2440,6 @@ def _run_setup_command(
     target: str,
     vlnv: str,
     source_ref: TargetRef,
-    fusesoc_cmd: Sequence[str],
     env: Mapping[str, str] | None,
     runner: Callable[..., subprocess.CompletedProcess[str]],
 ) -> ResolvedTarget:
@@ -2447,9 +2455,7 @@ def _run_setup_command(
     except OSError as exc:
         diagnostic = str(exc).strip()
         detail = f": {diagnostic}" if diagnostic else " with no diagnostic output"
-        raise TargetResolutionError(
-            f"could not invoke fusesoc ({fusesoc_cmd[0]}){detail}"
-        ) from exc
+        raise TargetResolutionError(f"could not invoke fusesoc ({cmd[0]}){detail}") from exc
     if proc.returncode != 0:
         diagnostic = proc.stderr.strip() or proc.stdout.strip()
         detail = f":\n{diagnostic}" if diagnostic else " with no diagnostic output"
@@ -2469,7 +2475,7 @@ def resolve_target_handle(
     *,
     build_root: Path | str,
     resolution_vlnv: str | None = None,
-    fusesoc_cmd: Sequence[str] = DEFAULT_FUSESOC_CMD,
+    fusesoc_cmd: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     backend_arguments: Sequence[str] = (),
@@ -2511,7 +2517,6 @@ def resolve_target_handle(
         target=handle.name,
         vlnv=vlnv,
         source_ref=source_ref,
-        fusesoc_cmd=fusesoc_cmd,
         env=env,
         runner=runner,
     )

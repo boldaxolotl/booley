@@ -358,7 +358,7 @@ wants you to break these; it doesn't.
   exists, and create a tracked core only when none exists. For a **hidden**
   stealth footprint, never edit native tracked cores; its core belongs under
   `.booley/cores/` and uses repository-root-relative filesets. Booley
-  projects ignored root-level copies; do not create source symlinks. (The
+  uses the core in place; do not create source symlinks. (The
   `booley_vcd_dump.sv` trace
   module is **not** one of them: the trace overlay supplies it from Booley's
   `refs/` at run time.) Notes for the next Developer Agent or the user go in

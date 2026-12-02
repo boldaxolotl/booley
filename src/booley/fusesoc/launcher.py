@@ -4,8 +4,9 @@ FuseSoC resolves a local core's fileset paths against the directory of its ``.co
 file. A Stealth core lives in the Booley Directory but names files of the Project, so
 this launcher gives every local core under the Stealth core root the Project Root as
 its fileset root and leaves its core root alone. Booley runs it by path as
-``python -P launcher.py --stealth-core-root R --project-root P <fusesoc arguments>``;
-see ``launcher_command``.
+``python -P launcher.py --stealth-core-root=R --project-root=P <fusesoc arguments>``;
+see ``launcher_command``. The ``=`` form makes a plain FuseSoC reject the options as
+unrecognized arguments instead of reading their values as a subcommand.
 
 The launcher imports only FuseSoC and the standard library: it runs where ``booley``
 cannot be imported (a Measured Commit's environment, a checkout-run preflight).
@@ -26,7 +27,12 @@ from fusesoc.coremanager import CoreDB
 
 LAUNCHER = Path(__file__).resolve()
 
-_OPTION_ARGS = 4  # the two leading ``--option value`` pairs
+_OPTION_ARGS = 2  # the two leading ``--option=value`` arguments
+
+
+def launcher_options(*, stealth_core_root: Path, project_root: Path) -> list[str]:
+    """Return the two root options in the ``--option=value`` form the launcher parses."""
+    return [f"--stealth-core-root={stealth_core_root}", f"--project-root={project_root}"]
 
 
 def launcher_command(*, stealth_core_root: Path, project_root: Path) -> list[str]:
@@ -35,10 +41,7 @@ def launcher_command(*, stealth_core_root: Path, project_root: Path) -> list[str
         sys.executable,
         "-P",
         str(LAUNCHER),
-        "--stealth-core-root",
-        str(stealth_core_root),
-        "--project-root",
-        str(project_root),
+        *launcher_options(stealth_core_root=stealth_core_root, project_root=project_root),
     ]
 
 
@@ -49,10 +52,15 @@ class StealthCoreDB(CoreDB):
         super().__init__()
         self._stealth_stat = Path(stealth_core_root).stat()
         self._project_root = os.path.realpath(project_root)
+        self._stealth_names: set[str] = set()
 
     def add(self, core: Any, library: Any) -> None:
-        if core.provider is None and self._under_stealth_core_root(core.core_file):
+        stealth = core.provider is None and self._under_stealth_core_root(core.core_file)
+        if stealth:
             core.files_root = self._project_root
+            self._stealth_names.add(str(core.name))
+        elif str(core.name) in self._stealth_names:
+            return  # a Stealth core is never replaced by a core of the same name elsewhere
         super().add(core, library)
 
     def _under_stealth_core_root(self, core_file: str | Path) -> bool:

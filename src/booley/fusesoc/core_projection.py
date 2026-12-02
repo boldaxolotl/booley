@@ -173,23 +173,19 @@ def projected_core_path(project_root: Path | str, core_file: Path) -> Path:
 
 
 def reconcile_projected_cores(project_root: Path | str) -> ProjectionResult:
-    """Create current projections and safely remove stale owned projections."""
-    root = Path(project_root)
-    expected = _expected_projections(root) if projection_enabled(root) else {}
-    written: list[Path] = []
-    sweep_cancelled_publication(in_checkout_booley_dir(root))
-    state = _publication_state(in_checkout_booley_dir(root))
-    for destination, content in expected.items():
-        if _write_projection(destination, content, state):
-            written.append(destination)
+    """Delete the owned root copies older versions wrote; a foreign file stays.
 
+    Nothing is written: Stealth cores are used in place through the FuseSoC launcher.
+    A temporary a killed older publication left behind is swept too.
+    """
+    root = Path(project_root)
+    sweep_cancelled_publication(in_checkout_booley_dir(root))
     removed: list[Path] = []
     for candidate in root.glob(PROJECTED_CORE_GLOB):
-        if candidate in expected or not _is_owned_projection(candidate):
-            continue
-        candidate.unlink()
-        removed.append(candidate)
-    return ProjectionResult(tuple(sorted(written)), tuple(sorted(removed)))
+        if _is_owned_projection(candidate):
+            candidate.unlink(missing_ok=True)  # a concurrent run may delete it first
+            removed.append(candidate)
+    return ProjectionResult((), tuple(sorted(removed)))
 
 
 def isolated_registry_root(project_root: Path | str) -> Path:
@@ -230,27 +226,26 @@ def reconcile_isolated_registry(project_root: Path | str) -> ProjectionResult:
 def reconcile_core_library(project_root: Path | str) -> None:
     """Refresh what FuseSoC's library view reads from the authored cores.
 
-    The root projections when Stealth projects cores, and the private registry
-    when native cores are ignored. Flow runs and ``booley worktree prepare``
-    share it. Raises CoreProjectionError or OSError.
+    Deletes owned root copies older versions wrote, and refreshes the private
+    registry when native cores are ignored. Flow runs and ``booley worktree
+    prepare`` share it. Raises CoreProjectionError or OSError.
     """
-    if projection_enabled(project_root):
-        reconcile_projected_cores(project_root)
+    reconcile_projected_cores(project_root)
     if native_cores_ignored(project_root):
         reconcile_isolated_registry(project_root)
 
 
 def projection_issues(project_root: Path | str) -> tuple[ProjectionIssue, ...]:
-    """Describe missing, stale, foreign, or orphaned projections without writes.
+    """Describe the owned root copies older versions wrote, without writes.
 
-    With stealth disabled every owned copy is orphaned.
+    Stealth cores are used in place, so a copy is never expected: every owned one
+    is orphaned.
     """
-    root = Path(project_root)
-    expected = _expected_projections(root) if projection_enabled(root) else {}
-    issues = _projection_drift(expected)
-    for candidate in root.glob(PROJECTED_CORE_GLOB):
-        if candidate not in expected and _is_owned_projection(candidate):
-            issues.append(ProjectionIssue(ProjectionDrift.ORPHANED, candidate.name))
+    issues = [
+        ProjectionIssue(ProjectionDrift.ORPHANED, candidate.name)
+        for candidate in Path(project_root).glob(PROJECTED_CORE_GLOB)
+        if _is_owned_projection(candidate)
+    ]
     return tuple(sorted(issues, key=str))
 
 

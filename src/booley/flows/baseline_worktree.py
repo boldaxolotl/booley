@@ -36,7 +36,6 @@ from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.core.booley_dir_links import lexical_booley_path
 from booley.evidence.acceptance import PairedBaselineMode, PairedProjectBaseline
 from booley.flows.terminal_progress import announce_unit
-from booley.fusesoc.fusesoc_registry import prepare_core_library_plan
 from booley.runtime.booley_dir import (
     BOOLEY_DIR_NAME,
     in_checkout_booley_dir,
@@ -106,7 +105,6 @@ def baseline_worktree(
         copy_root_fusesoc_ignore(project_root, wt_dir)
         _run_post_setup(wt_dir, ref)
         _refuse_dangling_links(dangling, wt_dir, ref)
-        prepare_core_library_plan(wt_dir)
         yield wt_dir
     finally:
         _cleanup_baseline_worktree(project_root, wt_dir, paired_baseline)

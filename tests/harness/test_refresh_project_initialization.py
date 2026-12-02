@@ -52,8 +52,6 @@ def test_refresh_restores_project_file_drift(initialized: Path) -> None:
     (root / "AGENTS.md").unlink()
     (root / ".git" / "hooks" / "commit-msg").unlink()
     _git(root, "config", "--unset", "gc.worktreePruneExpire")
-    for projection in root.glob(PROJECTED_CORE_GLOB):
-        projection.unlink()
     exclude = root / ".git" / "info" / "exclude"
     assert PROJECTED_CORE_GLOB in exclude.read_text(encoding="utf-8")
     exclude.write_text(
@@ -71,7 +69,6 @@ def test_refresh_restores_project_file_drift(initialized: Path) -> None:
     assert (root / "AGENTS.md").exists()
     assert (root / ".git" / "hooks" / "commit-msg").is_file()
     assert _git(root, "config", "--get", "gc.worktreePruneExpire").strip() == "never"
-    assert len(list(root.glob(PROJECTED_CORE_GLOB))) == 1
     assert PROJECTED_CORE_GLOB in exclude.read_text(encoding="utf-8")
 
 
