@@ -627,7 +627,13 @@ def test_claude_entry_is_upserted_once_keeping_other_servers(tmp_path, servers):
     assert reg.upsert_claude(path) is False
 
     written = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
-    assert written["booley"] == {"type": "http", "url": reg.http_url(), "timeout": 7200000}
+    assert written["booley"] == {
+        "type": "http",
+        "url": reg.http_url(),
+        "timeout": 7200000,
+        # The header contract Claude Code expands; deliberately not built from the constants.
+        "headers": {"X-Booley-Checkout": "${PWD}", "X-Booley-T3-Thread": "${T3CODE_THREAD_ID:-}"},
+    }
     assert written.get("other") == (servers or {}).get("other")
 
 

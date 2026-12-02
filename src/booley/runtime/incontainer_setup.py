@@ -72,6 +72,7 @@ from booley.core.sandbox_layout import (
 from booley.runtime import auth_token
 from booley.runtime.booley_dir import resolve_booley_dir, runtime_dir
 from booley.runtime.mcp_config import (
+    CLAUDE_CALLER_HEADERS,
     DEVELOPER_AGENT_ENV,
     GATEWAY_PROVIDER_ID,
     HTTP_ENDPOINT_PATH,
@@ -674,7 +675,12 @@ def desired_claude_entry() -> dict:
     # no-progress idle timeout for HTTP servers. It cannot stop Claude Code
     # from auto-backgrounding a long call (120s by default); the image ENV
     # CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS does that.
-    return {"type": "http", "url": http_url(), "timeout": _TOOL_TIMEOUT_SEC * 1000}
+    return {
+        "type": "http",
+        "url": http_url(),
+        "timeout": _TOOL_TIMEOUT_SEC * 1000,
+        "headers": dict(CLAUDE_CALLER_HEADERS),
+    }
 
 
 def _read_json_object(path: Path, label: str) -> dict:

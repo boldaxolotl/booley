@@ -24,6 +24,16 @@ HTTP_PORT_ENV = "BOOLEY_MCP_HTTP_PORT"
 DEVELOPER_AGENT_ENV = "BOOLEY_MCP_DEVELOPER_AGENT"
 DEFAULT_HTTP_PORT = 8814
 HTTP_ENDPOINT_PATH = "/mcp"
+# Claude Code expands these ${VAR} templates from its own environment for each
+# session. T3 Code's launcher `cd`s into the thread's checkout (which sets PWD)
+# and exports T3CODE_THREAD_ID, so the server learns both without any lookup of
+# the calling process.
+CHECKOUT_HEADER = "X-Booley-Checkout"
+T3_THREAD_HEADER = "X-Booley-T3-Thread"
+CLAUDE_CALLER_HEADERS: dict[str, str] = {
+    CHECKOUT_HEADER: "${PWD}",
+    T3_THREAD_HEADER: "${T3CODE_THREAD_ID:-}",
+}
 HTTP_IDENTITY_PATH = "/.well-known/booley/mcp"
 HTTP_IDENTITY_SERVER = "booley-mcp"  # the marker a Booley MCP server answers with
 

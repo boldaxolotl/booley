@@ -1,13 +1,13 @@
 """The one place that decides which checkout a call without ``work_dir`` targets.
 
 A call that omits ``work_dir`` runs in the checkout its calling agent works in,
-instead of the MCP server's cwd, when the agent's *session process* has the root
-of a linked worktree of the server's repository as its cwd. Every other case
-(main checkout, which is the Sandbox server's cwd; unrelated directory;
-subdirectory; another repository; unreadable or deleted cwd) keeps the server cwd.
+instead of the MCP server's cwd, when that checkout is the root of a linked
+worktree of the server's repository. Every other case (main checkout, which is the
+Sandbox server's cwd; unrelated directory; subdirectory; another repository;
+missing, empty, unexpanded or unreadable declaration) keeps the server cwd.
 
-A non-Codex client's session process is its loopback peer (Claude Code's own
-process). A Codex caller's checkout is the workspace root in the call's ``_meta``
+A non-Codex client names its checkout in the ``X-Booley-Checkout`` request header
+(Claude Code expands ``${PWD}`` into it). A Codex caller's checkout is the workspace root in the call's ``_meta``
 ``x-codex-turn-metadata.workspaces``, because one shared ``codex app-server``
 serves every thread and its process cwd names no thread. A Codex call whose
 metadata names no workspace is refused with a retry message.
@@ -18,7 +18,6 @@ treats it exactly like an explicit ``work_dir`` argument.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import islice
@@ -28,8 +27,7 @@ from typing import Any
 from starlette.requests import Request
 
 from booley.core.boundary import as_dict
-from booley.mcp.session_peer import observed_peer
-from booley.runtime.pid import ProcessIdentity
+from booley.runtime.mcp_config import CHECKOUT_HEADER
 
 NO_WORKSPACE_REFUSAL = (
     "ERROR: Codex named no workspace for this call, so Booley cannot tell which checkout "
@@ -39,9 +37,8 @@ NO_WORKSPACE_REFUSAL = (
 
 @dataclass(frozen=True)
 class CallerCheckout:
-    """One call's looked-up peer, its checkout (``None`` = server cwd), and any refusal."""
+    """One call's checkout (``None`` = server cwd) and any refusal."""
 
-    peer: ProcessIdentity | None
     checkout: Path | None
     refusal: str | None = None
 
@@ -49,16 +46,6 @@ class CallerCheckout:
 def codex_client(client_name: str, metadata: Mapping[str, Any]) -> bool:
     """Whether a call comes from Codex, which is identified by thread rather than process."""
     return "codex" in client_name.lower() or metadata.get("threadId") is not None
-
-
-def process_client(client_name: str, peer: ProcessIdentity) -> bool:
-    """Whether a non-Codex client's loopback *peer* is its own session process."""
-    return (
-        bool(client_name)
-        and len(client_name) <= 128
-        and client_name.isprintable()
-        and peer.pid != os.getpid()
-    )
 
 
 def _git_fact(path: Path) -> str:
@@ -101,21 +88,6 @@ def git_branch(git_dir: Path) -> str:
     return head.removeprefix(prefix) if head.startswith(prefix) else ""
 
 
-def process_checkout(
-    process: ProcessIdentity, *, server_cwd: Path, proc_root: Path
-) -> Path | None:
-    """The process's cwd when it is a routable linked-worktree root, else ``None``."""
-    try:
-        link_target = (proc_root / str(process.pid) / "cwd").readlink()
-        # ``/proc`` targets are kernel-canonical, so no ``resolve()``. Only the Windows
-        # ``\\?\`` spelling (fake-proc tests; ``resolve()`` keeps it) needs stripping so
-        # it equals the ordinary spelling. The UNC form is deliberately not handled.
-        cwd = Path(str(link_target).removeprefix("\\\\?\\"))
-    except OSError:
-        return None  # Exited or unreadable process entry.
-    return routable_checkout(cwd, server_cwd=server_cwd)
-
-
 def routable_checkout(cwd: Path, *, server_cwd: Path) -> Path | None:
     """*cwd* when it is the root of a linked worktree the server can route to, else ``None``."""
     server, caller = git_checkout_metadata(server_cwd), git_checkout_metadata(cwd)
@@ -152,26 +124,35 @@ def first_routable_workspace(roots: list[Path], *, server_cwd: Path) -> Path | N
     return None
 
 
+def declared_header(request: Request | None, name: str) -> str | None:
+    """The header *name* of *request*; ``None`` when absent, empty or an unexpanded template."""
+    value = None if request is None else request.headers.get(name)
+    return value if value and "${" not in value else None
+
+
+def declared_checkout(request: Request | None) -> Path | None:
+    """The directory the request's checkout header names, resolved; else ``None``."""
+    value = declared_header(request, CHECKOUT_HEADER)
+    if value is None:
+        return None
+    path = Path(value).resolve()
+    return path if path.is_dir() else None
+
+
 def caller_checkout(
-    request: Request | None,
-    *,
-    client_name: str,
-    metadata: Mapping[str, Any],
-    proc_root: Path = Path("/proc"),
+    request: Request | None, *, client_name: str, metadata: Mapping[str, Any]
 ) -> CallerCheckout:
-    """Look up the call's peer and the checkout it routes to; any failure routes nowhere."""
-    peer = observed_peer(request, proc_root=proc_root)
+    """The checkout the call routes to; any failure routes nowhere."""
     try:
         server_cwd = Path.cwd().resolve()
         if codex_client(client_name, metadata):
             roots = codex_workspaces(metadata)
             if not roots:
-                return CallerCheckout(peer, None, NO_WORKSPACE_REFUSAL)
-            return CallerCheckout(peer, first_routable_workspace(roots, server_cwd=server_cwd))
-        if peer is not None and process_client(client_name, peer):
-            return CallerCheckout(
-                peer, process_checkout(peer, server_cwd=server_cwd, proc_root=proc_root)
-            )
+                return CallerCheckout(None, NO_WORKSPACE_REFUSAL)
+            return CallerCheckout(first_routable_workspace(roots, server_cwd=server_cwd))
+        declared = declared_checkout(request)
+        if declared is not None:
+            return CallerCheckout(routable_checkout(declared, server_cwd=server_cwd))
     except (OSError, ValueError, RuntimeError, UnicodeError):
-        return CallerCheckout(peer, None)  # An unreadable lookup keeps the server cwd.
-    return CallerCheckout(peer, None)
+        pass  # An unreadable declaration keeps the server cwd.
+    return CallerCheckout(None)

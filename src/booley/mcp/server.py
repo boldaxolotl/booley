@@ -63,6 +63,7 @@ from booley.core.boundary import BoundaryError, require_finite_number
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.mcp import (
     call_context,
+    caller_checkout,
     catalog,
     endpoint_process,
     handle_pruning,
@@ -70,11 +71,9 @@ from booley.mcp import (
     job_ownership,
     job_results,
     measure_tool,
-    peer_checkout,
     review_tool,
-    session_peer,
 )
-from booley.mcp.agent_thread import reads_peer, resolve_agent_thread
+from booley.mcp.agent_thread import resolve_agent_thread
 from booley.mcp.application import (
     McpApplication,
     McpDispatchResult,
@@ -85,6 +84,7 @@ from booley.mcp.application import (
     UnknownMcpToolError,
 )
 from booley.mcp.call_context import CallContext, resolve_call_context, resolve_work_dir
+from booley.mcp.caller_checkout import CallerCheckout
 from booley.mcp.job_lifecycle import JobLifecycle, JobPoll, JobResult, OwnedPoll, _poll_status
 from booley.mcp.job_notice import UnreadNotice, target_label
 from booley.mcp.job_ownership import Caller
@@ -95,9 +95,7 @@ from booley.mcp.live_catalog import (
     project_fingerprint,
     selected_directory,
 )
-from booley.mcp.peer_checkout import CallerCheckout
 from booley.mcp.report_encoding import ReportEncoder
-from booley.mcp.session_peer import PeerBoundary
 from booley.mcp.tool_changes import ChangingToolsServer, ToolChanges
 from booley.measurement import mcp_job
 from booley.runtime import job_records as jobrec
@@ -623,7 +621,7 @@ def _build_mcp_tool_index(mcp_tools: list[dict[str, Any]]) -> dict[str, dict[str
 def _checkout_lines(checkout: Path | None) -> tuple[str, str]:
     """Branch and checkout lines of *checkout*, with what Git metadata cannot say as unknown."""
     try:
-        metadata = peer_checkout.git_checkout_metadata((checkout or Path.cwd()).resolve())
+        metadata = caller_checkout.git_checkout_metadata((checkout or Path.cwd()).resolve())
     except (OSError, ValueError, UnicodeError):
         metadata = None
     if metadata is None:
@@ -631,7 +629,7 @@ def _checkout_lines(checkout: Path | None) -> tuple[str, str]:
     root, git_dir, common_dir = metadata
     kind = "main checkout" if git_dir == common_dir else "worktree"
     return (
-        f"Branch: {peer_checkout.git_branch(git_dir) or 'unknown'}",
+        f"Branch: {caller_checkout.git_branch(git_dir) or 'unknown'}",
         f"Checkout: {root} ({kind})",
     )
 
@@ -1848,7 +1846,7 @@ async def _caller_checkout(
     name, meta = _client_name_and_meta(context, params)
     try:
         return await asyncio.to_thread(
-            peer_checkout.caller_checkout, context.request, client_name=name, metadata=meta
+            caller_checkout.caller_checkout, context.request, client_name=name, metadata=meta
         )
     except Exception:
         logger.debug("Caller checkout lookup unavailable", exc_info=True)
@@ -1860,27 +1858,15 @@ async def _request_context(
     params: CallToolRequestParams,
     caller: CallerCheckout | None,
 ) -> McpRequestContext:
-    """The request's verified inputs, its routed checkout and the agent behind it.
-
-    The agent is advisory: an unexpected lookup failure cannot prevent dispatch.
-    """
+    """The request's verified inputs, its routed checkout and the agent behind it."""
     request = (
         McpRequestContext() if context is None else _application_request_context(context, params)
     )
     if caller is not None and caller.checkout is not None:
         request = replace(request, checkout=caller.checkout)
-    try:
-        name, meta = _client_name_and_meta(context, params)
-        peer = None if caller is None else caller.peer
-        transport = None if context is None else context.request
-        if peer is None and transport is not None and reads_peer(name, meta):
-            # Also retries a boundary lookup that found no peer.
-            peer = await asyncio.to_thread(session_peer.observed_peer, transport)
-        agent = await resolve_agent_thread(name, meta, peer)
-    except Exception:
-        logger.debug("Caller agent lookup unavailable", exc_info=True)
-        return request
-    return replace(request, agent=agent)
+    name, meta = _client_name_and_meta(context, params)
+    transport = None if context is None else context.request
+    return replace(request, agent=resolve_agent_thread(name, meta, transport))
 
 
 def _application_request_context(
@@ -2149,15 +2135,13 @@ def _streamable_http_app(server: Server):
         allowed_hosts=["127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*"],
         allowed_origins=["http://127.0.0.1:*", "http://localhost:*"],
     )
-    return PeerBoundary(
-        server.streamable_http_app(
-            streamable_http_path=HTTP_ENDPOINT_PATH,
-            json_response=True,
-            max_request_body_size=4 * 1024 * 1024,
-            transport_security=security,
-            host=_HTTP_HOST,
-            custom_starlette_routes=[_identity_route(security)],
-        )
+    return server.streamable_http_app(
+        streamable_http_path=HTTP_ENDPOINT_PATH,
+        json_response=True,
+        max_request_body_size=4 * 1024 * 1024,
+        transport_security=security,
+        host=_HTTP_HOST,
+        custom_starlette_routes=[_identity_route(security)],
     )
 
 
