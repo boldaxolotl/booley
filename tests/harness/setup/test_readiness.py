@@ -16,6 +16,7 @@ from booley.runtime.booley_dir import reset_cache, resolve_booley_dir
 from booley.runtime.paths import skills_dir
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
+from tests.fusesoc_test_support import shadowed_stealth_project
 from tests.git_command_fake import GitCommandFake
 from tests.harness.doctor_run_support import write_project
 from tests.project_runtime_git_support import git
@@ -131,6 +132,41 @@ def test_stealth_cores_live_only_in_booley_cores(
     else:
         failures = [f.message for f in report.findings if f.severity is Severity.FAIL]
         assert any(failure in message for message in failures), report.findings
+
+
+@pytest.mark.parametrize("beside", [True, False], ids=["both", "beside-only"])
+def test_stealth_path_beside_core_and_at_root_fails(tmp_path: Path, beside: bool):
+    cores = shadowed_stealth_project(tmp_path, "own-core", beside=True, rooted=beside)
+    audit = readiness.ProjectAudit(
+        tmp_path, tmp_path / ".booley", {"stealth": {"enabled": True}}, ""
+    )
+
+    findings = readiness.check_stealth_cores(audit).findings
+
+    fails = [f for f in findings if f.severity is Severity.FAIL]
+    if not beside:
+        assert fails == []
+        return
+    (fail,) = fails
+    assert str(cores / "rtl" / "x.sv") in fail.message
+    assert str(tmp_path / "rtl" / "x.sv") in fail.message
+    assert fail.fix == f"remove or rename {cores / 'rtl' / 'x.sv'}"
+
+
+def test_stealth_malformed_files_do_not_crash_the_shadow_check(tmp_path: Path):
+    cores = shadowed_stealth_project(tmp_path, "own-core", beside=False, rooted=False)
+    core = cores / "stealth.core"
+    core.write_text(
+        core.read_text(encoding="utf-8").replace("files: ['rtl/x.sv']", "files: 42"),
+        encoding="utf-8",
+    )
+    audit = readiness.ProjectAudit(
+        tmp_path, tmp_path / ".booley", {"stealth": {"enabled": True}}, ""
+    )
+
+    findings = readiness.check_stealth_cores(audit).findings
+
+    assert [f for f in findings if f.severity is Severity.FAIL] == []
 
 
 _SCAFFOLD_CHECK = "stealth.scaffold-core-tracked"
