@@ -2712,6 +2712,7 @@ def test_refresh_sees_relay_drift_behind_an_unchanged_spec(
     adapter = _HeldImages("sha256:image")
     adapter.prepare_spec(project, adapter.image)
     adapter.reissue(project)
+    adapter.prepare_spec(project, adapter.image)
     assert adapter.spec_is_current(project)
 
     docker.images[flexnet_docker.RELAY_IMAGE] = "sha256:" + "e" * 64

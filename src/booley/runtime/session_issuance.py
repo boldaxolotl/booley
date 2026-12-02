@@ -846,11 +846,11 @@ def issue(
     difference refuses the issuance.
     """
     project = request.project_root.resolve(strict=True)
-    sources = _request_sources(request)
     try:
         with eda_requirements.lease_requirements(
             project, vivado_enabled=flow_enabled("fpga", project)
         ) as leased:
+            sources = _request_sources(request)
             prepared = _prepare_spec(
                 project, sources.build, leased, expected_image_id=request.sandbox_image_id
             )
