@@ -228,15 +228,13 @@ class _TargetSourceInspector:
     def _cores(
         self, *, identity: str, vlnv: str, core_file: Path, flags: dict[str, Any]
     ) -> list[Any]:
-        plan, manager = self._prepare()
+        _plan, manager = self._prepare()
         try:
-            selected_core = plan.operational_core(core_file)
-            top = self._get_core(manager, vlnv, identity, core_file, selected_core)
+            top = self._get_core(manager, vlnv, identity, core_file, core_file)
             actual_core = Path(top.core_file).resolve()
-            if actual_core != selected_core.resolve():
+            if actual_core != core_file.resolve():
                 raise fusesoc_registry.FuseSocError(
-                    f"FuseSoC selected {actual_core} for {vlnv}; "
-                    f"Booley authored {core_file} and expected operational view {selected_core}"
+                    f"FuseSoC selected {actual_core} for {vlnv}; Booley authored {core_file}"
                 )
             flags.update({**top.get_flags(str(flags["target"])), **flags})
             return manager.get_depends(top.name, dict(flags))
@@ -333,8 +331,6 @@ class _TargetSourceInspector:
 
     def operational_cores(self, authored_cores: Collection[Path]) -> tuple[tuple[Path, Path], ...]:
         """Return the prepared operational path for each selected authored core."""
-        plan, _manager = self._prepare()
-        return tuple(
-            (authored.resolve(), plan.operational_core(authored).resolve())
-            for authored in sorted(authored_cores)
-        )
+        self._prepare()
+        resolved = (path.resolve() for path in sorted(authored_cores))
+        return tuple((path, path) for path in resolved)

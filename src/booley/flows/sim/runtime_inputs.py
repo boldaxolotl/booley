@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 from booley.core.file_hash import file_sha256_and_size
 from booley.flows.artifact_durability import durable_copy, durable_directory
 from booley.flows.sim.staged_input_ledger import StagedInputLedger, leftover_message
-from booley.fusesoc.fusesoc_registry import mirrored_source_path
 from booley.runtime.filesystem_utils import make_directories
 
 if TYPE_CHECKING:
@@ -65,18 +64,12 @@ class RuntimeInputBinding:
         }
 
 
-def declared_runtime_inputs(resolved: ResolvedTarget, project_root: Path) -> tuple[str, ...]:
-    """Return build-relative ``user`` files staged by FuseSoC ``copyto``.
-
-    A file only exported from the build's private source mirror is no input:
-    like any file the Project names absolutely, it stays where it is.
-    """
+def declared_runtime_inputs(resolved: ResolvedTarget) -> tuple[str, ...]:
+    """Return build-relative ``user`` files staged by FuseSoC ``copyto``."""
     return tuple(
         file.name
         for file in resolved.files
-        if file.file_type.lower() == "user"
-        and not Path(file.name).is_absolute()
-        and mirrored_source_path(project_root, file) is None
+        if file.file_type.lower() == "user" and not Path(file.name).is_absolute()
     )
 
 

@@ -341,7 +341,7 @@ class TestTargetInterface:
         assert inspection.toplevel == "demo"
         assert foreign.read_text(encoding="utf-8") == foreign_content
 
-    def test_inspection_uses_isolated_registry_when_native_cores_are_ignored(self, tmp_path: Path):
+    def test_inspection_ignores_native_cores_in_place(self, tmp_path: Path):
         authored = _stealth_core(
             tmp_path, _synth_core("demo"), "enabled = true\nignore_native_cores = true"
         )

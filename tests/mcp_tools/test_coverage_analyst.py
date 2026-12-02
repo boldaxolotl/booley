@@ -532,7 +532,7 @@ def test_stealth_analysis_reads_sources_as_in_other_modes(
     tmp_path, monkeypatch, fresh_evidence_session, ignore_native, current
 ):
     from booley.fusesoc import fusesoc_registry
-    from booley.fusesoc.core_projection import projection_issues, registry_issues
+    from booley.fusesoc.core_projection import projection_issues
     from booley.mcp import coverage_evidence
     from booley.targets.catalog import TargetCatalog
 
@@ -563,7 +563,7 @@ def test_stealth_analysis_reads_sources_as_in_other_modes(
     assert report["eligibility"] == "eligible"
     catalog = TargetCatalog.build(tmp_path)
     catalog.inspect(catalog.select("sim_counter"))  # the Simulation Flow's inspection
-    assert projection_issues(tmp_path) == registry_issues(tmp_path) == ()
+    assert projection_issues(tmp_path) == ()
 
 
 def test_undecodable_configuration_keeps_generic_report_only_limitation(tmp_path):

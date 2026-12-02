@@ -202,8 +202,7 @@ def _reconcile_core_library(worktree: Path) -> None:
 
     try:
         core_projection.reconcile_core_library(worktree)
-    # ValueError: a config that is not UTF-8.
-    except (core_projection.CoreProjectionError, OSError, ValueError) as exc:
+    except (core_projection.CoreProjectionError, OSError) as exc:
         print(
             f"WARNING: stealth core copies not refreshed: {exc}; the next Flow run reports it",
             file=sys.stderr,

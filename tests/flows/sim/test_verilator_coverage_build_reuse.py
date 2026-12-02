@@ -30,11 +30,7 @@ import pytest
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import build_reuse
-from booley.flows.sim.build_session import (
-    SimulationBuildSlotError,
-    resolve_target_compile_surface,
-    simulation_build_slot,
-)
+from booley.flows.sim.build_session import SimulationBuildSlotError, simulation_build_slot
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.execution.engine import SimulationExecution
 from booley.flows.sim.verilator_coverage import (
@@ -54,7 +50,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.canned_process_support import measured_flow
 from tests.flows.sim import test_verilator_build_reuse_engine as engine
-from tests.fusesoc_test_support import is_fusesoc_command
+from tests.fusesoc_test_support import assert_resolved_in_place, is_fusesoc_command
 from tests.time_budget import hang_guard_s, scaled
 
 pytestmark = pytest.mark.skipif(
@@ -431,12 +427,11 @@ def test_killed_compiler_with_a_passing_record_authorizes_no_image(coverage_env:
     assert build.output == "successful build has no authenticated image"
 
 
-def test_pre_sim_change_to_an_operational_core_is_refused(coverage_env: Path) -> None:
+def test_pre_sim_change_to_an_isolated_stealth_core_is_refused(coverage_env: Path) -> None:
     engine._isolate_native_cores(coverage_env)
-    operational = resolve_target_compile_surface(_handle(coverage_env)).operational_paths
-    assert operational
+    core = coverage_env / ".booley" / "cores" / "demo.core"
     invoker = _Invoker(coverage_env)
-    command = f"echo '# changed' >> {shlex.quote(str(operational[0]))}"
+    command = f"echo '# changed' >> {shlex.quote(str(core))}"
     execution = _execution(coverage_env, invoker, pre_sim_commands=(command,))
 
     with execution.retaining_build_lease():
@@ -525,6 +520,7 @@ def test_isolated_coverage_source_edit_rebuilds_and_never_launches_old_image(
     assert "IMAGE=NEW" in artifacts[0].read_text(encoding="utf-8")
     assert run.verdict == ("inconclusive" if variant.trace else "pass"), run.output
     assert len(invoker.launches) == 1 and "IMAGE=NEW" in invoker.launches[0]
+    assert_resolved_in_place(coverage_env.parent)
 
 
 def _generation_names(project: Path) -> list[str]:

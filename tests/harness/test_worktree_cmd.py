@@ -475,7 +475,9 @@ def test_prepare_warns_when_the_core_copies_cannot_be_refreshed(
     _commit_hook(
         versioned_project / ".booley",
         "import os, pathlib\n"
-        "pathlib.Path(os.environ['BOOLEY_DIR'], 'booley.toml').write_bytes(b'# \\xe9\\n')\n",
+        "state = pathlib.Path(os.environ['BOOLEY_DIR'], 'tmp', 'core-projection-publication')\n"
+        "(state / 'lock').mkdir(parents=True)\n"
+        "(state / 'pending.json').write_text('{}')\n",
     )
     worktree = _git_worktree(versioned_project, "t3-foreign")
 
@@ -488,7 +490,7 @@ def test_prepare_warns_when_the_core_copies_cannot_be_refreshed(
         if line.startswith("WARNING: stealth core copies not refreshed:")
     ]
     assert len(warnings) == 1, f"no projection warning in: {err}"
-    assert "utf-8" in warnings[0]
+    assert "lock" in warnings[0]
     assert (worktree / ".booley").is_dir()
 
 
