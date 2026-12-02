@@ -1,7 +1,6 @@
 //! The hidden `window` mode: every change of exact signals inside a tick
 //! window, thinned to a number of columns.
 
-use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::cache::ColumnCache;
@@ -67,7 +66,8 @@ pub fn resolve_window(text: &str, cache: &ColumnCache) -> Result<(u64, u64), Str
     Ok((start, end))
 }
 
-/// The window of each row `(signal index, radix)` over `(start, end]`.
+/// The window of each row `(signal index, radix)` over `(start, end]`, from
+/// one streaming pass: each row keeps at most `columns` entries.
 pub fn window_rows(
     cache: &ColumnCache,
     rows: &[(usize, Radix)],
@@ -76,10 +76,17 @@ pub fn window_rows(
     columns: u64,
 ) -> Window {
     let indices: Vec<usize> = rows.iter().map(|&(i, _)| i).collect();
-    cache.prefetch_window(&indices, end);
+    let mut thinners: Vec<Thinner> = rows
+        .iter()
+        .map(|_| Thinner::new(start, end, columns))
+        .collect();
+    cache.read_window(&indices, start, end, |row, tick, value| {
+        thinners[row].push(tick, value);
+    });
     let rows = rows
-        .par_iter()
-        .map(|&(index, radix)| {
+        .iter()
+        .zip(thinners)
+        .map(|(&(index, radix), thinner)| {
             let signal = &cache.signals[index];
             let show = |stored: &str| WindowValue {
                 bits: if signal.is_real() {
@@ -89,8 +96,7 @@ pub fn window_rows(
                 },
                 value: format_value_with_radix(stored, signal.width, radix),
             };
-            let (before, writes) = cache.read_transitions_range(index, start, end);
-            let (initial, changes) = thin(before, &writes, start, end, columns);
+            let (initial, changes) = thinner.finish();
             WindowRow {
                 name: signal.name.clone(),
                 width: signal.width,
@@ -114,45 +120,63 @@ pub fn window_rows(
     }
 }
 
-/// The value in effect at `start` and, per column of `(start, end]` that
-/// holds a change, `(last change tick, changes, value at the column end)`. A
-/// write equal to the value before it is not a change.
-fn thin(
-    before: Option<String>,
-    writes: &[(u64, String)],
+/// Thins one row's writes as they arrive. It yields the value in effect at
+/// `start` and, per column of `(start, end]` that holds a change,
+/// `(last change tick, changes, value at the column end)`. A write equal to
+/// the value before it is not a change.
+struct Thinner {
     start: u64,
     end: u64,
     columns: u64,
-) -> (String, Vec<(u64, u64, String)>) {
-    let split = writes.partition_point(|(tick, _)| *tick <= start);
-    let (at_start, inside) = writes.split_at(split);
-    let initial = at_start
-        .last()
-        .map(|(_, value)| value.clone())
-        .or(before)
-        .unwrap_or_else(|| "x".to_string());
-    let mut current = initial.clone();
-    let mut thinned: Vec<(u64, u64, u64, String)> = Vec::new();
-    let span = u128::from(end - start);
-    for (tick, value) in inside {
-        if *value == current {
-            continue;
-        }
-        current.clone_from(value);
-        // Below `columns`, because `start < tick <= end`.
-        let column = (u128::from(tick - start - 1) * u128::from(columns) / span) as u64;
-        match thinned.last_mut() {
-            Some(last) if last.0 == column => {
-                last.1 = *tick;
-                last.2 += 1;
-                last.3.clone_from(value);
-            }
-            _ => thinned.push((column, *tick, 1, value.clone())),
+    initial: String,
+    current: String,
+    /// `(column, last tick, changes, value)`, columns ascending.
+    thinned: Vec<(u64, u64, u64, String)>,
+}
+
+impl Thinner {
+    fn new(start: u64, end: u64, columns: u64) -> Self {
+        Thinner {
+            start,
+            end,
+            columns,
+            initial: "x".to_string(),
+            current: "x".to_string(),
+            thinned: Vec::new(),
         }
     }
-    let changes = thinned
-        .into_iter()
-        .map(|(_, tick, count, value)| (tick, count, value))
-        .collect();
-    (initial, changes)
+
+    /// Take the next write, in tick order; writes at or before `start` set the
+    /// value in effect at `start` (the last wins).
+    fn push(&mut self, tick: u64, value: &str) {
+        if tick <= self.start {
+            self.initial = value.to_string();
+            self.current.clone_from(&self.initial);
+            return;
+        }
+        if value == self.current {
+            return;
+        }
+        self.current = value.to_string();
+        let span = u128::from(self.end - self.start);
+        // Below `columns`, because `start < tick <= end`.
+        let column = (u128::from(tick - self.start - 1) * u128::from(self.columns) / span) as u64;
+        match self.thinned.last_mut() {
+            Some(last) if last.0 == column => {
+                last.1 = tick;
+                last.2 += 1;
+                last.3.clone_from(&self.current);
+            }
+            _ => self.thinned.push((column, tick, 1, self.current.clone())),
+        }
+    }
+
+    fn finish(self) -> (String, Vec<(u64, u64, String)>) {
+        let changes = self
+            .thinned
+            .into_iter()
+            .map(|(_, tick, count, value)| (tick, count, value))
+            .collect();
+        (self.initial, changes)
+    }
 }

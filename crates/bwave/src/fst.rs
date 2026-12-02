@@ -215,6 +215,11 @@ impl FstBacking {
             .unwrap_or(false)
     }
 
+    /// The FST handle index of stored signal `sig_idx`.
+    pub(crate) fn handle_of(&self, sig_idx: usize) -> usize {
+        self.handles[sig_idx]
+    }
+
     /// Bulk-decode the `[0, max_tick]` prefix of many signals in ONE file
     /// pass (each fst-reader pass re-decodes the time table and block
     /// metadata, so per-signal passes dominate point-query latency). Called
@@ -344,6 +349,42 @@ impl FstBacking {
         }
         strip_real_frame_garbage(&mut all, is_real);
         split_window(&all, tick_min, tick_max)
+    }
+
+    /// Stream every change of `handles` in `(start, end]`, plus the values in
+    /// effect at `start`, in one pass that begins at the block holding
+    /// `start`: earlier blocks are skipped, and the vendored reader supplies
+    /// that block's frame. Nothing is kept: `sink(handle, tick, value)` sees
+    /// each write in file order, frame and earlier changes of the first block
+    /// first (they carry ticks `<= start`). A read error ends the stream, as
+    /// for the other query-time reads.
+    pub(crate) fn read_window(
+        &self,
+        handles: &[usize],
+        start: u64,
+        end: u64,
+        mut sink: impl FnMut(usize, u64, String),
+    ) {
+        let filter: Vec<FstSignalHandle> = handles
+            .iter()
+            .map(|&h| FstSignalHandle::from_index(h))
+            .collect();
+        let mut reader = self.reader.lock().unwrap();
+        let _ = reader.read_signals(
+            &FstFilter::new(start, end, filter),
+            |time, h, value| -> Result<(), ()> {
+                let index = h.get_index();
+                if time <= end {
+                    // The empty marker is a never-initialized real's frame
+                    // slot, which `strip_real_frame_garbage` drops.
+                    let canon = canon_value(&value, self.handle_is_real(index));
+                    if let Some(v) = canon.filter(|v| !v.is_empty()) {
+                        sink(index, time, v);
+                    }
+                }
+                Ok(())
+            },
+        );
     }
 
     /// One batched pass over several signals (used for clock/reset
