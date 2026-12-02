@@ -246,9 +246,10 @@ fn window_values_match_wave_and_value() {
         ("test_xz.vcd", "tb.data[7:0]", "8t:45t"),
         ("test_xz.vcd", "tb.tristate", "8t:45t"),
         ("test_basic.vcd", "tb.data[7:0]", "12t:200t"),
+        ("test_real_values.vcd", "voltage", "5t:30t"),
     ] {
         let s = store(&dir, vcd);
-        for radix in ["%h", "%d", "%b"] {
+        for radix in ["", "%h", "%d", "%b"] {
             let w = window(
                 &s,
                 &[
@@ -338,7 +339,7 @@ fn window_rejects_bad_requests() {
     let dir = tempfile::tempdir().unwrap();
     let basic = store(&dir, "test_basic.vcd");
     let amb = store(&dir, "test_ambiguous_names.vcd");
-    let cases: [(&Path, &[&str], &str); 11] = [
+    let cases: [(&Path, &[&str], &str); 12] = [
         (
             &amb,
             &["-s", "addr", "-t", "0t:9t"],
@@ -353,6 +354,11 @@ fn window_rejects_bad_requests() {
             &basic,
             &["-s", "nope", "-t", "0t:9t"],
             "no signal is named 'nope'",
+        ),
+        (
+            &basic,
+            &["-s", "tb.gen[0].y", "-t", "0t:9t"],
+            "no signal is named 'tb.gen[0].y'",
         ),
         (
             &basic,
@@ -438,6 +444,73 @@ fn window_rejects_bad_requests() {
     ]);
     assert_eq!(code, 2);
     assert!(err.contains("requires a built waveform store"), "{err}");
+    let broken = dir.path().join("broken.fst");
+    std::fs::write(&broken, b"not a waveform store").unwrap();
+    let (out, err, code) = run(&[
+        "window",
+        broken.to_str().unwrap(),
+        "-s",
+        "clk",
+        "-t",
+        "0t:9t",
+        "--columns",
+        "4",
+    ]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("cannot load waveform store"), "{err}");
+}
+
+/// A store that declares no signals, built in-process because `bwave build`
+/// refuses such a VCD.
+#[test]
+fn window_refuses_a_store_without_signals() {
+    let dir = tempfile::tempdir().unwrap();
+    let vcd = "$timescale 1ns $end\n$scope module tb $end\n$upscope $end\n\
+        $enddefinitions $end\n#0\n#10\n";
+    let fst = dir.path().join("empty.fst");
+    let mut reader = std::io::Cursor::new(vcd.as_bytes());
+    let header = bwave::parser::parse_header(&mut reader);
+    let mut handler = bwave::fst::FstBuildHandler::new(&header, None, &fst).unwrap();
+    handler.parse_bytes(&mut reader, None).unwrap();
+    handler.finalize_and_write().unwrap();
+    let (out, err, code) = run(&[
+        "window",
+        fst.to_str().unwrap(),
+        "-s",
+        "clk",
+        "-t",
+        "0t:9t",
+        "--columns",
+        "4",
+    ]);
+    assert_eq!((code, out.as_str()), (2, ""));
+    assert!(err.contains("waveform store has no signals"), "{err}");
+}
+
+/// Edges of the window: an open start and end, a negative start, physical
+/// units, and a trace end past `i64::MAX`.
+#[test]
+fn window_resolves_open_negative_and_large_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let basic = store(&dir, "test_basic.vcd");
+    let bounds = |range: &str| {
+        let w = window(&basic, &["-s", "clk", "-t", range, "--columns", "4"]);
+        (w["start"].as_u64().unwrap(), w["end"].as_u64().unwrap())
+    };
+    assert_eq!(bounds(":"), (0, 200));
+    assert_eq!(bounds("-10t:20t"), (0, 20));
+    assert_eq!(bounds("10ns:30ns"), (10, 30));
+    let big = store(
+        &dir,
+        "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! en $end\n$upscope $end\n\
+         $enddefinitions $end\n#0\n0!\n#9223372036854775808\n1!\n",
+    );
+    let w = window(&big, &["-s", "en", "-t", "0t:", "--columns", "4"]);
+    assert_eq!(w["end"], 9223372036854775808u64);
+    assert_eq!(
+        row(&w, 0)["changes"],
+        json!([ch(9223372036854775808, 1, "1", "1")])
+    );
 }
 
 #[test]

@@ -621,12 +621,9 @@ pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
     load_fst_with(path, true)
 }
 
-/// Like `load_fst`, but reads no signal at load: no clock period, no reset.
-pub fn load_fst_unprobed(path: &Path) -> Result<ColumnCache, StoreLoadError> {
-    load_fst_with(path, false)
-}
-
-fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, StoreLoadError> {
+/// `load_fst`, and with `probe` off no signal is read at load: no clock
+/// period, no reset.
+pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, StoreLoadError> {
     let mut file = File::open(path).map_err(|error| {
         let cause = error_chain(&error);
         if error.kind() == std::io::ErrorKind::NotFound {

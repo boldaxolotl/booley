@@ -154,7 +154,7 @@ impl ColumnCache {
     pub fn load_without_probe(
         store_path: &Path,
     ) -> Result<ColumnCache, crate::fst::StoreLoadError> {
-        crate::fst::load_fst_unprobed(store_path)
+        crate::fst::load_fst_with(store_path, false)
     }
 
     /// The first stored signal named exactly `name`, as stored or without the
@@ -170,7 +170,8 @@ impl ColumnCache {
             return Ok(index);
         }
         self.refuse_slice(name, option)?;
-        if explicit_glob(name) {
+        // Only `*` and `?` mark a glob: a `[` in a scope is part of the name.
+        if name.contains(['*', '?']) {
             return Err(format!(
                 "{option} '{name}' is a glob; {option} takes exact signal names"
             ));

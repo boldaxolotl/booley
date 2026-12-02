@@ -54,15 +54,11 @@ pub fn resolve_window(text: &str, cache: &ColumnCache) -> Result<(u64, u64), Str
     };
     let (lo, hi) = (tick(lo)?, tick(hi)?);
     let start = lo.unwrap_or(0);
-    let end = hi.unwrap_or_else(|| {
-        i64::try_from(cache.sim_end_tick)
-            .unwrap_or(i64::MAX)
-            .max(start)
-    });
-    if start > end {
+    if let Some(end) = hi.filter(|&end| start > end) {
         return Err(reversed_range_message(text, start, end));
     }
-    let (start, end) = (start.max(0) as u64, end.max(0) as u64);
+    let start = start.max(0) as u64;
+    let end = hi.map_or(cache.sim_end_tick.max(start), |end| end.max(0) as u64);
     if start == end {
         return Err(format!(
             "-t '{text}': empty range: start and end are both tick {start}"
@@ -143,8 +139,8 @@ fn thin(
             continue;
         }
         current.clone_from(value);
-        let column = u64::try_from(u128::from(tick - start - 1) * u128::from(columns) / span)
-            .unwrap_or(u64::MAX);
+        // Below `columns`, because `start < tick <= end`.
+        let column = (u128::from(tick - start - 1) * u128::from(columns) / span) as u64;
         match thinned.last_mut() {
             Some(last) if last.0 == column => {
                 last.1 = *tick;
