@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import os
+import sys
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -26,6 +27,7 @@ from booley.flows.sim.mode import SimulationMode
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SelectedCoverageRun, SimulationCommandRequest
 from booley.flows.target_test_plan_loading import load_target_test_plan
+from booley.fusesoc import launcher
 from booley.runtime import resource_history
 from tests.canned_process_support import measured_flow
 from tests.flows.sim.test_verilator_build_reuse_engine import _select
@@ -165,14 +167,15 @@ def _fusesoc_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: bytes) 
     stub_dir = tmp_path / "oom-bin"
     stub_dir.mkdir()
     stub = stub_dir / "fusesoc"
-    stub.write_bytes(b"#!/bin/sh\n" + body)
+    stub.write_bytes(f"#!{sys.executable}\n".encode() + body)
     stub.chmod(0o755)
     monkeypatch.setenv("PATH", os.pathsep.join((str(stub_dir), os.environ["PATH"])))
+    monkeypatch.setattr(launcher, "LAUNCHER", stub)  # boundary: the FuseSoC launcher process
 
 
 def _fusesoc_killed_by_sigkill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Put a ``fusesoc`` first on PATH that dies by SIGKILL, as the OOM killer would."""
-    _fusesoc_stub(tmp_path, monkeypatch, b"kill -9 $$\n")
+    _fusesoc_stub(tmp_path, monkeypatch, b"import os\nos.kill(os.getpid(), 9)\n")
 
 
 def test_oom_killed_fusesoc_setup_requeues_the_job(
@@ -297,7 +300,7 @@ def test_setup_without_edam_records_a_failure(
     """A FuseSoC setup that exits zero but writes no EDAM is recorded as failed (#4964)."""
     booley_dir = flow_project / ".booley"
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    _fusesoc_stub(tmp_path, monkeypatch, b"exit 0\n")
+    _fusesoc_stub(tmp_path, monkeypatch, b"raise SystemExit(0)\n")
     flow = measured_flow(flow_project)
     execution = SimulationExecution(
         invoke=flow._execute_boundary, options=SimulationOptions(timeout_ms=hang_guard_s() * 1000)
@@ -330,7 +333,7 @@ def test_rejected_repeat_setup_is_recorded_beside_the_planning_setup(
     )
     with execution.ordinary_group(_select(flow_project), ("first",), planning=True):
         pass
-    _fusesoc_stub(tmp_path, monkeypatch, b"exit 0\n")
+    _fusesoc_stub(tmp_path, monkeypatch, b"raise SystemExit(0)\n")
 
     with (
         pytest.raises(SimulationBuildPreparationError),
