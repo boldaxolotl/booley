@@ -130,6 +130,29 @@ def test_http_adapter_rejects_host_and_origin_injection(source_sdk) -> None:
     assert loopback is None
 
 
+def test_identity_route_answers_without_an_mcp_session_on_loopback_hosts_only(source_sdk) -> None:
+    from starlette.testclient import TestClient
+
+    import booley
+
+    sdk = source_sdk
+    client = TestClient(_http_app(sdk), base_url="http://127.0.0.1:8814")
+
+    answer = client.get("/.well-known/booley/mcp")
+    foreign_host = client.get("/.well-known/booley/mcp", headers={"Host": "attacker.invalid"})
+    foreign_origin = client.get(
+        "/.well-known/booley/mcp", headers={"Origin": "https://attacker.invalid"}
+    )
+
+    assert answer.status_code == 200
+    assert answer.json() == {"server": "booley-mcp", "version": booley.__version__}
+    assert "mcp-session-id" not in answer.headers
+    # Private state: the session manager exposes no session count.
+    assert sdk._session_manager._server_instances == {}
+    assert foreign_host.status_code == 421
+    assert foreign_origin.status_code == 403
+
+
 @pytest.mark.parametrize(
     ("error", "expected_code"),
     [

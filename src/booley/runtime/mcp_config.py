@@ -14,6 +14,7 @@ import re
 import sys
 from types import ModuleType
 
+from booley import __version__
 from booley.config.gateway import GATEWAY_TOKEN_ENV
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,13 @@ HTTP_PORT_ENV = "BOOLEY_MCP_HTTP_PORT"
 DEVELOPER_AGENT_ENV = "BOOLEY_MCP_DEVELOPER_AGENT"
 DEFAULT_HTTP_PORT = 8814
 HTTP_ENDPOINT_PATH = "/mcp"
+HTTP_IDENTITY_PATH = "/.well-known/booley/mcp"
+HTTP_IDENTITY_SERVER = "booley-mcp"  # the marker a Booley MCP server answers with
+
+
+def http_identity() -> dict[str, str]:
+    """The identity reply of Booley's HTTP MCP server: its marker and the Booley version."""
+    return {"server": HTTP_IDENTITY_SERVER, "version": __version__}
 
 
 def http_port() -> int:

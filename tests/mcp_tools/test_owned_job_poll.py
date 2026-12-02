@@ -10,12 +10,16 @@ import socket
 import pytest
 
 try:
+    from mcp.server import Server
+
     from booley.mcp import server as mcp_server
 
     # Private seam: ``_poll`` below serves importers that drive their own ``_JobManager``.
     from booley.mcp.server import _dispatch_poll
 except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
+
+from starlette.testclient import TestClient
 
 from booley.mcp import job_ownership
 from booley.mcp.agent_thread import AgentThread
@@ -306,8 +310,11 @@ def test_argument_free_poll_finds_the_threads_jobs(monkeypatch, tmp_path, client
     assert (_read(run_id).client, _read(run_id).thread) == (client, "th-1")
 
 
-def _stub_http_server(monkeypatch, build=None):
-    """Stub everything but the bind and announcement of ``_run_http``; return the served list."""
+def _stub_http_server(monkeypatch, build=None, *, real_app=False):
+    """Stub everything but the bind and announcement of ``_run_http``; return the served list.
+
+    ``real_app`` keeps the app the listener really serves instead of a placeholder.
+    """
     # Private seams: ``_run_http`` is the HTTP entry ``main()`` calls only after the
     # container, proxy and scratch guards, so no public call reaches it alone.
     monkeypatch.setattr(mcp_server, "_interactive_session_id", lambda: "box")
@@ -315,7 +322,8 @@ def _stub_http_server(monkeypatch, build=None):
     monkeypatch.setattr(mcp_server, "_load_agent_settings_from_toml", lambda: None)
     monkeypatch.setattr(mcp_server, "_build_server", build or (lambda *_a, **_k: (object(), [])))
     monkeypatch.setattr(mcp_server.handle_pruning, "prune_at_start", lambda: None)
-    monkeypatch.setattr(mcp_server, "_streamable_http_app", lambda _server: object())
+    if not real_app:
+        monkeypatch.setattr(mcp_server, "_streamable_http_app", lambda _server: object())
     return capture_serving(monkeypatch)
 
 
@@ -331,16 +339,20 @@ def test_http_server_passes_stable_owner(monkeypatch, caplog):
 
     def build(lifetime, *, server_identity=None):
         seen["identity"] = server_identity
-        return object(), []
+        return Server("owner-test"), []
 
-    served = _stub_http_server(monkeypatch, build)
+    served = _stub_http_server(monkeypatch, build, real_app=True)
 
     with caplog.at_level(logging.INFO, logger="booley.mcp.server"):
         mcp_server._run_http(0)  # private: see _stub_http_server
 
     assert seen["identity"] == job_ownership.http_server_identity("box", 0)
-    ((_app, (_host, port)),) = served
+    ((app, (host, port)),) = served
+    assert host == "127.0.0.1"
     assert port != 0
+    # The one loopback listener also answers Booley's identity route.
+    identity = TestClient(app, base_url=f"http://127.0.0.1:{port}").get("/.well-known/booley/mcp")
+    assert identity.json()["server"] == "booley-mcp"
     assert f"Interactive MCP server (HTTP) on 127.0.0.1:{port}" in caplog.messages
 
 
