@@ -804,6 +804,8 @@ def test_cocotb_transport_preserves_partial_timeout_progress(
 
     result = read_adapter_result(partial_result_identity(identity))
     assert result.failure_kind == "timeout"
+    # attempt.py::_published_after_simulation relies on the progress partial having no trace.
+    assert result.trace is None
     assert [(item.name, item.verdict) for item in result.test_results] == [
         ("done", "pass"),
         ("active", "timeout"),

@@ -439,7 +439,7 @@ def _write_transport(
 
 
 def _write_partial_timeout_transport(
-    handle, prepared, *, modified_ns: int | None = None, partial: bool = True
+    handle, prepared, *, modified_ns: int | None = None, partial: bool = True, trace: bool = False
 ) -> None:
     identity = AdapterTransportIdentity(
         "cocotb", "abc123", handle.identity, ("done", "active", "later"), _evidence_path(handle)
@@ -470,6 +470,7 @@ def _write_partial_timeout_transport(
                 failure_kind="timeout",
             ),
         ),
+        trace=AdapterTraceResult("incident", detail="conversion pending") if trace else None,
     )
     written = partial_result_identity(identity) if partial else identity
     write_adapter_result(written, result)
@@ -610,27 +611,38 @@ def test_default_cocotb_selection_runs_discovered_test_names(tmp_path: Path) -> 
     assert [test.name for test in outcome.tests] == ["discovered"]
 
 
-def test_timeout_transport_preserves_completed_active_and_not_run_tests(tmp_path: Path) -> None:
+_TIMEOUT_ROWS = [("done", "pass", False), ("active", "timeout", True), ("later", "timeout", True)]
+
+
+@pytest.mark.parametrize(
+    ("partial", "trace", "expected"),
+    [
+        pytest.param(False, False, _TIMEOUT_ROWS, id="terminal-after-deadline"),
+        pytest.param(True, True, _TIMEOUT_ROWS, id="pending-trace-partial-then-exit"),
+        pytest.param(True, False, [], id="progress-partial-then-exit"),
+    ],
+)
+def test_timeout_transport_preserves_completed_active_and_not_run_tests(
+    tmp_path: Path, partial: bool, trace: bool, expected: list[tuple[str, str, bool]]
+) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=True)
 
     def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
         del timeout
-        _write_partial_timeout_transport(handle, prepared, partial=False)
+        _write_partial_timeout_transport(handle, prepared, partial=partial, trace=trace)
         return SubprocessResult(
-            returncode=-9,
+            returncode=1 if partial else -9,
             stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n",
-            timed_out=True,
+            timed_out=not partial,
             duration_s=10.0,
         )
 
     outcome = _run_execution(handle, prepared, invoke, ("done", "active", "later"), cocotb=True)
 
-    assert [(test.name, test.verdict, test.timed_out) for test in outcome.tests] == [
-        ("done", "pass", False),
-        ("active", "timeout", True),
-        ("later", "timeout", True),
-    ]
+    assert [(test.name, test.verdict, test.timed_out) for test in outcome.tests] == expected
+    failure = outcome.infrastructure_failure
+    assert (failure.kind if failure else None) == (None if expected else "adapter_protocol")
 
 
 def test_timeout_without_transport_recovers_cocotb_progress(tmp_path: Path) -> None:
@@ -665,8 +677,11 @@ def _check_post_simulation_partial(
     returncode: int,
     sim_passed: bool,
     names: tuple[str, ...] = ("smoke",),
+    *,
+    termination: RunTermination | None = None,
 ) -> None:
-    """An adapter dying mid-conversion leaves the simulation verdict, never a timeout.
+    """An adapter dying mid-conversion leaves the simulation verdict, or the timeout
+    fixed before conversion; a wrapper-deadline verdict never appears.
 
     ``names=()`` is the unnamed invocation (a Target with no registered Tests).
     """
@@ -685,6 +700,7 @@ def _check_post_simulation_partial(
             0 if sim_passed else 1,
             trace_required=True,
             trace=AdapterTraceResult("incident", detail="trace conversion had not finished"),
+            termination=termination,
         )
         os.utime(partial.result_path, ns=(1, 1))
         return SubprocessResult(
@@ -695,6 +711,11 @@ def _check_post_simulation_partial(
 
     outcome = _run_execution(handle, prepared, invoke, names or None, cocotb=False)
 
+    if termination is not None:
+        rows = [(test.verdict, test.termination) for test in outcome.tests]
+        assert rows == [("timeout", "timeout")]
+        assert outcome.infrastructure_failure is None
+        return
     assert outcome.tests[0].timed_out is False
     # Unnamed invocations have no per-test rows: the adapter-level verdict (a
     # missing trace makes it inconclusive) applies, as on a run that was not killed.
@@ -709,6 +730,8 @@ def test_post_simulation_partial_survives_adapter_kill(tmp_path: Path) -> None:
             case = tmp_path / f"rc{returncode}-{sim_passed}"
             case.mkdir()
             _check_post_simulation_partial(case, False, returncode, sim_passed)
+    deadline = RunTermination("timeout", "simulation exceeded its deadline", "timeout")
+    _check_post_simulation_partial(tmp_path, False, 1, False, termination=deadline)
 
 
 def test_post_simulation_partial_survives_kill_of_unnamed_invocation(tmp_path: Path) -> None:
