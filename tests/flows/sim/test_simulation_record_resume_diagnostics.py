@@ -513,7 +513,8 @@ def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
     configured = resumed_toml is not None
     if not configured:
         monkeypatch.setattr(
-            "booley.flows.sim.record.flow_planning.resolve_run_cwd", lambda _root: default[0]
+            "booley.flows.sim.record.flow_planning.resolve_run_cwd",  # boundary: no release changes the default yet
+            lambda _root: default[0],
         )
     flow, targets = SimulateFlow(), {"sim": ["t0", "t1"]}
     files = {".booley/booley.toml": _RUN_CWD_TOML.format("a")} if configured else {}
