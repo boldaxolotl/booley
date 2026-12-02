@@ -65,5 +65,7 @@ would be stale and large.
 - **FuseSoC backend arguments** for the patch: FuseSoC splits them at spaces,
   and they cannot remove authored options or add files.
 - **An EDAM filter** (`--filter`): it needs a module planted in FuseSoC's
-  package and a FuseSoC argument, and runs no later than the subclass.
-- **Overlay cores** written into the Project under a renamed VLNV.
+  package and a FuseSoC argument, and runs before the patch point, so a
+  later filter could undo the patch.
+- **Overlay cores** written into the Project under a renamed VLNV: the
+  Project tree would change.

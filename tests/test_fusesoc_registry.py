@@ -918,7 +918,7 @@ def _edam_at(build_root: Path) -> tuple[Path, str]:
 
 
 class TestResolveTargetHandleMocked:
-    @pytest.mark.parametrize("case", ["unpatched", "stale"])
+    @pytest.mark.parametrize("case", ["unpatched", "stale", "stale-both-layouts"])
     def test_unconfirmed_option_patch_fails_naming_the_target(self, tmp_path: Path, case: str):
         from booley.fusesoc.launcher import OptionPatch
 
@@ -928,14 +928,16 @@ class TestResolveTargetHandleMocked:
         patch = OptionPatch({"verilator_options": ("--trace",)}, {}, ())
         edam_path, text = _edam_at(build_root)
         runner = fusesoc_setup_runner(edam=(edam_path, text) if case == "unpatched" else None)
-        if case == "stale":  # a reused work root holds an EDAM that already has the patch
-            edam_path.parent.mkdir(parents=True)
-            edam_path.write_text(
-                text.replace(
-                    "flatten: false\n", "flatten: false\n  verilator_options: [--trace]\n"
-                ),
-                encoding="utf-8",
+        if case != "unpatched":  # a reused work root holds EDAMs that already have the patch
+            patched = text.replace(
+                "flatten: false\n", "flatten: false\n  verilator_options: [--trace]\n"
             )
+            stale = [edam_path]
+            if case == "stale-both-layouts":
+                stale.append(edam_path.parent.with_name("sim-verilator") / edam_path.name)
+            for path in stale:
+                path.parent.mkdir(parents=True)
+                path.write_text(patched, encoding="utf-8")
         calls: list[dict[str, object]] = []
 
         with pytest.raises(TargetResolutionError, match="Target 'sim'"):

@@ -171,7 +171,7 @@ def _snapshot(root: Path) -> dict[str, bytes]:
 @pytest.mark.parametrize("simulator", ["verilator", "icarus"])
 def test_launcher_applies_an_option_patch(project: Project, api: str, simulator: str) -> None:
     launcher = import_module("booley.fusesoc.launcher")
-    spaced = project.tmp / "booley refs"  # AC5: a path with a space stays intact
+    spaced = project.tmp / "booley refs"  # a space in the path must survive into the EDAM
     if simulator == "verilator":
         files = (
             launcher.PatchFile(str(spaced / "bridge.cpp"), "cppSource"),
@@ -200,7 +200,7 @@ def test_launcher_applies_an_option_patch(project: Project, api: str, simulator:
     for patched in files:
         assert any(patched.entry().items() <= f.items() for f in edam["files"])
     assert patch.unconfirmed(edam) == []
-    assert _snapshot(project.root) == before  # AC2
+    assert _snapshot(project.root) == before  # the Project tree stays unchanged
 
 
 @pytest.mark.parametrize(

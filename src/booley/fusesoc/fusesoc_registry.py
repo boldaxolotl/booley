@@ -2333,7 +2333,7 @@ def _edam_candidates(build_root: Path, target: str, vlnv: str) -> list[Path]:
     """The EDAMs FuseSoC may have written for *vlnv*'s Target, best match first."""
     core = Vlnv(vlnv).sanitized_name
     matches = sorted(build_root.glob(f"{core}/{target}/{core}.eda.yml"))
-    return matches or sorted(build_root.glob(f"{core}/{target}-*/{core}.eda.yml"))
+    return matches + sorted(build_root.glob(f"{core}/{target}-*/{core}.eda.yml"))
 
 
 def setup_command_for_handle(
