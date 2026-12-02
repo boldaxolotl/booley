@@ -24,12 +24,17 @@ from booley.runtime._claude_backend import ClaudeSDKBackend
 from tests.claude_cli_fake import record_sdk_options
 from tests.harness.agent_auth_support import credential_findings, install_agent_clis, pin_venue
 from tests.path_tool_fake import PathToolFake
+from tests.runtime import test_session_issuance as issuance_fixtures
 
 _TOKEN = "sk-ant-oat01-abcdef123456"
 _TRAFFIC_ENV = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
 _TRAFFIC = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
 _CLAUDE_LOGIN = '{"claudeAiOauth":{"accessToken":"SYNTHETIC"}}'
 _BLANK = {"ANTHROPIC_API_KEY": ""}
+
+
+docker = issuance_fixtures.docker
+trusted_validator = issuance_fixtures.trusted_validator
 
 
 @pytest.fixture
@@ -274,25 +279,23 @@ def _give_credentials(app, key, stored, login, monkeypatch):
         path.write_text(json.dumps(payload))
 
 
+@pytest.fixture
+def sealed_host(trusted_validator):
+    """The Docker fake and the trusted launcher a sealed preview needs."""
+    return trusted_validator
+
+
 def _issue_spec(clean_env, app, policy) -> dict:
     from booley.runtime import session_issuance
-    from booley.runtime.session_issuance import SessionSpecInputs
 
     root = clean_env / "project"
     project_data = root / ".booley"
     project_data.mkdir(parents=True)
     (root / ".devcontainer").mkdir()
     (project_data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
-    # booley init writes this spec through Docker and VS Code; these are the sources it issues.
-    sources = session_issuance.current_sandbox_spec_sources(root, None, agent_app=app)
-    inputs = SessionSpecInputs(
-        project_data_source=project_data,
-        trusted_eda_mounts=(),
-        fixed_container_environment=(),
-        installation_name=None,
-        license_profile_name=None,
-    )
-    return sources.build(inputs)
+    # booley init writes this spec through Docker and VS Code; this is the sealed spec it issues.
+    ask = session_issuance.IssuanceRequest(root, None, agent_app=app)
+    return session_issuance.preview_issuance(ask).spec
 
 
 @pytest.mark.parametrize("app", ["claude", "codex"])
@@ -300,6 +303,7 @@ def _issue_spec(clean_env, app, policy) -> dict:
 @pytest.mark.parametrize(
     "key,stored,login", [(bool(n & 4), bool(n & 2), bool(n & 1)) for n in range(8)]
 )
+@pytest.mark.usefixtures("sealed_host")
 def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, login):
     """Issued env and seed mounts agree with the independent billing table."""
     _give_credentials(app, key, stored, login, monkeypatch)
@@ -334,6 +338,7 @@ def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, 
     ],
     ids=["api_key", "subscription", "unset"],
 )
+@pytest.mark.usefixtures("sealed_host")
 def test_workspace_id_is_forwarded_as_a_host_reference_only_under_api_key(
     clean_env, monkeypatch, policy, exported, reference
 ):
@@ -350,6 +355,7 @@ def test_workspace_id_is_forwarded_as_a_host_reference_only_under_api_key(
     ["wrkspc SYNTHETIC", "wrkspc_SYNTHETIC\n", "wrkspc:SYNTHETIC"],
     ids=["space", "newline", "colon"],
 )
+@pytest.mark.usefixtures("sealed_host")
 def test_malformed_workspace_id_refuses_issuance_naming_it(clean_env, monkeypatch, value):
     from booley.runtime.session_issuance import RuntimeSpecError
 

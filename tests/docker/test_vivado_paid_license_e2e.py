@@ -18,7 +18,6 @@ from pathlib import Path
 
 import pytest
 from tests import eda_grant_support
-from tests.devcontainer_spec_support import build_spec
 from tests.license_evidence import (
     LicenseEvidenceError,
     parse_flexnet_lmstat,
@@ -31,9 +30,8 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
 from booley.runtime import devcontainer as dc
+from booley.runtime import host_docker, session_runtime
 from booley.runtime import session_issuance as runtime_spec
-from booley.runtime import session_runtime
-from booley.runtime.platform_paths import docker_mount_path
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "vivado_mount_poc"
 _PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$")
@@ -115,19 +113,10 @@ def _issue(workspace: Path, p: Prerequisites) -> None:
         workspace, "vivado", installation="vivado_2025_2", license_profile="approved_site"
     )
 
-    def build(inputs: runtime_spec.SessionSpecInputs) -> dict:
-        return build_spec(
-            dc.APP_NONE,
-            booley_dir_source=docker_mount_path(inputs.project_data_source),
-            mcp_start_command=dc.mcp_post_start_command(),
-            trusted_eda_mounts=inputs.trusted_eda_mounts,
-            protected_devcontainer_source=str(workspace / ".devcontainer"),
-            fixed_container_env=dict(inputs.fixed_container_environment),
-        )
-
-    # The fixture enables the fpga Flow, so preview requests the registered Vivado and licence.
-    prepared = runtime_spec.preview(workspace, build)
-    runtime_spec.issue_prepared(workspace, prepared)
+    # The fixture enables the fpga Flow, so issuance requests the registered Vivado and licence.
+    image_id = host_docker.image_id(dc.SANDBOX_IMAGE)
+    assert image_id is not None
+    runtime_spec.issue(runtime_spec.IssuanceRequest(workspace, image_id, agent_app=dc.APP_NONE))
 
 
 def _flow(container: str, *, timeout_ms: int = _FLOW_MS) -> subprocess.CompletedProcess[str]:

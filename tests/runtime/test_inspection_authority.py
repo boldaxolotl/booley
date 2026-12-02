@@ -12,7 +12,7 @@ from tests.docker_cli_guard import (
     route_docker_helper_through_subprocess_run,
 )
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import install_trusted_validator, plain_builder
+from tests.session_issuance_support import install_trusted_validator
 
 from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
@@ -96,8 +96,7 @@ def _fake_runtime_transport(monkeypatch):
 
 
 def _issue_runtime_request(project, *, active: bool):
-    prepared = session_issuance.preview(project, plain_builder(project))
-    session_issuance.issue_prepared(project, prepared)
+    session_issuance.issue(session_issuance.IssuanceRequest(project, None))
     return inspection.RuntimeInspectionRequest(
         project,
         "sha256:" + "a" * 64,
@@ -221,8 +220,7 @@ def test_doctor_issuance_owner_reports_alias_probe_failure_without_mutation(
     request, _observations, _calls = issued_environment
     project = request.project_root
     monkeypatch.setattr(project_image, "project_data_alias_capable", lambda _image: True)
-    prepared = session_issuance.preview(project, plain_builder(project))
-    session_issuance.issue_prepared(project, prepared)
+    session_issuance.issue(session_issuance.IssuanceRequest(project, None))
     stamp = session_issuance.stamp_path(project)
     before = stamp.read_bytes()
 
