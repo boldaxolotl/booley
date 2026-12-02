@@ -1123,10 +1123,13 @@ def _validate_issued(
 
 
 def devcontainer_tracked(project_root: Path) -> bool:
-    """Whether Git tracks anything under the Project's ``.devcontainer/``."""
+    """Whether Git tracks anything under the Project's ``.devcontainer/``.
+
+    An unanswerable probe (no Git, not a repository, a timeout) counts as untracked.
+    """
     try:
         result = platform_paths.run_captured_bounded(
-            # A repository-local core.fsmonitor command would otherwise run on the host.
+            # Listing the index needs no file-system monitor.
             ["git", "-c", "core.fsmonitor=false", "ls-files", "--", ".devcontainer"],
             timeout=10,
             cwd=project_root,
@@ -1140,15 +1143,15 @@ def devcontainer_tracked(project_root: Path) -> bool:
 def _validate_t3_policy_file(project: Path, spec: dict[str, Any]) -> None:
     """Require the mounted T3 Code policy to hold exactly what issuance writes.
 
-    The stamp carries no digest of it. It is derived again from the pinned image instead,
-    so stamps issued before this check still cover it, with no reissue.
+    The expected bytes are derived again from the pinned image, not read from the stamp,
+    so a Sandbox issued before this check needs no reissue.
     """
     expected = _narrowed_t3_policy(spec)
     if expected is None:
         return
     path = t3_policy_path(project)
     try:
-        # A link would let the bind follow it to a file the Sandbox can write.
+        # The issued policy is a regular file; issuance never writes a link.
         actual = None if path.is_symlink() else path.read_bytes()
     except OSError:
         actual = None

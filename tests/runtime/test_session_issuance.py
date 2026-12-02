@@ -2972,7 +2972,7 @@ def _loosen(policy: Path, _project: Path) -> None:
 
 
 def _relink(policy: Path, project: Path) -> None:
-    # Same bytes, but the bind would follow the link into a folder the Sandbox can write.
+    # Same bytes, but no longer the regular file issuance wrote.
     writable = project / ".booley" / "policy.json"
     writable.write_bytes(policy.read_bytes())
     policy.unlink()
@@ -2983,7 +2983,6 @@ def _relink(policy: Path, project: Path) -> None:
 def test_validate_refuses_a_t3_code_policy_changed_since_issuance(
     issued, monkeypatch, request, tamper
 ):
-    # A pulled commit that tracks the policy file replaces it beside an unchanged spec.
     project, spec, _ = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_ONLY)
     issued_spec, path = _issue_spec(project, spec)
     runtime_spec.validate(project, issued_spec, path)
