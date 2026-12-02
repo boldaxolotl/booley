@@ -82,6 +82,31 @@ def test_production_source_dependencies_obey_approved_contract(
         if dependency.source.startswith("booley.flows")
         and dependency.target.startswith("booley.harness")
     ]
+    _assert_callers_issue_through_requests()
+
+
+def _assert_callers_issue_through_requests() -> None:
+    """Only Sandbox Issuance uses the prepared steps, and it prints nothing itself."""
+    steps = re.compile(
+        r"inspect_prepared|issue_prepared|SpecBuilder|PreparedSessionSpec"
+        r"|current_sandbox_spec_sources|(?:session_issuance|issuance|runtime_spec)\.preview\("
+    )
+    issuance = _SOURCE_ROOT / "runtime" / "session_issuance.py"
+    source = issuance.read_text(encoding="utf-8")
+    users = [
+        path.relative_to(_SOURCE_ROOT).as_posix()
+        for path in _SOURCE_ROOT.rglob("*.py")
+        if path != issuance and steps.search(path.read_text(encoding="utf-8"))
+    ]
+    assert users == [], "prepared steps used outside Sandbox Issuance"
+    printed = [
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"print", "err", "warn"}
+    ]
+    assert printed == [], "Sandbox Issuance prints"
 
 
 def test_production_source_interface_widths_match_their_ceilings(

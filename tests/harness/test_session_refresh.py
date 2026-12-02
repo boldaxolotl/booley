@@ -728,7 +728,7 @@ def test_refresh_prepares_spec_in_host_egress_mode(project_local_booley_dir, iss
 
     images.prepare_spec(project, _image(stamp.image_id))
 
-    spec = images._spec.spec
+    spec = images._preview.spec
     networks = [spec["runArgs"][i + 1] for i, a in enumerate(spec["runArgs"]) if a == "--network"]
     assert networks == [dc.UNPROXIED_NETWORK]
     assert spec["containerEnv"]["BOOLEY_EGRESS"] == "unproxied"

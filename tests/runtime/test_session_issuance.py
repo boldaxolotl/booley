@@ -3455,3 +3455,112 @@ def test_reissue_keeps_a_legacy_subscription_volume(issued, monkeypatch, request
     spec["mounts"][spec["mounts"].index(_claude_volume(spec))] = foreign
     with pytest.raises(runtime_spec.RuntimeSpecError, match="canonical Project"):
         runtime_spec.preview(project, fixed(spec))
+
+
+def _write_agent_toml(project: Path, request, extra: str = "") -> None:
+    _set_toml(project, request, _CLAUDE_PROVIDER + extra)
+
+
+@pytest.mark.parametrize("expected", [False, True], ids=["fresh", "expected"])
+def test_issue_never_issues_the_previews_copy(
+    issuable_project: Path, init_host: Path, request: pytest.FixtureRequest, expected: bool
+) -> None:
+    del init_host
+    project = issuable_project
+    ask = runtime_spec.IssuanceRequest(project, None)
+    before = runtime_spec.preview_issuance(ask)
+    _write_agent_toml(project, request, '[sandbox]\nmask_paths = ["secret"]\n')
+
+    if expected:
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="inputs changed after"):
+            runtime_spec.issue(ask, expected=before)
+        assert not dc.devcontainer_path(project).exists()
+        assert runtime_spec.stamp_is_absent(project)
+        return
+    outcome = runtime_spec.issue(ask)
+
+    assert "target=/work/secret" in dc.devcontainer_path(project).read_text(encoding="utf-8")
+    assert outcome.issuance.spec_sha256 != before.digest
+    assert runtime_spec.preview_issuance(ask).issued == outcome.issuance
+
+
+def test_preview_and_issue_return_the_mask_warning_and_print_nothing(
+    issuable_project: Path,
+    init_host: Path,
+    request: pytest.FixtureRequest,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    del init_host
+    _write_agent_toml(
+        issuable_project, request, '[sandbox]\nmask_paths = ["ok/path", "../escape"]\n'
+    )
+    ask = runtime_spec.IssuanceRequest(issuable_project, None)
+
+    mounts = [runtime_spec.preview_issuance(ask).mounts, runtime_spec.issue(ask).mounts]
+
+    for seen in mounts:
+        assert seen.mask_paths == ()
+        assert "no paths will be masked" in seen.mask_paths_warning
+    assert capsys.readouterr() == ("", "")
+
+
+_VIVADO_TOML = '[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "image"\n'
+
+
+def test_preview_reports_a_missing_relay_image_as_a_mismatch(
+    licensed_project: Path, docker: FakeDocker
+) -> None:
+    ask = runtime_spec.IssuanceRequest(licensed_project, None, agent_app=dc.APP_NONE)
+    runtime_spec.issue(ask)
+    stamp = runtime_spec.stamp_path(licensed_project)
+    stamp_bytes = stamp.read_bytes()
+    del docker.images[flexnet_docker.RELAY_IMAGE]
+
+    preview = runtime_spec.preview_issuance(ask)
+
+    assert preview.issued is None
+    assert "relay" in preview.mismatch.lower()
+    assert stamp.read_bytes() == stamp_bytes
+
+
+_MATRIX = ("11111", "11010", "10101", "01100", "00011", "00000")
+
+
+@pytest.mark.parametrize("row", _MATRIX)
+def test_issue_writes_the_bytes_and_stamp_of_the_prepared_steps(
+    row: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A strength-2 covering array of licensed, masked, skills, gateway and PDK."""
+    licensed, masked, skills, gateway, pdk = (flag == "1" for flag in row)
+    project = request.getfixturevalue("licensed_project" if licensed else "issuable_project")
+    toml = (_VIVADO_TOML if licensed else "") + _CLAUDE_AND_CODEX
+    toml += f'[agent.auth]\nclaude = "subscription"\ncodex = "{"gateway" if gateway else "subscription"}"\n'
+    toml += (
+        "[sandbox]\n"
+        + 'mask_paths = ["secret"]\n' * masked
+        + "mount_host_skills = true\n" * skills
+    )
+    env = _GATEWAY_ENV if gateway else {}
+    _, _, home = _multi_cli_project((project,), monkeypatch, request, toml, env=env)
+    monkeypatch.setenv("TZ", "UTC")
+    if skills:
+        skill = home / ".agents" / "skills" / "custom" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(b"fixture")
+    cache = tmp_path / "pdk"
+    cache.mkdir()
+    root = cache if pdk else None
+
+    sources = runtime_spec.current_sandbox_spec_sources(project, None, nangate_pdk_root=root)
+    prepared = runtime_spec.preview(project, sources.build)
+    old_stamp = runtime_spec.issue_prepared(project, prepared)
+    document = dc.devcontainer_path(project)
+    old_bytes = (document.read_bytes(), runtime_spec.stamp_path(project).read_bytes())
+    document.unlink()
+    runtime_spec.invalidate_project(str(project.resolve()))
+    outcome = runtime_spec.issue(
+        runtime_spec.IssuanceRequest(project, None, nangate_pdk_root=root)
+    )
+
+    assert (document.read_bytes(), runtime_spec.stamp_path(project).read_bytes()) == old_bytes
+    assert outcome.issuance == old_stamp

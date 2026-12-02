@@ -972,19 +972,16 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     monkeypatch.setattr(session_issuance, "_seal_with_requirements", lambda *a: "synthetic-digest")
     issued = SimpleNamespace(license_profile=None, project_data_layout="legacy")
     monkeypatch.setattr(session_issuance, "_issuance", lambda *a, **k: issued)
-    monkeypatch.setattr(
-        session_issuance,
-        "inspect_prepared",
-        Mock(side_effect=session_issuance.RuntimeSpecError("not issued")),
-    )
 
+    # No public entry point persists a spec here: `_issuance` and `_seal_with_requirements`
+    # are replaced above, so capture the fresh prepared spec the reseed persists.
     def issue(_root, prepared, **kwargs):
         if issue_error:
             raise session_issuance.RuntimeSpecError(issue_error)
         captured.append(prepared)
         return issued
 
-    monkeypatch.setattr(session_issuance, "issue_prepared", issue)
+    monkeypatch.setattr(session_issuance, "_persist_prepared", issue)
     _auth_sandbox_ports(project, monkeypatch)
     return bootstrap_calls, captured
 
