@@ -54,7 +54,7 @@ def _waiver_directory(source: Path) -> str | None:
     return waivers.directory
 
 
-def _git_ls_files(source: Path, flags: list[str], paths: list[str]) -> list[str] | None:
+def git_ls_files(source: Path, flags: list[str], paths: list[str]) -> list[str] | None:
     """Return what ``git ls-files`` with *flags* lists of *paths*, run in *source*.
 
     Git answers from the repository holding *source*: a Versioned Booley
@@ -94,7 +94,7 @@ def _left_behind(source: Path, unclassified: list[str]) -> list[str]:
     """
     if not unclassified:
         return []
-    listed = _git_ls_files(source, ["--others", "--exclude-standard"], unclassified)
+    listed = git_ls_files(source, ["--others", "--exclude-standard"], unclassified)
     return unclassified if listed is None else _covered(unclassified, listed)
 
 
@@ -102,7 +102,7 @@ def _tracked(source: Path, paths: list[str]) -> list[str]:
     """Return the *paths* with a file below them that Git tracks; none when Git cannot answer."""
     if not paths:
         return []
-    return _covered(paths, _git_ls_files(source, ["--cached"], paths) or [])
+    return _covered(paths, git_ls_files(source, ["--cached"], paths) or [])
 
 
 def _snapshot_rows(source: Path) -> Mapping[str, BooleyDirClass]:
