@@ -76,7 +76,7 @@ class Bench:
     #: Every boundary command, in order.
     commands: list[list[str]] = field(default_factory=list)
     openroad_calls: int = 0
-    #: Read the SDC in place in the Project, as projection mode (ignore_native_cores) does.
+    #: Read the SDC in place in the Project, as an SDC the export leaves in place does.
     sdc_in_place: bool = False
     #: Runs after the Yosys stage's file writes when set; may return a result.
     on_yosys: Callable[[], SubprocessResult | None] | None = None

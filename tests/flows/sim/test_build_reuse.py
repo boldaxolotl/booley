@@ -229,32 +229,6 @@ def test_core_closure_hashes_every_dependency_core(tmp_path: Path) -> None:
     assert capture_core_closure(edam, project, generation) != closure
 
 
-@pytest.mark.parametrize("linked", [False, True], ids=["plain", "linked"])
-def test_core_closure_names_a_mirror_core_without_its_generation(
-    tmp_path: Path, linked: bool
-) -> None:
-    """AC2: a core of the build's private mirror keys the same in every generation."""
-    project = tmp_path / "project"
-    project.mkdir()
-    if linked:
-        symlinked_booley_dir(project, tmp_path / "external")
-    else:
-        (project / ".booley").mkdir()
-    closures = []
-    for generation_name, text in (("g1", "a"), ("g2", "a"), ("g3", "b")):
-        generation = project / ".booley" / ".runtime" / "edalize" / "sim" / "g" / generation_name
-        core = generation / "core-mirror" / "booley-isolated-demo.core"
-        core.parent.mkdir(parents=True)
-        core.write_text(f"CAPI=2:\nname: a:b:demo:1\ndescription: {text}\n", encoding="utf-8")
-        edam = _edam(generation / "acme_demo" / "sim", {"a:b:demo:1": core})
-        closures.append(capture_core_closure(edam, project, generation))
-    assert closures[0] is not None and closures[2] is not None
-    assert closures[0] == closures[1] != closures[2]
-    assert closures[0]["a:b:demo:1"].startswith(
-        "<generation>/core-mirror/booley-isolated-demo.core:"
-    )
-
-
 def _core_behind_linked_booley_dir(tmp_path: Path, case: str) -> tuple[Path, Path, Path]:
     """Project whose ``.booley`` is a symlink; return ``(project, edam, core)``.
 
@@ -787,13 +761,16 @@ def test_declined_key_clears_the_previous_verilator_identity(
     ["src/.a-hidden.v", "src/run.log", "src/.booley-runtime-inputs/m.v"],
     ids=["dot-file", "run-log", "runtime-inputs"],
 )
-def test_isolated_reuse_declines_source_named_like_a_booley_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden: str
+@pytest.mark.parametrize(
+    "stealth", ["", "ignore_native_cores = true\n"], ids=["stealth", "isolated"]
+)
+def test_stealth_reuse_declines_source_named_like_a_booley_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden: str, stealth: str
 ) -> None:
-    """In an ``ignore_native_cores`` Project a file the input snapshot skips declines reuse."""
+    """In a Stealth Project a file the input snapshot skips declines reuse."""
     (tmp_path / ".booley").mkdir()
     (tmp_path / ".booley" / "booley.toml").write_text(
-        "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"
+        f"[stealth]\nenabled = true\n{stealth}", encoding="utf-8"
     )
     session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
     with session:

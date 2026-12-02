@@ -20,7 +20,6 @@ from booley.fusesoc.core_projection import (
     CoreProjectionError,
     projection_enabled,
     projection_issues,
-    registry_issues,
 )
 from booley.targets.domain import FuseSocError, TargetHandle
 from booley.targets.target_surface import collect_surface
@@ -116,13 +115,12 @@ def runs_problem(choices: RunChoices) -> str:
 def inspection_blocker(worktree: Path) -> str:
     """Why inspecting a Target of *worktree* would write; empty when it would write nothing.
 
-    Preparing FuseSoC's library view writes the Stealth core projections and
-    the private registry when they are missing or stale. With Stealth off it
-    writes no projection, so leftover projection files do not block.
+    Preparing FuseSoC's library view deletes the Stealth core projections older
+    versions wrote. With Stealth off it writes no projection, so leftover
+    projection files do not block.
     """
     try:
-        projections = projection_issues(worktree) if projection_enabled(worktree) else ()
-        issues = (*projections, *registry_issues(worktree))
+        issues = projection_issues(worktree) if projection_enabled(worktree) else ()
     except (CoreProjectionError, OSError) as exc:
         return f"core projections cannot be checked: {first_line(exc)}"
     if not issues:

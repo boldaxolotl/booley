@@ -1,11 +1,11 @@
-"""#2895: isolated simulation and coverage builds read only fileset-listed headers.
+"""#2895: ``ignore_native_cores`` simulation and coverage builds read only fileset-listed headers.
 
-In an ``ignore_native_cores`` Project the shared registry names every source by
-absolute path, so FuseSoC exports nothing and each include directory is the
-user's real folder. Simulation preparation now resolves through the build's
-private source mirror. These tests use real FuseSoC/Edalize and need no
-simulator: they pin the prepared include directories, the names reports derive
-from the mirror, the dry-run preview and the unchanged non-isolated behavior.
+An ``ignore_native_cores`` Project resolves its Stealth cores in place, like any
+Stealth Project, while a deliberately broken native core at the Project Root is
+never loaded. FuseSoC exports the listed files into the build, so each include
+directory holds only them. These tests use real FuseSoC/Edalize and need no
+simulator: they pin the prepared include directories, the source names, the
+dry-run preview and the unchanged non-isolated behavior.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ import yaml
 from booley.core.build_paths import work_root_for
 from booley.flows.sim.build import (
     PreparedSimulationBuild,
-    SimulationBuildPreparationError,
     prepare_simulation_build,
     simulation_setup_command,
 )
@@ -27,10 +26,12 @@ from booley.flows.sim.build_reuse import stock_verilator_recipe
 from booley.flows.sim.coverage_overlay import write_coverage_overlay
 from booley.flows.sim.verilator_coverage import VERILATOR_COVERAGE_INSTRUMENTATION
 from booley.flows.sim.verilator_coverage_execution import prepare_coverage_collection
-from booley.fusesoc.fusesoc_registry import ResolvedFile, setup_command_for_handle
+from booley.fusesoc.core_projection import stealth_core_root
+from booley.fusesoc.fusesoc_registry import setup_command_for_handle
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.test_isolated_build_headers import real_fusesoc  # noqa: F401  (fixture)
+from tests.fusesoc_test_support import assert_resolved_in_place, relocated_project
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -99,8 +100,13 @@ def _write_project(
     *,
     dependency: bool = False,
     absolute_include: Path | None = None,
+    relocated: bool = False,
 ) -> Path:
-    """Create a Project: ``isolated`` or ``projected`` (stealth, native core) or ``plain``."""
+    """Create a Project: ``isolated`` or ``projected`` (stealth, native core) or ``plain``.
+
+    An ``isolated`` Project also holds a native core that FuseSoC rejects, so
+    every test that resolves it shows the core is never loaded.
+    """
     (root / "rtl" / "inc").mkdir(parents=True)
     (root / "rtl" / "top.v").write_text(_TOP, encoding="utf-8")
     (root / "data").mkdir()
@@ -108,16 +114,18 @@ def _write_project(
         (root / "data" / f"{name}.hex").write_text("00\n", encoding="utf-8")
     for name in ("listed", "keep", "unlisted"):
         (root / "rtl" / "inc" / f"{name}.vh").write_text(f"// {name} v1\n", encoding="utf-8")
-    booley = root / ".booley"
-    booley.mkdir()
+    booley = relocated_project(root) if relocated else root / ".booley"
+    booley.mkdir(exist_ok=True)
+    if variant == "isolated":
+        (root / "broken.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
     stealth = {
         "isolated": "[stealth]\nenabled = true\nignore_native_cores = true\n",
         "projected": "[stealth]\nenabled = true\n",
         "plain": "[flows.sim]\n",
     }[variant]
     (booley / "booley.toml").write_text(stealth, encoding="utf-8")
-    cores = booley / "cores" if variant == "isolated" else root
-    cores.mkdir(exist_ok=True)
+    cores = stealth_core_root(root) if variant == "isolated" else root
+    cores.mkdir(parents=True, exist_ok=True)
     (cores / "design.core").write_text(
         _core(dependency=dependency, absolute_include=absolute_include), encoding="utf-8"
     )
@@ -163,19 +171,20 @@ def _holds(folders: list[Path], name: str) -> bool:
 
 
 @pytest.mark.usefixtures("real_fusesoc")
+@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
 @pytest.mark.parametrize("selector", ["sim_icarus", "sim_verilator"])
-def test_isolated_sim_include_dirs_hold_only_listed_headers(tmp_path: Path, selector: str) -> None:
+def test_isolated_sim_include_dirs_hold_only_listed_headers(
+    tmp_path: Path, selector: str, relocated: bool
+) -> None:
     """AC1: every include directory is inside the build's FuseSoC export."""
-    root = _write_project(tmp_path / "proj")
+    root = _write_project(tmp_path / "proj", relocated=relocated)
     prepared = _prepare(root, selector)
     export = prepared.build_root.resolve()
-    mirror = prepared.work_root.resolve() / "core-mirror"
     folders = [Path(folder).resolve() for folder in prepared.resolved.rtl_include_dirs]
     recipe_folders = _recipe_incdirs(prepared)
     assert folders and recipe_folders
     for folder in (*folders, *recipe_folders):
         assert folder.is_relative_to(export), folder
-        assert not folder.is_relative_to(mirror), folder
     assert _holds(folders, "listed.vh")
     assert not _holds(folders, "unlisted.vh")
     # No absolute checkout or generation path reaches the recipe, so the names
@@ -183,7 +192,7 @@ def test_isolated_sim_include_dirs_hold_only_listed_headers(tmp_path: Path, sele
     text = _recipe_text(prepared)
     assert str(root) not in text
     assert str(prepared.work_root) not in text
-    assert mirror.is_dir()
+    assert_resolved_in_place(tmp_path)
     _write_project_core(root, headers=False)
     assert not list(_prepare(root, selector).work_root.rglob("listed.vh"))
 
@@ -208,11 +217,12 @@ def _prepare_coverage(
 
 
 @pytest.mark.usefixtures("real_fusesoc")
-def test_isolated_traced_sim_resolves_through_mirror(tmp_path: Path) -> None:
-    """AC1 for traced Simulation: the injected packaged dump module keeps its absolute name."""
+@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
+def test_isolated_traced_sim_resolves_in_place(tmp_path: Path, relocated: bool) -> None:
+    """AC1 for traced Simulation: the injected dump module is named like any Stealth source."""
     from booley.flows.sim.trace_overlay import write_trace_overlay
 
-    root = _write_project(tmp_path / "proj")
+    root = _write_project(tmp_path / "proj", relocated=relocated)
     handle = _handle(root, "sim_icarus")
     overlay = write_trace_overlay(handle)
     try:
@@ -223,9 +233,10 @@ def test_isolated_traced_sim_resolves_through_mirror(tmp_path: Path) -> None:
         )
     finally:
         overlay.cleanup()
-    dump = [item for item in prepared.resolved.files if item.name.endswith("booley_vcd_dump.sv")]
+    dump = [item for item in prepared.resolved.files if "booley_vcd_dump" in item.name]
     assert dump
-    assert all(Path(item.name).is_absolute() for item in dump)
+    assert not any(Path(item.name).is_absolute() for item in dump)
+    assert_resolved_in_place(tmp_path)
 
 
 @pytest.mark.usefixtures("real_fusesoc")
@@ -244,41 +255,20 @@ def test_isolated_absolute_include_keeps_reuse_off(tmp_path: Path) -> None:
 
 
 def _write_project_core(root: Path, **core_options: Any) -> None:
-    """Rewrite the isolated Project core under ``.booley/cores``."""
-    path = root / ".booley" / "cores" / "design.core"
+    """Rewrite the isolated Project core under the Stealth core root."""
+    path = stealth_core_root(root) / "design.core"
     path.write_text(_core(**core_options), encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    ("name", "core", "expected"),
-    [
-        ("src/acme_lib_design_1/rtl/top.v", "acme:lib:design:1", "rtl/top.v"),
-        ("/abs/rtl/top.v", "acme:lib:design:1", None),
-        ("src/acme_lib_other_1/rtl/top.v", "acme:lib:design:1", None),
-    ],
-    ids=["mirrored", "absolute", "other-core"],
-)
-def test_mirrored_source_path_names_only_mirrored_files(
-    tmp_path: Path, name: str, core: str | None, expected: str | None
-) -> None:
-    """Only a file under its own core's export folder maps back to a Project path."""
-    # Imported here so the module still collects on the base the red run uses.
-    from booley.fusesoc.fusesoc_registry import mirrored_source_path
-
-    root = _write_project(tmp_path / "proj")
-    assert mirrored_source_path(root, ResolvedFile(name, "verilogSource", core=core)) == expected
 
 
 @pytest.mark.usefixtures("real_fusesoc")
 @pytest.mark.parametrize("variant", ["plain", "projected"])
 def test_non_isolated_sim_preparation_is_unchanged(tmp_path: Path, variant: str) -> None:
-    """AC4: no mirror, build roots untouched, literal include dirs and names, same key records."""
+    """AC4: build roots untouched, literal include dirs and names, same key records."""
     root = _write_project(tmp_path / "proj", variant)
     sentinel = work_root_for(root, "sim", "sim_verilator", variant="build") / "sentinel"
     sentinel.mkdir(parents=True)
     prepared = _prepare(root, "sim_verilator")
     assert sentinel.is_dir()
-    assert not list(tmp_path.rglob("core-mirror"))
     export = prepared.build_root.resolve() / "src" / "acme_lib_design_1" / "rtl" / "inc"
     assert [Path(d).resolve() for d in prepared.resolved.rtl_include_dirs] == [export]
     assert prepared.core_closure is not None
@@ -288,49 +278,34 @@ def test_non_isolated_sim_preparation_is_unchanged(tmp_path: Path, variant: str)
 @pytest.mark.usefixtures("real_fusesoc")
 @pytest.mark.parametrize("variant", ["isolated", "plain", "projected"])
 def test_sim_dry_run_command_by_layout(tmp_path: Path, variant: str) -> None:
-    """An isolated preview names the mirror the run renders and writes nothing; others are unchanged."""
+    """The preview is the setup command the run uses and writes nothing."""
     root = _write_project(tmp_path / "proj", variant)
     handle = _handle(root, "sim_icarus")
     build_root = work_root_for(root, "sim", "sim_icarus", variant="preview")
     command = simulation_setup_command(handle, build_root=build_root)
+    assert command == setup_command_for_handle(handle, build_root=build_root)
+    assert not build_root.exists()
     if variant == "isolated":
-        assert command[command.index("--cores-root") + 1] == str(
-            build_root.resolve() / "core-mirror"
-        )
-        assert not build_root.exists()
-        assert not list(tmp_path.rglob("core-mirror"))
-    else:
-        assert command == setup_command_for_handle(handle, build_root=build_root)
-
-
-@pytest.mark.usefixtures("real_fusesoc")
-def test_isolated_sim_dry_run_rejects_entry_that_is_not_a_regular_file(tmp_path: Path) -> None:
-    """A fileset entry naming a directory fails the preview, as it fails the run."""
-    root = _write_project(tmp_path / "proj")
-    (root / "rtl" / "dir.v").mkdir()
-    (root / ".booley" / "cores" / "bad.core").write_text(
-        "CAPI=2:\nname: acme:lib:bad:1\nfilesets:\n  rtl:\n    files: [rtl/dir.v]\n",
-        encoding="utf-8",
-    )
-    handle = _handle(root, "sim_icarus")
-    with pytest.raises(SimulationBuildPreparationError, match="not a regular file"):
-        simulation_setup_command(handle, build_root=work_root_for(root, "sim", "sim_icarus"))
+        assert command[command.index("--cores-root") + 1] == str(stealth_core_root(root).resolve())
+        assert any(argument.startswith("--stealth-core-root=") for argument in command)
+        assert_resolved_in_place(tmp_path)
 
 
 @pytest.mark.usefixtures("real_fusesoc")
 @pytest.mark.parametrize("trace", [False, True], ids=["plain", "trace"])
-def test_isolated_coverage_foreign_paths_cover_prepared_headers(
-    tmp_path: Path, trace: bool
+@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
+def test_isolated_coverage_build_resolves_in_place(
+    tmp_path: Path, trace: bool, relocated: bool
 ) -> None:
-    """Coverage builds read only listed headers; each exported header is named by ``foreign_paths``."""
-    root = _write_project(tmp_path / "proj", dependency=True)
+    """Coverage builds read only listed headers and name sources by Project path."""
+    root = _write_project(tmp_path / "proj", dependency=True, relocated=relocated)
     prepared, _vlnv = _prepare_coverage(root, trace=trace)
     folders = [Path(folder).resolve() for folder in prepared.resolved.rtl_include_dirs]
     assert folders
     assert all(folder.is_relative_to(prepared.build_root.resolve()) for folder in folders)
     assert _holds(folders, "listed.vh")
     assert not _holds(folders, "unlisted.vh")
-    assert (prepared.work_root / "core-mirror").is_dir()
+    assert_resolved_in_place(tmp_path)
     # The names Verilator records (hence coverage point IDs) do not depend on the checkout.
     assert str(root) not in _recipe_text(prepared)
     request = prepare_coverage_collection(
@@ -339,12 +314,6 @@ def test_isolated_coverage_foreign_paths_cover_prepared_headers(
         artifact_root=tmp_path / "artifacts",
         trace=trace,
     )
+    assert {source.path for source in request.target.sources} == {"rtl/top.v", "dep/dep.v"}
     headers = {item.name for item in prepared.resolved.files if item.is_include}
-    assert {name for name in headers if "dep.vh" in name or "listed.vh" in name}
-    for header in headers:
-        # FuseSoC joins export names with the host separator; Verilator records them with "/".
-        name = header.replace("\\", "/")
-        assert name in request.target.foreign_paths, name
-        # ``src/<core>/<Project-relative path>``
-        assert request.target.foreign_paths[name] == name.split("/", 2)[2]
     assert any(f"-booley{'trace' if trace else ''}coverage" in name for name in headers)

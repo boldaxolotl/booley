@@ -62,7 +62,7 @@ from booley.flows.target_parameters import vlogparam_specs
 from booley.flows.terminal_progress import ProgressText, observe_source_names
 from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.core_projection import native_cores_ignored
+from booley.fusesoc.core_projection import projection_enabled
 from booley.presentation import colors
 from booley.presentation.terminal_table import render_table
 from booley.runtime.platform_paths import posix_relpath
@@ -387,12 +387,12 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
     def _reachable_dirs(
         self, target: str, resolved: Any, sources: Sequence[EdamFile], include_dirs: Sequence[Path]
     ) -> tuple[Path, ...]:
-        """Folders whose files must join the cache key; empty outside isolated Projects.
+        """Folders whose files must join the cache key; empty outside Stealth Projects.
 
         The whole build root is included: it holds only FuseSoC output of listed
         files, so a test-only header a source reaches through ``../`` counts too.
         """
-        if not native_cores_ignored(self._target_handle(target).project_root):
+        if not projection_enabled(self._target_handle(target).project_root):
             return ()
         folders = {
             Path(resolved.build_root),
@@ -415,12 +415,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                     handle, ref, build_root=selected_root, runner=runner
                 )
             return fusesoc_registry.resolve_target_handle(
-                handle,
-                build_root=selected_root,
-                library_plan=fusesoc_registry.build_library_plan(
-                    handle.project_root, selected_root
-                ),
-                runner=runner,
+                handle, build_root=selected_root, runner=runner
             )
 
     def _prepare_fpga_command(self, target: str) -> _PreparedFpgaCommand:

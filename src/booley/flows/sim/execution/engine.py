@@ -155,30 +155,12 @@ _NO_WAVEFORM_REMEDY = (
 )
 # Cap on listed candidate dump files: the reason lands on one RESULT line.
 _MAX_TRACE_CANDIDATES = 5
-_PACKAGED_DUMP_IDENTITY = Path("booley-package/refs/booley_vcd_dump.sv")
 
 
-def _is_packaged_dump_source(attempt: _Attempt, source: Path, project_root: Path) -> bool:
-    if source.is_relative_to(project_root):
-        return False
-    if not (attempt.trace_requested and attempt.prepared.eda_tool == "icarus"):
-        return False
-    try:
-        return source == trace_overlay.packaged_vcd_dump_source()
-    except fusesoc_registry.FuseSocError as exc:
-        raise SimulationBuildSlotError(str(exc)) from exc
-
-
-def _prepared_source_identity(
-    name: str, source: Path, project_root: Path, *, is_packaged_dump: bool, mirrored: str | None
-) -> Path:
-    """Name one prepared source; *mirrored* is its Project-relative private-mirror path."""
+def _prepared_source_identity(name: str, source: Path, project_root: Path) -> Path:
+    """Name one prepared source by its path in the Project, or as FuseSoC exported it."""
     declared = Path(name)
-    if is_packaged_dump:
-        relative = _PACKAGED_DUMP_IDENTITY
-    elif mirrored is not None:
-        relative = Path(mirrored)
-    elif declared.is_absolute():
+    if declared.is_absolute():
         relative = source.relative_to(project_root)
     else:
         relative = declared
@@ -505,10 +487,7 @@ class PreparedOrdinaryGroup:
             source = item.absolute(root)
             source = lexical_booley_path(booley_dir, source)
             try:
-                is_packaged_dump = _is_packaged_dump_source(self._attempt, source, project_root)
-                if not source.is_file() or not (
-                    is_packaged_dump or source.is_relative_to(project_root)
-                ):
+                if not source.is_file() or not source.is_relative_to(project_root):
                     raise SimulationBuildSlotError(
                         f"unsafe prepared Simulation source: {item.name}"
                     )
@@ -517,13 +496,7 @@ class PreparedOrdinaryGroup:
                 raise SimulationBuildSlotError(
                     f"cannot authenticate prepared Simulation source: {item.name}: {exc}"
                 ) from exc
-            relative = _prepared_source_identity(
-                item.name,
-                source,
-                project_root,
-                is_packaged_dump=is_packaged_dump,
-                mirrored=fusesoc_registry.mirrored_source_path(project_root, item),
-            )
+            relative = _prepared_source_identity(item.name, source, project_root)
             if relative in identities:
                 raise SimulationBuildSlotError(
                     f"duplicate prepared Simulation source identity: {relative.as_posix()}"
@@ -1822,7 +1795,7 @@ def prepare_simulation_work(
         trace=trace,
         trace_mode=trace_mode,
         trace_scope=prepared.toplevel,
-        runtime_inputs=declared_runtime_inputs(prepared.resolved, root),
+        runtime_inputs=declared_runtime_inputs(prepared.resolved),
         top=prepared.toplevel,
         cocotb_module=prepared.resolved.cocotb_module or "",
         adapter_result_path=str(identity.result_path),

@@ -574,10 +574,7 @@ def preflight_main(argv: list[str] | None = None) -> int:
     else:
         try:
             resolved = fusesoc_registry.resolve_target_handle(
-                handle,
-                build_root=build_dir,
-                library_plan=fusesoc_registry.build_library_plan(root, build_dir),
-                export=False,
+                handle, build_root=build_dir, export=False
             )
         except fusesoc_registry.FuseSocError as exc:
             return _report_resolution_failure(exc)
