@@ -853,6 +853,9 @@ def test_firings_that_need_no_turn_overlap(
         config = tomllib.loads((root / ".booley" / "booley.toml").read_text(encoding="utf-8"))
         (finding,) = audit_flow_tables(config, ()).findings
         assert finding.check_id == "config.flow-knob-ignored"
+        from booley.runtime.booley_dir import checkout_runtime_dir
+
+        assert not (checkout_runtime_dir(root) / "simulation-run-locks" / "pre-sim").exists()
 
 
 def test_a_waiting_firing_stops_with_its_scope_without_running(
