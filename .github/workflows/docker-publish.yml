@@ -182,7 +182,6 @@ jobs:
             echo "version=$(cat VERSION)"
             echo "revision=$(git rev-parse --short HEAD)"
             echo "source_updated_at=$(git log -1 --format=%cI HEAD)"
-            echo "image_built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
             echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
             echo "substrate_inputs=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
@@ -269,7 +268,6 @@ jobs:
             BOOLEY_VERSION=${{ steps.version.outputs.version }}
             BOOLEY_SOURCE_REVISION=${{ steps.version.outputs.revision }}
             BOOLEY_SOURCE_UPDATED_AT=${{ steps.version.outputs.source_updated_at }}
-            BOOLEY_IMAGE_BUILT_AT=${{ steps.version.outputs.image_built_at }}
             BOOLEY_PAYLOAD_FINGERPRINT=${{ steps.version.outputs.wheel_source_fingerprint }}
             BOOLEY_WHEEL_SHA256=${{ steps.wheel.outputs.wheel_sha256 }}
           labels: |
@@ -313,7 +311,6 @@ jobs:
             echo "version=$(cat VERSION)"
             echo "revision=$(git rev-parse --short HEAD)"
             echo "source_updated_at=$(git log -1 --format=%cI HEAD)"
-            echo "image_built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
             echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
             echo "standard_substrate_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
@@ -395,7 +392,6 @@ jobs:
             BOOLEY_VERSION=${{ steps.version.outputs.version }}
             BOOLEY_SOURCE_REVISION=${{ steps.version.outputs.revision }}
             BOOLEY_SOURCE_UPDATED_AT=${{ steps.version.outputs.source_updated_at }}
-            BOOLEY_IMAGE_BUILT_AT=${{ steps.version.outputs.image_built_at }}
             BOOLEY_PAYLOAD_FINGERPRINT=${{ steps.version.outputs.wheel_source_fingerprint }}
             BOOLEY_WHEEL_SHA256=${{ steps.wheel.outputs.wheel_sha256 }}
           labels: |
