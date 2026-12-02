@@ -17,6 +17,7 @@ from booley.targets.domain import TargetHandle
 from .contract import PreSimScopeStoppedError
 
 _POLL_S = 0.5  # how long one wait round lasts before a cancelled scope is noticed
+_TEST_STRIPES = 64  # Test keys share this many locks, so a large batch cannot exhaust descriptors
 
 
 def _lock_path(root: Path, key: str) -> Path:
@@ -29,8 +30,13 @@ def _lock_keys(handle: TargetHandle, test_names: tuple[str, ...], mode: str) -> 
 
     One order for every firing, so firings that share keys cannot deadlock. Test keys are
     held in both modes, so a value edited between two firings never lets one Test overlap.
+    A Test always maps to the same stripe, so two Tests that share one only wait for each other.
     """
-    tests = [f"{handle.identity}\0{name}" for name in sorted(set(test_names))]
+    stripes = {
+        int(hashlib.sha256(name.encode("utf-8")).hexdigest(), 16) % _TEST_STRIPES
+        for name in test_names
+    }
+    tests = [f"{handle.identity}\0{stripe}" for stripe in sorted(stripes)]
     return ([handle.identity] if mode == "per-target" or not tests else []) + tests
 
 

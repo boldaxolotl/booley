@@ -871,3 +871,16 @@ def test_a_waiting_firing_stops_with_its_scope_without_running(
 
     assert not (root / "ran").exists()
     _release(root, holder)
+
+
+def test_a_large_batch_holds_a_bounded_number_of_turn_locks(tmp_path: Path) -> None:
+    from booley.flows.sim.execution.pre_sim_turn import _lock_keys
+
+    handle = _turn_handle(tmp_path)
+    names = tuple(f"test_{index}" for index in range(500))
+
+    keys = _lock_keys(handle, names, "per-target")
+
+    assert len(keys) <= 65
+    # One Test maps to the same lock whatever else is in its batch.
+    assert set(_lock_keys(handle, ("test_7",), "per-test")) <= set(keys)
