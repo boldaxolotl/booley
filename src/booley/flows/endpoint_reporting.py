@@ -7,8 +7,8 @@ import logging
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from booley.core.atomic_files import atomic_write_json
@@ -285,7 +285,7 @@ def _process_resources() -> dict[str, float] | None:
 
 
 def _report_document(endpoint: EndpointState, result: EndpointOutcome) -> dict[str, Any]:
-    elapsed_s = round(time.monotonic() - endpoint._start_time, 2)
+    elapsed_s = round(monotonic() - endpoint._start_time, 2)
     passed = result.exit_code == EXIT_SUCCESS
     identity_key = "flow" if endpoint.endpoint_kind == "flow" else "mcp_tool"
     report: dict[str, Any] = {
