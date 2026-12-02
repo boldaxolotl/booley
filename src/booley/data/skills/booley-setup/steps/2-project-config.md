@@ -392,9 +392,8 @@ native core. Author its filesets relative to the **repository root**:
 file (plan row 10) lives at a path such as
 `.booley/cores/constraints/core.sdc`. Do not create
 resolution symlinks or use escaping `../../` paths. With explicit
-`[stealth] enabled = true`, `booley init` materializes ignored root-level core projections
-and every Booley resolution refreshes them. Validate raw FuseSoC only after the
-projection exists.
+`[stealth] enabled = true`, Booley uses these cores in place. Check them with
+`booley targets <name>` or `booley flow <flow> --dry-run`, never raw `fusesoc`.
 
 #### Editing a native `.core` in place (open footprint only)
 
@@ -911,7 +910,8 @@ Before writing:
   for the reason you recorded.
 - Run `booley doctor` (its "FuseSoC .core checks" phase runs exactly these
   audits). For a changed Target, use the focused `fusesoc run --setup` command
-  above during iteration; Step 4 owns the final deep gate.
+  above during iteration (for a stealth core, `booley targets <name>` instead);
+  Step 4 owns the final deep gate.
 - Where practical, run each Booley Flow in the sandbox against a resolved Target
   (`booley flow <name> --quiet …`) and prove the fail path with a deliberate
   mutation — a passing-only check is not evidence the Flow can detect a

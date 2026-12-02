@@ -197,7 +197,7 @@ def _prepare(path: Path) -> int:
 
 
 def _reconcile_core_library(worktree: Path) -> None:
-    """Write the core projections a Flow run would; a failure only warns."""
+    """Delete the root core copies older versions wrote, as a Flow run does; a failure only warns."""
     from booley.fusesoc import core_projection
 
     try:

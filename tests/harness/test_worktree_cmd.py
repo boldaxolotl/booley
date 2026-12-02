@@ -428,7 +428,7 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
         cwd, hook_dir = (worktree / "hook-marker.txt").read_text(encoding="utf-8").splitlines()
         assert Path(cwd).resolve() == worktree.resolve()
         assert Path(hook_dir).resolve() == nested.resolve()
-        assert (worktree / ".booley-projected-gen.core").is_file()
+        assert not list(worktree.glob(PROJECTED_CORE_GLOB))
         return
     assert code == 1 and "rc=3" in capsys.readouterr().err
     assert not nested.exists()
@@ -438,7 +438,9 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
 
 
 @pytest.mark.parametrize("layout", ["snapshot", "versioned", "ignore-native", "stealth-off"])
-def test_prepare_leaves_the_worktrees_core_projections_current(layout: str, request) -> None:
+def test_prepare_and_resolution_leave_no_core_copies(layout: str, request) -> None:
+    from booley.fusesoc.fusesoc_registry import setup_command_for_handle
+    from booley.targets.catalog import TargetCatalog
     from tests.git_support import git
 
     versioned = layout in ("versioned", "ignore-native")
@@ -451,32 +453,31 @@ def test_prepare_leaves_the_worktrees_core_projections_current(layout: str, requ
         _write(config, text.replace("enabled=true", "enabled=true\nignore_native_cores=true"))
         git(root / ".booley", "commit", "-qam", "ignore native")
     worktree = _git_worktree(root, "t3-cores")
+    older = worktree / ".booley-projected-older.core"
+    _write(older, "CAPI=2:\n# Booley stealth core projection: .booley/cores/older.core\n")
 
-    def assert_current() -> None:
-        assert _prepare(worktree) == 0
-        assert inspection_blocker(worktree) == ""
-        assert bool(list(worktree.glob(PROJECTED_CORE_GLOB))) is (layout != "stealth-off")
+    assert _prepare(worktree) == 0
 
-    assert_current()
-    # The rerun must project a core authored since the first run.
-    _write(worktree / ".booley/cores/added.core", "CAPI=2:\nname: ::added:0\n")
-    assert_current()
+    assert not older.exists()
+    assert inspection_blocker(worktree) == ""
+    _write(
+        worktree / ".booley/cores/added.core",
+        "CAPI=2:\nname: ::added:0\ntargets:\n  added: {toplevel: added, default_tool: verilator}\n",
+    )
+    handle = TargetCatalog.build(worktree).select("added")
+    setup_command_for_handle(handle, build_root=worktree / "build")
+    assert not list(worktree.glob(PROJECTED_CORE_GLOB))
 
 
-@pytest.mark.parametrize("cause", ["foreign-file", "hook-breaks-config"])
 def test_prepare_warns_when_the_core_copies_cannot_be_refreshed(
-    cause: str, versioned_project: Path, capsys
+    versioned_project: Path, capsys
 ) -> None:
-    if cause == "hook-breaks-config":
-        _commit_hook(
-            versioned_project / ".booley",
-            "import os, pathlib\n"
-            "pathlib.Path(os.environ['BOOLEY_DIR'], 'booley.toml').write_bytes(b'# \\xe9\\n')\n",
-        )
+    _commit_hook(
+        versioned_project / ".booley",
+        "import os, pathlib\n"
+        "pathlib.Path(os.environ['BOOLEY_DIR'], 'booley.toml').write_bytes(b'# \\xe9\\n')\n",
+    )
     worktree = _git_worktree(versioned_project, "t3-foreign")
-    foreign = worktree / ".booley-projected-top.core"
-    _write(foreign, "mine\n")
-    named = foreign.name if cause == "foreign-file" else "utf-8"
 
     assert _prepare(worktree) == 0
 
@@ -487,9 +488,8 @@ def test_prepare_warns_when_the_core_copies_cannot_be_refreshed(
         if line.startswith("WARNING: stealth core copies not refreshed:")
     ]
     assert len(warnings) == 1, f"no projection warning in: {err}"
-    assert named in warnings[0]
+    assert "utf-8" in warnings[0]
     assert (worktree / ".booley").is_dir()
-    assert foreign.read_text(encoding="utf-8") == "mine\n"
 
 
 @pytest.mark.parametrize("outcome", ["ok", "external", "fails"])

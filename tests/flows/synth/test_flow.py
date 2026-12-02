@@ -610,7 +610,7 @@ def test_dry_run_records_evidence_for_projected_stealth_core(
     (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
     (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
     synth_cli.project = work_dir
-    synth_cli.resolution.resolve = _real_resolve_handle
+    synth_cli.resolution.resolve = _REAL_RESOLVE_HANDLE
 
     dry = synth_cli.plan(target="syn")
     synth_cli.run(target="syn")
@@ -669,12 +669,13 @@ def test_synth_plan_identity_matches_in_booley_worktree(
         == 0
     )
 
+    # A plain Stealth Project runs FuseSoC through the launcher, not the test's command.
+    resolve = _real_resolve_handle if isolation == "isolated" else _REAL_RESOLVE_HANDLE
+
     def plans(checkout: Path):
         synth_cli.project = checkout
         with (
-            patch.object(
-                fusesoc_registry, "resolve_target_handle", side_effect=_real_resolve_handle
-            ),
+            patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve),
             patch.object(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE),
         ):
             dry = synth_cli.plan(target="syn")

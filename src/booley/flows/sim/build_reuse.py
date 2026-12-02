@@ -261,7 +261,7 @@ def capture_core_closure(
 
     Call while Booley's trace and coverage overlay cores still exist: they are
     removed right after preparation, before the reuse key is computed. Every
-    Booley FuseSoC library root (Project, stealth cores, projections, isolated
+    Booley FuseSoC library root (Project, stealth cores, isolated
     registry) lives under the Project Root, so a core outside it declines.
     """
     try:

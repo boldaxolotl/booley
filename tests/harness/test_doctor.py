@@ -5223,20 +5223,16 @@ def test_invalid_endpoint_config_is_left_to_the_endpoint_check(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("location", "where", "refresh"),
+    ("location", "where"),
     [
-        ("HOST", "booley init", ", or run booley init"),
-        (
-            "HAND_WRITTEN_SANDBOX",
-            "booley init in this Sandbox",
-            ", or run booley init in this Sandbox",
-        ),
-        ("ISSUED_SANDBOX", "booley init on the host", ""),
+        ("HOST", "booley init"),
+        ("HAND_WRITTEN_SANDBOX", "booley init in this Sandbox"),
+        ("ISSUED_SANDBOX", "booley init on the host"),
     ],
     ids=["host", "hand-written", "issued"],
 )
 def test_init_fix_hints_name_where_to_run_init(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str, where: str, refresh: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str, where: str
 ) -> None:
     """Plain `booley init` fix hints follow the runtime location, in Doctor and readiness."""
     _core_project(
@@ -5253,24 +5249,12 @@ def test_init_fix_hints_name_where_to_run_init(
     missing = ".booley/.gitignore missing; transient Booley state may be tracked"
     assert _warnings(result, "project.gitignore") == {"None": missing}
     assert _fixes(result, missing) == [where]
-    assert _warnings(result, "stealth.projections-not-current") == {
-        "None": "stealth core projections are missing or stale: missing .booley-projected-hidden.core"
-    }
-    assert _fixes(result, "missing or stale") == [f"run any Booley Flow to refresh them{refresh}"]
     projection = "stealth core projections are not excluded from host git status"
     assert _fixes(result, projection) == [
         f"run {where} to add the generated projection pattern to .git/info/exclude"
     ]
 
 
-_REFRESH = "run any Booley Flow to refresh them, or run booley init"
-_STALE_ROW = (
-    "warn",
-    "stealth.projections-not-current",
-    "stealth core projections are missing or stale: missing .booley-projected-b.core, "
-    "stale .booley-projected-a.core",
-    _REFRESH,
-)
 # #5290: no Flow can remove a copy whose authored core is gone, so its hint names the delete.
 _ORPHAN_ROW = (
     "warn",
@@ -5278,81 +5262,36 @@ _ORPHAN_ROW = (
     "stealth core projections outlive their authored cores: .booley-projected-c.core",
     "delete .booley-projected-c.core from the Project Root",
 )
-_FOREIGN_ROW = (
-    "fail",
-    None,
-    "foreign files block stealth core projections: .booley-projected-b.core",
-    "move or delete each listed file; Booley writes its projection there on the next Flow run",
-)
 
 
 @pytest.mark.parametrize(
-    ("case", "rows", "exit_code"),
+    ("case", "rows"),
     [
-        ("drift", [_STALE_ROW, _ORPHAN_ROW], 0),
-        (
-            "waived",
-            [
-                ("waived", *row[1:3], "Accepted for the #5252 regression test.")
-                for row in (_STALE_ROW, _ORPHAN_ROW)
-            ],
-            0,
-        ),
-        (
-            "foreign",
-            [
-                (
-                    "warn",
-                    "stealth.projections-not-current",
-                    "stealth core projections are missing or stale: stale .booley-projected-a.core",
-                    _REFRESH,
-                ),
-                _FOREIGN_ROW,
-            ],
-            1,
-        ),
-        (
-            "unrenderable",
-            [
-                (
-                    "fail",
-                    None,
-                    "could not inspect stealth core projections: authoritative core lacks "
-                    "leading CAPI=2: marker: {core}",
-                    "fix the authored core, then run any Booley Flow to refresh the "
-                    "projections, or run booley init",
-                )
-            ],
-            1,
-        ),
+        ("missing", []),
+        ("orphan", [_ORPHAN_ROW]),
+        ("waived", [("waived", *_ORPHAN_ROW[1:3], "Accepted for the #5252 regression test.")]),
+        ("foreign", []),
     ],
-    ids=["drift", "waived", "foreign", "unrenderable"],
+    ids=["missing", "orphan", "waived", "foreign"],
 )
 def test_stealth_projection_rows_split_refreshable_from_blocking(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
     rows: list[tuple[str, str | None, str, str]],
-    exit_code: int,
 ) -> None:
-    """Missing or stale copies WARN (waivable); a foreign file or bad core still FAILs."""
-    names = ("a", "b", "c")
-    cores = {f".booley/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in names}
+    """An owned leftover copy WARNs (waivable); missing copies and a foreign file give no row."""
+    cores = {f".booley/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
     booley_dir = _core_project(tmp_path, monkeypatch, cores, toml="\n[stealth]\nenabled = true\n")
-    core_projection.reconcile_projected_cores(tmp_path)
     git_init(tmp_path)
     exclude = tmp_path / ".git" / "info" / "exclude"
     exclude.parent.mkdir(exist_ok=True)
     exclude.write_text(f"/{core_projection.PROJECTED_CORE_GLOB}\n", encoding="utf-8")
-    body = "CAPI=2:\nname: ::a:1\n" if case != "unrenderable" else "name: ::a:1\n"
-    (booley_dir / "cores" / "a.core").write_text(body, encoding="utf-8")
-    projected_b = tmp_path / ".booley-projected-b.core"
+    leftover = "CAPI=2:\n# Booley stealth core projection: .booley/cores/c.core\n"
+    if case in {"orphan", "waived"}:
+        (tmp_path / ".booley-projected-c.core").write_text(leftover, encoding="utf-8")
     if case == "foreign":
-        projected_b.write_text("CAPI=2:\nname: ::b:0\n", encoding="utf-8")
-    elif case != "unrenderable":
-        projected_b.unlink()
-    if case in {"drift", "waived"}:
-        (booley_dir / "cores" / "c.core").unlink()
+        (tmp_path / ".booley-projected-b.core").write_text("CAPI=2:\nname: ::b:0\n", "utf-8")
     if case == "waived":
         (booley_dir / "doctor-waivers.toml").write_text(
             'version = 1\n[[waiver]]\ncheck = "stealth.projections-not-current"\n'
@@ -5366,19 +5305,15 @@ def test_stealth_projection_rows_split_refreshable_from_blocking(
         (f.severity.value, f.check_id, f.message, f.fix)
         for f in result.findings
         if "stealth core projections" in f.message
-        and f.severity is not Severity.SKIP
+        and f.severity not in {Severity.SKIP, Severity.PASS}
         and "excluded" not in f.message
     ]
-    assert shown == [
-        (sev, cid, msg.replace("{core}", str(booley_dir / "cores" / "a.core")), fix)
-        for sev, cid, msg, fix in rows
-    ]
-    assert result.exit_code == exit_code
+    assert shown == rows
+    assert result.exit_code == 0
     skip = "skipped - stealth core projections are not current"
-    assert [m for m in finding_messages(result) if m.endswith(skip)] == [
-        f"Flow dry-runs {skip}",
-        f".core audit {skip}",
-    ]
+    assert [m for m in finding_messages(result) if m.endswith(skip)] == (
+        [f"Flow dry-runs {skip}", f".core audit {skip}"] if rows else []
+    )
 
 
 _FIXED_EVIDENCE_PATTERNS = (
