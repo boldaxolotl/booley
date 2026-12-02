@@ -5070,17 +5070,13 @@ def test_doctor_fails_on_booley_dir_pin_mismatch(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
-@pytest.mark.parametrize(
-    ("venue", "layout"),
-    [("host", "linked"), ("host", "directory"), ("sandbox", "linked")],
-    ids=["host-linked", "host-directory", "sandbox-linked"],
-)
-def test_doctor_warns_that_a_linked_booley_dir_is_deprecated(tmp_path, monkeypatch, venue, layout):
+@pytest.mark.parametrize("case", ["host-linked", "host-directory", "sandbox-linked"])
+def test_doctor_warns_that_a_linked_booley_dir_is_deprecated(tmp_path, monkeypatch, case):
     from booley.core import booley_dir_pin
 
+    venue, layout = case.split("-")
     monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    project = tmp_path / "project"
-    project.mkdir()
+    project = tmp_path
     write_project(project)
     entry, ext = project / ".booley", project / "ext"
     if layout == "linked":
@@ -5096,8 +5092,8 @@ def test_doctor_warns_that_a_linked_booley_dir_is_deprecated(tmp_path, monkeypat
     warn = got.get("project.booley-dir-link")
     assert (warn is None) == (layout == "directory")
     if warn:
-        assert warn.severity is Severity.WARN
-        assert str(entry) in warn.message and str(ext) in warn.message
+        assert warn.severity is Severity.WARN and str(entry) in warn.message
+        assert str(ext) in warn.message
         assert all(s in warn.fix for s in ("booley init", "Versioned", "recreate"))
 
 
