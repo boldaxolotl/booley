@@ -214,6 +214,23 @@ def test_unusable_templated_run_directory_is_an_infrastructure_failure(
     assert list(locks.glob("*.lock")) == []
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_unremovable_templated_run_directory_keeps_the_launch_an_infrastructure_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A launch that leaves a FIFO in its run directory cannot be cleaned: not a Target verdict."""
+
+    def _launch(cmd):
+        os.mkfifo(Path(launched_work(cmd).run_cwd) / "pipe")
+        return _fake_proc(rc=0, stdout="passed")
+
+    result, _ = _copyto_run(tmp_path, monkeypatch, launch=_launch, run_cwd="runs/{attempt}")
+
+    assert result.exit_code == EXIT_ERROR
+    assert "RESULT: ERROR (baseline:" in result.report_text
+    assert "unsafe run-directory entry" in result.report_text
+
+
 def test_staged_input_is_removed_after_timeout(tmp_path: Path, monkeypatch) -> None:
     visible: list[bool] = []
     run_dir = tmp_path / "run"

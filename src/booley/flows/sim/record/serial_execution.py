@@ -104,6 +104,7 @@ from .run_directory import (
     claimed_run_directory,
     expand_run_directory,
     require_run_directory_outside,
+    target_run_key,
 )
 from .test_run_binding import observation_test_runs, work_item_test_runs
 from .test_run_files import TRACE_WARNING_CODE
@@ -646,22 +647,29 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         """
         if not run_directory.owned:
             return self._execute_claimed_group(
-                request, build_directory, build_attempt, run_directory, run_directory.path, False
+                request, build_directory, build_attempt, run_directory, None
             )
         with claimed_attempt_run_directory(request, run_directory) as run_cwd:
             return self._execute_claimed_group(
-                request, build_directory, build_attempt, run_directory, run_cwd, True
+                request, build_directory, build_attempt, run_directory, run_cwd
             )
 
     def _execute_claimed_group(
-        self, request, build_directory, build_attempt, run_directory, run_cwd, claimed
+        self, request, build_directory, build_attempt, run_directory, claimed_run_cwd
     ) -> SimulationResult:
+        """Build and launch; *claimed_run_cwd* is the claimed owned directory, else ``None``."""
         started = time.monotonic()
         inputs = self._group_inputs(request)
         runs = work_item_test_runs(request.work_item)
         with inputs.execution.ordinary_group(inputs.handle, inputs.names, runs) as group:
             prepared = self._prepare_bundle_artifacts(
-                request, build_directory, build_attempt, group, inputs, started, run_cwd
+                request,
+                build_directory,
+                build_attempt,
+                group,
+                inputs,
+                started,
+                claimed_run_cwd or run_directory.path,
             )
             if isinstance(prepared, SimulationResult):
                 return prepared
@@ -680,7 +688,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             (build_result, bundle, group),
             inputs,
             started,
-            run_cwd if claimed else None,
+            claimed_run_cwd,
         )
 
     def _prepare_bundle_artifacts(
@@ -916,7 +924,7 @@ def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt
         configured,
         project_root=request.project_root,
         simulation_record_id=cast(str, request.manifest.document["simulation_record_id"]),
-        target_key=target["selector"].replace("/", "%2F"),
+        target_key=target_run_key(target["selector"]),
         work_item_key=request.store.work_item_directory(
             cast(str, request.work_item["work_item_id"])
         ).name,

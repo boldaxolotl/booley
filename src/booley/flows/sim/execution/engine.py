@@ -1085,17 +1085,30 @@ class SimulationExecution:
     ) -> SimulationLaunch:
         """Launch in the attempt's run directory, claimed (and removed after) when templated."""
         handle = build._target
-        with ExitStack() as stack:
-            try:
-                run_cwd = stack.enter_context(_private_run_directory(handle, attempt))
-            except (ValueError, OSError) as exc:  # an unusable run directory, not a Target defect
-                return SimulationLaunch(
-                    _infrastructure_outcome(
-                        handle, attempt, build._build, "run_directory", str(exc), started
-                    )
+        stack = ExitStack()
+        try:
+            run_cwd = stack.enter_context(_private_run_directory(handle, attempt))
+        except (ValueError, OSError) as exc:  # an unusable run directory, not a Target defect
+            return SimulationLaunch(
+                _infrastructure_outcome(
+                    handle, attempt, build._build, "run_directory", str(exc), started
                 )
-            work = replace(attempt.work, run_cwd=str(run_cwd))
-            return self._launch_in_run_directory(build, replace(attempt, work=work), started)
+            )
+        work = replace(attempt.work, run_cwd=str(run_cwd))
+        launch: SimulationLaunch | None = None
+        try:
+            with stack:
+                launch = self._launch_in_run_directory(build, replace(attempt, work=work), started)
+        except (ValueError, OSError) as exc:
+            if launch is None:
+                raise
+            # Removing the owned directory failed after the launch finished; do not lose it.
+            return SimulationLaunch(
+                _infrastructure_outcome(
+                    handle, attempt, build._build, "run_directory", str(exc), started
+                )
+            )
+        return launch
 
     def _launch_in_run_directory(
         self, build: SimulationBuildHandle, attempt: _Attempt, started: float
@@ -1681,14 +1694,18 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
         yield root / attempt.work.run_cwd
         return
     # Imported here: ``booley.flows.sim.record`` imports this module.
-    from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
+    from booley.flows.sim.record.run_directory import (
+        claimed_run_directory,
+        expand_run_directory,
+        target_run_key,
+    )
 
     token = attempt.identity.attempt_token
     run = expand_run_directory(
         configured,
         project_root=root,
         simulation_record_id=token,
-        target_key=handle.selector.replace("/", "%2F"),
+        target_key=target_run_key(handle.selector),
         work_item_key=token,
         attempt_key=token,
     )

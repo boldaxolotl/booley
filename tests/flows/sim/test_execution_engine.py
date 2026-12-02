@@ -53,6 +53,7 @@ from booley.flows.sim.build_session import (
     preview_generation_root,
     simulation_build_slot,
 )
+from booley.flows.sim.config import unfilled_run_cwd
 from booley.flows.sim.execution import (
     NamedTests,
     SimulationExecution,
@@ -2185,6 +2186,20 @@ def test_preview_shows_unfilled_run_cwd_placeholders(
     exported = shlex.quote(str((tmp_path.resolve() / shown).resolve()))
     assert f"BOOLEY_RUN_CWD={exported}" in script
     assert not (tmp_path / "runs").exists()
+
+
+@pytest.mark.parametrize(
+    ("configured", "shown"),
+    [
+        ("runs/{{attempt}}", "runs/{{attempt}}"),  # escaped braces are literal text
+        ("runs/{bogus}", "runs/{bogus}"),  # planning rejects it; the text stays as configured
+        ("{test}/{attempt}", "<test>/<attempt>"),
+    ],
+)
+def test_unfilled_run_cwd_keeps_text_that_is_not_a_clean_template(
+    configured: str, shown: str
+) -> None:
+    assert unfilled_run_cwd(configured) == shown
 
 
 def test_preview_resolves_configuration_from_each_handle_root(tmp_path: Path) -> None:

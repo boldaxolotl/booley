@@ -56,7 +56,12 @@ from .model import (
 from .planning import manifest_digest, verify_workload
 from .pre_sim_evidence import PreSimFiring, PreSimFiringDecoder
 from .resume import ValidatedResumeManifest
-from .run_directory import expand_run_directory, literal_run_path, require_literal_run_directory
+from .run_directory import (
+    expand_run_directory,
+    literal_run_path,
+    require_literal_run_directory,
+    target_run_key,
+)
 from .scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt, work_item_label
 from .store import SimulationRecordRecovery, SimulationRecordStore, collect_pre_sim_firings
 from .test_run_binding import observation_test_runs
@@ -697,7 +702,7 @@ def _scheduled_collision_key(
         cast(str, run_cwd["configured"]),
         project_root=project_root,
         simulation_record_id=cast(str, manifest.document["simulation_record_id"]),
-        target_key=target["selector"].replace("/", "%2F"),
+        target_key=target_run_key(target["selector"]),
         work_item_key=store.work_item_directory(work_item_id).name,
         attempt_key=f"{ordinal:04d}-{attempt_id}",
     )

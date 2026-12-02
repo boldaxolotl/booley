@@ -47,9 +47,13 @@ def resolve_run_cwd(work_dir: Path | str | None = None) -> str:
 def unfilled_run_cwd(configured: str) -> str:
     """Show each placeholder of *configured* as ``<name>``; a literal value is unchanged.
 
-    For a run directory no attempt has filled yet, so no path carries a brace.
+    For a run directory no attempt has filled yet, so no path carries a placeholder brace.
     """
-    for name in sorted(_RUN_CWD_FIELDS):
+    try:
+        placeholders = parse_run_cwd_template(configured)
+    except ValueError:  # planning rejects it; keep the text as configured
+        return configured
+    for name in placeholders:
         configured = configured.replace("{" + name + "}", f"<{name}>")
     return configured
 
