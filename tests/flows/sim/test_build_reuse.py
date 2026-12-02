@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import yaml
 
 from booley.flows.sim import build_reuse
 from booley.flows.sim.build_reuse import (
@@ -644,6 +645,7 @@ def _keyed_generation(
         ),
         environment={},
         core_closure={},
+        booley_make_options=(),
     )
     inputs = dict(session.capture_inputs(prepared))
     # Private seam: capture_inputs stamps time.time_ns(), and the race guard distrusts
@@ -675,6 +677,44 @@ def test_generation_path_never_reaches_the_target_environment_key(
 
     assert keys[0] is not None
     assert keys[0] == keys[1] != keys[2]
+
+
+@posix_only
+def test_only_booley_jobs_count_leaves_the_reuse_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def booley(jobs: int) -> tuple[str, ...]:
+        return (f"-j{jobs}", "VM_PARALLEL_BUILDS=1")
+
+    session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
+
+    def key(options: tuple[str, ...], recorded: tuple[str, ...]) -> str | None:
+        with session:
+            prepared, _ = _keyed_generation(tmp_path, monkeypatch, session)
+            _stock_recipe(prepared.build_root, _CONTAINED_VC, make_options=" ".join(options))
+            prepared.resolved.edam_path.write_text(
+                yaml.safe_dump({"flow_options": {"make_options": list(options)}}), encoding="utf-8"
+            )
+            prepared.booley_make_options = recorded
+            return session.reusable_key(prepared, session.capture_inputs(prepared), hooks=False)
+
+    base = key(booley(24), booley(24))
+    assert base is not None
+    assert key(booley(8), booley(8)) == base
+    changed = {
+        key(("OPT_FAST=-O2", *booley(24)), booley(24)),
+        key(("OPT_FAST=-O2", "OPT_SLOW=-O1", *booley(24)), booley(24)),
+        key(("OPT_SLOW=-O1", "OPT_FAST=-O2", *booley(24)), booley(24)),
+        key(("VM_PARALLEL_BUILDS=0", *booley(24)), booley(24)),
+        key(("-j2",), ()),
+        key(("-j3",), ()),
+        key(booley(24), ()),
+    }
+    assert len(changed) == 7
+    assert base not in changed
+    # Files that do not hold Booley's options exactly once decline reuse.
+    assert key(("OPT_FAST=-O2",), booley(24)) is None
+    assert key((*booley(24), *booley(24)), booley(24)) is None
 
 
 def test_closure_may_name_exact_toolchain_files_outside_every_root(tmp_path: Path) -> None:
