@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.base import SubprocessResult
+from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.sim import build_reuse
 from booley.flows.sim.build_session import simulation_build_slot
 from booley.flows.sim.execution import (
@@ -220,7 +221,7 @@ def _write_project(root: Path, *, options: str = "--timing") -> Path:
     return project
 
 
-def _write_core(project: Path, *, options: str) -> None:
+def _write_core(project: Path, *, options: str, make_options: str = "") -> None:
     """Declare the Target through the Edalize flow API, as Booley setup does."""
     (project / "demo.core").write_text(
         "CAPI=2:\n"
@@ -237,7 +238,8 @@ def _write_core(project: Path, *, options: str) -> None:
         "    flow_options:\n"
         "      tool: verilator\n"
         f"      verilator_options: [{options}]\n"
-        "    filesets: [tb]\n"
+        + (f"      make_options: [{make_options}]\n" if make_options else "")
+        + "    filesets: [tb]\n"
         "    toplevel: tb\n",
         encoding="utf-8",
     )
@@ -349,9 +351,16 @@ def _flags_line(stdout: str) -> str:
     return next(line for line in stdout.splitlines() if "FLAGS=" in line)
 
 
-def test_unchanged_verilator_target_reuses_verified_image(verilator_env: Path) -> None:
+@pytest.mark.parametrize("authored", ["", "-j2"], ids=["booley-jobs", "authored-jobs"])
+def test_unchanged_verilator_target_reuses_verified_image(
+    verilator_env: Path, monkeypatch: pytest.MonkeyPatch, authored: str
+) -> None:
+    _write_core(verilator_env, options="--timing", make_options=authored)
     recorder = _Recorder(verilator_env)
+    # The Job's core share differs between runs; it must not change the reuse key.
+    monkeypatch.setenv(JOB_THREADS_ENV, "24")
     first = _run(verilator_env, recorder, test="first")
+    monkeypatch.setenv(JOB_THREADS_ENV, "8")
     second = _run(verilator_env, recorder, test="second")
     _assert_passed(first)
     _assert_passed(second)
