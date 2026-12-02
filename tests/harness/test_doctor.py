@@ -2298,9 +2298,13 @@ _UNKNOWN = doctor.image_identity.Comparison(doctor.image_identity.Status.UNKNOWN
 _CUSTOM = {"image": "openc910-booley-sandbox"}
 # row: (image build times, run options, warn | pass | silent, text the check's row has or lacks)
 _STALENESS_ROWS = {
-    "derived-stale": ({"base": _NEW, "derived": _OLD}, {}, "warn", "predates its base"),
-    "derived-fresh": ({"base": _OLD, "derived": _NEW}, {}, "pass", "newer than its base"),
-    "derived-base-absent": ({"base": None, "derived": _OLD}, {}, "silent", "its base"),
+    # Provenance alone judges a generated image: one older than `booley-sandbox` is current (#6358).
+    "derived-older-than-base": (
+        {"base": _NEW, "derived": _OLD},
+        {},
+        "pass",
+        "provenance matches the current settings",
+    ),
     "custom-stale": (
         {_CUSTOM["image"]: _OLD},
         {**_CUSTOM, "dockerfile_mtime": 2e9},
@@ -2370,11 +2374,7 @@ def test_sandbox_image_staleness(row, tmp_path, monkeypatch):
 )
 def test_image_stale_names_each_owner_workflow(owner, managed, steps, tmp_path, monkeypatch):
     result = _staleness_run(
-        tmp_path,
-        monkeypatch,
-        created={"base": _NEW, "derived": _OLD},
-        owner=owner,
-        managed=managed,
+        tmp_path, monkeypatch, created={}, bakes=_MISMATCH, owner=owner, managed=managed
     )
 
     (warning,) = finding_messages(result, Severity.WARN, check_id="sandbox.image-stale")
