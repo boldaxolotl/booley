@@ -28,7 +28,12 @@ class OwnRunDirectory:
 
     def __post_init__(self) -> None:
         for path in self.written:
-            if not path.parts or path.is_absolute() or ".." in path.parts:
+            if (
+                not path.parts
+                or path.is_absolute()
+                or ".." in path.parts
+                or any("\\" in part or ":" in part for part in path.parts)
+            ):
                 raise ValueError(f"written path must stay inside the Project Root: {path}")
 
     def build(self) -> None:
@@ -53,7 +58,7 @@ class OwnRunDirectory:
         if not source.is_dir():
             return
         private = {
-            path.parts[len(relative.parts)]
+            os.path.normcase(path.parts[len(relative.parts)])
             for path in self.written
             if len(path.parts) > len(relative.parts)
             and path.parts[: len(relative.parts)] == relative.parts
@@ -61,7 +66,7 @@ class OwnRunDirectory:
         entries = [
             entry
             for entry in sorted(source.iterdir())
-            if entry.name not in private
+            if os.path.normcase(entry.name) not in private
             and not os.path.lexists(self.directory / relative / entry.name)
             and not (not relative.parts and self._is_booley_dir(entry))
         ]

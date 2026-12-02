@@ -166,6 +166,14 @@ def test_build_refuses_a_written_path_through_a_link(project: Path, attempt: Pat
 
 
 def test_written_path_must_stay_inside_the_project(project: Path, attempt: Path) -> None:
-    for bad in ("../x", "/abs", "."):
+    for bad in ("../x", "/abs", ".", "..\\escape/fw.hex", "C:/x"):
         with pytest.raises(ValueError, match="inside the Project Root"):
             _view(project, attempt, bad)
+
+
+def test_written_path_hides_its_project_entry_whatever_the_case(
+    project: Path, attempt: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("os.path.normcase", str.lower)  # a case-insensitive filesystem
+    _view(project, attempt, "BOOT.hex").build()
+    assert "boot.hex" not in _links(attempt)
