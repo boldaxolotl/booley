@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -86,7 +87,14 @@ def project(tmp_path: Path, request: pytest.FixtureRequest) -> Project:
 def test_launcher_resolves_a_stealth_core_in_place(
     project: Project, extra: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    PathToolFake.install(project.tmp / "toolbin", "make", monkeypatch).answer()
+    toolbin = project.tmp / "toolbin"
+    if os.name != "nt":
+        PathToolFake.install(toolbin, "make", monkeypatch).answer()
+    else:  # CreateProcess finds only make.exe, so the real make runs: stub the compiler it calls
+        toolbin.mkdir()
+        (toolbin / "iverilog.cmd").write_bytes(b"@exit /b 0\r\n")
+        (toolbin / "iverilog").write_bytes(b"#!/bin/sh\nexit 0\n")  # for make's sh
+        monkeypatch.setenv("PATH", os.pathsep.join((str(toolbin), os.environ["PATH"])))
     result = project.fusesoc("--build", "--target", "default", *extra)
     assert result.returncode == 0, result.stderr
     work, real = project.tmp / "build/toy_0/default-icarus", project.root.resolve()
