@@ -35,6 +35,7 @@ from booley.flows.sim import faults
 from booley.flows.sim.backends.cocotb_results import decode_results_payload, reconcile
 from booley.flows.sim.build import BuildOutcome
 from booley.flows.sim.build_session import project_compile_surface
+from booley.flows.sim.config import resolve_trace_files
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.execution.contract import (
     PreSimEvidence,
@@ -96,6 +97,12 @@ from .model import (
     frozen_pre_sim_commands,
     frozen_resource_flags,
     grade_observations,
+)
+from .own_run_directory import (
+    OwnRunDirectory,
+    OwnRunDirectoryError,
+    declared_trace_pattern,
+    written_paths,
 )
 from .planning import manifest_digest
 from .pre_sim_evidence import publish_pre_sim_firing
@@ -324,7 +331,46 @@ def claimed_attempt_run_directory(
     }
     require_run_directory_outside(run_directory, request.attempt_directory / "execution-evidence")
     with claimed_run_directory(run_directory, identity=identity) as run_cwd:
+        view = _own_view(request, run_cwd)
+        if view is not None:
+            try:
+                view.build()
+            except OwnRunDirectoryError as exc:
+                raise SimulationRecordIntegrityError(str(exc)) from exc
         yield run_cwd
+
+
+def _plans_own_directory(request: WorkExecutionRequest) -> bool:
+    workload = cast(Mapping[str, object], request.manifest.document["workload"])
+    return cast(Mapping[str, object], workload["run_cwd"])["kind"] == "own"
+
+
+def _own_view(request: WorkExecutionRequest, run_cwd: Path) -> OwnRunDirectory | None:
+    """The own run directory of *run_cwd* when the record plans one (``sim-run-view``)."""
+    if not _plans_own_directory(request):
+        return None
+    workload = cast(Mapping[str, object], request.manifest.document["workload"])
+    root = request.project_root.resolve()
+    destinations = [
+        declaration["destination"]
+        for declaration in cast(tuple[dict[str, str], ...], workload["runtime_inputs"])
+    ]
+    return OwnRunDirectory(
+        directory=run_cwd,
+        project_root=root,
+        booley_dir=resolve_checkout_booley_dir(request.project_root),
+        written=written_paths(root, destinations, resolve_trace_files(request.project_root)),
+    )
+
+
+def link_hook_entries(request: WorkExecutionRequest, run_cwd: Path) -> None:
+    """Link the top-level entries a Pre-Sim Command created into an own run directory."""
+    view = _own_view(request, run_cwd)
+    if view is not None:
+        try:
+            view.link_new_entries()
+        except OwnRunDirectoryError as exc:
+            raise SimulationRecordIntegrityError(str(exc)) from exc
 
 
 @contextmanager
@@ -833,6 +879,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             )
             if failure is not None:
                 return failure
+            link_hook_entries(request, run_cwd)
             return _launch_bundle(
                 request, build_directory, build_result, bundle, group, run_cwd, bindings, started
             )
@@ -1483,7 +1530,15 @@ def _launch_bundle(
         outcome = group.launch_bundle(build_directory, evidence_root, run_cwd)  # type: ignore[attr-defined]
         verification = checked.after_exit()
     return _bundle_result(
-        request, build_directory, build_result, bundle, verification, outcome, bindings, started
+        request,
+        build_directory,
+        build_result,
+        bundle,
+        verification,
+        outcome,
+        bindings,
+        started,
+        run_cwd,
     )
 
 
@@ -1502,7 +1557,15 @@ def bundle_verification(
 
 
 def _bundle_result(
-    request, build_directory, build_result, bundle, verification, outcome, bindings, started
+    request,
+    build_directory,
+    build_result,
+    bundle,
+    verification,
+    outcome,
+    bindings,
+    started,
+    run_cwd,
 ) -> SimulationResult:
     observations = (
         _infrastructure_observations(request, outcome)
@@ -1511,7 +1574,7 @@ def _bundle_result(
     )
     state = settled_state(observations)
     faults.fault_point("before:execution_evidence")
-    evidence = _capture_outcome_evidence(request, outcome)
+    evidence = _capture_outcome_evidence(request, outcome, run_cwd)
     faults.fault_point("after:execution_evidence")
     return simulation_result(
         request,
@@ -1894,12 +1957,11 @@ def capture_private_image(
 
 
 def _capture_outcome_evidence(
-    request: WorkExecutionRequest, outcome: SimulationTargetOutcome
+    request: WorkExecutionRequest, outcome: SimulationTargetOutcome, run_cwd: Path
 ) -> list[dict[str, object]]:
     evidence_root = request.attempt_directory / "evidence"
     durable_directory(evidence_root)
     evidence_root.chmod(0o700)
-    live_root = request.attempt_directory / "execution-evidence"
     references = []
     seen: set[Path] = set()
     for artifact in outcome.artifacts:
@@ -1913,9 +1975,10 @@ def _capture_outcome_evidence(
                 outcome,
                 artifact,
                 evidence_root / f"{len(references) + 1:04d}-{source.name}",
-                live_root,
+                request.attempt_directory / "execution-evidence",
             )
         )
+    references.extend(_declared_output_evidence(request, run_cwd, seen, references))
     if outcome.infrastructure_failure is not None and not outcome.tests:
         failure = outcome.infrastructure_failure
         selection = cast(Mapping[str, object], request.work_item["selection"])
@@ -1943,6 +2006,47 @@ def _capture_outcome_evidence(
             )
         )
     return references
+
+
+def _declared_output_evidence(
+    request: WorkExecutionRequest,
+    run_cwd: Path,
+    captured: set[Path],
+    references: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Keep each declared output the own run directory holds, which is removed after the run.
+
+    Every regular file a relative ``trace_files`` entry matches there, that no artifact
+    already carried, is copied to the attempt's ``evidence/``. Other directories keep
+    their outputs where the run wrote them.
+    """
+    if not _plans_own_directory(request):
+        return []
+    root = run_cwd.resolve()
+    evidence_root = request.attempt_directory / "evidence"
+    taken = {path.resolve() for path in captured}
+    kept: list[dict[str, object]] = []
+    for entry in resolve_trace_files(request.project_root):
+        pattern = declared_trace_pattern(entry)
+        for source in sorted(run_cwd.glob(pattern.as_posix())) if pattern is not None else ():
+            real = source.resolve()
+            if source.is_symlink() or not real.is_file() or real in taken:
+                continue
+            if real != root.joinpath(*source.relative_to(run_cwd).parts):  # below a link
+                continue
+            taken.add(real)
+            destination = evidence_root / f"{len(references) + len(kept) + 1:04d}-{source.name}"
+            durable_copy(source, destination)
+            kept.append(
+                record_reference(
+                    destination,
+                    request.attempt_directory,
+                    destination.read_bytes(),
+                    "declared_output",
+                    request.attempt_id,
+                )
+            )
+    return kept
 
 
 def _outcome_artifact_reference(
@@ -2079,6 +2183,7 @@ __all__ = [
     "capture_bundle_evidence",
     "capture_private_image",
     "claimed_attempt_run_directory",
+    "link_hook_entries",
     "observation_document",
     "publish_build_failure",
     "publish_private_build_attempt",

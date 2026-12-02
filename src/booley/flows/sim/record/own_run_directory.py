@@ -6,10 +6,13 @@ this module only fills it. Every link is absolute and points at the Project entr
 
 from __future__ import annotations
 
+import glob
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
 from booley.runtime.worktree_snapshot import git_ls_files
 
 
@@ -91,3 +94,40 @@ class OwnRunDirectory:
                 f"Git cannot list the untracked files of the Project Root: {self.project_root}"
             )
         return [entry for entry in entries if entry.name not in listed]
+
+
+def declared_trace_pattern(entry: str) -> PurePosixPath | None:
+    """Return the relative pattern of a ``trace_files`` *entry*; ``None`` for a fixed location.
+
+    An absolute entry or one with ``..`` names a place no run directory can contain.
+    """
+    pattern = PurePosixPath(entry.replace("\\", "/"))
+    if not pattern.parts or pattern.is_absolute() or ".." in pattern.parts:
+        return None
+    return pattern
+
+
+def written_paths(
+    project_root: Path, destinations: Iterable[str], trace_files: Iterable[str]
+) -> frozenset[PurePosixPath]:
+    """The Project-relative paths a run writes, so the directory keeps them private.
+
+    These are the simulator dump, every ``copyto`` destination, and each relative
+    ``trace_files`` entry: cut after its first glob component (the literal prefix becomes a
+    real directory) and every Project path it matches now (an existing file is hidden, not
+    linked, so the run writes a fresh private one).
+    """
+    paths = {PurePosixPath(BOOLEY_DUMP_VCD_NAME), *map(PurePosixPath, destinations)}
+    for entry in trace_files:
+        pattern = declared_trace_pattern(entry)
+        if pattern is None:
+            continue
+        magic = [index for index, part in enumerate(pattern.parts) if glob.has_magic(part)]
+        paths.add(
+            PurePosixPath(*pattern.parts[: (magic[0] if magic else len(pattern.parts) - 1) + 1])
+        )
+        paths.update(
+            PurePosixPath(match.relative_to(project_root).as_posix())
+            for match in project_root.glob(pattern.as_posix())
+        )
+    return frozenset(paths)

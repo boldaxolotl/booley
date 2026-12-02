@@ -74,6 +74,7 @@ from booley.runtime.execution_records import ExecutionId
 from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore, SlotToken
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
+from tests.booley_checkouts_support import commit_all, init_repo
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import (
@@ -313,13 +314,18 @@ def _two_item_manifest() -> object:
     return _named_manifest(("alpha", "beta"))
 
 
-def _named_manifest(names: tuple[str, ...]) -> object:
+def _named_manifest(
+    names: tuple[str, ...], run_cwd: tuple[str, str] = ("runs/{test}/{attempt}", "templated")
+) -> object:
+    configured, kind = run_cwd
     document = _manifest()
     document.pop("fingerprints")
     document["workload"]["run_cwd"] = {  # type: ignore[index]
-        "configured": "runs/{test}/{attempt}",
-        "kind": "templated",
-        "placeholders": ["test", "attempt"],
+        "configured": configured,
+        "kind": kind,
+        "placeholders": [
+            name for name in ("record", "test", "attempt") if "{" + name in configured
+        ],
     }
     runtime_identity = {"source_artifact_path": "input.bin", "destination": "inputs/input.bin"}
     document["workload"]["runtime_inputs"] = [  # type: ignore[index]
@@ -340,7 +346,7 @@ def _named_manifest(names: tuple[str, ...]) -> object:
     target = document["target"]
     variant = document["build_variants"][0]  # type: ignore[index]
     document["work_items"] = [
-        _work_item(ordinal, name, target, variant["build_variant_id"])
+        _work_item(ordinal, name, target, variant["build_variant_id"], run_cwd)
         for ordinal, name in enumerate(names)
     ]
     return finalize_manifest(document)
@@ -394,7 +400,13 @@ def _single_item_selection_manifest(kind: str, names: tuple[str, ...]) -> object
     return finalize_manifest(document)
 
 
-def _work_item(ordinal: int, name: str, target: object, variant_id: object) -> dict:
+def _work_item(
+    ordinal: int,
+    name: str,
+    target: object,
+    variant_id: object,
+    run_cwd: tuple[str, str] = ("runs/{test}/{attempt}", "templated"),
+) -> dict:
     identity = {
         "ordinal": ordinal,
         "kind": "ordinary_hdl",
@@ -406,9 +418,9 @@ def _work_item(ordinal: int, name: str, target: object, variant_id: object) -> d
         "arguments": [name],
         "build_variant_id": variant_id,
         "run_directory": {
-            "configured": "runs/{test}/{attempt}",
-            "kind": "templated",
-            "collision_template": "runs/test/attempt",
+            "configured": run_cwd[0],
+            "kind": run_cwd[1],
+            "collision_template": run_cwd[0].replace("{", "").replace("}", ""),
         },
     }
     fingerprint = _sha(identity)
@@ -1496,15 +1508,25 @@ def _coverage_runtime_input(root: Path) -> None:
 
 
 def _coverage_simulation_record_plan(
-    root: Path, *, runtime_input: bool = False, pre_sim_commands: tuple[str, ...] = ()
+    root: Path,
+    *,
+    runtime_input: bool = False,
+    pre_sim_commands: tuple[str, ...] = (),
+    own: bool = False,
 ):
+    """Plan the coverage aggregate; *own* turns on ``sim-run-view`` in a Git Project that
+    tracks a ``data/stimulus.bin`` of other bytes than the runtime input."""
     context = project(root)
     if runtime_input:
         _coverage_runtime_input(root)
     project_data = root / ".booley"
     project_data.mkdir()
     (project_data / "booley.toml").write_text(
-        "[flows.sim]\npre_run_commands = " + json.dumps(pre_sim_commands) + "\n", encoding="utf-8"
+        "[flows.sim]\npre_run_commands = "
+        + json.dumps(pre_sim_commands)
+        + ('\n\n[features]\nenable = ["sim-run-view"]' if own else "")
+        + "\n",
+        encoding="utf-8",
     )
     (project_data / "tests.toml").write_text(
         '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
@@ -1536,6 +1558,11 @@ def _coverage_simulation_record_plan(
         trace=False,
         kind="coverage_aggregate",
     )
+    if own:
+        (root / "data").mkdir()
+        (root / "data/stimulus.bin").write_bytes(b"tracked")
+        init_repo(root)
+        commit_all(root)
     return plan, target
 
 
@@ -1545,9 +1572,10 @@ def _run_coverage_simulation_record(
     *,
     runtime_input: bool = False,
     pre_sim_commands: tuple[str, ...] = (),
+    own: bool = False,
 ):
     plan, target = _coverage_simulation_record_plan(
-        root, runtime_input=runtime_input, pre_sim_commands=pre_sim_commands
+        root, runtime_input=runtime_input, pre_sim_commands=pre_sim_commands, own=own
     )
     assert tuple(plan.manifest.document["workload"]["source_recipe"]["pre_sim_commands"]) == (
         pre_sim_commands

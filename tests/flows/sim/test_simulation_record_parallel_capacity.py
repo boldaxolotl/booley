@@ -60,16 +60,25 @@ from booley.runtime.supervised_execution import (
     supervised_execution_scope,
 )
 from booley.runtime.worktree_evidence import untracked_common_paths
-from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
+from tests.booley_checkouts_support import (
+    LAYOUTS,
+    RUNTIMES,
+    commit_all,
+    init_repo,
+    isolate_git,
+    linked_worktree,
+)
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
     _capacity,
     _holder_claim,
     _item_capacity,
     _managed,
+    _named_manifest,
     _outer_claim,
     _parallel_environment,
     _ParallelExecution,
+    _ParallelGroup,
     _remove_slot_entry,
     _scheduled_attempt,
     _three_item_manifest,
@@ -693,3 +702,33 @@ def test_unsized_memory_admitted_simulation_record_runs_work_items_without_child
     ]
     assert len(attempts) == 3
     assert [attempt["child_execution_id"] for attempt in attempts] == [None] * 3
+
+
+def test_own_run_directories_let_two_items_launch_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots
+) -> None:
+    """Two items under ``sim-run-view`` launch at once, each in its own built directory (#6424)."""
+    manifest = _named_manifest(
+        ("alpha", "beta"), (".booley/.runtime/sim-runs/{record}/{test}/{attempt}", "own")
+    )
+    plan = create_simulation_record_plan(manifest)
+    project, state = _parallel_environment(tmp_path)
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(project)
+    (project / "tracked.txt").write_bytes(b"tracked\n")
+    commit_all(project)
+    meeting = threading.Barrier(2, timeout=hang_guard_s())
+    launch = _ParallelGroup.launch_bundle
+
+    def meet(group, bundle_root, evidence_root, run_cwd):
+        assert (run_cwd / "tracked.txt").is_symlink()
+        meeting.wait()  # a serialized second item never arrives
+        return launch(group, bundle_root, evidence_root, run_cwd)
+
+    monkeypatch.setattr(_ParallelGroup, "launch_bundle", meet)
+    outcome, _slots, _invocation = _run_parallel_simulation_record(
+        tmp_path, manifest, plan, project, _parallel_executor(monkeypatch, state), slots
+    )
+
+    assert outcome.complete is True
+    assert not any((project / ".booley/.runtime/sim-runs").rglob("*"))

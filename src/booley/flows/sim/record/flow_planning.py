@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import cast
 
 from booley.config.project_config import load_test_configuration, lookup_target_section
 from booley.config.tests_toml_rules import parse_test_variants
@@ -12,6 +13,7 @@ from booley.core.booley_dir import BooleyDirOutsideCheckoutError, own_booley_dir
 from booley.core.booley_dir_links import lexical_booley_path
 from booley.flows.sim.config import (
     configured_run_cwd,
+    own_run_cwd,
     parse_run_cwd_template,
     resolve_pre_sim_build_access,
     resolve_pre_sim_commands,
@@ -60,7 +62,7 @@ def plan_ordinary_hdl_simulation_record(
     trace: bool,
     planning_disclosures: Sequence[Mapping[str, object]] = (),
     required_suite_catalog_backed: bool | None = None,
-    recorded_run_cwd: str | None = None,
+    recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> SimulationRecordPlan:
     """Build one strict immutable plan from already-resolved Target facts."""
     _require_ordinary_hdl_inputs(handle, inspection, preview, revision)
@@ -109,7 +111,7 @@ def plan_coarse_simulation_record(
     planning_disclosures: Sequence[Mapping[str, object]] = (),
     required_suite_catalog_backed: bool | None = None,
     no_waivers: bool = False,
-    recorded_run_cwd: str | None = None,
+    recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> SimulationRecordPlan:
     """Plan honest coarse work: Cocotb batches, or one native coverage aggregate.
 
@@ -246,15 +248,19 @@ def _recipes(
     return source_recipe, build_recipe
 
 
-def _planned_run_cwd(root: Path, recorded: str | None) -> str:
-    """The run directory setting to plan with.
+def _planned_run_cwd(root: Path, recorded: Mapping[str, object] | None) -> tuple[str, str]:
+    """The run directory setting and its kind to plan with.
 
     A resume with ``run_cwd`` unset keeps its record's setting: the default
     may change between releases, and each work item identity hashes it.
     """
     if recorded is not None and configured_run_cwd(root) is None:
-        return recorded
-    return resolve_run_cwd(root)
+        return cast(str, recorded["configured"]), cast(str, recorded["kind"])
+    own = own_run_cwd(root)
+    if own is not None:
+        return own, "own"
+    configured = resolve_run_cwd(root)
+    return configured, "templated" if parse_run_cwd_template(configured) else "literal"
 
 
 def _workload_document(
@@ -265,13 +271,12 @@ def _workload_document(
     *,
     coverage: bool,
     no_waivers: bool = False,
-    recorded_run_cwd: str | None = None,
+    recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], str, str, list[dict[str, object]]]:
     root = handle.project_root.resolve()
     source_recipe, build_recipe = _recipes(handle, inspection, sources, trace)
-    configured_cwd = _planned_run_cwd(root, recorded_run_cwd)
+    configured_cwd, run_kind = _planned_run_cwd(root, recorded_run_cwd)
     placeholders = parse_run_cwd_template(configured_cwd)
-    run_kind = "templated" if placeholders else "literal"
     workload = {
         "mode": "simulate",
         "trace": trace,
