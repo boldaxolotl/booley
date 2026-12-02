@@ -218,7 +218,12 @@ def mark_run_directory_kept(
             return False
         _require_attempt_marker(run, identity)
         document = {**identity, "target": target, "failed": failed, "invocation": str(invocation)}
-        _write_marker(run.path / _KEPT_MARKER, canonical_json_bytes(document))
+        marker = run.path / _KEPT_MARKER
+        if (
+            marker.is_symlink()
+        ):  # a Project file of that name: drop the link, never write through it
+            marker.unlink()
+        _write_marker(marker, canonical_json_bytes(document))
         return True
 
 

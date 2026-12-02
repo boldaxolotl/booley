@@ -290,7 +290,9 @@ def test_flag_runs_each_attempt_in_its_own_run_directory(
     assert (tmp_path / "waves/old.fst").read_bytes() == b"tracked\n"
     kept = {path.name.split("-", 1)[1] for path in (tmp_path / "reports").rglob("evidence/*.fst")}
     assert kept == ({"t0.fst", "t0-extra.fst", "t1.fst", "t1-extra.fst"} if traced else set())
-    for path in (tmp_path / ".booley/flow-reports").rglob("result.json"):
+    results = list((tmp_path / "reports").rglob("result.json"))
+    assert len(results) == 2
+    for path in results:
         document = json.loads(path.read_bytes())
         document.pop("kept_run_directory")  # the one field that names the kept directory
         assert "sim-runs" not in json.dumps(document)
@@ -406,6 +408,36 @@ def test_flag_crash_before_publication_keeps_only_the_published_directory(
     _flagged_run(tmp_path, monkeypatch, FAIL_PROCESS, flow=flow, **request)
 
     assert published.is_dir() and not crashed.exists()
+
+
+def test_flag_cancel_after_the_result_is_published_still_removes_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupt_after_publication(point: str) -> None:
+        if point == "after:simulation_result":
+            raise KeyboardInterrupt
+
+    with inject_faults(interrupt_after_publication), pytest.raises(KeyboardInterrupt):
+        _flagged_run(tmp_path, monkeypatch, tests=("t0",))
+
+    assert _attempt_dirs(tmp_path / ".booley/.runtime/sim-runs") == []
+
+
+def test_flag_marks_a_directory_whose_kept_marker_name_is_a_project_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / _KEPT).write_bytes(b"project data\n")
+    commit_all(tmp_path)
+
+    run = _flagged_run(tmp_path, monkeypatch, tests=("t0",))
+
+    (directory,) = _run_directories(run).values()
+    assert (tmp_path / _KEPT).read_bytes() == b"project data\n"
+    assert not (directory / _KEPT).is_symlink() and "invocation" in json.loads(
+        (directory / _KEPT).read_bytes()
+    )
 
 
 def test_flag_build_failure_publishes_its_result_and_keeps_nothing(

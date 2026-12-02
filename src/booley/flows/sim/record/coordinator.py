@@ -627,9 +627,9 @@ class SimulationRecord:
                 )
                 if marked:
                     result = _with_kept_directory(result, own.run.path.resolve())
+                    if request.kept_directories is not None:  # before publication: a cancel there
+                        request.kept_directories.add(own.run, own.identity)  # still removes it
             self._publish_attempt(store, manifest, attempt, result)
-            if own is not None and marked and request.kept_directories is not None:
-                request.kept_directories.add(own.run, own.identity)
             return False
         finally:
             if own is not None and not marked:
