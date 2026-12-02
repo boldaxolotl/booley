@@ -1,7 +1,7 @@
 """The view URL: the address of one scoped waveform view.
 
-A view URL is a path and query without an origin. Both the Dashboard routes
-and the page, and ``bwave gui``, build and read it through this module:
+A view URL is a path and query without an origin. The format is fixed by
+``tests/bwave/fixtures/view_urls.json``, which the page tests also read:
 
     /waveform?worktree=<path>&trace=<path>&row=<NAME%RADIX>...&ticks=<START>:<END>
 
@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 VIEW_PATH = "/waveform"
 RADIXES = ("h", "d", "b")
 _PARAMS = frozenset({"worktree", "trace", "row", "ticks"})
-_TICKS = re.compile(r"([0-9]+):([0-9]+)")
+_TICKS = re.compile(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*)")
 
 
 class ViewUrlError(ValueError):
@@ -74,8 +74,8 @@ def parse_view_url(url: str) -> ViewSelection:
     if parts.path != VIEW_PATH:
         raise ViewUrlError(f"path: must be {VIEW_PATH}")
     pairs = parse_qsl(parts.query, keep_blank_values=True)
-    for key in sorted({key for key, _ in pairs} - _PARAMS):
-        raise ViewUrlError(f"{key}: not a view URL parameter")
+    if unknown := sorted({key for key, _ in pairs} - _PARAMS):
+        raise ViewUrlError(f"{unknown[0]}: not a view URL parameter")
     worktree = _single(pairs, "worktree")
     trace = _single(pairs, "trace")
     match = _TICKS.fullmatch(_single(pairs, "ticks"))
@@ -88,7 +88,11 @@ def parse_view_url(url: str) -> ViewSelection:
             if not sep:
                 raise ViewUrlError("row: must be NAME%RADIX")
             rows.append(ViewRow(name, radix))
-    return ViewSelection(worktree, trace, tuple(rows), int(match[1]), int(match[2]))
+    try:
+        start, end = int(match[1]), int(match[2])
+    except ValueError:  # more digits than Python's integer conversion limit
+        raise ViewUrlError("ticks: too many digits") from None
+    return ViewSelection(worktree, trace, tuple(rows), start, end)
 
 
 def _single(pairs: list[tuple[str, str]], key: str) -> str:

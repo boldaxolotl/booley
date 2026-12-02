@@ -48,6 +48,8 @@ def test_parse_view_url_ignores_the_origin() -> None:
         (_BASE.replace("a%25h", "a%25x"), "row"),
         (_BASE.replace("0:9", "x:9"), "ticks"),
         (_BASE.replace("0:9", "5:5"), "ticks"),
+        (_BASE.replace("0:9", "00:9"), "ticks"),
+        (_BASE.replace("0:9", "0:" + "9" * 5000), "ticks"),
         (_BASE.replace("&row=a%25h", ""), "row"),
     ],
 )
