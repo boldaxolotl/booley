@@ -1197,6 +1197,7 @@ class _ParallelState:
         self.intervals: list[tuple[str, float, float]] = []
         self.completion_order: list[str] = []
         self.compile_count = 0
+        self.on_launch: Callable[[Path], None] | None = None  # sees each launch's run_cwd
 
 
 class _ParallelGroup:
@@ -1229,7 +1230,9 @@ class _ParallelGroup:
         assert evidence == _build_execution()
 
     def launch_bundle(self, bundle_root: Path, evidence_root: Path, run_cwd: Path):
-        del bundle_root, evidence_root, run_cwd
+        del bundle_root, evidence_root
+        if self.state.on_launch is not None:
+            self.state.on_launch(run_cwd)
         name = self.names[0]
         started = self.state.clock()
         finished = self.state.clock()
