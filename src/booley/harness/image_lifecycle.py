@@ -40,7 +40,7 @@ from booley.runtime.build_stamp import (
     wheel_embedded_commit,
     wheel_embedded_source_fingerprint,
 )
-from booley.runtime.docker_build import DockerBuildResult, run_docker_build
+from booley.runtime.docker_build import SANDBOX_IMAGE_BUILD, DockerBuildResult, run_docker_build
 from booley.runtime.docker_capacity import (
     BuildEstimateClass,
     DockerBuildPlan,
@@ -79,7 +79,7 @@ from booley.runtime.image_provenance import (
 from booley.runtime.paths import docker_data_dir
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_resources import own_tag_snapshot, record_superseded_images
-from booley.runtime.timefmt import format_duration, utc_now_rfc3339
+from booley.runtime.timefmt import format_duration
 from booley.runtime.version_attribution import VersionOrigin
 
 logger = logging.getLogger(__name__)
@@ -104,10 +104,8 @@ def _expected_version(booley_root: Path) -> str:
 
 def _image_build_metadata_args(booley_root: Path) -> list[str]:
     """Docker build args that make image provenance visible in-container."""
-    built_at = utc_now_rfc3339()
     is_checkout = (booley_root / ".git").exists()
     values = {
-        "BOOLEY_IMAGE_BUILT_AT": built_at,
         "BOOLEY_PAYLOAD_FINGERPRINT": (
             resolve_payload_fingerprint(booley_root) or embedded_payload_fingerprint() or "unknown"
         ),
@@ -344,7 +342,7 @@ def _local_parent_label_args(parent_artifact: str) -> list[str]:
 
 def _docker_build_command(spec: _DockerBuildSpec) -> list[str]:
     """Translate a build specification into the Docker CLI command."""
-    build_cmd = ["docker", "build"]
+    build_cmd = [*SANDBOX_IMAGE_BUILD]
     if spec.network is not None:
         if spec.network != "none":
             raise ValueError("unsupported layout build network")
