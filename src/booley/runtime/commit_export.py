@@ -213,8 +213,14 @@ def configured_submodule_paths(config: Path) -> tuple[str, ...] | None:
     return tuple(paths)
 
 
-def export_commit(repository: Path, commit: str, destination: Path) -> CommitExport:
+def export_commit(
+    repository: Path, commit: str, destination: Path, *, booley_dir_commit: str | None = None
+) -> CommitExport:
     """Export *commit* of *repository* to a new *destination* directory, atomically.
+
+    When *booley_dir_commit* (a full commit OID reachable from a ref of the Versioned
+    Booley Directory) is named, that commit is exported instead of the Booley
+    Directory's ``HEAD``; the result's ``paired_commit`` reports the exported commit.
 
     The destination is staged beside itself and renamed into place on success, so a
     failed or killed export never leaves a directory that looks complete.
@@ -223,27 +229,55 @@ def export_commit(repository: Path, commit: str, destination: Path) -> CommitExp
         CommitExportError: the commit cannot be exported as a clean checkout.
     """
     try:
-        return _export_commit(repository, commit, destination.absolute())
+        return _export_commit(repository, commit, destination.absolute(), booley_dir_commit)
     except (FileCommitError, RepositoryCheckoutError) as exc:
         raise CommitExportError(str(exc) or "Git could not read the commit") from exc
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise CommitExportError(f"export could not be written or read: {exc}") from exc
 
 
-def _export_commit(repository: Path, commit: str, destination: Path) -> CommitExport:
+def _export_commit(
+    repository: Path, commit: str, destination: Path, booley_dir_commit: str | None
+) -> CommitExport:
     validate_pin(repository, commit)
     bd_repository = versioned_booley_dir(repository)
+    paired = _booley_dir_commit(bd_repository, booley_dir_commit)
     _require_new_destination(repository, bd_repository, destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{destination.name}.export-"))
     try:
-        drift, paired_commit = _populate(repository, commit, bd_repository, staging)
+        drift, paired_commit = _populate(repository, commit, bd_repository, paired, staging)
         staging.chmod(0o755)
         staging.rename(destination)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     return CommitExport(destination, drift, paired_commit)
+
+
+def _booley_dir_commit(bd_repository: Path | None, named: str | None) -> str | None:
+    """The Booley Directory commit to export: *named* once checked, else its ``HEAD``."""
+    if bd_repository is None:
+        if named is not None:
+            raise CommitExportError(
+                f"Booley Directory commit {named} was named, but the Project has no "
+                "Versioned Booley Directory"
+            )
+        return None
+    if named is None:
+        return raw_git(bd_repository, "rev-parse", "HEAD").strip().decode("ascii")
+    try:
+        validate_pin(bd_repository, named)
+    except FileCommitError as exc:
+        raise CommitExportError(
+            f"Booley Directory commit {named} cannot be exported: {exc}"
+        ) from exc
+    if raw_git(bd_repository, "rev-list", "-n", "1", named, "--not", "--all").strip():
+        raise CommitExportError(
+            f"Booley Directory commit {named} is not reachable from any ref of the "
+            f"Versioned Booley Directory {bd_repository}"
+        )
+    return named
 
 
 def versioned_booley_dir(repository: Path) -> Path | None:
@@ -277,7 +311,11 @@ def _require_new_destination(
 
 
 def _populate(
-    repository: Path, commit: str, bd_repository: Path | None, root: Path
+    repository: Path,
+    commit: str,
+    bd_repository: Path | None,
+    paired_commit: str | None,
+    root: Path,
 ) -> tuple[tuple[SubmoduleDrift, ...], str | None]:
     rows = _export_repository(repository, commit, root)
     try:
@@ -286,11 +324,9 @@ def _populate(
         raise CommitExportError(
             f"{exc}; the export would resolve configuration from the live directory"
         ) from exc
-    paired_commit = None
     excluded: frozenset[str] = frozenset()
-    if bd_repository is not None:
+    if bd_repository is not None and paired_commit is not None:
         _require_real_placement(root, place)
-        paired_commit = raw_git(bd_repository, "rev-parse", "HEAD").strip().decode("ascii")
         _export_repository(bd_repository, paired_commit, place)
         excluded = frozenset({own_booley_dir_relative(root).as_posix()})
     selected = configured_submodule_paths(resolve_toml(in_checkout_booley_dir(root)))
