@@ -14,6 +14,12 @@ from booley.flows.sim.record.codec import canonical_json_bytes, decode_simulatio
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.request import SimRequest
 from booley.fusesoc import fusesoc_registry
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+from tests.flows.sim.simulation_record_boundary import (
+    PASS_PROCESS,
+    Launch,
+    run_simulation_record_sim,
+)
 from tests.flows.sim.simulation_record_test_support import prerequisite_documents
 from tests.flows.sim.test_coverage_invocation import project
 
@@ -477,3 +483,68 @@ def test_cli_resume_announces_validated_origin_before_execution(
             in result.outcome.report_text
         )
         assert result.outcome.report_text.count("  manifest:") == 1
+
+
+_RUN_CWD_TOML = '[flows.sim]\nrun_cwd = "runs/{}/{{attempt}}"\n'
+
+
+@pytest.mark.parametrize(
+    ("planned_default", "resumed_toml", "resumed_default", "run_parent"),
+    [
+        pytest.param(".", None, "runs/{attempt}", ".", id="default-changed"),
+        pytest.param("runs/{attempt}", None, ".", "runs", id="default-restored"),
+        pytest.param(".", _RUN_CWD_TOML.format("b"), ".", None, id="configured-changed"),
+    ],
+)
+def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    planned_default: str,
+    resumed_toml: str | None,
+    resumed_default: str,
+    run_parent: str | None,
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / "tracked.txt").write_text("x", encoding="utf-8")
+    commit_all(tmp_path)
+    # The default is "." in every release so far; simulate a release that changes it.
+    default = [planned_default]
+    configured = resumed_toml is not None
+    if not configured:
+        monkeypatch.setattr(
+            "booley.flows.sim.record.flow_planning.resolve_run_cwd",  # boundary: no release changes the default yet
+            lambda _root: default[0],
+        )
+    flow, targets = SimulateFlow(), {"sim": ["t0", "t1"]}
+    files = {".booley/booley.toml": _RUN_CWD_TOML.format("a")} if configured else {}
+
+    def interrupt(launch: Launch):
+        if launch.tests == ("t1",):
+            raise KeyboardInterrupt("interrupted at t1")
+        return PASS_PROCESS
+
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(
+            tmp_path, monkeypatch, targets, interrupt, flow=flow, files=files
+        )
+    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    if resumed_toml is not None:
+        (tmp_path / ".booley/booley.toml").write_text(resumed_toml, encoding="utf-8", newline="\n")
+    default[0] = resumed_default
+    resumed = run_simulation_record_sim(
+        tmp_path, monkeypatch, targets, PASS_PROCESS, flow=flow, resume_from=manifest
+    )
+
+    if run_parent is None:
+        assert resumed.result.exit_code == 2
+        assert resumed.launched == []
+        assert "record workload mismatch: work items, other workload settings changed" in (
+            resumed.result.outcome.report_text
+        )
+    else:
+        assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
+        assert resumed.launched == [("sim", ("t1",))]
+        run_cwd = Path(resumed.launches[0].work.run_cwd)
+        expected = (tmp_path / run_parent).resolve()
+        assert (run_cwd if run_parent == "." else run_cwd.parent) == expected
