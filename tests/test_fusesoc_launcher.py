@@ -7,11 +7,12 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import NamedTuple
 
 import pytest
 import yaml
+from fusesoc import coremanager
 from fusesoc.config import Config
 from fusesoc.coremanager import CoreManager
 from fusesoc.library import Library
@@ -89,8 +90,7 @@ def test_launcher_resolves_a_stealth_core_in_place(
     result = project.fusesoc("--build", "--target", "default", *extra)
     assert result.returncode == 0, result.stderr
     work, real = project.tmp / "build/toy_0/default-icarus", project.root.resolve()
-    (edam_file,) = work.glob("*.eda.yml")
-    files = yaml.safe_load(edam_file.read_bytes())["files"]
+    files = yaml.safe_load(next(work.glob("*.eda.yml")).read_bytes())["files"]
     names = [f["name"] for f in files]
     if not extra:
         assert "src/toy_0/rtl/top.v" in [Path(n).as_posix() for n in names]
@@ -108,9 +108,7 @@ def test_launcher_resolves_a_stealth_core_in_place(
 
 def test_fusesoc_without_the_launcher_cannot_find_stealth_core_files(project: Project) -> None:
     result = project.fusesoc("--setup", "--target", "plain", launched=False)
-    assert "Cannot find rtl/top.v" in result.stderr, (
-        "FuseSoC resolves Stealth cores without the launcher: it may no longer be needed (ADR 0099)"
-    )
+    assert "Cannot find rtl/top.v" in result.stderr, "the launcher may be obsolete (ADR 0099)"
 
 
 def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
@@ -139,7 +137,13 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
 
 
 def test_fusesoc_is_the_pinned_version() -> None:
-    launcher = _launcher()
-    assert importlib.metadata.version("fusesoc") == "2.4.7", (
-        f"FuseSoC is no longer 2.4.7: re-check the CoreDB patch in {launcher.LAUNCHER.name} (ADR 0099)"
-    )
+    launcher, version = _launcher(), importlib.metadata.version("fusesoc")
+    assert version == "2.4.7", f"FuseSoC {version}: re-check {launcher.LAUNCHER.name} (ADR 0099)"
+
+
+def test_main_roots_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "fusesoc.main", SimpleNamespace(main=lambda: None))
+    monkeypatch.setattr(coremanager, "CoreDB", coremanager.CoreDB)
+    monkeypatch.setattr(sys, "argv", sys.argv)
+    _launcher().main(["--stealth-core-root", ".", "--project-root", str(tmp_path), "run"])
+    assert sys.argv == ["fusesoc", "run"] and coremanager.CoreDB is not _launcher().CoreDB
