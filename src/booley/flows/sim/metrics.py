@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from booley.core.boundary import as_dict, as_int
+from booley.core.boundary import as_dict
 from booley.flows.eda_failures import first_tool_diagnostic
 from booley.flows.metric_declarations import (
     COUNTED_ITEM_CHARS,
@@ -35,7 +35,8 @@ from booley.flows.sim.coverage_reference import (
     resolve_coverage_record_reference,
 )
 from booley.flows.sim.record.coordinator import SimulationRecordOutcome
-from booley.flows.sim.record.test_run_report import observation_grade
+from booley.flows.sim.record.model import ExecutionObservation
+from booley.flows.sim.record.outcome_view import OutcomeObservation, SimulationRecordOutcomeView
 
 # Coverage Record metric key (``coverage_policy``) -> declared metric name.
 COVERAGE_METRIC_NAMES = {
@@ -87,7 +88,7 @@ COVERAGE_METRIC_DECLARATIONS = _declarations(CostTier.HIGH, coverage=True)
 
 def coverage_record_path(outcome: SimulationRecordOutcome) -> Path:
     """Return the public ``coverage.json`` beside the Target's Simulation Record directory."""
-    return outcome.manifest_path.parents[1] / "coverage.json"
+    return SimulationRecordOutcomeView(outcome).coverage_report_path
 
 
 def _coverage_percents(outcome: SimulationRecordOutcome) -> dict[str, MetricValue]:
@@ -131,19 +132,19 @@ def _coverage_percents(outcome: SimulationRecordOutcome) -> dict[str, MetricValu
     }
 
 
-def _observation_reason(row: Mapping[str, object], limit: int | None = 500) -> str:
+def _observation_reason(row: OutcomeObservation, limit: int | None = 500) -> str:
     """The reason text of observation *row*'s ``detail``, cut to *limit* characters."""
-    reason = str((as_dict(row.get("detail")) or {}).get("reason", ""))
+    reason = row.reason or ""
     return reason if limit is None else reason[:limit]
 
 
-def _failing_tests(grades: Sequence[tuple[Mapping[str, object], str]]) -> list[str]:
+def _failing_tests(grades: Sequence[tuple[OutcomeObservation, str]]) -> list[str]:
     """The non-passing Test Runs by name, each with one reason line (the Flow caps them).
 
     The line is the reason's first tool error line, else its first line: a build's
     output tail starts wherever the tail was cut.
     """
-    failing = [(str(row["test_run"]), row) for row, grade in grades if grade != "pass"]
+    failing = [(row.test_run, row) for row, grade in grades if grade != "pass"]
     failing.sort(key=lambda item: item[0])
     lines: list[str] = []
     for name, row in failing[:COUNTED_ITEMS_CAP]:
@@ -182,12 +183,13 @@ def _record_entries(
     return values
 
 
-def _graded_test_runs(outcome: SimulationRecordOutcome) -> list[tuple[Mapping[str, object], str]]:
+def _graded_test_runs(outcome: SimulationRecordOutcome) -> list[tuple[OutcomeObservation, str]]:
     """Each Test Run's observation and grade; raises when any Test Run has no verdict."""
     if not outcome.complete:
         raise MetricsUnavailableError("the Simulation Record did not finish every Test Run")
-    grades = [(row, observation_grade(row)) for row in outcome.observations]
-    errored = [str(row["test_run"]) for row, grade in grades if grade == "error"]
+    view = SimulationRecordOutcomeView(outcome)
+    grades = [(row, row.grade) for row in view.observations]
+    errored = [row.test_run for row, grade in grades if grade == "error"]
     if errored:
         first = next(row for row, grade in grades if grade == "error")
         raise MetricsUnavailableError(
@@ -197,12 +199,12 @@ def _graded_test_runs(outcome: SimulationRecordOutcome) -> list[tuple[Mapping[st
     for row, grade in grades:
         reason = _observation_reason(row, limit=None)
         if grade == "inconclusive" and IMPORT_FAILURE_PREFIX in reason:
-            raise MetricsUnavailableError(f"Test Run {row['test_run']}: {reason}")
+            raise MetricsUnavailableError(f"Test Run {row.test_run}: {reason}")
     return grades
 
 
 def _test_counts(
-    grades: Sequence[tuple[Mapping[str, object], str]],
+    grades: Sequence[tuple[OutcomeObservation, str]],
 ) -> dict[str, MetricValue | None]:
     return {
         "tests_failed": sum(grade != "pass" for _, grade in grades),
@@ -211,18 +213,18 @@ def _test_counts(
 
 
 def _with_failing_tests(
-    values: FlowMetricValues, grades: Sequence[tuple[Mapping[str, object], str]]
+    values: FlowMetricValues, grades: Sequence[tuple[OutcomeObservation, str]]
 ) -> FlowMetricValues:
     failing = _failing_tests(grades)
     return dataclasses.replace(values, counted_items={"tests_failed": failing} if failing else {})
 
 
-def _sim_table_values(grades: Sequence[tuple[Mapping[str, object], str]]) -> FlowMetricValues:
+def _sim_table_values(grades: Sequence[tuple[OutcomeObservation, str]]) -> FlowMetricValues:
     cycles: dict[str, MetricValue | None] = {}
     for row, grade in grades:
-        count = as_int(row["cycle_count"])  # rejects bool, which is an int subclass
+        count = row.cycle_count
         if grade == "pass" and count is not None:
-            cycles[str(row["test_run"])] = count
+            cycles[row.test_run] = count
     values = metric_values(
         SIM_METRIC_DECLARATIONS, _test_counts(grades), per_test={"cycle_count": cycles}
     )
@@ -238,9 +240,10 @@ def sim_table_metrics(outcome: SimulationRecordOutcome) -> FlowMetricValues:
     Runs never ran, and the plain build was never tried.
     """
     grades = _graded_test_runs(outcome)
-    if outcome.coverage_reference is not None:
+    view = SimulationRecordOutcomeView(outcome)
+    if view.coverage_reference is not None:
         for row, _grade in grades:
-            if row["execution"] == "blocked_by_build":
+            if row.execution is ExecutionObservation.BLOCKED_BY_BUILD:
                 raise MetricsUnavailableError(
                     "the coverage-instrumented build failed, so no Test Run ran: "
                     f"{_observation_reason(row)}"
@@ -264,7 +267,8 @@ def simulation_flow_metrics(outcome: SimulationRecordOutcome) -> FlowMetricValue
     a cocotb test module could not be imported (the run measured nothing of that test).
     """
     grades = _graded_test_runs(outcome)
-    if outcome.coverage_reference is None:
+    view = SimulationRecordOutcomeView(outcome)
+    if view.coverage_reference is None:
         return _sim_table_values(grades)
     plain = _test_counts(grades) | _coverage_percents(outcome)
     values = metric_values(COVERAGE_METRIC_DECLARATIONS, plain, per_test={})

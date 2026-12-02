@@ -275,8 +275,7 @@ def _give_credentials(app, key, stored, login, monkeypatch):
 
 
 def _issue_spec(clean_env, app, policy) -> dict:
-    from booley.harness import init_cmd
-    from booley.harness.setup.common import InitContext
+    from booley.runtime import session_issuance
     from booley.runtime.session_issuance import SessionSpecInputs
 
     root = clean_env / "project"
@@ -284,10 +283,8 @@ def _issue_spec(clean_env, app, policy) -> dict:
     project_data.mkdir(parents=True)
     (root / ".devcontainer").mkdir()
     (project_data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
-    ctx = InitContext(project_root=root)
-    # private: booley init writes this spec through Docker and VS Code; _sandbox_spec_sources is
-    # the spec it issues.
-    sources = init_cmd._sandbox_spec_sources(ctx, init_cmd._NANGATE_PDK_NOT_REQUESTED, app, None)
+    # booley init writes this spec through Docker and VS Code; these are the sources it issues.
+    sources = session_issuance.current_sandbox_spec_sources(root, None, agent_app=app)
     inputs = SessionSpecInputs(
         project_data_source=project_data,
         trusted_eda_mounts=(),

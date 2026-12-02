@@ -17,6 +17,7 @@ from booley.config import gateway
 from booley.runtime import auth_token
 from booley.runtime import devcontainer as dc
 from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.session_errors import SessionError
 
 # The command that keeps the container alive. "Reopen in Container" leaves the
 # VS Code server running as PID 1's child; headlessly there is no server, so the
@@ -29,10 +30,6 @@ KEEPALIVE_CMD = ("sleep", "infinity")
 _HOOK_SHELL = ("bash", "-lc")
 
 LOCAL_ENV_RE = re.compile(r"\$\{localEnv:([^}:]+)\}")
-
-
-class SessionError(RuntimeError):
-    """A precondition for running the Sandbox is missing."""
 
 
 def _local_env(name: str) -> str:

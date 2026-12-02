@@ -7,8 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.commit_policy import stealth_enabled
-from booley.eda.provisioning.licensing.flexnet_docker import remove_relay, resources_for_session
-from booley.runtime import host_docker, session_issuance, session_runtime
+from booley.runtime import license_relay, session_issuance, session_runtime
 from booley.runtime.git import add_git_excludes, git_excludes_pending, stealth_exclude_names
 
 
@@ -25,7 +24,6 @@ class InteractiveInitRequest:
     project_root: Path
     build_spec: session_issuance.SpecBuilder
     expected_image_id: str | None = None
-    mask_source: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +78,9 @@ def inspect(request: InteractiveInitRequest) -> InteractiveInitPlan:
     issuance, issuance_problem = _inspect_issuance(request.project_root, prepared)
     licensed = prepared.inputs.license_profile_name is not None
     relay_pending = bool(
-        not licensed and shutil.which("docker") and _unlicensed_relay_pending(request.project_root)
+        not licensed
+        and shutil.which("docker")
+        and license_relay.exists(license_relay.resources(request.project_root))
     )
     desired_issuance = issuance or prepared.prospective_issuance
     runtime_pending = session_runtime.plan_stopped_headless_runtime_reconciliation(
@@ -104,8 +104,6 @@ def apply(plan: InteractiveInitPlan, *, force: bool = False) -> InteractiveInitC
     issued = plan.issuance is None or force
     issuance = plan.issuance
     if issued:
-        if plan.request.mask_source is not None:
-            plan.request.mask_source.mkdir(parents=True, exist_ok=True)
         issuance = session_issuance.issue_prepared(
             plan.request.project_root, plan.prepared, force_dependencies=force
         )
@@ -113,7 +111,7 @@ def apply(plan: InteractiveInitPlan, *, force: bool = False) -> InteractiveInitC
     relay_removed = bool(
         issuance.license_profile is None
         and shutil.which("docker")
-        and _remove_unlicensed_relay(plan.request.project_root)
+        and license_relay.remove(license_relay.resources(plan.request.project_root))
     )
     runtime_reconciled = session_runtime.reconcile_stopped_headless_runtime(
         plan.request.project_root, issuance
@@ -137,21 +135,3 @@ def _inspect_issuance(
         return session_issuance.inspect_prepared(project_root, prepared), ""
     except session_issuance.RuntimeSpecError as exc:
         return None, str(exc)
-
-
-def _unlicensed_relay_pending(project_root: Path) -> bool:
-    resources = resources_for_session(str(project_root.resolve()))
-    return (
-        host_docker.container_exists(resources.relay_container)
-        or host_docker.network_exists(resources.private_network)
-        or host_docker.network_exists(resources.outbound_network)
-    )
-
-
-def _remove_unlicensed_relay(project_root: Path) -> bool:
-    if not _unlicensed_relay_pending(project_root):
-        return False
-    remove_relay(
-        resources_for_session(str(project_root.resolve())), runner=host_docker.relay_docker
-    )
-    return True

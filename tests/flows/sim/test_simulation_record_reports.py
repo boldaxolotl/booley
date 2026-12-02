@@ -30,7 +30,10 @@ from booley.mcp.job_results import _read_report_json
 from booley.runtime.file_lock import LockContentionError
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
-from tests.flows.sim.simulation_record_test_support import _recorded_simulation_record
+from tests.flows.sim.simulation_record_test_support import (
+    _recorded_simulation_record,
+    outcome_stub,
+)
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project
 from tests.fusesoc_test_support import symlinked_booley_dir
 from tests.runtime.test_sandbox_layout import project_alias
@@ -115,8 +118,8 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
     run = build_test_run("é" * 256)
     recorded = _recorded_simulation_record(tmp_path, (run,))
     outcomes = [
-        SimpleNamespace(
-            target={"selector": str(index)},
+        outcome_stub(
+            str(index),
             manifest_path=Path("/manifest.json"),
             aggregate_grade="fail",
             observations=[
@@ -127,8 +130,8 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
         for index in range(2)
     ]
     base = [
-        SimpleNamespace(
-            target=item.target,
+        outcome_stub(
+            item.target["selector"],
             manifest_path=item.manifest_path,
             aggregate_grade=item.aggregate_grade,
             observations=[],
@@ -153,8 +156,8 @@ def test_simulation_record_card_renders_each_target_once(tmp_path, monkeypatch):
     smoke = build_test_run("smoke")
     recorded = _recorded_simulation_record(tmp_path, (smoke,))
     outcomes = [
-        SimpleNamespace(
-            target={"selector": name},
+        outcome_stub(
+            name,
             manifest_path=Path("/manifest.json"),
             aggregate_grade="pass",
             observations=[recorded.fact(smoke, test="smoke", cycle_count=0, detail={})],
@@ -169,11 +172,11 @@ def test_simulation_record_card_renders_each_target_once(tmp_path, monkeypatch):
 def test_cycle_card_preserves_complete_reason_strings(reason, tmp_path):
     one, two = build_test_run("one"), build_test_run("two")
     recorded = _recorded_simulation_record(tmp_path, (one, two))
-    outcome = SimpleNamespace(
-        target={"selector": "sim"},
+    outcome = outcome_stub(
+        "sim",
         manifest_path=Path("/target/record/manifest.json"),
         aggregate_grade="fail",
-        coverage_reference=object(),
+        coverage_reference={},
         observations=[
             recorded.fact(one, test="one", cycle_count=7, detail={"reason": reason}),
             recorded.fact(two, test="two", cycle_count=None, detail={"reason": "y"}),
@@ -204,7 +207,11 @@ def test_large_persisted_count_mapping_survives_actual_readers(tmp_path, monkeyp
         for i in range(2000)
     )
     outcomes = [
-        replace(simulation_record, target={"selector": name}, observations=observations)
+        replace(
+            simulation_record,
+            target=dict(simulation_record.target, selector=name),
+            observations=observations,
+        )
         for name in ("one", "two")
     ]
     flow = SimulateFlow()
@@ -651,6 +658,7 @@ def _published_hook_budget_boundary(flow, candidate, roomy):
     # `_cycle_display_line`, `_attach_published_pre_sim` and
     # `_simulation_record_endpoint_outcome`, which a public run calls in one step.
     from booley.flows.sim import record_presentation
+    from booley.flows.sim.record import OutcomeObservation
     from booley.runtime.endpoint_execution import EndpointOutcome
 
     baseline = EndpointOutcome(
@@ -659,7 +667,9 @@ def _published_hook_budget_boundary(flow, candidate, roomy):
         )
     )
     baseline = flow._attach_published_pre_sim(baseline)
-    line = record_presentation._cycle_display_line(candidate.observations[0], 10000)
+    line = record_presentation._cycle_display_line(
+        OutcomeObservation(candidate.observations[0]), 10000
+    )
     allowance = len(line.encode()) + 1 + len(b"  1 cycle counts omitted") + 1
     budget = len(baseline.report_text.encode()) + 2 + (allowance if roomy else 0)
     assert len(baseline.report_text.encode()) + 2 <= budget
@@ -1107,8 +1117,8 @@ def test_mcp_simulation_record_details_bound_observations_without_collapsing_axe
         recorded.fact(run, **{"test": f"test_{index:02d}", **fields(index)})
         for index, run in enumerate(runs)
     )
-    outcome = SimpleNamespace(
-        target={"selector": "sim"},
+    outcome = outcome_stub(
+        "sim",
         manifest_path=tmp_path / "targets/sim/record/manifest.json",
         summary_path=tmp_path / "targets/sim/record/summary.json",
         coverage_reference=None,
@@ -1129,8 +1139,8 @@ def test_mcp_simulation_record_details_bound_observations_without_collapsing_axe
 def test_simulation_record_report_preserves_the_failed_simulator_reason(tmp_path: Path) -> None:
     unnamed = build_test_run(None)
     recorded = _recorded_simulation_record(tmp_path, (unnamed,), ())
-    outcome = SimpleNamespace(
-        target={"selector": "sim_fail"},
+    outcome = outcome_stub(
+        "sim_fail",
         manifest_path=tmp_path / "record/manifest.json",
         aggregate_grade="fail",
         observations=(
@@ -1139,7 +1149,7 @@ def test_simulation_record_report_preserves_the_failed_simulator_reason(tmp_path
     )
 
     assert _simulation_record_report_lines((outcome,), report_path=tmp_path / "sim.json")[0] == (
-        "sim_fail: FAIL (Simulation Record unavailable)\n"
+        "sim_fail: FAIL (Simulation Record f47ac10b-58cc-4372-a567-0e02b2c3d479)\n"
         f"  manifest: {(tmp_path / 'record/manifest.json').resolve()}\n"
         f"  report: {(tmp_path / 'sim.json').resolve()}\n"
         "  intentional simulator failure"
@@ -1276,11 +1286,11 @@ def _coverage_record(
 
 def _coverage_card(tmp_path: Path, coverage_record: SimpleNamespace) -> list[str]:
     """Render one coverage Target's card block from *coverage_record*."""
-    outcome = SimpleNamespace(
-        target={"selector": "sim_soc"},
+    outcome = outcome_stub(
+        "sim_soc",
         manifest_path=tmp_path / "targets/sim_soc/record/manifest.json",
         aggregate_grade="pass",
-        coverage_reference=object(),
+        coverage_reference={},
         observations=(),
     )
     return _simulation_record_report_lines(

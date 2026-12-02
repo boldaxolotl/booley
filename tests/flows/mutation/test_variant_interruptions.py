@@ -27,6 +27,7 @@ from booley.flows.mutation.flow import (
     MutationRunPlan,
     MutationSpec,
     MutationTestRun,
+    _Elaboration,
 )
 from booley.flows.mutation.generator import Mutant
 from booley.flows.mutation.variants import MutationVariantPlan
@@ -137,7 +138,7 @@ def _child_sweep(worktree: str, fifo: str, stage: str, barrier_s: int) -> None:
         assert b"a - b" in staged.read_bytes()
         if stage == "build":
             barrier()
-        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        return _Elaboration(True, "", None)
 
     def run_suite(*_args, **_kwargs):
         if stage == "test":

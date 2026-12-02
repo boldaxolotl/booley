@@ -16,10 +16,17 @@ from unittest.mock import Mock
 
 import pytest
 
+from booley.core import docker_cli
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
 from booley.runtime import devcontainer as dc
-from booley.runtime import issuance_invalidation, session_admission, session_refresh
+from booley.runtime import (
+    issuance_invalidation,
+    license_relay,
+    sandbox_up,
+    session_admission,
+    session_refresh,
+)
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
 from booley.runtime.image_lifecycle import (
@@ -70,102 +77,146 @@ def _sandbox(name: str, container_id: str, *, vscode: bool = False) -> session_a
     )
 
 
+_REAL_PREPARE = sandbox_up.prepare_up_request
+_REAL_TRANSACTION = sandbox_up.run_up_transaction
+_REAL_LOAD_SPEC = sr.load_spec
+_REAL_VALIDATE = runtime_spec.validate
+_REAL_MATCHES = sr.container_matches_issuance
+_REAL_VERIFY = sr.verify_refreshed_session
+
+
 @dataclass
 class _Host:
-    """Stateful fake of the Docker and host state that refresh's ``sr`` primitives act on."""
+    """Stateful fake of the host that refresh's Session runtime and up-transaction names act on.
+
+    The canonical Sandbox lives in the shared Docker fake; ``running`` and ``canonical_exists``
+    read it, and the real removal step changes it.
+    """
 
     project: Path
     docker: FakeDocker
     events: list[str] = field(default_factory=list)
-    running: session_admission.Sandbox | None = None
-    container_image: str | None = None
-    canonical_exists: bool = False
+    other: session_admission.Sandbox | None = None
     relay_exists: bool = False
+    real_runtime: bool = False
     # Failure injections.
     check_error: BaseException | None = None
     start_error: Exception | None = None
     leave_candidate_on_start_failure: bool = False
     break_lookup_after_start: bool = False
     lookup_broken: bool = False
-    vscode_appears_after_removal: bool = False
-    original_start: Callable[..., str] = sr.start_refreshed_sandbox
+    vscode_appears_before_start: bool = False
 
     @property
     def canonical(self) -> str:
         return sr.session_container_name(self.project)
 
+    @property
+    def canonical_exists(self) -> bool:
+        return self.canonical in self.docker.containers
+
+    @property
+    def container_image(self) -> str | None:
+        record = self.docker.containers.get(self.canonical)
+        return record["Image"] if record else None
+
+    @property
+    def running(self) -> session_admission.Sandbox | None:
+        record = self.docker.containers.get(self.canonical)
+        if record and record["Running"]:
+            return _sandbox(self.canonical, record["Id"])
+        return self.other
+
+    def place_canonical(
+        self,
+        container_id: str = "old-id",
+        image: str = OLD_IMAGE,
+        *,
+        running: bool = True,
+        tamper: Callable[[dict], None] | None = None,
+    ) -> None:
+        self.docker.add_headless_session(self.project, running=running)
+        record = self.docker.containers[self.canonical] | {"Id": container_id, "Image": image}
+        if tamper is not None:
+            tamper(record)
+        self.docker.containers[self.canonical] = record
+
     def run_old_sandbox(self, container_id: str = "old-id", image: str = OLD_IMAGE) -> None:
-        self.running = _sandbox(self.canonical, container_id)
-        self.container_image = image
-        self.canonical_exists = True
+        self.place_canonical(container_id, image)
 
     def run_other_sandbox(self, name: str, *, vscode: bool = False) -> None:
-        self.running = _sandbox(name, "other-id", vscode=vscode)
+        self.other = _sandbox(name, "other-id", vscode=vscode)
+
+    def removal_calls(self) -> list[list[str]]:
+        return [call for call in self.docker.calls if call[0] in {"stop", "rm"}]
 
     def mutations(self) -> list[str]:
         """Events that changed Docker or host state."""
-        return [
+        changed = [
             event
             for event in self.events
-            if event in {"reissue", "remove_predecessor", "remove_relay", "start", "finalize"}
+            if event in {"reissue", "remove_relay", "start", "finalize"}
         ]
+        return changed + (["remove"] if self.removal_calls() else [])
 
-    # -- fakes installed over the sr primitives ------------------------------------------
+    # -- fakes installed over the Session runtime and up-transaction names ----------------
 
     def resolve_running_sandbox(self, _project: Path):
         if self.lookup_broken:
             raise sr.SessionError("docker ps failed")
         return self.running
 
-    def container_exists(self, name: str) -> bool:
-        return name == self.canonical and self.canonical_exists
+    def load_spec(self, project: Path) -> dict:
+        return _REAL_LOAD_SPEC(project) if self.real_runtime else {"image": NEW_IMAGE}
 
-    def verified_headless_container(self, _project: Path, image: session_refresh.RefreshImage):
-        running = self.running
-        if (
-            running is None
-            or running.vscode
-            or running.name != self.canonical
-            or self.container_image != image.selected_id
-        ):
-            return None
-        return running.container_id
+    def validate(self, project: Path, spec: dict, path: Path):
+        if self.real_runtime:
+            return _REAL_VALIDATE(project, spec, path)
+        return SimpleNamespace(license_profile=None, relay_image_id=None)
 
-    def check_refresh_start(self, _project: Path):
+    def container_matches_issuance(self, *args, **kwargs) -> bool:
+        return _REAL_MATCHES(*args, **kwargs) if self.real_runtime else True
+
+    def verify_refreshed_session(self, project: Path, image_id: str, **kwargs) -> None:
+        if self.real_runtime:
+            _REAL_VERIFY(project, image_id, **kwargs)
+        elif self.container_image != image_id:
+            raise sr.SessionError("the Sandbox is not running the refreshed image")
+
+    def prepare_up_request(self, project: Path):
+        if self.real_runtime:
+            return _REAL_PREPARE(project)
         self.events.append("check")
         if self.check_error is not None:
             raise self.check_error
-        return SimpleNamespace(name=self.canonical)
+        return SimpleNamespace(name=self.canonical, spec={"image": NEW_IMAGE})
 
-    def remove_refresh_predecessor(self, _project: Path) -> str | None:
-        self.events.append("remove_predecessor")
-        removed = None
-        if self.canonical_exists:
-            removed = "candidate-id" if self.running is None else self.running.container_id
-        self.running = None
-        self.container_image = None
-        self.canonical_exists = False
-        if self.vscode_appears_after_removal:
-            self.run_other_sandbox("vscode-owned", vscode=True)
-        return removed
-
-    def remove_refresh_relay(self, _project: Path) -> None:
+    def remove_relay(self, _relay: object) -> bool:
         self.events.append("remove_relay")
+        # The relay goes after the predecessor, and before the new Sandbox starts.
+        assert not self.canonical_exists
         self.relay_exists = False
+        if self.vscode_appears_before_start:
+            self.run_other_sandbox("vscode-owned", vscode=True)
+        return True
 
-    def start_refreshed_sandbox(self, _project: Path, _request, image) -> str:
+    def run_up_transaction(
+        self, project: Path, request, *, rebuild: bool, expected_image_id: str | None, **kwargs
+    ) -> None:
+        if self.real_runtime:
+            _REAL_TRANSACTION(
+                project, request, rebuild=rebuild, expected_image_id=expected_image_id, **kwargs
+            )
+            return
         self.events.append("start")
         self.lookup_broken = self.break_lookup_after_start
         if self.relay_exists:
             raise sr.SessionError("the old license relay is still present")
         if self.start_error is not None:
             if self.leave_candidate_on_start_failure:
-                self.canonical_exists = True
+                self.place_canonical("candidate-id", NEW_IMAGE, running=False)
             raise self.start_error
-        self.running = _sandbox(self.canonical, "new-id")
-        self.container_image = image.selected_id
-        self.canonical_exists = True
-        return "new-id"
+        self.place_canonical("new-id", expected_image_id or NEW_IMAGE)
 
 
 @pytest.fixture
@@ -176,14 +227,16 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) ->
     project.mkdir(exist_ok=True)
     fake = _Host(project, docker)
     # The tests prove refresh orchestration (step order, messages, rerun convergence) above these
-    # primitives; the Session runtime and Session Issuance tests cover their Docker calls.
+    # names; the Session runtime, Session Issuance and up-transaction tests cover their Docker
+    # calls. The refresh steps themselves run for real over the shared Docker fake.
     monkeypatch.setattr(sr, "resolve_running_sandbox", fake.resolve_running_sandbox)
-    monkeypatch.setattr(sr.idk, "container_exists", fake.container_exists)
-    monkeypatch.setattr(sr, "verified_headless_container", fake.verified_headless_container)
-    monkeypatch.setattr(sr, "check_refresh_start", fake.check_refresh_start)
-    monkeypatch.setattr(sr, "remove_refresh_predecessor", fake.remove_refresh_predecessor)
-    monkeypatch.setattr(sr, "remove_refresh_relay", fake.remove_refresh_relay)
-    monkeypatch.setattr(sr, "start_refreshed_sandbox", fake.start_refreshed_sandbox)
+    monkeypatch.setattr(sr, "load_spec", fake.load_spec)
+    monkeypatch.setattr(runtime_spec, "validate", fake.validate)
+    monkeypatch.setattr(sr, "container_matches_issuance", fake.container_matches_issuance)
+    monkeypatch.setattr(sr, "verify_refreshed_session", fake.verify_refreshed_session)
+    monkeypatch.setattr(sandbox_up, "prepare_up_request", fake.prepare_up_request)
+    monkeypatch.setattr(sandbox_up, "run_up_transaction", fake.run_up_transaction)
+    monkeypatch.setattr(license_relay, "remove", fake.remove_relay)
     return fake
 
 
@@ -231,7 +284,6 @@ def test_changed_image_replaces_running_sandbox(host: _Host) -> None:
         "reissue",
         "check",
         "warn old-id",
-        "remove_predecessor",
         "remove_relay",
         "start",
         "finalize",
@@ -239,7 +291,8 @@ def test_changed_image_replaces_running_sandbox(host: _Host) -> None:
     images.converge.assert_called_once_with(host.project.resolve(), verbose=True)
     images.prepare_spec.assert_called_once_with(host.project.resolve(), image)
     assert host.running is not None and host.running.container_id == "new-id"
-    assert host.docker.calls == []
+    # The previous Sandbox is stopped, then removed, by its immutable ID.
+    assert host.removal_calls() == [["stop", "old-id"], ["rm", "-f", "old-id"]]
 
 
 def test_rerun_after_success_is_kept_without_docker_mutation(host: _Host) -> None:
@@ -247,6 +300,7 @@ def test_rerun_after_success_is_kept_without_docker_mutation(host: _Host) -> Non
     first = session_refresh.refresh(host.project, _images(host, _image()))
     assert first.outcome == "replaced"
     host.events.clear()
+    host.docker.forget_calls()
 
     # The rerun finds the graph unchanged and the spec current: nothing to replace.
     stable = _image(graph_changed=False)
@@ -352,6 +406,7 @@ def test_start_failure_names_what_is_left_then_rerun_converges(
         f"network. {state.format(canonical=host.canonical)} {RERUN}"
     )
     assert host.running is None and host.canonical_exists is leave_candidate
+    assert host.removal_calls() == [["stop", "old-id"], ["rm", "-f", "old-id"]]
 
     host.start_error = None
     stable = _image(graph_changed=False)
@@ -389,6 +444,7 @@ def test_start_failure_keeps_reissued_spec_for_session_up(
 
     with pytest.raises(sr.SessionError, match="starting the new Sandbox"):
         session_refresh.refresh(project, images)
+    host.real_runtime = True  # the proof below needs the real spec, request and transaction
 
     # No journal and no park: the reissued spec is a normal Sandbox spec again.
     assert runtime_spec.stamp_path(project).exists()
@@ -408,7 +464,7 @@ def test_interruption_after_reissue_keeps_old_sandbox_then_rerun_replaces(host: 
 
     # Interrupted after the reissue and before any removal: the old Sandbox still runs.
     assert "reissue" in host.events
-    assert "remove_predecessor" not in host.events and "start" not in host.events
+    assert not host.removal_calls() and "start" not in host.events
     assert host.running is not None and host.running.container_id == "old-id"
 
     # The rerun sees an unchanged graph and a current spec, but the old Sandbox is on the
@@ -430,7 +486,10 @@ def test_missing_or_withdrawn_stamp_refreshes(
     host.run_old_sandbox()
     root = str(project.resolve())
 
-    for case in ("no stamp", "withdrawn by an EDA Grant change"):
+    for case, outcome in (
+        ("no stamp", "replaced"),
+        ("withdrawn by an EDA Grant change", "created"),
+    ):
         if case == "no stamp":
             runtime_spec.stamp_path(project).unlink()
         else:
@@ -445,7 +504,9 @@ def test_missing_or_withdrawn_stamp_refreshes(
         # Refresh completes the pending invalidation itself and carries on to replace.
         result = session_refresh.refresh(project, images)
 
-        assert result.outcome == "replaced", case
+        # Completing the pending invalidation removes the Project's Sandbox resources,
+        # so the withdrawn case has no predecessor left to replace.
+        assert result.outcome == outcome, case
         assert runtime_spec.stamp_path(project).exists(), case
         assert not issuance_invalidation.has_pending(project), case
         host.run_old_sandbox()
@@ -494,33 +555,70 @@ _EXPORT = "export BOOLEY_GATEWAY_KEY before refreshing"
 _NOT_CANONICAL = "is running and is not this Project's canonical headless Sandbox"
 
 
+def _drop(key: str) -> Callable[[dict], None]:
+    return lambda record: record["Labels"].pop(key)
+
+
+_TAMPERS: dict[str, Callable[[dict], None]] = {
+    "foreign-project": lambda record: record["Labels"].update({docker_cli.PROJECT_ID_LABEL: "x"}),
+    "no-role": _drop(docker_cli.ROLE_LABEL),
+    "editor-folder": lambda record: record["Labels"].update(
+        {docker_cli.DEVCONTAINER_FOLDER_LABEL: "/project"}
+    ),
+    "empty-id": lambda record: record.update({"Id": ""}),
+}
+_NOT_OURS = "is not this Project's headless Sandbox"
+_NO_IDENTITY = "has no immutable container identity"
+
+
 @pytest.mark.parametrize(
-    ("running", "canonical_exists", "cause", "state"),
+    ("running", "canonical_exists", "cause", "state", "tamper"),
     [
-        ("canonical", True, _EXPORT, "the previous Sandbox {canonical!r} is still running."),
-        (None, True, _EXPORT, "container {canonical!r} was left in place."),
-        ("other", True, _NOT_CANONICAL, "Sandbox 'other' is running and was not touched."),
+        ("canonical", True, _EXPORT, "the previous Sandbox {canonical!r} is still running.", None),
+        (None, True, _EXPORT, "container {canonical!r} was left in place.", None),
+        ("other", True, _NOT_CANONICAL, "Sandbox 'other' is running and was not touched.", None),
         (
             "{canonical}-pre-refresh",
             False,
             _NOT_CANONICAL,
             "Sandbox '{canonical}-pre-refresh' is running and was not touched.",
+            None,
         ),
+        (None, True, _NOT_OURS, "container {canonical!r} was left in place.", "foreign-project"),
+        (None, True, _NOT_OURS, "container {canonical!r} was left in place.", "no-role"),
+        (None, True, _NOT_OURS, "container {canonical!r} was left in place.", "editor-folder"),
+        (None, True, _NO_IDENTITY, "container {canonical!r} was left in place.", "empty-id"),
     ],
-    ids=["previous-running", "stopped-left", "other-running", "parked-running"],
+    ids=[
+        "previous-running",
+        "stopped-left",
+        "other-running",
+        "parked-running",
+        "foreign-project",
+        "no-role",
+        "editor-folder",
+        "empty-id",
+    ],
 )
 def test_failure_before_removal_reports_the_state_it_left(
-    host: _Host, running: str | None, canonical_exists: bool, cause: str, state: str
+    host: _Host,
+    running: str | None,
+    canonical_exists: bool,
+    cause: str,
+    state: str,
+    tamper: str | None,
 ) -> None:
-    """A refused start check, or another running Sandbox, removes nothing."""
+    """A refused start check, a refused removal, or another running Sandbox removes nothing."""
     if running == "canonical":
         host.run_old_sandbox()
     elif running is not None:
         # Only resolve_running_sandbox is faked, so the real canonical-Sandbox guard runs.
         host.run_other_sandbox(running.format(canonical=host.canonical))
-    host.canonical_exists = canonical_exists
+    if canonical_exists and running != "canonical":
+        host.place_canonical(running=False, tamper=_TAMPERS.get(tamper or ""))
     host.relay_exists = True
-    host.check_error = sr.SessionError(_EXPORT)
+    if tamper is None:  # the others get past the start check and meet the real removal step
+        host.check_error = sr.SessionError(_EXPORT)
 
     with pytest.raises(sr.SessionError) as caught:
         session_refresh.refresh(host.project, _images(host, _image()))
@@ -600,13 +698,10 @@ def test_refresh_refuses_external_image_with_owner_steps(
     assert {call[0] for call in host.docker.calls} <= {"ps", "container"}
 
 
-def test_vscode_appearing_during_start_is_reported_untouched(
-    host: _Host, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_vscode_appearing_during_start_is_reported_untouched(host: _Host) -> None:
     host.run_old_sandbox()
-    host.vscode_appears_after_removal = True
-    # The real start refuses while any Sandbox runs, before it makes any Docker call.
-    monkeypatch.setattr(sr, "start_refreshed_sandbox", host.original_start)
+    host.vscode_appears_before_start = True
+    # The real start step refuses while any Sandbox runs, before it makes any Docker call.
 
     with pytest.raises(sr.SessionError) as caught:
         session_refresh.refresh(host.project, _images(host, _image()))
@@ -615,7 +710,9 @@ def test_vscode_appearing_during_start_is_reported_untouched(
     assert "session refresh failed while starting the new Sandbox" in message
     assert "VS Code started Sandbox 'vscode-owned' during refresh; it was not touched." in message
     assert RERUN in message
-    assert host.docker.calls == []
+    # Only the old Sandbox was touched; nothing was run and nothing names VS Code's Sandbox.
+    assert host.removal_calls() == [["stop", "old-id"], ["rm", "-f", "old-id"]]
+    assert not [call for call in host.docker.calls if "run" in call or "vscode-owned" in call]
 
 
 @pytest.mark.skipif(

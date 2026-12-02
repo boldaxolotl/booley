@@ -12,6 +12,7 @@ from booley.harness.setup import interactive
 from booley.runtime import session_issuance
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.git import add_git_excludes
+from tests.fake_docker_executable import install_fake_docker
 from tests.git_support import repository
 
 
@@ -76,6 +77,11 @@ def test_inspect_returns_one_complete_pending_plan(
 def test_apply_issues_only_a_missing_plan_and_excludes_the_history_policy_names(
     project: Path, monkeypatch: pytest.MonkeyPatch, current: bool, stealth: bool
 ) -> None:
+    from booley.runtime import license_relay
+
+    docker = install_fake_docker(project.parent / "docker-bin", monkeypatch, {}, images={})
+    orphan = license_relay.resources(project).private_network
+    docker.networks[orphan] = {}
     _enable_stealth(project, stealth)
     prepared = _prepared(project)
     issuance = SimpleNamespace(license_profile=None)
@@ -95,6 +101,8 @@ def test_apply_issues_only_a_missing_plan_and_excludes_the_history_policy_names(
     expected_issue = [] if current else [call(project, prepared, force_dependencies=False)]
     assert persist.call_args_list == expected_issue
     assert (changes.issuance, changes.issued) == (issuance, not current)
+    assert changes.relay_removed
+    assert orphan not in docker.networks
     excluded = (project / ".git" / "info" / "exclude").read_text(encoding="utf-8")
     hidden = ["/.devcontainer", "/.claude", *(["/.booley"] if stealth else [])]
     assert [line for line in excluded.splitlines() if line.startswith("/")] == hidden

@@ -59,11 +59,15 @@ class DirectionRule:
     sources: tuple[ModuleSelector, ...]
     targets: tuple[ModuleSelector, ...]
     reason: str
+    #: Targets the rule leaves allowed although a selector of ``targets`` matches them.
+    allowed_targets: tuple[ModuleSelector, ...] = ()
 
     def matches(self, dependency: Dependency) -> bool:
-        return any(
-            item.matches(dependency.source, dependency.path) for item in self.sources
-        ) and any(item.matches(dependency.target) for item in self.targets)
+        return (
+            any(item.matches(dependency.source, dependency.path) for item in self.sources)
+            and any(item.matches(dependency.target) for item in self.targets)
+            and not any(item.matches(dependency.target) for item in self.allowed_targets)
+        )
 
 
 @dataclass(frozen=True)

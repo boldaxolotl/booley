@@ -13,11 +13,13 @@ from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.coverage_progress import CoverageProgress
 from booley.flows.sim.coverage_record_store import load_coverage_record
 from booley.flows.sim.coverage_reference import REFERENCE_SCHEMA, resolve_coverage_record_reference
+from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import SimulationRecord, collect_pre_sim_firings
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
+from booley.fusesoc import fusesoc_registry
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.filesystem_utils import safe_rmtree
 from tests.flows.sim.fault_point_support import inject_faults
@@ -794,7 +796,7 @@ def test_unmatched_coverage_failure_lists_completed_simulation_records(tmp_path,
     # `SimulateFlow` reaches the unmatched-failure card only for a failed request that matches no prepared plan; no Flow input does.
     monkeypatch.setattr(sim_flow, "_simulation_record_structured_details", lambda *_args: {})
     finished = SimpleNamespace(
-        manifest_path=tmp_path / "targets/sim_0/record/manifest.json", coverage_reference=object()
+        manifest_path=tmp_path / "targets/sim_0/record/manifest.json", coverage_reference={}
     )
 
     # `SimulateFlow` reaches the unmatched-failure card only for a failed request that matches no prepared plan; no Flow input does.
@@ -1999,10 +2001,11 @@ def _tree_snapshot(root: Path) -> dict[str, bytes | None]:
     }
 
 
+@pytest.mark.parametrize(("failing", "dry_run"), ((None, True), ("sim_1", True), ("sim_1", False)))
 def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, failing, dry_run
 ):
-    """AC1-AC3: a coverage dry run previews per Target and changes nothing."""
+    """AC1-AC3: a coverage dry run previews per Target; planning errors precede reservation."""
     data = _coverage_project(
         tmp_path,
         monkeypatch,
@@ -2016,6 +2019,17 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
         factory_calls.append(args)
         return NativeExecution()
 
+    preview = SimulationExecution.preview
+
+    # Private seam: both Targets of the test Project always plan.
+    def preview_or_fail(self, handle, *args):
+        if handle.selector == failing:
+            raise fusesoc_registry.FuseSocError("broken")
+        return preview(self, handle, *args)
+
+    monkeypatch.setattr(  # boundary: the test Project's Targets always plan, so planning cannot fail otherwise
+        SimulationExecution, "preview", preview_or_fail
+    )
     before = _tree_snapshot(tmp_path)
 
     result = SimulateFlow(coverage_execution=execution_factory).execute_cli(
@@ -2027,11 +2041,25 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
             "--target",
             "sim_0,sim_1",
             "--coverage",
-            "--dry-run",
+            *(["--dry-run"] if dry_run else []),
         ]
     )
 
+    if not dry_run:
+        assert result.exit_code == 2, result.outcome.report_text
+        assert result.outcome.report_text.splitlines()[0] == "sim planning failed: sim_1: broken"
+        assert factory_calls == []
+        # The refusal publishes its report; no Simulation Record is started.
+        assert [path.name for path in (tmp_path / "reports/sim/1").iterdir()] == ["report.json"]
+        return
     lines = ["sim_0: 1 pending work item(s)", "sim_1: 1 pending work item(s)"]
+    if failing:
+        lines[1] = "Dry-run planning failed: sim_1: broken"
+        assert result.exit_code == 2, result.outcome.report_text
+        assert result.outcome.report_text.splitlines() == lines
+        assert result.outcome.detail["aggregate_errors"] == ["sim_1: broken"]
+        assert _tree_snapshot(tmp_path) == before
+        return
     assert result.exit_code == 0, result.outcome.report_text
     assert result.outcome.report_text.splitlines() == lines
     printed = capsys.readouterr().out

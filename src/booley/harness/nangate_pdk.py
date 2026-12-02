@@ -3,7 +3,7 @@
 Booley deliberately does not redistribute these files.  ``booley init``
 downloads a pinned upstream revision into the user's Booley config directory,
 verifies every file by SHA-256, and mounts that directory read-only into the
-Sandbox at :data:`CONTAINER_ROOT`.
+Sandbox at :data:`booley.runtime.session_issuance.NANGATE_PDK_TARGET`.
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ from booley.core.file_hash import file_sha256
 from booley.runtime.auth_token import config_dir
 
 REVISION = "a008522d88b669ac4c985609533cf5a3d2649222"
-CONTAINER_ROOT = "/opt/pdk"
 LICENSE_ID = "LicenseRef-Nangate-OCL-1.0"
 LICENSE_FILENAME = "Nangate-OCL-1.0.txt"
 SOURCE_MANIFEST = "SOURCE.json"
@@ -200,6 +199,11 @@ def validation_errors(root: Path | None = None) -> tuple[str, ...]:
 def is_ready(root: Path | None = None) -> bool:
     """Whether the complete pinned cache exists and passes verification."""
     return not validation_errors(root)
+
+
+def ready_cache_root() -> Path | None:
+    """The cache to mount into the Sandbox: :func:`cache_root` when ready, else ``None``."""
+    return cache_root() if is_ready() else None
 
 
 def _open_url(request: urllib.request.Request, timeout: float) -> BinaryIO:

@@ -45,8 +45,12 @@ class ToolRun(subprocess.CompletedProcess[str]):
         self.oom_kill: OomKill | None = oom_kill
 
 
-def oom_kill_of(process: subprocess.CompletedProcess[str] | None) -> OomKill | None:
+def oom_kill_of(
+    process: subprocess.CompletedProcess[str] | SubprocessResult | None,
+) -> OomKill | None:
     """The out-of-memory kill that ended *process*; ``None`` for none or a run that never started."""
+    if isinstance(process, SubprocessResult):
+        return _oom_kill(process)
     return process.oom_kill if isinstance(process, ToolRun) else None
 
 
@@ -109,14 +113,19 @@ def run_tool(
     env: Mapping[str, str],
     timeout: float | None = None,
     timed_out: Callable[[str], bool] | None = None,
+    phase_label: bool = False,
 ) -> ToolRun:
     """Run *cmd* captured, measure it, and record one history record when it settles.
 
     *timed_out* tells whether the tool's own output reports that it timed out
     (a simulator adapter stops the simulator at its own deadline, before the
     hard timeout); a timed-out run is never an out-of-memory kill. A command
-    that cannot start records nothing and raises.
+    that cannot start records nothing and raises. With *phase_label* the label
+    of an enclosing ``resource_phase`` takes precedence over *label* (the
+    FuseSoC setup an execution runs through its invoker), as in ``FlowMechanics``.
     """
+    if phase_label:
+        label = job_resources.current_label() or label
     monitor = JobResourceMonitor()
     process: MeasuredPopen | None = None
     started = time.monotonic()

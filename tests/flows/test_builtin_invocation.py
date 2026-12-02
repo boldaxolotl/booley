@@ -23,6 +23,7 @@ from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.invocation import resolve_timeout_ms
 from booley.flows.lint.flow import LintFlow
 from booley.flows.lint.request import LintRequest
+from booley.flows.mutation.flow import MutationFlow
 from booley.flows.plan import FlowPlan, WorkUnitPlan
 from booley.flows.request import FlowRequest
 from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulateFlow
@@ -299,6 +300,11 @@ def test_report_dir_that_cannot_be_inspected_is_refused(tmp_path: Path) -> None:
             endpoint_cli.require_usable_report_dir(report_dir)
     finally:
         locked.chmod(0o700)
+
+
+@pytest.mark.parametrize("flow_type", [*FLOW_TYPES, MutationFlow])
+def test_builtin_flows_have_no_command_hooks(flow_type) -> None:
+    assert not {"_build_command", "_interpret_result"} & set(dir(flow_type))
 
 
 def test_custom_flow_keeps_its_own_timeout_and_dry_run_surface() -> None:

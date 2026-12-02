@@ -978,10 +978,10 @@ def build_devcontainer_spec(
             masks nothing and leaves the spec byte-identical to before the
             knob existed.
         mask_source: host path of the dedicated ALWAYS-EMPTY directory the
-            mask binds use as their source (``booley init`` creates it under
+            mask binds use as their source (Sandbox Issuance creates it under
             Booley's per-user config dir). Required whenever *mask_paths* is
-            non-empty — the builder stays pure and never mkdirs, so the
-            caller owns creating the dir before the container is created.
+            non-empty — the builder stays pure and never mkdirs, so issuing
+            the spec creates the dir before the container is created.
         local_timezone: host IANA timezone name (or fixed ``+HH:MM`` fallback)
             passed into the runtime so human-visible timestamps use the user's
             local time rather than the container image's UTC default. An IANA

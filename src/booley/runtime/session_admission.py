@@ -35,9 +35,8 @@ from booley.runtime.platform_paths import host_path_from_docker_mount, same_host
 from booley.runtime.sandbox_apply import Attachment, apply_steps, image_is_managed, shell_command
 from booley.runtime.timefmt import format_age, parse_timestamp
 
-_FOLDER_LABEL = "devcontainer.local_folder"
 _PROJECT_LISTING_FORMAT = (
-    '{{.ID}}\t{{.Names}}\t{{.Label "devcontainer.local_folder"}}'
+    f'{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}'
     f'\t{{{{.Label "{docker_cli.PROJECT_ID_LABEL}"}}}}\t{{{{.Label "{docker_cli.ROLE_LABEL}"}}}}'
 )
 # Roles a Project Sandbox (or its licensed relay) can carry. Any other role
@@ -194,7 +193,7 @@ def _relay_without_workspace(document: dict[str, Any], container_id: str, name: 
             require_str(document, "Id") == container_id
             and require_str(document, "Name").removeprefix("/") == name
             and labels.get(docker_cli.ROLE_LABEL) == "license-relay"
-            and _FOLDER_LABEL not in labels
+            and docker_cli.DEVCONTAINER_FOLDER_LABEL not in labels
             and not any(
                 require_dict(mount, field="Mount").get("Destination") == "/work"
                 for mount in mounts
@@ -306,9 +305,9 @@ def _vscode_inventory(project_roots: set[str], run: docker_cli.Runner) -> tuple[
             "--filter",
             f"label={dc.INTERACTIVE_ROLE_LABEL}",
             "--filter",
-            f"label={_FOLDER_LABEL}",
+            f"label={docker_cli.DEVCONTAINER_FOLDER_LABEL}",
             "--format",
-            '{{.ID}}\t{{.Names}}\t{{.Label "devcontainer.local_folder"}}',
+            f'{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}',
         ],
         _DOCKER_TIMEOUT_S,
     )
@@ -390,8 +389,8 @@ def _sandbox(
         created,
         started,
         running,
-        _FOLDER_LABEL in labels,
-        labels.get(_FOLDER_LABEL),
+        docker_cli.DEVCONTAINER_FOLDER_LABEL in labels,
+        labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL),
         _container_egress(config.get("Env")),
     )
 
@@ -412,7 +411,7 @@ def _container_egress(raw_env: object) -> str:
 
 
 def _project_root(document: dict[str, Any], labels: dict[str, str], name: str) -> str:
-    if folder := labels.get(_FOLDER_LABEL):
+    if folder := labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL):
         return _canonical_text(folder)
     return _workspace_mount_root(document, name)
 

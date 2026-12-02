@@ -114,6 +114,10 @@ _D42_REASON = (
     "the Mutation Flow composes the Simulation Flow's build and execution by design; the "
     "dependency runs one way, so no sibling Flow or Flow-neutral module imports it"
 )
+_D42_MUTATION_REASON = (
+    "the Mutation Flow composes the Simulation Flow only through the Simulation execution "
+    "interface, which owns the build and the launch"
+)
 _D9_REASON = (
     "Flow-neutral policy and evidence modules cannot select a concrete Flow implementation"
 )
@@ -402,6 +406,13 @@ DIRECTION_RULES = (
         (prefix("booley.flows.mutation"),),
         _D42_REASON,
     ),
+    DirectionRule(
+        "D42",
+        (prefix("booley.flows.mutation"),),
+        (prefix("booley.flows.sim"),),
+        _D42_MUTATION_REASON,
+        allowed_targets=(exact("booley.flows.sim.execution"),),
+    ),
     *_D10_SIM_RULES,
     DirectionRule(
         "D10",
@@ -499,25 +510,25 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.dev_support": InterfaceCeiling(3, 1),
     "booley.docker": InterfaceCeiling(1, 1),
     "booley.eda": InterfaceCeiling(1, 1),
-    "booley.eda.provisioning": InterfaceCeiling(19, 5),
+    "booley.eda.provisioning": InterfaceCeiling(20, 5),
     "booley.evidence": InterfaceCeiling(41, 8),
     "booley.feedback": InterfaceCeiling(8, 5),
-    "booley.flows": InterfaceCeiling(230, 55),
+    "booley.flows": InterfaceCeiling(229, 55),
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
     "booley.flows.mutation": InterfaceCeiling(2, 1),
-    "booley.flows.sim": InterfaceCeiling(98, 27),
+    "booley.flows.sim": InterfaceCeiling(83, 18),
     "booley.flows.synth": InterfaceCeiling(4, 3),
     "booley.fusesoc": InterfaceCeiling(36, 6),
     "booley.harness": InterfaceCeiling(7, 5),
     "booley.harness.dashboard": InterfaceCeiling(1, 1),
-    "booley.harness.setup": InterfaceCeiling(66, 14),
+    "booley.harness.setup": InterfaceCeiling(53, 14),
     "booley.mcp": InterfaceCeiling(17, 5),
     "booley.measurement": InterfaceCeiling(58, 18),
     "booley.presentation": InterfaceCeiling(32, 6),
     "booley.projects": InterfaceCeiling(12, 3),
     "booley.review": InterfaceCeiling(28, 4),
-    "booley.runtime": InterfaceCeiling(486, 110),
+    "booley.runtime": InterfaceCeiling(484, 111),
     "booley.runtime.job_observation": InterfaceCeiling(2, 1),
     "booley.specialists": InterfaceCeiling(10, 6),
     "booley.targets": InterfaceCeiling(46, 8),

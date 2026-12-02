@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -79,8 +80,9 @@ def _filesystem_snapshot(root: Path) -> dict[Path, tuple[bytes, int]]:
 
 def _unknown_sandbox_git_version(monkeypatch) -> None:
     """Init's Sandbox git-version probe answers ``None``, as without the image."""
-    # private: the version probe starts Docker; no public input makes it answer without it.
-    monkeypatch.setattr(init_cmd, "_sandbox_git_version", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(  # boundary: the Sandbox Git version probe runs Docker
+        init_cmd, "sandbox_git_version", lambda *_args, **_kwargs: None
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -106,9 +108,7 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
     trusted_booley_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     trusted_booley_path.chmod(0o755)
     trusted_booley = str(trusted_booley_path)
-    monkeypatch.setattr(
-        init_cmd.shutil, "which", lambda name: trusted_booley if name == "booley" else None
-    )
+    monkeypatch.setattr(shutil, "which", lambda name: trusted_booley if name == "booley" else None)
 
     monkeypatch.setattr(
         init_cmd,
@@ -132,7 +132,7 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setattr("booley.runtime.host_docker.image_id", lambda _image: None)
     # private: host-only probes (editor detection, credentials) that the public `run_init`
     # would answer from the host.
-    monkeypatch.setattr(init_cmd, "_select_agent_app", lambda *_: "none")
+    monkeypatch.setattr(runtime_spec, "_select_agent_app", lambda *_: "none")
     monkeypatch.setattr(
         init_cmd, "_step_auth", lambda ctx, *_a, **_k: ctx.record("auth", "skip", "current")
     )

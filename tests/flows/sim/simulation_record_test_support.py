@@ -179,6 +179,20 @@ def _acceptance_facts(manifest_sha256: str) -> dict[str, object]:
     }
 
 
+def outcome_stub(selector: str, **fields: object) -> SimpleNamespace:
+    """An outcome the presentation reads through its typed view, for hand-built cases."""
+    facts = _acceptance_facts("")
+    target = {**cast(dict[str, object], facts["target"]), "selector": selector}
+    return SimpleNamespace(
+        **{
+            "target": target,
+            "acceptance_facts": SimpleNamespace(document=facts),
+            "coverage_reference": None,
+            **fields,
+        }
+    )
+
+
 def _observation(test: str | None) -> dict[str, object]:
     return {
         "work_item_id": "item:0000:0123456789abcdef",
