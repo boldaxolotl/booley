@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from booley.flows.sim.record_reports import is_report_link
+
 from .model import SimulationRecordManifest
 from .own_run_directory import plans_own_run_directory
 from .scheduler import ScheduledAttempt
@@ -37,33 +39,54 @@ def _key(path: Path) -> str:
     return os.path.normcase(path)
 
 
-def _snapshot(project_root: Path, excluded: frozenset[str]) -> Snapshot:
+def _raise(error: OSError) -> None:
+    raise error
+
+
+def _pruned(name: str) -> bool:
+    return os.path.normcase(name) in {".git", "__pycache__"}
+
+
+def _snapshot(project_root: Path, excluded: frozenset[str]) -> Snapshot | None:
     """Size, mtime and inode of every non-directory entry below the top-level directories.
 
-    A link is recorded as itself and never followed. An entry that cannot be read is skipped:
-    the warning is advisory.
+    A link or junction is recorded as itself and never followed. A vanished entry is skipped;
+    a directory that cannot be listed makes the snapshot ``None``, because the comparison
+    would otherwise report its files as removed or added. The warning is advisory.
     """
     found: Snapshot = {}
-    for top in sorted(project_root.iterdir()):
-        if top.name == ".git" or top.is_symlink() or not top.is_dir() or _key(top) in excluded:
-            continue
-        for directory, dirnames, filenames in os.walk(top, followlinks=False):
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if d not in {".git", "__pycache__"} and _key(Path(directory, d)) not in excluded
-            ]
-            for name in (*filenames, *(d for d in dirnames if Path(directory, d).is_symlink())):
-                path = Path(directory, name)
-                try:
-                    stat = path.lstat()
-                except OSError:
-                    continue
-                found[path.relative_to(project_root).as_posix()] = (
-                    stat.st_size,
-                    stat.st_mtime_ns,
-                    stat.st_ino,
-                )
+    try:
+        tops = sorted(project_root.iterdir())
+        for top in tops:
+            if (
+                _pruned(top.name)
+                or is_report_link(top)
+                or not top.is_dir()
+                or _key(top) in excluded
+            ):
+                continue
+            for directory, dirnames, filenames in os.walk(top, onerror=_raise):
+                links = [d for d in dirnames if is_report_link(Path(directory, d))]
+                dirnames[:] = [
+                    d
+                    for d in dirnames
+                    if d not in links
+                    and not _pruned(d)
+                    and _key(Path(directory, d)) not in excluded
+                ]
+                for name in (*filenames, *links):
+                    path = Path(directory, name)
+                    try:
+                        stat = path.lstat()
+                    except OSError:
+                        continue
+                    found[path.relative_to(project_root).as_posix()] = (
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                        stat.st_ino,
+                    )
+    except OSError:
+        return None
     return found
 
 
@@ -90,7 +113,8 @@ class ProjectWriteWatch:
             return None
         keys = frozenset(_key(path.resolve()) for path in excluded)
         root = project_root.resolve()
-        return cls(root, keys, _snapshot(root, keys))
+        before = _snapshot(root, keys)
+        return None if before is None else cls(root, keys, before)
 
     def timed(
         self, execute: Callable[[ScheduledAttempt, str | None], bool | None]
@@ -113,6 +137,8 @@ class ProjectWriteWatch:
     def warnings(self) -> tuple[str, ...]:
         """One line per added, changed or removed Project file, naming its Test Runs."""
         after = _snapshot(self.project_root, self.excluded)
+        if after is None:
+            return ()
         lines: list[str] = []
         for path in sorted(self.before.keys() | after.keys()):
             old, new = self.before.get(path), after.get(path)
@@ -133,7 +159,7 @@ class ProjectWriteWatch:
         return tuple(lines)
 
     def _names(self, mtime: float | None) -> str:
-        everyone = [name for names, _, _ in self.windows for name in names]
+        everyone = list(dict.fromkeys(name for names, _, _ in self.windows for name in names))
         chosen: list[str] = []
         if mtime is not None:
             for slack in (0.0, _TOLERANCE_S):
@@ -143,6 +169,7 @@ class ProjectWriteWatch:
                     if start - slack <= mtime <= end + slack
                     for name in names
                 ]
+                chosen = list(dict.fromkeys(chosen))
                 if chosen:
                     break
         chosen = chosen or everyone

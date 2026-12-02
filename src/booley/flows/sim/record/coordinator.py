@@ -501,7 +501,14 @@ class SimulationRecord:
         return () if watch is None else watch.warnings()
 
     def _scheduler(
-        self, capacity, store, manifest, project_root, invocation, request, watch
+        self,
+        capacity,
+        store,
+        manifest,
+        project_root,
+        invocation,
+        request,
+        watch: ProjectWriteWatch | None,
     ) -> BoundedSimulationRecordScheduler:
         def execute(attempt: ScheduledAttempt, child_id: str | None) -> bool | None:
             return self._execute_scheduled(store, manifest, attempt, invocation, request, child_id)

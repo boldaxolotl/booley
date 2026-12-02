@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 from booley.flows.base import SubprocessResult
+from booley.flows.sim.record.project_writes import _snapshot as project_snapshot
 from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import require_symlinks
@@ -332,6 +333,7 @@ def test_a_project_file_changed_through_a_link_warns_naming_its_tests(
     (tmp_path / "data/keep.txt").write_bytes(b"keep\n")
     (tmp_path / "data/outside").symlink_to(outside, target_is_directory=True)
     (tmp_path / "data/loop").symlink_to("loop")
+    _stamped(tmp_path / "__pycache__/old.pyc", b"old")
     report = tmp_path / "data/reports" if case == "changed" else None
     tests = ["t0"] if case == "one-attempt" else ["t0", "t1"]
     walked: list[Path] = []
@@ -346,6 +348,7 @@ def test_a_project_file_changed_through_a_link_warns_naming_its_tests(
         (run / ".git/probe").write_bytes(b"x")  # through the linked .git
         (tmp_path / ".booley/probe").write_bytes(b"x")
         _stamped(run / "data/__pycache__/m.pyc", b"x")
+        _stamped(run / "__pycache__/m.pyc", b"x")
         (run / "data/outside/x.txt").write_bytes(b"x")  # through a link out of the Project
         (run / "data/vec.hex").read_bytes()
         if test == "t1" and case in {"added", "flag-off"}:
@@ -378,3 +381,26 @@ def test_a_project_file_changed_through_a_link_warns_naming_its_tests(
     assert lines == [f"warning: {expected}"]
     assert detail["warnings"] == [expected]
     assert len(data_walks) == 2
+
+
+def test_an_unlistable_directory_leaves_no_snapshot_to_compare(tmp_path: Path) -> None:
+    """A directory that cannot be listed must not make its files look removed."""
+    sub = tmp_path / "data/sub"
+    sub.mkdir(parents=True)
+    (sub / "f.txt").write_bytes(b"x")
+    assert project_snapshot(tmp_path, frozenset()) == {
+        "data/sub/f.txt": _snapshot_entry(sub / "f.txt")
+    }
+    assert project_snapshot(tmp_path / "absent", frozenset()) is None
+    if os.name == "nt" or os.geteuid() == 0:
+        return
+    sub.chmod(0)
+    try:
+        assert project_snapshot(tmp_path, frozenset()) is None
+    finally:
+        sub.chmod(0o700)
+
+
+def _snapshot_entry(path: Path) -> tuple[int, int, int]:
+    info = path.lstat()
+    return info.st_size, info.st_mtime_ns, info.st_ino
