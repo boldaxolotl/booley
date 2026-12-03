@@ -7,9 +7,9 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.memory_admission import fixed_job_threads, job_threads_at_start
@@ -29,6 +29,19 @@ from .child_protocol import ChildExecutionRegistry, PreparedChild
 from .model import SimulationRecordManifest
 
 _MAX_CHILD_ACQUIRE_POLL_SECONDS = 0.01
+
+
+class PlannedMemory(Protocol):
+    """A work item's claim and how it is planned again while it waits (``PlannedClaim``)."""
+
+    @property
+    def claim(self) -> MemoryClaim: ...
+
+    def replan(self, current: MemoryClaim, /) -> MemoryClaim: ...
+
+    def alone(self) -> PlannedMemory: ...
+
+
 _SHUTDOWN_POLL_SLICES = 10
 # A busy lease gate refuses renewal without losing the lease; retry well inside the lease.
 _LEASE_CONFIRM_RETRY_SECONDS = 0.05
@@ -68,7 +81,7 @@ class SimulationRecordCapacity:
         admission: AdmissionContext,
         manifest: SimulationRecordManifest,
         project_data: Path,
-        item_claim: Callable[[Mapping[str, object]], MemoryClaim | None] | None = None,
+        item_claim: Callable[[Mapping[str, object]], PlannedMemory | None] | None = None,
     ) -> None:
         self._admission = admission
         self._item_claim = item_claim
@@ -143,16 +156,16 @@ class SimulationRecordCapacity:
 
     def work_item_claim(
         self, item: Mapping[str, object], *, alone: bool = False
-    ) -> MemoryClaim | None:
+    ) -> PlannedMemory | None:
         """The Memory Reservation *item* takes itself; ``None`` while it runs under the Flow's.
 
         With *alone* the claim is the whole budget (an item requeued after an
         out-of-memory kill), so it runs beside no other claim that reserves memory.
         """
-        claim = None if self._item_claim is None else self._item_claim(item)
-        if claim is None or not alone:
-            return claim
-        return replace(claim, reservation_mb=None, run_alone=True)
+        planned = None if self._item_claim is None else self._item_claim(item)
+        if planned is None or not alone:
+            return planned
+        return planned.alone()
 
     @contextmanager
     def child_permit(
@@ -163,7 +176,7 @@ class SimulationRecordCapacity:
         attempt_ordinal: int,
         attempt_directory: Path,
         publish: Callable[[ExecutionId], None],
-        memory: MemoryClaim,
+        memory: PlannedMemory,
         queue_reason: str | None = None,
         tests: Sequence[str] = (),
     ) -> Iterator[ChildPermit]:
@@ -232,7 +245,7 @@ class SimulationRecordCapacity:
         prepared: PreparedChild,
         work_item_id: str,
         *,
-        memory: MemoryClaim,
+        memory: PlannedMemory,
         queue_reason: str | None = None,
         tests: Sequence[str] = (),
     ) -> Iterator[ChildPermit]:
@@ -394,7 +407,7 @@ class SimulationRecordCapacity:
         self,
         store,
         child_execution_id: ExecutionId,
-        memory: MemoryClaim,
+        memory: PlannedMemory,
         queue_reason: str | None,
         tests: Sequence[str],
     ) -> SlotToken:
@@ -420,7 +433,8 @@ class SimulationRecordCapacity:
                 should_abort=self._cancelled,
                 execution_id=child_execution_id,
                 on_submitted=register,
-                memory=memory,
+                memory=memory.claim,
+                replan=memory.replan,
                 queue_reason=queue_reason,
                 succeeds=outer if isinstance(outer, SlotToken) else None,
                 job=self._admission.work_item_label(self._target, tests),
