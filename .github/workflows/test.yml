@@ -1743,6 +1743,7 @@ jobs:
             ${{ runner.temp }}/bwave-smoke/t3code/t3code.json
             ${{ runner.temp }}/bwave-smoke/t3code-tools/t3code-tools.json
             ${{ runner.temp }}/bwave-smoke/claude-headers/claude-headers.json
+            ${{ runner.temp }}/bwave-smoke/t3code-policy/junit.xml
           if-no-files-found: warn
           retention-days: 14
 
