@@ -69,8 +69,9 @@ if (scenario.mode === 'drawing') {
     () => ({ getPropertyValue: (k) => PALETTES[activeTheme][k] || '' }),
   );
   const win = scenario.windowJson !== undefined ? parseWindowJson(scenario.windowJson) : scenario.windowData;
-  const cursor = scenario.cursorTick !== undefined && scenario.cursorTick !== null ? BigInt(scenario.cursorTick) : null;
-  const drawing = buildDrawing(scenario.info, win, scenario.width, cursor);
+  const cursorWin = scenario.cursorWindowJson !== undefined ? parseWindowJson(scenario.cursorWindowJson) : (scenario.cursorWindow || null);
+  const selOrCursor = scenario.selection !== undefined ? scenario.selection : (scenario.cursorTick !== undefined && scenario.cursorTick !== null ? BigInt(scenario.cursorTick) : null);
+  const drawing = buildDrawing(scenario.info, win, scenario.width, selOrCursor, cursorWin);
   const renders = {};
   for (const theme of scenario.renderThemes || []) {
     activeTheme = theme;
@@ -126,7 +127,7 @@ function makeEl(id, hidden) {
   return el;
 }
 
-const hiddenDefaults = new Set(['wave-header', 'wave-error']);
+const hiddenDefaults = new Set(['wave-header', 'wave-error', 'wave-notice']);
 const disabledDefaults = new Set(['wave-zoom-in', 'wave-zoom-out', 'wave-fit']);
 const els = {};
 const byId = (id) => {
@@ -145,6 +146,16 @@ if (scenario.shrinkPlotOnValues !== undefined) {
     origReplace(...kids);
     if (kids.some((k) => k && k.textContent && k.textContent.length > 1)) {
       plot.clientWidth = scenario.shrinkPlotOnValues;
+    }
+  };
+}
+const namesEl = byId('wave-names');
+if (scenario.valueShrinkWidth !== undefined) {
+  const origReplace = namesEl.replaceChildren;
+  namesEl.replaceChildren = (...kids) => {
+    origReplace(...kids);
+    if (kids.some((k) => k.children?.some((c) => c.className === 'wave-value'))) {
+      plot.clientWidth = scenario.valueShrinkWidth;
     }
   };
 }
@@ -229,15 +240,28 @@ const snap = () => ({
   url: context.location.pathname + context.location.search,
   error: byId('wave-error').textContent,
   errorHidden: byId('wave-error').hidden,
+  notices: byId('wave-notice').children.length
+    ? byId('wave-notice').children.map((c) => c.textContent)
+    : (byId('wave-notice').textContent ? [byId('wave-notice').textContent] : []),
+  noticeHidden: byId('wave-notice').hidden,
   viewHidden: byId('wave-view').hidden,
   viewState: byId('wave-view').dataset.state || '',
   statusHidden: byId('wave-status').hidden,
   corner: byId('wave-corner').textContent,
   range: byId('wave-range').textContent,
   cursorText: byId('wave-cursor').textContent,
-  labels: byId('wave-names').children.map((c) => ({ text: c.textContent, title: c.title })),
+  cornerHeight: byId('wave-corner').style.height || '',
+  labels: byId('wave-names').children.map((c) => ({
+    className: c.className,
+    text: c.textContent || c.children.map((k) => k.textContent).join(' '),
+    title: c.title,
+    color: c.dataset.color || null,
+    parts: c.children.map((k) => ({ className: k.className, text: k.textContent, state: k.dataset.state || null })),
+  })),
   values: byId('wave-values').children.map((c) => ({ text: c.textContent, title: c.title, state: c.dataset.state || '' })),
-  header: byId('wave-header').children.map((c) => c.textContent),
+  header: byId('wave-header').children.length
+    ? byId('wave-header').children.map((c) => c.textContent)
+    : [byId('wave-trace').textContent, byId('wave-range').textContent, byId('wave-cursor').textContent].filter(Boolean),
   headerHidden: byId('wave-header').hidden,
   dragging: canvas.dataset.dragging || '',
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },

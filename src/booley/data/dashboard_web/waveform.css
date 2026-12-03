@@ -12,7 +12,13 @@
   --wave-z-fill: oklch(58% 0.16 70 / 0.14);
   --wave-transition: oklch(48.8% 0.217 264);
   --wave-transition-fill: oklch(48.8% 0.217 264 / 0.35);
-  --wave-cursor: oklch(48.8% 0.217 264);
+  --wave-color-red: oklch(54% 0.21 25); --wave-color-red-fill: oklch(54% 0.21 25 / 0.12);
+  --wave-color-blue: oklch(50% 0.19 255); --wave-color-blue-fill: oklch(50% 0.19 255 / 0.12);
+  --wave-color-green: oklch(49% 0.15 148); --wave-color-green-fill: oklch(49% 0.15 148 / 0.12);
+  --wave-group-bg: oklch(95.5% 0.004 286); --wave-cursor: oklch(58% 0.20 55);
+  --wave-bracket-fill: oklch(55% 0.16 255 / 0.11); --wave-bracket-edge: oklch(52% 0.18 255 / 0.65);
+  --wave-marker: oklch(53% 0.19 305); --wave-marker-bg: oklch(95% 0.04 305);
+  --wave-notice-border: oklch(68% 0.15 75); --wave-notice-bg: oklch(97% 0.03 80); --wave-notice-text: oklch(38% 0.10 65);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -30,13 +36,19 @@
     --wave-z-fill: oklch(78% 0.16 80 / 0.18);
     --wave-transition: oklch(57.1% 0.21 264);
     --wave-transition-fill: oklch(57.1% 0.21 264 / 0.45);
-    --wave-cursor: oklch(68% 0.20 250);
+    --wave-color-red: oklch(72% 0.19 25); --wave-color-red-fill: oklch(72% 0.19 25 / 0.18);
+    --wave-color-blue: oklch(73% 0.17 250); --wave-color-blue-fill: oklch(73% 0.17 250 / 0.18);
+    --wave-color-green: oklch(75% 0.18 148); --wave-color-green-fill: oklch(75% 0.18 148 / 0.18);
+    --wave-group-bg: oklch(18% 0.005 286); --wave-cursor: oklch(80% 0.18 75);
+    --wave-bracket-fill: oklch(70% 0.16 250 / 0.16); --wave-bracket-edge: oklch(72% 0.16 250 / 0.70);
+    --wave-marker: oklch(78% 0.18 305); --wave-marker-bg: oklch(26% 0.07 305);
+    --wave-notice-border: oklch(72% 0.15 75 / 0.7); --wave-notice-bg: oklch(24% 0.05 70); --wave-notice-text: oklch(90% 0.08 80);
   }
 }
 
 .wave-main { max-width: none; padding: 0.75rem 1rem; }
 .wave-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35rem 1rem; margin-bottom: 0.6rem; }
-.wave-header[hidden], .wave-view[hidden] { display: none; }
+.wave-header[hidden], .wave-view[hidden], .wave-notice[hidden] { display: none; }
 .wave-cursor { font: 12px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .wave-controls { display: inline-flex; gap: 0.25rem; }
 .wave-controls button {
@@ -51,6 +63,8 @@
 .wave-controls button:hover:not(:disabled) { border-color: var(--primary); }
 .wave-controls button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 .wave-controls button:disabled { opacity: 0.5; cursor: default; }
+.wave-notice { margin-bottom: 0.6rem; padding: 0.5rem 0.75rem; border: 1px solid var(--wave-notice-border); border-radius: var(--radius); background: var(--wave-notice-bg); color: var(--wave-notice-text); font-size: 0.875rem; }
+.wave-notice p { margin: 0.15rem 0; }
 .wave-view {
   display: grid;
   grid-template-columns: minmax(10rem, max-content) 8rem minmax(0, 1fr);
@@ -62,7 +76,7 @@
 .wave-view[data-state="loading"] canvas { visibility: hidden; }
 .wave-labels { max-width: 40vw; border-right: 1px solid var(--border); background: var(--card); }
 .wave-values { min-width: 0; border-right: 1px solid var(--border); background: var(--card); }
-.wave-corner, .wave-label, .wave-value {
+.wave-corner, .wave-group, .wave-label, .wave-value {
   display: block;
   padding: 0 0.6rem;
   border-bottom: 1px solid var(--border);
@@ -71,8 +85,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.wave-corner { height: 28px; line-height: 27px; color: var(--muted); }
-.wave-label, .wave-value { height: 32px; line-height: 31px; color: var(--foreground); }
+.wave-corner { display: flex; align-items: flex-end; padding-bottom: 6px; height: 28px; color: var(--muted); box-sizing: border-box; }
+.wave-group { height: 24px; line-height: 23px; font-size: 11px; font-weight: 600; color: var(--muted); background: var(--wave-group-bg); box-sizing: border-box; }
+.wave-label { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; height: 32px; line-height: 31px; color: var(--foreground); border-left: 3px solid transparent; box-sizing: border-box; }
+.wave-label[data-color="red"] { border-left-color: var(--wave-color-red); }
+.wave-label[data-color="blue"] { border-left-color: var(--wave-color-blue); }
+.wave-label[data-color="green"] { border-left-color: var(--wave-color-green); }
+.wave-name { overflow: hidden; text-overflow: ellipsis; }
+.wave-value { flex-shrink: 0; height: 32px; line-height: 31px; color: var(--foreground); box-sizing: border-box; }
 .wave-value[data-state="x"] { color: var(--wave-x-text); }
 .wave-value[data-state="z"] { color: var(--wave-z); }
 .wave-plot { min-width: 0; overflow: hidden; }
