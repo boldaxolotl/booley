@@ -271,8 +271,6 @@ class TestWatchdogSizing:
         self, tmp_path: Path
     ):
         """Plusarg-bearing Cocotb+Verilator default Variants split batches by arguments."""
-        # Private seam: Cocotb identity, the build session key and the prepared build exist only
-        # inside a real build.
         project = _project(
             tmp_path,
             '[sim]\ntests = ["a", "b", "c"]\n'
@@ -280,10 +278,16 @@ class TestWatchdogSizing:
             '[sim.variants.b]\ndefault = "r2"\nr2 = ["+verilator+rand+reset+2"]\n'
             '[sim.variants.c]\ndefault = "r1"\nr1 = ["+verilator+rand+reset+1"]\n',
         )
-        with patch("booley.flows.sim.watchdog_sizing._target_is_cocotb", return_value=True):
-            assert resolve_simulation_record_work_units(project, "sim") == 2
-            assert resolve_simulation_record_work_units(project, "sim", ["a", "c"]) == 1
-            assert resolve_simulation_record_work_units(project, "sim", ["a", "b"]) == 2
+        (project / "sim.core").write_text(
+            "CAPI=2:\nname: ::sim:0\ntargets:\n  sim:\n    flow: sim\n"
+            "    flow_options: {tool: verilator, cocotb_module: test_dut}\n"
+            "    toplevel: tb\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert resolve_simulation_record_work_units(project, "sim") == 2
+        assert resolve_simulation_record_work_units(project, "sim", ["a", "c"]) == 1
+        assert resolve_simulation_record_work_units(project, "sim", ["a", "b"]) == 2
 
     @pytest.mark.parametrize(("seed", "units"), [("random", 2), (9, 2), ("bogus", 2), (0, 2)])
     def test_hdl_target_counts_do_not_depend_on_the_seed(self, project, seed, units):
