@@ -1047,10 +1047,40 @@ class TestResolveTargetHandleMocked:
         run = fusesoc_setup_runner(edam=(edam, _EDAM_TEXT))
         for _ in range(2):
             resolve_target_handle(_handle(p, first), build_root=b, runner=run)
+        # Failed setup that writes expected_edam before exiting nonzero must keep ownership.
+        with pytest.raises(TargetResolutionError, match="exit 1"):
+            resolve_target_handle(
+                _handle(p, first),
+                build_root=b,
+                runner=fusesoc_setup_runner(edam=(edam, _EDAM_TEXT), returncode=1),
+            )
         calls: list[dict[str, object]] = []
         spy = fusesoc_setup_runner(calls=calls)
         with pytest.raises(TargetResolutionError, match=f"{second!r}.*{first!r}"):
             resolve_target_handle(_handle(p, second), build_root=b, runner=spy)
+        # Unmarked legacy EDAM must also be rejected when another Target maps to the same dir.
+        (b / "demo_core_0/.booley-target-sim-verilator").unlink()
+        with pytest.raises(TargetResolutionError, match=f"{second!r}.*{first!r}"):
+            resolve_target_handle(_handle(p, second), build_root=b, runner=spy)
+        assert calls == [] and edam.read_text(encoding="utf-8") == _EDAM_TEXT
+
+    def test_shared_build_root_rejects_colliding_vlnv_work_dir(self, tmp_path: Path):
+        p, b = tmp_path / "proj", tmp_path / "build"
+        for sub, vlnv in (("c1", "a_b:c:d:0"), ("c2", "a:b_c:d:0")):
+            _write_core(
+                p / sub, f"CAPI=2:\nname: {vlnv}\ntargets:\n  sim: {{default_tool: verilator}}\n"
+            )
+        edam = b / "a_b_c_d_0/sim-verilator/a_b_c_d_0.eda.yml"
+        resolve_target_handle(
+            _handle(p, "a_b:c:d:0#sim"),
+            build_root=b,
+            runner=fusesoc_setup_runner(edam=(edam, _EDAM_TEXT)),
+        )
+        calls: list[dict[str, object]] = []
+        with pytest.raises(TargetResolutionError, match=r"a:b_c:d:0.*a_b:c:d:0"):
+            resolve_target_handle(
+                _handle(p, "a:b_c:d:0#sim"), build_root=b, runner=fusesoc_setup_runner(calls=calls)
+            )
         assert calls == [] and edam.read_text(encoding="utf-8") == _EDAM_TEXT
 
     @pytest.mark.parametrize("others", [1, 2])
@@ -1487,7 +1517,7 @@ class TestResolveTargetHandleReal:
         )
         assert resolved.parameters["CONFIG"]["default"] == "config/authored.cfg"
 
-    def test_reused_work_root_switches_layout_and_tool(self, tmp_path: Path) -> None:
+    def test_reused_work_root_switches_layout_and_eda_tool(self, tmp_path: Path) -> None:
         pytest.importorskip("fusesoc")
         p, b = tmp_path / "proj", tmp_path / "out"
         (p / "rtl").mkdir(parents=True)
@@ -1510,14 +1540,18 @@ class TestResolveTargetHandleReal:
             ("default_tool: verilator", "top_v3", "sim-verilator", "verilator"),
             ("flow: sim\n    flow_options: {tool: verilator}", "top_v4", "sim", "verilator"),
         ]
-        for cfg, top, wd, tool in steps:
+        for cfg, top, wd, eda_tool in steps:
             text = (
                 f"CAPI=2:\nname: ::design:0\nfilesets:\n  rtl: {{files: [rtl/{top}.v], file_type: verilogSource}}\n"
                 f"targets:\n  sim:\n    {cfg}\n    filesets: [rtl]\n    toplevel: {top}\n"
             )
             (p / "design.core").write_text(text, encoding="utf-8")
             r = resolve_target_handle(_handle(p, "sim"), build_root=b, fusesoc_cmd=cmd, env=env)
-            assert (r.edam_path.parent.name, r.toplevel, r.configured_eda_tool) == (wd, top, tool)
+            assert (r.edam_path.parent.name, r.toplevel, r.configured_eda_tool) == (
+                wd,
+                top,
+                eda_tool,
+            )
         assert all(f.is_file() for f in foreign)
 
     @pytest.mark.parametrize(
