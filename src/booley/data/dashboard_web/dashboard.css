@@ -130,7 +130,7 @@ button, .btn { display: inline-flex; align-items: center; justify-content: cente
 button:hover:not(:disabled), .btn:hover { background: var(--accent-surface); text-decoration: none; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 button.primary { border-color: var(--primary); background: var(--primary); color: var(--primary-foreground); font-weight: 600; }
-button.primary:hover:not(:disabled) { filter: brightness(1.06); }
+button.primary:hover:not(:disabled) { background: var(--primary); filter: brightness(1.06); }
 button.primary:disabled { opacity: 0.5; }
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 
