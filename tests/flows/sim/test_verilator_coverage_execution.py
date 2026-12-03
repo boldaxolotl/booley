@@ -1701,12 +1701,19 @@ def _write_exported_header_project(root: Path, mode: str, *, version: int = 1) -
         "defs.svh",
         "rtl/inc/defs.svh",
         "rtl/inc/untyped.svh",
+        "rtl/inc/copied.svh",
+        "shared/defs.svh",
         "sub/inc/dep.vh",
     )
     for rel in rels:
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text("// stub\n", encoding="utf-8", newline="\n")
     dep_file = "inc/dep.vh" if mode == "native" else "sub/inc/dep.vh"
+    dep_shared = (
+        "      - ../shared/defs.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+        if mode == "native"
+        else ""
+    )
     outside = ""
     if mode == "native":
         ext = root.parent / "outside" / "ext.svh"
@@ -1715,9 +1722,16 @@ def _write_exported_header_project(root: Path, mode: str, *, version: int = 1) -
         outside = (
             "      - ../outside/ext.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
         )
+        esc = root / "rtl" / "inc" / "escape.svh"
+        try:
+            esc.symlink_to(ext)
+        except OSError:
+            pass
+        else:
+            outside += "      - rtl/inc/escape.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
     dep_core = (
         f"CAPI=2:\nname: acme:demo:dep:1\nfilesets:\n  rtl:\n    files:\n"
-        f"      - {dep_file}: {{file_type: verilogSource, is_include_file: true}}\n"
+        f"      - {dep_file}: {{file_type: verilogSource, is_include_file: true}}\n{dep_shared}"
         "targets:\n  default:\n    filesets: [rtl]\n"
     )
     main_core = (
@@ -1725,6 +1739,7 @@ def _write_exported_header_project(root: Path, mode: str, *, version: int = 1) -
         "      - rtl/counter.sv: {file_type: systemVerilogSource}\n"
         "      - defs.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
         "      - rtl/inc/defs.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+        "      - rtl/inc/copied.svh: {file_type: systemVerilogSource, is_include_file: true, copyto: include/copied.svh}\n"
         f"      - rtl/inc/untyped.svh: {{is_include_file: true}}\n{outside}"
         "    depend: [acme:demo:dep:1]\n  dup_inc:\n    files:\n"
         "      - rtl/counter.sv: {file_type: systemVerilogSource, is_include_file: true}\n"
@@ -1761,8 +1776,16 @@ def test_prepare_and_collect_normalizes_exported_headers_in_every_project_mode(
         "rtl/inc/untyped.svh",
     )
     ext = ("/usr/local/share/verilator/include/verilated.v", "src/external_lib_1/defs.svh")
-    raw_files = (*(f"{c1}/{p}" for p in own), f"src/acme_demo_dep_1/{dep_rel}", *ext)
-    expected = {*own, "sub/inc/dep.vh", *ext}
+    raw_files = [
+        *(f"{c1}/{p}" for p in own),
+        "include/copied.svh",
+        f"src/acme_demo_dep_1/{dep_rel}",
+        *ext,
+    ]
+    expected = {*own, "rtl/inc/copied.svh", "sub/inc/dep.vh", *ext}
+    if mode == "native":
+        raw_files.extend(["src/shared/defs.svh", f"{c1}/../outside/ext.svh"])
+        expected.update({"shared/defs.svh", f"{c1}/../outside/ext.svh"})
     payload = _COV_HEADER + "".join(
         _native_entry("line", "block", line=idx).replace("rtl/counter.sv", path)
         for idx, path in enumerate(raw_files, start=1)
@@ -1772,6 +1795,8 @@ def test_prepare_and_collect_normalizes_exported_headers_in_every_project_mode(
         selected_tests=("wrap",),
         artifact_root=tmp_path / "artifacts",
     )
+    declared = {s.path for s in req.target.sources}
+    assert not ({"../outside/ext.svh", "rtl/inc/escape.svh"} & declared)
     result = collect(req, _PresenceExecution(payload))
     assert result.status == "complete"
     by_src = {p.identity.source: p for p in result.points}
@@ -1791,3 +1816,82 @@ def test_prepare_and_collect_normalizes_exported_headers_in_every_project_mode(
     assert {p.identity.source: p.id for p in res_v2.points}["rtl/inc/defs.svh"] == by_src[
         "rtl/inc/defs.svh"
     ].id
+
+
+def test_exported_header_collisions_and_provider_cores(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    for rel in (
+        "rtl/top.sv",
+        "c1/defs.svh",
+        "c2/defs.svh",
+        "rtl/inc/dir_hdr.svh",
+        "rtl/inc/c_hdr.h",
+        "inc/prov.svh",
+    ):
+        (proj / rel).parent.mkdir(parents=True, exist_ok=True)
+        (proj / rel).write_text("// stub\n", encoding="utf-8", newline="\n")
+    (proj / "c1" / "a.core").write_text(
+        "CAPI=2:\nname: acme:demo:c1:1\nfilesets:\n  rtl:\n    files:\n"
+        "      - defs.svh: {file_type: systemVerilogSource, is_include_file: true, copyto: shared/defs.svh}\n"
+        "targets:\n  default:\n    filesets: [rtl]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (proj / "c2" / "b.core").write_text(
+        "CAPI=2:\nname: acme:demo:c2:1\nfilesets:\n  rtl:\n    files:\n"
+        "      - defs.svh: {file_type: systemVerilogSource, is_include_file: true, copyto: shared/defs.svh}\n"
+        "targets:\n  default:\n    filesets: [rtl]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _pre_sim_config(proj, "[stealth]\nenabled = true\n")
+    cores = proj / ".booley" / "cores"
+    cores.mkdir(parents=True, exist_ok=True)
+    (cores / "prov.core").write_text(
+        "CAPI=2:\nname: acme:demo:prov:1\n"
+        "provider: {name: github, user: acme, repo: prov, version: v1}\n"
+        "filesets:\n  rtl:\n    files:\n"
+        "      - inc/prov.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+        "targets:\n  default:\n    filesets: [rtl]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (cores / "top.core").write_text(
+        "CAPI=2:\nname: acme:demo:top:1\nfilesets:\n  rtl:\n    files:\n"
+        "      - rtl/top.sv: {file_type: systemVerilogSource}\n"
+        "      - rtl/inc/dir_hdr.svh: {file_type: systemVerilogSource, is_include_file: true, copyto: incdir/}\n"
+        "      - rtl/inc/missing.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+        "    depend: [acme:demo:c1:1, acme:demo:c2:1, acme:demo:prov:1]\n"
+        "  chdr:\n    files:\n      - rtl/inc/c_hdr.h: {file_type: cSource, is_include_file: true}\n"
+        "targets:\n  sim:\n    flow: sim\n    default_tool: verilator\n    flow_options:\n"
+        "      tool: verilator\n    filesets: [rtl]\n    toplevel: top\n"
+        "  sim_c:\n    flow: sim\n    default_tool: verilator\n    flow_options:\n"
+        "      tool: verilator\n    filesets: [rtl, chdr]\n    toplevel: top\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    catalog = TargetCatalog.build(proj)
+    req = prepare_coverage_collection(
+        catalog.select("sim", for_flow="sim"),
+        selected_tests=("wrap",),
+        artifact_root=tmp_path / "artifacts",
+    )
+    req_c = prepare_coverage_collection(
+        catalog.select("sim_c", for_flow="sim"),
+        selected_tests=("wrap",),
+        artifact_root=tmp_path / "artifacts_c",
+    )
+    assert "rtl/inc/missing.svh" not in {s.path for s in req.target.sources}
+    assert "rtl/inc/c_hdr.h" not in {s.path for s in req_c.target.sources}
+    raw = ("shared/defs.svh", "src/acme_demo_prov_1/inc/prov.svh", "incdir/dir_hdr.svh")
+    payload = _COV_HEADER + "".join(
+        _native_entry("line", "block", line=idx).replace("rtl/counter.sv", path)
+        for idx, path in enumerate(raw, start=1)
+    )
+    result = collect(req, _PresenceExecution(payload))
+    assert result.status == "complete"
+    assert set(result.native_sources) == {
+        "shared/defs.svh",
+        "src/acme_demo_prov_1/inc/prov.svh",
+        "rtl/inc/dir_hdr.svh",
+    }

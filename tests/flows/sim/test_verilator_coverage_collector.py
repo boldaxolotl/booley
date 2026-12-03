@@ -1121,7 +1121,7 @@ _AMBIG_EXP: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
         "project-dot-segments",
         "project-windows-sep",
         "export-beats-bare-suffix",
-        "external-tool",
+        "external-eda-tool",
         "external-core",
         "unlisted",
         "ambiguous-bare",

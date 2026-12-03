@@ -555,22 +555,40 @@ def _coverage_sources(
 ) -> tuple[CoverageSource, ...]:
     sources = [_coverage_source(item) for item in inspection.inputs if _is_hdl(item)]
     compiled_paths = {posixpath.normpath(source.path.replace("\\", "/")) for source in sources}
-    seen_native = {source.native_path for source in sources}
+    seen_headers: set[tuple[str, str]] = set()
     root = handle.project_root.resolve()
-    core_roots = source_paths.core_files_roots(catalog, handle)
+    core_roots = source_paths.core_files_roots(catalog, handle, include_providers=False)
     for item in inspection.inputs:
         if not item.is_include or item.file_type in {"cSource", "cppSource"}:
             continue
-        header = _exported_header_source(item, root, core_roots, compiled_paths)
-        if header is not None and header.native_path not in seen_native:
-            seen_native.add(header.native_path)
-            sources.append(header)
+        for header in _exported_header_sources(item, root, core_roots, compiled_paths):
+            key = (header.native_path, header.path)
+            if key not in seen_headers:
+                seen_headers.add(key)
+                sources.append(header)
     return tuple(sources)
 
 
-def _exported_header_source(
+def _header_copyto_path(item: TargetInput, project_path: str) -> str | None:
+    copyto = item.attributes.get("copyto")
+    if not isinstance(copyto, str) or not copyto:
+        return None
+    raw = copyto.replace("\\", "/")
+    if raw.endswith("/"):
+        raw = f"{raw}{PurePosixPath(project_path).name}"
+    if (
+        PurePosixPath(raw).is_absolute()
+        or Path(raw).is_absolute()
+        or ".." in PurePosixPath(raw).parts
+    ):
+        return None
+    normalized = posixpath.normpath(raw)
+    return None if normalized == "." else normalized
+
+
+def _exported_header_sources(
     item: TargetInput, root: Path, core_roots: Mapping[str, Path], compiled_paths: set[str]
-) -> CoverageSource | None:
+) -> tuple[CoverageSource, ...]:
     raw_path = item.path.replace("\\", "/")
     if (
         not raw_path
@@ -578,27 +596,37 @@ def _exported_header_source(
         or Path(raw_path).is_absolute()
         or ".." in PurePosixPath(raw_path).parts
     ):
-        return None
+        return ()
     project_path = posixpath.normpath(raw_path)
     if project_path == "." or project_path in compiled_paths:
-        return None
-    resolved_path = canonical_project_path(root, root / project_path)
-    if Path(resolved_path).is_absolute():
-        return None
+        return ()
+    candidate = root / project_path
+    if not candidate.is_file() or Path(canonical_project_path(root, candidate)).is_absolute():
+        return ()
     core_vlnv = Vlnv(item.core)
     files_root = core_roots.get(str(core_vlnv))
     if files_root is None:
-        return None
+        return ()
     try:
-        relative = (root / project_path).relative_to(files_root.resolve())
+        rel_to_core = os.path.relpath(candidate, files_root.resolve()).replace("\\", "/")
     except ValueError:
-        return None
-    export_path = (
-        PurePosixPath("src") / core_vlnv.sanitized_name / PurePosixPath(relative.as_posix())
-    ).as_posix()
-    return CoverageSource(
-        native_path=export_path, path=project_path, kind="foreign", export_qualified=True
-    )
+        return ()
+    export_path = posixpath.normpath(f"src/{core_vlnv.sanitized_name}/{rel_to_core}")
+    mappings: list[CoverageSource] = []
+    if not export_path.startswith("..") and export_path != ".":
+        mappings.append(
+            CoverageSource(
+                native_path=export_path, path=project_path, kind="foreign", export_qualified=True
+            )
+        )
+    copyto_path = _header_copyto_path(item, project_path)
+    if copyto_path is not None:
+        mappings.append(
+            CoverageSource(
+                native_path=copyto_path, path=project_path, kind="foreign", export_qualified=True
+            )
+        )
+    return tuple(mappings)
 
 
 def _failed_build_result(
