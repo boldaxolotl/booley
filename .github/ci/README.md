@@ -158,23 +158,27 @@ time from both models.
 the runs it is given, with weights rounded to milliseconds. A test absent from
 all of those runs gets no entry. Build it from the 10 latest successful `Tests`
 runs of merge queue branches that ran the three default Ubuntu 3.11 shards. This
-command passes over a run whose shard artifacts it cannot download, and builds
-only when it has 10:
+command skips runs without all three shard artifacts, and builds only when it
+has 10:
 
 ```bash
 timings="$(mktemp -d)"
-count=0
+runs=()
 for run in $(gh run list --workflow test.yml --status success --limit 100 \
   --json databaseId,headBranch --jq '.[]
     | select(.headBranch | startswith("mergify/merge-queue/"))
     | .databaseId'); do
   gh run download "$run" --pattern 'shard-linux-3.11-*' --dir "$timings/$run" ||
     continue
-  count=$((count + 1))
-  [ "$count" -eq 10 ] && break
+  if [ -f "$timings/$run/shard-linux-3.11-0/test-timings.json" ] &&
+    [ -f "$timings/$run/shard-linux-3.11-1/test-timings.json" ] &&
+    [ -f "$timings/$run/shard-linux-3.11-2/test-timings.json" ]; then
+    runs+=("$timings/$run")
+    [ "${#runs[@]}" -eq 10 ] && break
+  fi
 done
-[ "$count" -eq 10 ] && python .github/scripts/ci_linux_timing_model.py \
-  --output .github/ci/linux-test-timings.json "$timings"/*
+[ "${#runs[@]}" -eq 10 ] && python .github/scripts/ci_linux_timing_model.py \
+  --output .github/ci/linux-test-timings.json "${runs[@]}"
 ```
 
 Each directory argument holds one run, as
@@ -189,11 +193,14 @@ adds or removes many slow tests.
 
 ## Shard counts and benchmarks
 
-Manual `Tests` runs accept dispatch inputs that change the shard layout, so a
-candidate layout can be measured without a code change; `ci_changes.py` rejects
-them outside `workflow_dispatch`. The defaults (four Windows shards, three
-Ubuntu 3.11 shards with `loadscope`, six coverage shards) come from measured
-runs; the inputs and their allowed values are in `ci_changes.py`.
+Manual `Tests` runs accept dispatch inputs (declared in
+`.github/workflows/test.yml`) that change the shard layout, so a candidate
+layout can be measured without a code change; `ci_changes.py` rejects the
+Linux shard/scheduler overrides and benchmark flags outside
+`workflow_dispatch`. The defaults (four Windows shards, three Ubuntu 3.11
+shards with `loadscope` to keep each shard inside the 15-minute step limit in
+[Test time budgets](#test-time-budgets), and six coverage shards) come from
+measured runs; the CLI options and their allowed values are in `ci_changes.py`.
 
 ## Rerun of failed tests
 
