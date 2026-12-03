@@ -110,8 +110,8 @@ class PreparedSimulationBuild:
     environment: Mapping[str, str] = field(default_factory=dict)
     fileset: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     compiler_cache: CompilerCachePolicy | None = None
-    # Verilator only: every resolved core's path and digest, captured while
-    # Booley's overlay cores still exist; ``None`` when reuse cannot prove them.
+    # Verilator only: every resolved core's path and digest; ``None`` when reuse
+    # cannot prove them.
     core_closure: Mapping[str, str] | None = None
     # The make options Booley appended at FuseSoC setup (``-jN VM_PARALLEL_BUILDS=1``);
     # empty when the Target authors a jobs option or the build is not Verilator.
@@ -154,7 +154,6 @@ def prepare_simulation_build(
     *,
     variant: str = "",
     build_root: Path | None = None,
-    resolution_vlnv: str | None = None,
     environment: Mapping[str, str] | None = None,
     lane_kind: LaneKind = "admitted",
     setup_runner: SetupRunner | None = None,
@@ -171,7 +170,6 @@ def prepare_simulation_build(
             handle,
             variant=variant,
             build_root=build_root,
-            resolution_vlnv=resolution_vlnv,
             environment=environment,
             lane_kind=lane_kind,
             setup_runner=setup_runner,
@@ -191,7 +189,6 @@ def _resolve_judged_setup(
     handle: TargetHandle,
     *,
     work_root: Path,
-    resolution_vlnv: str | None,
     backend_arguments: Sequence[str],
     setup_runner: SetupRunner | None,
     option_patch: fusesoc_registry.OptionPatch | None,
@@ -201,7 +198,6 @@ def _resolve_judged_setup(
         resolved = fusesoc_registry.resolve_target_handle(
             handle,
             build_root=work_root,
-            resolution_vlnv=resolution_vlnv,
             backend_arguments=backend_arguments,
             # Without a measured runner FuseSoC setup runs unmeasured.
             runner=setup_runner or subprocess.run,
@@ -216,7 +212,6 @@ def _prepare_simulation_build(
     *,
     variant: str,
     build_root: Path | None,
-    resolution_vlnv: str | None,
     environment: Mapping[str, str] | None,
     lane_kind: LaneKind,
     setup_runner: SetupRunner | None,
@@ -229,7 +224,6 @@ def _prepare_simulation_build(
     resolved = _resolve_judged_setup(
         handle,
         work_root=work_root,
-        resolution_vlnv=resolution_vlnv,
         backend_arguments=backend_arguments,
         setup_runner=setup_runner,
         option_patch=option_patch,
@@ -310,7 +304,6 @@ def simulation_setup_command(
     handle: TargetHandle,
     *,
     build_root: Path,
-    resolution_vlnv: str | None = None,
     lane_kind: LaneKind = "admitted",
     inspection: TargetInspection | None = None,
 ) -> list[str]:
@@ -322,8 +315,6 @@ def simulation_setup_command(
     except (fusesoc_registry.FuseSocError, OSError) as exc:
         raise SimulationBuildPreparationError(str(exc)) from exc
     kwargs: dict[str, Any] = {"build_root": build_root}
-    if resolution_vlnv is not None:
-        kwargs["resolution_vlnv"] = resolution_vlnv
     if backend_arguments:
         kwargs["backend_arguments"] = backend_arguments
     return fusesoc_registry.setup_command_for_handle(handle, **kwargs)

@@ -136,7 +136,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/flows/sim/test_compiler_cache.py",
     "tests/flows/sim/test_coverage_flow.py",
     "tests/flows/sim/test_coverage_flow_context.py",
-    "tests/flows/sim/test_coverage_overlay.py",
+    "tests/flows/sim/test_coverage_patch.py",
     "tests/flows/sim/test_coverage_record_names.py",
     "tests/flows/sim/test_coverage_record_reference.py",
     "tests/flows/sim/test_coverage_record_store.py",
