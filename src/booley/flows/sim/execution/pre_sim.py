@@ -30,6 +30,7 @@ from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.domain import TargetHandle
 
 from .contract import PreSimEvidence, PreSimScopeStoppedError
+from .pre_sim_turn import pre_sim_turn
 
 TAIL_MAX_BYTES = 8192
 _KILL_DRAIN_TIMEOUT_S = 5  # how long a killed hook's pipes may stay open
@@ -81,14 +82,17 @@ def run_pre_sim_commands(
         expose_build_root=expose_build_root,
         test_runs=test_runs,
     )
-    return _invoke_pre_sim(
-        resolved_commands,
-        test_names,
-        working_directory or root,
-        environment,
-        timeout_s,
-        (ResourceLabel(handle.selector, "sim_pre_run"), resource_flags),
-    )
+    # The hook's time limit starts after the turn, so waiting does not count against it.
+    with pre_sim_turn(handle, test_names) as turn_fds:
+        return _invoke_pre_sim(
+            resolved_commands,
+            test_names,
+            working_directory or root,
+            environment,
+            timeout_s,
+            (ResourceLabel(handle.selector, "sim_pre_run"), resource_flags),
+            turn_fds,
+        )
 
 
 def run_immutable_pre_sim(
@@ -202,6 +206,7 @@ def _invoke_pre_sim(
     environment: Mapping[str, str],
     timeout_s: int,
     resource: tuple[ResourceLabel, tuple[str, ...]],
+    turn_fds: tuple[int, ...] = (),
 ) -> PreSimEvidence:
     """Execute one prepared hook and normalize its result."""
     if job_stopped_after_oom():
@@ -210,9 +215,9 @@ def _invoke_pre_sim(
     started = time.monotonic()
     try:
         lease_fd = active_child_lease_fd()
-        child_kwargs = (
-            {"pass_fds": (lease_fd,)} if os.name != "nt" and lease_fd is not None else {}
-        )
+        # The hook inherits its turn, so a killed Booley process keeps it while the hook runs.
+        inherited = turn_fds if lease_fd is None else (lease_fd, *turn_fds)
+        child_kwargs = {"pass_fds": inherited} if os.name != "nt" and inherited else {}
         command = [bash_bin(), "-c", "\n".join(("set -e", *commands))]
         result = _run_pre_sim_process(
             command,
