@@ -20,7 +20,7 @@ import socket
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,7 +87,6 @@ from booley.flows.invocation import default_timeout_ms
 from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
-    literal_run_cwd_error,
     parse_run_cwd_template,
     resolve_run_cwd,
     resolve_sim_build_timeout_ms,
@@ -179,6 +178,7 @@ if TYPE_CHECKING:
     from booley.config.agent_app import AgentAppChoice
     from booley.harness import developer_probe
     from booley.runtime.worktrees import WorktreeEntry
+    from booley.targets.domain import TargetInput
 
 _DRY_RUN_TIMEOUT_S = 60
 _DEEP_TIMEOUTS_S = {
@@ -4700,12 +4700,14 @@ def _check_target_sources(
     _check_toplevel_interface_ports(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
     _check_sim_dump_declared(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
     _check_sim_copyto_collisions(audit.root, refs, inputs, audit.warn)
+    _check_stale_sim_outputs(audit, refs, inputs)
 
 
 def _check_sim_copyto_collisions(
     root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs, warn: Check
 ) -> None:
     """Warn about declared inputs that would conflict at a usable literal run cwd."""
+    from booley.flows.sim.execution import literal_run_cwd_problem
     from booley.flows.sim.runtime_inputs import (
         RuntimeInputError,
         destination_parent_conflict,
@@ -4716,11 +4718,9 @@ def _check_sim_copyto_collisions(
 
     configured = resolve_run_cwd(root)
     try:
-        if parse_run_cwd_template(configured):
+        if parse_run_cwd_template(configured) or literal_run_cwd_problem(root) is not None:
             return
         run = (root / configured).absolute()
-        if literal_run_cwd_error(run) is not None:
-            return
     except (ValueError, OSError):
         return  # Configuration and cwd audits own unusable run directories.
     for name, ref in sorted(refs.items()):
@@ -4750,6 +4750,62 @@ def _check_sim_copyto_collisions(
                 "Rename the copyto destination, remove the checked-in copy, or choose a "
                 "literal run_cwd without the collision.",
             )
+
+
+def _sim_target_inputs(
+    refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> Iterator[tuple[TargetInput, ...]]:
+    """Yield the declared inputs of each sim Target Doctor can inspect."""
+    for name, ref in sorted(refs.items()):
+        if not flow_can_drive("sim", ref):
+            continue
+        try:
+            yield inputs.inspection_for(name).inputs
+        except (fusesoc_registry.FuseSocError, OSError):
+            continue  # Source diagnostics own unavailable inspections.
+
+
+def _main_dump_names(
+    root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> Iterator[str]:
+    """Yield the dump names the owned Verilator C++ mains open."""
+    for name, _ref in _owned_main_verilator_sims(refs):
+        try:
+            yield from sim_dump.owned_main_dump_literals(root, inputs.inspection_for(name))
+        except (fusesoc_registry.FuseSocError, OSError):
+            continue  # Source diagnostics own unavailable inspections.
+
+
+def _check_stale_sim_outputs(
+    audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> None:
+    """Under ``sim-run-view``, name the untracked top-level outputs that can be deleted.
+
+    Silent unless runs use their own run directory, and when no such file exists.
+    """
+    from booley.flows.sim.execution import stale_top_level_outputs
+
+    try:
+        stale = stale_top_level_outputs(
+            audit.root,
+            _sim_target_inputs(refs, inputs),
+            _main_dump_names(audit.root, refs, inputs),
+            sim_dump.glob_covers,
+        )
+    except RuntimeError as exc:
+        audit.skip(f"stale simulation output check skipped - {exc}")
+        return
+    if not stale:
+        return
+    # A file name that is not valid UTF-8 must still print.
+    listed = ", ".join(
+        os.fsencode(name).decode("utf-8", "backslashreplace") for name in sorted(stale)
+    )
+    _warning_sink(audit.warn, "sim.stale-output")(
+        "the Project Root holds simulation outputs that no run writes or reads since "
+        f"sim-run-view runs each attempt in its own run directory: {listed}",
+        "delete them: they can be deleted since Git does not track them",
+    )
 
 
 def _run_core_audit(
@@ -5329,8 +5385,10 @@ def _check_sim_run_cwd(project: ProjectAudit, _pass: Check, _warn: Check) -> Non
     configured = _literal_sim_run_cwd(project)
     if configured is None:
         return
+    from booley.flows.sim.execution import literal_run_cwd_problem
+
     path = (project.project_root / configured).absolute()
-    problem = literal_run_cwd_error(path)
+    problem = literal_run_cwd_problem(project.project_root)
     if problem is not None:
         _warning_sink(_warn, "sim.run-cwd-missing", subject=configured)(
             problem, LITERAL_RUN_CWD_REMEDY

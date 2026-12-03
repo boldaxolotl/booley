@@ -78,7 +78,8 @@ def _segments_match(pattern: tuple[str, ...], parts: tuple[str, ...]) -> bool:
     return bool(parts) and fnmatch.fnmatchcase(parts[0], head) and _segments_match(rest, parts[1:])
 
 
-def _glob_covers(pattern: str, path: str) -> bool:
+def glob_covers(pattern: str, path: str) -> bool:
+    """True when the ``Path.glob`` *pattern* matches the POSIX *path*."""
     pattern_parts = PurePosixPath(posixpath.normpath(pattern)).parts
     return _segments_match(pattern_parts, PurePosixPath(posixpath.normpath(path)).parts)
 
@@ -113,11 +114,11 @@ def literal_is_declared(
     for pattern in patterns:
         pattern_absolute = posixpath.isabs(pattern)
         if literal_absolute and pattern_absolute:
-            if _glob_covers(pattern, literal):
+            if glob_covers(pattern, literal):
                 return True
         elif run_cwd_is_template and (pattern_absolute or literal_absolute):
             return True  # only an expanded run_cwd could decide this
-        elif _glob_covers(_absolute_form(pattern, base), _absolute_form(literal, base)):
+        elif glob_covers(_absolute_form(pattern, base), _absolute_form(literal, base)):
             return True
     return False
 
