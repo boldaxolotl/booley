@@ -59,6 +59,7 @@ from typing import IO, cast
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.project_config import configured_project_name
+from booley.core import atomic_files
 from booley.core.boundary import require_dict, require_int, require_str
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
@@ -1308,6 +1309,53 @@ def _validate_codex_persisted_policy(policy: str, home: Path | None) -> None:
             )
 
 
+_CREDS_SEED_BASENAME = {
+    auth_token.APP_CLAUDE: ".claude-creds-seed.json",
+    auth_token.APP_CODEX: ".codex-auth-seed.json",
+}
+_SANDBOX_LOGIN_MARKER = ".booley-sandbox-login"
+
+
+def _sandbox_login_enabled() -> bool:
+    """Whether the Project enables ``sandbox-login``."""
+    from booley.config.feature_flags import SANDBOX_LOGIN_FLAG, feature_enabled
+
+    return feature_enabled(SANDBOX_LOGIN_FLAG, _project_features())
+
+
+def _invalidate_seeded_sandbox_login_marker(app: str, home: Path | None) -> None:
+    """Drop the in-Sandbox-owned marker when a flag-off start mounts a host login seed."""
+    from booley.config.agent import sandbox_cli_policy, unrecorded_cli_policy
+
+    seed_name = _CREDS_SEED_BASENAME.get(app)
+    if seed_name is None or _sandbox_login_enabled():
+        return
+    policy = sandbox_cli_policy(app) or unrecorded_cli_policy(app, Path.cwd())
+    if policy != "subscription":
+        return
+    base = home or _agent_home()
+    if (base / seed_name).exists():
+        marker = auth_token.subscription_creds_path(app, home=base).parent / _SANDBOX_LOGIN_MARKER
+        atomic_files.durable_unlink(marker)
+
+
+def _reconcile_subscription_login(
+    app: str, policy: str, home: Path, *, sandbox_login: bool
+) -> None:
+    """Clean a pre-flag copied login once on first start under ``sandbox-login``."""
+    if app not in _CREDS_SEED_BASENAME or policy != "subscription":
+        return
+    if not sandbox_login:
+        _invalidate_seeded_sandbox_login_marker(app, home)
+        return
+    login = auth_token.subscription_creds_path(app, home=home)
+    marker = login.parent / _SANDBOX_LOGIN_MARKER
+    if marker.is_file():
+        return
+    atomic_files.durable_unlink(login)
+    atomic_files.atomic_write_json(marker, {"schema_version": 1})
+
+
 def apply_stored_credential(app: str, home: Path | None = None) -> str:
     """Apply the ``booley auth`` credential for *app*. Returns a short status.
 
@@ -1323,7 +1371,10 @@ def apply_stored_credential(app: str, home: Path | None = None) -> str:
         # there is no auth.json. Leave any Booley-managed credential copies
         # untouched and validate nothing.
         return "none"
-    plan = auth_token.credential_plan(app, policy, home=home or _agent_home())
+    base = home or _agent_home()
+    sandbox_login = _sandbox_login_enabled()
+    _reconcile_subscription_login(app, policy, base, sandbox_login=sandbox_login)
+    plan = auth_token.credential_plan(app, policy, home=base, sandbox_login=sandbox_login)
     credential = auth_token.credential_for_app(app)
     token = dict(plan.values).get(credential.env_var) if credential else None
     if not auth_token.defers_to_cli(policy):
@@ -1377,7 +1428,10 @@ def _claude_credential_present(home: Path | None) -> bool:
         auth_token.APP_CLAUDE, Path.cwd()
     )
     credential = auth_token.effective_credential(
-        auth_token.APP_CLAUDE, policy, home=home or _agent_home()
+        auth_token.APP_CLAUDE,
+        policy,
+        home=home or _agent_home(),
+        sandbox_login=_sandbox_login_enabled(),
     )
     return credential is not None
 
@@ -1699,6 +1753,7 @@ def register(app: str, *, home: Path | None = None, trust_paths: Sequence[str] =
     *trust_paths* are the config keys (see :func:`trust_keys`) the app should
     trust without asking.
     """
+    _invalidate_seeded_sandbox_login_marker(app, home)
     if app == "claude":
         _preflight_claude(home, trust_paths)
         changed = upsert_claude(claude_config_path(home))

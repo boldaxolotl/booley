@@ -239,6 +239,28 @@ class TestDockerRunArgv:
         assert argv.environment["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-tok"
 
 
+def test_docker_run_argv_sandbox_login_skips_stored_token_and_forwards_export(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime import auth_token
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    auth_token.store_token("SYNTHETIC_STORED_TOKEN", "claude")
+    (workspace / ".booley").mkdir()
+    (workspace / ".booley" / "booley.toml").write_bytes(
+        b'[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude"]\n'
+    )
+    spec = _spec(credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
+
+    argv_unset = _argv(spec, workspace)
+    assert argv_unset.environment["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED_TOKEN")
+    argv_exported = _argv(spec, workspace)
+    assert argv_exported.environment["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_EXPORTED_TOKEN"
+
+
 class TestExecArgv:
     @pytest.mark.parametrize(
         ("tty", "env", "expected"),

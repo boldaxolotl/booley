@@ -226,6 +226,31 @@ _CREDENTIAL_CASES = {
         env={"BOOLEY_AGENT_APP": "auto"},
         mounts=["/home/agent/.claude/.credentials.json:ro", "/home/agent/.codex/auth.json:ro"],
     ),
+    "sandbox-login-subscription": SimpleNamespace(
+        toml='[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\n',
+        env={},
+        stored={"claude": "SYNTHETIC_STORED_CLAUDE"},
+        absent=[".credentials.json", ".codex", "--env-file"],
+        absent_env=["CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_STORED_CLAUDE"],
+    ),
+    "sandbox-login-exported-token": SimpleNamespace(
+        toml='[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\n',
+        env={"CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_EXPORT"},
+        stored={"claude": "SYNTHETIC_STORED_CLAUDE"},
+        env_file=["CLAUDE_CODE_OAUTH_TOKEN=SYNTHETIC_EXPORT"],
+        absent=[".credentials.json", ".codex", "SYNTHETIC_STORED_CLAUDE"],
+        absent_env=["SYNTHETIC_STORED_CLAUDE"],
+    ),
+    "sandbox-login-api-key": SimpleNamespace(
+        toml='[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\nauth = "api_key"\n',
+        env={"ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC"},
+        stored={"codex": "SYNTHETIC_STORED_CODEX"},
+        env_file=[
+            "ANTHROPIC_API_KEY=SYNTHETIC_ANTHROPIC",
+            "OPENAI_API_KEY=SYNTHETIC_STORED_CODEX",
+        ],
+        absent=[".credentials.json", ".codex"],
+    ),
 }
 
 
@@ -233,11 +258,19 @@ _CREDENTIAL_CASES = {
 def test_shell_forwards_only_the_credentials_the_project_permits(
     case: str, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    from booley.config import feature_flags
+
     spec = _CREDENTIAL_CASES[case]
     for key, value in spec.env.items():
         monkeypatch.setenv(key, value)
+    for app, token in getattr(spec, "stored", {}).items():
+        auth_token.store_token(token, app)
     _write_logins()
-    (project / ".booley" / "booley.toml").write_text(spec.toml, encoding="utf-8")
+    (project / ".booley" / "booley.toml").write_text(spec.toml, encoding="utf-8", newline="\n")
+    if "[features]" in spec.toml:
+        assert feature_flags.feature_enabled(
+            "sandbox-login", feature_flags.enabled_features(project)
+        )
     runner = _runner(project)
 
     argv = runner.ephemeral_argv(["true"], tty=False)

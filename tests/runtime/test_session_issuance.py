@@ -3506,3 +3506,77 @@ def test_issue_writes_identical_bytes_and_stamp_for_the_same_inputs(
 
     assert (document.read_bytes(), runtime_spec.stamp_path(project).read_bytes()) == old_bytes
     assert outcome.issuance == first.issuance
+
+
+_SANDBOX_LOGIN_TOML = '[features]\nenable = ["sandbox-login"]\n'
+
+
+def test_sandbox_login_flag_controls_subscription_seeding(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    auth_token.store_token("SYNTHETIC_STORED_CLAUDE", "claude")
+    project, home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_AND_CODEX)
+    seed_targets = {
+        dc._APP_CREDS_SEED_TARGET["claude"],
+        dc._APP_CREDS_SEED_TARGET["codex"],
+        dc._APP_TOKEN_SEED_TARGET["claude"],
+        dc._CLAUDE_CONFIG_SEED_TARGET,
+    }
+
+    off_spec, off_path, _ = issue_project(project, agent_app="claude")
+    assert seed_targets <= set(_targets(off_spec))
+    assert (
+        off_spec["remoteEnv"]["CLAUDE_CODE_OAUTH_TOKEN"] == "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
+    )
+    assert "cp -n /home/agent/.claude-config-seed.json" in off_spec["postCreateCommand"]
+    assert "cp /home/agent/.claude-creds-seed.json" in off_spec["postStartCommand"]
+    assert "cp /home/agent/.codex-auth-seed.json" in off_spec["postStartCommand"]
+    off_volumes = _volumes(off_spec)
+
+    _set_toml(project, request, _SANDBOX_LOGIN_TOML + _CLAUDE_AND_CODEX)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="credential seed violates"):
+        runtime_spec.validate(project, off_spec, off_path)
+
+    (home / ".claude.json").write_bytes(json.dumps({"primaryApiKey": "SYNTHETIC"}).encode())
+    on_outcome = runtime_spec.issue(
+        runtime_spec.IssuanceRequest(project, None, agent_app="claude")
+    )
+    on_spec = json.loads(dc.devcontainer_path(project).read_text(encoding="utf-8"))
+    assert seed_targets.isdisjoint(_targets(on_spec))
+    assert not any(t in _hooks(on_spec) for t in seed_targets)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in on_spec["remoteEnv"]
+    assert _volumes(on_spec) == off_volumes
+    assert on_outcome.mounts.login_seeds == ()
+    assert on_outcome.mounts.config_seed is False
+    runtime_spec.validate(project, on_spec, dc.devcontainer_path(project))
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORT")
+    exp_spec, exp_path, _ = issue_project(project, agent_app="claude")
+    assert seed_targets.isdisjoint(_targets(exp_spec))
+    assert (
+        exp_spec["remoteEnv"]["CLAUDE_CODE_OAUTH_TOKEN"] == "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
+    )
+    runtime_spec.validate(project, exp_spec, exp_path)
+
+
+@pytest.mark.parametrize("policy", ["api_key", "gateway"])
+def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
+    policy: str, issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    from booley.config import feature_flags
+
+    auth_token.store_token("SYNTHETIC_STORED_CODEX", "codex")
+    toml = _mixed_toml("api_key", policy)
+    env = {
+        "ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC",
+        **(_GATEWAY_ENV if policy == "gateway" else {}),
+    }
+    project, _ = _multi_cli_host(issued, monkeypatch, request, toml, env=env)
+    off_spec, _, _ = issue_project(project, agent_app="claude")
+
+    _set_toml(project, request, _SANDBOX_LOGIN_TOML + toml)
+    assert feature_flags.feature_enabled("sandbox-login", feature_flags.enabled_features(project))
+    on_spec, on_path, _ = issue_project(project, agent_app="claude")
+
+    assert dc.render_devcontainer_json(on_spec) == dc.render_devcontainer_json(off_spec)
+    runtime_spec.validate(project, on_spec, on_path)

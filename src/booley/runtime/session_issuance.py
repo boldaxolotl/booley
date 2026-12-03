@@ -23,6 +23,12 @@ from typing import Any
 from booley.audit.resource_policy import memory_swap_limit, parse_memory_limit
 from booley.config.agent import AGENT_CLIS, SandboxConfig, parse_agent_section
 from booley.config.eda import toml_error_line
+from booley.config.feature_flags import (
+    SANDBOX_LOGIN_FLAG,
+    FeatureConfigError,
+    directory_features,
+    feature_enabled,
+)
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.config.gateway import (
     GATEWAY_AUTH,
@@ -1510,6 +1516,15 @@ def _format_cli_record(record: Mapping[str, str]) -> str:
     return ", ".join(f"{cli}={policy}" for cli, policy in record.items()) or "none"
 
 
+def _project_features(project_data: Path) -> frozenset[str]:
+    """The Feature Flags enabled in *project_data*, surfacing config errors as ``ProjectConfigError``."""
+    try:
+        return directory_features(project_data)
+    except (FeatureConfigError, tomllib.TOMLDecodeError) as exc:
+        line = toml_error_line(exc) if isinstance(exc, tomllib.TOMLDecodeError) else None
+        raise ProjectConfigError(str(exc), resolve_toml(project_data), line) from exc
+
+
 def _validate_credential_policy(
     spec: dict[str, Any], project: Path, project_data: Path, app: str, record: dict[str, str]
 ) -> None:
@@ -1546,10 +1561,13 @@ def _validate_credential_policy(
     ):
         raise RuntimeSpecError("Sandbox credential policy/schema has drifted")
     _validate_credential_seed_sources(spec, record)
-    _validate_seed_targets(spec, record)
+    sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, _project_features(project_data))
+    _validate_seed_targets(spec, record, sandbox_login=sandbox_login)
 
 
-def _validate_seed_targets(spec: dict[str, Any], record: dict[str, str]) -> None:
+def _validate_seed_targets(
+    spec: dict[str, Any], record: dict[str, str], *, sandbox_login: bool = False
+) -> None:
     """Refuse seeds for CLIs outside the set and seeds a listed CLI's policy forbids."""
     from booley.runtime import auth_token
     from booley.runtime import devcontainer as dc
@@ -1561,12 +1579,17 @@ def _validate_seed_targets(spec: dict[str, Any], record: dict[str, str]) -> None
             forbidden.add(dc._APP_AUTH_TARGET[cli])
     if "claude" not in record:
         # The config file can hold a primary API key, whether seeded or bound directly.
-        forbidden |= {dc._CLAUDE_CONFIG_SEED_TARGET, dc._CLAUDE_CONFIG_TARGET}
+        forbidden.add(dc._CLAUDE_CONFIG_TARGET)
+    if "claude" not in record or (sandbox_login and record.get("claude") == "subscription"):
+        forbidden.add(dc._CLAUDE_CONFIG_SEED_TARGET)
     for cli, policy in record.items():
-        if policy in ("api_key", GATEWAY_AUTH):  # neither policy copies a login
+        no_host_login = sandbox_login and policy == "subscription"
+        if policy in ("api_key", GATEWAY_AUTH) or no_host_login:  # neither copies a host login
             forbidden.add(dc._APP_CREDS_SEED_TARGET[cli])
-        if auth_token.CREDENTIALS[cli].env_var not in auth_token.allowed_credential_keys(
-            cli, policy
+        if (
+            auth_token.CREDENTIALS[cli].env_var
+            not in auth_token.allowed_credential_keys(cli, policy)
+            or no_host_login
         ):
             forbidden.add(dc._APP_TOKEN_SEED_TARGET[cli])
     hooks = " ".join(str(spec.get(key, "")) for key in ("postCreateCommand", "postStartCommand"))
@@ -1985,11 +2008,12 @@ def _credential_plans(
         )
     # ``none`` seeds nothing, so its single plan only carries the default policy.
     clis = found.clis if app in found.clis else (app,)
+    sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, _project_features(source))
     plans = []
     for cli in clis:
         policy = found.policies.get(cli, found.policies[found.default])
         try:
-            plans.append(auth_token.credential_plan(cli, policy))
+            plans.append(auth_token.credential_plan(cli, policy, sandbox_login=sandbox_login))
         except ValueError as exc:
             raise RuntimeSpecError(
                 f"{cli} credentials conflict with auth = '{policy}': {exc}; remove the conflict"

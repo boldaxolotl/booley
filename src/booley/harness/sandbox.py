@@ -315,6 +315,11 @@ class DockerRunner:
             resolve_default_cli,
         )
         from booley.config.agent_app import AgentAppError
+        from booley.config.feature_flags import (
+            SANDBOX_LOGIN_FLAG,
+            feature_enabled,
+            readable_features,
+        )
 
         try:
             resolved = resolve_default_cli(None)
@@ -333,7 +338,11 @@ class DockerRunner:
                 file=sys.stderr,
             )
             return ()
-        return tuple(auth_token.credential_plan(cli, found.policies[cli]) for cli in found.clis)
+        sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, readable_features(self.worktree))
+        return tuple(
+            auth_token.credential_plan(cli, found.policies[cli], sandbox_login=sandbox_login)
+            for cli in found.clis
+        )
 
     def _append_api_key_env_file(
         self, docker_cmd: list[str], plans: tuple[auth_token.CredentialPlan, ...] | None = None
