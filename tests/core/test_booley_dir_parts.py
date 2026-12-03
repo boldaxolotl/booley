@@ -80,6 +80,8 @@ def test_retired_paths_are_leftovers_outside_the_live_table():
         "tickets/",
         "tickets/history/",
         ".runtime/mutation_tester/",
+        "tmp/fusesoc-isolated-cores/",
+        "tmp/core-projection-publication/",
     }
     assert retired.isdisjoint(LIVE_BOOLEY_DIR_PATHS)
     # The names the remaining readers use are on the leftover list.

@@ -14,7 +14,6 @@ import pytest
 
 from booley.core.booley_layout import layout_metadata
 from booley.core.host_shell import quote_arg
-from booley.fusesoc.core_projection import PROJECTED_CORE_GLOB
 from booley.harness import booley as tlr
 from booley.harness import worktree_cmd
 from booley.runtime.runtime_context import RuntimeLocation
@@ -427,17 +426,15 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
         cwd, hook_dir = (worktree / "hook-marker.txt").read_text(encoding="utf-8").splitlines()
         assert Path(cwd).resolve() == worktree.resolve()
         assert Path(hook_dir).resolve() == nested.resolve()
-        assert not list(worktree.glob(PROJECTED_CORE_GLOB))
         return
     assert code == 1 and "rc=3" in capsys.readouterr().err
     assert not nested.exists()
-    assert not list(worktree.glob(PROJECTED_CORE_GLOB))
     assert "booley-worktree/t3-hook" not in _git(root / ".booley", "branch", "--list").stdout
     assert worktree.as_posix() in _listed(root)
 
 
 @pytest.mark.parametrize("layout", ["snapshot", "versioned", "ignore-native", "stealth-off"])
-def test_prepare_and_resolution_leave_no_core_copies(layout: str, request) -> None:
+def test_prepared_worktree_resolves_an_added_core(layout: str, request) -> None:
     from booley.fusesoc.fusesoc_registry import setup_command_for_handle
     from booley.targets.catalog import TargetCatalog
     from tests.git_support import git
@@ -461,7 +458,6 @@ def test_prepare_and_resolution_leave_no_core_copies(layout: str, request) -> No
     )
     handle = TargetCatalog.build(worktree).select("added")
     setup_command_for_handle(handle, build_root=worktree / "build")
-    assert not list(worktree.glob(PROJECTED_CORE_GLOB))
 
 
 def test_prepared_worktree_runs_every_flow_dry_run(

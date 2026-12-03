@@ -36,7 +36,7 @@ from booley.flows import edam as edam_layer
 from booley.flows.run_log import RUN_LOG_NAME
 from booley.flows.terminal_progress import announce_unit
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.core_projection import projection_enabled
+from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
@@ -219,16 +219,11 @@ def _compile_input_identity(project_root: Path, path: Path) -> str:
     return identity
 
 
-def project_compile_surface(
-    surface: TargetCompileSurface, *, include_operational_cores: bool = False
-) -> dict[str, str]:
+def project_compile_surface(surface: TargetCompileSurface) -> dict[str, str]:
     """Snapshot one already-resolved Target compile-input surface."""
     result: dict[str, str] = {}
-    paths = surface.authored_paths
-    if include_operational_cores:
-        paths += surface.operational_paths
     try:
-        for path in paths:
+        for path in surface.authored_paths:
             identity = _compile_input_identity(surface.project_root, path)
             if identity in result:
                 continue
@@ -564,7 +559,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             hooks
             or prepared.eda_tool != "verilator"
             or (
-                projection_enabled(self.handle.project_root)
+                stealth_cores_enabled(self.handle.project_root)
                 and _has_unhashed_source_name(prepared)
             )
         ):

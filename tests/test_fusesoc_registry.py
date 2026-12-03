@@ -16,8 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from booley.core.host_shell import quote_arg
 from booley.flows.synth.recipe import synth_target_tools
-from booley.fusesoc import core_projection, fusesoc_registry, selftest_overlay
-from booley.fusesoc.core_projection import CoreProjectionError
+from booley.fusesoc import fusesoc_registry, selftest_overlay, stealth_cores
 from booley.fusesoc.fusesoc_registry import (
     DEFAULT_FUSESOC_CMD,
     CoreCollisionError,
@@ -423,7 +422,6 @@ class TestStealthCores:
 
         assert cmd.count("--cores-root") == 2
         assert f"--stealth-core-root={_stealth_root(tmp_path).resolve()}" in cmd
-        assert not list(tmp_path.glob(".booley-projected-*"))
         assert discover_cores(tmp_path) == [canonical]
         sources = _sources(tmp_path)
         assert sources.rtl_source_files == ("counter_pkg.sv", "counter.sv")
@@ -1456,7 +1454,7 @@ class TestResolveTargetHandleReal:
             f"{state.name}\n.booley\n", encoding="utf-8"
         )
         core = next(iter(discover_cores(project)))
-        stray = core_projection.projected_core_path(project, core)
+        stray = project / ".booley-projected-design.core"
         body = core.read_text(encoding="utf-8").split("\n", 1)[1].replace("tb_counter", "other")
         marker = "# Booley stealth core projection: .booley/cores/design.core\n"
         if root_file.startswith("foreign"):
@@ -2331,7 +2329,7 @@ class TestSymlinkedBooleyDirectory:
     def test_core_library_plan_matches_real_layout(self, tmp_path: Path, mode: str):
         def plan_view(project: Path) -> tuple[list[str], list[str]]:
             plan = fusesoc_registry.prepare_core_library_plan(project)
-            stealth_root = core_projection.stealth_core_root(project).resolve()
+            stealth_root = stealth_cores.stealth_core_root(project).resolve()
             assert plan.launcher_roots == (stealth_root, project.resolve())
             assert plan.roots[-1] == stealth_root
             assert (plan.roots == (stealth_root,)) is (mode == "isolated")
@@ -2442,7 +2440,7 @@ class TestSymlinkedBooleyDirectory:
 
         if mode == "isolated":
             with pytest.raises(
-                CoreProjectionError,
+                fusesoc_registry.StealthCoreLinkError,
                 match=r"cores[\\/]foreign\.core points outside the stealth core root",
             ):
                 fusesoc_registry.prepare_core_library_plan(project)
@@ -2451,7 +2449,8 @@ class TestSymlinkedBooleyDirectory:
             (external / "cores" / "build").mkdir()
             symlink_or_skip(external / "cores" / "build" / "foreign.core", foreign)
             with pytest.raises(
-                CoreProjectionError, match=r"build[\\/]foreign\.core points outside"
+                fusesoc_registry.StealthCoreLinkError,
+                match=r"build[\\/]foreign\.core points outside",
             ):
                 fusesoc_registry.prepare_core_library_plan(project)
             # A link inside the root to a folder the scan prunes is walked, and a
@@ -2461,7 +2460,9 @@ class TestSymlinkedBooleyDirectory:
             hidden.mkdir(parents=True)
             symlink_or_skip(hidden / "foreign.core", foreign)
             symlink_or_skip(external / "cores" / "imported", hidden)
-            with pytest.raises(CoreProjectionError, match=r"foreign\.core points outside"):
+            with pytest.raises(
+                fusesoc_registry.StealthCoreLinkError, match=r"foreign\.core points outside"
+            ):
                 fusesoc_registry.prepare_core_library_plan(project)
             (hidden / "foreign.core").unlink()
             include = tmp_path / "outside" / "inc"
@@ -2471,7 +2472,7 @@ class TestSymlinkedBooleyDirectory:
             return
         plan = fusesoc_registry.prepare_core_library_plan(project)
         assert plan.launcher_roots == (
-            core_projection.stealth_core_root(project).resolve(),
+            stealth_cores.stealth_core_root(project).resolve(),
             project.resolve(),
         )
 
@@ -2568,5 +2569,4 @@ class TestRelocatedBooleyDirectory:
         roots = ((state / "cores").resolve(),)
         assert plan.roots == (roots if mode == "isolated" else (project.resolve(), *roots))
         assert plan.launcher_roots == ((state / "cores").resolve(), project.resolve())
-        assert not (state / "tmp" / "fusesoc-isolated-cores").exists()
         assert not (project / ".booley").exists()

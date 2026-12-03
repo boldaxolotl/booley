@@ -62,7 +62,7 @@ from booley.flows.target_parameters import vlogparam_specs
 from booley.flows.terminal_progress import ProgressText, observe_source_names
 from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.core_projection import projection_enabled
+from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.presentation import colors
 from booley.presentation.terminal_table import render_table
 from booley.runtime.platform_paths import posix_relpath
@@ -392,7 +392,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         The whole build root is included: it holds only FuseSoC output of listed
         files, so a test-only header a source reaches through ``../`` counts too.
         """
-        if not projection_enabled(self._target_handle(target).project_root):
+        if not stealth_cores_enabled(self._target_handle(target).project_root):
             return ()
         folders = {
             Path(resolved.build_root),
