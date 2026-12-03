@@ -1824,12 +1824,11 @@ def prepare_simulation_work(
     """
     root = handle.project_root
     resolved_adapter = adapter or _select_adapter(prepared)
-    parameters = prepared.resolved.parameters
     try:
         launch_fields = _process_launch_fields(
             handle,
             resolved_adapter,
-            parameters,
+            prepared.resolved.parameters,
             identity.selected_tests,
             test_runs,
             plusargs_suffix,
