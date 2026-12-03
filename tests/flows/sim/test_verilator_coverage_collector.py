@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
@@ -1077,73 +1077,35 @@ def test_native_source_presence_precedes_metric_filtering(
         assert result.unrecognized_records
 
 
-@pytest.mark.parametrize("isolated", [True, False], ids=["isolated", "non-isolated"])
-def test_native_entry_in_a_mirrored_header_is_named_by_project_path(
-    tmp_path: Path, isolated: bool
-) -> None:
-    """AC3: a header the build read through its private mirror shows its Project path."""
-    request = _request(tmp_path, "mirrored-header")
-    if isolated:
-        target = replace(
-            request.target,
-            foreign_paths={
-                "src/acme_demo_counter-booleycoverage_1/rtl/inc/defs.svh": "rtl/inc/defs.svh"
-            },
-        )
-        request = replace(request, target=target)
+def test_native_entry_in_an_exported_header_keeps_its_native_name(tmp_path: Path) -> None:
+    """A header the build read from its export keeps the export name, in every Project."""
     export = "src/acme_demo_counter-booleycoverage_1/rtl/inc/defs.svh"
     payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", export)
 
-    result = collect(request, _PresenceExecution(payload))
+    result = collect(_request(tmp_path, "exported-header"), _PresenceExecution(payload))
 
     assert result.status == "complete", _collection_detail(result)
-    # Non-isolated Projects keep the native name, as before.
-    assert result.native_sources == (("rtl/inc/defs.svh",) if isolated else (export,))
+    assert result.native_sources == (export,)
     (point,) = result.points
-    assert point.identity.source == result.native_sources[0]
+    assert point.identity.source == export
 
 
-def test_native_entry_in_the_authored_source_matches_through_the_mirror_name(
+def test_native_entry_in_the_authored_source_matches_through_the_export_name(
     tmp_path: Path,
 ) -> None:
     """A native ``src/<core>/rtl/counter.sv`` suffix-matches the Project-relative input."""
     export = "src/acme_demo_counter-booleycoverage_1/rtl/counter.sv"
     payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", export)
 
-    result = collect(_request(tmp_path, "mirrored-source"), _PresenceExecution(payload))
-
-    assert result.status == "complete", _collection_detail(result)
-    (point,) = result.points
-    assert point.identity.source == "rtl/counter.sv"
-
-
-def test_mirror_export_name_settles_inputs_that_share_a_name_suffix(tmp_path: Path) -> None:
-    """``tb.sv`` beside ``rtl/tb.sv`` stay two sources, not a header-looking foreign file."""
-    prefix = "src/acme_demo_counter-booleycoverage_1/"
-    exports = {
-        prefix + "tb.sv": "tb.sv",
-        prefix + "rtl/tb.sv": "rtl/tb.sv",
-        prefix + "rtl/tb.vh": "rtl/tb.vh",
-    }
-    sources = (
-        CoverageSource("tb.sv", "tb.sv", "testbench"),
-        CoverageSource("rtl/tb.sv", "rtl/tb.sv", "rtl"),
-    )
-    request = _request(tmp_path, "mirror", sources=sources)
-    request = replace(request, target=replace(request.target, foreign_paths=exports))
-    payload = _HEADER + "".join(
-        _native_entry("line", "block").replace("rtl/counter.sv", prefix + name)
-        for name in ("rtl/tb.sv", "rtl/tb.vh")
-    )
+    request = _request(tmp_path, "exported-source")
 
     result = collect(request, _PresenceExecution(payload))
 
     assert result.status == "complete", _collection_detail(result)
-    assert result.native_sources == ("rtl/tb.sv", "rtl/tb.vh")
-    assert {point.identity.source: point.disposition["kind"] for point in result.points} == {
-        "rtl/tb.sv": "eligible",
-        "rtl/tb.vh": "unscored",
-    }
+    (point,) = result.points
+    assert point.identity.source == "rtl/counter.sv"
+    # No mapping step: the target carries no export-name table.
+    assert "foreign_paths" not in {field.name for field in fields(request.target)}
 
 
 def test_run_stems_and_ids_name_the_raw_files_collect_asks_for(tmp_path: Path) -> None:

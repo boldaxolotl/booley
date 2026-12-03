@@ -81,21 +81,6 @@ def _outputs(checkout: Path, directory: Path, moves: list[dict[str, Any]]) -> li
         if stamp.is_symlink() or _tracked(checkout, stamp):
             raise BooleyLayoutError(f"Doctor stamp is not private regular storage: {stamp}")
         result.append(edit(stamp, b"{}\n", moves))
-    projections = [*checkout.glob(".booley-projected-*.core")]
-    projections.extend((directory / "tmp/fusesoc-isolated-cores").glob("booley-isolated-*.core"))
-    for path in projections:
-        if not path.is_file():
-            continue
-        if (
-            not path.read_bytes().startswith(b"CAPI=2:")
-            or b"# Booley stealth core projection:" not in path.read_bytes()
-        ):
-            continue
-        proposed = _rewrite(path, moves)
-        if proposed:
-            if path.is_symlink() or _tracked(checkout, path):
-                raise BooleyLayoutError(f"projected core is linked or tracked: {path}")
-            result.append(proposed)
     return result
 
 

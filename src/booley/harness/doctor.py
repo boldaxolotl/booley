@@ -20,13 +20,13 @@ import socket
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import time as wall_clock
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import booley
 from booley.agent_workspace.isolation import get_category_dirs
@@ -50,6 +50,7 @@ from booley.audit.doctor_waivers import (
 )
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
+from booley.config.feature_flags import feature_enabled, readable_features
 from booley.config.gateway import (
     GATEWAY_AUTH,
     GATEWAY_EFFORT_ENV,
@@ -86,7 +87,6 @@ from booley.flows.invocation import default_timeout_ms
 from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
-    literal_run_cwd_error,
     parse_run_cwd_template,
     resolve_run_cwd,
     resolve_sim_build_timeout_ms,
@@ -96,9 +96,10 @@ from booley.flows.sim.config import (
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.core_projection import STATE_CORES_SUBDIR
+from booley.fusesoc.stealth_cores import STATE_CORES_SUBDIR
 from booley.harness import (
     doctor_deep,
+    egress_probes,
     host_diagnostics,
     image_lifecycle,
     sandbox_git_identity,
@@ -177,6 +178,7 @@ if TYPE_CHECKING:
     from booley.config.agent_app import AgentAppChoice
     from booley.harness import developer_probe
     from booley.runtime.worktrees import WorktreeEntry
+    from booley.targets.domain import TargetInput
 
 _DRY_RUN_TIMEOUT_S = 60
 _DEEP_TIMEOUTS_S = {
@@ -255,6 +257,7 @@ _CONTAINER_CLI = "doc" + "ker"
 Check = Callable[[str], None]
 Fail = Callable[[str, str], None]
 Warn = Callable[..., None]
+FailWithId = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
 
 
@@ -1552,15 +1555,6 @@ def _run_t3_code_checks(
         reporter.diagnostics(t3_inspection.inspect_ui(project.project_root))
 
 
-def _target_checks_blocker(project: ProjectAudit | None) -> str | None:
-    """Why checks that resolve Targets cannot run; resolving one rewrites stale projections."""
-    if project is None:
-        return "project config invalid"
-    if not readiness.stealth_projections_current(project):
-        return "stealth core projections are not current"
-    return None
-
-
 def _run_flow_and_core_phase(
     project: ProjectAudit | None,
     flow_runtime: _DoctorFlowRuntime | None,
@@ -1568,11 +1562,10 @@ def _run_flow_and_core_phase(
     progress: Check,
 ) -> None:
     """Run Flow dry-runs and the authored FuseSoC core audit."""
-    blocker = _target_checks_blocker(project)
     progress("Flow dry-runs")
     _section("Booley Flow setup checks")
-    if project is None or blocker is not None:
-        reporter.skip_(f"Flow dry-runs skipped - {blocker}")
+    if project is None:
+        reporter.skip_("Flow dry-runs skipped - project config invalid")
     else:
         assert flow_runtime is not None
         _run_flow_audit(
@@ -1587,8 +1580,8 @@ def _run_flow_and_core_phase(
         )
     progress("FuseSoC .core audit")
     _section("FuseSoC .core checks")
-    if project is None or blocker is not None:
-        reporter.skip_(f".core audit skipped - {blocker}")
+    if project is None:
+        reporter.skip_(".core audit skipped - project config invalid")
     else:
         _run_core_audit(
             project,
@@ -1608,10 +1601,6 @@ def _run_deep_phase(
     if project is None:
         reporter.skip_("deep checks skipped - project config invalid")
         return doctor_deep.DeepAttemptSummary(("project-config",))
-    blocker = _target_checks_blocker(project)
-    if blocker is not None:
-        reporter.skip_(f"deep checks skipped - {blocker}")
-        return doctor_deep.DeepAttemptSummary(("stealth-projections",))
     assert flow_runtime is not None
     tracker = doctor_deep.DeepCheckTracker()
     image_id, sandbox_version = _observe_sandbox_identity(
@@ -2798,8 +2787,23 @@ def _check_current_runtime_git_identity(
             _pass(result.passed)
 
 
-def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: Fail) -> None:
-    """Report the declared Sandbox egress mode and whether the proxy host resolves."""
+def _effective_proxy_url() -> str:
+    """The first proxy variable set, else Booley's own.
+
+    Doctor runs after the entry point forced the proxy variables, so the first
+    one set is Booley's unless one was delivered."""
+    proxy_urls = (
+        os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+    )
+    return next((url for url in proxy_urls if url), dc.PROXY_URL)
+
+
+def _check_current_runtime_egress(
+    _pass: Check, _warn: Check, _fail: FailWithId, *, probes: bool = False
+) -> None:
+    """Report the declared Sandbox egress mode and whether the proxy answers.
+
+    Without *probes* only the proxy host's resolution is checked."""
     from booley.runtime import runtime_context
 
     if os.environ.get("BOOLEY_CONTAINER") != "1":
@@ -2818,12 +2822,10 @@ def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: Fail) -> No
             "egress proxy, so egress is not mediated by Booley"
         )
         return
-    # Doctor runs after the entry point forced the proxy variables, so the
-    # effective proxy is the first one set (Booley's, unless one was delivered).
-    proxy_urls = (
-        os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
-    )
-    proxy_url = next((url for url in proxy_urls if url), dc.PROXY_URL)
+    proxy_url = _effective_proxy_url()
+    if probes:
+        _check_egress_probes(proxy_url, _pass, _fail)
+        return
     # A scheme-less value such as `corp:3128` parses with no hostname unless
     # given the netloc marker.
     host = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}").hostname or dc.PROXY_HOST
@@ -2836,6 +2838,54 @@ def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: Fail) -> No
         )
         return
     _pass(f"egress proxy {host} resolves")
+
+
+_DEFAULT_PROXY_PORTS = {"": 80, "http": 80, "https": 443}
+
+
+def _proxy_port(parts: SplitResult) -> int | None:
+    """The port the proxy URL names, else its scheme's default; None when neither is valid."""
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    return port if port is not None else _DEFAULT_PROXY_PORTS.get(parts.scheme)
+
+
+def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> None:
+    """FAIL a `proxy` Sandbox whose proxy does not answer or whose direct egress is open.
+
+    Neither FAIL is waivable: `_fail` never consults the Project's waivers."""
+    parts = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}")
+    host = parts.hostname or dc.PROXY_HOST
+    port = _proxy_port(parts)
+    failed = port is None
+    if port is None:
+        _fail(
+            f"proxy URL for host {host} names no valid port; agent and model-service calls cannot leave this Sandbox",
+            "set a port in the proxy URL that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv",
+            check_id="sandbox.egress-proxy",
+        )
+    result = egress_probes.probe_egress(None if port is None else (host, port))
+    target = egress_probes.label(host, port or 0)
+    if result.proxy_error is not None:
+        failed = True
+        _fail(
+            f"egress proxy {target} {result.proxy_error}; agent and model-service calls cannot leave this Sandbox",
+            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (or start the Sandbox from a Booley-issued devcontainer spec), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied",
+            check_id="sandbox.egress-proxy",
+        )
+    seen = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct if probe.open)
+    if seen:
+        failed = True
+        _fail(
+            f"direct egress is open, bypassing the egress proxy ({seen})",
+            "restore the Sandbox's block on direct egress (Booley's internal network, or the spec's own rules), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied, which Doctor reports as the waivable WARN `sandbox.unproxied`",
+            check_id="sandbox.direct-egress",
+        )
+    if not failed:
+        tried = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct)
+        _pass(f"egress proxy {target} accepts connections; direct connects blocked ({tried})")
 
 
 def _check_container_runtime_payload(check: Callable[[str, list[str], str], None]) -> None:
@@ -2886,7 +2936,9 @@ def _run_container_checks(
     if runtime_context.inside_session_runtime():
         _check_current_runtime_web_isolation(_pass, _fail)
         _check_current_runtime_git_identity(project, checkout, _pass, _warn, _skip)
-        _check_current_runtime_egress(_pass, _warn, _fail)
+        flags = readable_features(None if checkout is None else checkout.project_root)
+        probes = feature_enabled("egress-probes", flags)
+        _check_current_runtime_egress(_pass, _warn, _fail, probes=probes)
         _skip(_no_docker_skip_reason())
         return
     if not docker_exe:
@@ -4648,12 +4700,14 @@ def _check_target_sources(
     _check_toplevel_interface_ports(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
     _check_sim_dump_declared(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
     _check_sim_copyto_collisions(audit.root, refs, inputs, audit.warn)
+    _check_stale_sim_outputs(audit, refs, inputs)
 
 
 def _check_sim_copyto_collisions(
     root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs, warn: Check
 ) -> None:
     """Warn about declared inputs that would conflict at a usable literal run cwd."""
+    from booley.flows.sim.execution import literal_run_cwd_problem
     from booley.flows.sim.runtime_inputs import (
         RuntimeInputError,
         destination_parent_conflict,
@@ -4664,11 +4718,9 @@ def _check_sim_copyto_collisions(
 
     configured = resolve_run_cwd(root)
     try:
-        if parse_run_cwd_template(configured):
+        if parse_run_cwd_template(configured) or literal_run_cwd_problem(root) is not None:
             return
         run = (root / configured).absolute()
-        if literal_run_cwd_error(run) is not None:
-            return
     except (ValueError, OSError):
         return  # Configuration and cwd audits own unusable run directories.
     for name, ref in sorted(refs.items()):
@@ -4698,6 +4750,62 @@ def _check_sim_copyto_collisions(
                 "Rename the copyto destination, remove the checked-in copy, or choose a "
                 "literal run_cwd without the collision.",
             )
+
+
+def _sim_target_inputs(
+    refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> Iterator[tuple[TargetInput, ...]]:
+    """Yield the declared inputs of each sim Target Doctor can inspect."""
+    for name, ref in sorted(refs.items()):
+        if not flow_can_drive("sim", ref):
+            continue
+        try:
+            yield inputs.inspection_for(name).inputs
+        except (fusesoc_registry.FuseSocError, OSError):
+            continue  # Source diagnostics own unavailable inspections.
+
+
+def _main_dump_names(
+    root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> Iterator[str]:
+    """Yield the dump names the owned Verilator C++ mains open."""
+    for name, _ref in _owned_main_verilator_sims(refs):
+        try:
+            yield from sim_dump.owned_main_dump_literals(root, inputs.inspection_for(name))
+        except (fusesoc_registry.FuseSocError, OSError):
+            continue  # Source diagnostics own unavailable inspections.
+
+
+def _check_stale_sim_outputs(
+    audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> None:
+    """Under ``sim-run-view``, name the untracked top-level outputs that can be deleted.
+
+    Silent unless runs use their own run directory, and when no such file exists.
+    """
+    from booley.flows.sim.execution import stale_top_level_outputs
+
+    try:
+        stale = stale_top_level_outputs(
+            audit.root,
+            _sim_target_inputs(refs, inputs),
+            _main_dump_names(audit.root, refs, inputs),
+            sim_dump.glob_covers,
+        )
+    except RuntimeError as exc:
+        audit.skip(f"stale simulation output check skipped - {exc}")
+        return
+    if not stale:
+        return
+    # A file name that is not valid UTF-8 must still print.
+    listed = ", ".join(
+        os.fsencode(name).decode("utf-8", "backslashreplace") for name in sorted(stale)
+    )
+    _warning_sink(audit.warn, "sim.stale-output")(
+        "the Project Root holds simulation outputs that no run writes or reads since "
+        f"sim-run-view runs each attempt in its own run directory: {listed}",
+        "delete them: they can be deleted since Git does not track them",
+    )
 
 
 def _run_core_audit(
@@ -4988,7 +5096,7 @@ _VERILATOR_AUTO_MAIN_FLAGS = frozenset({"--main", "--binary"})
 def _check_sim_traceable(refs: dict, _pass: Check, _warn: Check) -> None:
     """Warn when a Verilator sim Target cannot produce a waveform under --trace.
 
-    Booley traces a Verilator Target through a generated overlay ``.core``. It
+    Booley traces a Verilator Target through a launcher option patch. It
     preserves an authored VCD/FST recipe, or injects VCD tracing when no format
     is authored, and never *synthesises* a tracer. A Target built with Verilator's
     auto ``--main`` (or ``--binary``) has no C++ main to construct a
@@ -5002,9 +5110,9 @@ def _check_sim_traceable(refs: dict, _pass: Check, _warn: Check) -> None:
     ``+trace``/``+tracefile=<file>`` (or the project's declared
     ``[flows.sim].trace_args``), and drop ``--main``/``--binary``.
 
-    Verilator-only by design: for Icarus/Xcelium/VCS the trace overlay
+    Verilator-only by design: for Icarus/Xcelium/VCS the traced build
     *auto-supplies* the ``booley_vcd_dump`` module from Booley's ``refs/`` when
-    the design lacks it (:func:`booley.flows.sim.trace_overlay._inject_dump_module`),
+    the design lacks it (:func:`booley.flows.sim.trace_patch.trace_option_patch`),
     so those EDA tools self-heal — a pre-flight check earns nothing there. The
     findings are aggregated into a single WARN: a project with many untraced unit
     TBs (each independently fixable) should not spray one WARN per Target and
@@ -5069,7 +5177,7 @@ def _check_sim_dump_declared(
     """Warn when an owned C++ main's hardcoded dump is not in ``trace_files``.
 
     ``sim --trace`` adopts a Verilator owned-main dump only when
-    ``[flows.sim].trace_files`` declares it (the trace overlay injects nothing for
+    ``[flows.sim].trace_files`` declares it (the trace patch adds no dump module for
     Verilator), so an undeclared ``tfp->open("sim.vcd")`` makes every traced run
     inconclusive. The C++ sources are scanned textually
     (:mod:`booley.harness.doctor_sim_dump`): a non-literal open, a macro or a
@@ -5277,8 +5385,10 @@ def _check_sim_run_cwd(project: ProjectAudit, _pass: Check, _warn: Check) -> Non
     configured = _literal_sim_run_cwd(project)
     if configured is None:
         return
+    from booley.flows.sim.execution import literal_run_cwd_problem
+
     path = (project.project_root / configured).absolute()
-    problem = literal_run_cwd_error(path)
+    problem = literal_run_cwd_problem(project.project_root)
     if problem is not None:
         _warning_sink(_warn, "sim.run-cwd-missing", subject=configured)(
             problem, LITERAL_RUN_CWD_REMEDY

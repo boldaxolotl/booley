@@ -2,17 +2,33 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shlex
+import sys
 from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from booley.flows.base import SubprocessResult
+from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.project_writes import _snapshot as project_snapshot
 from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
+from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import require_symlinks
+from tests.flows.sim.fault_point_support import inject_faults
+from tests.flows.sim.simulation_record_boundary import (
+    FAIL_PROCESS,
+    PASS_PROCESS,
+    Launch,
+    run_simulation_record_sim,
+)
 from tests.project_runtime_git_support import git
+from tests.target_test_support import write_sim_preview_project
 
 if TYPE_CHECKING:
     from booley.flows.sim.record.own_run_directory import OwnRunDirectory
@@ -182,3 +198,486 @@ def test_written_path_hides_its_project_entry_whatever_the_case(
     monkeypatch.setattr("os.path.normcase", str.lower)  # a case-insensitive filesystem
     _view(project, attempt, "BOOT.hex").build()
     assert "boot.hex" not in _links(attempt)
+
+
+def test_written_paths_hide_matches_and_keep_the_glob_prefix(project: Path) -> None:
+    from booley.flows.sim.record.own_run_directory import written_paths
+
+    (project / "waves").mkdir()
+    (project / "waves" / "old.fst").write_bytes(b"old")
+    paths = written_paths(project, ["in/vec.hex"], ["waves/*.fst", "/abs/x.fst", "../up/*.fst"])
+    assert paths == {
+        PurePosixPath(name) for name in ("dump.vcd", "in/vec.hex", "waves/*.fst", "waves/old.fst")
+    }
+
+
+def test_a_recursive_trace_pattern_makes_the_existing_directories_private(
+    project: Path, attempt: Path
+) -> None:
+    from booley.flows.sim.record.own_run_directory import written_paths
+
+    (project / "waves" / "sub").mkdir(parents=True)
+    (project / "waves" / "sub" / "input.hex").write_bytes(b"in\n")
+    paths = written_paths(project, [], ["waves/**/*.fst"])
+    assert {PurePosixPath("waves/sub/*.fst"), PurePosixPath("waves/**")} <= paths
+
+    _view(project, attempt, *map(str, paths)).build()
+
+    assert (attempt / "waves" / "sub").is_dir() and not (attempt / "waves" / "sub").is_symlink()
+    assert (attempt / "waves" / "sub" / "input.hex").is_symlink()
+    (attempt / "waves" / "sub" / "out.fst").write_bytes(b"new\n")
+    assert not (project / "waves" / "sub" / "out.fst").exists()
+
+
+def test_link_new_entries_links_inputs_a_hook_made_beside_a_private_output(
+    project: Path, attempt: Path
+) -> None:
+    view = _view(project, attempt, "gen/out.fst")
+    view.build()
+    (project / "gen").mkdir()
+    (project / "gen" / "input.hex").write_bytes(b"in\n")
+
+    view.link_new_entries()
+
+    assert (attempt / "gen").is_dir() and not (attempt / "gen").is_symlink()
+    assert (attempt / "gen" / "input.hex").is_symlink()
+
+
+def _write_flag_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str | None, *, flag: bool = True
+) -> None:
+    """Commit the Project the flag test runs: its files live below *run_cwd*, or at the root.
+
+    A *run_cwd* in ``tools/booley`` puts the Booley Directory there and a Pre-Sim Command
+    stages ``data/vec.hex`` into it.
+    """
+    require_symlinks(tmp_path)
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    nested = run_cwd is not None and run_cwd.startswith("tools/booley")
+    data = write_sim_preview_project(tmp_path, {"sim": ["t0", "t1"]})
+    settings = '[flows.sim]\ntrace_files = ["waves/*.fst"]\n'
+    settings += f'run_cwd = "{run_cwd}"\n' if run_cwd else ""
+    if nested:
+        (tmp_path / "hook.py").write_bytes(
+            b"import os\nrun = os.environ['BOOLEY_RUN_CWD']\nos.makedirs(run + '/data')\n"
+            b"open(run + '/data/vec.hex', 'wb').write(b'tracked\\n')\n"
+        )
+        settings += (
+            f"pre_run_commands = [{json.dumps(shlex.quote(sys.executable) + ' hook.py')}]\n"
+        )
+    settings += '[features]\nenable = ["sim-run-view"]\n' if flag else ""
+    (data / "booley.toml").write_bytes(settings.encode())
+    tracked = {f"{run_cwd or '.'}/{name}": "tracked" for name in ("data/vec.hex", "waves/old.fst")}
+    if run_cwd == "tests/work":
+        tracked["tests/fw/x.hex"] = "fw"
+    if nested:
+        tracked = {
+            "tools/readme.txt": "readme",
+            "booley.toml": '[project]\ndir = "tools/booley"\n',
+        }
+    for name, text in tracked.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(text.encode() + b"\n")
+    (tmp_path / ".gitignore").write_bytes(b".booley/\nreports/\ntools/booley/\n")
+    commit_all(tmp_path)
+    if nested:
+        (tmp_path / run_cwd).mkdir(parents=True)
+        (tmp_path / run_cwd / "old.txt").write_bytes(b"old")
+
+
+def _assert_kept_run_directories(
+    tmp_path: Path, sim_runs: Path, runs: list[Path], run_cwd: str | None
+) -> None:
+    """With ``run_cwd`` unset both *runs* stay, named by their results; else none (#6425)."""
+    kept_runs = [] if run_cwd else runs
+    assert sorted(path.resolve() for path in _attempt_dirs(sim_runs)) == kept_runs
+    assert all((path / ".booley-simulation-kept.json").is_file() for path in kept_runs)
+    assert run_cwd or (tmp_path / "waves/old.fst").read_bytes() == b"tracked\n"
+    results = list((tmp_path / "reports").rglob("result.json"))
+    assert len(results) == 2
+    for path in results:
+        document = json.loads(path.read_bytes())
+        # the one field that names the kept directory
+        assert (document.pop("kept_run_directory", None) is None) is bool(run_cwd)
+        assert "sim-runs" not in json.dumps(document)
+
+
+@pytest.mark.parametrize(
+    ("traced", "run_cwd"),
+    [
+        pytest.param(False, None, id="plain"),
+        pytest.param(True, None, id="traced"),
+        pytest.param(True, "tests/work", id="literal"),
+        pytest.param(False, "tools/booley/work", id="booley"),
+    ],
+)
+def test_flag_runs_each_attempt_in_its_own_run_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, traced: bool, run_cwd: str | None
+) -> None:
+    nested = run_cwd is not None and run_cwd.startswith("tools/booley")
+    base = tmp_path / (run_cwd or ".")
+    _write_flag_project(tmp_path, monkeypatch, run_cwd)
+    seen: list[tuple[Path, bytes]] = []
+
+    def simulate(launch: Launch) -> SubprocessResult:
+        run, test = Path(launch.work.run_cwd), launch.tests[0]
+        seen.append((run, (run / "data/vec.hex").read_bytes()))
+        if run_cwd == "tests/work":
+            assert (run / "../fw/x.hex").read_bytes() == b"fw\n"
+        if nested:
+            assert not any(entry.is_symlink() for entry in run.iterdir())
+            assert not (run / "old.txt").exists()
+            assert (run / "../../readme.txt").is_symlink()
+        (run / "top.out").write_bytes(b"out")
+        output = "[SIM_RESULT] PASSED\n"
+        if traced:
+            for name in (f"{test}.fst", f"{test}-extra.fst"):
+                (run / "waves" / name).write_bytes(name.encode())
+            output += f"TRACE_OK: {run / 'waves' / f'{test}.fst'}\n"
+        return SubprocessResult(returncode=0, stdout=output, duration_s=0.1)
+
+    run = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"sim": ["t0", "t1"]},
+        simulate,
+        target="sim",
+        trace=traced,
+        project_data=tmp_path / "tools/booley" if nested else None,
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    runs = sorted(path for path, _ in seen)
+    assert len(runs) == 2 and {raw for _, raw in seen} == {b"tracked\n"}
+    sim_runs = tmp_path / ("tools/booley" if nested else ".booley") / ".runtime/sim-runs"
+    assert all(path.is_relative_to(sim_runs.resolve()) for path in runs)
+    assert all(
+        path.parts[-len(Path(run_cwd).parts) :] == Path(run_cwd).parts for path in runs if run_cwd
+    )
+    keys = {
+        json.loads(path.read_bytes())["run_directory"]["collision_key"]
+        for path in (tmp_path / "reports").rglob("attempt.json")
+    }
+    assert len(keys) == 2
+    assert not (base / "top.out").exists()
+    assert git(tmp_path, "status", "--porcelain").strip() == ""
+    _assert_kept_run_directories(tmp_path, sim_runs, runs, run_cwd)
+    assert not nested or [path.name for path in base.iterdir()] == ["old.txt"]
+    kept = {path.name.split("-", 1)[1] for path in (tmp_path / "reports").rglob("evidence/*.fst")}
+    assert kept == ({"t0.fst", "t0-extra.fst", "t1.fst", "t1-extra.fst"} if traced else set())
+
+
+@pytest.mark.parametrize(
+    ("run_cwd", "own", "view"),
+    [
+        (None, True, None),
+        (".", True, None),
+        ("tests/work", True, "tests/work"),
+        ("tests\\work", True, "tests/work"),
+        ("runs/{attempt}", False, None),
+        ("/abs/work", False, None),
+        ("../escape", False, None),
+    ],
+)
+def test_flag_places_only_a_relative_literal_run_cwd_in_the_attempt_directory(
+    tmp_path: Path, run_cwd: str | None, own: bool, view: str | None
+) -> None:
+    from booley.flows.sim.config import own_run_cwd, run_view_cwd
+
+    (tmp_path / ".booley").mkdir()
+    toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
+    toml += '[features]\nenable = ["sim-run-view"]\n'
+    (tmp_path / ".booley/booley.toml").write_bytes(toml.replace("\\", "\\\\").encode())
+
+    assert (own_run_cwd(tmp_path) is not None) is own
+    assert run_view_cwd(tmp_path) == view
+
+
+def test_flag_outside_a_git_project_fails_the_attempt_naming_the_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    files = {".booley/booley.toml": '[features]\nenable = ["sim-run-view"]\n'}
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", files=files
+    )
+
+    assert run.launched == []
+    assert run.result.exit_code != 0
+    assert "Git cannot list the untracked files" in run.result.outcome.report_text
+
+
+_FLAG = {".booley/booley.toml": '[features]\nenable = ["sim-run-view"]\n'}
+_KEPT = ".booley-simulation-kept.json"
+
+
+def _flagged_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process: object = None,
+    tests: tuple[str, ...] = ("t0", "t1"),
+    **request: object,
+):
+    """One run of Target ``sim`` (``t0`` passes, ``t1`` fails unless *process* says otherwise)."""
+    isolate_git(tmp_path, monkeypatch)
+    if not (tmp_path / ".git").exists():
+        init_repo(tmp_path)
+        (tmp_path / "tracked.txt").write_bytes(b"tracked\n")
+        commit_all(tmp_path)
+
+    def split(launch: Launch) -> SubprocessResult:
+        return PASS_PROCESS if launch.tests == ("t0",) else FAIL_PROCESS
+
+    return run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"sim": list(tests)},
+        process or split,  # type: ignore[arg-type]
+        files=_FLAG,
+        report_dir=tmp_path / ".booley/flow-reports",  # inside the Booley Directory: swept
+        **({} if "resume_from" in request else {"target": "sim"}),  # type: ignore[arg-type]
+        **request,  # type: ignore[arg-type]
+    )
+
+
+def _attempt_dirs(sim_runs: Path) -> list[Path]:
+    """The attempt directories under *sim_runs*, not the parents' markers or the ledger."""
+    return sorted(path for path in sim_runs.glob("*/*/*") if path.is_dir())
+
+
+def _run_directories(run: object) -> dict[str, Path]:
+    """The run directory each Test's launch of *run* used."""
+    return {launch.tests[0]: Path(launch.work.run_cwd) for launch in run.launches}  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["free", "held"])
+def test_flag_keeps_run_directories_until_later_runs_retire_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: bool
+) -> None:
+    flow = SimulateFlow()
+    first = _flagged_run(tmp_path, monkeypatch, flow=flow)
+    one = _run_directories(first)
+
+    assert all(path.is_dir() for path in one.values())
+    report = first.result.outcome.report_text
+    failed, passed = f"t1@1: {one['t1']}", f"t0@1: {one['t0']}"
+    assert "run directories:" in report and report.index(failed) < report.index(passed)
+
+    second = _flagged_run(tmp_path, monkeypatch, flow=flow)
+    two = _run_directories(second)
+    assert not one["t0"].exists() and one["t1"].is_dir()  # the previous run keeps its failure
+    assert two["t0"].is_dir() and two["t1"].is_dir()
+
+    invocation = Path(json.loads((one["t1"] / _KEPT).read_bytes())["invocation"])
+    with simulation_record_invocation_lock(invocation) if held else nullcontext():
+        _flagged_run(tmp_path, monkeypatch, flow=flow)
+    assert one["t1"].is_dir() is held  # an older run's failure goes, unless its record is running
+    assert two["t1"].is_dir() and not two["t0"].exists()
+
+
+class _Crash(BaseException):
+    """Stands in for a killed run: nothing in the coordinator catches it."""
+
+
+@pytest.mark.parametrize("then", ["sweep", "resume"])
+def test_flag_crash_before_publication_keeps_only_the_published_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, then: str
+) -> None:
+    flow, publications = SimulateFlow(), []
+
+    def crash_at_second_publication(point: str) -> None:
+        publications.append(point) if point == "before:simulation_result" else None
+        if len(publications) == 2 and point == "before:simulation_result":
+            raise _Crash
+
+    with inject_faults(crash_at_second_publication), pytest.raises(_Crash):
+        _flagged_run(tmp_path, monkeypatch, FAIL_PROCESS, flow=flow)
+    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    (result,) = (tmp_path / ".booley/flow-reports").rglob("result.json")
+    published = Path(json.loads(result.read_bytes())["kept_run_directory"])
+    (crashed,) = (path for path in _attempt_dirs(sim_runs) if path != published)
+    assert (crashed / _KEPT).is_file()  # marked, but its result was never published
+
+    (manifest,) = (tmp_path / ".booley/flow-reports").rglob("manifest.json")
+    request = {"resume_from": manifest} if then == "resume" else {}
+    _flagged_run(tmp_path, monkeypatch, FAIL_PROCESS, flow=flow, **request)
+
+    assert published.is_dir() and not crashed.exists()
+
+
+def test_flag_cancel_after_the_result_is_published_still_removes_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupt_after_publication(point: str) -> None:
+        if point == "after:simulation_result":
+            raise KeyboardInterrupt
+
+    with inject_faults(interrupt_after_publication), pytest.raises(KeyboardInterrupt):
+        _flagged_run(tmp_path, monkeypatch, tests=("t0",))
+
+    assert _attempt_dirs(tmp_path / ".booley/.runtime/sim-runs") == []
+
+
+def test_flag_marks_a_directory_whose_kept_marker_name_is_a_project_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / _KEPT).write_bytes(b"project data\n")
+    commit_all(tmp_path)
+
+    run = _flagged_run(tmp_path, monkeypatch, tests=("t0",))
+
+    (directory,) = _run_directories(run).values()
+    assert (tmp_path / _KEPT).read_bytes() == b"project data\n"
+    assert not (directory / _KEPT).is_symlink() and "invocation" in json.loads(
+        (directory / _KEPT).read_bytes()
+    )
+
+
+def test_flag_build_failure_publishes_its_result_and_keeps_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build = SubprocessResult(returncode=1, stdout="no compiler\n")
+    run = _flagged_run(tmp_path, monkeypatch, build=build)
+
+    assert run.result.exit_code != 0 and run.launched == []
+    assert _attempt_dirs(tmp_path / ".booley/.runtime/sim-runs") == []
+    assert "run directories:" not in run.result.outcome.report_text
+    assert list((tmp_path / ".booley/flow-reports").rglob("result.json"))
+
+
+def test_flag_report_lists_at_most_eight_run_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tests = tuple(f"t{n}" for n in range(10))
+    run = _flagged_run(tmp_path, monkeypatch, FAIL_PROCESS, tests=tests)
+
+    lines = run.result.outcome.report_text.splitlines()
+    listed = lines[lines.index("  run directories:") + 1 :][:9]
+    assert all(line.startswith("    t") for line in listed[:8])
+    folder = os.path.commonpath([path.parent for path in _run_directories(run).values()])
+    assert listed[8] == f"    ... and 2 more in {folder}"
+
+
+def test_flag_retention_skips_damaged_state_and_foreign_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow = SimulateFlow()
+    one = _run_directories(_flagged_run(tmp_path, monkeypatch, flow=flow))
+    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    (sim_runs / ".booley-latest-runs.json").write_bytes(b"[1]")  # not a ledger
+    identity = {"simulation_record_id": "rec", "work_item_id": "w", "attempt_id": "a"}
+    kept = {**identity, "target": "sim", "failed": False, "invocation": str(tmp_path / "gone")}
+    strays = {  # directory -> its kept marker
+        "rec/test/unowned": kept,  # no attempt marker: not Booley's to remove
+        "other/test/misnamed": kept,  # the marker names a record this path does not
+        "rec/test/damaged": None,
+    }
+    for name, document in strays.items():
+        (sim_runs / name).mkdir(parents=True)
+        text = "{" if document is None else json.dumps(document)
+        (sim_runs / name / _KEPT).write_text(text, encoding="utf-8", newline="\n")
+
+    _flagged_run(tmp_path, monkeypatch, flow=flow)
+
+    assert not one["t0"].exists() and not one["t1"].exists()  # no ledger: no previous run
+    assert all((sim_runs / name).is_dir() for name in strays)
+
+
+_WARNED = {
+    "added": ("data/sub/new.txt", "added", "t1@1"),
+    "changed": ("data/vec.hex", "changed", "t1@1"),
+    "removed": ("data/keep.txt", "removed", "t0@1, t1@1"),
+}
+
+
+def _stamped(path: Path, content: bytes) -> None:
+    """Write *path* with the current time as its mtime, whatever the file clock's grain."""
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(content)
+    os.utime(path)
+
+
+@pytest.mark.parametrize("case", ["added", "changed", "removed", "one-attempt", "flag-off"])
+def test_a_project_file_changed_through_a_link_warns_naming_its_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _write_flag_project(tmp_path, monkeypatch, None, flag=case != "flag-off")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    (tmp_path / "data/keep.txt").write_bytes(b"keep\n")
+    (tmp_path / "data/outside").symlink_to(outside, target_is_directory=True)
+    (tmp_path / "data/loop").symlink_to("loop")
+    _stamped(tmp_path / "__pycache__/old.pyc", b"old")
+    report = tmp_path / "data/reports" if case == "changed" else None
+    tests = ["t0"] if case == "one-attempt" else ["t0", "t1"]
+    walked: list[Path] = []
+    real_walk = os.walk
+
+    def spy(top: str | Path, *args: Any, **kwargs: Any) -> Any:
+        walked.append(Path(top))
+        return real_walk(top, *args, **kwargs)
+
+    def simulate(launch: Launch) -> SubprocessResult:
+        run, test = Path(launch.work.run_cwd), launch.tests[0]
+        (run / ".git/probe").write_bytes(b"x")  # through the linked .git
+        (tmp_path / ".booley/probe").write_bytes(b"x")
+        _stamped(run / "data/__pycache__/m.pyc", b"x")
+        _stamped(run / "__pycache__/m.pyc", b"x")
+        (run / "data/outside/x.txt").write_bytes(b"x")  # through a link out of the Project
+        (run / "data/vec.hex").read_bytes()
+        if test == "t1" and case in {"added", "flag-off"}:
+            _stamped(run / "data/sub/new.txt", b"new")
+        if test == "t1" and case == "changed":
+            _stamped(run / "data/vec.hex", b"changed, longer\n")
+        if test == "t0" and case == "removed":
+            (run / "data/keep.txt").unlink()
+        return PASS_PROCESS
+
+    monkeypatch.setattr(os, "walk", spy)
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": tests}, simulate, target="sim", report_dir=report
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    lines = [
+        line.strip() for line in run.result.outcome.report_text.splitlines() if "warning:" in line
+    ]
+    data_walks = [top for top in walked if top == tmp_path.resolve() / "data"]
+    detail = cast(dict[str, Any], run.result.outcome.detail)["records"]["sim"]
+    if case in {"one-attempt", "flag-off"}:
+        assert lines == [] and "warnings" not in detail and data_walks == []
+        return
+    path, kind, named = _WARNED[case]
+    expected = (
+        f"Project file {path} was {kind} while the attempts ran; "
+        f"written during the attempts of: {named}"
+    )
+    assert lines == [f"warning: {expected}"]
+    assert detail["warnings"] == [expected]
+    assert len(data_walks) == 2
+
+
+def test_an_unlistable_directory_leaves_no_snapshot_to_compare(tmp_path: Path) -> None:
+    """A directory that cannot be listed must not make its files look removed."""
+    sub = tmp_path / "data/sub"
+    sub.mkdir(parents=True)
+    (sub / "f.txt").write_bytes(b"x")
+    assert project_snapshot(tmp_path, frozenset()) == {
+        "data/sub/f.txt": _snapshot_entry(sub / "f.txt")
+    }
+    assert project_snapshot(tmp_path / "absent", frozenset()) is None
+    if os.name == "nt" or os.geteuid() == 0:
+        return
+    sub.chmod(0)
+    try:
+        assert project_snapshot(tmp_path, frozenset()) is None
+    finally:
+        sub.chmod(0o700)
+
+
+def _snapshot_entry(path: Path) -> tuple[int, int, int]:
+    info = path.lstat()
+    return info.st_size, info.st_mtime_ns, info.st_ino

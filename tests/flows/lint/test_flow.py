@@ -1955,6 +1955,8 @@ def _author_demo_project(root: Path) -> None:
     """The stealth demo layout: its core lives in ``.booley/cores`` and lists ``picorv32.v``."""
     (root / ".booley/cores").mkdir(parents=True)
     (root / "picorv32.v").write_bytes(b"module picorv32; endmodule\n")
+    # A native core FuseSoC rejects: the demo never loads it.
+    (root / "broken.core").write_bytes(b"CAPI=2:\nname: [broken\n")
     (root / ".booley/booley.toml").write_bytes(
         b"[stealth]\nenabled = true\nignore_native_cores = true\n"
     )

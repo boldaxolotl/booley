@@ -49,6 +49,7 @@ from booley.flows.synth.recipe import (
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import StaTimingConfig
 from booley.fusesoc import fusesoc_registry
+from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.targets.catalog import TargetCatalog
@@ -332,8 +333,10 @@ def _fusesoc_cmd() -> list[str]:
 
 
 def _real_resolve_handle(handle, **kwargs):
-    """Run the genuine Target-handle resolver, honoring the build's library plan."""
-    return _REAL_RESOLVE_HANDLE(handle, **{**kwargs, "fusesoc_cmd": _fusesoc_cmd()})
+    """Run the genuine Target-handle resolver; a Stealth Project runs through the launcher."""
+    if not stealth_cores_enabled(handle.project_root):
+        kwargs["fusesoc_cmd"] = _fusesoc_cmd()
+    return _REAL_RESOLVE_HANDLE(handle, **kwargs)
 
 
 @dataclasses.dataclass
@@ -630,8 +633,8 @@ def test_synth_plan_identity_matches_in_booley_worktree(
 ) -> None:
     """The same Target and inputs plan identically in the main and a worktree checkout.
 
-    Isolated Projects name sources by Project-relative path, hiding the
-    private source mirror; without isolation the FuseSoC export names stay.
+    Both Stealth variants name sources by FuseSoC's export name, so the
+    identity does not depend on the checkout.
     """
     import argparse
 
@@ -669,13 +672,12 @@ def test_synth_plan_identity_matches_in_booley_worktree(
         == 0
     )
 
-    # A plain Stealth Project runs FuseSoC through the launcher, not the test's command.
-    resolve = _real_resolve_handle if isolation == "isolated" else _REAL_RESOLVE_HANDLE
-
     def plans(checkout: Path):
         synth_cli.project = checkout
         with (
-            patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve),
+            patch.object(
+                fusesoc_registry, "resolve_target_handle", side_effect=_real_resolve_handle
+            ),
             patch.object(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE),
         ):
             dry = synth_cli.plan(target="syn")
@@ -689,7 +691,7 @@ def test_synth_plan_identity_matches_in_booley_worktree(
     assert main_real.semantic_plan_fingerprint == wt_real.semantic_plan_fingerprint
     unit = main_dry["work_units"][0]
     configure = unit["commands"][0]["argv"]
-    prefix = "" if isolation == "isolated" else "src/syn_demo_0/"
+    prefix = "src/syn_demo_0/"
     assert unit["sources"] == [
         prefix + name
         for name in ("rtl/include/defs.svh", "rtl/pkg.sv", "rtl/dut.sv", "tb/tb_dut.sv")

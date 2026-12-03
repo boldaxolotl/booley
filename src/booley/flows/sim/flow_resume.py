@@ -89,7 +89,7 @@ class SimulationRecordResumeMixin:
         endpoint_kind: str
         _args: SimRequest
         _target_handles: dict[str, TargetHandle]
-        _resumed_run_cwd: str | None
+        _resumed_run_cwd: Mapping[str, object] | None
         _test_runs: TestRunInvocation
 
         @property

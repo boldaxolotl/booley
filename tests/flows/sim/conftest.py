@@ -20,9 +20,7 @@ def explicit_surface_for_lightweight_target_handles(monkeypatch: pytest.MonkeyPa
     def resolve_or_fake(handle: TargetHandle) -> TargetCompileSurface:
         if not isinstance(handle, TargetHandle):
             return TargetCompileSurface(
-                project_root=Path(handle.project_root).resolve(),
-                authored_paths=(),
-                operational_paths=(),
+                project_root=Path(handle.project_root).resolve(), authored_paths=()
             )
         return resolve(handle)
 

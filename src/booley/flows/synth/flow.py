@@ -1169,7 +1169,7 @@ def _baseline_self_compare_warning(project_root: Path, wt: Path) -> str | None:
     recipes differ, because that is a meaningful comparison even with identical
     RTL sources.
     """
-    from booley.fusesoc.core_projection import stealth_core_root
+    from booley.fusesoc.stealth_cores import stealth_core_root
 
     if not stealth_core_root(project_root).is_dir():
         return None
@@ -1210,17 +1210,6 @@ def _work_path(path: Path, work_dir: Path) -> Path:
 def _work_relpath(path: Path, work_dir: Path) -> str:
     """The POSIX path of *path* relative to the physical *work_dir* (see :func:`_work_path`)."""
     return posix_relpath(_work_path(path, work_dir), work_dir.resolve())
-
-
-def _plan_source_name(project_root: Path, item: fusesoc_registry.ResolvedFile) -> str:
-    """The POSIX name a plan records for a resolved source file.
-
-    Isolated Projects resolve through a private source mirror that exports
-    ``src/<core>/<Project-relative path>``; like simulation reports, the plan
-    hides the mirror and names the file by its Project-relative path, so the
-    identity is the same in every checkout. Other Projects keep FuseSoC's name.
-    """
-    return fusesoc_registry.mirrored_source_path(project_root, item) or Path(item.name).as_posix()
 
 
 def _tool_source_paths(planned: _PlannedSynthRecipe, build_dir: Path) -> ProjectSourcePaths:
@@ -1426,10 +1415,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 handle, ref, build_root=selected_root, runner=runner
             )
         return fusesoc_registry.resolve_target_handle(
-            handle,
-            build_root=selected_root,
-            library_plan=fusesoc_registry.build_library_plan(handle.project_root, selected_root),
-            runner=runner,
+            handle, build_root=selected_root, runner=runner
         )
 
     def _record_recipe_evidence(self, target: str, resolved: Any) -> None:
@@ -2335,11 +2321,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         resolved = planned.resolved
         root = Path(self.args.work_dir)
         sources = tuple(
-            _plan_source_name(root, item)
+            Path(item.name).as_posix()
             for item in resolved.files
             if item.file_type.lower() != "sdc"
         )
-        constraints = tuple(_plan_source_name(root, item) for item in resolved.sdc_files)
+        constraints = tuple(Path(item.name).as_posix() for item in resolved.sdc_files)
         snapshot = synthesis_recipe_snapshot(resolved, self.args, target=target)
         plan_recipe = dict(snapshot)
         recipe_args = snapshot.get("recipe_args", [])
@@ -2386,15 +2372,15 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     ) -> tuple[str, ...]:
         """Replace disposable staged paths with their Target-owned names."""
         replacements = {
-            _work_relpath(item.absolute(planned.resolved.build_root), root): _plan_source_name(
-                root, item
-            )
+            _work_relpath(item.absolute(planned.resolved.build_root), root): Path(
+                item.name
+            ).as_posix()
             for item in planned.resolved.files
         }
         replacements.update(
             {
                 _work_relpath(item.absolute(planned.resolved.build_root).parent, root): (
-                    PurePosixPath(_plan_source_name(root, item)).parent.as_posix()
+                    PurePosixPath(Path(item.name).as_posix()).parent.as_posix()
                 )
                 for item in planned.resolved.files
                 if item.is_include

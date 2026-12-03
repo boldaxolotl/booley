@@ -193,8 +193,8 @@ class SimArguments(BuiltinArguments):
             action="store_true",
             help="Enable waveform trace (debugging only — do not use for pass/fail checks)",
         )
-        # --trace-scope left the surface (ADR 0022, 2026-06-23): the --trace
-        # overlay .core traces the full hierarchy at a fixed depth, so there is no
+        # --trace-scope left the surface (ADR 0022, 2026-06-23): a --trace
+        # build traces the full hierarchy at a fixed depth, so there is no
         # per-call scope knob. Scoping, when a specialist needs it, lives on the
         # specialist's own surface, not the built-in simulate one.
         parser.add_argument("--no-kill", action="store_true", help="Skip zombie process cleanup")

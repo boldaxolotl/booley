@@ -11,6 +11,7 @@ with the command that reruns its whole batch.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, cast
@@ -41,6 +42,7 @@ __all__ = [
     "informative_test_run_lines",
     "observation_grade",
     "observation_test_run_rows",
+    "simulation_record_run_directory_lines",
     "simulation_record_test_run_files_by_row",
     "simulation_record_test_run_lines",
     "simulation_record_test_run_rows",
@@ -222,6 +224,31 @@ def simulation_record_test_run_lines(
     return informative_test_run_lines(
         selector, rows, default_seed=default_seed, batches=batches, files=files
     )
+
+
+def simulation_record_run_directory_lines(outcome: _EvidenceOutcome) -> list[str]:
+    """The ``run directories:`` block: where each kept run directory is (#6425).
+
+    Each directory is named by the first Test Run that ran in it; directories of Test Runs
+    that did not pass come first. At most :data:`PATH_ROW_LIMIT` print, then one line
+    names the folder the rest share. Empty when no attempt kept a directory.
+    """
+    files = simulation_record_test_run_files(outcome)
+    kept: dict[Path, tuple[str, bool]] = {}
+    for row, index in _observed_rows(outcome):
+        directory = files[index].run_directory
+        if directory is not None:
+            name, passed = kept.get(directory, (str(row["name"]), True))
+            kept[directory] = (name, passed and row["grade"] == "pass")
+    ordered = sorted(kept.items(), key=lambda item: item[1][1])  # stable: failures first
+    if not ordered:
+        return []
+    lines = ["  run directories:"]
+    lines += [f"    {name}: {directory}" for directory, (name, _) in ordered[:PATH_ROW_LIMIT]]
+    rest = [str(directory.parent) for directory, _ in ordered[PATH_ROW_LIMIT:]]
+    if rest:
+        lines.append(f"    ... and {len(rest)} more in {os.path.commonpath(rest)}")
+    return lines
 
 
 class _EvidenceOutcome(_Outcome, Protocol):

@@ -768,12 +768,9 @@ class LintFlow(BuiltinFlow[LintRequest]):
 
         announce_unit("configure", target=target.selector)
         build_root = work_root_for(self.args.work_dir, "lint", target.selector)
-        # Isolated Projects clear every folder under the lint work root here; keep
-        # per-run folders out of it (only top-level files such as run.log survive).
         resolved = fusesoc_registry.resolve_target_handle(
             target,
             build_root=build_root,
-            library_plan=fusesoc_registry.build_library_plan(target.project_root, build_root),
             runner=setup_runner(self.name, target.selector, "lint_prepare"),
         )
         declared_family = _lint_eda_tool_family(target.eda_tool)

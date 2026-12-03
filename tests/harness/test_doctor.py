@@ -26,7 +26,7 @@ from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc import core_projection, selftest_overlay, target_inspection
+from booley.fusesoc import selftest_overlay, target_inspection
 from booley.harness import (
     developer_probe,
     doctor,
@@ -5017,6 +5017,108 @@ def test_sim_copyto_run_cwd_decides_the_collision(tmp_path, monkeypatch, run_cwd
     assert bool(_warnings(result, "sim.runtime-input-collision")) is collides
 
 
+def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
+    """A `sim-run-view` Project with simulation outputs and other files at its top level.
+
+    The Target names `boot.hex` and `lut[1].hex` (`copyto`), `wave.ghw` (`trace_files`) and
+    `SIM.VCD` (C++ main). Runs still use `live.vcd` (absolute `trace_files`), `sandbox.vcd`
+    (its Sandbox path), `main.vcd` (absolute in the C++ main) and `back.vcd` (`..` there).
+    `results.xml` is ignored; *tracked* names are committed.
+    """
+    if git:
+        _committed_repo(tmp_path)
+    live = (tmp_path / "live.vcd").as_posix()
+    opens = ["SIM.VCD", (tmp_path / "main.vcd").as_posix(), "sim/../back.vcd"]
+    main = _MAIN.format(body=" ".join(f'tfp->open("{name}");' for name in opens))
+    fs = _RTL_TB + (
+        "  cpp: {files: [sim/main.cpp], file_type: cppSource, tags: [tb]}\n"
+        "  data: {file_type: user, files: [{sim/boot.bin: {copyto: boot.hex}},"
+        " {sim/lut.bin: {copyto: 'lut[1].hex'}}, {sim/log.bin: {copyto: sub/console.log}},"
+        " {sim/note.bin: {copyto: sub/../notes.txt}}]}\n"
+    )
+    target = _target(
+        "sim_main",
+        options="tool: verilator, verilator_options: [--exe]",
+        filesets="rtl, cpp, data",
+        top="dut",
+    )
+    outputs = "dump.vcd results.xml notes.txt console.log boot.hex wave.ghw SIM.VCD lut[1].hex"
+    outputs += " lut1.hex live.vcd sandbox.vcd main.vcd back.vcd"
+    sources = ["sim/boot.bin", "sim/lut.bin", "sim/log.bin", "sim/note.bin"]
+    files = dict.fromkeys([*outputs.split(), *sources], "x\n")
+    files |= {"design.core": _core("design", target, fs), "sim/main.cpp": main}
+    files[".gitignore"] = "results.xml\n"
+    booley_dir = _core_project(
+        tmp_path,
+        monkeypatch,
+        files,
+        sim=f'trace_files = ["wave.ghw", "{live}", "/work/sandbox.vcd"]\n',
+        toml='\n[features]\nenable = ["sim-run-view"]\n',
+    )
+    for name in tracked:
+        run_bounded_child(["git", "add", "-f", name], cwd=tmp_path, check=True)
+        _git_commit_all(tmp_path)
+    _forward_to_git(monkeypatch, "ls-files")
+    return booley_dir
+
+
+def _stale_findings(result: doctor.DoctorRunResult) -> list:
+    return [f for f in result.findings if f.check_id == "sim.stale-output"]
+
+
+@pytest.mark.parametrize(
+    ("tracked", "named"),
+    [
+        ((), "SIM.VCD, boot.hex, dump.vcd, lut[1].hex, results.xml, wave.ghw"),
+        (("dump.vcd",), "SIM.VCD, boot.hex, lut[1].hex, results.xml, wave.ghw"),
+    ],
+    ids=["untracked", "tracked"],
+)
+def test_stale_top_level_sim_outputs_are_named_for_deletion(tmp_path, monkeypatch, tracked, named):
+    _stale_output_project(tmp_path, monkeypatch, tracked=tracked)
+
+    [finding] = _stale_findings(run_doctor(tmp_path))
+
+    assert finding.severity is Severity.WARN
+    assert finding.message.endswith(f": {named}")
+    assert "can be deleted" in finding.fix
+
+
+def test_stale_sim_output_finding_needs_the_flag_and_a_stale_file(tmp_path, monkeypatch):
+    config = _stale_output_project(tmp_path, monkeypatch) / "booley.toml"
+    flagged = config.read_text(encoding="utf-8")
+    assert len(_stale_findings(run_doctor(tmp_path))) == 1
+
+    config.write_text(
+        flagged.replace('enable = ["sim-run-view"]', "enable = []"), encoding="utf-8"
+    )
+    assert not _stale_findings(run_doctor(tmp_path))
+
+    config.write_text(flagged, encoding="utf-8")
+    for name in ["SIM.VCD", "boot.hex", "dump.vcd", "lut[1].hex", "results.xml", "wave.ghw"]:
+        (tmp_path / name).unlink()
+    assert not _stale_findings(run_doctor(tmp_path))
+
+
+def test_stale_sim_output_check_skips_when_git_cannot_list_files(tmp_path, monkeypatch):
+    _stale_output_project(tmp_path, monkeypatch, git=False)
+
+    result = run_doctor(tmp_path)
+
+    assert _rows(result, Severity.SKIP, "stale simulation output check skipped")
+    assert not _stale_findings(result)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a file name that is not UTF-8")
+def test_stale_sim_output_name_that_is_not_utf8_is_printed_escaped(tmp_path, monkeypatch):
+    _stale_output_project(tmp_path, monkeypatch)
+    (tmp_path / os.fsdecode(b"z\xe9.vcd")).write_bytes(b"x\n")
+
+    [finding] = _stale_findings(run_doctor(tmp_path))
+
+    assert finding.message.endswith(", wave.ghw, z\\xe9.vcd")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
 def test_doctor_fails_on_booley_dir_pin_mismatch(tmp_path, monkeypatch, capsys):
     """An unpinned or retargeted linked entry is one FAIL; Doctor then stops."""
@@ -5276,71 +5378,39 @@ def test_init_fix_hints_name_where_to_run_init(
     missing = ".booley/.gitignore missing; transient Booley state may be tracked"
     assert _warnings(result, "project.gitignore") == {"None": missing}
     assert _fixes(result, missing) == [where]
-    projection = "stealth core projections are not excluded from host git status"
-    assert _fixes(result, projection) == [
-        f"run {where} to add the generated projection pattern to .git/info/exclude"
-    ]
 
 
-# #5290: no Flow can remove a copy whose authored core is gone, so its hint names the delete.
-_ORPHAN_ROW = (
-    "warn",
-    "stealth.projections-not-current",
-    "stealth core projections outlive their authored cores: .booley-projected-c.core",
-    "delete .booley-projected-c.core from the Project Root",
-)
-
-
-@pytest.mark.parametrize(
-    ("case", "rows"),
-    [
-        ("missing", []),
-        ("orphan", [_ORPHAN_ROW]),
-        ("waived", [("waived", *_ORPHAN_ROW[1:3], "Accepted for the #5252 regression test.")]),
-        ("foreign", []),
-    ],
-    ids=["missing", "orphan", "waived", "foreign"],
-)
-def test_stealth_projection_rows_split_refreshable_from_blocking(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-    rows: list[tuple[str, str | None, str, str]],
+@pytest.mark.parametrize("case", ["leftovers", "foreign", "non-utf8"])
+def test_doctor_ignores_files_older_versions_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """An owned leftover copy WARNs (waivable); missing copies and a foreign file give no row."""
+    """Leftover copies and their state change no Doctor row; a core that cannot be read still fails."""
     cores = {f".booley/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
     booley_dir = _core_project(tmp_path, monkeypatch, cores, toml="\n[stealth]\nenabled = true\n")
-    git_init(tmp_path)
-    exclude = tmp_path / ".git" / "info" / "exclude"
-    exclude.parent.mkdir(exist_ok=True)
-    exclude.write_text(f"/{core_projection.PROJECTED_CORE_GLOB}\n", encoding="utf-8")
-    leftover = "CAPI=2:\n# Booley stealth core projection: .booley/cores/c.core\n"
-    if case in {"orphan", "waived"}:
-        (tmp_path / ".booley-projected-c.core").write_text(leftover, encoding="utf-8")
+    owned = b"CAPI=2:\n# Booley stealth core projection: .booley/cores/c.core\n"
+    leftover = tmp_path / ".booley-projected-c.core"
+    if case != "foreign":
+        leftover.write_bytes(owned)
+        (booley_dir / "tmp" / "fusesoc-isolated-cores").mkdir(parents=True)
+        (booley_dir / ".runtime" / "edalize" / "lint" / "x" / "core-mirror").mkdir(parents=True)
     if case == "foreign":
-        (tmp_path / ".booley-projected-b.core").write_text("CAPI=2:\nname: ::b:0\n", "utf-8")
-    if case == "waived":
-        (booley_dir / "doctor-waivers.toml").write_text(
-            'version = 1\n[[waiver]]\ncheck = "stealth.projections-not-current"\n'
-            'reason = "Accepted for the #5252 regression test."\npermanent = true\n',
-            encoding="utf-8",
-        )
+        leftover = tmp_path / ".booley-projected-b.core"
+        leftover.write_bytes(b"CAPI=2:\nname: ::b:0\n")
+    if case == "non-utf8":
+        (booley_dir / "cores" / "a.core").write_bytes(b"CAPI=2:\nname: ::a:\xff\n")
+    before = leftover.read_bytes()
 
     result = run_doctor(tmp_path)
 
-    shown = [
-        (f.severity.value, f.check_id, f.message, f.fix)
-        for f in result.findings
-        if "stealth core projections" in f.message
-        and f.severity not in {Severity.SKIP, Severity.PASS}
-        and "excluded" not in f.message
+    messages = finding_messages(result)
+    assert not [m for m in messages if "projection" in m.lower() or ".booley-projected-" in m]
+    assert not [
+        m for m in messages if m.startswith(("Flow dry-runs skipped", ".core audit skipped"))
     ]
-    assert shown == rows
-    assert result.exit_code == 0
-    skip = "skipped - stealth core projections are not current"
-    assert [m for m in finding_messages(result) if m.endswith(skip)] == (
-        [f"Flow dry-runs {skip}", f".core audit {skip}"] if rows else []
-    )
+    assert "lint dry-run [lint_fast] passed" in messages
+    assert leftover.read_bytes() == before
+    unreadable = _rows(result, Severity.FAIL, ".core schema a.core: could not read .core")
+    assert len(unreadable) == (case == "non-utf8")
 
 
 _FIXED_EVIDENCE_PATTERNS = (

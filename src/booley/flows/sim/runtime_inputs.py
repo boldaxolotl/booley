@@ -5,7 +5,7 @@ from __future__ import annotations
 import filecmp
 import shutil
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 from booley.core.file_hash import file_sha256_and_size
 from booley.flows.artifact_durability import durable_copy, durable_directory
 from booley.flows.sim.staged_input_ledger import StagedInputLedger, leftover_message
-from booley.fusesoc.fusesoc_registry import mirrored_source_path
 from booley.runtime.filesystem_utils import make_directories
 
 if TYPE_CHECKING:
@@ -65,18 +64,12 @@ class RuntimeInputBinding:
         }
 
 
-def declared_runtime_inputs(resolved: ResolvedTarget, project_root: Path) -> tuple[str, ...]:
-    """Return build-relative ``user`` files staged by FuseSoC ``copyto``.
-
-    A file only exported from the build's private source mirror is no input:
-    like any file the Project names absolutely, it stays where it is.
-    """
+def declared_runtime_inputs(resolved: ResolvedTarget) -> tuple[str, ...]:
+    """Return build-relative ``user`` files staged by FuseSoC ``copyto``."""
     return tuple(
         file.name
         for file in resolved.files
-        if file.file_type.lower() == "user"
-        and not Path(file.name).is_absolute()
-        and mirrored_source_path(project_root, file) is None
+        if file.file_type.lower() == "user" and not Path(file.name).is_absolute()
     )
 
 
@@ -292,6 +285,7 @@ def materialize_simulation_record_runtime_inputs(
     declarations: Iterable[dict[str, str]],
     owned_run_directory: bool,
     booley_dir: Path,
+    ledger: bool = True,
 ) -> Iterator[tuple[RuntimeInputBinding, ...]]:
     """Copy declared inputs into one attempt, then expose and clean them safely.
 
@@ -306,7 +300,7 @@ def materialize_simulation_record_runtime_inputs(
     bindings: list[RuntimeInputBinding] = []
     owned_destinations: list[Path] = []
     owned_directories: list[Path] = []
-    ledger = StagedInputLedger(booley_dir, run_cwd)
+    staged = StagedInputLedger(booley_dir, run_cwd) if ledger else None
     try:
         for declaration in declarations:
             binding, destination = _materialize_simulation_record_input(
@@ -316,7 +310,7 @@ def materialize_simulation_record_runtime_inputs(
                 run_cwd,
                 owned_run_directory,
                 owned_directories,
-                ledger,
+                staged,
             )
             if (
                 binding.owned
@@ -331,15 +325,12 @@ def materialize_simulation_record_runtime_inputs(
             if destination.is_file() and not destination.is_symlink():
                 destination.unlink()
         for directory in reversed(owned_directories):
-            try:
+            # A missing directory, or a consumer-created sibling that this attempt does not own:
+            # never recurse through a literal Booley Directory to remove it.
+            with suppress(OSError):
                 directory.rmdir()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                # A consumer-created sibling is not owned by this attempt.
-                # Never recurse through a literal Booley Directory to remove it.
-                pass
-        ledger.discard()
+        if staged is not None:
+            staged.discard()
 
 
 def _materialize_simulation_record_input(
@@ -349,7 +340,7 @@ def _materialize_simulation_record_input(
     run_cwd: Path,
     owned_run_directory: bool,
     owned_directories: list[Path],
-    ledger: StagedInputLedger,
+    ledger: StagedInputLedger | None,
 ) -> tuple[RuntimeInputBinding, Path]:
     required = {"declaration_id", "source_artifact_path", "destination"}
     if set(declaration) != required:
@@ -387,25 +378,30 @@ def _expose_simulation_record_input(
     destination: Path,
     relative: Path,
     owned_run_directory: bool,
-    ledger: StagedInputLedger,
+    ledger: StagedInputLedger | None,
     digest: str,
 ) -> tuple[str, bool]:
     if owned_run_directory and destination.resolve(strict=False) == authoritative.resolve():
         return "copy", True
-    if ledger.is_leftover(relative):
+    if ledger is not None and ledger.is_leftover(relative):
         raise RuntimeInputError(leftover_message(relative))
     if destination.exists() or destination.is_symlink():
         if not runtime_input_matches(authoritative, destination):
             raise RuntimeInputError(f"run input conflicts with an existing path: {relative}")
         return "identical_existing", False
-    ledger.will_create(relative, kind="file", identity=digest)
+    if ledger is not None:
+        ledger.will_create(relative, kind="file", identity=digest)
     shutil.copyfile(authoritative, destination, follow_symlinks=False)
-    _confirm_or_remove(ledger, relative, destination)
+    if ledger is not None:
+        _confirm_or_remove(ledger, relative, destination)
     return "copy", True
 
 
 def _prepare_destination_parent(
-    run_cwd: Path, destination: Path, owned_directories: list[Path], ledger: StagedInputLedger
+    run_cwd: Path,
+    destination: Path,
+    owned_directories: list[Path],
+    ledger: StagedInputLedger | None,
 ) -> None:
     """Create and remember only missing literal-cwd parent directories."""
     if conflict := destination_parent_conflict(run_cwd, destination):
@@ -415,9 +411,11 @@ def _prepare_destination_parent(
         current /= component
         if not current.exists():
             relative = current.relative_to(run_cwd)
-            ledger.will_create(relative, kind="directory", identity=None)
+            if ledger is not None:
+                ledger.will_create(relative, kind="directory", identity=None)
             current.mkdir()
-            ledger.created(relative)
+            if ledger is not None:
+                ledger.created(relative)
             owned_directories.append(current)
 
 

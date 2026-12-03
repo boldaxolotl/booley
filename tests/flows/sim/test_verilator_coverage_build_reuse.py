@@ -30,11 +30,7 @@ import pytest
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import build_reuse
-from booley.flows.sim.build_session import (
-    SimulationBuildSlotError,
-    resolve_target_compile_surface,
-    simulation_build_slot,
-)
+from booley.flows.sim.build_session import SimulationBuildSlotError, simulation_build_slot
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.execution.engine import SimulationExecution
 from booley.flows.sim.verilator_coverage import (
@@ -431,12 +427,11 @@ def test_killed_compiler_with_a_passing_record_authorizes_no_image(coverage_env:
     assert build.output == "successful build has no authenticated image"
 
 
-def test_pre_sim_change_to_an_operational_core_is_refused(coverage_env: Path) -> None:
+def test_pre_sim_change_to_an_isolated_stealth_core_is_refused(coverage_env: Path) -> None:
     engine._isolate_native_cores(coverage_env)
-    operational = resolve_target_compile_surface(_handle(coverage_env)).operational_paths
-    assert operational
+    core = coverage_env / ".booley" / "cores" / "demo.core"
     invoker = _Invoker(coverage_env)
-    command = f"echo '# changed' >> {shlex.quote(str(operational[0]))}"
+    command = f"echo '# changed' >> {shlex.quote(str(core))}"
     execution = _execution(coverage_env, invoker, pre_sim_commands=(command,))
 
     with execution.retaining_build_lease():

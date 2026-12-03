@@ -49,6 +49,7 @@ from booley.runtime.supervised_execution import (
     SupervisedExecutionScope,
     supervised_execution_scope,
 )
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import symlink_or_skip
 from tests.execution_test_support import run_with_recovery_between_read_and_write
 from tests.flows.sim.simulation_record_test_support import (
@@ -311,20 +312,25 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
         "existed = os.path.isdir(run)\n"
         "os.makedirs(run, exist_ok=True)\n"
         "print(json.dumps(dict(cwd=os.getcwd(), root=os.environ['BOOLEY_PROJECT_ROOT'], "
-        "run=run, existed=existed)))\n",
+        "run=run, existed=existed, link=os.path.islink(os.path.join(run, 'hook.py')))))\n",
         encoding="utf-8",
     )
     command = shlex.quote(sys.executable) + " hook.py"
     config = project / ".booley"
     config.mkdir()
+    own = configured == "own"  # ``sim-run-view`` with no ``run_cwd`` (#6424)
     (config / "booley.toml").write_text(
-        "[flows.sim]\nrun_cwd = "
-        + json.dumps(configured)
+        "[flows.sim]\n"
+        + ("" if own else "run_cwd = " + json.dumps(configured))
         + "\npre_run_commands = "
         + json.dumps([command])
-        + "\n",
+        + ('\n[features]\nenable = ["sim-run-view"]\n' if own else "\n"),
         encoding="utf-8",
     )
+    if own:
+        init_repo(project)
+        commit_all(project)
+        configured = ".booley/.runtime/sim-runs/{record}/{test}/{attempt}"
     templated = "{" in configured
     if not templated:
         (project / configured).mkdir(parents=True)
@@ -332,12 +338,12 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
     def configure(document):
         document["workload"]["run_cwd"] = {
             "configured": configured,
-            "kind": "templated" if templated else "literal",
-            "placeholders": ["test", "attempt"] if templated else [],
+            "kind": "own" if own else "templated" if templated else "literal",
+            "placeholders": [n for n in ("record", "test", "attempt") if "{" + n in configured],
         }
         document["work_items"][0]["run_directory"] = {
             "configured": configured,
-            "kind": "templated" if templated else "literal",
+            "kind": "own" if own else "templated" if templated else "literal",
             "collision_template": "runs/test/attempt" if templated else configured,
         }
 
@@ -347,10 +353,11 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
 
 
 @pytest.mark.parametrize("route", ["shared", "legacy-per-test"])
-@pytest.mark.parametrize("configured", ["runs/literal", "runs/{test}/{attempt}"])
+@pytest.mark.parametrize("configured", ["runs/literal", "runs/{test}/{attempt}", "own"])
 def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, configured: str
 ) -> None:
+    isolate_git(tmp_path, monkeypatch)
     project, plan, disclosures = _project_relative_hook_simulation_record(
         tmp_path, route, configured
     )
@@ -367,7 +374,9 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     run = Path(captured["run"])
     assert captured["existed"] is True
     assert [p for p in project.rglob("*") if "{" in p.name or "}" in p.name] == []
-    if route != "legacy-per-test" or "{" in configured:
+    own = configured == "own"
+    assert captured["link"] is own  # the hook sees the Project's file through its own directory
+    if route != "legacy-per-test" or "{" in configured or own:
         attempt = json.loads((request.attempt_directory / "attempt.json").read_text())
         assert run.resolve() == Path(attempt["run_directory"]["resolved"]).resolve()
         assert run.resolve() != project.resolve()
@@ -378,6 +387,8 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     if "{" in configured:
         # Booley-created parents of the templated attempt directory are cleaned up.
         assert list((project / "runs").iterdir()) == []
+    if own:
+        assert run.is_dir()  # the coordinator, not this executor, keeps or discards it
     builds = list(store.root.rglob("build-result.json"))
     assert len(builds) == 1
     assert result.document["build_result"]["sharing"] == (

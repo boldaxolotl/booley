@@ -208,17 +208,14 @@ def _publish_logs_and_cache(root, data, repo):
     return tuple(outputs)
 
 
-def _publish_cleanup_and_projection(root, data, repo):
-    """Setup run root and isolated FuseSoC projection: tmp/."""
-    from booley.fusesoc.core_projection import reconcile_isolated_registry
+def _publish_cleanup(root, data, repo):
+    """Setup run root: tmp/."""
     from booley.harness.setup.run_root_cleanup import MARKER, prepare
 
     scratch = Path(prepare(root, "audit")["run_root"])
     assert (scratch / MARKER).is_file()
     assert_clean(repo)
-    projection = reconcile_isolated_registry(root)
-    assert projection.written
-    return (scratch / MARKER, *projection.written)
+    return (scratch / MARKER,)
 
 
 def test_audited_storage_families_keep_project_clean(versioned_project):
@@ -230,11 +227,7 @@ def test_audited_storage_families_keep_project_clean(versioned_project):
     core.write_text("CAPI=2:\nname: booley::demo:0\nfilesets: {}\ntargets: {}\n")
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "authored projection inputs")
-    for publish in (
-        _publish_bookkeeping,
-        _publish_logs_and_cache,
-        _publish_cleanup_and_projection,
-    ):
+    for publish in (_publish_bookkeeping, _publish_logs_and_cache, _publish_cleanup):
         outputs = publish(root, data, repo)
         assert outputs, publish.__name__
         assert all(path.is_file() for path in outputs), outputs

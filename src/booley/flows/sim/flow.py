@@ -39,6 +39,7 @@ from booley.flows.sim.bwave_registration import register_trace_sessions
 from booley.flows.sim.cli import SimArguments
 from booley.flows.sim.config import (
     resolve_pre_sim_commands,
+    resolve_pre_sim_concurrency,
     resolve_sim_build_timeout_ms,
     resolve_sim_trace_convert_timeout_ms,
 )
@@ -258,7 +259,7 @@ class SimulateFlow(
         self._test_names_map: dict[str, list[str]] = {}
         self._resolved_build_timeout_ms: int | None = None
         self._target_handles: dict[str, TargetHandle] = {}
-        self._resumed_run_cwd: str | None = None
+        self._resumed_run_cwd: Mapping[str, object] | None = None
         self._work_item_plans: dict[str, TargetTestPlan] = {}
         self._standalone_plan_recipe = None
 
@@ -499,6 +500,7 @@ class SimulateFlow(
         self._effective_build_timeout_ms()
         resolve_sim_trace_convert_timeout_ms(self.args.work_dir)
         resolve_pre_sim_commands(self.args.work_dir)
+        resolve_pre_sim_concurrency(self.args.work_dir)
 
     def _selected_target_handles(self) -> tuple[TargetHandle, ...]:
         """The selection, remembered for this checkout's per-Target lookups."""
@@ -719,22 +721,6 @@ class SimulateFlow(
         result = self._run_elab_only()
         result.detail["mode"] = self._mode.value
         return result
-
-    def _pre_state_gate(self) -> EndpointOutcome | None:
-        if (rejection := super()._pre_state_gate()) is not None:
-            return rejection
-        from booley.flows.sim.trace_overlay import sweep_cancelled_run_leftovers
-        from booley.runtime.booley_dir import resolve_checkout_booley_dir
-
-        # Before Target resolution: a leftover stealth overlay core would otherwise
-        # be projected again there.
-        checkout = Path(self.args.work_dir)
-        try:
-            booley_dir = resolve_checkout_booley_dir(checkout)
-        except (OSError, RuntimeError, ValueError):
-            return None  # nothing can be recorded; the Flow reports the Project problem
-        sweep_cancelled_run_leftovers(checkout, booley_dir)
-        return None
 
     def _prepare_coverage(self) -> EndpointOutcome | None:
         from booley.flows.sim.coverage_flow_context import coverage_project_context

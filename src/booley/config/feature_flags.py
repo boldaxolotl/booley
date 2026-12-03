@@ -59,6 +59,14 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "booley flow sim: each attempt runs in its own run directory that looks like the Project Root",
         6401,
     ),
+    FeatureFlag(
+        "egress-probes",
+        "booley doctor: in a proxy Sandbox, connect to the egress proxy and check that direct egress is blocked",
+        5939,
+    ),
+    FeatureFlag(
+        "waveform-view", "booley dashboard: scoped waveform views drawn from B-Wave data", 4373
+    ),
 )
 
 

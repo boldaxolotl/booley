@@ -237,9 +237,9 @@ def has_generated_core_behavior(core_data: object) -> bool:
 def generation_neutral_core_path(
     core_file: Path, project_root: Path, generation: Path
 ) -> str | None:
-    """Name a core of the build's private mirror without the generation id.
+    """Name a core of the build's generation without the generation id.
 
-    A core rendered into the build's own mirror lies inside *generation* and
+    A core written into the build's own generation lies inside *generation* and
     changes path with every build, so a reuse key names it
     ``<generation>/<path below it>``. Returns ``None`` for any other core, which
     keeps its own spelling. *core_file* is spelled as :func:`capture_core_closure`
@@ -256,13 +256,13 @@ def capture_core_closure(
 ) -> dict[str, str] | None:
     """Hash every resolved FuseSoC core, or decline when one is not provable.
 
-    A core inside *generation* (a private source mirror) is recorded without
+    A core inside *generation* is recorded without
     the generation id, so an unchanged rebuild keeps the same record.
 
-    Call while Booley's trace and coverage overlay cores still exist: they are
+    Call while Booley's coverage overlay cores still exist: they are
     removed right after preparation, before the reuse key is computed. Every
-    Booley FuseSoC library root (Project, stealth cores, isolated
-    registry) lives under the Project Root, so a core outside it declines.
+    Booley FuseSoC library root (Project, stealth cores) lives under the
+    Project Root, so a core outside it declines.
     """
     try:
         edam = yaml.safe_load(edam_path.read_text(encoding="utf-8"))
