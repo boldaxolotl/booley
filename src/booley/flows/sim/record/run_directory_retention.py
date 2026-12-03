@@ -49,12 +49,15 @@ _FAILURES = (OSError, ValueError, SimulationRecordIntegrityError)
 def keeps_run_directories(manifest: SimulationRecordManifest, project_root: Path) -> bool:
     """Whether finished attempts of *manifest* keep their run directories.
 
-    The record plans an own run directory and ``sim-run-view`` is on now: a record planned
-    before the flag was turned off keeps nothing.
+    The record plans an own run directory for an unset ``run_cwd`` (a literal one is frozen as
+    ``cwd`` and keeps nothing) and ``sim-run-view`` is on now: a record planned before the
+    flag was turned off keeps nothing.
     """
     workload = cast(Mapping[str, object], manifest.document["workload"])
-    kind = cast(Mapping[str, object], workload["run_cwd"])["kind"]
-    return kind == "own" and feature_enabled("sim-run-view", readable_features(project_root))
+    run_cwd = cast(Mapping[str, object], workload["run_cwd"])
+    if run_cwd["kind"] != "own" or "cwd" in run_cwd:
+        return False
+    return feature_enabled("sim-run-view", readable_features(project_root))
 
 
 @dataclass(slots=True)
