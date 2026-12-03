@@ -1779,10 +1779,10 @@ def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -
 
 
 def _stealth_cores_rooted_at_project(root: Path) -> bool:
-    """Whether a Stealth core's files root is the Project Root, not its own directory.
+    """Whether the shadowed-source refusal applies to this Project's Stealth cores.
 
-    ``ignore_native_cores`` is exempt: the check was written for a Stealth core
-    root that also holds native cores (#6324).
+    ``ignore_native_cores`` is exempt although the launcher roots its Stealth cores
+    at the Project Root too: the refusal has not been extended to it.
     """
     return stealth_cores_enabled(root) and not native_cores_ignored(root)
 

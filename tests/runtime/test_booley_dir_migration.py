@@ -18,6 +18,7 @@ from tests.subprocess_budget import run_bounded_child
 from booley.core.booley_dir import reset_cache, resolve_booley_dir
 from booley.core.booley_layout import BooleyLayoutError, ensure_layout_metadata
 from booley.core.project_identity import project_label_id
+from booley.fusesoc.stealth_cores import sweep_leftovers
 from booley.harness.init_cmd import run_init
 from booley.harness.setup.directory_migration import inspect_migration
 from booley.runtime import booley_dir_migration as migration
@@ -312,9 +313,6 @@ def test_existing_integrations_and_freshness_are_repaired_in_transaction(tmp_pat
         f'"/tmp/x{OLD}s/{NEW}/inputs {OLD}_suffix BOOLEY_DIR BOOLEY_PROJECT_DIRTY"}}'
     )
     assert projection.read_bytes() == left  # left for the next sweep, not rewritten
-    # Imported here so the assertion above is what fails where the module is absent.
-    from booley.fusesoc.stealth_cores import sweep_leftovers
-
     assert sweep_leftovers(tmp_path) == (projection,)
 
 
