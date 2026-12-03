@@ -4,9 +4,7 @@
 use serde::Serialize;
 
 use crate::cache::ColumnCache;
-use crate::format::{
-    format_value_with_radix, parse_time_range, reversed_range_message, value_bits, Radix,
-};
+use crate::format::{format_value_with_radix, value_bits, Radix, TimeToken};
 
 /// A signal value as stored (`bits`, full width, `None` for a real) and as
 /// `wave` and `value` print it (`value`).
@@ -42,19 +40,45 @@ pub struct Window {
     pub rows: Vec<WindowRow>,
 }
 
+/// Parse one side of `-t START:END`, accepting raw unsigned 64-bit ticks
+/// (`<digits>t`, `0..=u64::MAX`) in addition to `TimeToken` forms.
+fn parse_window_bound(side: &str, cache: &ColumnCache) -> Result<i128, String> {
+    let trimmed = side.trim();
+    if let Some(digits) = trimmed.strip_suffix('t') {
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let tick: u64 = digits
+                .parse()
+                .map_err(|_| format!("invalid integer in time token: '{trimmed}'"))?;
+            return Ok(i128::from(tick));
+        }
+    }
+    TimeToken::parse(side, true)?
+        .resolve_to_tick(cache.timescale_exponent)
+        .map(i128::from)
+}
+
 /// Resolve `-t START:END` to ticks without a clock. An open start is 0 and an
 /// open end the trace end (or the start, when that lies past it); a negative
 /// side is 0.
 pub fn resolve_window(text: &str, cache: &ColumnCache) -> Result<(u64, u64), String> {
-    let (lo, hi) = parse_time_range(text, true)?;
-    let tick = |t: Option<crate::format::TimeToken>| {
-        t.map(|t| t.resolve_to_tick(cache.timescale_exponent))
-            .transpose()
+    let parts: Vec<&str> = text.splitn(2, ':').collect();
+    let (lo, hi) = if parts.len() == 1 {
+        let t = parse_window_bound(parts[0], cache)?;
+        (Some(t), Some(t))
+    } else {
+        let lo = (!parts[0].is_empty())
+            .then(|| parse_window_bound(parts[0], cache))
+            .transpose()?;
+        let hi = (!parts[1].is_empty())
+            .then(|| parse_window_bound(parts[1], cache))
+            .transpose()?;
+        (lo, hi)
     };
-    let (lo, hi) = (tick(lo)?, tick(hi)?);
     let start = lo.unwrap_or(0);
     if let Some(end) = hi.filter(|&end| start > end) {
-        return Err(reversed_range_message(text, start, end));
+        return Err(format!(
+            "-t '{text}': start ({start}) is after end ({end}) — did you mean `{end}:{start}`?"
+        ));
     }
     let start = start.max(0) as u64;
     let end = hi.map_or(cache.sim_end_tick.max(start), |end| end.max(0) as u64);

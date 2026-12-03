@@ -5,7 +5,7 @@ const ALLOWED_PARAMS = new Set(['worktree', 'trace', 'row', 'group', 'ticks', 'm
 const RADIXES = new Set(['h', 'd', 'b']), COLORS = new Set(['red', 'blue', 'green']);
 const TICKS_RE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/, TICK_RE = /^(0|[1-9][0-9]*)$/, NEG_RE = /^-[1-9][0-9]*$/;
 const U64_KEYS = new Set(['start', 'end', 'tick', 'count', 'end_tick']), U64_MAX = 18446744073709551615n;
-const AXIS_HEIGHT = 28, MARKER_HEIGHT = 20, GROUP_HEIGHT = 24, ROW_HEIGHT = 32, PAD_Y = 6;
+const AXIS_HEIGHT = 28, MARKER_HEIGHT = 20, GROUP_HEIGHT = 24, ROW_HEIGHT = 32, PAD_Y = 6, DRAG_THRESHOLD_PX = 4;
 const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
 function singleParam(pairs, key) {
@@ -68,12 +68,13 @@ function parseUrl(url, recover) {
 const parseViewUrl = (url) => parseUrl(url, false).selection, parsePageUrl = (url) => parseUrl(url, true);
 const allRows = (sel) => [...(sel.rows || []), ...(sel.groups || []).flatMap((g) => g.rows)];
 
-function buildRequests(selection, columns, viewId) {
+function buildRequests(selection, columns, viewId, range) {
+  const r = range || { start: selection.start, end: selection.end };
   const flat = allRows(selection), info = new URLSearchParams({ worktree: selection.worktree, trace: selection.trace });
-  flat.forEach((r) => info.append('row', r.name));
+  flat.forEach((row) => info.append('row', row.name));
   const win = new URLSearchParams({ worktree: selection.worktree, trace: selection.trace, view: viewId });
-  flat.forEach((r) => win.append('row', `${r.name}%${r.radix}`));
-  win.append('ticks', `${selection.start}:${selection.end}`);
+  flat.forEach((row) => win.append('row', `${row.name}%${row.radix}`));
+  win.append('ticks', `${r.start}:${r.end}`);
   win.append('columns', String(Math.max(1, Math.floor(columns))));
   return { infoUrl: `/api/waveform/info?${info}`, windowUrl: `/api/waveform/window?${win}` };
 }
@@ -81,6 +82,47 @@ const buildCursorRequest = (sel, tick, viewId) => {
   const c = BigInt(tick), [s, e] = c === U64_MAX ? [c - 1n, c] : [c, c + 1n];
   return buildRequests({ ...sel, start: s.toString(), end: e.toString() }, 1, viewId).windowUrl;
 };
+
+function buildPointRequest(selection, tick, viewId) {
+  const pt = new URLSearchParams({ worktree: selection.worktree, trace: selection.trace, view: viewId });
+  allRows(selection).forEach((row) => pt.append('row', `${row.name}%${row.radix}`));
+  pt.append('tick', BigInt(tick).toString());
+  return `/api/waveform/point?${pt}`;
+}
+const traceBound = (traceEnd) => { const end = BigInt(traceEnd); return end > 1n ? end : 1n; };
+const fitWindow = (traceEnd) => ({ start: 0n, end: traceBound(traceEnd) });
+function zoomWindow(start, end, traceEnd, anchorRatio, factor) {
+  const [s, e, maxEnd] = [BigInt(start), BigInt(end), traceBound(traceEnd)];
+  const span = e > s ? e - s : 1n, SCALE = 10000n;
+  const anchorNum = BigInt(Math.round(Math.min(1, Math.max(0, Number(anchorRatio) || 0)) * 10000));
+  const anchorTick = s + (span * anchorNum + SCALE / 2n) / SCALE;
+  const factorNum = BigInt(Math.max(1, Math.round((Number(factor) || 1) * 10000)));
+  let nextSpan = (span * factorNum + SCALE / 2n) / SCALE;
+  if (factor < 1 && nextSpan >= span && span > 1n) nextSpan = span - 1n;
+  if (factor > 1 && nextSpan <= span && span < maxEnd) nextSpan = span + 1n;
+  nextSpan = nextSpan < 1n ? 1n : (nextSpan > maxEnd ? maxEnd : nextSpan);
+  let nextStart = anchorTick - (nextSpan * anchorNum + SCALE / 2n) / SCALE;
+  nextStart = nextStart < 0n ? 0n : (nextStart + nextSpan > maxEnd ? maxEnd - nextSpan : nextStart);
+  return { start: nextStart, end: nextStart + nextSpan };
+}
+function panWindow(start, end, traceEnd, deltaTicks) {
+  const [s, e, maxEnd, delta] = [BigInt(start), BigInt(end), traceBound(traceEnd), BigInt(deltaTicks)];
+  const span = e > s ? e - s : 1n;
+  if (span >= maxEnd) return { start: 0n, end: maxEnd };
+  let nextStart = s + delta;
+  nextStart = nextStart < 0n ? 0n : (nextStart > maxEnd - span ? maxEnd - span : nextStart);
+  return { start: nextStart, end: nextStart + span };
+}
+function xToTick(x, start, end, width) {
+  const [s, e, w] = [BigInt(start), BigInt(end), Math.max(1, Number(width) || 1)];
+  const denom = BigInt(Math.max(1, Math.round(w * 1024)));
+  const numer = BigInt(Math.round(Math.min(w, Math.max(0, Number(x) || 0)) * 1024));
+  return s + ((e - s) * numer + denom / 2n) / denom;
+}
+function dragDeltaTicks(dx, start, end, width) {
+  const [s, e] = [BigInt(start), BigInt(end)];
+  return (-BigInt(Math.round((Number(dx) || 0) * 1024)) * (e - s)) / BigInt(Math.max(1, Math.round((Number(width) || 1) * 1024)));
+}
 
 function parseWindowJson(text) {
   const quoted = text.replace(/"(?:\\.|[^"\\])*"(?:\s*:\s*(\d+)(?![.eE]))?/g, (m, digits) => (
@@ -174,6 +216,7 @@ function buildRowDrawing(row, start, end, columns, width) {
 }
 
 function buildDrawing(info, windowData, width, selection = null, cursorWindow = null) {
+  if (selection !== null && typeof selection !== 'object') selection = { cursor: String(selection) };
   const [start, end] = [BigInt(windowData.start), BigInt(windowData.end)];
   if (!(end > start)) throw new Error('window: end tick must exceed start tick');
   const [columns, w] = [Math.max(1, Number(windowData.columns)), Math.max(1, Math.floor(width))];
@@ -342,22 +385,52 @@ function labelElements(sel, drawnRows) {
   for (const g of sel.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: g.name, title: g.name })); for (const r of g.rows) items.push(rowEl(r, drawnRows?.[i++])); }
   return items;
 }
+function formatCursorLabel(tick, timeUnit) {
+  const t = BigInt(tick);
+  const m = typeof timeUnit === 'string' && /^([1-9][0-9]*)([a-zA-Z]+)$/.exec(timeUnit.trim());
+  return m ? `Cursor: ${t}t (${t * BigInt(m[1])}${m[2]})` : `Cursor: ${t}t`;
+}
+function valueState(bits) {
+  return bits == null ? 'known' : (/x/i.test(bits) ? 'x' : (/z/i.test(bits) ? 'z' : 'known'));
+}
+function errorMessage(err) {
+  const msg = err && err.message ? err.message : String(err);
+  return err && err.isHttpError ? msg : `The Dashboard server did not answer: ${msg}`;
+}
 function boot() {
   const byId = (id) => document.getElementById(id);
   const [headerEl, statusEl, errorEl, noticeEl, viewEl] = ['wave-header', 'wave-status', 'wave-error', 'wave-notice', 'wave-view'].map(byId);
-  const [cornerEl, namesEl, plotEl, canvasEl] = ['wave-corner', 'wave-names', 'wave-plot', 'wave-canvas'].map(byId);
+  const [traceEl, rangeEl, cursorEl] = ['wave-trace', 'wave-range', 'wave-cursor'].map(byId);
+  const [zoomInBtn, zoomOutBtn, fitBtn] = ['wave-zoom-in', 'wave-zoom-out', 'wave-fit'].map(byId);
+  const [cornerEl, valuesHeadEl, namesEl, valuesEl, plotEl, canvasEl] = ['wave-corner', 'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas'].map(byId);
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
-  let requestedWidth = 0, windowSeq = 0, windowBusy = false, selection = null, parseNotices = [];
+  let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [];
+  let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
+  const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
   const showNotices = (ms) => { noticeEl.hidden = !ms.length; noticeEl.replaceChildren(...ms.map((m) => Object.assign(document.createElement('p'), { textContent: m }))); };
+  const clearTransientError = () => { errorEl.textContent = ''; errorEl.hidden = true; };
+  const showTransientError = (err) => { errorEl.textContent = errorMessage(err); errorEl.hidden = false; };
   const showError = (message) => {
     fatal = true; statusEl.hidden = true; viewEl.hidden = true; headerEl.hidden = true; noticeEl.hidden = true;
-    namesEl.replaceChildren(); errorEl.textContent = message; errorEl.hidden = false;
+    namesEl.replaceChildren(); valuesEl.replaceChildren(); errorEl.textContent = message; errorEl.hidden = false;
   };
-  const onFail = (err) => {
-    const msg = err && err.message ? err.message : String(err);
-    showError(err && err.isHttpError ? msg : `The Dashboard server did not answer: ${msg}`);
+  const populateValues = (drawnRows) => {
+    const items = [], rowVal = (idx) => {
+      const row = cursorData?.rows?.[idx], drawn = drawnRows?.[idx];
+      const text = cursorPending ? '…' : (row ? row.value : (drawn?.cursorValue != null ? drawn.cursorValue : '—'));
+      const el = Object.assign(document.createElement('div'), { className: 'wave-value', textContent: text, title: text });
+      if (row) el.dataset.state = valueState(row.bits);
+      else if (drawn?.cursorState) el.dataset.state = drawn.cursorState;
+      return el;
+    };
+    let i = 0;
+    for (const _ of selection?.rows || []) items.push(rowVal(i++));
+    for (const g of selection?.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: '' })); for (const _ of g.rows) items.push(rowVal(i++)); }
+    valuesEl.replaceChildren(...items);
   };
+  const onFail = (err) => showError(errorMessage(err));
+  const currentWidth = () => Math.max(1, Math.floor(plotEl.clientWidth));
   function fetchCursor(tick) {
     cursorBusy = true;
     fetch(buildCursorRequest(selection, tick, `${viewId}-cursor`), { cache: 'no-store' }).then((r) => readResponse(r, parseWindowJson))
@@ -365,54 +438,145 @@ function boot() {
       .catch((e) => { cursorBusy = false; if (fatal) return; if (e?.status !== 409) cursorErr = `Cursor at tick ${tick}: could not read exact values (${e?.message || e}).`; redraw(); });
   }
   function redraw() {
-    if (fatal || !latestInfo || !latestWindow) return;
-    let width = Math.max(1, Math.floor(plotEl.clientWidth));
-    let drawing = buildDrawing(latestInfo, latestWindow, width, selection, cursorWindow);
+    if (!isReady()) return;
+    const effSel = cursorTick !== null ? { ...selection, cursor: cursorTick.toString() } : selection;
+    const cWin = cursorTick !== null ? null : cursorWindow;
+    let width = currentWidth();
+    let drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin);
     cornerEl.textContent = latestInfo.time_unit || 'ticks'; cornerEl.style.height = `${drawing.headerHeight}px`;
-    namesEl.replaceChildren(...labelElements(selection, drawing.rows));
-    headerEl.replaceChildren(
-      Object.assign(document.createElement('span'), { className: 'path', textContent: selection.trace }),
-      Object.assign(document.createElement('span'), { className: 'muted', textContent: `${selection.start}:${selection.end}` }),
-      ...(drawing.cursor ? [Object.assign(document.createElement('span'), { className: 'muted', textContent: `cursor: ${drawing.cursor.label}` })] : []),
-    );
+    if (valuesHeadEl) valuesHeadEl.style.height = `${drawing.headerHeight}px`;
+    namesEl.replaceChildren(...labelElements(effSel, drawing.rows));
+    populateValues(drawing.rows);
+    traceEl.textContent = selection.trace;
+    rangeEl.textContent = `${latestWindow.start}:${latestWindow.end}`;
+    cursorEl.textContent = cursorTick !== null ? formatCursorLabel(cursorTick, latestInfo.time_unit) : (drawing.cursor ? `cursor: ${drawing.cursor.label}` : '');
+    zoomInBtn.disabled = false; zoomOutBtn.disabled = false; fitBtn.disabled = false;
     showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';
-    const postWidth = Math.max(1, Math.floor(plotEl.clientWidth));
-    if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, selection, cursorWindow); }
+    const postWidth = currentWidth();
+    if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin); }
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     canvasEl.width = Math.round(drawing.width * dpr); canvasEl.height = Math.round(drawing.height * dpr);
     canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
     const ctx = canvasEl.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderWaveform(ctx, drawing, readPalette());
-    if (drawing.cursor?.needsExact && !cursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
+    if (cursorTick === null && drawing.cursor?.needsExact && !cursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
   }
   function fetchWindow(width) {
-    const seq = ++windowSeq; requestedWidth = width; windowBusy = true;
-    fetch(buildRequests(selection, width, viewId).windowUrl, { cache: 'no-store' })
+    if (windowController) windowController.abort();
+    const ctrl = (windowController = new AbortController()), seq = ++windowSeq;
+    requestedWidth = width; windowBusy = true;
+    fetch(buildRequests(selection, width, viewId, { start: viewStart, end: viewEnd }).windowUrl, { cache: 'no-store', signal: ctrl.signal })
       .then((res) => readResponse(res, parseWindowJson))
-      .then((data) => { if (!fatal && seq === windowSeq) { windowBusy = false; latestWindow = data; redraw(); } })
-      .catch((err) => { if (!fatal && seq === windowSeq) { windowBusy = false; onFail(err); } });
+      .then((data) => {
+        if (fatal || seq !== windowSeq) return;
+        windowBusy = false; latestWindow = data; viewStart = BigInt(data.start); viewEnd = BigInt(data.end);
+        clearTransientError(); redraw();
+      })
+      .catch((err) => {
+        if (fatal || seq !== windowSeq || (err && err.name === 'AbortError')) return;
+        windowBusy = false;
+        if (isReady()) { viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end); showTransientError(err); }
+        else onFail(err);
+      })
+      .finally(() => { if (windowController === ctrl) windowController = null; });
   }
+  const navigateTo = (next) => {
+    if (!isReady() || (next.start === viewStart && next.end === viewEnd)) return;
+    viewStart = next.start; viewEnd = next.end; fetchWindow(currentWidth());
+  };
+  function placeCursor(tick) {
+    if (!isReady()) return;
+    cursorTick = tick; cursorData = null; cursorPending = true; redraw();
+    if (pointController) pointController.abort();
+    const ctrl = (pointController = new AbortController()), seq = ++pointSeq;
+    fetch(buildPointRequest(selection, tick, viewId), { cache: 'no-store', signal: ctrl.signal })
+      .then((res) => readResponse(res, parseWindowJson))
+      .then((data) => { if (!fatal && seq === pointSeq) { cursorPending = false; cursorData = data; clearTransientError(); redraw(); } })
+      .catch((err) => {
+        if (fatal || seq !== pointSeq || (err && err.name === 'AbortError')) return;
+        cursorPending = false; cursorData = null; populateValues(); showTransientError(err);
+      })
+      .finally(() => { if (pointController === ctrl) pointController = null; });
+  }
+  const endDrag = (pid) => {
+    if (canvasEl.hasPointerCapture && canvasEl.hasPointerCapture(pid)) canvasEl.releasePointerCapture(pid);
+    drag = null; delete canvasEl.dataset.dragging;
+  };
+  const canvasX = (clientX) => clientX - (canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect().left : 0);
 
   try { ({ selection, notices: parseNotices } = parsePageUrl(location.pathname + location.search)); } catch (err) { showError(err.message); return; }
+  viewStart = BigInt(selection.start); viewEnd = BigInt(selection.end);
   showNotices(parseNotices); namesEl.replaceChildren(...labelElements(selection, null));
-  const initialWidth = Math.max(1, Math.floor(plotEl.clientWidth));
+  populateValues(null);
+  const initialWidth = currentWidth();
   fetch(buildRequests(selection, initialWidth, viewId).infoUrl, { cache: 'no-store' })
     .then((res) => readResponse(res, parseWindowJson))
     .then((data) => { if (!fatal) { latestInfo = data; redraw(); } })
     .catch((err) => { if (!fatal) onFail(err); });
   fetchWindow(initialWidth);
 
+  canvasEl.addEventListener('wheel', (e) => {
+    if (!isReady() || !e.deltaY) return;
+    e.preventDefault();
+    const w = currentWidth();
+    navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, canvasX(e.clientX) / w, e.deltaY < 0 ? 0.5 : 2));
+  }, { passive: false });
+  zoomInBtn.addEventListener('click', () => { if (isReady()) navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 0.5)); });
+  zoomOutBtn.addEventListener('click', () => { if (isReady()) navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 2)); });
+  fitBtn.addEventListener('click', () => { if (isReady()) navigateTo(fitWindow(latestInfo.end_tick)); });
+  canvasEl.addEventListener('pointerdown', (e) => {
+    if (!isReady() || e.button !== 0) return;
+    drag = { pointerId: e.pointerId, startX: e.clientX, startRange: { start: viewStart, end: viewEnd }, width: currentWidth(), moved: false };
+    if (canvasEl.setPointerCapture) canvasEl.setPointerCapture(e.pointerId);
+  });
+  window.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    if (!drag.moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return;
+    drag.moved = true; canvasEl.dataset.dragging = 'true';
+    navigateTo(panWindow(drag.startRange.start, drag.startRange.end, latestInfo.end_tick, dragDeltaTicks(dx, drag.startRange.start, drag.startRange.end, drag.width)));
+  });
+  window.addEventListener('pointerup', (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    const wasDrag = drag.moved;
+    endDrag(e.pointerId);
+    if (!wasDrag && isReady()) {
+      const raw = xToTick(canvasX(e.clientX), latestWindow.start, latestWindow.end, currentWidth());
+      const maxTick = BigInt(latestInfo.end_tick);
+      placeCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw));
+    }
+  });
+  window.addEventListener('pointercancel', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
+  canvasEl.addEventListener('lostpointercapture', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
+  window.addEventListener('keydown', (e) => {
+    if (!isReady() || e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
+    const span = viewEnd - viewStart;
+    const step = span / (e.shiftKey ? 2n : 5n) || 1n;
+    if (e.key === 'ArrowLeft') { e.preventDefault(); navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, -step)); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, step)); }
+    else if (e.key === 'Home') { e.preventDefault(); navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, -viewStart)); }
+    else if (e.key === 'End') { e.preventDefault(); navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, traceBound(latestInfo.end_tick))); }
+    else if (e.key === '+' || e.key === '=') { e.preventDefault(); navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 0.5)); }
+    else if (e.key === '-' || e.key === '_') { e.preventDefault(); navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 2)); }
+    else if (e.key === '0' || e.key === 'f' || e.key === 'F') { e.preventDefault(); navigateTo(fitWindow(latestInfo.end_tick)); }
+  });
+
   const media = matchMedia('(prefers-color-scheme: dark)');
   if (media && media.addEventListener) media.addEventListener('change', () => redraw());
   window.addEventListener('resize', () => {
     if (fatal) return;
-    const nextWidth = Math.max(1, Math.floor(plotEl.clientWidth));
+    const nextWidth = currentWidth();
     if (nextWidth !== requestedWidth) fetchWindow(nextWidth);
   });
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseViewUrl, parsePageUrl, buildRequests, buildCursorRequest, parseWindowJson, buildDrawing, renderWaveform, readPalette };
+  module.exports = {
+    parseViewUrl, parsePageUrl, buildRequests, buildCursorRequest, buildPointRequest, parseWindowJson,
+    zoomWindow, panWindow, fitWindow, xToTick, buildDrawing, renderWaveform, readPalette,
+  };
 } else { boot(); }

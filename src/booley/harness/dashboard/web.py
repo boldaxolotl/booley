@@ -24,14 +24,16 @@ answers ``{"time_unit", "end_tick", "rows": [{"name", "width"}]}`` for a trace o
 own B-Wave sessions or finished Simulation Jobs names, with a ``null`` width for a row the trace
 lacks.
 ``GET /api/waveform/window?worktree=&trace=&view=&row=NAME%RADIX...&ticks=START:END&columns=N``
-answers the B-Wave engine's window mode output for the same traces; ``row`` and ``ticks`` are
-spelled as in a view URL, and ``view`` is any non-empty name the page gives one view. A window
-request accepts at most 256 ``row`` parameters, ``columns`` up to 8192, and 16 MiB of engine
-output. A newer window request for a view stops the older one's engine process. The Host of both
-routes must be ``127.0.0.1`` or ``localhost``, as for the POST routes; errors are 400, 403, 404,
-409 (no built store, or a superseded window request), 413 (window output over 16 MiB), 429 (too
-many engine processes running), 500 and 503 (no native B-Wave binary, or an engine process past
-its deadline). With the flag off they are unknown routes.
+answers the B-Wave engine's window mode output for the same traces;
+``GET /api/waveform/point?worktree=&trace=&view=&row=NAME%RADIX...&tick=T`` answers each row's
+exact value at one tick; ``row`` and ``ticks`` are spelled as in a view URL, and ``view`` is any
+non-empty name the page gives one view. Window and point requests accept at most 256 ``row``
+parameters and 16 MiB of engine output (window ``columns`` up to 8192). A newer window or point
+request for a view stops the older engine process of that kind. The Host of these routes must be
+``127.0.0.1`` or ``localhost``, as for the POST routes; errors are 400, 403, 404, 409 (no built
+store, or a superseded request), 413 (output over 16 MiB), 429 (too many engine processes
+running), 500 and 503 (no native B-Wave binary, or an engine process past its deadline). With
+the flag off they are unknown routes.
 """
 
 from __future__ import annotations
@@ -352,7 +354,7 @@ def _run_routes(
 def _waveform_routes(
     main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
 ) -> list[Route]:
-    """``GET /waveform`` and ``/api/waveform/{info,window}`` while ``waveform-view`` is on."""
+    """``GET /waveform`` and ``/api/waveform/{info,window,point}`` while ``waveform-view`` is on."""
     if not feature_enabled("waveform-view", features):
         return []
     assets = package_data_dir() / "dashboard_web"
@@ -373,6 +375,10 @@ def _waveform_routes(
         body = web_waveform.window(queries, recorded, worktree, query.get("trace"), query)
         return Response(body, media_type="application/json")
 
+    def point(worktree: Path, query: QueryParams) -> Response:
+        body = web_waveform.point(queries, recorded, worktree, query.get("trace"), query)
+        return JSONResponse(body)
+
     def served(read: Callable[[Path, QueryParams], Response]) -> Callable[[Request], Response]:
         def route(request: Request) -> Response:
             _require_own_host(request, "a waveform request must name this Dashboard's own host")
@@ -388,6 +394,7 @@ def _waveform_routes(
         Route("/waveform", waveform_page),
         Route("/api/waveform/info", served(info)),
         Route("/api/waveform/window", served(window)),
+        Route("/api/waveform/point", served(point)),
     ]
 
 
