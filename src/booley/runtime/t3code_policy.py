@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from typing import Any
 
 from booley.core.boundary import as_dict, is_str_list
 
@@ -11,11 +12,35 @@ from booley.core.boundary import as_dict, is_str_list
 _CLI_DRIVERS = {"claude": "claudeAgent", "codex": "codex"}
 
 
-def narrowed_policy(base: bytes, clis: Iterable[str]) -> bytes:
-    """Return *base* with ``allowedDrivers`` cut down to the drivers of *clis*.
+def _lock_codex_instance(providers: dict[str, Any]) -> bool:
+    """Ensure ``providers["instances"]["codex"]["locked"]`` is ``True``; return whether it changed."""
+    if "instances" in providers:
+        instances = as_dict(providers["instances"])
+        if instances is None:
+            raise ValueError("limits.providers.instances is not a JSON object")
+    else:
+        instances = {}
+    if "codex" in instances:
+        codex = as_dict(instances["codex"])
+        if codex is None:
+            raise ValueError("limits.providers.instances.codex is not a JSON object")
+    else:
+        codex = {}
+    if codex.get("locked") is True:
+        return False
+    instances["codex"] = codex | {"locked": True}
+    providers["instances"] = instances
+    return True
 
-    Drivers are only removed, never added. When none is removed, *base* is returned
-    byte for byte. Raises ``ValueError`` when *base* has no such list of strings.
+
+def narrowed_policy(base: bytes, clis: Iterable[str], *, lock_codex: bool = False) -> bytes:
+    """Return *base* narrowed to *clis* and optionally locking the Codex instance.
+
+    Drivers are only removed, never added. When *lock_codex* is true,
+    ``limits.providers.instances.codex.locked`` is set to ``True``. When nothing
+    changes, *base* is returned byte for byte. Raises ``ValueError`` when *base*
+    has no valid ``allowedDrivers`` list or, when *lock_codex* is true, malformed
+    ``instances`` / ``instances.codex``.
     """
     try:
         policy: object = json.loads(base)
@@ -31,8 +56,12 @@ def narrowed_policy(base: bytes, clis: Iterable[str]) -> bytes:
         )
     allowed = {_CLI_DRIVERS.get(cli) for cli in clis}
     kept = [driver for driver in drivers if driver in allowed]
-    if kept == drivers:
+    changed = kept != drivers
+    if changed:
+        providers["allowedDrivers"] = kept
+    if lock_codex and _lock_codex_instance(providers):
+        changed = True
+    if not changed:
         return base
-    providers["allowedDrivers"] = kept
     root["limits"] = limits | {"providers": providers}
     return (json.dumps(root, indent=2) + "\n").encode("utf-8")

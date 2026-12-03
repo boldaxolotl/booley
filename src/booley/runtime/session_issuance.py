@@ -101,6 +101,7 @@ from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, detect_host_timezone, is_
 
 _IS_WINDOWS = os.name == "nt"
 STAMP_VERSION = 5
+_T3_POLICY_CODEX_LOCK_LABEL = "booley.t3-codex-locked=true"
 _ALLOWED_TOP_LEVEL_KEYS = frozenset(
     {
         "name",
@@ -532,6 +533,8 @@ def _seal_with_requirements(
         raise RuntimeSpecError("generated Sandbox spec is already sealed")
     if requirements.private_network is not None:
         run_args += ["--network", requirements.private_network]
+    if _t3_codex_locked(spec, project_data_path):
+        run_args += ["--label", _T3_POLICY_CODEX_LOCK_LABEL]
     digest = _spec_digest(spec)
     provisional = _issuance(
         project,
@@ -802,7 +805,7 @@ def _persist_prepared(
     project = project_root.resolve(strict=True)
     path = devcontainer.devcontainer_path(project)
     snapshots = _issued_file_snapshots(project, path)
-    t3_policy = _narrowed_t3_policy(prepared.spec)
+    t3_policy = _narrowed_t3_policy(prepared.spec, prepared.inputs.project_data_source)
     previous_issuance = None
     previous_stamp_path = _stamp_read_path(project)
     if previous_stamp_path.is_file():
@@ -853,14 +856,22 @@ def _issued_file_snapshots(project: Path, path: Path) -> dict[Path, tuple[bytes 
     }
 
 
-def _narrowed_t3_policy(spec: dict[str, Any]) -> bytes | None:
+def _t3_codex_locked(spec: dict[str, Any], project_data: Path) -> bool:
+    """Whether this spec locks T3 Code's Codex instance behind ``sandbox-login``."""
+    return bool(_spec_cli_record(spec)) and feature_enabled(
+        SANDBOX_LOGIN_FLAG, _project_features(project_data)
+    )
+
+
+def _narrowed_t3_policy(spec: dict[str, Any], project_data: Path) -> bytes | None:
     """The policy the spec mounts: the pinned image's, narrowed to its Agent CLIs."""
     record = _spec_cli_record(spec)
     if not record:
         return None
+    lock_codex = feature_enabled(SANDBOX_LOGIN_FLAG, _project_features(project_data))
     base = _image_t3_policy(spec["image"])
     try:
-        return narrowed_policy(base, record)
+        return narrowed_policy(base, record, lock_codex=lock_codex)
     except ValueError as exc:
         raise RuntimeSpecError(
             f"Sandbox Image T3 Code policy {T3_POLICY_TARGET} is unusable: {exc}"
@@ -1038,7 +1049,9 @@ def _validate_issued(
     _validate_generated_spec(project, spec, requirements, stamp, egress)
     _validate_bind_sources(spec["mounts"])
     _validate_image_identity(project, spec, stamp)
-    _validate_t3_policy_file(project, spec)
+    _validate_t3_policy_file(
+        project, spec, _require_project_data_source(stamp.project_data_source)
+    )
     _validate_grant_identity(stamp, requirements)
 
 
@@ -1060,13 +1073,14 @@ def devcontainer_tracked(project_root: Path) -> bool:
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
-def _validate_t3_policy_file(project: Path, spec: dict[str, Any]) -> None:
+def _validate_t3_policy_file(project: Path, spec: dict[str, Any], project_data: Path) -> None:
     """Require the mounted T3 Code policy to hold exactly what issuance writes.
 
-    The expected bytes are derived again from the pinned image, not read from the stamp,
-    so a Sandbox issued before this check needs no reissue.
+    The expected bytes are derived again from the pinned image and Project
+    Feature Flags, not read from the stamp, so a Sandbox issued before this
+    check needs no reissue.
     """
-    expected = _narrowed_t3_policy(spec)
+    expected = _narrowed_t3_policy(spec, project_data)
     if expected is None:
         return
     path = t3_policy_path(project)
@@ -1299,6 +1313,7 @@ def _validate_generated_spec(
         expected_labels=labels(issuance),
         private_network=requirements.private_network,
         egress=egress,
+        codex_policy_locked=_t3_codex_locked(spec, Path(issuance.project_data_source)),
     )
 
 
@@ -1351,7 +1366,12 @@ def _validate_egress_mode(spec: dict[str, Any], egress: str) -> None:
 
 
 def _validate_run_args(
-    raw: object, *, expected_labels: tuple[str, ...], private_network: str | None, egress: str
+    raw: object,
+    *,
+    expected_labels: tuple[str, ...],
+    private_network: str | None,
+    egress: str,
+    codex_policy_locked: bool,
 ) -> None:
     if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
         raise RuntimeSpecError("devcontainer.json runArgs must be a string list")
@@ -1371,6 +1391,10 @@ def _validate_run_args(
     if private_network is not None:
         if raw[cursor : cursor + 2] != ["--network", private_network]:
             raise RuntimeSpecError("licensed Sandbox private network has drifted")
+        cursor += 2
+    if codex_policy_locked:
+        if raw[cursor : cursor + 2] != ["--label", _T3_POLICY_CODEX_LOCK_LABEL]:
+            raise RuntimeSpecError("T3 Code policy lock has drifted; refresh the Sandbox")
         cursor += 2
     expected_tail = [value for label in expected_labels for value in ("--label", label)]
     if raw[cursor:] != expected_tail:

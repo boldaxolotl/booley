@@ -27,6 +27,7 @@ from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.session_issuance_support import (
     SANDBOX_IMAGE_ID,
+    SHIPPED_T3_POLICY,
     install_trusted_validator,
     issue_project,
     reseal,
@@ -3524,6 +3525,7 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     }
 
     off_spec, off_path, _ = issue_project(project, agent_app="claude")
+    assert runtime_spec.t3_policy_path(project).read_bytes() == SHIPPED_T3_POLICY
     expected_post_start = (
         "(cp /home/agent/.claude-creds-seed.json /home/agent/.claude/.credentials.json "
         "&& chmod 600 /home/agent/.claude/.credentials.json) 2>/dev/null || true; "
@@ -3560,6 +3562,9 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     assert _volumes(on_spec) == off_volumes
     assert on_outcome.mounts.login_seeds == ()
     assert on_outcome.mounts.config_seed is False
+    assert json.loads(runtime_spec.t3_policy_path(project).read_bytes())["limits"][
+        "providers"
+    ] == {"allowedDrivers": ["claudeAgent", "codex"], "instances": {"codex": {"locked": True}}}
     runtime_spec.validate(project, on_spec, dc.devcontainer_path(project))
 
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORT")
@@ -3570,13 +3575,18 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     )
     runtime_spec.validate(project, exp_spec, exp_path)
 
+    _set_toml(project, request, _SANDBOX_LOGIN_TOML + _CLAUDE_ONLY)
+    claude_spec, claude_path, _ = issue_project(project, agent_app="claude")
+    assert json.loads(runtime_spec.t3_policy_path(project).read_bytes())["limits"][
+        "providers"
+    ] == {"allowedDrivers": ["claudeAgent"], "instances": {"codex": {"locked": True}}}
+    runtime_spec.validate(project, claude_spec, claude_path)
+
 
 @pytest.mark.parametrize("policy", ["api_key", "gateway"])
 def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
     policy: str, issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
-    from booley.config import feature_flags
-
     auth_token.store_token("SYNTHETIC_STORED_CODEX", "codex")
     toml = _mixed_toml("api_key", policy)
     env = {
@@ -3584,11 +3594,30 @@ def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
         **(_GATEWAY_ENV if policy == "gateway" else {}),
     }
     project, _ = _multi_cli_host(issued, monkeypatch, request, toml, env=env)
-    off_spec, _, _ = issue_project(project, agent_app="claude")
+    off_spec, off_path, off_issuance = issue_project(project, agent_app="claude")
+    assert runtime_spec.t3_policy_path(project).read_bytes() == SHIPPED_T3_POLICY
 
     _set_toml(project, request, _SANDBOX_LOGIN_TOML + toml)
-    assert feature_flags.feature_enabled("sandbox-login", feature_flags.enabled_features(project))
-    on_spec, on_path, _ = issue_project(project, agent_app="claude")
+    with pytest.raises(runtime_spec.RuntimeSpecError):
+        runtime_spec.validate(project, off_spec, off_path)
+    on_spec, on_path, on_issuance = issue_project(project, agent_app="claude")
 
-    assert dc.render_devcontainer_json(on_spec) == dc.render_devcontainer_json(off_spec)
+    on_body = runtime_spec.without_issuance_labels(on_spec)
+    off_body = runtime_spec.without_issuance_labels(off_spec)
+    assert on_body["runArgs"] == [*off_body["runArgs"], "--label", "booley.t3-codex-locked=true"]
+    assert {k: v for k, v in on_body.items() if k != "runArgs"} == {
+        k: v for k, v in off_body.items() if k != "runArgs"
+    }
+    assert on_issuance.spec_sha256 != off_issuance.spec_sha256
+    off_labels = dict(item.split("=", 1) for item in runtime_spec.labels(off_issuance))
+    on_labels = dict(item.split("=", 1) for item in runtime_spec.labels(on_issuance))
+    assert not runtime_spec.labels_cover(on_issuance, off_labels)
+    assert not runtime_spec.labels_cover(off_issuance, on_labels)
+    assert json.loads(runtime_spec.t3_policy_path(project).read_bytes())["limits"]["providers"][
+        "instances"
+    ] == {"codex": {"locked": True}}
     runtime_spec.validate(project, on_spec, on_path)
+
+    runtime_spec.t3_policy_path(project).write_bytes(SHIPPED_T3_POLICY)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="issued T3 Code policy"):
+        runtime_spec.validate(project, on_spec, on_path)
