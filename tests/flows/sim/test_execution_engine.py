@@ -100,19 +100,21 @@ def _handle(root: Path, *, selector: str = "sim", eda_tool: str | None = "icarus
     )
 
 
-def _prepared(handle: TargetHandle, *, cocotb: bool) -> PreparedSimulationBuild:
+def _prepared(
+    handle: TargetHandle, *, cocotb: bool, eda_tool: str = "icarus"
+) -> PreparedSimulationBuild:
     build_root = handle.project_root / "build" / handle.selector
     build_root.mkdir(parents=True, exist_ok=True)
     resolved = ResolvedTarget(
         name=handle.selector,
         vlnv=handle.vlnv,
         toplevel="tb_demo",
-        eda_tool="icarus",
+        eda_tool=eda_tool,
         files=(),
         parameters={},
         build_root=build_root,
         edam_path=build_root / "demo.eda.yml",
-        flow_options={"tool": "icarus", "cocotb_module": "test_demo"} if cocotb else {},
+        flow_options={"tool": eda_tool, "cocotb_module": "test_demo"} if cocotb else {},
         cocotb_module="test_demo" if cocotb else None,
     )
     return PreparedSimulationBuild(
@@ -121,7 +123,7 @@ def _prepared(handle: TargetHandle, *, cocotb: bool) -> PreparedSimulationBuild:
         resolved=resolved,
         work_root=build_root,
         build_root=build_root,
-        eda_tool="icarus",
+        eda_tool=eda_tool,
         toplevel="tb_demo",
         make_argv=("make", "-C", str(build_root)),
     )
@@ -514,6 +516,7 @@ def _passing_trace_invoker(
                 test_results=(AdapterTestResult("smoke", "pass"),),
                 trace=AdapterTraceResult("ok", path=str(trace)) if report_trace else None,
             ),
+            adapter="cocotb" if prepared.resolved.cocotb_module else prepared.eda_tool,
         )
         if transport_modified_ns is not None:
             result_path = _evidence_path(handle)
@@ -1724,7 +1727,7 @@ def test_sim_run_record_outcome_follows_the_test_run_verdict(
         trace.write_bytes(b"old")
         launches[case] = _passing_trace_invoker(handle, prepared, trace, fresh=False)
         options = SimulationOptions(trace=True)
-        trace_mode = TraceMode.NATIVE_FST
+        trace_mode = TraceMode.VCD_FIFO
     flow = measured_flow(tmp_path)
 
     def invoke(command: list[str], *, timeout: float) -> SubprocessResult:
@@ -1978,7 +1981,7 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
     prepared = _prepared(handle, cocotb=trace)
     work_root = tmp_path / "work-root"
     execution = SimulationExecution(invoke=MagicMock(), options=SimulationOptions(trace=trace))
-    traced = TracePatch(MagicMock(name="option_patch"), TraceMode.NATIVE_FST)
+    traced = TracePatch(MagicMock(name="option_patch"), TraceMode.VCD_FIFO)
     session_class = MagicMock()
     session_class.return_value.__exit__.return_value = False
     session_class.return_value.__enter__.return_value.new_generation.return_value = work_root
@@ -1996,9 +1999,6 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
         patch(
             "booley.flows.sim.execution.engine.trace_patch.trace_option_patch", return_value=traced
         ) as trace_patch_for,
-        patch(
-            "booley.flows.sim.execution.engine.trace_patch.validate_cocotb_trace_mode"
-        ) as validate_trace,
         patch(
             "booley.flows.sim.execution.engine.TargetCatalog.build",
             return_value=_inspection(cocotb=False),
@@ -2021,10 +2021,6 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
     setup.assert_called_once_with(handle, build_root=work_root)
     assert trace_patch_for.call_count == int(trace)
     assert prepare.call_args.kwargs["option_patch"] is (traced.option_patch if trace else None)
-    if trace:
-        validate_trace.assert_called_once_with(handle.selector, traced.mode)
-    else:
-        validate_trace.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -2257,7 +2253,7 @@ def test_trace_evidence_is_authenticated_fresh_and_in_authority(
         ("smoke",),
         cocotb=False,
         options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
+        trace_mode=TraceMode.VCD_FIFO,
     )
 
     assert outcome.verdict == verdict
@@ -2312,9 +2308,11 @@ def _run_owned_main(
     detail: str = _BACKEND_TRACE_HINT,
     preexisting: tuple[str, ...] = (),
     booley_dir: str = ".booley",
+    eda_tool: str = "icarus",
+    cocotb: bool = False,
 ) -> SimulationTargetOutcome:
-    handle = _handle(tmp_path)
-    prepared = _prepared(handle, cocotb=False)
+    handle = _handle(tmp_path, eda_tool=eda_tool)
+    prepared = _prepared(handle, cocotb=cocotb, eda_tool=eda_tool)
     project = tmp_path / booley_dir
     project.mkdir(exist_ok=True)
     if booley_dir != ".booley":
@@ -2330,12 +2328,16 @@ def _run_owned_main(
         handle,
         prepared,
         _owned_main_invoker(
-            handle, prepared, tuple(tmp_path / name for name in writes), detail=detail
+            handle,
+            prepared,
+            tuple(tmp_path / name for name in writes),
+            detail=detail,
+            adapter="cocotb" if cocotb else eda_tool,
         ),
         ("smoke",),
-        cocotb=False,
+        cocotb=cocotb,
         options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
+        trace_mode=TraceMode.VCD_FIFO,
     )
 
 
@@ -2399,6 +2401,26 @@ _UNQUERYABLE = "trace requested but the retained waveform is not queryable: bad 
         ),
         pytest.param(
             ("run/dump.vcd",), {}, None, None, None, (), ("listed, not adopted",), id="icarus-dump"
+        ),
+        pytest.param(
+            ("run/dump.vcd",),
+            {"eda_tool": "verilator"},
+            None,
+            None,
+            None,
+            ("listed, not adopted): dump.vcd",),
+            (),
+            id="verilator-dump",
+        ),
+        pytest.param(
+            ("run/dump.vcd",),
+            {"eda_tool": "verilator", "cocotb": True},
+            None,
+            None,
+            None,
+            (),
+            ("listed, not adopted",),
+            id="cocotb-dump",
         ),
         pytest.param(
             tuple(f"run/w{i}.vcd" for i in range(7)),
@@ -2587,7 +2609,7 @@ def test_traced_attempt_deadline_adds_conversion_budget(tmp_path: Path) -> None:
         ("smoke",),
         cocotb=False,
         options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
+        trace_mode=TraceMode.VCD_FIFO,
     )
 
     assert timeouts == [5 + 7 + 90]
@@ -2646,7 +2668,7 @@ def test_trace_declarations_are_frozen_at_planning(tmp_path: Path) -> None:
         ("smoke",),
         cocotb=False,
         options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
+        trace_mode=TraceMode.VCD_FIFO,
         canned_at="raw",
     )
 
@@ -3106,3 +3128,121 @@ def test_lease_wait_reports_and_is_bounded_by_the_build_timeout(tmp_path: Path) 
     assert "waiting for the Simulation build slot" in stage
     # A loose upper bound on a real 1 s wait; the old fixed wait was 60 s.
     assert waited < 30
+
+
+def _assert_launch_batching(
+    verilator_handle: TargetHandle,
+    verilator_prepared: PreparedSimulationBuild,
+    cocotb_handle: TargetHandle,
+) -> None:
+    from booley.flows.sim.build import BuildOutcome
+    from booley.flows.sim.execution.composition import select_adapter_for_build
+    from booley.flows.sim.execution.engine import SimulationBuildHandle
+    from booley.flows.test_runs import build_test_run
+
+    two_runs = (build_test_run("a"), build_test_run("b"))
+    passed_build = BuildOutcome(ran=True, verdict="pass", failure_kind=None)
+    native_build = SimulationBuildHandle(
+        verilator_handle,
+        verilator_prepared,
+        TraceMode.VCD_FIFO,
+        passed_build,
+        select_adapter_for_build(verilator_prepared),
+    )
+    with pytest.raises(ValueError, match="one Test Run"):
+        SimulationExecution(invoke=MagicMock(), options=SimulationOptions()).launch(
+            native_build, two_runs
+        )
+
+    launched_cmds: list[str] = []
+    cocotb_prepared = _prepared(cocotb_handle, cocotb=True, eda_tool="verilator")
+    cocotb_build = SimulationBuildHandle(
+        cocotb_handle,
+        cocotb_prepared,
+        TraceMode.VCD_FIFO,
+        passed_build,
+        select_adapter_for_build(cocotb_prepared),
+    )
+
+    def _capture_launch(cmd: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        launched_cmds.append(cmd[-1])
+        return SubprocessResult(returncode=0, stdout="")
+
+    SimulationExecution(invoke=_capture_launch, options=SimulationOptions()).launch(
+        cocotb_build, two_runs
+    )
+    assert launched_work(launched_cmds[0]).tests == ("a", "b")
+
+
+def test_execution_engine_honors_adapter_seam_capabilities(tmp_path: Path) -> None:
+    from booley.flows.sim.execution import composition
+
+    assert hasattr(composition, "select_adapter_for_build"), "select_adapter_for_build missing"
+
+    cocotb_root = tmp_path / "cocotb-trace"
+    cocotb_root.mkdir()
+    cocotb_handle = _handle(cocotb_root, eda_tool="verilator")
+    with pytest.raises(
+        fusesoc_registry.FuseSocError, match="Cocotb Target 'sim' requests native FST"
+    ):
+        _run_execution(
+            cocotb_handle,
+            _prepared(cocotb_handle, cocotb=True, eda_tool="verilator"),
+            MagicMock(),
+            ("smoke",),
+            cocotb=True,
+            options=SimulationOptions(trace=True),
+            trace_mode=TraceMode.NATIVE_FST,
+        )
+
+    verilator_root = tmp_path / "verilator-trace"
+    (verilator_root / "run").mkdir(parents=True)
+    (verilator_root / ".booley").mkdir()
+    (verilator_root / ".booley" / "booley.toml").write_text(
+        '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
+    )
+    verilator_handle = _handle(verilator_root, eda_tool="verilator")
+    verilator_prepared = _prepared(verilator_handle, cocotb=False, eda_tool="verilator")
+    trace_file = verilator_root / "run" / "wave.fst"
+    verilator_outcome = _run_execution(
+        verilator_handle,
+        verilator_prepared,
+        _passing_trace_invoker(verilator_handle, verilator_prepared, trace_file, fresh=True),
+        ("smoke",),
+        cocotb=False,
+        options=SimulationOptions(trace=True),
+        trace_mode=TraceMode.NATIVE_FST,
+    )
+    assert verilator_outcome.verdict == "pass"
+
+    for label, eda_tool, is_cocotb, expected_name in (
+        ("fb-cocotb", "verilator", True, ""),
+        ("fb-icarus", "icarus", False, "sim"),
+        ("fb-verilator", "verilator", False, "sim"),
+    ):
+        case_root = tmp_path / label
+        case_root.mkdir()
+        case_handle = _handle(case_root, eda_tool=eda_tool)
+        case_prepared = _prepared(case_handle, cocotb=is_cocotb, eda_tool=eda_tool)
+
+        def _empty_results_invoke(
+            _cmd: list[str],
+            *,
+            timeout: int,
+            _h: TargetHandle = case_handle,
+            _p: PreparedSimulationBuild = case_prepared,
+            _a: str = "cocotb" if is_cocotb else eda_tool,
+        ) -> SubprocessResult:
+            del timeout
+            _write_transport(
+                _h, _p, (), AdapterResult(False, False, 1, (), test_results=()), adapter=_a
+            )
+            return SubprocessResult(returncode=1, stdout="")
+
+        outcome = _run_execution(
+            case_handle, case_prepared, _empty_results_invoke, None, cocotb=is_cocotb
+        )
+        assert outcome.tests[0].name == expected_name
+
+    _assert_launch_batching(verilator_handle, verilator_prepared, cocotb_handle)
