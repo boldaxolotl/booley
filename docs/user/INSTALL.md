@@ -14,8 +14,8 @@ supported. You need:
 - [Git 2.37.2+](https://git-scm.com/downloads/)
 - [Docker](https://www.docker.com/), with about **4 GB** free for the image
   (**6 GB** with the RISC-V toolchain) plus room for build artifacts
-- A web browser on this machine. T3 Code, Booley's user interface, is the web
-  UI the Sandbox serves; the T3 Code desktop app is not supported.
+- A web browser on this machine for Booley UI, the web interface the Sandbox
+  serves.
 - An agent CLI on the host PATH with credentials configured for Project Setup:
   [Claude Code](https://code.claude.com/docs/en/setup) (`claude`, the default)
   or [Codex](https://developers.openai.com/codex/cli) (`codex`)
@@ -102,6 +102,6 @@ and run Host Bootstrap again. See
 ## Next
 
 - Set up your own project: [Setup](SETUP.md) takes you through Project
-  Initialization, the `booley-setup` skill, and your first T3 Code thread.
+  Initialization, the `booley-setup` skill, and your first thread in Booley UI.
 - Or start from a Project already set up for Booley, the
   [PicoRV32 demo](https://github.com/boldaxolotl/booley-prj-picorv32#readme).

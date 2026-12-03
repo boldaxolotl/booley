@@ -11,11 +11,13 @@ sys.path.insert(0, str(Path(__file__).parents[2] / ".github/scripts"))
 
 from ci_flake_stress import (
     MAX_COUNT,
+    StressLegs,
     StressPlan,
     changed_test_modules,
     module_costs,
     os_specific_modules,
     plan_stress,
+    plan_stress_legs,
     stress_enabled,
 )
 from tests.os_specific import OS_SPECIFIC_TESTS
@@ -113,6 +115,102 @@ def test_broad_change_falls_back_to_added_modules() -> None:
     assert plan.modules == ("tests/test_new.py",)
     assert plan.count == MAX_COUNT
     assert plan.unstressed == tuple(sorted(modified))
+
+
+@pytest.mark.parametrize(
+    ("modules", "costs", "windows_eligible", "expected"),
+    [
+        pytest.param(
+            {f"tests/session/test_s{i}.py": False for i in range(6)},
+            {f"tests/session/test_s{i}.py": 55.0 + (4.0 if i == 0 else 0.0) for i in range(6)},
+            tuple(f"tests/session/test_s{i}.py" for i in range(6)),
+            StressLegs(
+                linux=StressPlan(tuple(f"tests/session/test_s{i}.py" for i in range(6)), 7, ()),
+                windows=StressPlan(tuple(f"tests/session/test_s{i}.py" for i in range(6)), 4, ()),
+            ),
+            id="mid-sized-six-os-specific-session-modules",
+        ),
+        pytest.param(
+            {"tests/test_linux_slow.py": False, "tests/test_os_fast.py": False},
+            {"tests/test_linux_slow.py": 450.0, "tests/test_os_fast.py": 40.0},
+            ("tests/test_os_fast.py",),
+            StressLegs(
+                linux=StressPlan(("tests/test_linux_slow.py", "tests/test_os_fast.py"), 4, ()),
+                windows=StressPlan(("tests/test_os_fast.py",), MAX_COUNT, ()),
+            ),
+            id="linux-budget-unaffected-and-windows-uses-only-eligible",
+        ),
+        pytest.param(
+            {
+                "tests/test_os_a.py": False,
+                "tests/test_os_b.py": False,
+                "tests/test_os_new.py": True,
+                "tests/test_linux_new.py": True,
+            },
+            {
+                "tests/test_os_a.py": 260.0,
+                "tests/test_os_b.py": 260.0,
+                "tests/test_os_new.py": 50.0,
+                "tests/test_linux_new.py": 10.0,
+            },
+            ("tests/test_os_a.py", "tests/test_os_b.py", "tests/test_os_new.py"),
+            StressLegs(
+                linux=StressPlan(
+                    (
+                        "tests/test_linux_new.py",
+                        "tests/test_os_a.py",
+                        "tests/test_os_b.py",
+                        "tests/test_os_new.py",
+                    ),
+                    4,
+                    (),
+                ),
+                windows=StressPlan(
+                    ("tests/test_os_new.py",),
+                    MAX_COUNT,
+                    ("tests/test_os_a.py", "tests/test_os_b.py"),
+                ),
+            ),
+            id="windows-degrades-to-added-os-specific-only",
+        ),
+        pytest.param(
+            {"tests/test_os_mod.py": False, "tests/test_os_new.py": True},
+            {"tests/test_os_mod.py": 250.0, "tests/test_os_new.py": 500.0},
+            ("tests/test_os_mod.py", "tests/test_os_new.py"),
+            StressLegs(
+                linux=StressPlan(("tests/test_os_mod.py", "tests/test_os_new.py"), 3, ()),
+                windows=StressPlan((), 0, ("tests/test_os_mod.py", "tests/test_os_new.py")),
+            ),
+            id="windows-skips-while-linux-keeps-all",
+        ),
+        pytest.param(
+            {**{f"tests/test_u{i}.py": False for i in range(3)}, "tests/test_os_small.py": False},
+            {**{f"tests/test_u{i}.py": 300.0 for i in range(3)}, "tests/test_os_small.py": 50.0},
+            ("tests/test_os_small.py",),
+            StressLegs(
+                linux=StressPlan(
+                    (),
+                    0,
+                    (
+                        "tests/test_os_small.py",
+                        "tests/test_u0.py",
+                        "tests/test_u1.py",
+                        "tests/test_u2.py",
+                    ),
+                ),
+                windows=StressPlan(("tests/test_os_small.py",), MAX_COUNT, ()),
+            ),
+            id="windows-survives-when-linux-drops-all",
+        ),
+    ],
+)
+def test_plan_stress_legs(
+    modules: dict[str, bool],
+    costs: dict[str, float],
+    windows_eligible: tuple[str, ...],
+    expected: StressLegs,
+) -> None:
+    assert plan_stress_legs(modules, costs, windows_eligible) == expected
 
 
 def test_cost_charges_recorded_time_and_the_default_per_unrecorded_function(

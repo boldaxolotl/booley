@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 
 from booley.config.project_config import load_test_configuration_field, lookup_target_section
 from booley.flows.target_test_plan import TargetTestPlan
+from booley.flows.target_test_plan_loading import simulation_adapter_kind
 from booley.flows.target_test_suite import (
     NoRunnableTestsError,
     require_runnable_target_test_suite,
@@ -20,7 +21,7 @@ from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.targets.catalog import TargetCatalog
 
 from .execution import DefaultSelection, NamedTests, SelectedTestRuns
-from .execution.engine import simulation_adapter_kind, target_test_plan
+from .execution.engine import target_test_plan
 
 if TYPE_CHECKING:
     from booley.flows.sim.request import SimRequest

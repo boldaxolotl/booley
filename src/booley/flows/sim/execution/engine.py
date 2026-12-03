@@ -44,7 +44,6 @@ from booley.flows.sim.adapter_transport import (
     AdapterTransportIdentity,
     partial_result_identity,
 )
-from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
 from booley.flows.sim.build import (
     BuildOutcome,
     PreparedSimulationBuild,
@@ -103,14 +102,8 @@ from booley.flows.sim.runtime_inputs import (
     preview_runtime_inputs,
 )
 from booley.flows.sim.trace_recipe import TraceMode
-from booley.flows.simulator_family import normalize_eda_tool
 from booley.flows.target_test_plan import TargetTestPlan, TestRunLaunch, batch_test_runs
-from booley.flows.target_test_plan_loading import (
-    launches_cocotb,
-    load_target_test_plan,
-    plusarg_parameter_names,
-    simulation_adapter_kind,
-)
+from booley.flows.target_test_plan_loading import load_target_test_plan, plusarg_parameter_names
 from booley.flows.terminal_progress import announce_unit, observe_source_names
 from booley.flows.test_runs import TestRun
 from booley.fusesoc import fusesoc_registry, selftest_overlay
@@ -125,7 +118,13 @@ from .attempt import (
     ProcessInvoker,
     execute_adapter_attempt,
 )
-from .composition import UnsupportedSimulationAdapterError, prepare_adapter_invocation
+from .composition import (
+    SimulationAdapter,
+    UnsupportedSimulationAdapterError,
+    prepare_adapter_invocation,
+    select_adapter_for_build,
+    select_adapter_for_inspection,
+)
 from .contract import (
     CoverageBuildVariant,
     CoverageRunStep,
@@ -233,7 +232,7 @@ class _Attempt:
     prepared: PreparedSimulationBuild
     identity: AdapterTransportIdentity
     test_names: tuple[str, ...]
-    adapter: str
+    adapter: SimulationAdapter
     trace_requested: bool
     work: PreparedSimulationWork
     wrapper_timeout_s: int
@@ -357,6 +356,7 @@ class SimulationBuildHandle:
     _prepared: PreparedSimulationBuild
     _trace_mode: TraceMode
     _build: BuildOutcome
+    _adapter: SimulationAdapter
 
 
 @dataclass(frozen=True)
@@ -556,6 +556,7 @@ class PreparedOrdinaryGroup:
                     self._attempt.prepared,
                     TraceMode(self._attempt.work.trace_mode),
                 ),
+                adapter_override=self._attempt.adapter,
                 test_runs=test_runs,
                 open_log=False,
                 coverage=coverage,
@@ -966,6 +967,7 @@ class SimulationExecution:
                 prepared, trace_mode = self._prepare_build(
                     handle, build_root=build_root, lane_kind="unreserved"
                 )
+                adapter = _select_adapter(prepared)
             except (SimulationBuildPreparationError, fusesoc_registry.FuseSocError) as exc:
                 failed = BuildOutcome(
                     ran=False, verdict=None, failure_kind="infrastructure", reason=str(exc)
@@ -977,7 +979,7 @@ class SimulationExecution:
         if not build.passed:
             return SimulationBuildResult(build)
         return SimulationBuildResult(
-            build, SimulationBuildHandle(handle, prepared, trace_mode, build)
+            build, SimulationBuildHandle(handle, prepared, trace_mode, build, adapter)
         )
 
     def launch(
@@ -989,7 +991,7 @@ class SimulationExecution:
         under the build's root. An HDL process runs one Test Run: raises
         :class:`ValueError` for more, which would drop each one's arguments.
         """
-        if len(test_runs) > 1 and not build._prepared.resolved.cocotb_module:
+        if len(test_runs) > 1 and not build._adapter.batches_test_runs:
             raise ValueError("one HDL launch runs one Test Run; launch each separately")
         handle = build._target
         names = _group_names(test_runs)
@@ -1040,6 +1042,7 @@ class SimulationExecution:
             handle,
             names,
             prepared_override=(prepared, build._trace_mode),
+            adapter_override=build._adapter,
             test_runs=test_runs,
             open_log=False,
         )
@@ -1150,11 +1153,13 @@ class SimulationExecution:
     def preview(self, handle: TargetHandle, selection: SimulationSelection) -> SimulationPreview:
         """Describe the same work grouping and adapter rendering without side effects."""
         inspection = TargetCatalog.build(handle.project_root).inspect(handle)
-        cocotb = launches_cocotb(inspection.flow_options)
-        run_groups = _selection_run_groups(handle, inspection, selection)
+        adapter, eda_tool = select_adapter_for_inspection(
+            inspection.eda_tool, inspection.flow_options, target=handle.selector
+        )
+        run_groups = _selection_run_groups(handle, inspection, selection, adapter)
         groups = tuple(_group_names(group) for group in run_groups)
         commands = tuple(
-            self._preview_group(handle, inspection, _group_names(runs), cocotb, runs)
+            self._preview_group(handle, inspection, _group_names(runs), adapter, eda_tool, runs)
             for runs in run_groups
         )
         inputs = getattr(inspection, "inputs", ())
@@ -1221,6 +1226,7 @@ class SimulationExecution:
             handle,
             attempt.test_names,
             prepared_override=(selected, TraceMode(attempt.work.trace_mode)),
+            adapter_override=attempt.adapter,
             test_runs=attempt.test_runs,
         )
         session.discard_candidate(candidate)
@@ -1262,6 +1268,7 @@ class SimulationExecution:
         test_names: tuple[str, ...],
         *,
         prepared_override: tuple[PreparedSimulationBuild, TraceMode] | None = None,
+        adapter_override: SimulationAdapter | None = None,
         test_runs: tuple[TestRun, ...] | None = None,
         open_log: bool = True,
         coverage: CoverageRunStep | None = None,
@@ -1276,9 +1283,8 @@ class SimulationExecution:
         started = time.monotonic()
         observe_stage(handle.selector, "preparing", tests=test_names)
         prepared, trace_mode = prepared_override or self._prepare_build(handle)
-        adapter = "cocotb" if prepared.resolved.cocotb_module else prepared.eda_tool
-        configured_run_cwd = _configured_run_cwd(handle.project_root)
-        identity = _adapter_identity(handle, prepared, test_names, adapter)
+        adapter = adapter_override or _select_adapter(prepared)
+        identity = _adapter_identity(handle, prepared, test_names, adapter.kind)
         work = prepare_simulation_work(
             handle,
             prepared,
@@ -1286,14 +1292,14 @@ class SimulationExecution:
             self._options,
             trace=self._options.trace,
             trace_mode=trace_mode.value,
-            configured_run_cwd=configured_run_cwd,
+            configured_run_cwd=_configured_run_cwd(handle.project_root),
             plusargs_suffix=() if coverage is None else coverage.plusargs,
             test_runs=test_runs,
+            adapter=adapter,
         )
         _adapter_invocation(work)  # fail unsupported adapters before any build starts
         log = _open_preparation_log(handle, prepared, identity, test_names) if open_log else None
-        paths = source_paths.ProjectSourcePaths.for_target(handle, prepared.resolved)
-        observe_source_names(paths)
+        paths = _observe_attempt_paths(handle, prepared)
         return _Attempt(
             log=log,
             prepared=prepared,
@@ -1308,7 +1314,7 @@ class SimulationExecution:
             cycle_sentinels=tuple(resolve_cycle_sentinels(handle.project_root)),
             setup_s=time.monotonic() - started,
             test_runs=test_runs,
-            history_tests=history_test_names(handle, prepared, work.test_runs),
+            history_tests=history_test_names(handle, prepared, work.test_runs, adapter),
             source_bytes=resolved_source_bytes(prepared.resolved),
             project_paths=paths,
             coverage=coverage,
@@ -1340,8 +1346,8 @@ class SimulationExecution:
                 timeout_s=setup_timeout_s(self._build_timeout_s()),
             ),
         )
-        if self._options.trace and prepared.resolved.cocotb_module:
-            trace_patch.validate_cocotb_trace_mode(handle.selector, mode)
+        if self._options.trace:
+            _select_adapter(prepared).validate_trace_mode(handle.selector, mode)
         return prepared, mode
 
     def _completed_group(
@@ -1401,7 +1407,8 @@ class SimulationExecution:
         handle: TargetHandle,
         inspection: Any,
         test_names: tuple[str, ...],
-        cocotb: bool,
+        adapter: SimulationAdapter,
+        eda_tool: str,
         test_runs: tuple[TestRun, ...] | None = None,
     ) -> tuple[str, ...]:
         root = handle.project_root
@@ -1409,7 +1416,9 @@ class SimulationExecution:
         build_root = preview_generation_root(handle, _build_variant(self._options.trace))
         setup = simulation_setup_command(handle, build_root=build_root, inspection=inspection)
         rel = edam_layer.relpath_for_make(build_root, root)
-        work = _preview_work(self, handle, inspection, test_names, cocotb, rel, test_runs)
+        work = _preview_work(
+            self, handle, inspection, test_names, adapter, eda_tool, rel, test_runs
+        )
         steps = [
             *_preview_exports(handle, test_names, build_root, work.test_runs),
             shlex.join(setup),
@@ -1479,8 +1488,27 @@ def _build_patch(
     return patch.option_patch, patch.mode
 
 
+def _select_adapter(prepared: PreparedSimulationBuild) -> SimulationAdapter:
+    """Resolve the adapter for *prepared*, mapping unsupported kinds to preparation errors."""
+    try:
+        return select_adapter_for_build(prepared)
+    except UnsupportedSimulationAdapterError as exc:
+        raise SimulationBuildPreparationError(str(exc)) from exc
+
+
+def _observe_attempt_paths(
+    handle: TargetHandle, prepared: PreparedSimulationBuild
+) -> source_paths.ProjectSourcePaths:
+    paths = source_paths.ProjectSourcePaths.for_target(handle, prepared.resolved)
+    observe_source_names(paths)
+    return paths
+
+
 def history_test_names(
-    handle: TargetHandle, prepared: PreparedSimulationBuild, runs: tuple[TestRun, ...]
+    handle: TargetHandle,
+    prepared: PreparedSimulationBuild,
+    runs: tuple[TestRun, ...],
+    adapter: SimulationAdapter,
 ) -> tuple[str, ...]:
     """Resource History Test names of *runs*: ``test`` or ``test+variant``, no seed.
 
@@ -1488,10 +1516,7 @@ def history_test_names(
     keys written before Variants were told apart still match.
     """
     plan = target_test_plan(
-        handle,
-        "cocotb" if prepared.resolved.cocotb_module else prepared.eda_tool,
-        prepared.resolved.parameters,
-        eda_tool=prepared.eda_tool,
+        handle, adapter.kind, prepared.resolved.parameters, eda_tool=prepared.eda_tool
     )
     return tuple(plan.history_test_name(run) for run in runs if run.test is not None)
 
@@ -1502,25 +1527,27 @@ def _group_names(runs: tuple[TestRun, ...]) -> tuple[str, ...]:
 
 
 def _selection_run_groups(
-    handle: TargetHandle, inspection: Any, selection: SimulationSelection
+    handle: TargetHandle,
+    inspection: Any,
+    selection: SimulationSelection,
+    adapter: SimulationAdapter,
 ) -> tuple[tuple[TestRun, ...], ...]:
     """Resolve *selection* to concrete Test Runs, grouped by simulator process."""
-    cocotb = launches_cocotb(inspection.flow_options)
     plan = target_test_plan(
         handle,
-        simulation_adapter_kind(inspection.eda_tool, inspection.flow_options),
+        adapter.kind,
         getattr(inspection, "parameters", {}),
         eda_tool=inspection.eda_tool,
     )
     if isinstance(selection, DefaultSelection):
         runs = plan.default_runs() or group_test_runs(plan, (), None)
-        return batch_test_runs(runs, one_process_per_run=not cocotb)
+        return batch_test_runs(runs, one_process_per_run=not adapter.batches_test_runs)
     if isinstance(selection, SelectedTestRuns):
-        return batch_test_runs(selection.runs, one_process_per_run=not cocotb)
+        return batch_test_runs(selection.runs, one_process_per_run=not adapter.batches_test_runs)
     if not isinstance(selection, NamedTests):
         raise TypeError(f"unsupported Simulation selection: {type(selection).__name__}")
     runs = group_test_runs(plan, selection.names, None)
-    return batch_test_runs(runs, one_process_per_run=not cocotb)
+    return batch_test_runs(runs, one_process_per_run=not adapter.batches_test_runs)
 
 
 def simulation_target_environment(handle: TargetHandle) -> dict[str, str]:
@@ -1609,25 +1636,6 @@ def simulation_plusargs(launch: TestRunLaunch, parameters: Mapping[str, Any]) ->
             )
     kept = [value for value in rendered if option_key(value) not in booley_keys]
     return kept + [adapter_argument(argument) for argument in launch.arguments]
-
-
-def _artifact_group(plan: TargetTestPlan, runs: tuple[TestRun, ...], cocotb: bool) -> str:
-    """Directory name of one process's evidence among its Target's.
-
-    An HDL process is named by its Test Run (``stress+soak@42``), or by the
-    Target for the unnamed invocation. A Cocotb batch of default Test Runs is
-    ``batch``. Any other batch is named by a digest of its Test Run names: a
-    request names each Test Run once and batches share none, so two batches
-    never share a directory, and the same batch always gets the same one.
-    """
-    first = runs[0]
-    if not cocotb:
-        return first.name if first.test is not None else ""
-    plain = first.seed == plan.default_seed and not first.env and not first.args
-    if plain and all(plan.runs_default_variant(run) for run in runs):
-        return "batch"
-    names = "\n".join(run.name for run in runs)
-    return "batch-" + hashlib.sha256(names.encode("utf-8")).hexdigest()[:12]
 
 
 def _parameter_plusargs(parameters: Mapping[str, Any]) -> list[str]:
@@ -1755,7 +1763,7 @@ def _simulation_run_cwd(
 
 def _process_launch_fields(
     handle: TargetHandle,
-    adapter: str,
+    adapter: SimulationAdapter,
     parameters: Mapping[str, Any],
     test_names: tuple[str, ...],
     test_runs: tuple[TestRun, ...] | None,
@@ -1766,21 +1774,20 @@ def _process_launch_fields(
     """The fields of one simulator process that its Test Runs decide.
 
     Run-time inputs only (ADR 0072): the plusargs, the Test Variant's
-    environment, the Cocotb seed, the Test Runs and their evidence directory.
-    Raises ``ValueError`` for a ``tests.toml`` declaration this Target cannot
-    apply.
+    environment, the adapter work seed, the Test Runs and their evidence
+    directory. Raises ``ValueError`` for a ``tests.toml`` declaration this
+    Target cannot apply.
     """
-    cocotb = adapter == "cocotb"
-    plan = target_test_plan(handle, adapter, parameters, eda_tool=eda_tool)
+    plan = target_test_plan(handle, adapter.kind, parameters, eda_tool=eda_tool)
     runs = group_test_runs(plan, test_names, test_runs)
     launch = plan.launch(runs)
     return {
-        "adapter": adapter,
+        "adapter": adapter.kind,
         "plusargs": (*simulation_plusargs(launch, parameters), *plusargs_suffix),
         "environment": launch.environment,
-        "cocotb_seed": launch.seed if cocotb else None,
+        "cocotb_seed": adapter.work_seed(launch.seed),
         "test_runs": runs,
-        "artifact_group": _artifact_group(plan, runs, cocotb),
+        "artifact_group": adapter.artifact_group(plan, runs),
         "tests": test_names,
     }
 
@@ -1811,6 +1818,7 @@ def prepare_simulation_work(
     configured_run_cwd: Path | None = None,
     plusargs_suffix: tuple[str, ...] = (),
     test_runs: tuple[TestRun, ...] | None = None,
+    adapter: SimulationAdapter | None = None,
 ) -> PreparedSimulationWork:
     """Shape one prepared build through the shared Simulation adapter contract.
 
@@ -1818,12 +1826,12 @@ def prepare_simulation_work(
     Tests; without them each Test runs its default Variant at the Default Seed.
     """
     root = handle.project_root
-    adapter = "cocotb" if prepared.resolved.cocotb_module else prepared.eda_tool
+    resolved_adapter = adapter or _select_adapter(prepared)
     parameters = prepared.resolved.parameters
     try:
         launch_fields = _process_launch_fields(
             handle,
-            adapter,
+            resolved_adapter,
             parameters,
             identity.selected_tests,
             test_runs,
@@ -1862,19 +1870,12 @@ def _preview_work(
     handle: TargetHandle,
     inspection: Any,
     test_names: tuple[str, ...],
-    cocotb: bool,
+    adapter: SimulationAdapter,
+    eda_tool: str,
     rel: str,
     test_runs: tuple[TestRun, ...] | None = None,
 ) -> PreparedSimulationWork:
     root = handle.project_root
-    try:
-        eda_tool = normalize_eda_tool(inspection.eda_tool)
-    except ValueError as exc:
-        raise ValueError(
-            f"Simulation Target {handle.selector!r} has no supported declared simulator; "
-            "declare either `flow: sim` with `flow_options.tool`, or legacy "
-            "`default_tool`"
-        ) from exc
     return PreparedSimulationWork(
         build_dir=rel,
         run_cwd=_simulation_run_cwd(root, root / rel),
@@ -1887,7 +1888,7 @@ def _preview_work(
         cocotb_module=str(inspection.flow_options.get("cocotb_module") or ""),
         **_process_launch_fields(
             handle,
-            "cocotb" if cocotb else eda_tool,
+            adapter,
             inspection.parameters,
             test_names,
             test_runs,
@@ -1919,14 +1920,8 @@ def _artifact_policies(
     handle: TargetHandle, attempt: _Attempt
 ) -> tuple[TraceArtifactPolicy | None, CompatibilityArtifactPolicy]:
     trace = _trace_artifact_policy(handle, attempt) if attempt.trace_requested else None
-    # Cocotb writes its compatibility files to its work directory when a record
-    # attempt separates it from the read-only bundle.
-    watched = (
-        attempt.work.work_dir
-        if attempt.work.adapter == "cocotb" and attempt.work.work_dir
-        else attempt.work.build_dir
-    )
-    compatibility = CompatibilityArtifactPolicy.capture(Path(watched))
+    watched = attempt.adapter.compatibility_artifact_root(attempt.work)
+    compatibility = CompatibilityArtifactPolicy.capture(watched)
     return trace, compatibility
 
 
@@ -2170,8 +2165,7 @@ def _outcome_names(
 ) -> tuple[str, ...]:
     if adapter and adapter.test_results:
         return tuple(test.name for test in adapter.test_results)
-    fallback = "" if attempt.adapter == "cocotb" else handle.selector
-    return attempt.test_names or (fallback,)
+    return attempt.test_names or (attempt.adapter.fallback_test_name(handle.selector),)
 
 
 def _adapter_verdict(adapter: AdapterResult | None) -> SimulationVerdict:
@@ -2407,13 +2401,11 @@ def _trace_candidates_clause(
     root = handle.project_root
     work_dir = Path(attempt.work.work_dir or attempt.work.build_dir)
     work_dir = (work_dir if work_dir.is_absolute() else root / work_dir).resolve()
-    owned = {work_dir / "trace.fst", work_dir / "trace.vcd"}
-    if attempt.work.adapter in {"icarus", "cocotb"}:
-        owned.add(trace_policy.run_cwd / BOOLEY_DUMP_VCD_NAME)
+    owned = attempt.adapter.owned_trace_paths(work_dir, trace_policy.run_cwd)
     ignored = {(in_checkout_booley_dir(root) / ".runtime").resolve()}
     ignored.add((resolve_checkout_booley_dir(root) / ".runtime").resolve())
     listed, omitted = trace_policy.fresh_candidates(
-        owned=frozenset(owned), ignored_dirs=tuple(sorted(ignored)), limit=_MAX_TRACE_CANDIDATES
+        owned=owned, ignored_dirs=tuple(sorted(ignored)), limit=_MAX_TRACE_CANDIDATES
     )
     if not listed:
         return ""

@@ -10,11 +10,12 @@ instead of reaching your machine; read the
 treat it as a security boundary.
 
 Everyday use needs none of this page: `booley init` and the `booley-setup`
-skill configure the Sandbox, and `booley session up` starts it with T3 Code, the
-web UI it serves. Come here to enter the Sandbox from a terminal, see what T3
-Code keeps and what Booley turns off in it, add Python packages or EDA tools to
-the image, use a licensed EDA tool from the host, change host-wide network or
-session limits, remove or accept a Git credential helper Doctor warns about, or
+skill configure the Sandbox, and `booley session up` starts it with Booley UI,
+the web interface it serves. Come here to enter the Sandbox from a terminal,
+see what Booley UI keeps and what the Sandbox turns off in it, add Python
+packages or EDA tools to the image, use a licensed EDA tool from the host,
+change host-wide network or session limits, remove or accept a Git credential
+helper Doctor warns about, or
 apply a settings change or a Booley upgrade.
 
 ## Known Sandbox escape through shared Git metadata
@@ -49,44 +50,45 @@ The `booley session` commands start, enter and stop the Sandbox. Run them on the
 host, after `booley init`:
 
 ```bash
-booley session up                       # create or start the Sandbox and print a T3 Code pairing link
-booley session up --no-ui               # the same without T3 Code, the Dashboard and the link
+booley session up                       # create or start the Sandbox and print a Booley UI pairing link
+booley session up --no-ui               # the same without Booley UI, the Dashboard and the link
 booley session pair                     # print a new pairing link, for a second browser
 booley session enter                    # open a shell inside it (starts it if needed)
 booley session enter -- booley doctor   # or run one command and exit
-booley session status                   # running, stopped, absent, or a pending recovery; whether T3 Code and the Dashboard run
+booley session status                   # running, stopped, absent, or a pending recovery; whether Booley UI and the Dashboard run
 booley session refresh                  # rebuild the image if needed and recreate the Sandbox
 booley session down                     # stop and remove the Sandbox
 ```
 
-`session up` and `session pair` print a link to T3 Code, the web UI the Sandbox
-serves. Open it in a browser on the host within 5 minutes to pair that
-browser; each command prints a new link. Treat the link like a password: it
-holds a one-time token.
+`session up` and `session pair` print a link to Booley UI, the web interface
+the Sandbox serves. Open it in a browser on the host within 5 minutes to pair
+that browser; each command prints a new link. Treat the link like a password:
+it holds a one-time token.
 
-If T3 Code's pairing page shows "Invalid pairing token", the link was already
+If Booley UI's pairing page shows "Invalid pairing token", the link was already
 used or is older than 5 minutes. Run `booley session pair` in a host terminal
 and open the new link within 5 minutes.
 
 `up --no-ui` is for scripted Sandboxes and starts no UI, but it doesn't stop
 one that already runs: run `session down` first. `session status` reports
-whether T3 Code and the [Dashboard](USAGE.md#the-dashboard) run.
-[What survives `session down`](#what-survives-session-down) lists what T3 Code
-keeps for the next `up`.
+whether Booley UI and the [Dashboard](USAGE.md#the-dashboard) run.
+[What survives `session down`](#what-survives-session-down) lists what Booley
+UI keeps for the next `up`.
 
-T3 Code lists the Project under its `[project].name` from
+Booley UI lists the Project under its `[project].name` from
 [`booley.toml`](CONFIG.md#booleytoml). Booley sets that name again each time
-the Sandbox starts, so a name you give the Project in T3 Code lasts only until
-then.
+the Sandbox starts, so a name you give the Project in Booley UI lasts only
+until then.
 
-A T3 Code thread's terminal is a [container terminal](USAGE.md#read-this-first):
-it runs inside the Sandbox, so type in-Sandbox commands there. From a host
-terminal, `session enter` gets you in too, for example without a browser or in a
-script. Ending a `session enter` command, with `Ctrl-C` or by closing the shell,
-stops everything it started, background processes included, except a Flow or
-Specialist started from the Dashboard: that Standalone Job keeps running until
-it finishes or the Sandbox stops. `up` and `enter` reuse a running Sandbox.
-`session down`, `session up --rebuild`, and a `session refresh` that replaces
+A Booley UI thread's terminal is a
+[container terminal](USAGE.md#read-this-first): it runs inside the Sandbox, so
+type in-Sandbox commands there. From a host terminal, `session enter` gets you
+in too, for example without a browser or in a script. Ending a `session enter`
+command, with `Ctrl-C` or by closing the shell, stops everything it started,
+background processes included, except a Flow or Specialist started from the
+Dashboard: that Standalone Job keeps running until it finishes or the Sandbox
+stops. `up` and `enter` reuse a running Sandbox. `session down`,
+`session up --rebuild`, and a `session refresh` that replaces
 the Sandbox also stop any `booley flow` or `booley specialist` run typed in a
 container terminal; each first prints a warning naming every Standalone Job it
 stops.
@@ -355,7 +357,7 @@ These keys are host-only: `booley.toml` rejects them, and Booley stops on an
 unknown key or an invalid value.
 
 - **`idle_timeout_seconds`**: a Sandbox stops after this long with no Booley
-  activity, no open T3 Code page and no terminal session in it. A Job started
+  activity, no open Booley UI page and no terminal session in it. A Job started
   from the Dashboard counts as activity while it is running or queued.
 - **`max_sessions`**: counts every Booley Sandbox on the Docker daemon, across
   all Projects. At the limit, starting another one fails with a list of the
@@ -412,11 +414,12 @@ says how to remove the helper, or gives the
 `check = "sandbox.git-credential-helper"` with
 `subject = "credential.helper=store"`.
 
-## T3 Code in the Sandbox
+## Booley UI in the Sandbox
 
-T3 Code runs inside the Sandbox. Booley reaches it through a relay on the host
-that listens on `127.0.0.1` only, so only a browser on this machine can open it.
-A paired browser stays paired across `session up` unless another process has
+Booley UI (built on open-source [T3 Code](https://github.com/pingdotgg/t3code))
+runs inside the Sandbox. Booley reaches it through a relay on the host that
+listens on `127.0.0.1` only, so only a browser on this machine can open it. A
+paired browser stays paired across `session up` unless another process has
 taken the relay's port.
 
 ### What survives `session down`
@@ -424,15 +427,15 @@ taken the relay's port.
 - **Threads and browser pairings** live in a Docker volume, one per Project.
   [`booley projects forget --purge <project>`](SETUP.md#projects-on-this-machine--host)
   removes it.
-- **T3 Code's worktrees** are in `.booley/t3-worktrees/` of the Project's main
-  checkout on the host. They stay plain Git worktrees if the volume is lost,
-  usable from a container terminal.
-- **T3 Code's logs** in that volume are capped: each time T3 Code starts, Booley
-  deletes the oldest until at most 200 MB remain.
+- **Booley UI's worktrees** are in `.booley/t3-worktrees/` of the Project's
+  main checkout on the host. They stay plain Git worktrees if the volume is
+  lost, usable from a container terminal.
+- **Booley UI's logs** in that volume are capped: each time Booley UI starts,
+  the oldest are deleted until at most 200 MB remain.
 
 ### What Booley's policy turns off
 
-Booley runs T3 Code under a managed policy:
+Booley UI runs under a managed policy:
 
 - Telemetry, remote connections and update checks are off.
 - Threads run only with Claude or Codex, and only with those listed in
@@ -446,17 +449,17 @@ Booley mounts the policy read-only, so the Developer Agent cannot change it.
 
 ### Starting a worktree from the remote
 
-> **Warning: don't create a scheduled task with T3 Code's default settings.**
+> **Warning: don't create a scheduled task with Booley UI's default settings.**
 > A new scheduled task starts every run in a new worktree with
 > **Start from remote** on. Under the default egress proxy, unless the proxy
 > allows your remote's host, every run then fails as described below. Booley
-> cannot prevent this: the T3 Code policy it manages can neither turn
-> scheduled tasks off nor change this default. Before you save a task, turn
+> cannot prevent this: the managed UI policy can neither turn scheduled tasks
+> off nor change this default. Before you save a task, turn
 > **Start from remote** off, or allow the remote's host.
 
 A thread or scheduled task that works in a new worktree starts it from a base
-branch. T3 Code's **Start from remote** switch picks which copy of that
-branch: on, T3 Code first fetches it from your remote; off, it takes the
+branch. Booley UI's **Start from remote** switch picks which copy of that
+branch: on, Booley UI first fetches it from your remote; off, it takes the
 branch as it is in your local repository.
 
 - **A thread you start** has the switch off. You can turn it on for that
@@ -466,7 +469,7 @@ branch as it is in your local repository.
 
 Under the default [egress proxy](#host-configuration-configtoml), the Sandbox
 reaches your remote only if the proxy allows the remote's host. Otherwise,
-with the switch on, T3 Code reports "Worktree setup failed" at
+with the switch on, Booley UI reports "Worktree setup failed" at
 "Fetch base branch", and the thread or the scheduled run never starts. Fix it
 in one of two ways:
 
@@ -478,11 +481,11 @@ in one of two ways:
   [`egress_allowlist`](#host-configuration-configtoml). For an SSH remote,
   turn the switch off.
 
-### T3 Code tools turned off in the Sandbox
+### Booley UI tools turned off in the Sandbox
 
-T3 Code gives every agent thread a set of tools of its own: starting threads,
+Booley UI gives every agent thread a set of tools of its own: starting threads,
 delegating, rendering HTML, the preview browser, and more. In the Sandbox,
-Claude and Codex threads that T3 Code starts cannot use the following tools.
+Claude and Codex threads that Booley UI starts cannot use the following tools.
 If Claude reports `No such tool available` for one of them, or Codex reports
 `The Booley Sandbox turns off the T3 Code tool`, this is why:
 
@@ -491,7 +494,7 @@ If Claude reports `No such tool available` for one of them, or Codex reports
 - **Linking machines:** `t3_environment_link`, `t3_environment_links`,
   `t3_environment_unlink`.
 - **Moving a thread:** `t3_thread_transfer`.
-- **Managing T3 Code projects:** `t3_project_create`, `t3_project_delete`,
+- **Managing UI projects:** `t3_project_create`, `t3_project_delete`,
   `t3_project_clone`.
 - **Devices:** `device_open`, `device_close`, `device_list`,
   `device_screenshot`.
@@ -500,7 +503,7 @@ If Claude reports `No such tool available` for one of them, or Codex reports
 
 ### Opening files in a host editor
 
-T3 Code's **Open in VS Code** button is disabled in the Sandbox. Use your own
+Booley UI's **Open in VS Code** button is disabled in the Sandbox. Use your own
 editor on the host instead: open the Project Root, or a thread's worktree under
 `.booley/t3-worktrees/` in the Project's main checkout. After untrusted agent
 work, first read the advice on the
