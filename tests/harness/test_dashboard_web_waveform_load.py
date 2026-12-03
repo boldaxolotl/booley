@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,7 +16,7 @@ from tests.bwave.native_binary import fake_native_binary
 from tests.execution_test_support import wait_for
 from tests.file_lock_probe import handle_lock_is_held
 from tests.harness import test_dashboard_web_waveform as route_tests
-from tests.harness.test_dashboard_web_waveform import _client, _info, _named, _window
+from tests.harness.test_dashboard_web_waveform import _client, _info, _named, _point, _window
 from tests.time_budget import hang_guard_s, scaled
 
 pytestmark = [
@@ -93,6 +94,7 @@ def test_engine_cap_answers_429_and_the_snapshot_stays_prompt(
         assert len(fake.calls()) == CAP, "engine processes started"
         assert {r.result().status_code for r in held if r.done()} == {429}
         assert _info(client, world.wt, trace).status_code == 429
+        assert _point(client, world.wt, trace).status_code == 429
         with ThreadPoolExecutor(1) as pool:
             snapshot = pool.submit(client.get, "/api/snapshot", params={"worktree": str(world.wt)})
             assert snapshot.result(timeout=hang_guard_s()).status_code == 200
@@ -183,6 +185,64 @@ def test_a_window_query_past_its_deadline_is_stopped_and_frees_its_slot(
 
     assert [r.status_code for r in late] == [503] * CAP
     assert after.status_code == 200, after.text
+
+
+def test_a_newer_point_request_stops_the_older_engine_process_without_stopping_window(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    point_body = json.dumps(
+        {
+            "start": 20,
+            "end": 21,
+            "columns": 1,
+            "rows": [
+                {
+                    "name": "tb.clk",
+                    "width": 1,
+                    "initial": {"bits": "1", "value": "1"},
+                    "changes": [],
+                }
+            ],
+        }
+    )
+    fake.answer("window", "--time=10t:11t", hang_s=10 * hang_guard_s())
+    fake.answer("window", "--time=20t:21t", stdout=point_body)
+    fake.answer("window", "--time=30t:31t", script=_OVERFLOW_WRITE)
+    fake.answer("window", "--time=0t:100t", hang_s=10 * hang_guard_s())
+    fake.answer("window", "--time=0t:200t", stdout="{}")
+    trace = _named(world.wt)
+
+    with _client(world, feature_flags) as client, ThreadPoolExecutor(2) as pool:
+        win_req = pool.submit(
+            _window, client, world.wt, trace, view="v0", ticks="0:100", columns=2
+        )
+        old_point = pool.submit(_point, client, world.wt, trace, view="v0", tick=10)
+        try:
+            wait_for(
+                lambda: len(fake.calls()) >= 2,
+                failure="window and older point engine processes did not start",
+                timeout_s=hang_guard_s(),
+            )
+            new_point = _point(client, world.wt, trace, view="v0", tick=20)
+            old_point_res = old_point.result(timeout=hang_guard_s())
+            assert not win_req.done(), "a point request must not supersede a window request"
+            win_finish = _window(client, world.wt, trace, view="v0", ticks="0:200", columns=2)
+            win_old_res = win_req.result(timeout=hang_guard_s())
+            oversized_point = _point(client, world.wt, trace, view="v0", tick=30)
+        finally:
+            if not old_point.done():
+                _point(client, world.wt, trace, view="v0", tick=20)
+                old_point.result(timeout=hang_guard_s())
+            if not win_req.done():
+                _window(client, world.wt, trace, view="v0", ticks="0:200", columns=2)
+                win_req.result(timeout=hang_guard_s())
+
+    assert new_point.status_code == 200, new_point.text
+    assert old_point_res.status_code == 409, old_point_res.text
+    assert win_finish.status_code == 200, win_finish.text
+    assert win_old_res.status_code == 409, win_old_res.text
+    assert oversized_point.status_code == 413, oversized_point.text
 
 
 _OVERFLOW_WRITE = (

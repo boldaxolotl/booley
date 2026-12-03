@@ -268,6 +268,7 @@ def test_pass_line_names_each_targets_seed_mechanism(tmp_path, monkeypatch):
         '[iv_tpl]\ntests = ["a"]\nseed = "+seed={seed}"\n'
         '[cc]\ntests = ["a"]\n'
         '[cc_vl]\ntests = ["a"]\n'
+        '[cc_vl.variants.a]\ndefault = "rand"\nrand = ["+verilator+rand+reset+2"]\n'
     )
     targets = {
         "vl": _target("verilator"),
@@ -434,6 +435,14 @@ def test_random_initialization_note(tmp_path, monkeypatch, options, legacy, vari
             "carries arguments, but a Cocotb Target's Test Variants carry environment "
             "only; move the values into env",
             id="cocotb-arguments",
+        ),
+        pytest.param(
+            '[sim]\ntests = ["a"]\n[sim.variants.a]\ndefault = "v"\nv = ["--trace"]\n',
+            _target("verilator", cocotb=True),
+            "tests.toml cannot apply to Target 'sim': tests.toml [sim].variants.a.v "
+            "argument '--trace' is not allowed on a Cocotb Verilator Target: only "
+            "runtime plusargs ('+...') are accepted",
+            id="cocotb-verilator-dash-flag",
         ),
         pytest.param(
             '[sim]\ntests = ["a"]\ndefault_seed = 7\n',

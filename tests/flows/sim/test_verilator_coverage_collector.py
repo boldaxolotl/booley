@@ -14,6 +14,7 @@ from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     CoverageCollectionRequest,
     CoverageSource,
+    CoverageSourceKind,
     CoverageTarget,
     SelectedCoverageRun,
     SimulationBuildResult,
@@ -1077,17 +1078,87 @@ def test_native_source_presence_precedes_metric_filtering(
         assert result.unrecognized_records
 
 
-def test_native_entry_in_an_exported_header_keeps_its_native_name(tmp_path: Path) -> None:
-    """A header the build read from its export keeps the export name, in every Project."""
-    export = "src/acme_demo_counter_1/rtl/inc/defs.svh"
-    payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", export)
+_V1 = "src/acme_demo_counter_1"
+_DEFS = "rtl/inc/defs.svh"
+_HDR: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    (f"{_V1}/{_DEFS}", _DEFS, "foreign", True),
+)
+_OVERLAP: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    ("defs.svh", "defs.svh", "rtl", False),
+    (f"{_V1}/rtl/defs.svh", "rtl/defs.svh", "foreign", True),
+)
+_AMBIG_BARE: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    ("defs.svh", "defs.svh", "rtl", False),
+    ("rtl/defs.svh", "rtl/defs.svh", "rtl", False),
+)
+_AMBIG_EXP: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    (f"{_V1}/rtl/defs.svh", "a/defs.svh", "foreign", True),
+    (f"{_V1}/rtl/defs.svh", "b/defs.svh", "foreign", True),
+)
 
-    result = collect(_request(tmp_path, "exported-header"), _PresenceExecution(payload))
 
+@pytest.mark.parametrize(
+    ("specs", "native_path", "expected_source"),
+    [
+        (_HDR, f"{_V1}/{_DEFS}", _DEFS),
+        (_HDR, f"/build/{_V1}/{_DEFS}", _DEFS),
+        (_HDR, f"./{_V1}/rtl/../{_DEFS}", _DEFS),
+        (_HDR, r"src\acme_demo_counter_1\rtl\inc\defs.svh", _DEFS),
+        (_OVERLAP, f"/build/{_V1}/rtl/defs.svh", "rtl/defs.svh"),
+        (
+            _HDR,
+            "/usr/local/share/verilator/include/verilated.v",
+            "/usr/local/share/verilator/include/verilated.v",
+        ),
+        (_HDR, f"src/external_lib_1/{_DEFS}", f"src/external_lib_1/{_DEFS}"),
+        (_HDR, f"{_V1}/rtl/inc/unlisted.svh", f"{_V1}/rtl/inc/unlisted.svh"),
+        (_AMBIG_BARE, f"{_V1}/rtl/defs.svh", f"{_V1}/rtl/defs.svh"),
+        (_AMBIG_EXP, f"{_V1}/rtl/defs.svh", f"{_V1}/rtl/defs.svh"),
+    ],
+    ids=[
+        "project-exact",
+        "project-build-prefix",
+        "project-dot-segments",
+        "project-windows-sep",
+        "export-beats-bare-suffix",
+        "external-eda-tool",
+        "external-core",
+        "unlisted",
+        "ambiguous-bare",
+        "ambiguous-export",
+    ],
+)
+def test_exported_header_normalization(
+    tmp_path: Path,
+    specs: tuple[tuple[str, str, CoverageSourceKind, bool], ...],
+    native_path: str,
+    expected_source: str,
+) -> None:
+    sources = tuple(CoverageSource(n, p, k, export_qualified=eq) for n, p, k, eq in specs)
+    payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", native_path)
+    result = collect(_request(tmp_path, "hdr", sources=sources), _PresenceExecution(payload))
     assert result.status == "complete", _collection_detail(result)
-    assert result.native_sources == (export,)
+    assert result.native_sources == (expected_source,)
     (point,) = result.points
-    assert point.identity.source == export
+    assert point.identity.source == expected_source and point.disposition == {"kind": "unscored"}
+    if expected_source == _DEFS:
+        v2_exp = f"src/acme_demo_counter_2/{_DEFS}"
+        v2_src = (CoverageSource(v2_exp, _DEFS, "foreign", export_qualified=True),)
+        v2_pay = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", v2_exp)
+        assert (
+            collect(_request(tmp_path / "v2", "hdr", sources=v2_src), _PresenceExecution(v2_pay))
+            .points[0]
+            .id
+            == point.id
+        )
+        dup_pay = payload + _native_entry("line", "block", hits=2).replace(
+            "rtl/counter.sv", f"{_V1}/{_DEFS}"
+        )
+        dup = collect(
+            _request(tmp_path / "dup", "hdr", sources=sources), _PresenceExecution(dup_pay)
+        )
+        assert dup.status == "complete" and len(dup.points) == 1
+        assert dict(dup.points[0].hits_by_run) == {"run:001:hdr": 3}
 
 
 def test_native_entry_in_the_authored_source_matches_through_the_export_name(

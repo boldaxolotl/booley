@@ -11,7 +11,14 @@ from booley.bwave import sessions
 from tests.bwave.native_binary import fake_native_binary
 from tests.conftest import MINIMAL_FST_BYTES, symlink_or_skip
 from tests.harness import test_dashboard_web_waveform as route_tests
-from tests.harness.test_dashboard_web_waveform import LISTING, _client, _info, _named, _window
+from tests.harness.test_dashboard_web_waveform import (
+    LISTING,
+    _client,
+    _info,
+    _named,
+    _point,
+    _window,
+)
 
 pytestmark = route_tests.pytestmark
 world = route_tests.world
@@ -102,6 +109,7 @@ def test_trace_info_ignores_a_session_alias_that_cannot_resolve(
         ({"returncode": 1}, {}, 500, "exit status 1"),
         (None, {"view": ""}, 400, "view is required"),
         (None, {"rows": ()}, 400, "row is required"),
+        (None, {"rows": ["tb.clk%h"] * 257}, 400, "at most 256"),
         (None, {"rows": ["tb.clk%x"]}, 400, "row: the radix"),
         (None, {"rows": ["tb.\0%h"]}, 400, "NUL"),
         (None, {"ticks": "20:10"}, 400, "ticks"),
@@ -114,6 +122,7 @@ def test_trace_info_ignores_a_session_alias_that_cannot_resolve(
         "engine-exit",
         "no-view",
         "no-row",
+        "too-many-rows",
         "radix",
         "nul",
         "ticks",
@@ -195,3 +204,53 @@ def test_window_reports_an_engine_that_cannot_start(world, feature_flags, tmp_pa
 
     assert response.status_code == 500, response.text
     assert "could not start" in response.json()["error"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "request_", "status", "text"),
+    [
+        ({"returncode": 2, "stderr": "ERROR: no signal 'tb.gone'\n"}, {}, 400, "tb.gone"),
+        ({"returncode": 1}, {}, 500, "exit status 1"),
+        ({"stdout": "not json"}, {}, 500, "unreadable point"),
+        (None, {"view": ""}, 400, "view is required"),
+        (None, {"rows": ()}, 400, "row is required"),
+        (None, {"rows": ["tb.clk%h"] * 257}, 400, "at most 256"),
+        (None, {"rows": ["tb.clk%x"]}, 400, "row: the radix"),
+        (None, {"rows": ["tb.\0%h"]}, 400, "NUL"),
+        (None, {"tick": None}, 400, "tick"),
+        (None, {"tick": "-1"}, 400, "tick"),
+        (None, {"tick": "abc"}, 400, "tick"),
+        (None, {"tick": "01"}, 400, "tick"),
+        (None, {"tick": str(1 << 64)}, 400, "tick"),
+        (None, {"tick": "9" * 4400}, 400, "tick"),
+    ],
+    ids=[
+        "engine-usage",
+        "engine-exit",
+        "bad-json",
+        "no-view",
+        "no-row",
+        "too-many-rows",
+        "radix",
+        "nul",
+        "no-tick",
+        "negative-tick",
+        "alpha-tick",
+        "leading-zero",
+        "u64-overflow",
+        "too-many-digits",
+    ],
+)
+def test_point_refuses_what_the_engine_or_request_cannot_answer(
+    world, feature_flags, tmp_path, monkeypatch, answer, request_, status, text
+):
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    fake.answer("window", **(answer or {}))
+    trace = _named(world.wt)
+
+    with _client(world, feature_flags) as client:
+        response = _point(client, world.wt, trace, **request_)
+
+    assert response.status_code == status, response.text
+    assert text in response.json()["error"]
+    assert len(fake.calls()) == (answer is not None)

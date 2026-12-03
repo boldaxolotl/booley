@@ -1952,3 +1952,42 @@ def test_sandbox_login_leaves_visitor_policy_untouched(
     reg.apply_stored_credential(app, home=home)
     assert login.read_text(encoding="utf-8") == body
     assert not (login.parent / ".booley-sandbox-login").exists()
+
+
+def test_post_signin_applies_claude_first_run_settings_without_overwriting_existing(
+    first_run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = first_run.home
+    (first_run.booley_dir / "booley.toml").write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    _multi_cli_start(
+        monkeypatch, app="claude", record="claude=subscription", primary_auth="subscription"
+    )
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert not reg.claude_config_path(home).exists()
+    assert not reg.claude_settings_path(home).exists()
+
+    login = auth_token.subscription_creds_path("claude", home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    login.write_bytes(_host_login_body("claude").replace("HOST", "SANDBOX").encode())
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is True
+    assert _claude_settings(home)["theme"] == "dark"
+
+    _write_claude_config(home, {"hasCompletedOnboarding": False, "keep": 1})
+    reg.claude_settings_path(home).write_bytes(json.dumps({"theme": "light"}).encode())
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is False
+    assert _claude_config(home)["keep"] == 1
+    assert _claude_settings(home)["theme"] == "light"
+
+    _write_claude_config(home, {"theme": "light-daltonized"})
+    reg.claude_settings_path(home).unlink()
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is True
+    assert _claude_config(home)["theme"] == "light-daltonized"
+    assert not reg.claude_settings_path(home).exists()
+
+    reg.claude_config_path(home).write_bytes(b"{not json")
+    assert incontainer_t3.main(["post-signin"]) == 1
+    assert "error:" in capsys.readouterr().err
+    assert reg.claude_config_path(home).read_bytes() == b"{not json"

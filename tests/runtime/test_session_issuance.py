@@ -3525,7 +3525,8 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     }
 
     off_spec, off_path, _ = issue_project(project, agent_app="claude")
-    assert runtime_spec.t3_policy_path(project).read_bytes() == SHIPPED_T3_POLICY
+    policy_file = runtime_spec.t3_policy_path(project)
+    assert policy_file.read_bytes() == SHIPPED_T3_POLICY
     expected_post_start = (
         "(cp /home/agent/.claude-creds-seed.json /home/agent/.claude/.credentials.json "
         "&& chmod 600 /home/agent/.claude/.credentials.json) 2>/dev/null || true; "
@@ -3533,18 +3534,16 @@ def test_sandbox_login_flag_controls_subscription_seeding(
         "&& chmod 600 /home/agent/.codex/auth.json) 2>/dev/null || true; "
         f"{dc._runtime_start_tail(off_spec['postStartCommand'].rsplit(' && ', 1)[-1])}"
     )
-    expected_post_create = (
+    assert off_spec["postCreateCommand"] == (
         "cp -n /home/agent/.claude-config-seed.json /home/agent/.claude.json 2>/dev/null || true; "
         f"{expected_post_start}"
     )
-    assert off_spec["postCreateCommand"] == expected_post_create
     assert off_spec["postStartCommand"] == expected_post_start
     assert seed_targets <= set(_targets(off_spec))
     assert (
         off_spec["remoteEnv"]["CLAUDE_CODE_OAUTH_TOKEN"] == "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
     )
-    off_volumes = _volumes(off_spec)
-    off_mounts = set(_targets(off_spec))
+    off_volumes, off_mounts = _volumes(off_spec), set(_targets(off_spec))
 
     _set_toml(project, request, _SANDBOX_LOGIN_TOML + _CLAUDE_AND_CODEX)
     (home / ".claude.json").write_bytes(json.dumps({"primaryApiKey": "SYNTHETIC"}).encode())
@@ -3560,11 +3559,23 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     assert not any(t in _hooks(on_spec) for t in seed_targets)
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in on_spec["remoteEnv"]
     assert _volumes(on_spec) == off_volumes
-    assert on_outcome.mounts.login_seeds == ()
-    assert on_outcome.mounts.config_seed is False
-    assert json.loads(runtime_spec.t3_policy_path(project).read_bytes())["limits"][
-        "providers"
-    ] == {"allowedDrivers": ["claudeAgent", "codex"], "instances": {"codex": {"locked": True}}}
+    assert on_outcome.mounts.login_seeds == () and on_outcome.mounts.config_seed is False
+    on_policy_bytes = policy_file.read_bytes()
+    on_policy = json.loads(on_policy_bytes)
+    assert on_policy["limits"]["providers"] == {
+        "allowedDrivers": ["claudeAgent", "codex"],
+        "instances": {"codex": {"locked": True}},
+    }
+    assert [s["id"] for s in on_policy["settings"]["defaultProjectScripts"]["value"]] == [
+        "booley-worktree-prepare",
+        "booley-dashboard",
+        "booley-signin-claude",
+        "booley-signin-codex",
+    ]
+    assert (
+        f"io.booley.t3-policy-sha256={hashlib.sha256(on_policy_bytes).hexdigest()}"
+        in on_spec["runArgs"]
+    )
     runtime_spec.validate(project, on_spec, dc.devcontainer_path(project))
 
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORT")
@@ -3583,6 +3594,55 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     runtime_spec.validate(project, claude_spec, claude_path)
 
 
+def test_sandbox_login_toggle_without_host_seeds_invalidates_container_reuse(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    codex_only = '[agent]\nclis = ["codex"]\n'
+    project, home = _multi_cli_host(issued, monkeypatch, request, codex_only)
+    shutil.rmtree(home / ".codex")
+    shutil.rmtree(home / ".claude")
+    policy_file = runtime_spec.t3_policy_path(project)
+
+    off_spec, off_path, off_issuance = issue_project(project, agent_app="codex")
+    off_scripts = json.loads(policy_file.read_bytes())["settings"]["defaultProjectScripts"][
+        "value"
+    ]
+    assert [s["id"] for s in off_scripts] == ["booley-worktree-prepare", "booley-dashboard"]
+    off_labels = dict(label.split("=", 1) for label in runtime_spec.labels(off_issuance))
+
+    _set_toml(project, request, _SANDBOX_LOGIN_TOML + codex_only)
+    with pytest.raises(
+        runtime_spec.RuntimeSpecError, match="T3 Code policy digest label has drifted"
+    ):
+        runtime_spec.validate(project, off_spec, off_path)
+    on_spec, on_path, on_issuance = issue_project(project, agent_app="codex")
+    on_policy = json.loads(policy_file.read_bytes())
+    assert on_policy["limits"]["providers"]["allowedDrivers"] == ["codex"]
+    assert [s["id"] for s in on_policy["settings"]["defaultProjectScripts"]["value"]] == [
+        "booley-worktree-prepare",
+        "booley-dashboard",
+        "booley-signin-codex",
+    ]
+    assert on_issuance.spec_sha256 != off_issuance.spec_sha256
+    assert not runtime_spec.labels_cover(on_issuance, off_labels)
+    on_labels = dict(label.split("=", 1) for label in runtime_spec.labels(on_issuance))
+    runtime_spec.validate(project, on_spec, on_path)
+
+    _set_toml(project, request, codex_only)
+    with pytest.raises(
+        runtime_spec.RuntimeSpecError, match="issuance labels differ from host authority"
+    ):
+        runtime_spec.validate(project, on_spec, on_path)
+    back_spec, back_path, back_issuance = issue_project(project, agent_app="codex")
+    assert back_issuance.spec_sha256 == off_issuance.spec_sha256
+    assert not runtime_spec.labels_cover(back_issuance, on_labels)
+    back_scripts = json.loads(policy_file.read_bytes())["settings"]["defaultProjectScripts"][
+        "value"
+    ]
+    assert [s["id"] for s in back_scripts] == ["booley-worktree-prepare", "booley-dashboard"]
+    runtime_spec.validate(project, back_spec, back_path)
+
+
 @pytest.mark.parametrize("policy", ["api_key", "gateway"])
 def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
     policy: str, issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
@@ -3595,33 +3655,69 @@ def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
     }
     project, _ = _multi_cli_host(issued, monkeypatch, request, toml, env=env)
     off_spec, off_path, off_issuance = issue_project(project, agent_app="claude")
-    assert runtime_spec.t3_policy_path(project).read_bytes() == SHIPPED_T3_POLICY
+    policy_file = runtime_spec.t3_policy_path(project)
+    assert policy_file.read_bytes() == SHIPPED_T3_POLICY
 
     _set_toml(project, request, _SANDBOX_LOGIN_TOML + toml)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy lock has drifted"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy digest label"):
         runtime_spec.validate(project, off_spec, off_path)
     on_spec, on_path, on_issuance = issue_project(project, agent_app="claude")
 
+    on_policy_bytes = policy_file.read_bytes()
     on_body = runtime_spec.without_issuance_labels(on_spec)
     off_body = runtime_spec.without_issuance_labels(off_spec)
-    assert on_body["runArgs"] == [*off_body["runArgs"], "--label", "booley.t3-codex-locked=true"]
+    digest_label = f"io.booley.t3-policy-sha256={hashlib.sha256(on_policy_bytes).hexdigest()}"
+    assert on_body["runArgs"] == [*off_body["runArgs"], "--label", digest_label]
     assert {k: v for k, v in on_body.items() if k != "runArgs"} == {
         k: v for k, v in off_body.items() if k != "runArgs"
     }
     assert on_issuance.spec_sha256 != off_issuance.spec_sha256
-    off_labels = dict(item.split("=", 1) for item in runtime_spec.labels(off_issuance))
-    on_labels = dict(item.split("=", 1) for item in runtime_spec.labels(on_issuance))
-    assert not runtime_spec.labels_cover(on_issuance, off_labels)
-    assert not runtime_spec.labels_cover(off_issuance, on_labels)
-    assert json.loads(runtime_spec.t3_policy_path(project).read_bytes())["limits"]["providers"][
-        "instances"
-    ] == {"codex": {"locked": True}}
+    assert not runtime_spec.labels_cover(
+        on_issuance, dict(item.split("=", 1) for item in runtime_spec.labels(off_issuance))
+    )
+    assert not runtime_spec.labels_cover(
+        off_issuance, dict(item.split("=", 1) for item in runtime_spec.labels(on_issuance))
+    )
+    assert json.loads(on_policy_bytes)["limits"]["providers"]["instances"] == {
+        "codex": {"locked": True}
+    }
     runtime_spec.validate(project, on_spec, on_path)
 
-    runtime_spec.t3_policy_path(project).write_bytes(SHIPPED_T3_POLICY)
+    policy_file.write_bytes(SHIPPED_T3_POLICY)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="issued T3 Code policy"):
         runtime_spec.validate(project, on_spec, on_path)
 
     _set_toml(project, request, toml)
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy lock has drifted"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="issuance labels differ"):
         runtime_spec.validate(project, on_spec, on_path)
+
+
+def test_validate_rejects_mismatched_t3_policy_digest_label(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    codex_only = '[agent]\nclis = ["codex"]\n'
+    project, _ = _multi_cli_host(issued, monkeypatch, request, _SANDBOX_LOGIN_TOML + codex_only)
+    on_spec, on_path, _ = issue_project(project, agent_app="codex")
+    tampered = json.loads(json.dumps(on_spec))
+    tampered["runArgs"] = [
+        "io.booley.t3-policy-sha256=" + "0" * 64
+        if arg.startswith("io.booley.t3-policy-sha256=")
+        else arg
+        for arg in tampered["runArgs"]
+    ]
+    new_digest = runtime_spec._spec_digest(tampered)
+    tampered["runArgs"] = [
+        f"booley.spec-digest={new_digest}" if arg.startswith("booley.spec-digest=") else arg
+        for arg in tampered["runArgs"]
+    ]
+    on_path.write_text(dc.render_devcontainer_json(tampered), encoding="utf-8")
+    stamp_file = runtime_spec.stamp_path(project)
+    stamp_data = json.loads(stamp_file.read_text(encoding="utf-8"))
+    stamp_data["spec_sha256"] = new_digest
+    stamp_data["file_sha256"] = hashlib.sha256(on_path.read_bytes()).hexdigest()
+    stamp_file.write_text(json.dumps(stamp_data), encoding="utf-8")
+    assert runtime_spec.t3_policy_path(project).is_file()
+    with pytest.raises(
+        runtime_spec.RuntimeSpecError, match="T3 Code policy digest label has drifted"
+    ):
+        runtime_spec.validate(project, tampered, on_path)

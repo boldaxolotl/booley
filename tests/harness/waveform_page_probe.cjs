@@ -69,7 +69,9 @@ if (scenario.mode === 'drawing') {
     () => ({ getPropertyValue: (k) => PALETTES[activeTheme][k] || '' }),
   );
   const win = scenario.windowJson !== undefined ? parseWindowJson(scenario.windowJson) : scenario.windowData;
-  const drawing = buildDrawing(scenario.info, win, scenario.width);
+  const cursorWin = scenario.cursorWindowJson !== undefined ? parseWindowJson(scenario.cursorWindowJson) : (scenario.cursorWindow || null);
+  const selOrCursor = scenario.selection !== undefined ? scenario.selection : (scenario.cursorTick !== undefined && scenario.cursorTick !== null ? BigInt(scenario.cursorTick) : null);
+  const drawing = buildDrawing(scenario.info, win, scenario.width, selOrCursor, cursorWin);
   const renders = {};
   for (const theme of scenario.renderThemes || []) {
     activeTheme = theme;
@@ -81,22 +83,89 @@ if (scenario.mode === 'drawing') {
   process.exit(0);
 }
 
+if (scenario.mode === 'nav') {
+  const exp = loadExports();
+  const results = scenario.calls.map((c) => {
+    const fn = exp[c.fn];
+    if (typeof fn !== 'function') return { ok: false, error: `missing export ${c.fn}` };
+    const args = c.args.map((a) => (a && typeof a === 'object' && a.$big !== undefined ? BigInt(a.$big) : a));
+    return { ok: true, value: fn(...args) };
+  });
+  dump({ results });
+  process.exit(0);
+}
+
+class FakeAbortController {
+  constructor() {
+    this.signal = {
+      aborted: false,
+      _listeners: [],
+      addEventListener(t, fn) { if (t === 'abort') this._listeners.push(fn); },
+    };
+  }
+  abort() {
+    if (this.signal.aborted) return;
+    this.signal.aborted = true;
+    for (const fn of this.signal._listeners) fn();
+  }
+}
+
 function makeEl(id, hidden) {
-  const el = { id, hidden: Boolean(hidden), textContent: '', className: '', title: '', style: {}, dataset: {}, children: [], clientWidth: 0, width: 0, height: 0 };
+  const listeners = [];
+  const captured = new Set();
+  const el = {
+    id, hidden: Boolean(hidden), disabled: false, textContent: '', className: '', title: '',
+    style: {}, dataset: {}, children: [], clientWidth: 0, width: 0, height: 0,
+    addEventListener: (t, fn) => listeners.push({ t, fn }),
+    _emit: (t, evt) => listeners.filter((l) => l.t === t).forEach((l) => l.fn(evt)),
+    setPointerCapture: (pid) => captured.add(pid),
+    releasePointerCapture: (pid) => captured.delete(pid),
+    hasPointerCapture: (pid) => captured.has(pid),
+  };
   el.appendChild = (c) => { el.children.push(c); return c; };
   el.replaceChildren = (...kids) => { el.children = [...kids]; };
   return el;
 }
 
-const hiddenDefaults = new Set(['wave-header', 'wave-error']);
+const hiddenDefaults = new Set(['wave-header', 'wave-error', 'wave-notice']);
+const disabledDefaults = new Set(['wave-zoom-in', 'wave-zoom-out', 'wave-fit']);
 const els = {};
-const byId = (id) => (els[id] = els[id] || makeEl(id, hiddenDefaults.has(id)));
+const byId = (id) => {
+  if (!els[id]) {
+    els[id] = makeEl(id, hiddenDefaults.has(id));
+    if (disabledDefaults.has(id)) els[id].disabled = true;
+  }
+  return els[id];
+};
 const plot = byId('wave-plot');
 plot.clientWidth = scenario.width || 600;
+if (scenario.shrinkPlotOnValues !== undefined) {
+  const valuesNode = byId('wave-values');
+  const origReplace = valuesNode.replaceChildren;
+  valuesNode.replaceChildren = (...kids) => {
+    origReplace(...kids);
+    if (kids.some((k) => k && k.textContent && k.textContent.length > 1)) {
+      plot.clientWidth = scenario.shrinkPlotOnValues;
+    }
+  };
+}
+const namesEl = byId('wave-names');
+if (scenario.valueShrinkWidth !== undefined) {
+  const origReplace = namesEl.replaceChildren;
+  namesEl.replaceChildren = (...kids) => {
+    origReplace(...kids);
+    if (kids.some((k) => k.children?.some((c) => c.className === 'wave-value'))) {
+      plot.clientWidth = scenario.valueShrinkWidth;
+    }
+  };
+}
 const canvas = byId('wave-canvas');
 const ops = [];
 const ctx = makeCanvasCtx(ops);
 canvas.getContext = (kind) => (kind === '2d' ? ctx : null);
+canvas.getBoundingClientRect = () => ({
+  left: 0, top: 0, width: plot.clientWidth, height: canvas.height / (scenario.dpr || 2),
+});
 
 let theme = scenario.theme || 'light';
 const winListeners = [];
@@ -117,11 +186,29 @@ function replyWith(res) {
 }
 
 function fetchStandIn(url, options) {
-  fetches.push({ url, cache: options && options.cache });
+  const signal = options && options.signal;
+  const entry = { url, cache: options && options.cache, aborted: Boolean(signal && signal.aborted) };
+  fetches.push(entry);
   const path = url.split('?')[0];
   const res = (routes[path] || []).shift() || { status: 404, body: { error: 'Not Found' } };
-  if (!res.held) return replyWith(res);
-  return new Promise((resolve) => { (held[path] = held[path] || []).push(() => resolve(replyWith(res))); });
+  if (!res.held) {
+    if (signal) signal.addEventListener('abort', () => { entry.aborted = true; });
+    return replyWith(res);
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = () => { if (!settled) { settled = true; resolve(replyWith(res)); } };
+    (held[path] = held[path] || []).push(finish);
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        entry.aborted = true;
+        if (!res.ignoreAbort && !settled) {
+          settled = true;
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        }
+      });
+    }
+  });
 }
 
 const parsedUrl = new URL(scenario.url, 'http://127.0.0.1:8090');
@@ -143,21 +230,40 @@ const context = {
   getComputedStyle: winObj.getComputedStyle,
   matchMedia: winObj.matchMedia,
   devicePixelRatio: winObj.devicePixelRatio,
-  URL, URLSearchParams, fetch: fetchStandIn,
+  URL, URLSearchParams, AbortController: FakeAbortController, fetch: fetchStandIn,
   BigInt, Math, Number, String, Array, Object, Error, SyntaxError, RegExp, JSON,
 };
 
+const emitWin = (t, evt) => winListeners.filter((l) => l.t === t).forEach((l) => l.fn(evt));
 const settle = async () => { for (let i = 0; i < 40; i += 1) await new Promise((r) => setImmediate(r)); };
 const snap = () => ({
+  url: context.location.pathname + context.location.search,
   error: byId('wave-error').textContent,
   errorHidden: byId('wave-error').hidden,
+  notices: byId('wave-notice').children.length
+    ? byId('wave-notice').children.map((c) => c.textContent)
+    : (byId('wave-notice').textContent ? [byId('wave-notice').textContent] : []),
+  noticeHidden: byId('wave-notice').hidden,
   viewHidden: byId('wave-view').hidden,
   viewState: byId('wave-view').dataset.state || '',
   statusHidden: byId('wave-status').hidden,
   corner: byId('wave-corner').textContent,
-  labels: byId('wave-names').children.map((c) => ({ text: c.textContent, title: c.title })),
-  header: byId('wave-header').children.map((c) => c.textContent),
+  range: byId('wave-range').textContent,
+  cursorText: byId('wave-cursor').textContent,
+  cornerHeight: byId('wave-corner').style.height || '',
+  labels: byId('wave-names').children.map((c) => ({
+    className: c.className,
+    text: c.textContent || c.children.map((k) => k.textContent).join(' '),
+    title: c.title,
+    color: c.dataset.color || null,
+    parts: c.children.map((k) => ({ className: k.className, text: k.textContent, state: k.dataset.state || null })),
+  })),
+  values: byId('wave-values').children.map((c) => ({ text: c.textContent, title: c.title, state: c.dataset.state || '' })),
+  header: byId('wave-header').children.length
+    ? byId('wave-header').children.map((c) => c.textContent)
+    : [byId('wave-trace').textContent, byId('wave-range').textContent, byId('wave-cursor').textContent].filter(Boolean),
   headerHidden: byId('wave-header').hidden,
+  dragging: canvas.dataset.dragging || '',
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },
   opCount: ops.length,
   lastBg: [...ops].reverse().find((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0)?.fill || '',
@@ -170,13 +276,37 @@ const snap = () => ({
   for (const s of scenario.steps || []) {
     if (s.resize !== undefined) {
       plot.clientWidth = s.resize;
-      winListeners.filter((l) => l.t === 'resize').forEach((l) => l.fn());
+      emitWin('resize', {});
     } else if (s.theme !== undefined) {
       theme = s.theme;
       mediaListeners.forEach((fn) => fn({ matches: theme === 'dark' }));
     } else if (s.release !== undefined) {
       const fn = (held[s.release] || []).shift();
       if (fn) fn();
+    } else if (s.wheel !== undefined) {
+      canvas._emit('wheel', { clientX: s.wheel.x, deltaY: s.wheel.deltaY, preventDefault() {} });
+    } else if (s.clickButton !== undefined) {
+      const btn = byId(s.clickButton);
+      if (!btn.disabled) btn._emit('click', { preventDefault() {} });
+    } else if (s.clickCanvas !== undefined) {
+      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: s.clickCanvas.x, preventDefault() {} });
+      emitWin('pointerup', { button: 0, pointerId: 1, clientX: s.clickCanvas.x });
+    } else if (s.drag !== undefined) {
+      const d = s.drag;
+      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, preventDefault() {} });
+      emitWin('pointermove', { pointerId: 1, clientX: d.toX });
+      if (d.loseCapture) {
+        canvas._emit('lostpointercapture', { pointerId: 1 });
+      } else {
+        const upX = d.releaseOutside ? d.toX + 200 : d.toX;
+        emitWin('pointerup', { button: 0, pointerId: 1, clientX: upX });
+      }
+      if (d.afterMoveX !== undefined) emitWin('pointermove', { pointerId: 1, clientX: d.afterMoveX });
+    } else if (s.key !== undefined) {
+      emitWin('keydown', {
+        key: s.key, shiftKey: Boolean(s.shiftKey), ctrlKey: false, metaKey: false, altKey: false,
+        target: { tagName: s.targetTag || 'BODY', isContentEditable: false }, preventDefault() {},
+      });
     }
     await settle();
     views.push(snap());
