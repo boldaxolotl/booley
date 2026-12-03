@@ -2,8 +2,8 @@
 
 Takes a typed request and returns a :class:`DiagnosticReport`; the caller
 (Doctor) only renders it. The owner knows nothing of Doctor, CLI orchestration
-or rendering. The audit also notes a Verilator HDL sim Target that is not set up for
-randomized-initialization Test Runs.
+or rendering. The audit also notes a Verilator sim Target (HDL or Cocotb) that
+is not set up for randomized-initialization Test Runs.
 
 Permitted effects: reads ``<booley_dir>/tests.toml`` and the Project's
 ``.core`` files through :class:`TargetCatalog`; no subprocess, writes nothing.
@@ -223,12 +223,12 @@ def _x_init_settings(inspection: TargetInspection) -> dict[str, str]:
 def _note_random_initialization(
     selector: str, inspection: TargetInspection, plan: TargetTestPlan, findings: Findings
 ) -> None:
-    """NOTE a Verilator HDL Target not set up for randomized-initialization Test Runs.
+    """NOTE a Verilator sim Target (HDL or Cocotb) not set up for randomized-initialization runs.
 
     That takes both x-init build options at ``unique`` and a Test Variant that
-    passes a random-reset argument. Cocotb Targets have the ``cocotb`` adapter.
+    passes a random-reset argument.
     """
-    if plan.adapter != "verilator":
+    if plan.eda_tool != "verilator":
         return
     settings = _x_init_settings(inspection)
     unset: list[str] = []

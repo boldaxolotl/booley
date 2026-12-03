@@ -372,6 +372,8 @@ class TestShippedTestsTemplate:
         assert sections["sim_dut"]["tests"] == ["reset", "basic", "stress"]
 
     def test_commented_seed_and_variant_examples_load_when_enabled(self):
+        from booley.flows.target_test_plan import build_target_test_plan
+
         text = self._TEMPLATE.read_text(encoding="utf-8")
         for example in (
             '# seed = "+seed={seed}"',
@@ -381,10 +383,18 @@ class TestShippedTestsTemplate:
             '# short = ["+iters=1000"]',
             '# soak  = ["+iters=100000"]',
             '# fault = { args = ["+err_rate=5"], env = { FAULT_MODE = "1" } }',
-            '# xinit = ["+verilator+rand+reset+2"]',
+            "# [sim_cocotb]",
+            '# tests = ["test_reset", "test_count", "test_overflow"]',
+            '# skip = ["test_known_hang"]',
+            "# [sim_cocotb.variants.test_reset]",
+            '# default = "plain"',
+            "# plain = []",
         ):
             assert text.count(example) == 1, example
             text = text.replace(example, example.removeprefix("# "))
+        xinit = '# xinit = ["+verilator+rand+reset+2"]'
+        assert text.count(xinit) == 2
+        text = text.replace(xinit, xinit.removeprefix("# "))
         # The Variant table must follow the [sim_dut] keys it belongs to.
         head, variants = text.split("[sim_dut.variants.stress]")
         table, rest = variants.split("[sim_fast]")
@@ -400,6 +410,10 @@ class TestShippedTestsTemplate:
             "soak",
             "xinit",
         ]
+        plan = build_target_test_plan(
+            "sim_cocotb", sections["sim_cocotb"], adapter="cocotb", eda_tool="verilator"
+        )
+        assert [v.name for v in plan.variant_tables[0].variants] == ["plain", "xinit"]
 
 
 class TestSelectTemplateValidation:

@@ -114,7 +114,7 @@ always runs its Tests one at a time.
 <summary>With a cocotb testbench</summary>
 
 On a [Cocotb Target](#cocotb-targets-python-testbenches), Tests with the same
-seed and environment, Test Variants included, run as one batch in one simulator
+seed, Variant arguments, and environment run as one batch in one simulator
 process, one after another. Separate batches follow the same run-directory
 rule.
 
@@ -131,11 +131,11 @@ variable at zero, so the bug stays hidden when zero is also the reset value. A
 run with the `xinit` [Test Variant](TESTS.md#test-variants-variants) starts
 unreset state at random values instead.
 
-It works on Verilator Targets with an HDL testbench. On such a Target, a new
-scaffold gives each Test an `xinit` Variant, and Project Setup gives one to the
-reset and smoke Tests (or to the first Test, when it can't identify either).
-Both also add `--x-assign unique` and `--x-initial unique` to the Target's
-Verilator options.
+It works on Verilator Targets with either an HDL or a cocotb testbench. On
+such a Target, a new scaffold gives each Test an `xinit` Variant, and Project
+Setup gives one to the reset and smoke Tests (or to the first Test, when it
+can't identify either). Both also add `--x-assign unique` and
+`--x-initial unique` to the Target's Verilator options.
 
 1. Ask the agent, for example:
 
@@ -161,8 +161,6 @@ Limits:
   that relies on them starting at zero must initialize them.
 - A custom C++ `main()` must pass the command-line arguments to Verilator
   (`commandArgs`) before it builds the model.
-- It is not available on [Cocotb Targets](#cocotb-targets-python-testbenches),
-  whose Variants carry environment variables only.
 - With `--x-assign unique`, an explicit `X` in the design or testbench takes a
   value picked from the run's seed in every run, plain runs included.
 
@@ -226,8 +224,11 @@ How it differs from an SV Target:
   ahead of time; a wrong one comes back inconclusive when the test runs, with a
   reason that names this rule.
 - **No `select` or `seed` template in `tests.toml`.** Booley picks tests and
-  seeds through cocotb's own environment variables; a `select` is a setup
-  error. Test Variants carry `env` only. See [Seeds](TESTS.md#seeds-seed-default_seed).
+  seeds through cocotb's own environment variables (and also passes
+  `+verilator+seed+<seed>` on Verilator); a `select` is a setup error. On
+  Verilator, Test Variants may pass runtime plusargs (`+...`, including
+  `xinit`) and `env`; on Icarus, they carry `env` only. See
+  [Seeds](TESTS.md#seeds-seed-default_seed).
 - **Pass/fail comes from cocotb's `results.xml`**, not from
   [sentinels](#passfail-sentinels-and-cycle-counts). A missing
   or truncated `results.xml` is *inconclusive*, never a pass. RTL assertion
