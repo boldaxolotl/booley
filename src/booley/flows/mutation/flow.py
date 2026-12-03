@@ -1984,8 +1984,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         try:
             catalog = TargetCatalog.build(work_dir)
             handle = catalog.select(target, for_flow="sim")
-            parameters = catalog.inspect(handle).parameters
-            return target_test_plan(handle, adapter, parameters), parameters
+            inspection = catalog.inspect(handle)
+            parameters = inspection.parameters
+            return target_test_plan(
+                handle, adapter, parameters, eda_tool=inspection.eda_tool
+            ), parameters
         except (fusesoc_registry.FuseSocError, ValueError) as exc:
             raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
 

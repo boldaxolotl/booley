@@ -94,7 +94,7 @@ def _resolved_work_units(
 
     The request is resolved the way the Flow resolves it, then grouped into
     processes the way the Flow groups it: one per Test Run on an HDL Target,
-    one per environment and seed on a Cocotb Target. A seed Booley would draw
+    one per arguments, environment and seed on a Cocotb Target. A seed Booley would draw
     (``--seed random``, ``test@xN``) is unknown here, so each such Test Run
     counts as its own process, which is the most it can need. Raises
     ``ValueError`` for a request the Flow itself refuses.
@@ -103,7 +103,11 @@ def _resolved_work_units(
     # Sizing only: every HDL simulator launches one process per Test Run, and
     # the seeded one accepts each seed form the real Target might accept.
     plan = load_target_test_plan(
-        work_dir, target, identity=identity, adapter="cocotb" if cocotb else "verilator"
+        work_dir,
+        target,
+        identity=identity,
+        adapter="cocotb" if cocotb else "verilator",
+        eda_tool="verilator",
     )
     plan = replace(
         plan, tests=tuple(registered), skipped=tuple(name for name in registered if name in skips)
