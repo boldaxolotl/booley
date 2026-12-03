@@ -5,6 +5,7 @@ A memory claim holds while the reservations of all holders fit its budget.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -1159,3 +1160,72 @@ def test_a_busy_promotion_gate_leaves_a_takeover_unsubmitted(root, world):
         job_slots.CLASS_MEMORY, pid=101, memory=claim(None, run_alone=True), succeeds=flow
     )
     assert successor.seq == flow.seq
+
+
+def test_a_waiting_claim_replanned_in_place_keeps_its_queue_place(root, world):
+    plans = [claim(None, run_alone=True)]
+    other = make_store(root, world)
+    holder = join(other, world, 101, claim(600))
+    assert other.refresh(holder).state == HOLDING
+    spawn(world, 102)
+    spawn(world, 103)
+    submitted: list[job_slots.SlotToken] = []
+    later: list[job_slots.SlotToken] = []
+
+    def on_sleep(_seconds: float) -> None:
+        if not later:
+            later.append(other.submit(job_slots.CLASS_MEMORY, pid=103, memory=claim(300)))
+            plans.append(claim(500))
+            return
+        assert submitted[0].path.exists()  # the same entry, resized in place
+        waiting = other.memory_wait(102)
+        assert waiting is not None
+        assert waiting.describe().startswith("needs 500 MiB; 400 MiB free")
+        assert other.refresh(later[0]) == TokenState(QUEUED, position=1)
+        other.release(holder)
+
+    store = make_store(root, world, sleep=on_sleep)
+    token = store.acquire(
+        job_slots.CLASS_MEMORY,
+        pid=102,
+        memory=claim(None, run_alone=True),
+        replan=lambda _held: plans[-1],
+        on_submitted=submitted.append,
+    )
+    assert token.memory == claim(500)
+    assert (token.seq, token.path.name[2:]) == (submitted[0].seq, submitted[0].path.name[2:])
+    assert _on_disk_reservation(token) == 500
+
+
+def test_a_busy_lease_gate_postpones_the_resize_and_the_promotion(root, world):
+    plans = [claim(None, run_alone=True)]
+    other = make_store(root, world)
+    holder = join(other, world, 101, claim(600))
+    assert other.refresh(holder).state == HOLDING
+    spawn(world, 102)
+    gate_held: list[contextlib.ExitStack] = []
+
+    def on_sleep(_seconds: float) -> None:
+        if not gate_held:
+            gate = store_token[0].path.parent / f".{store_token[0].lease_id}.lease.lock"
+            gate_held.append(contextlib.ExitStack())
+            gate_held[0].enter_context(held_gate(gate, 101, world.capture_identity(101)))
+            plans.append(claim(500))
+            other.release(holder)
+            return
+        # The run-alone claim would start now (nothing holds); it must not.
+        assert not store_token[0].is_holder
+        assert _on_disk_reservation(store_token[0]) is None
+        gate_held[0].close()
+
+    store_token: list[job_slots.SlotToken] = []
+    store = make_store(root, world, sleep=on_sleep)
+    token = store.acquire(
+        job_slots.CLASS_MEMORY,
+        pid=102,
+        memory=claim(None, run_alone=True),
+        replan=lambda _held: plans[-1],
+        on_submitted=store_token.append,
+    )
+    assert token.memory == claim(500)
+    assert _on_disk_reservation(token) == 500
