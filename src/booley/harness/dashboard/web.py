@@ -25,12 +25,13 @@ own B-Wave sessions or finished Simulation Jobs names, with a ``null`` width for
 lacks.
 ``GET /api/waveform/window?worktree=&trace=&view=&row=NAME%RADIX...&ticks=START:END&columns=N``
 answers the B-Wave engine's window mode output for the same traces; ``row`` and ``ticks`` are
-spelled as in a view URL, and ``view`` is any non-empty name the page gives one view. A newer
-window request for a view stops the older one's engine process. The Host of both routes must be
-``127.0.0.1`` or ``localhost``, as for the POST routes; errors are 400, 403, 404, 409 (no built
-store, or a superseded window request), 429 (too many engine processes running), 500 and 503
-(no native B-Wave binary, or an engine process past its deadline). With the flag off they are
-unknown routes.
+spelled as in a view URL, and ``view`` is any non-empty name the page gives one view. A window
+request accepts at most 256 ``row`` parameters, ``columns`` up to 8192, and 16 MiB of engine
+output. A newer window request for a view stops the older one's engine process. The Host of both
+routes must be ``127.0.0.1`` or ``localhost``, as for the POST routes; errors are 400, 403, 404,
+409 (no built store, or a superseded window request), 413 (window output over 16 MiB), 429 (too
+many engine processes running), 500 and 503 (no native B-Wave binary, or an engine process past
+its deadline). With the flag off they are unknown routes.
 """
 
 from __future__ import annotations
