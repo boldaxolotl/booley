@@ -96,6 +96,74 @@ def test_engine_cap_answers_429_and_the_snapshot_stays_prompt(
             assert snapshot.result(timeout=hang_guard_s()).status_code == 200
 
 
+# A child of the engine that keeps the engine's pipes open after the engine is killed, so
+# the server cannot finish reaping it until the test writes ``release``.
+_PIPE_HOLDER = """
+import os, sys, time
+from pathlib import Path
+
+here, end = Path(sys.argv[1]), time.monotonic() + float(sys.argv[2])
+engine = os.getppid()
+(here / "holding").touch()
+while os.getppid() == engine and time.monotonic() < end:
+    time.sleep(0.01)
+(here / "stopped").touch()
+while not (here / "release").exists() and time.monotonic() < end:
+    time.sleep(0.01)
+"""
+
+
+def test_a_superseded_request_stops_waiting_and_starts_no_engine(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    limit = 10 * hang_guard_s()
+    holder = [sys.executable, "-c", _PIPE_HOLDER, str(tmp_path), str(limit)]
+    hang = f"import subprocess, time; subprocess.Popen({holder!r}); time.sleep({limit})"
+    fake.answer("window", "--columns=1", script=hang)
+    fake.answer("window", stdout="{}")
+    trace = _named(world.wt)
+    monkeypatch.setattr(  # boundary: the wait for a reap (clock); no input lengthens 5 s
+        web_waveform, "REAP_WAIT_S", limit
+    )
+    monkeypatch.setattr(  # boundary: the window query's deadline (clock); it must not end the reap
+        web_waveform, "WINDOW_TIMEOUT_S", limit
+    )
+
+    def seen(marker: str) -> None:
+        wait_for((tmp_path / marker).exists, failure=f"no {marker!r}", timeout_s=hang_guard_s())
+
+    with _client(world, feature_flags) as client, ThreadPoolExecutor(3) as pool:
+        try:
+            first = pool.submit(_window, client, world.wt, trace, columns=1)
+            seen("holding")
+            second = pool.submit(_window, client, world.wt, trace, columns=2)
+            seen("stopped")
+            third = pool.submit(_window, client, world.wt, trace, columns=3)
+            dropped = second.result(timeout=hang_guard_s())
+            assert not first.done(), "the first engine process was reaped too early"
+        finally:
+            (tmp_path / "release").touch()
+        statuses = [first.result().status_code, dropped.status_code, third.result().status_code]
+
+    assert statuses == [409, 409, 200]
+    assert [call.args[-3] for call in fake.calls()] == ["--columns=3"]
+
+
+def test_a_listing_past_its_deadline_is_refused(world, feature_flags, tmp_path, monkeypatch):
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    fake.answer("list", hang_s=10 * hang_guard_s())
+    trace = _named(world.wt)
+    monkeypatch.setattr(  # boundary: the listing's deadline (clock); no input shortens 60 s
+        web_waveform, "LIST_TIMEOUT_S", scaled(0.5)
+    )
+
+    with _client(world, feature_flags) as client:
+        response = _info(client, world.wt, trace)
+
+    assert response.status_code == 503, response.text
+
+
 def test_a_window_query_past_its_deadline_is_stopped_and_frees_its_slot(
     world, feature_flags, tmp_path, monkeypatch
 ):

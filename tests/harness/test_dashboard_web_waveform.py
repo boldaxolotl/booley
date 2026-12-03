@@ -165,6 +165,10 @@ def _unbuilt(world, tmp_path):
     return world.wt, _named(world.wt, write=False)
 
 
+def _nul(world, tmp_path):
+    return world.wt, world.wt / "a\0b.fst"
+
+
 @pytest.mark.parametrize(
     ("case", "status"),
     [
@@ -173,8 +177,9 @@ def _unbuilt(world, tmp_path):
         (_relative, 400),
         (_symlink_outside, 404),
         (_unbuilt, 409),
+        (_nul, 404),
     ],
-    ids=["other-worktree", "shared-store", "relative", "symlink-outside", "unbuilt"],
+    ids=["other-worktree", "shared-store", "relative", "symlink-outside", "unbuilt", "nul"],
 )
 @_BOTH_ROUTES
 def test_waveform_routes_refuse_a_trace_no_session_of_the_worktree_names(

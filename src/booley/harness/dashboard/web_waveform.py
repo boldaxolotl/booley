@@ -22,12 +22,12 @@ from booley.bwave.sessions import session_store
 from booley.bwave.view_url import ViewRow, ViewUrlError, parse_row, parse_ticks
 from booley.bwave.waveform_store import inspect_store
 
-_LIST_TIMEOUT_S = 60
+LIST_TIMEOUT_S: float = 60
 WINDOW_TIMEOUT_S: float = 30
 # Each engine process holds one of the 40 threads that run the routes.
 ENGINE_CAP = 4
 # How long a newer request waits for the process it stopped to be reaped.
-_REAP_WAIT_S = 5
+REAP_WAIT_S: float = 5
 # A listing cut here cannot say a row is absent, so it is refused.
 _LIST_LIMIT = 1_000_000
 _COLUMNS = re.compile(r"[1-9][0-9]{0,8}")
@@ -49,7 +49,7 @@ def _named_store(worktree: Path, trace: str | None) -> Path:
         raise WaveformRefusedError(400, "trace must be an absolute path")
     try:
         real = Path(trace).resolve()
-    except (OSError, RuntimeError):  # a symlink loop
+    except (OSError, RuntimeError, ValueError):  # a symlink loop or a NUL character
         real = None
     if real is None or real not in session_store(worktree).named_traces():
         raise WaveformRefusedError(404, "trace is not named by a B-Wave session of this worktree")
@@ -63,10 +63,10 @@ def _named_store(worktree: Path, trace: str | None) -> Path:
 class _Query:
     """One request for an engine process, from its arrival to the end of that process."""
 
-    def __init__(self) -> None:
+    def __init__(self, view: str | None) -> None:
+        self.view = view
         self.process: subprocess.Popen[bytes] | None = None
         self.superseded = False
-        self.finished = threading.Event()
 
 
 def _superseded() -> WaveformRefusedError:
@@ -81,7 +81,8 @@ class EngineQueries:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # Guards the queries, and wakes one waiting for its view's older process to be reaped.
+        self._changed = threading.Condition()
         self._live: set[_Query] = set()
         self._latest: dict[str, _Query] = {}
 
@@ -94,11 +95,9 @@ class EngineQueries:
         one, 429 when the cap is full, 503 when the process outlives *timeout_s* (it is
         killed), 500 when it cannot start.
         """
-        query = _Query()
+        query = _Query(view)
         try:
-            older = None if view is None else self._supersede(view, query)
-            if older is not None:
-                older.finished.wait(_REAP_WAIT_S)
+            self._supersede(query)
             process = self._start(command, query)
             done = _finish(process, timeout_s)
             if query.superseded:
@@ -107,22 +106,34 @@ class EngineQueries:
                 raise WaveformRefusedError(503, f"B-Wave took longer than {timeout_s:g} s")
             return done
         finally:
-            self._release(view, query)
+            self._release(query)
 
-    def _supersede(self, view: str, query: _Query) -> _Query | None:
-        """Make *query* the view's latest, killing the one it replaces, which is returned."""
-        with self._lock:
-            older = self._latest.get(view)
-            self._latest[view] = query
+    def _supersede(self, query: _Query) -> None:
+        """Make *query* its view's latest, killing the process of the one it replaces."""
+        if query.view is None:
+            return
+        with self._changed:
+            older = self._latest.get(query.view)
+            self._latest[query.view] = query
             if older is not None:
                 older.superseded = True
                 if older.process is not None:
                     older.process.kill()
-        return older
+                self._changed.notify_all()
+
+    def _may_start(self, query: _Query) -> bool:
+        """Whether *query* has nothing to wait for: superseded, or its view has no process."""
+        return (
+            query.superseded
+            or query.view is None
+            or all(running.view != query.view for running in self._live)
+        )
 
     def _start(self, command: list[str], query: _Query) -> subprocess.Popen[bytes]:
         # Started under the lock, so a newer query of the view finds the process to stop.
-        with self._lock:
+        with self._changed:
+            # A superseded query stops waiting, so a view holds at most one waiting thread.
+            self._changed.wait_for(lambda: self._may_start(query), REAP_WAIT_S)
             if query.superseded:
                 raise _superseded()
             if len(self._live) >= ENGINE_CAP:
@@ -141,12 +152,12 @@ class EngineQueries:
             self._live.add(query)
             return query.process
 
-    def _release(self, view: str | None, query: _Query) -> None:
-        with self._lock:
+    def _release(self, query: _Query) -> None:
+        with self._changed:
             self._live.discard(query)
-            if view is not None and self._latest.get(view) is query:
-                del self._latest[view]
-        query.finished.set()
+            if query.view is not None and self._latest.get(query.view) is query:
+                del self._latest[query.view]
+            self._changed.notify_all()
 
 
 def _finish(
@@ -178,9 +189,13 @@ def _native_binary() -> str:
 
 
 def _listing(queries: EngineQueries, binary: str, store: Path) -> str:
-    """The engine's JSON listing of the whole hierarchy, or a 500 naming why not."""
+    """The engine's JSON listing of the whole hierarchy.
+
+    Raises ``WaveformRefusedError``: 500 for a listing the engine fails, and what
+    ``EngineQueries.run`` raises.
+    """
     command = [binary, "list", "--format", "json", "--limit", str(_LIST_LIMIT), "--", str(store)]
-    done = queries.run(command, timeout_s=_LIST_TIMEOUT_S)
+    done = queries.run(command, timeout_s=LIST_TIMEOUT_S)
     if done.returncode != EXIT_OK:
         raise WaveformRefusedError(500, f"B-Wave could not list the trace: {_engine_error(done)}")
     return done.stdout.decode()
