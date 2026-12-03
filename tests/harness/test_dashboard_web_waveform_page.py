@@ -419,3 +419,219 @@ def test_page_shows_error_message_without_a_blank_canvas(
     assert out["errorHidden"] is False
     assert out["viewHidden"] is True
     assert expected in out["error"]
+
+
+def _win_range(start: int, end: int, cols: int = 400, val: str = "1") -> dict[str, Any]:
+    return {
+        "start": start,
+        "end": end,
+        "columns": cols,
+        "rows": [
+            {"name": "tb.clk", "width": 1, "initial": {"bits": val, "value": val}, "changes": []}
+        ],
+    }
+
+
+def _ok(body: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    return {"status": 200, "body": body, **extra}
+
+
+def _big(val: int | str) -> dict[str, str]:
+    return {"$big": str(val)}
+
+
+def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url(
+    world, feature_flags, tmp_path
+):
+    with wf._client(world, feature_flags) as client:
+        assets = _waveform_assets(client)
+    big_end, mid = str((1 << 64) - 1), str(1 << 63)
+    calls = [
+        {"fn": "zoomWindow", "args": [_big(100), _big(200), _big(1000), 0.25, 0.5]},
+        {"fn": "panWindow", "args": [_big(10), _big(60), _big(200), _big(-50)]},
+        {"fn": "panWindow", "args": [_big(150), _big(200), _big(200), _big(80)]},
+        {"fn": "fitWindow", "args": [_big(0)]},
+        {"fn": "fitWindow", "args": [_big(big_end)]},
+        {"fn": "xToTick", "args": [200, _big(mid), _big(big_end), 400]},
+    ]
+    nav = _run_probe(assets, {"mode": "nav", "calls": calls}, tmp_path / "nav")["results"]
+    assert all(r["ok"] for r in nav), nav
+    assert [r["value"] for r in nav[:5]] == [
+        {"start": "112", "end": "162"},
+        {"start": "0", "end": "50"},
+        {"start": "150", "end": "200"},
+        {"start": "0", "end": "1"},
+        {"start": "0", "end": big_end},
+    ]
+    assert int(nav[5]["value"]) == (1 << 63) + ((1 << 63) // 2)
+
+    url = "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=200:400"
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
+    expected = [
+        (200, 400),
+        (225, 325),
+        (250, 300),
+        (225, 325),
+        (275, 375),
+        (225, 325),
+        (205, 305),
+        (0, 100),
+        (900, 1000),
+        (0, 1000),
+    ]
+    steps = [
+        {"wheel": {"x": 100, "deltaY": -100}},
+        {"clickButton": "wave-zoom-in"},
+        {"clickButton": "wave-zoom-out"},
+        {"drag": {"fromX": 200, "toX": 0, "releaseOutside": True, "afterMoveX": 300}},
+        {"drag": {"fromX": 100, "toX": 300, "loseCapture": True, "afterMoveX": 0}},
+        {"key": "ArrowLeft"},
+        {"key": "Home"},
+        {"key": "End"},
+        {"clickButton": "wave-fit"},
+    ]
+    out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": url,
+            "width": 400,
+            "steps": steps,
+            "routes": {
+                "/api/waveform/info": [_ok(info)],
+                "/api/waveform/window": [_ok(_win_range(s, e)) for s, e in expected],
+            },
+        },
+        tmp_path / "page",
+    )
+    win_qs = [
+        parse_qs(urlsplit(f["url"]).query)
+        for f in out["fetches"]
+        if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
+    assert [q["ticks"][0] for q in win_qs] == [f"{s}:{e}" for s, e in expected]
+    assert all(q["columns"] == ["400"] for q in win_qs)
+    assert out["url"] == url and out["range"] == "0:1000" and out["dragging"] == ""
+
+
+def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses(
+    world, feature_flags, tmp_path
+):
+    with wf._client(world, feature_flags) as client:
+        assets = _waveform_assets(client)
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
+    pt_stale = {
+        "tick": 100,
+        "rows": [{"name": "tb.clk", "width": 1, "bits": "0", "value": "STALE"}],
+    }
+    pt_fresh = {
+        "tick": 300,
+        "rows": [{"name": "tb.clk", "width": 1, "bits": "1", "value": "FRESH"}],
+    }
+    hold = {"held": True, "ignoreAbort": True}
+    out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "width": 400,
+            "url": "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:400",
+            "routes": {
+                "/api/waveform/info": [_ok(info)],
+                "/api/waveform/window": [
+                    _ok(_win_range(0, 400, val="0")),
+                    _ok(_win_range(100, 300, val="0"), **hold),
+                    _ok(_win_range(150, 250, val="1")),
+                    {"status": 429, "body": {"error": "too many waveform engine queries"}},
+                ],
+                "/api/waveform/point": [
+                    _ok(pt_stale, **hold),
+                    {"status": 500, "body": {"error": "stale boom"}, **hold},
+                    _ok(pt_fresh),
+                    {"status": 429, "body": {"error": "point busy"}},
+                    _ok(pt_fresh),
+                ],
+            },
+            "steps": [
+                {"clickButton": "wave-zoom-in"},
+                {"clickButton": "wave-zoom-in"},
+                {"release": "/api/waveform/window"},
+                {"clickButton": "wave-fit"},
+                {"clickCanvas": {"x": 100}},
+                {"clickCanvas": {"x": 200}},
+                {"clickCanvas": {"x": 300}},
+                {"release": "/api/waveform/point"},
+                {"release": "/api/waveform/point"},
+                {"clickCanvas": {"x": 300}},
+                {"clickCanvas": {"x": 300}},
+            ],
+        },
+        tmp_path / "cancel",
+    )
+    win_f = [f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/window"]
+    pt_f = [f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/point"]
+    assert len(win_f) == 4 and len(pt_f) == 5
+    assert win_f[1]["aborted"] is True and win_f[2]["aborted"] is False
+    assert out["views"][3]["range"] == "150:250" and out["views"][4]["range"] == "150:250"
+    assert out["views"][4]["errorHidden"] is False and out["views"][4]["viewHidden"] is False
+    assert pt_f[0]["aborted"] is True and pt_f[1]["aborted"] is True
+    assert out["views"][9]["values"][0]["text"] == "FRESH" and out["views"][9]["errorHidden"]
+    assert out["views"][10]["values"][0]["text"] == "—" and not out["views"][10]["errorHidden"]
+    assert not out["views"][10]["viewHidden"] and out["values"][0]["text"] == "FRESH"
+    assert out["errorHidden"] is True
+
+
+def test_click_places_cursor_and_displays_exact_point_values(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    rows = [
+        {
+            "name": "tb.data[7:0]",
+            "width": 8,
+            "initial": {"bits": "00001010", "value": v},
+            "changes": [],
+        }
+        for v in ("0A", "10")
+    ]
+    point_window = {"start": 25, "end": 26, "columns": 1, "rows": rows}
+    fake.answer("window", "--time=25t:26t", stdout=json.dumps(point_window))
+    trace = wf._named(world.wt)
+    url = (
+        f"/waveform?worktree={world.wt}&trace={trace}"
+        "&row=tb.data%5B7%3A0%5D%25h&row=tb.data%5B7%3A0%5D%25d&ticks=0:100"
+    )
+    info = {
+        "time_unit": "10ps",
+        "end_tick": 100,
+        "rows": [{"name": "tb.data[7:0]", "width": 8}] * 2,
+    }
+    with wf._client(world, feature_flags) as client:
+        assets = _waveform_assets(client)
+        pt_resp = wf._point(
+            client, world.wt, trace, rows=["tb.data[7:0]%h", "tb.data[7:0]%d"], tick=25
+        )
+        assert pt_resp.status_code == 200, pt_resp.text
+        out = _run_probe(
+            assets,
+            {
+                "mode": "page",
+                "url": url,
+                "width": 400,
+                "steps": [{"clickCanvas": {"x": 100}}],
+                "routes": {
+                    "/api/waveform/info": [_ok(info)],
+                    "/api/waveform/window": [
+                        _ok({**point_window, "start": 0, "end": 100, "columns": 400})
+                    ],
+                    "/api/waveform/point": [_ok(pt_resp.json())],
+                },
+            },
+            tmp_path / "cursor",
+        )
+        pt_fetches = [
+            f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/point"
+        ]
+        assert len(pt_fetches) == 1 and client.get(pt_fetches[0]["url"]).json() == pt_resp.json()
+    assert out["url"] == url and "25t" in out["cursorText"] and "250ps" in out["cursorText"]
+    assert [v["text"] for v in out["values"]] == ["0A", "10"]
+    assert any(o["op"] == "lineTo" and o["stroke"] == "oklch(48.8% 0.217 264)" for o in out["ops"])
