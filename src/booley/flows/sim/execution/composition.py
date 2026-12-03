@@ -68,7 +68,12 @@ class SimulationAdapter:
         if not self.capabilities.batches_test_runs:
             return first.name if first.test is not None else ""
         default_variants = all(plan.runs_default_variant(run) for run in runs)
-        if first.seed == plan.default_seed and not first.env and not first.args and default_variants:
+        if (
+            first.seed == plan.default_seed
+            and not first.env
+            and not first.args
+            and default_variants
+        ):
             return "batch"
         digest = hashlib.sha256("\n".join(r.name for r in runs).encode("utf-8")).hexdigest()[:12]
         return f"batch-{digest}"

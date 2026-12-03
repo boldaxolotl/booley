@@ -1534,10 +1534,7 @@ def _selection_run_groups(
 ) -> tuple[tuple[TestRun, ...], ...]:
     """Resolve *selection* to concrete Test Runs, grouped by simulator process."""
     plan = target_test_plan(
-        handle,
-        adapter.kind,
-        getattr(inspection, "parameters", {}),
-        eda_tool=inspection.eda_tool,
+        handle, adapter.kind, getattr(inspection, "parameters", {}), eda_tool=inspection.eda_tool
     )
     if isinstance(selection, DefaultSelection):
         runs = plan.default_runs() or group_test_runs(plan, (), None)
@@ -1887,12 +1884,7 @@ def _preview_work(
         top=inspection.toplevel,
         cocotb_module=str(inspection.flow_options.get("cocotb_module") or ""),
         **_process_launch_fields(
-            handle,
-            adapter,
-            inspection.parameters,
-            test_names,
-            test_runs,
-            eda_tool=eda_tool,
+            handle, adapter, inspection.parameters, test_names, test_runs, eda_tool=eda_tool
         ),
         **_project_run_fields(root),
     )
