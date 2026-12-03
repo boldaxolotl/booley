@@ -1916,7 +1916,6 @@ def test_traced_run_killed_in_setup_leaves_the_project_unchanged(
 
     _run_killed(worker, tmp_path / "trace.txt")
     assert _project_bytes(project) == before
-    assert not list(project.rglob("*.booleytrace*"))
 
 
 def _non_setup_commands(stale_icarus: _StaleIcarus) -> list[list[str]]:
@@ -2022,7 +2021,6 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
     setup.assert_called_once_with(handle, build_root=work_root)
     assert trace_patch_for.call_count == int(trace)
     assert prepare.call_args.kwargs["option_patch"] is (traced.option_patch if trace else None)
-    assert prepare.call_args.kwargs["resolution_vlnv"] is None
     if trace:
         validate_trace.assert_called_once_with(handle.selector, traced.mode)
     else:

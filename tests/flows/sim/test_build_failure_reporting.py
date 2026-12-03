@@ -417,12 +417,10 @@ def _failed_coverage_build(
 def test_coverage_build_failure_names_project_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    prefix = "src/acme_demo_counter-booleycoverage_1"
+    prefix = "src/acme_demo_counter_1"
     files = (
         ResolvedFile(
-            f"{prefix}/rtl/counter.sv",
-            "systemVerilogSource",
-            core="acme:demo:counter-booleycoverage:1",
+            f"{prefix}/rtl/counter.sv", "systemVerilogSource", core="acme:demo:counter:1"
         ),
     )
 
@@ -451,8 +449,8 @@ def test_coverage_build_failure_names_project_paths(
 def test_coverage_relay_and_run_output_name_project_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    raw = "src/acme_demo_counter-booleycoverage_1/rtl/counter.sv"
-    files = (ResolvedFile(raw, "systemVerilogSource", core="acme:demo:counter-booleycoverage:1"),)
+    raw = "src/acme_demo_counter_1/rtl/counter.sv"
+    files = (ResolvedFile(raw, "systemVerilogSource", core="acme:demo:counter:1"),)
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch, files=files)
     detail = f"{raw}:1:8: mismatch"
     captured["result"] = AdapterResult(

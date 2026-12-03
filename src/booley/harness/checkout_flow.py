@@ -31,8 +31,8 @@ included) per run and is bounded by ``max(timeout, 60)`` seconds (the standalone
 timeout without one), so the caller's bound caps the call at ``max(t, 60) + t``.
 Outside ``ignore_native_cores`` Projects it prepares the Project's shared core view,
 which projects stealth cores into the checkout exactly as the Flow's own resolution
-does. It resolves the Target's own core: a Booley-generated overlay of a Flow is
-derived from the same base core and names the same files.
+does. It resolves the Target's own core, as the Flow does; a Flow's launcher patch
+adds only options and Booley's packaged files.
 
 The caller's ``PRJ_LIB_DIR`` is passed on resolved and refused inside a live root,
 also before the Job record and admission.
