@@ -102,6 +102,7 @@ from .own_run_directory import (
     OwnRunDirectory,
     OwnRunDirectoryError,
     declared_trace_pattern,
+    plans_own_run_directory,
     written_paths,
 )
 from .planning import manifest_digest
@@ -343,14 +344,9 @@ def claimed_attempt_run_directory(
         yield run_cwd if view is None else run_cwd / view.cwd
 
 
-def _plans_own_directory(request: WorkExecutionRequest) -> bool:
-    workload = cast(Mapping[str, object], request.manifest.document["workload"])
-    return cast(Mapping[str, object], workload["run_cwd"])["kind"] == "own"
-
-
 def _own_view(request: WorkExecutionRequest, run_cwd: Path) -> OwnRunDirectory | None:
     """The own run directory claimed at *run_cwd* when the record plans one (``sim-run-view``)."""
-    if not _plans_own_directory(request):
+    if not plans_own_run_directory(request.manifest):
         return None
     workload = cast(Mapping[str, object], request.manifest.document["workload"])
     cwd = PurePosixPath(cast(Mapping[str, str], workload["run_cwd"]).get("cwd", "."))
@@ -396,7 +392,8 @@ def staged_runtime_inputs(
         declarations=declarations,
         owned_run_directory=run_directory.owned,
         booley_dir=resolve_checkout_booley_dir(request.project_root),
-        ledger=not _plans_own_directory(request),  # a claimed, removed directory needs none
+        # a claimed, removed directory needs no ledger
+        ledger=not plans_own_run_directory(request.manifest),
     ) as bindings:
         faults.fault_point("after:runtime_inputs")
         yield bindings
@@ -2026,7 +2023,7 @@ def _declared_output_evidence(
     already carried, is copied to the attempt's ``evidence/``. Other directories keep
     their outputs where the run wrote them.
     """
-    if not _plans_own_directory(request):
+    if not plans_own_run_directory(request.manifest):
         return []
     root = run_cwd.resolve()
     evidence_root = request.attempt_directory / "evidence"

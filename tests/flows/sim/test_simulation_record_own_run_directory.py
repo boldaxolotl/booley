@@ -8,11 +8,12 @@ import shlex
 import sys
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 from booley.flows.base import SubprocessResult
+from booley.flows.sim.record.project_writes import _snapshot as project_snapshot
 from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import require_symlinks
@@ -237,12 +238,17 @@ def test_link_new_entries_links_inputs_a_hook_made_beside_a_private_output(
     assert (attempt / "gen" / "input.hex").is_symlink()
 
 
-def _write_flag_project(tmp_path: Path, run_cwd: str | None) -> None:
+def _write_flag_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str | None, *, flag: bool = True
+) -> None:
     """Commit the Project the flag test runs: its files live below *run_cwd*, or at the root.
 
     A *run_cwd* in ``tools/booley`` puts the Booley Directory there and a Pre-Sim Command
     stages ``data/vec.hex`` into it.
     """
+    require_symlinks(tmp_path)
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
     nested = run_cwd is not None and run_cwd.startswith("tools/booley")
     data = write_sim_preview_project(tmp_path, {"sim": ["t0", "t1"]})
     settings = '[flows.sim]\ntrace_files = ["waves/*.fst"]\n'
@@ -255,9 +261,8 @@ def _write_flag_project(tmp_path: Path, run_cwd: str | None) -> None:
         settings += (
             f"pre_run_commands = [{json.dumps(shlex.quote(sys.executable) + ' hook.py')}]\n"
         )
-    (data / "booley.toml").write_bytes(
-        (settings + '[features]\nenable = ["sim-run-view"]\n').encode()
-    )
+    settings += '[features]\nenable = ["sim-run-view"]\n' if flag else ""
+    (data / "booley.toml").write_bytes(settings.encode())
     tracked = {f"{run_cwd or '.'}/{name}": "tracked" for name in ("data/vec.hex", "waves/old.fst")}
     if run_cwd == "tests/work":
         tracked["tests/fw/x.hex"] = "fw"
@@ -288,12 +293,9 @@ def _write_flag_project(tmp_path: Path, run_cwd: str | None) -> None:
 def test_flag_runs_each_attempt_in_its_own_run_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, traced: bool, run_cwd: str | None
 ) -> None:
-    require_symlinks(tmp_path)
-    isolate_git(tmp_path, monkeypatch)
-    init_repo(tmp_path)
     nested = run_cwd is not None and run_cwd.startswith("tools/booley")
     base = tmp_path / (run_cwd or ".")
-    _write_flag_project(tmp_path, run_cwd)
+    _write_flag_project(tmp_path, monkeypatch, run_cwd)
     seen: list[tuple[Path, bytes]] = []
 
     def simulate(launch: Launch) -> SubprocessResult:
@@ -384,3 +386,100 @@ def test_flag_outside_a_git_project_fails_the_attempt_naming_the_project(
     assert run.launched == []
     assert run.result.exit_code != 0
     assert "Git cannot list the untracked files" in run.result.outcome.report_text
+
+
+_WARNED = {
+    "added": ("data/sub/new.txt", "added", "t1@1"),
+    "changed": ("data/vec.hex", "changed", "t1@1"),
+    "removed": ("data/keep.txt", "removed", "t0@1, t1@1"),
+}
+
+
+def _stamped(path: Path, content: bytes) -> None:
+    """Write *path* with the current time as its mtime, whatever the file clock's grain."""
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(content)
+    os.utime(path)
+
+
+@pytest.mark.parametrize("case", ["added", "changed", "removed", "one-attempt", "flag-off"])
+def test_a_project_file_changed_through_a_link_warns_naming_its_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _write_flag_project(tmp_path, monkeypatch, None, flag=case != "flag-off")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    (tmp_path / "data/keep.txt").write_bytes(b"keep\n")
+    (tmp_path / "data/outside").symlink_to(outside, target_is_directory=True)
+    (tmp_path / "data/loop").symlink_to("loop")
+    _stamped(tmp_path / "__pycache__/old.pyc", b"old")
+    report = tmp_path / "data/reports" if case == "changed" else None
+    tests = ["t0"] if case == "one-attempt" else ["t0", "t1"]
+    walked: list[Path] = []
+    real_walk = os.walk
+
+    def spy(top: str | Path, *args: Any, **kwargs: Any) -> Any:
+        walked.append(Path(top))
+        return real_walk(top, *args, **kwargs)
+
+    def simulate(launch: Launch) -> SubprocessResult:
+        run, test = Path(launch.work.run_cwd), launch.tests[0]
+        (run / ".git/probe").write_bytes(b"x")  # through the linked .git
+        (tmp_path / ".booley/probe").write_bytes(b"x")
+        _stamped(run / "data/__pycache__/m.pyc", b"x")
+        _stamped(run / "__pycache__/m.pyc", b"x")
+        (run / "data/outside/x.txt").write_bytes(b"x")  # through a link out of the Project
+        (run / "data/vec.hex").read_bytes()
+        if test == "t1" and case in {"added", "flag-off"}:
+            _stamped(run / "data/sub/new.txt", b"new")
+        if test == "t1" and case == "changed":
+            _stamped(run / "data/vec.hex", b"changed, longer\n")
+        if test == "t0" and case == "removed":
+            (run / "data/keep.txt").unlink()
+        return PASS_PROCESS
+
+    monkeypatch.setattr(os, "walk", spy)
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": tests}, simulate, target="sim", report_dir=report
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    lines = [
+        line.strip() for line in run.result.outcome.report_text.splitlines() if "warning:" in line
+    ]
+    data_walks = [top for top in walked if top == tmp_path.resolve() / "data"]
+    detail = cast(dict[str, Any], run.result.outcome.detail)["records"]["sim"]
+    if case in {"one-attempt", "flag-off"}:
+        assert lines == [] and "warnings" not in detail and data_walks == []
+        return
+    path, kind, named = _WARNED[case]
+    expected = (
+        f"Project file {path} was {kind} while the attempts ran; "
+        f"written during the attempts of: {named}"
+    )
+    assert lines == [f"warning: {expected}"]
+    assert detail["warnings"] == [expected]
+    assert len(data_walks) == 2
+
+
+def test_an_unlistable_directory_leaves_no_snapshot_to_compare(tmp_path: Path) -> None:
+    """A directory that cannot be listed must not make its files look removed."""
+    sub = tmp_path / "data/sub"
+    sub.mkdir(parents=True)
+    (sub / "f.txt").write_bytes(b"x")
+    assert project_snapshot(tmp_path, frozenset()) == {
+        "data/sub/f.txt": _snapshot_entry(sub / "f.txt")
+    }
+    assert project_snapshot(tmp_path / "absent", frozenset()) is None
+    if os.name == "nt" or os.geteuid() == 0:
+        return
+    sub.chmod(0)
+    try:
+        assert project_snapshot(tmp_path, frozenset()) is None
+    finally:
+        sub.chmod(0o700)
+
+
+def _snapshot_entry(path: Path) -> tuple[int, int, int]:
+    info = path.lstat()
+    return info.st_size, info.st_mtime_ns, info.st_ino
