@@ -1925,7 +1925,8 @@ def test_sandbox_login_flag_off_seed_invalidates_marker_even_on_early_hook_failu
     (worktree / ".git" / "config.worktree").write_bytes(b"[user]\n\tname = Dev\n")
     (worktree / ".git" / "config.worktree.lock").write_bytes(b"locked")
     monkeypatch.setenv("BOOLEY_GIT_CHECKOUT", str(worktree))
-    monkeypatch.setenv("HOME", str(home))
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(home))
     with pytest.raises(git_cleanup.GitIdentityError, match="lock"):
         git_cleanup.main()
     assert not (login.parent / ".booley-sandbox-login").exists()

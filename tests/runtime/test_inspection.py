@@ -688,7 +688,8 @@ def test_inspection_ignores_ambiguous_claude_config_under_sandbox_login(
 ) -> None:
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(home))
     (home / ".claude.json").write_bytes(json.dumps({"primaryApiKey": "SYNTHETIC"}).encode())
     project = tmp_path / "proj"
     (project / ".booley").mkdir(parents=True)
