@@ -39,7 +39,7 @@ from booley.flows.prepared_invocation import (
     TargetSelectionInvocation,
 )
 from booley.flows.request import FlowRequest
-from booley.fusesoc.core_projection import sweep_leftovers
+from booley.fusesoc.stealth_cores import sweep_leftovers
 from booley.runtime import runtime_context
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.endpoint_execution import (

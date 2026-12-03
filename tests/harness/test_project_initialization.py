@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.fusesoc.core_projection import PROJECTED_CORE_GLOB
 from booley.harness import init_cmd
 from booley.harness.setup import readiness
 from booley.harness.setup.common import InitContext, StepResult
@@ -128,7 +127,6 @@ def test_project_initialization_runs_without_docker_or_host_private_state(
 
     assert readiness_findings() == []  # the named command cleared the finding
     assert [result for result in results if result.status == "err"] == []
-    assert not list(project.glob(PROJECTED_CORE_GLOB))  # the Stealth core is used in place
     assert (project / "AGENTS.md").exists()  # the guidance link was created
     for name in HOST_PRIVATE_ENVIRONMENT:
         assert not (tmp_path / "absent" / name).exists()

@@ -269,8 +269,6 @@ def test_ignore_native_cores_mutation_writes_only_private_export(tmp_path, monke
     _handle, prepared = resolve("sim", root, build_path, (variants, 1))
     exported = list(Path(prepared.resolved.build_root).rglob("message.svh"))
     assert exported
-    assert not list(tmp_path.rglob("core-mirror"))
-    assert not list(tmp_path.rglob("fusesoc-isolated-cores"))
     assert all(b"MUTANT" in path.read_bytes() for path in exported)
     assert all(path.resolve().is_relative_to(build_path.resolve()) for path in exported)
     assert _tree_snapshot(root, excluded=build_path) == before

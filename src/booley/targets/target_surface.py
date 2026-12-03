@@ -25,7 +25,7 @@ from typing import NotRequired, TypedDict, cast
 from booley.core.boundary import as_str_list
 from booley.core.build_paths import work_root_for
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.core_projection import lexical_stealth_path
+from booley.fusesoc.stealth_cores import lexical_stealth_path
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TARGET_AWARE_FLOWS, TargetHandle
 

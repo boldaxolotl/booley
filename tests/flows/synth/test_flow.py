@@ -49,7 +49,7 @@ from booley.flows.synth.recipe import (
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import StaTimingConfig
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.core_projection import projection_enabled
+from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.targets.catalog import TargetCatalog
@@ -334,7 +334,7 @@ def _fusesoc_cmd() -> list[str]:
 
 def _real_resolve_handle(handle, **kwargs):
     """Run the genuine Target-handle resolver; a Stealth Project runs through the launcher."""
-    if not projection_enabled(handle.project_root):
+    if not stealth_cores_enabled(handle.project_root):
         kwargs["fusesoc_cmd"] = _fusesoc_cmd()
     return _REAL_RESOLVE_HANDLE(handle, **kwargs)
 

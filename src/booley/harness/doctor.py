@@ -96,7 +96,7 @@ from booley.flows.sim.config import (
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.core_projection import STATE_CORES_SUBDIR
+from booley.fusesoc.stealth_cores import STATE_CORES_SUBDIR
 from booley.harness import (
     doctor_deep,
     egress_probes,

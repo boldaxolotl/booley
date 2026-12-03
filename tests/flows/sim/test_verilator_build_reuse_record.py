@@ -33,7 +33,6 @@ from tests.flows.sim.test_verilator_build_reuse_engine import (
     _write_fake_verilator,
     _write_project,
 )
-from tests.fusesoc_test_support import assert_resolved_in_place
 from tests.time_budget import hang_guard_s
 
 pytestmark = pytest.mark.skipif(
@@ -169,7 +168,6 @@ def test_flow_sim_input_edit_misses_then_hits(
     assert [path.name for path in _generations(flow_project)] == [
         _current_generation(flow_project)
     ]
-    assert_resolved_in_place(tmp_path)
 
 
 def test_isolated_flow_sim_unlisted_header_edit_is_not_an_input(

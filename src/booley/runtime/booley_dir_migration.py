@@ -379,6 +379,10 @@ def _validate_edit(row: dict[str, Any]) -> None:
 
 
 def _projected_path(path: Path, checkouts: set[Path], moves: list[dict[str, Any]]) -> bool:
+    """Admit a projected-core edit in a journal an older release captured.
+
+    Planning no longer writes one; the interrupted journal must still resume.
+    """
     return any(
         (path.parent == mapped(checkout, moves) and path.match(".booley-projected-*.core"))
         or (

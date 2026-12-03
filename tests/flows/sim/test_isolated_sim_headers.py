@@ -26,12 +26,12 @@ from booley.flows.sim.build_reuse import stock_verilator_recipe
 from booley.flows.sim.coverage_overlay import write_coverage_overlay
 from booley.flows.sim.verilator_coverage import VERILATOR_COVERAGE_INSTRUMENTATION
 from booley.flows.sim.verilator_coverage_execution import prepare_coverage_collection
-from booley.fusesoc.core_projection import stealth_core_root
 from booley.fusesoc.fusesoc_registry import setup_command_for_handle
+from booley.fusesoc.stealth_cores import stealth_core_root
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.test_isolated_build_headers import real_fusesoc  # noqa: F401  (fixture)
-from tests.fusesoc_test_support import assert_resolved_in_place, relocated_project
+from tests.fusesoc_test_support import relocated_project
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -192,7 +192,6 @@ def test_isolated_sim_include_dirs_hold_only_listed_headers(
     text = _recipe_text(prepared)
     assert str(root) not in text
     assert str(prepared.work_root) not in text
-    assert_resolved_in_place(tmp_path)
     _write_project_core(root, headers=False)
     assert not list(_prepare(root, selector).work_root.rglob("listed.vh"))
 
@@ -231,7 +230,6 @@ def test_isolated_traced_sim_resolves_in_place(tmp_path: Path, relocated: bool) 
     )
     dump = [item.name for item in prepared.resolved.files if "booley_vcd_dump" in item.name]
     assert dump == [str(packaged_vcd_dump_source())]
-    assert_resolved_in_place(tmp_path)
 
 
 @pytest.mark.usefixtures("real_fusesoc")
@@ -247,7 +245,6 @@ def test_isolated_traced_verilator_sim_resolves_in_place(tmp_path: Path) -> None
         option_patch=trace_option_patch(handle).option_patch,
     )
     assert "--trace" in prepared.resolved.edam_path.read_text(encoding="utf-8")
-    assert_resolved_in_place(tmp_path)
 
 
 @pytest.mark.usefixtures("real_fusesoc")
@@ -299,7 +296,6 @@ def test_sim_dry_run_command_by_layout(tmp_path: Path, variant: str) -> None:
     if variant == "isolated":
         assert command[command.index("--cores-root") + 1] == str(stealth_core_root(root).resolve())
         assert any(argument.startswith("--stealth-core-root=") for argument in command)
-        assert_resolved_in_place(tmp_path)
 
 
 @pytest.mark.usefixtures("real_fusesoc")
@@ -316,7 +312,6 @@ def test_isolated_coverage_build_resolves_in_place(
     assert all(folder.is_relative_to(prepared.build_root.resolve()) for folder in folders)
     assert _holds(folders, "listed.vh")
     assert not _holds(folders, "unlisted.vh")
-    assert_resolved_in_place(tmp_path)
     # The names Verilator records (hence coverage point IDs) do not depend on the checkout.
     assert str(root) not in _recipe_text(prepared)
     request = prepare_coverage_collection(

@@ -28,13 +28,9 @@ from booley.flows.implementation_comparison import TargetExecutionRef, resolve_t
 from booley.flows.lint.flow import LintFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.core_projection import projection_enabled, stealth_core_root
+from booley.fusesoc.stealth_cores import stealth_core_root, stealth_cores_enabled
 from booley.targets.catalog import TargetCatalog
-from tests.fusesoc_test_support import (
-    assert_resolved_in_place,
-    relocated_project,
-    symlinked_booley_dir,
-)
+from tests.fusesoc_test_support import relocated_project, symlinked_booley_dir
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -161,7 +157,7 @@ def _real_fusesoc(monkeypatch: pytest.MonkeyPatch, scratch: Path) -> None:
 
     def resolve(handle, **kwargs):
         # A Stealth Project runs through Booley's launcher; a plain FuseSoC rejects its options.
-        if not projection_enabled(handle.project_root):
+        if not stealth_cores_enabled(handle.project_root):
             kwargs["fusesoc_cmd"] = command
         return _REAL_RESOLVE_TARGET_HANDLE(handle, **{**kwargs, "env": env})
 
@@ -254,7 +250,6 @@ def test_isolated_include_dirs_hold_only_listed_headers(
     assert all(folder.resolve().is_relative_to(export) for folder in folders), folders
     assert _holds(folders, "listed.vh")
     assert not _holds(folders, "unlisted.vh")
-    assert_resolved_in_place(tmp_path)
 
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
@@ -331,7 +326,6 @@ def test_isolated_synth_include_dirs_hold_only_listed_headers(
         assert paths, flag
         assert all(path.resolve().is_relative_to(work_root) for path in paths), (flag, paths)
         assert not _holds(paths, "unlisted.vh"), flag
-    assert_resolved_in_place(tmp_path)
 
 
 @pytest.mark.usefixtures("real_fusesoc")
@@ -364,7 +358,6 @@ def test_execution_ref_resolves_in_place(tmp_path: Path, which: str) -> None:
     ref = TargetExecutionRef(handle.identity, handle.selector, handle.vlnv)
     build_root = tmp_path / f"{which}-build"
     resolved = resolve_target_execution_ref(handle, ref, build_root=build_root)
-    assert_resolved_in_place(tmp_path)
     folders = list(resolved.rtl_include_dirs)
     assert folders
     assert all(folder.resolve().is_relative_to(build_root.resolve()) for folder in folders)

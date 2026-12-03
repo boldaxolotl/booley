@@ -13,7 +13,6 @@ import pytest
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.flows.synth.recipe import synth_target_tools
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.core_projection import projected_core_path
 from booley.harness import targets_view
 from booley.targets import target_surface
 from booley.targets.catalog import TargetCatalog
@@ -331,7 +330,7 @@ class TestTargetInterface:
 
     def test_inspection_keeps_a_foreign_root_file(self, tmp_path: Path):
         authored = _stealth_core(tmp_path, _lint_core("demo"), ignore=False)
-        foreign = projected_core_path(tmp_path, authored)
+        foreign = tmp_path / ".booley-projected-demo.core"
         foreign_content = "CAPI=2:\nname: foreign::core:0\n"
         foreign.write_text(foreign_content, encoding="utf-8")
 

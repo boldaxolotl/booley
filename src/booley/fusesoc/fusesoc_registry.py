@@ -59,15 +59,14 @@ from booley.core.booley_dir_links import resolve_through_entry
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.host_shell import quote_arg
 from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
-from booley.fusesoc.core_projection import (
+from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
+from booley.fusesoc.stealth_cores import (
     PROJECTED_CORE_PREFIX,
-    CoreProjectionError,
     native_cores_ignored,
-    projection_enabled,
     stealth_core_relative,
     stealth_core_root,
+    stealth_cores_enabled,
 )
-from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
 from booley.targets.domain import (
     CoreCollisionError,
     CoreSources,
@@ -247,13 +246,13 @@ def discover_cores(project_root: Path | str) -> list[Path]:
 
 
 def target_snapshot_id(project_root: Path | str) -> str:
-    """Content identity for one Project's authored Target and projection inputs."""
+    """Content identity for one Project's authored Target and Stealth configuration inputs."""
     root = Path(project_root).resolve()
     digest = hashlib.sha256(str(root).encode())
     paths = list(discover_cores(root))
-    projection_config = in_checkout_booley_dir(root) / "booley.toml"
-    if projection_config.is_file():
-        paths.append(projection_config)
+    config = in_checkout_booley_dir(root) / "booley.toml"
+    if config.is_file():
+        paths.append(config)
     for path in sorted(set(paths)):
         try:
             relative = path.relative_to(root).as_posix()
@@ -304,6 +303,10 @@ def _core_library_ignored_dirs(root: Path) -> frozenset[str]:
     return frozenset(str(path) for path in ignored)
 
 
+class StealthCoreLinkError(RuntimeError):
+    """A ``.core`` file under the Stealth core root really lives outside it."""
+
+
 def _refuse_outward_core_links(stealth_root: Path) -> None:
     """Refuse a ``.core`` file under *stealth_root* whose real path leaves it.
 
@@ -338,7 +341,7 @@ def _refuse_outward_core_links(stealth_root: Path) -> None:
             entry = directory / name
             target = Path(os.path.realpath(entry))
             if not target.is_relative_to(real_root):
-                raise CoreProjectionError(
+                raise StealthCoreLinkError(
                     f"{entry} points outside the stealth core root to {target}; "
                     "ignore_native_cores loads only cores inside it"
                 )
@@ -359,7 +362,7 @@ def prepare_core_library_plan(project_root: Path | str) -> CoreLibraryPlan:
         for library_root in library_roots
     )
     launcher_roots = (
-        (stealth_root, root) if projection_enabled(root) and stealth_root.is_dir() else None
+        (stealth_root, root) if stealth_cores_enabled(root) and stealth_root.is_dir() else None
     )
     return CoreLibraryPlan(library_roots, ignored, launcher_roots)
 
@@ -1775,12 +1778,12 @@ def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -
 
 
 def _stealth_cores_rooted_at_project(root: Path) -> bool:
-    """Whether a Stealth core's files root is the Project Root, not its own directory.
+    """Whether the shadowed-source refusal applies to this Project's Stealth cores.
 
-    With ``ignore_native_cores`` the isolated registry names every Stealth path
-    absolutely, so FuseSoC has one root and nothing is ambiguous.
+    ``ignore_native_cores`` is exempt although the launcher roots its Stealth cores
+    at the Project Root too: the refusal has not been extended to it.
     """
-    return projection_enabled(root) and not native_cores_ignored(root)
+    return stealth_cores_enabled(root) and not native_cores_ignored(root)
 
 
 def shadowed_core_sources(project_root: Path, core_file: Path) -> list[tuple[Path, Path]]:
@@ -1894,7 +1897,7 @@ def _core_files_root(core_file: Path, project_root: Path) -> Path:
     reading the authoritative file, so they must apply the same root semantics.
     Legacy hidden cores retain core-directory-relative behavior.
     """
-    if projection_enabled(project_root) and is_stealth_core(project_root, core_file):
+    if stealth_cores_enabled(project_root) and is_stealth_core(project_root, core_file):
         return project_root
     return core_file.parent
 
@@ -2377,8 +2380,8 @@ def setup_command_for_handle(
     root = require_current_target_handle(handle)
     try:
         library_plan = prepare_core_library_plan(root)
-    except (CoreProjectionError, OSError) as exc:
-        raise TargetResolutionError(f"could not project stealth cores: {exc}") from exc
+    except (StealthCoreLinkError, OSError) as exc:
+        raise TargetResolutionError(f"could not read the stealth core library: {exc}") from exc
     return _setup_argv(
         library_plan,
         target_name=handle.name,

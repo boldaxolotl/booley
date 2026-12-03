@@ -56,7 +56,7 @@ def core_program_paths(
     explicitly executable Target options are parsed; other options and symbolic
     hook/generator references are deliberately ignored. Relative programs resolve
     against *files_root* — the core's effective fileset root, which differs from
-    its directory for projected Stealth cores — defaulting to the core directory.
+    its directory for Stealth cores — defaulting to the core directory.
     """
     candidates = _core_program_candidates(doc, strict=strict or include_missing)
     return _resolve_program_paths(
