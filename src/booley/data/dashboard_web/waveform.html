@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Booley Waveform</title>
+<link rel="stylesheet" href="/assets/dashboard.css">
+<link rel="stylesheet" href="/assets/waveform.css">
+<script src="/assets/waveform.js" defer></script>
+</head>
+<body>
+<main class="wave-main">
+<header id="wave-header" class="header wave-header" hidden></header>
+<p id="wave-status" class="muted">Loading waveform…</p>
+<div id="wave-error" class="error" role="alert" hidden></div>
+<section id="wave-view" class="wave-view" data-state="loading">
+<div class="wave-labels"><div id="wave-corner" class="wave-corner"></div><div id="wave-names"></div></div>
+<div id="wave-plot" class="wave-plot"><canvas id="wave-canvas"></canvas></div>
+</section>
+</main>
+</body>
+</html>
