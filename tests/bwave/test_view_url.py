@@ -94,10 +94,16 @@ def test_parse_view_url_refuses_a_malformed_url(url: str, param: str) -> None:
         parse_view_url(url)
 
 
-def test_view_selection_rejects_bool_and_negative_ticks() -> None:
-    from booley.bwave.view_url import ViewMarker, ViewRow, ViewSelection, ViewUrlError
+def test_view_selection_rejects_bool_float_and_negative_ticks() -> None:
+    from booley.bwave.view_url import ViewBracket, ViewMarker, ViewRow, ViewSelection, ViewUrlError
 
+    bad_float: Any = 0.5
+    bad_end: Any = 1.5
     with pytest.raises(ViewUrlError, match="marker"):
         ViewMarker("m", -1)
+    with pytest.raises(ViewUrlError, match="marker"):
+        ViewMarker("m", True)
+    with pytest.raises(ViewUrlError, match="bracket"):
+        ViewBracket(bad_float, bad_end)
     with pytest.raises(ViewUrlError, match="cursor"):
         ViewSelection("/w", "/w/t.fst", (ViewRow("a", "h"),), 0, 9, cursor=True)

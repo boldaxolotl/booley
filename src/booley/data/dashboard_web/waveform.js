@@ -101,9 +101,12 @@ function niceStep(span, maxTicks) {
   for (const mult of [1n, 2n, 5n, 10n]) { if (mult * pow >= rough) return mult * pow; }
   return 10n * pow;
 }
-function buildTimeAxis(start, end, timeUnit, width) {
+function parseTimeUnit(timeUnit) {
   const match = typeof timeUnit === 'string' && /^([1-9][0-9]*)([a-zA-Z]+)$/.exec(timeUnit.trim());
-  const [factor, unit] = match ? [BigInt(match[1]), match[2]] : [1n, 't'];
+  return match ? [BigInt(match[1]), match[2]] : [1n, 't'];
+}
+function buildTimeAxis(start, end, timeUnit, width) {
+  const [factor, unit] = parseTimeUnit(timeUnit);
   const maxTicks = Math.max(2, Math.floor(width / 90));
   const step = niceStep(end - start, maxTicks);
   const first = start % step === 0n ? start : start + (step - (start % step));
@@ -121,8 +124,7 @@ function buildTimeAxis(start, end, timeUnit, width) {
 
 const bitState = (b) => (b == null ? 'known' : (/x/i.test(b) ? 'x' : (/z/i.test(b) ? 'z' : 'known')));
 function makeSegment(isBit, x0, x1, val) {
-  const b = val.bits;
-  const state = b == null ? 'known' : (/x/i.test(b) ? 'x' : (/z/i.test(b) ? 'z' : 'known'));
+  const b = val.bits, state = bitState(b);
   if (!isBit) return { kind: 'bus', x0, x1, state, value: val.value };
   const raw = (b || 'x').toLowerCase();
   const level = raw === '0' || raw === '1' || raw === 'x' || raw === 'z' ? raw : state;
@@ -176,8 +178,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   if (!(end > start)) throw new Error('window: end tick must exceed start tick');
   const [columns, w] = [Math.max(1, Number(windowData.columns)), Math.max(1, Math.floor(width))];
   const endTick = info?.end_tick != null ? BigInt(info.end_tick) : null;
-  const um = typeof info?.time_unit === 'string' && /^([1-9][0-9]*)([a-zA-Z]+)$/.exec(info.time_unit.trim());
-  const [factor, unit] = um ? [BigInt(um[1]), um[2]] : [1n, 't'];
+  const [factor, unit] = parseTimeUnit(info?.time_unit);
   const notices = [], markers = [], groups = [], meta = [];
   for (const m of selection?.markers || []) {
     const t = BigInt(m.tick);
@@ -255,6 +256,7 @@ function drawTransitionSegment(ctx, seg, yTop, yBot, p) {
   if (w > 2) { ctx.strokeStyle = p.transition; ctx.lineWidth = 1; ctx.strokeRect(seg.x0 + 0.5, yTop + 0.5, w - 1, yBot - yTop - 1); }
 }
 
+const strokeX = (x, width) => Math.max(0.5, Math.min(width - 0.5, Math.round(x) + 0.5));
 function renderWaveform(ctx, drawing, p) {
   const { width, height, axisHeight, rowHeight, axis, rows } = drawing;
   const mh = drawing.markerHeight || 0, hh = drawing.headerHeight || axisHeight;
@@ -263,7 +265,7 @@ function renderWaveform(ctx, drawing, p) {
     const b = drawing.bracket;
     ctx.fillStyle = p.bracketFill; ctx.fillRect(b.x0, hh, Math.max(1, b.x1 - b.x0), height - hh);
     ctx.strokeStyle = p.bracketEdge; ctx.lineWidth = 1;
-    for (const [edge, ex] of [[b.leftEdge, b.x0], [b.rightEdge, b.x1]]) if (edge) { const lx = Math.round(ex) + 0.5; ctx.beginPath(); ctx.moveTo(lx, hh); ctx.lineTo(lx, height); ctx.stroke(); }
+    for (const [edge, ex] of [[b.leftEdge, b.x0], [b.rightEdge, b.x1]]) if (edge) { const lx = strokeX(ex, width); ctx.beginPath(); ctx.moveTo(lx, hh); ctx.lineTo(lx, height); ctx.stroke(); }
   }
   for (const g of drawing.groups || []) { ctx.fillStyle = p.groupBg; ctx.fillRect(0, g.y, width, g.height); ctx.strokeStyle = p.grid; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, g.y + g.height - 0.5); ctx.lineTo(width, g.y + g.height - 0.5); ctx.stroke(); }
   ctx.strokeStyle = p.grid; ctx.lineWidth = 1;
@@ -292,15 +294,15 @@ function renderWaveform(ctx, drawing, p) {
   const byTick = new Map();
   for (const m of drawing.markers || []) (byTick.get(m.tick) || byTick.set(m.tick, { x: m.x, names: [] }).get(m.tick)).names.push(m.name);
   for (const { x, names } of byTick.values()) {
-    const lx = Math.round(x) + 0.5, label = names.join(', ');
+    const lx = strokeX(x, width), label = names.join(', ');
     ctx.save(); ctx.strokeStyle = p.marker; ctx.lineWidth = 1; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(lx, mh); ctx.lineTo(lx, height); ctx.stroke(); ctx.restore();
     const pw = Math.min(width - 4, (ctx.measureText ? ctx.measureText(label).width : label.length * 6.6) + 8), px = Math.max(2, Math.min(width - pw - 2, x - pw / 2));
     ctx.fillStyle = p.markerBg; ctx.fillRect(px, 2, pw, mh - 4); ctx.fillStyle = p.marker; ctx.textAlign = 'center'; ctx.fillText(label, px + pw / 2, mh / 2);
   }
   if (drawing.cursor?.visible) {
-    const cx = Math.round(drawing.cursor.x) + 0.5;
+    const cx = strokeX(drawing.cursor.x, width);
     ctx.strokeStyle = p.cursor; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(cx, mh); ctx.lineTo(cx, height); ctx.stroke();
-    ctx.fillStyle = p.cursor; ctx.beginPath(); ctx.moveTo(cx - 4, hh - 6); ctx.lineTo(cx + 4, hh - 6); ctx.lineTo(cx, hh); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = p.cursor; ctx.beginPath(); ctx.moveTo(Math.max(0, cx - 4), hh - 6); ctx.lineTo(Math.min(width, cx + 4), hh - 6); ctx.lineTo(cx, hh); ctx.closePath(); ctx.fill();
   }
 }
 
@@ -345,7 +347,7 @@ function boot() {
   const [headerEl, statusEl, errorEl, noticeEl, viewEl] = ['wave-header', 'wave-status', 'wave-error', 'wave-notice', 'wave-view'].map(byId);
   const [cornerEl, namesEl, plotEl, canvasEl] = ['wave-corner', 'wave-names', 'wave-plot', 'wave-canvas'].map(byId);
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
-  let requestedWidth = 0, windowSeq = 0, selection = null, parseNotices = [];
+  let requestedWidth = 0, windowSeq = 0, windowBusy = false, selection = null, parseNotices = [];
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const showNotices = (ms) => { noticeEl.hidden = !ms.length; noticeEl.replaceChildren(...ms.map((m) => Object.assign(document.createElement('p'), { textContent: m }))); };
   const showError = (message) => {
@@ -358,20 +360,14 @@ function boot() {
   };
   function fetchCursor(tick) {
     cursorBusy = true;
-    fetch(buildCursorRequest(selection, tick, viewId), { cache: 'no-store' }).then((r) => readResponse(r, parseWindowJson))
+    fetch(buildCursorRequest(selection, tick, `${viewId}-cursor`), { cache: 'no-store' }).then((r) => readResponse(r, parseWindowJson))
       .then((d) => { cursorBusy = false; if (!fatal) { cursorWindow = d; redraw(); } })
-      .catch((e) => { cursorBusy = false; if (!fatal && e?.status !== 409) { cursorErr = `Cursor at tick ${tick}: could not read exact values (${e?.message || e}).`; redraw(); } });
+      .catch((e) => { cursorBusy = false; if (fatal) return; if (e?.status !== 409) cursorErr = `Cursor at tick ${tick}: could not read exact values (${e?.message || e}).`; redraw(); });
   }
   function redraw() {
     if (fatal || !latestInfo || !latestWindow) return;
-    const width = Math.max(1, Math.floor(plotEl.clientWidth));
-    const drawing = buildDrawing(latestInfo, latestWindow, width, selection, cursorWindow);
-    const dpr = Math.max(1, window.devicePixelRatio || 1);
-    canvasEl.width = Math.round(drawing.width * dpr); canvasEl.height = Math.round(drawing.height * dpr);
-    canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
-    const ctx = canvasEl.getContext('2d');
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    renderWaveform(ctx, drawing, readPalette());
+    let width = Math.max(1, Math.floor(plotEl.clientWidth));
+    let drawing = buildDrawing(latestInfo, latestWindow, width, selection, cursorWindow);
     cornerEl.textContent = latestInfo.time_unit || 'ticks'; cornerEl.style.height = `${drawing.headerHeight}px`;
     namesEl.replaceChildren(...labelElements(selection, drawing.rows));
     headerEl.replaceChildren(
@@ -381,14 +377,22 @@ function boot() {
     );
     showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';
-    if (drawing.cursor?.needsExact && !cursorWindow && !cursorBusy && !cursorErr) fetchCursor(drawing.cursor.tick);
+    const postWidth = Math.max(1, Math.floor(plotEl.clientWidth));
+    if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, selection, cursorWindow); }
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    canvasEl.width = Math.round(drawing.width * dpr); canvasEl.height = Math.round(drawing.height * dpr);
+    canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
+    const ctx = canvasEl.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    renderWaveform(ctx, drawing, readPalette());
+    if (drawing.cursor?.needsExact && !cursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
   }
   function fetchWindow(width) {
-    const seq = ++windowSeq; requestedWidth = width;
+    const seq = ++windowSeq; requestedWidth = width; windowBusy = true;
     fetch(buildRequests(selection, width, viewId).windowUrl, { cache: 'no-store' })
       .then((res) => readResponse(res, parseWindowJson))
-      .then((data) => { if (!fatal && seq === windowSeq) { latestWindow = data; redraw(); } })
-      .catch((err) => { if (!fatal && seq === windowSeq) onFail(err); });
+      .then((data) => { if (!fatal && seq === windowSeq) { windowBusy = false; latestWindow = data; redraw(); } })
+      .catch((err) => { if (!fatal && seq === windowSeq) { windowBusy = false; onFail(err); } });
   }
 
   try { ({ selection, notices: parseNotices } = parsePageUrl(location.pathname + location.search)); } catch (err) { showError(err.message); return; }

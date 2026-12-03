@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
+from booley.core.boundary import BoundaryError, require_int
+
 VIEW_PATH = "/waveform"
 RADIXES = ("h", "d", "b")
 COLORS = ("red", "blue", "green")
@@ -215,12 +217,20 @@ def _parse_tick(value: str, label: str) -> int:
 
 
 def _require_tick(tick: int, label: str) -> None:
-    if isinstance(tick, bool) or not isinstance(tick, int) or tick < 0:
-        raise ViewUrlError(f"{label}: must be a whole tick >= 0")
+    try:
+        if require_int(tick, field=label) < 0:
+            raise ViewUrlError(f"{label}: must be a whole tick >= 0")
+    except BoundaryError:
+        raise ViewUrlError(f"{label}: must be a whole tick >= 0") from None
 
 
 def _require_window(start: int, end: int, label: str = "ticks") -> None:
-    if isinstance(start, bool) or isinstance(end, bool) or not 0 <= start < end:
+    try:
+        start_int = require_int(start, field=label)
+        end_int = require_int(end, field=label)
+    except BoundaryError:
+        raise ViewUrlError(f"{label}: must be START:END with 0 <= START < END") from None
+    if not 0 <= start_int < end_int:
         raise ViewUrlError(f"{label}: must be START:END with 0 <= START < END")
 
 

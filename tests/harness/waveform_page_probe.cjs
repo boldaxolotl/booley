@@ -94,6 +94,16 @@ const els = {};
 const byId = (id) => (els[id] = els[id] || makeEl(id, hiddenDefaults.has(id)));
 const plot = byId('wave-plot');
 plot.clientWidth = scenario.width || 600;
+const namesEl = byId('wave-names');
+if (scenario.valueShrinkWidth !== undefined) {
+  const origReplace = namesEl.replaceChildren;
+  namesEl.replaceChildren = (...kids) => {
+    origReplace(...kids);
+    if (kids.some((k) => k.children?.some((c) => c.className === 'wave-value'))) {
+      plot.clientWidth = scenario.valueShrinkWidth;
+    }
+  };
+}
 const canvas = byId('wave-canvas');
 const ops = [];
 const ctx = makeCanvasCtx(ops);
