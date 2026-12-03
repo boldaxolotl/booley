@@ -114,8 +114,10 @@ def _branch_name(registration: Registration) -> str | None:
     return None if branch is None else branch.removeprefix("refs/heads/")
 
 
-def _accepted_worktree(main: Path, value: str | None) -> tuple[Path, str | None]:
-    """The resolved main checkout or linked worktree *value* names, with its branch.
+def _accepted_worktree_with_registrations(
+    main: Path, value: str | None
+) -> tuple[Path, str | None, list[Registration]]:
+    """The resolved checkout *value* names, its branch, and all Git worktree registrations.
 
     Raises ``_RefusalError``: 400 for a missing or relative path, 404 for any path that is
     not a registered worktree whose directory is still its checkout, 503 when Git cannot list them.
@@ -135,15 +137,22 @@ def _accepted_worktree(main: Path, value: str | None) -> tuple[Path, str | None]
                 and registration.path.resolve() == real
                 and git_common_directory(real) == git_common_directory(main)
             ):
-                return real, _branch_name(registration)
+                return real, _branch_name(registration), registrations
     except (OSError, ValueError, RuntimeError, BooleyLayoutError):
         pass
     raise _RefusalError(404, "worktree is not the main checkout or a worktree of this Project")
 
 
-def _choices(main: Path, booley_dir: Path) -> list[tuple[Path, str | None]]:
+def _accepted_worktree(main: Path, value: str | None) -> tuple[Path, str | None]:
+    real, branch, _ = _accepted_worktree_with_registrations(main, value)
+    return real, branch
+
+
+def _selectable_worktrees(
+    registrations: list[Registration], booley_dir: Path
+) -> list[tuple[Path, str | None]]:
     """The main checkout, then each T3 Code worktree whose directory exists, with branches."""
-    first, *linked = _registrations(main)
+    first, *linked = registrations
     t3_worktrees = (booley_dir / "t3-worktrees").resolve()
     chosen = [
         entry
@@ -153,23 +162,47 @@ def _choices(main: Path, booley_dir: Path) -> list[tuple[Path, str | None]]:
     return [(entry.path.resolve(), _branch_name(entry)) for entry in (first, *chosen)]
 
 
+def _snapshot_worktree(
+    main: Path, booley_dir: Path, request: Request
+) -> tuple[Path, str | None, int]:
+    real, branch, regs = _accepted_worktree_with_registrations(
+        main, request.query_params.get("worktree")
+    )
+    return real, branch, len(_selectable_worktrees(regs, booley_dir))
+
+
+def _choices(main: Path, booley_dir: Path) -> list[tuple[Path, str | None]]:
+    """The main checkout, then each T3 Code worktree whose directory exists, with branches."""
+    return _selectable_worktrees(_registrations(main), booley_dir)
+
+
 def _page_link(worktree: Path) -> str:
     return "/?" + urlencode({"worktree": str(worktree)}, errors="replace")
 
 
 def _picker(choices: list[tuple[Path, str | None]]) -> Response:
-    """The page that asks which worktree to show: one link per choice."""
-    items = "".join(
-        f'<li><a href="{html.escape(_page_link(path))}">{html.escape(str(path))}</a> '
-        f'<span class="muted">{html.escape(branch or "detached HEAD")}</span></li>\n'
-        for path, branch in choices
-    )
+    """The page that asks which worktree to show: one styled card link per choice."""
+    cards: list[str] = []
+    for index, (path, branch) in enumerate(choices):
+        branch_cls = "wt-branch" if branch is not None else "wt-branch muted"
+        branch_text = html.escape(branch or "detached HEAD")
+        badge = '<span class="pill pill-neutral">Main checkout</span>' if index == 0 else ""
+        path_text = html.escape(str(path))
+        href = html.escape(_page_link(path))
+        cards.append(
+            f'<a class="card picker-card" href="{href}">'
+            f'<div class="picker-card-hd"><span class="{branch_cls}">{branch_text}</span>{badge}</div>'
+            f'<div class="wt-path mono" title="{path_text}">{path_text}</div></a>\n'
+        )
     page = (
         '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         "<title>Booley Dashboard</title>\n"
         '<link rel="stylesheet" href="/assets/dashboard.css">\n</head>\n<body>\n'
-        f"<main>\n<h2>Which worktree?</h2>\n<ul>\n{items}</ul>\n</main>\n</body>\n</html>\n"
+        '<header class="topbar"><div class="topbar-inner"><div class="topbar-row">'
+        '<span class="brand">Booley Dashboard</span></div></div></header>\n'
+        '<main class="picker">\n<h2>Which worktree?</h2>\n'
+        f'<div class="picker-list">\n{"".join(cards)}</div>\n</main>\n</body>\n</html>\n'
     )
     # A branch or path that is not UTF-8 shows "?" for what cannot be encoded.
     return HTMLResponse(page.encode(errors="replace"), headers=_PAGE_HEADERS)
@@ -399,29 +432,23 @@ def create_app(
     cgroup: Path = Path("/sys/fs/cgroup"),
     features: frozenset[str] = frozenset(),
 ) -> Starlette:
-    """The page and JSON application of the Project whose main checkout is *main*.
-
-    The Jobs feed reads Jobs one request at a time: its Job reader's artifact cache and
-    the CPU sampler keep state between reads. The waveform routes read Jobs through a
-    reader and lock of their own.
-    """
+    """The page and JSON application of the Project whose main checkout is *main*."""
     slots = job_slots.slots_dir(booley_dir)
     reader = JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
-    sampler = ResourceSampler(cgroup)
-    titles = ThreadTitles()
-    lock = threading.Lock()
+    sampler, titles, lock = ResourceSampler(cgroup), ThreadTitles(), threading.Lock()
 
     def snapshot(request: Request) -> Response:
-        worktree, branch = _accepted_worktree(main, request.query_params.get("worktree"))
+        wt, branch, count = _snapshot_worktree(main, booley_dir, request)
         with lock:
             body = read_snapshot(
                 reader,
                 sampler,
                 slots=slots,
                 proc_root=proc_root,
-                worktree=worktree,
+                worktree=wt,
                 branch=branch,
                 titles=titles,
+                worktree_count=count,
             )
         return JSONResponse(body)
 

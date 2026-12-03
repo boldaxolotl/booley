@@ -70,14 +70,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.wave-corner { display: flex; align-items: flex-end; padding-bottom: 6px; height: 28px; color: var(--muted); box-sizing: border-box; }
-.wave-group { height: 24px; line-height: 23px; font-size: 11px; font-weight: 600; color: var(--muted); background: var(--wave-group-bg); box-sizing: border-box; }
+.wave-corner { display: flex; align-items: flex-end; padding-bottom: 6px; height: 28px; color: var(--muted-foreground); box-sizing: border-box; }
+.wave-group { height: 24px; line-height: 23px; font-size: 11px; font-weight: 600; color: var(--muted-foreground); background: var(--wave-group-bg); box-sizing: border-box; }
 .wave-label { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; height: 32px; line-height: 31px; color: var(--foreground); border-left: 3px solid transparent; box-sizing: border-box; }
 .wave-label[data-color="red"] { border-left-color: var(--wave-color-red); }
 .wave-label[data-color="blue"] { border-left-color: var(--wave-color-blue); }
 .wave-label[data-color="green"] { border-left-color: var(--wave-color-green); }
 .wave-name { overflow: hidden; text-overflow: ellipsis; }
-.wave-value { flex-shrink: 0; color: var(--muted); }
+.wave-value { flex-shrink: 0; color: var(--muted-foreground); }
 .wave-value[data-state="x"] { color: var(--wave-x-text); }
 .wave-value[data-state="z"] { color: var(--wave-z); }
 .wave-plot { min-width: 0; overflow: hidden; }

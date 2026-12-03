@@ -681,12 +681,20 @@ def test_run_button_is_always_visible_in_the_top_bar_without_probing(world, tmp_
     refs = web_tests._References()
     refs.feed(page)
     top_bar = (
-        r'<header id="topbar" class="topbar">.*?<button id="run-button" class="primary"'
-        r' type="button"\s+aria-expanded="false" aria-controls="run">Run</button>\s*</header>'
+        r'<header id="topbar" class="topbar">.*?'
+        r'id="worktree-header".*?'
+        r'id="worktree-switch"[^>]*href="/"[^>]*hidden.*?'
+        r'<button id="run-button" class="primary"'
+        r' type="button"\s+aria-expanded="false" aria-controls="run">Run</button>.*?'
+        r'id="worktree-stats"[^>]*hidden.*?'
+        r"</header>"
     )
     assert re.search(top_bar + r'\s*<section id="run".*?<main>', page, re.S)
     assert "topbar" not in refs.hidden and "run-button" not in refs.hidden
     assert "<dialog" not in page
+    assert re.search(r"\.topbar\s*\{[^}]*position:\s*sticky", css)
+    assert re.search(r"@media\s*\(max-width:\s*560px\)", css)
+    assert ".run-review" in css and ".review-warn" in css
     assert re.search(r"button\.primary \{[^}]*var\(--primary\)", css)
     assert re.search(r"button\.primary:disabled \{[^}]*opacity", css)  # Submit looks disabled
     loaded, opened = probe["views"]
@@ -856,7 +864,15 @@ def test_review_shows_the_checks_facts_and_submit_starts_the_job_listed_as_yours
         "Warning: 2 unfinished Jobs in this worktree (run-r, run-q)",
         "Warning: 1 uncommitted change in this worktree",
     ]
-    assert reviewed["run-review"]["html"] == "".join(f"<li>{escape(line)}</li>" for line in lines)
+    expected_review = "".join(
+        (
+            f'<li class="review-warn">{escape(line)}</li>'
+            if line.startswith("Warning:")
+            else f"<li>{escape(line)}</li>"
+        )
+        for line in lines
+    )
+    assert reviewed["run-review"]["html"] == expected_review
     assert reviewed["run-review"]["hidden"] is False
     command = answers[7]["body"]["command"]
     assert (reviewed["run-command"]["text"], copied["run-copy"]["disabled"]) == (command, False)
@@ -865,7 +881,7 @@ def test_review_shows_the_checks_facts_and_submit_starts_the_job_listed_as_yours
     handle = answers[8]["body"]["handle"]
     assert (released["run"]["hidden"], handle in released["live"]["html"]) == (True, False)
     assert re.search(
-        rf"<h2>Now</h2>((?!<h2>).)*?{handle}</span>(<span>[^<]*</span>)*?<span>you</span>",
+        rf'<h2>Now</h2>((?!<h2>).)*?{handle}</span>.*?<span class="owner">you</span>',
         polled["live"]["html"],
         re.S,
     )

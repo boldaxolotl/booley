@@ -6,9 +6,13 @@
   var FAILED = ['FAILED', 'ERROR'];
   var PASSED = 'PASSED';
 
+  var headerEl = document.getElementById('worktree-header');
+  var switchEl = document.getElementById('worktree-switch');
+  var statsEl = document.getElementById('worktree-stats');
   var live = document.getElementById('live');
   var results = document.getElementById('results');
   var worktree = new URLSearchParams(location.search).get('worktree') || '';
+  var lastHeader = null;
   var lastResults = null;
   var resultsOpen = false;
   try {
@@ -84,41 +88,75 @@
     return a.running_alone ? text + ' · a Job runs alone' : text;
   }
 
-  function headerHtml(h) {
+  function renderHeader(h) {
+    var key = h.worktree + '\0' + (h.branch === null ? '' : h.branch);
+    if (key !== lastHeader) {
+      lastHeader = key;
+      var branchCls = h.branch === null ? 'wt-branch muted' : 'wt-branch';
+      var branchText = escapeHtml(h.branch === null ? 'detached HEAD' : h.branch);
+      var pathText = escapeHtml(h.worktree);
+      headerEl.innerHTML = '<span class="' + branchCls + '">' + branchText + '</span>' +
+        '<span class="wt-path mono" title="' + pathText + '">' + pathText + '</span>';
+    }
+    switchEl.hidden = !(h.worktree_count > 1);
     var r = h.resources;
     var cpu = r.cpu_percent === null ? 'measuring' : Math.round(r.cpu_percent) + '%';
     var disk = r.disk_free_bytes === null ? 'unknown' : formatBytes(r.disk_free_bytes) + ' free';
-    return '<div class="header"><div class="path">' + escapeHtml(h.worktree) + '</div>' +
-      '<div class="muted">' + escapeHtml(h.branch === null ? 'detached HEAD' : h.branch) + '</div>' +
-      '<div class="row">' + part('CPU ' + cpu) + ' ' + part('Memory ' + memoryText(r)) + ' ' +
-      part('Disk ' + disk) + '</div>' +
-      '<div class="muted">' + escapeHtml(admissionText(h.admission)) + '</div></div>';
+    statsEl.innerHTML = '<div class="stats-row">' + part('CPU ' + cpu) +
+      part('Memory ' + memoryText(r)) + part('Disk ' + disk) + '</div>' +
+      '<div class="stats-admission muted">' + escapeHtml(admissionText(h.admission)) + '</div>';
+    statsEl.hidden = false;
   }
+
+  var NOW_STYLE = {
+    running: ['pill-info', ' is-running'],
+    queued: ['pill-warning', ' is-queued'],
+  };
 
   function nowHtml(rows) {
     return '<h2>Now</h2>' + rows.map(function (row) {
+      var style = NOW_STYLE[row.state] || ['pill-neutral', ''];
+      var target = row.target ? '<span class="mono target">' + escapeHtml(row.target) + '</span>' : '';
+      var elapsed = formatDuration(row.elapsed_s);
+      var when = elapsed ? '<span class="card-when mono muted">' + escapeHtml(elapsed) + '</span>' : '';
       var position = row.queue_position === null ? '' : part('position ' + row.queue_position);
-      return '<div class="card"><div class="row"><span class="handle">' + escapeHtml(row.handle) +
-        '</span>' + part(row.flow) + part(row.target) + part(row.owner) + part(row.state) +
-        part(row.stage) + part(formatDuration(row.elapsed_s)) + position + '</div></div>';
+      return '<article class="card job-card' + style[1] + '"><div class="card-hd"><span class="pill ' +
+        style[0] + '">' + escapeHtml(row.state) + '</span><strong class="flow-name">' +
+        escapeHtml(row.flow) + '</strong><span class="mono handle">' + escapeHtml(row.handle) +
+        '</span>' + target + when + '</div><div class="card-meta muted"><span class="owner">' +
+        escapeHtml(row.owner) + '</span>' + part(row.stage) + position + '</div></article>';
     }).join('');
   }
 
   function resultCardHtml(job) {
     var failed = FAILED.indexOf(job.result) !== -1;
     var passed = job.result.indexOf(PASSED) === 0;
+    var pill = failed ? 'pill-destructive' :
+      job.result === PASSED ? 'pill-success' :
+      passed ? 'pill-warning' : 'pill-neutral';
     var cls = failed ? ' failed' : passed ? ' passed' : '';
+    var target = job.target ? '<span class="mono target">' + escapeHtml(job.target) + '</span>' : '';
+    var duration = formatDuration(job.duration_s);
+    var when = duration ? '<span class="card-when mono muted">' + escapeHtml(duration) + '</span>' : '';
+    var ended = job.ended_text ? '<span class="ended">' + escapeHtml(job.ended_text) + '</span>' : '';
     var report = job.report_url ?
-      '<a href="' + escapeHtml(job.report_url) + '">Report</a>' : '';
-    return '<div class="card' + cls + '"><div class="row"><span class="handle">' +
-      escapeHtml(job.handle) + '</span>' + part(job.flow) + part(job.target) + part(job.owner) +
-      '<span class="result">' + escapeHtml(job.result) + '</span>' +
-      part(job.ended_text) + part(formatDuration(job.duration_s)) + report +
-      '</div></div>';
+      '<a class="report-link" href="' + escapeHtml(job.report_url) + '">Report</a>' : '';
+    return '<article class="card job-card' + cls + '">' +
+      '<div class="card-hd"><span class="pill ' + pill + ' result">' + escapeHtml(job.result) +
+      '</span><strong class="flow-name">' + escapeHtml(job.flow) +
+      '</strong><span class="mono handle">' + escapeHtml(job.handle) + '</span>' +
+      target + when + '</div>' +
+      '<div class="card-meta muted"><span class="owner">' + escapeHtml(job.owner) + '</span>' +
+      ended + report + '</div></article>';
   }
 
   function resultsInner(r) {
-    return '<summary>Results · ' + r.passed + ' passed · ' + r.failed + ' failed</summary>' +
+    var passCls = r.passed > 0 ? 'pill-success' : 'pill-neutral';
+    var failCls = r.failed > 0 ? 'pill-destructive' : 'pill-neutral';
+    return '<summary class="results-summary"><span class="chev" aria-hidden="true">&#9656;</span>' +
+      '<span>Results</span><span class="muted results-count">(' + r.jobs.length + ')</span>' +
+      '<span class="results-pills"><span class="pill ' + passCls + '">' + r.passed + ' passed</span>' +
+      '<span class="pill ' + failCls + '">' + r.failed + ' failed</span></span></summary>' +
       r.jobs.map(resultCardHtml).join('');
   }
 
@@ -132,14 +170,20 @@
   }
 
   function showSnapshot(s) {
+    renderHeader(s.header);
     var empty = s.now.length === 0 && s.results.jobs.length === 0;
-    live.innerHTML = headerHtml(s.header) + (empty ?
-      '<p class="muted">No Jobs have run in this worktree yet.</p>' :
-      (s.now.length ? nowHtml(s.now) : ''));
+    live.innerHTML = empty ?
+      '<p class="muted empty-state">No Jobs have run in this worktree yet.</p>' :
+      (s.now.length ? nowHtml(s.now) : '');
     writeResults(s.results.jobs.length ? resultsInner(s.results) : '');
   }
 
   function showError(message) {
+    lastHeader = null;
+    headerEl.innerHTML = '<span class="brand">Booley Dashboard</span>';
+    switchEl.hidden = true;
+    statsEl.innerHTML = '';
+    statsEl.hidden = true;
     live.innerHTML = '<div class="error">' + escapeHtml(message) + '</div>';
     writeResults('');
   }

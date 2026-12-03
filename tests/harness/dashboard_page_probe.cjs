@@ -159,7 +159,9 @@ async function step(one) {
   }
   for (let i = 0; !scenario.steps && i < scenario.responses.length; i += 1) {
     await settle();
-    renders.push(elements.live.html + elements.results.html);
+    const headerHtml = (elements['worktree-header'] ? elements['worktree-header'].html : '') +
+      (elements['worktree-stats'] ? elements['worktree-stats'].html : '');
+    renders.push(headerHtml + elements.live.html + elements.results.html);
     if (scenario.toggle_after === i) {
       const details = { id: 'results-section', open: true };
       for (const l of elements.results.listeners) {
