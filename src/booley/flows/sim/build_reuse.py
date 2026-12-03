@@ -259,7 +259,7 @@ def capture_core_closure(
     A core inside *generation* is recorded without
     the generation id, so an unchanged rebuild keeps the same record.
 
-    Call while Booley's trace and coverage overlay cores still exist: they are
+    Call while Booley's coverage overlay cores still exist: they are
     removed right after preparation, before the reuse key is computed. Every
     Booley FuseSoC library root (Project, stealth cores) lives under the
     Project Root, so a core outside it declines.

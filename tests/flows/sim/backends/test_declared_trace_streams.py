@@ -19,8 +19,8 @@ from typing import NamedTuple
 import pytest
 from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
 from tests.conftest import MINIMAL_FST_BYTES
+from tests.flows.sim.test_coverage_overlay import _needs_kill, _records
 from tests.flows.sim.test_simulation_record_crash_matrix import _KILLED, _run_killed
-from tests.flows.sim.test_trace_overlay import _needs_kill, _records
 from tests.time_budget import hang_guard_s, scaled
 
 from booley.bwave import waveform_store
