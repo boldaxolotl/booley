@@ -157,8 +157,8 @@ Limits:
 - The check is probabilistic: at one seed, missing reset state can happen to
   start at a value that passes. Run several seeds.
 - It is not X-propagation, and it does not model X-optimism in `if` and `case`.
-- Testbench variables and memories start at random values too, so a testbench
-  that relies on them starting at zero must initialize them.
+- HDL testbench variables and memories start at random values too, so an HDL
+  testbench that relies on them starting at zero must initialize them.
 - A custom C++ `main()` must pass the command-line arguments to Verilator
   (`commandArgs`) before it builds the model.
 - With `--x-assign unique`, an explicit `X` in the design or testbench takes a
@@ -226,8 +226,9 @@ How it differs from an SV Target:
 - **No `select` or `seed` template in `tests.toml`.** Booley picks tests and
   seeds through cocotb's own environment variables (and also passes
   `+verilator+seed+<seed>` on Verilator); a `select` is a setup error. On
-  Verilator, Test Variants may pass runtime plusargs (`+...`, including
-  `xinit`) and `env`; on Icarus, they carry `env` only. See
+  Verilator, Test Variants (such as `xinit`) may pass runtime plusargs (`+...`)
+  and environment variables; on Icarus, they carry environment variables only.
+  See [Test Variants](TESTS.md#test-variants-variants) and
   [Seeds](TESTS.md#seeds-seed-default_seed).
 - **Pass/fail comes from cocotb's `results.xml`**, not from
   [sentinels](#passfail-sentinels-and-cycle-counts). A missing

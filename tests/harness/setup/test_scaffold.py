@@ -103,20 +103,32 @@ def _write(root: Path, files: dict[str, str]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _assert_xinit(files, sim, tb_style: str = "sv") -> None:
-    x_init = ["--x-assign", "unique", "--x-initial", "unique"]
-    lead = ["--timing", "-Wno-fatal"] if tb_style == "cocotb" else ["--timing", "--exe"]
-    assert sim["flow_options"]["verilator_options"] == [*lead, *x_init]
-    xinit = {"default": "plain", "plain": [], "xinit": ["+verilator+rand+reset+2"]}
-    tests = ("test_reset", "test_count") if tb_style == "cocotb" else ("reset", "count")
-    tests_cfg = tomllib.loads(files[".booley/tests.toml"])
-    assert tests_cfg["sim_my_ip"]["variants"] == dict.fromkeys(tests, xinit)
-
-
-@pytest.mark.parametrize("tb_style", ["sv", "cocotb"])
-def test_verilator_scaffolds_get_xinit(tb_style) -> None:
+@pytest.mark.parametrize(
+    ("tb_style", "expected_options", "expected_tests"),
+    [
+        pytest.param(
+            "sv",
+            ["--timing", "--exe", "--x-assign", "unique", "--x-initial", "unique"],
+            ("reset", "count"),
+            id="sv",
+        ),
+        pytest.param(
+            "cocotb",
+            ["--timing", "-Wno-fatal", "--x-assign", "unique", "--x-initial", "unique"],
+            ("test_reset", "test_count"),
+            id="cocotb",
+        ),
+    ],
+)
+def test_verilator_scaffolds_get_xinit(
+    tb_style: str, expected_options: list[str], expected_tests: tuple[str, ...]
+) -> None:
     files = scaffold_files(_choices(sim_eda_tool="verilator", tb_style=tb_style))
-    _assert_xinit(files, _core(files)["targets"]["sim_my_ip"], tb_style=tb_style)
+    sim = _core(files)["targets"]["sim_my_ip"]
+    assert sim["flow_options"]["verilator_options"] == expected_options
+    xinit = {"default": "plain", "plain": [], "xinit": ["+verilator+rand+reset+2"]}
+    tests_cfg = tomllib.loads(files[".booley/tests.toml"])
+    assert tests_cfg["sim_my_ip"]["variants"] == dict.fromkeys(expected_tests, xinit)
 
 
 @pytest.mark.parametrize("tb_style", ["sv", "cocotb"])

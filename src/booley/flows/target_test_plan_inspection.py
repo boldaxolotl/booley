@@ -223,7 +223,7 @@ def _x_init_settings(inspection: TargetInspection) -> dict[str, str]:
 def _note_random_initialization(
     selector: str, inspection: TargetInspection, plan: TargetTestPlan, findings: Findings
 ) -> None:
-    """NOTE a Verilator sim Target (HDL or Cocotb) not set up for randomized-initialization runs.
+    """NOTE a Verilator sim Target (HDL or Cocotb) missing xinit Test Run setup.
 
     That takes both x-init build options at ``unique`` and a Test Variant that
     passes a random-reset argument.

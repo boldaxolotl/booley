@@ -717,11 +717,11 @@ run. Full rules: `/booley-docs/TESTS.md`.
   `default`. Do not register one Test per argument set, and do not move the
   arguments into the Target. A Variant is a list of arguments, or a table with
   `args` and `env`. A Variant argument cannot set the `select` option, the
-  `seed` option, `+verilator+seed+`, or a plusarg the `.core` Target declares
-  as a parameter. On a Verilator Cocotb Target a Variant may carry runtime
-  plusargs (`+...`, excluding `+trace` and `+verilator+coverage+file+`) and
-  `env` (`-`-prefixed switches are refused); on other Cocotb simulators a
-  Variant carries `env` only.
+  `seed` option, `+verilator+seed+`, `+verilator+coverage+file+`, `+trace`, or
+  a plusarg the `.core` Target declares as a parameter. On a Verilator Cocotb
+  Target a Variant may carry runtime plusargs (`+...`) and `env` (`-`-prefixed
+  switches are refused); on other Cocotb simulators a Variant carries `env`
+  only.
 - **The `xinit` Variant.** For each Target that got the x-init options (§2a),
   add `xinit = ["+verilator+rand+reset+2"]` to the Variants of its reset Test
   and its smoke Test (plan row 6) where you can identify them, otherwise of its
