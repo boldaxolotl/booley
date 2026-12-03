@@ -28,8 +28,9 @@ from booley.bwave.contract import (
     BWaveListMetadata,
     decode_list_metadata,
 )
-from booley.bwave.waveform_store import decode_trace_info
+from booley.bwave.waveform_store import decode_trace_info, window_options
 from booley.flows.sim.trace_session import TraceSession
+from booley.harness.dashboard.web_waveform import WindowQuery, window_command
 from tests.bwave.native_binary import require_native_binary as _native_bwave_binary
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
@@ -98,6 +99,18 @@ def test_native_list_crosses_trace_info_python_decoder(store: Path) -> None:
 
     assert (info.time_unit, info.total_ticks) == ("1ns", 200)
     assert info.widths["tb.data[7:0]"] == 8
+
+
+def test_native_window_answers_the_dashboard_window_command(store: Path) -> None:
+    options = window_options(("tb.data[7:0]%h", "tb.clk%b"), "0:200", "4")
+    command = window_command("bwave", store, WindowQuery("v", options))
+
+    result = _run(*command[1:])
+
+    assert result.returncode == EXIT_OK, result.stderr
+    window = json.loads(result.stdout)
+    assert (window["start"], window["end"], window["columns"]) == (0, 200, 4)
+    assert [row["name"] for row in window["rows"]] == ["tb.data[7:0]", "tb.clk"]
 
 
 def test_native_list_metadata_crosses_multi_root_python_decoder(multi_root_store: Path) -> None:

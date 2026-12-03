@@ -1,4 +1,4 @@
-"""`booley dashboard`: how the trace-info route answers when the engine or the request falls short."""
+"""`booley dashboard`: how the waveform routes answer when the engine or the request falls short."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from booley.bwave import sessions
 from tests.bwave.native_binary import fake_native_binary
 from tests.conftest import MINIMAL_FST_BYTES, symlink_or_skip
 from tests.harness import test_dashboard_web_waveform as route_tests
-from tests.harness.test_dashboard_web_waveform import LISTING, _client, _info, _named
+from tests.harness.test_dashboard_web_waveform import LISTING, _client, _info, _named, _window
 
 pytestmark = route_tests.pytestmark
 world = route_tests.world
@@ -93,3 +93,46 @@ def test_trace_info_ignores_a_session_alias_that_cannot_resolve(
 
     assert named.status_code == 200, named.text
     assert loop.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("answer", "request_", "status", "text"),
+    [
+        ({"returncode": 2, "stderr": "ERROR: no signal 'tb.gone'\n"}, {}, 400, "tb.gone"),
+        ({"returncode": 1}, {}, 500, "exit status 1"),
+        (None, {"view": ""}, 400, "view is required"),
+        (None, {"rows": ()}, 400, "row is required"),
+        (None, {"rows": ["tb.clk%x"]}, 400, "row: the radix"),
+        (None, {"rows": ["tb.\0%h"]}, 400, "NUL"),
+        (None, {"ticks": "20:10"}, 400, "ticks"),
+        (None, {"columns": 0}, 400, "columns"),
+    ],
+    ids=["engine-usage", "engine-exit", "no-view", "no-row", "radix", "nul", "ticks", "columns"],
+)
+def test_window_refuses_what_the_engine_or_request_cannot_answer(
+    world, feature_flags, tmp_path, monkeypatch, answer, request_, status, text
+):
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    fake.answer("window", **(answer or {}))
+    trace = _named(world.wt)
+
+    with _client(world, feature_flags) as client:
+        response = _window(client, world.wt, trace, **request_)
+
+    assert response.status_code == status, response.text
+    assert text in response.json()["error"]
+    assert len(fake.calls()) == (answer is not None)
+
+
+def test_window_reports_an_engine_that_cannot_start(world, feature_flags, tmp_path, monkeypatch):
+    broken = tmp_path / "bwave.exe"
+    broken.write_bytes(b"\0 not a program")
+    broken.chmod(0o755)
+    monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(broken))
+    trace = _named(world.wt)
+
+    with _client(world, feature_flags) as client:
+        response = _window(client, world.wt, trace)
+
+    assert response.status_code == 500, response.text
+    assert "could not start" in response.json()["error"]

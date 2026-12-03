@@ -20,9 +20,15 @@ and 500 (the argument check itself failed, or the Job record cannot be written).
 
 While the ``waveform-view`` Feature Flag is on, ``GET /api/waveform/info?worktree=&trace=&row=...``
 answers ``{"time_unit", "end_tick", "rows": [{"name", "width"}]}`` for a trace one of the worktree's
-own B-Wave sessions names, with a ``null`` width for a row the trace lacks. Its Host must be
+own B-Wave sessions names, with a ``null`` width for a row the trace lacks.
+``GET /api/waveform/window?worktree=&trace=&view=&row=NAME%RADIX...&ticks=START:END&columns=N``
+answers the B-Wave engine's window mode output for the same traces; ``row`` and ``ticks`` are
+spelled as in a view URL, and ``view`` is any non-empty name the page gives one view. A newer
+window request for a view stops the older one's engine process. The Host of both routes must be
 ``127.0.0.1`` or ``localhost``, as for the POST routes; errors are 400, 403, 404, 409 (no built
-store), 500 and 503 (no native B-Wave binary). With the flag off it is an unknown route.
+store, or a superseded window request), 429 (too many engine processes running), 500 and 503
+(no native B-Wave binary, or an engine process past its deadline). With the flag off they are
+unknown routes.
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ from urllib.parse import urlencode
 
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import QueryParams
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
@@ -342,25 +349,34 @@ def _run_routes(
 
 
 def _waveform_routes(main: Path, features: frozenset[str]) -> list[Route]:
-    """``GET /api/waveform/info`` while the ``waveform-view`` Feature Flag is on, else none."""
+    """``GET /api/waveform/{info,window}`` while the ``waveform-view`` flag is on, else none."""
     if not feature_enabled("waveform-view", features):
         return []
+    queries = web_waveform.EngineQueries()
 
-    def info(request: Request) -> Response:
-        _require_own_host(request, "a waveform request must name this Dashboard's own host")
-        worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
-        try:
-            return JSONResponse(
-                web_waveform.trace_info(
-                    worktree,
-                    request.query_params.get("trace"),
-                    request.query_params.getlist("row"),
-                )
-            )
-        except web_waveform.TraceInfoRefusedError as exc:
-            raise _RefusalError(exc.status, str(exc)) from exc
+    def info(worktree: Path, query: QueryParams) -> Response:
+        rows = query.getlist("row")
+        return JSONResponse(web_waveform.trace_info(queries, worktree, query.get("trace"), rows))
 
-    return [Route("/api/waveform/info", info)]
+    def window(worktree: Path, query: QueryParams) -> Response:
+        body = web_waveform.window(queries, worktree, query.get("trace"), query)
+        return Response(body, media_type="application/json")
+
+    def served(read: Callable[[Path, QueryParams], Response]) -> Callable[[Request], Response]:
+        def route(request: Request) -> Response:
+            _require_own_host(request, "a waveform request must name this Dashboard's own host")
+            worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+            try:
+                return read(worktree, request.query_params)
+            except web_waveform.WaveformRefusedError as exc:
+                raise _RefusalError(exc.status, str(exc)) from exc
+
+        return route
+
+    return [
+        Route("/api/waveform/info", served(info)),
+        Route("/api/waveform/window", served(window)),
+    ]
 
 
 def create_app(
@@ -374,7 +390,7 @@ def create_app(
     """The page and JSON application of the Project whose main checkout is *main*.
 
     Job reads run one at a time: the Job reader's artifact cache and the CPU sampler
-    keep state between reads. The waveform route takes no lock: it reads no Job.
+    keep state between reads. The waveform routes take no lock: they read no Job.
     """
     slots = job_slots.slots_dir(booley_dir)
     reader = JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
