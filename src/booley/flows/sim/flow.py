@@ -97,6 +97,7 @@ from .record import (
     NewSimulationRecordPreviewRequest,
     NewSimulationRecordRunRequest,
     SimulationRecord,
+    SimulationRecordBatchError,
     SimulationRecordCancellationError,
     SimulationRecordIntegrityError,
     SimulationRecordManifest,
@@ -887,7 +888,7 @@ class SimulateFlow(
         invocation: Path,
         manifest_published: Callable[[Path], None] | None = None,
     ) -> tuple[SimulationRecord, list[NewSimulationRecordRunRequest]]:
-        """Publish every immutable coverage manifest before admitting work."""
+        """Build the coverage coordinator and its planned Target requests."""
         prepared = self._coverage_prepared
         plans = {plan.handle.identity: plan for plan in prepared.targets}
         executor = CoverageAggregateExecutor(
@@ -914,8 +915,6 @@ class SimulateFlow(
             )
             for identity, plan in plans.items()
         ]
-        for request in requests:
-            simulation_record.publish_new(request)
         return simulation_record, requests
 
     def _execute_coverage_simulation_record_requests(
@@ -924,43 +923,72 @@ class SimulateFlow(
         requests: list[NewSimulationRecordRunRequest],
         progress: CoverageProgress,
     ) -> EndpointOutcome:
-        """Execute published coverage aggregates in deterministic Target order."""
+        """Preflight, publish, and execute coverage aggregates in Target order."""
         outcomes: list[SimulationRecordOutcome] = []
-        for index, request in enumerate(requests):
-            try:
-                outcome = simulation_record.run(request)
-            except SimulationRecordCancellationError as exc:
-                self._capture_cycle_report(outcomes)
-                return coverage_failure_outcome(outcomes, exc)
-            except (OSError, ValueError, RuntimeError) as exc:
-                return self._coverage_simulation_record_failure(
-                    outcomes, requests, index, request, exc
-                )
-            try:
-                target = coverage_target_outcome(outcome)
-            except (OSError, ValueError) as exc:
-                return self._coverage_simulation_record_failure(
-                    outcomes, requests, index, request, exc, failed_outcome=outcome
-                )
-            if not self._publish_projection(outcome):
-                continue
-            outcomes.append(outcome)
-            progress.outcomes.append(target)
-            try:
-                progress.checkpoint()
-            except (OSError, ValueError) as exc:
-                result = self._simulation_record_endpoint_outcome(outcomes)
-                result.detail = dict(result.detail)
-                result.detail["pending_targets"] = [
-                    _coverage_request_selector(item) for item in requests[index + 1 :]
-                ]
-                return normalize_completion_error(
-                    result,
-                    exc,
-                    "publish coverage progress",
-                    path=progress.invocation_dir / "progress.json",
-                )
+        try:
+            for index, outcome in enumerate(simulation_record.iter_batch(requests)):
+                request = requests[index]
+                try:
+                    target = coverage_target_outcome(outcome)
+                except (OSError, ValueError) as exc:
+                    return self._coverage_simulation_record_failure(
+                        outcomes, requests, index, request, exc, failed_outcome=outcome
+                    )
+                if not self._publish_projection(outcome):
+                    continue
+                outcomes.append(outcome)
+                progress.outcomes.append(target)
+                try:
+                    progress.checkpoint()
+                except (OSError, ValueError) as exc:
+                    return self._coverage_progress_failure(
+                        outcomes, requests, index, progress, exc
+                    )
+        except SimulationRecordBatchError as exc:
+            return self._coverage_batch_error(outcomes, requests, exc)
         return self._simulation_record_endpoint_outcome(outcomes)
+
+    def _coverage_batch_error(
+        self,
+        outcomes: list[SimulationRecordOutcome],
+        requests: list[NewSimulationRecordRunRequest],
+        error: SimulationRecordBatchError,
+    ) -> EndpointOutcome:
+        if error.phase == "publish":
+            raise error.cause from None
+        if error.phase == "preflight":
+            return coverage_failure_outcome(
+                (),
+                error.cause,
+                invocation=self._reserved_invocation_dir,
+                pending=[_coverage_request_selector(item) for item in requests],
+            )
+        if isinstance(error.cause, SimulationRecordCancellationError):
+            self._capture_cycle_report(outcomes)
+            return coverage_failure_outcome(outcomes, error.cause)
+        return self._coverage_simulation_record_failure(
+            outcomes, requests, error.index, error.request, error.cause
+        )
+
+    def _coverage_progress_failure(
+        self,
+        outcomes: list[SimulationRecordOutcome],
+        requests: list[NewSimulationRecordRunRequest],
+        index: int,
+        progress: CoverageProgress,
+        error: Exception,
+    ) -> EndpointOutcome:
+        result = self._simulation_record_endpoint_outcome(outcomes)
+        result.detail = dict(result.detail)
+        result.detail["pending_targets"] = [
+            _coverage_request_selector(item) for item in requests[index + 1 :]
+        ]
+        return normalize_completion_error(
+            result,
+            error,
+            "publish coverage progress",
+            path=progress.invocation_dir / "progress.json",
+        )
 
     def _coverage_simulation_record_failure(
         self,
@@ -1213,7 +1241,7 @@ class SimulateFlow(
                 candidate_requests = self._candidate_simulation_record_requests(
                     planning, invocation, admission, record_directory
                 )
-                self._publish_and_run_simulation_record_requests(
+                self._run_ordinary_simulation_record_batch(
                     simulation_record,
                     candidate_requests,
                     outcomes=outcomes,
@@ -1295,7 +1323,7 @@ class SimulateFlow(
             )
         return requests
 
-    def _publish_and_run_simulation_record_requests(
+    def _run_ordinary_simulation_record_batch(
         self,
         simulation_record: SimulationRecord,
         candidates: Sequence[NewSimulationRecordRunRequest],
@@ -1304,17 +1332,14 @@ class SimulateFlow(
         checkpoint: Callable[[], None] | None = None,
     ) -> list[SimulationRecordOutcome]:
         completed = outcomes if outcomes is not None else []
-        # Reject an unusable literal run_cwd before anything is published or built.
-        for request in candidates:
-            simulation_record.preflight(request)
-        for request in candidates:
-            simulation_record.publish_new(request)
-        for request in candidates:
-            outcome = simulation_record.run(request)
-            if self._publish_projection(outcome):
-                completed.append(outcome)
-                if checkpoint is not None:
-                    checkpoint()
+        try:
+            for outcome in simulation_record.iter_batch(candidates):
+                if self._publish_projection(outcome):
+                    completed.append(outcome)
+                    if checkpoint is not None:
+                        checkpoint()
+        except SimulationRecordBatchError as exc:
+            raise exc.cause from None
         return completed
 
     def _write_simulation_record_progress(
