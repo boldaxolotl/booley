@@ -18,8 +18,8 @@ from .freshness import (
     validate_fresh_artifact,
 )
 
-_TRACE_FILE_PATTERNS = ("**/*.fst", "**/*.vcd")
-_COMPATIBILITY_ARTIFACTS = (
+TRACE_FILE_PATTERNS = ("**/*.fst", "**/*.vcd")
+COMPATIBILITY_ARTIFACTS = (
     ("result", "result.json"),
     ("results_xml", "results.xml"),
     ("cocotb_results_json", "cocotb_results.json"),
@@ -47,7 +47,7 @@ class CompatibilityArtifactPolicy:
         root = build_root.resolve()
         before = tuple(
             (kind, root / name, snapshot_artifact(root / name))
-            for kind, name in _COMPATIBILITY_ARTIFACTS
+            for kind, name in COMPATIBILITY_ARTIFACTS
         )
         return cls(root, before)
 
@@ -109,7 +109,7 @@ class TraceArtifactPolicy:
         for root in roots:
             if not root.is_dir():
                 continue
-            for pattern in _TRACE_FILE_PATTERNS:
+            for pattern in TRACE_FILE_PATTERNS:
                 for path in root.glob(pattern):
                     resolved = _without_symlink_escape(path)
                     if resolved is not None and path.is_file():
@@ -159,7 +159,7 @@ class TraceArtifactPolicy:
             if not root.is_dir():
                 continue
             skipped = tuple(d for d in ignored_dirs if not root.is_relative_to(d))
-            for pattern in _TRACE_FILE_PATTERNS:
+            for pattern in TRACE_FILE_PATTERNS:
                 for path in root.glob(pattern):
                     resolved = _without_symlink_escape(path)
                     if (

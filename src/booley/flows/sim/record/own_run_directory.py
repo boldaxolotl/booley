@@ -98,12 +98,22 @@ class OwnRunDirectory:
 
     def _without_untracked_files(self, entries: list[Path]) -> list[Path]:
         files = [entry.name for entry in entries if not entry.is_dir()]
-        listed = git_ls_files(self.project_root, ["--others"], files) if files else []
-        if listed is None:
-            raise OwnRunDirectoryError(
-                f"Git cannot list the untracked files of the Project Root: {self.project_root}"
-            )
+        listed = untracked_files(self.project_root, files)
         return [entry for entry in entries if entry.name not in listed]
+
+
+def untracked_files(project_root: Path, names: list[str]) -> frozenset[str]:
+    """The top-level file *names* Git does not track, ignored ones included.
+
+    Raises:
+        OwnRunDirectoryError: Git cannot answer.
+    """
+    listed = git_ls_files(project_root, ["--others"], names) if names else []
+    if listed is None:
+        raise OwnRunDirectoryError(
+            f"Git cannot list the untracked files of the Project Root: {project_root}"
+        )
+    return frozenset(listed)
 
 
 def declared_trace_pattern(entry: str) -> PurePosixPath | None:

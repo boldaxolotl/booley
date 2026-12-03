@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import glob
 import hashlib
 import json
 import mmap
@@ -87,11 +88,18 @@ from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
     literal_run_cwd_error,
+    own_run_cwd,
     parse_run_cwd_template,
     resolve_run_cwd,
     resolve_sim_build_timeout_ms,
     resolve_sim_timeout_ms,
     resolve_trace_files,
+)
+from booley.flows.sim.execution.artifacts import COMPATIBILITY_ARTIFACTS, TRACE_FILE_PATTERNS
+from booley.flows.sim.record.own_run_directory import (
+    OwnRunDirectoryError,
+    declared_trace_pattern,
+    untracked_files,
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
@@ -4634,6 +4642,7 @@ def _check_target_sources(
     _check_toplevel_interface_ports(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
     _check_sim_dump_declared(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
     _check_sim_copyto_collisions(audit.root, refs, inputs, audit.warn)
+    _check_stale_sim_outputs(audit, refs, inputs)
 
 
 def _check_sim_copyto_collisions(
@@ -4684,6 +4693,102 @@ def _check_sim_copyto_collisions(
                 "Rename the copyto destination, remove the checked-in copy, or choose a "
                 "literal run_cwd without the collision.",
             )
+
+
+def _copyto_output_names(refs: dict[str, TargetHandle], inputs: _CoreAuditInputs) -> list[str]:
+    """Return the top-level ``copyto`` destinations of the sim Targets."""
+    from booley.flows.sim.runtime_inputs import (
+        RuntimeInputError,
+        iter_runtime_inputs,
+        safe_runtime_relative,
+    )
+
+    names: list[str] = []
+    for name, ref in sorted(refs.items()):
+        if not flow_can_drive("sim", ref):
+            continue
+        try:
+            declarations = inputs.inspection_for(name).inputs
+        except (fusesoc_registry.FuseSocError, OSError):
+            continue  # Source diagnostics own unavailable inspections.
+        for _item, copyto in iter_runtime_inputs(declarations):
+            try:
+                relative = safe_runtime_relative(copyto)
+            except RuntimeInputError:
+                continue  # The run rejects the destination, so it writes nothing.
+            if len(relative.parts) == 1:
+                names.append(relative.name)
+    return names
+
+
+def _main_dump_names(
+    root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> list[str]:
+    """Return the dump names the owned Verilator C++ mains open."""
+    names: list[str] = []
+    for name, _ref in _owned_main_verilator_sims(refs):
+        try:
+            names.extend(sim_dump.owned_main_dump_literals(root, inputs.inspection_for(name)))
+        except (fusesoc_registry.FuseSocError, OSError):
+            continue  # Source diagnostics own unavailable inspections.
+    return names
+
+
+def _stale_output_patterns(
+    root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> tuple[list[str], list[str]]:
+    """Return the globs of top-level simulation outputs, and the fixed ones runs still use.
+
+    The first list is relative to the Project Root; the second holds the absolute
+    ``trace_files`` entries and C++ dump names, which an own run directory does not move.
+    """
+    declared = resolve_trace_files(root)
+    dumps = _main_dump_names(root, refs, inputs)
+    stale = [*TRACE_FILE_PATTERNS, *(name for _kind, name in COMPATIBILITY_ARTIFACTS)]
+    stale += [str(p) for p in map(declared_trace_pattern, declared) if p is not None]
+    literals = _copyto_output_names(refs, inputs)
+    literals += [dump for dump in dumps if not Path(dump).is_absolute()]
+    # A destination or dump name is literal; a path with a directory matches no top-level name.
+    stale += [glob.escape(name) for name in literals]
+    live = [Path(entry).as_posix() for entry in declared if Path(entry).is_absolute()]
+    live += [glob.escape(Path(dump).as_posix()) for dump in dumps if Path(dump).is_absolute()]
+    return stale, live
+
+
+def _check_stale_sim_outputs(
+    audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> None:
+    """Under ``sim-run-view``, name the untracked top-level outputs that can be deleted.
+
+    Silent unless runs use their own run directory, and when no such file exists.
+    """
+    root = audit.root
+    if own_run_cwd(root) is None:
+        return
+    stale, live = _stale_output_patterns(root, refs, inputs)
+    names = [
+        entry.name
+        for entry in root.iterdir()
+        if not entry.is_dir()
+        and any(sim_dump.glob_covers(pattern, entry.name) for pattern in stale)
+        and not any(sim_dump.glob_covers(pattern, entry.as_posix()) for pattern in live)
+    ]
+    try:
+        untracked = untracked_files(root, names)
+    except OwnRunDirectoryError as exc:
+        audit.skip(f"stale simulation output check skipped - {exc}")
+        return
+    if not untracked:
+        return
+    # A file name that is not valid UTF-8 must still print.
+    listed = ", ".join(
+        os.fsencode(name).decode("utf-8", "backslashreplace") for name in sorted(untracked)
+    )
+    _warning_sink(audit.warn, "sim.stale-output")(
+        "the Project Root holds simulation outputs that no run writes or reads since "
+        f"sim-run-view runs each attempt in its own run directory: {listed}",
+        "they can be deleted: Git does not track them",
+    )
 
 
 def _run_core_audit(

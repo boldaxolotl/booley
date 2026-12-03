@@ -5017,6 +5017,92 @@ def test_sim_copyto_run_cwd_decides_the_collision(tmp_path, monkeypatch, run_cwd
     assert bool(_warnings(result, "sim.runtime-input-collision")) is collides
 
 
+def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
+    """A `sim-run-view` Project with simulation outputs and other files at its top level.
+
+    The Target names `boot.hex` (`copyto`), `wave.ghw` (`trace_files`), `SIM.VCD` (C++ main),
+    and `live.vcd` by absolute path. `results.xml` is ignored; *tracked* names are committed.
+    """
+    if git:
+        _committed_repo(tmp_path)
+    live = (tmp_path / "live.vcd").as_posix()
+    main = _MAIN.format(body=f'tfp->open("SIM.VCD"); tfp->open("{live}");')
+    fs = _RTL_TB + (
+        "  cpp: {files: [sim/main.cpp], file_type: cppSource, tags: [tb]}\n"
+        "  data: {file_type: user, files: [{sim/boot.bin: {copyto: boot.hex}},"
+        " {sim/note.bin: {copyto: sub/../notes.txt}}]}\n"
+    )
+    target = _target(
+        "sim_main",
+        options="tool: verilator, verilator_options: [--exe]",
+        filesets="rtl, cpp, data",
+        top="dut",
+    )
+    outputs = "dump.vcd results.xml notes.txt console.log boot.hex wave.ghw SIM.VCD live.vcd"
+    files = dict.fromkeys([*outputs.split(), "sim/boot.bin", "sim/note.bin"], "x\n")
+    files |= {"design.core": _core("design", target, fs), "sim/main.cpp": main}
+    files[".gitignore"] = "results.xml\n"
+    booley_dir = _core_project(
+        tmp_path,
+        monkeypatch,
+        files,
+        sim=f'trace_files = ["wave.ghw", "{live}"]\n',
+        toml='\n[features]\nenable = ["sim-run-view"]\n',
+    )
+    for name in tracked:
+        run_bounded_child(["git", "add", "-f", name], cwd=tmp_path, check=True)
+        _git_commit_all(tmp_path)
+    _forward_to_git(monkeypatch, "ls-files")
+    return booley_dir
+
+
+def _stale_findings(result: doctor.DoctorRunResult) -> list:
+    return [f for f in result.findings if f.check_id == "sim.stale-output"]
+
+
+@pytest.mark.parametrize(
+    ("tracked", "named"),
+    [
+        ((), "SIM.VCD, boot.hex, dump.vcd, results.xml, wave.ghw"),
+        (("dump.vcd",), "SIM.VCD, boot.hex, results.xml, wave.ghw"),
+    ],
+    ids=["untracked", "tracked"],
+)
+def test_stale_top_level_sim_outputs_are_named_for_deletion(tmp_path, monkeypatch, tracked, named):
+    _stale_output_project(tmp_path, monkeypatch, tracked=tracked)
+
+    [finding] = _stale_findings(run_doctor(tmp_path))
+
+    assert finding.severity is Severity.WARN
+    assert finding.message.endswith(f": {named}")
+    assert "can be deleted" in finding.fix
+
+
+def test_stale_sim_output_finding_needs_the_flag_and_a_stale_file(tmp_path, monkeypatch):
+    config = _stale_output_project(tmp_path, monkeypatch) / "booley.toml"
+    flagged = config.read_text(encoding="utf-8")
+    assert len(_stale_findings(run_doctor(tmp_path))) == 1
+
+    config.write_text(
+        flagged.replace('enable = ["sim-run-view"]', "enable = []"), encoding="utf-8"
+    )
+    assert not _stale_findings(run_doctor(tmp_path))
+
+    config.write_text(flagged, encoding="utf-8")
+    for name in ["SIM.VCD", "boot.hex", "dump.vcd", "results.xml", "wave.ghw"]:
+        (tmp_path / name).unlink()
+    assert not _stale_findings(run_doctor(tmp_path))
+
+
+def test_stale_sim_output_check_skips_when_git_cannot_list_files(tmp_path, monkeypatch):
+    _stale_output_project(tmp_path, monkeypatch, git=False)
+
+    result = run_doctor(tmp_path)
+
+    assert _rows(result, Severity.SKIP, "stale simulation output check skipped")
+    assert not _stale_findings(result)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
 def test_doctor_fails_on_booley_dir_pin_mismatch(tmp_path, monkeypatch, capsys):
     """An unpinned or retargeted linked entry is one FAIL; Doctor then stops."""
