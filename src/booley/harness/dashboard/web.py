@@ -20,7 +20,8 @@ and 500 (the argument check itself failed, or the Job record cannot be written).
 
 While the ``waveform-view`` Feature Flag is on, ``GET /api/waveform/info?worktree=&trace=&row=...``
 answers ``{"time_unit", "end_tick", "rows": [{"name", "width"}]}`` for a trace one of the worktree's
-own B-Wave sessions names, with a ``null`` width for a row the trace lacks.
+own B-Wave sessions or finished Simulation Jobs names, with a ``null`` width for a row the trace
+lacks.
 ``GET /api/waveform/window?worktree=&trace=&view=&row=NAME%RADIX...&ticks=START:END&columns=N``
 answers the B-Wave engine's window mode output for the same traces; ``row`` and ``ticks`` are
 spelled as in a view URL, and ``view`` is any non-empty name the page gives one view. A newer
@@ -348,18 +349,24 @@ def _run_routes(
     ]
 
 
-def _waveform_routes(main: Path, features: frozenset[str]) -> list[Route]:
+def _waveform_routes(
+    main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
+) -> list[Route]:
     """``GET /api/waveform/{info,window}`` while the ``waveform-view`` flag is on, else none."""
     if not feature_enabled("waveform-view", features):
         return []
     queries = web_waveform.EngineQueries()
+    recorded = web_waveform.RecordedTraces(
+        JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
+    )
 
     def info(worktree: Path, query: QueryParams) -> Response:
         rows = query.getlist("row")
-        return JSONResponse(web_waveform.trace_info(queries, worktree, query.get("trace"), rows))
+        body = web_waveform.trace_info(queries, recorded, worktree, query.get("trace"), rows)
+        return JSONResponse(body)
 
     def window(worktree: Path, query: QueryParams) -> Response:
-        body = web_waveform.window(queries, worktree, query.get("trace"), query)
+        body = web_waveform.window(queries, recorded, worktree, query.get("trace"), query)
         return Response(body, media_type="application/json")
 
     def served(read: Callable[[Path, QueryParams], Response]) -> Callable[[Request], Response]:
@@ -389,8 +396,9 @@ def create_app(
 ) -> Starlette:
     """The page and JSON application of the Project whose main checkout is *main*.
 
-    Job reads run one at a time: the Job reader's artifact cache and the CPU sampler
-    keep state between reads. The waveform routes take no lock: they read no Job.
+    The Jobs feed reads Jobs one request at a time: its Job reader's artifact cache and
+    the CPU sampler keep state between reads. The waveform routes read Jobs through a
+    reader and lock of their own.
     """
     slots = job_slots.slots_dir(booley_dir)
     reader = JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
@@ -433,7 +441,7 @@ def create_app(
             Route("/api/snapshot", snapshot),
             Route("/api/report", report),
             *_run_routes(main, booley_dir, reader, lock, features),
-            *_waveform_routes(main, features),
+            *_waveform_routes(main, booley_dir, slots, proc_root, features),
         ],
         exception_handlers={_RefusalError: _refuse},
     )
