@@ -18,6 +18,7 @@ from typing import Any, cast
 
 from fusesoc.vlnv import Vlnv
 
+from booley.flows import source_paths
 from booley.flows.base import DEFAULT_TIMEOUT_S, SubprocessResult
 from booley.flows.job_estimates import sim_resource_flags
 from booley.flows.job_resources import resolved_source_bytes
@@ -56,7 +57,6 @@ from booley.flows.sim.execution.freshness import (
 )
 from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
-from booley.flows.source_paths import core_files_roots
 from booley.flows.terminal_progress import announce_unit
 from booley.flows.test_runs import TestRun
 from booley.fusesoc.fusesoc_registry import (
@@ -557,7 +557,7 @@ def _coverage_sources(
     compiled_paths = {posixpath.normpath(source.path.replace("\\", "/")) for source in sources}
     seen_native = {source.native_path for source in sources}
     root = handle.project_root.resolve()
-    core_roots = core_files_roots(catalog, handle)
+    core_roots = source_paths.core_files_roots(catalog, handle)
     for item in inspection.inputs:
         if not item.is_include or item.file_type in {"cSource", "cppSource"}:
             continue
