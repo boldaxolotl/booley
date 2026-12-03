@@ -320,6 +320,29 @@ def test_iter_batch_publishes_all_manifests_before_executing_any_target(tmp_path
     assert events == [("sim_a", True, True), ("sim_b", True, True)]
 
 
+def test_iter_batch_without_executor_refuses_before_publishing(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / ".booley").mkdir(parents=True)
+    (project / "run").mkdir()
+    invocation = tmp_path / "reports/sim/1"
+    invocation.mkdir(parents=True)
+    request = NewSimulationRecordRunRequest(
+        create_simulation_record_plan(literal_manifest("immutable", selector="sim_a")),
+        project,
+        invocation.parent,
+        SimulationRecordPolicy(),
+        invocation,
+        _admission(),
+    )
+    published: list[Path] = []
+
+    with pytest.raises(RuntimeError, match="SimulationRecord requires a serial work executor"):
+        SimulationRecord(manifest_published=published.append).iter_batch([request])
+
+    assert published == []
+    assert not tuple(invocation.glob("targets/*/record/*manifest*"))
+
+
 def test_missing_literal_run_cwd_fails_coverage_before_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

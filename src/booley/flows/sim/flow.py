@@ -955,7 +955,7 @@ class SimulateFlow(
         error: SimulationRecordBatchError,
     ) -> EndpointOutcome:
         if error.phase == "publish":
-            raise error.cause from None
+            raise error.cause from error.cause.__cause__
         if error.phase == "preflight":
             return coverage_failure_outcome(
                 (),
@@ -1339,7 +1339,7 @@ class SimulateFlow(
                     if checkpoint is not None:
                         checkpoint()
         except SimulationRecordBatchError as exc:
-            raise exc.cause from None
+            raise exc.cause from exc.cause.__cause__
         return completed
 
     def _write_simulation_record_progress(
