@@ -205,7 +205,8 @@ shows peak memory and run time per Target. How to read a result:
 ### The dashboard
 
 The Dashboard is a web page of one worktree's Jobs, the long runs of Flows and
-Specialists. Open it to see what runs there, what waits and how each run ended.
+Specialists. Open it to see what runs there, what waits and how each run ended,
+or to start a built-in Flow or Specialist yourself.
 
 1. Click **Booley Dashboard** in Booley UI's top bar. The page opens in the
    preview panel; the Sandbox already serves it.
@@ -214,8 +215,12 @@ Specialists. Open it to see what runs there, what waits and how each run ended.
    the main checkout.
 
 The page shows the running and queued Jobs, and the finished ones with a link
-to each report. A `booley flow` or `booley specialist` run you type in a
-container terminal is a Standalone Job, owned by `you`.
+to each report. Click **Run** in the Dashboard's top bar to launch any enabled
+built-in Booley Flow or Specialist in that worktree after reviewing its
+equivalent CLI command and warnings, or copy the command to run it yourself.
+Jobs started from **Run** or typed as `booley flow` or `booley specialist` in
+a container terminal are Standalone Jobs, owned by `you`, and are admitted
+against the same Memory Budget.
 
 Each Job has a short handle that carries its kind, as in `J-SIM25`, `J-SYN34`,
 `J-MEAS3` for a `booley measure` run or `J-MUT7` for a Mutation Flow run.
