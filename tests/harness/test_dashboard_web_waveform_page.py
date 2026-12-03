@@ -65,11 +65,26 @@ def test_page_parses_the_shared_url_contract_fixture(world, feature_flags, tmp_p
         (BASE_URL.replace("a%25h", "a"), "row"),
         (BASE_URL.replace("a%25h", "%25h"), "row"),
         (BASE_URL.replace("a%25h", "a%25x"), "row"),
+        (BASE_URL.replace("a%25h", "a%25h%40purple"), "row"),
+        (BASE_URL.replace("a%25h", "a%25h%40"), "row"),
+        (BASE_URL.replace("a%25h", "a%25h%40red%40blue"), "row"),
         (BASE_URL.replace("0:9", "x:9"), "ticks"),
         (BASE_URL.replace("0:9", "5:5"), "ticks"),
         (BASE_URL.replace("0:9", "00:9"), "ticks"),
         (BASE_URL.replace("0:9", "0:" + "9" * 5000), "ticks"),
         (BASE_URL.replace("&row=a%25h", ""), "row"),
+        (BASE_URL + "&group=", "group"),
+        (BASE_URL + "&group=Empty", "group"),
+        (BASE_URL + "&group=A&group=B&row=b%25b", "group"),
+        (BASE_URL + "&marker=no_colon", "marker"),
+        (BASE_URL + "&marker=:5", "marker"),
+        (BASE_URL + "&marker=m:-1", "marker"),
+        (BASE_URL + "&marker=m:01", "marker"),
+        (BASE_URL + "&bracket=5:5", "bracket"),
+        (BASE_URL + "&bracket=0:2&bracket=3:4", "bracket"),
+        (BASE_URL + "&cursor=-1", "cursor"),
+        (BASE_URL + "&cursor=01", "cursor"),
+        (BASE_URL + "&cursor=1&cursor=2", "cursor"),
     ]
     urls = (
         [c["url"] for c in CASES] + ["http://127.0.0.1:8090" + BASE_URL] + [u for u, _ in bad_urls]
@@ -90,7 +105,8 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(
     trace = wf._named(world.wt, "sim/dump 1.fst")
     view_url = (
         f"/waveform?worktree={world.wt}&trace={trace}"
-        "&row=tb.clk%25b&row=tb.dut.data%5B7%3A0%5D%25h&ticks=9007199254740993:18446744073709551615"
+        "&row=tb.clk%25b%40green&group=Bus&row=tb.dut.data%5B7%3A0%5D%25h%40blue"
+        "&ticks=9007199254740993:18446744073709551615"
     )
     with wf._client(world, feature_flags) as client:
         assets = _waveform_assets(client)
@@ -419,3 +435,478 @@ def test_page_shows_error_message_without_a_blank_canvas(
     assert out["errorHidden"] is False
     assert out["viewHidden"] is True
     assert expected in out["error"]
+
+
+def _sample_rich_selection() -> dict[str, object]:
+    return {
+        "worktree": "/w",
+        "trace": "/w/t.fst",
+        "rows": [{"name": "tb.clk", "radix": "b", "color": "green"}],
+        "groups": [
+            {
+                "name": "Data",
+                "rows": [
+                    {"name": "tb.bus", "radix": "h", "color": "blue"},
+                    {"name": "tb.temp", "radix": "d", "color": "red"},
+                ],
+            }
+        ],
+        "start": "0",
+        "end": "100",
+        "markers": [
+            {"name": "boot", "tick": "20"},
+            {"name": "sync", "tick": "20"},
+            {"name": "late", "tick": "150"},
+        ],
+        "bracket": {"start": "40", "end": "120"},
+        "cursor": "50",
+    }
+
+
+def _assert_rich_theme_renders(renders: dict[str, list[dict[str, object]]]) -> None:
+    light_texts = [o["args"][0] for o in renders["light"] if o["op"] == "fillText"]
+    assert "boot, sync" in light_texts
+    light_strokes = {o["stroke"] for o in renders["light"]}
+    dark_strokes = {o["stroke"] for o in renders["dark"]}
+    assert {"oklch(49% 0.15 148)", "oklch(50% 0.19 255)", "oklch(54% 0.21 25)"} <= light_strokes
+    assert {"oklch(75% 0.18 148)", "oklch(73% 0.17 250)", "oklch(72% 0.19 25)"} <= dark_strokes
+    assert {"oklch(63.7% 0.237 25.331)", "oklch(58% 0.16 70)"} <= light_strokes
+    assert "oklch(58% 0.20 55)" in light_strokes and "oklch(80% 0.18 75)" in dark_strokes
+    assert "oklch(55% 0.16 255 / 0.11)" in {o["fill"] for o in renders["light"]}
+    assert "oklch(70% 0.16 250 / 0.16)" in {o["fill"] for o in renders["dark"]}
+
+
+def test_drawing_data_covers_groups_colors_markers_bracket_and_cursor(
+    world, feature_flags, tmp_path
+):
+    with wf._client(world, feature_flags) as client:
+        assets = _waveform_assets(client)
+    sel = _sample_rich_selection()
+    out = _run_probe(
+        assets,
+        {
+            "mode": "drawing",
+            "info": {"time_unit": "10ps", "end_tick": 200, "rows": []},
+            "windowJson": _rich_window_json(),
+            "width": 500,
+            "selection": sel,
+            "renderThemes": ["light", "dark"],
+        },
+        tmp_path / "full",
+    )
+    d = out["drawing"]
+    assert d.get("notices") == [] and d.get("markerHeight") == 20 and d.get("headerHeight") == 48
+    assert d.get("groups") == [{"name": "Data", "y": 80, "height": 24, "rowCount": 2}]
+    assert [(r["name"], r["y"], r["color"], r["group"]) for r in d["rows"]] == [
+        ("tb.clk", 48, "green", None),
+        ("tb.bus", 104, "blue", "Data"),
+        ("tb.temp", 136, "red", "Data"),
+    ]
+    assert d["height"] == 168
+    assert [(m["name"], m["tick"], m["x"]) for m in d["markers"]] == [
+        ("boot", "20", 100),
+        ("sync", "20", 100),
+    ]
+    assert d["bracket"] == {
+        "start": "40",
+        "end": "120",
+        "visible": True,
+        "x0": 200,
+        "x1": 500,
+        "leftEdge": True,
+        "rightEdge": False,
+    }
+    assert d["cursor"] == {
+        "tick": "50",
+        "label": "500ps",
+        "visible": True,
+        "x": 250,
+        "needsExact": False,
+    }
+    assert [(r["cursorValue"], r["cursorState"]) for r in d["rows"]] == [
+        ("x", "x"),
+        ("z0", "z"),
+        ("2.25", "known"),
+    ]
+    _assert_rich_theme_renders(out["renders"])
+    _assert_off_window_and_u64_cursor(assets, sel, tmp_path)
+    _assert_thinned_cursor_page(assets, tmp_path)
+
+
+def _assert_off_window_and_u64_cursor(
+    assets: tuple[str, str], sel: dict[str, object], tmp_path: Path
+) -> None:
+    off = _run_probe(
+        assets,
+        {
+            "mode": "drawing",
+            "info": {"time_unit": "1ns", "end_tick": 200, "rows": []},
+            "windowJson": _rich_window_json(),
+            "width": 500,
+            "selection": {
+                **sel,
+                "markers": [],
+                "bracket": {"start": "120", "end": "160"},
+                "cursor": "150",
+            },
+        },
+        tmp_path / "off",
+    )["drawing"]
+    assert off["notices"] == [] and off["headerHeight"] == 28
+    assert off["bracket"]["visible"] is False and off["cursor"]["visible"] is False
+    assert all(r["cursorValue"] is None for r in off["rows"])
+    u64_win = (
+        '{"start":9007199254740993,"end":9007199254741000,"columns":10,"rows":['
+        '{"name":"tb.clk","width":1,"initial":{"bits":"1","value":"1"},"changes":[]}]}'
+    )
+    u64_d = _run_probe(
+        assets,
+        {
+            "mode": "drawing",
+            "info": {"time_unit": "1ns", "end_tick": "18446744073709551615", "rows": []},
+            "windowJson": u64_win,
+            "width": 400,
+            "selection": {
+                "worktree": "/w",
+                "trace": "/w/t.fst",
+                "rows": [{"name": "tb.clk", "radix": "b", "color": None}],
+                "groups": [],
+                "start": "9007199254740993",
+                "end": "9007199254741000",
+                "markers": [],
+                "bracket": None,
+                "cursor": "9007199254740993",
+            },
+        },
+        tmp_path / "u64_cursor",
+    )["drawing"]
+    assert u64_d["cursor"]["label"] == "9007199254740993ns"
+    assert u64_d["rows"][0]["cursorValue"] == "1" and u64_d["cursor"]["needsExact"] is False
+
+
+def _thinned_fixtures() -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+    thinned = {
+        "start": 0,
+        "end": 100,
+        "columns": 4,
+        "rows": [
+            {
+                "name": "tb.clk",
+                "width": 1,
+                "initial": {"bits": "0", "value": "0"},
+                "changes": [{"tick": 25, "count": 2, "bits": "0", "value": "0"}],
+            }
+        ],
+    }
+    exact = {
+        "start": 5,
+        "end": 6,
+        "columns": 1,
+        "rows": [
+            {"name": "tb.clk", "width": 1, "initial": {"bits": "1", "value": "1"}, "changes": []}
+        ],
+    }
+    info = {"time_unit": "1ns", "end_tick": 100, "rows": [{"name": "tb.clk", "width": 1}]}
+    return info, thinned, exact
+
+
+def _assert_thinned_cursor_page(assets: tuple[str, str], tmp_path: Path) -> None:
+    info_100, thinned_win, exact_win = _thinned_fixtures()
+    page_thin = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": "/waveform?worktree=/w&trace=/w/t.fst&group=G&row=tb.clk%25b%40red&ticks=0:100&cursor=5",
+            "width": 400,
+            "routes": {
+                "/api/waveform/info": [{"status": 200, "body": info_100}],
+                "/api/waveform/window": [
+                    {"status": 200, "body": thinned_win},
+                    {"status": 200, "body": exact_win},
+                    {"status": 200, "body": thinned_win},
+                ],
+            },
+            "steps": [{"resize": 500}],
+        },
+        tmp_path / "thinned",
+    )
+    win_qs = [
+        parse_qs(urlsplit(f["url"]).query)
+        for f in page_thin["fetches"]
+        if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
+    assert [(q["ticks"][0], q["columns"][0]) for q in win_qs] == [
+        ("0:100", "400"),
+        ("5:6", "1"),
+        ("0:100", "500"),
+    ]
+    assert win_qs[1]["view"][0] == f"{win_qs[0]['view'][0]}-cursor"
+    assert page_thin["labels"][0]["className"] == "wave-group"
+    assert page_thin["labels"][1]["color"] == "red"
+    assert page_thin["labels"][1]["parts"][1] == {
+        "className": "wave-value",
+        "text": "1",
+        "state": "known",
+    }
+    page_exact = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:100&cursor=25",
+            "width": 400,
+            "routes": {
+                "/api/waveform/info": [{"status": 200, "body": info_100}],
+                "/api/waveform/window": [{"status": 200, "body": thinned_win}],
+            },
+        },
+        tmp_path / "unthinned",
+    )
+    assert len([f for f in page_exact["fetches"] if "/window" in f["url"]]) == 1
+    assert page_exact["labels"][0]["parts"][1]["text"] == "0"
+
+
+def test_page_annotations_at_window_endpoints_stay_inside_canvas(world, feature_flags, tmp_path):
+    with wf._client(world, feature_flags) as client:
+        assets = _waveform_assets(client)
+    sel = {
+        "worktree": "/w",
+        "trace": "/w/t.fst",
+        "rows": [{"name": "tb.clk", "radix": "b", "color": None}],
+        "groups": [],
+        "start": "0",
+        "end": "100",
+        "markers": [{"name": "a", "tick": "0"}, {"name": "b", "tick": "100"}],
+        "bracket": {"start": "0", "end": "100"},
+        "cursor": "100",
+    }
+    out = _run_probe(
+        assets,
+        {
+            "mode": "drawing",
+            "info": {"time_unit": "1ns", "end_tick": 100, "rows": []},
+            "windowJson": (
+                '{"start":0,"end":100,"columns":10,"rows":['
+                '{"name":"tb.clk","width":1,"initial":{"bits":"1","value":"1"},"changes":[]}]}'
+            ),
+            "width": 500,
+            "selection": sel,
+            "renderThemes": ["light"],
+        },
+        tmp_path,
+    )
+    ops = out["renders"]["light"]
+    bracket_xs = [
+        o["args"][0]
+        for o in ops
+        if o["op"] == "moveTo" and o["stroke"] == "oklch(52% 0.18 255 / 0.65)"
+    ]
+    marker_xs = [
+        o["args"][0] for o in ops if o["op"] == "moveTo" and o["stroke"] == "oklch(53% 0.19 305)"
+    ]
+    cursor_xs = [
+        o["args"][0]
+        for o in ops
+        if o["op"] in ("moveTo", "lineTo")
+        and (o["stroke"] == "oklch(58% 0.20 55)" or o["fill"] == "oklch(58% 0.20 55)")
+    ]
+    assert bracket_xs == [0.5, 499.5]
+    assert marker_xs == [0.5, 499.5]
+    assert all(0 <= x <= 500 for x in cursor_xs)
+    assert 499.5 in cursor_xs
+
+
+def test_page_exact_cursor_handles_overlap_409_and_error_notice(world, feature_flags, tmp_path):
+    with wf._client(world, feature_flags) as client:
+        assets = _waveform_assets(client)
+    info_100, thinned_win, exact_win = _thinned_fixtures()
+    url = "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:100&cursor=5"
+    # Resize starts a new fetchWindow before info arrives; cursor fetch waits until window settles,
+    # and a 409 on the cursor fetch retries cleanly.
+    overlap = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": url,
+            "width": 400,
+            "routes": {
+                "/api/waveform/info": [{"status": 200, "body": info_100, "held": True}],
+                "/api/waveform/window": [
+                    {"status": 200, "body": thinned_win},
+                    {"status": 200, "body": thinned_win, "held": True},
+                    {"status": 409, "body": {"error": "Superseded"}},
+                    {"status": 200, "body": exact_win},
+                ],
+            },
+            "steps": [
+                {"resize": 500},
+                {"release": "/api/waveform/info"},
+                {"release": "/api/waveform/window"},
+            ],
+        },
+        tmp_path / "overlap",
+    )
+    assert overlap["errorHidden"] is True and overlap["viewState"] == "ready"
+    assert overlap["labels"][0]["parts"][1]["text"] == "1"
+    # Non-409 cursor fetch error shows a non-fatal notice without hiding the view.
+    err_page = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": url,
+            "width": 400,
+            "routes": {
+                "/api/waveform/info": [{"status": 200, "body": info_100}],
+                "/api/waveform/window": [
+                    {"status": 200, "body": thinned_win},
+                    {"status": 500, "body": {"error": "engine failed"}},
+                ],
+            },
+        },
+        tmp_path / "cursor_err",
+    )
+    assert err_page["errorHidden"] is True and err_page["viewState"] == "ready"
+    assert err_page["noticeHidden"] is False
+    assert "could not read exact values" in "\n".join(err_page["notices"])
+
+
+def test_page_u64_max_exact_cursor_and_label_width_remeasure(world, feature_flags, tmp_path):
+    with wf._client(world, feature_flags) as client:
+        assets = _waveform_assets(client)
+    u64_max = "18446744073709551615"
+    u64_prev = "18446744073709551614"
+    thinned = (
+        '{"start":18446744073709551515,"end":18446744073709551615,"columns":2,"rows":['
+        '{"name":"tb.clk","width":1,"initial":{"bits":"0","value":"0"},'
+        '"changes":[{"tick":18446744073709551615,"count":2,"bits":"1","value":"1"}]}]}'
+    )
+    exact = json.dumps(
+        {
+            "start": int(u64_prev),
+            "end": int(u64_max),
+            "columns": 1,
+            "rows": [
+                {
+                    "name": "tb.clk",
+                    "width": 1,
+                    "initial": {"bits": "0", "value": "0"},
+                    "changes": [{"tick": int(u64_max), "count": 1, "bits": "1", "value": "1"}],
+                }
+            ],
+        }
+    )
+    out = _run_probe(
+        assets,
+        {
+            "mode": "drawing",
+            "info": {"time_unit": "1ns", "end_tick": u64_max, "rows": []},
+            "windowJson": thinned,
+            "cursorWindowJson": exact,
+            "width": 400,
+            "selection": {
+                "worktree": "/w",
+                "trace": "/w/t.fst",
+                "rows": [{"name": "tb.clk", "radix": "b", "color": None}],
+                "groups": [],
+                "start": "18446744073709551515",
+                "end": u64_max,
+                "markers": [],
+                "bracket": None,
+                "cursor": u64_max,
+            },
+        },
+        tmp_path / "u64_max",
+    )
+    assert out["drawing"]["rows"][0]["cursorValue"] == "1"
+    # Adding cursor values that shrink plotEl.clientWidth re-measures canvas width.
+    info_100, _, _ = _thinned_fixtures()
+    win = {
+        "start": 0,
+        "end": 100,
+        "columns": 600,
+        "rows": [
+            {"name": "tb.clk", "width": 1, "initial": {"bits": "1", "value": "1"}, "changes": []}
+        ],
+    }
+    shrunk = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:100&cursor=10",
+            "width": 600,
+            "valueShrinkWidth": 460,
+            "routes": {
+                "/api/waveform/info": [{"status": 200, "body": info_100}],
+                "/api/waveform/window": [{"status": 200, "body": win}],
+            },
+        },
+        tmp_path / "shrink",
+    )
+    assert shrunk["canvas"]["styleWidth"] == "460px"
+    assert shrunk["canvas"]["width"] == 920
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_fragments", "expected_win_row"),
+    [
+        ("&row=tb.bad%25h%40purple", ["unknown color", "purple"], "tb.bad%h"),
+        ("&row=tb.bad%25q", ["unsupported radix", "q"], "tb.bad%h"),
+        ("&marker=past:500", ['Marker "past"', "500", "outside the trace"], None),
+        ("&marker=neg:-5", ['Marker "neg"', "-5", "outside the trace"], None),
+        ("&cursor=500", ["Cursor", "500", "outside the trace"], None),
+        ("&cursor=-5", ["Cursor", "-5", "outside the trace"], None),
+        (
+            "&row=tb.bad%25q%40purple&marker=neg:-5&marker=past:500&cursor=500",
+            ["unsupported radix", "unknown color", 'Marker "neg"', 'Marker "past"', "Cursor"],
+            "tb.bad%h",
+        ),
+    ],
+)
+def test_page_shows_notice_for_invalid_value_while_the_rest_draws(
+    world, feature_flags, tmp_path, extra, expected_fragments, expected_win_row
+):
+    with wf._client(world, feature_flags) as client:
+        assets = _waveform_assets(client)
+    url = f"/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:100{extra}"
+    rows = [{"name": "tb.clk", "width": 1}]
+    win_rows = [
+        {"name": "tb.clk", "width": 1, "initial": {"bits": "1", "value": "1"}, "changes": []}
+    ]
+    if expected_win_row is not None:
+        rows.append({"name": "tb.bad", "width": 8})
+        win_rows.append(
+            {
+                "name": "tb.bad",
+                "width": 8,
+                "initial": {"bits": "00001010", "value": "0A"},
+                "changes": [],
+            }
+        )
+    out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": url,
+            "width": 400,
+            "routes": {
+                "/api/waveform/info": [
+                    {"status": 200, "body": {"time_unit": "1ns", "end_tick": 100, "rows": rows}}
+                ],
+                "/api/waveform/window": [
+                    {
+                        "status": 200,
+                        "body": {"start": 0, "end": 100, "columns": 400, "rows": win_rows},
+                    }
+                ],
+            },
+        },
+        tmp_path,
+    )
+    assert out["errorHidden"] is True
+    assert out["viewHidden"] is False and out["viewState"] == "ready"
+    assert out["noticeHidden"] is False and out["opCount"] > 0
+    combined = "\n".join(out["notices"])
+    for fragment in expected_fragments:
+        assert fragment in combined, (fragment, out["notices"])
+    if expected_win_row is not None:
+        win_fetch = next(f for f in out["fetches"] if "/api/waveform/window" in f["url"])
+        assert expected_win_row in parse_qs(urlsplit(win_fetch["url"]).query)["row"]
