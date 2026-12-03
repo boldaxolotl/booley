@@ -95,7 +95,7 @@ A Measurement reports edits to them as protected-set changes.
 _Avoid_: frozen file, locked config, Scope
 
 **Session**:
-One agent client thread working in one checkout: a T3 Code thread, or a
+One agent client thread working in one checkout: a **Booley UI** thread, or a
 Claude or Codex conversation. A Job records the Session that started it.
 _Avoid_: connection, tab, MCP session, Sandbox session
 
@@ -344,6 +344,13 @@ none is found after a clean run, the result is inconclusive.
 _Avoid_: regex, marker, exit-code-only verdict
 
 ### Presentation
+
+**Booley UI**:
+The web user interface the Sandbox serves to your browser, built on open-source
+[T3 Code](https://github.com/pingdotgg/t3code). It hosts Developer Agent
+threads, their terminals, their worktrees, and the **Booley Dashboard** panel.
+_Avoid_: T3 Code (in user docs, except when crediting the project), T3, web
+app, frontend
 
 **Booley Dashboard**:
 The web page, one per worktree and served from inside the Sandbox, of that

@@ -18,7 +18,9 @@ so no other site can launch; errors are 403, 415, 400 (a bad body), 404 (an unkn
 Specialist), 422 (the form or the parser refuses; on submit, also the Agent CLI's sign-in check)
 and 500 (the argument check itself failed, or the Job record cannot be written).
 
-While the ``waveform-view`` Feature Flag is on, ``GET /api/waveform/info?worktree=&trace=&row=...``
+While the ``waveform-view`` Feature Flag is on, ``GET /waveform`` serves the scoped Waveform
+Viewer page (with ``Content-Security-Policy: default-src 'self'``),
+``GET /api/waveform/info?worktree=&trace=&row=...``
 answers ``{"time_unit", "end_tick", "rows": [{"name", "width"}]}`` for a trace one of the worktree's
 own B-Wave sessions or finished Simulation Jobs names, with a ``null`` width for a row the trace
 lacks.
@@ -353,13 +355,17 @@ def _run_routes(
 def _waveform_routes(
     main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
 ) -> list[Route]:
-    """``GET /api/waveform/{info,window}`` while the ``waveform-view`` flag is on, else none."""
+    """``GET /waveform`` and ``/api/waveform/{info,window}`` while ``waveform-view`` is on."""
     if not feature_enabled("waveform-view", features):
         return []
+    assets = package_data_dir() / "dashboard_web"
     queries = web_waveform.EngineQueries()
     recorded = web_waveform.RecordedTraces(
         JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
     )
+
+    def waveform_page(_request: Request) -> Response:
+        return FileResponse(assets / "waveform.html", headers=_PAGE_HEADERS)
 
     def info(worktree: Path, query: QueryParams) -> Response:
         rows = query.getlist("row")
@@ -382,6 +388,7 @@ def _waveform_routes(
         return route
 
     return [
+        Route("/waveform", waveform_page),
         Route("/api/waveform/info", served(info)),
         Route("/api/waveform/window", served(window)),
     ]

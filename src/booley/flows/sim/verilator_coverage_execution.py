@@ -42,7 +42,6 @@ from booley.flows.sim.execution.engine import (
     BUILD_LEASE_ENDED,
     PreparedOrdinaryGroup,
     SimulationExecution,
-    simulation_adapter_kind,
     simulation_target_environment,
     target_test_plan,
 )
@@ -53,6 +52,7 @@ from booley.flows.sim.execution.freshness import (
 )
 from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
+from booley.flows.target_test_plan_loading import simulation_adapter_kind
 from booley.flows.terminal_progress import announce_unit
 from booley.flows.test_runs import TestRun
 from booley.fusesoc.fusesoc_registry import (

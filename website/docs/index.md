@@ -30,7 +30,7 @@ document: Booley product datasheet
 <span class="p">$ </span>booley init</code></pre>
       <div class="order__f">Then run <code>/booley-setup</code> in your Claude
       Code or Codex chat. It plans the setup with you and hands you to
-      <code>booley session up</code>, whose pairing link opens T3 Code in your
+      <code>booley session up</code>, whose pairing link opens Booley UI in your
       browser. Run <code>/booley-setup</code> again in a thread on the main
       checkout to finish. Commit what setup wrote, then start each task in a
       thread on a new worktree. Every step:
@@ -77,14 +77,16 @@ document: Booley product datasheet
           leave it running unattended; it can’t touch the rest of your machine.
           The same container gives everyone on the team identical tool
           versions.</p>
-          <p>Run several agents at once. T3 Code gives each one a separate
-          git worktree and branch, which Booley prepares, so they work
-          independently and never overwrite each other. A built-in scheduler
-          learns how much memory each simulation or synthesis run needs and
-          starts as many together as your machine can hold, so small runs don’t
-          wait behind big ones and nothing runs out of memory.</p>
-          <p>Agent chats and terminals sit in T3 Code, a web UI in your
-          browser, and a dashboard there shows each worktree’s Jobs.</p>
+          <p>Run several agents at once. Booley gives each one a separate git
+          worktree and branch, so they work independently and never overwrite
+          each other. A built-in scheduler learns how much memory each
+          simulation or synthesis run needs and starts as many together as your
+          machine can hold, so small runs don’t wait behind big ones and nothing
+          runs out of memory.</p>
+          <p>Agent chats and terminals sit in Booley UI, a web interface in your
+          browser built on open-source
+          <a href="https://github.com/pingdotgg/t3code">T3 Code</a>, and a
+          dashboard there shows each worktree’s Jobs.</p>
         </div>
         <div class="feat__fig">
 --8<-- "feature-parallel.svg"
@@ -149,7 +151,7 @@ document: Booley product datasheet
           <text class="m" x="26" y="90">Your PC</text>
           <rect class="bx" x="36" y="114" width="124" height="46"/>
           <text class="t" x="98" y="134" text-anchor="middle">Browser</text>
-          <text class="s2" x="98" y="151" text-anchor="middle">T3 Code</text>
+          <text class="s2" x="98" y="151" text-anchor="middle">Booley UI</text>
           <g class="only-local">
             <path class="ln" d="M98 160 V245 H190" marker-end="url(#f2a)"/>
             <text class="e" x="106" y="207">web UI</text>
@@ -217,7 +219,7 @@ document: Booley product datasheet
         <text class="e" x="293" y="84" text-anchor="end">LLM provider only</text>
         <rect class="bx" x="24" y="108" width="140" height="46"/>
         <text class="t" x="94" y="128" text-anchor="middle">Browser</text>
-        <text class="s2" x="94" y="145" text-anchor="middle">T3 Code</text>
+        <text class="s2" x="94" y="145" text-anchor="middle">Booley UI</text>
         <rect class="bx" x="236" y="108" width="130" height="46"/>
         <text class="t" x="301" y="136" text-anchor="middle">Egress proxy</text>
         <path class="ln" d="M94 154 V198" marker-end="url(#f2l)"/>
@@ -256,7 +258,7 @@ document: Booley product datasheet
         <text class="m" x="20" y="72">Your PC</text>
         <rect class="bx" x="24" y="96" width="140" height="46"/>
         <text class="t" x="94" y="116" text-anchor="middle">Browser</text>
-        <text class="s2" x="94" y="133" text-anchor="middle">T3 Code</text>
+        <text class="s2" x="94" y="133" text-anchor="middle">Booley UI</text>
         <text class="note" x="275" y="124"
           text-anchor="middle">Only the browser runs here.</text>
 
@@ -355,7 +357,7 @@ document: Booley product datasheet
         <tr><td data-l="Parameter">Architecture and design decisions</td><td data-l="Rating">Made by you</td><td data-l="Notes">Booley will not design hardware for you. You write the architecture and specs; it handles the grunt work.</td></tr>
         <tr><td data-l="Parameter">Operator experience</td><td data-l="Rating">Digital design required</td><td data-l="Notes">Booley assumes you can read RTL, judge a waveform, and know what a sane result looks like.</td></tr>
         <tr><td data-l="Parameter">HDL input</td><td data-l="Rating">SystemVerilog, Verilog</td><td data-l="Notes">VHDL and UVM are not supported.</td></tr>
-        <tr><td data-l="Parameter">User interface</td><td data-l="Rating">T3 Code in your browser</td><td data-l="Notes">Agent threads, terminals and the Dashboard run in T3 Code, the web UI the Sandbox serves.</td></tr>
+        <tr><td data-l="Parameter">User interface</td><td data-l="Rating">Booley UI in your browser</td><td data-l="Notes">Agent threads, terminals and the Dashboard run in Booley UI, the web interface the Sandbox serves (built on open-source <a href="https://github.com/pingdotgg/t3code">T3 Code</a>).</td></tr>
         <tr><td data-l="Parameter">Setup effort</td><td data-l="Rating">Once per project</td><td data-l="Notes">Complex flows or heavy licensed tools may need project-specific work. Every later session builds on it.</td></tr>
         <tr><td data-l="Parameter">Maturity</td><td data-l="Rating">Work in progress</td><td data-l="Notes">Expect occasional bugs and rough edges in the UI.</td></tr>
       </tbody>

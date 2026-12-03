@@ -1376,8 +1376,10 @@ def test_simulation_record_kinds_refuse_without_admission(tmp_path: Path, kind: 
 def test_coverage_failure_without_a_prepared_target_reports_the_unmatched_target(
     tmp_path: Path,
 ) -> None:
-    def fail(_request: object) -> None:
-        raise RuntimeError("boom")
+    def fail(_requests: object) -> None:
+        from booley.flows.sim.record import SimulationRecordBatchError
+
+        raise SimulationRecordBatchError("run", 0, request, RuntimeError("boom"))
 
     # Keeps the private call: a public run prepares every requested Target, so only a direct
     # call reaches a failed Target with no prepared Coverage plan.
@@ -1395,7 +1397,7 @@ def test_coverage_failure_without_a_prepared_target_reports_the_unmatched_target
     progress = SimpleNamespace(invocation_dir=tmp_path, checkpoint=lambda **_kwargs: None)
 
     result = flow._execute_coverage_simulation_record_requests(
-        SimpleNamespace(run=fail), [request], progress
+        SimpleNamespace(iter_batch=fail), [request], progress
     )
 
     assert result.exit_code == 2

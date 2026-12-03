@@ -41,8 +41,8 @@ for the whole suite:
 The agent replies with the verdict and the paths to the report and logs.
 
 To run a Flow yourself, type these in a
-[container terminal](USAGE.md#read-this-first): a T3 Code thread's terminal, or
-`booley session enter` on the host.
+[container terminal](USAGE.md#read-this-first): a Booley UI thread's terminal,
+or `booley session enter` on the host.
 
 ```bash
 booley flow                                   # list the Flows
@@ -61,7 +61,7 @@ it keeps running as a background Job and the call returns a `run_id`. With
 several Jobs running, call `booley_poll` with no `run_id`: it returns the
 result of whichever Job you started finishes first and says which others are
 still running, or that there is nothing to wait for. Pass a `run_id` to wait for
-one specific Job. Jobs started by another T3 Code thread, another Codex
+one specific Job. Jobs started by another Booley UI thread, another Codex
 conversation, or a nested Specialist are not included. Every Booley MCP tool
 response ends with one line for each finished Job you started but have not
 polled yet (up to ten, then a count of the rest; input prompts carry none).
@@ -164,7 +164,7 @@ verdict:
 - `run.log`: a capped snapshot of the latest output.
 
 The paths are inside the Sandbox. To follow a run from a second container
-terminal, such as another terminal in the T3 Code thread:
+terminal, such as another terminal in the Booley UI thread:
 
 ```bash
 tail -f <printed tool-output.log path>
