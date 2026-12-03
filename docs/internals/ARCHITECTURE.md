@@ -164,8 +164,8 @@ sessions and Booley's own calls. Configuration is under
 are in [SETUP.md](../user/SETUP.md#sign-in-and-billing).
 
 `booley dashboard` serves the Booley Dashboard, a web page of each worktree's
-Jobs for T3 Code's preview panel that also starts Booley Flows and the built-in
-Specialists as Standalone Jobs. The design is in
+Jobs for T3 Code's preview panel that also starts enabled built-in Booley Flows
+and Specialists as Standalone Jobs. The design is in
 [ADR 0093](../adr/0093-show-jobs-per-worktree-in-the-t3-code-preview-panel.md).
 
 ### Why T3 Code

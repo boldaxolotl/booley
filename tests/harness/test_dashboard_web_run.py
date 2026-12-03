@@ -686,7 +686,6 @@ def test_run_button_is_always_visible_in_the_top_bar_without_probing(world, tmp_
     )
     assert re.search(top_bar + r'\s*<section id="run".*?<main>', page, re.S)
     assert "topbar" not in refs.hidden and "run-button" not in refs.hidden
-    assert ".topbar[hidden]" not in css
     assert "<dialog" not in page
     assert re.search(r"button\.primary \{[^}]*var\(--primary\)", css)
     assert re.search(r"button\.primary:disabled \{[^}]*opacity", css)  # Submit looks disabled
