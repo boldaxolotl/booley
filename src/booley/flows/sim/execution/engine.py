@@ -593,10 +593,7 @@ class PreparedOrdinaryGroup:
             raise SimulationBuildSlotError(
                 "Project compile inputs changed during setup or Pre-Sim Commands; rerun the attempt"
             )
-        if (
-            project_compile_surface(self._compile_surface, include_operational_cores=True)
-            != self._prepared_surface
-        ):
+        if project_compile_surface(self._compile_surface) != self._prepared_surface:
             raise SimulationBuildSlotError(
                 "Project compile inputs changed during Pre-Sim Commands"
             )
@@ -931,7 +928,7 @@ class SimulationExecution:
                     started,
                     compile_surface,
                     sources_before,
-                    project_compile_surface(compile_surface, include_operational_cores=True),
+                    project_compile_surface(compile_surface),
                     snapshot_build_inputs(attempt.prepared),
                     snapshot_generation_files(attempt.prepared),
                     source_declarations,

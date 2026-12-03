@@ -50,7 +50,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.canned_process_support import measured_flow
 from tests.flows.sim import test_verilator_build_reuse_engine as engine
-from tests.fusesoc_test_support import assert_resolved_in_place, is_fusesoc_command
+from tests.fusesoc_test_support import is_fusesoc_command
 from tests.time_budget import hang_guard_s, scaled
 
 pytestmark = pytest.mark.skipif(
@@ -520,7 +520,6 @@ def test_isolated_coverage_source_edit_rebuilds_and_never_launches_old_image(
     assert "IMAGE=NEW" in artifacts[0].read_text(encoding="utf-8")
     assert run.verdict == ("inconclusive" if variant.trace else "pass"), run.output
     assert len(invoker.launches) == 1 and "IMAGE=NEW" in invoker.launches[0]
-    assert_resolved_in_place(coverage_env.parent)
 
 
 def _generation_names(project: Path) -> list[str]:

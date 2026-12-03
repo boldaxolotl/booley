@@ -17,7 +17,7 @@ from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.fusesoc import core_security, fusesoc_registry
-from booley.fusesoc.core_projection import lexical_stealth_path
+from booley.fusesoc.stealth_cores import lexical_stealth_path
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 

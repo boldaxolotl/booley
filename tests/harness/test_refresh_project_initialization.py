@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from booley.fusesoc.core_projection import PROJECTED_CORE_GLOB
+from booley.fusesoc.stealth_cores import PROJECTED_CORE_GLOB
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
 from booley.runtime import session_refresh as runtime_refresh

@@ -59,7 +59,7 @@ class ForeignTargetHandleError(FuseSocError):
 
 
 class StaleTargetCatalogError(FuseSocError):
-    """Target declaration or projection inputs changed after catalog creation."""
+    """Target declaration or Stealth configuration inputs changed after catalog creation."""
 
 
 class MissingTargetToplevelError(FuseSocError):

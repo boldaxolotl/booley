@@ -63,11 +63,10 @@ class _OperationalState:
 
 @dataclass(frozen=True)
 class TargetCompileSurface:
-    """A resolved Target's immutable authored and prepared compile paths."""
+    """A resolved Target's immutable authored compile paths."""
 
     project_root: Path
     authored_paths: tuple[Path, ...]
-    operational_paths: tuple[Path, ...]
     optional_paths: tuple[Path, ...] = ()
 
 
@@ -288,9 +287,6 @@ class TargetCatalog:
         self._require_fresh()
         inspection = self.inspect(handle)
         closure = self.core_closure((handle,)) or frozenset()
-        inspector = self._state.inspector
-        assert inspector is not None, "inspection must prepare the shared library view"
-        operational = inspector.operational_cores(closure)
         selected = tuple(
             sorted(
                 {
@@ -300,21 +296,12 @@ class TargetCatalog:
                 }
             )
         )
-        projection_config = own_booley_dir(self.project_root) / "booley.toml"
+        stealth_config = own_booley_dir(self.project_root) / "booley.toml"
         self._require_fresh()
         return TargetCompileSurface(
             project_root=self.project_root,
             authored_paths=tuple(sorted({*selected, *closure})),
-            operational_paths=tuple(
-                sorted(
-                    {
-                        operational_path
-                        for authored_path, operational_path in operational
-                        if operational_path != authored_path
-                    }
-                )
-            ),
-            optional_paths=(projection_config,),
+            optional_paths=(stealth_config,),
         )
 
     def _visible(self, refs: tuple[TargetRef, ...]) -> tuple[TargetRef, ...]:

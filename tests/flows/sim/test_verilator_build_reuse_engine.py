@@ -417,7 +417,6 @@ def test_unchanged_verilator_target_reuses_verified_image(
             _edam_core_file(verilator_env)
             == (verilator_env / ".booley" / "cores" / "demo.core").resolve()
         )
-        assert not list(verilator_env.glob(".booley-projected-*"))
 
 
 def test_failed_rebuild_after_edit_never_launches_prior_image(verilator_env: Path) -> None:

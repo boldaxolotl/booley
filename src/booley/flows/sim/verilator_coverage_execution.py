@@ -589,7 +589,7 @@ def _snapshot_pre_sim_state(
     surface = resolve_target_compile_surface(handle)
     return _PreSimSnapshot(
         compile_surface=surface,
-        compile_hashes=project_compile_surface(surface, include_operational_cores=True),
+        compile_hashes=project_compile_surface(surface),
         build_inputs=snapshot_build_inputs(prepared),
         image=_image_identity(prepared.build_root, artifact_paths),
         raw=snapshot_artifact(request.raw_path),
@@ -608,10 +608,7 @@ def _verify_pre_sim_state(
     before: _PreSimSnapshot,
 ) -> None:
     verify_existing_build_inputs(prepared, before.build_inputs)
-    if (
-        project_compile_surface(before.compile_surface, include_operational_cores=True)
-        != before.compile_hashes
-    ):
+    if project_compile_surface(before.compile_surface) != before.compile_hashes:
         raise SimulationBuildSlotError("Project compile inputs changed during Pre-Sim Commands")
     if _image_identity(prepared.build_root, artifact_paths) != before.image:
         raise SimulationBuildSlotError("coverage image changed during Pre-Sim Commands")
