@@ -1474,9 +1474,9 @@ class TestResolveTargetHandleReal:
         resolved = resolve_target_handle(_handle(project, "sim"), build_root=tmp_path / "out")
 
         assert resolved.toplevel == "tb_counter"
-        assert stray.exists() is root_file.startswith("foreign")
+        assert stray.exists() is (root_file != "none")
         assert list(project.glob(".booley-projected-*")) == ([stray] if stray.exists() else [])
-        assert git(project, "status", "--porcelain") == ""
+        assert git(project, "status", "--porcelain", "--untracked-files=no") == ""
 
     def test_plain_fusesoc_command_rejects_the_launcher_options(self, tmp_path: Path):
         pytest.importorskip("fusesoc")

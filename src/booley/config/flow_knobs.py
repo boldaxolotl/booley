@@ -43,6 +43,19 @@ def pre_run_commands(flow_name: str, section: Mapping[str, Any]) -> list[str]:
     return list(value)
 
 
+PRE_SIM_CONCURRENCY_MODES = ("per-target", "per-test")
+
+
+def pre_sim_concurrency(flow_name: str, section: Mapping[str, Any]) -> str:
+    """Return how Pre-Sim Command firings take turns; unset yields ``per-target``."""
+    value = section.get("pre_sim_concurrency", PRE_SIM_CONCURRENCY_MODES[0])
+    if value not in PRE_SIM_CONCURRENCY_MODES:
+        raise BoundaryError(
+            f"{_field(flow_name, 'pre_sim_concurrency')} must be 'per-target' or 'per-test'"
+        )
+    return str(value)
+
+
 SHARED_KNOBS: Mapping[str, Callable[[str, Mapping[str, Any]], object]] = MappingProxyType(
     {
         "timeout_ms": partial(timeout_ms, knob="timeout_ms"),

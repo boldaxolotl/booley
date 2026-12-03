@@ -912,14 +912,18 @@ def _recovery_status(
 
 
 def _preflight_run_directory(manifest: SimulationRecordManifest, project_root: Path) -> None:
-    """Require a literal run_cwd to exist before any attempt, build, or launch."""
+    """Require a literal run_cwd to exist before any attempt, build, or launch.
+
+    An own run directory under a literal ``run_cwd`` (``cwd``) links that Project directory's
+    entries, so it must exist as well.
+    """
     workload = cast(Mapping[str, object], manifest.document["workload"])
     run_cwd = cast(Mapping[str, object], workload["run_cwd"])
-    if run_cwd["kind"] != "literal":
-        return
-    require_literal_run_directory(
-        literal_run_path(cast(str, run_cwd["configured"]), project_root=project_root)
-    )
+    literal = run_cwd["configured"] if run_cwd["kind"] == "literal" else run_cwd.get("cwd")
+    if literal is not None:
+        require_literal_run_directory(
+            literal_run_path(cast(str, literal), project_root=project_root)
+        )
 
 
 def _acceptance_ready(

@@ -18,6 +18,7 @@ from booley.flows.sim.config import (
     resolve_pre_sim_build_access,
     resolve_pre_sim_commands,
     resolve_run_cwd,
+    run_view_cwd,
 )
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.execution.contract import SimulationPreview
@@ -72,7 +73,7 @@ def plan_ordinary_hdl_simulation_record(
         raise SimulationRecordIntegrityError("planned groups and commands disagree")
     run_groups = preview.run_groups
     _require_matching_run_groups(groups, run_groups)
-    workload, configured_cwd, run_kind, sources = _workload_document(
+    workload, sources = _workload_document(
         handle, inspection, sources, trace, coverage=False, recorded_run_cwd=recorded_run_cwd
     )
     target = _target_document(handle, root, revision)
@@ -81,7 +82,11 @@ def plan_ordinary_hdl_simulation_record(
     )
     variant = _variant_document(workload, sources, trace)
     work_items = _work_items(
-        run_groups, target, variant, configured_cwd, run_kind, kind="ordinary_hdl"
+        run_groups,
+        target,
+        variant,
+        cast(Mapping[str, object], workload["run_cwd"]),
+        kind="ordinary_hdl",
     )
     manifest = _manifest_document(
         invocation_id,
@@ -123,7 +128,7 @@ def plan_coarse_simulation_record(
     runs = preview.run_groups
     root = handle.project_root.resolve()
     sources = _source_entries(root, inspection.inputs)
-    workload, configured_cwd, run_kind, sources = _workload_document(
+    workload, sources = _workload_document(
         handle,
         inspection,
         sources,
@@ -137,7 +142,9 @@ def plan_coarse_simulation_record(
         root, required_suite, handle.identity, catalog_backed=required_suite_catalog_backed
     )
     variant = _variant_document(workload, sources, trace)
-    work_items = _work_items(runs, target, variant, configured_cwd, run_kind, kind=kind)
+    work_items = _work_items(
+        runs, target, variant, cast(Mapping[str, object], workload["run_cwd"]), kind=kind
+    )
     manifest = _manifest_document(
         invocation_id,
         execution_id,
@@ -248,19 +255,30 @@ def _recipes(
     return source_recipe, build_recipe
 
 
-def _planned_run_cwd(root: Path, recorded: Mapping[str, object] | None) -> tuple[str, str]:
-    """The run directory setting and its kind to plan with.
+def _planned_run_cwd(
+    root: Path, recorded: Mapping[str, object] | None
+) -> tuple[str, str, str | None]:
+    """The run directory setting, its kind, and the in-directory ``cwd`` to plan with.
 
     A resume with ``run_cwd`` unset keeps its record's setting: the default
-    may change between releases, and each work item identity hashes it.
+    may change between releases, and each work item identity hashes it. So does a resume
+    of a record planned as a literal directory while ``run_cwd`` still names it, so turning
+    ``sim-run-view`` on never refuses a running record.
     """
-    if recorded is not None and configured_run_cwd(root) is None:
-        return cast(str, recorded["configured"]), cast(str, recorded["kind"])
+    set_cwd = configured_run_cwd(root)
+    if recorded is not None and (
+        set_cwd is None or (recorded["kind"] == "literal" and recorded["configured"] == set_cwd)
+    ):
+        return (
+            cast(str, recorded["configured"]),
+            cast(str, recorded["kind"]),
+            cast("str | None", recorded.get("cwd")),
+        )
     own = own_run_cwd(root)
     if own is not None:
-        return own, "own"
+        return own, "own", run_view_cwd(root)
     configured = resolve_run_cwd(root)
-    return configured, "templated" if parse_run_cwd_template(configured) else "literal"
+    return configured, "templated" if parse_run_cwd_template(configured) else "literal", None
 
 
 def _workload_document(
@@ -272,10 +290,10 @@ def _workload_document(
     coverage: bool,
     no_waivers: bool = False,
     recorded_run_cwd: Mapping[str, object] | None = None,
-) -> tuple[dict[str, object], str, str, list[dict[str, object]]]:
+) -> tuple[dict[str, object], list[dict[str, object]]]:
     root = handle.project_root.resolve()
     source_recipe, build_recipe = _recipes(handle, inspection, sources, trace)
-    configured_cwd, run_kind = _planned_run_cwd(root, recorded_run_cwd)
+    configured_cwd, run_kind, view_cwd = _planned_run_cwd(root, recorded_run_cwd)
     placeholders = parse_run_cwd_template(configured_cwd)
     workload = {
         "mode": "simulate",
@@ -289,6 +307,7 @@ def _workload_document(
             "configured": configured_cwd,
             "kind": run_kind,
             "placeholders": list(placeholders),
+            **({} if view_cwd is None else {"cwd": view_cwd}),
         },
         "runtime_inputs": list(derive_runtime_input_declarations(inspection.inputs)),
         "source_recipe": source_recipe,
@@ -297,7 +316,7 @@ def _workload_document(
     if no_waivers:
         # Written only when requested and never as ``false``: absence means waivers apply.
         workload["no_waivers"] = True
-    return workload, configured_cwd, run_kind, sources
+    return workload, sources
 
 
 def _target_document(handle: TargetHandle, root: Path, revision: str) -> dict[str, object]:
@@ -483,14 +502,13 @@ def _work_items(
     run_groups: Sequence[tuple[TestRun, ...]],
     target: Mapping[str, object],
     variant: Mapping[str, object],
-    configured_cwd: str,
-    run_kind: str,
+    run_cwd: Mapping[str, object],
     *,
     kind: str,
 ) -> list[dict[str, object]]:
     _require_simulation_record_fits(run_groups, str(target["selector"]))
     items = []
-    collision = _collision_template(configured_cwd)
+    collision = _collision_template(cast(str, run_cwd["configured"]))
     for ordinal, runs in enumerate(run_groups):
         names = _selection_names(runs)
         if kind == "ordinary_hdl" and len(runs) != 1:
@@ -511,8 +529,9 @@ def _work_items(
             "test_runs": [test_run_document(run) for run in runs],
             "build_variant_id": variant["build_variant_id"],
             "run_directory": {
-                "configured": configured_cwd,
-                "kind": run_kind,
+                "configured": run_cwd["configured"],
+                "kind": run_cwd["kind"],
+                **({"cwd": run_cwd["cwd"]} if "cwd" in run_cwd else {}),
                 "collision_template": collision,
             },
         }

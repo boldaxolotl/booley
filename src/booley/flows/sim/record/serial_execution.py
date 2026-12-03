@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, cast
 
 from booley.core.booley_dir import resolve_checkout_booley_dir
@@ -323,7 +323,10 @@ def publish_build_failure(
 def claimed_attempt_run_directory(
     request: WorkExecutionRequest, run_directory: RunDirectory
 ) -> Iterator[Path]:
-    """Claim the run directory for the attempt of *request*; yield its path."""
+    """Claim the run directory for the attempt of *request*; yield the directory to run in.
+
+    That is the claimed path, or the literal ``run_cwd`` inside it for an own run directory.
+    """
     identity = {
         "simulation_record_id": cast(str, request.manifest.document["simulation_record_id"]),
         "work_item_id": cast(str, request.work_item["work_item_id"]),
@@ -338,7 +341,7 @@ def claimed_attempt_run_directory(
                 view.build()
             except OwnRunDirectoryError as exc:
                 raise SimulationRecordIntegrityError(str(exc)) from exc
-        yield run_cwd
+        yield run_cwd if view is None else run_cwd / view.cwd
 
 
 def _plans_own_directory(request: WorkExecutionRequest) -> bool:
@@ -347,10 +350,11 @@ def _plans_own_directory(request: WorkExecutionRequest) -> bool:
 
 
 def _own_view(request: WorkExecutionRequest, run_cwd: Path) -> OwnRunDirectory | None:
-    """The own run directory of *run_cwd* when the record plans one (``sim-run-view``)."""
+    """The own run directory claimed at *run_cwd* when the record plans one (``sim-run-view``)."""
     if not _plans_own_directory(request):
         return None
     workload = cast(Mapping[str, object], request.manifest.document["workload"])
+    cwd = PurePosixPath(cast(Mapping[str, str], workload["run_cwd"]).get("cwd", "."))
     root = request.project_root.resolve()
     destinations = [
         declaration["destination"]
@@ -360,13 +364,14 @@ def _own_view(request: WorkExecutionRequest, run_cwd: Path) -> OwnRunDirectory |
         directory=run_cwd,
         project_root=root,
         booley_dir=resolve_checkout_booley_dir(request.project_root),
-        written=written_paths(root, destinations, resolve_trace_files(request.project_root)),
+        written=written_paths(root / cwd, destinations, resolve_trace_files(request.project_root)),
+        cwd=cwd,
     )
 
 
-def link_hook_entries(request: WorkExecutionRequest, run_cwd: Path) -> None:
-    """Link the top-level entries a Pre-Sim Command created into an own run directory."""
-    view = _own_view(request, run_cwd)
+def link_hook_entries(request: WorkExecutionRequest, run_directory: Path) -> None:
+    """Link the entries a Pre-Sim Command created into the own run directory claimed at the path."""
+    view = _own_view(request, run_directory)
     if view is not None:
         try:
             view.link_new_entries()
@@ -392,6 +397,7 @@ def staged_runtime_inputs(
         declarations=declarations,
         owned_run_directory=run_directory.owned,
         booley_dir=resolve_checkout_booley_dir(request.project_root),
+        ledger=not _plans_own_directory(request),  # a claimed, removed directory needs none
     ) as bindings:
         faults.fault_point("after:runtime_inputs")
         yield bindings
@@ -880,7 +886,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             )
             if failure is not None:
                 return failure
-            link_hook_entries(request, run_cwd)
+            link_hook_entries(request, run_directory.path)
             return _launch_bundle(
                 request, build_directory, build_result, bundle, group, run_cwd, bindings, started
             )

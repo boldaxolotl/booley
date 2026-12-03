@@ -60,6 +60,11 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         6401,
     ),
     FeatureFlag(
+        "egress-probes",
+        "booley doctor: in a proxy Sandbox, connect to the egress proxy and check that direct egress is blocked",
+        5939,
+    ),
+    FeatureFlag(
         "waveform-view", "booley dashboard: scoped waveform views drawn from B-Wave data", 4373
     ),
 )

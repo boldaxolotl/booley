@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import sys
 from collections.abc import Iterator
 from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
@@ -240,27 +242,91 @@ def test_link_new_entries_links_inputs_a_hook_made_beside_a_private_output(
     assert (attempt / "gen" / "input.hex").is_symlink()
 
 
-@pytest.mark.parametrize("traced", [False, True], ids=["plain", "traced"])
+def _write_flag_project(tmp_path: Path, run_cwd: str | None) -> None:
+    """Commit the Project the flag test runs: its files live below *run_cwd*, or at the root.
+
+    A *run_cwd* in ``tools/booley`` puts the Booley Directory there and a Pre-Sim Command
+    stages ``data/vec.hex`` into it.
+    """
+    nested = run_cwd is not None and run_cwd.startswith("tools/booley")
+    data = write_sim_preview_project(tmp_path, {"sim": ["t0", "t1"]})
+    settings = '[flows.sim]\ntrace_files = ["waves/*.fst"]\n'
+    settings += f'run_cwd = "{run_cwd}"\n' if run_cwd else ""
+    if nested:
+        (tmp_path / "hook.py").write_bytes(
+            b"import os\nrun = os.environ['BOOLEY_RUN_CWD']\nos.makedirs(run + '/data')\n"
+            b"open(run + '/data/vec.hex', 'wb').write(b'tracked\\n')\n"
+        )
+        settings += (
+            f"pre_run_commands = [{json.dumps(shlex.quote(sys.executable) + ' hook.py')}]\n"
+        )
+    (data / "booley.toml").write_bytes(
+        (settings + '[features]\nenable = ["sim-run-view"]\n').encode()
+    )
+    tracked = {f"{run_cwd or '.'}/{name}": "tracked" for name in ("data/vec.hex", "waves/old.fst")}
+    if run_cwd == "tests/work":
+        tracked["tests/fw/x.hex"] = "fw"
+    if nested:
+        tracked = {
+            "tools/readme.txt": "readme",
+            "booley.toml": '[project]\ndir = "tools/booley"\n',
+        }
+    for name, text in tracked.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(text.encode() + b"\n")
+    (tmp_path / ".gitignore").write_bytes(b".booley/\nreports/\ntools/booley/\n")
+    commit_all(tmp_path)
+    if nested:
+        (tmp_path / run_cwd).mkdir(parents=True)
+        (tmp_path / run_cwd / "old.txt").write_bytes(b"old")
+
+
+def _assert_kept_run_directories(
+    tmp_path: Path, sim_runs: Path, runs: list[Path], run_cwd: str | None
+) -> None:
+    """With ``run_cwd`` unset both *runs* stay, named by their results; else none (#6425)."""
+    kept_runs = [] if run_cwd else runs
+    assert sorted(path.resolve() for path in _attempt_dirs(sim_runs)) == kept_runs
+    assert all((path / ".booley-simulation-kept.json").is_file() for path in kept_runs)
+    assert run_cwd or (tmp_path / "waves/old.fst").read_bytes() == b"tracked\n"
+    results = list((tmp_path / "reports").rglob("result.json"))
+    assert len(results) == 2
+    for path in results:
+        document = json.loads(path.read_bytes())
+        # the one field that names the kept directory
+        assert (document.pop("kept_run_directory", None) is None) is bool(run_cwd)
+        assert "sim-runs" not in json.dumps(document)
+
+
+@pytest.mark.parametrize(
+    ("traced", "run_cwd"),
+    [
+        pytest.param(False, None, id="plain"),
+        pytest.param(True, None, id="traced"),
+        pytest.param(True, "tests/work", id="literal"),
+        pytest.param(False, "tools/booley/work", id="booley"),
+    ],
+)
 def test_flag_runs_each_attempt_in_its_own_run_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, traced: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, traced: bool, run_cwd: str | None
 ) -> None:
     require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
-    data = write_sim_preview_project(tmp_path, {"sim": ["t0", "t1"]})
-    (data / "booley.toml").write_bytes(
-        b'[flows.sim]\ntrace_files = ["waves/*.fst"]\n[features]\nenable = ["sim-run-view"]\n'
-    )
-    for name in ("data/vec.hex", "waves/old.fst"):
-        (tmp_path / name).parent.mkdir(exist_ok=True)
-        (tmp_path / name).write_bytes(b"tracked\n")
-    (tmp_path / ".gitignore").write_bytes(b".booley/\nreports/\n")
-    commit_all(tmp_path)
+    nested = run_cwd is not None and run_cwd.startswith("tools/booley")
+    base = tmp_path / (run_cwd or ".")
+    _write_flag_project(tmp_path, run_cwd)
     seen: list[tuple[Path, bytes]] = []
 
     def simulate(launch: Launch) -> SubprocessResult:
         run, test = Path(launch.work.run_cwd), launch.tests[0]
         seen.append((run, (run / "data/vec.hex").read_bytes()))
+        if run_cwd == "tests/work":
+            assert (run / "../fw/x.hex").read_bytes() == b"fw\n"
+        if nested:
+            assert not any(entry.is_symlink() for entry in run.iterdir())
+            assert not (run / "old.txt").exists()
+            assert (run / "../../readme.txt").is_symlink()
         (run / "top.out").write_bytes(b"out")
         output = "[SIM_RESULT] PASSED\n"
         if traced:
@@ -270,32 +336,60 @@ def test_flag_runs_each_attempt_in_its_own_run_directory(
         return SubprocessResult(returncode=0, stdout=output, duration_s=0.1)
 
     run = run_simulation_record_sim(
-        tmp_path, monkeypatch, {"sim": ["t0", "t1"]}, simulate, target="sim", trace=traced
+        tmp_path,
+        monkeypatch,
+        {"sim": ["t0", "t1"]},
+        simulate,
+        target="sim",
+        trace=traced,
+        project_data=tmp_path / "tools/booley" if nested else None,
     )
 
     assert run.result.exit_code == 0, run.result.outcome.report_text
     runs = sorted(path for path, _ in seen)
     assert len(runs) == 2 and {raw for _, raw in seen} == {b"tracked\n"}
-    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    sim_runs = tmp_path / ("tools/booley" if nested else ".booley") / ".runtime/sim-runs"
     assert all(path.is_relative_to(sim_runs.resolve()) for path in runs)
+    assert all(
+        path.parts[-len(Path(run_cwd).parts) :] == Path(run_cwd).parts for path in runs if run_cwd
+    )
     keys = {
         json.loads(path.read_bytes())["run_directory"]["collision_key"]
         for path in (tmp_path / "reports").rglob("attempt.json")
     }
     assert len(keys) == 2
-    assert not (tmp_path / "top.out").exists()
+    assert not (base / "top.out").exists()
     assert git(tmp_path, "status", "--porcelain").strip() == ""
-    assert sorted(path.resolve() for path in _attempt_dirs(sim_runs)) == runs
-    assert all((path / ".booley-simulation-kept.json").is_file() for path in runs)
-    assert (tmp_path / "waves/old.fst").read_bytes() == b"tracked\n"
+    _assert_kept_run_directories(tmp_path, sim_runs, runs, run_cwd)
+    assert not nested or [path.name for path in base.iterdir()] == ["old.txt"]
     kept = {path.name.split("-", 1)[1] for path in (tmp_path / "reports").rglob("evidence/*.fst")}
     assert kept == ({"t0.fst", "t0-extra.fst", "t1.fst", "t1-extra.fst"} if traced else set())
-    results = list((tmp_path / "reports").rglob("result.json"))
-    assert len(results) == 2
-    for path in results:
-        document = json.loads(path.read_bytes())
-        document.pop("kept_run_directory")  # the one field that names the kept directory
-        assert "sim-runs" not in json.dumps(document)
+
+
+@pytest.mark.parametrize(
+    ("run_cwd", "own", "view"),
+    [
+        (None, True, None),
+        (".", True, None),
+        ("tests/work", True, "tests/work"),
+        ("tests\\work", True, "tests/work"),
+        ("runs/{attempt}", False, None),
+        ("/abs/work", False, None),
+        ("../escape", False, None),
+    ],
+)
+def test_flag_places_only_a_relative_literal_run_cwd_in_the_attempt_directory(
+    tmp_path: Path, run_cwd: str | None, own: bool, view: str | None
+) -> None:
+    from booley.flows.sim.config import own_run_cwd, run_view_cwd
+
+    (tmp_path / ".booley").mkdir()
+    toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
+    toml += '[features]\nenable = ["sim-run-view"]\n'
+    (tmp_path / ".booley/booley.toml").write_bytes(toml.replace("\\", "\\\\").encode())
+
+    assert (own_run_cwd(tmp_path) is not None) is own
+    assert run_view_cwd(tmp_path) == view
 
 
 def test_flag_outside_a_git_project_fails_the_attempt_naming_the_project(
