@@ -306,7 +306,7 @@ def _launch_ready(
 
     def verify_bundle() -> None:
         _verify_or_carry(checked)
-        link_hook_entries(request, run_cwd)
+        link_hook_entries(request, run_directory.path)
 
     execution.bind_authenticated_attempt(directory, evidence_root, run_cwd, verify_bundle)
     return _Launch(checked, bindings)

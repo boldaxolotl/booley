@@ -9,7 +9,7 @@ from __future__ import annotations
 import glob
 import os
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import cast
 
@@ -31,15 +31,22 @@ class OwnRunDirectoryError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class OwnRunDirectory:
-    """One attempt directory that mirrors *project_root* except for the *written* paths."""
+    """One attempt directory that mirrors *project_root* except for the *written* paths.
+
+    The simulation runs in ``directory / cwd``; each *written* path is relative to that
+    working directory, which a literal ``run_cwd`` (#6413) places below the attempt directory.
+    """
 
     directory: Path  # the claimed, marked attempt directory
     project_root: Path  # absolute
     booley_dir: Path  # the Booley Directory; never linked
-    written: frozenset[PurePosixPath] = frozenset()  # Project-Root-relative
+    written: frozenset[PurePosixPath] = frozenset()  # relative to the working directory
+    cwd: PurePosixPath = field(
+        default_factory=PurePosixPath
+    )  # the working directory, relative to both roots
 
     def __post_init__(self) -> None:
-        for path in self.written:
+        for path in (*self.written, *([self.cwd] if self.cwd.parts else [])):
             if (
                 not path.parts
                 or path.is_absolute()
@@ -60,8 +67,12 @@ class OwnRunDirectory:
             target.mkdir(exist_ok=True)
             self._link_entries(ancestor)
 
+    def _written(self) -> frozenset[PurePosixPath]:
+        return frozenset(self.cwd / path for path in self.written)
+
     def _ancestors(self) -> list[PurePosixPath]:
-        ancestors = {parent for path in self.written for parent in path.parents if parent.parts}
+        ancestors = {parent for path in self._written() for parent in path.parents if parent.parts}
+        ancestors.update(parent for parent in (self.cwd, *self.cwd.parents) if parent.parts)
         return sorted(ancestors, key=lambda item: len(item.parts))
 
     def link_new_entries(self) -> None:
@@ -77,11 +88,11 @@ class OwnRunDirectory:
 
     def _link_entries(self, relative: PurePosixPath) -> None:
         source = self.project_root / relative
-        if not source.is_dir():
+        if not source.is_dir() or self._inside_booley_dir(source):
             return
         private = {
             os.path.normcase(path.parts[len(relative.parts)])
-            for path in self.written
+            for path in self._written()
             if len(path.parts) > len(relative.parts)
             and path.parts[: len(relative.parts)] == relative.parts
         }
@@ -90,7 +101,7 @@ class OwnRunDirectory:
             for entry in sorted(source.iterdir())
             if os.path.normcase(entry.name) not in private
             and not os.path.lexists(self.directory / relative / entry.name)
-            and not (not relative.parts and self._is_booley_dir(entry))
+            and not self._is_booley_dir(entry)
         ]
         if not relative.parts:
             entries = self._without_untracked_files(entries)
@@ -98,6 +109,10 @@ class OwnRunDirectory:
             (self.directory / relative / entry.name).symlink_to(
                 entry, target_is_directory=entry.is_dir()
             )
+
+    def _inside_booley_dir(self, path: Path) -> bool:
+        """Whether *path* is the Booley Directory or below it: its content is never linked."""
+        return path.resolve().is_relative_to(self.booley_dir.resolve())
 
     def _is_booley_dir(self, entry: Path) -> bool:
         try:
@@ -127,9 +142,11 @@ def declared_trace_pattern(entry: str) -> PurePosixPath | None:
 
 
 def written_paths(
-    project_root: Path, destinations: Iterable[str], trace_files: Iterable[str]
+    run_root: Path, destinations: Iterable[str], trace_files: Iterable[str]
 ) -> frozenset[PurePosixPath]:
-    """The Project-relative paths a run writes, so the directory keeps them private.
+    """The paths, relative to *run_root* (the Project's working directory), a run writes.
+
+    The own run directory keeps them private.
 
     These are the simulator dump, every ``copyto`` destination, and each relative
     ``trace_files`` entry: cut after its first glob component (the literal prefix becomes a
@@ -147,16 +164,16 @@ def written_paths(
             PurePosixPath(*pattern.parts[: (magic[0] if magic else len(pattern.parts) - 1) + 1])
         )
         paths.update(
-            PurePosixPath(match.relative_to(project_root).as_posix())
-            for match in project_root.glob(pattern.as_posix())
+            PurePosixPath(match.relative_to(run_root).as_posix())
+            for match in run_root.glob(pattern.as_posix())
         )
         for index in range(1, len(pattern.parts)):
             prefix = pattern.parts[:index]
             if not any(glob.has_magic(part) for part in prefix):
                 continue
             paths.update(
-                PurePosixPath(match.relative_to(project_root).as_posix(), pattern.parts[-1])
-                for match in project_root.glob(PurePosixPath(*prefix).as_posix())
+                PurePosixPath(match.relative_to(run_root).as_posix(), pattern.parts[-1])
+                for match in run_root.glob(PurePosixPath(*prefix).as_posix())
                 if match.is_dir()
             )
     return frozenset(paths)
