@@ -69,16 +69,26 @@ def _named(checkout: Path, name: str = "sim/trace.fst", *, write: bool = True) -
     return trace
 
 
+def _target_directory(world, name: str = "uart") -> Path:
+    """The directory of one Target in the invocation of ``_recorded``'s Job."""
+    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports"
+    return reports / "sim" / "run-1" / "targets" / name
+
+
+def _projection(target: Path, *traces: str | None) -> None:
+    """Publish a Target's ``simulation.json`` with one ``tests`` row per trace."""
+    rows = [{"name": f"t{index}", "trace": trace} for index, trace in enumerate(traces)]
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "simulation.json").write_bytes(json.dumps({"tests": rows}).encode())
+
+
 def _recorded(world, checkout: Path) -> Path:
     """A trace a Test Run of one of the checkout's finished Simulation Jobs recorded."""
     web_tests._job(world, "run-1", checkout, report={})
-    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports"
-    target = reports / "sim" / "run-1" / "targets" / "uart"
+    target = _target_directory(world)
     trace = target / "trace.fst"
-    target.mkdir(parents=True)
+    _projection(target, None, trace.name)
     trace.write_bytes(MINIMAL_FST_BYTES)
-    rows = [{"name": "t", "trace": None}, {"name": "u", "trace": trace.name}]
-    (target / "simulation.json").write_bytes(json.dumps({"tests": rows}).encode())
     (target.parent / "unfinished").mkdir()  # a Target with no simulation.json yet names nothing
     return trace
 
@@ -189,8 +199,11 @@ def _other_worktrees_job(world, tmp_path):
 
 
 def _symlink_outside_a_job(world, tmp_path):
-    _recorded(world, world.wt)
-    return _symlink_outside(world, tmp_path)
+    outside = tmp_path / "outside.fst"
+    outside.write_bytes(MINIMAL_FST_BYTES)
+    link = _recorded(world, world.wt).parent / "link.fst"  # beside the trace the Job names
+    symlink_or_skip(link, outside)
+    return world.wt, link
 
 
 def _unbuilt(world, tmp_path):
@@ -256,6 +269,48 @@ def test_trace_info_reads_a_job_that_finished_after_a_refusal(
 
     answers = [response.status_code for response in (before, after, again, rewritten)]
     assert answers == [404, 200, 200, 404], before.text
+
+
+def test_trace_info_follows_a_job_named_symlink_as_it_points_now(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    _engine(tmp_path, monkeypatch)
+    target = _recorded(world, world.wt).parent
+    first, second, link = (tmp_path / name for name in ("a.fst", "b.fst", "link.fst"))
+    first.write_bytes(MINIMAL_FST_BYTES)
+    second.write_bytes(MINIMAL_FST_BYTES)
+    symlink_or_skip(link, first)
+    _projection(target, str(link))
+
+    with _client(world, feature_flags) as client:
+        before = [_info(client, world.wt, trace).status_code for trace in (first, second)]
+        link.unlink()
+        symlink_or_skip(link, second)
+        after = [_info(client, world.wt, trace).status_code for trace in (first, second)]
+
+    assert (before, after) == ([200, 404], [404, 200])
+
+
+def test_unreadable_job_evidence_names_nothing_and_spares_the_rest(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    _engine(tmp_path, monkeypatch)
+    trace = _recorded(world, world.wt)
+    web_tests._job(world, "run-2", world.wt, report={})  # a Job with no targets/ directory
+    _projection(trace.parent, "bad\0.fst", trace.name)
+    broken = _target_directory(world, "broken")
+    broken.mkdir()
+    (broken / "simulation.json").write_bytes(b"not json")
+    shaped = _target_directory(world, "shaped")
+    shaped.mkdir()
+    (shaped / "simulation.json").write_bytes(b'{"tests": {}}')
+    (shaped / "trace.fst").write_bytes(MINIMAL_FST_BYTES)
+
+    with _client(world, feature_flags) as client:
+        named = _info(client, world.wt, trace)
+        unnamed = _info(client, world.wt, shaped / "trace.fst")
+
+    assert (named.status_code, unnamed.status_code) == (200, 404), named.text
 
 
 @pytest.mark.parametrize(("host", "status"), [("evil.example", 403), ("localhost:8090", 200)])

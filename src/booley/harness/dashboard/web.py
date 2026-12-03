@@ -396,9 +396,9 @@ def create_app(
 ) -> Starlette:
     """The page and JSON application of the Project whose main checkout is *main*.
 
-    Job reads run one at a time: the Job reader's artifact cache and the CPU sampler
-    keep state between reads. The waveform routes read Jobs through a reader and lock of
-    their own.
+    The Jobs feed reads Jobs one request at a time: its Job reader's artifact cache and
+    the CPU sampler keep state between reads. The waveform routes read Jobs through a
+    reader and lock of their own.
     """
     slots = job_slots.slots_dir(booley_dir)
     reader = JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)

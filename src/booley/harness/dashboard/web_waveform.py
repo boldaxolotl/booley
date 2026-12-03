@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,9 @@ from booley.bwave.waveform_store import inspect_store
 from booley.core.boundary import require_dict, require_list
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.dashboard.web_snapshot import finished_sim_runs
+
+# A Target's ``simulation.json`` path to its (mtime, size) and the traces it names.
+_Projections = dict[Path, tuple[tuple[int, int], tuple[Path, ...]]]
 
 LIST_TIMEOUT_S: float = 60
 WINDOW_TIMEOUT_S: float = 30
@@ -47,48 +51,61 @@ class RecordedTraces:
 
     Jobs are read through *reader*, one request at a time under a lock of this object's own.
     A Target's ``simulation.json`` is parsed again when its modification time or size differs
-    from the previous call's.
+    from the last call's for the same worktree; the traces' symlinks are resolved on every call.
     """
 
     def __init__(self, reader: JobReader) -> None:
         self._reader = reader
         self._lock = threading.Lock()
-        self._projections: dict[Path, tuple[tuple[int, int], frozenset[Path]]] = {}
+        self._projections: dict[Path, _Projections] = {}
 
     def named(self, worktree: Path) -> frozenset[Path]:
         """The resolved traces the Jobs of *worktree* name; what cannot be read names none."""
         with self._lock:
-            seen: dict[Path, tuple[tuple[int, int], frozenset[Path]]] = {}
-            for run in finished_sim_runs(self._reader, worktree):
-                try:
-                    directories = list((run.invocation / "targets").iterdir())
-                except OSError:
-                    continue
-                for directory in directories:
-                    projection = directory / "simulation.json"
-                    try:
-                        status = projection.stat()
-                        key = (status.st_mtime_ns, status.st_size)
-                        known = self._projections.get(projection)
-                        if known is None or known[0] != key:
-                            known = (key, _projection_traces(projection))
-                    except (OSError, ValueError, RuntimeError):  # RuntimeError: a symlink loop
-                        continue
-                    seen[projection] = known
-            self._projections = seen
-            return frozenset().union(*(traces for _key, traces in seen.values()))
+            seen = _read_projections(self._reader, worktree, self._projections.get(worktree, {}))
+            self._projections[worktree] = seen
+        return _resolved(trace for _key, traces in seen.values() for trace in traces)
 
 
-def _projection_traces(projection: Path) -> frozenset[Path]:
-    """The resolved ``trace`` files the ``tests`` rows of one Target's *projection* name."""
+def _read_projections(reader: JobReader, worktree: Path, known: _Projections) -> _Projections:
+    """The Target projections of *worktree*'s finished Simulation Jobs, reusing *known* ones."""
+    seen: _Projections = {}
+    for run in finished_sim_runs(reader, worktree):
+        try:
+            directories = list((run.invocation / "targets").iterdir())
+        except OSError:
+            continue
+        for directory in directories:
+            projection = directory / "simulation.json"
+            try:
+                status = projection.stat()
+                key = (status.st_mtime_ns, status.st_size)
+                entry = known.get(projection)
+                if entry is None or entry[0] != key:
+                    entry = (key, _projection_traces(projection))
+            except (OSError, ValueError):
+                continue
+            seen[projection] = entry
+    return seen
+
+
+def _projection_traces(projection: Path) -> tuple[Path, ...]:
+    """The ``trace`` files the ``tests`` rows of one Target's *projection* name, unresolved."""
     document = require_dict(json.loads(projection.read_text(encoding="utf-8")))
     rows = (require_dict(row) for row in require_list(document.get("tests")))
     traces = (row.get("trace") for row in rows)
-    return frozenset(
-        (projection.parent / trace).resolve()
-        for trace in traces
-        if isinstance(trace, str) and trace
-    )
+    return tuple(projection.parent / trace for trace in traces if isinstance(trace, str) and trace)
+
+
+def _resolved(traces: Iterable[Path]) -> frozenset[Path]:
+    """*traces* with their symlinks resolved as they point now."""
+    resolved: set[Path] = set()
+    for trace in traces:
+        try:
+            resolved.add(trace.resolve())
+        except (OSError, RuntimeError, ValueError):  # one bad trace must not refuse the others
+            continue
+    return frozenset(resolved)
 
 
 def _named_store(worktree: Path, trace: str | None, recorded: RecordedTraces) -> Path:
