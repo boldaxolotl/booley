@@ -1,7 +1,7 @@
 """Native-coverage build reuse through the unpatched key and read-closure path.
 
-``VerilatorCoverageExecution.build`` runs end to end: the real coverage
-overlay, real FuseSoC/Edalize preparation (stock flow-API ``Makefile`` plus
+``VerilatorCoverageExecution.build`` runs end to end: the real launcher
+patch, real FuseSoC/Edalize preparation (stock flow-API ``Makefile`` plus
 ``.vc``), the real ``make`` build stage, and the production
 ``SimulationBuildSession`` reuse key (stock-recipe check, toolchain identity,
 environment digest) and read closure (``build_reuse.collect_read_closure`` /

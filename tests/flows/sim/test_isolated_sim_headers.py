@@ -39,7 +39,7 @@ from booley.flows.sim.verilator_coverage_execution import (
     VerilatorCoverageExecution,
     prepare_coverage_collection,
 )
-from booley.fusesoc.fusesoc_registry import setup_command_for_handle
+from booley.fusesoc.fusesoc_registry import parse_edam, setup_command_for_handle
 from booley.fusesoc.stealth_cores import stealth_core_root
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
@@ -173,10 +173,10 @@ def _recipe_incdirs(prepared: PreparedSimulationBuild) -> list[Path]:
     return folders
 
 
-def _recipe_text(prepared: PreparedSimulationBuild) -> str:
+def _recipe_text(build_root: Path) -> str:
     return "".join(
         recipe.read_text(encoding="utf-8")
-        for recipe in (*prepared.build_root.glob("*.vc"), *prepared.build_root.glob("*.scr"))
+        for recipe in (*build_root.glob("*.vc"), *build_root.glob("*.scr"))
     )
 
 
@@ -203,7 +203,7 @@ def test_isolated_sim_include_dirs_hold_only_listed_headers(
     assert not _holds(folders, "unlisted.vh")
     # No absolute checkout or generation path reaches the recipe, so the names
     # Verilator records (and coverage point IDs) cannot depend on either.
-    text = _recipe_text(prepared)
+    text = _recipe_text(prepared.build_root)
     assert str(root) not in text
     assert str(prepared.work_root) not in text
     _write_project_core(root, headers=False)
@@ -329,14 +329,14 @@ def test_isolated_coverage_build_resolves_in_place(
     root = _write_project(tmp_path / "proj", dependency=True, relocated=relocated)
     seen = _coverage_build_description(root, tmp_path / "seen", trace=trace)
     (edam,) = seen.glob("*.eda.yml")
-    headers = [f for f in yaml.safe_load(edam.read_bytes())["files"] if f.get("is_include_file")]
-    folders = [(seen / f.get("include_path", Path(f["name"]).parent)).resolve() for f in headers]
+    resolved = parse_edam(edam, target="sim_verilator", vlnv="acme:lib:design:1")
+    folders = [folder.resolve() for folder in resolved.rtl_include_dirs]
     assert folders
     assert all(folder.is_relative_to(seen.resolve()) for folder in folders)
     assert _holds(folders, "listed.vh")
     assert not _holds(folders, "unlisted.vh")
     # The names Verilator records (hence coverage point IDs) do not depend on the checkout.
-    assert str(root) not in "".join(p.read_text(encoding="utf-8") for p in seen.glob("*.vc"))
+    assert str(root) not in _recipe_text(seen)
     request = prepare_coverage_collection(
         _handle(root, "sim_verilator"),
         selected_tests=(),
@@ -344,5 +344,5 @@ def test_isolated_coverage_build_resolves_in_place(
         trace=trace,
     )
     assert {source.path for source in request.target.sources} == {"rtl/top.v", "dep/dep.v"}
-    exports = {Path(f["name"]).parts[:2] for f in headers}
+    exports = {Path(f.name).parts[:2] for f in resolved.files if f.is_include}
     assert exports == {("src", "acme_lib_design_1"), ("src", "acme_lib_dep_1")}
