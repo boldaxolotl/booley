@@ -1,7 +1,6 @@
 (function () {
   'use strict';
 
-  var topbar = document.getElementById('topbar');
   var button = document.getElementById('run-button');
   var panel = document.getElementById('run');
   var entrySelect = document.getElementById('run-entry');
@@ -74,16 +73,6 @@
       }
     };
   }
-
-  // Only Starlette's unknown-route answer (404, not JSON) says the flag is off.
-  fetch(url('/api/run/entries'), { cache: 'no-store' }).then(answer).catch(function () {
-    return null;
-  }).then(function (r) {
-    if (!(r && r.status === 404 && r.body === null)) {
-      topbar.hidden = false;
-      button.hidden = false;
-    }
-  });
 
   function option(value, label, selected, attrs) {
     return '<option value="' + escapeHtml(value) + '"' + (selected ? ' selected' : '') + (attrs || '') +
