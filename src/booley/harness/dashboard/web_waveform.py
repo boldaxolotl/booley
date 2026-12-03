@@ -3,18 +3,22 @@
 Both answer only for a trace one of the worktree's own B-Wave sessions or finished Simulation
 Jobs names (a Job names the waveforms its Test Runs recorded), from a store that is already
 built; nothing is built and no other trace is read. Their engine processes run through one
-``EngineQueries``, which bounds how many run and for how long.
+``EngineQueries``, which bounds how many run, for how long, and (for window queries) how much
+output they may buffer: at most 256 ``row`` parameters, ``columns`` up to 8,192, and 16 MiB
+of serialized stdout (refused with HTTP 413 if exceeded).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import threading
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from starlette.datastructures import QueryParams
 
@@ -34,6 +38,12 @@ WINDOW_TIMEOUT_S: float = 30
 ENGINE_CAP = 4
 # How long a newer request waits for the process it stopped to be reaped.
 REAP_WAIT_S: float = 5
+# Per-request bounds on GET /api/waveform/window.
+MAX_WINDOW_ROWS = 256
+MAX_WINDOW_COLUMNS = 8192
+MAX_WINDOW_OUTPUT_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+_STDERR_TAIL_BYTES = 64 * 1024
 # A listing cut here cannot say a row is absent, so it is refused.
 _LIST_LIMIT = 1_000_000
 
@@ -159,24 +169,35 @@ class EngineQueries:
         self._latest: dict[str, _Query] = {}
 
     def run(
-        self, command: list[str], *, timeout_s: float, view: str | None = None
+        self,
+        command: list[str],
+        *,
+        timeout_s: float,
+        view: str | None = None,
+        max_output_bytes: int | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         """Run *command*, first stopping the older query of *view* when one is given.
 
         Raises ``WaveformRefusedError``: 409 when a newer query of the view superseded this
-        one, 429 when the cap is full, 503 when the process outlives *timeout_s* (it is
-        killed), 500 when it cannot start.
+        one, 413 when stdout exceeds *max_output_bytes* (the process is killed), 429 when
+        the cap is full, 503 when the process outlives *timeout_s* (it is killed), 500 when
+        it cannot start.
         """
         query = _Query(view)
         try:
             self._supersede(query)
             process = self._start(command, query)
-            done = _finish(process, timeout_s)
+            done = _finish(process, timeout_s, max_output_bytes=max_output_bytes)
             if query.superseded:
                 raise _superseded()
-            if done is None:
+            if done.exceeded:
+                assert max_output_bytes is not None
+                raise WaveformRefusedError(
+                    413, f"B-Wave output exceeded {_format_bytes(max_output_bytes)}"
+                )
+            if done.completed is None:
                 raise WaveformRefusedError(503, f"B-Wave took longer than {timeout_s:g} s")
-            return done
+            return done.completed
         finally:
             self._release(query)
 
@@ -232,18 +253,134 @@ class EngineQueries:
             self._changed.notify_all()
 
 
+@dataclass(frozen=True)
+class _Finished:
+    """Outcome of waiting on one engine subprocess with bounded output capture."""
+
+    completed: subprocess.CompletedProcess[bytes] | None = None
+    exceeded: bool = False
+
+
+def _format_bytes(limit: int) -> str:
+    mib = 1024 * 1024
+    return f"{limit // mib} MiB" if limit % mib == 0 else f"{limit} bytes"
+
+
+def _kill(process: subprocess.Popen[bytes]) -> None:
+    with contextlib.suppress(OSError):
+        process.kill()
+
+
+def _read_stdout(
+    stream: IO[bytes],
+    limit: int | None,
+    on_exceeded: Callable[[], None],
+    out: list[bytes],
+    exceeded: list[bool],
+) -> None:
+    total = 0
+    try:
+        while True:
+            size = (
+                _READ_CHUNK_BYTES if limit is None else min(_READ_CHUNK_BYTES, limit - total + 1)
+            )
+            chunk = stream.read(size)
+            if not chunk:
+                return
+            total += len(chunk)
+            if limit is not None and total > limit:
+                out.clear()
+                exceeded.append(True)
+                on_exceeded()
+                return
+            out.append(chunk)
+    finally:
+        stream.close()
+
+
+def _read_stderr(stream: IO[bytes], out: bytearray) -> None:
+    try:
+        while chunk := stream.read(_READ_CHUNK_BYTES):
+            out.extend(chunk)
+            del out[:-_STDERR_TAIL_BYTES]
+    finally:
+        stream.close()
+
+
+def _wait_within_deadline(
+    process: subprocess.Popen[bytes],
+    stdout_thread: threading.Thread,
+    stderr_thread: threading.Thread,
+    exceeded: list[bool],
+    deadline: float,
+) -> bool:
+    stdout_thread.join(max(0.0, deadline - time.monotonic()))
+    if stdout_thread.is_alive():
+        return True
+    if exceeded:
+        return False
+    stderr_thread.join(max(0.0, deadline - time.monotonic()))
+    if stderr_thread.is_alive():
+        return True
+    try:
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return True
+    return False
+
+
+def _drain_readers(
+    process: subprocess.Popen[bytes],
+    stdout_thread: threading.Thread,
+    stderr_thread: threading.Thread,
+) -> None:
+    """Join started reader threads up to ``REAP_WAIT_S``; close only pipes without a reader."""
+    drain_deadline = time.monotonic() + REAP_WAIT_S
+    for thread, pipe in ((stdout_thread, process.stdout), (stderr_thread, process.stderr)):
+        if thread.ident is not None:
+            thread.join(max(0.0, drain_deadline - time.monotonic()))
+        elif pipe is not None:
+            pipe.close()
+
+
 def _finish(
-    process: subprocess.Popen[bytes], timeout_s: float
-) -> subprocess.CompletedProcess[bytes] | None:
-    """The finished *process* with its output, or None past *timeout_s*; reaped either way."""
-    with process:
-        try:
-            stdout, stderr = process.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            return None
-        finally:
-            process.kill()  # does nothing once the process has been reaped
-    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+    process: subprocess.Popen[bytes], timeout_s: float, *, max_output_bytes: int | None = None
+) -> _Finished:
+    """The finished *process* with bounded output, or timed-out / exceeded; reaped either way."""
+    assert process.stdout is not None and process.stderr is not None
+    stdout_chunks: list[bytes] = []
+    stderr_tail = bytearray()
+    exceeded: list[bool] = []
+    stdout_thread = threading.Thread(
+        target=_read_stdout,
+        args=(process.stdout, max_output_bytes, lambda: _kill(process), stdout_chunks, exceeded),
+        daemon=True,
+    )
+    stderr_thread = threading.Thread(
+        target=_read_stderr, args=(process.stderr, stderr_tail), daemon=True
+    )
+    deadline = time.monotonic() + timeout_s
+    timed_out = False
+    try:
+        stdout_thread.start()
+        stderr_thread.start()
+        timed_out = _wait_within_deadline(
+            process, stdout_thread, stderr_thread, exceeded, deadline
+        )
+    finally:
+        if process.poll() is None:
+            _kill(process)
+        process.wait()
+        _drain_readers(process, stdout_thread, stderr_thread)
+    if timed_out:
+        return _Finished()
+    if exceeded:
+        return _Finished(exceeded=True)
+    return _Finished(
+        subprocess.CompletedProcess(
+            process.args, process.returncode, b"".join(stdout_chunks), bytes(stderr_tail)
+        )
+    )
 
 
 def _engine_error(done: subprocess.CompletedProcess[bytes]) -> str:
@@ -318,11 +455,16 @@ def _window_query(params: QueryParams) -> WindowQuery:
     values = params.getlist("row")
     if not values:
         raise WaveformRefusedError(400, "row is required: name a signal as NAME%RADIX")
+    if len(values) > MAX_WINDOW_ROWS:
+        raise WaveformRefusedError(400, f"row: at most {MAX_WINDOW_ROWS} rows per request")
     if any("\0" in value for value in values):  # no process argument can carry it
         raise WaveformRefusedError(400, "row: must not contain a NUL character")
     try:
         options = waveform_store.window_options(
-            values, params.get("ticks", ""), params.get("columns", "")
+            values,
+            params.get("ticks", ""),
+            params.get("columns", ""),
+            max_columns=MAX_WINDOW_COLUMNS,
         )
     except ValueError as exc:
         raise WaveformRefusedError(400, str(exc)) from exc
@@ -343,15 +485,21 @@ def window(
 ) -> bytes:
     """The engine window mode's output for the window *params* ask of *trace*.
 
+    Accepts at most 256 ``row`` parameters, ``columns`` up to 8,192, and 16 MiB of stdout.
     Raises ``WaveformRefusedError``: the trace refusals of ``trace_info``, 400 for a wrong
-    parameter or a request the engine rejects (such as an unknown row), 503 without the
-    native B-Wave binary, 500 when the engine fails otherwise, and what
-    ``EngineQueries.run`` raises.
+    parameter or a request the engine rejects (such as an unknown row), 413 when engine
+    output exceeds 16 MiB, 503 without the native B-Wave binary, 500 when the engine fails
+    otherwise, and what ``EngineQueries.run`` raises.
     """
     store = _named_store(worktree, trace, recorded)
     query = _window_query(params)
     command = window_command(_native_binary(), store, query)
-    done = queries.run(command, timeout_s=WINDOW_TIMEOUT_S, view=query.view)
+    done = queries.run(
+        command,
+        timeout_s=WINDOW_TIMEOUT_S,
+        view=query.view,
+        max_output_bytes=MAX_WINDOW_OUTPUT_BYTES,
+    )
     if done.returncode != 0:
         status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
         raise WaveformRefusedError(status, f"B-Wave refused the window: {_engine_error(done)}")
