@@ -192,8 +192,8 @@ def _write_linux_download(
 
 
 def _linux_groups() -> list[str]:
-    """Group names the dispatched three-shard matrix emits."""
-    include = build_test_matrix(10, linux_shard_count=3)["include"]
+    """Group names the default three-shard matrix emits."""
+    include = build_test_matrix(10)["include"]
     return sorted({str(entry["group"]) for entry in include if entry["os"] == "ubuntu-latest"})
 
 

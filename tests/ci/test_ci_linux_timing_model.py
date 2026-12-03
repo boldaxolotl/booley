@@ -34,9 +34,9 @@ def _generate(output: Path, *runs: Path) -> subprocess.CompletedProcess[str]:
 
 def test_model_keeps_median_call_times_above_the_default(tmp_path: Path) -> None:
     runs = [
-        _write_run(tmp_path / "a", [{"t::odd": 1.5, "t::at": 1.0}, {"t::even": 2.0}]),
-        _write_run(tmp_path / "b", [{"t::odd": 9.0, "t::near": 1.0004}, {"t::even": 3.0}]),
-        _write_run(tmp_path / "c", [{"t::fast": 0.2}, {"t::odd": 3.0}]),
+        _write_run(tmp_path / "a", [{"t::odd": 1.5}, {"t::at": 1.0}, {"t::even": 2.0}]),
+        _write_run(tmp_path / "b", [{"t::odd": 9.0}, {"t::near": 1.0004}, {"t::even": 3.0}]),
+        _write_run(tmp_path / "c", [{"t::fast": 0.2}, {}, {"t::odd": 3.0}]),
     ]
     output = tmp_path / "model.json"
     output.write_bytes(b'{"schema": 1, "tests": {"tests/gone.py::test_gone": 5.0}}')
@@ -69,8 +69,8 @@ def test_model_keeps_median_call_times_above_the_default(tmp_path: Path) -> None
     ],
 )
 def test_model_refuses_bad_timing_artifact(tmp_path: Path, content: bytes | None) -> None:
-    run = _write_run(tmp_path / "run", [{"t::a": 2.0}, {"t::b": 2.0}])
-    bad = run / "shard-linux-3.11-1" / "test-timings.json"
+    run = _write_run(tmp_path / "run", [{"t::a": 2.0}, {"t::b": 2.0}, {"t::c": 2.0}])
+    bad = run / "shard-linux-3.11-2" / "test-timings.json"
     if content is None:
         bad.unlink()
     else:
