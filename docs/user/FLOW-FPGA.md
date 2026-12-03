@@ -86,7 +86,7 @@ The run's files are under `flow-reports/` in the Booley Directory (or
 
 | File | What it holds |
 |---|---|
-| `fpga/<N>/targets/<target>.json` | Per Target: `passed`, and under `metrics` the `lut_count`, `ff_count`, `bram_count` and `dsp_count`; `per_clock`, each clock's `period_ns`, `wns_ns`, `whs_ns`, `critical_path_ps` and `fmax_mhz`; and `latches`, `comb_loops` and `multi_driven`. On an `ERROR`, `infra_error` says why and `metrics.failure_output` holds Vivado's last output. With `--baseline`, `baseline_metrics` has the baseline's numbers. A copy of the newest run's file is kept as `fpga_<target>.json` at the top of `flow-reports/`. |
+| `fpga/<N>/targets/<target>.json` | Per Target: `passed`, and under `metrics` the `lut_count`, `ff_count`, `bram_count` and `dsp_count`; `per_clock`, each clock's `period_ns`, `wns_ns`, `whs_ns`, `critical_path_ps` and `fmax_mhz`; and `latches`, `comb_loops` and `multi_driven`. On an `ERROR`, `infra_error` says why and `metrics.failure_output` holds Vivado's last output. With `--baseline`, `baseline_metrics` has the baseline's numbers and `log_path` points to the baseline run log persisted under `.booley/.runtime/edalize/fpga/<target>-baseline/run.log`. A copy of the newest run's file is kept as `fpga_<target>.json` at the top of `flow-reports/`. |
 | `fpga/<N>/artifacts/fpga_<target>/run.log` | The build's output, followed by Vivado's placed utilization report and its routed timing-summary and DRC reports. |
 
 For the rest of Vivado's output, such as the full timing paths or
@@ -101,6 +101,7 @@ deleted when the run ends.
 | Verdict | Meaning | Exit |
 |---|---|---:|
 | `PASS` | Routing completed, LUT and FF counts were found, setup and hold slack are both ≥ 0 on every clock, and there are no latches or combinational loops beyond `expected_latches` and `expected_comb_loops`, and no multi-driven nets. | `0` |
+| `WARN` | The build passed, but `--baseline` compared identical source and Target recipe (a no-op self-comparison). | `0` |
 | `FAIL` | Vivado rejected the RTL (a syntax or port error), setup or hold slack is negative (`timing not met`), or the design has latches or combinational loops beyond those allowances, or multi-driven nets (`critical conditions`). | `1` |
 | `ERROR` | No verdict: Vivado missing, crashed, or timed out; routing did not complete or reported no resource or timing numbers; a Target error such as a missing part or XDC; or a baseline that could not be compared. | `2` |
 

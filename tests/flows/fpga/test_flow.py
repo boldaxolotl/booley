@@ -6,11 +6,14 @@ import copy
 import dataclasses
 import io
 import json
+import math
 import os
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +46,7 @@ from tests.canned_process_support import canned_command
 from tests.flows.fpga.vivado_fake import FakeVivado
 from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
+from tests.time_budget import hang_guard_s, scaled
 
 _REAL_CATALOG_BUILD = TargetCatalog.build
 # Captured before the autouse fixtures patch them, so the real-fusesoc run can
@@ -417,6 +421,11 @@ def test_baseline_runs_the_candidate_target_at_the_baseline_revision(
     report = json.loads((tmp_path / "reports/fpga_default.json").read_text(encoding="utf-8"))
     assert (report["baseline_target"], report["candidate_target"]) == ("default", "default")
     assert report["baseline_metrics"]["lut_count"] == 1
+    assert (
+        report["baseline_metrics"]["log_path"]
+        == ".booley/.runtime/edalize/fpga/default-baseline/run.log"
+    )
+    assert (tmp_path / report["baseline_metrics"]["log_path"]).is_file()
     # Resolution saw the candidate Project, then the baseline worktree's copy.
     roots = [root.resolve() for selector, root, _ in resolution.seen if selector == "default"]
     assert roots[0] == tmp_path.resolve()
@@ -1433,10 +1442,10 @@ def test_completed_target_survives_later_matrix_crash(
     _write_project_config(tmp_path)
     vivado.answer(metrics={"wns_ns": None, "whs_ns": None})  # the completion line omits timing
     flow = _fpga_flow(tmp_path, targets="fpga_a,fpga_b")
-    run_target = flow._run_single_target
+    run_target = flow._execute_target
     published: list[dict[str, object]] = []
 
-    def run_one(target: str) -> FpgaMetrics:
+    def run_one(target: str) -> tuple[FpgaMetrics, str]:
         if target == "fpga_a":
             return run_target(target)
         if signalled:  # a signal ends the process here, without unwinding
@@ -1446,7 +1455,7 @@ def test_completed_target_survives_later_matrix_crash(
 
     # Private seam: no external boundary raises out of a Target's run; the Flow turns
     # every command and setup failure into that Target's result.
-    monkeypatch.setattr(flow, "_run_single_target", run_one)
+    monkeypatch.setattr(flow, "_execute_target", run_one)
 
     outcome = flow.execute_prepared().outcome
 
@@ -1748,8 +1757,17 @@ def test_baseline_summary_rows_notes_and_result(
     assert f"{_DIM}Δ +1.0%" in printed, "the delta sub-row is dimmed on the console"
     # The baseline ran in a worktree that is gone: its report paths would point at the
     # current run's files.
-    saved = json.loads((tmp_path / "reports" / "fpga_default.json").read_text(encoding="utf-8"))
-    assert "artifacts" not in saved["baseline_metrics"]
+    for target, snippet in (
+        ("default", "ERROR: baseline broke"),
+        ("tight", "route_design completed successfully"),
+    ):
+        saved = json.loads(
+            (tmp_path / "reports" / f"fpga_{target}.json").read_text(encoding="utf-8")
+        )
+        assert "artifacts" not in saved["baseline_metrics"]
+        expected_log = f".booley/.runtime/edalize/fpga/{target}-baseline/run.log"
+        assert saved["baseline_metrics"]["log_path"] == expected_log
+        assert snippet in (tmp_path / expected_log).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("tty", [True, False])
@@ -1810,8 +1828,8 @@ def test_fpga_output_matches_golden(
     baseline = _passing_fpga(lut_count=12000, ff_count=8000)
     current = _passing_fpga()
 
-    def run_one(_target: str) -> FpgaMetrics:
-        return copy.deepcopy(baseline if flow._execution_role == "baseline" else current)
+    def run_one(_target: str) -> tuple[FpgaMetrics, str]:
+        return copy.deepcopy(baseline if flow._execution_role == "baseline" else current), "done"
 
     # Private seams (also `_execution_role` above and `_run()` below): the golden pins the
     # report's shape; a real run's measured time and fingerprints change on every run, so
@@ -1826,9 +1844,98 @@ def test_fpga_output_matches_golden(
             flow, "_plan_implementation", return_value=SimpleNamespace(aggregate_errors=[])
         ),
         patch.object(flow, "_flow_enabled", return_value=True),
-        patch.object(flow, "_run_single_target", side_effect=run_one),
+        patch.object(flow, "_execute_target", side_effect=run_one),
     ):
         outcome = flow._run()
 
     text = render_implementation_output(flow, "fpga_default.json", outcome, tmp_path)
     assert_matches_golden(f"implementation/fpga_{case}.txt", text)
+
+
+def test_fpga_workspace_lease_serializes_and_reports_wait(
+    tmp_path: Path, vivado: FakeVivado, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_project_config(tmp_path)
+    waiting = threading.Event()
+    observed = threading.Event()
+
+    class _StderrSpy(io.StringIO):
+        def write(self, text: str) -> int:
+            if "[fpga] waiting for fpga target workspace [default]" in text:
+                waiting.set()
+                observed.set()
+            return super().write(text)
+
+    monkeypatch.setattr(sys, "stderr", _StderrSpy())
+    work_root = work_root_for(tmp_path, "fpga", "default")
+
+    def _run_serialized():
+        try:
+            return _run_fpga(tmp_path)
+        finally:
+            observed.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with edam_layer.work_root_lease(work_root, timeout_s=hang_guard_s()):
+            future = pool.submit(_run_serialized)
+            assert observed.wait(hang_guard_s())
+            assert waiting.is_set(), "expected waiting message on stderr"
+            assert not future.done()
+            dry_run, _ = _run_fpga(tmp_path, "--dry-run")
+            assert dry_run.exit_code == EXIT_SUCCESS
+        outcome, _ = future.result(timeout=hang_guard_s())
+
+    assert outcome.exit_code == EXIT_SUCCESS
+
+
+def test_fpga_workspace_lease_timeout_is_infra_error(tmp_path: Path, vivado: FakeVivado) -> None:
+    _write_project_config(
+        tmp_path, execution_lines=f"timeout_ms = {math.ceil(scaled(1)) * 1000}\n"
+    )
+    work_root = work_root_for(tmp_path, "fpga", "default")
+
+    with edam_layer.work_root_lease(work_root, timeout_s=hang_guard_s()):
+        outcome, _ = _run_fpga(tmp_path)
+
+    assert outcome.exit_code == EXIT_ERROR
+    error = outcome.detail["default"]["infra_error"]
+    assert "cannot lease" in error
+    assert str(work_root) in error
+
+
+@pytest.mark.parametrize("case", ["identical", "recipe-changed", "non-stealth", "failing-current"])
+def test_fpga_baseline_self_compare_warning(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, case: str
+) -> None:
+    _commit_project(tmp_path)
+    if case != "non-stealth":
+        cores = tmp_path / ".booley" / "cores"
+        cores.mkdir(parents=True, exist_ok=True)
+        (cores / "dut.core").write_bytes(b"CAPI=2:\nname: ::dut:0\n")
+    if case == "recipe-changed":
+        resolution.edit = lambda resolved: (
+            _with_options(out_of_context=True)(resolved)
+            if resolved.build_root.resolve() != tmp_path.resolve()
+            else resolved
+        )
+    if case == "failing-current":
+        vivado.answer(metrics=[{}, {"wns_ns": -0.5}])
+
+    outcome, _ = _run_fpga(tmp_path, "--baseline", "HEAD")
+
+    _, rows = _fpga_table(outcome.report_text)
+    default_row = next(row for row in rows if row.split()[0] == "default")
+    result_line = _result_line(outcome.report_text)
+    if case == "identical":
+        assert outcome.exit_code == EXIT_SUCCESS
+        assert "no-op self-comparison" in outcome.report_text
+        assert "WARN (baseline)" in default_row
+        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
+    elif case == "failing-current":
+        assert outcome.exit_code == EXIT_FAILURE
+        assert result_line.startswith("RESULT: FAIL")
+    else:
+        assert outcome.exit_code == EXIT_SUCCESS
+        assert "no-op self-comparison" not in outcome.report_text
+        assert default_row.rstrip().endswith("PASS")
+        assert result_line == "RESULT: PASS"
