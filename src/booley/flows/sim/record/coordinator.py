@@ -54,6 +54,7 @@ from .model import (
     SimulationRecordPlan,
     SimulationResult,
 )
+from .own_run_directory import plans_own_run_directory
 from .planning import manifest_digest, verify_workload
 from .pre_sim_evidence import PreSimFiring, PreSimFiringDecoder
 from .project_writes import ProjectWriteWatch
@@ -815,8 +816,7 @@ def _scheduled_own_directory(
     attempt: ScheduledAttempt,
 ) -> _OwnDirectory | None:
     """The attempt's own run directory, or ``None`` when the record plans no such directory."""
-    workload = cast(Mapping[str, object], manifest.document["workload"])
-    if cast(Mapping[str, object], workload["run_cwd"])["kind"] != "own":
+    if not plans_own_run_directory(manifest):
         return None
     work_item_id = cast(str, attempt.item["work_item_id"])
     run = _scheduled_run_directory(
