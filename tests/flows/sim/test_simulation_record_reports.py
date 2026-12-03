@@ -413,15 +413,15 @@ def test_production_resume_corruption_uses_simulation_record_integrity_outcome(
 
 def _serialize_resume_waiter(monkeypatch, flow, waiting, completed):
     # Private seam: the concurrency test must block the waiter before store admission, and
-    # `_publish_and_run_simulation_record_requests` is the only point before it.
-    run = flow._publish_and_run_simulation_record_requests
+    # `_run_ordinary_simulation_record_batch` is the only point before it.
+    run = flow._run_ordinary_simulation_record_batch
 
     def wait_for_owner(*args, **kwargs):
         waiting.set()
         assert completed.wait(hang_guard_s())
         return run(*args, **kwargs)
 
-    monkeypatch.setattr(flow, "_publish_and_run_simulation_record_requests", wait_for_owner)
+    monkeypatch.setattr(flow, "_run_ordinary_simulation_record_batch", wait_for_owner)
 
 
 def test_concurrent_production_resume_waiter_does_not_claim_owner_firing(tmp_path, monkeypatch):
