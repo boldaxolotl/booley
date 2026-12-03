@@ -440,3 +440,59 @@ def test_non_isolated_builds_are_unchanged(tmp_path: Path) -> None:
     ]
     assert (fpga_root / "sentinel").is_dir()
     assert (lint_root / "sentinel").is_dir()
+
+
+@pytest.mark.usefixtures("real_fusesoc")
+@pytest.mark.parametrize("mode", ["native", "stealth", "ignore_native_cores"])
+@pytest.mark.parametrize("flow_case", ["lint", "fpga", "comparison"])
+def test_reused_flow_work_root_switches_layout(tmp_path: Path, mode: str, flow_case: str) -> None:
+    variant = {"native": "plain", "stealth": "projected", "ignore_native_cores": "isolated"}[mode]
+    root = _write_project(tmp_path / "proj", variant)
+    if mode == "stealth":
+        (root / "design.core").unlink()
+        stealth_core_root(root).mkdir(parents=True, exist_ok=True)
+    for i in (1, 2, 3):
+        (root / "rtl" / f"top_v{i}.v").write_text(
+            f"module top_v{i}; endmodule\n", encoding="utf-8"
+        )
+    core = root / "design.core" if mode == "native" else stealth_core_root(root) / "design.core"
+    is_lint = flow_case == "lint"
+    target, wd_tool = ("lint", "lint-verilator") if is_lint else ("fpga", "fpga-vivado")
+    fcfg = (
+        "flow: lint\n    flow_options: {tool: verilator}"
+        if is_lint
+        else "flow: generic\n    flow_options: {tool: vivado, part: xc7a35tcpg236-1}"
+    )
+    tcfg = (
+        "default_tool: verilator"
+        if is_lint
+        else "default_tool: vivado\n    flow_options: {part: xc7a35tcpg236-1}"
+    )
+    cmp_root = tmp_path / "compare-build"
+    for cfg, top, wd in [
+        (fcfg, "top_v1", target),
+        (tcfg, "top_v2", wd_tool),
+        (fcfg, "top_v3", target),
+    ]:
+        fsets = "[rtl]" if is_lint else "[rtl, xdc]"
+        core.write_text(
+            f"CAPI=2:\nname: ::design:0\nfilesets:\n"
+            f"  rtl: {{files: [rtl/{top}.v], file_type: verilogSource}}\n"
+            f"  xdc: {{files: [constraints/timing.xdc], file_type: xdc}}\n"
+            f"targets:\n  {target}:\n    {cfg}\n    filesets: {fsets}\n    toplevel: {top}\n",
+            encoding="utf-8",
+        )
+        if is_lint:
+            f = LintFlow()
+            f.parse_args(["--work-dir", str(root), "--target", "lint"])
+            r = f._prepare_lint_command(
+                TargetCatalog.build(root).select("lint", for_flow="lint")
+            ).resolved
+        elif flow_case == "fpga":
+            r = _fpga_flow(root)._resolve_fpga_recipe("fpga").resolved
+        else:
+            h = TargetCatalog.build(root).select("fpga", for_flow="fpga")
+            r = resolve_target_execution_ref(
+                h, TargetExecutionRef(h.identity, h.selector, h.vlnv), build_root=cmp_root
+            )
+        assert (r.edam_path.parent.name, r.toplevel) == (wd, top)
