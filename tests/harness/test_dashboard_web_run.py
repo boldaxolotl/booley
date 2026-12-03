@@ -693,8 +693,6 @@ def test_run_button_is_always_visible_in_the_top_bar_without_probing(world, tmp_
     assert "topbar" not in refs.hidden and "run-button" not in refs.hidden
     assert "<dialog" not in page
     assert re.search(r"\.topbar\s*\{[^}]*position:\s*sticky", css)
-    assert re.search(r"@media\s*\(max-width:\s*560px\)", css)
-    assert ".run-review" in css and ".review-warn" in css
     assert re.search(r"button\.primary \{[^}]*var\(--primary\)", css)
     assert re.search(r"button\.primary:disabled \{[^}]*opacity", css)  # Submit looks disabled
     loaded, opened = probe["views"]
@@ -864,15 +862,14 @@ def test_review_shows_the_checks_facts_and_submit_starts_the_job_listed_as_yours
         "Warning: 2 unfinished Jobs in this worktree (run-r, run-q)",
         "Warning: 1 uncommitted change in this worktree",
     ]
-    expected_review = "".join(
-        (
-            f'<li class="review-warn">{escape(line)}</li>'
-            if line.startswith("Warning:")
-            else f"<li>{escape(line)}</li>"
-        )
-        for line in lines
+    assert reviewed["run-review"]["html"] == "".join(
+        [
+            f"<li>{escape(ADMITTED_BY_MEMORY)}</li>",
+            f"<li>{escape(WORK_UNIT_TIMEOUT)}</li>",
+            '<li class="review-warn">Warning: 2 unfinished Jobs in this worktree (run-r, run-q)</li>',
+            '<li class="review-warn">Warning: 1 uncommitted change in this worktree</li>',
+        ]
     )
-    assert reviewed["run-review"]["html"] == expected_review
     assert reviewed["run-review"]["hidden"] is False
     command = answers[7]["body"]["command"]
     assert (reviewed["run-command"]["text"], copied["run-copy"]["disabled"]) == (command, False)

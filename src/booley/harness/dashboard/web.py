@@ -154,12 +154,17 @@ def _selectable_worktrees(
     """The main checkout, then each T3 Code worktree whose directory exists, with branches."""
     first, *linked = registrations
     t3_worktrees = (booley_dir / "t3-worktrees").resolve()
-    chosen = [
-        entry
-        for entry in linked
-        if entry.path.is_dir() and entry.path.resolve().is_relative_to(t3_worktrees)
-    ]
-    return [(entry.path.resolve(), _branch_name(entry)) for entry in (first, *chosen)]
+    chosen: list[tuple[Path, str | None]] = [(first.path.resolve(), _branch_name(first))]
+    for entry in linked:
+        try:
+            if not entry.path.is_dir():
+                continue
+            real = entry.path.resolve()
+        except OSError:
+            continue
+        if real.is_relative_to(t3_worktrees):
+            chosen.append((real, _branch_name(entry)))
+    return chosen
 
 
 def _snapshot_worktree(
@@ -424,6 +429,24 @@ def _waveform_routes(
     ]
 
 
+def _report_response(
+    main: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+    wanted = request.query_params.get("report")
+    if not wanted:
+        raise _RefusalError(400, "report is required: use the report_url of a snapshot Job")
+    with lock:
+        path = find_report(reader, worktree, wanted)
+    try:
+        data = None if path is None else path.read_bytes()
+    except OSError:
+        data = None
+    if data is None:
+        raise _RefusalError(404, "no such report in this worktree")
+    return Response(data, media_type="application/json")
+
+
 def create_app(
     main: Path,
     booley_dir: Path,
@@ -432,7 +455,12 @@ def create_app(
     cgroup: Path = Path("/sys/fs/cgroup"),
     features: frozenset[str] = frozenset(),
 ) -> Starlette:
-    """The page and JSON application of the Project whose main checkout is *main*."""
+    """The page and JSON application of the Project whose main checkout is *main*.
+
+    The Jobs feed reads Jobs one request at a time: its Job reader's artifact cache and
+    the CPU sampler keep state between reads. The waveform routes read Jobs through a
+    reader and lock of their own.
+    """
     slots = job_slots.slots_dir(booley_dir)
     reader = JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
     sampler, titles, lock = ResourceSampler(cgroup), ThreadTitles(), threading.Lock()
@@ -453,19 +481,7 @@ def create_app(
         return JSONResponse(body)
 
     def report(request: Request) -> Response:
-        worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
-        wanted = request.query_params.get("report")
-        if not wanted:
-            raise _RefusalError(400, "report is required: use the report_url of a snapshot Job")
-        with lock:
-            path = find_report(reader, worktree, wanted)
-        try:
-            data = None if path is None else path.read_bytes()
-        except OSError:
-            data = None
-        if data is None:
-            raise _RefusalError(404, "no such report in this worktree")
-        return Response(data, media_type="application/json")
+        return _report_response(main, reader, lock, request)
 
     return Starlette(
         routes=[

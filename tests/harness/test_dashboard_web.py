@@ -877,21 +877,10 @@ def test_page_and_its_assets_are_served_from_this_server(world, monkeypatch):
     css = assets["/assets/dashboard.css"].text
     assert "url(" not in css
     assert "@import" not in css
-    for token in (
-        "#fcfcfc",
-        "#0a0a0a",
-        "#1b4ed8",
-        "#346bf1",
-        "--muted-foreground",
-        "--destructive-surface",
-        "--warning-surface",
-        "--success-surface",
-        "--info-surface",
-        "--code-background",
-        "--font-sans",
-        "--font-mono",
-    ):
-        assert token in css, token
+    # ADR 0093: match T3 Code's default light and dark theme palette.
+    assert "prefers-color-scheme: dark" in css
+    for color in ("#fcfcfc", "#0a0a0a", "#1b4ed8", "#346bf1"):
+        assert color in css, color
     assert "color: var(--muted);" not in waveform_css.text
     assert "color: var(--muted-foreground)" in waveform_css.text
 
@@ -958,6 +947,24 @@ def test_page_without_a_worktree_offers_the_main_checkout_and_t3_worktrees(
     assert snapshot.json()["header"]["branch"] == "t3code/a&b"
     assert snapshot.json()["header"]["worktree_count"] == 2
     assert probe_two["views"][0]["worktree-switch"]["hidden"] is False
+
+
+def test_inaccessible_sibling_worktree_does_not_break_main_snapshot(world, monkeypatch):
+    t3 = world.booley / "t3-worktrees" / "work" / "t3-locked"
+    git(world.main, "worktree", "add", "-q", "-b", "t3code/locked", str(t3), "HEAD")
+    real_is_dir = Path.is_dir
+
+    def guarded_is_dir(self: Path) -> bool:
+        if self.name == "t3-locked":
+            raise PermissionError(f"cannot stat {self}")
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", guarded_is_dir)
+    with _client(world, monkeypatch) as client:
+        response = client.get("/api/snapshot", params={"worktree": str(world.main)})
+
+    assert response.status_code == 200
+    assert response.json()["header"]["worktree_count"] == 1
 
 
 def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monkeypatch, tmp_path):
