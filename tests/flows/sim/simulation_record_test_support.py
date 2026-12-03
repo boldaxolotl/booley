@@ -189,6 +189,7 @@ def outcome_stub(selector: str, **fields: object) -> SimpleNamespace:
             "target": target,
             "acceptance_facts": SimpleNamespace(document=facts),
             "coverage_reference": None,
+            "diagnostics": (),
             **fields,
         }
     )

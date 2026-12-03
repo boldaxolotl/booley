@@ -102,6 +102,7 @@ from .own_run_directory import (
     OwnRunDirectory,
     OwnRunDirectoryError,
     declared_trace_pattern,
+    plans_own_run_directory,
     written_paths,
 )
 from .planning import manifest_digest
@@ -340,14 +341,9 @@ def claimed_attempt_run_directory(
         yield run_cwd
 
 
-def _plans_own_directory(request: WorkExecutionRequest) -> bool:
-    workload = cast(Mapping[str, object], request.manifest.document["workload"])
-    return cast(Mapping[str, object], workload["run_cwd"])["kind"] == "own"
-
-
 def _own_view(request: WorkExecutionRequest, run_cwd: Path) -> OwnRunDirectory | None:
     """The own run directory of *run_cwd* when the record plans one (``sim-run-view``)."""
-    if not _plans_own_directory(request):
+    if not plans_own_run_directory(request.manifest):
         return None
     workload = cast(Mapping[str, object], request.manifest.document["workload"])
     root = request.project_root.resolve()
@@ -2020,7 +2016,7 @@ def _declared_output_evidence(
     already carried, is copied to the attempt's ``evidence/``. Other directories keep
     their outputs where the run wrote them.
     """
-    if not _plans_own_directory(request):
+    if not plans_own_run_directory(request.manifest):
         return []
     root = run_cwd.resolve()
     evidence_root = request.attempt_directory / "evidence"
