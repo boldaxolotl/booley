@@ -188,7 +188,7 @@ _SORRY = ("{core}:4: sorry: Constant user functions are not supported.",)
 @pytest.mark.parametrize(
     ("trace", "lines"),
     [(False, _DESIGN), (True, _DESIGN), (False, _SORRY)],
-    ids=["design", "trace-overlay", "infrastructure"],
+    ids=["design", "traced", "infrastructure"],
 )
 def test_build_failure_names_project_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trace: bool, lines: tuple[str, ...]
@@ -198,7 +198,7 @@ def test_build_failure_names_project_paths(
     project = tmp_path / "project"
     state = _write_runtime_input_project(project)
     (state / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
-    core = f"src/acme_lib_runtime_input{'-booleytrace' if trace else ''}_1/tb.sv"
+    core = "src/acme_lib_runtime_input_1/tb.sv"
     printed = [line.format(core=core) for line in lines]
     put_failing_iverilog_on_path(tmp_path, monkeypatch, printed)
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
