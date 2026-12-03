@@ -8,14 +8,14 @@ directly instead of reaching them through a farm of resolution symlinks.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
+import shutil
 import stat
 import tempfile
 import tomllib
-from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -37,35 +37,6 @@ _PENDING = "pending.json"
 
 class CoreProjectionError(RuntimeError):
     """A projected core could not be created without risking user data."""
-
-
-class ProjectionDrift(Enum):
-    """How an expected projection differs on disk."""
-
-    MISSING = "missing"
-    STALE = "stale"
-    # Owned copy with no authored core behind it; with stealth disabled, every owned copy.
-    ORPHANED = "orphaned"
-    FOREIGN = "foreign file blocks"
-
-
-@dataclass(frozen=True)
-class ProjectionIssue:
-    """One projection a refresh would write or remove; a foreign file blocks the refresh."""
-
-    drift: ProjectionDrift
-    name: str
-
-    def __str__(self) -> str:
-        return f"{self.drift.value} {self.name}"
-
-
-@dataclass(frozen=True)
-class ProjectionResult:
-    """Filesystem changes made by one projection reconciliation."""
-
-    written: tuple[Path, ...]
-    removed: tuple[Path, ...]
 
 
 def projection_enabled(project_root: Path | str) -> bool:
@@ -165,43 +136,65 @@ def projected_core_path(project_root: Path | str, core_file: Path) -> Path:
     return root / f"{PROJECTED_CORE_PREFIX}{encoded}"
 
 
-def reconcile_projected_cores(project_root: Path | str) -> ProjectionResult:
-    """Delete the owned root copies older versions wrote; a foreign file stays.
+_LEFTOVER_MIRROR_GLOBS = (
+    ".runtime/edalize/*/*/core-mirror",
+    ".runtime/edalize/sim/*/g/*/core-mirror",
+    ".runtime/edalize/*/.plan-*/*/core-mirror",
+    ".runtime/mutation/campaign/builds/*/core-mirror",
+    "job_logs/*/.runtime/mutation/campaign/builds/*/core-mirror",
+)
 
-    Nothing is written: Stealth cores are used in place through the FuseSoC launcher.
-    A temporary a killed older publication left behind is swept too.
+
+def leftover_paths(project_root: Path | str) -> tuple[Path, ...]:
+    """List what older Booley versions left: owned root copies and the retired state directories.
+
+    A foreign file named like a copy is not listed, nor is the publication state while its
+    record still claims a temporary. No link is followed: a path below a linked directory inside the Booley Directory is not listed.
+    """
+    root = Path(project_root)
+    booley_dir = in_checkout_booley_dir(root)
+    found = [path for path in root.glob(PROJECTED_CORE_GLOB) if _is_owned_projection(path)]
+    candidates = [booley_dir / "tmp" / "fusesoc-isolated-cores", _publication_state(booley_dir)]
+    for pattern in _LEFTOVER_MIRROR_GLOBS:
+        candidates.extend(booley_dir.glob(pattern))
+    state = _publication_state(booley_dir)
+    found.extend(
+        path
+        for path in candidates
+        if _unlinked_below(path, booley_dir) and not (path == state and (path / _PENDING).exists())
+    )
+    return tuple(sorted(found))
+
+
+def _unlinked_below(path: Path, booley_dir: Path) -> bool:
+    """Whether *path* is a directory and no link lies between it and *booley_dir*."""
+    if not path.is_dir():
+        return False
+    for part in (path, *path.parents):
+        if part == booley_dir:
+            break
+        if part.is_symlink() or getattr(part, "is_junction", lambda: False)():
+            return False
+    return True
+
+
+def sweep_leftovers(project_root: Path | str) -> tuple[Path, ...]:
+    """Delete :func:`leftover_paths` after the cancelled-publication sweep; return what went.
+
+    The publication state stays while its record still claims a temporary.
+    Raises OSError; callers treat a failure as best effort.
     """
     root = Path(project_root)
     sweep_cancelled_publication(in_checkout_booley_dir(root))
     removed: list[Path] = []
-    for candidate in root.glob(PROJECTED_CORE_GLOB):
-        if _is_owned_projection(candidate):
-            candidate.unlink(missing_ok=True)  # a concurrent run may delete it first
-            removed.append(candidate)
-    return ProjectionResult((), tuple(sorted(removed)))
-
-
-def reconcile_core_library(project_root: Path | str) -> None:
-    """Refresh what FuseSoC's library view reads from the authored cores.
-
-    Deletes the owned root copies older versions wrote. Flow runs and
-    ``booley worktree prepare`` share it. Raises CoreProjectionError or OSError.
-    """
-    reconcile_projected_cores(project_root)
-
-
-def projection_issues(project_root: Path | str) -> tuple[ProjectionIssue, ...]:
-    """Describe the owned root copies older versions wrote, without writes.
-
-    Stealth cores are used in place, so a copy is never expected: every owned one
-    is orphaned.
-    """
-    issues = [
-        ProjectionIssue(ProjectionDrift.ORPHANED, candidate.name)
-        for candidate in Path(project_root).glob(PROJECTED_CORE_GLOB)
-        if _is_owned_projection(candidate)
-    ]
-    return tuple(sorted(issues, key=str))
+    for path in leftover_paths(root):
+        if path.is_dir():
+            with contextlib.suppress(FileNotFoundError):  # a concurrent run removed it first
+                shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)  # a concurrent run may delete it first
+        removed.append(path)
+    return tuple(removed)
 
 
 def _expected_projections(root: Path) -> dict[Path, str]:

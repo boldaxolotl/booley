@@ -72,6 +72,7 @@ from booley.flows.sim.build_session import (
 )
 from booley.flows.sim.config import (
     DEFAULT_SIM_BUILD_TIMEOUT_MS,
+    own_run_cwd,
     parse_run_cwd_template,
     resolve_cycle_sentinels,
     resolve_max_rundir_bytes,
@@ -1681,7 +1682,30 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
     )
     identity = {"simulation_record_id": token, "work_item_id": token, "attempt_id": token}
     with claimed_run_directory(run, identity=identity) as path:
+        if configured == own_run_cwd(root):
+            _build_own_run_directory(handle, attempt, path)
         yield path
+
+
+def _build_own_run_directory(handle: TargetHandle, attempt: _Attempt, path: Path) -> None:
+    """Fill the claimed own run directory of a ``sim-run-view`` launch (#6424)."""
+    from booley.flows.sim.record.own_run_directory import (
+        OwnRunDirectory,
+        OwnRunDirectoryError,
+        written_paths,
+    )
+
+    root = handle.project_root.resolve()
+    view = OwnRunDirectory(
+        directory=path,
+        project_root=root,
+        booley_dir=resolve_checkout_booley_dir(handle.project_root),
+        written=written_paths(root, attempt.work.runtime_inputs, attempt.work.trace_files),
+    )
+    try:
+        view.build()
+    except OwnRunDirectoryError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _simulation_run_cwd(

@@ -258,7 +258,7 @@ class SimulateFlow(
         self._test_names_map: dict[str, list[str]] = {}
         self._resolved_build_timeout_ms: int | None = None
         self._target_handles: dict[str, TargetHandle] = {}
-        self._resumed_run_cwd: str | None = None
+        self._resumed_run_cwd: Mapping[str, object] | None = None
         self._work_item_plans: dict[str, TargetTestPlan] = {}
         self._standalone_plan_recipe = None
 

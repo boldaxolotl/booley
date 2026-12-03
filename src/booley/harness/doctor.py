@@ -1552,15 +1552,6 @@ def _run_t3_code_checks(
         reporter.diagnostics(t3_inspection.inspect_ui(project.project_root))
 
 
-def _target_checks_blocker(project: ProjectAudit | None) -> str | None:
-    """Why checks that resolve Targets cannot run; resolving one rewrites stale projections."""
-    if project is None:
-        return "project config invalid"
-    if not readiness.stealth_projections_current(project):
-        return "stealth core projections are not current"
-    return None
-
-
 def _run_flow_and_core_phase(
     project: ProjectAudit | None,
     flow_runtime: _DoctorFlowRuntime | None,
@@ -1568,11 +1559,10 @@ def _run_flow_and_core_phase(
     progress: Check,
 ) -> None:
     """Run Flow dry-runs and the authored FuseSoC core audit."""
-    blocker = _target_checks_blocker(project)
     progress("Flow dry-runs")
     _section("Booley Flow setup checks")
-    if project is None or blocker is not None:
-        reporter.skip_(f"Flow dry-runs skipped - {blocker}")
+    if project is None:
+        reporter.skip_("Flow dry-runs skipped - project config invalid")
     else:
         assert flow_runtime is not None
         _run_flow_audit(
@@ -1587,8 +1577,8 @@ def _run_flow_and_core_phase(
         )
     progress("FuseSoC .core audit")
     _section("FuseSoC .core checks")
-    if project is None or blocker is not None:
-        reporter.skip_(f".core audit skipped - {blocker}")
+    if project is None:
+        reporter.skip_(".core audit skipped - project config invalid")
     else:
         _run_core_audit(
             project,
@@ -1608,10 +1598,6 @@ def _run_deep_phase(
     if project is None:
         reporter.skip_("deep checks skipped - project config invalid")
         return doctor_deep.DeepAttemptSummary(("project-config",))
-    blocker = _target_checks_blocker(project)
-    if blocker is not None:
-        reporter.skip_(f"deep checks skipped - {blocker}")
-        return doctor_deep.DeepAttemptSummary(("stealth-projections",))
     assert flow_runtime is not None
     tracker = doctor_deep.DeepCheckTracker()
     image_id, sandbox_version = _observe_sandbox_identity(

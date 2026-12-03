@@ -64,7 +64,6 @@ from booley.fusesoc.core_projection import (
     CoreProjectionError,
     native_cores_ignored,
     projection_enabled,
-    reconcile_core_library,
     stealth_core_relative,
     stealth_core_root,
 )
@@ -351,10 +350,9 @@ def _refuse_outward_core_links(stealth_root: Path) -> None:
 
 
 def prepare_core_library_plan(project_root: Path | str) -> CoreLibraryPlan:
-    """Reconcile and describe the FuseSoC library view for one Project."""
+    """Describe the FuseSoC library view for one Project."""
     root = Path(project_root).resolve()
     stealth_root = stealth_core_root(root).resolve()
-    reconcile_core_library(root)
     if native_cores_ignored(root):
         if stealth_root.is_dir():
             _refuse_outward_core_links(stealth_root)
