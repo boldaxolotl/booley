@@ -47,6 +47,7 @@ _BUDGET_EXHAUSTED = "conversion budget exhausted"
 _BWAVE_EXIT_TIMEOUT_SECONDS = 15
 _BWAVE_KILL_TIMEOUT_SECONDS = 5
 _WINDOW_COLUMNS = re.compile(r"[1-9][0-9]{0,8}")
+_MAX_WINDOW_COLUMNS = 999_999_999
 
 
 class StoreStructure(Enum):
@@ -196,15 +197,17 @@ def decode_trace_info(text: str) -> BWaveTraceInfo:
     return BWaveTraceInfo(time_unit, metadata.total_ticks, widths)
 
 
-def window_options(rows: Sequence[str], ticks: str, columns: str) -> tuple[str, ...]:
+def window_options(
+    rows: Sequence[str], ticks: str, columns: str, *, max_columns: int = _MAX_WINDOW_COLUMNS
+) -> tuple[str, ...]:
     """The engine ``window`` options for rows spelled ``NAME%RADIX`` and ticks ``START:END``.
 
     Each value is glued to its option. Raises ``ValueError`` naming the one that is wrong.
     """
     parsed = [parse_row(value) for value in rows]
     start, end = parse_ticks(ticks)
-    if not _WINDOW_COLUMNS.fullmatch(columns):
-        raise ValueError("columns: must be a whole number from 1 to 999999999")
+    if not _WINDOW_COLUMNS.fullmatch(columns) or int(columns) > max_columns:
+        raise ValueError(f"columns: must be a whole number from 1 to {max_columns}")
     signals = (f"--signals={row.name}%{row.radix}" for row in parsed)
     return (*signals, f"--time={start}t:{end}t", f"--columns={columns}")
 
