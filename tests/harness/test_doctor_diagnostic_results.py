@@ -310,7 +310,6 @@ _OBSERVATIONS = [
     ("prune", lambda f: "gc.worktreePruneExpire" in f.message),
     ("line-endings", lambda f: "working tree is container-safe" in f.message),
     ("shadow", lambda f: f.check_id == "fusesoc.worktree-core-shadow"),
-    ("projections", lambda f: f.message == "stealth core projections match .booley/cores/"),
 ]
 
 
@@ -355,15 +354,14 @@ def _project_files(root: Path) -> dict[str, bytes]:
     }
 
 
-@pytest.mark.parametrize("deep", [False, True])
-def test_manual_and_automatic_doctor_agree_and_write_no_project_file(tmp_path, monkeypatch, deep):
+def test_manual_and_automatic_doctor_agree_and_write_no_project_file(tmp_path, monkeypatch):
     booley_dir = write_project(tmp_path)
     (booley_dir / "AGENTS.md").write_text("# Project guidance\n")
     with (booley_dir / "booley.toml").open("a") as stream:
         stream.write("\n[stealth]\nenabled = true\n")
     (booley_dir / "cores").mkdir()
     (booley_dir / "cores" / "hidden.core").write_text("CAPI=2:\nname: ::hidden:0\n")
-    # A copy an older version wrote: Doctor reports it and, read-only, leaves it.
+    # A copy an older version wrote: Doctor, read-only, leaves it.
     (tmp_path / ".booley-projected-old.core").write_text(
         "CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n"
     )
@@ -373,17 +371,13 @@ def test_manual_and_automatic_doctor_agree_and_write_no_project_file(tmp_path, m
 
     automatic = auto_doctor.run_if_due(tmp_path, trigger="test")
     assert _project_files(tmp_path) == before
-    manual = run_doctor(tmp_path, deep=deep, record_clean=True)
+    manual = run_doctor(tmp_path, record_clean=True)
     assert _project_files(tmp_path) == before
 
     assert automatic is not None
     graded = [f for f in manual.findings if f.severity in {"warn", "fail"}]
     links = next(f for f in graded if f.check_id == "guidance.links-unhealthy")
-    stale = next((f for f in graded if f.check_id == "stealth.projections-not-current"), None)
-    assert stale is not None
     assert "booley init" in links.fix
-    assert "booley init" not in stale.fix
-    assert "delete .booley-projected-old.core" in stale.fix
     assert [
         (f["severity"], f["check_id"], f["message"], f["fix"])
         for f in automatic["findings"]
@@ -392,14 +386,6 @@ def test_manual_and_automatic_doctor_agree_and_write_no_project_file(tmp_path, m
     assert {k: automatic["counts"][k] for k in ("warn", "fail")} == {
         k: manual.counts[k] for k in ("warn", "fail")
     }
-    messages = [f.message for f in manual.findings]
-    skip = "skipped - stealth core projections are not current"
-    assert f"Flow dry-runs {skip}" in messages
-    assert f"Flow dry-runs {skip}" in [f["message"] for f in automatic["findings"]]
-    if deep:
-        assert f"deep checks {skip}" in messages
-        assert manual.deep_status is not None
-        assert not manual.deep_status.current
 
 
 _COCOTB_CORE = """\

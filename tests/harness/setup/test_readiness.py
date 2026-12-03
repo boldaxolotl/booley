@@ -329,38 +329,22 @@ def test_guidance_must_scope_booley_tools_to_the_sandbox(
     assert all("booley init" in f.fix for f in unhealthy)
 
 
-@pytest.mark.parametrize(
-    ("check", "check_id", "remedy"),
-    [
-        ("guidance", "guidance.links-unhealthy", "`booley worktree prepare`"),
-        ("projections", "stealth.projections-not-current", "delete .booley-projected-old.core"),
-    ],
-    ids=["guidance", "projections"],
-)
-def test_linked_worktree_remedies_do_not_name_booley_init(
-    tmp_path: Path, monkeypatch, check: str, check_id: str, remedy: str
-):
+def test_linked_worktree_remedies_do_not_name_booley_init(tmp_path: Path, monkeypatch):
     isolate_git(tmp_path, monkeypatch)
     place(monkeypatch, RuntimeLocation.HOST)
     main = main_project(tmp_path)
     worktree = snapshot(main)
     booley_dir = worktree / ".booley"
-    if check == "guidance":
-        (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
-    else:
-        (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-        (booley_dir / "cores").mkdir()
-        (booley_dir / "cores" / "top.core").write_text(_core("::top:0"), encoding="utf-8")
-        (worktree / ".booley-projected-old.core").write_text(
-            "CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n", encoding="utf-8"
-        )
+    (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
     reset_cache()
     audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
-    run = readiness.check_guidance if check == "guidance" else readiness.check_stealth_cores
+    [finding] = [
+        f
+        for f in readiness.check_guidance(audit).findings
+        if f.check_id == "guidance.links-unhealthy"
+    ]
 
-    [finding] = [f for f in run(audit).findings if f.check_id == check_id]
-
-    assert remedy in finding.fix
+    assert "`booley worktree prepare`" in finding.fix
     assert "booley init" not in finding.fix
 
 
@@ -371,19 +355,10 @@ def test_linked_worktree_remedies_name_the_checkout_that_owns_them(tmp_path: Pat
     worktree = snapshot(main)
     init = f"booley init --project {quote_arg(str(main.resolve()))}"
     booley_dir = worktree / ".booley"
-    (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-    (booley_dir / "cores").mkdir()
-    (booley_dir / "cores" / "top.core").write_text(_core("::top:0"), encoding="utf-8")
     reset_cache()
     audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
 
-    # The shared exclude file and repository config belong to the main checkout.
-    [exclude] = [
-        f
-        for f in readiness.check_stealth_cores(audit).findings
-        if "not excluded from host git status" in f.message
-    ]
-    assert exclude.fix.startswith(f"run {init} to add")
+    # The repository config belongs to the main checkout.
     request = readiness.WorktreePortabilityRequest(
         project=audit, docker_exe=None, sandbox_image="booley-sandbox", inside_runtime=False
     )

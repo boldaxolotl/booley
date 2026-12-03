@@ -131,8 +131,14 @@ def test_targets_equal_booley_targets_for_and_tests_list_variants(world, feature
             assert body == {"targets": TARGETS_BY_FLOW[flow], "problem": ""}
             assert sorted(body["targets"]) == sorted(cli)
         tests = _get(client, "tests", world.wt, target="sim_fifo")
+        # A copy an older version left changes nothing: reading the Tests writes nothing.
+        write_config(world.wt, "[stealth]\nenabled = true\n")
+        (world.wt / ".booley-projected-old.core").write_bytes(
+            b"CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\nname: ::old:0\n"
+        )
+        left = _get(client, "tests", world.wt, target="sim_fifo")
 
-    assert tests == {"runs": SIM_FIFO_RUNS, "problem": ""}
+    assert tests == left == {"runs": SIM_FIFO_RUNS, "problem": ""}
 
 
 def test_flow_form_places_every_option_with_the_extra_arguments(world, feature_flags, monkeypatch):
