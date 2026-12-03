@@ -590,6 +590,8 @@ def test_scaled_session_default_timeout() -> None:
 
 
 def test_test_verify_proves_each_linux_group_when_sharded() -> None:
+    from ci_changes import DEFAULT_LINUX_SHARD_COUNT  # pyright: ignore[reportMissingImports]
+
     workflow = _test_workflow()
     verify = workflow["jobs"]["test-verify"]
     steps = verify["steps"]
@@ -600,7 +602,7 @@ def test_test_verify_proves_each_linux_group_when_sharded() -> None:
     groups = sorted(
         {
             str(entry["group"])
-            for entry in build_test_matrix(10, linux_shard_count=2)["include"]
+            for entry in build_test_matrix(10)["include"]
             if entry["os"] == "ubuntu-latest"
         }
     )
@@ -623,6 +625,11 @@ def test_test_verify_proves_each_linux_group_when_sharded() -> None:
     for category in CATEGORIES:
         jobs = required_jobs({category})
         assert ("test" in jobs) == ("test-verify" in jobs)
+    fallback = f"${{{{ inputs.linux_shard_count || '{DEFAULT_LINUX_SHARD_COUNT}' }}}}"
+    assert fallback in _named_step(workflow["jobs"]["changes"], "Classify changed paths")["run"]
+    dispatch = workflow[True]["workflow_dispatch"]["inputs"]["linux_shard_count"]
+    assert dispatch["default"] == str(DEFAULT_LINUX_SHARD_COUNT)
+    assert dispatch["default"] in dispatch["options"]
 
 
 def test_suite_resolves_failed_tmp_path_retention(pytestconfig: pytest.Config) -> None:

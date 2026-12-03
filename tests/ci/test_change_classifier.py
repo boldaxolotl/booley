@@ -296,7 +296,7 @@ def test_shard_benchmark_selects_the_ordinary_python_job_set(
             )
             for override in (
                 {"shard-count": "1"},
-                {"shard-count": "3"},
+                {"shard-count": "2"},
                 {"scheduler": "worksteal"},
             )
         ),
@@ -939,7 +939,7 @@ _TODAYS_LINUX_FULL_COMMAND = (
 )
 
 
-def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(tmp_path: Path) -> None:
+def test_default_linux_inputs_shard_ubuntu_in_three_and_keep_linux_command(tmp_path: Path) -> None:
     repo, base, head = _merged_source_change(tmp_path)
     workflow = yaml.safe_load((_ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8"))
     full_step = next(
@@ -951,17 +951,17 @@ def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(tmp_pat
         "include": [
             *(
                 {
-                    "name": f"ubuntu-{python}-shard-{index + 1}-of-2",
+                    "name": f"ubuntu-{python}-shard-{index + 1}-of-3",
                     "os": "ubuntu-latest",
                     "python": python,
                     "mode": "shard",
                     "group": f"linux-{python}",
                     "shard_index": index,
-                    "shard_count": 2,
+                    "shard_count": 3,
                     "mark_expression": "not native_bwave",
                 }
                 for python in ("3.11",)
-                for index in range(2)
+                for index in range(3)
             ),
             {
                 "name": "windows-3.11-compatibility",
@@ -992,6 +992,8 @@ def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(tmp_pat
             ),
         ]
     }
+    assert build_test_matrix(10) == todays_matrix
+    default_opts = {"shard-count": "3", "scheduler": "loadscope", "shard-benchmark": "false"}
 
     for event in ("pull_request", "push", "workflow_call"):
         outputs = _classify(
@@ -1000,22 +1002,18 @@ def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(tmp_pat
             head,
             event_name=event,
             windows_shard_count=10,
-            linux_options={
-                "shard-count": "2",
-                "scheduler": "loadscope",
-                "shard-benchmark": "false",
-            },
+            linux_options=None if event == "push" else default_opts,
         )
         rendered = full_step["run"].replace(
             "${{ needs.changes.outputs.linux_scheduler }}", outputs["linux_scheduler"]
         )
 
         assert json.loads(outputs["test_matrix"]) == todays_matrix
-        assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("2", "loadscope")
+        assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("3", "loadscope")
         assert " ".join(rendered.split()) == _TODAYS_LINUX_FULL_COMMAND
 
 
-@pytest.mark.parametrize("count", [1, 3])
+@pytest.mark.parametrize("count", [1, 2])
 def test_linux_shard_dispatch_emits_matrix_for_a_count_and_scheduler(
     tmp_path: Path, count: int
 ) -> None:

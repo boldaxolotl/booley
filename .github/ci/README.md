@@ -24,7 +24,8 @@ of a full OS-by-Python matrix:
 - Python 3.14 on Ubuntu runs the complete suite under branch coverage in six
   `coverage-shards` jobs, using coverage.py's `sysmon` core (PEP 669) so one
   instrumented run replaces a plain run plus a coverage run.
-- Python 3.11 on Ubuntu runs the complete suite in two duration-balanced shards.
+- Python 3.11 on Ubuntu runs the complete suite in three duration-balanced
+  shards.
 - Python 3.11 and 3.13 on Windows run a fixed list of registered OS-specific
   modules (the `Run focused Windows compatibility suite` step).
 
@@ -156,7 +157,7 @@ time from both models.
 `.github/scripts/ci_linux_timing_model.py` writes `linux-test-timings.json` from
 the runs it is given, with weights rounded to milliseconds. A test absent from
 all of those runs gets no entry. Build it from the 10 latest successful `Tests`
-runs of merge queue branches that ran the two default Ubuntu 3.11 shards. This
+runs of merge queue branches that ran the three default Ubuntu 3.11 shards. This
 command passes over a run whose shard artifacts it cannot download, and builds
 only when it has 10:
 
@@ -182,17 +183,17 @@ Each directory argument holds one run, as
 exits 2 and leaves the output unchanged when one of those files is missing,
 unreadable, or not a schema-1 timing file.
 
-Refresh the model when, in a `Tests` run, the slower Ubuntu 3.11 shard step
-takes more than 1.2 times as long as the faster one, and after a change that
+Refresh the model when, in a `Tests` run, the slowest Ubuntu 3.11 shard step
+takes more than 1.2 times as long as the fastest one, and after a change that
 adds or removes many slow tests.
 
 ## Shard counts and benchmarks
 
 Manual `Tests` runs accept dispatch inputs that change the shard layout, so a
 candidate layout can be measured without a code change; `ci_changes.py` rejects
-them outside `workflow_dispatch`. The defaults (four Windows shards, two Ubuntu
-3.11 shards with `loadscope`, six coverage shards) come from measured runs; the
-inputs and their allowed values are in `ci_changes.py`.
+them outside `workflow_dispatch`. The defaults (four Windows shards, three
+Ubuntu 3.11 shards with `loadscope`, six coverage shards) come from measured
+runs; the inputs and their allowed values are in `ci_changes.py`.
 
 ## Rerun of failed tests
 
