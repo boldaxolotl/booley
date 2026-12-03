@@ -1502,6 +1502,18 @@ def _apply_claude_first_run(home: Path | None, trust: Sequence[str], *, onboard:
     return status
 
 
+def apply_claude_post_signin(home: Path | None = None) -> str:
+    """Apply Claude's credential-gated first-run settings after an in-Sandbox sign-in.
+
+    Returns ``"written"``, ``"current"``, or ``"none"`` when no Claude credential is
+    present. Existing values win; invalid config or settings files raise ``ValueError``
+    untouched.
+    """
+    if not _claude_credential_present(home):
+        return "none"
+    return _apply_claude_first_run(home, (), onboard=True)
+
+
 def _trust_codex_project(document, key: str) -> None:
     """Edit *document* to trust *key*: in its existing entry, else in a new table."""
     projects = document.get("projects", {})
