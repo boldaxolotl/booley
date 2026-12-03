@@ -24,6 +24,7 @@ from booley.runtime import project_resources
 from booley.runtime.image_lifecycle import sweep_absent_owned_images
 from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
+from booley.runtime.path_absence import path_is_gone
 from booley.runtime.session_issuance import (
     invalidate_project,
     keeper_image_for_identity,
@@ -196,17 +197,6 @@ def prune_keepers(confirm: str | None = None) -> PruneResult:
         raise inventory.ProjectInventoryError(str(exc)) from exc
 
 
-def _root_is_gone(root: str) -> bool:
-    """Return whether *root* is positively absent; an unreadable path is not proof it is gone."""
-    try:
-        Path(root).stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:
-        return False  # EACCES, ESTALE, an unmounted drive: the Project may still exist
-    return False
-
-
 def orphan_stamp_roots(
     stamps: Iterable[ProjectStoreEntry], known: Iterable[str]
 ) -> tuple[str, ...]:
@@ -222,7 +212,7 @@ def orphan_stamp_roots(
             entry.project_root
             for entry in stamps
             if store.filename(entry.project_root) not in remembered
-            and _root_is_gone(entry.project_root)
+            and path_is_gone(Path(entry.project_root))
         )
     )
 
