@@ -96,7 +96,7 @@ from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.private_store import session_store_repair
-from booley.runtime.t3code_policy import narrowed_policy
+from booley.runtime.t3code_policy import narrowed_policy_with_signin_status
 from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, detect_host_timezone, is_iana_zone
 
 _IS_WINDOWS = os.name == "nt"
@@ -142,6 +142,8 @@ _SPEC_DIGEST_LABEL = "booley.spec-digest"
 _EDA_POLICY_LABEL = "booley.eda-policy"
 _EDA_INSTALLATION_LABEL = "booley.eda-installation"
 _LICENSE_PROFILE_LABEL = "booley.license-profile"
+# Outside ``_ISSUANCE_LABEL_PREFIXES`` so ``_spec_digest`` hashes it into ``spec_sha256``.
+_T3_POLICY_DIGEST_LABEL = "io.booley.t3-policy-sha256"
 _FIXED_RUN_ARGS = (
     "--init",
     "--network",
@@ -272,6 +274,13 @@ class _SessionSpecInputs:
     egress: str = "proxy"
 
 
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
+
+
 @dataclass(frozen=True, slots=True)
 class _PreparedSessionSpec:
     """Side-effect-free, pinned and sealed prospective Sandbox specification."""
@@ -280,6 +289,8 @@ class _PreparedSessionSpec:
     digest: str
     inputs: _SessionSpecInputs
     prospective_issuance: Issuance
+    t3_policy: bytes | None = None
+    t3_policy_sha256: str | None = None
 
 
 def _authentication_differences(
@@ -523,6 +534,7 @@ def _seal_with_requirements(
     project_data_path: Path,
     requirements: eda_requirements.SessionEdaRequirements,
     egress: str,
+    t3_policy_sha256: str | None = None,
 ) -> str:
     _pin_git_identity(spec, project_data_path)
     run_args = spec.get("runArgs")
@@ -532,6 +544,8 @@ def _seal_with_requirements(
         raise RuntimeSpecError("generated Sandbox spec is already sealed")
     if requirements.private_network is not None:
         run_args += ["--network", requirements.private_network]
+    if t3_policy_sha256 is not None:
+        run_args += ["--label", f"{_T3_POLICY_DIGEST_LABEL}={t3_policy_sha256}"]
     digest = _spec_digest(spec)
     provisional = _issuance(
         project,
@@ -543,7 +557,9 @@ def _seal_with_requirements(
     )
     for label in labels(provisional):
         run_args += ["--label", label]
-    _validate_generated_spec(project, spec, requirements, provisional, egress)
+    _validate_generated_spec(
+        project, spec, requirements, provisional, egress, t3_policy_sha256=t3_policy_sha256
+    )
     return digest
 
 
@@ -595,7 +611,10 @@ def _prepare_spec(
     _pin_project_data_mount(spec, docker_mount_path(project_data_path), project, project_data_path)
     _pin_devcontainer_mount(spec, project)
     _mount_t3_policy(spec, project)
-    digest = _seal_with_requirements(project, spec, project_data_path, requirements, inputs.egress)
+    t3_policy, t3_policy_sha256 = _sandbox_login_t3_policy(spec, project_data_path)
+    digest = _seal_with_requirements(
+        project, spec, project_data_path, requirements, inputs.egress, t3_policy_sha256
+    )
     # The Booley Directory layout is derived from the sealed spec (and the pinned
     # image's alias capability), so it belongs to the prospective issuance, not
     # to the host inputs: `issue` compares the whole seal with an expected
@@ -608,7 +627,7 @@ def _prepare_spec(
         file_sha256=None,
         project_data_source=str(project_data_path),
     )
-    return _PreparedSessionSpec(spec, digest, inputs, prospective)
+    return _PreparedSessionSpec(spec, digest, inputs, prospective, t3_policy, t3_policy_sha256)
 
 
 def _session_spec_inputs(
@@ -800,9 +819,14 @@ def _persist_prepared(
     from booley.runtime import devcontainer
 
     project = project_root.resolve(strict=True)
+    project_data = authorized_project_data_source(project)
     path = devcontainer.devcontainer_path(project)
     snapshots = _issued_file_snapshots(project, path)
-    t3_policy = _narrowed_t3_policy(prepared.spec)
+    t3_policy = (
+        prepared.t3_policy
+        if prepared.t3_policy is not None
+        else _narrowed_t3_policy(prepared.spec)[0]
+    )
     previous_issuance = None
     previous_stamp_path = _stamp_read_path(project)
     if previous_stamp_path.is_file():
@@ -815,7 +839,7 @@ def _persist_prepared(
     )
     try:
         mount_history.record_former_mount(
-            authorized_project_data_source(project), snapshots[path][0], BOOLEY_DIR_TARGET, path
+            project_data, snapshots[path][0], BOOLEY_DIR_TARGET, path
         )
     except mount_history.MountHistoryError as exc:
         raise RuntimeSpecError(str(exc)) from exc
@@ -829,7 +853,8 @@ def _persist_prepared(
             prepared.spec,
             written,
             requirements,
-            str(authorized_project_data_source(project)),
+            str(project_data),
+            t3_policy_sha256=prepared.t3_policy_sha256,
         )
     except Exception:
         for issued_file, snapshot in snapshots.items():
@@ -853,18 +878,32 @@ def _issued_file_snapshots(project: Path, path: Path) -> dict[Path, tuple[bytes 
     }
 
 
-def _narrowed_t3_policy(spec: dict[str, Any]) -> bytes | None:
+def _narrowed_t3_policy(
+    spec: dict[str, Any], *, sandbox_login: bool = False
+) -> tuple[bytes | None, bool]:
     """The policy the spec mounts: the pinned image's, narrowed to its Agent CLIs."""
     record = _spec_cli_record(spec)
     if not record:
-        return None
+        return None, False
     base = _image_t3_policy(spec["image"])
     try:
-        return narrowed_policy(base, record)
+        return narrowed_policy_with_signin_status(base, record, sandbox_login=sandbox_login)
     except ValueError as exc:
         raise RuntimeSpecError(
             f"Sandbox Image T3 Code policy {T3_POLICY_TARGET} is unusable: {exc}"
         ) from exc
+
+
+def _sandbox_login_t3_policy(
+    spec: dict[str, Any], project_data: Path
+) -> tuple[bytes | None, str | None]:
+    """Return ``(policy_bytes, sha256)`` under ``sandbox-login`` (digest only if actions added)."""
+    if not feature_enabled(SANDBOX_LOGIN_FLAG, _project_features(project_data)):
+        return None, None
+    t3_policy, signin_added = _narrowed_t3_policy(spec, sandbox_login=True)
+    if t3_policy is None or not signin_added:
+        return t3_policy, None
+    return t3_policy, hashlib.sha256(t3_policy).hexdigest()
 
 
 def _image_t3_policy(image_id: str) -> bytes:
@@ -941,6 +980,8 @@ def _issue_document_with_requirements(
     spec_path: Path,
     requirements: eda_requirements.SessionEdaRequirements,
     project_data_source: str,
+    *,
+    t3_policy_sha256: str | _Unset | None = _UNSET,
 ) -> Issuance:
     digest = _spec_digest(spec)
     issuance = _issuance(
@@ -951,7 +992,14 @@ def _issue_document_with_requirements(
         file_sha256=_file_sha256(spec_path),
         project_data_source=project_data_source,
     )
-    _validate_generated_spec(project, spec, requirements, issuance, _host_egress_mode())
+    _validate_generated_spec(
+        project,
+        spec,
+        requirements,
+        issuance,
+        _host_egress_mode(),
+        t3_policy_sha256=t3_policy_sha256,
+    )
     _validate_bind_sources(spec["mounts"])
     image = _require_string(spec, "image")
     image_id = _resolve_image_id(image)
@@ -1035,10 +1083,10 @@ def _validate_issued(
     requirements: eda_requirements.SessionEdaRequirements,
     egress: str,
 ) -> None:
-    _validate_generated_spec(project, spec, requirements, stamp, egress)
+    expected_t3_policy = _validate_generated_spec(project, spec, requirements, stamp, egress)
     _validate_bind_sources(spec["mounts"])
     _validate_image_identity(project, spec, stamp)
-    _validate_t3_policy_file(project, spec)
+    _validate_t3_policy_file(project, spec, expected=expected_t3_policy)
     _validate_grant_identity(stamp, requirements)
 
 
@@ -1060,13 +1108,19 @@ def devcontainer_tracked(project_root: Path) -> bool:
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
-def _validate_t3_policy_file(project: Path, spec: dict[str, Any]) -> None:
+def _validate_t3_policy_file(
+    project: Path, spec: dict[str, Any], *, expected: bytes | None = None
+) -> None:
     """Require the mounted T3 Code policy to hold exactly what issuance writes.
 
     The expected bytes are derived again from the pinned image, not read from the stamp,
     so a Sandbox issued before this check needs no reissue.
     """
-    expected = _narrowed_t3_policy(spec)
+    if expected is None:
+        sandbox_login = feature_enabled(
+            SANDBOX_LOGIN_FLAG, _project_features(authorized_project_data_source(project))
+        )
+        expected, _ = _narrowed_t3_policy(spec, sandbox_login=sandbox_login)
     if expected is None:
         return
     path = t3_policy_path(project)
@@ -1275,7 +1329,9 @@ def _validate_generated_spec(
     requirements: eda_requirements.SessionEdaRequirements,
     issuance: Issuance,
     egress: str,
-) -> None:
+    *,
+    t3_policy_sha256: str | _Unset | None = _UNSET,
+) -> bytes | None:
     unknown = set(spec) - _ALLOWED_TOP_LEVEL_KEYS
     if unknown or any(key in spec for key in _ESCAPE_KEYS - {"workspaceFolder"}):
         raise RuntimeSpecError("devcontainer.json contains an unsupported escape surface")
@@ -1292,14 +1348,21 @@ def _validate_generated_spec(
     _validate_lifecycle(spec)
     _validate_issued_mounts(project, spec, requirements, issuance, app)
     assert issuance.project_data_source is not None
-    _validate_git_identity_environment(spec, Path(issuance.project_data_source))
+    project_data = Path(issuance.project_data_source)
+    _validate_git_identity_environment(spec, project_data)
     _validate_environment(spec, requirements.license_environment, egress, project)
+    if isinstance(t3_policy_sha256, _Unset):
+        t3_policy, expected_t3_policy_sha256 = _sandbox_login_t3_policy(spec, project_data)
+    else:
+        t3_policy, expected_t3_policy_sha256 = None, t3_policy_sha256
     _validate_run_args(
         spec.get("runArgs"),
         expected_labels=labels(issuance),
         private_network=requirements.private_network,
         egress=egress,
+        t3_policy_sha256=expected_t3_policy_sha256,
     )
+    return t3_policy
 
 
 def _validate_issued_mounts(
@@ -1351,7 +1414,12 @@ def _validate_egress_mode(spec: dict[str, Any], egress: str) -> None:
 
 
 def _validate_run_args(
-    raw: object, *, expected_labels: tuple[str, ...], private_network: str | None, egress: str
+    raw: object,
+    *,
+    expected_labels: tuple[str, ...],
+    private_network: str | None,
+    egress: str,
+    t3_policy_sha256: str | None = None,
 ) -> None:
     if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
         raise RuntimeSpecError("devcontainer.json runArgs must be a string list")
@@ -1371,6 +1439,13 @@ def _validate_run_args(
     if private_network is not None:
         if raw[cursor : cursor + 2] != ["--network", private_network]:
             raise RuntimeSpecError("licensed Sandbox private network has drifted")
+        cursor += 2
+    if t3_policy_sha256 is not None:
+        if raw[cursor : cursor + 2] != [
+            "--label",
+            f"{_T3_POLICY_DIGEST_LABEL}={t3_policy_sha256}",
+        ]:
+            raise RuntimeSpecError("devcontainer.json T3 Code policy digest label has drifted")
         cursor += 2
     expected_tail = [value for label in expected_labels for value in ("--label", label)]
     if raw[cursor:] != expected_tail:
