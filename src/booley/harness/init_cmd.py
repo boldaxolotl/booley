@@ -9,7 +9,7 @@ selection; flags, existing configuration, or terminal answers override those
 defaults.
 
 Project Initialization is the location-neutral part: :func:`initialize_project`
-reconciles every Project file (Booley Directory, ``[agent]``, core projections,
+reconciles every Project file (Booley Directory, ``[agent]``,
 Git integration, line endings, guidance links) with no Docker, host
 credentials or Sandbox Issuance (ADR 0085). Host ``booley init`` runs it and then
 the host-only steps; ``booley session refresh`` runs it through
@@ -73,11 +73,9 @@ from booley.core.boundary import as_dict, as_str, require_dict
 from booley.core.host_shell import quote_arg
 from booley.fusesoc.core_projection import (
     PROJECTED_CORE_GLOB,
-    CoreProjectionError,
-    authoritative_cores,
+    leftover_paths,
     projection_enabled,
-    projection_issues,
-    reconcile_projected_cores,
+    sweep_leftovers,
 )
 from booley.harness import image_lifecycle, nangate_pdk
 from booley.harness.bootstrap import (
@@ -509,24 +507,22 @@ def _init_project_git_repo(target: Path, ctx: InitContext) -> None:
         warn(f"could not `git init` {target}: {result.stderr.strip()}")
 
 
-def _step_core_projections(ctx: InitContext) -> None:
-    """Reconcile stealth core projections at the repository root."""
-    ctx.step_banner("stealth core projections")
-    enabled = projection_enabled(ctx.project_root)
-    cores = authoritative_cores(ctx.project_root)
+def _step_stealth_excludes(ctx: InitContext) -> None:
+    """Hide Booley's files from Git status and delete what older versions left."""
+    ctx.step_banner("Stealth Git excludes")
     if ctx.check_only:
         try:
-            issues = projection_issues(ctx.project_root)
-        except (CoreProjectionError, OSError) as exc:
-            err(f"could not inspect stealth core projections: {exc}")
-            ctx.record("core_projections", "err", str(exc))
+            leftovers = leftover_paths(ctx.project_root)
+        except OSError as exc:
+            err(f"could not inspect files older Booley versions left: {exc}")
+            ctx.record("stealth_excludes", "err", str(exc))
             return
-        if issues:
-            warn(f"would reconcile projected cores: {', '.join(map(str, issues))}")
-            ctx.record("core_projections", "warn", f"{len(issues)} change(s)")
+        if leftovers:
+            warn(f"would remove {len(leftovers)} item(s) older Booley versions left")
+            ctx.record("stealth_excludes", "warn", f"{len(leftovers)} change(s)")
         else:
-            current("stealth core projections already reconciled")
-            ctx.record("core_projections", "current", "current")
+            current("no files left by older Booley versions")
+            ctx.record("stealth_excludes", "current", "current")
         return
 
     # Explicit Stealth also hides the Booley Directory itself, so the hidden
@@ -534,23 +530,20 @@ def _step_core_projections(ctx: InitContext) -> None:
     add_git_excludes(
         ctx.project_root,
         [PROJECTED_CORE_GLOB, *stealth_exclude_names(ctx.project_root)]
-        if enabled
+        if projection_enabled(ctx.project_root)
         else [PROJECTED_CORE_GLOB],
     )
     try:
-        result = reconcile_projected_cores(ctx.project_root)
-    except (CoreProjectionError, OSError) as exc:
-        err(f"could not reconcile stealth core projections: {exc}")
-        ctx.record("core_projections", "err", str(exc))
+        removed = sweep_leftovers(ctx.project_root)
+    except OSError as exc:
+        err(f"could not remove files older Booley versions left: {exc}")
+        ctx.record("stealth_excludes", "err", str(exc))
         return
-    changed = len(result.written) + len(result.removed)
-    if not enabled or not cores:
-        note = "stealth disabled" if not enabled else "no authored stealth cores"
-        skip(f"core projection inactive ({note})")
+    if removed:
+        ok(f"removed {len(removed)} item(s) older Booley versions left")
     else:
-        removed = f"; removed {len(result.removed)} old root copies" if result.removed else ""
-        ok(f"using {len(cores)} stealth core(s) in place{removed}")
-    ctx.record("core_projections", "ok", f"{changed} change(s)")
+        current("no files left by older Booley versions")
+    ctx.record("stealth_excludes", "ok", f"{len(removed)} change(s)")
 
 
 # ---------------------------------------------------------------------------
@@ -2207,7 +2200,7 @@ def initialize_project(ctx: InitContext, request: ProjectInitialization) -> bool
     """
     if not _initialize_project_configuration(ctx, request.agent, request.agent_config_path):
         return False
-    _step_core_projections(ctx)
+    _step_stealth_excludes(ctx)
     facts = request.host_facts()
     _step_git_hooks(ctx)
     _step_project_git_hooks(ctx)

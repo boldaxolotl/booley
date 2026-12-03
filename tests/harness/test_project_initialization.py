@@ -94,12 +94,12 @@ def test_second_project_initialization_changes_nothing(project: Path) -> None:
     # Steady-state reports: these steps record `ok` even when they find nothing to do.
     assert [(result.name, result.status) for result in second if result.status != "current"] == [
         ("agent_config", "skip"),
-        ("core_projections", "ok"),
+        ("stealth_excludes", "ok"),
         ("git_hooks", "skip"),
         ("line_endings", "ok"),
         ("guidance_links", "ok"),
     ]
-    assert [result.detail for result in second if result.name == "core_projections"] == [
+    assert [result.detail for result in second if result.name == "stealth_excludes"] == [
         "0 change(s)"
     ]
 
@@ -111,23 +111,22 @@ def test_project_initialization_runs_without_docker_or_host_private_state(
         project, project / ".booley", {"stealth": {"enabled": True}}, ""
     )
 
-    def readiness_findings(*, ignore_exclude: bool) -> list[tuple[str | None, str]]:
+    def readiness_findings() -> list[tuple[str | None, str]]:
         reports = (readiness.check_guidance(audit), readiness.check_stealth_cores(audit))
         return [
             (finding.check_id, finding.fix)
             for report in reports
             for finding in report.findings
             if finding.severity in {Severity.WARN, Severity.FAIL}
-            and not (ignore_exclude and "not excluded" in finding.message)
         ]
 
-    before = readiness_findings(ignore_exclude=True)
+    before = readiness_findings()
     assert [check_id for check_id, _fix in before] == ["guidance.links-unhealthy"]
     assert all("booley init" in fix for _check_id, fix in before)
 
     results = _initialize(project, agent=CLAUDE)
 
-    assert readiness_findings(ignore_exclude=False) == []  # the named command cleared the finding
+    assert readiness_findings() == []  # the named command cleared the finding
     assert [result for result in results if result.status == "err"] == []
     assert not list(project.glob(PROJECTED_CORE_GLOB))  # the Stealth core is used in place
     assert (project / "AGENTS.md").exists()  # the guidance link was created

@@ -130,6 +130,9 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
     for path in (core_root / "toy", core_root / "prov", ip / "native", out / "linked", ip / "toy"):
         text = f"CAPI=2:\nname: ::{path.name}:0\n" + (provider if path.name == "prov" else "")
         path.with_suffix(".core").write_bytes(text.encode())
+    retired = ip / ".booley-projected-retired.core"  # a copy older versions left
+    retired.write_bytes(b"CAPI=2:\n# Booley stealth core projection: x\nname: ::retired:0\n")
+    (ip / ".booley-projected-user.core").write_bytes(b"CAPI=2:\nname: ::user:0\n")  # not a copy
     (tmp_path / "fusesoc.conf").write_bytes(f"[main]\ncache_root = {tmp_path / 'c'}\n".encode())
     manager = CoreManager(Config(str(tmp_path / "fusesoc.conf")))
     manager.db = import_module("booley.fusesoc.launcher").StealthCoreDB(
@@ -143,6 +146,8 @@ def test_core_database_roots_only_local_stealth_cores(tmp_path: Path) -> None:
     assert (
         Path(toy.core_file).parent == core_root
     )  # not replaced by ``ip/toy.core``, scanned later
+    assert "::retired:0" not in cores
+    assert "::user:0" in cores
     assert Path(cores["::prov:0"].files_root) == tmp_path / "c" / "prov_0"
     assert Path(cores["::native:0"].files_root) == ip
     assert Path(cores["::linked:0"].files_root) == core_root / "vendor"

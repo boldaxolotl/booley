@@ -1,14 +1,14 @@
-"""Reconcile cleans up what an older Booley's projection publication left behind."""
+"""The sweep cleans up what an older Booley's projection publication left behind."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-from booley.fusesoc.core_projection import projected_core_path, reconcile_projected_cores
+from booley.fusesoc.core_projection import projected_core_path, sweep_leftovers
 
 
-def test_reconcile_sweeps_the_temporary_of_a_killed_older_publication(tmp_path: Path) -> None:
+def test_sweep_removes_the_temporary_of_a_killed_older_publication(tmp_path: Path) -> None:
     cores = tmp_path / ".booley" / "cores"
     cores.mkdir(parents=True)
     (tmp_path / ".booley" / "booley.toml").write_text(
@@ -25,6 +25,6 @@ def test_reconcile_sweeps_the_temporary_of_a_killed_older_publication(tmp_path: 
         encoding="utf-8",
     )
 
-    reconcile_projected_cores(tmp_path)
+    sweep_leftovers(tmp_path)
 
     assert not leftover.exists()

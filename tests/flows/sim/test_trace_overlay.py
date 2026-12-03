@@ -639,26 +639,16 @@ def test_cleanup_keeps_the_record_of_a_file_it_could_not_remove(tmp_path: Path) 
 
 
 @_needs_kill
-def test_swept_stealth_overlay_loses_its_projection(tmp_path: Path) -> None:
+def test_swept_stealth_overlay_is_removed(tmp_path: Path) -> None:
     project = tmp_path / "project"
     cores = _stealth_booley_dir(project / ".booley", isolated=False)
     _write_core(cores, TestWriteTraceOverlay._ICARUS_CORE_NO_DUMP, create_sources=False)
     handle = TargetCatalog.build(project).select("sim")
-    from booley.flows.sim.trace_overlay import sweep_cancelled_run_leftovers
-
     _die_writing(lambda: write_trace_overlay(handle), tmp_path / "trace.txt")
-    older = b"CAPI=2:\n# Booley stealth core projection: .booley/cores/design.core\n"
-    owned = [project / ".booley-projected-design.core", project / ".booley-projected-trace.core"]
-    foreign = project / ".booley-projected-foreign.core"
-    for copy in owned:
-        copy.write_bytes(older)
-    foreign.write_bytes(b"user data\n")
     assert _overlay_files(project)
 
-    sweep_cancelled_run_leftovers(project, project / ".booley")
+    sweep_cancelled_run_inputs(project / ".booley")
 
-    assert not any(copy.exists() for copy in owned)
-    assert foreign.read_bytes() == b"user data\n"
     assert _overlay_files(project) == []
 
 
