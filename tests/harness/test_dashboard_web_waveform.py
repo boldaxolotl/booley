@@ -1,4 +1,4 @@
-"""`booley dashboard`: the trace-info route, behind the `waveform-view` flag."""
+"""`booley dashboard`: the trace-info and window routes, behind the `waveform-view` flag."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 world = web_tests.world
 
 FLAG = "waveform-view"
+WINDOW = {"start": 10, "end": 20, "columns": 3, "rows": []}
 LISTING = {
     "data": {
         "scope_prefix": "tb",
@@ -54,6 +55,7 @@ def _client(world, feature_flags, *, on=True) -> TestClient:
 def _engine(tmp_path, monkeypatch):
     fake = fake_native_binary(tmp_path / "engine", monkeypatch)
     fake.answer("list", stdout=json.dumps(LISTING))
+    fake.answer("window", stdout=json.dumps(WINDOW))
     return fake
 
 
@@ -72,6 +74,42 @@ def _info(client, worktree, trace, rows=("tb.clk",), **headers):
     if trace is not None:
         params["trace"] = str(trace)
     return client.get("/api/waveform/info", params=params, headers=headers)
+
+
+def _window(
+    client, worktree, trace, *, view="v", rows=("tb.clk%h",), ticks="10:20", columns=3, **headers
+):
+    params = {"worktree": str(worktree), "trace": str(trace), "view": view, "row": list(rows)}
+    params |= {"ticks": ticks, "columns": str(columns)}
+    return client.get("/api/waveform/window", params=params, headers=headers)
+
+
+_BOTH_ROUTES = pytest.mark.parametrize("send", [_info, _window], ids=["info", "window"])
+
+
+@pytest.mark.parametrize("which", ["main", "linked"])
+def test_window_answers_for_a_trace_a_session_names(
+    world, feature_flags, tmp_path, monkeypatch, which
+):
+    fake = _engine(tmp_path, monkeypatch)
+    checkout = world.main if which == "main" else world.wt
+    trace = _named(checkout)
+
+    with _client(world, feature_flags) as client:
+        response = _window(client, checkout, trace, rows=["tb.clk%h", "tb.dut.data[7:0]%b"])
+
+    assert response.status_code == 200, response.text
+    assert response.json() == WINDOW
+    (call,) = fake.calls()
+    assert call.args == [
+        "window",
+        "--signals=tb.clk%h",
+        "--signals=tb.dut.data[7:0]%b",
+        "--time=10t:20t",
+        "--columns=3",
+        "--",
+        str(trace.resolve()),
+    ]
 
 
 @pytest.mark.parametrize("which", ["main", "linked"])
@@ -138,15 +176,16 @@ def _unbuilt(world, tmp_path):
     ],
     ids=["other-worktree", "shared-store", "relative", "symlink-outside", "unbuilt"],
 )
-def test_trace_info_refuses_a_trace_no_session_of_the_worktree_names(
-    world, feature_flags, tmp_path, monkeypatch, case, status
+@_BOTH_ROUTES
+def test_waveform_routes_refuse_a_trace_no_session_of_the_worktree_names(
+    world, feature_flags, tmp_path, monkeypatch, send, case, status
 ):
     fake = _engine(tmp_path, monkeypatch)
     isolate_temporary_store(monkeypatch, tmp_path)
     worktree, trace = case(world, tmp_path)
 
     with _client(world, feature_flags) as client:
-        response = _info(client, worktree, trace)
+        response = send(client, worktree, trace)
 
     assert (response.status_code, response.headers["content-type"]) == (status, "application/json")
     assert list(response.json()) == ["error"]
@@ -157,28 +196,32 @@ def test_trace_info_refuses_a_trace_no_session_of_the_worktree_names(
 
 
 @pytest.mark.parametrize(("host", "status"), [("evil.example", 403), ("localhost:8090", 200)])
-def test_trace_info_refuses_a_foreign_host(
-    world, feature_flags, tmp_path, monkeypatch, host, status
+@_BOTH_ROUTES
+def test_waveform_routes_refuse_a_foreign_host(
+    world, feature_flags, tmp_path, monkeypatch, send, host, status
 ):
     fake = _engine(tmp_path, monkeypatch)
     trace = _named(world.wt)
 
     with _client(world, feature_flags) as client:
-        response = _info(client, world.wt, trace, Host=host)
+        response = send(client, world.wt, trace, Host=host)
 
     assert response.status_code == status
     assert len(fake.calls()) == (status == 200)
 
 
-def test_trace_info_is_unknown_while_the_flag_is_off(world, feature_flags, tmp_path, monkeypatch):
+@_BOTH_ROUTES
+def test_waveform_routes_are_unknown_while_the_flag_is_off(
+    world, feature_flags, tmp_path, monkeypatch, send
+):
     _engine(tmp_path, monkeypatch)
     trace = _named(world.wt)
 
     with _client(world, feature_flags, on=False) as client:
-        off = _info(client, world.wt, trace)
+        off = send(client, world.wt, trace)
         unknown = client.get("/api/no-such-route")
     with _client(world, feature_flags) as client:
-        on = _info(client, world.wt, trace)
+        on = send(client, world.wt, trace)
 
     assert (off.status_code, off.content) == (unknown.status_code, unknown.content)
     assert on.status_code == 200

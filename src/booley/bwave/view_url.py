@@ -56,8 +56,7 @@ class ViewSelection:
             raise ViewUrlError("trace: must not be empty")
         if not self.rows:
             raise ViewUrlError("row: at least one row is required")
-        if not 0 <= self.start < self.end:
-            raise ViewUrlError("ticks: must be START:END with 0 <= START < END")
+        _require_window(self.start, self.end)
 
 
 def view_url(selection: ViewSelection) -> str:
@@ -78,21 +77,35 @@ def parse_view_url(url: str) -> ViewSelection:
         raise ViewUrlError(f"{unknown[0]}: not a view URL parameter")
     worktree = _single(pairs, "worktree")
     trace = _single(pairs, "trace")
-    match = _TICKS.fullmatch(_single(pairs, "ticks"))
+    start, end = parse_ticks(_single(pairs, "ticks"))
+    rows = tuple(parse_row(value) for key, value in pairs if key == "row")
+    return ViewSelection(worktree, trace, rows, start, end)
+
+
+def parse_row(value: str) -> ViewRow:
+    """The row ``value`` spells as ``NAME%RADIX``; the name ends at its last ``%``."""
+    name, sep, radix = value.rpartition("%")
+    if not sep:
+        raise ViewUrlError("row: must be NAME%RADIX")
+    return ViewRow(name, radix)
+
+
+def parse_ticks(value: str) -> tuple[int, int]:
+    """The tick window ``value`` spells as ``START:END``, with START below END."""
+    match = _TICKS.fullmatch(value)
     if match is None:
         raise ViewUrlError("ticks: must be START:END in whole ticks")
-    rows: list[ViewRow] = []
-    for key, value in pairs:
-        if key == "row":
-            name, sep, radix = value.rpartition("%")
-            if not sep:
-                raise ViewUrlError("row: must be NAME%RADIX")
-            rows.append(ViewRow(name, radix))
     try:
         start, end = int(match[1]), int(match[2])
     except ValueError:  # more digits than Python's integer conversion limit
         raise ViewUrlError("ticks: too many digits") from None
-    return ViewSelection(worktree, trace, tuple(rows), start, end)
+    _require_window(start, end)
+    return start, end
+
+
+def _require_window(start: int, end: int) -> None:
+    if not 0 <= start < end:
+        raise ViewUrlError("ticks: must be START:END with 0 <= START < END")
 
 
 def _single(pairs: list[tuple[str, str]], key: str) -> str:
