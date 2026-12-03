@@ -980,19 +980,78 @@ class TestResolveTargetHandleMocked:
         assert result.toplevel == "tb_counter"
         assert result.edam_path == build_root / "demo_core_0" / "sim" / "demo_core_0.eda.yml"
 
-    def test_resolution_reads_the_tool_api_edam_layout(self, tmp_path: Path):
-        project = tmp_path / "proj"
-        _write_core(project / "ip")
-        build_root = tmp_path / "build"
-        edam = build_root / "demo_core_0" / "sim-verilator" / "demo_core_0.eda.yml"
-
-        result = resolve_target_handle(
-            _handle(project),
-            build_root=build_root,
-            runner=fusesoc_setup_runner(edam=(edam, _EDAM_TEXT)),
+    @pytest.mark.parametrize(
+        ("target_yaml", "work_dir"),
+        [
+            ("default_tool: verilator", "sim-verilator"),
+            ("flags: {tool: icarus}", "sim-icarus"),
+            ("default_tool: verilator\n    flags: {tool: icarus}", "sim-verilator"),
+            ("default_tool: icarus\n    flow_options: {tool: verilator}", "sim-icarus"),
+            ("default_tool: verilator\n    flags: {flow: sim}", "sim"),
+        ],
+    )
+    def test_resolution_reads_the_tool_api_edam_layout(
+        self, tmp_path: Path, target_yaml: str, work_dir: str
+    ):
+        p, b = tmp_path / "proj", tmp_path / "build"
+        core = f"CAPI=2:\nname: ::demo_core:0\ntargets:\n  sim:\n    {target_yaml}\n"
+        _write_core(p / "ip", core)
+        edam = b / "demo_core_0" / work_dir / "demo_core_0.eda.yml"
+        r = resolve_target_handle(
+            _handle(p), build_root=b, runner=fusesoc_setup_runner(edam=(edam, _EDAM_TEXT))
         )
+        assert r.edam_path == edam
 
-        assert result.edam_path == edam
+    @pytest.mark.parametrize("with_patch", [False, True], ids=["plain", "option-patch"])
+    def test_shared_build_root_never_yields_or_removes_other_edams(
+        self, tmp_path: Path, with_patch: bool
+    ):
+        from booley.fusesoc.launcher import OptionPatch
+
+        p, b = tmp_path / "proj", tmp_path / "build"
+        core = "CAPI=2:\nname: ::demo_core:0\ntargets:\n  sim: {default_tool: verilator}\n"
+        _write_core(p / "ip", core)
+        foreign = [
+            b / "aaa_other_0/sim/aaa_other_0.eda.yml",
+            b / "demo_core_0/sim-strict/demo_core_0.eda.yml",
+        ]
+        for path in (*foreign, b / "demo_core_0/sim/demo_core_0.eda.yml"):
+            path.parent.mkdir(parents=True)
+            path.write_text("name: stale\ntoplevel: stale_top\nfiles: []\n", encoding="utf-8")
+        edam = b / "demo_core_0/sim-verilator/demo_core_0.eda.yml"
+        txt = _EDAM_TEXT.replace(
+            "flatten: false\n", "flatten: false\n  verilator_options: [--trace]\n"
+        )
+        opt = OptionPatch({"verilator_options": ("--trace",)}, {}, ()) if with_patch else None
+        run = fusesoc_setup_runner(edam=(edam, txt))
+        r = resolve_target_handle(_handle(p), build_root=b, runner=run, option_patch=opt)
+        assert r.edam_path == edam and all(f.is_file() for f in foreign)
+        empty = fusesoc_setup_runner()
+        with pytest.raises(TargetResolutionError, match=r"no \.eda\.yml for ::demo_core:0"):
+            resolve_target_handle(_handle(p), build_root=b, runner=empty, option_patch=opt)
+        assert all(f.is_file() for f in foreign)
+
+    @pytest.mark.parametrize(
+        ("first", "second"), [("sim", "sim-verilator"), ("sim-verilator", "sim")]
+    )
+    def test_shared_build_root_rejects_colliding_target_work_dir(
+        self, tmp_path: Path, first: str, second: str
+    ):
+        p, b = tmp_path / "proj", tmp_path / "build"
+        core = (
+            "CAPI=2:\nname: ::demo_core:0\ntargets:\n  sim: {default_tool: verilator}\n"
+            "  sim-verilator: {flow: sim, flow_options: {tool: verilator}}\n"
+        )
+        _write_core(p / "ip", core)
+        edam = b / "demo_core_0/sim-verilator/demo_core_0.eda.yml"
+        run = fusesoc_setup_runner(edam=(edam, _EDAM_TEXT))
+        for _ in range(2):
+            resolve_target_handle(_handle(p, first), build_root=b, runner=run)
+        calls: list[dict[str, object]] = []
+        spy = fusesoc_setup_runner(calls=calls)
+        with pytest.raises(TargetResolutionError, match=f"{second!r}.*{first!r}"):
+            resolve_target_handle(_handle(p, second), build_root=b, runner=spy)
+        assert calls == [] and edam.read_text(encoding="utf-8") == _EDAM_TEXT
 
     @pytest.mark.parametrize("others", [1, 2])
     def test_resolution_refuses_another_cores_edam_when_ambiguous(
@@ -1427,6 +1486,39 @@ class TestResolveTargetHandleReal:
             Path(resolved.sdc_files[0].name).as_posix() == "src/isolated_0/constraints/timing.sdc"
         )
         assert resolved.parameters["CONFIG"]["default"] == "config/authored.cfg"
+
+    def test_reused_work_root_switches_layout_and_tool(self, tmp_path: Path) -> None:
+        pytest.importorskip("fusesoc")
+        p, b = tmp_path / "proj", tmp_path / "out"
+        (p / "rtl").mkdir(parents=True)
+        for i in range(1, 5):
+            (p / "rtl" / f"top_v{i}.v").write_text(
+                f"module top_v{i}; endmodule\n", encoding="utf-8"
+            )
+        foreign = [b / "other_0/sim/other_0.eda.yml", b / "design_0/sim-strict/design_0.eda.yml"]
+        for f in foreign:
+            f.parent.mkdir(parents=True)
+            f.write_text("name: foreign\ntoplevel: foreign\nfiles: []\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != "FUSESOC_CORES"}
+        env.update(
+            {f"XDG_{k}_HOME": str(tmp_path / f"xdg-{k}") for k in ("CONFIG", "CACHE", "DATA")}
+        )
+        cmd = _fusesoc_cmd()
+        steps = [
+            ("flow: sim\n    flow_options: {tool: verilator}", "top_v1", "sim", "verilator"),
+            ("default_tool: icarus", "top_v2", "sim-icarus", "icarus"),
+            ("default_tool: verilator", "top_v3", "sim-verilator", "verilator"),
+            ("flow: sim\n    flow_options: {tool: verilator}", "top_v4", "sim", "verilator"),
+        ]
+        for cfg, top, wd, tool in steps:
+            text = (
+                f"CAPI=2:\nname: ::design:0\nfilesets:\n  rtl: {{files: [rtl/{top}.v], file_type: verilogSource}}\n"
+                f"targets:\n  sim:\n    {cfg}\n    filesets: [rtl]\n    toplevel: {top}\n"
+            )
+            (p / "design.core").write_text(text, encoding="utf-8")
+            r = resolve_target_handle(_handle(p, "sim"), build_root=b, fusesoc_cmd=cmd, env=env)
+            assert (r.edam_path.parent.name, r.toplevel, r.configured_eda_tool) == (wd, top, tool)
+        assert all(f.is_file() for f in foreign)
 
     @pytest.mark.parametrize(
         ("layout", "root_file"),
