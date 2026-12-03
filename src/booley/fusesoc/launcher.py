@@ -80,9 +80,13 @@ class OptionPatch:
     remove_options: Mapping[str, tuple[str, ...]]
     files: tuple[PatchFile, ...]
 
-    def adding_file(self, path: Path, file_type: str) -> OptionPatch:
-        """This patch, also adding the file at the absolute *path*."""
-        return replace(self, files=(*self.files, PatchFile(str(path), file_type)))
+    def adding_file(self, path: Path, file_type: str, *, include: bool = False) -> OptionPatch:
+        """This patch, also adding the file at the absolute *path*.
+
+        With *include* it is an include file whose include directory is its folder.
+        """
+        include_path = str(path.parent) if include else None
+        return replace(self, files=(*self.files, PatchFile(str(path), file_type, include_path)))
 
     def to_json(self) -> str:
         """The canonical form: the only one that crosses the process boundary or is keyed."""

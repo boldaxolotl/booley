@@ -10,6 +10,8 @@ dry-run preview and the unchanged non-isolated behavior.
 
 from __future__ import annotations
 
+import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -17,19 +19,31 @@ import pytest
 import yaml
 
 from booley.core.build_paths import work_root_for
+from booley.flows.base import SubprocessResult
 from booley.flows.sim.build import (
     PreparedSimulationBuild,
     prepare_simulation_build,
     simulation_setup_command,
 )
 from booley.flows.sim.build_reuse import stock_verilator_recipe
-from booley.flows.sim.coverage_overlay import write_coverage_overlay
-from booley.flows.sim.verilator_coverage import VERILATOR_COVERAGE_INSTRUMENTATION
-from booley.flows.sim.verilator_coverage_execution import prepare_coverage_collection
-from booley.fusesoc.fusesoc_registry import setup_command_for_handle
+from booley.flows.sim.build_session import simulation_build_slot
+from booley.flows.sim.execution.contract import SimulationOptions
+from booley.flows.sim.verilator_coverage import (
+    PINNED_VERILATOR,
+    VERILATOR_COVERAGE_INSTRUMENTATION,
+    CoverageTarget,
+    SimulationBuildRequest,
+    SimulationBuildVariant,
+)
+from booley.flows.sim.verilator_coverage_execution import (
+    VerilatorCoverageExecution,
+    prepare_coverage_collection,
+)
+from booley.fusesoc.fusesoc_registry import parse_edam, setup_command_for_handle
 from booley.fusesoc.stealth_cores import stealth_core_root
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
+from tests.flows.sim.test_verilator_coverage_build_reuse import _Invoker
 from tests.flows.test_isolated_build_headers import real_fusesoc  # noqa: F401  (fixture)
 from tests.fusesoc_test_support import relocated_project
 
@@ -159,10 +173,10 @@ def _recipe_incdirs(prepared: PreparedSimulationBuild) -> list[Path]:
     return folders
 
 
-def _recipe_text(prepared: PreparedSimulationBuild) -> str:
+def _recipe_text(build_root: Path) -> str:
     return "".join(
         recipe.read_text(encoding="utf-8")
-        for recipe in (*prepared.build_root.glob("*.vc"), *prepared.build_root.glob("*.scr"))
+        for recipe in (*build_root.glob("*.vc"), *build_root.glob("*.scr"))
     )
 
 
@@ -189,30 +203,11 @@ def test_isolated_sim_include_dirs_hold_only_listed_headers(
     assert not _holds(folders, "unlisted.vh")
     # No absolute checkout or generation path reaches the recipe, so the names
     # Verilator records (and coverage point IDs) cannot depend on either.
-    text = _recipe_text(prepared)
+    text = _recipe_text(prepared.build_root)
     assert str(root) not in text
     assert str(prepared.work_root) not in text
     _write_project_core(root, headers=False)
     assert not list(_prepare(root, selector).work_root.rglob("listed.vh"))
-
-
-def _prepare_coverage(
-    root: Path, *, trace: bool, name: str = "coverage"
-) -> tuple[PreparedSimulationBuild, str]:
-    """Prepare the coverage (or trace+coverage) build; return it and its overlay VLNV."""
-    handle = _handle(root, "sim_verilator")
-    overlay = write_coverage_overlay(
-        handle, instrumentation=VERILATOR_COVERAGE_INSTRUMENTATION, trace=trace
-    )
-    try:
-        prepared = prepare_simulation_build(
-            handle,
-            build_root=work_root_for(root, "sim", "sim_verilator", variant=name),
-            resolution_vlnv=overlay.vlnv,
-        )
-    finally:
-        overlay.cleanup()
-    return prepared, overlay.vlnv
 
 
 @pytest.mark.usefixtures("real_fusesoc")
@@ -298,6 +293,32 @@ def test_sim_dry_run_command_by_layout(tmp_path: Path, variant: str) -> None:
         assert any(argument.startswith("--stealth-core-root=") for argument in command)
 
 
+def _coverage_build_description(root: Path, seen: Path, *, trace: bool) -> Path:
+    """Run a coverage build up to its compile stage; return a copy of what FuseSoC resolved."""
+    handle = _handle(root, "sim_verilator")
+    variant = SimulationBuildVariant(trace=trace, coverage=True)
+    invoker = _Invoker(root)
+
+    def stop_before_compiling(_script: str) -> SubprocessResult:
+        (edam,) = simulation_build_slot(handle, variant.name).rglob("*.eda.yml")
+        shutil.copytree(edam.parent, seen)
+        return SubprocessResult(returncode=1)
+
+    invoker.build_stage = stop_before_compiling
+    provenance = seen.with_name("BOOLEY-SOURCE.txt")
+    provenance.write_text(
+        f"release={PINNED_VERILATOR.tag}\nsource_revision={PINNED_VERILATOR.commit}\n",
+        encoding="utf-8",
+    )
+    execution = VerilatorCoverageExecution(
+        handle, invoke=invoker, options=SimulationOptions(), provenance_path=provenance
+    )
+    target = CoverageTarget(handle.identity, handle.selector, "top", "hdl_testbench", ())
+    execution.build(SimulationBuildRequest(target, variant, VERILATOR_COVERAGE_INSTRUMENTATION))
+    return seen
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Verilator coverage builds run in the POSIX Sandbox")
 @pytest.mark.usefixtures("real_fusesoc")
 @pytest.mark.parametrize("trace", [False, True], ids=["plain", "trace"])
 @pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
@@ -306,14 +327,16 @@ def test_isolated_coverage_build_resolves_in_place(
 ) -> None:
     """Coverage builds read only listed headers and name sources by Project path."""
     root = _write_project(tmp_path / "proj", dependency=True, relocated=relocated)
-    prepared, _vlnv = _prepare_coverage(root, trace=trace)
-    folders = [Path(folder).resolve() for folder in prepared.resolved.rtl_include_dirs]
+    seen = _coverage_build_description(root, tmp_path / "seen", trace=trace)
+    (edam,) = seen.glob("*.eda.yml")
+    resolved = parse_edam(edam, target="sim_verilator", vlnv="acme:lib:design:1")
+    folders = [folder.resolve() for folder in resolved.rtl_include_dirs]
     assert folders
-    assert all(folder.is_relative_to(prepared.build_root.resolve()) for folder in folders)
+    assert all(folder.is_relative_to(seen.resolve()) for folder in folders)
     assert _holds(folders, "listed.vh")
     assert not _holds(folders, "unlisted.vh")
     # The names Verilator records (hence coverage point IDs) do not depend on the checkout.
-    assert str(root) not in _recipe_text(prepared)
+    assert str(root) not in _recipe_text(seen)
     request = prepare_coverage_collection(
         _handle(root, "sim_verilator"),
         selected_tests=(),
@@ -321,5 +344,5 @@ def test_isolated_coverage_build_resolves_in_place(
         trace=trace,
     )
     assert {source.path for source in request.target.sources} == {"rtl/top.v", "dep/dep.v"}
-    headers = {item.name for item in prepared.resolved.files if item.is_include}
-    assert any(f"-booley{'trace' if trace else ''}coverage" in name for name in headers)
+    exports = {Path(f.name).parts[:2] for f in resolved.files if f.is_include}
+    assert exports == {("src", "acme_lib_design_1"), ("src", "acme_lib_dep_1")}
