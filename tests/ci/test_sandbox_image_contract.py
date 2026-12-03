@@ -17,9 +17,11 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.ci.test_release_workflow import _conjuncts
+from tests.fake_docker_executable import install_fake_docker, registry_image, registry_replies
 from tests.subprocess_budget import run_bounded_child
 
-from booley.runtime import dockerfile_syntax
+from booley.runtime import docker_base_contract, dockerfile_syntax
 
 _ROOT = Path(__file__).parents[2]
 _WORKFLOWS = _ROOT / ".github/workflows"
@@ -128,7 +130,9 @@ def test_published_builds_push_no_shared_tag() -> None:
     """Shared tags move only through promotion, never from a build."""
     for name, _wf, _job, step in _pushing_builds():
         for tag in _lines(step["with"].get("tags")):
-            assert not re.search(r":(latest|main)(?![\w.-])", tag), f"{name}: {tag}"
+            assert not re.search(r":(?:(?:latest|main)(?![\w.-])|contract-)", tag), (
+                f"{name}: {tag}"
+            )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
@@ -513,3 +517,104 @@ def test_release_tag_never_substitutes_a_candidate_base() -> None:
     )
     for name in ("candidate-metadata", "candidate-build", "candidate-verify"):
         assert "steps.published.outcome == 'failure'" in steps[name]["if"]
+
+
+def _run_step(
+    tmp_path: Path, docker: Any, step: dict[str, Any], env: dict[str, str], name: str
+) -> tuple[int, list[str], list[str]]:
+    docker.forget_calls()
+    script, out = tmp_path / f"{name}.sh", tmp_path / f"{name}.out"
+    script.write_text(str(step["run"]), encoding="utf-8", newline="\n")
+    out.touch()
+    res = run_bounded_child(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+        cwd=_ROOT,
+        env={**os.environ, **env, "GITHUB_OUTPUT": str(out)},
+        check=False,
+    )
+    refs = [c[3] for c in docker.calls if c[:3] == ["buildx", "imagetools", "inspect"]]
+    return res.returncode, out.read_text(encoding="utf-8").splitlines(), refs
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
+def test_stable_base_promotion_tags_main_and_contract_from_verified_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wf = _workflow("docker-base-publish.yml")
+    for name, body in wf["jobs"].items():
+        perms = body.get("permissions") or {}
+        if perms.get("packages") == "write" or name == "stable-base-contract":
+            assert "github.ref == 'refs/heads/main'" in _conjuncts(body), name
+    promo = next(s for s in wf["jobs"]["build-publish-smoke"]["steps"] if _promotes(s))
+    env_spec = promo.get("env") or {}
+    assert "steps.build.outputs.digest" in json.dumps(env_spec)
+    assert "steps.base.outputs.contract" in json.dumps(env_spec)
+    dig, chash = f"sha256:{'a' * 64}", "c" * 64
+    vals = {
+        "env.REGISTRY": wf["env"]["REGISTRY"],
+        "env.IMAGE_NAME": wf["env"]["IMAGE_NAME"],
+        "steps.build.outputs.digest": dig,
+        "steps.base.outputs.contract": chash,
+    }
+    step_env = {
+        k: re.sub(r"\$\{\{\s*([\w.-]+)\s*\}\}", lambda m: vals[m[1]], str(v))
+        for k, v in env_spec.items()
+    }
+    docker = install_fake_docker(tmp_path / "bin", monkeypatch, {"imagetools create": (0, "")})
+    assert _run_step(tmp_path, docker, promo, step_env, "promote")[0] == 0
+    repo = f"{wf['env']['REGISTRY']}/{wf['env']['IMAGE_NAME']}"
+    head = ["buildx", "imagetools", "create", "--tag", f"{repo}:main"]
+    assert docker.calls == [[*head, "--tag", f"{repo}:contract-{chash}", f"{repo}@{dig}"]]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
+@pytest.mark.parametrize("case", ["contract-hit", "fallback-main", "contract-mismatch"])
+def test_consumers_probe_contract_tag_before_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    repo, lbl = "ghcr.io/boldaxolotl/booley-sandbox-base", "io.booley.runtime-base.contract"
+    m_ref, chash = f"{repo}:main", docker_base_contract.contract(_ROOT)
+    c_ref, c_dig, m_dig = f"{repo}:contract-{chash}", f"sha256:{'1' * 64}", f"sha256:{'3' * 64}"
+    d_ref, m_lbl = f"{repo}@{c_dig}", "older" if case == "contract-hit" else chash
+    replies = registry_replies(registry_image(m_ref, {lbl: m_lbl}, index="3" * 64, image="4" * 64))
+    replies |= registry_replies(
+        registry_image(d_ref, {lbl: chash}, index="1" * 64, image="2" * 64)
+    )
+    if case == "fallback-main":
+        replies[f"imagetools inspect {c_ref}"] = (1, f"ERROR: {c_ref}: not found")
+    else:
+        c_lbl = chash if case == "contract-hit" else "wrong"
+        replies |= registry_replies(
+            registry_image(c_ref, {lbl: c_lbl}, index="1" * 64, image="2" * 64)
+        )
+    docker = install_fake_docker(tmp_path / "bin", monkeypatch, replies)
+    py = tmp_path / "bin" / "python"
+    py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', newline="\n")
+    py.chmod(0o755)
+    want, fb, bad = (
+        c_dig if case == "contract-hit" else m_dig,
+        case == "fallback-main",
+        case == "contract-mismatch",
+    )
+    for wf, job, name in _SELECTION_CALLERS[:3]:
+        step = _named_step(wf, job, name)
+        rc, lines, refs = _run_step(tmp_path, docker, step, {"PUBLISHED_BASE": m_ref}, job)
+        assert rc == 0 and refs[0] == c_ref and (m_ref in refs) is fb
+        ok = f"image={repo}@{want}" in lines and "build=false" in lines
+        assert lines == ["build=true", "image=booley-runtime-base:ci"] if bad else ok
+    if case == "contract-hit":
+        demo = _named_step(*_SELECTION_CALLERS[3])
+        rc, lines, refs = _run_step(tmp_path, docker, demo, {"PUBLISHED_BASE": d_ref}, "demo")
+        assert rc == 0 and refs[0] == d_ref and c_ref not in refs and f"image={d_ref}" in lines
+    for wf, job in (
+        ("docker-base-publish.yml", "stable-base-contract"),
+        ("docker-publish.yml", "runtime-base"),
+    ):
+        dec = _step_by_id(_workflow(wf), job, "decide")
+        rc, lines, refs = _run_step(tmp_path, docker, dec, {"BASE_REF": m_ref}, f"{job}-d")
+        assert rc == 0 and refs[0] == c_ref and f"publish={'true' if bad else 'false'}" in lines
+    pub = _step_by_id(_workflow("docker-publish.yml"), "runtime-base", "published")
+    rc, lines, refs = _run_step(tmp_path, docker, pub, {"BASE_REF": m_ref}, "rel-p")
+    assert refs[0] == c_ref and (m_ref in refs) is fb
+    fail = rc != 0 and not any(x.startswith("image=") for x in lines)
+    assert fail if bad else (rc == 0 and f"image={repo}@{want}" in lines)

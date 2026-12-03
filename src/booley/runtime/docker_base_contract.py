@@ -18,6 +18,7 @@ from booley.core.boundary import BoundaryError, is_str_list
 from booley.runtime.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
 
 DEFAULT_MANIFEST = "src/booley/data/docker/stable-base-inputs.txt"
+CONTRACT_TAG_PREFIX = "contract-"
 # The base image installs only ``[project].dependencies`` from this file, so
 # only that export contributes to the contract (#2553).
 PROJECT_METADATA = "pyproject.toml"
@@ -26,6 +27,8 @@ PROJECT_METADATA = "pyproject.toml"
 _CI_TIMEOUT = 0
 _T = TypeVar("_T")
 _DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+# OCI tags cap at 128 characters; CONTRACT_TAG_PREFIX uses 9 of them.
+_TAG_VALUE_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,119}")
 _IMAGE_INDEX_MEDIA_TYPES = {
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -104,15 +107,63 @@ def contract(repo: Path, manifest: str = DEFAULT_MANIFEST) -> str:
     return digest.hexdigest()
 
 
-def publish_needed(reference: str, expected_contract: str) -> bool:
+def contract_tag(expected_contract: str) -> str:
+    """Return the registry tag naming *expected_contract*."""
+    if _TAG_VALUE_PATTERN.fullmatch(expected_contract) is None:
+        raise ValueError(f"invalid contract tag value: {expected_contract!r}")
+    return f"{CONTRACT_TAG_PREFIX}{expected_contract}"
+
+
+def contract_reference(reference: str, expected_contract: str) -> str:
+    """Return *reference*'s repository tagged with ``:contract-<expected_contract>``."""
+    if "@" in reference:
+        raise ValueError(
+            f"contract-tag lookup requires a tag reference, not a digest: {reference}"
+        )
+    return f"{_repository(reference)}:{contract_tag(expected_contract)}"
+
+
+def _is_missing_tag(reference: str, stderr: str) -> bool:
+    """Return whether *stderr* is buildx's exact report of a missing tag."""
+    return stderr.strip() == f"ERROR: {reference}: not found"
+
+
+def _resolve_candidates(
+    reference: str, expected_contract: str, *, try_contract_tag: bool
+) -> tuple[str, ...]:
+    if not try_contract_tag:
+        return (reference,)
+    tagged = contract_reference(reference, expected_contract)
+    return (tagged,) if tagged == reference else (tagged, reference)
+
+
+def _resolve_candidates_remote(candidates: tuple[str, ...], expected_contract: str) -> str:
+    expected_labels = {LABEL_RUNTIME_BASE_CONTRACT: expected_contract}
+    *fallbacks, final = candidates
+    for candidate in fallbacks:
+        try:
+            return resolve_labeled_image_remote(candidate, expected_labels).digest_reference
+        except subprocess.CalledProcessError as error:
+            if not _is_missing_tag(candidate, str(error.stderr or "")):
+                raise
+    return resolve_labeled_image_remote(final, expected_labels).digest_reference
+
+
+def publish_needed(
+    reference: str, expected_contract: str, *, try_contract_tag: bool = False
+) -> bool:
     """Return whether the base image published at ``reference`` must be rebuilt.
 
     The published image is current only when it resolves and carries
     ``expected_contract``. Any resolution failure (label mismatch, missing tag,
-    registry error) means rebuild.
+    registry error) means rebuild. Invalid caller arguments still raise
+    ``ValueError``.
     """
+    candidates = _resolve_candidates(
+        reference, expected_contract, try_contract_tag=try_contract_tag
+    )
     try:
-        resolve_image_remote(reference, expected_contract)
+        _resolve_candidates_remote(candidates, expected_contract)
     except (ValueError, subprocess.SubprocessError):
         return True
     return False
@@ -236,12 +287,14 @@ class RemoteImage:
     platform_manifest: str
 
 
-def resolve_image_remote(reference: str, expected_contract: str) -> str:
+def resolve_image_remote(
+    reference: str, expected_contract: str, *, try_contract_tag: bool = False
+) -> str:
     """Resolve and validate a stable-base registry image without pulling its layers."""
-    image = resolve_labeled_image_remote(
-        reference, {LABEL_RUNTIME_BASE_CONTRACT: expected_contract}
+    candidates = _resolve_candidates(
+        reference, expected_contract, try_contract_tag=try_contract_tag
     )
-    return image.digest_reference
+    return _resolve_candidates_remote(candidates, expected_contract)
 
 
 def resolve_labeled_image_remote(
@@ -342,7 +395,7 @@ def resolve_image(reference: str, expected_contract: str) -> str:
     return remote
 
 
-def main() -> int:
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--manifest", default=DEFAULT_MANIFEST)
@@ -355,18 +408,50 @@ def main() -> int:
         help="write publish=true|false: whether REFERENCE lacks this contract",
     )
     parser.add_argument("--resolver", choices=("shadow", "remote", "pull"), default="shadow")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--try-contract-tag",
+        action="store_true",
+        help="probe :contract-<hash> before the given tag reference",
+    )
+    return parser.parse_args()
+
+
+def _validate_try_contract_tag(args: argparse.Namespace) -> None:
+    if not args.try_contract_tag:
+        return
+    if not args.resolve_image and not args.publish_decision:
+        raise ValueError("--try-contract-tag requires --resolve-image or --publish-decision")
+    if args.resolve_image and args.resolver != "remote":
+        raise ValueError("--try-contract-tag with --resolve-image requires --resolver remote")
+
+
+def _resolve_cli_image(args: argparse.Namespace, expected_contract: str) -> str:
+    if args.resolver == "remote":
+        return resolve_image_remote(
+            args.resolve_image, expected_contract, try_contract_tag=args.try_contract_tag
+        )
+    resolvers = {"shadow": resolve_image, "pull": resolve_image_pull}
+    return resolvers[args.resolver](args.resolve_image, expected_contract)
+
+
+def main() -> int:
+    args = _parse_args()
     try:
+        _validate_try_contract_tag(args)
         value = contract(args.repo.resolve(), args.manifest)
-        resolvers = {
-            "shadow": resolve_image,
-            "remote": resolve_image_remote,
-            "pull": resolve_image_pull,
-        }
-        image = resolvers[args.resolver](args.resolve_image, value) if args.resolve_image else None
-        publish = publish_needed(args.publish_decision, value) if args.publish_decision else None
+        image = _resolve_cli_image(args, value) if args.resolve_image else None
+        publish = (
+            publish_needed(args.publish_decision, value, try_contract_tag=args.try_contract_tag)
+            if args.publish_decision
+            else None
+        )
     except (OSError, subprocess.SubprocessError, ValueError) as error:
-        print(f"error: {error}", file=sys.stderr)
+        detail = (
+            str(error.stderr).strip()
+            if isinstance(error, subprocess.CalledProcessError) and error.stderr
+            else ""
+        )
+        print(f"error: {detail or error}", file=sys.stderr)
         return 2
     if args.github_output:
         with args.github_output.open("a", encoding="utf-8") as stream:

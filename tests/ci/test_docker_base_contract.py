@@ -446,3 +446,87 @@ def test_publish_decision_follows_the_published_contract(
     assert docker_base_contract.main() == 0
 
     assert f"publish={verdict}" in output.read_text(encoding="utf-8").splitlines()
+
+
+def _run_cli(monkeypatch: pytest.MonkeyPatch, repo: Path, *args: str) -> int:
+    argv = ["docker_base_contract.py", "--repo", str(repo), "--manifest", "inputs.txt", *args]
+    monkeypatch.setattr(sys, "argv", argv)
+    return docker_base_contract.main()
+
+
+@pytest.mark.parametrize(
+    ("case", "digest", "err", "publish", "main_hit"),
+    [
+        ("contract-tag-hit", f"sha256:{'1' * 64}", None, "false", False),
+        ("fallback-to-main", f"sha256:{'3' * 64}", None, "false", True),
+        ("contract-label-mismatch", None, "label mismatch", "true", False),
+        ("contract-registry-error", None, "503 Service Unavailable", "true", False),
+        ("fallback-label-mismatch", None, "label mismatch", "true", True),
+    ],
+)
+def test_contract_tag_resolution_fallback_and_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    digest: str | None,
+    err: str | None,
+    publish: str,
+    main_hit: bool,
+) -> None:
+    repo = _metadata_repo(tmp_path)
+    c = docker_base_contract.contract(repo, "inputs.txt")
+    base = "ghcr.io/boldaxolotl/booley-sandbox-base"
+    c_ref = f"{base}:contract-{c}"
+    m_lbl = "older" if case in {"contract-tag-hit", "fallback-label-mismatch"} else c
+    replies = registry_replies(
+        registry_image(_BASE_REFERENCE, {_LABEL: m_lbl}, index="3" * 64, image="4" * 64)
+    )
+    if case in {"fallback-to-main", "fallback-label-mismatch"}:
+        replies[f"imagetools inspect {c_ref}"] = (1, f"ERROR: {c_ref}: not found")
+    elif case == "contract-registry-error":
+        replies[f"imagetools inspect {c_ref}"] = (1, "503 Service Unavailable")
+    else:
+        lbl = c if case == "contract-tag-hit" else "wrong"
+        replies |= registry_replies(
+            registry_image(c_ref, {_LABEL: lbl}, index="1" * 64, image="2" * 64)
+        )
+    docker = install_fake_docker(tmp_path / "bin", monkeypatch, replies)
+    r_out, p_out = repo / "r.out", repo / "p.out"
+    r_args = ("--try-contract-tag", "--resolver", "remote", "--resolve-image", _BASE_REFERENCE)
+    rc = _run_cli(monkeypatch, repo, *r_args, "--github-output", str(r_out))
+    out, stderr = capsys.readouterr()
+    probed = [x[3] for x in docker.calls if x[:3] == ["buildx", "imagetools", "inspect"]]
+    assert probed[0] == c_ref and (_BASE_REFERENCE in probed) is main_hit
+    if digest is not None:
+        want = f"{base}@{digest}"
+        assert (rc, out.strip()) == (0, want)
+        assert f"image={want}" in r_out.read_text(encoding="utf-8").splitlines()
+    else:
+        assert rc == 2 and err and err in stderr and not r_out.exists()
+    p_args = ("--try-contract-tag", "--publish-decision", _BASE_REFERENCE, "--github-output")
+    assert _run_cli(monkeypatch, repo, *p_args, str(p_out)) == 0
+    assert f"publish={publish}" in p_out.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--resolver", "remote", "--resolve-image", f"ghcr.io/acme/base@{_INDEX_DIGEST}"], "tag"),
+        (["--publish-decision", f"ghcr.io/acme/base@{_INDEX_DIGEST}"], "tag"),
+        (["--resolver", "pull", "--resolve-image", _REFERENCE], "--resolver remote"),
+        (["--resolver", "shadow", "--resolve-image", _REFERENCE], "--resolver remote"),
+        ([], "--resolve-image or --publish-decision"),
+    ],
+    ids=["resolve-digest", "publish-digest", "resolver-pull", "resolver-shadow", "standalone"],
+)
+def test_try_contract_tag_rejects_invalid_cli_combinations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra: list[str],
+    message: str,
+) -> None:
+    repo = _metadata_repo(tmp_path)
+    assert _run_cli(monkeypatch, repo, "--try-contract-tag", *extra) == 2
+    assert message in capsys.readouterr().err
