@@ -38,7 +38,6 @@ WINDOW_TIMEOUT_S: float = 30
 ENGINE_CAP = 4
 # How long a newer request waits for the process it stopped to be reaped.
 REAP_WAIT_S: float = 5
-# Per-request bounds on GET /api/waveform/window.
 MAX_WINDOW_ROWS = 256
 MAX_WINDOW_COLUMNS = 8192
 MAX_WINDOW_OUTPUT_BYTES = 16 * 1024 * 1024
