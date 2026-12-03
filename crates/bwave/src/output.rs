@@ -176,6 +176,9 @@ pub struct ListData {
     /// Trace-level, not filtered by the pattern; here so an open-ended time
     /// range does not cost a full stats walk.
     pub total_ticks: u64,
+    /// One tick of the trace, such as `1ns` or `10ps`: the unit of
+    /// `total_ticks`. Null when the trace records no time unit.
+    pub time_unit: Option<String>,
     pub signals: Vec<SignalEntry>,
 }
 
