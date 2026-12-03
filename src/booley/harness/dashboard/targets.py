@@ -1,9 +1,7 @@
 """Read-only Target and Test Run reads behind the web Run form.
 
 Nothing here writes: the Test Runs read uses the pre-setup, in-process inspection
-(no ``fusesoc run --setup``, no build directory, no subprocess) and is skipped
-whenever it would have to write Stealth core projections or the private FuseSoC
-registry.
+(no ``fusesoc run --setup``, no build directory, no subprocess).
 """
 
 from __future__ import annotations
@@ -16,11 +14,6 @@ from pathlib import Path
 from booley.core.booley_layout import BooleyLayoutError
 from booley.flows.execution import FlowConfigError, flow_enabled
 from booley.flows.target_test_plan_loading import load_checkout_target_test_plan
-from booley.fusesoc.core_projection import (
-    CoreProjectionError,
-    projection_enabled,
-    projection_issues,
-)
 from booley.targets.domain import FuseSocError, TargetHandle
 from booley.targets.target_surface import collect_surface
 
@@ -112,25 +105,6 @@ def runs_problem(choices: RunChoices) -> str:
     return _advice(choices.problem, TYPE_RUNS) if choices.problem else ""
 
 
-def inspection_blocker(worktree: Path) -> str:
-    """Why inspecting a Target of *worktree* would write; empty when it would write nothing.
-
-    Preparing FuseSoC's library view deletes the Stealth core projections older
-    versions wrote. With Stealth off it writes no projection, so leftover
-    projection files do not block.
-    """
-    try:
-        issues = projection_issues(worktree) if projection_enabled(worktree) else ()
-    except (CoreProjectionError, OSError) as exc:
-        return f"core projections cannot be checked: {first_line(exc)}"
-    if not issues:
-        return ""
-    return (
-        "core projections need a refresh (any Booley Flow run in this worktree refreshes them): "
-        + ", ".join(map(str, issues))
-    )
-
-
 def _row(handle: TargetHandle) -> TargetListRow:
     return TargetListRow(handle.selector, handle.drivable_by)
 
@@ -151,15 +125,8 @@ class TargetsReader:
         return TargetListing(tuple(_row(handle) for handle in surface.entries()))
 
     def test_runs(self, worktree: Path, selector: str) -> RunChoices:
-        """The Test Runs of one Target: each Test, then ``test+variant`` per Test Variant.
-
-        Reads nothing when inspecting the Target would write Stealth core
-        projections; the reason is the problem.
-        """
+        """The Test Runs of one Target: each Test, then ``test+variant`` per Test Variant."""
         with self._lock:
-            blocker = inspection_blocker(worktree)
-            if blocker:
-                return RunChoices((), f"Tests unavailable: {blocker}")
             try:
                 plan = load_checkout_target_test_plan(worktree, selector)
             except _READ_ERRORS as exc:

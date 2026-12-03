@@ -8,8 +8,8 @@ ADR 0056 split Host Bootstrap from Project Initialization but left Project
 Initialization holding host-only work: the Sandbox Image and Sandbox Issuance.
 Project-file setup was spread over init-only steps, so `booley session refresh`
 re-applied only the Dashboard task and a few excludes. Drift in Git hooks, Git
-settings, guidance links and core projections survived a refresh, and nothing
-could run the Project-file steps from inside a Sandbox
+settings and guidance links survived a refresh, and nothing could run the
+Project-file steps from inside a Sandbox
 ([#2751](https://github.com/boldaxolotl/booley/issues/2751)).
 
 ## Decision
@@ -30,11 +30,10 @@ could run the Project-file steps from inside a Sandbox
   inspects and reports every step that would rewrite an existing tracked file:
   line-ending normalization, attributes migration and tracked `.gitattributes`
   publication, the `.booley/.gitignore` append and the `[agent]` insertion into
-  an existing `booley.toml`. Git settings, missing files, untracked
-  projections and links are still applied; `core.autocrlf` and the local
-  attributes file wait while CRLF checkouts exist, because they would only
-  surface phantom diffs. A failed step fails the command but keeps the new
-  Sandbox.
+  an existing `booley.toml`. Git settings, missing files and links are still
+  applied; `core.autocrlf` and the local attributes file wait while CRLF
+  checkouts exist, because they would only surface phantom diffs. A failed step
+  fails the command but keeps the new Sandbox.
 - **No run inside Booley-issued Sandboxes.** A run from inside one is refused;
   that is implemented in #2751.
 - Doctor is unchanged.
