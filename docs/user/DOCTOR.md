@@ -13,16 +13,16 @@ reports a failing test is healthy machinery; the Flows judge the design.
 Doctor checks what it can see from where it runs, so it gives a different view
 from each side:
 
-- **Host terminal:** the Booley install, Docker, the Sandbox Image, T3 Code,
+- **Host terminal:** the Booley install, Docker, the Sandbox Image, Booley UI,
   the relay that connects your browser to it, the
-  [Dashboard](USAGE.md#the-dashboard) that the Sandbox serves with T3 Code,
+  [Dashboard](USAGE.md#the-dashboard) that the Sandbox serves with Booley UI,
   and the Project configuration. Doctor starts the Sandbox for its Flow
   dry-runs. It never completes pending Sandbox recovery: it warns and skips
   the checks that need the Sandbox until `booley session up` completes it.
-- **[Container terminal](USAGE.md#read-this-first)** (a T3 Code thread's
+- **[Container terminal](USAGE.md#read-this-first)** (a Booley UI thread's
   terminal, or `booley session enter` on the host): the same configuration plus
   the tools, the MCP server (Booley's own server must answer on its port;
-  another process holding the port fails the check), T3 Code, the Dashboard,
+  another process holding the port fails the check), Booley UI, the Dashboard,
   and agent setup inside the Sandbox.
 
 Run plain `booley doctor` for everyday checks. It checks configuration and
@@ -35,7 +35,7 @@ Flow, an FPGA implementation. It can take minutes or tens of minutes, and longer
 with an FPGA implementation.
 
 Only a run in the Project's main checkout (your Project folder) updates the
-saved health records. A run in a linked worktree, such as a T3 Code thread's,
+saved health records. A run in a linked worktree, such as a Booley UI thread's,
 prints its findings but doesn't update them.
 
 | Option | Effect |

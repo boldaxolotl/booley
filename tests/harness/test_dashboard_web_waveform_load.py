@@ -7,12 +7,14 @@ import sys
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
 from booley.harness.dashboard import web_waveform
 from tests.bwave.native_binary import fake_native_binary
 from tests.execution_test_support import wait_for
+from tests.file_lock_probe import handle_lock_is_held
 from tests.harness import test_dashboard_web_waveform as route_tests
 from tests.harness.test_dashboard_web_waveform import _client, _info, _named, _point, _window
 from tests.time_budget import hang_guard_s, scaled
@@ -238,3 +240,104 @@ def test_a_newer_point_request_stops_the_older_engine_process_without_stopping_w
     assert old_point_res.status_code == 409, old_point_res.text
     assert win_finish.status_code == 200, win_finish.text
     assert win_old_res.status_code == 409, win_old_res.text
+
+
+_OVERFLOW_WRITE = (
+    "import sys, time\n"
+    "try:\n"
+    f"    sys.stdout.buffer.write(b'x' * ({16 * 1024 * 1024 + 1}))\n"
+    "    sys.stdout.buffer.flush()\n"
+    "except OSError:\n"
+    "    pass\n"
+)
+
+
+def _lock_held(path: Path) -> bool:
+    with path.open("rb") as handle:
+        return handle_lock_is_held(handle)
+
+
+def test_a_window_query_over_the_output_cap_stops_the_engine_and_frees_its_slot(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    lock_path = tmp_path / "engine.lock"
+    overflow = (
+        "import fcntl\n"
+        f"lock = open({str(lock_path)!r}, 'wb')\n"
+        "fcntl.flock(lock.fileno(), fcntl.LOCK_EX)\n"
+        f"{_OVERFLOW_WRITE}time.sleep({10 * hang_guard_s()})\n"
+    )
+    fake = _engine(tmp_path, monkeypatch)
+    fake.answer("window", "--columns=3", script=overflow)
+    trace = _named(world.wt)
+
+    with (
+        _client(world, feature_flags) as client,
+        _hanging(client, world.wt, trace, CAP - 1) as held,
+    ):
+        _settled(fake, held)
+        assert len(fake.calls()) == CAP - 1
+        oversized = _window(client, world.wt, trace, view="over", columns=3)
+        assert oversized.status_code == 413, oversized.text
+        assert "16 MiB" in oversized.json()["error"]
+        assert lock_path.exists()
+        assert not _lock_held(lock_path), "oversized engine process was not terminated and reaped"
+        after = _window(client, world.wt, trace, view="after", columns=2)
+
+    assert after.status_code == 200, after.text
+
+
+_STDERR_HOLDER = """
+import fcntl, sys, time
+from pathlib import Path
+
+here, end = Path(sys.argv[1]), time.monotonic() + float(sys.argv[2])
+lock = (here / "holder.lock").open("wb")
+fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+(here / "holding").touch()
+while not (here / "release").exists() and time.monotonic() < end:
+    time.sleep(0.01)
+"""
+
+
+def test_an_oversized_window_returns_413_even_if_a_child_holds_stderr(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    limit = 10 * hang_guard_s()
+    holder = [sys.executable, "-c", _STDERR_HOLDER, str(tmp_path), str(limit)]
+    overflow = (
+        "import subprocess, time\n"
+        "from pathlib import Path\n"
+        f"subprocess.Popen({holder!r}, stdout=subprocess.DEVNULL)\n"
+        f"marker, end = Path({str(tmp_path / 'holding')!r}), time.monotonic() + {hang_guard_s()}\n"
+        "while not marker.exists() and time.monotonic() < end:\n    time.sleep(0.01)\n"
+        f"{_OVERFLOW_WRITE}time.sleep({limit})\n"
+    )
+    fake = _engine(tmp_path, monkeypatch)
+    fake.answer("window", "--columns=3", script=overflow)
+    trace, holder_lock = _named(world.wt), tmp_path / "holder.lock"
+    monkeypatch.setattr(  # boundary: the post-kill drain wait (clock); no input shortens 5 s
+        web_waveform, "REAP_WAIT_S", scaled(0.2)
+    )
+    try:
+        with (
+            _client(world, feature_flags) as client,
+            _hanging(client, world.wt, trace, CAP - 1) as held,
+        ):
+            _settled(fake, held)
+            assert len(fake.calls()) == CAP - 1
+            oversized = _window(client, world.wt, trace, view="over", columns=3)
+            assert oversized.status_code == 413, oversized.text
+            assert "16 MiB" in oversized.json()["error"]
+            assert _lock_held(holder_lock), "stderr holder should still be alive"
+            after = _window(client, world.wt, trace, view="after", columns=2)
+    finally:
+        (tmp_path / "release").touch()
+        if holder_lock.exists():
+            wait_for(
+                lambda: not _lock_held(holder_lock),
+                failure="holder stuck",
+                timeout_s=hang_guard_s(),
+            )
+
+    assert after.status_code == 200, after.text

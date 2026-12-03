@@ -7,10 +7,9 @@ serves the page that polls the snapshot, and its assets come from ``/assets/``. 
 worktree, ``GET /`` asks which one: the main checkout or one of T3 Code's worktrees; when
 the main checkout is the only choice it redirects there.
 
-While the ``web-run-panel`` Feature Flag is on for the Project, ``GET /api/run/entries``,
-``/api/run/targets``, ``/api/run/tests`` and ``/api/run/form`` answer the Run form's choices
-for the same ``?worktree=``, with the same refusals; with the flag off they are unknown routes.
-With the flag on, ``POST /api/run/command``, ``/check`` and ``/submit`` take a JSON body
+``GET /api/run/entries``, ``/api/run/targets``, ``/api/run/tests`` and ``/api/run/form`` answer
+the Run form's choices for the same ``?worktree=``, with the same refusals.
+``POST /api/run/command``, ``/check`` and ``/submit`` take a JSON body
 ``{"kind", "name", "values", "extra"}``: the equivalent CLI command, the review screen's lines
 and refusal, and the start of a Standalone Job. Each requires a page of this server (an ``Origin``
 of ``http://`` and the Host's own ``127.0.0.1:<port>`` or ``localhost:<port>``) and a JSON body,
@@ -28,11 +27,13 @@ lacks.
 answers the B-Wave engine's window mode output for the same traces;
 ``GET /api/waveform/point?worktree=&trace=&view=&row=NAME%RADIX...&tick=T`` answers each row's
 exact value at one tick; ``row`` and ``ticks`` are spelled as in a view URL, and ``view`` is any
-non-empty name the page gives one view. A newer window or point request for a view stops the
-older engine process of that kind. The Host of these routes must be ``127.0.0.1`` or
-``localhost``, as for the POST routes; errors are 400, 403, 404, 409 (no built store, or a
-superseded request), 429 (too many engine processes running), 500 and 503 (no native B-Wave
-binary, or an engine process past its deadline). With the flag off they are unknown routes.
+non-empty name the page gives one view. Window and point requests accept at most 256 ``row``
+parameters and 16 MiB of engine output (window ``columns`` up to 8192). A newer window or point
+request for a view stops the older engine process of that kind. The Host of these routes must be
+``127.0.0.1`` or ``localhost``, as for the POST routes; errors are 400, 403, 404, 409 (no built
+store, or a superseded request), 413 (output over 16 MiB), 429 (too many engine processes
+running), 500 and 503 (no native B-Wave binary, or an engine process past its deadline). With
+the flag off they are unknown routes.
 """
 
 from __future__ import annotations
@@ -307,15 +308,13 @@ def _run_posts(
 
 
 def _run_routes(
-    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, features: frozenset[str]
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock
 ) -> list[Route]:
-    """The ``/api/run/*`` routes while the Feature Flag is on, else none.
+    """The ``/api/run/*`` routes.
 
     Each accepts the worktree first, so its refusals are the snapshot's, then reads its own
     parameters.
     """
-    if not feature_enabled("web-run-panel", features):
-        return []
     launcher = Launcher(booley_dir)
     targets = TargetsReader()
 
@@ -453,7 +452,7 @@ def create_app(
             *_page_routes(main, booley_dir),
             Route("/api/snapshot", snapshot),
             Route("/api/report", report),
-            *_run_routes(main, booley_dir, reader, lock, features),
+            *_run_routes(main, booley_dir, reader, lock),
             *_waveform_routes(main, booley_dir, slots, proc_root, features),
         ],
         exception_handlers={_RefusalError: _refuse},

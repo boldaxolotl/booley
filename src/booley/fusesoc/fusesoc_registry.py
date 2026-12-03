@@ -50,6 +50,7 @@ from fusesoc.core import Core as FuseSocCore
 from fusesoc.utils import yaml_read as fusesoc_yaml_read
 from fusesoc.vlnv import Vlnv
 
+from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     in_checkout_booley_dir,
@@ -2326,30 +2327,106 @@ def _restore_tb_tags(
     return replace(resolved, files=files)
 
 
-def _find_edam(build_root: Path, target: str, vlnv: str) -> Path:
-    """Locate the ``.eda.yml`` that FuseSoC wrote for *vlnv*'s *target* under *build_root*.
+def _target_work_dir_name(core_file: Path, target: str) -> str:
+    """Return FuseSoC's work directory name for *target* in *core_file*."""
+    try:
+        core = FuseSocCore(parser=fusesoc_core_parser(), core_file=str(core_file))
+        flags = core.get_flags(target)
+        flow = core.get_flow({"target": target, **flags})
+    except (SyntaxError, ImportError, ValueError, RuntimeError, OSError, yaml.YAMLError):
+        return target
+    if flow:
+        return target
+    eda_tool = flags.get("tool")
+    return f"{target}-{eda_tool}" if isinstance(eda_tool, str) and eda_tool else target
 
-    FuseSoC lays a run out as ``<build_root>/<core>/<target>/<core>.eda.yml``
-    (Flow API) or ``<build_root>/<core>/<target>-<tool>/<core>.eda.yml``
-    (tool API), where ``<core>`` is the sanitized VLNV. Only that path is
-    accepted, so a build root shared by several cores never yields another
-    core's EDAM; when it is missing the lookup raises instead.
-    """
-    matches = _edam_candidates(build_root, target, vlnv)
-    if matches:
-        return matches[0]
+
+def _expected_edam_path(build_root: Path, target: str, vlnv: str, core_file: Path) -> Path:
+    """Return the exact ``.eda.yml`` path FuseSoC writes for *vlnv*'s *target*."""
+    core = Vlnv(vlnv).sanitized_name
+    work_dir = _target_work_dir_name(core_file, target)
+    return build_root / core / work_dir / f"{core}.eda.yml"
+
+
+def _edam_owner_path(expected_edam: Path) -> Path:
+    """Return the Target-ownership marker stored beside *expected_edam*'s work directory."""
+    return expected_edam.parent.parent / f".booley-target-{expected_edam.parent.name}"
+
+
+def _read_edam_owner(expected_edam: Path) -> tuple[str, str] | None:
+    """Read ``(canonical_vlnv, target)`` from *expected_edam*'s ownership marker, if present."""
+    try:
+        lines = _edam_owner_path(expected_edam).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    return (lines[0], lines[1]) if len(lines) >= 2 and lines[0] and lines[1] else None
+
+
+def _other_target_at_work_dir(core_file: Path, target: str, work_dir: str) -> str | None:
+    """Return another Target in *core_file* that maps to *work_dir*, if any."""
+    try:
+        targets = as_dict(read_core(core_file).get("targets"))
+    except FuseSocError:
+        return None
+    if targets is None:
+        return None
+    for other in sorted(targets):
+        if other != target and _target_work_dir_name(core_file, other) == work_dir:
+            return other
+    return None
+
+
+def _guard_edam_ownership(
+    expected_edam: Path, *, build_root: Path, target: str, vlnv: str, core_file: Path
+) -> None:
+    """Reject another core or Target reusing *expected_edam*'s FuseSoC work directory."""
+    if not expected_edam.is_file():
+        return
+    canonical_vlnv = str(Vlnv(vlnv))
+    owner = _read_edam_owner(expected_edam)
+    if owner is not None:
+        if owner != (canonical_vlnv, target):
+            owner_vlnv, owner_target = owner
+            raise TargetResolutionError(
+                f"Target {target!r} ({canonical_vlnv}) collides with Target {owner_target!r} "
+                f"({owner_vlnv}) at {expected_edam.parent} under {build_root}; "
+                "use separate build roots for colliding Targets"
+            )
+        return
+    other = _other_target_at_work_dir(core_file, target, expected_edam.parent.name)
+    if other is not None:
+        raise TargetResolutionError(
+            f"Target {target!r} ({canonical_vlnv}) collides with unmarked EDAM that may belong "
+            f"to Target {other!r} at {expected_edam.parent} under {build_root}; "
+            "use separate build roots for colliding Targets"
+        )
+
+
+def _prepare_expected_edam(build_root: Path, *, target: str, vlnv: str, core_file: Path) -> Path:
+    """Guard ownership, reserve the marker, and clear *target*'s stale EDAM before setup."""
+    expected_edam = _expected_edam_path(build_root, target, vlnv, core_file)
+    _guard_edam_ownership(
+        expected_edam, build_root=build_root, target=target, vlnv=vlnv, core_file=core_file
+    )
+    atomic_write_text(
+        _edam_owner_path(expected_edam),
+        f"{Vlnv(vlnv)}\n{target}\n",
+        mode=None,
+        durability=Durability.NONE,
+    )
+    expected_edam.unlink(missing_ok=True)
+    return expected_edam
+
+
+def _find_edam(expected_edam: Path, *, build_root: Path, target: str, vlnv: str) -> Path:
+    """Verify that FuseSoC wrote *expected_edam* for *vlnv*'s *target* under *build_root*."""
+    if expected_edam.is_file():
+        return expected_edam
     others = len(list(build_root.rglob("*.eda.yml")))
     detail = f"; {others} EDAMs of other resolutions are present" if others else ""
     raise TargetResolutionError(
         f"no .eda.yml for {vlnv} Target '{target}' under {build_root}{detail}"
     )
-
-
-def _edam_candidates(build_root: Path, target: str, vlnv: str) -> list[Path]:
-    """The EDAMs FuseSoC may have written for *vlnv*'s Target, best match first."""
-    core = Vlnv(vlnv).sanitized_name
-    matches = sorted(build_root.glob(f"{core}/{target}/{core}.eda.yml"))
-    return matches + sorted(build_root.glob(f"{core}/{target}-*/{core}.eda.yml"))
 
 
 def setup_command_for_handle(
@@ -2472,11 +2549,9 @@ def _run_setup_command(
     option_patch: OptionPatch | None = None,
 ) -> ResolvedTarget:
     logger.debug("resolving target via: %s", " ".join(cmd))
-    if option_patch is not None:
-        # FuseSoC rewrites an unchanged EDAM only when it differs: delete the old ones so the
-        # EDAM confirmed below is this run's own.
-        for stale in _edam_candidates(build_root, target, vlnv):
-            stale.unlink()
+    expected_edam = _prepare_expected_edam(
+        build_root, target=target, vlnv=vlnv, core_file=source_ref.core_file
+    )
     child_env = dict(env) if env is not None else {**os.environ}
     if env is None:
         # Generators and core hooks read this checkout's inputs (ADR 0082); a failed
@@ -2498,7 +2573,7 @@ def _run_setup_command(
             f"(exit {proc.returncode}){detail}{hint}"
         )
 
-    edam_path = _find_edam(build_root, target, vlnv)
+    edam_path = _find_edam(expected_edam, build_root=build_root, target=target, vlnv=vlnv)
     resolved = parse_edam(edam_path, target=target, vlnv=vlnv)
     if option_patch is not None:
         _confirm_option_patch(option_patch, edam_path, target)

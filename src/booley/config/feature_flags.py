@@ -21,6 +21,7 @@ from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.config_paths import resolve_toml
 
 FEATURES_TABLE = "features"
+SANDBOX_LOGIN_FLAG = "sandbox-login"
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,6 @@ class FeatureFlag:
 
 #: Every registered flag; deleting an entry enables its feature.
 FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
-    FeatureFlag("web-run-panel", "booley dashboard: the Run panel", 3874),
     FeatureFlag(
         "reviewed-commits", "booley review: Declared Reviews of a commit and its Review Runs", 3064
     ),
@@ -66,6 +66,11 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
     ),
     FeatureFlag(
         "waveform-view", "booley dashboard: scoped waveform views drawn from B-Wave data", 4373
+    ),
+    FeatureFlag(
+        SANDBOX_LOGIN_FLAG,
+        "subscription Sandboxes sign Agent CLIs in inside the Sandbox instead of copying host logins",
+        6489,
     ),
 )
 

@@ -25,12 +25,13 @@ concurrency:
 
 jobs:
   # Selects the runtime base every image of this run builds on. A release-tag
-  # push must find the published `:main` base compatible with this tree and
-  # fails here otherwise. A dispatch builds, pushes and verifies its own
-  # candidate-scoped base when `:main` lacks this tree's contract, so a branch
-  # that changes the base can still produce candidate images. The candidate
-  # build only reads the shared runtime-base cache scope: `docker-base-publish.yml`
-  # is its only writer, and nothing here moves `:main`.
+  # push must find a published `:contract-<hash>` or `:main` base compatible
+  # with this tree and fails here otherwise. A dispatch builds, pushes and
+  # verifies its own candidate-scoped base when neither carries this tree's
+  # contract, so a branch that changes the base can still produce candidate
+  # images. The candidate build only reads the shared runtime-base cache scope:
+  # `docker-base-publish.yml` is its only writer, and nothing here moves `:main`
+  # or `:contract-<hash>`.
   runtime-base:
     name: Stable runtime base
     runs-on: ubuntu-latest
@@ -67,6 +68,7 @@ jobs:
         run: >-
           python .github/scripts/docker_base_contract.py --repo .
           --publish-decision "${BASE_REF}"
+          --try-contract-tag
           --github-output "${GITHUB_OUTPUT}"
 
       - name: Resolve compatible stable runtime base
@@ -81,6 +83,7 @@ jobs:
         run: >-
           python .github/scripts/docker_base_contract.py --repo .
           --resolver remote --resolve-image "${BASE_REF}"
+          --try-contract-tag
           --github-output "${GITHUB_OUTPUT}"
 
       - name: Compute candidate stable-base metadata
@@ -144,7 +147,7 @@ jobs:
           else
             source=published
             image="${PUBLISHED_IMAGE}"
-            line="Stable runtime base: published :main ${image}"
+            line="Stable runtime base: published ${image}"
           fi
           {
             echo "image=${image}"
