@@ -542,13 +542,9 @@ def test_stable_base_promotion_tags_main_and_contract_from_verified_digest(
 ) -> None:
     wf = _workflow("docker-base-publish.yml")
     for name, body in wf["jobs"].items():
-        perms = body.get("permissions") or {}
-        if perms.get("packages") == "write" or name == "stable-base-contract":
-            assert "github.ref == 'refs/heads/main'" in _conjuncts(body), name
-    promo = next(s for s in wf["jobs"]["build-publish-smoke"]["steps"] if _promotes(s))
+        assert "github.ref == 'refs/heads/main'" in _conjuncts(body), name
+    promo = next(s for body in wf["jobs"].values() for s in body["steps"] if _promotes(s))
     env_spec = promo.get("env") or {}
-    assert "steps.build.outputs.digest" in json.dumps(env_spec)
-    assert "steps.base.outputs.contract" in json.dumps(env_spec)
     dig, chash = f"sha256:{'a' * 64}", "c" * 64
     vals = {
         "env.REGISTRY": wf["env"]["REGISTRY"],

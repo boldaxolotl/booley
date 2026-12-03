@@ -58,9 +58,11 @@ What a security update cannot do:
    [Sandbox Image contract](../../../.github/contracts/session-runtime.toml) requires.
 4. Never dispatch `docker-base-publish.yml`, `docker-publish.yml`, or
    `riscv-tooling-publish.yml` on a Renovate branch. `docker-publish.yml`
-   pushes candidate images to the shared registry from any branch, while
-   `docker-base-publish.yml` and `riscv-tooling-publish.yml` publish only from
-   `main`.
+   pushes candidate and substrate images to the shared registry from any
+   branch; `docker-base-publish.yml` and `riscv-tooling-publish.yml` publish
+   only from `main`, and dispatching `docker-base-publish.yml` from another
+   branch still cancels an in-flight `main` publish via its workflow
+   concurrency group.
 5. Queue the PR per [merge-queue.md](merge-queue.md). The `queued` label is
    Renovate's `stopUpdatingLabel`, so Renovate leaves the branch alone while
    it is queued. Mergify validates through its own draft PRs and does not push

@@ -530,3 +530,13 @@ def test_try_contract_tag_rejects_invalid_cli_combinations(
     repo = _metadata_repo(tmp_path)
     assert _run_cli(monkeypatch, repo, "--try-contract-tag", *extra) == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad_contract", ["", "a/b", "x" * 120])
+def test_contract_tag_rejects_invalid_contract_value(bad_contract: str) -> None:
+    with pytest.raises(ValueError, match="invalid contract tag value"):
+        docker_base_contract.resolve_image_remote(
+            _BASE_REFERENCE, bad_contract, try_contract_tag=True
+        )
+    with pytest.raises(ValueError, match="invalid contract tag value"):
+        docker_base_contract.publish_needed(_BASE_REFERENCE, bad_contract, try_contract_tag=True)
