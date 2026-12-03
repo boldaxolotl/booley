@@ -17,7 +17,7 @@ from typing import Any
 
 from booley.config.tests_toml_rules import (
     DEFAULT_SEED,
-    VERILATOR_SEED_OPTION,
+    RESERVED_VARIANT_OPTIONS,
     TestRunNameError,
     TestVariant,
     argument_token_problem,
@@ -484,7 +484,7 @@ def _reserved_option_keys(normalized: Mapping[str, Any]) -> dict[str, str]:
     """Options a Test Variant may not set, each with the reason."""
     reserved = {
         _select_option_key(normalized): "the select template sets it",
-        VERILATOR_SEED_OPTION: "Booley passes the Verilator seed option itself",
+        **RESERVED_VARIANT_OPTIONS,
     }
     if "seed" in normalized:
         seed_key = option_key(normalized["seed"].format(seed=DEFAULT_SEED))

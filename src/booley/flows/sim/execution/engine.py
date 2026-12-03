@@ -19,6 +19,7 @@ from fusesoc.vlnv import Vlnv
 
 from booley.config.project_config import load_test_configuration_field, lookup_target_section
 from booley.config.tests_toml_rules import (
+    RESERVED_VARIANT_OPTIONS,
     TestVariantError,
     adapter_argument,
     option_key,
@@ -1514,7 +1515,9 @@ def history_test_names(
     A default Variant (or a Test without Variants) keeps the bare Test name, so
     keys written before Variants were told apart still match.
     """
-    plan = target_test_plan(handle, adapter.kind, prepared.resolved.parameters)
+    plan = target_test_plan(
+        handle, adapter.kind, prepared.resolved.parameters, eda_tool=prepared.eda_tool
+    )
     return tuple(plan.history_test_name(run) for run in runs if run.test is not None)
 
 
@@ -1530,9 +1533,12 @@ def _selection_run_groups(
     adapter: SimulationAdapter,
 ) -> tuple[tuple[TestRun, ...], ...]:
     """Resolve *selection* to concrete Test Runs, grouped by simulator process."""
-    plan = target_test_plan(handle, adapter.kind, getattr(inspection, "parameters", {}))
+    plan = target_test_plan(
+        handle, adapter.kind, getattr(inspection, "parameters", {}), eda_tool=inspection.eda_tool
+    )
     if isinstance(selection, DefaultSelection):
-        return (group_test_runs(plan, (), None),)
+        runs = plan.default_runs() or group_test_runs(plan, (), None)
+        return batch_test_runs(runs, one_process_per_run=not adapter.batches_test_runs)
     if isinstance(selection, SelectedTestRuns):
         return batch_test_runs(selection.runs, one_process_per_run=not adapter.batches_test_runs)
     if not isinstance(selection, NamedTests):
@@ -1567,7 +1573,11 @@ def _launch_environment(
 
 
 def target_test_plan(
-    handle: TargetHandle, adapter: str, parameters: Mapping[str, Any]
+    handle: TargetHandle,
+    adapter: str,
+    parameters: Mapping[str, Any],
+    *,
+    eda_tool: str | None = None,
 ) -> TargetTestPlan:
     """Build the Test Run plan of one resolved Target from its checkout."""
     return load_target_test_plan(
@@ -1576,6 +1586,7 @@ def target_test_plan(
         identity=handle.identity,
         adapter=adapter,
         target_plusargs=plusarg_parameter_names(parameters),
+        eda_tool=eda_tool,
     )
 
 
@@ -1603,17 +1614,22 @@ def simulation_plusargs(launch: TestRunLaunch, parameters: Mapping[str, Any]) ->
     A Target plusarg that ``select`` or the ``seed`` template also sets is
     dropped: the rendered argument is the one value the testbench must see.
     Nothing else replaces a Target plusarg. Raises :class:`TestVariantError`
-    when a Test Variant argument sets an option that the Target, ``select`` or
-    the seed owns: such a run would launch other inputs than it records.
+    when a Test Variant argument sets an option that the Target, ``select``,
+    the seed, or Booley owns: such a run would launch other inputs than it
+    records.
     """
     rendered = _parameter_plusargs(parameters)
     booley_keys = {option_key(argument) for argument in launch.booley_arguments}
-    owned = booley_keys | {option_key(f"+{name}") for name in plusarg_parameter_names(parameters)}
+    owned = (
+        booley_keys
+        | RESERVED_VARIANT_OPTIONS.keys()
+        | {option_key(f"+{name}") for name in plusarg_parameter_names(parameters)}
+    )
     for argument in launch.variant_arguments:
         if option_key(argument) in owned:
             raise TestVariantError(
                 f"Test Variant argument {argument!r} sets an option that the Target, "
-                "the select template or the seed already sets; the launch is refused"
+                "the select template, the seed, or Booley already sets; the launch is refused"
             )
     kept = [value for value in rendered if option_key(value) not in booley_keys]
     return kept + [adapter_argument(argument) for argument in launch.arguments]
@@ -1749,6 +1765,8 @@ def _process_launch_fields(
     test_names: tuple[str, ...],
     test_runs: tuple[TestRun, ...] | None,
     plusargs_suffix: tuple[str, ...] = (),
+    *,
+    eda_tool: str | None = None,
 ) -> dict[str, Any]:
     """The fields of one simulator process that its Test Runs decide.
 
@@ -1757,7 +1775,7 @@ def _process_launch_fields(
     directory. Raises ``ValueError`` for a ``tests.toml`` declaration this
     Target cannot apply.
     """
-    plan = target_test_plan(handle, adapter.kind, parameters)
+    plan = target_test_plan(handle, adapter.kind, parameters, eda_tool=eda_tool)
     runs = group_test_runs(plan, test_names, test_runs)
     launch = plan.launch(runs)
     return {
@@ -1806,15 +1824,15 @@ def prepare_simulation_work(
     """
     root = handle.project_root
     resolved_adapter = adapter or _select_adapter(prepared)
-    parameters = prepared.resolved.parameters
     try:
         launch_fields = _process_launch_fields(
             handle,
             resolved_adapter,
-            parameters,
+            prepared.resolved.parameters,
             identity.selected_tests,
             test_runs,
             plusargs_suffix,
+            eda_tool=prepared.eda_tool,
         )
     except ValueError as exc:
         # A tests.toml declaration this Target cannot apply: nothing may launch.
@@ -1864,7 +1882,9 @@ def _preview_work(
         runtime_inputs=preview_runtime_inputs(getattr(inspection, "inputs", ())),
         top=inspection.toplevel,
         cocotb_module=str(inspection.flow_options.get("cocotb_module") or ""),
-        **_process_launch_fields(handle, adapter, inspection.parameters, test_names, test_runs),
+        **_process_launch_fields(
+            handle, adapter, inspection.parameters, test_names, test_runs, eda_tool=eda_tool
+        ),
         **_project_run_fields(root),
     )
 
