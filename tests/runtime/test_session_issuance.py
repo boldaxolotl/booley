@@ -3605,7 +3605,9 @@ def test_sandbox_login_toggle_without_host_seeds_invalidates_container_reuse(
     off_labels = dict(label.split("=", 1) for label in runtime_spec.labels(off_issuance))
 
     _set_toml(project, request, _SANDBOX_LOGIN_TOML + codex_only)
-    with pytest.raises(runtime_spec.RuntimeSpecError):
+    with pytest.raises(
+        runtime_spec.RuntimeSpecError, match="T3 Code policy digest label has drifted"
+    ):
         runtime_spec.validate(project, off_spec, off_path)
     on_spec, on_path, on_issuance = issue_project(project, agent_app="codex")
     on_policy = json.loads(policy_file.read_bytes())
@@ -3621,7 +3623,9 @@ def test_sandbox_login_toggle_without_host_seeds_invalidates_container_reuse(
     runtime_spec.validate(project, on_spec, on_path)
 
     _set_toml(project, request, codex_only)
-    with pytest.raises(runtime_spec.RuntimeSpecError):
+    with pytest.raises(
+        runtime_spec.RuntimeSpecError, match="issuance labels differ from host authority"
+    ):
         runtime_spec.validate(project, on_spec, on_path)
     back_spec, back_path, back_issuance = issue_project(project, agent_app="codex")
     assert back_issuance.spec_sha256 == off_issuance.spec_sha256
@@ -3656,3 +3660,34 @@ def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
     assert dc.render_devcontainer_json(on_spec) == dc.render_devcontainer_json(off_spec)
     assert runtime_spec.t3_policy_path(project).read_bytes() == off_policy
     runtime_spec.validate(project, on_spec, on_path)
+
+
+def test_validate_rejects_mismatched_t3_policy_digest_label(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    codex_only = '[agent]\nclis = ["codex"]\n'
+    project, _ = _multi_cli_host(issued, monkeypatch, request, _SANDBOX_LOGIN_TOML + codex_only)
+    on_spec, on_path, _ = issue_project(project, agent_app="codex")
+    tampered = json.loads(json.dumps(on_spec))
+    tampered["runArgs"] = [
+        "io.booley.t3-policy-sha256=" + "0" * 64
+        if arg.startswith("io.booley.t3-policy-sha256=")
+        else arg
+        for arg in tampered["runArgs"]
+    ]
+    new_digest = runtime_spec._spec_digest(tampered)
+    tampered["runArgs"] = [
+        f"booley.spec-digest={new_digest}" if arg.startswith("booley.spec-digest=") else arg
+        for arg in tampered["runArgs"]
+    ]
+    on_path.write_text(dc.render_devcontainer_json(tampered), encoding="utf-8")
+    stamp_file = runtime_spec.stamp_path(project)
+    stamp_data = json.loads(stamp_file.read_text(encoding="utf-8"))
+    stamp_data["spec_sha256"] = new_digest
+    stamp_data["file_sha256"] = hashlib.sha256(on_path.read_bytes()).hexdigest()
+    stamp_file.write_text(json.dumps(stamp_data), encoding="utf-8")
+    assert runtime_spec.t3_policy_path(project).is_file()
+    with pytest.raises(
+        runtime_spec.RuntimeSpecError, match="T3 Code policy digest label has drifted"
+    ):
+        runtime_spec.validate(project, tampered, on_path)

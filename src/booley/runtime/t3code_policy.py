@@ -50,10 +50,10 @@ def _append_signin_scripts(
     return True
 
 
-def narrowed_policy(
+def narrowed_policy_with_signin_status(
     base: bytes, cli_policies: Mapping[str, str], *, sandbox_login: bool = False
-) -> bytes:
-    """Return *base* narrowed to *cli_policies* and, under *sandbox_login*, with sign-in actions.
+) -> tuple[bytes, bool]:
+    """Return ``(policy_bytes, signin_added)`` for *base* narrowed to *cli_policies*.
 
     Drivers are only removed, never added. When nothing changes, *base* is returned
     byte for byte. Raises ``ValueError`` when *base* lacks the expected JSON structure.
@@ -78,5 +78,16 @@ def narrowed_policy(
         root["limits"] = limits | {"providers": providers}
     scripts_changed = _append_signin_scripts(root, cli_policies, kept) if sandbox_login else False
     if not drivers_changed and not scripts_changed:
-        return base
-    return (json.dumps(root, indent=2) + "\n").encode("utf-8")
+        return base, False
+    return (json.dumps(root, indent=2) + "\n").encode("utf-8"), scripts_changed
+
+
+def narrowed_policy(
+    base: bytes, cli_policies: Mapping[str, str], *, sandbox_login: bool = False
+) -> bytes:
+    """Return *base* narrowed to *cli_policies* and, under *sandbox_login*, with sign-in actions.
+
+    Drivers are only removed, never added. When nothing changes, *base* is returned
+    byte for byte. Raises ``ValueError`` when *base* lacks the expected JSON structure.
+    """
+    return narrowed_policy_with_signin_status(base, cli_policies, sandbox_login=sandbox_login)[0]

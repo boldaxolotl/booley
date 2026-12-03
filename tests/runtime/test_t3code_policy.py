@@ -76,6 +76,13 @@ def test_sandbox_login_adds_signin_actions_only_for_subscription_clis() -> None:
             codex_image, {"claude": "subscription", "codex": "subscription"}, sandbox_login=True
         )
     ) == [*base_ids, "booley-signin-codex"]
+    from booley.runtime.t3code_policy import narrowed_policy_with_signin_status
+
+    no_driver_bytes, no_driver_added = narrowed_policy_with_signin_status(
+        codex_image, {"claude": "subscription"}, sandbox_login=True
+    )
+    assert no_driver_added is False
+    assert _script_ids(no_driver_bytes) == base_ids
     malformed = b'{"limits": {"providers": {"allowedDrivers": ["codex"]}}, "settings": {}}'
     with pytest.raises(ValueError, match="defaultProjectScripts"):
         narrowed_policy(malformed, {"codex": "subscription"}, sandbox_login=True)
