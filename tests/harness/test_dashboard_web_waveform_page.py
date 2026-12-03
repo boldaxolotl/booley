@@ -480,6 +480,7 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
         (0, 1000),
     ]
     steps = [
+        {"wheel": {"x": 100, "deltaY": 0}},
         {"wheel": {"x": 100, "deltaY": -100}},
         {"clickButton": "wave-zoom-in"},
         {"clickButton": "wave-zoom-out"},
@@ -617,6 +618,7 @@ def test_click_places_cursor_and_displays_exact_point_values(
                 "mode": "page",
                 "url": url,
                 "width": 400,
+                "shrinkPlotOnValues": 320,
                 "steps": [{"clickCanvas": {"x": 100}}],
                 "routes": {
                     "/api/waveform/info": [_ok(info)],
@@ -634,4 +636,5 @@ def test_click_places_cursor_and_displays_exact_point_values(
         assert len(pt_fetches) == 1 and client.get(pt_fetches[0]["url"]).json() == pt_resp.json()
     assert out["url"] == url and "25t" in out["cursorText"] and "250ps" in out["cursorText"]
     assert [v["text"] for v in out["values"]] == ["0A", "10"]
+    assert out["canvas"]["styleWidth"] == "320px"
     assert any(o["op"] == "lineTo" and o["stroke"] == "oklch(48.8% 0.217 264)" for o in out["ops"])

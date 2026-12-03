@@ -53,7 +53,7 @@
 .wave-controls button:disabled { opacity: 0.5; cursor: default; }
 .wave-view {
   display: grid;
-  grid-template-columns: minmax(10rem, max-content) minmax(4.5rem, max-content) minmax(0, 1fr);
+  grid-template-columns: minmax(10rem, max-content) 8rem minmax(0, 1fr);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--wave-bg);
@@ -61,7 +61,7 @@
 }
 .wave-view[data-state="loading"] canvas { visibility: hidden; }
 .wave-labels { max-width: 40vw; border-right: 1px solid var(--border); background: var(--card); }
-.wave-values { max-width: 14rem; border-right: 1px solid var(--border); background: var(--card); }
+.wave-values { min-width: 0; border-right: 1px solid var(--border); background: var(--card); }
 .wave-corner, .wave-label, .wave-value {
   display: block;
   padding: 0 0.6rem;

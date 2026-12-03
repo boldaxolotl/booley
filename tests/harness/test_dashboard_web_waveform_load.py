@@ -215,16 +215,24 @@ def test_a_newer_point_request_stops_the_older_engine_process_without_stopping_w
             _window, client, world.wt, trace, view="v0", ticks="0:100", columns=2
         )
         old_point = pool.submit(_point, client, world.wt, trace, view="v0", tick=10)
-        wait_for(
-            lambda: len(fake.calls()) >= 2,
-            failure="window and older point engine processes did not start",
-            timeout_s=hang_guard_s(),
-        )
-        new_point = _point(client, world.wt, trace, view="v0", tick=20)
-        old_point_res = old_point.result(timeout=hang_guard_s())
-        assert not win_req.done(), "a point request must not supersede a window request"
-        win_finish = _window(client, world.wt, trace, view="v0", ticks="0:200", columns=2)
-        win_old_res = win_req.result(timeout=hang_guard_s())
+        try:
+            wait_for(
+                lambda: len(fake.calls()) >= 2,
+                failure="window and older point engine processes did not start",
+                timeout_s=hang_guard_s(),
+            )
+            new_point = _point(client, world.wt, trace, view="v0", tick=20)
+            old_point_res = old_point.result(timeout=hang_guard_s())
+            assert not win_req.done(), "a point request must not supersede a window request"
+            win_finish = _window(client, world.wt, trace, view="v0", ticks="0:200", columns=2)
+            win_old_res = win_req.result(timeout=hang_guard_s())
+        finally:
+            if not old_point.done():
+                _point(client, world.wt, trace, view="v0", tick=20)
+                old_point.result(timeout=hang_guard_s())
+            if not win_req.done():
+                _window(client, world.wt, trace, view="v0", ticks="0:200", columns=2)
+                win_req.result(timeout=hang_guard_s())
 
     assert new_point.status_code == 200, new_point.text
     assert old_point_res.status_code == 409, old_point_res.text

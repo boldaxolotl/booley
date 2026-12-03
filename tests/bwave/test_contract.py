@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
+from starlette.datastructures import QueryParams
 
 from booley.bwave.contract import (
     BEYOND_RANGE_MARKER,
@@ -31,10 +32,10 @@ from booley.bwave.contract import (
 from booley.bwave.waveform_store import decode_trace_info, window_options
 from booley.flows.sim.trace_session import TraceSession
 from booley.harness.dashboard.web_waveform import (
-    PointQuery,
+    EngineQueries,
+    RecordedTraces,
     WindowQuery,
-    _decode_point,
-    point_command,
+    point,
     window_command,
 )
 from tests.bwave.native_binary import require_native_binary as _native_bwave_binary
@@ -120,8 +121,9 @@ def test_native_window_answers_the_dashboard_window_command(store: Path) -> None
 
 
 def test_native_point_returns_exact_value_inside_a_thinned_column(
-    store: Path, tmp_path: Path
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(_native_bwave_binary()))
     win = json.loads(
         _run(
             *window_command(
@@ -135,22 +137,6 @@ def test_native_point_returns_exact_value_inside_a_thinned_column(
         win["rows"][0]["changes"][0]["count"] > 1 and win["rows"][0]["changes"][0]["value"] == "4"
     )
 
-    def query_point(target: Path, rows: tuple[str, ...], tick: int) -> dict[str, object]:
-        u64_max = (1 << 64) - 1
-        at_end = tick == u64_max
-        ticks = f"{u64_max - 1}:{u64_max}" if at_end else f"{tick}:{tick + 1}"
-        cmd = point_command(
-            "bwave", target, PointQuery("v", tick, window_options(rows, ticks, "1"), at_end)
-        )
-        res = _run(*cmd[1:])
-        assert res.returncode == EXIT_OK, res.stderr
-        return _decode_point(res.stdout.encode("utf-8"), tick, at_end=at_end)
-
-    at_35 = query_point(store, ("tb.data[7:0]%h", "tb.clk%b"), 35)
-    assert [(r["value"], r["bits"]) for r in at_35["rows"]] == [("2", "00000010"), ("1", "1")]
-    at_20 = query_point(store, ("tb.data[7:0]%h", "tb.clk%b"), 20)
-    assert [(r["value"], r["bits"]) for r in at_20["rows"]] == [("1", "00000001"), ("0", "0")]
-
     u64_max = (1 << 64) - 1
     big_vcd = tmp_path / "big.vcd"
     big_vcd.write_bytes(
@@ -160,6 +146,26 @@ def test_native_point_returns_exact_value_inside_a_thinned_column(
         ).encode()
     )
     big = _build_store(big_vcd, tmp_path / "big.fst")
+
+    class _NamedTraces(RecordedTraces):
+        def __init__(self, traces: frozenset[Path]) -> None:
+            self._traces = traces
+
+        def named(self, worktree: Path) -> frozenset[Path]:
+            return self._traces
+
+    queries = EngineQueries()
+    recorded = _NamedTraces(frozenset({store.resolve(), big.resolve()}))
+
+    def query_point(target: Path, rows: tuple[str, ...], tick: int) -> dict[str, object]:
+        params = QueryParams([("view", "v"), ("tick", str(tick)), *(("row", r) for r in rows)])
+        return point(queries, recorded, tmp_path, str(target), params)
+
+    at_35 = query_point(store, ("tb.data[7:0]%h", "tb.clk%b"), 35)
+    assert [(r["value"], r["bits"]) for r in at_35["rows"]] == [("2", "00000010"), ("1", "1")]
+    at_20 = query_point(store, ("tb.data[7:0]%h", "tb.clk%b"), 20)
+    assert [(r["value"], r["bits"]) for r in at_20["rows"]] == [("1", "00000001"), ("0", "0")]
+
     assert query_point(big, ("tb.en%b",), (1 << 63) - 1)["rows"][0]["value"] == "1"
     assert query_point(big, ("tb.en%b",), 1 << 63)["rows"][0]["value"] == "0"
     assert query_point(big, ("tb.en%b",), u64_max)["rows"][0]["value"] == "1"

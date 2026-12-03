@@ -339,6 +339,9 @@ function boot() {
   const currentWidth = () => Math.max(1, Math.floor(plotEl.clientWidth));
   function redraw() {
     if (!isReady()) return;
+    cornerEl.textContent = latestInfo.time_unit || 'ticks';
+    populateLabels(latestWindow.rows.map((r) => r.name));
+    populateValues();
     const width = currentWidth();
     const drawing = buildDrawing(latestInfo, latestWindow, width, cursorTick);
     const dpr = Math.max(1, window.devicePixelRatio || 1);
@@ -347,9 +350,6 @@ function boot() {
     const ctx = canvasEl.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderWaveform(ctx, drawing, readPalette());
-    cornerEl.textContent = latestInfo.time_unit || 'ticks';
-    populateLabels(latestWindow.rows.map((r) => r.name));
-    populateValues();
     traceEl.textContent = selection.trace;
     rangeEl.textContent = `${latestWindow.start}:${latestWindow.end}`;
     cursorEl.textContent = cursorTick === null ? '' : formatCursorLabel(cursorTick, latestInfo.time_unit);
@@ -410,7 +410,7 @@ function boot() {
   fetchWindow(initialWidth);
 
   canvasEl.addEventListener('wheel', (e) => {
-    if (!isReady()) return;
+    if (!isReady() || !e.deltaY) return;
     e.preventDefault();
     const w = currentWidth();
     navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, canvasX(e.clientX) / w, e.deltaY < 0 ? 0.5 : 2));

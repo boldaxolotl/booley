@@ -138,6 +138,16 @@ const byId = (id) => {
 };
 const plot = byId('wave-plot');
 plot.clientWidth = scenario.width || 600;
+if (scenario.shrinkPlotOnValues !== undefined) {
+  const valuesNode = byId('wave-values');
+  const origReplace = valuesNode.replaceChildren;
+  valuesNode.replaceChildren = (...kids) => {
+    origReplace(...kids);
+    if (kids.some((k) => k && k.textContent && k.textContent.length > 1)) {
+      plot.clientWidth = scenario.shrinkPlotOnValues;
+    }
+  };
+}
 const canvas = byId('wave-canvas');
 const ops = [];
 const ctx = makeCanvasCtx(ops);
