@@ -14,12 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.flows.sim.trace_recipe import (
-    TraceMode,
-    TraceRecipeError,
-    require_cocotb_trace_mode,
-    resolve_verilator_trace_mode,
-)
+from booley.flows.sim.trace_recipe import TraceMode, TraceRecipeError, resolve_verilator_trace_mode
 from booley.fusesoc.fusesoc_registry import (
     OptionPatch,
     read_core,
@@ -60,14 +55,6 @@ def packaged_vcd_dump_source() -> Path:
     if not source.is_file():
         raise FuseSocError(f"packaged trace dump module is not a regular file: {source}")
     return source
-
-
-def validate_cocotb_trace_mode(target: str, mode: TraceMode) -> None:
-    """Raise a registry-shaped error when Cocotb cannot honor *mode*."""
-    try:
-        require_cocotb_trace_mode(target, mode)
-    except TraceRecipeError as exc:
-        raise FuseSocError(str(exc)) from exc
 
 
 def _target_dump_module_entry(core_doc: Mapping[str, Any], target: str) -> str | None:
