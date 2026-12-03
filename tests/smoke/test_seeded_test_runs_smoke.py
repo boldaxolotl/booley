@@ -26,6 +26,7 @@ from booley.config.project_config import normalize_tests_toml
 from booley.flows.sim.backends.cocotb import run_cocotb_sim
 from booley.flows.sim.backends.icarus import run_icarus_image
 from booley.flows.sim.backends.verilator import run_verilated_binary
+from booley.flows.sim.execution.engine import simulation_plusargs
 from booley.flows.target_test_plan import TargetTestPlan, build_target_test_plan
 from booley.flows.test_runs import MAX_SEED
 
@@ -172,3 +173,64 @@ def test_cocotb_seed_decides_python_random(tmp_path: Path) -> None:
         return _line(output, "DRAW")
 
     _assert_seed_decides(draw_at)
+
+
+_UNINIT_RTL = (
+    "module top(input logic clk, output logic [63:0] state); "
+    "always_ff @(posedge clk) state <= state; endmodule\n"
+)
+_COCOTB_RAND_RESET_MODULE = textwrap.dedent(
+    """\
+    import random
+    import cocotb
+
+    @cocotb.test()
+    async def test_state(dut):
+        cocotb.log.info("STATE %d %d", int(dut.state.value), random.getrandbits(64))
+    """
+)
+
+
+def test_cocotb_verilator_rand_reset_replays_and_varies_by_seed(tmp_path: Path) -> None:
+    _require("verilator", "cocotb-config", "make", "g++")
+    runner_mod = pytest.importorskip("cocotb_tools.runner")
+    rtl = tmp_path / "top.sv"
+    rtl.write_text(_UNINIT_RTL, encoding="utf-8")
+    build = tmp_path / "build"
+    runner_mod.get_runner("verilator").build(
+        sources=[rtl],
+        hdl_toplevel="top",
+        build_dir=build,
+        build_args=["--x-assign", "unique", "--x-initial", "unique", "-Wno-fatal", "-o", "Vtop"],
+    )
+    (build / "test_state_module.py").write_text(_COCOTB_RAND_RESET_MODULE, encoding="utf-8")
+    variants = {"default": "plain", "plain": [], "rand_init": ["+verilator+rand+reset+2"]}
+    section = normalize_tests_toml(
+        {"sim": {"tests": ["test_state"], "variants": {"test_state": variants}}}
+    )["sim"]
+    plan = build_target_test_plan("sim", section, adapter="cocotb", eda_tool="verilator")
+
+    def run_variant(variant: str, seed: int) -> tuple[int, int]:
+        launch = plan.launch((plan.run("test_state", variant, seed),))
+        work = tmp_path / f"run-{variant}-{seed}-{len(list(tmp_path.glob('run-*')))}"
+        rc = run_cocotb_sim(
+            build_dir=build,
+            eda_tool="verilator",
+            cocotb_module="test_state_module",
+            tests=["test_state"],
+            work_dir=work,
+            plusargs=simulation_plusargs(launch, {}),
+            seed=launch.seed,
+        )
+        output = (work / "run.log").read_text(encoding="utf-8")
+        assert rc == 0, output
+        state_val, py_draw = _line(output, "STATE").split()
+        return int(state_val), int(py_draw)
+
+    assert run_variant("plain", 1)[0] == 0
+    first = run_variant("rand_init", 1)
+    assert first[0] != 0 and run_variant("rand_init", 1) == first
+    other = run_variant("rand_init", _OTHER_SEED)
+    assert other[0] != first[0] and other[1] != first[1]
+    top = run_variant("rand_init", MAX_SEED)
+    assert run_variant("rand_init", MAX_SEED) == top and top[0] != first[0] and top[1] != first[1]

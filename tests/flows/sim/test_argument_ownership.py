@@ -54,6 +54,9 @@ class TestOptionKey:
             ("-w9", "-w9"),
             ("+verilator+seed+5", "+verilator+seed+"),
             ("verilator+seed+5", "+verilator+seed+"),
+            ("+verilator+coverage+file+out.dat", "+verilator+coverage+file+"),
+            ("verilator+coverage+file+out.dat", "+verilator+coverage+file+"),
+            ("+trace=1", "+trace"),
         ],
     )
     def test_canonical_key(self, token: str, key: str):
@@ -88,9 +91,21 @@ class TestLoaderRefusals:
         with pytest.raises(ValueError, match="is not allowed: the seed template sets it"):
             normalize_tests_toml(_section([argument], seed=template))
 
-    @pytest.mark.parametrize("argument", ["+verilator+seed+9", "+verilator+seed+"])
-    def test_verilator_seed_option_is_refused(self, argument: str):
-        with pytest.raises(ValueError, match="Booley passes the Verilator seed option itself"):
+    @pytest.mark.parametrize(
+        ("argument", "reason"),
+        [
+            ("+verilator+seed+9", "Booley passes the Verilator seed option itself"),
+            ("+verilator+seed+", "Booley passes the Verilator seed option itself"),
+            (
+                "+verilator+coverage+file+out.dat",
+                "Booley passes the Verilator coverage file option itself",
+            ),
+            ("+trace", "waveform tracing"),
+            ("+trace=1", "waveform tracing"),
+        ],
+    )
+    def test_verilator_seed_option_is_refused(self, argument: str, reason: str):
+        with pytest.raises(ValueError, match=reason):
             normalize_tests_toml(_section([argument]))
 
     def test_getopt_argument_of_another_name_than_a_plusarg_template_loads(self):
@@ -129,6 +144,17 @@ class TestTargetPlusargOwnership:
         with pytest.raises(TestVariantError, match="the launch is refused"):
             simulation_plusargs(plan.launch((carried,)), {})
 
+    @pytest.mark.parametrize(
+        "argument", ["+verilator+seed+5", "+verilator+coverage+file+out.dat", "+trace", "+trace=1"]
+    )
+    def test_launch_refuses_carried_reserved_options_on_cocotb(self, argument: str):
+        plan = build_target_test_plan(
+            "sim", {"tests": ["stress"]}, adapter="cocotb", eda_tool="verilator"
+        )
+        carried = build_test_run("stress", variant="a", seed=3, args=(argument,))
+        with pytest.raises(TestVariantError, match="the launch is refused"):
+            simulation_plusargs(plan.launch((carried,)), {})
+
     def test_select_and_seed_replace_a_target_plusarg_of_the_same_option(self):
         plan = _plan([], seed="+seed={seed}")
         parameters = {
@@ -151,6 +177,11 @@ class TestTargetPlusargOwnership:
             ("+test=other", "the select template sets it"),
             ("+seed=99", "the seed template sets it"),
             ("++width=99", "which the simulator reads as another option"),
+            ("+trace", "waveform tracing"),
+            (
+                "+verilator+coverage+file+x.dat",
+                "Booley passes the Verilator coverage file option itself",
+            ),
         ],
     )
     def test_carried_test_run_is_refused_where_its_argument_is_owned(
