@@ -1045,6 +1045,13 @@ def _outer_claim(store: SlotStore) -> SlotToken:
     )
 
 
+def _planned(claim: MemoryClaim) -> Any:
+    """*claim* as an item takes it: planned once, never planned again."""
+    from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
+
+    return PlannedClaim(lambda: MemoryAdmissionPlan(claim), None)
+
+
 class _FixedSizing:
     """Stands in for ``MemorySizing``: every work item claims the same reservation."""
 
@@ -1052,8 +1059,8 @@ class _FixedSizing:
         self.claim = claim
         self.warnings: list[str] = []
 
-    def plan_work_item(self, _request: object, *, build: bool) -> MemoryClaim:
-        return self.claim
+    def plan_work_item(self, _request: object, *, build: bool) -> Any:
+        return _planned(self.claim)
 
 
 def _managed(store: SlotStore, outer, *, holders: int = 2, **overrides: Any) -> AdmissionContext:
@@ -1090,7 +1097,8 @@ def _item_capacity(
     """Capacity whose every work item takes the admission's claim for itself."""
     sizing = admission.memory_sizing
     claim = sizing.claim if isinstance(sizing, _FixedSizing) else _holder_claim(lanes)
-    return _pinned_lanes(admission, manifest, project_data, lambda _item: claim, lanes=lanes)
+    planned = _planned(claim)
+    return _pinned_lanes(admission, manifest, project_data, lambda _item: planned, lanes=lanes)
 
 
 def _capacity(
