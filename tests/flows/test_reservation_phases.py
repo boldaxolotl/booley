@@ -223,7 +223,10 @@ def test_synth_target_end_is_reported_unless_baseline(
         return SynthMetrics(), ""
 
     monkeypatch.setattr(flow, "_synthesize_target", synthesize)
-    publish = lambda _metrics: None  # noqa: E731
+
+    def publish(_metrics: object) -> None:
+        pass
+
     if failure == "raises":
         with pytest.raises(RuntimeError):
             flow._run_target("a", publish)
@@ -331,7 +334,10 @@ def test_fpga_target_end_is_reported_unless_baseline(
         return FpgaMetrics(), ""
 
     monkeypatch.setattr(flow, "_implement_target", implement)
-    publish = lambda _metrics: None  # noqa: E731
+
+    def publish(_metrics: object) -> None:
+        pass
+
     if failure == "raises":
         with pytest.raises(RuntimeError):
             flow._run_target("a", publish)
