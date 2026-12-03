@@ -461,7 +461,9 @@ def _selected_runs(
         return ()
     if test_runs is None:
         adapter = simulation_adapter_kind(inspection.eda_tool, inspection.flow_options)
-        plan = target_test_plan(handle, adapter, inspection.parameters)
+        plan = target_test_plan(
+            handle, adapter, inspection.parameters, eda_tool=inspection.eda_tool
+        )
         test_runs = plan.default_runs_for(selected_tests)
     names = [run.name for run in test_runs]
     tests = tuple(dict.fromkeys(run.test for run in test_runs))

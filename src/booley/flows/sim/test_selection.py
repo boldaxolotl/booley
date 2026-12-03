@@ -169,7 +169,9 @@ class SimulationTestSelectionMixin:
         handle = self._target_handle(target)
         inspection = TargetCatalog.build(handle.project_root).inspect(handle)
         adapter = simulation_adapter_kind(inspection.eda_tool, inspection.flow_options)
-        return target_test_plan(handle, adapter, inspection.parameters)
+        return target_test_plan(
+            handle, adapter, inspection.parameters, eda_tool=inspection.eda_tool
+        )
 
     def _validate_test_plans(
         self, targets: list[str], test_names_map: Mapping[str, list[str]] | None = None

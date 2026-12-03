@@ -158,13 +158,74 @@ class TestBuildPlan:
         assert message.startswith("tests.toml [sim].default_seed cannot apply. Target 'sim'")
         assert 'seed = "+seed={seed}"' in message
 
-    def test_cocotb_variant_with_arguments_is_refused(self):
+    @pytest.mark.parametrize("eda_tool", [None, "icarus", "iverilog", "vcs"])
+    def test_cocotb_variant_with_arguments_is_refused(self, eda_tool: str | None):
+        section = normalize_tests_toml(_SECTION)["sim"]
         with pytest.raises(TestVariantError) as excinfo:
-            _plan("cocotb")
+            build_target_test_plan("sim", section, adapter="cocotb", eda_tool=eda_tool)
         assert str(excinfo.value) == (
             "tests.toml [sim].variants.stress.short carries arguments, but a Cocotb "
             "Target's Test Variants carry environment only; move the values into env"
         )
+
+    def test_cocotb_verilator_accepts_plusarg_variants(self):
+        section = normalize_tests_toml(
+            {
+                "sim": {
+                    "tests": ["stress"],
+                    "variants": {
+                        "stress": {
+                            "default": "plain",
+                            "plain": [],
+                            "rand": {"args": ["+verilator+rand+reset+2"], "env": {"MODE": "r"}},
+                        }
+                    },
+                }
+            }
+        )["sim"]
+        plan = build_target_test_plan("sim", section, adapter="cocotb", eda_tool="verilator")
+        run = plan.run("stress", "rand")
+        assert run.args == ("+verilator+rand+reset+2",)
+        assert run.env == (("MODE", "r"),)
+
+    @pytest.mark.parametrize(
+        "argument",
+        [
+            "--trace",
+            "--trace-file=dump.vcd",
+            "--trace-flush",
+            "--coverage-per-instance",
+            "--help",
+            "-t",
+            "+width=9",
+            "+verilator+seed+5",
+            "+trace",
+            "+trace=1",
+            "+verilator+coverage+file+out.dat",
+        ],
+    )
+    def test_cocotb_verilator_refuses_disallowed_variant_arguments(self, argument: str):
+        section = {"tests": ["stress"], "variants": {"stress": {"default": "a", "a": [argument]}}}
+        with pytest.raises(TestVariantError):
+            build_target_test_plan(
+                "sim", section, adapter="cocotb", eda_tool="verilator", target_plusargs=("width",)
+            )
+        clean = build_target_test_plan(
+            "sim",
+            {"tests": ["stress"]},
+            adapter="cocotb",
+            eda_tool="verilator",
+            target_plusargs=("width",),
+        )
+        with pytest.raises(TestVariantError):
+            clean.require_applicable(build_test_run("stress", seed=1, args=(argument,)))
+        icarus = build_target_test_plan(
+            "sim", {"tests": ["stress"]}, adapter="cocotb", eda_tool="icarus"
+        )
+        with pytest.raises(TestVariantError, match="carry environment only"):
+            icarus.require_applicable(
+                build_test_run("stress", seed=1, args=("+verilator+rand+reset+2",))
+            )
 
     def test_variant_overriding_a_target_plusarg_is_refused(self):
         section = normalize_tests_toml(_SECTION)["sim"]
@@ -312,12 +373,44 @@ class TestLaunch:
         assert launch.arguments == ()
         assert launch.seed == 1
 
+    def test_cocotb_launch_forwards_shared_args_and_suppresses_select(self):
+        section = normalize_tests_toml(
+            {
+                "sim": {
+                    "tests": ["a", "b"],
+                    "variants": {
+                        "a": {
+                            "default": "rand",
+                            "rand": {"args": ["+verilator+rand+reset+2"], "env": {"M": "1"}},
+                        },
+                        "b": {
+                            "default": "rand",
+                            "rand": {"args": ["+verilator+rand+reset+2"], "env": {"M": "1"}},
+                        },
+                    },
+                }
+            }
+        )["sim"]
+        plan = build_target_test_plan("sim", section, adapter="cocotb", eda_tool="verilator")
+        for runs in (
+            (plan.run("a", "rand", 7),),
+            (plan.run("a", "rand", 7), plan.run("b", "rand", 7)),
+        ):
+            launch = plan.launch(runs)
+            assert launch.select is None
+            assert launch.variant_arguments == ("+verilator+rand+reset+2",)
+            assert launch.arguments == ("+verilator+rand+reset+2",)
+            assert launch.environment == (("M", "1"),)
+            assert launch.seed == 7
+
     def test_runs_that_differ_never_share_a_process(self):
         plan = _plan()
         with pytest.raises(ValueError, match="cannot share one simulator process"):
             plan.launch((plan.run("reset", seed=1), plan.run("stress", seed=2)))
         with pytest.raises(ValueError, match="cannot share one simulator process"):
             plan.launch((plan.run("reset"), plan.run("stress", "fault")))
+        with pytest.raises(ValueError, match="cannot share one simulator process"):
+            plan.launch((plan.run("stress", "short"), plan.run("stress", "soak")))
 
 
 class TestBatching:
@@ -354,6 +447,37 @@ class TestBatching:
         runs = (plan.run("c", "plain"), build_test_run("c", variant="twin", seed=1))
         batches = batch_test_runs(runs, one_process_per_run=False)
         assert [len(batch) for batch in batches] == [1, 1]
+
+    def test_cocotb_batches_split_by_args_environment_and_seed(self):
+        section = normalize_tests_toml(
+            {
+                "sim": {
+                    "tests": ["a", "b", "c"],
+                    "variants": {
+                        "a": {
+                            "default": "plain",
+                            "plain": [],
+                            "rand": ["+verilator+rand+reset+2"],
+                        },
+                        "b": {
+                            "default": "plain",
+                            "plain": [],
+                            "rand": ["+verilator+rand+reset+2"],
+                        },
+                        "c": {"default": "plain", "plain": [], "slow": {"env": {"SPEED": "slow"}}},
+                    },
+                }
+            }
+        )["sim"]
+        plan = build_target_test_plan("sim", section, adapter="cocotb", eda_tool="verilator")
+        runs = plan.resolve(["a+rand", "c", "b+rand", "c+slow", "a+rand@5"])
+        batches = batch_test_runs(runs, one_process_per_run=False)
+        assert [[run.name for run in batch] for batch in batches] == [
+            ["a+rand@1", "b+rand@1"],
+            ["c+plain@1"],
+            ["c+slow@1"],
+            ["a+rand@5"],
+        ]
 
 
 def test_the_plan_module_reads_no_file_and_only_its_loader_does():

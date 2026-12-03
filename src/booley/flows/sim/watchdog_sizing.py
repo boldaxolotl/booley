@@ -103,7 +103,11 @@ def _resolved_work_units(
     # Sizing only: every HDL simulator launches one process per Test Run, and
     # the seeded one accepts each seed form the real Target might accept.
     plan = load_target_test_plan(
-        work_dir, target, identity=identity, adapter="cocotb" if cocotb else "verilator"
+        work_dir,
+        target,
+        identity=identity,
+        adapter="cocotb" if cocotb else "verilator",
+        eda_tool="verilator",
     )
     plan = replace(
         plan, tests=tuple(registered), skipped=tuple(name for name in registered if name in skips)

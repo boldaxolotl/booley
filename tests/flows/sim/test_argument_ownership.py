@@ -54,6 +54,9 @@ class TestOptionKey:
             ("-w9", "-w9"),
             ("+verilator+seed+5", "+verilator+seed+"),
             ("verilator+seed+5", "+verilator+seed+"),
+            ("+verilator+coverage+file+out.dat", "+verilator+coverage+file+"),
+            ("verilator+coverage+file+out.dat", "+verilator+coverage+file+"),
+            ("+trace=1", "+trace"),
         ],
     )
     def test_canonical_key(self, token: str, key: str):
@@ -88,9 +91,21 @@ class TestLoaderRefusals:
         with pytest.raises(ValueError, match="is not allowed: the seed template sets it"):
             normalize_tests_toml(_section([argument], seed=template))
 
-    @pytest.mark.parametrize("argument", ["+verilator+seed+9", "+verilator+seed+"])
-    def test_verilator_seed_option_is_refused(self, argument: str):
-        with pytest.raises(ValueError, match="Booley passes the Verilator seed option itself"):
+    @pytest.mark.parametrize(
+        ("argument", "reason"),
+        [
+            ("+verilator+seed+9", "Booley passes the Verilator seed option itself"),
+            ("+verilator+seed+", "Booley passes the Verilator seed option itself"),
+            (
+                "+verilator+coverage+file+out.dat",
+                "Booley passes the Verilator coverage file option itself",
+            ),
+            ("+trace", "waveform tracing"),
+            ("+trace=1", "waveform tracing"),
+        ],
+    )
+    def test_verilator_seed_option_is_refused(self, argument: str, reason: str):
+        with pytest.raises(ValueError, match=reason):
             normalize_tests_toml(_section([argument]))
 
     def test_getopt_argument_of_another_name_than_a_plusarg_template_loads(self):
@@ -151,6 +166,11 @@ class TestTargetPlusargOwnership:
             ("+test=other", "the select template sets it"),
             ("+seed=99", "the seed template sets it"),
             ("++width=99", "which the simulator reads as another option"),
+            ("+trace", "waveform tracing"),
+            (
+                "+verilator+coverage+file+x.dat",
+                "Booley passes the Verilator coverage file option itself",
+            ),
         ],
     )
     def test_carried_test_run_is_refused_where_its_argument_is_owned(

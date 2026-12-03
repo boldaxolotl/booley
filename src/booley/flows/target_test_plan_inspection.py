@@ -146,6 +146,7 @@ def _audit_test_run_plans(
                 section,
                 adapter=_simulation_adapter(inspection),
                 target_plusargs=plusarg_parameter_names(inspection.parameters),
+                eda_tool=inspection.eda_tool,
             )
         except ValueError as exc:
             findings.fail(

@@ -17,6 +17,8 @@ from typing import Any
 
 from booley.config.tests_toml_rules import (
     DEFAULT_SEED,
+    TRACE_OPTION,
+    VERILATOR_COVERAGE_FILE_OPTION,
     VERILATOR_SEED_OPTION,
     TestRunNameError,
     TestVariant,
@@ -485,6 +487,8 @@ def _reserved_option_keys(normalized: Mapping[str, Any]) -> dict[str, str]:
     reserved = {
         _select_option_key(normalized): "the select template sets it",
         VERILATOR_SEED_OPTION: "Booley passes the Verilator seed option itself",
+        VERILATOR_COVERAGE_FILE_OPTION: "Booley passes the Verilator coverage file option itself",
+        TRACE_OPTION: "Booley owns +trace for waveform tracing",
     }
     if "seed" in normalized:
         seed_key = option_key(normalized["seed"].format(seed=DEFAULT_SEED))

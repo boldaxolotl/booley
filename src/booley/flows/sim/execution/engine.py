@@ -19,6 +19,9 @@ from fusesoc.vlnv import Vlnv
 
 from booley.config.project_config import load_test_configuration_field, lookup_target_section
 from booley.config.tests_toml_rules import (
+    TRACE_OPTION,
+    VERILATOR_COVERAGE_FILE_OPTION,
+    VERILATOR_SEED_OPTION,
     TestVariantError,
     adapter_argument,
     option_key,
@@ -1490,6 +1493,7 @@ def history_test_names(
         handle,
         "cocotb" if prepared.resolved.cocotb_module else prepared.eda_tool,
         prepared.resolved.parameters,
+        eda_tool=prepared.eda_tool,
     )
     return tuple(plan.history_test_name(run) for run in runs if run.test is not None)
 
@@ -1508,9 +1512,11 @@ def _selection_run_groups(
         handle,
         simulation_adapter_kind(inspection.eda_tool, inspection.flow_options),
         getattr(inspection, "parameters", {}),
+        eda_tool=inspection.eda_tool,
     )
     if isinstance(selection, DefaultSelection):
-        return (group_test_runs(plan, (), None),)
+        runs = plan.default_runs() or group_test_runs(plan, (), None)
+        return batch_test_runs(runs, one_process_per_run=not cocotb)
     if isinstance(selection, SelectedTestRuns):
         return batch_test_runs(selection.runs, one_process_per_run=not cocotb)
     if not isinstance(selection, NamedTests):
@@ -1545,7 +1551,11 @@ def _launch_environment(
 
 
 def target_test_plan(
-    handle: TargetHandle, adapter: str, parameters: Mapping[str, Any]
+    handle: TargetHandle,
+    adapter: str,
+    parameters: Mapping[str, Any],
+    *,
+    eda_tool: str | None = None,
 ) -> TargetTestPlan:
     """Build the Test Run plan of one resolved Target from its checkout."""
     return load_target_test_plan(
@@ -1554,6 +1564,7 @@ def target_test_plan(
         identity=handle.identity,
         adapter=adapter,
         target_plusargs=plusarg_parameter_names(parameters),
+        eda_tool=eda_tool,
     )
 
 
@@ -1586,7 +1597,11 @@ def simulation_plusargs(launch: TestRunLaunch, parameters: Mapping[str, Any]) ->
     """
     rendered = _parameter_plusargs(parameters)
     booley_keys = {option_key(argument) for argument in launch.booley_arguments}
-    owned = booley_keys | {option_key(f"+{name}") for name in plusarg_parameter_names(parameters)}
+    owned = (
+        booley_keys
+        | {VERILATOR_SEED_OPTION, VERILATOR_COVERAGE_FILE_OPTION, TRACE_OPTION}
+        | {option_key(f"+{name}") for name in plusarg_parameter_names(parameters)}
+    )
     for argument in launch.variant_arguments:
         if option_key(argument) in owned:
             raise TestVariantError(
@@ -1609,7 +1624,7 @@ def _artifact_group(plan: TargetTestPlan, runs: tuple[TestRun, ...], cocotb: boo
     first = runs[0]
     if not cocotb:
         return first.name if first.test is not None else ""
-    plain = first.seed == plan.default_seed and not first.env
+    plain = first.seed == plan.default_seed and not first.env and not first.args
     if plain and all(plan.runs_default_variant(run) for run in runs):
         return "batch"
     names = "\n".join(run.name for run in runs)
@@ -1746,6 +1761,8 @@ def _process_launch_fields(
     test_names: tuple[str, ...],
     test_runs: tuple[TestRun, ...] | None,
     plusargs_suffix: tuple[str, ...] = (),
+    *,
+    eda_tool: str | None = None,
 ) -> dict[str, Any]:
     """The fields of one simulator process that its Test Runs decide.
 
@@ -1755,7 +1772,7 @@ def _process_launch_fields(
     apply.
     """
     cocotb = adapter == "cocotb"
-    plan = target_test_plan(handle, adapter, parameters)
+    plan = target_test_plan(handle, adapter, parameters, eda_tool=eda_tool)
     runs = group_test_runs(plan, test_names, test_runs)
     launch = plan.launch(runs)
     return {
@@ -1806,7 +1823,13 @@ def prepare_simulation_work(
     parameters = prepared.resolved.parameters
     try:
         launch_fields = _process_launch_fields(
-            handle, adapter, parameters, identity.selected_tests, test_runs, plusargs_suffix
+            handle,
+            adapter,
+            parameters,
+            identity.selected_tests,
+            test_runs,
+            plusargs_suffix,
+            eda_tool=prepared.eda_tool,
         )
     except ValueError as exc:
         # A tests.toml declaration this Target cannot apply: nothing may launch.
@@ -1864,7 +1887,12 @@ def _preview_work(
         top=inspection.toplevel,
         cocotb_module=str(inspection.flow_options.get("cocotb_module") or ""),
         **_process_launch_fields(
-            handle, "cocotb" if cocotb else eda_tool, inspection.parameters, test_names, test_runs
+            handle,
+            "cocotb" if cocotb else eda_tool,
+            inspection.parameters,
+            test_names,
+            test_runs,
+            eda_tool=eda_tool,
         ),
         **_project_run_fields(root),
     )

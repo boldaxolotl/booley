@@ -58,6 +58,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from booley.config.tests_toml_rules import VERILATOR_SEED_OPTION
 from booley.core.boundary import BoundaryError
 from booley.flows.run_log import write_run_log
 from booley.flows.sim.adapter_contract import PreparedSimulationWork, run_adapter_entry
@@ -511,14 +512,15 @@ def _build_cocotb_env(
 
 
 def _build_run_cmd(
-    *, eda_tool: str, build_dir: Path, plusargs: list[str], vcd: bool
+    *, eda_tool: str, build_dir: Path, plusargs: list[str], vcd: bool, seed: int | None = None
 ) -> list[str] | None:
     """Assemble the sim invocation for one cocotb run; None when unbuilt.
 
     Plusargs follow SETUP-7: a ``+…`` token is a plusarg, a ``-…`` token is
     forwarded verbatim. Trace flags are owned here (mirroring the other
     run-halves): Icarus gets ``+trace`` (fires the traced build's dump module),
-    Verilator gets cocotb's ``--trace --trace-file`` main flags.
+    Verilator gets cocotb's ``--trace --trace-file`` main flags and, when
+    seeded, ``+verilator+seed+<seed>``.
     """
     plus = [pa if pa.startswith(("+", "-")) else f"+{pa}" for pa in plusargs]
     if eda_tool == "icarus":
@@ -535,6 +537,8 @@ def _build_run_cmd(
     if exe is None:
         return None
     cmd = [str(exe), *plus]
+    if seed is not None:
+        cmd.append(f"{VERILATOR_SEED_OPTION}{seed}")
     if vcd:
         cmd += ["--trace", "--trace-file", _DEFAULT_VCD_NAME]
     return cmd
@@ -794,7 +798,9 @@ def _prepare_invocation(
     """
     try:
         env = _build_cocotb_env(build_dir, cocotb_module, tests, results_file, seed)
-        cmd = _build_run_cmd(eda_tool=eda_tool, build_dir=build_dir, plusargs=plusargs, vcd=vcd)
+        cmd = _build_run_cmd(
+            eda_tool=eda_tool, build_dir=build_dir, plusargs=plusargs, vcd=vcd, seed=seed
+        )
     except FileNotFoundError:
         return _reported_infra_failure(work_dir, COCOTB_CONFIG_MISSING_MSG)
     except subprocess.CalledProcessError as exc:
@@ -1048,7 +1054,11 @@ def run_cocotb_sim(
     seed: int | None = None,
     trace_convert_timeout: int = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S,
 ) -> int:
-    """Run the edalize-built Cocotb simulator once; *seed* seeds cocotb's Python side."""
+    """Run the edalize-built Cocotb simulator once.
+
+    *seed* seeds cocotb's Python side and, on Verilator, Verilator's
+    ``+verilator+seed+<seed>``.
+    """
     tests = list(tests or [])
     run = _prepare_cocotb_run(
         build_dir,
