@@ -343,6 +343,18 @@ def test_isolated_coverage_build_resolves_in_place(
         artifact_root=tmp_path / "artifacts",
         trace=trace,
     )
-    assert {source.path for source in request.target.sources} == {"rtl/top.v", "dep/dep.v"}
+    compiled = {s.path for s in request.target.sources if s.kind == "rtl"}
+    headers = {
+        (s.native_path, s.path)
+        for s in request.target.sources
+        if s.kind == "foreign" and s.export_qualified
+    }
+    assert compiled == {"rtl/top.v", "dep/dep.v"}
+    assert headers == {
+        ("src/acme_lib_design_1/rtl/inc/listed.vh", "rtl/inc/listed.vh"),
+        ("src/acme_lib_design_1/rtl/inc/keep.vh", "rtl/inc/keep.vh"),
+        ("src/acme_lib_dep_1/dep/inc/dep.vh", "dep/inc/dep.vh"),
+    }
+    assert not any(s.export_qualified for s in request.target.sources if s.kind == "rtl")
     exports = {Path(f.name).parts[:2] for f in resolved.files if f.is_include}
     assert exports == {("src", "acme_lib_design_1"), ("src", "acme_lib_dep_1")}
