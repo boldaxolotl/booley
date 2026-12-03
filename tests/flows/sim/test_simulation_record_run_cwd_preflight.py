@@ -22,6 +22,7 @@ from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.run_directory import RunDirectory, claimed_run_directory
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.flows.sim.leased_session import canned_build_session
 from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
 from tests.flows.sim.simulation_record_test_support import (
@@ -380,3 +381,22 @@ def test_dry_run_and_run_accept_usable_run_cwd(
 
     assert run(True).exit_code == 0
     assert run(False).exit_code == 0
+
+
+def test_missing_literal_run_cwd_fails_under_the_run_view_before_any_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    commit_all(tmp_path)
+    files = {
+        ".booley/booley.toml": '[flows.sim]\nrun_cwd = "tests/work"\n'
+        '[features]\nenable = ["sim-run-view"]\n'
+    }
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", files=files
+    )
+
+    assert run.launched == []
+    assert run.result.exit_code != 0
+    assert _MISSING in run.result.outcome.report_text

@@ -2303,20 +2303,24 @@ fn test_committed_schema_matches_generated() {
 
 #[test]
 fn test_envelope_list() {
-    let bwave = build_bwave("test_basic.vcd", "env_list");
-    let bp = bwave.to_string_lossy().to_string();
-    let (stdout, _stderr, code) = run_bwave(&["list", &bp, "--format", "json"]);
-    let _ = std::fs::remove_file(&bwave);
-    assert_eq!(code, 0);
-    assert!(stdout.contains("\"$schema\""), "envelope missing $schema");
-    assert!(
-        stdout.contains("\"command\": \"list\""),
-        "command should be 'list'"
-    );
-    assert!(json_has_key(&stdout, "scope_prefix"));
-    assert!(json_has_key(&stdout, "root_scopes"));
-    assert!(json_has_key(&stdout, "signals"));
-    assert!(json_has_key(&stdout, "warnings"));
+    for (vcd, unit) in [("test_basic.vcd", "1ns"), ("test_ps_timescale.vcd", "1ps")] {
+        let bwave = build_bwave(vcd, "env_list");
+        let bp = bwave.to_string_lossy().to_string();
+        let (stdout, _stderr, code) = run_bwave(&["list", &bp, "--format", "json"]);
+        let _ = std::fs::remove_file(&bwave);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("\"$schema\""), "envelope missing $schema");
+        assert!(
+            stdout.contains("\"command\": \"list\""),
+            "command should be 'list'"
+        );
+        assert!(json_has_key(&stdout, "scope_prefix"));
+        assert!(json_has_key(&stdout, "root_scopes"));
+        assert!(json_has_key(&stdout, "signals"));
+        assert!(json_has_key(&stdout, "warnings"));
+        let payload: serde_json::Value = serde_json::from_str(&stdout).expect("valid list JSON");
+        assert_eq!(payload["data"]["time_unit"], unit);
+    }
 }
 
 #[test]

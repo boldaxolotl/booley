@@ -73,12 +73,14 @@ def _copyto_run(
     staged_before: str | None = None,
     staged_inode: list[int] | None = None,
     run_cwd: str | None = "run",
+    view: bool = False,
 ) -> tuple[EndpointOutcome, Path]:
     """Run a whole one-Mutant campaign whose Target ``copyto``s ``vectors.hex`` (issue #2061).
 
     The adapter's run half is real and starts the stand-in ``Vtb`` of *binary* in the
     configured *run_cwd* (``run``; ``None`` leaves it unset under ``sim-run-view``, in a Git
-    Project that tracks a ``vectors.hex`` of other bytes); *launch(cmd, original)* may
+    Project that tracks a ``vectors.hex`` of other bytes; *view* does so with ``run`` set);
+    *launch(cmd, original)* may
     replace a launch of the run half.  Returns the campaign result and the ``run`` directory.
     """
     # The real run half is a child `python -m booley...` started in the checkout.
@@ -104,14 +106,15 @@ def _copyto_run(
     monkeypatch.setattr(engine, "prepare_simulation_build", _prepare)
     (tmp_path / ".booley").mkdir(exist_ok=True)
     toml = '[project]\nname = "demo"\n\n[flows.sim]\n'
-    if run_cwd is None:
+    if run_cwd is not None:
+        toml += f'run_cwd = "{run_cwd}"\n'
+    if run_cwd is None or view:
         isolate_git(tmp_path, monkeypatch)
         init_repo(tmp_path)
-        (tmp_path / "vectors.hex").write_bytes(b"other\n")
+        (tmp_path / (run_cwd or ".")).mkdir(exist_ok=True)
+        (tmp_path / (run_cwd or ".") / "vectors.hex").write_bytes(b"other\n")
         commit_all(tmp_path)
         toml += '\n[features]\nenable = ["sim-run-view"]\n'
-    else:
-        toml += f'run_cwd = "{run_cwd}"\n'
     (tmp_path / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
     run_dir = tmp_path / "run"
     if run_cwd is not None and "{" not in run_cwd:
@@ -161,11 +164,13 @@ def test_a_run_stages_the_copyto_input_for_baseline_and_mutant(
 
 
 @pytest.mark.parametrize(
-    "run_cwd", ["run", "runs/{attempt}", None], ids=["fixed", "templated", "own"]
+    ("run_cwd", "view"),
+    [("run", False), ("runs/{attempt}", False), (None, False), ("run", True)],
+    ids=["fixed", "templated", "own", "view"],
 )
 @pytest.mark.parametrize("adapter", _ADAPTERS)
 def test_pinned_runs_stage_inputs_for_every_adapter(
-    tmp_path: Path, monkeypatch, adapter: str, run_cwd: str
+    tmp_path: Path, monkeypatch, adapter: str, run_cwd: str | None, view: bool
 ) -> None:
     seen: list[tuple[tuple[str, ...], str | None]] = []
     launched_in: list[Path] = []
@@ -183,24 +188,27 @@ def test_pinned_runs_stage_inputs_for_every_adapter(
         seen.append((work.runtime_inputs, text))
         return _fake_proc(rc=0, stdout=passing_line if adapter == "cocotb" else "passed")
 
-    result, run_dir = _copyto_run(tmp_path, monkeypatch, adapter, launch=_launch, run_cwd=run_cwd)
+    result, run_dir = _copyto_run(
+        tmp_path, monkeypatch, adapter, launch=_launch, run_cwd=run_cwd, view=view
+    )
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     assert seen == [(("vectors.hex",), _PAYLOAD)] * 2  # the baseline and the Mutant
     assert _overlays(tmp_path) == []
     assert [p for p in tmp_path.rglob("*") if "{" in p.name or "}" in p.name] == []
-    if run_cwd == "run":
+    if run_cwd == "run" and not view:
         assert launched_in == [run_dir] * 2
         assert list(run_dir.iterdir()) == []
         return
     # A templated run_cwd: each launch ran in its own filled directory, removed afterwards.
     assert len(set(launched_in)) == 2
-    if run_cwd is None:  # the own directory leaves the tracked file as it was (#6424)
+    if run_cwd is None or view:  # the own directory leaves the tracked file as it was (#6424)
         assert all(
             tmp_path.joinpath(".booley/.runtime/sim-runs") in p.parents for p in launched_in
         )
+        assert all(p.name == run_cwd for p in launched_in if view)
         assert not any(tmp_path.joinpath(".booley/.runtime/sim-runs").rglob("*"))
-        assert (tmp_path / "vectors.hex").read_bytes() == b"other\n"
+        assert (tmp_path / (run_cwd or ".") / "vectors.hex").read_bytes() == b"other\n"
         return
     assert all(p.parent == tmp_path / "runs" for p in launched_in)
     assert list((tmp_path / "runs").iterdir()) == []

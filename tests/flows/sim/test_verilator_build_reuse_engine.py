@@ -363,12 +363,15 @@ def _current_manifest(project: Path) -> dict[str, object]:
     return json.loads((build_root / ".booley-build-manifest.json").read_text(encoding="utf-8"))
 
 
-def _edam_core_file(project: Path) -> Path:
-    """Where the current generation's EDAM places ``acme:lib:demo:1``'s core file."""
-    slot = simulation_build_slot(_select(project))
+def _slot_build_root(project: Path, variant: str = "") -> Path:
+    slot = simulation_build_slot(_select(project), variant)
     pointer = json.loads((slot / "current.json").read_text(encoding="utf-8"))
-    build_root = slot / "g" / pointer["generation"] / pointer["build_root"]
-    (edam,) = build_root.rglob("*.eda.yml")
+    return slot / "g" / pointer["generation"] / pointer["build_root"]
+
+
+def _edam_core_file(project: Path, variant: str = "") -> Path:
+    """Where the *variant* slot's EDAM places ``acme:lib:demo:1``'s core file."""
+    (edam,) = _slot_build_root(project, variant).rglob("*.eda.yml")
     core = yaml.safe_load(edam.read_bytes())["cores"]["acme:lib:demo:1"]["core_file"]
     return (edam.parent / core).resolve()
 
@@ -532,7 +535,7 @@ def test_object_without_dependency_record_is_never_reused(
 
 
 def test_trace_and_plain_each_reuse_their_own_generation(verilator_env: Path) -> None:
-    """The trace overlay is its own slot; neither variant evicts the other.
+    """The traced build is its own slot; neither variant evicts the other.
 
     No native B-Wave binary is needed to prove reuse: the traced runs launch
     their image (and then report the missing waveform), which is enough to see
@@ -557,7 +560,10 @@ def test_trace_and_plain_each_reuse_their_own_generation(verilator_env: Path) ->
         assert outcome.builds[0].cache_decision.startswith("hit;")
     assert len(recorder.launches) == 4
     plain_launches, trace_launches = recorder.launches[0::2], recorder.launches[1::2]
-    # Launches run a snapshot copy, so the generation path (booleytrace) is not visible.
+    # The traced build resolves the authored core and carries the options in its build files.
+    assert _edam_core_file(verilator_env, "trace") == (verilator_env / "demo.core").resolve()
+    (vc,) = _slot_build_root(verilator_env, "trace").rglob("*.vc")
+    assert {"--trace", "--trace-depth", "99"} <= set(vc.read_text(encoding="utf-8").split())
     assert all("+trace" not in stdout for stdout in plain_launches)
     assert all("+trace" in stdout for stdout in trace_launches)
     assert _flags_line(plain_launches[0]) == _flags_line(plain_launches[1])

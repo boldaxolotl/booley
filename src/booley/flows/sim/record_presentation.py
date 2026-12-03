@@ -339,6 +339,7 @@ def _simulation_record_report_blocks(
             suffix.extend(_absent_waiver_directory_lines(coverage_record))
             suffix.extend(_stale_waiver_lines(coverage_record))
             suffix.extend(source_gap_report_lines(coverage_record))
+        suffix.extend(f"  warning: {line}" for line in outcome.diagnostics)
         blocks.append((report_lines, suffix))
     return blocks
 
@@ -402,6 +403,8 @@ def _simulation_record_report_detail(
         ),
         **_simulation_record_test_run_detail(outcome),
     }
+    if outcome.diagnostics:
+        detail["warnings"] = list(outcome.diagnostics)
     if view.coverage_reference is not None:
         # The ``sim`` table's values, when a measurement takes them from this coverage run.
         detail["sim_metrics"] = metrics_document(lambda: sim_table_metrics(outcome))

@@ -369,8 +369,9 @@ Authoring rules:
   validator rules below).
 - **Trace: Icarus needs no wiring; an owned-main Verilator Target needs
   `trace_files`.** For **Icarus** sim Targets (including cocotb on Icarus),
-  `booley flow sim --trace` works without any fileset change — the trace overlay
-  injects the `booley_vcd_dump` dump module from Booley's `refs/` at run time.
+  `booley flow sim --trace` works without any fileset change — Booley
+  adds the `booley_vcd_dump` dump module from its `refs/` when it builds
+  the traced Target.
   Do **not** add it to the design's fileset: a tracked `booley_vcd_dump.sv`
   leaks Booley into the repo's git history (Stealth Mode). **Verilator** sim
   Targets get no dump module; they trace through their own C++ harness. For a

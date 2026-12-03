@@ -189,6 +189,7 @@ def outcome_stub(selector: str, **fields: object) -> SimpleNamespace:
             "target": target,
             "acceptance_facts": SimpleNamespace(document=facts),
             "coverage_reference": None,
+            "diagnostics": (),
             **fields,
         }
     )
@@ -315,9 +316,9 @@ def _two_item_manifest() -> object:
 
 
 def _named_manifest(
-    names: tuple[str, ...], run_cwd: tuple[str, str] = ("runs/{test}/{attempt}", "templated")
+    names: tuple[str, ...], run_cwd: tuple[str, ...] = ("runs/{test}/{attempt}", "templated")
 ) -> object:
-    configured, kind = run_cwd
+    configured, kind, *view = run_cwd  # an optional third value is the in-directory ``cwd``
     document = _manifest()
     document.pop("fingerprints")
     document["workload"]["run_cwd"] = {  # type: ignore[index]
@@ -326,6 +327,7 @@ def _named_manifest(
         "placeholders": [
             name for name in ("record", "test", "attempt") if "{" + name in configured
         ],
+        **({"cwd": view[0]} if view else {}),
     }
     runtime_identity = {"source_artifact_path": "input.bin", "destination": "inputs/input.bin"}
     document["workload"]["runtime_inputs"] = [  # type: ignore[index]
@@ -405,7 +407,7 @@ def _work_item(
     name: str,
     target: object,
     variant_id: object,
-    run_cwd: tuple[str, str] = ("runs/{test}/{attempt}", "templated"),
+    run_cwd: tuple[str, ...] = ("runs/{test}/{attempt}", "templated"),
 ) -> dict:
     identity = {
         "ordinal": ordinal,
@@ -421,6 +423,7 @@ def _work_item(
             "configured": run_cwd[0],
             "kind": run_cwd[1],
             "collision_template": run_cwd[0].replace("{", "").replace("}", ""),
+            **({"cwd": run_cwd[2]} if len(run_cwd) > 2 else {}),
         },
     }
     fingerprint = _sha(identity)
@@ -1507,9 +1510,10 @@ def _coverage_simulation_record_plan(
     runtime_input: bool = False,
     pre_sim_commands: tuple[str, ...] = (),
     own: bool = False,
+    run_cwd: str | None = None,
 ):
     """Plan the coverage aggregate; *own* turns on ``sim-run-view`` in a Git Project that
-    tracks a ``data/stimulus.bin`` of other bytes than the runtime input."""
+    tracks a ``data/stimulus.bin`` (below *run_cwd*) of other bytes than the runtime input."""
     context = project(root)
     if runtime_input:
         _coverage_runtime_input(root)
@@ -1518,6 +1522,7 @@ def _coverage_simulation_record_plan(
     (project_data / "booley.toml").write_text(
         "[flows.sim]\npre_run_commands = "
         + json.dumps(pre_sim_commands)
+        + (f"\nrun_cwd = {json.dumps(run_cwd)}" if run_cwd else "")
         + ('\n\n[features]\nenable = ["sim-run-view"]' if own else "")
         + "\n",
         encoding="utf-8",
@@ -1553,8 +1558,8 @@ def _coverage_simulation_record_plan(
         kind="coverage_aggregate",
     )
     if own:
-        (root / "data").mkdir()
-        (root / "data/stimulus.bin").write_bytes(b"tracked")
+        (root / (run_cwd or ".") / "data").mkdir(parents=True)
+        (root / (run_cwd or ".") / "data/stimulus.bin").write_bytes(b"tracked")
         init_repo(root)
         commit_all(root)
     return plan, target
@@ -1567,9 +1572,14 @@ def _run_coverage_simulation_record(
     runtime_input: bool = False,
     pre_sim_commands: tuple[str, ...] = (),
     own: bool = False,
+    run_cwd: str | None = None,
 ):
     plan, target = _coverage_simulation_record_plan(
-        root, runtime_input=runtime_input, pre_sim_commands=pre_sim_commands, own=own
+        root,
+        runtime_input=runtime_input,
+        pre_sim_commands=pre_sim_commands,
+        own=own,
+        run_cwd=run_cwd,
     )
     assert tuple(plan.manifest.document["workload"]["source_recipe"]["pre_sim_commands"]) == (
         pre_sim_commands

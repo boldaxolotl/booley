@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, TypeGuard
 
 from fusesoc.vlnv import Vlnv
@@ -36,7 +36,7 @@ from booley.flows.job_resources import (
     resolved_source_bytes,
 )
 from booley.flows.run_log import RunLogIdentity, write_run_log
-from booley.flows.sim import trace_overlay
+from booley.flows.sim import trace_patch
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
@@ -84,9 +84,10 @@ from booley.flows.sim.config import (
     resolve_sim_trace_convert_timeout_ms,
     resolve_trace_args,
     resolve_trace_files,
+    run_view_cwd,
     unfilled_run_cwd,
 )
-from booley.flows.sim.coverage_overlay import write_coverage_overlay
+from booley.flows.sim.coverage_overlay import CoverageOverlay, write_coverage_overlay
 from booley.flows.sim.live_progress import (
     attempt_scope,
     end_phase,
@@ -1324,13 +1325,14 @@ class SimulationExecution:
         coverage = self._coverage
         variant = coverage.slot if coverage is not None else _build_variant(self._options.trace)
         build_root = build_root or self._leased_session().new_generation()
-        overlay, mode = _build_overlay(handle, coverage, trace=self._options.trace)
+        overlay, option_patch, mode = _build_inputs(handle, coverage, trace=self._options.trace)
         try:
             prepared = prepare_simulation_build(
                 handle,
                 variant=variant,
                 build_root=build_root,
                 resolution_vlnv=overlay.vlnv if overlay is not None else None,
+                option_patch=option_patch,
                 environment=simulation_target_environment(handle),
                 lane_kind=lane_kind,
                 setup_runner=measured_setup_runner(
@@ -1340,7 +1342,7 @@ class SimulationExecution:
                 ),
             )
             if self._options.trace and prepared.resolved.cocotb_module:
-                trace_overlay.validate_cocotb_trace_mode(handle.selector, mode)
+                trace_patch.validate_cocotb_trace_mode(handle.selector, mode)
             return prepared, mode
         finally:
             if overlay is not None:
@@ -1466,23 +1468,19 @@ def _build_variant(trace: bool) -> str:
     return "-".join(variants)
 
 
-def _trace_overlay(handle: TargetHandle) -> Any:
-    return trace_overlay.write_trace_overlay(handle)
-
-
-def _build_overlay(
+def _build_inputs(
     handle: TargetHandle, coverage: CoverageBuildVariant | None, *, trace: bool
-) -> tuple[Any, TraceMode]:
-    """The temporary core the build resolves instead of the authored one, and its trace mode."""
+) -> tuple[CoverageOverlay | None, fusesoc_registry.OptionPatch | None, TraceMode]:
+    """The coverage overlay core the build resolves, the trace patch it applies, the trace mode."""
     if coverage is not None:
         overlay = write_coverage_overlay(
             handle, instrumentation=coverage.instrumentation, trace=trace
         )
-        return overlay, overlay.trace_mode
+        return overlay, None, overlay.trace_mode
     if not trace:
-        return None, TraceMode.VCD_FIFO
-    overlay = _trace_overlay(handle)
-    return overlay, overlay.mode
+        return None, None, TraceMode.VCD_FIFO
+    patch = trace_patch.trace_option_patch(handle)
+    return None, patch.option_patch, patch.mode
 
 
 def history_test_names(
@@ -1645,9 +1643,17 @@ def _configured_run_cwd(root: Path) -> Path:
     """Freeze the configured source runtime directory for one attempt.
 
     A templated value keeps its placeholders as ``<name>``: the attempt that
-    launches claims the filled directory.
+    launches claims the filled directory. A literal value under ``sim-run-view`` is that
+    directory's ``run_cwd`` inside it.
     """
-    return (root / unfilled_run_cwd(resolve_run_cwd(root))).resolve()
+    return (root / _unfilled_view_run_cwd(root)).resolve()
+
+
+def _unfilled_view_run_cwd(root: Path) -> str:
+    """The configured run directory with each placeholder shown as ``<name>``."""
+    shown = unfilled_run_cwd(own_run_cwd(root) or resolve_run_cwd(root))
+    view = run_view_cwd(root)
+    return f"{shown}/{view}" if view else shown
 
 
 @contextmanager
@@ -1658,7 +1664,8 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
     ``{attempt}`` take the launch's attempt token, which keeps each launch's directory its own.
     """
     root = handle.project_root
-    configured = resolve_run_cwd(root)
+    own = own_run_cwd(root)
+    configured = own or resolve_run_cwd(root)
     if selftest_overlay.bad_selftest_requested(os.environ) or not parse_run_cwd_template(
         configured
     ):
@@ -1682,13 +1689,18 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
     )
     identity = {"simulation_record_id": token, "work_item_id": token, "attempt_id": token}
     with claimed_run_directory(run, identity=identity) as path:
-        if configured == own_run_cwd(root):
-            _build_own_run_directory(handle, attempt, path)
-        yield path
+        if own is not None:
+            cwd = PurePosixPath(run_view_cwd(root) or ".")
+            _build_own_run_directory(handle, attempt, path, cwd)
+            yield path / cwd
+        else:
+            yield path
 
 
-def _build_own_run_directory(handle: TargetHandle, attempt: _Attempt, path: Path) -> None:
-    """Fill the claimed own run directory of a ``sim-run-view`` launch (#6424)."""
+def _build_own_run_directory(
+    handle: TargetHandle, attempt: _Attempt, path: Path, cwd: PurePosixPath
+) -> None:
+    """Fill the claimed own run directory of a ``sim-run-view`` launch (#6424, #6413)."""
     from booley.flows.sim.record.own_run_directory import (
         OwnRunDirectory,
         OwnRunDirectoryError,
@@ -1700,7 +1712,8 @@ def _build_own_run_directory(handle: TargetHandle, attempt: _Attempt, path: Path
         directory=path,
         project_root=root,
         booley_dir=resolve_checkout_booley_dir(handle.project_root),
-        written=written_paths(root, attempt.work.runtime_inputs, attempt.work.trace_files),
+        written=written_paths(root / cwd, attempt.work.runtime_inputs, attempt.work.trace_files),
+        cwd=cwd,
     )
     try:
         view.build()
@@ -1724,7 +1737,7 @@ def _simulation_run_cwd(
             .as_posix()
         )
     if configured_run_cwd is None:
-        return unfilled_run_cwd(resolve_run_cwd(root))
+        return _unfilled_view_run_cwd(root)
     try:
         return configured_run_cwd.relative_to(root).as_posix() or "."
     except ValueError:

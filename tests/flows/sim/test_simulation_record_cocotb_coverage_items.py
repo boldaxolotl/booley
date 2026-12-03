@@ -224,6 +224,8 @@ class _RuntimeCheckingExecution(NativeExecution):
         runtime.parent.mkdir()
         runtime.write_bytes(b"authenticated runtime input")
         self.bound = False
+        self.records_dir: Path | None = None
+        self.records: list[Path] = []
 
     def build(self, request):
         # The build, image copy and runtime staging all happen inside the retained lease.
@@ -237,6 +239,8 @@ class _RuntimeCheckingExecution(NativeExecution):
         self.run_cwd = run_cwd
         assert (run_cwd / "data/stimulus.bin").read_bytes() == (b"authenticated runtime input")
         assert self.lease_open
+        if self.records_dir is not None:  # what the staging left for a crash to find
+            self.records = sorted(self.records_dir.glob("*.json"))
         self.bound = True
 
     def run(self, request):
@@ -467,16 +471,25 @@ def test_coverage_timeout_before_design_abort_publishes_aborted_fail(tmp_path: P
         ) == ("aborted", "design", "fail", "not_observed", None)
 
 
-@pytest.mark.parametrize("own", [False, True], ids=["root", "own"])
+@pytest.mark.parametrize(
+    ("own", "run_cwd"),
+    [(False, None), (True, None), (True, "tests/work")],
+    ids=["root", "own", "view"],
+)
 def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_time(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: bool, run_cwd: str | None
 ) -> None:
     isolate_git(tmp_path, monkeypatch)
     native = _RuntimeCheckingExecution()
-    outcome, store = _run_coverage_simulation_record(tmp_path, native, runtime_input=True, own=own)
+    native.records_dir = tmp_path / ".booley/.runtime/staged-runtime-inputs"
+    outcome, store = _run_coverage_simulation_record(
+        tmp_path, native, runtime_input=True, own=own, run_cwd=run_cwd
+    )
+    assert bool(native.records) is not own  # an own run directory needs no staged-input ledger
     if own:  # the tracked file the input is staged over stays as it was (#6424)
         assert (tmp_path / ".booley/.runtime/sim-runs").resolve() in native.run_cwd.parents
-        assert (tmp_path / "data/stimulus.bin").read_bytes() == b"tracked"
+        assert native.run_cwd.as_posix().endswith(run_cwd or "")
+        assert (tmp_path / (run_cwd or ".") / "data/stimulus.bin").read_bytes() == b"tracked"
 
     assert outcome.complete is True
     result = store.scan().items[0].result

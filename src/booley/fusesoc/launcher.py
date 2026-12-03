@@ -23,7 +23,7 @@ import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +79,10 @@ class OptionPatch:
     add_options: Mapping[str, tuple[str, ...]]
     remove_options: Mapping[str, tuple[str, ...]]
     files: tuple[PatchFile, ...]
+
+    def adding_file(self, path: Path, file_type: str) -> OptionPatch:
+        """This patch, also adding the file at the absolute *path*."""
+        return replace(self, files=(*self.files, PatchFile(str(path), file_type)))
 
     def to_json(self) -> str:
         """The canonical form: the only one that crosses the process boundary or is keyed."""

@@ -122,8 +122,7 @@ _STATE_DIR_NAME = ".booley"
 # this subtree (verified against the pinned fusesoc 2.4.6 ``find_cores``).
 
 
-# Filename infix Booley stamps onto a generated ``--trace`` overlay ``.core`` (see
-# :func:`write_trace_overlay`). It is co-located with its base ``.core`` so its
+# Filename infix Booley stamps onto a generated coverage overlay ``.core``. It is co-located with its base ``.core`` so its
 # relative fileset paths resolve, so it *would* be discovered by the ``*.core``
 # glob — but it is a transient build artifact, never an authored Target. Both
 # :func:`discover_cores` (Booley's enumeration) skip it so a stray overlay (left
@@ -480,7 +479,7 @@ def _scan_core_root(root: Path, skip: Path | None = None) -> list[Path]:
                 continue
             if name.startswith(PROJECTED_CORE_PREFIX):
                 continue  # generated view; authoritative copy is scanned separately
-            if TRACE_OVERLAY_MARKER in name:  # transient trace overlay, not a source
+            if TRACE_OVERLAY_MARKER in name:  # transient coverage overlay, not a source
                 continue
             cores.append(directory / name)
     return cores
@@ -1542,7 +1541,7 @@ def target_source_files_for_ref(
 def target_fileset_names(target_def: Mapping[str, Any] | None) -> list[str]:
     """Fileset names a Target pulls in — ``filesets`` unioned with ``filesets_append``.
 
-    Public interface: Simulation trace-overlay orchestration and Doctor depend on this
+    Public interface: Simulation trace patching and Doctor depend on this
     name rather than reaching for a private helper (principle 9). Both keys it
     consumes are schema-audited as arrays (:data:`_CAPI2_TARGET_ARRAY_FIELDS`),
     so the splat below cannot silently explode a stray scalar into
@@ -1553,7 +1552,7 @@ def target_fileset_names(target_def: Mapping[str, Any] | None) -> list[str]:
     since a plain ``filesets:`` override REPLACES the anchor's list. Every
     pre-resolve reader that walks a Target's filesets must union both keys or
     appended filesets silently vanish (the source-existence preflight, the
-    tagged-TB / simulation-tag audits, and the trace-overlay dump-module check
+    tagged-TB / simulation-tag audits, and the trace dump-module check
     all shared this blind spot). Order is base filesets then appended, matching
     CAPI2 append semantics.
     """
