@@ -116,12 +116,13 @@ WINDOWS_MARK_EXPRESSION = f"os_specific and {SUITE_MARK_EXPRESSION}"
 # the RISC-V image even when the dispatched commit does not touch its inputs.
 RISCV_MEASUREMENT_ARMS = ("automatic", "cold")
 DEFAULT_WINDOWS_SHARD_COUNT = 4
-# Ubuntu Python 3.11 legs: two duration-balanced shards, adopted from the
-# controlled comparison in issue #1792 (see .github/ci/README.md, "Shard counts
-# and benchmarks"). A manual run may still pick 1 (one complete-suite job) or 3. Ubuntu Python 3.14 runs the suite
-# under coverage in the fixed six-shard `coverage-shards` job instead.
+# Ubuntu Python 3.11 legs: three duration-balanced shards keep each shard inside
+# the 15-minute step limit (see .github/ci/README.md, "Shard counts and
+# benchmarks"). A manual run may still pick 1 (one complete-suite job) or 2.
+# Ubuntu Python 3.14 runs the suite under coverage in the fixed six-shard
+# `coverage-shards` job instead.
 LINUX_SHARD_COUNTS = (1, 2, 3)
-DEFAULT_LINUX_SHARD_COUNT = 2
+DEFAULT_LINUX_SHARD_COUNT = 3
 LINUX_SCHEDULERS = ("loadscope", "worksteal")
 DEFAULT_LINUX_SCHEDULER = "loadscope"
 _LINUX_PYTHONS = ("3.11",)
