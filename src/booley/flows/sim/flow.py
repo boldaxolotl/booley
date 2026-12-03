@@ -39,6 +39,7 @@ from booley.flows.sim.bwave_registration import register_trace_sessions
 from booley.flows.sim.cli import SimArguments
 from booley.flows.sim.config import (
     resolve_pre_sim_commands,
+    resolve_pre_sim_concurrency,
     resolve_sim_build_timeout_ms,
     resolve_sim_trace_convert_timeout_ms,
 )
@@ -499,6 +500,7 @@ class SimulateFlow(
         self._effective_build_timeout_ms()
         resolve_sim_trace_convert_timeout_ms(self.args.work_dir)
         resolve_pre_sim_commands(self.args.work_dir)
+        resolve_pre_sim_concurrency(self.args.work_dir)
 
     def _selected_target_handles(self) -> tuple[TargetHandle, ...]:
         """The selection, remembered for this checkout's per-Target lookups."""
