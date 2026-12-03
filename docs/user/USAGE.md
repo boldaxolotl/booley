@@ -49,7 +49,7 @@ and keeps the Developer Agent away from the rest of your computer.
 | Place | What goes there | Example |
 | --- | --- | --- |
 | **Host terminal** | Commands on your own computer, outside Docker | `booley doctor`, `booley auth` |
-| **Container terminal** | Commands inside the Sandbox: a T3 Code thread's terminal, or `booley session enter` on the host | `booley measure`, `git diff` |
+| **Container terminal** | Commands inside the Sandbox: a Booley UI thread's terminal, or `booley session enter` on the host | `booley measure`, `git diff` |
 | **Developer Agent chat** | Plain-language requests and skills that start with `/` | *"Run lint and explain every finding"* |
 
 Command blocks go in the terminal named in the text around them. Sentences in
@@ -99,11 +99,11 @@ Don't continue until `booley doctor` shows no failures or warnings.
 1. In a **host terminal** at the Project Root, run `booley session up`. It
    starts the Sandbox and prints a pairing link.
 
-2. Open the link in a browser on this machine. T3 Code, the web UI the
-   Sandbox serves, opens with your Project. The other `booley session`
+2. Open the link in a browser on this machine. Booley UI, the web interface
+   the Sandbox serves, opens with your Project. The other `booley session`
    commands are in [SANDBOX.md](SANDBOX.md).
 
-3. In T3 Code, start a thread on the main checkout (your Project folder) and
+3. In Booley UI, start a thread on the main checkout (your Project folder) and
    choose Claude or Codex.
 
     Every Agent CLI listed in `[agent] clis` in `.booley/booley.toml` gets
@@ -208,10 +208,10 @@ The Dashboard is a web page of one worktree's Jobs, the long runs of Flows and
 Specialists. Open it to see what runs there, what waits and how each run ended,
 or to start a built-in Flow or Specialist yourself.
 
-1. Click **Booley Dashboard** in T3 Code's top bar. The page opens in the
+1. Click **Booley Dashboard** in Booley UI's top bar. The page opens in the
    preview panel; the Sandbox already serves it.
-2. Pick the worktree: the main checkout or one of your T3 Code threads'
-   worktrees. Each has its own page. With no T3 Code worktree, the page opens
+2. Pick the worktree: the main checkout or one of your Booley UI threads'
+   worktrees. Each has its own page. With no Booley UI worktree, the page opens
    the main checkout.
 
 The page shows the running and queued Jobs, and the finished ones with a link
@@ -228,10 +228,10 @@ Each Job has a short handle that carries its kind, as in `J-SIM25`, `J-SYN34`,
 ### Several agents at once
 
 Agents that share a checkout overwrite each other's edits. Start each parallel
-task as its own T3 Code thread on a new worktree: T3 Code creates the
-worktree, Booley prepares it, and the thread's Booley tool calls run in it.
-Read-only threads, such as one that only explains code or runs reviews, can
-share the main checkout. What a worktree gets, and how to prepare one you made
+task as its own Booley UI thread on a new worktree: Booley creates and prepares
+the worktree, and the thread's Booley tool calls run in it. Read-only threads,
+such as one that only explains code or runs reviews, can share the main
+checkout. What a worktree gets, and how to prepare one you made
 yourself, is in [Worktrees](WORKTREES.md).
 
 ### What the Developer Agent is allowed to do

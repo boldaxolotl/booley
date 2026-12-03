@@ -328,7 +328,25 @@ def test_waveform_routes_refuse_a_foreign_host(
     assert len(fake.calls()) == (status == 200)
 
 
-@_BOTH_ROUTES
+def _page(client, worktree, trace, **headers):
+    return client.get(
+        "/waveform", params={"worktree": str(worktree), "trace": str(trace)}, headers=headers
+    )
+
+
+def _assert_waveform_assets(client: TestClient, html_text: str) -> None:
+    refs = web_tests._References()
+    refs.feed(html_text)
+    assert refs.urls == ["/assets/dashboard.css", "/assets/waveform.css", "/assets/waveform.js"]
+    for url in refs.urls:
+        asset = client.get(url)
+        assert asset.status_code == 200, url
+        assert "http://" not in asset.text and "https://" not in asset.text
+        if url.endswith(".css"):
+            assert "url(" not in asset.text and "@import" not in asset.text
+
+
+@pytest.mark.parametrize("send", [_info, _window, _page], ids=["info", "window", "page"])
 def test_waveform_routes_are_unknown_while_the_flag_is_off(
     world, feature_flags, tmp_path, monkeypatch, send
 ):
@@ -340,6 +358,9 @@ def test_waveform_routes_are_unknown_while_the_flag_is_off(
         unknown = client.get("/api/no-such-route")
     with _client(world, feature_flags) as client:
         on = send(client, world.wt, trace)
-
-    assert (off.status_code, off.content) == (unknown.status_code, unknown.content)
-    assert on.status_code == 200
+        assert (off.status_code, off.content) == (unknown.status_code, unknown.content)
+        assert on.status_code == 200
+        if send is _page:
+            assert on.headers["content-type"].startswith("text/html")
+            assert on.headers["content-security-policy"] == "default-src 'self'"
+            _assert_waveform_assets(client, on.text)

@@ -36,7 +36,7 @@ on:
         description: Ubuntu Python 3.11 shard count (1 = one complete-suite job)
         required: true
         type: choice
-        default: "2"
+        default: "3"
         options:
           - "1"
           - "2"
@@ -115,7 +115,6 @@ jobs:
       linux_shard_count: ${{ steps.classify.outputs.linux_shard_count }}
       linux_scheduler: ${{ steps.classify.outputs.linux_scheduler }}
       stress_matrix: ${{ steps.classify.outputs.stress_matrix }}
-      stress_count: ${{ steps.classify.outputs.stress_count }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,7 +142,7 @@ jobs:
           --event-name "${EVENT_NAME}" --head-ref "${HEAD_REF}" --ref "${REF}"
           --windows-shard-count "${{ inputs.windows_shard_count || '4' }}"
           --windows-shard-benchmark "${{ inputs.windows_shard_benchmark || false }}"
-          --linux-shard-count "${{ inputs.linux_shard_count || '2' }}"
+          --linux-shard-count "${{ inputs.linux_shard_count || '3' }}"
           --linux-scheduler "${{ inputs.linux_scheduler || 'loadscope' }}"
           --linux-shard-benchmark "${{ inputs.linux_shard_benchmark || false }}"
           --riscv-measurement "${{ inputs.riscv_measurement || 'automatic' }}"
@@ -492,7 +491,8 @@ jobs:
       PYTHONFAULTHANDLER: "1"
     strategy:
       fail-fast: false
-      # The Windows leg exists only when a changed module is registered OS-specific.
+      # Each leg carries its own modules and repeat count; the Windows leg exists
+      # only when OS-specific changed modules fit its budget.
       matrix: ${{ fromJSON(needs.changes.outputs.stress_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -523,7 +523,7 @@ jobs:
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
           STRESS_MODULES: ${{ toJSON(matrix.modules) }}
-          STRESS_COUNT: ${{ needs.changes.outputs.stress_count }}
+          STRESS_COUNT: ${{ matrix.count }}
           HEADROOM: ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }}
           TEST_TIMEOUT: ${{ runner.os == 'Windows' && '120' || '60' }}
         run: |

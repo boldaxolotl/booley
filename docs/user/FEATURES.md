@@ -4,10 +4,10 @@ Booley's core move is giving Developer Agents **one consistent interface to the
 EDA tools** through Booley Flows, the same for Claude Code and Codex and the
 same across the EDA tools each Flow supports, and wrapping the result in an
 agentic development environment (ADE), where you direct and supervise those
-agents from your browser in T3 Code, a web UI the Sandbox serves. That makes
-Developer Agents more capable, but it also gives the engineer a faster,
-lower-friction RTL workflow. Every feature below builds on that foundation;
-the reasoning behind the load-bearing choices is in
+agents from your browser in Booley UI, the web interface the Sandbox serves.
+That makes Developer Agents more capable, but it also gives the engineer a
+faster, lower-friction RTL workflow. Every feature below builds on that
+foundation; the reasoning behind the load-bearing choices is in
 [ARCHITECTURE.md](../internals/ARCHITECTURE.md).
 
 New to Booley's vocabulary (Developer Agent, Specialist, Sandbox, Booley Flow,
@@ -79,7 +79,7 @@ judge the evidence.
 
 Booley is not only infrastructure for the Developer Agent. It is workflow
 infrastructure for the hardware engineer: Developer Agent threads, their
-worktrees and each worktree's Jobs share one T3 Code window in your browser.
+worktrees and each worktree's Jobs share one Booley UI window in your browser.
 
 - **Hands-on.** Work through conversation: ask for an edit, run Booley Flows,
   debug a failure. You can still read and edit RTL yourself between agent
@@ -92,10 +92,11 @@ Either way, Booley removes the manual transitions among build commands, logs,
 waveforms, and review artifacts. Less time spent on that plumbing means faster
 iterations and more opportunities to verify, refine, and optimize the design.
 
-Today the user interface (UI) is T3 Code: agent sessions run in its threads,
-and the Booley Dashboard opens in its preview panel to show each worktree's
-Jobs and launch enabled built-in Booley Flows or Specialists as Standalone Jobs
-from its **Run** button ([The dashboard](USAGE.md#the-dashboard)).
+Booley UI (built on open-source [T3 Code](https://github.com/pingdotgg/t3code))
+hosts agent sessions in threads, and the Booley Dashboard opens in its preview
+panel to show each worktree's Jobs and launch enabled built-in Booley Flows or
+Specialists as Standalone Jobs from its **Run** button
+([The dashboard](USAGE.md#the-dashboard)).
 Native agent-supervision UI (evidence status, Flow dashboards, one-click
 review) is on the
 [roadmap](../internals/ROADMAP.md#native-ade-surface), and the long-term
@@ -228,11 +229,11 @@ Settings are in [Jobs](CONFIG.md#jobs--concurrency-jobs); the reasoning is in
 ### Parallel Sessions
 
 Several Developer Agents working in one checkout overwrite each other's edits
-and builds. Start each session as a T3 Code thread on a new worktree instead:
-T3 Code creates the worktree and its branch, and Booley prepares it before the
-thread's first turn ([Worktrees](WORKTREES.md)). The Dashboard shows each
-worktree's Jobs, and [Job Admission](#job-admission) decides how many of their
-Jobs run at once.
+and builds. Start each session as a Booley UI thread on a new worktree instead:
+Booley creates the worktree and its branch and prepares it before the thread's
+first turn ([Worktrees](WORKTREES.md)). The Dashboard shows each worktree's
+Jobs, and [Job Admission](#job-admission) decides how many of their Jobs run at
+once.
 
 ### Code Coverage
 
