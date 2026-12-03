@@ -5,16 +5,20 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import posixpath
 import re
 import shlex
 import stat
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, cast
 
+from fusesoc.vlnv import Vlnv
+
+from booley.flows import source_paths
 from booley.flows.base import DEFAULT_TIMEOUT_S, SubprocessResult
 from booley.flows.job_estimates import sim_resource_flags
 from booley.flows.job_resources import resolved_source_bytes
@@ -57,6 +61,7 @@ from booley.flows.terminal_progress import announce_unit
 from booley.flows.test_runs import TestRun
 from booley.fusesoc.fusesoc_registry import (
     FuseSocError,
+    canonical_project_path,
     core_target_coverage_errors,
     coverage_target_metadata_errors,
 )
@@ -424,7 +429,8 @@ def prepare_coverage_collection(
     coverage_errors = core_target_coverage_errors(handle.core_file, handle.name)
     if coverage_errors:
         raise ValueError("; ".join(coverage_errors))
-    inspection = TargetCatalog.build(handle.project_root).inspect(handle)
+    catalog = TargetCatalog.build(handle.project_root)
+    inspection = catalog.inspect(handle)
     if inspection.eda_tool != "verilator":
         raise ValueError("Verilator-native coverage requires a Verilator sim Target")
     resolved_errors = _resolved_coverage_errors(inspection, handle.name)
@@ -440,7 +446,7 @@ def prepare_coverage_collection(
             selector=handle.selector,
             toplevel=inspection.toplevel,
             harness=harness,
-            sources=tuple(_coverage_source(item) for item in inspection.inputs if _is_hdl(item)),
+            sources=_coverage_sources(catalog, handle, inspection),
             custom_main_hooks=hooks,
         ),
         selected_tests=_selected_runs(handle, inspection, selected_tests, test_runs),
@@ -544,6 +550,85 @@ def _coverage_source(item: TargetInput) -> CoverageSource:
     return CoverageSource(
         native_path=item.path, path=item.path, kind="testbench" if "tb" in item.tags else "rtl"
     )
+
+
+def _coverage_sources(
+    catalog: TargetCatalog, handle: TargetHandle, inspection: TargetInspection
+) -> tuple[CoverageSource, ...]:
+    sources = [_coverage_source(item) for item in inspection.inputs if _is_hdl(item)]
+    compiled_paths = {posixpath.normpath(source.path.replace("\\", "/")) for source in sources}
+    seen_headers: set[tuple[str, str]] = set()
+    root = handle.project_root.resolve()
+    core_roots = source_paths.core_files_roots(catalog, handle, include_providers=False)
+    for item in inspection.inputs:
+        if not item.is_include or item.file_type in {"cSource", "cppSource"}:
+            continue
+        for header in _exported_header_sources(item, root, core_roots, compiled_paths):
+            key = (header.native_path, header.path)
+            if key not in seen_headers:
+                seen_headers.add(key)
+                sources.append(header)
+    return tuple(sources)
+
+
+def _header_copyto_path(item: TargetInput, project_path: str) -> str | None:
+    copyto = item.attributes.get("copyto")
+    if not isinstance(copyto, str) or not copyto:
+        return None
+    raw = copyto.replace("\\", "/")
+    if raw.endswith("/"):
+        raw = f"{raw}{PurePosixPath(project_path).name}"
+    if (
+        PurePosixPath(raw).is_absolute()
+        or Path(raw).is_absolute()
+        or ".." in PurePosixPath(raw).parts
+    ):
+        return None
+    normalized = posixpath.normpath(raw)
+    return None if normalized == "." else normalized
+
+
+def _exported_header_sources(
+    item: TargetInput, root: Path, core_roots: Mapping[str, Path], compiled_paths: set[str]
+) -> tuple[CoverageSource, ...]:
+    raw_path = item.path.replace("\\", "/")
+    if (
+        not raw_path
+        or PurePosixPath(raw_path).is_absolute()
+        or Path(raw_path).is_absolute()
+        or ".." in PurePosixPath(raw_path).parts
+    ):
+        return ()
+    project_path = posixpath.normpath(raw_path)
+    if project_path == "." or project_path in compiled_paths:
+        return ()
+    candidate = root / project_path
+    if not candidate.is_file() or Path(canonical_project_path(root, candidate)).is_absolute():
+        return ()
+    core_vlnv = Vlnv(item.core)
+    files_root = core_roots.get(str(core_vlnv))
+    if files_root is None:
+        return ()
+    try:
+        rel_to_core = os.path.relpath(candidate, files_root.resolve()).replace("\\", "/")
+    except ValueError:
+        return ()
+    export_path = posixpath.normpath(f"src/{core_vlnv.sanitized_name}/{rel_to_core}")
+    mappings: list[CoverageSource] = []
+    if not export_path.startswith("..") and export_path != ".":
+        mappings.append(
+            CoverageSource(
+                native_path=export_path, path=project_path, kind="foreign", export_qualified=True
+            )
+        )
+    copyto_path = _header_copyto_path(item, project_path)
+    if copyto_path is not None:
+        mappings.append(
+            CoverageSource(
+                native_path=copyto_path, path=project_path, kind="foreign", export_qualified=True
+            )
+        )
+    return tuple(mappings)
 
 
 def _failed_build_result(
