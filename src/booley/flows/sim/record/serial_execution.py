@@ -334,7 +334,8 @@ def claimed_attempt_run_directory(
         "attempt_id": request.attempt_id,
     }
     require_run_directory_outside(run_directory, request.attempt_directory / "execution-evidence")
-    with claimed_run_directory(run_directory, identity=identity) as run_cwd:
+    keep = plans_own_run_directory(request.manifest)  # the coordinator keeps or discards it
+    with claimed_run_directory(run_directory, identity=identity, keep=keep) as run_cwd:
         view = _own_view(request, run_cwd)
         if view is not None:
             try:

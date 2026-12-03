@@ -20,6 +20,7 @@ from booley.flows.sim.coverage_waivers import WAIVER_DIRECTORY_ABSENT_CODE, WAIV
 from booley.flows.sim.record.test_run_files import TestRunFiles, simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import ROW_LIMIT as TEST_RUN_ROW_LIMIT
 from booley.flows.sim.record.test_run_report import (
+    simulation_record_run_directory_lines,
     simulation_record_test_run_lines,
     simulation_record_test_run_rows,
 )
@@ -327,6 +328,7 @@ def _simulation_record_report_blocks(
             line,
             f"  manifest: {outcome.manifest_path.resolve()}",
             *([f"  report: {report_path.resolve()}"] if report_path is not None else []),
+            *_simulation_record_run_directory_lines(outcome),
             *coverage_lines,
             *(f"  {reason}" for reason in reasons),
             *_simulation_record_test_run_lines(
@@ -432,6 +434,13 @@ def _simulation_record_test_run_lines(
     if not isinstance(getattr(outcome, "manifest_path", None), Path):
         return []
     return simulation_record_test_run_lines(selector, outcome, default_seed=default_seed)
+
+
+def _simulation_record_run_directory_lines(outcome: SimulationRecordOutcome) -> list[str]:
+    """Where the attempts' kept run directories are; none unless a run kept one."""
+    if not isinstance(getattr(outcome, "manifest_path", None), Path):
+        return []
+    return simulation_record_run_directory_lines(outcome)
 
 
 def _simulation_record_test_run_detail(outcome: SimulationRecordOutcome) -> dict[str, object]:

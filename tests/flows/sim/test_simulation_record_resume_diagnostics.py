@@ -594,7 +594,9 @@ def test_resume_under_the_flag_keeps_the_own_run_directory(
     planned = json.loads(manifest.read_text())["workload"]["run_cwd"]
     assert planned["kind"] == ("own" if planned_with_flag else "literal")
     assert planned.get("cwd") == (run_cwd if planned_with_flag else None)
-    assert not any(sim_runs.rglob("*"))  # cancelling removed the interrupted attempt's directory
+    assert not any(
+        path.is_dir() for path in sim_runs.glob("*/*/*")
+    )  # cancelling removed the interrupted attempt's directory
     resumed = run_simulation_record_sim(
         tmp_path, monkeypatch, targets, PASS_PROCESS, flow=flow, resume_from=manifest
     )
@@ -604,4 +606,5 @@ def test_resume_under_the_flag_keeps_the_own_run_directory(
     resumed_in = Path(resumed.launches[0].work.run_cwd)
     assert resumed_in.is_relative_to(sim_runs.resolve()) is planned_with_flag
     assert resumed_in.as_posix().endswith(run_cwd or "")
-    assert not any(sim_runs.rglob("*"))
+    kept = [path.resolve() for path in sim_runs.glob("*/*/*") if path.is_dir()]
+    assert kept == ([] if run_cwd else [resumed_in])  # nothing is kept when run_cwd is set
