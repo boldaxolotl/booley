@@ -24,7 +24,7 @@ import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import time as wall_clock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -4696,10 +4696,10 @@ def _check_sim_copyto_collisions(
 
 
 def _copyto_output_names(refs: dict[str, TargetHandle], inputs: _CoreAuditInputs) -> list[str]:
-    """Return the top-level ``copyto`` destinations of the sim Targets."""
+    """Return the ``copyto`` destinations the runs of the sim Targets write."""
     from booley.flows.sim.runtime_inputs import (
         RuntimeInputError,
-        iter_runtime_inputs,
+        preview_runtime_inputs,
         safe_runtime_relative,
     )
 
@@ -4711,13 +4711,11 @@ def _copyto_output_names(refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
             declarations = inputs.inspection_for(name).inputs
         except (fusesoc_registry.FuseSocError, OSError):
             continue  # Source diagnostics own unavailable inspections.
-        for _item, copyto in iter_runtime_inputs(declarations):
+        for copyto in preview_runtime_inputs(declarations):
             try:
-                relative = safe_runtime_relative(copyto)
+                names.append(safe_runtime_relative(copyto).as_posix())
             except RuntimeInputError:
                 continue  # The run rejects the destination, so it writes nothing.
-            if len(relative.parts) == 1:
-                names.append(relative.name)
     return names
 
 
@@ -4734,13 +4732,30 @@ def _main_dump_names(
     return names
 
 
+def _is_fixed_location(value: str) -> bool:
+    """True when *value* names a place an own run directory does not move."""
+    path = Path(value)
+    return bool(path.anchor) or ".." in path.parts
+
+
+def _fixed_location_glob(root: Path, pattern: str) -> str:
+    """Spell the fixed POSIX *pattern* as an absolute glob seen from the checkout at *root*.
+
+    The Sandbox mounts the Project Root at ``WORK_DIR``, and ``..`` can lead back into it.
+    """
+    path = PurePosixPath(pattern)
+    if path.is_relative_to(WORK_DIR):
+        path = path.relative_to(WORK_DIR)
+    return (Path(glob.escape(str(root))) / path).as_posix()
+
+
 def _stale_output_patterns(
     root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
 ) -> tuple[list[str], list[str]]:
     """Return the globs of top-level simulation outputs, and the fixed ones runs still use.
 
-    The first list is relative to the Project Root; the second holds the absolute
-    ``trace_files`` entries and C++ dump names, which an own run directory does not move.
+    The first list is relative to the Project Root; the second holds, as absolute globs, the
+    ``trace_files`` entries and C++ dump names that are absolute or contain ``..``.
     """
     declared = resolve_trace_files(root)
     dumps = _main_dump_names(root, refs, inputs)
@@ -4750,9 +4765,9 @@ def _stale_output_patterns(
     literals += [dump for dump in dumps if not Path(dump).is_absolute()]
     # A destination or dump name is literal; a path with a directory matches no top-level name.
     stale += [glob.escape(name) for name in literals]
-    live = [Path(entry).as_posix() for entry in declared if Path(entry).is_absolute()]
-    live += [glob.escape(Path(dump).as_posix()) for dump in dumps if Path(dump).is_absolute()]
-    return stale, live
+    fixed = [Path(entry).as_posix() for entry in declared if _is_fixed_location(entry)]
+    fixed += [glob.escape(Path(dump).as_posix()) for dump in dumps if _is_fixed_location(dump)]
+    return stale, [_fixed_location_glob(root, pattern) for pattern in fixed]
 
 
 def _check_stale_sim_outputs(

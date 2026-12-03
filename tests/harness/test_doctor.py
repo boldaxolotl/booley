@@ -5020,16 +5020,20 @@ def test_sim_copyto_run_cwd_decides_the_collision(tmp_path, monkeypatch, run_cwd
 def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
     """A `sim-run-view` Project with simulation outputs and other files at its top level.
 
-    The Target names `boot.hex` (`copyto`), `wave.ghw` (`trace_files`), `SIM.VCD` (C++ main),
-    and `live.vcd` by absolute path. `results.xml` is ignored; *tracked* names are committed.
+    The Target names `boot.hex` and `lut[1].hex` (`copyto`), `wave.ghw` (`trace_files`) and
+    `SIM.VCD` (C++ main). Runs still use `live.vcd` (absolute `trace_files`), `sandbox.vcd`
+    (its Sandbox path), `main.vcd` (absolute in the C++ main) and `back.vcd` (`..` there).
+    `results.xml` is ignored; *tracked* names are committed.
     """
     if git:
         _committed_repo(tmp_path)
     live = (tmp_path / "live.vcd").as_posix()
-    main = _MAIN.format(body=f'tfp->open("SIM.VCD"); tfp->open("{live}");')
+    opens = ["SIM.VCD", (tmp_path / "main.vcd").as_posix(), "sim/../back.vcd"]
+    main = _MAIN.format(body=" ".join(f'tfp->open("{name}");' for name in opens))
     fs = _RTL_TB + (
         "  cpp: {files: [sim/main.cpp], file_type: cppSource, tags: [tb]}\n"
         "  data: {file_type: user, files: [{sim/boot.bin: {copyto: boot.hex}},"
+        " {sim/lut.bin: {copyto: 'lut[1].hex'}}, {sim/log.bin: {copyto: sub/console.log}},"
         " {sim/note.bin: {copyto: sub/../notes.txt}}]}\n"
     )
     target = _target(
@@ -5038,15 +5042,17 @@ def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
         filesets="rtl, cpp, data",
         top="dut",
     )
-    outputs = "dump.vcd results.xml notes.txt console.log boot.hex wave.ghw SIM.VCD live.vcd"
-    files = dict.fromkeys([*outputs.split(), "sim/boot.bin", "sim/note.bin"], "x\n")
+    outputs = "dump.vcd results.xml notes.txt console.log boot.hex wave.ghw SIM.VCD lut[1].hex"
+    outputs += " lut1.hex live.vcd sandbox.vcd main.vcd back.vcd"
+    sources = ["sim/boot.bin", "sim/lut.bin", "sim/log.bin", "sim/note.bin"]
+    files = dict.fromkeys([*outputs.split(), *sources], "x\n")
     files |= {"design.core": _core("design", target, fs), "sim/main.cpp": main}
     files[".gitignore"] = "results.xml\n"
     booley_dir = _core_project(
         tmp_path,
         monkeypatch,
         files,
-        sim=f'trace_files = ["wave.ghw", "{live}"]\n',
+        sim=f'trace_files = ["wave.ghw", "{live}", "/work/sandbox.vcd"]\n',
         toml='\n[features]\nenable = ["sim-run-view"]\n',
     )
     for name in tracked:
@@ -5063,8 +5069,8 @@ def _stale_findings(result: doctor.DoctorRunResult) -> list:
 @pytest.mark.parametrize(
     ("tracked", "named"),
     [
-        ((), "SIM.VCD, boot.hex, dump.vcd, results.xml, wave.ghw"),
-        (("dump.vcd",), "SIM.VCD, boot.hex, results.xml, wave.ghw"),
+        ((), "SIM.VCD, boot.hex, dump.vcd, lut[1].hex, results.xml, wave.ghw"),
+        (("dump.vcd",), "SIM.VCD, boot.hex, lut[1].hex, results.xml, wave.ghw"),
     ],
     ids=["untracked", "tracked"],
 )
@@ -5089,7 +5095,7 @@ def test_stale_sim_output_finding_needs_the_flag_and_a_stale_file(tmp_path, monk
     assert not _stale_findings(run_doctor(tmp_path))
 
     config.write_text(flagged, encoding="utf-8")
-    for name in ["SIM.VCD", "boot.hex", "dump.vcd", "results.xml", "wave.ghw"]:
+    for name in ["SIM.VCD", "boot.hex", "dump.vcd", "lut[1].hex", "results.xml", "wave.ghw"]:
         (tmp_path / name).unlink()
     assert not _stale_findings(run_doctor(tmp_path))
 
@@ -5101,6 +5107,16 @@ def test_stale_sim_output_check_skips_when_git_cannot_list_files(tmp_path, monke
 
     assert _rows(result, Severity.SKIP, "stale simulation output check skipped")
     assert not _stale_findings(result)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a file name that is not UTF-8")
+def test_stale_sim_output_name_that_is_not_utf8_is_printed_escaped(tmp_path, monkeypatch):
+    _stale_output_project(tmp_path, monkeypatch)
+    (tmp_path / os.fsdecode(b"z\xe9.vcd")).write_bytes(b"x\n")
+
+    [finding] = _stale_findings(run_doctor(tmp_path))
+
+    assert finding.message.endswith(", wave.ghw, z\\xe9.vcd")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
