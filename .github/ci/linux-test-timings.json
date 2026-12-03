@@ -243,8 +243,6 @@
     "tests/flows/sim/test_simulation_record_test_runs.py::test_interrupted_simulation_record_resumes_with_byte_identical_test_runs[count]": 4.829,
     "tests/flows/sim/test_simulation_record_test_runs.py::test_interrupted_simulation_record_resumes_with_byte_identical_test_runs[pinned]": 3.705,
     "tests/flows/sim/test_simulation_record_test_runs.py::test_interrupted_simulation_record_resumes_with_byte_identical_test_runs[seed-random]": 3.834,
-    "tests/flows/sim/test_trace_overlay.py::TestWriteTraceOverlay::test_native_core_isolation_discloses_packaged_dump_source_for_simulation_record[cocotb]": 1.162,
-    "tests/flows/sim/test_trace_overlay.py::TestWriteTraceOverlay::test_native_core_isolation_discloses_packaged_dump_source_for_simulation_record[ordinary]": 1.302,
     "tests/flows/sim/test_verilator_build_reuse_engine.py::test_corrupt_retained_generation_forces_fresh_build[image-changed artifact;]": 2.261,
     "tests/flows/sim/test_verilator_build_reuse_engine.py::test_corrupt_retained_generation_forces_fresh_build[input-changed source;]": 2.593,
     "tests/flows/sim/test_verilator_build_reuse_engine.py::test_corrupt_retained_generation_forces_fresh_build[read-closure-changed source;]": 2.247,

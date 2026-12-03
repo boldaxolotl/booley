@@ -383,6 +383,8 @@ def _run_execution(
     canned_at: str = "launch",
 ) -> SimulationTargetOutcome:
     """Run one group on the prepared path, as a record does."""
+    from booley.flows.sim.trace_patch import TracePatch
+
     execution = SimulationExecution(
         invoke=split_invoker(invoke, canned_at=canned_at), options=options or SimulationOptions()
     )
@@ -403,8 +405,8 @@ def _run_execution(
         if trace_mode is not None:
             stack.enter_context(
                 patch(
-                    "booley.flows.sim.execution.engine.trace_overlay.write_trace_overlay",
-                    return_value=SimpleNamespace(vlnv=None, mode=trace_mode, cleanup=lambda: None),
+                    "booley.flows.sim.execution.engine.trace_patch.trace_option_patch",
+                    return_value=TracePatch(None, trace_mode),
                 )
             )
         stack.enter_context(
@@ -1082,8 +1084,14 @@ def _real_fusesoc() -> Iterator[None]:
     with patch.object(
         fusesoc_registry,
         "resolve_target_handle",
+        # A build with an option patch needs Booley's launcher, which applies it.
         side_effect=lambda *args, **kwargs: real_resolve(
-            *args, **{**kwargs, "fusesoc_cmd": fusesoc_cmd}
+            *args,
+            **(
+                {**kwargs, "fusesoc_cmd": fusesoc_cmd}
+                if not kwargs.get("option_patch")
+                else kwargs
+            ),
         ),
     ):
         yield
@@ -1789,6 +1797,15 @@ def _assert_queryable_trace(outcome: SimulationTargetOutcome, cache_root: Path) 
     assert inspection.artifact.total_ticks == 1
 
 
+def _assert_one_dump(build_root: Path, packaged: str) -> None:
+    """The Icarus build names Booley's own dump module once and no exported copy."""
+    (script,) = build_root.glob("*.scr")
+    names = [
+        line for line in script.read_text(encoding="utf-8").splitlines() if "booley_vcd" in line
+    ]
+    assert names == [packaged]
+
+
 def _assert_execution_trace(
     outcome: SimulationTargetOutcome, cache_root: Path, *, queryable: bool
 ) -> None:
@@ -1824,13 +1841,19 @@ def _assert_execution_trace(
     [False, pytest.param(True, marks=pytest.mark.native_bwave)],
     ids=["execution", "queryable"],
 )
+@pytest.mark.parametrize("stealth", [False, True], ids=["plain", "stealth"])
 def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_icarus: _StaleIcarus, queryable: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stale_icarus: _StaleIcarus,
+    queryable: bool,
+    stealth: bool,
 ) -> None:
     native_bwave = runtime_paths.native_bwave_binary()
     if queryable and native_bwave is None:
         pytest.skip("native B-Wave binary is required to verify a queryable Trace Artifact")
-    _isolate_native_cores(stale_icarus.project, core="multi.core")
+    if stealth:
+        _isolate_native_cores(stale_icarus.project, core="multi.core")
     _write_fake_trace_tools(tmp_path)
     if not queryable:
         fake_native_binary(tmp_path / "bwave", monkeypatch).answer(
@@ -1838,8 +1861,11 @@ def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
         )
     handle = stale_icarus.select()
     execution = stale_icarus.execution(trace=True, timeout_ms=None)
+    dump = str((runtime_paths.refs_dir() / "booley_vcd_dump.sv").resolve())
     for _ in range(2):
-        outcome = run_prepared_group(execution, handle, ("smoke",))
+        outcome = run_prepared_group(
+            execution, handle, ("smoke",), on_compiled=lambda root: _assert_one_dump(root, dump)
+        )
         # An unconvertible VCD leaves the Test Run inconclusive, not passed.
         assert outcome.passed is queryable
         assert outcome.verdict == ("pass" if queryable else "inconclusive")
@@ -1849,6 +1875,49 @@ def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
         stale_icarus.commands.clear()
         stale_icarus.launched.clear()
     assert_resolved_in_place(tmp_path)
+
+
+def _project_bytes(project: Path) -> dict[str, bytes]:
+    """Every file of *project* but the run state under ``.booley/.runtime``."""
+    runtime = project / ".booley" / ".runtime"
+    return {
+        path.relative_to(project).as_posix(): path.read_bytes()
+        for path in project.rglob("*")
+        if path.is_file() and runtime not in path.parents
+    }
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+@pytest.mark.parametrize("stealth", [False, True], ids=["plain", "stealth"])
+@pytest.mark.parametrize("tool", ["icarus", "verilator"])
+def test_traced_run_killed_in_setup_leaves_the_project_unchanged(
+    tmp_path: Path, tool: str, stealth: bool
+) -> None:
+    from tests.flows.sim.test_simulation_record_crash_matrix import _KILLED, _run_killed
+
+    pytest.importorskip("fusesoc")
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_runtime_input_project(
+        project, tool_declaration=f"    flow: sim\n    flow_options: {{tool: {tool}}}\n"
+    )
+    if stealth:
+        _isolate_native_cores(project, core="runtime_input.core")
+    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
+    before = _project_bytes(project)
+
+    def invoke(command: list[str], **_: Any) -> SubprocessResult:
+        if "--setup" in command:
+            os._exit(_KILLED)  # no ``finally`` runs, as in a SIGKILL
+        raise AssertionError(f"unexpected command before setup: {command}")
+
+    def worker() -> None:
+        execution = SimulationExecution(invoke=invoke, options=SimulationOptions(trace=True))
+        run_prepared_group(execution, handle, ("dhry",))
+
+    _run_killed(worker, tmp_path / "trace.txt")
+    assert _project_bytes(project) == before
+    assert not list(project.rglob("*.booleytrace*"))
 
 
 def _non_setup_commands(stale_icarus: _StaleIcarus) -> list[list[str]]:
@@ -1905,13 +1974,13 @@ class _StopBeforeBuildError(Exception):
 
 
 def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expected: str) -> None:
+    from booley.flows.sim.trace_patch import TracePatch
+
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=trace)
     work_root = tmp_path / "work-root"
     execution = SimulationExecution(invoke=MagicMock(), options=SimulationOptions(trace=trace))
-    trace_overlay = SimpleNamespace(
-        vlnv="acme:lib:demo_trace:1", mode=TraceMode.NATIVE_FST, cleanup=MagicMock()
-    )
+    traced = TracePatch(MagicMock(name="option_patch"), TraceMode.NATIVE_FST)
     session_class = MagicMock()
     session_class.return_value.__exit__.return_value = False
     session_class.return_value.__enter__.return_value.new_generation.return_value = work_root
@@ -1927,11 +1996,10 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
             return_value=["setup"],
         ) as setup,
         patch(
-            "booley.flows.sim.execution.engine.trace_overlay.write_trace_overlay",
-            return_value=trace_overlay,
-        ) as write_overlay,
+            "booley.flows.sim.execution.engine.trace_patch.trace_option_patch", return_value=traced
+        ) as trace_patch_for,
         patch(
-            "booley.flows.sim.execution.engine.trace_overlay.validate_cocotb_trace_mode"
+            "booley.flows.sim.execution.engine.trace_patch.validate_cocotb_trace_mode"
         ) as validate_trace,
         patch(
             "booley.flows.sim.execution.engine.TargetCatalog.build",
@@ -1953,12 +2021,13 @@ def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expec
     assert prepare.call_args.kwargs["variant"] == expected
     assert prepare.call_args.kwargs["build_root"] == work_root
     setup.assert_called_once_with(handle, build_root=work_root)
-    assert write_overlay.call_count == int(trace)
+    assert trace_patch_for.call_count == int(trace)
+    assert prepare.call_args.kwargs["option_patch"] is (traced.option_patch if trace else None)
+    assert prepare.call_args.kwargs["resolution_vlnv"] is None
     if trace:
-        validate_trace.assert_called_once_with(handle.selector, trace_overlay.mode)
+        validate_trace.assert_called_once_with(handle.selector, traced.mode)
     else:
         validate_trace.assert_not_called()
-    assert trace_overlay.cleanup.call_count == int(trace)
 
 
 @pytest.mark.parametrize(

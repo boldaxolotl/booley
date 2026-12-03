@@ -438,8 +438,6 @@
     "tests/flows/sim/test_simulation_record_manifest_codec.py::test_resume_baseline_materializes_project_topologies[linked]": 2.339378,
     "tests/flows/sim/test_simulation_record_manifest_codec.py::test_resume_baseline_materializes_project_topologies[standalone]": 2.006987,
     "tests/flows/sim/test_simulation_record_parallel_capacity.py::test_real_child_process_is_terminated_immediately_on_lease_loss": 2.243716,
-    "tests/flows/sim/test_trace_overlay.py::TestWriteTraceOverlay::test_native_core_isolation_discloses_packaged_dump_source_for_simulation_record[cocotb]": 2.308857,
-    "tests/flows/sim/test_trace_overlay.py::TestWriteTraceOverlay::test_native_core_isolation_discloses_packaged_dump_source_for_simulation_record[ordinary]": 2.370789,
     "tests/flows/sim/test_verilator_coverage_execution.py::test_coverage_lease_wait_is_bounded_by_the_build_timeout": 1.15606,
     "tests/flows/synth/test_flow.py::TestBaselineFlow::test_baseline_dual_run": 3.163673,
     "tests/flows/synth/test_flow.py::TestBaselineFlow::test_baseline_resolution_failure_is_published_with_canonical_error": 3.008207,

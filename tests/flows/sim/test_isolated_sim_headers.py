@@ -219,23 +219,34 @@ def _prepare_coverage(
 @pytest.mark.usefixtures("real_fusesoc")
 @pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
 def test_isolated_traced_sim_resolves_in_place(tmp_path: Path, relocated: bool) -> None:
-    """AC1 for traced Simulation: the injected dump module is named like any Stealth source."""
-    from booley.flows.sim.trace_overlay import write_trace_overlay
+    """AC1 for traced Simulation: the dump module is Booley's own file, named by its real path."""
+    from booley.flows.sim.trace_patch import packaged_vcd_dump_source, trace_option_patch
 
     root = _write_project(tmp_path / "proj", relocated=relocated)
     handle = _handle(root, "sim_icarus")
-    overlay = write_trace_overlay(handle)
-    try:
-        prepared = prepare_simulation_build(
-            handle,
-            build_root=work_root_for(root, "sim", "sim_icarus", variant="trace"),
-            resolution_vlnv=overlay.vlnv,
-        )
-    finally:
-        overlay.cleanup()
-    dump = [item for item in prepared.resolved.files if "booley_vcd_dump" in item.name]
-    assert dump
-    assert not any(Path(item.name).is_absolute() for item in dump)
+    prepared = prepare_simulation_build(
+        handle,
+        build_root=work_root_for(root, "sim", "sim_icarus", variant="trace"),
+        option_patch=trace_option_patch(handle).option_patch,
+    )
+    dump = [item.name for item in prepared.resolved.files if "booley_vcd_dump" in item.name]
+    assert dump == [str(packaged_vcd_dump_source())]
+    assert_resolved_in_place(tmp_path)
+
+
+@pytest.mark.usefixtures("real_fusesoc")
+def test_isolated_traced_verilator_sim_resolves_in_place(tmp_path: Path) -> None:
+    """AC1 for traced Verilator in a Stealth Project: the trace options reach the build."""
+    from booley.flows.sim.trace_patch import trace_option_patch
+
+    root = _write_project(tmp_path / "proj")
+    handle = _handle(root, "sim_verilator")
+    prepared = prepare_simulation_build(
+        handle,
+        build_root=work_root_for(root, "sim", "sim_verilator", variant="trace"),
+        option_patch=trace_option_patch(handle).option_patch,
+    )
+    assert "--trace" in prepared.resolved.edam_path.read_text(encoding="utf-8")
     assert_resolved_in_place(tmp_path)
 
 
