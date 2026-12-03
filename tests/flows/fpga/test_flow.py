@@ -403,6 +403,8 @@ def _commit_project(tmp_path: Path) -> None:
         b".booley/.runtime/\nreports/\nruntime/\nfake_vivado.py\nrun*.json\nvivado_calls.jsonl\n"
     )
     _git(tmp_path, "init", "-q")
+    # Pin LF line endings so the baseline worktree matches the fixture bytes on Windows (core.autocrlf=true).
+    _git(tmp_path, "config", "core.autocrlf", "false")
     _git(tmp_path, "config", "user.email", "t@example.com")
     _git(tmp_path, "config", "user.name", "Test")
     _git(tmp_path, "add", "-A")
