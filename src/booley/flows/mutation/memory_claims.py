@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, TypeVar
 
 from booley.flows.endpoint_admission import AdmissionContext
@@ -61,9 +61,9 @@ class CampaignClaims:
             yield
             return
         store = admission.slot_store
-        claim = admission.memory_sizing.plan_work_item(request(), build=build)
+        planned = admission.memory_sizing.plan_work_item(request(), build=build)
         if alone:
-            claim = replace(claim, reservation_mb=None, run_alone=True)
+            planned = planned.alone()
         pid = os.getpid()
         token = store.acquire(
             job_slots.CLASS_MEMORY,
@@ -72,7 +72,8 @@ class CampaignClaims:
             role=admission.role,
             timeout_s=admission.timeout_seconds,
             should_abort=admission.cancellation,
-            memory=claim,
+            memory=planned.claim,
+            replan=planned.replan,
             queue_reason=OOM_REQUEUE_REASON if alone else None,
             job=admission.work_item_label(target, tests),
         )
