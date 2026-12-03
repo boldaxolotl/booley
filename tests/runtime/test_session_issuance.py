@@ -3541,6 +3541,11 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     assert (
         off_spec["remoteEnv"]["CLAUDE_CODE_OAUTH_TOKEN"] == "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
     )
+    policy_file = runtime_spec.t3_policy_path(project)
+    off_scripts = json.loads(policy_file.read_bytes())["settings"]["defaultProjectScripts"][
+        "value"
+    ]
+    assert [s["id"] for s in off_scripts] == ["booley-worktree-prepare", "booley-dashboard"]
     off_volumes = _volumes(off_spec)
     off_mounts = set(_targets(off_spec))
 
@@ -3560,6 +3565,18 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     assert _volumes(on_spec) == off_volumes
     assert on_outcome.mounts.login_seeds == ()
     assert on_outcome.mounts.config_seed is False
+    on_policy_bytes = policy_file.read_bytes()
+    on_scripts = json.loads(on_policy_bytes)["settings"]["defaultProjectScripts"]["value"]
+    assert [s["id"] for s in on_scripts] == [
+        "booley-worktree-prepare",
+        "booley-dashboard",
+        "booley-signin-claude",
+        "booley-signin-codex",
+    ]
+    assert (
+        f"io.booley.t3-policy-sha256={hashlib.sha256(on_policy_bytes).hexdigest()}"
+        in on_spec["runArgs"]
+    )
     runtime_spec.validate(project, on_spec, dc.devcontainer_path(project))
 
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORT")
@@ -3569,6 +3586,51 @@ def test_sandbox_login_flag_controls_subscription_seeding(
         exp_spec["remoteEnv"]["CLAUDE_CODE_OAUTH_TOKEN"] == "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
     )
     runtime_spec.validate(project, exp_spec, exp_path)
+
+
+def test_sandbox_login_toggle_without_host_seeds_invalidates_container_reuse(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    codex_only = '[agent]\nclis = ["codex"]\n'
+    project, home = _multi_cli_host(issued, monkeypatch, request, codex_only)
+    shutil.rmtree(home / ".codex")
+    shutil.rmtree(home / ".claude")
+    policy_file = runtime_spec.t3_policy_path(project)
+
+    off_spec, off_path, off_issuance = issue_project(project, agent_app="codex")
+    off_scripts = json.loads(policy_file.read_bytes())["settings"]["defaultProjectScripts"][
+        "value"
+    ]
+    assert [s["id"] for s in off_scripts] == ["booley-worktree-prepare", "booley-dashboard"]
+    off_labels = dict(label.split("=", 1) for label in runtime_spec.labels(off_issuance))
+
+    _set_toml(project, request, _SANDBOX_LOGIN_TOML + codex_only)
+    with pytest.raises(runtime_spec.RuntimeSpecError):
+        runtime_spec.validate(project, off_spec, off_path)
+    on_spec, on_path, on_issuance = issue_project(project, agent_app="codex")
+    on_policy = json.loads(policy_file.read_bytes())
+    assert on_policy["limits"]["providers"]["allowedDrivers"] == ["codex"]
+    assert [s["id"] for s in on_policy["settings"]["defaultProjectScripts"]["value"]] == [
+        "booley-worktree-prepare",
+        "booley-dashboard",
+        "booley-signin-codex",
+    ]
+    assert on_issuance.spec_sha256 != off_issuance.spec_sha256
+    assert not runtime_spec.labels_cover(on_issuance, off_labels)
+    on_labels = dict(label.split("=", 1) for label in runtime_spec.labels(on_issuance))
+    runtime_spec.validate(project, on_spec, on_path)
+
+    _set_toml(project, request, codex_only)
+    with pytest.raises(runtime_spec.RuntimeSpecError):
+        runtime_spec.validate(project, on_spec, on_path)
+    back_spec, back_path, back_issuance = issue_project(project, agent_app="codex")
+    assert back_issuance.spec_sha256 == off_issuance.spec_sha256
+    assert not runtime_spec.labels_cover(back_issuance, on_labels)
+    back_scripts = json.loads(policy_file.read_bytes())["settings"]["defaultProjectScripts"][
+        "value"
+    ]
+    assert [s["id"] for s in back_scripts] == ["booley-worktree-prepare", "booley-dashboard"]
+    runtime_spec.validate(project, back_spec, back_path)
 
 
 @pytest.mark.parametrize("policy", ["api_key", "gateway"])
@@ -3585,10 +3647,12 @@ def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
     }
     project, _ = _multi_cli_host(issued, monkeypatch, request, toml, env=env)
     off_spec, _, _ = issue_project(project, agent_app="claude")
+    off_policy = runtime_spec.t3_policy_path(project).read_bytes()
 
     _set_toml(project, request, _SANDBOX_LOGIN_TOML + toml)
     assert feature_flags.feature_enabled("sandbox-login", feature_flags.enabled_features(project))
     on_spec, on_path, _ = issue_project(project, agent_app="claude")
 
     assert dc.render_devcontainer_json(on_spec) == dc.render_devcontainer_json(off_spec)
+    assert runtime_spec.t3_policy_path(project).read_bytes() == off_policy
     runtime_spec.validate(project, on_spec, on_path)
