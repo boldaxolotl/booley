@@ -50,7 +50,14 @@ from booley.audit.doctor_waivers import (
 )
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
-from booley.config.feature_flags import feature_enabled, readable_features
+from booley.config.feature_flags import (
+    SANDBOX_LOGIN_FLAG,
+    FeatureConfigError,
+    directory_features,
+    feature_enabled,
+    parse_enabled_features,
+    readable_features,
+)
 from booley.config.gateway import (
     GATEWAY_AUTH,
     GATEWAY_EFFORT_ENV,
@@ -1521,7 +1528,7 @@ def _run_runtime_phase(
     # Before the Flow phase, which can start a stopped Sandbox.
     _run_t3_code_checks(sandbox, docker_exe, sandbox_image, reporter, checkout=checkout)
     progress("Project checks")
-    _run_project_checks(project, reporter)
+    _run_project_checks(project, reporter, sandbox=sandbox)
 
 
 def _run_t3_code_checks(
@@ -3142,6 +3149,46 @@ def _mcp_server_inspection_request(
     )
 
 
+def _sandbox_login_enabled(project: ProjectAudit) -> bool:
+    """Whether ``[features]`` enables ``sandbox-login`` in *project*'s authoritative Booley Directory."""
+    project_root: Path | None = getattr(project, "project_root", None)
+    if os.environ.get("BOOLEY_DIR") and project_root is not None:
+        from booley.runtime import session_issuance
+
+        try:
+            source = session_issuance.authorized_project_data_source(project_root)
+            if source != project.booley_dir:
+                return feature_enabled(SANDBOX_LOGIN_FLAG, directory_features(source))
+        except (OSError, ValueError, session_issuance.RuntimeSpecError):
+            pass
+    try:
+        enabled = parse_enabled_features(project.booley_toml)
+    except FeatureConfigError:
+        return False
+    return feature_enabled(SANDBOX_LOGIN_FLAG, enabled)
+
+
+def _is_sandbox_subscription(
+    project: ProjectAudit | None, cli: str, auth_policy: str, *, sandbox_login: bool
+) -> bool:
+    """Whether *cli* runs under ``sandbox-login`` subscription policy rather than host/gateway."""
+    return (
+        sandbox_login
+        and auth_policy == "subscription"
+        and _recorded_auth(_declared_agent(project), cli) != GATEWAY_AUTH
+    )
+
+
+def _sandbox_login_host_note(cli: str, reporter: _Reporter) -> None:
+    """Note on the host that *cli*'s subscription sign-in is graded inside the Sandbox."""
+    label = _AGENT_APP_LABELS[cli]
+    reporter.note_(
+        f"{label}: subscription sign-in is checked inside the Sandbox; "
+        "run `booley doctor` in a T3 Code thread's terminal to check it "
+        "(from a host shell: `booley session enter -- booley doctor`)"
+    )
+
+
 def _run_agent_credential_checks(
     project: ProjectAudit, reporter: _Reporter, *, checkout: Path | None = None
 ) -> None:
@@ -3161,6 +3208,7 @@ def _run_agent_credential_checks(
     from booley.config.agent import required_agent_clis
 
     required = required_agent_clis(default_cli, project.booley_toml.get("models"))
+    sandbox_login = _sandbox_login_enabled(project)
     for cli in allowed:
         _check_cli_credentials(
             project,
@@ -3170,6 +3218,7 @@ def _run_agent_credential_checks(
             required=cli in required,
             auto_choice=auto_choice,
             auth_policy=audit.policy(cli),
+            sandbox_login=sandbox_login,
         )
 
 
@@ -3230,6 +3279,15 @@ def _check_auth_recorded(
         )
 
 
+def _check_gateway_cli(
+    cli: str, reporter: _Reporter, *, auto_choice: AgentAppChoice | None, required: bool
+) -> None:
+    if _gateway_hidden_here():
+        reporter.note_(_HIDDEN_GATEWAY_NOTE)
+        return
+    _check_gateway_auth(cli, reporter, chosen_by_auto=auto_choice is not None or not required)
+
+
 def _check_cli_credentials(
     project: ProjectAudit | None,
     cli: str,
@@ -3239,24 +3297,18 @@ def _check_cli_credentials(
     required: bool,
     auto_choice: AgentAppChoice | None,
     auth_policy: str,
+    sandbox_login: bool = False,
 ) -> None:
-    """Audit one allowed Agent CLI's credential, policy, and rotation risk.
-
-    The default CLI keeps its grading (FAIL under a pinned policy, WARN under
-    the visitor mode). Another allowed CLI WARNs for a missing credential unless it is
-    *required* (:func:`booley.config.agent.required_agent_clis`): then it FAILs under every policy,
-    because that Specialist's calls would fail. Every CLI's row carries its own login fix.
-    """
-    if auth_policy == GATEWAY_AUTH and _gateway_hidden_here():
-        # A Claude session has no gateway values by design; only a shell that kept them can grade it.
-        reporter.note_(_HIDDEN_GATEWAY_NOTE)
-        return
+    """Audit one allowed Agent CLI's credential, policy, and rotation risk."""
     if auth_policy == GATEWAY_AUTH:
-        # Under BOOLEY_AGENT_APP=auto the policy comes from the start's choice record.
-        _check_gateway_auth(cli, reporter, chosen_by_auto=auto_choice is not None or not required)
+        _check_gateway_cli(cli, reporter, auto_choice=auto_choice, required=required)
+        return
+    sandbox_sub = _is_sandbox_subscription(project, cli, auth_policy, sandbox_login=sandbox_login)
+    if sandbox_sub and not runtime_context.inside_session_runtime():
+        _sandbox_login_host_note(cli, reporter)
         return
     try:
-        plan = auth_token.credential_plan(cli, auth_policy)
+        plan = auth_token.credential_plan(cli, auth_policy, sandbox_login=sandbox_sub)
     except ValueError as exc:
         reporter.fail_(str(exc), check_id="agent.credential-policy", subject=cli)
         return
@@ -3273,15 +3325,16 @@ def _check_cli_credentials(
                     message, fix, check_id="agent.credential-missing", subject=cli
                 )
             )
-            if required
+            if (required or sandbox_sub)
             else None
         ),
-        missing_fix=auth_token.missing_credential_fix(cli, auth_policy),
+        missing_fix=auth_token.missing_credential_fix(cli, auth_policy, sandbox_login=sandbox_sub),
         is_default=is_default,
         missing_fails=required and not is_default,
+        sandbox_login=sandbox_sub,
     )
-    if plan.selected is None and not is_default:
-        return  # the missing-credential WARN already names the fix; no login to rotate
+    if sandbox_sub or (plan.selected is None and not is_default):
+        return  # no host login or rotation risk to check
     recorded = _recorded_auth(_declared_agent(project), cli) == auth_policy
     _check_cli_rotation_risk(
         cli, reporter, auth_policy, plan, is_default=is_default, policy_recorded=recorded
@@ -3566,6 +3619,29 @@ def _provider_not_installed_reason(provider: str, *, is_default: bool = True) ->
     return f"the allowed Agent CLI ({provider}) is not installed on this host"
 
 
+def _missing_pinned_credential_message(
+    provider: str, policy: str, missing_fix: str, *, sandbox_login: bool
+) -> str:
+    if sandbox_login and policy == "subscription":
+        return f"{provider}: not signed in inside the Sandbox; {missing_fix}"
+    return (
+        f"{provider}: no usable credential under auth = '{policy}'; provide the pinned credential"
+    )
+
+
+def _missing_cli_credential_message(provider: str, label: str, policy: str) -> str:
+    hint = (
+        f"[agent] auth = '{policy}' pins the billing mode — provide that credential "
+        "or change the knob"
+        if not auth_token.defers_to_cli(policy)
+        else "run its login or export an API key"
+    )
+    return (
+        f"{label} detected but no usable credential under auth = '{policy}' "
+        f"(login file: {auth_token.subscription_creds_path(provider)}) — {hint}"
+    )
+
+
 def _check_agent_auth_token(
     provider: str,
     _pass: Check,
@@ -3578,24 +3654,15 @@ def _check_agent_auth_token(
     missing_fix: str = "",
     is_default: bool = True,
     missing_fails: bool = False,
+    sandbox_login: bool = False,
 ) -> None:
-    """ADR 0018: verify the agent's credential where it actually lives (not assumed).
-
-    Reports the credential that WINS under the agent CLI's own precedence (see
-    :func:`auth_token.effective_credential`), naming anything it outranks — a
-    subscription login outranked by an exported API key used to be reported as
-    the active auth, which misstated what bills. *policy* is the project's
-    ``[agent] auth`` knob: under ``subscription`` Booley scrubs the API keys
-    from agent envs, so the resolution here mirrors that.
-
-    Scoped to one allowed CLI (see :class:`_AgentAudit`): a CLI the Project does
-    not list is never audited. *missing_fix* names the sign-in for a missing credential;
-    *missing_fails* grades a missing credential FAIL (through *_fail*) even in the visitor mode.
-    """
+    """ADR 0018: verify the agent's credential where it actually lives (not assumed)."""
     _warn = _warning_sink(_warn, "agent.credential-missing", subject=provider)
-    plan = plan or auth_token.credential_plan(provider, policy)
+    plan = plan or auth_token.credential_plan(provider, policy, sandbox_login=sandbox_login)
     if not auth_token.defers_to_cli(policy) and plan.selected is None:
-        message = f"{provider}: no usable credential under auth = '{policy}'; provide the pinned credential"
+        message = _missing_pinned_credential_message(
+            provider, policy, missing_fix, sandbox_login=sandbox_login
+        )
         if _fail:
             _fail(message, missing_fix)
         else:
@@ -3608,16 +3675,7 @@ def _check_agent_auth_token(
     label = _AGENT_APP_LABELS[provider]
     effective = plan.selected
     if effective is None:
-        hint = (
-            f"[agent] auth = '{policy}' pins the billing mode — provide that credential "
-            "or change the knob"
-            if not auth_token.defers_to_cli(policy)
-            else "run its login or export an API key"
-        )
-        message = (
-            f"{label} detected but no usable credential under auth = '{policy}' "
-            f"(login file: {auth_token.subscription_creds_path(provider)}) — {hint}"
-        )
+        message = _missing_cli_credential_message(provider, label, policy)
         if missing_fails and _fail:
             _fail(message, missing_fix)
         else:
@@ -3896,7 +3954,9 @@ def _check_subscription_creds_health(
         )
 
 
-def _run_project_checks(project: ProjectAudit | None, reporter: _Reporter) -> None:
+def _run_project_checks(
+    project: ProjectAudit | None, reporter: _Reporter, *, sandbox: ProjectAudit | None = None
+) -> None:
     """Run shared Project configuration, repository, and backend checks."""
     _section("Project checks")
     if project is None:
@@ -3925,6 +3985,7 @@ def _run_project_checks(project: ProjectAudit | None, reporter: _Reporter) -> No
             reporter.warn_,
             _note=reporter.note_,
             deep=reporter.profile.deep,
+            authority=sandbox or project,
         )
 
 
@@ -4336,6 +4397,7 @@ def _check_agent_backend_health(
     *,
     _note: Check | None = None,
     deep: bool = False,
+    authority: ProjectAudit | None = None,
 ) -> None:
     _warn = _warning_sink(_warn, "agent.backend-health")
     try:
@@ -4349,7 +4411,21 @@ def _check_agent_backend_health(
             (_note or _pass)("worker backend health check skipped - set [agent] auth first")
             return
         cfg = get_backend_config()
-        warning = cfg.active_backend.health_check()
+        sandbox_login = authority is not None and _sandbox_login_enabled(authority)
+        sandbox_sub = _is_sandbox_subscription(
+            authority,
+            cfg.settings.default_cli,
+            cfg.settings.auth_for(cfg.settings.default_cli),
+            sandbox_login=sandbox_login,
+        )
+        if sandbox_sub and not runtime_context.inside_session_runtime():
+            if not deep:
+                (_note or _pass)(
+                    f"worker backend ({cfg.active_backend.name}): "
+                    "subscription sign-in is checked inside the Sandbox"
+                )
+            return
+        warning = cfg.active_backend.health_check(sandbox_login=sandbox_sub)
     except (ImportError, AttributeError, RuntimeError, OSError, ValueError) as exc:
         _warn(f"worker backend health check failed: {exc}")
         return

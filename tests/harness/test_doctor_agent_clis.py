@@ -50,7 +50,7 @@ def _login(home: Path, cli: str) -> None:
     path.write_text(json.dumps(content), encoding="utf-8")
 
 
-def _findings(tmp_path, models=None, **agent) -> list[DiagnosticFinding]:
+def _findings(tmp_path, models=None, features=None, **agent) -> list[DiagnosticFinding]:
     """Run the whole Doctor on a Project whose ``[agent]`` is *agent*; return its findings.
 
     *models* is the Project's ``[models]`` table (Specialist -> model pins).
@@ -60,6 +60,8 @@ def _findings(tmp_path, models=None, **agent) -> list[DiagnosticFinding]:
     document["agent"] = agent
     if models is not None:
         document["models"] = models
+    if features is not None:
+        document["features"] = features
     path.write_bytes(tomlkit.dumps(document).encode("utf-8"))
     return list(run_doctor(tmp_path).findings)
 
@@ -449,3 +451,168 @@ def test_auto_choice_does_not_undo_a_refused_agent_table(tmp_path, monkeypatch):
     audit = doctor._agent_audit(_project(tmp_path, agent), choice)
 
     assert audit.policy("claude") == "subscription"
+
+
+_SANDBOX_LOGIN = {"enable": ["sandbox-login"]}
+_GW_ENV = {"BOOLEY_GATEWAY_URL": "https://gw.example/v1", "BOOLEY_GATEWAY_TOKEN": "SYNTHETIC_GW"}
+
+
+@pytest.mark.parametrize(
+    ("agent", "logins", "env", "expected_fail", "expected_pass"),
+    [
+        pytest.param(
+            {"clis": ["claude"], "default": "claude", "auth": "subscription"},
+            [],
+            {},
+            [("claude", "Sign in to Claude")],
+            [],
+            id="claude-signed-out",
+        ),
+        pytest.param(
+            {"clis": ["codex"], "default": "codex", "auth": "subscription"},
+            [],
+            {},
+            [("codex", "Sign in to Codex")],
+            [],
+            id="codex-signed-out",
+        ),
+        pytest.param(
+            {"clis": ["claude"], "default": "claude", "auth": "subscription"},
+            ["claude"],
+            {},
+            [],
+            ["Claude Code auth:"],
+            id="claude-signed-in",
+        ),
+        pytest.param(
+            {"clis": ["codex"], "default": "codex", "auth": "subscription"},
+            ["codex"],
+            {},
+            [],
+            ["Codex auth:"],
+            id="codex-signed-in",
+        ),
+        pytest.param(
+            {"clis": _BOTH, "default": "claude", "auth": "subscription"},
+            ["claude"],
+            {},
+            [("codex", "Sign in to Codex")],
+            ["Claude Code auth:"],
+            id="unpinned-secondary-codex-signed-out",
+        ),
+        pytest.param(
+            {
+                "clis": _BOTH,
+                "default": "claude",
+                "auth": {"claude": "subscription", "codex": "gateway"},
+            },
+            [],
+            _GW_ENV,
+            [("claude", "Sign in to Claude")],
+            ["Codex auth: the gateway"],
+            id="mixed-subscription-gateway",
+        ),
+    ],
+)
+def test_sandbox_login_in_sandbox_grades_cli_signin(
+    home, tmp_path, monkeypatch, agent, logins, env, expected_fail, expected_pass
+):
+    """AC1: in-Sandbox subscription CLIs fail naming T3 sign-in when signed out, pass when signed in."""
+    pin_venue(monkeypatch, inside=True)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    for cli in logins:
+        _login(home, cli)
+    findings = _findings(tmp_path, features=_SANDBOX_LOGIN, **agent)
+    for cli, action in expected_fail:
+        (missing,) = _with_id(findings, "agent.credential-missing", cli)
+        assert missing.severity is Severity.FAIL
+        assert action in missing.message and action in missing.fix
+    for prefix in expected_pass:
+        assert any(f.severity is Severity.PASS and f.message.startswith(prefix) for f in findings)
+    if not expected_fail:
+        assert not [f for f in findings if f.check_id == "agent.credential-missing"]
+    assert not [f for f in findings if f.check_id == "agent.rotation-risk"]
+    assert not [f for f in findings if "rotation-free" in f.message]
+
+
+def _linked_worktree_without_features(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: dict[str, object]
+) -> Path:
+    from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, snapshot
+
+    isolate_git(tmp_path, monkeypatch)
+    path = tmp_path / ".booley" / "booley.toml"
+    doc = tomlkit.parse(path.read_bytes().decode("utf-8"))
+    doc["features"], doc["agent"] = _SANDBOX_LOGIN, agent
+    path.write_bytes(tomlkit.dumps(doc).encode("utf-8"))
+    init_repo(tmp_path)
+    commit_all(tmp_path)
+    target = snapshot(tmp_path)
+    wt_toml = target / ".booley" / "booley.toml"
+    wt_doc = tomlkit.parse(wt_toml.read_bytes().decode("utf-8"))
+    wt_doc.pop("features", None)
+    wt_toml.write_bytes(tomlkit.dumps(wt_doc).encode("utf-8"))
+    return target
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "host-signed-out",
+        "host-signed-in",
+        "mixed-api-key",
+        "mixed-gateway",
+        "external-booley-dir",
+        "linked-worktree",
+    ],
+)
+def test_sandbox_login_on_host_defers_subscription_without_host_login_or_rotation(
+    home, tmp_path, monkeypatch, case
+):
+    """AC2: on the host, subscription CLIs defer to the Sandbox without host-login or rotation findings."""
+    target, features = tmp_path, _SANDBOX_LOGIN
+    agent: dict[str, object] = {"clis": _BOTH, "default": "claude", "auth": "subscription"}
+    if case == "host-signed-in":
+        _login(home, "claude")
+        _login(home, "codex")
+    elif case == "mixed-api-key":
+        agent["auth"] = {"claude": "subscription", "codex": "api_key"}
+    elif case == "mixed-gateway":
+        _login(home, "codex")
+        agent["auth"] = {"claude": "subscription", "codex": "gateway"}
+    elif case == "external-booley-dir":
+        features = None
+        ext = tmp_path.parent / f"{tmp_path.name}-ext-booley"
+        ext.mkdir(exist_ok=True)
+        (ext / "booley.toml").write_bytes(
+            b'[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude"]\ndefault = "claude"\nauth = "subscription"\n'
+        )
+        monkeypatch.setenv("BOOLEY_DIR", str(ext))
+    elif case == "linked-worktree":
+        target = _linked_worktree_without_features(tmp_path, monkeypatch, agent)
+    findings = (
+        list(run_doctor(target).findings)
+        if case == "linked-worktree"
+        else _findings(target, features=features, **agent)
+    )
+    notes = [f.message for f in findings if f.severity is Severity.NOTE]
+    assert any("Claude Code:" in m and "checked inside the Sandbox" in m for m in notes)
+    assert not _with_id(findings, "agent.credential-missing", "claude")
+    assert not [
+        f for f in findings if f.check_id in ("agent.backend-health", "agent.rotation-risk")
+    ]
+    if case in ("host-signed-out", "host-signed-in", "linked-worktree"):
+        assert any("Codex:" in m and "checked inside the Sandbox" in m for m in notes)
+        assert not _with_id(findings, "agent.credential-missing", "codex")
+        assert not [f for f in findings if "rotation-free" in f.message]
+    elif case == "mixed-api-key":
+        assert _with_id(findings, "agent.credential-missing", "codex")[0].severity is Severity.WARN
+    elif case == "mixed-gateway":
+        assert any(
+            f.severity is Severity.PASS and f.message.startswith("Codex auth:") for f in findings
+        )
+        assert any(
+            m.startswith("Codex: no rotation-free credential") and m.endswith(_FALLBACK)
+            for m in notes
+        )

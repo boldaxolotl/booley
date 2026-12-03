@@ -28,6 +28,13 @@ _SIGNIN_SCRIPTS: dict[str, dict[str, object]] = {
 }
 
 
+def signin_action_name(cli: str) -> str | None:
+    """Return the T3 Code sign-in action label for *cli*, or ``None`` if none is defined."""
+    script = _SIGNIN_SCRIPTS.get(cli)
+    name = script.get("name") if script is not None else None
+    return name if isinstance(name, str) else None
+
+
 def _append_signin_scripts(
     root: dict[str, object], cli_policies: Mapping[str, str], kept_drivers: Sequence[str]
 ) -> bool:
