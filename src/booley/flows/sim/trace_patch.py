@@ -22,7 +22,6 @@ from booley.flows.sim.trace_recipe import (
 )
 from booley.fusesoc.fusesoc_registry import (
     OptionPatch,
-    PatchFile,
     read_core,
     require_current_target_handle,
     target_fileset_names,
@@ -128,8 +127,7 @@ def trace_option_patch(handle: TargetHandle) -> TracePatch:
         return TracePatch(OptionPatch({"verilator_options": options}, {}, ()), TraceMode.VCD_FIFO)
     # Icarus: the root is removed then added, so it appears once even when authored.
     root = (f"-s{_VCD_DUMP_MODULE}",)
-    files = ()
+    patch = OptionPatch({"iverilog_options": root}, {"iverilog_options": root}, ())
     if _target_dump_module_entry(doc, handle.name) is None:
-        files = (PatchFile(str(packaged_vcd_dump_source()), "systemVerilogSource"),)
-    patch = OptionPatch({"iverilog_options": root}, {"iverilog_options": root}, files)
+        patch = patch.adding_file(packaged_vcd_dump_source(), "systemVerilogSource")
     return TracePatch(patch, TraceMode.VCD_FIFO)
