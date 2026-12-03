@@ -590,13 +590,20 @@ def point(
 ) -> dict[str, Any]:
     """Each requested row's exact value at one tick of *trace*.
 
+    Accepts at most 256 ``row`` parameters and 16 MiB of stdout.
     Raises ``WaveformRefusedError``: the trace and engine refusals of ``window``, 400 for a
-    missing or invalid ``tick``, and 500 when the engine's JSON cannot be decoded.
+    missing or invalid ``tick``, 413 when engine output exceeds 16 MiB, and 500 when the
+    engine's JSON cannot be decoded.
     """
     store = _named_store(worktree, trace, recorded)
     query = _point_query(params)
     command = point_command(_native_binary(), store, query)
-    done = queries.run(command, timeout_s=WINDOW_TIMEOUT_S, view=f"point:{query.view}")
+    done = queries.run(
+        command,
+        timeout_s=WINDOW_TIMEOUT_S,
+        view=f"point:{query.view}",
+        max_output_bytes=MAX_WINDOW_OUTPUT_BYTES,
+    )
     if done.returncode != 0:
         status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
         raise WaveformRefusedError(status, f"B-Wave refused the point: {_engine_error(done)}")

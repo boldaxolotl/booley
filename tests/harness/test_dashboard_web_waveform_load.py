@@ -208,6 +208,7 @@ def test_a_newer_point_request_stops_the_older_engine_process_without_stopping_w
     )
     fake.answer("window", "--time=10t:11t", hang_s=10 * hang_guard_s())
     fake.answer("window", "--time=20t:21t", stdout=point_body)
+    fake.answer("window", "--time=30t:31t", script=_OVERFLOW_WRITE)
     fake.answer("window", "--time=0t:100t", hang_s=10 * hang_guard_s())
     fake.answer("window", "--time=0t:200t", stdout="{}")
     trace = _named(world.wt)
@@ -228,6 +229,7 @@ def test_a_newer_point_request_stops_the_older_engine_process_without_stopping_w
             assert not win_req.done(), "a point request must not supersede a window request"
             win_finish = _window(client, world.wt, trace, view="v0", ticks="0:200", columns=2)
             win_old_res = win_req.result(timeout=hang_guard_s())
+            oversized_point = _point(client, world.wt, trace, view="v0", tick=30)
         finally:
             if not old_point.done():
                 _point(client, world.wt, trace, view="v0", tick=20)
@@ -240,6 +242,7 @@ def test_a_newer_point_request_stops_the_older_engine_process_without_stopping_w
     assert old_point_res.status_code == 409, old_point_res.text
     assert win_finish.status_code == 200, win_finish.text
     assert win_old_res.status_code == 409, win_old_res.text
+    assert oversized_point.status_code == 413, oversized_point.text
 
 
 _OVERFLOW_WRITE = (
