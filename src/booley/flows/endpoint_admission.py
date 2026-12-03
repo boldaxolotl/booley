@@ -20,6 +20,7 @@ from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.memory_admission import (
     MemoryAdmissionPlan,
     MemorySizing,
+    PlannedClaim,
     fixed_job_threads,
     job_threads_at_start,
 )
@@ -40,6 +41,7 @@ from booley.runtime.supervised_execution import no_cancellation_cause
 
 if TYPE_CHECKING:
     from booley.flows.endpoint_state import EndpointState
+    from booley.flows.job_estimates import JobRequest
 
 
 logger = logging.getLogger(__name__)
@@ -376,17 +378,13 @@ def _acquire_memory_reservation(
     seats = required_seats(endpoint._licensed_tools(), config)
     store = job_slots.SlotStore(root)
     requests = None if prepared is None else prepared.invocation.job_requests()
-    plan = endpoint._memory_admission_plan(project, requests)
+    planned = PlannedClaim(lambda: endpoint._memory_admission_plan(project, requests), project)
     if requeued:
         _refuse_waiting_behind_own_claim(endpoint, store)
-        plan = plan.alone()
-    claim = dataclasses.replace(plan.claim, seats=seats)
+        planned = planned.alone()
+    claim = dataclasses.replace(planned.claim, seats=seats)
     pid = os.getpid()
-    # A Job that names no request (an unknown invocation) reports the selected Target, if any;
-    # a Flow whose input is not prepared has none.
-    selected = endpoint._selected_target if endpoint._args is not None else ""
-    targets = ", ".join(dict.fromkeys(request.target for request in requests or ())) or selected
-    label = job_slots.JobLabel(os.environ.get("BOOLEY_RUN_ID", ""), endpoint.name, targets)
+    label = _job_label(endpoint, requests)
     token = store.acquire(
         job_slots.CLASS_MEMORY,
         pid=pid,
@@ -398,7 +396,9 @@ def _acquire_memory_reservation(
         job=label,
         queue_reason=OOM_REQUEUE_REASON if requeued else None,
         should_abort=lambda: removed_root(endpoint) is not None,
+        replan=planned.replan,
     )
+    plan = planned.plan  # planned again while it waited, unless it was sized at once
     if claim.companion:
         # A Specialist or coordinator fixes no thread count and shrinks no Flow's share.
         return _Claim(store, token, plan, None, MemorySizing(project))
@@ -409,6 +409,19 @@ def _acquire_memory_reservation(
         store.release(token)
         raise
     return _Claim(store, token, plan, threads, MemorySizing(project))
+
+
+def _job_label(
+    endpoint: EndpointState, requests: Sequence[JobRequest] | None
+) -> job_slots.JobLabel:
+    """Name the Job in queue reports by the Targets it requests.
+
+    A Job that names no request (an unknown invocation) reports the selected Target, if any;
+    a Flow whose input is not prepared has none.
+    """
+    selected = endpoint._selected_target if endpoint._args is not None else ""
+    targets = ", ".join(dict.fromkeys(request.target for request in requests or ())) or selected
+    return job_slots.JobLabel(os.environ.get("BOOLEY_RUN_ID", ""), endpoint.name, targets)
 
 
 def _refuse_waiting_behind_own_claim(endpoint: EndpointState, store: job_slots.SlotStore) -> None:

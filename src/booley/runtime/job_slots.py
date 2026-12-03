@@ -38,7 +38,8 @@ or a mutation coordinator) never keeps another claim waiting on it alone: it
 does not count toward a run-alone claim's wait, the first other claim starts
 when only companions hold, and a companion that does not fit never becomes the
 front. An entry whose claim cannot be read
-counts as not fitting and ends jumping. A holder may lower its own reservation
+counts as not fitting and ends jumping. A waiter's owner may replace its claim in place
+before an admission check (``acquire(replan=...)``). A holder may lower its own reservation
 as its phases finish (``shrink_reservation``), never raise it. A claim may take
 over a holder's reservation and queue place (``submit(succeeds=...)``): it queues at
 the holder's place and the holder drops to zero in one promotion-gate hold. A claim may also hold
@@ -1376,11 +1377,15 @@ class SlotStore:
         queue_reason: str | None = None,
         job: JobLabel | None = None,
         succeeds: SlotToken | None = None,
+        replan: Callable[[MemoryClaim], MemoryClaim] | None = None,
     ) -> SlotToken:
         """Submit and wait for a holder, withdrawing on cancellation or failure.
 
         Queue narration repeats when its interval elapses. ``should_abort``
         lets signal handlers end a wait without leaking the caller's entry.
+        Before each admission check the waiter's claim is replaced by what
+        *replan* returns for it; the entry keeps its name (priority, sequence
+        and queue place) and its seats.
         A *succeeds* takeover (see ``submit``) retries each poll while the
         promotion gate is busy, until ``should_abort`` fires.
         """
@@ -1409,6 +1414,7 @@ class SlotStore:
                 on_queued=on_queued,
                 poll_interval=poll_interval,
                 narrate_interval_s=narrate_interval_s,
+                replan=replan,
             )
         except BaseException:
             self.release(token)  # idempotent; no-op on the LOST path
@@ -1439,6 +1445,7 @@ class SlotStore:
         on_queued: Callable[[int | None], None] | None,
         poll_interval: float,
         narrate_interval_s: float,
+        replan: Callable[[MemoryClaim], MemoryClaim] | None = None,
     ) -> SlotToken:
         last_position: int | None = None
         last_narrated: float | None = None
@@ -1447,6 +1454,14 @@ class SlotStore:
                 raise ClaimAbortedError(
                     f"aborted while waiting for {token.job_class} admission (shutdown requested)"
                 )
+            if (
+                replan is not None
+                and token.memory is not None
+                and not self._replanned(token, token.memory, replan)
+            ):
+                # Never promote on the old claim while the owner's plan says the new one.
+                self._sleep(poll_interval)
+                continue
             state = self.refresh(token)
             if state.state == HOLDING:
                 self._start_renewal(token)
@@ -1462,6 +1477,35 @@ class SlotStore:
         raise ClaimLostError(
             f"{token.job_class} queue entry vanished while waiting — the job was cancelled"
         )
+
+    def _replanned(
+        self, token: SlotToken, held: MemoryClaim, replan: Callable[[MemoryClaim], MemoryClaim]
+    ) -> bool:
+        """Make the waiter's stored claim the owner's current plan; False when that failed."""
+        wanted = replace(replan(held), seats=held.seats)
+        return wanted == held or self._resize_waiter(token, wanted)
+
+    def _resize_waiter(self, token: SlotToken, claim: MemoryClaim) -> bool:
+        """Replace an active waiter's claim in its entry; True when the entry now carries it."""
+        with self._lease_gate(token) as acquired:
+            if not acquired:
+                return False
+            try:
+                current = self._load_token(token.path)
+            except OSError:
+                return False
+            if (
+                current is None
+                or current.is_holder
+                or current.lease_id != token.lease_id
+                or current.lease_state != LEASE_ACTIVE
+            ):
+                return False
+            current.memory = claim
+            if not self._rewrite_token(current):
+                return False
+            token.memory = claim
+            return True
 
     # ------------------------------------------------------- release/inspect
 

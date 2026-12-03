@@ -28,6 +28,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _managed,
     _outer_claim,
     _pinned_lanes,
+    _planned,
     _scheduled_attempt,
     _two_item_manifest,
 )
@@ -52,7 +53,7 @@ class _SimulationRecord:
             cancellation=lambda: cause() is not None,
             cancellation_cause=cause,
         )
-        claim = _holder_claim(lanes)
+        claim = _planned(_holder_claim(lanes))
         # The outer lane's item runs under the Flow's claim; every other lane's takes its own.
         self.capacity = _pinned_lanes(
             admission,
