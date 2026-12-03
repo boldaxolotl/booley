@@ -93,8 +93,10 @@ waveforms, and review artifacts. Less time spent on that plumbing means faster
 iterations and more opportunities to verify, refine, and optimize the design.
 
 Today the user interface (UI) is T3 Code: agent sessions run in its threads,
-and the Booley Dashboard, a web page of each worktree's Jobs, opens in its
-preview panel.
+and the Booley Dashboard opens in its preview panel to show each worktree's
+Jobs and launch Booley Flows or built-in Specialists (`reviewer`,
+`coverage_analyst`) as Standalone Jobs from its **Run** button
+([The dashboard](USAGE.md#the-dashboard)).
 Native agent-supervision UI (evidence status, Flow dashboards, one-click
 review) is on the
 [roadmap](../internals/ROADMAP.md#native-ade-surface), and the long-term

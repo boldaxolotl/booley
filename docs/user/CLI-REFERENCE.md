@@ -66,7 +66,9 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   Open `http://127.0.0.1:<port>/?worktree=<absolute path>` for a worktree's
   page, which refreshes every 3 s. Without `?worktree=`, `/` lists the main
   checkout and T3 Code's worktrees to pick from, or goes to the main checkout
-  when it is the only one.
+  when it is the only one. The page's **Run** button launches enabled Booley
+  Flows and built-in Specialists (`reviewer`, `coverage_analyst`) as Standalone
+  Jobs in that worktree ([The dashboard](USAGE.md#the-dashboard)).
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
   a linked worktree with that worktree's Jobs only: the unfinished Jobs, the
   newest 50 finished Jobs with a `report_url` for each report, and the
