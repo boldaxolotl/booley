@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
 from booley.core.booley_dir import main_booley_dir_of
 from booley.flows.endpoint_admission import AdmissionContext
@@ -129,6 +129,26 @@ class SimulationRecordPublicationError(RuntimeError):
     def __init__(self, message: str, failure: SimulationRecordPublicationFailure) -> None:
         super().__init__(message)
         self.failure = failure
+
+
+SimulationRecordBatchPhase = Literal["preflight", "publish", "run"]
+
+
+class SimulationRecordBatchError(RuntimeError):
+    """One phase of a multi-Target Simulation Record batch failed."""
+
+    def __init__(
+        self,
+        phase: SimulationRecordBatchPhase,
+        index: int,
+        request: NewSimulationRecordRunRequest,
+        cause: Exception,
+    ) -> None:
+        super().__init__(str(cause))
+        self.phase: SimulationRecordBatchPhase = phase
+        self.index = index
+        self.request = request
+        self.cause = cause
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,6 +315,39 @@ class SimulationRecord:
         # Identity first: a changed workload is reported before a run_cwd problem.
         stored = _stored_manifest(continued, request.plan.manifest)
         self._preflight_incomplete(stored, continued.scan(stored), request)
+
+    def iter_batch(
+        self, requests: Sequence[NewSimulationRecordRunRequest]
+    ) -> Iterator[SimulationRecordOutcome]:
+        """Preflight and publish every Target in *requests*, then yield each outcome."""
+        if self._executor is None:
+            raise RuntimeError("SimulationRecord requires a serial work executor")
+        batch = tuple(requests)
+        self._run_batch_phase("preflight", batch, self.preflight)
+        self._run_batch_phase("publish", batch, self.publish_new)
+        return self._iter_batch_outcomes(batch)
+
+    @staticmethod
+    def _run_batch_phase(
+        phase: SimulationRecordBatchPhase,
+        batch: tuple[NewSimulationRecordRunRequest, ...],
+        step: Callable[[NewSimulationRecordRunRequest], object],
+    ) -> None:
+        for index, request in enumerate(batch):
+            try:
+                step(request)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise SimulationRecordBatchError(phase, index, request, exc) from exc
+
+    def _iter_batch_outcomes(
+        self, batch: tuple[NewSimulationRecordRunRequest, ...]
+    ) -> Iterator[SimulationRecordOutcome]:
+        for index, request in enumerate(batch):
+            try:
+                outcome = self.run(request)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise SimulationRecordBatchError("run", index, request, exc) from exc
+            yield outcome
 
     def run(self, request: NewSimulationRecordRunRequest) -> SimulationRecordOutcome:
         if self._executor is None:
@@ -1160,6 +1213,8 @@ __all__ = [
     "NewSimulationRecordRunRequest",
     "SerialWorkExecutor",
     "SimulationRecord",
+    "SimulationRecordBatchError",
+    "SimulationRecordBatchPhase",
     "SimulationRecordOutcome",
     "SimulationRecordPolicy",
     "WorkExecutionRequest",

@@ -240,7 +240,8 @@ def test_resume_endpoint_refreshes_recovery_after_failure(
     ]
 
 
-def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path) -> None:
+@pytest.mark.parametrize("via_batch", [False, True], ids=["run", "iter_batch"])
+def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path, via_batch: bool) -> None:
     project = tmp_path / "project"
     (project / ".booley").mkdir(parents=True)
     store = SimulationRecordStore(tmp_path / "reports/sim/1/targets/sim/record")
@@ -259,16 +260,18 @@ def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path) -> None
 
     for number, ran in ((2, 2), (3, 0)):
         executor = _NoEdaExecutor()
-        outcome = SimulationRecord(executor).run(
-            NewSimulationRecordRunRequest(
-                replanned,
-                project,
-                None,
-                SimulationRecordPolicy(),
-                tmp_path / f"reports/sim/{number}",
-                _admission(),
-                record_directory=store.root,
-            )
+        request = NewSimulationRecordRunRequest(
+            replanned,
+            project,
+            None,
+            SimulationRecordPolicy(),
+            tmp_path / f"reports/sim/{number}",
+            _admission(),
+            record_directory=store.root,
+        )
+        coordinator = SimulationRecord(executor)
+        outcome = (
+            next(coordinator.iter_batch([request])) if via_batch else coordinator.run(request)
         )
         assert executor.calls == ran
         assert outcome.manifest_path == store.manifest_path
