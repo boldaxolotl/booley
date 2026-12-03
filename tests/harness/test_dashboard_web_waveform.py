@@ -115,7 +115,117 @@ def _window(
     return client.get("/api/waveform/window", params=params, headers=headers)
 
 
-_BOTH_ROUTES = pytest.mark.parametrize("send", [_info, _window], ids=["info", "window"])
+def _point(client, worktree, trace, *, view="v", rows=("tb.clk%h",), tick="10", **headers):
+    params = {"worktree": str(worktree), "trace": str(trace), "view": view, "row": list(rows)}
+    if tick is not None:
+        params["tick"] = str(tick)
+    return client.get("/api/waveform/point", params=params, headers=headers)
+
+
+_ALL_ROUTES = pytest.mark.parametrize(
+    "send", [_info, _window, _point], ids=["info", "window", "point"]
+)
+
+
+@pytest.mark.parametrize("which", ["main", "linked"])
+@_NAMERS
+def test_point_returns_exact_value_at_tick_for_a_session_or_job_trace(
+    world, feature_flags, tmp_path, monkeypatch, which, name
+):
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+
+    def _row(
+        name: str, width: int, bits: str | None, value: str, changes: list[dict[str, object]]
+    ) -> dict[str, object]:
+        return {
+            "name": name,
+            "width": width,
+            "initial": {"bits": bits, "value": value},
+            "changes": changes,
+        }
+
+    u64_max = (1 << 64) - 1
+    fake.answer(
+        "window",
+        "--time=12t:13t",
+        stdout=json.dumps(
+            {
+                "start": 12,
+                "end": 13,
+                "columns": 1,
+                "rows": [
+                    _row(
+                        "tb.clk",
+                        1,
+                        "1",
+                        "1",
+                        [{"tick": 13, "count": 1, "bits": "0", "value": "0"}],
+                    ),
+                    _row("tb.temp", 0, None, "1.5", []),
+                ],
+            }
+        ),
+    )
+    fake.answer(
+        "window",
+        f"--time={u64_max - 1}t:{u64_max}t",
+        stdout=json.dumps(
+            {
+                "start": u64_max - 1,
+                "end": u64_max,
+                "columns": 1,
+                "rows": [
+                    _row(
+                        "tb.clk",
+                        1,
+                        "0",
+                        "0",
+                        [{"tick": u64_max, "count": 1, "bits": "1", "value": "1"}],
+                    ),
+                    _row("tb.temp", 0, None, "2.5", []),
+                ],
+            }
+        ),
+    )
+    checkout = world.main if which == "main" else world.wt
+    trace = name(world, checkout)
+
+    with _client(world, feature_flags) as client:
+        response = _point(client, checkout, trace, rows=["tb.clk%b", "tb.temp%h"], tick=12)
+        at_end = _point(client, checkout, trace, rows=["tb.clk%b", "tb.temp%h"], tick=u64_max)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "tick": 12,
+        "rows": [
+            {"name": "tb.clk", "width": 1, "bits": "1", "value": "1"},
+            {"name": "tb.temp", "width": 0, "bits": None, "value": "1.5"},
+        ],
+    }
+    assert at_end.status_code == 200, at_end.text
+    assert at_end.json() == {
+        "tick": u64_max,
+        "rows": [
+            {"name": "tb.clk", "width": 1, "bits": "1", "value": "1"},
+            {"name": "tb.temp", "width": 0, "bits": None, "value": "2.5"},
+        ],
+    }
+    first, second = fake.calls()
+    assert first.args == [
+        "window",
+        "--signals=tb.clk%b",
+        "--signals=tb.temp%h",
+        "--time=12t:13t",
+        "--columns=1",
+        "--",
+        str(trace.resolve()),
+    ]
+    assert second.args[-4:] == [
+        f"--time={u64_max - 1}t:{u64_max}t",
+        "--columns=1",
+        "--",
+        str(trace.resolve()),
+    ]
 
 
 @pytest.mark.parametrize("which", ["main", "linked"])
@@ -231,7 +341,7 @@ def _nul(world, tmp_path):
         *("other-worktrees-job", "symlink-outside-a-job"),
     ],
 )
-@_BOTH_ROUTES
+@_ALL_ROUTES
 def test_waveform_routes_refuse_a_trace_no_session_or_job_of_the_worktree_names(
     world, feature_flags, tmp_path, monkeypatch, send, case, status
 ):
@@ -314,7 +424,7 @@ def test_unreadable_job_evidence_names_nothing_and_spares_the_rest(
 
 
 @pytest.mark.parametrize(("host", "status"), [("evil.example", 403), ("localhost:8090", 200)])
-@_BOTH_ROUTES
+@_ALL_ROUTES
 def test_waveform_routes_refuse_a_foreign_host(
     world, feature_flags, tmp_path, monkeypatch, send, host, status
 ):
@@ -346,7 +456,9 @@ def _assert_waveform_assets(client: TestClient, html_text: str) -> None:
             assert "url(" not in asset.text and "@import" not in asset.text
 
 
-@pytest.mark.parametrize("send", [_info, _window, _page], ids=["info", "window", "page"])
+@pytest.mark.parametrize(
+    "send", [_info, _window, _point, _page], ids=["info", "window", "point", "page"]
+)
 def test_waveform_routes_are_unknown_while_the_flag_is_off(
     world, feature_flags, tmp_path, monkeypatch, send
 ):

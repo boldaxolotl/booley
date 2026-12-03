@@ -1,17 +1,18 @@
-"""The Dashboard's waveform routes: a trace's time unit and signal widths, and a window of it.
+"""The Dashboard's waveform routes: trace info, window, and single-tick point queries.
 
-Both answer only for a trace one of the worktree's own B-Wave sessions or finished Simulation
-Jobs names (a Job names the waveforms its Test Runs recorded), from a store that is already
-built; nothing is built and no other trace is read. Their engine processes run through one
-``EngineQueries``, which bounds how many run, for how long, and (for window queries) how much
-output they may buffer: at most 256 ``row`` parameters, ``columns`` up to 8,192, and 16 MiB
-of serialized stdout (refused with HTTP 413 if exceeded).
+All three answer only for a trace one of the worktree's own B-Wave sessions or finished
+Simulation Jobs names (a Job names the waveforms its Test Runs recorded), from a store that is
+already built; nothing is built and no other trace is read. Their engine processes run through one
+``EngineQueries``, which bounds how many run, for how long, and (for window and point queries)
+how much output they may buffer: at most 256 ``row`` parameters, ``columns`` up to 8,192, and
+16 MiB of serialized stdout (refused with HTTP 413 if exceeded).
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import re
 import subprocess
 import threading
 import time
@@ -25,7 +26,7 @@ from starlette.datastructures import QueryParams
 from booley.bwave import waveform_store
 from booley.bwave.sessions import session_store
 from booley.bwave.waveform_store import inspect_store
-from booley.core.boundary import require_dict, require_list
+from booley.core.boundary import require_dict, require_int, require_list, require_str_value
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.dashboard.web_snapshot import finished_sim_runs
 
@@ -45,6 +46,9 @@ _READ_CHUNK_BYTES = 64 * 1024
 _STDERR_TAIL_BYTES = 64 * 1024
 # A listing cut here cannot say a row is absent, so it is refused.
 _LIST_LIMIT = 1_000_000
+_U64_MAX = (1 << 64) - 1
+_MAX_TICK_DIGITS = len(str(_U64_MAX))
+_TICK = re.compile(r"0|[1-9][0-9]*")
 
 
 class WaveformRefusedError(Exception):
@@ -151,7 +155,7 @@ class _Query:
 
 
 def _superseded() -> WaveformRefusedError:
-    return WaveformRefusedError(409, "superseded by a newer window request for this view")
+    return WaveformRefusedError(409, "superseded by a newer request for this view")
 
 
 class EngineQueries:
@@ -446,11 +450,11 @@ class WindowQuery:
     options: tuple[str, ...]
 
 
-def _window_query(params: QueryParams) -> WindowQuery:
-    """The window request *params* spell; a 400 naming the parameter that is wrong."""
+def _view_and_rows(params: QueryParams) -> tuple[str, list[str]]:
+    """The required ``view`` name and ``row`` values of a window or point request."""
     view = params.get("view")
     if not view:
-        raise WaveformRefusedError(400, "view is required: name the view the window is for")
+        raise WaveformRefusedError(400, "view is required: name the view the request is for")
     values = params.getlist("row")
     if not values:
         raise WaveformRefusedError(400, "row is required: name a signal as NAME%RADIX")
@@ -458,6 +462,12 @@ def _window_query(params: QueryParams) -> WindowQuery:
         raise WaveformRefusedError(400, f"row: at most {MAX_WINDOW_ROWS} rows per request")
     if any("\0" in value for value in values):  # no process argument can carry it
         raise WaveformRefusedError(400, "row: must not contain a NUL character")
+    return view, values
+
+
+def _window_query(params: QueryParams) -> WindowQuery:
+    """The window request *params* spell; a 400 naming the parameter that is wrong."""
+    view, values = _view_and_rows(params)
     try:
         options = waveform_store.window_options(
             values,
@@ -496,10 +506,105 @@ def window(
     done = queries.run(
         command,
         timeout_s=WINDOW_TIMEOUT_S,
-        view=query.view,
+        view=f"window:{query.view}",
         max_output_bytes=MAX_WINDOW_OUTPUT_BYTES,
     )
     if done.returncode != 0:
         status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
         raise WaveformRefusedError(status, f"B-Wave refused the window: {_engine_error(done)}")
     return done.stdout
+
+
+@dataclass(frozen=True)
+class PointQuery:
+    """One point request: the view, tick, engine options, and whether *tick* is ``u64::MAX``."""
+
+    view: str
+    tick: int
+    options: tuple[str, ...]
+    at_end: bool = False
+
+
+def _parse_tick(value: str | None) -> int:
+    """One whole non-negative 64-bit tick, else a 400 naming ``tick``."""
+    if value is None or not _TICK.fullmatch(value):
+        raise WaveformRefusedError(400, "tick: must be a whole non-negative tick")
+    if len(value) > _MAX_TICK_DIGITS or int(value) > _U64_MAX:
+        raise WaveformRefusedError(400, f"tick: must be between 0 and {_U64_MAX}")
+    return int(value)
+
+
+def _point_query(params: QueryParams) -> PointQuery:
+    """The point request *params* spell; a 400 naming the parameter that is wrong."""
+    view, values = _view_and_rows(params)
+    tick = _parse_tick(params.get("tick"))
+    at_end = tick == _U64_MAX
+    ticks = f"{_U64_MAX - 1}:{_U64_MAX}" if at_end else f"{tick}:{tick + 1}"
+    try:
+        options = waveform_store.window_options(values, ticks, "1")
+    except ValueError as exc:
+        raise WaveformRefusedError(400, str(exc)) from exc
+    return PointQuery(view, tick, options, at_end=at_end)
+
+
+def point_command(binary: str, store: Path, query: PointQuery) -> list[str]:
+    """The engine's 1-tick window command for a point query; the store follows ``--``."""
+    return [binary, "window", *query.options, "--", str(store)]
+
+
+def _decode_point_row(raw_row: Any, *, at_end: bool) -> dict[str, Any]:
+    row = require_dict(raw_row, field="row")
+    name = require_str_value(row.get("name"), field="row.name")
+    width = require_int(row.get("width"), field="row.width")
+    sample = require_dict(row.get("initial"), field="row.initial")
+    if at_end:
+        changes = require_list(row.get("changes"), field="row.changes")
+        if changes:
+            sample = require_dict(changes[-1], field="row.changes[-1]")
+    raw_bits = sample.get("bits")
+    bits = (
+        None if raw_bits is None else require_str_value(raw_bits, field="bits", allow_empty=True)
+    )
+    value = require_str_value(sample.get("value"), field="value", allow_empty=True)
+    return {"name": name, "width": width, "bits": bits, "value": value}
+
+
+def _decode_point(raw: bytes, tick: int, *, at_end: bool = False) -> dict[str, Any]:
+    """Extract each row's exact value at *tick* from the engine's 1-tick window JSON."""
+    try:
+        payload: object = json.loads(raw.decode("utf-8"))
+        document = require_dict(payload, field="window")
+        rows = require_list(document.get("rows"), field="window.rows")
+        decoded = [_decode_point_row(item, at_end=at_end) for item in rows]
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise WaveformRefusedError(500, f"B-Wave returned an unreadable point: {exc}") from exc
+    return {"tick": tick, "rows": decoded}
+
+
+def point(
+    queries: EngineQueries,
+    recorded: RecordedTraces,
+    worktree: Path,
+    trace: str | None,
+    params: QueryParams,
+) -> dict[str, Any]:
+    """Each requested row's exact value at one tick of *trace*.
+
+    Accepts at most 256 ``row`` parameters and 16 MiB of stdout.
+    Raises ``WaveformRefusedError``: the trace and engine refusals of ``window``, 400 for a
+    missing or invalid ``tick``, 413 when engine output exceeds 16 MiB, and 500 when the
+    engine's JSON cannot be decoded.
+    """
+    store = _named_store(worktree, trace, recorded)
+    query = _point_query(params)
+    command = point_command(_native_binary(), store, query)
+    done = queries.run(
+        command,
+        timeout_s=WINDOW_TIMEOUT_S,
+        view=f"point:{query.view}",
+        max_output_bytes=MAX_WINDOW_OUTPUT_BYTES,
+    )
+    if done.returncode != 0:
+        status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
+        raise WaveformRefusedError(status, f"B-Wave refused the point: {_engine_error(done)}")
+    return _decode_point(done.stdout, query.tick, at_end=query.at_end)
