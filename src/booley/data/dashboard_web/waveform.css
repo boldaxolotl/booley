@@ -1,0 +1,61 @@
+:root {
+  --wave-bg: oklch(99.2% 0 0);
+  --wave-grid: oklch(92% 0.004 286.32);
+  --wave-axis: oklch(55.2% 0.016 285.938);
+  --wave-text: oklch(21% 0.006 285.885);
+  --wave-known: oklch(50.8% 0.118 165.612);
+  --wave-known-fill: oklch(50.8% 0.118 165.612 / 0.10);
+  --wave-x: oklch(63.7% 0.237 25.331);
+  --wave-x-fill: oklch(63.7% 0.237 25.331 / 0.14);
+  --wave-x-text: oklch(50.5% 0.213 27.518);
+  --wave-z: oklch(58% 0.16 70);
+  --wave-z-fill: oklch(58% 0.16 70 / 0.14);
+  --wave-transition: oklch(48.8% 0.217 264);
+  --wave-transition-fill: oklch(48.8% 0.217 264 / 0.35);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --wave-bg: #000;
+    --wave-grid: #ffffff14;
+    --wave-axis: oklch(70.8% 0 0);
+    --wave-text: oklch(97% 0 0);
+    --wave-known: oklch(76.5% 0.177 163.223);
+    --wave-known-fill: oklch(76.5% 0.177 163.223 / 0.14);
+    --wave-x: #fb414a;
+    --wave-x-fill: oklch(63.7% 0.237 25.331 / 0.24);
+    --wave-x-text: oklch(70.4% 0.191 22.216);
+    --wave-z: oklch(78% 0.16 80);
+    --wave-z-fill: oklch(78% 0.16 80 / 0.18);
+    --wave-transition: oklch(57.1% 0.21 264);
+    --wave-transition-fill: oklch(57.1% 0.21 264 / 0.45);
+  }
+}
+
+.wave-main { max-width: none; padding: 0.75rem 1rem; }
+.wave-header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; margin-bottom: 0.6rem; }
+.wave-header[hidden], .wave-view[hidden] { display: none; }
+.wave-view {
+  display: grid;
+  grid-template-columns: minmax(10rem, max-content) minmax(0, 1fr);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--wave-bg);
+  overflow: hidden;
+}
+.wave-view[data-state="loading"] canvas { visibility: hidden; }
+.wave-labels { max-width: 40vw; border-right: 1px solid var(--border); background: var(--card); }
+.wave-corner, .wave-label {
+  display: flex;
+  align-items: center;
+  padding: 0 0.6rem;
+  border-bottom: 1px solid var(--border);
+  font: 12px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wave-corner { height: 28px; color: var(--muted); }
+.wave-label { height: 32px; color: var(--foreground); }
+.wave-plot { min-width: 0; overflow: hidden; }
+#wave-canvas { display: block; width: 100%; }
