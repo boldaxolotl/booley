@@ -3598,7 +3598,7 @@ def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
     assert runtime_spec.t3_policy_path(project).read_bytes() == SHIPPED_T3_POLICY
 
     _set_toml(project, request, _SANDBOX_LOGIN_TOML + toml)
-    with pytest.raises(runtime_spec.RuntimeSpecError):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy lock has drifted"):
         runtime_spec.validate(project, off_spec, off_path)
     on_spec, on_path, on_issuance = issue_project(project, agent_app="claude")
 
@@ -3620,4 +3620,8 @@ def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
 
     runtime_spec.t3_policy_path(project).write_bytes(SHIPPED_T3_POLICY)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="issued T3 Code policy"):
+        runtime_spec.validate(project, on_spec, on_path)
+
+    _set_toml(project, request, toml)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy lock has drifted"):
         runtime_spec.validate(project, on_spec, on_path)

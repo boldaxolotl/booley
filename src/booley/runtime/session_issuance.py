@@ -1396,6 +1396,8 @@ def _validate_run_args(
         if raw[cursor : cursor + 2] != ["--label", _T3_POLICY_CODEX_LOCK_LABEL]:
             raise RuntimeSpecError("T3 Code policy lock has drifted; refresh the Sandbox")
         cursor += 2
+    elif raw[cursor : cursor + 2] == ["--label", _T3_POLICY_CODEX_LOCK_LABEL]:
+        raise RuntimeSpecError("T3 Code policy lock has drifted; refresh the Sandbox")
     expected_tail = [value for label in expected_labels for value in ("--label", label)]
     if raw[cursor:] != expected_tail:
         raise RuntimeSpecError(
