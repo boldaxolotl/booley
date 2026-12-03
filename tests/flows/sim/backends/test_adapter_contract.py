@@ -269,45 +269,12 @@ def _assert_adapter_selection(tmp_path: Path, v_adp: Any, i_adp: Any, c_adp: Any
     assert select_adapter_for_build(native) == v_adp
 
 
-def test_adapter_seam_owns_simulator_specific_facts(tmp_path: Path) -> None:
-    from booley.flows.sim import adapter_contract
-    from booley.flows.sim.execution import composition
-
-    assert (
-        hasattr(adapter_contract, "AdapterCapabilities")
-        and hasattr(composition, "SimulationAdapter")
-        and hasattr(composition, "select_adapter_for_build")
-        and hasattr(composition, "select_adapter_for_inspection")
-    ), "AdapterCapabilities missing"
-
-    from booley.flows.sim.backends import cocotb, icarus, verilator
-    from booley.flows.sim.execution.composition import adapter_for_kind
+def _assert_adapter_trace_and_artifact_facts(
+    tmp_path: Path, v_adp: Any, i_adp: Any, c_adp: Any
+) -> None:
     from booley.flows.sim.trace_recipe import TraceMode
     from booley.flows.target_test_plan import build_target_test_plan
     from booley.targets.domain import FuseSocError
-
-    for kind, mod in (("verilator", verilator), ("icarus", icarus), ("cocotb", cocotb)):
-        adapter = adapter_for_kind(kind)
-        assert adapter.capabilities == mod.ADAPTER_CAPABILITIES
-        assert adapter.kind == kind
-
-    v_adp, i_adp, c_adp = (
-        adapter_for_kind("verilator"),
-        adapter_for_kind("icarus"),
-        adapter_for_kind("cocotb"),
-    )
-    _assert_adapter_selection(tmp_path, v_adp, i_adp, c_adp)
-    assert (v_adp.batches_test_runs, i_adp.batches_test_runs, c_adp.batches_test_runs) == (
-        False,
-        False,
-        True,
-    )
-    assert (v_adp.work_seed(7), i_adp.work_seed(7), c_adp.work_seed(7)) == (None, None, 7)
-    assert (
-        v_adp.fallback_test_name("sim"),
-        i_adp.fallback_test_name("sim"),
-        c_adp.fallback_test_name("sim"),
-    ) == ("sim", "sim", "")
 
     v_adp.validate_trace_mode("sim", TraceMode.VCD_FIFO)
     v_adp.validate_trace_mode("sim", TraceMode.NATIVE_FST)
@@ -336,3 +303,32 @@ def test_adapter_seam_owns_simulator_specific_facts(tmp_path: Path) -> None:
     assert v_adp.owned_trace_paths(wd, cwd) == base_traces
     assert i_adp.owned_trace_paths(wd, cwd) == base_traces | {cwd / "dump.vcd"}
     assert c_adp.owned_trace_paths(wd, cwd) == base_traces | {cwd / "dump.vcd"}
+
+
+def test_adapter_seam_owns_simulator_specific_facts(tmp_path: Path) -> None:
+    from booley.flows.sim.backends import cocotb, icarus, verilator
+    from booley.flows.sim.execution.composition import adapter_for_kind
+
+    for kind, mod in (("verilator", verilator), ("icarus", icarus), ("cocotb", cocotb)):
+        adapter = adapter_for_kind(kind)
+        assert adapter.capabilities == mod.ADAPTER_CAPABILITIES
+        assert adapter.kind == kind
+
+    v_adp, i_adp, c_adp = (
+        adapter_for_kind("verilator"),
+        adapter_for_kind("icarus"),
+        adapter_for_kind("cocotb"),
+    )
+    _assert_adapter_selection(tmp_path, v_adp, i_adp, c_adp)
+    assert (v_adp.batches_test_runs, i_adp.batches_test_runs, c_adp.batches_test_runs) == (
+        False,
+        False,
+        True,
+    )
+    assert (v_adp.work_seed(7), i_adp.work_seed(7), c_adp.work_seed(7)) == (None, None, 7)
+    assert (
+        v_adp.fallback_test_name("sim"),
+        i_adp.fallback_test_name("sim"),
+        c_adp.fallback_test_name("sim"),
+    ) == ("sim", "sim", "")
+    _assert_adapter_trace_and_artifact_facts(tmp_path, v_adp, i_adp, c_adp)

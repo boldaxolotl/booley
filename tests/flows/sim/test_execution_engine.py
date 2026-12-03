@@ -3175,11 +3175,38 @@ def _assert_launch_batching(
     assert launched_work(launched_cmds[0]).tests == ("a", "b")
 
 
+def _assert_fallback_test_names(tmp_path: Path) -> None:
+    for label, eda_tool, is_cocotb, expected_name in (
+        ("fb-cocotb", "verilator", True, ""),
+        ("fb-icarus", "icarus", False, "sim"),
+        ("fb-verilator", "verilator", False, "sim"),
+    ):
+        case_root = tmp_path / label
+        case_root.mkdir()
+        case_handle = _handle(case_root, eda_tool=eda_tool)
+        case_prepared = _prepared(case_handle, cocotb=is_cocotb, eda_tool=eda_tool)
+
+        def _empty_results_invoke(
+            _cmd: list[str],
+            *,
+            timeout: int,
+            _h: TargetHandle = case_handle,
+            _p: PreparedSimulationBuild = case_prepared,
+            _a: str = "cocotb" if is_cocotb else eda_tool,
+        ) -> SubprocessResult:
+            del timeout
+            _write_transport(
+                _h, _p, (), AdapterResult(False, False, 1, (), test_results=()), adapter=_a
+            )
+            return SubprocessResult(returncode=1, stdout="")
+
+        outcome = _run_execution(
+            case_handle, case_prepared, _empty_results_invoke, None, cocotb=is_cocotb
+        )
+        assert outcome.tests[0].name == expected_name
+
+
 def test_execution_engine_honors_adapter_seam_capabilities(tmp_path: Path) -> None:
-    from booley.flows.sim.execution import composition
-
-    assert hasattr(composition, "select_adapter_for_build"), "select_adapter_for_build missing"
-
     cocotb_root = tmp_path / "cocotb-trace"
     cocotb_root.mkdir()
     cocotb_handle = _handle(cocotb_root, eda_tool="verilator")
@@ -3216,33 +3243,5 @@ def test_execution_engine_honors_adapter_seam_capabilities(tmp_path: Path) -> No
     )
     assert verilator_outcome.verdict == "pass"
 
-    for label, eda_tool, is_cocotb, expected_name in (
-        ("fb-cocotb", "verilator", True, ""),
-        ("fb-icarus", "icarus", False, "sim"),
-        ("fb-verilator", "verilator", False, "sim"),
-    ):
-        case_root = tmp_path / label
-        case_root.mkdir()
-        case_handle = _handle(case_root, eda_tool=eda_tool)
-        case_prepared = _prepared(case_handle, cocotb=is_cocotb, eda_tool=eda_tool)
-
-        def _empty_results_invoke(
-            _cmd: list[str],
-            *,
-            timeout: int,
-            _h: TargetHandle = case_handle,
-            _p: PreparedSimulationBuild = case_prepared,
-            _a: str = "cocotb" if is_cocotb else eda_tool,
-        ) -> SubprocessResult:
-            del timeout
-            _write_transport(
-                _h, _p, (), AdapterResult(False, False, 1, (), test_results=()), adapter=_a
-            )
-            return SubprocessResult(returncode=1, stdout="")
-
-        outcome = _run_execution(
-            case_handle, case_prepared, _empty_results_invoke, None, cocotb=is_cocotb
-        )
-        assert outcome.tests[0].name == expected_name
-
+    _assert_fallback_test_names(tmp_path)
     _assert_launch_batching(verilator_handle, verilator_prepared, cocotb_handle)
