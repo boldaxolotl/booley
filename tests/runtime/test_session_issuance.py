@@ -3524,25 +3524,37 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     }
 
     off_spec, off_path, _ = issue_project(project, agent_app="claude")
+    expected_post_start = (
+        "(cp /home/agent/.claude-creds-seed.json /home/agent/.claude/.credentials.json "
+        "&& chmod 600 /home/agent/.claude/.credentials.json) 2>/dev/null || true; "
+        "(cp /home/agent/.codex-auth-seed.json /home/agent/.codex/auth.json "
+        "&& chmod 600 /home/agent/.codex/auth.json) 2>/dev/null || true; "
+        f"{dc._runtime_start_tail(off_spec['postStartCommand'].rsplit(' && ', 1)[-1])}"
+    )
+    expected_post_create = (
+        "cp -n /home/agent/.claude-config-seed.json /home/agent/.claude.json 2>/dev/null || true; "
+        f"{expected_post_start}"
+    )
+    assert off_spec["postCreateCommand"] == expected_post_create
+    assert off_spec["postStartCommand"] == expected_post_start
     assert seed_targets <= set(_targets(off_spec))
     assert (
         off_spec["remoteEnv"]["CLAUDE_CODE_OAUTH_TOKEN"] == "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
     )
-    assert "cp -n /home/agent/.claude-config-seed.json" in off_spec["postCreateCommand"]
-    assert "cp /home/agent/.claude-creds-seed.json" in off_spec["postStartCommand"]
-    assert "cp /home/agent/.codex-auth-seed.json" in off_spec["postStartCommand"]
     off_volumes = _volumes(off_spec)
+    off_mounts = set(_targets(off_spec))
 
     _set_toml(project, request, _SANDBOX_LOGIN_TOML + _CLAUDE_AND_CODEX)
+    (home / ".claude.json").write_bytes(json.dumps({"primaryApiKey": "SYNTHETIC"}).encode())
     with pytest.raises(runtime_spec.RuntimeSpecError, match="credential seed violates"):
         runtime_spec.validate(project, off_spec, off_path)
 
-    (home / ".claude.json").write_bytes(json.dumps({"primaryApiKey": "SYNTHETIC"}).encode())
     on_outcome = runtime_spec.issue(
         runtime_spec.IssuanceRequest(project, None, agent_app="claude")
     )
     on_spec = json.loads(dc.devcontainer_path(project).read_text(encoding="utf-8"))
-    assert seed_targets.isdisjoint(_targets(on_spec))
+    assert off_mounts - set(_targets(on_spec)) == seed_targets
+    assert set(_targets(on_spec)) - off_mounts == set()
     assert not any(t in _hooks(on_spec) for t in seed_targets)
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in on_spec["remoteEnv"]
     assert _volumes(on_spec) == off_volumes

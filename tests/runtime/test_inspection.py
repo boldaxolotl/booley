@@ -681,3 +681,29 @@ def test_spec_remedies_name_the_main_checkout_from_a_linked_worktree(
         assert "`booley init`" not in finding.message
     else:
         assert finding.fix == f"re-run {init}"
+
+
+def test_inspection_ignores_ambiguous_claude_config_under_sandbox_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    (home / ".claude.json").write_bytes(json.dumps({"primaryApiKey": "SYNTHETIC"}).encode())
+    project = tmp_path / "proj"
+    (project / ".booley").mkdir(parents=True)
+    toml = project / ".booley" / "booley.toml"
+    toml.write_bytes(b'[agent]\nclis = ["claude"]\n')
+    _write_spec(project, build_spec("claude", booley_dir_source=str(project / ".booley")))
+
+    request = inspection.RuntimeInspectionRequest(
+        project, "booley-sandbox", None, booley_dir=project / ".booley"
+    )
+    off_failures = _messages(inspection.inspect_runtime(request).configuration, "fail")
+    assert any("credential policy or seed could not be inspected" in msg for msg in off_failures)
+
+    toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude"]\n')
+    on_failures = _messages(inspection.inspect_runtime(request).configuration, "fail")
+    assert not any(
+        "credential policy or seed could not be inspected" in msg for msg in on_failures
+    )

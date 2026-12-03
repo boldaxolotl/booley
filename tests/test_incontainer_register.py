@@ -1850,22 +1850,12 @@ def test_subscription_refuses_a_claude_bearer_kept_in_settings(
     assert "recreate the Sandbox" not in err
 
 
-def _exercise_flag_off_seed_invalidation(
-    app: str, home: Path, booley_toml: Path, login: Path, host_body: str
-) -> None:
-    booley_toml.write_bytes(b"")
-    seed = home / (".claude-creds-seed.json" if app == "claude" else ".codex-auth-seed.json")
-    seed.write_bytes(host_body.encode())
-    login.write_bytes(host_body.encode())
-    if app == "claude":
-        reg.claude_settings_path(home).write_bytes(b"{broken")
-        with pytest.raises(ValueError, match="Claude settings"):
-            reg.register(app, home=home)
-        reg.claude_settings_path(home).write_bytes(b"{}")
-    else:
-        reg.register(app, home=home)
-    assert not (login.parent / ".booley-sandbox-login").exists()
-    seed.unlink()
+def _host_login_body(app: str) -> str:
+    return (
+        '{"claudeAiOauth":{"accessToken":"HOST"}}'
+        if app == "claude"
+        else '{"tokens":{"access_token":"HOST"},"OPENAI_API_KEY":null}'
+    )
 
 
 @pytest.mark.parametrize("app", ["claude", "codex"])
@@ -1879,11 +1869,7 @@ def test_sandbox_login_cleans_copied_login_once_and_keeps_in_sandbox_login(
     )
     login = auth_token.subscription_creds_path(app, home=home)
     login.parent.mkdir(parents=True, exist_ok=True)
-    host_body = (
-        '{"claudeAiOauth":{"accessToken":"HOST"}}'
-        if app == "claude"
-        else '{"tokens":{"access_token":"HOST"},"OPENAI_API_KEY":null}'
-    )
+    host_body = _host_login_body(app)
     in_sandbox_body = host_body.replace("HOST", "SANDBOX")
     login.write_bytes(host_body.encode())
     if app == "claude":
@@ -1898,7 +1884,6 @@ def test_sandbox_login_cleans_copied_login_once_and_keeps_in_sandbox_login(
         assert _claude_settings(home)["keep"] == 1 and "env" not in _claude_settings(home)
         assert "hasCompletedOnboarding" not in _claude_config(home)
 
-    # In-Sandbox login survives restart and container recreation (ephemeral ~/.claude.json gone).
     login.write_bytes(in_sandbox_body.encode())
     if app == "claude":
         reg.claude_config_path(home).unlink()
@@ -1913,16 +1898,56 @@ def test_sandbox_login_cleans_copied_login_once_and_keeps_in_sandbox_login(
         reg.register(app, home=home)
         assert "env" not in _claude_settings(home)
 
-    # Flag-off start with a host login seed invalidates the marker even if preflight fails.
-    _exercise_flag_off_seed_invalidation(app, home, booley_toml, login, host_body)
+
+@pytest.mark.parametrize("app", ["claude", "codex"])
+def test_sandbox_login_flag_off_seed_invalidates_marker_even_on_early_hook_failure(
+    app: str, first_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime import incontainer_git_identity_cleanup as git_cleanup
+
+    home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
+    booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    _multi_cli_start(
+        monkeypatch, app=app, record=f"{app}=subscription", primary_auth="subscription"
+    )
+    login = auth_token.subscription_creds_path(app, home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    host_body = _host_login_body(app)
+    reg.register(app, home=home)
+    assert (login.parent / ".booley-sandbox-login").is_file()
+
+    booley_toml.write_bytes(b"")
+    seed = home / (".claude-creds-seed.json" if app == "claude" else ".codex-auth-seed.json")
+    seed.write_bytes(host_body.encode())
+    login.write_bytes(host_body.encode())
+    worktree = first_run.home / "repo"
+    subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+    (worktree / ".git" / "config.worktree").write_bytes(b"[user]\n\tname = Dev\n")
+    (worktree / ".git" / "config.worktree.lock").write_bytes(b"locked")
+    monkeypatch.setenv("BOOLEY_GIT_CHECKOUT", str(worktree))
+    monkeypatch.setenv("HOME", str(home))
+    with pytest.raises(git_cleanup.GitIdentityError, match="lock"):
+        git_cleanup.main()
+    assert not (login.parent / ".booley-sandbox-login").exists()
+
+    seed.unlink()
     booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
     reg.register(app, home=home)
     assert not login.exists() and (login.parent / ".booley-sandbox-login").is_file()
 
-    # Non-subscription policies (visitor) are untouched and write no marker.
-    (login.parent / ".booley-sandbox-login").unlink()
-    login.write_bytes(in_sandbox_body.encode())
+
+@pytest.mark.parametrize("app", ["claude", "codex"])
+def test_sandbox_login_leaves_visitor_policy_untouched(
+    app: str, first_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
+    booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    login = auth_token.subscription_creds_path(app, home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    body = _host_login_body(app).replace("HOST", "SANDBOX")
+    login.write_bytes(body.encode())
     _multi_cli_start(monkeypatch, app=app, record=f"{app}=auto", primary_auth="auto")
+
     reg.apply_stored_credential(app, home=home)
-    assert login.read_text(encoding="utf-8") == in_sandbox_body
+    assert login.read_text(encoding="utf-8") == body
     assert not (login.parent / ".booley-sandbox-login").exists()

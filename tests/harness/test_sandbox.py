@@ -251,6 +251,14 @@ _CREDENTIAL_CASES = {
         ],
         absent=[".credentials.json", ".codex"],
     ),
+    "sandbox-login-invalid-features": SimpleNamespace(
+        toml='[features]\nenable = ["sandbox-login", "unknown-flag"]\n[agent]\nclis = ["claude", "codex"]\n',
+        env={},
+        stored={"claude": "SYNTHETIC_STORED_CLAUDE"},
+        absent=[".credentials.json", ".codex", "--env-file"],
+        absent_env=["CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_STORED_CLAUDE"],
+        warns=True,
+    ),
 }
 
 
@@ -267,7 +275,7 @@ def test_shell_forwards_only_the_credentials_the_project_permits(
         auth_token.store_token(token, app)
     _write_logins()
     (project / ".booley" / "booley.toml").write_text(spec.toml, encoding="utf-8", newline="\n")
-    if "[features]" in spec.toml:
+    if "[features]" in spec.toml and not getattr(spec, "warns", False):
         assert feature_flags.feature_enabled(
             "sandbox-login", feature_flags.enabled_features(project)
         )

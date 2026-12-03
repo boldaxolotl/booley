@@ -1339,6 +1339,12 @@ def _invalidate_seeded_sandbox_login_marker(app: str, home: Path | None) -> None
         atomic_files.durable_unlink(marker)
 
 
+def invalidate_seeded_sandbox_login_markers(home: Path | None = None) -> None:
+    """Drop in-Sandbox markers for every CLI whose flag-off host login seed is mounted."""
+    for app in _CREDS_SEED_BASENAME:
+        _invalidate_seeded_sandbox_login_marker(app, home)
+
+
 def _reconcile_subscription_login(
     app: str, policy: str, home: Path, *, sandbox_login: bool
 ) -> None:

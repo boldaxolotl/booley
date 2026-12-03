@@ -20,13 +20,20 @@ import logging
 import os
 import re
 import subprocess
+import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from booley.config import gateway
-from booley.config.feature_flags import SANDBOX_LOGIN_FLAG, feature_enabled, readable_features
+from booley.config.feature_flags import (
+    SANDBOX_LOGIN_FLAG,
+    FeatureConfigError,
+    directory_features,
+    feature_enabled,
+    readable_features,
+)
 from booley.core import docker_cli
 from booley.core.boundary import require_dict, require_str, require_str_value
 from booley.core.differences import format_differences
@@ -245,9 +252,25 @@ def _local_env(name: str, *, skip_stored: frozenset[str] = frozenset()) -> str:
     return value
 
 
+def _runtime_features(workspace: Path) -> frozenset[str]:
+    """Read Feature Flags from the same authorized Booley Directory issuance uses."""
+    from booley.runtime.session_issuance import RuntimeSpecError, authorized_project_data_source
+
+    try:
+        source = authorized_project_data_source(workspace)
+    except (OSError, RuntimeSpecError):
+        return readable_features(workspace)
+    try:
+        return directory_features(source)
+    except (FeatureConfigError, tomllib.TOMLDecodeError) as exc:
+        raise SessionError(str(exc)) from exc
+    except OSError:
+        return frozenset()
+
+
 def _no_stored_env_keys(spec: dict[str, Any], workspace: Path) -> frozenset[str]:
     """Env keys whose ``${localEnv:...}`` must not fall back to a host-stored token."""
-    if not feature_enabled(SANDBOX_LOGIN_FLAG, readable_features(workspace)):
+    if not feature_enabled(SANDBOX_LOGIN_FLAG, _runtime_features(workspace)):
         return frozenset()
     return frozenset(
         auth_token.CREDENTIALS[cli].env_var

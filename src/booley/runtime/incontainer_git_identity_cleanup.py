@@ -98,6 +98,9 @@ def cleanup_git_identity(checkout: Path, identity: GitIdentity) -> None:
 
 def main() -> None:
     """Clean the designated Interactive Project Root, never a Ticket apply path."""
+    from booley.runtime.incontainer_setup import invalidate_seeded_sandbox_login_markers
+
+    invalidate_seeded_sandbox_login_markers()
     booley_dir = Path(os.environ.get("BOOLEY_DIR", BOOLEY_DIR_TARGET))
     checkout = Path(os.environ.get("BOOLEY_GIT_CHECKOUT", Path.cwd()))
     cleanup_git_identity(checkout, load_git_identity(booley_dir))

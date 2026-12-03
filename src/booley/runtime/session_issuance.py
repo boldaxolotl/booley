@@ -1560,9 +1560,9 @@ def _validate_credential_policy(
         or remote.get("BOOLEY_CREDENTIAL_SCHEMA") != auth_token.CREDENTIAL_SCHEMA
     ):
         raise RuntimeSpecError("Sandbox credential policy/schema has drifted")
-    _validate_credential_seed_sources(spec, record)
     sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, _project_features(project_data))
     _validate_seed_targets(spec, record, sandbox_login=sandbox_login)
+    _validate_credential_seed_sources(spec, record)
 
 
 def _validate_seed_targets(

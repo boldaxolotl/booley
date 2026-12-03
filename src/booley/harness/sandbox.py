@@ -317,9 +317,11 @@ class DockerRunner:
         from booley.config.agent_app import AgentAppError
         from booley.config.feature_flags import (
             SANDBOX_LOGIN_FLAG,
+            FeatureConfigError,
+            enabled_features,
             feature_enabled,
-            readable_features,
         )
+        from booley.core.booley_layout import BooleyLayoutError
 
         try:
             resolved = resolve_default_cli(None)
@@ -329,16 +331,22 @@ class DockerRunner:
             found = project_credential_policies(
                 self.worktree, selected=resolved[0] if resolved else None
             )
-        except BackendConfigError as exc:
-            # Fail closed: an invalid [agent.auth] may be what forbids a login, and the
-            # shell's job is EDA tools, so it starts without Agent CLI logins or keys.
+            sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, enabled_features(self.worktree))
+        except (
+            BackendConfigError,
+            BooleyLayoutError,
+            FeatureConfigError,
+            OSError,
+            ValueError,
+        ) as exc:
+            # Fail closed: an invalid [agent.auth] or [features] may be what forbids a login,
+            # and the shell's job is EDA tools, so it starts without Agent CLI logins or keys.
             print(
                 f"warning: cannot resolve the Project's Agent CLIs ({exc}); "
                 "starting without Agent CLI logins or API keys",
                 file=sys.stderr,
             )
             return ()
-        sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, readable_features(self.worktree))
         return tuple(
             auth_token.credential_plan(cli, found.policies[cli], sandbox_login=sandbox_login)
             for cli in found.clis
