@@ -201,6 +201,22 @@ def resolve_pre_sim_build_access(work_dir: Path | str | None = None) -> str:
     return str(value)
 
 
+def resolve_pre_sim_concurrency(work_dir: Path | str | None = None) -> str | None:
+    """Return how Pre-Sim Command firings take turns, or ``None`` without ``sim-run-view``.
+
+    ``per-target`` (default) lets one firing of a Target run at a time; ``per-test`` lets
+    firings of different Tests overlap. The flag is checked first, so with it off an invalid
+    value is never read.
+
+    Raises:
+        BoundaryError: The flag is on and the value is not a mode.
+    """
+    root = None if work_dir is None else Path(work_dir)
+    if root is None or not feature_enabled("sim-run-view", readable_features(root)):
+        return None
+    return flow_knobs.pre_sim_concurrency("sim", _sim_config(root))
+
+
 def resolve_max_rundir_bytes(work_dir: Path | str | None = None) -> int:
     """Return the maximum growth allowed for one simulator run directory."""
     value = _sim_config(work_dir).get("max_rundir_bytes", DEFAULT_MAX_RUNDIR_BYTES)
