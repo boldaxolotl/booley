@@ -46,7 +46,11 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.flows.sim.adapter_contract import PreparedSimulationWork, run_adapter_entry
+from booley.flows.sim.adapter_contract import (
+    ICARUS_CAPABILITIES,
+    PreparedSimulationWork,
+    run_adapter_entry,
+)
 from booley.flows.sim.adapter_transport import (
     AdapterTransportIdentity,
     NativeRun,
@@ -69,6 +73,7 @@ from booley.runtime.filesystem_utils import make_directories
 # The dump module's explicit ``$dumpfile`` name — identical to iverilog's
 # default with ``-fst`` omitted. vvp writes it into the run cwd.
 _DEFAULT_VCD_NAME = BOOLEY_DUMP_VCD_NAME
+ADAPTER_CAPABILITIES = ICARUS_CAPABILITIES
 
 
 @dataclass(frozen=True)
