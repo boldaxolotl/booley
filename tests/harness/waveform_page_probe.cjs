@@ -9,26 +9,20 @@ const [jsPath, scenarioPath] = process.argv.slice(2);
 const source = fs.readFileSync(jsPath, 'utf8');
 const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8'));
 
-const PALETTES = {
-  light: {
-    '--wave-bg': 'oklch(99.2% 0 0)', '--wave-grid': 'oklch(92% 0.004 286.32)',
-    '--wave-axis': 'oklch(55.2% 0.016 285.938)', '--wave-text': 'oklch(21% 0.006 285.885)',
-    '--wave-known': 'oklch(50.8% 0.118 165.612)', '--wave-known-fill': 'oklch(50.8% 0.118 165.612 / 0.10)',
-    '--wave-x': 'oklch(63.7% 0.237 25.331)', '--wave-x-fill': 'oklch(63.7% 0.237 25.331 / 0.14)',
-    '--wave-x-text': 'oklch(50.5% 0.213 27.518)', '--wave-z': 'oklch(58% 0.16 70)',
-    '--wave-z-fill': 'oklch(58% 0.16 70 / 0.14)', '--wave-transition': 'oklch(48.8% 0.217 264)',
-    '--wave-transition-fill': 'oklch(48.8% 0.217 264 / 0.35)',
-  },
-  dark: {
-    '--wave-bg': '#000', '--wave-grid': '#ffffff14',
-    '--wave-axis': 'oklch(70.8% 0 0)', '--wave-text': 'oklch(97% 0 0)',
-    '--wave-known': 'oklch(76.5% 0.177 163.223)', '--wave-known-fill': 'oklch(76.5% 0.177 163.223 / 0.14)',
-    '--wave-x': '#fb414a', '--wave-x-fill': 'oklch(63.7% 0.237 25.331 / 0.24)',
-    '--wave-x-text': 'oklch(70.4% 0.191 22.216)', '--wave-z': 'oklch(78% 0.16 80)',
-    '--wave-z-fill': 'oklch(78% 0.16 80 / 0.18)', '--wave-transition': 'oklch(57.1% 0.21 264)',
-    '--wave-transition-fill': 'oklch(57.1% 0.21 264 / 0.45)',
-  },
-};
+function parseCssVars(block) {
+  const vars = {};
+  for (const [, k, v] of block.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) vars[k] = v.trim();
+  return vars;
+}
+
+function parseCssPalettes(css) {
+  const darkRe = /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{([\s\S]*?)\n\}/;
+  const darkMatch = darkRe.exec(css || '');
+  const light = parseCssVars(darkMatch ? css.replace(darkMatch[0], '') : (css || ''));
+  return { light, dark: { ...light, ...parseCssVars(darkMatch ? darkMatch[1] : '') } };
+}
+
+const PALETTES = parseCssPalettes(scenario.css);
 
 function makeCanvasCtx(ops) {
   let dash = [];
@@ -44,9 +38,14 @@ function makeCanvasCtx(ops) {
   return ctx;
 }
 
-function loadExports() {
+function loadExports(getStyle) {
   const mod = { exports: {} };
-  vm.runInNewContext(source, { module: mod, exports: mod.exports, URL, URLSearchParams, BigInt, Math, Number, String, Array, Object, Error, SyntaxError, RegExp, JSON });
+  vm.runInNewContext(source, {
+    module: mod, exports: mod.exports,
+    document: { documentElement: {} },
+    getComputedStyle: getStyle || (() => ({ getPropertyValue: () => '' })),
+    URL, URLSearchParams, BigInt, Math, Number, String, Array, Object, Error, SyntaxError, RegExp, JSON,
+  });
   return mod.exports;
 }
 
@@ -65,21 +64,17 @@ if (scenario.mode === 'parse') {
 }
 
 if (scenario.mode === 'drawing') {
-  const { parseWindowJson, buildDrawing, renderWaveform } = loadExports();
+  let activeTheme = 'light';
+  const { parseWindowJson, buildDrawing, renderWaveform, readPalette } = loadExports(
+    () => ({ getPropertyValue: (k) => PALETTES[activeTheme][k] || '' }),
+  );
   const win = scenario.windowJson !== undefined ? parseWindowJson(scenario.windowJson) : scenario.windowData;
   const drawing = buildDrawing(scenario.info, win, scenario.width);
   const renders = {};
   for (const theme of scenario.renderThemes || []) {
+    activeTheme = theme;
     const ops = [];
-    const tokens = PALETTES[theme];
-    const palette = {
-      bg: tokens['--wave-bg'], grid: tokens['--wave-grid'], axis: tokens['--wave-axis'],
-      text: tokens['--wave-text'], known: tokens['--wave-known'], knownFill: tokens['--wave-known-fill'],
-      x: tokens['--wave-x'], xFill: tokens['--wave-x-fill'], xText: tokens['--wave-x-text'],
-      z: tokens['--wave-z'], zFill: tokens['--wave-z-fill'],
-      transition: tokens['--wave-transition'], transitionFill: tokens['--wave-transition-fill'],
-    };
-    renderWaveform(makeCanvasCtx(ops), drawing, palette);
+    renderWaveform(makeCanvasCtx(ops), drawing, readPalette());
     renders[theme] = ops;
   }
   dump({ drawing, renders });

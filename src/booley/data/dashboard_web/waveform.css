@@ -46,8 +46,7 @@
 .wave-view[data-state="loading"] canvas { visibility: hidden; }
 .wave-labels { max-width: 40vw; border-right: 1px solid var(--border); background: var(--card); }
 .wave-corner, .wave-label {
-  display: flex;
-  align-items: center;
+  display: block;
   padding: 0 0.6rem;
   border-bottom: 1px solid var(--border);
   font: 12px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -55,7 +54,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.wave-corner { height: 28px; color: var(--muted); }
-.wave-label { height: 32px; color: var(--foreground); }
+.wave-corner { height: 28px; line-height: 27px; color: var(--muted); }
+.wave-label { height: 32px; line-height: 31px; color: var(--foreground); }
 .wave-plot { min-width: 0; overflow: hidden; }
 #wave-canvas { display: block; width: 100%; }

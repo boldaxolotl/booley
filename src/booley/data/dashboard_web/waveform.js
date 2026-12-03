@@ -84,6 +84,11 @@ function buildTimeAxis(start, end, timeUnit, width) {
   for (let t = first, i = 0; t <= end && i <= maxTicks + 1; t += step, i += 1) {
     ticks.push({ tick: t.toString(), x: tickToX(t, start, end, width), label: `${t * factor}${unit}` });
   }
+  if (ticks.length === 0) {
+    for (const t of [start, end]) {
+      ticks.push({ tick: t.toString(), x: tickToX(t, start, end, width), label: `${t * factor}${unit}` });
+    }
+  }
   return ticks;
 }
 
@@ -104,10 +109,15 @@ function buildRowDrawing(row, start, end, columns, width) {
     const [tick, count] = [BigInt(ch.tick), BigInt(ch.count)];
     if (count > 1n) {
       const col = Number(((tick - start - 1n) * colsBig) / span);
-      const [colLeft, colRight] = [(col * width) / columns, ((col + 1) * width) / columns];
-      if (colLeft > cursorX) segments.push(makeSegment(isBit, cursorX, colLeft, current));
-      segments.push({ kind: 'transition', x0: Math.max(cursorX, colLeft), x1: colRight, count: Number(count), column: col });
-      cursorX = colRight;
+      let [tLeft, tRight] = [(col * width) / columns, ((col + 1) * width) / columns];
+      if (colsBig >= span) {
+        const gW = Math.max(1, width / columns);
+        tLeft = Math.max(cursorX, Math.min(tickToX(tick, start, end, width), width - gW));
+        tRight = Math.min(width, tLeft + gW);
+      }
+      if (tLeft > cursorX) segments.push(makeSegment(isBit, cursorX, tLeft, current));
+      segments.push({ kind: 'transition', x0: Math.max(cursorX, tLeft), x1: tRight, count: Number(count), column: col });
+      cursorX = tRight;
     } else {
       const x = tickToX(tick, start, end, width);
       if (x > cursorX) segments.push(makeSegment(isBit, cursorX, x, current));
@@ -292,5 +302,5 @@ function boot() {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseViewUrl, buildRequests, parseWindowJson, buildDrawing, renderWaveform };
+  module.exports = { parseViewUrl, buildRequests, parseWindowJson, buildDrawing, renderWaveform, readPalette };
 } else { boot(); }
