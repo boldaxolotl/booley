@@ -81,6 +81,7 @@ def test_windows_worker_temp_shares_workspace_drive(monkeypatch, pytestconfig) -
 _EXPECTED_NATIVE_BWAVE_NODES = {
     "tests/bwave/test_contract.py::test_native_list_crosses_trace_info_python_decoder",
     "tests/bwave/test_contract.py::test_native_window_answers_the_dashboard_window_command",
+    "tests/bwave/test_contract.py::test_native_point_returns_exact_value_inside_a_thinned_column",
     "tests/bwave/test_waveform_store_streaming.py::test_streaming_conversion_produces_queryable_store",
     "tests/bwave/test_waveform_store_streaming.py::test_trace_session_streams_into_its_own_cache_destination",
     "tests/bwave/test_waveform_store_streaming.py::test_declared_stream_builds_queryable_store",
