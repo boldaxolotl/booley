@@ -6,7 +6,8 @@ A view URL is a path and query without an origin. The format is fixed by
     /waveform?worktree=<path>&trace=<path>&row=<NAME%RADIX>...&ticks=<START>:<END>
 
 ``row`` repeats in display order and uses the engine's own ``-s`` form, the name
-split at its last ``%``. ``ticks`` is a whole, non-empty tick window.
+split at its last ``%`` (with optional ``@COLOR``). Optional ``group``, ``marker``,
+``bracket``, and ``cursor`` parameters extend the view. ``ticks`` is a whole, non-empty tick window.
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 VIEW_PATH = "/waveform"
 RADIXES = ("h", "d", "b")
-_PARAMS = frozenset({"worktree", "trace", "row", "ticks"})
+COLORS = ("red", "blue", "green")
+_PARAMS = frozenset({"worktree", "trace", "row", "group", "ticks", "marker", "bracket", "cursor"})
+_TICK = re.compile(r"(0|[1-9][0-9]*)")
 _TICKS = re.compile(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*)")
 
 
@@ -27,16 +30,55 @@ class ViewUrlError(ValueError):
 
 @dataclass(frozen=True)
 class ViewRow:
-    """One signal row: an exact signal name and its radix."""
+    """One signal row: an exact signal name, its radix, and optional color."""
 
     name: str
     radix: str
+    color: str | None = None
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ViewUrlError("row: the signal name must not be empty")
         if self.radix not in RADIXES:
             raise ViewUrlError(f"row: the radix must be one of {', '.join(RADIXES)}")
+        if self.color is not None and self.color not in COLORS:
+            raise ViewUrlError(f"row: the color must be one of {', '.join(COLORS)}")
+
+
+@dataclass(frozen=True)
+class ViewGroup:
+    """One named group of rows in display order."""
+
+    name: str
+    rows: tuple[ViewRow, ...]
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.rows:
+            raise ViewUrlError("group: name and at least one row are required")
+
+
+@dataclass(frozen=True)
+class ViewMarker:
+    """One registered Marker at a whole tick."""
+
+    name: str
+    tick: int
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ViewUrlError("marker: the marker name must not be empty")
+        _require_tick(self.tick, "marker")
+
+
+@dataclass(frozen=True)
+class ViewBracket:
+    """One highlighted tick interval."""
+
+    start: int
+    end: int
+
+    def __post_init__(self) -> None:
+        _require_window(self.start, self.end, "bracket")
 
 
 @dataclass(frozen=True)
@@ -48,22 +90,43 @@ class ViewSelection:
     rows: tuple[ViewRow, ...]
     start: int
     end: int
+    groups: tuple[ViewGroup, ...] = ()
+    markers: tuple[ViewMarker, ...] = ()
+    bracket: ViewBracket | None = None
+    cursor: int | None = None
 
     def __post_init__(self) -> None:
         if not self.worktree:
             raise ViewUrlError("worktree: must not be empty")
         if not self.trace:
             raise ViewUrlError("trace: must not be empty")
-        if not self.rows:
+        if not self.rows and not self.groups:
             raise ViewUrlError("row: at least one row is required")
         _require_window(self.start, self.end)
+        if self.cursor is not None:
+            _require_tick(self.cursor, "cursor")
+
+    @property
+    def all_rows(self) -> tuple[ViewRow, ...]:
+        return (*self.rows, *(row for group in self.groups for row in group.rows))
+
+
+def _row_str(row: ViewRow) -> str:
+    return f"{row.name}%{row.radix}" + (f"@{row.color}" if row.color is not None else "")
 
 
 def view_url(selection: ViewSelection) -> str:
     """Return the canonical view URL of ``selection``."""
     pairs = [("worktree", selection.worktree), ("trace", selection.trace)]
-    pairs += [("row", f"{row.name}%{row.radix}") for row in selection.rows]
+    pairs += [("row", _row_str(row)) for row in selection.rows]
+    for group in selection.groups:
+        pairs += [("group", group.name), *(("row", _row_str(r)) for r in group.rows)]
     pairs.append(("ticks", f"{selection.start}:{selection.end}"))
+    pairs += [("marker", f"{m.name}:{m.tick}") for m in selection.markers]
+    if selection.bracket is not None:
+        pairs.append(("bracket", f"{selection.bracket.start}:{selection.bracket.end}"))
+    if selection.cursor is not None:
+        pairs.append(("cursor", str(selection.cursor)))
     return f"{VIEW_PATH}?{urlencode(pairs, quote_via=quote, safe='/:')}"
 
 
@@ -78,34 +141,87 @@ def parse_view_url(url: str) -> ViewSelection:
     worktree = _single(pairs, "worktree")
     trace = _single(pairs, "trace")
     start, end = parse_ticks(_single(pairs, "ticks"))
-    rows = tuple(parse_row(value) for key, value in pairs if key == "row")
-    return ViewSelection(worktree, trace, rows, start, end)
+    rows, groups = _parse_rows_and_groups(pairs)
+    markers = tuple(parse_marker(v) for k, v in pairs if k == "marker")
+    bracket = parse_bracket(v) if (v := _opt(pairs, "bracket")) is not None else None
+    cursor = parse_cursor(v) if (v := _opt(pairs, "cursor")) is not None else None
+    return ViewSelection(worktree, trace, rows, start, end, groups, markers, bracket, cursor)
 
 
 def parse_row(value: str) -> ViewRow:
-    """The row ``value`` spells as ``NAME%RADIX``; the name ends at its last ``%``."""
-    name, sep, radix = value.rpartition("%")
+    """The row ``value`` spells as ``NAME%RADIX[@COLOR]``; the name ends at its last ``%``."""
+    name, sep, suffix = value.rpartition("%")
     if not sep:
-        raise ViewUrlError("row: must be NAME%RADIX")
-    return ViewRow(name, radix)
+        raise ViewUrlError("row: must be NAME%RADIX[@COLOR]")
+    radix, has_at, color = suffix.partition("@")
+    return ViewRow(name, radix, color if has_at else None)
 
 
-def parse_ticks(value: str) -> tuple[int, int]:
+def parse_ticks(value: str, label: str = "ticks") -> tuple[int, int]:
     """The tick window ``value`` spells as ``START:END``, with START below END."""
     match = _TICKS.fullmatch(value)
     if match is None:
-        raise ViewUrlError("ticks: must be START:END in whole ticks")
+        raise ViewUrlError(f"{label}: must be START:END in whole ticks")
     try:
         start, end = int(match[1]), int(match[2])
     except ValueError:  # more digits than Python's integer conversion limit
-        raise ViewUrlError("ticks: too many digits") from None
-    _require_window(start, end)
+        raise ViewUrlError(f"{label}: too many digits") from None
+    _require_window(start, end, label)
     return start, end
 
 
-def _require_window(start: int, end: int) -> None:
-    if not 0 <= start < end:
-        raise ViewUrlError("ticks: must be START:END with 0 <= START < END")
+def parse_bracket(value: str) -> ViewBracket:
+    return ViewBracket(*parse_ticks(value, "bracket"))
+
+
+def parse_marker(value: str) -> ViewMarker:
+    name, sep, raw_tick = value.rpartition(":")
+    if not sep:
+        raise ViewUrlError("marker: must be NAME:TICK")
+    return ViewMarker(name, _parse_tick(raw_tick, "marker"))
+
+
+def parse_cursor(value: str) -> int:
+    return _parse_tick(value, "cursor")
+
+
+def _parse_rows_and_groups(
+    pairs: list[tuple[str, str]],
+) -> tuple[tuple[ViewRow, ...], tuple[ViewGroup, ...]]:
+    rows: list[ViewRow] = []
+    groups: list[ViewGroup] = []
+    cur: str | None = None
+    g_rows: list[ViewRow] = []
+    for key, value in pairs:
+        if key == "group":
+            if cur is not None:
+                groups.append(ViewGroup(cur, tuple(g_rows)))
+                g_rows = []
+            cur = value
+        elif key == "row":
+            (rows if cur is None else g_rows).append(parse_row(value))
+    if cur is not None:
+        groups.append(ViewGroup(cur, tuple(g_rows)))
+    return tuple(rows), tuple(groups)
+
+
+def _parse_tick(value: str, label: str) -> int:
+    if _TICK.fullmatch(value) is None:
+        raise ViewUrlError(f"{label}: must be a whole tick >= 0")
+    try:
+        return int(value)
+    except ValueError:  # more digits than Python's integer conversion limit
+        raise ViewUrlError(f"{label}: too many digits") from None
+
+
+def _require_tick(tick: int, label: str) -> None:
+    if isinstance(tick, bool) or not isinstance(tick, int) or tick < 0:
+        raise ViewUrlError(f"{label}: must be a whole tick >= 0")
+
+
+def _require_window(start: int, end: int, label: str = "ticks") -> None:
+    if isinstance(start, bool) or isinstance(end, bool) or not 0 <= start < end:
+        raise ViewUrlError(f"{label}: must be START:END with 0 <= START < END")
 
 
 def _single(pairs: list[tuple[str, str]], key: str) -> str:
@@ -113,3 +229,10 @@ def _single(pairs: list[tuple[str, str]], key: str) -> str:
     if len(values) != 1:
         raise ViewUrlError(f"{key}: must appear exactly once")
     return values[0]
+
+
+def _opt(pairs: list[tuple[str, str]], key: str) -> str | None:
+    values = [value for name, value in pairs if name == key]
+    if len(values) > 1:
+        raise ViewUrlError(f"{key}: must appear at most once")
+    return values[0] if values else None

@@ -15,18 +15,36 @@ _BASE = "/waveform?worktree=/w&trace=/w/t.fst&row=a%25h&ticks=0:9"
 
 @pytest.mark.parametrize("case", _CASES, ids=[str(i) for i in range(len(_CASES))])
 def test_view_url_round_trips_the_contract_fixture(case: dict[str, Any]) -> None:
-    from booley.bwave.view_url import ViewRow, ViewSelection, parse_view_url, view_url
+    from booley.bwave import view_url as vu
 
+    parsed = vu.parse_view_url(case["url"])
     sel = case["selection"]
-    selection = ViewSelection(
+    selection = vu.ViewSelection(
         sel["worktree"],
         sel["trace"],
-        tuple(ViewRow(row["name"], row["radix"]) for row in sel["rows"]),
+        tuple(vu.ViewRow(r["name"], r["radix"], r["color"]) for r in sel["rows"]),
         int(sel["start"]),
         int(sel["end"]),
+        groups=tuple(
+            vu.ViewGroup(
+                g["name"], tuple(vu.ViewRow(r["name"], r["radix"], r["color"]) for r in g["rows"])
+            )
+            for g in sel["groups"]
+        ),
+        markers=tuple(vu.ViewMarker(m["name"], int(m["tick"])) for m in sel["markers"]),
+        bracket=(
+            vu.ViewBracket(int(sel["bracket"]["start"]), int(sel["bracket"]["end"]))
+            if sel["bracket"] is not None
+            else None
+        ),
+        cursor=int(sel["cursor"]) if sel["cursor"] is not None else None,
     )
-    assert parse_view_url(case["url"]) == selection
-    assert view_url(selection) == case["url"]
+    assert parsed == selection
+    assert vu.view_url(selection) == case["url"]
+    expected_rows = [r["name"] for r in sel["rows"]] + [
+        r["name"] for g in sel["groups"] for r in g["rows"]
+    ]
+    assert [r.name for r in selection.all_rows] == expected_rows
 
 
 def test_parse_view_url_ignores_the_origin() -> None:
@@ -46,11 +64,27 @@ def test_parse_view_url_ignores_the_origin() -> None:
         (_BASE.replace("a%25h", "a"), "row"),
         (_BASE.replace("a%25h", "%25h"), "row"),
         (_BASE.replace("a%25h", "a%25x"), "row"),
+        (_BASE.replace("a%25h", "a%25h%40purple"), "row"),
+        (_BASE.replace("a%25h", "a%25h%40"), "row"),
+        (_BASE.replace("a%25h", "a%25h%40red%40blue"), "row"),
         (_BASE.replace("0:9", "x:9"), "ticks"),
         (_BASE.replace("0:9", "5:5"), "ticks"),
         (_BASE.replace("0:9", "00:9"), "ticks"),
         (_BASE.replace("0:9", "0:" + "9" * 5000), "ticks"),
         (_BASE.replace("&row=a%25h", ""), "row"),
+        (_BASE + "&group=", "group"),
+        (_BASE + "&group=Empty", "group"),
+        (_BASE + "&group=A&group=B&row=b%25b", "group"),
+        (_BASE + "&marker=no_colon", "marker"),
+        (_BASE + "&marker=:5", "marker"),
+        (_BASE + "&marker=m:-1", "marker"),
+        (_BASE + "&marker=m:01", "marker"),
+        (_BASE + "&marker=m:" + "9" * 5000, "marker"),
+        (_BASE + "&bracket=5:5", "bracket"),
+        (_BASE + "&bracket=0:2&bracket=3:4", "bracket"),
+        (_BASE + "&cursor=-1", "cursor"),
+        (_BASE + "&cursor=01", "cursor"),
+        (_BASE + "&cursor=1&cursor=2", "cursor"),
     ],
 )
 def test_parse_view_url_refuses_a_malformed_url(url: str, param: str) -> None:
@@ -58,3 +92,12 @@ def test_parse_view_url_refuses_a_malformed_url(url: str, param: str) -> None:
 
     with pytest.raises(ViewUrlError, match=param):
         parse_view_url(url)
+
+
+def test_view_selection_rejects_bool_and_negative_ticks() -> None:
+    from booley.bwave.view_url import ViewMarker, ViewRow, ViewSelection, ViewUrlError
+
+    with pytest.raises(ViewUrlError, match="marker"):
+        ViewMarker("m", -1)
+    with pytest.raises(ViewUrlError, match="cursor"):
+        ViewSelection("/w", "/w/t.fst", (ViewRow("a", "h"),), 0, 9, cursor=True)
