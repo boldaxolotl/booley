@@ -19,15 +19,38 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 from booley.core.boundary import BoundaryError, require_int
 
 VIEW_PATH = "/waveform"
+MAX_VIEW_ROWS = 256
+MAX_INLINE_URL_LENGTH = 2000
 RADIXES = ("h", "d", "b")
 COLORS = ("red", "blue", "green")
-_PARAMS = frozenset({"worktree", "trace", "row", "group", "ticks", "marker", "bracket", "cursor"})
+_INLINE_ONLY_PARAMS = frozenset({"trace", "row", "group", "ticks", "marker", "bracket", "cursor"})
+_PARAMS = frozenset({"worktree", "record", *_INLINE_ONLY_PARAMS})
+_RECORD_ID = re.compile(r"[0-9a-f]{32}")
 _TICK = re.compile(r"(0|[1-9][0-9]*)")
 _TICKS = re.compile(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*)")
 
 
 class ViewUrlError(ValueError):
     """A view selection or URL is not valid."""
+
+
+def is_valid_record_id(value: str) -> bool:
+    """Whether *value* is a 32-character lowercase hexadecimal view-record id."""
+    return _RECORD_ID.fullmatch(value) is not None
+
+
+@dataclass(frozen=True)
+class ViewRecordRef:
+    """A short URL reference to one stored view record of a worktree."""
+
+    worktree: str
+    record: str
+
+    def __post_init__(self) -> None:
+        if not self.worktree:
+            raise ViewUrlError("worktree: must not be empty")
+        if not is_valid_record_id(self.record):
+            raise ViewUrlError("record: must be 32 lowercase hexadecimal characters")
 
 
 @dataclass(frozen=True)
@@ -117,8 +140,11 @@ def _row_str(row: ViewRow) -> str:
     return f"{row.name}%{row.radix}" + (f"@{row.color}" if row.color is not None else "")
 
 
-def view_url(selection: ViewSelection) -> str:
+def view_url(selection: ViewSelection | ViewRecordRef) -> str:
     """Return the canonical view URL of ``selection``."""
+    if isinstance(selection, ViewRecordRef):
+        pairs = [("worktree", selection.worktree), ("record", selection.record)]
+        return f"{VIEW_PATH}?{urlencode(pairs, quote_via=quote, safe='/:')}"
     pairs = [("worktree", selection.worktree), ("trace", selection.trace)]
     pairs += [("row", _row_str(row)) for row in selection.rows]
     for group in selection.groups:
@@ -132,14 +158,19 @@ def view_url(selection: ViewSelection) -> str:
     return f"{VIEW_PATH}?{urlencode(pairs, quote_via=quote, safe='/:')}"
 
 
-def parse_view_url(url: str) -> ViewSelection:
-    """Return the selection ``url`` addresses; the origin, if any, is ignored."""
+def parse_view_url(url: str) -> ViewSelection | ViewRecordRef:
+    """Return the selection or record reference ``url`` addresses; any origin is ignored."""
     parts = urlsplit(url)
     if parts.path != VIEW_PATH:
         raise ViewUrlError(f"path: must be {VIEW_PATH}")
     pairs = parse_qsl(parts.query, keep_blank_values=True)
-    if unknown := sorted({key for key, _ in pairs} - _PARAMS):
+    keys = {key for key, _ in pairs}
+    if unknown := sorted(keys - _PARAMS):
         raise ViewUrlError(f"{unknown[0]}: not a view URL parameter")
+    if "record" in keys:
+        if keys & _INLINE_ONLY_PARAMS:
+            raise ViewUrlError("record: cannot be combined with inline selection parameters")
+        return ViewRecordRef(_single(pairs, "worktree"), _single(pairs, "record"))
     worktree = _single(pairs, "worktree")
     trace = _single(pairs, "trace")
     start, end = parse_ticks(_single(pairs, "ticks"))

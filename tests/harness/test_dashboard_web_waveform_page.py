@@ -23,8 +23,12 @@ world = web_tests.world
 
 PROBE = Path(__file__).with_name("waveform_page_probe.cjs")
 FIXTURE = Path(__file__).resolve().parents[1] / "bwave" / "fixtures" / "view_urls.json"
-CASES: list[dict[str, Any]] = json.loads(FIXTURE.read_text(encoding="utf-8"))["cases"]
+FIXTURE_DATA: dict[str, Any] = json.loads(FIXTURE.read_text(encoding="utf-8"))
+CASES: list[dict[str, Any]] = FIXTURE_DATA["cases"]
+RECORD_CASES: list[dict[str, Any]] = FIXTURE_DATA["record_cases"]
 BASE_URL = "/waveform?worktree=/w&trace=/w/t.fst&row=a%25h&ticks=0:9"
+REC_ID = "0123456789abcdef0123456789abcdef"
+REC_URL = f"/waveform?worktree=/w&record={REC_ID}"
 
 
 def _waveform_assets(client: TestClient) -> tuple[str, str]:
@@ -85,15 +89,29 @@ def test_page_parses_the_shared_url_contract_fixture(world, feature_flags, tmp_p
         (BASE_URL + "&cursor=-1", "cursor"),
         (BASE_URL + "&cursor=01", "cursor"),
         (BASE_URL + "&cursor=1&cursor=2", "cursor"),
+        (REC_URL.replace(REC_ID, ""), "record"),
+        (REC_URL.replace(REC_ID, REC_ID.upper()), "record"),
+        (REC_URL.replace(REC_ID, "../bad"), "record"),
+        (REC_URL + f"&record={REC_ID}", "record"),
+        (REC_URL.replace("worktree=/w&", ""), "worktree"),
+        (REC_URL + "&trace=/w/t.fst", "record"),
+        (REC_URL + "&row=a%25h", "record"),
     ]
     urls = (
-        [c["url"] for c in CASES] + ["http://127.0.0.1:8090" + BASE_URL] + [u for u, _ in bad_urls]
+        [c["url"] for c in CASES]
+        + [c["url"] for c in RECORD_CASES]
+        + ["http://127.0.0.1:8090" + BASE_URL]
+        + [u for u, _ in bad_urls]
     )
     out = _run_probe(assets, {"mode": "parse", "urls": urls}, tmp_path)["results"]
     for idx, case in enumerate(CASES):
         assert out[idx] == {"ok": True, "value": case["selection"]}
-    assert out[len(CASES)]["ok"] is True
-    for (url, expected), result in zip(bad_urls, out[len(CASES) + 1 :], strict=True):
+    offset = len(CASES)
+    for idx, case in enumerate(RECORD_CASES):
+        assert out[offset + idx] == {"ok": True, "value": case["record"]}
+    origin_idx = offset + len(RECORD_CASES)
+    assert out[origin_idx]["ok"] is True
+    for (url, expected), result in zip(bad_urls, out[origin_idx + 1 :], strict=True):
         assert not result["ok"], url
         assert expected in result["error"].lower(), (url, result["error"])
 
@@ -378,7 +396,7 @@ def test_resize_refetches_at_new_width_and_ignores_superseded_responses(
     ("kind", "expected"),
     [
         ("bad_url", "ticks"),
-        ("refused_trace", "a B-Wave session or a Job of this worktree"),
+        ("refused_trace", "a B-Wave session, view record, or Job of this worktree"),
         ("unbuilt_store", "has no built waveform store"),
         ("unknown_signal", "unknown signal"),
         ("non_json_500", "HTTP 500"),
@@ -1129,3 +1147,86 @@ def test_click_places_cursor_and_displays_exact_point_values(
     assert [v["text"] for v in out["values"]] == ["0A", "10"]
     assert out["canvas"]["styleWidth"] == "320px"
     assert any(o["op"] == "lineTo" and o["stroke"] == "oklch(58% 0.20 55)" for o in out["ops"])
+
+
+def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when_trace_changed(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    from booley.bwave import view_records, view_url
+
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    fake.answer("list", stdout=json.dumps(wf.LISTING))
+    win_body = _single_bit_window(400, "1")
+    fake.answer("window", "--time=0t:100t", stdout=json.dumps(win_body))
+    fake.answer(
+        "window",
+        "--time=25t:26t",
+        stdout=json.dumps({**win_body, "start": 25, "end": 26, "columns": 1}),
+    )
+    trace = world.wt / "sim" / "changed.fst"
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    trace.write_bytes(wf.MINIMAL_FST_BYTES)
+    sel = view_url.ViewSelection(
+        str(world.wt), str(trace), (view_url.ViewRow("tb.clk", "b"),), 0, 100
+    )
+    rec = view_records.write_view_record(world.wt, sel)
+    trace.write_bytes(wf.MINIMAL_FST_BYTES + b"!")
+
+    with wf._client(world, feature_flags) as client:
+        assets = _waveform_assets(client)
+        rec_resp = client.get(
+            "/api/waveform/record", params={"worktree": str(world.wt), "record": rec.record_id}
+        )
+        info_resp = client.get(
+            "/api/waveform/info", params={"worktree": str(world.wt), "record": rec.record_id}
+        )
+        win_resp = client.get(
+            "/api/waveform/window",
+            params={
+                "worktree": str(world.wt),
+                "record": rec.record_id,
+                "view": "v",
+                "ticks": "0:100",
+                "columns": "400",
+            },
+        )
+        pt_resp = client.get(
+            "/api/waveform/point",
+            params={"worktree": str(world.wt), "record": rec.record_id, "view": "v", "tick": "25"},
+        )
+        assert [r.status_code for r in (rec_resp, info_resp, win_resp, pt_resp)] == [200] * 4
+        out = _run_probe(
+            assets,
+            {
+                "mode": "page",
+                "url": rec.url,
+                "width": 400,
+                "steps": [{"release": "/api/waveform/window"}, {"clickCanvas": {"x": 100}}],
+                "routes": {
+                    "/api/waveform/record": [_ok(rec_resp.json())],
+                    "/api/waveform/info": [_ok(info_resp.json())],
+                    "/api/waveform/window": [{**_ok(win_resp.json()), "held": True}],
+                    "/api/waveform/point": [_ok(pt_resp.json())],
+                },
+            },
+            tmp_path / "record_page",
+        )
+    # Before window finishes: warning is visible and canvas has not drawn yet.
+    before_draw, after_draw, after_click = out["views"][0], out["views"][1], out["views"][2]
+    assert before_draw["opCount"] == 0 and before_draw["noticeHidden"] is False
+    assert any("trace changed" in m.lower() for m in before_draw["notices"])
+    # After drawing and cursor click: canvas drew and warning stays visible.
+    assert after_draw["opCount"] > 0 and after_draw["noticeHidden"] is False
+    assert any("trace changed" in m.lower() for m in after_draw["notices"])
+    assert after_click["noticeHidden"] is False
+    # All four API requests use ?record= and never ?trace= or ?row=.
+    assert [urlsplit(f["url"]).path for f in out["fetches"]] == [
+        "/api/waveform/record",
+        "/api/waveform/info",
+        "/api/waveform/window",
+        "/api/waveform/point",
+    ]
+    for f in out["fetches"]:
+        qs = parse_qs(urlsplit(f["url"]).query)
+        assert qs["record"] == [rec.record_id]
+        assert "trace" not in qs and "row" not in qs

@@ -116,5 +116,21 @@
         "cursor": "9007199254740996"
       }
     }
+  ],
+  "record_cases": [
+    {
+      "url": "/waveform?worktree=/w/proj&record=0123456789abcdef0123456789abcdef",
+      "record": {
+        "worktree": "/w/proj",
+        "record": "0123456789abcdef0123456789abcdef"
+      }
+    },
+    {
+      "url": "/waveform?worktree=/w/my%20proj&record=fedcba9876543210fedcba9876543210",
+      "record": {
+        "worktree": "/w/my proj",
+        "record": "fedcba9876543210fedcba9876543210"
+      }
+    }
   ]
 }
