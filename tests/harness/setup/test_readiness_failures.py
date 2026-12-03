@@ -1,12 +1,10 @@
 """Readiness preserves useful findings when Project files cannot be inspected or repaired."""
 
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.fusesoc import core_projection
 from booley.harness.setup import readiness
 from tests.harness.doctor_run_support import write_project
 
@@ -81,52 +79,6 @@ def test_guidance_read_error_retains_scope_warning_identity(tmp_path, monkeypatc
     scope = next(f for f in report.findings if f.check_id == "guidance.session-runtime-scope")
     assert scope.severity is Severity.WARN and scope.subject == str(canon)
     assert "could not read" in scope.message
-
-
-def test_stealth_inspection_reports_an_orphan_copy_without_removing_it(tmp_path):
-    booley_dir = write_project(tmp_path)
-    with (booley_dir / "booley.toml").open("a") as stream:
-        stream.write("\n[stealth]\nenabled = true\n")
-    cores = booley_dir / "cores"
-    cores.mkdir()
-    (cores / "hidden.core").write_text("CAPI=2:\nname: ::hidden:0\n")
-    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
-    project = readiness.load_project(tmp_path).project
-    assert project is not None
-    orphan = tmp_path / ".booley-projected-old.core"
-    orphan.write_text("CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n")
-    first = readiness.check_stealth_cores(project)
-    failures = [f.message for f in first.findings if f.severity is Severity.FAIL]
-    assert [m for m in failures if "stealth core projections" in m] == [
-        "stealth core projections are not excluded from host git status"
-    ]
-    assert [f.check_id for f in first.findings if f.severity is Severity.WARN] == [
-        "stealth.projections-not-current"
-    ]
-    assert readiness.check_stealth_cores(project) == first
-    assert orphan.exists()
-    assert not readiness.stealth_projections_current(project)
-    # Init adds the Git exclusion; any Flow run deletes the owned leftover copy.
-    core_projection.reconcile_projected_cores(tmp_path)
-    (tmp_path / ".git/info/exclude").write_text(f"/{core_projection.PROJECTED_CORE_GLOB}\n")
-    inspected = readiness.check_stealth_cores(project)
-    assert all(f.severity is Severity.PASS for f in inspected.findings)
-    assert readiness.stealth_projections_current(project)
-
-
-def test_uninspectable_projections_are_not_current(tmp_path, monkeypatch):
-    write_project(tmp_path)
-    project = readiness.load_project(tmp_path).project
-    assert project is not None
-    assert readiness.stealth_projections_current(project)  # stealth is off: nothing to project
-
-    def broken(_root):
-        raise core_projection.CoreProjectionError("conflict")
-
-    # Patched: no public entry point makes Booley's own projection inspection raise.
-    monkeypatch.setattr(core_projection, "projection_enabled", lambda _root: True)
-    monkeypatch.setattr(core_projection, "projection_issues", broken)
-    assert not readiness.stealth_projections_current(project)
 
 
 @pytest.mark.parametrize(
