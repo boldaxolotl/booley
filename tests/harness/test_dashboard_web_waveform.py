@@ -69,6 +69,27 @@ def _named(checkout: Path, name: str = "sim/trace.fst", *, write: bool = True) -
     return trace
 
 
+def _recorded(world, checkout: Path) -> Path:
+    """A trace a Test Run of one of the checkout's finished Simulation Jobs recorded."""
+    web_tests._job(world, "run-1", checkout, report={})
+    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports"
+    target = reports / "sim" / "run-1" / "targets" / "uart"
+    trace = target / "trace.fst"
+    target.mkdir(parents=True)
+    trace.write_bytes(MINIMAL_FST_BYTES)
+    rows = [{"name": "t", "trace": None}, {"name": "u", "trace": trace.name}]
+    (target / "simulation.json").write_bytes(json.dumps({"tests": rows}).encode())
+    (target.parent / "unfinished").mkdir()  # a Target with no simulation.json yet names nothing
+    return trace
+
+
+def _session(world, checkout: Path) -> Path:
+    return _named(checkout)
+
+
+_NAMERS = pytest.mark.parametrize("name", [_session, _recorded], ids=["session", "job"])
+
+
 def _info(client, worktree, trace, rows=("tb.clk",), **headers):
     params = {"worktree": str(worktree), "row": list(rows)}
     if trace is not None:
@@ -88,12 +109,13 @@ _BOTH_ROUTES = pytest.mark.parametrize("send", [_info, _window], ids=["info", "w
 
 
 @pytest.mark.parametrize("which", ["main", "linked"])
-def test_window_answers_for_a_trace_a_session_names(
-    world, feature_flags, tmp_path, monkeypatch, which
+@_NAMERS
+def test_window_answers_for_a_trace_a_session_or_job_names(
+    world, feature_flags, tmp_path, monkeypatch, which, name
 ):
     fake = _engine(tmp_path, monkeypatch)
     checkout = world.main if which == "main" else world.wt
-    trace = _named(checkout)
+    trace = name(world, checkout)
 
     with _client(world, feature_flags) as client:
         response = _window(client, checkout, trace, rows=["tb.clk%h", "tb.dut.data[7:0]%b"])
@@ -113,12 +135,13 @@ def test_window_answers_for_a_trace_a_session_names(
 
 
 @pytest.mark.parametrize("which", ["main", "linked"])
-def test_trace_info_answers_for_a_trace_a_session_names(
-    world, feature_flags, tmp_path, monkeypatch, which
+@_NAMERS
+def test_trace_info_answers_for_a_trace_a_session_or_job_names(
+    world, feature_flags, tmp_path, monkeypatch, which, name
 ):
     fake = _engine(tmp_path, monkeypatch)
     checkout = world.main if which == "main" else world.wt
-    trace = _named(checkout)
+    trace = name(world, checkout)
     rows = ["tb.gen[0].x", "tb.dut.data[7:0]", "tb.clk", "tb.gone"]
 
     with _client(world, feature_flags) as client:
@@ -161,6 +184,15 @@ def _symlink_outside(world, tmp_path):
     return world.wt, link
 
 
+def _other_worktrees_job(world, tmp_path):
+    return world.wt, _recorded(world, world.main)
+
+
+def _symlink_outside_a_job(world, tmp_path):
+    _recorded(world, world.wt)
+    return _symlink_outside(world, tmp_path)
+
+
 def _unbuilt(world, tmp_path):
     return world.wt, _named(world.wt, write=False)
 
@@ -178,11 +210,16 @@ def _nul(world, tmp_path):
         (_symlink_outside, 404),
         (_unbuilt, 409),
         (_nul, 404),
+        (_other_worktrees_job, 404),
+        (_symlink_outside_a_job, 404),
     ],
-    ids=["other-worktree", "shared-store", "relative", "symlink-outside", "unbuilt", "nul"],
+    ids=[
+        *("other-worktree", "shared-store", "relative", "symlink-outside", "unbuilt", "nul"),
+        *("other-worktrees-job", "symlink-outside-a-job"),
+    ],
 )
 @_BOTH_ROUTES
-def test_waveform_routes_refuse_a_trace_no_session_of_the_worktree_names(
+def test_waveform_routes_refuse_a_trace_no_session_or_job_of_the_worktree_names(
     world, feature_flags, tmp_path, monkeypatch, send, case, status
 ):
     fake = _engine(tmp_path, monkeypatch)
@@ -196,8 +233,29 @@ def test_waveform_routes_refuse_a_trace_no_session_of_the_worktree_names(
     assert list(response.json()) == ["error"]
     assert ("bwave gui" in response.json()["error"]) == (status == 409)
     assert fake.calls() == []
+    if status == 404:
+        assert "a B-Wave session or a Job of this worktree" in response.json()["error"]
     if status == 409:
         assert not trace.exists()
+
+
+def test_trace_info_reads_a_job_that_finished_after_a_refusal(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    _engine(tmp_path, monkeypatch)
+    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports"
+    trace = reports / "sim" / "run-1" / "targets" / "uart" / "trace.fst"
+
+    with _client(world, feature_flags) as client:
+        before = _info(client, world.wt, trace)
+        assert _recorded(world, world.wt) == trace
+        after = _info(client, world.wt, trace)
+        again = _info(client, world.wt, trace)
+        (trace.parent / "simulation.json").write_bytes(b'{"tests": []}')
+        rewritten = _info(client, world.wt, trace)
+
+    answers = [response.status_code for response in (before, after, again, rewritten)]
+    assert answers == [404, 200, 200, 404], before.text
 
 
 @pytest.mark.parametrize(("host", "status"), [("evil.example", 403), ("localhost:8090", 200)])

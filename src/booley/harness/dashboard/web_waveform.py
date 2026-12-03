@@ -1,12 +1,14 @@
 """The Dashboard's waveform routes: a trace's time unit and signal widths, and a window of it.
 
-Both answer only for a trace one of the worktree's own B-Wave sessions names, from a store
-that is already built; nothing is built and no other trace is read. Their engine processes
-run through one ``EngineQueries``, which bounds how many run and for how long.
+Both answer only for a trace one of the worktree's own B-Wave sessions or finished Simulation
+Jobs names (a Job names the waveforms its Test Runs recorded), from a store that is already
+built; nothing is built and no other trace is read. Their engine processes run through one
+``EngineQueries``, which bounds how many run and for how long.
 """
 
 from __future__ import annotations
 
+import json
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -18,6 +20,9 @@ from starlette.datastructures import QueryParams
 from booley.bwave import waveform_store
 from booley.bwave.sessions import session_store
 from booley.bwave.waveform_store import inspect_store
+from booley.core.boundary import require_dict, require_list
+from booley.harness.dashboard.jobs import JobReader
+from booley.harness.dashboard.web_snapshot import finished_sim_runs
 
 LIST_TIMEOUT_S: float = 60
 WINDOW_TIMEOUT_S: float = 30
@@ -37,8 +42,57 @@ class WaveformRefusedError(Exception):
         self.status = status
 
 
-def _named_store(worktree: Path, trace: str | None) -> Path:
-    """The resolved trace *trace* names when a session of *worktree* names it too."""
+class RecordedTraces:
+    """The waveforms the Test Runs of a worktree's finished Simulation Jobs recorded.
+
+    Jobs are read through *reader*, one request at a time under a lock of this object's own.
+    A Target's ``simulation.json`` is parsed again when its modification time or size differs
+    from the previous call's.
+    """
+
+    def __init__(self, reader: JobReader) -> None:
+        self._reader = reader
+        self._lock = threading.Lock()
+        self._projections: dict[Path, tuple[tuple[int, int], frozenset[Path]]] = {}
+
+    def named(self, worktree: Path) -> frozenset[Path]:
+        """The resolved traces the Jobs of *worktree* name; what cannot be read names none."""
+        with self._lock:
+            seen: dict[Path, tuple[tuple[int, int], frozenset[Path]]] = {}
+            for run in finished_sim_runs(self._reader, worktree):
+                try:
+                    directories = list((run.invocation / "targets").iterdir())
+                except OSError:
+                    continue
+                for directory in directories:
+                    projection = directory / "simulation.json"
+                    try:
+                        status = projection.stat()
+                        key = (status.st_mtime_ns, status.st_size)
+                        known = self._projections.get(projection)
+                        if known is None or known[0] != key:
+                            known = (key, _projection_traces(projection))
+                    except (OSError, ValueError, RuntimeError):  # RuntimeError: a symlink loop
+                        continue
+                    seen[projection] = known
+            self._projections = seen
+            return frozenset().union(*(traces for _key, traces in seen.values()))
+
+
+def _projection_traces(projection: Path) -> frozenset[Path]:
+    """The resolved ``trace`` files the ``tests`` rows of one Target's *projection* name."""
+    document = require_dict(json.loads(projection.read_text(encoding="utf-8")))
+    rows = (require_dict(row) for row in require_list(document.get("tests")))
+    traces = (row.get("trace") for row in rows)
+    return frozenset(
+        (projection.parent / trace).resolve()
+        for trace in traces
+        if isinstance(trace, str) and trace
+    )
+
+
+def _named_store(worktree: Path, trace: str | None, recorded: RecordedTraces) -> Path:
+    """The resolved trace *trace* names when a session or Job of *worktree* names it too."""
     if not trace:
         raise WaveformRefusedError(400, "trace is required: pass an absolute path as ?trace=")
     if not Path(trace).is_absolute():
@@ -47,8 +101,13 @@ def _named_store(worktree: Path, trace: str | None) -> Path:
         real = Path(trace).resolve()
     except (OSError, RuntimeError, ValueError):  # a symlink loop or a NUL character
         real = None
-    if real is None or real not in session_store(worktree).named_traces():
-        raise WaveformRefusedError(404, "trace is not named by a B-Wave session of this worktree")
+    # Sessions first: a trace one of them names reads no Job.
+    if real is None or (
+        real not in session_store(worktree).named_traces() and real not in recorded.named(worktree)
+    ):
+        raise WaveformRefusedError(
+            404, "trace is not named by a B-Wave session or a Job of this worktree"
+        )
     if not inspect_store(real, probe_reader=False).structurally_usable:
         raise WaveformRefusedError(
             409, f"{real} has no built waveform store: run `bwave gui` on it to build one"
@@ -198,16 +257,20 @@ def _listing(queries: EngineQueries, binary: str, store: Path) -> str:
 
 
 def trace_info(
-    queries: EngineQueries, worktree: Path, trace: str | None, rows: list[str]
+    queries: EngineQueries,
+    recorded: RecordedTraces,
+    worktree: Path,
+    trace: str | None,
+    rows: list[str],
 ) -> dict[str, Any]:
     """The time unit, end tick and width of each of *rows* (null when the trace lacks it).
 
     Raises ``WaveformRefusedError``: 400 for a missing or relative trace or no row, 404 for a
-    trace no session of *worktree* names, 409 for an unbuilt store, 503 without the native
+    trace no session or Job of *worktree* names, 409 for an unbuilt store, 503 without the native
     B-Wave binary, 500 when the engine cannot list the trace completely, and what
     ``EngineQueries.run`` raises.
     """
-    store = _named_store(worktree, trace)
+    store = _named_store(worktree, trace, recorded)
     if not rows:
         raise WaveformRefusedError(400, "row is required: name a signal of the trace")
     binary = _native_binary()
@@ -255,7 +318,11 @@ def window_command(binary: str, store: Path, query: WindowQuery) -> list[str]:
 
 
 def window(
-    queries: EngineQueries, worktree: Path, trace: str | None, params: QueryParams
+    queries: EngineQueries,
+    recorded: RecordedTraces,
+    worktree: Path,
+    trace: str | None,
+    params: QueryParams,
 ) -> bytes:
     """The engine window mode's output for the window *params* ask of *trace*.
 
@@ -264,7 +331,7 @@ def window(
     native B-Wave binary, 500 when the engine fails otherwise, and what
     ``EngineQueries.run`` raises.
     """
-    store = _named_store(worktree, trace)
+    store = _named_store(worktree, trace, recorded)
     query = _window_query(params)
     command = window_command(_native_binary(), store, query)
     done = queries.run(command, timeout_s=WINDOW_TIMEOUT_S, view=query.view)
