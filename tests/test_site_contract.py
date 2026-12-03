@@ -40,7 +40,7 @@ def test_readme_links_resolve_to_site_sections_and_pages():
             if not (docs.with_suffix(".md").is_file() or (docs / "index.md").is_file()):
                 failures.append(url)
 
-    assert {page.split("/")[0] for page, _ in links} >= {"", "docs", "videos"}
+    assert {page.split("/")[0] for page, _ in links} >= {"", "docs"}
     assert not failures, failures
 
 

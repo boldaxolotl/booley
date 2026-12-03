@@ -12,7 +12,8 @@ checks and thorough reviews by engineers and LLMs. Agents get every tool
 hardware design needs, safely sandboxed. You get a control panel to orchestrate
 them and metrics you can trust.
 
-**Website:** [booley.dev](https://booley.dev/) for the full feature tour, videos, and blog.
+**Website:** [booley.dev](https://booley.dev/) for the full feature tour, docs,
+and blog.
 
 ## What it does
 
@@ -96,16 +97,11 @@ recorded numbers show how the design moved over time.
 
 ## Quick Start
 
-Three ways in, ordered by how much you want to invest:
+Two ways in, ordered by how much you want to invest:
 
-1. **[Watch](#watch).** See an engineer drive Booley on a demo project, start to finish. Zero setup.
-2. **[Demo](#demo).** Clone a demo project already set up for Booley, then type
+1. **[Demo](#demo).** Clone a demo project already set up for Booley, then type
    your first request to the agent.
-3. **[Your own project](#your-own-project).** Full integration on your own RTL.
-
-### Watch
-
-Two videos on the [Videos page](https://booley.dev/videos/) show an engineer driving Booley on a demo project end to end, so you can see the workflow before touching anything.
+2. **[Your own project](#your-own-project).** Full integration on your own RTL.
 
 ### Demo
 
