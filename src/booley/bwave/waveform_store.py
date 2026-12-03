@@ -11,19 +11,22 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import struct
 import subprocess
 import tempfile
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from time import monotonic
 from typing import IO
 
-from booley.bwave.contract import BWaveListMetadata, decode_list_metadata
+from booley.bwave.contract import EXIT_USAGE, BWaveListMetadata, decode_list_metadata
+from booley.bwave.view_url import parse_row, parse_ticks
 from booley.core.boundary import (
     BoundaryError,
     require_dict,
@@ -43,6 +46,7 @@ _BWAVE_BUILD_TIMEOUT_SECONDS = 900
 _BUDGET_EXHAUSTED = "conversion budget exhausted"
 _BWAVE_EXIT_TIMEOUT_SECONDS = 15
 _BWAVE_KILL_TIMEOUT_SECONDS = 5
+_WINDOW_COLUMNS = re.compile(r"[1-9][0-9]{0,8}")
 
 
 class StoreStructure(Enum):
@@ -190,6 +194,24 @@ def decode_trace_info(text: str) -> BWaveTraceInfo:
     if metadata.signal_count > len(signals):
         raise BoundaryError(f"the listing holds {len(signals)} of {metadata.signal_count} signals")
     return BWaveTraceInfo(time_unit, metadata.total_ticks, widths)
+
+
+def window_options(rows: Sequence[str], ticks: str, columns: str) -> tuple[str, ...]:
+    """The engine ``window`` options for rows spelled ``NAME%RADIX`` and ticks ``START:END``.
+
+    Each value is glued to its option. Raises ``ValueError`` naming the one that is wrong.
+    """
+    parsed = [parse_row(value) for value in rows]
+    start, end = parse_ticks(ticks)
+    if not _WINDOW_COLUMNS.fullmatch(columns):
+        raise ValueError("columns: must be a whole number from 1 to 999999999")
+    signals = (f"--signals={row.name}%{row.radix}" for row in parsed)
+    return (*signals, f"--time={start}t:{end}t", f"--columns={columns}")
+
+
+def rejected_caller_input(return_code: int) -> bool:
+    """Whether the engine's exit code blames the request, not the environment."""
+    return return_code == EXIT_USAGE
 
 
 def native_bwave_binary() -> str | None:

@@ -7,7 +7,6 @@ run through one ``EngineQueries``, which bounds how many run and for how long.
 
 from __future__ import annotations
 
-import re
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -17,9 +16,7 @@ from typing import Any
 from starlette.datastructures import QueryParams
 
 from booley.bwave import waveform_store
-from booley.bwave.contract import EXIT_OK, EXIT_USAGE
 from booley.bwave.sessions import session_store
-from booley.bwave.view_url import ViewRow, ViewUrlError, parse_row, parse_ticks
 from booley.bwave.waveform_store import inspect_store
 
 LIST_TIMEOUT_S: float = 60
@@ -30,7 +27,6 @@ ENGINE_CAP = 4
 REAP_WAIT_S: float = 5
 # A listing cut here cannot say a row is absent, so it is refused.
 _LIST_LIMIT = 1_000_000
-_COLUMNS = re.compile(r"[1-9][0-9]{0,8}")
 
 
 class WaveformRefusedError(Exception):
@@ -196,7 +192,7 @@ def _listing(queries: EngineQueries, binary: str, store: Path) -> str:
     """
     command = [binary, "list", "--format", "json", "--limit", str(_LIST_LIMIT), "--", str(store)]
     done = queries.run(command, timeout_s=LIST_TIMEOUT_S)
-    if done.returncode != EXIT_OK:
+    if done.returncode != 0:
         raise WaveformRefusedError(500, f"B-Wave could not list the trace: {_engine_error(done)}")
     return done.stdout.decode()
 
@@ -228,13 +224,10 @@ def trace_info(
 
 @dataclass(frozen=True)
 class WindowQuery:
-    """One window request: the view it belongs to, its rows, tick window and column count."""
+    """One window request: the view it belongs to and the engine options it asks for."""
 
     view: str
-    rows: tuple[ViewRow, ...]
-    start: int
-    end: int
-    columns: int
+    options: tuple[str, ...]
 
 
 def _window_query(params: QueryParams) -> WindowQuery:
@@ -248,27 +241,17 @@ def _window_query(params: QueryParams) -> WindowQuery:
     if any("\0" in value for value in values):  # no process argument can carry it
         raise WaveformRefusedError(400, "row: must not contain a NUL character")
     try:
-        rows = tuple(parse_row(value) for value in values)
-        start, end = parse_ticks(params.get("ticks", ""))
-    except ViewUrlError as exc:
+        options = waveform_store.window_options(
+            values, params.get("ticks", ""), params.get("columns", "")
+        )
+    except ValueError as exc:
         raise WaveformRefusedError(400, str(exc)) from exc
-    columns = params.get("columns", "")
-    if not _COLUMNS.fullmatch(columns):
-        raise WaveformRefusedError(400, "columns: must be a whole number from 1 to 999999999")
-    return WindowQuery(view, rows, start, end, int(columns))
+    return WindowQuery(view, options)
 
 
 def window_command(binary: str, store: Path, query: WindowQuery) -> list[str]:
-    """The engine's window command; each value is glued to its option, the store follows ``--``."""
-    return [
-        binary,
-        "window",
-        *(f"--signals={row.name}%{row.radix}" for row in query.rows),
-        f"--time={query.start}t:{query.end}t",
-        f"--columns={query.columns}",
-        "--",
-        str(store),
-    ]
+    """The engine's window command; the store follows ``--``."""
+    return [binary, "window", *query.options, "--", str(store)]
 
 
 def window(
@@ -285,7 +268,7 @@ def window(
     query = _window_query(params)
     command = window_command(_native_binary(), store, query)
     done = queries.run(command, timeout_s=WINDOW_TIMEOUT_S, view=query.view)
-    if done.returncode != EXIT_OK:
-        status = 400 if done.returncode == EXIT_USAGE else 500
+    if done.returncode != 0:
+        status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
         raise WaveformRefusedError(status, f"B-Wave refused the window: {_engine_error(done)}")
     return done.stdout
