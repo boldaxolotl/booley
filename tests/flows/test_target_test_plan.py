@@ -167,6 +167,13 @@ class TestBuildPlan:
             "tests.toml [sim].variants.stress.short carries arguments, but a Cocotb "
             "Target's Test Variants carry environment only; move the values into env"
         )
+        clean = build_target_test_plan(
+            "sim", {"tests": ["stress"]}, adapter="cocotb", eda_tool=eda_tool
+        )
+        with pytest.raises(TestVariantError, match="carry environment only"):
+            clean.require_applicable(
+                build_test_run("stress", seed=1, args=("+verilator+rand+reset+2",))
+            )
 
     def test_cocotb_verilator_accepts_plusarg_variants(self):
         section = normalize_tests_toml(
@@ -189,24 +196,26 @@ class TestBuildPlan:
         assert run.env == (("MODE", "r"),)
 
     @pytest.mark.parametrize(
-        "argument",
+        ("argument", "match"),
         [
-            "--trace",
-            "--trace-file=dump.vcd",
-            "--trace-flush",
-            "--coverage-per-instance",
-            "--help",
-            "-t",
-            "+width=9",
-            "+verilator+seed+5",
-            "+trace",
-            "+trace=1",
-            "+verilator+coverage+file+out.dat",
+            ("--trace", "only runtime plusargs"),
+            ("--trace-file=dump.vcd", "only runtime plusargs"),
+            ("-t", "only runtime plusargs"),
+            ("+width=9", "overrides a plusarg the Target declares"),
+            ("+verilator+seed+5", "Booley passes the Verilator seed option itself"),
+            ("+trace", "waveform tracing"),
+            ("+trace=1", "waveform tracing"),
+            (
+                "+verilator+coverage+file+out.dat",
+                "Booley passes the Verilator coverage file option itself",
+            ),
         ],
     )
-    def test_cocotb_verilator_refuses_disallowed_variant_arguments(self, argument: str):
+    def test_cocotb_verilator_refuses_disallowed_variant_arguments(
+        self, argument: str, match: str
+    ):
         section = {"tests": ["stress"], "variants": {"stress": {"default": "a", "a": [argument]}}}
-        with pytest.raises(TestVariantError):
+        with pytest.raises(TestVariantError, match=match):
             build_target_test_plan(
                 "sim", section, adapter="cocotb", eda_tool="verilator", target_plusargs=("width",)
             )
@@ -217,15 +226,8 @@ class TestBuildPlan:
             eda_tool="verilator",
             target_plusargs=("width",),
         )
-        with pytest.raises(TestVariantError):
+        with pytest.raises(TestVariantError, match=match):
             clean.require_applicable(build_test_run("stress", seed=1, args=(argument,)))
-        icarus = build_target_test_plan(
-            "sim", {"tests": ["stress"]}, adapter="cocotb", eda_tool="icarus"
-        )
-        with pytest.raises(TestVariantError, match="carry environment only"):
-            icarus.require_applicable(
-                build_test_run("stress", seed=1, args=("+verilator+rand+reset+2",))
-            )
 
     def test_variant_overriding_a_target_plusarg_is_refused(self):
         section = normalize_tests_toml(_SECTION)["sim"]

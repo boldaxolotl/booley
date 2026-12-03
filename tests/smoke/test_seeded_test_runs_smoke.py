@@ -201,7 +201,7 @@ def test_cocotb_verilator_rand_reset_replays_and_varies_by_seed(tmp_path: Path) 
         sources=[rtl],
         hdl_toplevel="top",
         build_dir=build,
-        build_args=["--x-assign", "unique", "--x-initial", "unique", "-Wno-fatal"],
+        build_args=["--x-assign", "unique", "--x-initial", "unique", "-Wno-fatal", "-o", "Vtop"],
     )
     (build / "test_state_module.py").write_text(_COCOTB_RAND_RESET_MODULE, encoding="utf-8")
     variants = {"default": "plain", "plain": [], "rand_init": ["+verilator+rand+reset+2"]}

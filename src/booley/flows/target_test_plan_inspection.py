@@ -120,8 +120,8 @@ def _audit_test_run_plans(
     """Check each sim Target can apply what tests.toml declares for it (ADR 0072).
 
     These are the checks the loader cannot make without the resolved ``.core``
-    Target: a Test Variant that overrides a Target plusarg, arguments or a
-    ``seed`` template on a Cocotb Target, ``default_seed`` on a Target that
+    Target: a Test Variant that overrides a Target plusarg, disallowed
+    arguments or a ``seed`` template on a Cocotb Target, ``default_seed`` on a Target that
     cannot be seeded. A Target that passes gets one line naming how its Test
     Runs are seeded; "unseeded" is a fact about the Target, not a problem. A NOTE
     may follow it (:func:`_note_random_initialization`).

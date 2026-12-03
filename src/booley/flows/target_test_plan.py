@@ -26,9 +26,8 @@ from typing import Literal, cast
 from booley.config.project_config import DEFAULT_TEST_SELECT
 from booley.config.tests_toml_rules import (
     DEFAULT_SEED,
-    TRACE_OPTION,
+    RESERVED_VARIANT_OPTIONS,
     VARIANT_SEPARATOR,
-    VERILATOR_COVERAGE_FILE_OPTION,
     VERILATOR_SEED_OPTION,
     SeedConfigurationError,
     TestVariantError,
@@ -81,11 +80,6 @@ _ICARUS = "icarus"
 #: Simulation Flow launches no other simulator with a seed, so a Target of any
 #: other simulator is unseeded whatever its ``tests.toml`` declares.
 _TEMPLATE_ADAPTERS = (_VERILATOR, _ICARUS)
-_RESERVED_OVERLAY_OPTIONS: dict[str, str] = {
-    VERILATOR_SEED_OPTION: "Booley passes the Verilator seed option itself",
-    VERILATOR_COVERAGE_FILE_OPTION: "Booley passes the Verilator coverage file option itself",
-    TRACE_OPTION: "Booley owns +trace for waveform tracing",
-}
 
 
 def _normalize_plan_eda_tool(adapter: str, eda_tool: str | None) -> str:
@@ -221,11 +215,10 @@ class TargetTestPlan:
 
     def owned_options(self) -> dict[str, str]:
         """Options no Test Variant argument may set here, each with its owner."""
-        owned = dict(_RESERVED_OVERLAY_OPTIONS)
-        if self.adapter != _COCOTB:
-            owned[option_key(self.select.format(index=0, name="probe"))] = (
-                "the select template sets it"
-            )
+        owned = {
+            option_key(self.select.format(index=0, name="probe")): "the select template sets it",
+            **RESERVED_VARIANT_OPTIONS,
+        }
         if self.mechanism.template is not None:
             seed_key = option_key(self.mechanism.template.format(seed=DEFAULT_SEED))
             owned[seed_key] = "the seed template sets it"
@@ -559,10 +552,10 @@ def _check_variants_against_target(
                         f"{spot} argument {argument!r} overrides a plusarg the Target "
                         "declares; the Target owns its parameter values"
                     )
-                if key in _RESERVED_OVERLAY_OPTIONS:
+                if key in RESERVED_VARIANT_OPTIONS:
                     raise TestVariantError(
                         f"{spot} argument {argument!r} is not allowed: "
-                        f"{_RESERVED_OVERLAY_OPTIONS[key]}"
+                        f"{RESERVED_VARIANT_OPTIONS[key]}"
                     )
 
 

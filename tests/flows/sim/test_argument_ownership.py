@@ -144,6 +144,17 @@ class TestTargetPlusargOwnership:
         with pytest.raises(TestVariantError, match="the launch is refused"):
             simulation_plusargs(plan.launch((carried,)), {})
 
+    @pytest.mark.parametrize(
+        "argument", ["+verilator+seed+5", "+verilator+coverage+file+out.dat", "+trace", "+trace=1"]
+    )
+    def test_launch_refuses_carried_reserved_options_on_cocotb(self, argument: str):
+        plan = build_target_test_plan(
+            "sim", {"tests": ["stress"]}, adapter="cocotb", eda_tool="verilator"
+        )
+        carried = build_test_run("stress", variant="a", seed=3, args=(argument,))
+        with pytest.raises(TestVariantError, match="the launch is refused"):
+            simulation_plusargs(plan.launch((carried,)), {})
+
     def test_select_and_seed_replace_a_target_plusarg_of_the_same_option(self):
         plan = _plan([], seed="+seed={seed}")
         parameters = {

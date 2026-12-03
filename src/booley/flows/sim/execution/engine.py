@@ -19,9 +19,7 @@ from fusesoc.vlnv import Vlnv
 
 from booley.config.project_config import load_test_configuration_field, lookup_target_section
 from booley.config.tests_toml_rules import (
-    TRACE_OPTION,
-    VERILATOR_COVERAGE_FILE_OPTION,
-    VERILATOR_SEED_OPTION,
+    RESERVED_VARIANT_OPTIONS,
     TestVariantError,
     adapter_argument,
     option_key,
@@ -1592,21 +1590,22 @@ def simulation_plusargs(launch: TestRunLaunch, parameters: Mapping[str, Any]) ->
     A Target plusarg that ``select`` or the ``seed`` template also sets is
     dropped: the rendered argument is the one value the testbench must see.
     Nothing else replaces a Target plusarg. Raises :class:`TestVariantError`
-    when a Test Variant argument sets an option that the Target, ``select`` or
-    the seed owns: such a run would launch other inputs than it records.
+    when a Test Variant argument sets an option that the Target, ``select``,
+    the seed, or Booley owns: such a run would launch other inputs than it
+    records.
     """
     rendered = _parameter_plusargs(parameters)
     booley_keys = {option_key(argument) for argument in launch.booley_arguments}
     owned = (
         booley_keys
-        | {VERILATOR_SEED_OPTION, VERILATOR_COVERAGE_FILE_OPTION, TRACE_OPTION}
+        | RESERVED_VARIANT_OPTIONS.keys()
         | {option_key(f"+{name}") for name in plusarg_parameter_names(parameters)}
     )
     for argument in launch.variant_arguments:
         if option_key(argument) in owned:
             raise TestVariantError(
                 f"Test Variant argument {argument!r} sets an option that the Target, "
-                "the select template or the seed already sets; the launch is refused"
+                "the select template, the seed, or Booley already sets; the launch is refused"
             )
     kept = [value for value in rendered if option_key(value) not in booley_keys]
     return kept + [adapter_argument(argument) for argument in launch.arguments]

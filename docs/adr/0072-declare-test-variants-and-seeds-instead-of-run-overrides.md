@@ -20,10 +20,10 @@ rules below together with Goal Mode. Test Variants, seeds and Test Runs stay.
 - A **Test** is a name in a Target's `tests.toml` that the testbench
   recognizes. A **Test Variant** belongs to one Test and adds a fixed list of
   run-time arguments plus environment variables; a Cocotb Variant on Verilator
-  may carry runtime plusargs (`+...`) and environment, while a Cocotb Target on
-  any other simulator carries environment only. A Test with Variants must name
-  one as its default. An empty argument list lets a Test gain Variants and keep
-  its old behaviour.
+  may carry run-time plusargs (`+...`) and environment, while a Cocotb Variant
+  on any other simulator carries environment only. A Test with Variants must
+  name one as its default. An empty argument list lets a Test gain Variants and
+  keep its old behavior.
 - A Test Run is written `test+variant@seed`; a Test without Variants has no
   Variant part. The bare Test name means its default Variant, and running a
   Test or a Target runs only default Variants; others run only when named.
@@ -31,10 +31,10 @@ rules below together with Goal Mode. Test Variants, seeds and Test Runs stay.
 
 ### What a Variant may do
 
-- Arguments stay run-time: they follow the `select` argument (and Target
-  plusargs) and add no build input, so a Variant or seed never forces a new
-  Simulator Bundle. A Variant cannot repeat the `select` or seed option, pass
-  `+verilator+seed+`, `+trace`, or `+verilator+coverage+file+`, pass
+- Arguments stay run-time: they follow Target plusargs and (on HDL Targets) the
+  `select` argument, and add no build input, so a Variant or seed never forces
+  a new Simulator Bundle. A Variant cannot repeat the `select` or seed option,
+  pass `+verilator+seed+`, `+trace`, or `+verilator+coverage+file+`, pass
   `-`-prefixed switches on Cocotb+Verilator, or override a plusarg the Target
   declares: the Target owns its parameter values. Variant environment cannot
   set variables Booley or the simulator integration owns (the cocotb module,

@@ -24,7 +24,9 @@ from __future__ import annotations
 import re
 import string
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import cast
 
 from booley.core.boundary import BoundaryError, as_dict, is_str_list, require_int
@@ -65,6 +67,14 @@ VERILATOR_SEED_OPTION = "+verilator+seed+"
 VERILATOR_COVERAGE_FILE_OPTION = "+verilator+coverage+file+"
 #: Waveform tracing plusarg; Booley owns tracing flags.
 TRACE_OPTION = "+trace"
+#: Options Booley's runtime overlays own; no Test Variant may set them.
+RESERVED_VARIANT_OPTIONS: Mapping[str, str] = MappingProxyType(
+    {
+        VERILATOR_SEED_OPTION: "Booley passes the Verilator seed option itself",
+        VERILATOR_COVERAGE_FILE_OPTION: "Booley passes the Verilator coverage file option itself",
+        TRACE_OPTION: "Booley owns +trace for waveform tracing",
+    }
+)
 
 # Characters with a meaning in the selector grammar, in a shell, or in the
 # ``<default>`` display of the unnamed invocation.
