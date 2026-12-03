@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, TypeGuard
 
 from fusesoc.vlnv import Vlnv
@@ -84,6 +84,7 @@ from booley.flows.sim.config import (
     resolve_sim_trace_convert_timeout_ms,
     resolve_trace_args,
     resolve_trace_files,
+    run_view_cwd,
     unfilled_run_cwd,
 )
 from booley.flows.sim.coverage_overlay import write_coverage_overlay
@@ -1648,9 +1649,17 @@ def _configured_run_cwd(root: Path) -> Path:
     """Freeze the configured source runtime directory for one attempt.
 
     A templated value keeps its placeholders as ``<name>``: the attempt that
-    launches claims the filled directory.
+    launches claims the filled directory. A literal value under ``sim-run-view`` is that
+    directory's ``run_cwd`` inside it.
     """
-    return (root / unfilled_run_cwd(resolve_run_cwd(root))).resolve()
+    return (root / _unfilled_view_run_cwd(root)).resolve()
+
+
+def _unfilled_view_run_cwd(root: Path) -> str:
+    """The configured run directory with each placeholder shown as ``<name>``."""
+    shown = unfilled_run_cwd(own_run_cwd(root) or resolve_run_cwd(root))
+    view = run_view_cwd(root)
+    return f"{shown}/{view}" if view else shown
 
 
 @contextmanager
@@ -1661,7 +1670,8 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
     ``{attempt}`` take the launch's attempt token, which keeps each launch's directory its own.
     """
     root = handle.project_root
-    configured = resolve_run_cwd(root)
+    own = own_run_cwd(root)
+    configured = own or resolve_run_cwd(root)
     if selftest_overlay.bad_selftest_requested(os.environ) or not parse_run_cwd_template(
         configured
     ):
@@ -1685,13 +1695,18 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
     )
     identity = {"simulation_record_id": token, "work_item_id": token, "attempt_id": token}
     with claimed_run_directory(run, identity=identity) as path:
-        if configured == own_run_cwd(root):
-            _build_own_run_directory(handle, attempt, path)
-        yield path
+        if own is not None:
+            cwd = PurePosixPath(run_view_cwd(root) or ".")
+            _build_own_run_directory(handle, attempt, path, cwd)
+            yield path / cwd
+        else:
+            yield path
 
 
-def _build_own_run_directory(handle: TargetHandle, attempt: _Attempt, path: Path) -> None:
-    """Fill the claimed own run directory of a ``sim-run-view`` launch (#6424)."""
+def _build_own_run_directory(
+    handle: TargetHandle, attempt: _Attempt, path: Path, cwd: PurePosixPath
+) -> None:
+    """Fill the claimed own run directory of a ``sim-run-view`` launch (#6424, #6413)."""
     from booley.flows.sim.record.own_run_directory import (
         OwnRunDirectory,
         OwnRunDirectoryError,
@@ -1703,7 +1718,8 @@ def _build_own_run_directory(handle: TargetHandle, attempt: _Attempt, path: Path
         directory=path,
         project_root=root,
         booley_dir=resolve_checkout_booley_dir(handle.project_root),
-        written=written_paths(root, attempt.work.runtime_inputs, attempt.work.trace_files),
+        written=written_paths(root / cwd, attempt.work.runtime_inputs, attempt.work.trace_files),
+        cwd=cwd,
     )
     try:
         view.build()
@@ -1727,7 +1743,7 @@ def _simulation_run_cwd(
             .as_posix()
         )
     if configured_run_cwd is None:
-        return unfilled_run_cwd(resolve_run_cwd(root))
+        return _unfilled_view_run_cwd(root)
     try:
         return configured_run_cwd.relative_to(root).as_posix() or "."
     except ValueError:

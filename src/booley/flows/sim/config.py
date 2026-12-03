@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from string import Formatter
 from typing import Any, Final
 
@@ -42,14 +42,30 @@ def configured_run_cwd(work_dir: Path | str | None = None) -> str | None:
     return str(value) if value else None
 
 
+def _view_cwd(configured: str) -> PurePosixPath | None:
+    """The relative POSIX path of a literal *configured* ``run_cwd``; ``None`` for any other value.
+
+    A templated, absolute, drive-anchored, or ``..`` value has no place inside an attempt's own
+    run directory, and an invalid template is reported by planning.
+    """
+    if Path(configured).anchor or PureWindowsPath(configured).anchor or "{" in configured:
+        return None
+    view = PurePosixPath(configured.replace("\\", "/"))
+    return None if ".." in view.parts else view
+
+
 def own_run_cwd(work_dir: Path | str | None = None) -> str | None:
     """Return the per-attempt template of the ``sim-run-view`` Feature Flag, or ``None``.
 
-    ``None`` unless *work_dir* is given, ``[flows.sim].run_cwd`` is unset, and the flag is on.
-    The template is spelled relative to the Project Root when the Booley Directory lies
-    inside it, absolute otherwise. No directory is created.
+    ``None`` unless *work_dir* is given, the flag is on, and ``[flows.sim].run_cwd`` is unset
+    or a literal path relative to the Project Root (which :func:`run_view_cwd` places inside
+    the attempt directory). The template is spelled relative to the Project Root when the
+    Booley Directory lies inside it, absolute otherwise. No directory is created.
     """
-    if work_dir is None or configured_run_cwd(work_dir) is not None:
+    if work_dir is None:
+        return None
+    configured = configured_run_cwd(work_dir)
+    if configured is not None and _view_cwd(configured) is None:
         return None
     root = Path(work_dir)
     if not feature_enabled("sim-run-view", readable_features(root)):
@@ -60,6 +76,19 @@ def own_run_cwd(work_dir: Path | str | None = None) -> str | None:
             runs = runs.relative_to(base)
             break
     return (runs / "{record}" / "{test}" / "{attempt}").as_posix()
+
+
+def run_view_cwd(work_dir: Path | str | None = None) -> str | None:
+    """Return the literal ``run_cwd`` that ``sim-run-view`` places inside the attempt directory.
+
+    ``None`` when ``run_cwd`` is unset, ``.`` (the attempt directory itself), templated,
+    absolute, or the flag is off.
+    """
+    if own_run_cwd(work_dir) is None:
+        return None
+    configured = configured_run_cwd(work_dir)
+    view = None if configured is None else _view_cwd(configured)
+    return view.as_posix() if view is not None and view.parts else None
 
 
 def resolve_run_cwd(work_dir: Path | str | None = None) -> str:
