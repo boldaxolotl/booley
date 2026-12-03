@@ -160,12 +160,6 @@ The pin sits on a local branch `qa/<short>` (never push it): on a detached
 checkout a New worktree thread offers `main`, the upstream tip, as its base,
 not the pin. Choose `qa/<short>` as the base of every New worktree thread.
 
-Turn on the Run form's Feature Flag for this clone only: add
-`enable = ["web-run-panel"]` under `[features]` in `.booley/booley.toml`, and
-commit it on a local branch `qa/<short>` (never push it). User `qa` has no Git
-identity, so give the commit one:
-`qa$ git -C $QA_PROJECT/.booley -c user.name=qa -c user.email=qa@qa-host.invalid commit -qam 'QA: enable web-run-panel'`.
-
 Until [#5907](https://github.com/boldaxolotl/booley/issues/5907) is fixed,
 T3 Code runs `git fetch origin` before it creates a New worktree, even from a
 local base, and the default egress proxy refuses GitHub, so the setup fails at

@@ -93,8 +93,10 @@ waveforms, and review artifacts. Less time spent on that plumbing means faster
 iterations and more opportunities to verify, refine, and optimize the design.
 
 Booley UI (built on open-source [T3 Code](https://github.com/pingdotgg/t3code))
-hosts agent sessions in threads, and the Booley Dashboard, a web page of each
-worktree's Jobs, opens in its preview panel.
+hosts agent sessions in threads, and the Booley Dashboard opens in its preview
+panel to show each worktree's Jobs and launch enabled built-in Booley Flows or
+Specialists as Standalone Jobs from its **Run** button
+([The dashboard](USAGE.md#the-dashboard)).
 Native agent-supervision UI (evidence status, Flow dashboards, one-click
 review) is on the
 [roadmap](../internals/ROADMAP.md#native-ade-surface), and the long-term
