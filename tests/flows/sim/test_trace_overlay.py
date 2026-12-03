@@ -377,7 +377,6 @@ class TestWriteTraceOverlay:
             )
             (dump,) = (f for f in resolved.files if "booley_vcd_dump" in f.name)
             assert (resolved.build_root / dump.name).resolve() == overlay.extra_files[0].resolve()
-            assert not list(tmp_path.glob(".booley-projected-*"))
         finally:
             overlay.cleanup()
         assert not overlay.core_file.exists()

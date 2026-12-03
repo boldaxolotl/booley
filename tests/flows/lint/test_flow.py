@@ -33,7 +33,6 @@ from tests.flows.lint.linter_run_fake import (
     real_fusesoc_setup,
     stub_resolved,
 )
-from tests.fusesoc_test_support import assert_resolved_in_place
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 
 _REAL_CATALOG_BUILD = TargetCatalog.build
@@ -2143,8 +2142,6 @@ def test_lint_reports_project_paths(
     )
 
     assert result.exit_code == exit_code
-    if project == "demo":
-        assert_resolved_in_place(tmp_path)
     report_path = tmp_path / "reports/lint_report.json"
     report: dict[str, Any] = {"warnings": [], "errors": []}
     if report_path.exists():

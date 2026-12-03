@@ -1,8 +1,8 @@
 """Build generated, agent-immutable-safe trace overlays for Simulation.
 
 Simulation owns the trace recipe, simulator-specific Target rewriting, and the
-overlay lifecycle. Reusable CAPI2 parsing, Target-handle validation, and core
-projection remain in the lower-level FuseSoC implementation and are composed
+overlay lifecycle. Reusable CAPI2 parsing, Target-handle validation, and Stealth
+core roots remain in the lower-level FuseSoC implementation and are composed
 here through their existing interfaces.
 """
 
@@ -25,15 +25,15 @@ from booley.flows.sim.trace_recipe import (
     resolve_verilator_trace_mode,
 )
 from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
-from booley.fusesoc.core_projection import (
-    lexical_stealth_path,
-    projection_enabled,
-    stealth_core_relative,
-)
 from booley.fusesoc.fusesoc_registry import (
     read_core,
     require_current_target_handle,
     target_fileset_names,
+)
+from booley.fusesoc.stealth_cores import (
+    lexical_stealth_path,
+    stealth_core_relative,
+    stealth_cores_enabled,
 )
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.targets.domain import FuseSocError, TargetHandle
@@ -382,7 +382,7 @@ def _write_trace_overlay(
     # repository-native core keeps its overlay beside it, where FuseSoC
     # already discovers it and resolves its relative fileset paths.
     rooted_at_project = (
-        projection_enabled(project_root)
+        stealth_cores_enabled(project_root)
         and stealth_core_relative(project_root, handle.core_file) is not None
     )
     if rooted_at_project and injected is not None:

@@ -23,7 +23,7 @@ from booley.core.booley_dir_parts import in_linked_worktree
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
-from booley.fusesoc import core_projection, fusesoc_registry
+from booley.fusesoc import fusesoc_registry, stealth_cores
 from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup.git_hooks import (
@@ -675,7 +675,7 @@ def _check_stealth_cores(
     project_root: Path, booley_dir: Path, report: Findings, *, stealth_enabled: bool
 ) -> None:
     """Diagnose stranded/colliding authored cores."""
-    stealth_root = booley_dir / core_projection.STATE_CORES_SUBDIR
+    stealth_root = booley_dir / stealth_cores.STATE_CORES_SUBDIR
     authored = tuple(sorted(stealth_root.rglob("*.core"))) if stealth_root.is_dir() else ()
     if stealth_enabled is False and authored:
         report.fail(
@@ -763,9 +763,9 @@ def _check_scaffold_root_cores(project_root: Path, booley_dir: Path, report: Fin
     flagged = False
     for relative in tracked:
         core = project_root / relative
-        if Path(relative).name.startswith(core_projection.PROJECTED_CORE_PREFIX):
+        if Path(relative).name.startswith(stealth_cores.PROJECTED_CORE_PREFIX):
             continue  # a copy older versions wrote, not an authored core
-        if core_projection.stealth_core_relative(project_root, core) is not None:
+        if stealth_cores.stealth_core_relative(project_root, core) is not None:
             continue
         try:
             description = fusesoc_registry.read_core(core).get("description")

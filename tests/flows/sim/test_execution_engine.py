@@ -81,7 +81,7 @@ from tests.flows.sim.test_verilator_build_reuse_engine import (
     _edit_keeping_mtime,
     _isolate_native_cores,
 )
-from tests.fusesoc_test_support import assert_resolved_in_place, is_fusesoc_command
+from tests.fusesoc_test_support import is_fusesoc_command
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
@@ -144,7 +144,7 @@ def _prepared_group_with_sources(
         cast(Any, SimpleNamespace(prepared=prepared, trace_requested=trace_requested)),
         MagicMock(),
         0.0,
-        TargetCompileSurface(handle.project_root, (), ()),
+        TargetCompileSurface(handle.project_root, ()),
         {},
         {},
         {},
@@ -162,7 +162,7 @@ def _inspection(*, cocotb: bool) -> SimpleNamespace:
         tool_options={},
         inputs=(),
         core_closure=lambda _handles: (),
-        compile_inputs=lambda handle: TargetCompileSurface(handle.project_root, (), ()),
+        compile_inputs=lambda handle: TargetCompileSurface(handle.project_root, ()),
         rtl_files=(),
         tb_files=(),
     )
@@ -367,7 +367,7 @@ def _subprocess_invoker(root: Path, *, observed: bool = False) -> Callable[..., 
 def _compile_surface_patch(handle: TargetHandle) -> AbstractContextManager[object]:
     return patch(
         "booley.flows.sim.execution.engine.resolve_target_compile_surface",
-        return_value=TargetCompileSurface(handle.project_root, (), ()),
+        return_value=TargetCompileSurface(handle.project_root, ()),
     )
 
 
@@ -1848,7 +1848,6 @@ def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
         assert stale_icarus.launched
         stale_icarus.commands.clear()
         stale_icarus.launched.clear()
-    assert_resolved_in_place(tmp_path)
 
 
 def _non_setup_commands(stale_icarus: _StaleIcarus) -> list[list[str]]:

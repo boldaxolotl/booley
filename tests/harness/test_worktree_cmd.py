@@ -14,7 +14,6 @@ import pytest
 
 from booley.core.booley_layout import layout_metadata
 from booley.core.host_shell import quote_arg
-from booley.fusesoc.core_projection import PROJECTED_CORE_GLOB
 from booley.harness import booley as tlr
 from booley.harness import worktree_cmd
 from booley.runtime.runtime_context import RuntimeLocation
@@ -427,41 +426,11 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
         cwd, hook_dir = (worktree / "hook-marker.txt").read_text(encoding="utf-8").splitlines()
         assert Path(cwd).resolve() == worktree.resolve()
         assert Path(hook_dir).resolve() == nested.resolve()
-        assert not list(worktree.glob(PROJECTED_CORE_GLOB))
         return
     assert code == 1 and "rc=3" in capsys.readouterr().err
     assert not nested.exists()
-    assert not list(worktree.glob(PROJECTED_CORE_GLOB))
     assert "booley-worktree/t3-hook" not in _git(root / ".booley", "branch", "--list").stdout
     assert worktree.as_posix() in _listed(root)
-
-
-@pytest.mark.parametrize("layout", ["snapshot", "versioned", "ignore-native", "stealth-off"])
-def test_prepare_and_resolution_leave_no_core_copies(layout: str, request) -> None:
-    from booley.fusesoc.fusesoc_registry import setup_command_for_handle
-    from booley.targets.catalog import TargetCatalog
-    from tests.git_support import git
-
-    versioned = layout in ("versioned", "ignore-native")
-    root = request.getfixturevalue("versioned_project" if versioned else "project")
-    config = root / ".booley/booley.toml"
-    if layout == "snapshot":
-        _write(config, "[stealth]\nenabled=true\n")
-    if layout == "ignore-native":
-        text = config.read_text(encoding="utf-8")
-        _write(config, text.replace("enabled=true", "enabled=true\nignore_native_cores=true"))
-        git(root / ".booley", "commit", "-qam", "ignore native")
-    worktree = _git_worktree(root, "t3-cores")
-
-    assert _prepare(worktree) == 0
-
-    _write(
-        worktree / ".booley/cores/added.core",
-        "CAPI=2:\nname: ::added:0\ntargets:\n  added: {toplevel: added, default_tool: verilator}\n",
-    )
-    handle = TargetCatalog.build(worktree).select("added")
-    setup_command_for_handle(handle, build_root=worktree / "build")
-    assert not list(worktree.glob(PROJECTED_CORE_GLOB))
 
 
 def test_prepared_worktree_runs_every_flow_dry_run(

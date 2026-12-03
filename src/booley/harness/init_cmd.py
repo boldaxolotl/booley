@@ -71,10 +71,10 @@ from booley.config.host_config import retired_project_policy_message
 from booley.core.booley_dir_pin import BooleyDirPinError, EntryPin
 from booley.core.boundary import as_dict, as_str, require_dict
 from booley.core.host_shell import quote_arg
-from booley.fusesoc.core_projection import (
+from booley.fusesoc.stealth_cores import (
     PROJECTED_CORE_GLOB,
     leftover_paths,
-    projection_enabled,
+    stealth_cores_enabled,
     sweep_leftovers,
 )
 from booley.harness import image_lifecycle, nangate_pdk
@@ -530,7 +530,7 @@ def _step_stealth_excludes(ctx: InitContext) -> None:
     add_git_excludes(
         ctx.project_root,
         [PROJECTED_CORE_GLOB, *stealth_exclude_names(ctx.project_root)]
-        if projection_enabled(ctx.project_root)
+        if stealth_cores_enabled(ctx.project_root)
         else [PROJECTED_CORE_GLOB],
     )
     try:

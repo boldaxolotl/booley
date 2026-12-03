@@ -200,6 +200,5 @@ def test_real_stealth_scaffold_simulation(
     logs = "\n".join(path.read_text() for path in reports.rglob("*run.log"))
     for index in (0, 1):
         assert f"tb_wave_counter: test_id={index} finished with 0 error(s)" in logs
-    assert not list(project.glob(".booley-projected-*"))
     status = run_bounded_child(["git", "status", "--porcelain"], cwd=project, check=True)
     assert status.stdout == ""

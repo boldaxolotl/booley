@@ -594,7 +594,7 @@
       "description": "PR note: FuseSoC behaviour comments.",
       "matchDepNames": ["fusesoc"],
       "prBodyNotes": [
-        "Re-verify the comments that cite behaviour of this FuseSoC release in `src/booley/fusesoc/core_projection.py` and `src/booley/fusesoc/fusesoc_registry.py`."
+        "Re-verify the comments that cite behaviour of this FuseSoC release in `src/booley/fusesoc/launcher.py` and `src/booley/fusesoc/fusesoc_registry.py`."
       ]
     },
     {

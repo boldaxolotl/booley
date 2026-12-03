@@ -529,10 +529,7 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
             self.build_root = build_root
             self.artifact_paths = (build_root / "simv",)
             self.compile_surface = SimpleNamespace(
-                project_root=build_root.parent.resolve(),
-                authored_paths=(),
-                operational_paths=(),
-                optional_paths=(),
+                project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
             )
             self.reused = False
 
@@ -606,10 +603,7 @@ class _TestGroup:
         self.name = name
         self.artifact_paths = (build_root / "simv", build_root / "helper.so")
         self.compile_surface = SimpleNamespace(
-            project_root=build_root.parent.resolve(),
-            authored_paths=(),
-            operational_paths=(),
-            optional_paths=(),
+            project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
         )
 
     def planning_disclosure(self) -> dict[str, object]:
@@ -811,7 +805,7 @@ class _Group:
     ) -> None:
         self.names = names
         self.build_root = build_root
-        self.compile_surface = TargetCompileSurface(build_root.parent, (), ())
+        self.compile_surface = TargetCompileSurface(build_root.parent, ())
         self.artifact_paths = (build_root / "simv",)
         self._counters = counters
         self._mutate_bundle = mutate_bundle
@@ -1207,10 +1201,7 @@ class _ParallelGroup:
         self.build_root = state.build_root
         self.artifact_paths = (state.build_root / "simv",)
         self.compile_surface = SimpleNamespace(
-            project_root=state.build_root.parent.resolve(),
-            authored_paths=(),
-            operational_paths=(),
-            optional_paths=(),
+            project_root=state.build_root.parent.resolve(), authored_paths=(), optional_paths=()
         )
 
     def planning_disclosure(self):

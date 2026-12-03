@@ -279,7 +279,7 @@ def test_compile_surface_tracks_symlinks_and_rejects_broken_inputs(tmp_path: Pat
     source.write_text("module source; endmodule", encoding="utf-8")
     link = tmp_path / "alias.sv"
     link.symlink_to(source.name)
-    surface = TargetCompileSurface(tmp_path, (link,), ())
+    surface = TargetCompileSurface(tmp_path, (link,))
     assert "alias.sv -> source.sv" in project_compile_surface(surface)
     source.unlink()
     with pytest.raises(SimulationBuildSlotError, match="not a file"):

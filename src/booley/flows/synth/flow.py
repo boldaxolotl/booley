@@ -1169,7 +1169,7 @@ def _baseline_self_compare_warning(project_root: Path, wt: Path) -> str | None:
     recipes differ, because that is a meaningful comparison even with identical
     RTL sources.
     """
-    from booley.fusesoc.core_projection import stealth_core_root
+    from booley.fusesoc.stealth_cores import stealth_core_root
 
     if not stealth_core_root(project_root).is_dir():
         return None
