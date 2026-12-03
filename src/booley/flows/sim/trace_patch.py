@@ -43,7 +43,7 @@ _VCD_DUMP_MODULE = "booley_vcd_dump"
 
 @dataclass(frozen=True)
 class TracePatch:
-    """What a traced build changes in the resolved build description, and its recipe."""
+    """What a Simulation build's launcher patch changes, and the trace recipe its run uses."""
 
     option_patch: OptionPatch | None
     """The launcher patch; ``None`` when the authored recipe already traces."""
@@ -100,6 +100,23 @@ def _authored_verilator_options(doc: Mapping[str, Any], handle: TargetHandle) ->
     return list(flow_options.get("verilator_options") or [])
 
 
+def verilator_trace_recipe(
+    handle: TargetHandle, doc: Mapping[str, Any]
+) -> tuple[TraceMode, tuple[str, ...]]:
+    """The trace mode of a Verilator Target, and the options that make its build trace.
+
+    The options are empty when the Target authors a trace format. Raises
+    :class:`FuseSocError` for an unsupported authored recipe.
+    """
+    try:
+        mode = resolve_verilator_trace_mode(_authored_verilator_options(doc, handle))
+    except TraceRecipeError as exc:
+        raise FuseSocError(str(exc)) from exc
+    if mode is not None:
+        return mode, ()
+    return TraceMode.VCD_FIFO, ("--trace", "--trace-depth", str(DEFAULT_TRACE_DEPTH))
+
+
 def trace_option_patch(handle: TargetHandle) -> TracePatch:
     """Return the patch that makes the build of a supported sim Target trace.
 
@@ -117,14 +134,9 @@ def trace_option_patch(handle: TargetHandle) -> TracePatch:
         )
     doc = read_core(handle.core_file)
     if handle.eda_tool == "verilator":
-        try:
-            mode = resolve_verilator_trace_mode(_authored_verilator_options(doc, handle))
-        except TraceRecipeError as exc:
-            raise FuseSocError(str(exc)) from exc
-        if mode is not None:
-            return TracePatch(None, mode)
-        options = ("--trace", "--trace-depth", str(DEFAULT_TRACE_DEPTH))
-        return TracePatch(OptionPatch({"verilator_options": options}, {}, ()), TraceMode.VCD_FIFO)
+        mode, options = verilator_trace_recipe(handle, doc)
+        patch = OptionPatch({"verilator_options": options}, {}, ()) if options else None
+        return TracePatch(patch, mode)
     # Icarus: the root is removed then added, so it appears once even when authored.
     root = (f"-s{_VCD_DUMP_MODULE}",)
     patch = OptionPatch({"iverilog_options": root}, {"iverilog_options": root}, ())

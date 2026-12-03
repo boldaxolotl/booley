@@ -24,7 +24,6 @@ from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
 from booley.fusesoc import fusesoc_registry, stealth_cores
-from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup.git_hooks import (
     WORKTREE_RELATIVE_KEY,
@@ -692,7 +691,6 @@ def _check_stealth_cores(
         if not p.is_relative_to(stealth_root)
         and not _STATE_TRANSIENT_DIR_NAMES.intersection(p.relative_to(booley_dir).parts)
         and not in_linked_worktree(p.relative_to(booley_dir))
-        and TRACE_OVERLAY_MARKER not in p.name
     ]
     if stranded:
         names = ", ".join(str(p.relative_to(booley_dir)) for p in sorted(stranded))

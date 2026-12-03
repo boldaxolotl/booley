@@ -283,12 +283,15 @@ _REUSE_DECLINING_ENVIRONMENT = ("EDALIZE_LAUNCHER", "MAKEFLAGS", "MFLAGS")
 
 
 def _verilator_reuse_key(
-    prepared: PreparedSimulationBuild, inputs: Mapping[str, str], environment: Mapping[str, str]
+    prepared: PreparedSimulationBuild,
+    inputs: Mapping[str, str],
+    environment: Mapping[str, str],
+    variant: str,
 ) -> tuple[str, build_reuse.VerilatorIdentity] | None:
     """Key a stock Edalize Verilator recipe by its complete pre-build identity.
 
-    Trace and coverage variants each own a slot, so the variant needs no
-    gate; Doctor's deliberately broken self-test image is never retained.
+    The variant is keyed, so no two variants share a key even when their builds
+    are identical; Doctor's deliberately broken self-test image is never retained.
     Includes, dependency cores and C++/DPI sources are accepted: the
     post-build read closure proves what was actually read.
     """
@@ -312,7 +315,7 @@ def _verilator_reuse_key(
         if keyed_inputs is None:
             return None
         record = _verilator_key_record(
-            prepared, keyed_inputs, identity, python_recipe, build_environment
+            prepared, keyed_inputs, identity, python_recipe, build_environment, variant
         )
         return _json_digest(record), identity
     except (OSError, UnicodeError, yaml.YAMLError, importlib.metadata.PackageNotFoundError):
@@ -335,12 +338,14 @@ def _verilator_key_record(
     identity: build_reuse.VerilatorIdentity,
     python_recipe: str,
     build_environment: Mapping[str, str],
+    variant: str,
 ) -> dict[str, object]:
     """Assemble everything a Verilator reuse key hashes."""
     return {
         "schema": 1,
         "tool_kind": "verilator",
         "target": prepared.target_identity,
+        "variant": variant,
         "inputs": dict(inputs),
         "cores": dict(prepared.core_closure or {}),
         "tool": identity.digest,
@@ -564,7 +569,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             )
         ):
             return None
-        keyed = _verilator_reuse_key(prepared, inputs, os.environ)
+        keyed = _verilator_reuse_key(prepared, inputs, os.environ, self.variant)
         if keyed is None:
             return None
         key, self._verilator_identity = keyed

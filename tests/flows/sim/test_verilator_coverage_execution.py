@@ -26,13 +26,10 @@ from booley.flows.sim.adapter_transport import (
     write_adapter_result,
 )
 from booley.flows.sim.build import PreparedSimulationBuild
-from booley.flows.sim.coverage_overlay import CoverageOverlay
 from booley.flows.sim.execution import engine
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
 from booley.flows.sim.flow import SimRequest, SimulateFlow
 from booley.flows.sim.record.coverage_execution import _coverage_observation
-from booley.flows.sim.staged_input_ledger import StagedInputLedger
-from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     VERILATOR_COVERAGE_INSTRUMENTATION,
@@ -208,7 +205,11 @@ def test_execution_uses_simulation_build_and_authenticated_run_adapters(
         assert build.collector == PINNED_VERILATOR
         assert captured["prepare"]["variant"] == "coverage"
         assert "g" in captured["prepare"]["build_root"].parts
-        assert captured["prepare"]["resolution_vlnv"] == "::coverage:0"
+        patch = captured["prepare"]["option_patch"]
+        assert patch is not None, "a coverage build resolves the authored Target with a patch"
+        switches = VERILATOR_COVERAGE_INSTRUMENTATION
+        assert patch.add_options["verilator_options"] == switches
+        assert patch.remove_options["verilator_options"] == ("--coverage", *switches)
         assert captured["work"].plusargs[-1] == f"+verilator+coverage+file+{raw_path}"
         assert "BOOLEY_COVERAGE_RUN_ID=run:001:wrap" in captured["run_script"]
         assert run.verdict == "pass"
@@ -856,7 +857,7 @@ def _execution_fixture(
         target=handle.selector,
         target_identity=handle.identity,
         resolved=SimpleNamespace(
-            vlnv="acme:demo:counter-booleycoverage:1",
+            vlnv="acme:demo:counter:1",
             cocotb_module="test_counter" if cocotb else "",
             parameters={},
             files=files,
@@ -874,9 +875,6 @@ def _execution_fixture(
     captured["cocotb"] = cocotb
     raw_path = tmp_path / "artifacts" / "raw.dat"
     monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.write_coverage_overlay", _fake_overlay(tmp_path)
-    )
-    monkeypatch.setattr(
         "booley.flows.sim.execution.engine.prepare_simulation_build",
         _fake_prepare(prepared, captured),
     )
@@ -892,18 +890,6 @@ def _execution_fixture(
     )
     target = CoverageTarget(handle.identity, handle.selector, "counter_tb", "generated_main", ())
     return execution, target, raw_path, captured
-
-
-def _fake_overlay(tmp_path: Path):
-    def fake_overlay(*args, **kwargs):
-        return CoverageOverlay(
-            tmp_path / "missing-overlay.core",
-            "::coverage:0",
-            TraceMode.VCD_FIFO,
-            StagedInputLedger(tmp_path / ".booley", tmp_path),
-        )
-
-    return fake_overlay
 
 
 def _fake_prepare(prepared, captured):

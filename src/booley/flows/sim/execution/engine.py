@@ -87,7 +87,7 @@ from booley.flows.sim.config import (
     run_view_cwd,
     unfilled_run_cwd,
 )
-from booley.flows.sim.coverage_overlay import CoverageOverlay, write_coverage_overlay
+from booley.flows.sim.coverage_patch import coverage_option_patch
 from booley.flows.sim.live_progress import (
     attempt_scope,
     end_phase,
@@ -1325,28 +1325,23 @@ class SimulationExecution:
         coverage = self._coverage
         variant = coverage.slot if coverage is not None else _build_variant(self._options.trace)
         build_root = build_root or self._leased_session().new_generation()
-        overlay, option_patch, mode = _build_inputs(handle, coverage, trace=self._options.trace)
-        try:
-            prepared = prepare_simulation_build(
-                handle,
-                variant=variant,
-                build_root=build_root,
-                resolution_vlnv=overlay.vlnv if overlay is not None else None,
-                option_patch=option_patch,
-                environment=simulation_target_environment(handle),
-                lane_kind=lane_kind,
-                setup_runner=measured_setup_runner(
-                    self._invoke,
-                    target=handle.selector,
-                    timeout_s=setup_timeout_s(self._build_timeout_s()),
-                ),
-            )
-            if self._options.trace and prepared.resolved.cocotb_module:
-                trace_patch.validate_cocotb_trace_mode(handle.selector, mode)
-            return prepared, mode
-        finally:
-            if overlay is not None:
-                overlay.cleanup()
+        option_patch, mode = _build_patch(handle, coverage, trace=self._options.trace)
+        prepared = prepare_simulation_build(
+            handle,
+            variant=variant,
+            build_root=build_root,
+            option_patch=option_patch,
+            environment=simulation_target_environment(handle),
+            lane_kind=lane_kind,
+            setup_runner=measured_setup_runner(
+                self._invoke,
+                target=handle.selector,
+                timeout_s=setup_timeout_s(self._build_timeout_s()),
+            ),
+        )
+        if self._options.trace and prepared.resolved.cocotb_module:
+            trace_patch.validate_cocotb_trace_mode(handle.selector, mode)
+        return prepared, mode
 
     def _completed_group(
         self,
@@ -1468,19 +1463,19 @@ def _build_variant(trace: bool) -> str:
     return "-".join(variants)
 
 
-def _build_inputs(
+def _build_patch(
     handle: TargetHandle, coverage: CoverageBuildVariant | None, *, trace: bool
-) -> tuple[CoverageOverlay | None, fusesoc_registry.OptionPatch | None, TraceMode]:
-    """The coverage overlay core the build resolves, the trace patch it applies, the trace mode."""
+) -> tuple[fusesoc_registry.OptionPatch | None, TraceMode]:
+    """The launcher patch the build applies to the authored Target, and the trace mode."""
     if coverage is not None:
-        overlay = write_coverage_overlay(
+        patch = coverage_option_patch(
             handle, instrumentation=coverage.instrumentation, trace=trace
         )
-        return overlay, None, overlay.trace_mode
-    if not trace:
-        return None, None, TraceMode.VCD_FIFO
-    patch = trace_patch.trace_option_patch(handle)
-    return None, patch.option_patch, patch.mode
+    elif trace:
+        patch = trace_patch.trace_option_patch(handle)
+    else:
+        return None, TraceMode.VCD_FIFO
+    return patch.option_patch, patch.mode
 
 
 def history_test_names(

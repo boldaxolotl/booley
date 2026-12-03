@@ -58,7 +58,6 @@ from booley.core.booley_dir import (
 from booley.core.booley_dir_links import resolve_through_entry
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.host_shell import quote_arg
-from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
 from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
 from booley.fusesoc.stealth_cores import (
     PROJECTED_CORE_PREFIX,
@@ -122,12 +121,6 @@ _STATE_DIR_NAME = ".booley"
 # this subtree (verified against the pinned fusesoc 2.4.6 ``find_cores``).
 
 
-# Filename infix Booley stamps onto a generated coverage overlay ``.core``. It is co-located with its base ``.core`` so its
-# relative fileset paths resolve, so it *would* be discovered by the ``*.core``
-# glob — but it is a transient build artifact, never an authored Target. Both
-# :func:`discover_cores` (Booley's enumeration) skip it so a stray overlay (left
-# behind by a crashed run) can never pollute ``--target`` validation or criteria
-# expansion; FuseSoC itself still sees it during the single resolve that needs it.
 @dataclass(frozen=True)
 class CoreSetupHazard:
     """A statically detectable condition that makes FuseSoC setup unsafe."""
@@ -479,8 +472,6 @@ def _scan_core_root(root: Path, skip: Path | None = None) -> list[Path]:
                 continue
             if name.startswith(PROJECTED_CORE_PREFIX):
                 continue  # generated view; authoritative copy is scanned separately
-            if TRACE_OVERLAY_MARKER in name:  # transient coverage overlay, not a source
-                continue
             cores.append(directory / name)
     return cores
 
@@ -2365,7 +2356,6 @@ def setup_command_for_handle(
     handle: TargetHandle,
     *,
     build_root: Path | str,
-    resolution_vlnv: str | None = None,
     fusesoc_cmd: Sequence[str] | None = None,
     backend_arguments: Sequence[str] = (),
     export: bool = True,
@@ -2385,7 +2375,7 @@ def setup_command_for_handle(
     return _setup_argv(
         library_plan,
         target_name=handle.name,
-        vlnv=resolution_vlnv or handle.vlnv,
+        vlnv=handle.vlnv,
         flow=handle.flow,
         eda_tool=handle.eda_tool,
         build_root=Path(build_root),
@@ -2530,7 +2520,6 @@ def resolve_target_handle(
     handle: TargetHandle,
     *,
     build_root: Path | str,
-    resolution_vlnv: str | None = None,
     fusesoc_cmd: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -2545,11 +2534,10 @@ def resolve_target_handle(
     """
     root = require_current_target_handle(handle)
     build = Path(build_root)
-    vlnv = resolution_vlnv or handle.vlnv
+    vlnv = handle.vlnv
     cmd = setup_command_for_handle(
         handle,
         build_root=build_root,
-        resolution_vlnv=resolution_vlnv,
         fusesoc_cmd=fusesoc_cmd,
         backend_arguments=backend_arguments,
         export=export,

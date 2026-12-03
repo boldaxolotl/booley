@@ -1079,7 +1079,7 @@ def test_native_source_presence_precedes_metric_filtering(
 
 def test_native_entry_in_an_exported_header_keeps_its_native_name(tmp_path: Path) -> None:
     """A header the build read from its export keeps the export name, in every Project."""
-    export = "src/acme_demo_counter-booleycoverage_1/rtl/inc/defs.svh"
+    export = "src/acme_demo_counter_1/rtl/inc/defs.svh"
     payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", export)
 
     result = collect(_request(tmp_path, "exported-header"), _PresenceExecution(payload))
@@ -1094,7 +1094,7 @@ def test_native_entry_in_the_authored_source_matches_through_the_export_name(
     tmp_path: Path,
 ) -> None:
     """A native ``src/<core>/rtl/counter.sv`` suffix-matches the Project-relative input."""
-    export = "src/acme_demo_counter-booleycoverage_1/rtl/counter.sv"
+    export = "src/acme_demo_counter_1/rtl/counter.sv"
     payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", export)
 
     request = _request(tmp_path, "exported-source")
