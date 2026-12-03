@@ -9,11 +9,11 @@ and nested actions.
 
 | Command | Purpose |
 |---------|---------|
-| `booley dashboard` | Serve the web Dashboard of each worktree's Jobs; a Sandbox that runs T3 Code already serves it on port 8090 (T3 Code's Booley Dashboard button opens it), so start another only with `--port` |
+| `booley dashboard` | Serve the web Dashboard of each worktree's Jobs; a Sandbox with Booley UI already serves it on port 8090 (the Booley Dashboard button opens it), so start another only with `--port` |
 | `booley flow` | List or directly run deterministic Booley Flows |
 | `booley measure` | Measure a commit against `metrics.toml`; `--validate` checks the file |
 | `booley specialist` | List or directly run visible Specialists |
-| `booley worktree` | Prepare a linked worktree made with Git or T3 Code (Paired Checkout or Snapshot) |
+| `booley worktree` | Prepare a linked worktree made with Git or Booley UI (Paired Checkout or Snapshot) |
 
 #### Either-location commands
 
@@ -242,9 +242,9 @@ it.
 | `booley init` | Set up project; on the host also pull or build the image |
 | `booley init --force` | Refresh Booley-managed resources; keep caches and user files |
 | `booley doctor` | Verify image + container EDA tools |
-| `booley session up [--no-ui]` | Start the Sandbox; print a link that pairs a browser with T3 Code (the Sandbox's web UI); `--no-ui` starts none |
-| `booley session pair` | Print a new T3 Code pairing link for the running Sandbox |
-| `booley session enter [-- cmd]` | Open a shell in it from the host, or run one command; in T3 Code, use a thread's terminal |
+| `booley session up [--no-ui]` | Start the Sandbox; print a link that pairs a browser with Booley UI (the Sandbox's web interface); `--no-ui` starts none |
+| `booley session pair` | Print a new Booley UI pairing link for the running Sandbox |
+| `booley session enter [-- cmd]` | Open a shell in it from the host, or run one command; in Booley UI, use a thread's terminal |
 | `booley session down` | Stop and remove it |
 | `docker pull ghcr.io/boldaxolotl/booley-sandbox:<ver>` | Manual pull of pre-built image |
 

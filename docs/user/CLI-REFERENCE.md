@@ -61,17 +61,17 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
 ```
 
 - `booley dashboard` serves a page and JSON on `127.0.0.1` until you stop it,
-  on port 8090 unless `--port` names another. A Sandbox that starts T3 Code
-  already runs this server on 8090, so to start another, pass `--port`.
+  on port 8090 unless `--port` names another. A Sandbox with Booley UI already
+  runs this server on 8090, so to start another, pass `--port`.
   Open `http://127.0.0.1:<port>/?worktree=<absolute path>` for a worktree's
   page, which refreshes every 3 s. Without `?worktree=`, `/` lists the main
-  checkout and T3 Code's worktrees to pick from, or goes to the main checkout
+  checkout and Booley UI's worktrees to pick from, or goes to the main checkout
   when it is the only one.
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
   a linked worktree with that worktree's Jobs only: the unfinished Jobs, the
   newest 50 finished Jobs with a `report_url` for each report, and the
   Sandbox's CPU, memory, disk and Job admission figures. A Job started from an
-  agent's thread has an `owner`. For Claude it is the thread's T3 Code title,
+  agent's thread has an `owner`. For Claude it is the thread's Booley UI title,
   else the agent and a short thread id. For Codex it is the agent and the time
   the Job was submitted. A Standalone Job's `owner` is `you`. A missing,
   relative or unknown `worktree` gets a JSON error (status 400 or 404) and no
@@ -84,7 +84,7 @@ Sessions and parallel work are explained in
 ### Worktrees
 
 ```bash
-booley worktree prepare [PATH]           # give a worktree made with Git or T3 Code its own Booley Directory
+booley worktree prepare [PATH]           # give a worktree made with Git or Booley UI its own Booley Directory
 ```
 
 Run it in a container terminal. What it creates, checks, and keeps is in
