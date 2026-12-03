@@ -17,6 +17,12 @@ of ``http://`` and the Host's own ``127.0.0.1:<port>`` or ``localhost:<port>``) 
 so no other site can launch; errors are 403, 415, 400 (a bad body), 404 (an unknown Flow or
 Specialist), 422 (the form or the parser refuses; on submit, also the Agent CLI's sign-in check)
 and 500 (the argument check itself failed, or the Job record cannot be written).
+
+While the ``waveform-view`` Feature Flag is on, ``GET /api/waveform/info?worktree=&trace=&row=...``
+answers ``{"time_unit", "end_tick", "rows": [{"name", "width"}]}`` for a trace one of the worktree's
+own B-Wave sessions names, with a ``null`` width for a row the trace lacks. Its Host must be
+``127.0.0.1`` or ``localhost``, as for the POST routes; errors are 400, 403, 404, 409 (no built
+store), 500 and 503 (no native B-Wave binary). With the flag off it is an unknown route.
 """
 
 from __future__ import annotations
@@ -47,7 +53,7 @@ from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_check
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
 from booley.core.resources import package_data_dir
-from booley.harness.dashboard import web_run
+from booley.harness.dashboard import web_run, web_waveform
 from booley.harness.dashboard.git_worktrees import (
     Registration,
     WorktreeGitError,
@@ -66,7 +72,7 @@ from booley.runtime import job_slots, loopback_http
 
 HOST = "127.0.0.1"
 # T3 Code's preview panel names this server ``localhost``; any other name may be rebound.
-_LAUNCH_HOSTS = frozenset({HOST, "localhost"})
+_OWN_HOSTS = frozenset({HOST, "localhost"})
 # The browser refuses any load from outside this server.
 _PAGE_HEADERS = {"Content-Security-Policy": "default-src 'self'"}
 
@@ -205,6 +211,14 @@ def _run_form(
     return web_run.form(launcher, worktree, kind, name, given, lambda: records(worktree))
 
 
+def _require_own_host(request: Request, refusal: str) -> str:
+    """The Host of *request* when its name is this server's own, else a 403 saying *refusal*."""
+    host = request.headers.get("host", "")
+    if host.split(":")[0] not in _OWN_HOSTS:
+        raise _RefusalError(403, refusal)
+    return host
+
+
 async def _guarded_json(request: Request) -> dict[str, Any]:
     """The JSON object of a launch request from this server's own page, else a refusal.
 
@@ -213,9 +227,8 @@ async def _guarded_json(request: Request) -> dict[str, Any]:
     Code's preview panel's name for it), so a rebound name is refused too; 415 for another
     content type, 400 for a body that is not a JSON object.
     """
-    host = request.headers.get("host", "")
-    from_page = request.headers.get("origin") == f"http://{host}"
-    if not from_page or host.split(":")[0] not in _LAUNCH_HOSTS:
+    host = _require_own_host(request, "a launch must come from this Dashboard's own page")
+    if request.headers.get("origin") != f"http://{host}":
         raise _RefusalError(403, "a launch must come from this Dashboard's own page")
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
         raise _RefusalError(415, "a launch takes a JSON body")
@@ -328,6 +341,28 @@ def _run_routes(
     ]
 
 
+def _waveform_routes(main: Path, features: frozenset[str]) -> list[Route]:
+    """``GET /api/waveform/info`` while the ``waveform-view`` Feature Flag is on, else none."""
+    if not feature_enabled("waveform-view", features):
+        return []
+
+    def info(request: Request) -> Response:
+        _require_own_host(request, "a waveform request must name this Dashboard's own host")
+        worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+        try:
+            return JSONResponse(
+                web_waveform.trace_info(
+                    worktree,
+                    request.query_params.get("trace"),
+                    request.query_params.getlist("row"),
+                )
+            )
+        except web_waveform.TraceInfoRefusedError as exc:
+            raise _RefusalError(exc.status, str(exc)) from exc
+
+    return [Route("/api/waveform/info", info)]
+
+
 def create_app(
     main: Path,
     booley_dir: Path,
@@ -338,8 +373,8 @@ def create_app(
 ) -> Starlette:
     """The page and JSON application of the Project whose main checkout is *main*.
 
-    Requests run one at a time: the Job reader's artifact cache and the CPU sampler
-    keep state between reads.
+    Job reads run one at a time: the Job reader's artifact cache and the CPU sampler
+    keep state between reads. The waveform route takes no lock: it reads no Job.
     """
     slots = job_slots.slots_dir(booley_dir)
     reader = JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
@@ -382,6 +417,7 @@ def create_app(
             Route("/api/snapshot", snapshot),
             Route("/api/report", report),
             *_run_routes(main, booley_dir, reader, lock, features),
+            *_waveform_routes(main, features),
         ],
         exception_handlers={_RefusalError: _refuse},
     )
