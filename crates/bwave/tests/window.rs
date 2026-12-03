@@ -509,14 +509,61 @@ fn window_resolves_open_negative_and_large_bounds() {
     let big = store(
         &dir,
         "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! en $end\n$upscope $end\n\
-         $enddefinitions $end\n#0\n0!\n#9223372036854775808\n1!\n",
+         $enddefinitions $end\n#0\n0!\n#9223372036854775808\n1!\n#18446744073709551615\n0!\n",
     );
     let w = window(&big, &["-s", "en", "-t", "0t:", "--columns", "4"]);
-    assert_eq!(w["end"], 9223372036854775808u64);
+    assert_eq!(w["end"], u64::MAX);
     assert_eq!(
         row(&w, 0)["changes"],
+        json!([
+            ch(9223372036854775808, 1, "1", "1"),
+            ch(u64::MAX, 1, "0", "0"),
+        ])
+    );
+    let at_i64_max = window(
+        &big,
+        &[
+            "-s",
+            "en",
+            "-t",
+            "9223372036854775807t:9223372036854775808t",
+            "--columns",
+            "1",
+        ],
+    );
+    assert_eq!(row(&at_i64_max, 0)["initial"]["value"], "0");
+    assert_eq!(
+        row(&at_i64_max, 0)["changes"],
         json!([ch(9223372036854775808, 1, "1", "1")])
     );
+    let at_u64_max = window(
+        &big,
+        &[
+            "-s",
+            "en",
+            "-t",
+            "18446744073709551614t:18446744073709551615t",
+            "--columns",
+            "1",
+        ],
+    );
+    assert_eq!(row(&at_u64_max, 0)["initial"]["value"], "1");
+    assert_eq!(
+        row(&at_u64_max, 0)["changes"],
+        json!([ch(u64::MAX, 1, "0", "0")])
+    );
+    let (_, err, code) = run(&[
+        "window",
+        big.to_str().unwrap(),
+        "-s",
+        "en",
+        "-t",
+        "0t:18446744073709551616t",
+        "--columns",
+        "1",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("invalid integer in time token"), "{err}");
 }
 
 #[test]

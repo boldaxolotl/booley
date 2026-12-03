@@ -236,37 +236,88 @@ def test_selection_dialect_follows_the_installed_cocotb(
 
 
 @pytest.mark.parametrize(
-    ("eda_tool", "libpath", "plusargs", "vcd", "expected"),
+    ("eda_tool", "libpath", "plusargs", "vcd", "seed", "expected"),
     [
         (
             "icarus",
             None,
             ["verbose", "+already"],
             False,
+            None,
             [*_VVP, _SO, _IMG, "+verbose", "+already"],
         ),
-        ("icarus", None, [], True, [*_VVP, _SO, _IMG, "+trace"]),
+        ("icarus", None, [], True, None, [*_VVP, _SO, _IMG, "+trace"]),
         (
             "icarus",
             _EXTENSIONLESS_LIB,  # cocotb 2.0: vvp resolves the extension itself
             [],
             False,
+            None,
             [*_VVP, _EXTENSIONLESS_LIB, _IMG],
         ),
-        ("verilator", None, ["+p"], False, ["{build}/Vtop", "+p"]),  # Vtop, never V<toplevel>
-        ("verilator", None, [], True, ["{build}/Vtop", "--trace", "--trace-file", "dump.vcd"]),
+        (
+            "verilator",
+            None,
+            ["+p"],
+            False,
+            None,
+            ["{build}/Vtop", "+p"],
+        ),  # Vtop, never V<toplevel>
+        (
+            "verilator",
+            None,
+            [],
+            True,
+            None,
+            ["{build}/Vtop", "--trace", "--trace-file", "dump.vcd"],
+        ),
+        (
+            "verilator",
+            None,
+            ["depth=4", "verilator+rand+reset+2"],
+            False,
+            42,
+            ["{build}/Vtop", "+depth=4", "+verilator+rand+reset+2", "+verilator+seed+42"],
+        ),
+        (
+            "verilator",
+            None,
+            ["verilator+rand+reset+2"],
+            True,
+            42,
+            [
+                "{build}/Vtop",
+                "+verilator+rand+reset+2",
+                "+verilator+seed+42",
+                "--trace",
+                "--trace-file",
+                "dump.vcd",
+            ],
+        ),
+        ("icarus", None, [], False, 42, [*_VVP, _SO, _IMG]),
     ],
-    ids=["icarus", "icarus-trace", "icarus-2.0", "verilator", "verilator-trace"],
+    ids=[
+        "icarus",
+        "icarus-trace",
+        "icarus-2.0",
+        "verilator",
+        "verilator-trace",
+        "verilator-seed",
+        "verilator-seed-trace",
+        "icarus-seed",
+    ],
 )
 def test_run_command_golden(
-    tmp_path, cocotb_config, fake_launch, vvp, eda_tool, libpath, plusargs, vcd, expected
+    tmp_path, cocotb_config, fake_launch, vvp, eda_tool, libpath, plusargs, vcd, seed, expected
 ):
     cocotb_config("2.0.1" if libpath else "2.1.0", libpath)
-    _run(tmp_path, eda_tool, plusargs=plusargs, vcd=vcd, expected_trace_scope="tb")
+    _run(tmp_path, eda_tool, plusargs=plusargs, vcd=vcd, seed=seed, expected_trace_scope="tb")
     build = (tmp_path / "build").resolve()
     assert fake_launch.launches[0].command == [
         part.format(vvp=vvp, build=build) for part in expected
     ]
+    if seed is not None:
+        assert fake_launch.launches[0].env["COCOTB_RANDOM_SEED"] == str(seed)
 
 
 @pytest.mark.parametrize(

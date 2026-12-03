@@ -266,6 +266,38 @@ class TestCocotb:
         assert work.cocotb_seed == 9
         assert work.environment == (("SPEED", "slow"),)
 
+    def test_verilator_variant_plusargs_follow_target_plusargs(self, tmp_path: Path):
+        root = _project(
+            tmp_path,
+            '[sim]\ntests = ["test_a", "test_b"]\n'
+            '[sim.variants.test_a]\ndefault = "rand"\nrand = ["+verilator+rand+reset+2"]\n'
+            '[sim.variants.test_b]\ndefault = "rand"\nrand = ["+verilator+rand+reset+2"]\n',
+        )
+        parameters = {"depth": {"paramtype": "plusarg", "default": 4}}
+        inspection = _inspection("verilator", cocotb=True, parameters=parameters)
+        plan = target_test_plan(_handle(root), "cocotb", parameters, eda_tool="verilator")
+        for runs in (
+            (plan.run("test_a", "rand"),),
+            (plan.run("test_a", "rand"), plan.run("test_b", "rand")),
+        ):
+            work = launched_work(_preview(root, inspection, SelectedTestRuns(runs)).commands[0])
+            assert work.plusargs == ("depth=4", "verilator+rand+reset+2")
+            assert work.cocotb_seed == 1
+
+    def test_default_selection_groups_arg_bearing_default_variants(self, tmp_path: Path):
+        root = _project(
+            tmp_path,
+            '[sim]\ntests = ["test_a", "test_b", "test_c"]\n'
+            '[sim.variants.test_b]\ndefault = "rand"\nrand = ["+verilator+rand+reset+2"]\n'
+            '[sim.variants.test_c]\ndefault = "rand"\nrand = ["+verilator+rand+reset+2"]\n',
+        )
+        preview = _preview(root, _inspection("verilator", cocotb=True), DefaultSelection())
+        assert preview.groups == (("test_a",), ("test_b", "test_c"))
+        assert [launched_work(c).plusargs for c in preview.commands] == [
+            (),
+            ("verilator+rand+reset+2",),
+        ]
+
 
 class TestDeclarationsTheTargetCannotApply:
     def test_cocotb_variant_arguments_stop_the_launch(self, tmp_path: Path):
@@ -367,3 +399,16 @@ class TestEvidenceGroups:
         assert len(set(groups())) == 4
         # Deterministic: the same batch is always the same directory.
         assert groups() == groups()
+
+    def test_arg_bearing_default_cocotb_batches_do_not_collide(self, tmp_path: Path):
+        root = _project(
+            tmp_path,
+            '[sim]\ntests = ["test_a", "test_b", "test_c"]\n'
+            '[sim.variants.test_b]\ndefault = "r1"\nr1 = ["+verilator+rand+reset+1"]\n'
+            '[sim.variants.test_c]\ndefault = "r2"\nr2 = ["+verilator+rand+reset+2"]\n',
+        )
+        preview = _preview(root, _inspection("verilator", cocotb=True), DefaultSelection())
+        groups = [launched_work(command).artifact_group for command in preview.commands]
+        assert groups[0] == "batch"
+        assert len(set(groups)) == 3
+        assert all(re.fullmatch(r"batch-[0-9a-f]{12}", group) for group in groups[1:])
