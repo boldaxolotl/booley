@@ -36,7 +36,7 @@ on:
         description: Ubuntu Python 3.11 shard count (1 = one complete-suite job)
         required: true
         type: choice
-        default: "2"
+        default: "3"
         options:
           - "1"
           - "2"
@@ -142,7 +142,7 @@ jobs:
           --event-name "${EVENT_NAME}" --head-ref "${HEAD_REF}" --ref "${REF}"
           --windows-shard-count "${{ inputs.windows_shard_count || '4' }}"
           --windows-shard-benchmark "${{ inputs.windows_shard_benchmark || false }}"
-          --linux-shard-count "${{ inputs.linux_shard_count || '2' }}"
+          --linux-shard-count "${{ inputs.linux_shard_count || '3' }}"
           --linux-scheduler "${{ inputs.linux_scheduler || 'loadscope' }}"
           --linux-shard-benchmark "${{ inputs.linux_shard_benchmark || false }}"
           --riscv-measurement "${{ inputs.riscv_measurement || 'automatic' }}"
