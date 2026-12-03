@@ -287,7 +287,7 @@ td.st { white-space: nowrap; }
 }
 
 /* ==================================================================
-   Sub-pages (Videos, Blog): each reads as a further document
+   Sub-pages (Blog, Docs): each reads as a further document
    in the same family as the datasheet.
    ================================================================== */
 /* ---- Document title block (article.html's .strip + h1, so sub-pages read
@@ -301,27 +301,10 @@ td.st { white-space: nowrap; }
 h1 { font: 700 clamp(32px, 4.2vw, 50px)/1.08 var(--sans); font-stretch: 86%; letter-spacing: -0.005em; margin: 30px 0 14px; max-width: 24ch; text-wrap: balance; }
 .lede { max-width: 62ch; margin: 0 0 8px; }
 
-/* ---- Typical procedure: numbered steps, green square step numbers ---- */
-/* ---- Video cards: two-up on desktop, one column below 860 px ---- */
-.vids { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 12px; }
-.vid { border: 1px solid var(--rule); border-top: 6px solid var(--mask); padding: 18px 20px 16px;
-  display: flex; flex-direction: column; font-family: var(--sans); }
-.vid__k { display: flex; justify-content: space-between; margin: 0 0 10px; font: 600 13px/1 var(--sans);
-  color: var(--ink-2); font-variant-numeric: tabular-nums; }
-.vid__t { font: 700 22px/1.2 var(--sans); font-stretch: 90%; margin: 0 0 8px; }
-.vid__d { margin: 0 0 12px; }
-.vid__ch { list-style: none; margin: 0 0 16px; padding: 0; font: 400 15px/1.4 var(--sans); }
-.vid__ch a { display: grid; grid-template-columns: 3.4em 1fr; padding: 4px 0; color: var(--ink-2); text-decoration: none; }
-.vid__ch a:hover { color: var(--ink); text-decoration: underline; }
-.vid__tc { color: var(--mask); font-weight: 600; font-variant-numeric: tabular-nums; }
-.vid__go { margin: auto 0 0; font: 600 15px/1 var(--sans); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .note { border: 1px solid var(--rule); background: var(--fill-2); padding: 10px 14px; margin: 26px 0 0; max-width: 760px;
   font: 400 14px/1.5 var(--sans); color: var(--ink-2); }
 .note b { color: var(--ink); font-weight: 650; }
-@media (max-width: 860px) {
-  .vids { grid-template-columns: 1fr; }
-}
 @media (max-width: 860px) {
   .strip { padding-top: 28px; }
 }
