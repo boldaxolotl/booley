@@ -673,10 +673,88 @@ def test_pull_request_test_changes_require_flake_stress(
     if registered:
         legs["windows"] = list(registered)
     assert json.loads(outputs["stress_matrix"])["include"] == [
-        {"name": f"{os_}-3.14", "os": f"{os_}-latest", "python": "3.14", "modules": modules}
+        {
+            "name": f"{os_}-3.14",
+            "os": f"{os_}-latest",
+            "python": "3.14",
+            "modules": modules,
+            "count": 10,
+        }
         for os_, modules in legs.items()
     ]
-    assert outputs["stress_count"] == "10"
+    assert "stress_count" not in outputs
+    assert _jobs(outputs)[STRESS_JOB] is True
+    assert STRESS_JOB in _required(outputs)
+
+
+_SESSION_6 = tuple(f"tests/session/test_m{i}.py" for i in range(6))
+
+
+@pytest.mark.parametrize(
+    ("modified", "added", "registered", "expected"),
+    [
+        pytest.param(
+            dict.fromkeys(_SESSION_6, 55),
+            {},
+            _SESSION_6,
+            [("ubuntu", [*_SESSION_6], 7), ("windows", [*_SESSION_6], 4)],
+            id="mid-sized-diff",
+        ),
+        pytest.param(
+            dict.fromkeys(_SESSION_6, 90),
+            {"tests/session/test_new.py": 10},
+            (*_SESSION_6, "tests/session/test_new.py"),
+            [
+                ("ubuntu", [*_SESSION_6, "tests/session/test_new.py"], 4),
+                ("windows", ["tests/session/test_new.py"], 10),
+            ],
+            id="windows-degrades-to-added",
+        ),
+        pytest.param(
+            dict.fromkeys(_SESSION_6, 90),
+            {},
+            _SESSION_6,
+            [("ubuntu", [*_SESSION_6], 4)],
+            id="windows-omitted-linux-kept",
+        ),
+        pytest.param(
+            {
+                **{f"tests/unit/test_u{i}.py": 150 for i in range(6)},
+                "tests/session/test_win.py": 10,
+            },
+            {},
+            ("tests/session/test_win.py",),
+            [("windows", ["tests/session/test_win.py"], 10)],
+            id="linux-omitted-windows-kept",
+        ),
+    ],
+)
+def test_flake_stress_plans_windows_budget_and_degradation_independently(
+    tmp_path: Path,
+    modified: dict[str, int],
+    added: dict[str, int],
+    registered: tuple[str, ...],
+    expected: list[tuple[str, list[str], int]],
+) -> None:
+    repo, _ = _repository(tmp_path)
+    _write(repo, "tests/os_specific.py", f"OS_SPECIFIC_TESTS: tuple[str, ...] = {registered!r}\n")
+    for path in modified:
+        _write(repo, path, "def test_seed():\n    pass\n")
+    _commit(repo, "seed")
+    _git(repo, "checkout", "-b", "feature")
+    for path, count in (modified | added).items():
+        _write(repo, path, "".join(f"def test_case_{i}():\n    pass\n" for i in range(count)))
+    _commit(repo, "change tests")
+    _git(repo, "checkout", "main")
+    head = _merge(repo, "feature")
+
+    outputs = _classify(repo, "", head, event_name="pull_request", head_ref="codex/feature")
+
+    assert json.loads(outputs["stress_matrix"])["include"] == [
+        {"name": f"{o}-3.14", "os": f"{o}-latest", "python": "3.14", "modules": m, "count": n}
+        for o, m, n in expected
+    ]
+    assert "stress_count" not in outputs
     assert _jobs(outputs)[STRESS_JOB] is True
     assert STRESS_JOB in _required(outputs)
 
