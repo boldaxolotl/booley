@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import time as wall_clock
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import booley
 from booley.agent_workspace.isolation import get_category_dirs
@@ -50,6 +50,7 @@ from booley.audit.doctor_waivers import (
 )
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
+from booley.config.feature_flags import feature_enabled, readable_features
 from booley.config.gateway import (
     GATEWAY_AUTH,
     GATEWAY_EFFORT_ENV,
@@ -99,6 +100,7 @@ from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.core_projection import STATE_CORES_SUBDIR
 from booley.harness import (
     doctor_deep,
+    egress_probes,
     host_diagnostics,
     image_lifecycle,
     sandbox_git_identity,
@@ -255,6 +257,7 @@ _CONTAINER_CLI = "doc" + "ker"
 Check = Callable[[str], None]
 Fail = Callable[[str, str], None]
 Warn = Callable[..., None]
+FailWithId = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
 
 
@@ -2784,8 +2787,23 @@ def _check_current_runtime_git_identity(
             _pass(result.passed)
 
 
-def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: Fail) -> None:
-    """Report the declared Sandbox egress mode and whether the proxy host resolves."""
+def _effective_proxy_url() -> str:
+    """The first proxy variable set, else Booley's own.
+
+    Doctor runs after the entry point forced the proxy variables, so the first
+    one set is Booley's unless one was delivered."""
+    proxy_urls = (
+        os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+    )
+    return next((url for url in proxy_urls if url), dc.PROXY_URL)
+
+
+def _check_current_runtime_egress(
+    _pass: Check, _warn: Check, _fail: FailWithId, *, probes: bool = False
+) -> None:
+    """Report the declared Sandbox egress mode and whether the proxy answers.
+
+    Without *probes* only the proxy host's resolution is checked."""
     from booley.runtime import runtime_context
 
     if os.environ.get("BOOLEY_CONTAINER") != "1":
@@ -2804,12 +2822,10 @@ def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: Fail) -> No
             "egress proxy, so egress is not mediated by Booley"
         )
         return
-    # Doctor runs after the entry point forced the proxy variables, so the
-    # effective proxy is the first one set (Booley's, unless one was delivered).
-    proxy_urls = (
-        os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
-    )
-    proxy_url = next((url for url in proxy_urls if url), dc.PROXY_URL)
+    proxy_url = _effective_proxy_url()
+    if probes:
+        _check_egress_probes(proxy_url, _pass, _fail)
+        return
     # A scheme-less value such as `corp:3128` parses with no hostname unless
     # given the netloc marker.
     host = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}").hostname or dc.PROXY_HOST
@@ -2822,6 +2838,54 @@ def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: Fail) -> No
         )
         return
     _pass(f"egress proxy {host} resolves")
+
+
+_DEFAULT_PROXY_PORTS = {"": 80, "http": 80, "https": 443}
+
+
+def _proxy_port(parts: SplitResult) -> int | None:
+    """The port the proxy URL names, else its scheme's default; None when neither is valid."""
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    return port if port is not None else _DEFAULT_PROXY_PORTS.get(parts.scheme)
+
+
+def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> None:
+    """FAIL a `proxy` Sandbox whose proxy does not answer or whose direct egress is open.
+
+    Neither FAIL is waivable: `_fail` never consults the Project's waivers."""
+    parts = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}")
+    host = parts.hostname or dc.PROXY_HOST
+    port = _proxy_port(parts)
+    failed = port is None
+    if port is None:
+        _fail(
+            f"proxy URL for host {host} names no valid port; agent and model-service calls cannot leave this Sandbox",
+            "set a port in the proxy URL that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv",
+            check_id="sandbox.egress-proxy",
+        )
+    result = egress_probes.probe_egress(None if port is None else (host, port))
+    target = egress_probes.label(host, port or 0)
+    if result.proxy_error is not None:
+        failed = True
+        _fail(
+            f"egress proxy {target} {result.proxy_error}; agent and model-service calls cannot leave this Sandbox",
+            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (or start the Sandbox from a Booley-issued devcontainer spec), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied",
+            check_id="sandbox.egress-proxy",
+        )
+    seen = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct if probe.open)
+    if seen:
+        failed = True
+        _fail(
+            f"direct egress is open, bypassing the egress proxy ({seen})",
+            "restore the Sandbox's block on direct egress (Booley's internal network, or the spec's own rules), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied, which Doctor reports as the waivable WARN `sandbox.unproxied`",
+            check_id="sandbox.direct-egress",
+        )
+    if not failed:
+        tried = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct)
+        _pass(f"egress proxy {target} accepts connections; direct connects blocked ({tried})")
 
 
 def _check_container_runtime_payload(check: Callable[[str, list[str], str], None]) -> None:
@@ -2872,7 +2936,9 @@ def _run_container_checks(
     if runtime_context.inside_session_runtime():
         _check_current_runtime_web_isolation(_pass, _fail)
         _check_current_runtime_git_identity(project, checkout, _pass, _warn, _skip)
-        _check_current_runtime_egress(_pass, _warn, _fail)
+        flags = readable_features(None if checkout is None else checkout.project_root)
+        probes = feature_enabled("egress-probes", flags)
+        _check_current_runtime_egress(_pass, _warn, _fail, probes=probes)
         _skip(_no_docker_skip_reason())
         return
     if not docker_exe:
