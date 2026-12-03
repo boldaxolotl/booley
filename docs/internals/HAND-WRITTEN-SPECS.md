@@ -12,6 +12,17 @@ reach Booley's egress proxy, as in a Codespace. Booley never guesses it from the
 platform, and it must match the host `[sandbox] egress` setting
 ([ADR 0077](../adr/0077-declare-unproxied-sandboxes-explicitly.md) has the modes).
 
+A `proxy` spec whose proxy runs in the same container passes its loopback proxy
+URL in `HTTPS_PROXY`/`HTTP_PROXY` and blocks direct egress with its own rules,
+for example root-owned firewall rules that let only the proxy's user out. With
+the `egress-probes` Feature Flag on, Doctor connects to the proxy and FAILs
+`sandbox.direct-egress` when a public address (Cloudflare on 443 and 53, root
+server A on 53, IPv4 and IPv6) is reachable. The probes run as the user Doctor
+runs as, so the rules must block that user, not only the agent's. Rules must
+drop, or reject as unreachable: a reject that answers like a closed port reads
+as open egress. The FAIL cannot be waived; drop direct egress or declare
+`BOOLEY_EGRESS=unproxied`.
+
 ## Agent app in a hand-written spec (`BOOLEY_AGENT_APP`)
 
 In `containerEnv`, set `BOOLEY_AGENT_APP` to `claude`, `codex`, `none`, or
