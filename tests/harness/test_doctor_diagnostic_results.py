@@ -202,7 +202,6 @@ def test_host_doctor_fails_once_for_a_devcontainers_container(tmp_path, monkeypa
         sandboxes={},
         devcontainers=devcontainers,
         setup_project=setup_project,
-        real_lazy_start=case != "other-folder",
     )
     stop_cmd = "& 'docker' 'stop' 'editor'" if os.name == "nt" else "docker stop editor"
     rm_cmd = "& 'docker' 'rm' 'editor'" if os.name == "nt" else "docker rm editor"
@@ -217,11 +216,26 @@ def test_host_doctor_fails_once_for_a_devcontainers_container(tmp_path, monkeypa
         assert len(editor_fails) == 1, result.findings
         assert editor_fails[0].fix == expected_fix
         assert len(failures) == 1, failures
-        if case == "this-folder":
-            skips = [
-                f for f in result.findings if f.severity == Severity.SKIP and "editor" in f.message
-            ]
-            assert skips, result.findings
+
+
+def test_host_doctor_lazy_start_skips_flow_checks_on_devcontainers_container(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "project"
+    target.mkdir()
+    result, _ = _run_host_doctor(
+        monkeypatch,
+        target,
+        egress="proxy",
+        sandboxes={},
+        devcontainers={"editor": str(target)},
+        real_lazy_start=True,
+    )
+    failures = [f for f in result.findings if f.severity == Severity.FAIL]
+    assert len(failures) == 1, failures
+    assert "editor" in failures[0].message
+    skips = [f for f in result.findings if f.severity == Severity.SKIP and "editor" in f.message]
+    assert skips, result.findings
 
 
 @pytest.mark.parametrize("egress", ["proxy", "unproxied"])
