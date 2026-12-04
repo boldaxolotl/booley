@@ -27,8 +27,8 @@ so no other site can launch; errors are 403, 415, 400 (a bad body), 404 (an unkn
 Specialist), 422 (the form or the parser refuses; on submit, also the Agent CLI's sign-in check)
 and 500 (the argument check itself failed, or the Job record cannot be written).
 
-While the ``waveform-view`` Feature Flag is on, ``GET /waveform`` serves the scoped Waveform
-Viewer page (with ``Content-Security-Policy: default-src 'self'``),
+``GET /waveform`` serves the scoped Waveform Viewer page (with
+``Content-Security-Policy: default-src 'self'``),
 ``GET /waveform/open?worktree=&trace=`` redirects to ``/waveform`` with the trace's default view
 selection (spilling over to a view record when needed),
 ``GET /api/waveform/record?worktree=&record=<id>`` resolves a stored view record of the worktree
@@ -45,7 +45,7 @@ waveform routes accept at most 256 rows, and window/point routes cap engine outp
 process of that kind. The Host of these routes must be ``127.0.0.1`` or ``localhost``, as for the
 POST routes; errors are 400, 403, 404, 409 (no built store, or a superseded request), 413 (output
 over 16 MiB), 429 (too many engine processes running), 500 and 503 (no native B-Wave binary, or an
-engine process past its deadline). With the flag off they are unknown routes.
+engine process past its deadline).
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from booley.bwave import view_url
-from booley.config.feature_flags import enabled_features, feature_enabled
+from booley.config.feature_flags import enabled_features
 from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_checkout_root
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
@@ -436,11 +436,9 @@ def _waveform_open_route(
 
 
 def _waveform_routes(
-    main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
+    main: Path, booley_dir: Path, slots: Path | None, proc_root: Path
 ) -> list[Route]:
-    """``GET /waveform``, ``/waveform/open``, and ``/api/waveform/*`` while flag is on."""
-    if not feature_enabled("waveform-view", features):
-        return []
+    """``GET /waveform``, ``/waveform/open``, and ``/api/waveform/*`` routes."""
     assets = package_data_dir() / "dashboard_web"
     queries = web_waveform.EngineQueries()
     recorded = web_waveform.RecordedTraces(
@@ -735,7 +733,7 @@ def create_app(
             Route("/api/snapshot", snapshot),
             *_view_routes(main, booley_dir, reader, lock),
             *_run_routes(main, booley_dir, reader, lock),
-            *_waveform_routes(main, booley_dir, slots, proc_root, features),
+            *_waveform_routes(main, booley_dir, slots, proc_root),
         ],
         exception_handlers={_RefusalError: _refuse},
     )

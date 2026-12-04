@@ -65,9 +65,6 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         5939,
     ),
     FeatureFlag(
-        "waveform-view", "booley dashboard: scoped waveform views drawn from B-Wave data", 4373
-    ),
-    FeatureFlag(
         SANDBOX_LOGIN_FLAG,
         "subscription Sandboxes sign Agent CLIs in inside the Sandbox instead of copying host logins",
         6489,
