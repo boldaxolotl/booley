@@ -1656,7 +1656,7 @@ def test_flow_declared_result_card_links_render_on_the_card(world, tmp_path):
         in render
     )
     assert '<span class="card-link-note">Ask the agent &lt;now&gt;</span>' in render
-    assert '<a class="report-link"' in render
+    assert '<a class="card-link report-link"' in render
     for bad in ("ProtoRel", "Backslash", "Slash", "Ctrl", "javascript:", "evil.example"):
         assert bad not in render
 
