@@ -224,25 +224,22 @@ _CREDENTIAL_CASES = {
     "ambiguous-agent-app": SimpleNamespace(
         toml='[agent]\nclis = ["claude", "codex"]\n',
         env={"BOOLEY_AGENT_APP": "auto"},
-        mounts=["/home/agent/.claude/.credentials.json:ro", "/home/agent/.codex/auth.json:ro"],
-    ),
-    "sandbox-login-subscription": SimpleNamespace(
-        toml='[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\n',
-        env={},
-        stored={"claude": "SYNTHETIC_STORED_CLAUDE"},
         absent=[".credentials.json", ".codex", "--env-file"],
-        absent_env=["CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_STORED_CLAUDE"],
     ),
-    "sandbox-login-exported-token": SimpleNamespace(
-        toml='[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\n',
+    "subscription": SimpleNamespace(
+        toml='[agent]\nclis = ["claude", "codex"]\n',
+        env={},
+        absent=[".credentials.json", ".codex", "--env-file"],
+        absent_env=["CLAUDE_CODE_OAUTH_TOKEN"],
+    ),
+    "subscription-exported-token": SimpleNamespace(
+        toml='[agent]\nclis = ["claude", "codex"]\n',
         env={"CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_EXPORT"},
-        stored={"claude": "SYNTHETIC_STORED_CLAUDE"},
         env_file=["CLAUDE_CODE_OAUTH_TOKEN=SYNTHETIC_EXPORT"],
-        absent=[".credentials.json", ".codex", "SYNTHETIC_STORED_CLAUDE"],
-        absent_env=["SYNTHETIC_STORED_CLAUDE"],
+        absent=[".credentials.json", ".codex"],
     ),
-    "sandbox-login-api-key": SimpleNamespace(
-        toml='[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\nauth = "api_key"\n',
+    "api-key": SimpleNamespace(
+        toml='[agent]\nclis = ["claude", "codex"]\nauth = "api_key"\n',
         env={"ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC"},
         stored={"codex": "SYNTHETIC_STORED_CODEX"},
         env_file=[
@@ -251,14 +248,6 @@ _CREDENTIAL_CASES = {
         ],
         absent=[".credentials.json", ".codex"],
     ),
-    "sandbox-login-invalid-features": SimpleNamespace(
-        toml='[features]\nenable = ["sandbox-login", "unknown-flag"]\n[agent]\nclis = ["claude", "codex"]\n',
-        env={},
-        stored={"claude": "SYNTHETIC_STORED_CLAUDE"},
-        absent=[".credentials.json", ".codex", "--env-file"],
-        absent_env=["CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_STORED_CLAUDE"],
-        warns=True,
-    ),
 }
 
 
@@ -266,8 +255,6 @@ _CREDENTIAL_CASES = {
 def test_shell_forwards_only_the_credentials_the_project_permits(
     case: str, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from booley.config import feature_flags
-
     spec = _CREDENTIAL_CASES[case]
     for key, value in spec.env.items():
         monkeypatch.setenv(key, value)
@@ -275,10 +262,6 @@ def test_shell_forwards_only_the_credentials_the_project_permits(
         auth_token.store_token(token, app)
     _write_logins()
     (project / ".booley" / "booley.toml").write_text(spec.toml, encoding="utf-8", newline="\n")
-    if "[features]" in spec.toml and not getattr(spec, "warns", False):
-        assert feature_flags.feature_enabled(
-            "sandbox-login", feature_flags.enabled_features(project)
-        )
     runner = _runner(project)
 
     argv = runner.ephemeral_argv(["true"], tty=False)

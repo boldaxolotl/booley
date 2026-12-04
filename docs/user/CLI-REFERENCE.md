@@ -21,9 +21,11 @@ in the wrong place stops and prints how to run it in the right one.
 
 `booley flow` and `booley specialist` run and list only in the Sandbox, but
 `booley flow <name> --help` and `booley specialist <name> --help` also work on
-the host inside an initialized Project. `booley targets` lists Targets
+the host inside an initialized Project. `booley auth --status` also runs inside
+the Sandbox to report in-Sandbox sign-in state. `booley targets` lists Targets
 anywhere; showing one Target in full detail needs the Sandbox.
-`booley cheat --metrics` lists a Project's Targets, so it needs an initialized Project.
+`booley cheat --metrics` lists a Project's Targets, so it needs an initialized
+Project.
 
 `booley help`, `booley --help` and bare `booley` print the same command list;
 on the host, bare `booley` adds a getting-started hint.
@@ -39,9 +41,9 @@ booley bootstrap --update         # rerun after every Booley upgrade
 booley bootstrap --check-only     # report pending work; change nothing
 booley bootstrap --egress unproxied  # record the Sandbox egress mode, then bootstrap
 booley init                       # set up the Project in the current directory
-booley auth                       # save a long-lived Claude login so long runs stay signed in
-booley auth --cli codex           # the same for Codex: paste an API key
-booley auth --status              # show which login each agent would use
+booley auth --cli codex           # save an OpenAI API key for Codex
+booley auth --cli codex --clear   # remove the saved Codex API key
+booley auth --status              # show auth status (run in Sandbox for subscription)
 ```
 
 Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);

@@ -278,55 +278,20 @@ class TestAppExtension:
             assert "postAttachCommand" not in spec
 
 
-@pytest.mark.parametrize(
-    ("app", "option", "source", "seed"),
-    [
-        ("claude", "login_source", "/home/u/.claude/.credentials.json", ".claude-creds-seed.json"),
-        ("codex", "login_source", "/home/u/.codex/auth.json", ".codex-auth-seed.json"),
-        ("claude", "token_source", "/home/u/token", ".booley-oauth-token-seed"),
-        ("codex", "token_source", "/home/u/api-key", ".booley-api-key-seed"),
-        ("claude", "config_source", "/home/u/.claude.json", ".claude-config-seed.json"),
-    ],
-)
-def test_seed_is_bound_readonly_beside_the_state_dir(app, option, source, seed):
-    # Seeds are read-only sidecars, never the real file, so the in-container refresh
-    # can rewrite the writable copy. The persisted state volume owns ~/.<app> and would
-    # shadow a seed nested in it; it and T3 Code's state volume stay the last mounts so
-    # they nest under the binds.
-    spec = build_spec(app, **{option: source})
-    assert f"source={source},target={dc.AGENT_HOME}/{seed},type=bind,readonly" in spec["mounts"]
-    assert not any(f"target={dc.AGENT_HOME}/.{app}/" in m for m in spec["mounts"])
+def test_seed_is_bound_readonly_beside_the_state_dir():
+    # Codex's stored API key is a read-only sidecar outside ~/.codex so the
+    # persisted state volume never shadows it; state volumes stay last.
+    spec = build_spec("codex", token_source="/home/u/api-key", policy="api_key")
+    assert (
+        f"source=/home/u/api-key,target={dc.AGENT_HOME}/.booley-api-key-seed,type=bind,readonly"
+        in spec["mounts"]
+    )
+    assert not any(f"target={dc.AGENT_HOME}/.codex/" in m for m in spec["mounts"])
     assert all("type=volume" in mount for mount in spec["mounts"][-2:])
-    assert f"{dc.AGENT_HOME}/.{app}" in dc.spec_volume_targets(spec)
+    assert f"{dc.AGENT_HOME}/.codex" in dc.spec_volume_targets(spec)
 
 
 class TestAuthMount:
-    def test_claude_creds_seeded_into_writable_path_on_create(self):
-        # Plain cp (not cp -n) re-seeds the freshest host token on every create;
-        # chmod 600 keeps it agent-private after the copy.
-        spec = build_spec(
-            dc.APP_CLAUDE,
-            login_source="/home/u/.claude/.credentials.json",
-            mcp_start_command="python -m booley.harness.incontainer_register",
-        )
-        pc = spec["postCreateCommand"]
-        assert f"cp {dc.AGENT_HOME}/.claude-creds-seed.json" in pc
-        assert f"chmod 600 {dc.AGENT_HOME}/.claude/.credentials.json" in pc
-        # Must be a fresh copy each create — no no-clobber on the rotating token.
-        assert f"cp -n {dc.AGENT_HOME}/.claude-creds-seed.json" not in pc
-
-    def test_codex_auth_is_copied_to_a_writable_file(self):
-        # Codex REWRITES ~/.codex/auth.json when a subscription login's tokens
-        # refresh. A read-only bind on that path makes the refresh write fail and
-        # 401s the session, so the writable copy is made on both create and start.
-        spec = build_spec(dc.APP_CODEX, login_source="/home/u/.codex/auth.json")
-        for hook in (spec["postCreateCommand"], spec["postStartCommand"]):
-            assert (
-                f"cp {dc.AGENT_HOME}/.codex-auth-seed.json {dc.AGENT_HOME}/.codex/auth.json"
-                in hook
-            )
-        assert f"chmod 600 {dc.AGENT_HOME}/.codex/auth.json" in spec["postCreateCommand"]
-
     @pytest.mark.parametrize("app", dc.SUPPORTED_APPS)
     def test_no_seed_mounts_without_sources(self, app):
         # project-dir mount, plus the CLI's and T3 Code's state volumes for an agent app
@@ -334,10 +299,9 @@ class TestAuthMount:
         assert len(mounts) == (1 if app == dc.APP_NONE else 3)
         assert all("token-seed" not in m and "api-key-seed" not in m for m in mounts)
 
-    @pytest.mark.parametrize("option", ["login_source", "token_source"])
-    def test_app_none_ignores_credential_sources(self, option):
+    def test_app_none_ignores_credential_sources(self):
         # "none" has no auth target and no persistent state dir.
-        assert len(build_spec(dc.APP_NONE, **{option: "/whatever"})["mounts"]) == 1
+        assert len(build_spec(dc.APP_NONE, token_source="/whatever")["mounts"]) == 1
 
 
 class TestTokenSeedMount:
@@ -352,11 +316,13 @@ class TestTokenSeedMount:
     def test_token_value_never_baked_into_spec(self):
         # The spec must carry only the mount reference — never file contents.
         spec = build_spec(
-            dc.APP_CLAUDE,
-            token_source="/home/u/.config/booley/claude-oauth-token",
-            credentials={"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-synthetic"},
+            dc.APP_CODEX,
+            token_source="/home/u/.config/booley/openai-api-key",
+            credentials={"OPENAI_API_KEY": "sk-synthetic"},
+            policy="api_key",
         )
-        assert "sk-ant-" not in json.dumps(spec)
+        assert "sk-synthetic" not in json.dumps(spec)
+        assert any(dc._APP_TOKEN_SEED_TARGET[dc.APP_CODEX] in m for m in spec["mounts"])
 
 
 class TestStateVolume:
@@ -424,72 +390,6 @@ class TestSpecAgentApp:
     )
     def test_absent_or_malformed_is_none(self, spec):
         assert dc.spec_agent_app(spec) is None
-
-
-class TestConfigSeed:
-    _SRC = "/home/u/.claude.json"
-    _MCP = "python -m booley.harness.incontainer_register"
-
-    def test_state_volumes_follow_seeds(self):
-        # Ordering contract: the persisted state volumes stay after the seeds,
-        # the CLI's first, then T3 Code's.
-        spec = build_spec(
-            dc.APP_CLAUDE,
-            login_source="/home/u/.claude/.credentials.json",
-            config_source=self._SRC,
-        )
-        vol, t3 = spec["mounts"][-2:]
-        assert f"target={dc.AGENT_HOME}/.claude,type=volume" in vol
-        assert t3 == dc.t3_state_volume_mount("${localWorkspaceFolderBasename}")
-
-    def test_postcreate_seeds_before_registrar(self):
-        # cp must precede the registrar so upsert_claude merges into the
-        # host-derived config, not an empty one.
-        spec = build_spec(dc.APP_CLAUDE, config_source=self._SRC, mcp_start_command=self._MCP)
-        pc = spec["postCreateCommand"]
-        assert pc.index("cp -n") < pc.index(self._MCP)
-        assert f"{dc.AGENT_HOME}/.claude-config-seed.json" in pc
-        assert f"{dc.AGENT_HOME}/.claude.json" in pc
-        # The CONFIG seed stays create-only. Identity is refreshed before the
-        # registrar on every start so copied host Git config cannot win.
-        assert spec["postStartCommand"] == f"{dc.git_identity_command()} && {self._MCP}"
-        assert "cp -n" not in spec["postStartCommand"]
-
-    def test_poststart_reseeds_credentials(self):
-        # The host OAuth token rotates: a container resumed days after create
-        # would otherwise run every agent session against a dead token and fail
-        # with "Not logged in". postStart must re-copy the live host creds bind.
-        spec = build_spec(
-            dc.APP_CLAUDE,
-            login_source=self._SRC,
-            config_source=self._SRC,
-            mcp_start_command=self._MCP,
-        )
-        ps = spec["postStartCommand"]
-        creds_target = f"{dc.AGENT_HOME}/.claude/.credentials.json"
-        assert f"cp {dc.AGENT_HOME}/.claude-creds-seed.json {creds_target}" in ps
-        assert "chmod 600" in ps
-        # Plain cp, never `cp -n`: a stale copy must be CLOBBERED by the fresh one.
-        assert "cp -n /home/agent/.claude-creds-seed.json" not in ps
-        # Re-seed lands before the registrar, and the registrar still runs.
-        assert ps.index(creds_target) < ps.index(self._MCP)
-        # The config seed remains create-time only (cp -n, never on start).
-        assert "claude-config-seed" not in ps
-
-    def test_postcreate_seed_only_when_no_mcp(self):
-        spec = build_spec(dc.APP_CLAUDE, config_source=self._SRC)
-        assert spec["postCreateCommand"].startswith("cp -n")
-        assert spec["postStartCommand"] == dc.git_identity_command()
-
-    def test_no_seed_for_codex(self):
-        # Only Claude caches these grants; Codex gets no seed even with a source.
-        spec = build_spec(dc.APP_CODEX, config_source=self._SRC)
-        assert all("claude-config-seed" not in m for m in spec["mounts"])
-
-    def test_no_seed_without_source(self):
-        spec = build_spec(dc.APP_CLAUDE, mcp_start_command=self._MCP)
-        assert all("claude-config-seed" not in m for m in spec["mounts"])
-        assert "cp -n" not in spec["postCreateCommand"]
 
 
 class TestMcpStartCommand:

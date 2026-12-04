@@ -37,7 +37,7 @@ def _docker_run_prefix() -> list[str]:
     ids=["claude-codex", "claude-only"],
 )
 def test_locked_policy_passes_t3_policy_check(cli_policies: dict[str, str]) -> None:
-    policy = narrowed_policy(SHIPPED_T3_POLICY, cli_policies, sandbox_login=True)
+    policy = narrowed_policy(SHIPPED_T3_POLICY, cli_policies)
     if run_bounded_child([*_docker_run_prefix(), "t3", "--version"]).returncode != 0:
         pytest.skip(f"{_IMAGE} is missing or lacks t3; rebuild it")
     run = run_bounded_child(
