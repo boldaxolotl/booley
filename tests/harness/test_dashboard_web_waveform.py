@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import shutil
+import socket
+import threading
+import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
+import uvicorn
 from starlette.testclient import TestClient
 
 from booley.bwave import sessions
 from booley.config.feature_flags import enabled_features
-from tests.bwave.native_binary import fake_native_binary
+from tests.bwave.gui_view_support import isolate_dashboard_probe
+from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
 from tests.bwave.session_store_support import isolate_temporary_store
 from tests.conftest import MINIMAL_FST_BYTES, symlink_or_skip
 from tests.harness import test_dashboard_web as web_tests
 from tests.harness.test_dashboard_web import _web
+from tests.time_budget import scaled
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
@@ -674,3 +682,291 @@ def test_view_record_named_trace_is_isolated_to_its_worktree(
             ).status_code
             == 409
         )
+
+
+def _gui_ns(target: str | None = None, **kwargs: object) -> argparse.Namespace:
+    return argparse.Namespace(
+        target=target,
+        signals=kwargs.pop("signals", []),
+        time=kwargs.pop("time", None),
+        cursor=kwargs.pop("cursor", None),
+        append=kwargs.pop("append", False),
+        no_clock=kwargs.pop("no_clock", False),
+        groups=kwargs.pop("groups", []),
+        max_signals=kwargs.pop("max_signals", None),
+    )
+
+
+def _assert_record_routes(client: TestClient, owner: Path, other: Path, rec_id: str) -> None:
+    for path, extra in [
+        ("/api/waveform/record", {}),
+        ("/api/waveform/info", {}),
+        ("/api/waveform/window", {"view": "v", "ticks": "10:20", "columns": "3"}),
+        ("/api/waveform/point", {"view": "v", "tick": "10"}),
+    ]:
+        ok = client.get(path, params={"worktree": str(owner), "record": rec_id, **extra})
+        denied = client.get(path, params={"worktree": str(other), "record": rec_id, **extra})
+        assert ok.status_code == 200, (path, ok.text)
+        assert denied.status_code == 404, (path, denied.text)
+
+
+def _setup_long_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    long_signals = [
+        {"name": f"very_long_hierarchy_signal_name_number_{i:03d}", "width": 8} for i in range(60)
+    ]
+    long_listing = {
+        "data": {
+            "scope_prefix": "tb",
+            "root_scopes": ["tb"],
+            "signal_count": len(long_signals) + 1,
+            "total_ticks": 200,
+            "time_unit": "10ps",
+            "clock": "tb.clk",
+            "signals": [{"name": "clk", "width": 1}, *long_signals],
+        }
+    }
+    point_win = {
+        "start": 10,
+        "end": 11,
+        "columns": 1,
+        "rows": [
+            {"name": "tb.clk", "width": 1, "initial": {"bits": "1", "value": "1"}, "changes": []}
+        ],
+    }
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    answer_vcd_build(fake)
+    fake.rules = [rule for rule in fake.rules if rule["words"] != ["list"]]
+    fake.answer("list", stdout=json.dumps(long_listing))
+    fake.answer("window", "--time=10t:11t", stdout=json.dumps(point_win))
+    fake.answer("window", stdout=json.dumps(WINDOW))
+
+
+def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_routes(
+    world, feature_flags, tmp_path, monkeypatch, capsys
+):
+    from booley.bwave import cli as bwave
+    from booley.bwave import view_url as vu
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    isolate_dashboard_probe(monkeypatch)
+    feature_flags.enable(world.booley, FLAG)
+    _setup_long_fake(tmp_path, monkeypatch)
+    monkeypatch.chdir(world.main)
+
+    # 1) Long selection spills over to a worktree-scoped view record.
+    _named(world.main)
+    bwave.cmd_gui(_gui_ns("@a", signals=["*"]))
+    long_url = capsys.readouterr().out.strip()
+    assert len(long_url) <= vu.MAX_INLINE_URL_LENGTH
+    long_ref = vu.parse_view_url(long_url)
+    assert isinstance(long_ref, vu.ViewRecordRef)
+
+    # 2) Direct unregistered .fst trace yields a worktree-scoped view record.
+    direct_fst = tmp_path / "unregistered.fst"
+    direct_fst.write_bytes(MINIMAL_FST_BYTES)
+    bwave.cmd_gui(_gui_ns(str(direct_fst)))
+    fst_ref = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(fst_ref, vu.ViewRecordRef)
+
+    # 3) Direct unregistered .vcd builds into worktree-owned cache, preserving sibling .fst.
+    raw_vcd = tmp_path / "raw.vcd"
+    raw_vcd.write_bytes(b"$timescale 1ns $end\n$enddefinitions $end\n#0\n")
+    sibling_fst = tmp_path / "raw.fst"
+    sibling_fst.write_bytes(b"keep-sibling-bytes")
+    bwave.cmd_gui(_gui_ns(str(raw_vcd)))
+    vcd_ref = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(vcd_ref, vu.ViewRecordRef)
+    assert sibling_fst.read_bytes() == b"keep-sibling-bytes"
+
+    # Failed VCD conversion also leaves sibling .fst untouched.
+    bad_vcd = tmp_path / "bad.vcd"
+    bad_vcd.write_bytes(b"not a vcd")
+    bad_sibling = tmp_path / "bad.fst"
+    bad_sibling.write_bytes(b"keep-on-failure")
+    with pytest.raises(SystemExit):
+        bwave.cmd_gui(_gui_ns(str(bad_vcd)))
+    assert bad_sibling.read_bytes() == b"keep-on-failure"
+
+    with _client(world, feature_flags, on=False) as client:
+        for ref in (long_ref, fst_ref, vcd_ref):
+            _assert_record_routes(client, world.main, world.wt, ref.record)
+
+
+def test_bwave_gui_reports_flag_mismatch_with_running_dashboard_server(
+    world, feature_flags, tmp_path, monkeypatch, capsys
+):
+    from booley.bwave import cli as bwave
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    app = _web().create_app(
+        world.main, world.booley, proc_root=world.proc, cgroup=world.cgroup, features=frozenset()
+    )
+    sock = socket.create_server(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + scaled(10.0)
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert server.started
+        from booley.bwave import gui_view
+
+        monkeypatch.setattr(  # boundary: redirect Dashboard loopback probe to ephemeral test port
+            gui_view, "DASHBOARD_PORT", port
+        )
+        feature_flags.enable(world.booley, FLAG)
+        _named(world.main)
+        monkeypatch.chdir(world.main)
+
+        with pytest.raises(SystemExit) as exc:
+            bwave.cmd_gui(_gui_ns("@a"))
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert "restart" in err.lower()
+        views_dir = world.booley / ".runtime" / "bwave" / "views"
+        assert not views_dir.exists() or list(views_dir.glob("*.json")) == []
+    finally:
+        server.should_exit = True
+        thread.join(timeout=scaled(10.0))
+        sock.close()
+
+
+def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
+    world, feature_flags, tmp_path, monkeypatch, capsys
+):
+    from booley.bwave import cli as bwave
+    from booley.bwave import view_url as vu
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    isolate_dashboard_probe(monkeypatch)
+    _engine(tmp_path, monkeypatch)
+    feature_flags.enable(world.wt / ".booley", FLAG)
+    trace = _named(world.wt)
+    monkeypatch.chdir(world.wt)
+
+    bwave.cmd_gui(_gui_ns("@a"))
+    url = capsys.readouterr().out.strip()
+    parsed = vu.parse_view_url(url)
+    assert isinstance(parsed, vu.ViewSelection)
+    assert Path(parsed.worktree).resolve() == world.wt.resolve()
+
+    parts = urlsplit(url)
+    with _client(world, feature_flags) as client:
+        page = client.get(f"{parts.path}?{parts.query}")
+        assert page.status_code == 200
+        assert page.headers["content-type"].startswith("text/html")
+        assert _info(client, world.wt, trace).status_code == 200
+        assert _info(client, world.main, trace).status_code == 404
+
+
+def test_bwave_gui_directory_vcd_progress_and_failed_conversion(
+    world, feature_flags, tmp_path, monkeypatch, capsys
+):
+    from booley.bwave import cli as bwave
+    from booley.bwave import view_url as vu
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    isolate_dashboard_probe(monkeypatch)
+    feature_flags.enable(world.booley, FLAG)
+    _setup_long_fake(tmp_path, monkeypatch)
+    monkeypatch.chdir(world.main)
+
+    # Successful directory conversion: progress goes to stderr, stdout is strictly one URL.
+    sim_ok = tmp_path / "sim_ok"
+    sim_ok.mkdir()
+    (sim_ok / "trace.vcd").write_bytes(b"$timescale 1ns $end\n$enddefinitions $end\n#0\n")
+    bwave.cmd_gui(_gui_ns(str(sim_ok)))
+    out, err = capsys.readouterr()
+    assert "[bwave]" not in out
+    assert "[bwave]" in err
+    assert isinstance(vu.parse_view_url(out.strip()), vu.ViewRecordRef)
+
+    # Failed directory conversion: exits cleanly via from_directory guard without retrying.
+    sim_bad = tmp_path / "sim_bad"
+    sim_bad.mkdir()
+    (sim_bad / "trace.vcd").write_bytes(b"not a vcd")
+    with pytest.raises(SystemExit) as exc:
+        bwave.cmd_gui(_gui_ns(str(sim_bad)))
+    assert "queryable .fst store" in str(exc.value)
+
+
+def test_bwave_gui_refuses_missing_worktree_booley_dir(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    from booley.bwave import cli as bwave
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    isolate_dashboard_probe(monkeypatch)
+    feature_flags.enable(world.booley, FLAG)
+    monkeypatch.setenv("BOOLEY_DIR", str(world.booley))
+    shutil.rmtree(world.wt / ".booley")
+    _setup_long_fake(tmp_path, monkeypatch)
+    monkeypatch.chdir(world.wt)
+
+    raw_vcd = tmp_path / "uninit.vcd"
+    raw_vcd.write_bytes(b"$timescale 1ns $end\n$enddefinitions $end\n#0\n")
+    with pytest.raises(SystemExit) as exc:
+        bwave.cmd_gui(_gui_ns(str(raw_vcd)))
+    assert "no Booley Directory" in str(exc.value)
+    assert not (world.wt / ".booley").exists()
+
+    direct_fst = tmp_path / "uninit.fst"
+    direct_fst.write_bytes(MINIMAL_FST_BYTES)
+    with pytest.raises(SystemExit) as exc:
+        bwave.cmd_gui(_gui_ns(str(direct_fst)))
+    assert "ERROR:" in str(exc.value)
+    assert not (world.wt / ".booley").exists()
+
+
+def test_bwave_gui_and_dashboard_retry_listing_past_one_million_signals(
+    world, feature_flags, tmp_path, monkeypatch, capsys
+):
+    from booley.bwave import cli as bwave
+    from booley.bwave import view_url as vu
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    isolate_dashboard_probe(monkeypatch)
+    feature_flags.enable(world.booley, FLAG)
+    monkeypatch.chdir(world.main)
+    trace = _named(world.main)
+
+    total = 1_000_005
+    truncated = {
+        "data": {
+            "scope_prefix": "tb",
+            "root_scopes": ["tb"],
+            "signal_count": total,
+            "total_ticks": 200,
+            "time_unit": "10ps",
+            "clock": "tb.clk",
+            "signals": [{"name": "clk", "width": 1}],
+        }
+    }
+    complete = {
+        "data": {
+            "scope_prefix": "tb",
+            "root_scopes": ["tb"],
+            "signal_count": 2,
+            "total_ticks": 200,
+            "time_unit": "10ps",
+            "clock": "tb.clk",
+            "signals": [{"name": "clk", "width": 1}, {"name": "a", "width": 4}],
+        }
+    }
+    fake = fake_native_binary(tmp_path / "engine_big", monkeypatch)
+    fake.rules = [rule for rule in fake.rules if rule["words"] != ["list"]]
+    fake.answer("list", "--limit", str(total), stdout=json.dumps(complete))
+    fake.answer("list", "--limit", "1000000", stdout=json.dumps(truncated))
+
+    bwave.cmd_gui(_gui_ns("@a"))
+    sel = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(sel, vu.ViewSelection)
+    assert [r.name for r in sel.rows] == ["tb.clk", "tb.a"]
+
+    with _client(world, feature_flags, on=False) as client:
+        resp = _info(client, world.main, trace)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["rows"] == [{"name": "tb.clk", "width": 1}]
