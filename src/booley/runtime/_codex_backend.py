@@ -237,12 +237,10 @@ class CodexBackend:
     def name(self) -> str:
         return "Codex"
 
-    def health_check(self, *, sandbox_login: bool = False) -> str | None:
+    def health_check(self) -> str | None:
         from booley.runtime import auth_token
 
-        plan = auth_token.credential_plan(
-            auth_token.APP_CODEX, self._auth_mode, sandbox_login=sandbox_login
-        )
+        plan = auth_token.credential_plan(auth_token.APP_CODEX, self._auth_mode)
         codex_bin = shutil.which("codex")
         if codex_bin is None:
             return "Codex CLI not found on PATH (npm i -g @openai/codex)"
@@ -258,19 +256,10 @@ class CodexBackend:
                 "export it, run `booley auth --cli codex`, or switch auth"
             )
         if self._auth_mode == "subscription" and plan.selected is None:
-            fix = (
-                auth_token.missing_credential_fix(
-                    auth_token.APP_CODEX, self._auth_mode, sandbox_login=True
-                )
-                if sandbox_login
-                else ""
-            )
+            fix = auth_token.missing_credential_fix(auth_token.APP_CODEX, self._auth_mode)
             return (
                 "[agent] auth = 'subscription' but codex is not signed in inside the Sandbox "
                 f"— {fix}"
-                if sandbox_login
-                else "[agent] auth = 'subscription' but no Codex login found at ~/.codex/auth.json — "
-                "run `codex login` or switch auth"
             )
         return None
 

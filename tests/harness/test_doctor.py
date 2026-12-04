@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from booley.audit import design_size, eda_environment, host_environment, project_schema
+from booley.audit import design_size, eda_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.config.agent import AgentSettings
 from booley.core.host_shell import quote_arg
@@ -280,6 +280,7 @@ def test_doctor_passes_interactive_checks_when_seeded(tmp_path, monkeypatch, cap
     assert rc == 0
     assert "devcontainer.json matches the spec `booley init` would write" in output
     assert "Booley files excluded from git" in output
+    assert "Bundled VS Code extensions" not in output
 
 
 @pytest.mark.parametrize("concise", [False, True])
@@ -3874,179 +3875,6 @@ def _findings(report: DiagnosticReport, severity: Severity) -> list[DiagnosticFi
     return [finding for finding in report.findings if finding.severity is severity]
 
 
-# =============================================================
-
-
-# _check_subscription_creds_health — expired-creds gap (2026-07-23 incident)
-# =============================================================
-
-
-class TestSubscriptionCredsHealth:
-    """A PRESENT-but-DEAD subscription login must not sail through green.
-
-    Regression: the container's .credentials.json sat wedged at expiresAt: 0
-    (and the seed sidecar was inode-pinned to a pre-refresh snapshot), every
-    ticket crashed at launch — and doctor, checking existence only, was green.
-    """
-
-    _EXPIRED = json.dumps({"claudeAiOauth": {"expiresAt": 0}})
-    _VALID = json.dumps({"claudeAiOauth": {"expiresAt": 4102444800000}})  # 2100-01-01
-
-    @pytest.fixture
-    def creds_home(self, tmp_path, monkeypatch):
-        """Isolated HOME/XDG with Claude detected and no auth env leaking in."""
-        home = tmp_path / "home"
-        (home / ".claude").mkdir(parents=True)
-        monkeypatch.setenv("HOME", str(home))
-        monkeypatch.setenv("USERPROFILE", str(home))
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
-        for var in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
-            monkeypatch.delenv(var, raising=False)
-        monkeypatch.setattr(
-            host_environment,
-            "inspect_agent_installation",
-            lambda _app: host_environment.AgentInstallation(True, None),
-        )
-        set_venue(monkeypatch, False)
-        return home
-
-    def _run(self, provider: str = auth_token.APP_CLAUDE) -> _Rec:
-        rec = _Rec()
-        # Private: each case needs its own credential-file state, read through this one check (not yet moved onto the public run).
-        doctor._check_subscription_creds_health(provider, rec.p, rec.w)
-        return rec
-
-    def test_codex_project_skips_the_claude_only_check(self, creds_home):
-        # Claude's expiry field has no Codex counterpart; a codex project must
-        # not be judged by a login it never uses.
-        (creds_home / ".claude" / ".credentials.json").write_text(self._EXPIRED)
-        assert self._run(auth_token.APP_CODEX).events == []
-
-    def test_expired_login_without_rotation_free_token_warns(self, creds_home):
-        (creds_home / ".claude" / ".credentials.json").write_text(self._EXPIRED)
-        rec = self._run()
-        assert rec.kinds() == {"warn"}
-        assert "expired" in rec.events[0][1]
-
-    @pytest.mark.parametrize("seeded", [False, True], ids=["unseeded", "seeded"])
-    def test_expired_login_fix_follows_seed(self, creds_home, monkeypatch, tmp_path, seeded):
-        """Only a seeded Sandbox (or the host) can blame host rotation / offer `booley auth`."""
-        creds = creds_home / ".claude" / ".credentials.json"
-        creds.write_text(self._EXPIRED)
-        seed = tmp_path / "seed-creds.json"
-        # Private: the seed path is a fixed in-Sandbox path under the agent home; a host test cannot create it.
-        monkeypatch.setitem(dc._APP_CREDS_SEED_TARGET, auth_token.APP_CLAUDE, str(seed))
-        if seeded:
-            seed.write_text(self._VALID)  # valid seed: the seed-expired WARN stays quiet
-        set_venue(monkeypatch, True)
-        # Private: the seeded-vs-unseeded fix text is chosen inside this one check, whose inputs are credential files a whole run cannot vary per case.
-        reporter = doctor._Reporter.create()
-
-        doctor._check_subscription_creds_health(
-            auth_token.APP_CLAUDE, reporter.pass_, reporter.warn_
-        )
-
-        (finding,) = [f for f in reporter.findings if f.severity is Severity.WARN]
-        assert finding.check_id == "agent.subscription-credential-expired"
-        message = finding.message.replace(str(creds), "")
-        if seeded:
-            assert "host has rotated" in message
-            assert "booley auth --cli claude" in finding.fix
-        else:
-            assert "host" not in message and "rotat" not in message
-            assert "booley auth" not in finding.fix and "/login" in finding.fix
-
-    def test_expired_login_with_stored_token_is_harmless(self, creds_home):
-        (creds_home / ".claude" / ".credentials.json").write_text(self._EXPIRED)
-        auth_token.store_token("sk-ant-oat01-x")
-        rec = self._run()
-        assert rec.kinds() == {"pass"}
-        assert "harmless" in rec.events[0][1]
-
-    def test_valid_login_passes_with_expiry_date(self, creds_home):
-        (creds_home / ".claude" / ".credentials.json").write_text(self._VALID)
-        rec = self._run()
-        assert rec.kinds() == {"pass"}
-        assert "valid until" in rec.events[0][1]
-
-    def test_expiry_clock_preserves_finding_and_transcript(self, creds_home, monkeypatch, capsys):
-        from datetime import UTC, datetime
-
-        now = datetime(2026, 10, 8, 10, 30, tzinfo=UTC).timestamp()
-        monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+04:00")
-        monkeypatch.setattr(doctor, "wall_clock", lambda: now)
-        place(monkeypatch, RuntimeLocation.HOST, container_host=True)
-        # Private: these stubs isolate the expiry display from the other credential checks (not yet moved onto the public run).
-        monkeypatch.setenv("BOOLEY_AGENT_APP", auth_token.APP_CLAUDE)
-        monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
-        monkeypatch.setattr(doctor, "_check_agent_auth_token", lambda *_a, **_k: None)
-        monkeypatch.setattr(doctor, "_check_oauth_token", lambda *_a, **_k: None)
-        monkeypatch.setattr(doctor, "_check_auth_recorded", lambda *_a, **_k: None)
-        published = []
-        monkeypatch.setattr(
-            doctor.health, "publish_result", lambda _root, **kw: published.append(kw)
-        )
-        path = auth_token.subscription_creds_path(auth_token.APP_CLAUDE)
-        for hour, human in ((11, "15:00:00"), (10, "14:00:00")):
-            expiry = datetime(2026, 10, 8, hour, tzinfo=UTC).timestamp()
-            path.write_text(json.dumps({"claudeAiOauth": {"expiresAt": expiry * 1000}}))
-            # Private: the expiry transcript needs the stubs above, which a whole run cannot isolate.
-            reporter = doctor._Reporter.create()
-            doctor._run_agent_credential_checks(
-                SimpleNamespace(
-                    project_root=creds_home,
-                    booley_dir=creds_home / ".booley",
-                    booley_toml={"agent": {"default": "claude", "auth": "visitor"}},
-                ),
-                reporter,
-            )
-            result = reporter.result(0)
-            legacy = f"{hour + 4:02d}:00 · 08 OCT 2026"
-            expected = (
-                f"subscription login valid until {legacy}"
-                if hour == 11
-                else f"subscription login at {path} is expired ({legacy}) and refresh "
-                "fails once the host has rotated the shared refresh token — agents then crash at launch"
-            )
-            assert result.findings[0].message == expected, (
-                "doctor expiry display/record contract missing"
-            )
-            assert human in capsys.readouterr().out, (
-                "doctor expiry display/record contract missing"
-            )
-            doctor.record_manual_result(creds_home, result)
-            assert published[-1]["diagnostics"].findings[0].message == expected
-            assert (
-                published[-1]["transcript"]
-                == f"{result.findings[0].severity.value.upper()}: {expected}\n"
-            )
-
-    def test_absent_or_unparseable_login_is_silent(self, creds_home):
-        assert self._run().events == []  # absent
-        (creds_home / ".claude" / ".credentials.json").write_text("not json")
-        assert self._run().events == []  # unparseable: presence checks own it
-
-    def test_expired_seed_sidecar_warns_in_container(self, creds_home, monkeypatch):
-        set_venue(monkeypatch, True)
-        seed = creds_home / ".claude-creds-seed.json"
-        seed.write_text(self._EXPIRED)
-        # Private: the in-Sandbox seed path is a fixed path under the agent home that a host test cannot create.
-        monkeypatch.setitem(dc._APP_CREDS_SEED_TARGET, auth_token.APP_CLAUDE, str(seed))
-        rec = self._run()
-        assert "warn" in rec.kinds()
-        assert any("pinned" in m for _, m in rec.events)
-
-    def test_expired_seed_with_stored_token_is_quiet(self, creds_home, monkeypatch):
-        set_venue(monkeypatch, True)
-        seed = creds_home / ".claude-creds-seed.json"
-        seed.write_text(self._EXPIRED)
-        # Private: same fixed in-Sandbox seed path as above.
-        monkeypatch.setitem(dc._APP_CREDS_SEED_TARGET, auth_token.APP_CLAUDE, str(seed))
-        auth_token.store_token("sk-ant-oat01-x")
-        rec = self._run()
-        assert "warn" not in rec.kinds()
-
-
 @pytest.mark.parametrize("verbose", [False, True])
 def test_flow_check_doctor_output_is_stable(tmp_path, monkeypatch, capsys, verbose):
     """Characterization: dry-run rows, hints, and excerpts print as before the report move.
@@ -4737,17 +4565,13 @@ def _seed_mount_policy_project(tmp_path, monkeypatch, app, policy):
     data = tmp_path / "project" / ".booley"
     data.mkdir(parents=True)
     (data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
-    auth_token.store_token("SYNTHETIC", app)
+    if app == "codex":
+        auth_token.store_token("SYNTHETIC", app)
     return data
 
 
 def test_seed_mount_policy_unavailable_fails_without_comparing(tmp_path, monkeypatch):
-    for damage in (
-        "invalid-policy",
-        "ambiguous-seed",
-        "directory-conflict",
-        "non-default-ambiguous-seed",
-    ):
+    for damage in ("invalid-policy", "directory-conflict"):
         (tmp_path / damage).mkdir()
         _assert_unavailable_policy_fails_without_comparing(tmp_path / damage, monkeypatch, damage)
 
@@ -5265,58 +5089,22 @@ class TestDoctorCommonStateFromWorktree:
         assert stores and set(stores) == {common}
 
 
-# ---------------------------------------------------------------------------
-# Relocated Booley Directory ([project].dir = "tools/booley", issue #2919)
-# ---------------------------------------------------------------------------
-
-
-def _relocated_project(tmp_path: Path, *, stealth: bool = False) -> tuple[Path, Path]:
-    """Return ``(root, booley_dir)`` for a Git checkout whose Booley Directory is relocated."""
-
+@pytest.mark.parametrize("spelling", ["relative", "absolute"])
+def test_doctor_refuses_project_dir_key(tmp_path: Path, capsys, spelling: str) -> None:
     root = tmp_path / "rtl"
-    root.mkdir()
-    _history_git(root, "init", "-q", "-b", "main")
-    (root / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    project = root / "tools" / "booley"
-    project.mkdir(parents=True)
-    flag = "true" if stealth else "false"
-    (project / "booley.toml").write_bytes(f"[stealth]\nenabled = {flag}\n".encode())
+    (root / ".booley").mkdir(parents=True)
+    value = "tools/booley" if spelling == "relative" else (tmp_path / "ext").as_posix()
+    toml_path = root / "booley.toml"
+    toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
     reset_cache()
-    return root, project
 
-
-def test_stealth_exclude_check_requires_relocated_entry(tmp_path):
-    root, project = _relocated_project(tmp_path, stealth=True)
-    exclude = root / ".git/info/exclude"
-    exclude.write_bytes(b"/.devcontainer\n/.booley\n/tools/booley\n")
-    request = doctor.inspection.InteractiveGitRequest(root, project)
-    assert _findings(doctor.inspection.inspect_interactive_git(request), Severity.WARN) == []
-
-    # Only the default spelling present: the relocated entry is reported missing.
-    exclude.write_bytes(b"/.devcontainer\n/.booley\n")
-    findings = _findings(doctor.inspection.inspect_interactive_git(request), Severity.WARN)
-    assert [f.subject for f in findings] == ["tools/booley"]
-
-    # The writers also hide `.booley`, so Doctor requires it beside the relocated entry.
-    exclude.write_bytes(b"/.devcontainer\n/tools/booley\n")
-    findings = _findings(doctor.inspection.inspect_interactive_git(request), Severity.WARN)
-    assert [f.subject for f in findings] == [".booley"]
-
-
-def test_sandbox_commands_pass_relocated_booley_dir(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    root, _project = _relocated_project(tmp_path)
-
-    # In-Sandbox Doctor sees the relocated directory at /work/tools/booley.
-    sandbox_dir = Path("/work/tools/booley")
-    in_sandbox = SimpleNamespace(booley_dir=sandbox_dir, project_root=root)
-    # `/work` exists only in the Sandbox, so stub the containment lookup. Resolve
-    # like the real lookup does: on Windows a drive-less path gains a drive, and
-    # the code compares against the resolved Booley Directory.
-    monkeypatch.setattr(doctor, "contains", lambda path, booley_dir: Path(path).resolve())
-    hint = doctor._display_report_dir(in_sandbox, sandbox_dir / "tmp" / "r")
-    assert hint == "tools/booley/tmp/r (under the Project Root)"
+    rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), root)
+    output = capsys.readouterr().out
+    assert rc == 2
+    assert "[project].dir" in output
+    assert str(toml_path) in output
+    assert ".booley" in output
+    assert "delete the key" in output
 
 
 # ---------------------------------------------------------------------------

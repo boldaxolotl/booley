@@ -4,7 +4,7 @@
 Subcommands:
     worktree  Prepare a linked worktree made with Git or T3 Code
     cheat     Print quick-reference cheatsheet
-    coverage  List uncovered coverage points of a finished coverage run
+    coverage  List uncovered coverage points or convert waiver files
     doctor    Run environment health checks
     bootstrap Prepare Project-independent host resources
     init      Initialize a Project
@@ -536,7 +536,7 @@ def _build_parser(features: frozenset[str] = frozenset()) -> argparse.ArgumentPa
         help="Show top-level help and exit",
     )
     add_worktree_subparser(sub)
-    _add_utility_subparsers(sub, features)
+    _add_utility_subparsers(sub)
     _add_dashboard_subparser(sub)
 
     for command in GATED_COMMANDS:
@@ -626,17 +626,15 @@ def _add_cheat_subparser(sub) -> None:
 
 
 def _add_auth_subparser(sub) -> None:
-    """Add the host credential-management command."""
-    auth_p = sub.add_parser(
-        "auth", help="Mint + store the agent's long-lived auth token (claude setup-token)"
-    )
+    """Add the credential-management and auth-status command."""
+    auth_p = sub.add_parser("auth", help="Store an API key for Codex or report agent auth status")
     auth_p.add_argument(
         "--cli",
         dest="app",
         choices=AGENT_CLIS,
         default=None,
         help=(
-            "Agent CLI (credential changes default to claude; "
+            "Agent CLI (use --cli codex to store or clear a Codex API key; "
             "status reports this CLI only, else every Agent CLI the Project allows, "
             "default first, or both outside a Project)"
         ),
@@ -1050,7 +1048,7 @@ def _add_shell_subparser(sub) -> None:
     )
 
 
-def _add_utility_subparsers(sub, features: frozenset[str]) -> None:
+def _add_utility_subparsers(sub) -> None:
     """Add host utilities, setup commands, and direct Flow commands."""
     _add_cheat_subparser(sub)
 
@@ -1066,7 +1064,7 @@ def _add_utility_subparsers(sub, features: frozenset[str]) -> None:
     _add_commit_subparsers(sub)
     _add_targets_subparser(sub)
     resources_cli.add_subparser(sub)
-    coverage_cli.add_subparser(sub, features)
+    coverage_cli.add_subparser(sub)
 
     # Skill adapters stay registered; top-level help advertises human commands only.
     feedback_cli.add_subparser(sub)
@@ -2430,12 +2428,17 @@ def _dispatch_selected(
     """Dispatch an already validated selection under its host consumer admission."""
     if _endpoint_help_candidate(args):
         return _dispatch_help_candidate(args, project_root)
-    # Bootstrap has no Project and must not even discover one. Its host-only
-    # venue guard still runs before configuration or reconciliation.
-    _enforce_runtime_location(command)
-    if authority_error := _host_install_authority_error(command):
-        print(authority_error, file=sys.stderr)
-        return 2
+    # Read-only `booley auth --status` works inside a Sandbox to report in-Sandbox sign-in;
+    # mutating `booley auth` commands remain host-only (`COMMAND_LOCATIONS["auth"]`).
+    if not (
+        command == "auth"
+        and getattr(args, "status", False)
+        and runtime_context.inside_session_runtime()
+    ):
+        _enforce_runtime_location(command)
+        if authority_error := _host_install_authority_error(command):
+            print(authority_error, file=sys.stderr)
+            return 2
     if command == "bootstrap":
         from booley.harness.bootstrap_cli import run_bootstrap
 

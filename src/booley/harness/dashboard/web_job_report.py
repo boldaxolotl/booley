@@ -11,6 +11,7 @@ from typing import Any
 from booley.core.boundary import as_dict, as_float, as_int, as_str_list, require_dict
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.harness.dashboard.web_job_report_flows import render_flow_sections
+from booley.harness.dashboard.web_job_report_runs import RootReportView, render_root_report
 from booley.harness.dashboard.web_job_report_specialists import render_specialist_sections
 from booley.harness.dashboard.web_snapshot import job_label
 from booley.presentation.report_results import present_job_report
@@ -358,6 +359,25 @@ def _body_sections(endpoint: str, report: Mapping[str, Any], *, mode: str = "") 
     return "".join(sections)
 
 
+def _root_banner(job: JobView, root_view: RootReportView) -> str:
+    pill_cls, banner_cls = _TONE.get(root_view.tone, _TONE["unknown"])
+    verdict_html = (
+        f'<p class="report-verdict">{_esc(root_view.verdict_text)}</p>'
+        if root_view.verdict_text
+        else ""
+    )
+    exit_note = (
+        f'<p class="muted report-reason">Job exited with code {job.record.exit_code}</p>'
+        if root_view.tone == "pass" and job.record.exit_code not in (None, 0)
+        else ""
+    )
+    return (
+        f'<section class="card report-banner {banner_cls}"><div class="card-hd">'
+        f'<span class="pill {pill_cls}">{_esc(root_view.pill_label)}</span>'
+        f"<strong>{_esc(root_view.state_text)}</strong></div>{verdict_html}{exit_note}</section>"
+    )
+
+
 def _valid_body(
     job: JobView,
     report: Mapping[str, Any],
@@ -367,9 +387,10 @@ def _valid_body(
     headline: str,
     duration_s: float | None,
     raw_report_url: str,
+    root_view: RootReportView | None = None,
 ) -> str:
     pill_cls, banner_cls = _TONE.get(semantic, _TONE["unknown"])
-    reason = _failure_reason(report, semantic)
+    reason = _failure_reason(report, semantic) if root_view is None else None
     reason_html = f'<p class="report-reason">{_esc(reason)}</p>' if reason else ""
     prefix = f"{word} · "
     sub = (
@@ -379,9 +400,13 @@ def _valid_body(
     )
     headline_html = f"<strong>{_esc(sub)}</strong>" if sub else ""
     banner = (
-        f'<section class="card report-banner {banner_cls}"><div class="card-hd">'
-        f'<span class="pill {pill_cls}">{_esc(word)}</span>'
-        f"{headline_html}</div>{reason_html}</section>"
+        _root_banner(job, root_view)
+        if root_view is not None
+        else (
+            f'<section class="card report-banner {banner_cls}"><div class="card-hd">'
+            f'<span class="pill {pill_cls}">{_esc(word)}</span>'
+            f"{headline_html}</div>{reason_html}</section>"
+        )
     )
     ov = _overview_items(job, report, duration_s)
     overview = (
@@ -397,12 +422,12 @@ def _valid_body(
         '<span class="chev">&#9656;</span><span>Raw JSON</span></summary>'
         f'<div class="raw-json-body">{_raw_preview(pretty, raw_report_url, clipped=pretty_clipped)}</div></details>'
     )
-    return (
-        banner
-        + overview
-        + _body_sections(job.record.endpoint, report, mode=_resolved_mode(job, report))
-        + raw_section
+    content = (
+        root_view.body_html
+        if root_view is not None
+        else _body_sections(job.record.endpoint, report, mode=_resolved_mode(job, report))
     )
+    return banner + overview + content + raw_section
 
 
 def _topbar_html(
@@ -452,6 +477,20 @@ def _page_shell(title: str, topbar: str, body: str) -> bytes:
     return page.encode("utf-8", errors="replace")
 
 
+def _report_summary_fields(
+    job: JobView, report: Mapping[str, Any] | None, root_view: RootReportView | None
+) -> tuple[str, str, str]:
+    if root_view is not None:
+        return root_view.pill_label, root_view.tone, ""
+    pres = present_job_report(
+        report or {},
+        endpoint=job.record.endpoint,
+        exit_code=job.record.exit_code,
+        argv=job.record.argv,
+    )
+    return pres.flow_word.value, pres.flow_word.semantic, pres.flow_result.value
+
+
 def render_report_page(
     job: JobView,
     raw_bytes: bytes,
@@ -462,13 +501,12 @@ def render_report_page(
 ) -> bytes:
     """Render one Job report as a self-contained T3 Code-themed HTML document."""
     report, parse_error, decoded = _parse_report_bytes(raw_bytes)
-    pres = present_job_report(
-        report or {},
-        endpoint=job.record.endpoint,
-        exit_code=job.record.exit_code,
-        argv=job.record.argv,
+    root_view = (
+        render_root_report(job.record.endpoint, report, argv=job.record.argv)
+        if report is not None
+        else None
     )
-    word, semantic = pres.flow_word.value, pres.flow_word.semantic
+    word, semantic, headline = _report_summary_fields(job, report, root_view)
     pill_cls = _TONE.get(semantic, _TONE["unknown"])[0]
     handle = job_label(job.handle, job.record.endpoint)
     duration_s = job_elapsed_seconds(job, wall_clock() if now is None else now)
@@ -496,9 +534,10 @@ def render_report_page(
             decoded,
             word,
             semantic,
-            pres.flow_result.value,
+            headline,
             duration_s,
             raw_report_url,
+            root_view=root_view,
         )
     )
     return _page_shell(f"{job.record.endpoint} · {handle} · Booley Report", topbar, body)

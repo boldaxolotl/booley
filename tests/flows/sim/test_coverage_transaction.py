@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 import tempfile
@@ -430,27 +429,27 @@ def _run_with_waivers(
 
 def test_ungated_run_applies_approved_waivers_and_no_waivers_reports_raw(tmp_path):
 
+    from booley.flows.sim.coverage_waiver_entries import point_id_lines, source_lines_sha256
+
     context = project(tmp_path)
     _plan, first = _run_with_waivers(tmp_path, None, invocation="1", prepare=lambda: context)
     assert first.exit_code == 0
     point_id = load_coverage_record(first.coverage_record_path).coverage_record.points[0].id
-    digest = hashlib.sha256((tmp_path / "rtl/counter.sv").read_bytes()).hexdigest()
+    lines = point_id_lines(point_id)
+    assert lines is not None
+    digest = source_lines_sha256((tmp_path / "rtl/counter.sv").read_bytes(), lines[1], lines[2])
+    assert digest is not None
     waiver_file = tmp_path / "project-data/coverage-waivers/rtl/counter.sv.toml"
     waiver_file.parent.mkdir(parents=True)
     waiver_file.write_text(
-        f'''schema = "booley.coverage-waivers/v1"
-source = "rtl/counter.sv"
-source_sha256 = "sha256:{digest}"
+        f'''schema = "booley.coverage-waivers/v2"
 
-[[approval]]
-id = "counter-line"
+[[waiver]]
 target = "acme:demo:counter:1#sim_0"
 point_id = "{point_id}"
 reason = "excluded"
 justification = "Reserved behavior is intentionally excluded."
-approved_by = "verification-owner@example.test"
-approved_at = "2026-08-31T09:00:00Z"
-approval_ref = "review:CR-1042"
+source_lines_sha256 = "{digest}"
 ''',
         encoding="utf-8",
     )

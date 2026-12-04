@@ -972,20 +972,20 @@ def test_managed_bundle_ignore_backfill_and_check(repo, capsys):
     assert _managed_git(data, "ls-files", "--stage", "-z") == before
 
 
-def test_seed_relocated_booley_dir_passes_pdk_root(repo, monkeypatch):
-    """``--seed`` follows ``[project].dir``: a relocated directory still counts as seeded."""
-    (repo / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    (repo / "state").mkdir()
-    seen: list[dict] = []
-    # private: `_step_sandbox` is where the PDK root arrives; its only public effect needs Docker.
-    monkeypatch.setattr(init_cmd, "_step_sandbox", lambda _ctx, **kwargs: seen.append(kwargs))
-    monkeypatch.setattr(init_cmd.nangate_pdk, "is_ready", lambda: True)
-    args = _init_args()
-    args.seed = True
+@pytest.mark.parametrize("spelling", ["relative", "absolute"])
+def test_init_refuses_project_dir_key(repo, tmp_path, capsys, spelling: str) -> None:
+    value = "state" if spelling == "relative" else (tmp_path / "ext").as_posix()
+    toml_path = repo / "booley.toml"
+    toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
 
-    init_cmd.run_init(args, repo)
-
-    assert seen[0]["nangate_pdk_root"] == repo.parent / "pdk"
+    rc = init_cmd.run_init(_init_args(), repo)
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert rc == 2
+    assert "[project].dir" in output
+    assert str(toml_path) in output
+    assert ".booley" in output
+    assert "delete the key" in output
 
 
 def _scaffold_args():
@@ -1404,17 +1404,13 @@ def test_symlinked_booley_dir_file_is_refused(repo, capsys, name):
 
 
 def test_stealth_step_excludes_booley_dirs_and_sweeps_leftovers(tmp_path, monkeypatch):
-    """Stealth init hides both `.booley` and the relocated Booley Directory, and sweeps leftovers."""
+    """Stealth init hides `.booley` and sweeps leftovers."""
     root = tmp_path / "proj"
     root.mkdir()
     run_bounded_child(["git", "init", "-q", str(root)], check=True)
-    (root / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    project = root / "tools" / "booley"
+    project = root / ".booley"
     project.mkdir(parents=True)
     (project / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
-    # The step still reads the default `.booley` entry, which full init creates.
-    (root / ".booley").mkdir()
-    (root / ".booley/booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     reset_cache()
 
@@ -1431,7 +1427,6 @@ def test_stealth_step_excludes_booley_dirs_and_sweeps_leftovers(tmp_path, monkey
 
     exclude = (root / ".git/info/exclude").read_text(encoding="utf-8").splitlines()
     assert "/.booley" in exclude
-    assert "/tools/booley" in exclude
     assert "/.booley-projected-*.core" in exclude
     assert not owned.exists()
     assert not registry.exists()

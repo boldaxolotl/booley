@@ -30,14 +30,10 @@ from tests.test_guidance_links import _make_project
 
 
 def test_checkout_cannot_be_its_own_booley_directory(tmp_path, monkeypatch):
-    config = tmp_path / "booley.toml"
-    original = '[project]\ndir = "."\n'
-    config.write_text(original, encoding="utf-8")
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
     reset_cache()
     with pytest.raises(ValueError, match="Booley Directory cannot be the checkout root"):
         checkout_booley_dir_relative_to(tmp_path)
-    assert config.read_text(encoding="utf-8") == original
 
 
 def test_authority_refuses_unavailable_project_root(tmp_path):

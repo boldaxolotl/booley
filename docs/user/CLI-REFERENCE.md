@@ -21,9 +21,11 @@ in the wrong place stops and prints how to run it in the right one.
 
 `booley flow` and `booley specialist` run and list only in the Sandbox, but
 `booley flow <name> --help` and `booley specialist <name> --help` also work on
-the host inside an initialized Project. `booley targets` lists Targets
+the host inside an initialized Project. `booley auth --status` also runs inside
+the Sandbox to report in-Sandbox sign-in state. `booley targets` lists Targets
 anywhere; showing one Target in full detail needs the Sandbox.
-`booley cheat --metrics` lists a Project's Targets, so it needs an initialized Project.
+`booley cheat --metrics` lists a Project's Targets, so it needs an initialized
+Project.
 
 `booley help`, `booley --help` and bare `booley` print the same command list;
 on the host, bare `booley` adds a getting-started hint.
@@ -39,9 +41,9 @@ booley bootstrap --update         # rerun after every Booley upgrade
 booley bootstrap --check-only     # report pending work; change nothing
 booley bootstrap --egress unproxied  # record the Sandbox egress mode, then bootstrap
 booley init                       # set up the Project in the current directory
-booley auth                       # save a long-lived Claude login so long runs stay signed in
-booley auth --cli codex           # the same for Codex: paste an API key
-booley auth --status              # show which login each agent would use
+booley auth --cli codex           # save an OpenAI API key for Codex
+booley auth --cli codex --clear   # remove the saved Codex API key
+booley auth --status              # show auth status (run in Sandbox for subscription)
 ```
 
 Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);
@@ -73,14 +75,18 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   the rendered Measurement Report when one exists.
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
   a linked worktree with that worktree's Jobs only: the unfinished Jobs, the
-  newest 50 finished Jobs with a `report_url` (HTML report page),
-  `raw_report_url` (raw JSON) for each report, and `links` for the Job log,
-  artifacts, and Specialist transcripts, and the Sandbox's CPU, memory, disk
-  and Job admission figures. A Job started from an agent's thread has an
-  `owner`. For Claude it is the thread's Booley UI title, else the agent and a
-  short thread id. For Codex it is the agent and the time the Job was
-  submitted. A Standalone Job's `owner` is `you`. A missing, relative or
-  unknown `worktree` gets a JSON error (status 400 or 404) and no Jobs.
+  newest 50 finished Jobs by default (set `results_limit` to any positive
+  integer or `all`) with a `report_url` (HTML report page), `raw_report_url`
+  (raw JSON) for each report, and `links` for the Job log, artifacts, and
+  Specialist transcripts, aggregate `total`, `passed`, and `failed` counts over
+  all retained finished Jobs of the worktree plus a boolean `truncated` flag
+  when older finished Jobs are omitted, and the Sandbox's CPU, memory, disk and
+  Job admission figures. A Job started from an agent's thread has an `owner`.
+  For Claude it is the thread's Booley UI title, else the agent and a short
+  thread id. For Codex it is the agent and the time the Job was submitted. A
+  Standalone Job's `owner` is `you`. A missing, relative or unknown `worktree`,
+  or an invalid `results_limit`, gets a JSON error (status 400 or 404) and no
+  Jobs.
 
 Sessions and parallel work are explained in
 [Several agents at once](USAGE.md#several-agents-at-once), and measuring in
@@ -121,6 +127,8 @@ booley cheat --all                # the whole cheatsheet
 booley cheat --metrics            # the measuring rules, then each Target's metrics as metrics.toml text (needs a Project)
 booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
 booley coverage uncovered <coverage.json> --metric branch --source rtl/fifo.sv
+booley coverage uncovered <coverage.json> --waiver-entries  # pasteable waiver entries
+booley coverage convert-waivers   # convert v1 approval-record waiver files to v2 entries
 booley doctor                     # check setup and environment health
 booley doctor --concise           # show only problems
 booley doctor --deep              # also run short real simulations, lints, syntheses, and FPGA implementations
@@ -193,10 +201,12 @@ booley session -C ../other status
 ```
 
 Give it once, before or after the command name. Every command that works on a
-Project accepts it; `bootstrap`, `projects`, and `eda` don't, because they work
-on the whole machine. Inside the Sandbox, `booley -C <path>` picks the Project
-the Developer Agent opens in. The directory must exist; only `booley init`
-accepts one that Booley hasn't set up yet.
+Project accepts it except `coverage` (run `coverage convert-waivers` and
+`coverage uncovered --waiver-entries` from inside the Project checkout);
+`bootstrap`, `projects`, and `eda` don't, because they work on the whole
+machine. Inside the Sandbox, `booley -C <path>` picks the Project the Developer
+Agent opens in. The directory must exist; only `booley init` accepts one that
+Booley hasn't set up yet.
 
 If a command misbehaves or this page is wrong, see
 [When Booley itself misbehaves](USAGE.md#when-booley-itself-misbehaves).

@@ -12,10 +12,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 from booley.core.atomic_files import Durability, atomic_write_text
+from booley.core.boundary import require_dict
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.runtime.platform_paths import posix_relpath
 
-from .implementation_report import ENVELOPE_KEY, SCHEMA_VERSION, ImplementationReport
+from .implementation_report import (
+    ENVELOPE_KEY,
+    IMPLEMENTATION_FLOWS,
+    SCHEMA_VERSION,
+    ImplementationReport,
+    extract_implementation_baseline,
+)
 from .progress_lifecycle import (
     ProgressLifecycle,
     ProgressPublicationError,
@@ -238,3 +245,20 @@ class ImplementationPublisher:
         if progress.baseline_ref:
             payload["baseline_ref"] = progress.baseline_ref
         return payload
+
+
+def read_implementation_baseline(
+    invocation_dir: Path, *, flow: str, target: str, run_id: str
+) -> dict[str, Any] | None:
+    """Read and validate the published per-target baseline payload, or ``None`` if absent/invalid."""
+    if flow not in IMPLEMENTATION_FLOWS:
+        return None
+    path = invocation_dir / "targets" / f"{target_report_slug(target)}.json"
+    try:
+        document = require_dict(json.loads(path.read_text(encoding="utf-8")), field="report")
+        canonical = require_dict(document.get(ENVELOPE_KEY), field=ENVELOPE_KEY)
+        return extract_implementation_baseline(
+            canonical, expected_flow=flow, expected_target=target, expected_run_id=run_id
+        )
+    except (OSError, ValueError):
+        return None

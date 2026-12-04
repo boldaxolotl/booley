@@ -24,7 +24,6 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from time import time as wall_clock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, urlsplit
 
@@ -50,14 +49,7 @@ from booley.audit.doctor_waivers import (
 )
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
-from booley.config.feature_flags import (
-    SANDBOX_LOGIN_FLAG,
-    FeatureConfigError,
-    directory_features,
-    feature_enabled,
-    parse_enabled_features,
-    readable_features,
-)
+from booley.config.feature_flags import feature_enabled, readable_features
 from booley.config.gateway import (
     GATEWAY_AUTH,
     GATEWAY_EFFORT_ENV,
@@ -124,7 +116,6 @@ from booley.presentation.colors import bold, bold_green, bold_red, dim, yellow
 from booley.presentation.terminal_table import render_table, width_budget
 from booley.runtime import (
     auth_token,
-    bundled_extensions,
     core_repository_hygiene,
     core_resolution,
     doctor_stamp,
@@ -164,8 +155,9 @@ from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment, unknown_sandbox_steps
+from booley.runtime.session_argv import exec_argv
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
-from booley.runtime.timefmt import format_clock, format_duration, format_human_datetime
+from booley.runtime.timefmt import format_duration
 from booley.runtime.worktree_evidence import untracked_common_paths
 from booley.runtime.worktree_snapshot import unclassified_paths
 from booley.targets.catalog import TargetCatalog
@@ -349,9 +341,7 @@ class _DoctorFlowRuntime:
             except session_runtime.SessionError as exc:
                 self.startup_error = exc
                 raise
-        argv = session_runtime.exec_argv(
-            self.container_name, inner, tty=False, env=env, cwd=work_dir
-        )
+        argv = exec_argv(self.container_name, inner, tty=False, env=env, cwd=work_dir)
         argv[0] = self.docker_exe
         return argv
 
@@ -1038,9 +1028,7 @@ def _observe_sandbox_identity(
         if selected is None:
             return None, None
         container = selected.container_id
-    argv = session_runtime.exec_argv(
-        container, ["python3", "-I", "-c", _IDENTITY_PROBE], tty=False
-    )
+    argv = exec_argv(container, ["python3", "-I", "-c", _IDENTITY_PROBE], tty=False)
     try:
         # exec_argv keeps stdin open (-i); never forward the caller's stdin into the probe.
         result = run_captured_bounded(argv, timeout=15, stdin=subprocess.DEVNULL)
@@ -2291,8 +2279,7 @@ def _run_developer_probe(
                 _fail(
                     f"Specialist provider probe could not complete a trivial call — every "
                     f"Specialist using this provider will fail the same way at launch: {exc}",
-                    "check agent auth at THIS Sandbox location (booley auth, or claude login + "
-                    "container recreate); see the harness log for the provider's error",
+                    _DEVELOPER_PROBE_FIX,
                 )
             return record
         _skip(f"Specialist provider memory probe skipped - {exc}")
@@ -2310,6 +2297,11 @@ def _run_developer_probe(
 
 
 _MODEL_REFUSAL_FIX = "re-run `booley doctor --deep` after changing the setting named above"
+_DEVELOPER_PROBE_FIX = (
+    "run `booley auth --status` inside the Sandbox and sign in via Booley UI "
+    "(Sign in to Claude / Sign in to Codex) or check your API key; see the "
+    "harness log for the provider's error"
+)
 
 
 def _run_model_access_probes(
@@ -3098,11 +3090,6 @@ def _run_mcp_checks(
         )
     )
     _run_agent_credential_checks(sandbox, reporter, checkout=project.project_root)
-    reporter.diagnostics(
-        bundled_extensions.inspect_bundled_extensions(
-            bundled_extensions.BundledExtensionsRequest(sandbox.project_root, docker_exe)
-        )
-    )
     reporter.diagnostics(inspection.inspect_retained_resources(sandbox.project_root, docker_exe))
 
     if not docker_exe:
@@ -3149,46 +3136,15 @@ def _mcp_server_inspection_request(
     )
 
 
-def _sandbox_login_enabled(project: ProjectAudit) -> bool:
-    """Whether ``[features]`` enables ``sandbox-login`` in *project*'s authoritative Booley Directory."""
-    source: Path | None = None
-    env = os.environ.get("BOOLEY_DIR")
-    if env:
-        if runtime_context.inside_session_runtime():
-            candidate = Path(env)
-            if candidate.is_dir():
-                source = candidate
-        else:
-            from booley.runtime import session_issuance
-
-            try:
-                source = session_issuance.authorized_project_data_source(project.project_root)
-            except (OSError, session_issuance.RuntimeSpecError):
-                source = None
-    if source is not None and source != project.booley_dir:
-        try:
-            return feature_enabled(SANDBOX_LOGIN_FLAG, directory_features(source))
-        except (OSError, FeatureConfigError, tomllib.TOMLDecodeError):
-            return False
-    try:
-        enabled = parse_enabled_features(project.booley_toml)
-    except FeatureConfigError:
-        return False
-    return feature_enabled(SANDBOX_LOGIN_FLAG, enabled)
-
-
-def _is_sandbox_subscription(
-    project: ProjectAudit | None, cli: str, auth_policy: str, *, sandbox_login: bool
-) -> bool:
-    """Whether *cli* runs under ``sandbox-login`` subscription policy rather than host/gateway."""
+def _is_sandbox_subscription(project: ProjectAudit | None, cli: str, auth_policy: str) -> bool:
+    """Whether *cli* runs under ``subscription`` rather than host/gateway."""
     return (
-        sandbox_login
-        and auth_policy == "subscription"
+        auth_policy == "subscription"
         and _recorded_auth(_declared_agent(project), cli) != GATEWAY_AUTH
     )
 
 
-def _sandbox_login_host_note(cli: str, reporter: _Reporter) -> None:
+def _sandbox_subscription_host_note(cli: str, reporter: _Reporter) -> None:
     """Note on the host that *cli*'s subscription sign-in is graded inside the Sandbox."""
     label = _AGENT_APP_LABELS[cli]
     reporter.note_(
@@ -3217,7 +3173,6 @@ def _run_agent_credential_checks(
     from booley.config.agent import required_agent_clis
 
     required = required_agent_clis(default_cli, project.booley_toml.get("models"))
-    sandbox_login = _sandbox_login_enabled(project)
     for cli in allowed:
         _check_cli_credentials(
             project,
@@ -3227,7 +3182,6 @@ def _run_agent_credential_checks(
             required=cli in required,
             auto_choice=auto_choice,
             auth_policy=audit.policy(cli),
-            sandbox_login=sandbox_login,
         )
 
 
@@ -3306,18 +3260,17 @@ def _check_cli_credentials(
     required: bool,
     auto_choice: AgentAppChoice | None,
     auth_policy: str,
-    sandbox_login: bool = False,
 ) -> None:
-    """Audit one allowed Agent CLI's credential, policy, and rotation risk."""
+    """Audit one allowed Agent CLI's credential and policy."""
     if auth_policy == GATEWAY_AUTH:
         _check_gateway_cli(cli, reporter, auto_choice=auto_choice, required=required)
         return
-    sandbox_sub = _is_sandbox_subscription(project, cli, auth_policy, sandbox_login=sandbox_login)
+    sandbox_sub = _is_sandbox_subscription(project, cli, auth_policy)
     if sandbox_sub and not runtime_context.inside_session_runtime():
-        _sandbox_login_host_note(cli, reporter)
+        _sandbox_subscription_host_note(cli, reporter)
         return
     try:
-        plan = auth_token.credential_plan(cli, auth_policy, sandbox_login=sandbox_sub)
+        plan = auth_token.credential_plan(cli, auth_policy)
     except ValueError as exc:
         reporter.fail_(str(exc), check_id="agent.credential-policy", subject=cli)
         return
@@ -3337,47 +3290,25 @@ def _check_cli_credentials(
             if (required or sandbox_sub)
             else None
         ),
-        missing_fix=auth_token.missing_credential_fix(cli, auth_policy, sandbox_login=sandbox_sub),
+        missing_fix=auth_token.missing_credential_fix(cli, auth_policy),
         is_default=is_default,
         missing_fails=required and not is_default,
-        sandbox_login=sandbox_sub,
     )
-    if sandbox_sub or (plan.selected is None and not is_default):
-        return  # no host login or rotation risk to check
-    recorded = _recorded_auth(_declared_agent(project), cli) == auth_policy
-    _check_cli_rotation_risk(
-        cli, reporter, auth_policy, plan, is_default=is_default, policy_recorded=recorded
-    )
+    _check_stored_credential_permissions(cli, auth_policy, reporter)
 
 
-def _check_cli_rotation_risk(
-    cli: str,
-    reporter: _Reporter,
-    policy: str,
-    plan: auth_token.CredentialPlan,
-    *,
-    is_default: bool,
-    policy_recorded: bool = True,
-) -> None:
-    """Check *cli*'s OAuth token and subscription credential health."""
-    _check_oauth_token(
-        cli,
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        policy=policy,
-        _note=reporter.note_,
-        plan=plan,
-        is_default=is_default,
-        policy_recorded=policy_recorded,
-    )
-    _check_subscription_creds_health(
-        cli,
-        reporter.pass_,
-        reporter.warn_,
-        policy=policy,
-        plan=plan,
-        display_overrides=reporter.display_overrides,
+def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: _Reporter) -> None:
+    if (
+        not auth_token.uses_stored_credential(cli, auth_policy)
+        or auth_token.stored_token_mode(cli) is None
+        or auth_token.stored_token_is_private(cli)
+    ):
+        return
+    path = auth_token.token_path(cli)
+    warn = _warning_sink(reporter.warn_, "agent.stored-credential-permissions", subject=cli)
+    warn(
+        f"{_AGENT_APP_LABELS[cli]}: stored credential is readable by others: {path}",
+        f"run `chmod 600 {quote_arg(str(path))}`",
     )
 
 
@@ -3628,10 +3559,8 @@ def _provider_not_installed_reason(provider: str, *, is_default: bool = True) ->
     return f"the allowed Agent CLI ({provider}) is not installed on this host"
 
 
-def _missing_pinned_credential_message(
-    provider: str, policy: str, missing_fix: str, *, sandbox_login: bool
-) -> str:
-    if sandbox_login and policy == "subscription":
+def _missing_pinned_credential_message(provider: str, policy: str, missing_fix: str) -> str:
+    if policy == "subscription":
         return f"{provider}: not signed in inside the Sandbox; {missing_fix}"
     return (
         f"{provider}: no usable credential under auth = '{policy}'; provide the pinned credential"
@@ -3663,15 +3592,12 @@ def _check_agent_auth_token(
     missing_fix: str = "",
     is_default: bool = True,
     missing_fails: bool = False,
-    sandbox_login: bool = False,
 ) -> None:
     """ADR 0018: verify the agent's credential where it actually lives (not assumed)."""
     _warn = _warning_sink(_warn, "agent.credential-missing", subject=provider)
-    plan = plan or auth_token.credential_plan(provider, policy, sandbox_login=sandbox_login)
+    plan = plan or auth_token.credential_plan(provider, policy)
     if not auth_token.defers_to_cli(policy) and plan.selected is None:
-        message = _missing_pinned_credential_message(
-            provider, policy, missing_fix, sandbox_login=sandbox_login
-        )
+        message = _missing_pinned_credential_message(provider, policy, missing_fix)
         if _fail:
             _fail(message, missing_fix)
         else:
@@ -3694,273 +3620,6 @@ def _check_agent_auth_token(
     if effective.overridden:
         line += " — outranks " + ", ".join(effective.overridden)
     _pass(line)
-
-
-def _rotation_free_state(
-    provider: str, policy: str, plan: auth_token.CredentialPlan | None = None
-) -> tuple[bool, bool, str | None]:
-    """The credentials that could cover *provider*: ``(api_key, env_token, stored)``.
-
-    An exported API key outranks every other credential under the agent CLI's
-    precedence AND never rotates, so it satisfies the rotation-free check — it
-    also makes a `booley auth` token inert, so recommending one would steer the
-    user to a credential the key overrides anyway.
-
-    Under ``auth = "subscription"`` Booley scrubs the API keys from agent envs,
-    so none of them can be the rotation-free credential. For Codex that covers
-    its env/stored key too (its token IS an API key).
-    """
-    plan = plan or auth_token.credential_plan(provider, policy)
-    credential = auth_token.CREDENTIALS[provider]
-    values = dict(plan.values)
-    api_key = credential.env_var != auth_token.API_KEY_ENV[provider] and bool(
-        values.get(auth_token.API_KEY_ENV[provider])
-    )
-    env_token = credential.env_var in plan.allowed_env and bool(os.environ.get(credential.env_var))
-    stored = (
-        auth_token.read_stored_token(provider) if credential.env_var in plan.allowed_env else None
-    )
-    return api_key, env_token, stored
-
-
-def _host_login_can_rotate(provider: str) -> bool:
-    """Whether a host-side login may hold *provider*'s refresh token too.
-
-    On the host the agents use the host login itself. In a Sandbox only a
-    credential seeded from the host shares its refresh token, and Booley
-    binds that seed at the app's sidecar path.
-    """
-    if not runtime_context.inside_session_runtime():
-        return True
-    return Path(dc._APP_CREDS_SEED_TARGET[provider]).is_file()
-
-
-def _subscription_basis(policy_recorded: bool) -> str:
-    """Why the rotation-risk NOTE accepts the risk: a recorded ``subscription`` or the fallback."""
-    if policy_recorded:
-        return "accepted by explicit auth = 'subscription'"
-    return "the fallback policy auth = 'subscription' applies"
-
-
-def _report_refreshing_login(
-    provider: str, policy: str, policy_recorded: bool, note_sink: Check, warn: Warn
-) -> None:
-    """Report that *provider*'s agents use a refreshing login, with no rotation-free credential."""
-    label = _AGENT_APP_LABELS[provider]
-    if not _host_login_can_rotate(provider):
-        note_sink(
-            f"{label}: no rotation-free credential; agents use a refreshing login made "
-            "inside the Sandbox, which no host-side login can revoke"
-        )
-        return
-    message = (
-        f"{label}: no rotation-free credential; agents use a refreshing one, which a "
-        "host-side login can revoke mid-run"
-    )
-    if policy == "subscription":
-        note_sink(f"{message} ({_subscription_basis(policy_recorded)})")
-    else:
-        warn(message, f"booley auth --cli {provider}")
-
-
-def _check_oauth_token(
-    provider: str,
-    _pass: Check,
-    _warn: Warn,
-    _skip: Check,
-    policy: str = "subscription",
-    *,
-    _note: Check | None = None,
-    plan: auth_token.CredentialPlan | None = None,
-    is_default: bool = True,
-    policy_recorded: bool = True,
-) -> None:
-    """Report whether agents run on a rotation-free credential or a refreshing one.
-
-    The default credential of BOTH apps refreshes, and refreshing ROTATES it: the
-    host and the container hold copies of the same refresh token, so an unrelated
-    agent session on the host can revoke a running container's copy and turn every
-    in-flight agent into "Not logged in". The rotation-free alternative is
-    per-app — Claude's one-year `claude setup-token`, Codex's API key — and
-    neither can be revoked by a refresh elsewhere. Advisory: plenty of short runs
-    are fine on subscription creds, but a multi-hour headless run is not.
-
-    Stays a WARN (see :class:`_Reporter`) in the visitor mode and under ``api_key``:
-    it names a real, reachable failure mode with a one-command remedy. A
-    ``subscription`` policy accepts that tradeoff, so it is a NOTE: "explicit" when
-    booley.toml records it, the fallback policy otherwise (``policy_recorded``).
-    In a Sandbox without the app's seed sidecar the login was made inside it, no
-    host-side login shares its refresh token, and the finding is a NOTE too.
-    A CLI the Project does not list gets no line -- see :class:`_AgentAudit`.
-    """
-    note_sink = _note or _pass
-    _warn = _warning_sink(_warn, "agent.rotation-risk", subject=provider)
-    if not _agent_app_installed(provider):
-        reason = _provider_not_installed_reason(provider, is_default=is_default)
-        _skip(f"rotation-free credential check skipped - {reason}")
-        return
-    plan = plan or auth_token.credential_plan(provider, policy)
-    if policy == "api_key" and plan.selected is None:
-        return
-    label = _AGENT_APP_LABELS[provider]
-    credential = auth_token.CREDENTIALS[provider]
-    api_key_var = auth_token.API_KEY_ENV[provider]
-    api_key, env_token, stored = _rotation_free_state(provider, policy, plan)
-    if not api_key and not env_token and not stored:
-        _report_refreshing_login(provider, policy, policy_recorded, note_sink, _warn)
-        return
-    # F-18: `stored` is truthy when the token comes from the read-only sidecar
-    # seed too (the in-container case), but the privacy check only stats the
-    # config-dir path. When that file is absent the mode is None → "not
-    # private", firing an unfixable "chmod 600 <missing file>" WARN. Gate on the
-    # config file actually existing (mode is not None), so the hint is only
-    # shown where the chmod is real and actionable.
-    if (
-        stored
-        and auth_token.stored_token_mode(provider) is not None
-        and not auth_token.stored_token_is_private(provider)
-    ):
-        _warn(
-            f"{label}: stored credential is readable by others: {auth_token.token_path(provider)}",
-            f"chmod 600 {quote_arg(str(auth_token.token_path(provider)))}",
-        )
-        return
-    if api_key:
-        note = f" — it outranks the stored {credential.label}" if env_token or stored else ""
-        _pass(f"{label}: rotation-free API key configured ({api_key_var}, bills per token){note}")
-        return
-    source = credential.env_var if env_token else str(auth_token.token_path(provider))
-    _pass(f"{label}: rotation-free {credential.label} configured ({source})")
-
-
-def _claude_creds_expiry(path: Path) -> float | None:
-    """``claudeAiOauth.expiresAt`` (epoch seconds) from *path*, or ``None``.
-
-    ``None`` covers absent AND unparseable/field-less files — the presence
-    checks elsewhere own those; this helper only feeds the expiry check.
-    """
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        expires_ms = data["claudeAiOauth"]["expiresAt"]
-        return float(expires_ms) / 1000.0
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
-
-
-def _subscription_expiry_message(
-    expiry: float,
-    now: float,
-    prefix: str,
-    suffix: str = "",
-    *,
-    display_overrides: dict[str, str] | None = None,
-) -> str:
-    """Keep a frozen diagnostic message and an independent console clock."""
-    legacy = (
-        format_human_datetime(datetime.fromtimestamp(expiry).astimezone())
-        if expiry > 0
-        else "epoch 0"
-    )
-    recorded = f"{prefix}{legacy}{suffix}"
-    if display_overrides is not None:
-        shown = format_clock(expiry, now=now) if expiry > 0 else "epoch 0"
-        display_overrides[recorded] = f"{prefix}{shown}{suffix}"
-    return recorded
-
-
-def _check_subscription_creds_health(
-    provider: str,
-    _pass: Check,
-    _warn: Warn,
-    policy: str = "subscription",
-    *,
-    plan: auth_token.CredentialPlan | None = None,
-    display_overrides: dict[str, str] | None = None,
-) -> None:
-    """A PRESENT subscription login can still be DEAD — check what's checkable.
-
-    Claude's ``.credentials.json`` carries a machine-readable
-    ``claudeAiOauth.expiresAt``; an expired one means the CLI must refresh at
-    session start, and in-container that routinely fails (the host's own
-    refresh ROTATES the shared refresh token; the 2026-07-23 incident wedged
-    the file at ``expiresAt: 0`` and crashed every ticket at launch while
-    doctor stayed green). In-container the seed SIDECAR is checked too: a
-    single-file bind pins the host file's inode at container start, so after a
-    host refresh the postStart re-copy re-seeds an already-dead snapshot.
-
-    Only a WARN, and only when no rotation-free credential covers agent runs —
-    with one present the creds file is an unused fallback (Codex has no
-    comparable expiry field, so this is Claude-only).
-    """
-    _warn = _warning_sink(_warn, "agent.subscription-credential-expired", subject=provider)
-
-    from booley.runtime import runtime_context
-
-    if (
-        provider != auth_token.APP_CLAUDE
-        or not host_environment.inspect_agent_installation("claude").installed
-    ):
-        return
-    app = auth_token.APP_CLAUDE
-    selected = (plan or auth_token.credential_plan(app, policy)).selected
-    rotation_free = bool(selected and selected.rotation_free)
-    if policy == "api_key":
-        return
-
-    now = wall_clock()
-    creds_path = auth_token.subscription_creds_path(app)
-    expiry = _claude_creds_expiry(creds_path)
-    if expiry is not None and expiry <= now:
-        if rotation_free:
-            _pass(
-                _subscription_expiry_message(
-                    expiry,
-                    now,
-                    f"subscription login at {creds_path} is expired (",
-                    ") — harmless: agents run on the rotation-free credential",
-                    display_overrides=display_overrides,
-                )
-            )
-        else:
-            if _host_login_can_rotate(app):
-                suffix, fix = (
-                    ") and refresh fails once the host has rotated the shared refresh token — agents then crash at launch",
-                    f"booley auth --cli {app}  (or refresh the host login and recreate the container)",
-                )
-            else:
-                suffix, fix = (
-                    ") and must refresh when an agent starts — agents crash at launch if that refresh fails",
-                    "sign in again inside the Sandbox: run claude and use /login",
-                )
-            _warn(
-                _subscription_expiry_message(
-                    expiry,
-                    now,
-                    f"subscription login at {creds_path} is expired (",
-                    suffix,
-                    display_overrides=display_overrides,
-                ),
-                fix,
-            )
-    elif expiry is not None:
-        _pass(
-            _subscription_expiry_message(
-                expiry, now, "subscription login valid until ", display_overrides=display_overrides
-            )
-        )
-
-    if not runtime_context.inside_session_runtime():
-        return
-    seed_path = Path(dc._APP_CREDS_SEED_TARGET[app])
-    seed_expiry = _claude_creds_expiry(seed_path)
-    if seed_expiry is not None and seed_expiry <= now and not rotation_free:
-        _warn(
-            f"credentials seed {seed_path} is expired — the single-file bind is pinned "
-            "to a pre-refresh inode, so every container (re)start re-seeds dead "
-            "credentials",
-            "recreate the container to re-bind the current host file — or store a "
-            f"rotation-free credential: booley auth --cli {app}",
-        )
 
 
 def _run_project_checks(
@@ -4420,21 +4079,18 @@ def _check_agent_backend_health(
             (_note or _pass)("worker backend health check skipped - set [agent] auth first")
             return
         cfg = get_backend_config()
-        if authority is not None and _sandbox_login_enabled(authority):
+        if authority is not None and not runtime_context.inside_session_runtime():
             default_cli = cfg.settings.default_cli
-            sandbox_sub = _is_sandbox_subscription(
-                authority, default_cli, cfg.settings.auth_for(default_cli), sandbox_login=True
-            )
-            if sandbox_sub and not runtime_context.inside_session_runtime():
+            if _is_sandbox_subscription(
+                authority, default_cli, cfg.settings.auth_for(default_cli)
+            ):
                 if not deep:
                     (_note or _pass)(
                         f"worker backend ({cfg.active_backend.name}): "
                         "subscription sign-in is checked inside the Sandbox"
                     )
                 return
-            warning = cfg.active_backend.health_check(sandbox_login=sandbox_sub)
-        else:
-            warning = cfg.active_backend.health_check()
+        warning = cfg.active_backend.health_check()
     except (ImportError, AttributeError, RuntimeError, OSError, ValueError) as exc:
         _warn(f"worker backend health check failed: {exc}")
         return
@@ -6061,7 +5717,7 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
     the FAIL hint is often read from the host (where the same files sit under
     ``<repo>/.booley/``). For that well-known mount, print the
     repo-relative rendering that resolves on both host and runtime; any other Booley Directory
-    (host default, or an explicit ``[project].dir`` override) is printed as-is.
+    (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
     """
     if project.booley_dir.as_posix() not in {
         dc.BOOLEY_DIR_TARGET,

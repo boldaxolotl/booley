@@ -292,93 +292,6 @@ def test_stealth_cores_copied_into_worktree(tmp_path: Path) -> None:
     assert (stealth / "top.core").is_file()
 
 
-@pytest.mark.parametrize("stealth_cores", [True, False], ids=["stealth-cores", "config-only"])
-def test_relocated_booley_directory_is_mirrored_to_its_own_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stealth_cores: bool
-) -> None:
-    """#2917: a relocated Booley Directory is mirrored to ``<wt>/<dir>``, never ``.booley``."""
-    from booley.core.booley_dir import reset_cache
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    _init_repo(tmp_path)
-    (tmp_path / ".git" / "info" / "exclude").write_text("/state\n", encoding="utf-8")
-    state = tmp_path / "state"
-    state.mkdir()
-    (state / "booley.toml").write_text("# state\n", encoding="utf-8")
-    if stealth_cores:
-        (state / "cores" / "ip").mkdir(parents=True)
-        (state / "cores" / "ip" / "top.core").write_text(
-            "CAPI=2:\nname: x:ip:top:1.0\n", encoding="utf-8"
-        )
-
-    with baseline_worktree(tmp_path, "HEAD~1") as wt:
-        assert (wt / "state" / "booley.toml").read_text(encoding="utf-8") == "# state\n"
-        assert (wt / "state" / "cores" / "ip" / "top.core").is_file() is stealth_cores
-        assert not (wt / ".booley").exists()
-
-
-def test_relocated_directory_is_mirrored_when_the_baseline_ref_lacks_the_setting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#2917: a root ``booley.toml`` the ref does not carry leaves the baseline on ``.booley``.
-
-    Walk-up then finds only ``<wt>/.booley``, so the relocated source is mirrored there
-    even without stealth cores instead of leaving the baseline with no Booley Directory.
-    """
-    from booley.core.booley_dir import reset_cache
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    _init_repo(tmp_path)
-    (tmp_path / ".git" / "info" / "exclude").write_text("/state\n/booley.toml\n", encoding="utf-8")
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    state = tmp_path / "state"
-    state.mkdir()
-    (state / "booley.toml").write_text("# state\n", encoding="utf-8")
-
-    with baseline_worktree(tmp_path, "HEAD~1") as wt:
-        assert (wt / ".booley" / "booley.toml").read_text(encoding="utf-8") == "# state\n"
-
-
-def test_relocated_paired_checkout_baseline_lands_in_its_own_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#2917: the Paired Checkout baseline is checked out at the relocated directory."""
-    from booley.core.booley_dir import reset_cache
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    outer = tmp_path / "outer"
-    outer.mkdir()
-    (outer / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    _init_repo(outer)
-    (outer / ".git" / "info" / "exclude").write_text("/state\n", encoding="utf-8")
-
-    project = outer / "state"
-    (project / "cores").mkdir(parents=True)
-    _git(project, "init", "-q")
-    _git(project, "config", "user.email", "t@example.com")
-    _git(project, "config", "user.name", "Test")
-    (project / ".gitignore").write_text("/worktrees/\n", encoding="utf-8")
-    (project / "cores" / "top.core").write_text("recipe: baseline\n", encoding="utf-8")
-    _commit_all(project, "project baseline")
-
-    ticket = project / "worktrees" / "ticket"
-    _git(outer, "worktree", "add", "-b", "ticket", str(ticket), "HEAD")
-    paired = ticket / "state"
-    _git(project, "worktree", "add", "-b", "booley-ticket/ticket", str(paired), "master")
-    _git(paired, "branch", "--set-upstream-to=master")
-    (paired / "cores" / "top.core").write_text("recipe: current\n", encoding="utf-8")
-    _commit_all(paired, "change target recipe")
-
-    with baseline_worktree(ticket, "HEAD") as baseline:
-        frozen = baseline / "state" / "cores" / "top.core"
-        assert frozen.read_text(encoding="utf-8") == "recipe: baseline\n"
-        assert not (baseline / ".booley").exists()
-
-
 def test_paired_project_uses_ticket_fork_recipe(tmp_path: Path) -> None:
     """A ticket's Paired Checkout contributes its old Target definition."""
     outer = tmp_path / "outer"
@@ -877,20 +790,6 @@ def test_standalone_project_baseline_failure_cleans_worktree(tmp_path, monkeypat
     assert not list((root / ".booley").glob(".baseline-wt-*"))
 
 
-def test_baseline_prefers_fixed_pair_over_configured_standalone(tmp_path, monkeypatch):
-    root, revision = _project_topology_checkout(tmp_path, monkeypatch, "linked")
-    external = tmp_path / "configured-project"
-    external.mkdir()
-    _init_repo(external)
-    (root / "booley.toml").write_text(
-        f'[project]\ndir = "{external.as_posix()}"\n', encoding="utf-8"
-    )
-    with baseline_worktree(root, revision) as baseline:
-        _assert_topology_baseline(baseline, root, "sim_core")
-        assert not (baseline / ".booley/.git").exists()
-    assert not baseline.exists()
-
-
 def _link_project_checkout(tmp_path: Path, project: Path) -> None:
     from booley.runtime.filesystem_utils import safe_rmtree
 
@@ -928,9 +827,6 @@ def test_external_standalone_project_baseline_copies_cores(tmp_path, monkeypatch
     (project / "cores").mkdir()
     (project / "cores/top.core").write_text("CAPI=2:\nname: acme:lib:top:1\n", encoding="utf-8")
     _commit_all(project, "add top core")
-    (root / "booley.toml").write_text(
-        f'[project]\ndir = "{project.as_posix()}"\n', encoding="utf-8"
-    )
     monkeypatch.setenv("BOOLEY_DIR", str(project))
     reset_cache()
     with baseline_worktree(root, "HEAD~1") as baseline:

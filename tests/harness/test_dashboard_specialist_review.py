@@ -21,7 +21,7 @@ from tests.harness.test_dashboard_run_specialist import empty_home as empty_home
 checkout = run_tests.checkout
 empty_home = empty_home_fixture
 
-SIGN_IN = "run claude and use /login, or on the host: booley auth --cli claude"
+SIGN_IN = "run claude and use /login"
 BASE_ARGUMENTS = ("--category", "rtl", "--focus", "bugs", "--scope", "fifo.v")
 
 
@@ -68,7 +68,7 @@ def test_review_shows_the_first_usable_fallback_entry(checkout, empty_home, monk
             id="visitor-warns",
         ),
         # A missing auth bills the subscription, which has no login here.
-        pytest.param("", "subscription", [], "no subscription credential found", id="host"),
+        pytest.param("", "subscription", [], "not signed in inside the Sandbox", id="host"),
     ],
 )
 def test_a_missing_credential_warns_a_visitor_and_refuses_a_host(

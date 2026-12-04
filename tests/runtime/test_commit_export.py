@@ -189,12 +189,10 @@ def test_destination_inside_working_tree_or_booley_directory_is_refused(
 
     repo = new_repository(tmp_path / "repo")
     write(repo / "a.v", "x")
-    external = tmp_path / "external-booley"
-    write(repo / "booley.toml", f'[project]\ndir = "{external.as_posix()}"\n')
     head = commit_all(repo)
     destination = {
         "working-tree": repo / "sub" / "out",
-        "booley-directory": external / "out",
+        "booley-directory": repo / ".booley" / "out",
         "exists": tmp_path,
     }[place]
 
@@ -202,20 +200,7 @@ def test_destination_inside_working_tree_or_booley_directory_is_refused(
         export_commit(repo, head, destination)
 
     assert not (repo / "sub").exists()
-    assert not external.exists()
-
-
-def test_exported_booley_directory_outside_export_is_refused(tmp_path: Path) -> None:
-
-    repo = new_repository(tmp_path / "repo")
-    write(repo / "a.v", "x")
-    write(repo / "booley.toml", f'[project]\ndir = "{(tmp_path / "live-booley").as_posix()}"\n')
-    head = commit_all(repo)
-    # The live tree no longer says so: only the committed file does.
-    (repo / "booley.toml").unlink()
-
-    assert_refused(repo, head, tmp_path / "out", "live directory")
-    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".out.")] == []
+    assert not (repo / ".booley").exists()
 
 
 def make_submodule(tmp_path: Path) -> tuple[Path, Path, str, str]:
