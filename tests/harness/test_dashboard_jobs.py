@@ -543,10 +543,11 @@ def test_job_view_enrichment_records_tools_resources_and_rejects_invalid(tmp_pat
         is None
     )
     assert view_with(None).recorded_resources is None
-    assert view_with(None).recorded_tools == ""
+    assert view_with(None).recorded_eda_tools == ""
     assert (
-        view_with({"eda_tools": {"b": None, "a": "verilator"}}).recorded_tools
+        view_with({"eda_tools": {"b": None, "a": "verilator"}}).recorded_eda_tools
         == "a: verilator, b: not recorded"
     )
-    assert view_with({"eda_tools": {"a": None}}).recorded_tools == ""
-    assert view_with({"eda_tool": "yosys"}).recorded_tools == "yosys"
+    assert view_with({"eda_tools": {"a": None}}).recorded_eda_tools == ""
+    assert view_with({"eda_tool": "yosys\t\n2"}).recorded_eda_tools == "yosys  2"
+    assert view_with({"eda_tool": "\x1b[31mverilator"}).recorded_eda_tools == ""

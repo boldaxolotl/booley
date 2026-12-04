@@ -153,5 +153,5 @@ class ProcessSampler:
                 self._previous.clear()
             self._previous[identity] = now, tree, ticks, peak
             return ProcessResources(cpu, memory, peak)
-        except (OSError, ValueError, KeyError, IndexError, AttributeError, ZeroDivisionError):
+        except (OSError, ValueError, KeyError, IndexError, ZeroDivisionError):
             return ProcessResources()

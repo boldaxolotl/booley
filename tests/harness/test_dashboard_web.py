@@ -538,6 +538,7 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
     ]
     by_id = {row["run_id"]: row for row in first["now"]}
     assert by_id["run-q"] == {
+        "card_key": by_id["run-q"]["card_key"],
         "run_id": "run-q",
         "handle": "J-SIM?",
         "flow": "sim",
@@ -598,7 +599,12 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         13: {"owner": "agent-1"},
         14: {"report": {"resources": {"cpu_user_s": 0, "cpu_sys_s": 0, "peak_rss_mb": 1e308}}},
         15: {"owner": "agent-1", "read_at": "2026-10-08T10:00:10Z"},
-        16: {"ended": None, "owner": "agent-1", "read_at": "2026-10-08T10:00:16Z"},
+        16: {
+            "started": "2026-10-08T10:00:16Z",
+            "ended": None,
+            "owner": "agent-1",
+            "read_at": "2026-10-08T10:00:16Z",
+        },
     }
     for i in range(52):
         status, code = ("cancelled", 130) if i == 10 else ("done", i % 3)
@@ -625,11 +631,19 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
 
     jobs = body["results"]["jobs"]
     assert len(jobs) == 50
-    assert (jobs[0]["target"], jobs[1]["target"], jobs[0]["owner"]) == ("sa", "t51", "you")
+    stamps = [row["ended_at"] or row["started_at"] for row in jobs]
+    assert stamps == sorted(stamps, reverse=True)
+    assert (jobs[0]["target"], jobs[1]["target"], jobs[-1]["target"], jobs[0]["owner"]) == (
+        "sa",
+        "t51",
+        "t3",
+        "you",
+    )
     assert (body["results"]["passed"], body["results"]["failed"]) == (18, 31)
     by_target = {row["target"]: row for row in jobs}
     assert (jobs[1]["result"], by_target["t10"]["result"]) == ("PASSED", "CANCELLED")
     assert by_target["t12"] == {
+        "card_key": by_target["t12"]["card_key"],
         "run_id": "run-12",
         "handle": "J-SIM?",
         "flow": "sim",
@@ -660,10 +674,11 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         by_target["t13"]["read_text"],
         by_target["t13"]["unread"],
     ) == ("FAILED", "unread", True)
-    assert (by_target["t14"]["resources"], by_target["t15"]["read_text"]) == (
-        None,
-        "12:00 · 08 OCT 2026 · 0s after end",
-    )
+    assert (
+        by_target["t14"]["resources"],
+        by_target["t15"]["read_text"],
+        by_target["t16"]["read_text"],
+    ) == (None, "12:00 · 08 OCT 2026 · 0s after end", "12:00 · 08 OCT 2026")
     assert (
         by_target["t20"]["report_url"],
         by_target["t20"]["headline"],
@@ -1163,7 +1178,12 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
     assert "<b>x</b>" not in one
     for bad in ("null", "undefined", "NaN", "1970"):
         assert bad not in one, bad
-    bare_card = next(card for card in one.split("<article ") if 'data-run-id="run-bare"' in card)
+    bare_key = next(
+        j["card_key"] for j in first["body"]["results"]["jobs"] if j["run_id"] == "run-bare"
+    )
+    bare_card = next(
+        card for card in one.split("<article ") if f'data-card-key="{bare_key}"' in card
+    )
     for absent in ("EDA tool", "Read", "CPU time", "Peak memory"):
         assert absent not in bare_card, absent
     assert "leak" not in one
@@ -1177,6 +1197,15 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
     monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+00:00")
     _queued_world(world)
     _job(world, "run-r", world.wt, target="t_run", status="running", pid=LIVE_PID, rss_kb=4096)
+    _job(
+        world,
+        "run-r",
+        world.wt,
+        target="t_run_other",
+        session="sess2",
+        status="running",
+        started="2026-10-08T10:00:05Z",
+    )
     _job(
         world,
         "run-p",
@@ -1200,16 +1229,22 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         third = _reply(client, world.wt)
         js = _page_js(client)
 
+    live_by_target = {row["target"]: row["card_key"] for row in first["body"]["now"]}
+    res_by_target = {row["target"]: row["card_key"] for row in second["body"]["results"]["jobs"]}
+    key_r, key_other = live_by_target["t_run"], live_by_target["t_run_other"]
+    key_p, key_new = res_by_target["t_pass"], res_by_target["t_new"]
+    assert key_r != key_other
+
     probe = _run_page(
         js,
         {
             "search": _search(world.wt),
             "responses": [first, second, third],
             "steps": [
-                {"toggle": "live", "target": {"dataset": {"runId": "run-r"}, "open": True}},
-                {"toggle": "results", "target": {"dataset": {"runId": "run-p"}, "open": True}},
+                {"toggle": "live", "target": {"dataset": {"cardKey": key_r}, "open": True}},
+                {"toggle": "results", "target": {"dataset": {"cardKey": key_p}, "open": True}},
                 {"poll": True},
-                {"toggle": "live", "target": {"dataset": {"runId": "run-r"}, "open": False}},
+                {"toggle": "live", "target": {"dataset": {"cardKey": key_r}, "open": False}},
                 {"poll": True},
             ],
         },
@@ -1218,18 +1253,29 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
     initial_live = probe["views"][0]["live"]["html"]
     initial_res = probe["views"][0]["results"]["html"]
     assert "live-res" in initial_live and "4.0 MiB" in initial_live
-    assert '<details class="job-details" data-run-id="run-r">' in initial_live
-    assert '<details class="job-details" data-run-id="run-p">' in initial_res
+    assert f'<details class="job-details" data-card-key="{key_r}">' in initial_live
+    assert f'<details class="job-details" data-card-key="{key_other}">' in initial_live
+    assert f'<details class="job-details" data-card-key="{key_p}">' in initial_res
     for text in ("Exit code", ">0<", "verilator", "Test: smoke", "20s after end", "32.0 MiB"):
         assert text in initial_res, text
     after_poll1 = probe["views"][3]
-    assert '<details class="job-details" data-run-id="run-r" open>' in after_poll1["live"]["html"]
     assert (
-        '<details class="job-details" data-run-id="run-p" open>' in after_poll1["results"]["html"]
+        f'<details class="job-details" data-card-key="{key_r}" open>'
+        in after_poll1["live"]["html"]
     )
-    assert '<details class="job-details" data-run-id="run-new">' in after_poll1["results"]["html"]
+    assert (
+        f'<details class="job-details" data-card-key="{key_other}">' in after_poll1["live"]["html"]
+    )
+    assert (
+        f'<details class="job-details" data-card-key="{key_p}" open>'
+        in after_poll1["results"]["html"]
+    )
+    assert (
+        f'<details class="job-details" data-card-key="{key_new}">'
+        in after_poll1["results"]["html"]
+    )
     after_poll2 = probe["views"][5]
-    assert '<details class="job-details" data-run-id="run-r">' in after_poll2["live"]["html"]
+    assert f'<details class="job-details" data-card-key="{key_r}">' in after_poll2["live"]["html"]
 
 
 def test_a_rows_times_are_in_the_users_timezone_whatever_the_browsers(

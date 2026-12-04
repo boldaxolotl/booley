@@ -12,6 +12,7 @@ from typing import NamedTuple
 from booley.core.booley_layout import JOB_LOGS_DIR_NAME
 from booley.core.boundary import as_dict, as_float
 from booley.harness.standalone_job import standalone_jobs_dir
+from booley.presentation.report_results import literal
 from booley.runtime import job_records
 from booley.runtime.handles import HandleStore, job_handle_expired
 from booley.runtime.job_observation import JobObservation, JobObserver
@@ -54,27 +55,19 @@ class JobView(JobObservation):
         return (user + system, peak) if math.isfinite(user + system) else None
 
     @property
-    def recorded_tools(self) -> str:
+    def recorded_eda_tools(self) -> str:
         """EDA tools recorded in the Flow report, or ``""`` when absent or malformed."""
         report = self.report or {}
         if tools := as_dict(report.get("eda_tools")):
             pairs = sorted(
-                (clean_text(k), clean_text(v)) for k, v in tools.items() if clean_text(k)
+                (literal(k), literal(v) if isinstance(v, str) else "")
+                for k, v in tools.items()
+                if isinstance(k, str) and literal(k)
             )
             if any(v for _, v in pairs):
                 return ", ".join(f"{k}: {v or 'not recorded'}" for k, v in pairs)
-        tool = report.get("eda_tool") or report.get("tool")
-        return clean_text(tool) if isinstance(tool, str) else ""
-
-
-def clean_text(value: object, *, limit: int = 180) -> str:
-    """Single-line bounded text without control characters, or ``""``."""
-    if not isinstance(value, str) or any(
-        (ord(c) < 32 and c not in "\n\r\t") or 127 <= ord(c) < 160 for c in value
-    ):
-        return ""
-    text = value.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
-    return text[:limit] + ("…" if len(text) > limit else "")
+        eda_tool = report.get("eda_tool") or report.get("tool")
+        return literal(eda_tool) if isinstance(eda_tool, str) else ""
 
 
 @dataclass(frozen=True)
@@ -154,7 +147,7 @@ class JobReader:
         return JobSnapshot(rows, (*observed.diagnostics, *diagnostics))
 
 
-def _configured_tool(
+def _configured_eda_tool(
     rec: job_records.JobRecord,
     state: str,
     checkout: str | None,
@@ -218,7 +211,7 @@ def _job_view(
         queue_position=job.queue_position,
         handle=handle,
         checkout=checkout,
-        eda_tool=_configured_tool(record, state, checkout, catalogs),
+        eda_tool=_configured_eda_tool(record, state, checkout, catalogs),
     )
 
 

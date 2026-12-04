@@ -134,10 +134,11 @@
     if (full && hasVal(r.peak_memory_bytes)) parts.push('Peak ' + formatBytes(r.peak_memory_bytes));
     return parts.join(' · ');
   }
-  function detailsHtml(runId, rowsHtml) {
+  function cardKey(job) { return job.card_key || job.run_id || ''; }
+  function detailsHtml(key, rowsHtml) {
     if (!rowsHtml) return '';
-    var openAttr = runId && openCards[runId] ? ' open' : '';
-    var idAttr = runId ? ' data-run-id="' + escapeHtml(runId) + '"' : '';
+    var openAttr = key && openCards[key] ? ' open' : '';
+    var idAttr = key ? ' data-card-key="' + escapeHtml(key) + '"' : '';
     return '<details class="job-details"' + idAttr + openAttr + '><summary class="job-details-summary">' +
       '<span class="chev" aria-hidden="true">&#9656;</span>Details</summary><dl class="job-meta-grid">' +
       rowsHtml + '</dl></details>';
@@ -166,7 +167,7 @@
         escapeHtml(row.flow) + '</strong><span class="mono handle">' + escapeHtml(row.handle) +
         '</span>' + target + when + '</div>' + queueHtml(row) +
         '<div class="card-meta muted"><span class="owner">' + escapeHtml(row.owner) + '</span>' +
-        part(row.stage) + resHtml + '</div>' + detailsHtml(row.run_id, meta) + '</article>';
+        part(row.stage) + resHtml + '</div>' + detailsHtml(cardKey(row), meta) + '</article>';
     }).join('');
   }
 
@@ -198,7 +199,7 @@
       '</strong><span class="mono handle">' + escapeHtml(job.handle) + '</span>' +
       target + when + '</div>' + headline +
       '<div class="card-meta muted"><span class="owner">' + escapeHtml(job.owner) + '</span>' +
-      ended + unread + report + '</div>' + detailsHtml(job.run_id, meta) + '</article>';
+      ended + unread + report + '</div>' + detailsHtml(cardKey(job), meta) + '</article>';
   }
 
   function resultsInner(r) {
@@ -221,7 +222,7 @@
 
   function showSnapshot(s) {
     var alive = Object.create(null);
-    s.now.concat(s.results.jobs).forEach(function (j) { if (j.run_id) alive[j.run_id] = true; });
+    s.now.concat(s.results.jobs).forEach(function (j) { var k = cardKey(j); if (k) alive[k] = true; });
     Object.keys(openCards).forEach(function (id) { if (!alive[id]) delete openCards[id]; });
     renderHeader(s.header);
     var empty = s.now.length === 0 && s.results.jobs.length === 0;
@@ -243,15 +244,15 @@
 
   function handleCardToggle(event) {
     var t = event.target;
-    if (!t || !t.dataset || !t.dataset.runId) return;
-    if (t.open) openCards[t.dataset.runId] = true;
-    else delete openCards[t.dataset.runId];
+    if (!t || !t.dataset || !t.dataset.cardKey) return;
+    if (t.open) openCards[t.dataset.cardKey] = true;
+    else delete openCards[t.dataset.cardKey];
   }
   live.addEventListener('toggle', handleCardToggle, true);
   results.addEventListener('toggle', function (event) {
     var target = event.target;
     if (!target) return;
-    if (target.dataset && target.dataset.runId) { handleCardToggle(event); return; }
+    if (target.dataset && target.dataset.cardKey) { handleCardToggle(event); return; }
     if (target.id !== 'results-section') return;
     resultsOpen = Boolean(target.open);
     try {

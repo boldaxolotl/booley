@@ -46,7 +46,7 @@ def _sequence(value: object) -> Sequence[object]:
     return value if isinstance(value, (list, tuple)) else ()
 
 
-def literal(value: object) -> str:
+def literal(value: object, *, limit: int = _TEXT_LIMIT) -> str:
     """Accept only finite scalar values; terminal controls never reach the UI."""
     if isinstance(value, str):
         if any(
@@ -54,7 +54,7 @@ def literal(value: object) -> str:
         ):
             return ""
         value = value.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
-        return value[:_TEXT_LIMIT] + ("…" if len(value) > _TEXT_LIMIT else "")
+        return value[:limit] + ("…" if len(value) > limit else "")
     if isinstance(value, bool):
         return "yes" if value else "no"
     if as_float(value) is not None:

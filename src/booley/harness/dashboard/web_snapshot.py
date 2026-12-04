@@ -9,6 +9,7 @@ carry its start time, both formatted in the user's timezone.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -21,13 +22,12 @@ from booley.harness.dashboard.jobs import (
     FINISHED_JOB_STATES,
     JobReader,
     JobView,
-    clean_text,
     job_elapsed_seconds,
 )
 from booley.harness.dashboard.resources import ProcessSampler, Resources, ResourceSampler
 from booley.harness.dashboard.specialist_form import SimRun, sim_runs
 from booley.harness.dashboard.thread_titles import ThreadTitles
-from booley.presentation.report_results import present_job_report
+from booley.presentation.report_results import literal, present_job_report
 from booley.runtime import job_records, job_slots
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.handles import job_prefix
@@ -52,7 +52,7 @@ def read_snapshot(
     reader: JobReader,
     sampler: ResourceSampler,
     *,
-    processes: ProcessSampler | None = None,
+    processes: ProcessSampler,
     slots: Path | None,
     proc_root: Path,
     worktree: Path,
@@ -232,10 +232,8 @@ def _listed(jobs: Sequence[JobView]) -> tuple[list[JobView], list[JobView]]:
 
 
 def _sample_live_jobs(
-    unfinished: Sequence[JobView], processes: ProcessSampler | None, sample_now: float
+    unfinished: Sequence[JobView], processes: ProcessSampler, sample_now: float
 ) -> list[JobView]:
-    if processes is None:
-        return list(unfinished)
     out: list[JobView] = []
     for job in unfinished:
         ident = (
@@ -263,7 +261,7 @@ def _queue_detail(job: JobView) -> str | None:
         if job.queue_position is not None
         else job.queue
     )
-    return clean_text(text, limit=_QUEUE_DETAIL_LIMIT) or None
+    return literal(text, limit=_QUEUE_DETAIL_LIMIT) or None
 
 
 def _recorded_resources(job: JobView) -> dict[str, Any] | None:
@@ -295,6 +293,11 @@ def _read_text(job: JobView) -> str | None:
     return "unread" if rec.owner is not None else None
 
 
+def _card_key(job: JobView) -> str:
+    root, run_id = job.key
+    return f"{hashlib.sha256(root.encode()).hexdigest()[:12]}:{run_id}"
+
+
 def _extra_meta(job: JobView, args: Sequence[Any] | None = None) -> dict[str, Any]:
     started_at = job.record.run_started_at or job.record.started_at
     rows = (
@@ -305,6 +308,7 @@ def _extra_meta(job: JobView, args: Sequence[Any] | None = None) -> dict[str, An
         else args
     )
     return {
+        "card_key": _card_key(job),
         "run_id": job.record.run_id,
         "started_at": started_at,
         "started_text": format_human_datetime_safe(started_at) if started_at else None,
@@ -326,7 +330,7 @@ def _now_rows(
             "elapsed_s": job_elapsed_seconds(job, now),
             "queue_position": job.queue_position,
             "queue_detail": _queue_detail(job),
-            "eda_tool": clean_text(job.recorded_tools or job.eda_tool) or None,
+            "eda_tool": literal(job.recorded_eda_tools or job.eda_tool) or None,
             "resources": (
                 None
                 if job.cpu_percent is None and job.memory is None and job.peak_memory is None
@@ -374,7 +378,7 @@ def _results(
             "read_at": job.record.read_at,
             "read_text": _read_text(job),
             "unread": bool(job.record.owner is not None and not job.record.read_at),
-            "eda_tool": clean_text(job.recorded_tools) or None,
+            "eda_tool": literal(job.recorded_eda_tools) or None,
             "resources": _recorded_resources(job),
             "report_url": report_url(worktree, job),
             **_extra_meta(job, presentation.args),
