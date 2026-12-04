@@ -250,25 +250,19 @@ class TestMain:
         assert _push(_commit_file(repo, relative_path, "private project state\n")) == 1
         assert f"tracked path exposes project state: {relative_path}" in capsys.readouterr().err
 
-    def test_blocks_tracked_relocated_state_with_external_alias(self, repo, monkeypatch, capsys):
-        """A relative ``[project].dir`` names checkout state just as ``.booley`` does."""
-        _configure_external_project_state(repo, monkeypatch)
-        monkeypatch.setattr(pre_push_hook, "validate_push_configuration", lambda root: None)
-        (repo / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-        _enable_stealth(repo / "state")  # the relocated Booley Directory owns the choice
-        sha = _commit_file(repo, "state/docs/example.md", "private project state\n")
+    @pytest.mark.parametrize("spelling", ["relative", "absolute"])
+    def test_refuses_project_dir_key(self, repo, tmp_path, capsys, spelling):
+        value = "state" if spelling == "relative" else (tmp_path / "ext").as_posix()
+        toml_path = repo / "booley.toml"
+        toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
+        sha = _commit(repo, "docs: add notes")
 
         assert _push(sha) == 1
-        assert (
-            "tracked path exposes project state: state/docs/example.md" in capsys.readouterr().err
-        )
-
-    def test_booley_dir_equal_to_the_checkout_does_not_flag_every_path(self, repo, monkeypatch):
-        _configure_external_project_state(repo, monkeypatch)
-        monkeypatch.setattr(pre_push_hook, "validate_push_configuration", lambda root: None)
-        (repo / "booley.toml").write_text('[project]\ndir = "."\n', encoding="utf-8")
-
-        assert _push(_commit(repo, "docs: add notes")) == 0
+        err = capsys.readouterr().err
+        assert "[project].dir" in err
+        assert str(toml_path) in err
+        assert ".booley" in err
+        assert "delete the key" in err
 
     @pytest.mark.parametrize(
         "relative_path", [".booley_backup/example.md", "docs/.booley/example.md"]

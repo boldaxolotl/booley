@@ -50,7 +50,7 @@ _TOML_CACHE: dict | None = None
 def _load_toml_from_root(root: Path) -> dict | None:
     """Load booley.toml under the checkout's Booley Directory (legacy fallback included).
 
-    The directory is ``root``'s own ``[project].dir``, else ``root/.booley``.
+    The directory is ``root/.booley``.
 
     Returns the parsed dict, or None if no readable TOML is present. A file
     that exists but fails to parse/read is logged (not silently equated with
