@@ -1139,3 +1139,175 @@ def test_mutation_and_specialist_result_rows():
         ).result_rows
         == cov.result_rows
     )
+
+
+def test_report_presentation_metrics_highlights():
+    assert present_report(
+        report_of("sim", {"records": {"top": simulation_record(2, 0)}}, 0)
+    ).metrics == (ResultLine("Tests", "2/2 passed", "pass"),)
+    assert present_report(
+        report_of("sim", {"records": {"top": simulation_record(1, 1)}}, 1)
+    ).metrics == (
+        ResultLine("Tests", "1/2 passed", "fail"),
+        ResultLine("Cycles", "23", ""),
+        ResultLine("Failed", "test_bad · assertion", "fail"),
+    )
+    exec_only = {
+        "grade": "fail",
+        "observation_counts": {"execution": {"timeout": 1}},
+        "observations": [{"test": "t0", "execution": "timeout", "failure_kind": "timeout"}],
+    }
+    assert present_report(report_of("sim", {"records": {"top": exec_only}}, 1)).metrics == (
+        ResultLine("Failed", "t0 · timeout", "fail"),
+    )
+    cov_detail = {
+        "coverage": True,
+        "targets": {
+            "top": {
+                "simulation": "pass",
+                "collection": "complete",
+                "evaluation": "fail",
+                "coverage_metrics": {
+                    "line": {"percent": 82.5, "threshold": 90.0, "met": False},
+                    "toggle": {"percent": 95.0, "threshold": 80.0, "met": True},
+                },
+            }
+        },
+        "records": {"top": simulation_record(3, 0)},
+    }
+    assert present_report(report_of("sim", cov_detail, 1)).metrics == (
+        ResultLine("Coverage toggle", "95% (min 80%, met)", "pass"),
+        ResultLine("Tests", "3/3 passed", "fail"),
+        ResultLine("Coverage line", "82.5% (min 90%, missed)", "fail"),
+    )
+    assert present_report(
+        report_of("sim", {"mode": "elab-only", "targets": [{"target": "top", "passed": True}]}, 0)
+    ).metrics == (ResultLine("Elaborated", "1/1 Targets", "pass"),)
+    assert present_report(
+        report_of("lint", {"targets": ["top"], "total_warnings": 3, "eda_tools": {"top": "v"}}, 0)
+    ).metrics == (ResultLine("Warnings", "3", "warn"),)
+    lint_err = {
+        "total_warnings": 1,
+        "eda_tools": {"top": "verilator"},
+        "metrics": {"top": {"unavailable": "tool crashed"}},
+    }
+    assert present_report(report_of("lint", lint_err, 2)).metrics == (
+        ResultLine("Warnings", "1", "warn"),
+        ResultLine("Error", "tool crashed", "fail"),
+    )
+    synth_detail = {
+        "implementation": {
+            "grade": "error",
+            "results": {
+                "top": {
+                    "status": {
+                        "grade": "error",
+                        "infra_error": "yosys OOM",
+                        "failure_reasons": [],
+                    },
+                    "metrics": {
+                        "area_kge": 12,
+                        "wns_ns": -0.2,
+                        "fmax_mhz": 190,
+                        "cell_count": 400,
+                        "cells": 400,
+                    },
+                }
+            },
+        }
+    }
+    synth = present_report(report_of("synth", synth_detail, 2))
+    assert len(synth.metrics) == 4 and synth.metrics[-1] == ResultLine(
+        "Infra error", "yosys OOM", "fail"
+    )
+    assert [m.label for m in synth.metrics[:3]] == ["Area", "WNS", "Fmax"]
+    fpga_detail = {
+        "implementation": {
+            "grade": "fail",
+            "results": {
+                "top": {
+                    "status": {"grade": "fail", "failure_reasons": ["timing missed"]},
+                    "metrics": {
+                        "lut_count": 100,
+                        "ff_count": 200,
+                        "per_clock": {"clk": {"wns_ns": -1.0, "fmax_mhz": 90}},
+                    },
+                }
+            },
+        }
+    }
+    assert present_report(report_of("fpga", fpga_detail, 1)).metrics == (
+        ResultLine("LUTs", "100", ""),
+        ResultLine("FFs", "200", ""),
+        ResultLine("Clock clk", "WNS: -1.0 · Fmax: 90", ""),
+        ResultLine("Failure reason", "timing missed", "fail"),
+    )
+    assert present_report(
+        report_of(
+            "mutation", {"detected": 3, "not_detected": 1, "total_valid": 4, "min_detected": 3}, 0
+        )
+    ).metrics == (
+        ResultLine("Detected", "3/4 (min 3)", "pass"),
+        ResultLine("Not detected", "1", "warn"),
+    )
+    rev_d = {
+        "mode": "done",
+        "review_outcome": "corrective",
+        "gate_passed": False,
+        "CRITICAL": 1,
+        "MAJOR": 2,
+    }
+    assert present_job_report(
+        {"detail": rev_d}, endpoint="reviewer", exit_code=1, argv=[]
+    ).metrics == (
+        ResultLine("Verdict", "corrective", "fail"),
+        ResultLine("Critical", "1", "fail"),
+        ResultLine("Major", "2", "warn"),
+        ResultLine("Gate", "failed", "fail"),
+    )
+    ca_d = {
+        "closure_recommendation": "coverage_not_ready",
+        "eligibility": "eligible",
+        "recommendations": ["r1"],
+    }
+    assert present_job_report(
+        {"detail": ca_d}, endpoint="coverage_analyst", exit_code=0, argv=[]
+    ).metrics == (
+        ResultLine("Verdict", "coverage_not_ready", ""),
+        ResultLine("Eligibility", "eligible", ""),
+        ResultLine("Recommendations", "1", ""),
+    )
+    assert present_report(
+        {"flow": "sim", "exit_code": 2, "failure_reason": "docker lost"}
+    ).metrics == (ResultLine("Failure reason", "docker lost", "fail"),)
+    assert present_report({"flow": "sim", "exit_code": 0}).metrics == ()
+    assert present_report(report_of("sim", {"campaigns": {"c": {}}}, 2)).metrics == (
+        ResultLine(
+            "Result",
+            "delete its Simulation invocation directory and start a fresh run",
+            "attention",
+        ),
+    )
+    assert present_report(report_of("sim", {"targets": 2, "targets_passed": 1}, 1)).metrics == (
+        ResultLine("Targets", "1/2 passed", "fail"),
+    )
+    assert present_report(
+        report_of("sim", {"coverage": True, "targets": {"top": {"evaluation": "fail"}}}, 1)
+    ).metrics == (
+        ResultLine("Coverage", "0/1 Targets met", "fail"),
+        ResultLine(
+            "top", "simulation unavailable · collection unavailable · evaluation fail", "fail"
+        ),
+    )
+    synth_warn = {
+        "implementation": {
+            "grade": "warn",
+            "results": {"top": {"status": {"grade": "warn", "warning_reasons": ["high fanout"]}}},
+        }
+    }
+    assert present_report(report_of("synth", synth_warn, 0)).metrics == (
+        ResultLine("Warning", "high fanout", "warn"),
+    )
+    assert present_job_report(
+        {"detail": {"mode": "clean", "issues": 2}}, endpoint="reviewer", exit_code=0, argv=[]
+    ).metrics == (ResultLine("Pending", "2", "warn"),)

@@ -147,6 +147,7 @@ def _job(
     run_id: str,
     work_dir: Path | None,
     *,
+    endpoint: str = "sim",
     target: str | None = "uart",
     extra_argv: tuple[str, ...] = (),
     session: str | None = "sess1",
@@ -176,7 +177,7 @@ def _job(
     job_records.write_record(
         job_records.JobRecord(
             run_id,
-            "sim",
+            endpoint,
             started,
             60,
             argv=argv,
@@ -201,7 +202,12 @@ def _job(
         parent = (
             root.parent if standalone_report_root is None else standalone_report_root.resolve()
         )
-        path = parent / "flow-reports" / "sim" / run_id / "report.json"
+        folder = (
+            "flow-reports"
+            if endpoint in {"sim", "lint", "synth", "fpga", "mutation"}
+            else "mcp-tool-reports"
+        )
+        path = parent / folder / endpoint / run_id / "report.json"
         path.parent.mkdir(parents=True)
         path.write_bytes(json.dumps({"run_id": run_id, **report}).encode())
     return root
@@ -668,12 +674,22 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         ],
         "resources": {"cpu_s": 2.0, "peak_rss_bytes": 64 * MIB},
         "report_url": by_target["t12"]["report_url"],
+        "facts": [{"label": "t12", "value": "2/2 tests passed · grade pass", "semantic": ""}],
+        "metrics": [{"label": "Tests", "value": "2/2 passed", "semantic": "pass"}],
     }
     assert (
         by_target["t13"]["result"],
         by_target["t13"]["read_text"],
         by_target["t13"]["unread"],
-    ) == ("FAILED", "unread", True)
+        by_target["t13"]["facts"],
+        by_target["t13"]["metrics"],
+    ) == (
+        "FAILED",
+        "unread",
+        True,
+        [{"label": "Result", "value": "Summary unavailable", "semantic": "unknown"}],
+        [],
+    )
     assert (
         by_target["t14"]["resources"],
         by_target["t15"]["read_text"],
@@ -686,10 +702,136 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         by_target["t20"]["resources"],
         by_target["t20"]["read_text"],
         by_target["t20"]["unread"],
-    ) == (None, None, None, None, None, False)
+        by_target["t20"]["facts"],
+        by_target["t20"]["metrics"],
+    ) == (None, None, None, None, None, False, [], [])
     assert all("criterion" not in row for row in jobs)
     assert linked.status_code == 200
     assert linked.json() == {"run_id": "run-sa", "criterion_key": "k", "criterion_met": True}
+
+
+def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
+    cov_t = {
+        "simulation": "pass",
+        "collection": "complete",
+        "evaluation": "pass",
+        "coverage_metrics": {"line": {"percent": 94.0, "threshold": 80.0, "met": True}},
+    }
+    cov_r = {"grade": "pass", "observation_counts": {"functional": {"pass": 4, "fail": 0}}}
+    synth_r = {
+        "status": {"grade": "error", "infra_error": "yosys killed (OOM)", "failure_reasons": []},
+        "metrics": {"area_kge": 14.5, "wns_ns": -0.3},
+    }
+    fpga_r = {
+        "status": {"grade": "fail", "failure_reasons": ["WNS < 0"]},
+        "metrics": {
+            "lut_count": 320,
+            "ff_count": 128,
+            "per_clock": {"clk": {"wns_ns": -0.5, "fmax_mhz": 80}},
+        },
+    }
+    cases = [
+        (
+            "r-cov",
+            "sim",
+            0,
+            {"detail": {"coverage": True, "targets": {"top": cov_t}, "records": {"top": cov_r}}},
+        ),
+        (
+            "r-synth",
+            "synth",
+            2,
+            {"detail": {"implementation": {"grade": "error", "results": {"top": synth_r}}}},
+        ),
+        (
+            "r-fpga",
+            "fpga",
+            1,
+            {"detail": {"implementation": {"grade": "fail", "results": {"top": fpga_r}}}},
+        ),
+        (
+            "r-lint",
+            "lint",
+            0,
+            {"detail": {"total_warnings": 2, "eda_tools": {"top": "verilator"}}},
+        ),
+        (
+            "r-mut",
+            "mutation",
+            1,
+            {"detail": {"detected": 1, "not_detected": 2, "total_valid": 3, "min_detected": 3}},
+        ),
+        (
+            "r-rev",
+            "reviewer",
+            1,
+            {"detail": {"mode": "done", "review_outcome": "corrective", "gate_passed": False}},
+        ),
+        (
+            "r-ca",
+            "coverage_analyst",
+            0,
+            {
+                "detail": {
+                    "closure_recommendation": "coverage_not_ready",
+                    "eligibility": "eligible",
+                    "recommendations": ["add test"],
+                }
+            },
+        ),
+        ("r-topfail", "sim", 2, {"failure_reason": "container died"}),
+        ("r-bare", "sim", 0, None),
+    ]
+    for idx, (run_id, ep, code, rep) in enumerate(cases):
+        _job(
+            world,
+            run_id,
+            world.wt,
+            endpoint=ep,
+            target="top",
+            exit_code=code,
+            ended=f"2026-10-08T10:00:{idx:02d}Z",
+            report=rep,
+        )
+    with _client(world, monkeypatch) as client:
+        jobs = {row["run_id"]: row for row in _snapshot(client, world.wt)["results"]["jobs"]}
+    assert jobs["r-cov"]["metrics"] == [
+        {"label": "Coverage line", "value": "94% (min 80%, met)", "semantic": "pass"},
+        {"label": "Tests", "value": "4/4 passed", "semantic": "pass"},
+    ]
+    assert any(f["label"].strip() == "Coverage line" for f in jobs["r-cov"]["facts"])
+    assert jobs["r-synth"]["metrics"] == [
+        {"label": "Area", "value": "14.5", "semantic": ""},
+        {"label": "WNS", "value": "-0.3", "semantic": ""},
+        {"label": "Infra error", "value": "yosys killed (OOM)", "semantic": "fail"},
+    ]
+    assert {"label": "  Infra error", "value": "yosys killed (OOM)", "semantic": "fail"} in jobs[
+        "r-synth"
+    ]["facts"]
+    assert jobs["r-fpga"]["metrics"][-1] == {
+        "label": "Failure reason",
+        "value": "WNS < 0",
+        "semantic": "fail",
+    }
+    assert jobs["r-lint"]["metrics"] == [{"label": "Warnings", "value": "2", "semantic": "warn"}]
+    assert jobs["r-mut"]["metrics"][0] == {
+        "label": "Detected",
+        "value": "1/3 (min 3)",
+        "semantic": "fail",
+    }
+    assert jobs["r-rev"]["metrics"] == [
+        {"label": "Verdict", "value": "corrective", "semantic": "fail"},
+        {"label": "Gate", "value": "failed", "semantic": "fail"},
+    ]
+    assert jobs["r-ca"]["metrics"][0] == {
+        "label": "Verdict",
+        "value": "coverage_not_ready",
+        "semantic": "",
+    }
+    assert jobs["r-topfail"]["metrics"] == [
+        {"label": "Failure reason", "value": "container died", "semantic": "fail"}
+    ]
+    assert jobs["r-bare"]["facts"] == [] and jobs["r-bare"]["metrics"] == []
 
 
 @pytest.mark.parametrize("t3", ["available", "stalled", "unavailable"])
@@ -1161,6 +1303,8 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
         "queue-detail",
         "…</span>",
         '<div class="card-headline">2/2 tests passed · grade pass</div>',
+        '<div class="card-metrics"><span class="metric-chip sem-pass"><span class="metric-label">Tests</span><span class="metric-value mono">2/2 passed</span></span></div>',
+        '<dl class="job-facts-grid">',
         '<details id="results-section">',
         "pill-info",
         "pill-warning",
@@ -1184,7 +1328,14 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
     bare_card = next(
         card for card in one.split("<article ") if f'data-card-key="{bare_key}"' in card
     )
-    for absent in ("EDA tool", "Read", "CPU time", "Peak memory"):
+    for absent in (
+        "EDA tool",
+        "Read",
+        "CPU time",
+        "Peak memory",
+        "card-metrics",
+        "job-facts-grid",
+    ):
         assert absent not in bare_card, absent
     assert "leak" not in one
     assert "k · met" not in one
@@ -1206,6 +1357,17 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         status="running",
         started="2026-10-08T10:00:05Z",
     )
+    cov_d = {
+        "coverage": True,
+        "targets": {
+            "t_pass": {
+                "simulation": "pass",
+                "collection": "complete",
+                "evaluation": "pass",
+                "coverage_metrics": {"line": {"percent": 91.5, "threshold": 80.0, "met": True}},
+            }
+        },
+    }
     _job(
         world,
         "run-p",
@@ -1219,7 +1381,43 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         report={
             "eda_tool": "verilator",
             "resources": {"cpu_user_s": 1.0, "cpu_sys_s": 0.5, "peak_rss_mb": 32.0},
+            "detail": cov_d,
         },
+    )
+    synth_d = {
+        "implementation": {
+            "grade": "error",
+            "results": {
+                "t_fail": {
+                    "status": {
+                        "grade": "error",
+                        "infra_error": '<script>&"x"',
+                        "failure_reasons": [],
+                    },
+                    "metrics": {"area_kge": 10.5},
+                }
+            },
+        }
+    }
+    _job(
+        world,
+        "run-synth-fail",
+        world.wt,
+        endpoint="synth",
+        target="t_fail",
+        ended="2026-10-08T10:00:12Z",
+        exit_code=2,
+        report={"detail": synth_d},
+    )
+    _job(
+        world,
+        "run-lint-warn",
+        world.wt,
+        endpoint="lint",
+        target="t_warn",
+        ended="2026-10-08T10:00:14Z",
+        exit_code=0,
+        report={"detail": {"total_warnings": 3, "eda_tools": {"t_warn": "verilator"}}},
     )
     with _client(world, monkeypatch) as client:
         first = _reply(client, world.wt)
@@ -1228,6 +1426,15 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         second = _reply(client, world.wt)
         third = _reply(client, world.wt)
         js = _page_js(client)
+
+    # Inject edge-case malformed metric/fact items on run-new to verify allowlist & escaping.
+    for row in second["body"]["results"]["jobs"]:
+        if row["run_id"] == "run-new":
+            row["metrics"] = [
+                {"label": "Bad", "value": None, "semantic": "fail"},
+                {"label": "<b>Tag</b>", "value": "1", "semantic": 'evil" onclick="x'},
+            ]
+            row["facts"] = [{"label": "   ", "value": "x", "semantic": "pass"}]
 
     live_by_target = {row["target"]: row["card_key"] for row in first["body"]["now"]}
     res_by_target = {row["target"]: row["card_key"] for row in second["body"]["results"]["jobs"]}
@@ -1250,32 +1457,56 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         },
         tmp_path,
     )
-    initial_live = probe["views"][0]["live"]["html"]
-    initial_res = probe["views"][0]["results"]["html"]
-    assert "live-res" in initial_live and "4.0 MiB" in initial_live
-    assert f'<details class="job-details" data-card-key="{key_r}">' in initial_live
-    assert f'<details class="job-details" data-card-key="{key_other}">' in initial_live
-    assert f'<details class="job-details" data-card-key="{key_p}">' in initial_res
-    for text in ("Exit code", ">0<", "verilator", "Test: smoke", "20s after end", "32.0 MiB"):
+    initial_live, initial_res = (
+        probe["views"][0]["live"]["html"],
+        probe["views"][0]["results"]["html"],
+    )
+    assert (
+        "live-res" in initial_live
+        and "4.0 MiB" in initial_live
+        and f'<details class="job-details" data-card-key="{key_r}">' in initial_live
+        and f'<details class="job-details" data-card-key="{key_other}">' in initial_live
+        and f'<details class="job-details" data-card-key="{key_p}">' in initial_res
+    )
+    for text in (
+        "Exit code",
+        ">0<",
+        "verilator",
+        "Test: smoke",
+        "20s after end",
+        "32.0 MiB",
+        "metric-chip sem-pass",
+        "metric-chip sem-fail",
+        "metric-chip sem-warn",
+        "Infra error",
+        "&lt;script&gt;&amp;&quot;x&quot;",
+        "job-facts-grid",
+        "fact-indent sem-fail",
+        "fact-indent sem-pass",
+    ):
         assert text in initial_res, text
-    after_poll1 = probe["views"][3]
+    before_details = next(
+        card
+        for card in initial_res.split("<article ")
+        if f'data-card-key="{res_by_target["t_fail"]}"' in card
+    ).split("<details ")[0]
     assert (
-        f'<details class="job-details" data-card-key="{key_r}" open>'
-        in after_poll1["live"]["html"]
+        "<script>" not in initial_res
+        and "card-metrics" in before_details
+        and "Infra error" in before_details
     )
+    p1_live, p1_res = probe["views"][3]["live"]["html"], probe["views"][3]["results"]["html"]
     assert (
-        f'<details class="job-details" data-card-key="{key_other}">' in after_poll1["live"]["html"]
+        f'<details class="job-details" data-card-key="{key_r}" open>' in p1_live
+        and f'<details class="job-details" data-card-key="{key_other}">' in p1_live
+        and f'<details class="job-details" data-card-key="{key_p}" open>' in p1_res
+        and f'<details class="job-details" data-card-key="{key_new}">' in p1_res
+        and 'onclick="x' not in p1_res
+        and "&lt;b&gt;Tag&lt;/b&gt;" in p1_res
+        and all(bad not in p1_res for bad in ("null", "undefined", "NaN"))
+        and f'<details class="job-details" data-card-key="{key_r}">'
+        in probe["views"][5]["live"]["html"]
     )
-    assert (
-        f'<details class="job-details" data-card-key="{key_p}" open>'
-        in after_poll1["results"]["html"]
-    )
-    assert (
-        f'<details class="job-details" data-card-key="{key_new}">'
-        in after_poll1["results"]["html"]
-    )
-    after_poll2 = probe["views"][5]
-    assert f'<details class="job-details" data-card-key="{key_r}">' in after_poll2["live"]["html"]
 
 
 def test_a_rows_times_are_in_the_users_timezone_whatever_the_browsers(
