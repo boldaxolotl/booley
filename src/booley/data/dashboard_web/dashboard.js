@@ -11,7 +11,6 @@
   var switchEl = document.getElementById('worktree-switch');
   var statsEl = document.getElementById('worktree-stats');
   var live = document.getElementById('live');
-  var results = document.getElementById('results');
   var resultsSection = document.getElementById('results-section');
   var resultsSummary = document.getElementById('results-summary');
   var resultsList = document.getElementById('results-list');
@@ -435,7 +434,7 @@
     else delete openCards[t.dataset.cardKey];
   }
   live.addEventListener('toggle', handleCardToggle, true);
-  results.addEventListener('toggle', handleCardToggle, true);
+  resultsList.addEventListener('toggle', handleCardToggle, true);
 
   resultsSection.addEventListener('toggle', function () {
     resultsOpen = Boolean(resultsSection.open);

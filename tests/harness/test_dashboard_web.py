@@ -1445,7 +1445,10 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
             "responses": [first, second, third],
             "steps": [
                 {"toggle": "live", "target": {"dataset": {"cardKey": key_r}, "open": True}},
-                {"toggle": "results", "target": {"dataset": {"cardKey": key_p}, "open": True}},
+                {
+                    "toggle": "results-list",
+                    "target": {"dataset": {"cardKey": key_p}, "open": True},
+                },
                 {"poll": True},
                 {"toggle": "live", "target": {"dataset": {"cardKey": key_r}, "open": False}},
                 {"poll": True},
@@ -1649,6 +1652,15 @@ def _copy_reply_with_owner(reply: dict, owner_key: str, new_owner: str) -> dict:
         if row.get("owner_key") == owner_key:
             row["owner"] = new_owner
     return {"status": reply["status"], "body": body}
+
+
+def test_dashboard_js_element_ids_exist_in_index_html(world, monkeypatch):
+    with _client(world, monkeypatch) as client:
+        html = client.get("/", params={"worktree": str(world.wt)}).text
+        js = client.get("/assets/dashboard.js").text
+    html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+    js_ids = set(re.findall(r"document\.getElementById\(['\"]([^'\"]+)['\"]\)", js))
+    assert js_ids <= html_ids
 
 
 def test_results_filters_search_and_clear(world, monkeypatch, tmp_path):
