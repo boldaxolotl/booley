@@ -1941,3 +1941,84 @@ def test_fpga_baseline_self_compare_warning(
         assert "no-op self-comparison" not in outcome.report_text
         assert default_row.rstrip().endswith("PASS")
         assert result_line == "RESULT: PASS"
+
+
+@pytest.mark.parametrize("topology", ["plain", "stealth-versioned", "non-versioned"])
+def test_fpga_baseline_commit_export_topologies_and_delta(
+    tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, topology: str
+) -> None:
+    from booley.core.booley_dir import reset_cache
+    from tests.flows.test_baseline_worktree import (
+        _isolate_tmpdir,
+        _make_baseline_topology_project,
+        _worktree_count,
+    )
+
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    project, revision, rtl_rel = _make_baseline_topology_project(tmp_path, topology)
+    resolution.edit = lambda resolved: dataclasses.replace(
+        resolved,
+        files=(
+            ResolvedFile(rtl_rel.as_posix(), "verilogSource"),
+            ResolvedFile("constraints/timing.xdc", "xdc"),
+        ),
+    )
+    vivado = FakeVivado.install(monkeypatch, project, tmp_path / "vivado")
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    reset_cache()
+    seen: list[tuple[Path, bool, int]] = []
+
+    def metrics(_work_root: Path, work_dir: Path) -> dict[str, int]:
+        seen.append((work_dir, (work_dir / ".git").exists(), _worktree_count(project)))
+        rtl = (work_dir / rtl_rel).read_text(encoding="utf-8")
+        return {"lut_count": 100 if "historical" in rtl else 125}
+
+    vivado.answer(metrics=metrics)
+    outcome, report = _run_fpga(project, "--baseline", revision)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert len(seen) == 2
+    baseline_dir, has_git, wt_count = seen[0]
+    assert baseline_dir.resolve().is_relative_to(temp_root.resolve())
+    assert not has_git
+    assert wt_count == 1
+    assert "no-op self-comparison" not in outcome.report_text
+    assert report is not None
+    assert report["implementation"]["comparison"]["deltas"]["lut_count"]["delta_pct"] == (
+        pytest.approx(25.0)
+    )
+    assert (work_root_for(project, "fpga", "default", variant="baseline") / "run.log").is_file()
+    assert resource_history.load_records(project / ".booley")
+    assert list(temp_root.iterdir()) == []
+    assert not list((project / ".booley").glob(".baseline-wt-*"))
+
+
+@pytest.mark.parametrize(
+    ("attr_line", "expected_cause"),
+    [
+        ("*.v filter=lfs diff=lfs merge=lfs -text\n", "Git LFS"),
+        ("*.v filter=custom\n", "filter"),
+        ("*.v working-tree-encoding=UTF-16\n", "working-tree-encoding"),
+    ],
+    ids=["lfs", "filter", "working-tree-encoding"],
+)
+def test_fpga_baseline_refuses_git_filter_before_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attr_line: str, expected_cause: str
+) -> None:
+    from tests.flows.test_baseline_worktree import _commit_attribute_repo, _isolate_tmpdir
+
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    head = _commit_attribute_repo(project, attr_line)
+    _write_project_config(project)
+    vivado = FakeVivado.install(monkeypatch, project, tmp_path / "vivado")
+
+    outcome, _ = _run_fpga(project, "--baseline", head)
+
+    assert outcome.exit_code == EXIT_ERROR
+    assert "unsupported committed input transformation" in outcome.report_text
+    assert expected_cause in outcome.report_text
+    assert vivado.calls() == []
+    assert list(temp_root.iterdir()) == []

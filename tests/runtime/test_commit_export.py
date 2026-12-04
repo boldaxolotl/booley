@@ -514,3 +514,40 @@ def test_untracked_live_core_is_not_an_exported_target(tmp_path: Path) -> None:
     exported = {h.vlnv for h in TargetCatalog.build(result.root).list()}
     assert {"acme:ip:live_rtl:1.0", "acme:ip:live_booley:1.0"} <= live
     assert exported == {"acme:ip:alpha:1.0", "acme:ip:beta:1.0"}
+
+
+def test_versioned_booley_dir_submodules_are_opt_in(tmp_path: Path) -> None:
+    repo = new_repository(tmp_path / "repo")
+    write(repo / ".gitignore", ".booley/\n")
+    write(repo / "rtl.sv", "module top; endmodule\n")
+    head = commit_all(repo)
+
+    dep = new_repository(tmp_path / "dep")
+    write(dep / "f.txt", "dep-v1\n")
+    dep_v1 = commit_all(dep)
+    write(dep / "f.txt", "dep-v2\n")
+    commit_all(dep)
+
+    booley = new_repository(repo / ".booley")
+    git(booley, "-c", "protocol.file.allow=always", "submodule", "add", str(dep), "vendor/dep")
+    git(booley / "vendor/dep", "checkout", "-q", dep_v1)
+    commit_all(booley)
+
+    # Default (booley measure): Booley Directory submodules are not exported.
+    default_out = export_commit(repo, head, tmp_path / "out-default")
+    assert not (default_out.root / ".booley/vendor/dep/f.txt").exists()
+
+    # Opt-in (--baseline): initialized submodules are exported at their pinned commits.
+    opt_in = export_commit(repo, head, tmp_path / "out-opt-in", export_booley_dir_submodules=True)
+    assert (opt_in.root / ".booley/vendor/dep/f.txt").read_text(encoding="utf-8") == "dep-v1\n"
+
+    # Missing submodule objects in the Versioned Booley Directory are refused only when opted in.
+    add_index_entry(booley, "160000", "vendor/missing", dep_v1)
+    commit_all(booley, staged_only=True)
+    assert export_commit(repo, head, tmp_path / "out-default-missing").root.is_dir()
+    with pytest.raises(
+        CommitExportError, match=r"submodule objects missing for \.booley/vendor/missing"
+    ):
+        export_commit(
+            repo, head, tmp_path / "out-opt-in-missing", export_booley_dir_submodules=True
+        )

@@ -306,7 +306,14 @@ def _admission_root(endpoint: EndpointState) -> tuple[Path | None, Path] | None:
     try:
         project = resolve_common_booley_dir()
     except (OSError, ValueError, RuntimeError):
-        project = None
+        work_dir = getattr(getattr(endpoint, "_args", None), "work_dir", None)
+        if work_dir is not None:
+            try:
+                project = resolve_common_booley_dir(Path(work_dir))
+            except (OSError, ValueError, RuntimeError):
+                project = None
+        else:
+            project = None
     root = job_slots.slots_dir(project)
     return None if root is None else (project, root)
 

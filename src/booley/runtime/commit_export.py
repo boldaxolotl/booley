@@ -214,13 +214,20 @@ def configured_submodule_paths(config: Path) -> tuple[str, ...] | None:
 
 
 def export_commit(
-    repository: Path, commit: str, destination: Path, *, booley_dir_commit: str | None = None
+    repository: Path,
+    commit: str,
+    destination: Path,
+    *,
+    booley_dir_commit: str | None = None,
+    export_booley_dir_submodules: bool = False,
 ) -> CommitExport:
     """Export *commit* of *repository* to a new *destination* directory, atomically.
 
     When *booley_dir_commit* (a full commit OID reachable from a ref of the Versioned
     Booley Directory) is named, that commit is exported instead of the Booley
     Directory's ``HEAD``; the result's ``paired_commit`` reports the exported commit.
+    When *export_booley_dir_submodules* is true, pinned submodules inside the exported
+    Versioned Booley Directory are exported at their pinned commits too.
 
     The destination is staged beside itself and renamed into place on success, so a
     failed or killed export never leaves a directory that looks complete.
@@ -229,7 +236,13 @@ def export_commit(
         CommitExportError: the commit cannot be exported as a clean checkout.
     """
     try:
-        return _export_commit(repository, commit, destination.absolute(), booley_dir_commit)
+        return _export_commit(
+            repository,
+            commit,
+            destination.absolute(),
+            booley_dir_commit,
+            export_booley_dir_submodules=export_booley_dir_submodules,
+        )
     except (FileCommitError, RepositoryCheckoutError) as exc:
         raise CommitExportError(str(exc) or "Git could not read the commit") from exc
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -237,7 +250,12 @@ def export_commit(
 
 
 def _export_commit(
-    repository: Path, commit: str, destination: Path, booley_dir_commit: str | None
+    repository: Path,
+    commit: str,
+    destination: Path,
+    booley_dir_commit: str | None,
+    *,
+    export_booley_dir_submodules: bool = False,
 ) -> CommitExport:
     validate_pin(repository, commit)
     bd_repository = versioned_booley_dir(repository)
@@ -246,7 +264,14 @@ def _export_commit(
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{destination.name}.export-"))
     try:
-        drift, paired_commit = _populate(repository, commit, bd_repository, paired, staging)
+        drift, paired_commit = _populate(
+            repository,
+            commit,
+            bd_repository,
+            paired,
+            staging,
+            export_booley_dir_submodules=export_booley_dir_submodules,
+        )
         staging.chmod(0o755)
         staging.rename(destination)
     except BaseException:
@@ -316,21 +341,34 @@ def _populate(
     bd_repository: Path | None,
     paired_commit: str | None,
     root: Path,
+    *,
+    export_booley_dir_submodules: bool = False,
 ) -> tuple[tuple[SubmoduleDrift, ...], str | None]:
     rows = _export_repository(repository, commit, root)
     try:
-        place = root / own_booley_dir_relative(root)
+        bd_relative = own_booley_dir_relative(root)
+        place = root / bd_relative
     except BooleyDirOutsideCheckoutError as exc:
         raise CommitExportError(
             f"{exc}; the export would resolve configuration from the live directory"
         ) from exc
     excluded: frozenset[str] = frozenset()
+    drift: list[SubmoduleDrift] = []
     if bd_repository is not None and paired_commit is not None:
         _require_real_placement(root, place)
-        _export_repository(bd_repository, paired_commit, place)
-        excluded = frozenset({own_booley_dir_relative(root).as_posix()})
+        bd_rows = _export_repository(bd_repository, paired_commit, place)
+        if export_booley_dir_submodules:
+            _export_gitlinks(
+                bd_repository,
+                bd_rows,
+                place,
+                PurePosixPath(bd_relative.as_posix()),
+                None,
+                frozenset(),
+                drift,
+            )
+        excluded = frozenset({bd_relative.as_posix()})
     selected = configured_submodule_paths(resolve_toml(in_checkout_booley_dir(root)))
-    drift: list[SubmoduleDrift] = []
     _export_gitlinks(repository, rows, root, PurePosixPath(), selected, excluded, drift)
     return tuple(drift), paired_commit
 
