@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import importlib.util
 import itertools
 import json
 import os
@@ -342,11 +343,15 @@ def fake_rust(monkeypatch):
                     for pattern in patterns
                 )
             ]
+            limit = int(cmd[cmd.index("--limit") + 1]) if "--limit" in cmd else None
+            total_matches = len(selected)
+            shown = selected[:limit] if limit is not None else selected
             data = {
-                "scope_prefix": "",
+                "scope_prefix": state.get("scope_prefix", ""),
                 "clock": state["clock"],
                 "total_ticks": state["total_ticks"],
-                "signals": [_list_row(s) for s in selected],
+                "signal_count": total_matches,
+                "signals": [_list_row(s) for s in shown],
             }
         elif sub == "value":
             token = cmd[cmd.index("--at") + 1]
@@ -1214,3 +1219,195 @@ def test_async_marker_bound_is_its_cycles_tick(fake_rust, tmp_path, cycle, bound
     value_probe = next(call for call in probes if call[1] == "value")
     assert "--async" in value_probe
     assert "--with-reset" in value_probe
+
+
+# ── waveform-view flag: URL building, default selection, row cap, refusals ──
+
+
+def _setup_waveform_view_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, flag_on: bool = True
+) -> Path:
+    """Create a Project checkout with optional `waveform-view` enabled and isolated probe."""
+    proj = tmp_path / "proj"
+    booley_dir = proj / ".booley"
+    booley_dir.mkdir(parents=True)
+    if flag_on:
+        (booley_dir / "booley.toml").write_bytes(b'[features]\nenable = ["waveform-view"]\n')
+    monkeypatch.chdir(proj)
+    if importlib.util.find_spec("booley.bwave.gui_view") is not None:
+        from booley.bwave import gui_view
+
+        monkeypatch.setattr(  # boundary: isolate unit tests from any live Dashboard on port 8090
+            gui_view, "probe_dashboard_waveform_flag", lambda *_a, **_kw: None
+        )
+    return proj
+
+
+def _register_in_project(
+    proj: Path, trace: Path, alias: str = "dut", markers: dict[str, int] | None = None
+) -> None:
+    from booley.bwave import sessions
+
+    store = sessions.session_store(proj)
+    sessions.register_trace(trace, alias, store=store)
+    if markers:
+        data = json.loads(store.path.read_text(encoding="utf-8"))
+        data[alias]["markers"] = markers
+        store.path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+
+def test_gui_waveform_view_builds_urls_from_flags(tmp_path, monkeypatch, fake_rust, capsys):
+    from booley.bwave import view_url as vu
+
+    proj = _setup_waveform_view_project(tmp_path, monkeypatch)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "dut", markers={"start_m": 10, "end_m": 20})
+
+    _gui(
+        "@dut",
+        signals=["tb.dut.fifo.full%b@green"],
+        groups=["Bus=tb.dut.fifo.count*%d@blue"],
+        time="start_m:end_m",
+        cursor="150c",
+    )
+    out, err = capsys.readouterr()
+    assert err == ""
+    url = out.strip()
+    assert url.startswith("http://127.0.0.1:8090/waveform?")
+    assert vu.parse_view_url(url) == vu.ViewSelection(
+        str(proj.resolve()),
+        str(trace.resolve()),
+        (vu.ViewRow("tb.clk", "h"), vu.ViewRow("tb.dut.fifo.full", "b", "green")),
+        100,
+        200,
+        groups=(vu.ViewGroup("Bus", (vu.ViewRow("tb.dut.fifo.count[3:0]", "d", "blue"),)),),
+        markers=(vu.ViewMarker("end_m", 200), vu.ViewMarker("start_m", 100)),
+        bracket=vu.ViewBracket(100, 200),
+        cursor=1500,
+    )
+
+    # Overlapping groups with --no-clock and on a clockless trace drop empty groups cleanly.
+    _gui("@dut", groups=["A=tb.dut.fifo.full", "B=tb.dut.fifo.full"], no_clock=True)
+    parsed_no_clk = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(parsed_no_clk, vu.ViewSelection)
+    assert [g.name for g in parsed_no_clk.groups] == ["A"]
+
+    fake_rust["clock"] = None
+    _gui("@dut", groups=["A=tb.dut.fifo.full", "B=tb.dut.fifo.full"])
+    parsed_clockless = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(parsed_clockless, vu.ViewSelection)
+    assert [g.name for g in parsed_clockless.groups] == ["A"]
+
+    # Header-only FST is refused with exit 2.
+    bad_fst = proj / "header_only.fst"
+    bad_fst.write_bytes(b"FST_BAD_HEADER")
+    with pytest.raises(SystemExit) as exc:
+        _gui(str(bad_fst))
+    assert exc.value.code == 2
+
+
+def test_gui_waveform_view_enforces_256_vs_257_row_boundary(
+    tmp_path, monkeypatch, fake_rust, capsys
+):
+    from booley.bwave import view_records
+    from booley.bwave import view_url as vu
+
+    proj = _setup_waveform_view_project(tmp_path, monkeypatch)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "dut")
+    fake_rust["clock"] = "tb.clk"
+    fake_rust["signals"] = [f"tb.s{i}" for i in range(256)]
+
+    # 255 explicit signals + 1 implicit clock = 256 rows -> allowed (spills to record).
+    _gui("@dut", signals=[f"tb.s{i}" for i in range(255)], max_signals=256)
+    ref_256 = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(ref_256, vu.ViewRecordRef)
+    assert len(view_records.load_view_record(proj, ref_256.record).selection.all_rows) == 256
+
+    # 256 explicit signals + 1 implicit clock = 257 rows -> refused with exit 2.
+    with pytest.raises(SystemExit) as exc:
+        _gui("@dut", signals=["tb.s*"], max_signals=256)
+    assert exc.value.code == 2
+    out, err = capsys.readouterr()
+    assert out == "" and "256" in err
+
+    # Same 256 explicit signals with --no-clock = 256 rows -> allowed.
+    _gui("@dut", signals=["tb.s*"], max_signals=256, no_clock=True)
+    ref_no_clk = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(ref_no_clk, vu.ViewRecordRef)
+    assert len(view_records.load_view_record(proj, ref_no_clk.record).selection.all_rows) == 256
+
+    # 257 explicit signals with --no-clock -> refused with exit 2.
+    fake_rust["signals"] = [f"tb.s{i}" for i in range(257)]
+    with pytest.raises(SystemExit) as exc:
+        _gui("@dut", signals=["tb.s*"], max_signals=257, no_clock=True)
+    assert exc.value.code == 2
+
+
+def test_gui_waveform_view_default_selection_with_and_without_clock(
+    tmp_path, monkeypatch, fake_rust, capsys
+):
+    from booley.bwave import view_url as vu
+
+    proj = _setup_waveform_view_project(tmp_path, monkeypatch)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "dut")
+    fake_rust["scope_prefix"] = "tb"
+    fake_rust["clock"] = "tb.clk"
+    fake_rust["signals"] = [("dut.z", 1), ("b", 1), ("clk", 1), ("a", 4)]
+
+    _gui("@dut")
+    sel = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert sel == vu.ViewSelection(
+        str(proj.resolve()),
+        str(trace.resolve()),
+        (vu.ViewRow("tb.clk", "h"), vu.ViewRow("tb.a", "h"), vu.ViewRow("tb.b", "h")),
+        0,
+        1_000_000,
+    )
+
+    fake_rust["clock"] = None
+    _gui("@dut")
+    sel_no_clk = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(sel_no_clk, vu.ViewSelection)
+    assert [r.name for r in sel_no_clk.rows] == ["tb.a", "tb.b", "tb.clk"]
+
+    # Complete listing: top-level signal declared after >10,000 nested signals is still found.
+    fake_rust["signals"] = [*(f"dut.n{i}" for i in range(10_001)), "top_late"]
+    _gui("@dut")
+    sel_late = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(sel_late, vu.ViewSelection)
+    assert [r.name for r in sel_late.rows] == ["tb.top_late"]
+
+
+def test_gui_waveform_view_refuses_append_and_lone_time_or_cursor(
+    tmp_path, monkeypatch, fake_rust, capsys
+):
+    proj = _setup_waveform_view_project(tmp_path, monkeypatch, flag_on=True)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "dut")
+
+    for kwargs, expected_msg in [
+        ({"append": True, "signals": ["tb.dut.fifo.full"]}, "append"),
+        ({"append": True}, "append"),
+        ({"time": "100c:200c"}, "--time"),
+        ({"cursor": "100c"}, "--cursor"),
+    ]:
+        with pytest.raises(SystemExit) as exc:
+            _gui("@dut", **kwargs)
+        assert exc.value.code == 2
+        out, err = capsys.readouterr()
+        assert out == "" and expected_msg in err.lower()
+
+    # With the flag off, nothing changes: --append and lone --time/--cursor still reach no-viewer.
+    proj_off = _setup_waveform_view_project(tmp_path / "off", monkeypatch, flag_on=False)
+    trace_off = _make_trace(proj_off)
+    _register_in_project(proj_off, trace_off, "dut")
+    for kwargs in [
+        {"append": True, "signals": ["tb.dut.fifo.full"]},
+        {"time": "100c:200c"},
+        {"cursor": "100c"},
+    ]:
+        with pytest.raises(SystemExit) as exc:
+            _gui("@dut", **kwargs)
+        assert exc.value.code == _NO_VIEWER

@@ -15,14 +15,17 @@ split at its last ``%`` (with optional ``@COLOR``). Optional ``group``, ``marker
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
-from booley.core.boundary import BoundaryError, require_int
+from booley.core.boundary import BoundaryError, as_str, require_dict, require_int, require_list
 
 VIEW_PATH = "/waveform"
 MAX_VIEW_ROWS = 256
 MAX_INLINE_URL_LENGTH = 2000
+DEFAULT_SIGNAL_CAP = 64
 RADIXES = ("h", "d", "b")
 COLORS = ("red", "blue", "green")
 _INLINE_ONLY_PARAMS = frozenset({"trace", "row", "group", "ticks", "marker", "bracket", "cursor"})
@@ -279,3 +282,66 @@ def _opt(pairs: list[tuple[str, str]], key: str) -> str | None:
     if len(values) > 1:
         raise ViewUrlError(f"{key}: must appear at most once")
     return values[0] if values else None
+
+
+def default_view_rows(
+    signal_names: Sequence[str],
+    *,
+    scope_prefix: str = "",
+    clock: str | None = None,
+    cap: int = DEFAULT_SIGNAL_CAP,
+    include_clock: bool = True,
+) -> tuple[ViewRow, ...]:
+    """Select the default rows: optional clock, then sorted shallowest-scope signals up to *cap*."""
+    try:
+        cap_int = require_int(cap, field="cap")
+    except BoundaryError as exc:
+        raise ViewUrlError("cap: must be a positive integer") from exc
+    if cap_int <= 0:
+        raise ViewUrlError("cap: must be a positive integer")
+    prefix = f"{scope_prefix}." if scope_prefix else ""
+    rel_names = [
+        n.removeprefix(prefix) if prefix and n.startswith(prefix) else n for n in signal_names if n
+    ]
+    if not rel_names:
+        raise ViewUrlError("signals: at least one signal is required")
+    min_depth = min(n.count(".") for n in rel_names)
+    top = sorted({f"{prefix}{n}" if prefix else n for n in rel_names if n.count(".") == min_depth})
+    ordered = [clock, *(n for n in top if n != clock)] if include_clock and clock else top
+    return tuple(ViewRow(name, "h") for name in ordered[:cap_int])
+
+
+def default_view_selection(
+    worktree: str,
+    trace: str,
+    listing: Mapping[str, Any],
+    *,
+    cap: int = DEFAULT_SIGNAL_CAP,
+    include_clock: bool = True,
+) -> ViewSelection:
+    """Build the default ``ViewSelection`` from a complete ``bwave list --format json`` ``data``."""
+    try:
+        data = require_dict(listing, field="listing")
+        raw_signals = require_list(data.get("signals"), field="signals")
+        if (raw_count := data.get("signal_count")) is not None and (
+            signal_count := require_int(raw_count, field="signal_count")
+        ) > len(raw_signals):
+            raise ViewUrlError(
+                f"listing: truncated ({len(raw_signals)} of {signal_count} signals)"
+            )
+        names = [
+            n for s in raw_signals if (n := as_str(require_dict(s, field="signal").get("name")))
+        ]
+        total_ticks = require_int(data.get("total_ticks"), field="total_ticks")
+    except BoundaryError as exc:
+        raise ViewUrlError(str(exc)) from exc
+    if total_ticks < 0:
+        raise ViewUrlError("total_ticks: must be >= 0")
+    rows = default_view_rows(
+        names,
+        scope_prefix=as_str(data.get("scope_prefix")) or "",
+        clock=as_str(data.get("clock")) or None,
+        cap=cap,
+        include_clock=include_clock,
+    )
+    return ViewSelection(worktree, trace, rows, 0, max(1, total_ticks))

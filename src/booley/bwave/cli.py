@@ -42,8 +42,9 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple, NoReturn
+from typing import IO, NamedTuple, NoReturn
 
+from booley.bwave import gui_view, view_url
 from booley.bwave.contract import (
     BEYOND_RANGE_MARKER,
     DID_YOU_MEAN_MARKER,
@@ -100,14 +101,15 @@ def _bwave_cmd() -> list[str]:
     sys.exit(f"ERROR: bwave build failed (rc={result.returncode})\n{result.stderr[-500:]}")
 
 
-def find_trace(work_dir: Path) -> Path | None:
+def find_trace(work_dir: Path, *, progress_stream: IO[str] | None = None) -> Path | None:
     """Find and, when needed, convert a waveform for CLI registration."""
+    stream = sys.stdout if progress_stream is None else progress_stream
     result = discover_waveform(work_dir, cache_dir=waveform_cache_dir(work_dir))
     if result.failure_kind == "ambiguous":
         sys.exit(result.detail)
     if result.conversion is not None:
         for event in result.conversion.events:
-            print(f"[bwave] {event}")
+            print(f"[bwave] {event}", file=stream)
         for message in conversion_failure_messages(
             result.conversion, warning="VCD conversion failed"
         ):
@@ -744,7 +746,7 @@ def _apply_limit_default(cmd_args: list[str]) -> None:
 # ---------------------------------------------------------------------------
 # Cap on the glob expansion of `gui --signals`. A selection of hundreds of
 # signals is a query bug, so overflow is a hard error, not a silent truncation.
-_GUI_SIGNAL_CAP = 64
+_GUI_SIGNAL_CAP = view_url.DEFAULT_SIGNAL_CAP
 
 # `gui --time` brackets the range with two markers; the plan keys them by name.
 _MAIN_MARKER = "markerTime"
@@ -756,7 +758,9 @@ _NO_VIEWER_MESSAGE = (
 )
 
 
-def _resolve_gui_target(target: str | None) -> tuple[str, str]:
+def resolve_gui_target(
+    target: str | None, *, progress_stream: IO[str] | None = None
+) -> tuple[str, str]:
     """Resolve `gui`'s positional to (absolute trace path, alias for markers)."""
     # `query` treats a nonexistent first token as query args and falls back to
     # the session trace; `gui` takes no trailing args, so a nonexistent
@@ -772,7 +776,7 @@ def _resolve_gui_target(target: str | None) -> tuple[str, str]:
     # SIM_DIR`. Reuse register's discovery (.fst preferred, .vcd fallback
     # with auto-conversion) to find the trace in the directory.
     if Path(trace_path).is_dir():
-        found = find_trace(Path(trace_path))
+        found = find_trace(Path(trace_path), progress_stream=progress_stream)
         if found is None:
             sys.exit(_no_trace_found_message(trace_path))
         trace_path = str(found)
@@ -955,7 +959,7 @@ def _with_selector_style(
     )
 
 
-def _list_envelope(trace: str, globs: list[str]) -> dict:
+def _list_envelope(trace: str, globs: list[str], *, limit: int = 10000) -> dict:
     """One `bwave list` envelope — the trace header plus the matched signals.
 
     This is the cheap query: `list` reads the hierarchy only (~100 ms on a
@@ -964,7 +968,16 @@ def _list_envelope(trace: str, globs: list[str]) -> dict:
     signal set, the clock, the end of the trace — rides on this one call.
     """
     flags = [flag for glob in globs for flag in ("-s", glob)]
-    cmd_args = ["list", trace, *flags, "--no-bit-slices", "--format", "json", "--limit", "10000"]
+    cmd_args = [
+        "list",
+        trace,
+        *flags,
+        "--no-bit-slices",
+        "--format",
+        "json",
+        "--limit",
+        str(limit),
+    ]
     result = _run_query(cmd_args)
     if result.returncode == EXIT_USAGE:
         # `gui` takes whole signals: a bit-slice selector is refused.
@@ -972,14 +985,14 @@ def _list_envelope(trace: str, globs: list[str]) -> dict:
     return _capture_envelope(result, cmd_args)
 
 
-def _list_query(trace: str, globs: list[str]) -> dict:
+def list_query(trace: str, globs: list[str], *, limit: int = 10000) -> dict:
     """The `data` object of one `bwave list` envelope (see `_list_envelope`)."""
-    return _list_envelope(trace, globs)["data"]
+    return _list_envelope(trace, globs, limit=limit)["data"]
 
 
 def _trace_total_ticks(trace: str) -> int:
     """The end tick `bwave list` reports for *trace*."""
-    total = _list_query(trace, []).get("total_ticks")
+    total = list_query(trace, []).get("total_ticks")
     if not isinstance(total, int):
         sys.exit("ERROR: bwave list did not report total_ticks")
     return total
@@ -1140,7 +1153,7 @@ def _merge_gui_signals(
     return unique, groups
 
 
-class _TickResolver:
+class TickResolver:
     """Convert gui's time tokens (cycles/markers/units) to file-timescale ticks.
 
     The plan speaks native FST/VCD timescale units; the Rust binary already
@@ -1150,19 +1163,20 @@ class _TickResolver:
     stays single-sourced in Rust).
     """
 
-    def __init__(self, trace: str, alias: str):
+    def __init__(self, trace: str, alias: str, *, total_ticks: int | None = None):
         self.trace = trace
         self.markers = MarkerLookup(alias, _get_markers(_load_sessions(), alias))
-        self._total_ticks: int | None = None
+        self._total_ticks: int | None = total_ticks
+        self._resolved_ticks: dict[str, int | None] = {}
 
     def to_tick(self, token: str, *, option: str) -> int:
         """Resolve *token*; one past the end of the trace is a usage error."""
-        tick = self._tick_within_trace(token)
+        tick = self.tick_within_trace(token)
         if tick is None:
             sys.exit(f"ERROR: {option} {token} is past the end of the trace")
         return tick
 
-    def _tick_within_trace(self, token: str) -> int | None:
+    def tick_within_trace(self, token: str) -> int | None:
         """Resolve *token* to a tick, or None when it lies past the end of the trace."""
         # Markers are stored as cycle numbers; make the unit explicit so the
         # token survives async traces' bare-integer rejection with a clear
@@ -1170,6 +1184,8 @@ class _TickResolver:
         cycle = self.markers.cycle(token)
         if cycle is not None:
             token = f"{cycle}c"
+        if token in self._resolved_ticks:
+            return self._resolved_ticks[token]
         command = ["value", self.trace]
         # Tick and physical-time tokens are absolute file positions. Resolving
         # them in sync mode first quantizes them to a clock cycle and then maps
@@ -1181,11 +1197,13 @@ class _TickResolver:
         command.extend(["--at", token, "--format", "json", "--limit", "1"])
         result = _run_query(command)
         if result.returncode == EXIT_USAGE and BEYOND_RANGE_MARKER in result.stderr.lower():
+            self._resolved_ticks[token] = None
             return None
         data = _capture_data(result, command)
         tick = data.get("target_tick")
         if not isinstance(tick, int):
             sys.exit(f"ERROR: could not resolve time token '{token}' to a tick")
+        self._resolved_ticks[token] = tick
         return tick
 
     def total_ticks(self) -> int:
@@ -1208,7 +1226,7 @@ class _TickResolver:
             )
         raw_start, raw_end = spec.split(":", 1)
         start = self.to_tick(raw_start, option="--time start") if raw_start else 0
-        end = self._tick_within_trace(raw_end) if raw_end else self.total_ticks()
+        end = self.tick_within_trace(raw_end) if raw_end else self.total_ticks()
         # A window cannot end past the trace (its end is the last timestamp plus
         # a margin, never less than `list`'s total_ticks).
         last = self.total_ticks()
@@ -1236,10 +1254,10 @@ class _GuiPlan(NamedTuple):
     markers: list[tuple[int, str, str]]
 
 
-def _resolve_gui_selection(
+def resolve_gui_selection_parts(
     trace_abs: str, args: argparse.Namespace
-) -> tuple[list[_OpenSignal], list[_OpenGroup]]:
-    """Resolve flat/grouped globs and the implicit top-level clock."""
+) -> tuple[list[_OpenSignal], list[_OpenGroup], dict | None]:
+    """Resolve ungrouped rows (with optional implicit clock), non-empty groups, and listing."""
     cap = args.max_signals if args.max_signals is not None else _GUI_SIGNAL_CAP
     if cap <= 0:
         _exit_usage("ERROR: --max-signals must be greater than zero")
@@ -1250,29 +1268,38 @@ def _resolve_gui_selection(
     groups, group_listing = _resolve_signal_groups(trace_abs, args.groups, cap)
     listing = listing if listing is not None else group_listing
     signals, groups = _merge_gui_signals(flat_signals, groups, cap)
+    grouped_names = {signal.bwave_name for group in groups for signal in group.signals}
+    flat = [signal for signal in signals if signal.bwave_name not in grouped_names]
     clock = _clock_of(listing) if listing and not args.append and not args.no_clock else None
-    if clock is None:
-        return signals, groups
-    requested_clock = next(
-        (signal for signal in signals if signal.bwave_name == clock.bwave_name), None
-    )
-    if requested_clock is not None:
-        clock = _with_selector_style(clock, requested_clock)
-    groups = [
-        _OpenGroup(
-            group.name,
-            [signal for signal in group.signals if signal.bwave_name != clock.bwave_name],
+    if clock is not None:
+        requested_clock = next(
+            (signal for signal in signals if signal.bwave_name == clock.bwave_name), None
         )
-        for group in groups
-    ]
-    signals = [signal for signal in signals if signal.bwave_name != clock.bwave_name]
-    return [clock, *signals], [group for group in groups if group.signals]
+        if requested_clock is not None:
+            clock = _with_selector_style(clock, requested_clock)
+        groups = [
+            _OpenGroup(
+                group.name,
+                [signal for signal in group.signals if signal.bwave_name != clock.bwave_name],
+            )
+            for group in groups
+        ]
+        flat = [clock, *(signal for signal in flat if signal.bwave_name != clock.bwave_name)]
+    return flat, [group for group in groups if group.signals], listing
+
+
+def _resolve_gui_selection(
+    trace_abs: str, args: argparse.Namespace
+) -> tuple[list[_OpenSignal], list[_OpenGroup]]:
+    """Resolve flat/grouped globs and the implicit top-level clock."""
+    flat, groups, _listing = resolve_gui_selection_parts(trace_abs, args)
+    return [*flat, *(signal for group in groups for signal in group.signals)], groups
 
 
 def _build_gui_plan(trace_abs: str, alias: str, args: argparse.Namespace) -> _GuiPlan:
     """Resolve the side-effect-free signal, viewport, and marker plan."""
     signals, groups = _resolve_gui_selection(trace_abs, args)
-    resolver = _TickResolver(trace_abs, alias)
+    resolver = TickResolver(trace_abs, alias)
     viewport = resolver.range_to_ticks(args.time) if args.time else None
     cursor_tick = resolver.to_tick(args.cursor, option="--cursor") if args.cursor else None
     markers: list[tuple[int, str, str]] = []
@@ -1287,8 +1314,12 @@ def _build_gui_plan(trace_abs: str, alias: str, args: argparse.Namespace) -> _Gu
 
 
 def cmd_gui(args: argparse.Namespace) -> None:
-    """Resolve the trace and the selection, then report that Booley has no viewer."""
-    trace_abs, alias = _resolve_gui_target(args.target)
+    """Print a Dashboard waveform view URL when ``waveform-view`` is on; else report no viewer."""
+    worktree = gui_view.resolve_gui_worktree()
+    if worktree is not None and gui_view.waveform_view_enabled(worktree):
+        gui_view.run_gui_waveform_view(args, worktree)
+        return
+    trace_abs, alias = resolve_gui_target(args.target)
     if args.signals or args.groups or args.time or args.cursor or args.append:
         if args.append and not (args.signals or args.groups or args.time or args.cursor):
             sys.exit(
