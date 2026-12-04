@@ -178,7 +178,9 @@ def test_writing_a_view_record_prunes_only_records_whose_trace_is_gone(
     def _fail_unlink(_path: Path, *, missing_ok: bool = False) -> None:
         raise PermissionError("file locked")
 
-    monkeypatch.setattr(vr, "unlink_file", _fail_unlink)
+    monkeypatch.setattr(  # boundary: simulate OS PermissionError on stale-record unlink
+        vr, "unlink_file", _fail_unlink
+    )
     after_lock = vr.write_view_record(worktree, _selection(worktree, live_trace, row_count=1))
     assert vr.load_view_record(worktree, after_lock.record_id) == after_lock
 

@@ -158,8 +158,15 @@ def test_native_point_returns_exact_value_inside_a_thinned_column(
     recorded = _NamedTraces(frozenset({store.resolve(), big.resolve()}))
 
     def query_point(target: Path, rows: tuple[str, ...], tick: int) -> dict[str, object]:
-        params = QueryParams([("view", "v"), ("tick", str(tick)), *(("row", r) for r in rows)])
-        return point(queries, recorded, tmp_path, str(target), params)
+        params = QueryParams(
+            [
+                ("trace", str(target)),
+                ("view", "v"),
+                ("tick", str(tick)),
+                *(("row", r) for r in rows),
+            ]
+        )
+        return point(queries, recorded, tmp_path, params)
 
     at_35 = query_point(store, ("tb.data[7:0]%h", "tb.clk%b"), 35)
     assert [(r["value"], r["bits"]) for r in at_35["rows"]] == [("2", "00000010"), ("1", "1")]
