@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
+from tests.conftest import symlink_or_skip
 from tests.sharing_error_support import hold_opens
 
 from booley.flows.progress_lifecycle import progress_document
@@ -356,13 +357,6 @@ def test_malformed_job_owned_reports_retain_path_without_metadata(tmp_path, monk
     ):
         path.parent.mkdir(parents=True)
         path.write_bytes(payload)
-    linked = root / "symlinked" / "report.json"
-    linked.parent.mkdir(parents=True)
-    try:
-        linked.symlink_to(job_paths["bad-json"])
-        has_symlink = True
-    except OSError:
-        has_symlink = False
 
     reads, cache = artifact_reads(monkeypatch), JobArtifactCache(tmp_path)
     for refresh in range(2):
@@ -374,7 +368,6 @@ def test_malformed_job_owned_reports_retain_path_without_metadata(tmp_path, monk
         )
         assert cache.find(root, "sim", "1", "report") is None
         assert cache.find_job_report(root, "too-big") is None
-        assert not has_symlink or cache.find_job_report(root, "symlinked") is None
         cache.complete()
         if refresh == 1:
             assert reads == []
@@ -384,3 +377,19 @@ def test_malformed_job_owned_reports_retain_path_without_metadata(tmp_path, monk
     cache.begin()
     assert sum(cache.find_job_report(root, k) is not None for k in job_paths) == 1
     assert any("scan bound" in d for d in cache.diagnostics)
+
+
+def test_malformed_symlinked_job_report_is_rejected(tmp_path):
+    root = tmp_path / "jobs"
+    real = root / "bad-json" / "report.json"
+    real.parent.mkdir(parents=True)
+    real.write_bytes(b"{not json")
+    linked = root / "symlinked" / "report.json"
+    linked.parent.mkdir(parents=True)
+    symlink_or_skip(linked, real)
+
+    cache = JobArtifactCache(tmp_path)
+    cache.begin()
+    assert cache.find_job_report(root, "bad-json") == (None, real)
+    assert cache.find_job_report(root, "symlinked") is None
+    cache.complete()

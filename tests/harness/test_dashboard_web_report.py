@@ -55,7 +55,7 @@ def _write_raw_job(
     endpoint: str = "sim",
     exit_code: int = 0,
     argv: list[str] | None = None,
-    ended: str = "2026-10-08T10:00:15Z",
+    ended: str | None = "2026-10-08T10:00:15Z",
     location: str = "flow-reports",
 ) -> Path:
     root = world_obj.booley / "job_logs" / "sess1" / ".runtime" / "jobs"
@@ -136,9 +136,8 @@ def test_report_page_renders_overview_verdict_resources_and_usage(world, monkeyp
             {
                 "run_id": "run-full",
                 "flow": "sim",
-                "target": "uart_tb",
-                "eda_tools": ["verilator"],
-                "mode": "smoke",
+                "eda_tools": {"uart_tb": "verilator", "spi_tb": "verilator"},
+                "mode": "elab-only",
                 "passed": True,
                 "elapsed_s": 12.5,
                 "resources": {"cpu_user_s": 4.2, "cpu_sys_s": 0.8, "peak_rss_mb": 256.5},
@@ -148,8 +147,16 @@ def test_report_page_renders_overview_verdict_resources_and_usage(world, monkeyp
                     "cached_tokens": 500,
                     "cost_usd": 0.0425,
                 },
+                "detail": {
+                    "mode": "elab-only",
+                    "targets": [
+                        {"target": "uart_tb", "passed": True},
+                        {"target": "spi_tb", "passed": True},
+                    ],
+                },
             }
         ).encode(),
+        argv=[],
     )
     huge_int = 10**400
     _write_raw_job(
@@ -157,11 +164,13 @@ def test_report_page_renders_overview_verdict_resources_and_usage(world, monkeyp
         "run-partial",
         (
             '{"run_id":"run-partial","flow":"sim","exit_code":1,'
+            f'"elapsed_s":{huge_int},'
             f'"resources":{{"cpu_user_s":{huge_int},"peak_rss_mb":512.0}},'
             f'"usage":{{"input_tokens":10,"cost_usd":{huge_int}}},'
-            '"detail":{"error":"assertion failed at cycle 42"}}'
+            f'"detail":{{"error":"assertion failed at cycle 42","min_detected":{huge_int}}}}}'
         ).encode(),
         exit_code=1,
+        ended=None,
     )
     _write_raw_job(
         world,
@@ -189,16 +198,18 @@ def test_report_page_renders_overview_verdict_resources_and_usage(world, monkeyp
         scope_resp = client.get(rows["run-scope"]["report_url"])
 
     for token in (
-        "uart_tb",
+        "uart_tb, spi_tb",
         "verilator",
-        "smoke",
+        "elab-only",
         "4.2s user",
         "0.8s sys",
         "256.5 MiB",
         "1,200",
         "$0.0425",
+        "<strong>2/2 Targets elaborated</strong>",
     ):
         assert token in full_html, token
+    assert "<strong>PASSED" not in full_html
     assert partial_resp.status_code == 200
     assert "assertion failed at cycle 42" in partial_resp.text
     assert "512.0 MiB" in partial_resp.text
@@ -323,16 +334,29 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
 
 def test_raw_json_disclosure_truncation_copy_js_and_api_report(world, monkeypatch, tmp_path):
     big_text = "x" * 70_000
+    nested_blob: Any = [0] * 50_000
+    for _ in range(150):
+        nested_blob = {"n": nested_blob}
     _write_raw_job(
         world,
         "run-raw",
         json.dumps({"run_id": "run-raw", "passed": True, "detail": {"blob": big_text}}).encode(),
     )
+    _write_raw_job(
+        world,
+        "run-nested",
+        json.dumps({"run_id": "run-nested", "passed": True, "detail": nested_blob}).encode(),
+    )
 
     with _client(world, monkeypatch) as client:
-        row = _snapshot(client, world.wt)["results"]["jobs"][0]
+        rows = {
+            Path(parse_qs(urlparse(r["report_url"]).query)["report"][0]).parent.name: r
+            for r in _snapshot(client, world.wt)["results"]["jobs"]
+        }
+        row = rows["run-raw"]
         assert isinstance(row.get("raw_report_url"), str)
         page = client.get(row["report_url"])
+        nested_page = client.get(rows["run-nested"]["report_url"])
         raw = client.get(row["raw_report_url"])
         report_js = client.get("/assets/report.js")
 
@@ -342,6 +366,7 @@ def test_raw_json_disclosure_truncation_copy_js_and_api_report(world, monkeypatc
     assert 'id="copy-json-btn"' in page.text
     assert 'id="copy-status"' in page.text
     assert "truncated" in page.text.lower()
+    assert nested_page.status_code == 200 and "truncated" in nested_page.text.lower()
     assert raw.status_code == 200
     assert raw.headers["content-type"].startswith("application/json")
     assert raw.json()["detail"]["blob"] == big_text

@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from time import time as wall_clock
 from typing import Any
 
-from booley.core.boundary import as_dict, as_float, as_int, require_dict
+from booley.core.boundary import as_dict, as_float, as_int, as_str_list, require_dict
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.harness.dashboard.web_snapshot import job_label
 from booley.presentation.report_results import present_job_report
@@ -53,15 +53,22 @@ def _esc(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
-def _safe_float(value: object) -> float | None:
-    try:
-        return as_float(value)
-    except OverflowError:
-        return None
-
-
 def _clip(text: str, limit: int) -> tuple[str, bool]:
     return (text, False) if len(text) <= limit else (text[:limit], True)
+
+
+def _pretty_json_prefix(report: Mapping[str, Any], decoded: str) -> tuple[str, bool]:
+    chunks: list[str] = []
+    total = 0
+    try:
+        for chunk in json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(report):
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_RAW_CHARS:
+                return "".join(chunks)[:_MAX_RAW_CHARS], True
+    except (TypeError, ValueError, RecursionError):
+        return _clip(decoded, _MAX_RAW_CHARS)
+    return "".join(chunks), False
 
 
 def _parse_report_bytes(raw: bytes) -> tuple[dict[str, Any] | None, str | None, str]:
@@ -79,11 +86,32 @@ def _parse_report_bytes(raw: bytes) -> tuple[dict[str, Any] | None, str | None, 
 
 
 def _str_items(value: object) -> list[str]:
-    if isinstance(value, str) and value.strip():
-        return [value.strip()]
-    if isinstance(value, (list, tuple)):
-        return [s.strip() for s in value if isinstance(s, str) and s.strip()]
-    return []
+    return [s.strip() for s in as_str_list(value) if s.strip()]
+
+
+def _target_items(value: object) -> list[str]:
+    if isinstance(value, Mapping):
+        return list(dict.fromkeys(s for k in value if isinstance(k, str) and (s := k.strip())))
+    if isinstance(value, list):
+        found: list[str] = []
+        for item in value:
+            cand = (
+                item
+                if isinstance(item, str)
+                else (item.get("target") if isinstance(item, Mapping) else None)
+            )
+            if isinstance(cand, str) and (s := cand.strip()):
+                found.append(s)
+        return list(dict.fromkeys(found))
+    return list(dict.fromkeys(_str_items(value)))
+
+
+def _eda_tool_items(value: object) -> list[str]:
+    if isinstance(value, Mapping):
+        return list(
+            dict.fromkeys(s for v in value.values() if isinstance(v, str) and (s := v.strip()))
+        )
+    return list(dict.fromkeys(_str_items(value)))
 
 
 def _argv_flag(argv: Sequence[str], flag: str) -> str | None:
@@ -102,11 +130,11 @@ def _metrics_items(report: Mapping[str, Any]) -> list[tuple[str, str]]:
         cpu = [
             f"{v:.1f}s {lbl}"
             for k, lbl in (("cpu_user_s", "user"), ("cpu_sys_s", "sys"))
-            if (v := _safe_float(res.get(k))) is not None and v >= 0
+            if (v := as_float(res.get(k))) is not None and v >= 0
         ]
         if cpu:
             items.append(("CPU", ", ".join(cpu)))
-        rss = _safe_float(res.get("peak_rss_mb"))
+        rss = as_float(res.get("peak_rss_mb"))
         if rss is not None and rss >= 0:
             items.append(
                 ("Peak RSS", f"{rss / 1024:.2f} GiB" if rss >= 1024 else f"{rss:.1f} MiB")
@@ -122,7 +150,7 @@ def _metrics_items(report: Mapping[str, Any]) -> list[tuple[str, str]]:
             )
             if (c := as_int(usage.get(k))) is not None and c >= 0
         ]
-        cost = _safe_float(usage.get("cost_usd"))
+        cost = as_float(usage.get("cost_usd"))
         if cost is not None and cost >= 0:
             parts.append(f"${cost:.4f}")
         if parts:
@@ -136,17 +164,17 @@ def _overview_items(
     detail = as_dict(report.get("detail")) or {}
     records = as_dict(detail.get("records"))
     targets = (
-        _str_items(report.get("target"))
-        or _str_items(report.get("targets"))
-        or _str_items(detail.get("targets"))
-        or ([str(k) for k in records] if records else [])
+        _target_items(report.get("target"))
+        or _target_items(report.get("targets"))
+        or _target_items(detail.get("targets"))
+        or _target_items(records)
         or _str_items(job_records.target_arg(job.record.argv))
     )
-    tools = (
-        _str_items(report.get("eda_tools"))
-        or _str_items(report.get("eda_tool"))
-        or _str_items(detail.get("eda_tools"))
-        or _str_items(detail.get("eda_tool"))
+    eda_tools = (
+        _eda_tool_items(report.get("eda_tools"))
+        or _eda_tool_items(report.get("eda_tool"))
+        or _eda_tool_items(detail.get("eda_tools"))
+        or _eda_tool_items(detail.get("eda_tool"))
     )
     mode = (
         _str_items(report.get("mode"))
@@ -156,8 +184,8 @@ def _overview_items(
     items: list[tuple[str, str]] = []
     if targets:
         items.append(("Target" if len(targets) == 1 else "Targets", ", ".join(targets)))
-    if tools:
-        items.append(("EDA tool" if len(tools) == 1 else "EDA tools", ", ".join(tools)))
+    if eda_tools:
+        items.append(("EDA tool" if len(eda_tools) == 1 else "EDA tools", ", ".join(eda_tools)))
     if mode:
         items.append(("Mode", mode[0]))
     if duration_s is not None:
@@ -273,11 +301,11 @@ def _render_list(items: Sequence[object], depth: int, budget: list[int]) -> str:
     return f'<ul class="report-list">{lis}</ul>{more}'
 
 
-def _raw_preview(text: str, raw_report_url: str) -> str:
-    shown, clipped = _clip(text, _MAX_RAW_CHARS)
+def _raw_preview(text: str, raw_report_url: str, *, clipped: bool | None = None) -> str:
+    shown, is_clipped = (text, clipped) if clipped is not None else _clip(text, _MAX_RAW_CHARS)
     notice = (
         '<p class="muted">Output truncated to 64 KiB; open /api/report for the full report.</p>'
-        if clipped
+        if is_clipped
         else ""
     )
     return (
@@ -327,10 +355,17 @@ def _valid_body(
     pill_cls, banner_cls = _TONE.get(semantic, _TONE["unknown"])
     reason = _failure_reason(report, semantic)
     reason_html = f'<p class="report-reason">{_esc(reason)}</p>' if reason else ""
+    prefix = f"{word} · "
+    sub = (
+        headline.removeprefix(prefix)
+        if headline.startswith(prefix)
+        else ("" if headline == word else headline)
+    )
+    headline_html = f"<strong>{_esc(sub)}</strong>" if sub else ""
     banner = (
         f'<section class="card report-banner {banner_cls}"><div class="card-hd">'
         f'<span class="pill {pill_cls}">{_esc(word)}</span>'
-        f"<strong>{_esc(headline)}</strong></div>{reason_html}</section>"
+        f"{headline_html}</div>{reason_html}</section>"
     )
     ov = _overview_items(job, report, duration_s)
     overview = (
@@ -340,14 +375,11 @@ def _valid_body(
         if ov
         else ""
     )
-    try:
-        pretty = json.dumps(report, indent=2, ensure_ascii=False)
-    except (TypeError, ValueError, RecursionError):
-        pretty = decoded
+    pretty, pretty_clipped = _pretty_json_prefix(report, decoded)
     raw_section = (
         '<details id="raw-json-section" class="card raw-json"><summary class="results-summary">'
         '<span class="chev">&#9656;</span><span>Raw JSON</span></summary>'
-        f'<div class="raw-json-body">{_raw_preview(pretty, raw_report_url)}</div></details>'
+        f'<div class="raw-json-body">{_raw_preview(pretty, raw_report_url, clipped=pretty_clipped)}</div></details>'
     )
     return banner + overview + _body_sections(report) + raw_section
 
@@ -407,7 +439,7 @@ def render_report_page(
     raw_report_url: str,
     now: float | None = None,
 ) -> bytes:
-    """Render one Job report as a self-contained T3-themed HTML document."""
+    """Render one Job report as a self-contained T3 Code-themed HTML document."""
     report, parse_error, decoded = _parse_report_bytes(raw_bytes)
     pres = present_job_report(
         report or {},
@@ -420,7 +452,7 @@ def render_report_page(
     handle = job_label(job.handle, job.record.endpoint)
     duration_s = job_elapsed_seconds(job, wall_clock() if now is None else now)
     if duration_s is None and report is not None:
-        cand = _safe_float(report.get("elapsed_s"))
+        cand = as_float(report.get("elapsed_s"))
         duration_s = cand if cand is not None and cand >= 0 else None
     topbar = _topbar_html(
         job,
