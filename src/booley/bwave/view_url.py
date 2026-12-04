@@ -1,9 +1,11 @@
 """The view URL: the address of one scoped waveform view.
 
 A view URL is a path and query without an origin. The format is fixed by
-``tests/bwave/fixtures/view_urls.json``, which the page tests also read:
+``tests/bwave/fixtures/view_urls.json``, which the page tests also read. It has
+two mutually exclusive forms — an inline selection or a stored view record:
 
     /waveform?worktree=<path>&trace=<path>&row=<NAME%RADIX>...&ticks=<START>:<END>
+    /waveform?worktree=<path>&record=<32-hex-id>
 
 ``row`` repeats in display order and uses the engine's own ``-s`` form, the name
 split at its last ``%`` (with optional ``@COLOR``). Optional ``group``, ``marker``,
@@ -13,21 +15,48 @@ split at its last ``%`` (with optional ``@COLOR``). Optional ``group``, ``marker
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
-from booley.core.boundary import BoundaryError, require_int
+from booley.core.boundary import BoundaryError, as_str, require_dict, require_int, require_list
 
 VIEW_PATH = "/waveform"
+VIEW_OPEN_PATH = "/waveform/open"
+MAX_VIEW_ROWS = 256
+MAX_INLINE_URL_LENGTH = 2000
+DEFAULT_SIGNAL_CAP = 64
 RADIXES = ("h", "d", "b")
 COLORS = ("red", "blue", "green")
-_PARAMS = frozenset({"worktree", "trace", "row", "group", "ticks", "marker", "bracket", "cursor"})
+_INLINE_ONLY_PARAMS = frozenset({"trace", "row", "group", "ticks", "marker", "bracket", "cursor"})
+_PARAMS = frozenset({"worktree", "record", *_INLINE_ONLY_PARAMS})
+_RECORD_ID = re.compile(r"[0-9a-f]{32}")
 _TICK = re.compile(r"(0|[1-9][0-9]*)")
 _TICKS = re.compile(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*)")
 
 
 class ViewUrlError(ValueError):
     """A view selection or URL is not valid."""
+
+
+def is_valid_record_id(value: str) -> bool:
+    """Whether *value* is a 32-character lowercase hexadecimal view-record id."""
+    return _RECORD_ID.fullmatch(value) is not None
+
+
+@dataclass(frozen=True)
+class ViewRecordRef:
+    """A short URL reference to one stored view record of a worktree."""
+
+    worktree: str
+    record: str
+
+    def __post_init__(self) -> None:
+        if not self.worktree:
+            raise ViewUrlError("worktree: must not be empty")
+        if not is_valid_record_id(self.record):
+            raise ViewUrlError("record: must be 32 lowercase hexadecimal characters")
 
 
 @dataclass(frozen=True)
@@ -117,8 +146,21 @@ def _row_str(row: ViewRow) -> str:
     return f"{row.name}%{row.radix}" + (f"@{row.color}" if row.color is not None else "")
 
 
-def view_url(selection: ViewSelection) -> str:
+def waveform_open_url(worktree: str, trace: str) -> str:
+    """Return the Dashboard redirect URL that opens *trace* of *worktree* with default rows."""
+    if not worktree:
+        raise ViewUrlError("worktree: must not be empty")
+    if not trace:
+        raise ViewUrlError("trace: must not be empty")
+    pairs = [("worktree", worktree), ("trace", trace)]
+    return f"{VIEW_OPEN_PATH}?{urlencode(pairs, quote_via=quote, safe='/:')}"
+
+
+def view_url(selection: ViewSelection | ViewRecordRef) -> str:
     """Return the canonical view URL of ``selection``."""
+    if isinstance(selection, ViewRecordRef):
+        pairs = [("worktree", selection.worktree), ("record", selection.record)]
+        return f"{VIEW_PATH}?{urlencode(pairs, quote_via=quote, safe='/:')}"
     pairs = [("worktree", selection.worktree), ("trace", selection.trace)]
     pairs += [("row", _row_str(row)) for row in selection.rows]
     for group in selection.groups:
@@ -132,14 +174,19 @@ def view_url(selection: ViewSelection) -> str:
     return f"{VIEW_PATH}?{urlencode(pairs, quote_via=quote, safe='/:')}"
 
 
-def parse_view_url(url: str) -> ViewSelection:
-    """Return the selection ``url`` addresses; the origin, if any, is ignored."""
+def parse_view_url(url: str) -> ViewSelection | ViewRecordRef:
+    """Return the selection or record reference ``url`` addresses; any origin is ignored."""
     parts = urlsplit(url)
     if parts.path != VIEW_PATH:
         raise ViewUrlError(f"path: must be {VIEW_PATH}")
     pairs = parse_qsl(parts.query, keep_blank_values=True)
-    if unknown := sorted({key for key, _ in pairs} - _PARAMS):
+    keys = {key for key, _ in pairs}
+    if unknown := sorted(keys - _PARAMS):
         raise ViewUrlError(f"{unknown[0]}: not a view URL parameter")
+    if "record" in keys:
+        if keys & _INLINE_ONLY_PARAMS:
+            raise ViewUrlError("record: cannot be combined with inline selection parameters")
+        return ViewRecordRef(_single(pairs, "worktree"), _single(pairs, "record"))
     worktree = _single(pairs, "worktree")
     trace = _single(pairs, "trace")
     start, end = parse_ticks(_single(pairs, "ticks"))
@@ -246,3 +293,64 @@ def _opt(pairs: list[tuple[str, str]], key: str) -> str | None:
     if len(values) > 1:
         raise ViewUrlError(f"{key}: must appear at most once")
     return values[0] if values else None
+
+
+def default_view_rows(
+    signal_names: Sequence[str],
+    *,
+    scope_prefix: str = "",
+    clock: str | None = None,
+    cap: int = DEFAULT_SIGNAL_CAP,
+    include_clock: bool = True,
+) -> tuple[ViewRow, ...]:
+    """Select the default rows: optional clock, then sorted shallowest-scope signals up to *cap*."""
+    try:
+        cap_int = require_int(cap, field="cap")
+    except BoundaryError as exc:
+        raise ViewUrlError("cap: must be a positive integer") from exc
+    if cap_int <= 0:
+        raise ViewUrlError("cap: must be a positive integer")
+    prefix = f"{scope_prefix}." if scope_prefix else ""
+    rel_names = [n for n in signal_names if n]
+    if not rel_names:
+        raise ViewUrlError("signals: at least one signal is required")
+    min_depth = min(n.count(".") for n in rel_names)
+    top = sorted({f"{prefix}{n}" for n in rel_names if n.count(".") == min_depth})
+    ordered = [clock, *(n for n in top if n != clock)] if include_clock and clock else top
+    return tuple(ViewRow(name, "h") for name in ordered[:cap_int])
+
+
+def default_view_selection(
+    worktree: str,
+    trace: str,
+    listing: Mapping[str, Any],
+    *,
+    cap: int = DEFAULT_SIGNAL_CAP,
+    include_clock: bool = True,
+) -> ViewSelection:
+    """Build the default ``ViewSelection`` from a complete ``bwave list --format json`` ``data``."""
+    try:
+        data = require_dict(listing, field="listing")
+        raw_signals = require_list(data.get("signals"), field="signals")
+        if (raw_count := data.get("signal_count")) is not None and (
+            signal_count := require_int(raw_count, field="signal_count")
+        ) > len(raw_signals):
+            raise ViewUrlError(
+                f"listing: truncated ({len(raw_signals)} of {signal_count} signals)"
+            )
+        names = [
+            n for s in raw_signals if (n := as_str(require_dict(s, field="signal").get("name")))
+        ]
+        total_ticks = require_int(data.get("total_ticks"), field="total_ticks")
+    except BoundaryError as exc:
+        raise ViewUrlError(str(exc)) from exc
+    if total_ticks < 0:
+        raise ViewUrlError("total_ticks: must be >= 0")
+    rows = default_view_rows(
+        names,
+        scope_prefix=as_str(data.get("scope_prefix")) or "",
+        clock=as_str(data.get("clock")) or None,
+        cap=cap,
+        include_clock=include_clock,
+    )
+    return ViewSelection(worktree, trace, rows, 0, max(1, total_ticks))

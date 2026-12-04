@@ -124,16 +124,26 @@ class ClaudeSDKBackend:
     def name(self) -> str:
         return "Claude SDK"
 
-    def health_check(self) -> str | None:
+    def health_check(self, *, sandbox_login: bool = False) -> str | None:
         from booley.runtime import auth_token
 
-        plan = auth_token.credential_plan(auth_token.APP_CLAUDE, self._auth_mode)
+        plan = auth_token.credential_plan(
+            auth_token.APP_CLAUDE, self._auth_mode, sandbox_login=sandbox_login
+        )
         if self._auth_mode == "api_key" and plan.selected is None:
             return (
                 "[agent] auth = 'api_key' but ANTHROPIC_API_KEY is not set — "
                 "export it, or switch auth to 'subscription'"
             )
         if self._auth_mode == "subscription" and (plan.selected is None):
+            if sandbox_login:
+                fix = auth_token.missing_credential_fix(
+                    auth_token.APP_CLAUDE, self._auth_mode, sandbox_login=True
+                )
+                return (
+                    "[agent] auth = 'subscription' but claude is not signed in inside the Sandbox "
+                    f"— {fix}"
+                )
             return (
                 "[agent] auth = 'subscription' but no subscription credential found "
                 "(no login at ~/.claude/.credentials.json and no CLAUDE_CODE_OAUTH_TOKEN) — "

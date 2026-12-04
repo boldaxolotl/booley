@@ -3993,7 +3993,11 @@ class TestSubscriptionCredsHealth:
             # Private: the expiry transcript needs the stubs above, which a whole run cannot isolate.
             reporter = doctor._Reporter.create()
             doctor._run_agent_credential_checks(
-                SimpleNamespace(booley_toml={"agent": {"default": "claude", "auth": "visitor"}}),
+                SimpleNamespace(
+                    project_root=creds_home,
+                    booley_dir=creds_home / ".booley",
+                    booley_toml={"agent": {"default": "claude", "auth": "visitor"}},
+                ),
                 reporter,
             )
             result = reporter.result(0)

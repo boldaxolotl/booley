@@ -9,12 +9,17 @@ from types import SimpleNamespace
 import pytest
 
 from booley.core.booley_dir import reset_cache
-from booley.harness.dashboard.jobs import JobReader
+from booley.harness.dashboard.jobs import JobReader, JobView
 from booley.harness.dashboard.resources import Resources, ResourceSampler
-from booley.harness.standalone_job import standalone_jobs_dir
+from booley.harness.standalone_job import (
+    standalone_jobs_dir,
+    standalone_log_path,
+    standalone_transcript_dir,
+)
 from booley.runtime import job_records, job_slots
 from booley.runtime.pid import ProcessIdentity
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.conftest import symlink_or_skip
 from tests.git_support import git
 from tests.sandbox_venue_fake import place
 
@@ -313,6 +318,7 @@ def test_standalone_job_lists_with_log_and_report(layout, monkeypatch, capsys):
     assert view.state == "completed"
     assert view.report is not None  # found under the checkout's reports, by the run's own id
     assert view.report_path.name == "report.json"
+    assert view.log_path == str(standalone_log_path(layout.control, view.record.run_id))
 
 
 @pytest.mark.parametrize(
@@ -425,3 +431,337 @@ def test_refresh_skips_records_of_unchanged_old_sessions(tmp_path):
     old.write_text(old.read_text().replace('"done"', '"running"'))
     os.utime(old, (2_000, 2_000))
     assert len(reader.read().jobs) == MAX_INTERACTIVE_ROOTS
+
+
+def _write_fake_proc(
+    proc_root,
+    pid: int,
+    *,
+    start: int = 101,
+    utime: int = 0,
+    stime: int = 0,
+    rss_kb: int = 100,
+    children: tuple[int, ...] = (),
+) -> ProcessIdentity:
+    scope = "pid:[4026531836]"
+    directory = proc_root / str(pid)
+    (directory / "ns").mkdir(parents=True, exist_ok=True)
+    ns_link = directory / "ns/pid"
+    if not ns_link.is_symlink():
+        symlink_or_skip(ns_link, directory.parent / scope)
+    (directory / "stat").write_bytes(
+        f"{pid} (eda) S {'0 ' * 10}{utime} {stime} {'0 ' * 6}{start} 0\n".encode()
+    )
+    (directory / "status").write_bytes(f"Name:\teda\nVmRSS:\t{rss_kb} kB\n".encode())
+    task_dir = directory / "task" / str(pid)
+    task_dir.mkdir(parents=True, exist_ok=True)
+    (task_dir / "children").write_bytes(" ".join(str(c) for c in children).encode())
+    return ProcessIdentity(pid, str(directory.parent / scope), start)
+
+
+def test_process_sampler_aggregates_descendants_tracks_peak_and_rejects_reuse(tmp_path):
+    from booley.harness.dashboard import resources as dash_resources
+
+    proc_root = tmp_path / "proc"
+    parent_pid, child_pid = 4_194_320, 4_194_321
+    parent_id = _write_fake_proc(proc_root, parent_pid, rss_kb=100, children=(child_pid,))
+    _write_fake_proc(proc_root, child_pid, rss_kb=250)
+
+    sampler = dash_resources.ProcessSampler(proc_root)
+    first = sampler.sample(parent_id, now=10.0)
+    assert first == dash_resources.ProcessResources(None, 350 * 1024, 350 * 1024)
+
+    ticks = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    _write_fake_proc(
+        proc_root, parent_pid, utime=ticks, stime=0, rss_kb=100, children=(child_pid,)
+    )
+    _write_fake_proc(proc_root, child_pid, utime=0, stime=ticks, rss_kb=150)
+    second = sampler.sample(parent_id, now=12.0)
+    assert (second.memory, second.peak_memory) == (250 * 1024, 350 * 1024)
+    if hasattr(os, "sysconf"):
+        assert second.cpu_percent == pytest.approx(100.0)
+
+    # Changed child tree drops CPU delta; reused root PID invalidates the whole sample.
+    _write_fake_proc(proc_root, child_pid, start=999, rss_kb=50)
+    changed = sampler.sample(parent_id, now=14.0)
+    assert changed == dash_resources.ProcessResources(None, 150 * 1024, 350 * 1024)
+    _write_fake_proc(proc_root, parent_pid, start=999, rss_kb=100, children=(child_pid,))
+    assert sampler.sample(parent_id, now=16.0) == dash_resources.ProcessResources()
+    assert (
+        dash_resources.ProcessSampler(tmp_path / "missing").sample(parent_id, now=1.0)
+        == dash_resources.ProcessResources()
+    )
+
+
+def test_job_view_enrichment_records_tools_resources_and_rejects_invalid(tmp_path):
+    checkout = tmp_path / "proj"
+    checkout.mkdir()
+    (checkout / "demo.core").write_bytes(
+        b"CAPI=2:\nname: demo:ip:top:1.0\ntargets:\n"
+        b"  uart:\n    flow: sim\n    flow_options:\n      tool: verilator\n    toplevel: top\n"
+    )
+    root = tmp_path / "job_logs/sess1/.runtime/jobs"
+    job_records.write_record(
+        rec("live-explicit", status="running", argv=["--target", "uart"], work_dir=str(checkout)),
+        root,
+    )
+    job_records.write_record(
+        rec("live-omitted", status="running", argv=[], work_dir=str(checkout)), root
+    )
+    job_records.write_record(
+        rec(
+            "done-job",
+            status="done",
+            exit_code=0,
+            argv=["--target", "uart"],
+            work_dir=str(checkout),
+        ),
+        root,
+    )
+    by_id = {
+        job.record.run_id: job
+        for job in JobReader(tmp_path, main=checkout).read(interactive_root=root).jobs
+    }
+    assert by_id["live-explicit"].eda_tool == "verilator"
+    assert by_id["live-omitted"].eda_tool == "verilator"
+    assert by_id["done-job"].eda_tool == ""
+
+    def view_with(report):
+        return JobView(root=root, record=rec(), state="completed", report=report)
+
+    assert view_with(
+        {"resources": {"cpu_user_s": 1.5, "cpu_sys_s": 0.5, "peak_rss_mb": 128.0}}
+    ).recorded_resources == (2.0, 128.0)
+    assert view_with(
+        {"resources": {"cpu_user_s": 0, "cpu_sys_s": 0, "peak_rss_mb": 0}}
+    ).recorded_resources == (0.0, 0.0)
+    assert (
+        view_with(
+            {"resources": {"cpu_user_s": -1, "cpu_sys_s": 0, "peak_rss_mb": 10}}
+        ).recorded_resources
+        is None
+    )
+    assert (
+        view_with(
+            {"resources": {"cpu_user_s": 10**400, "cpu_sys_s": 0, "peak_rss_mb": 10}}
+        ).recorded_resources
+        is None
+    )
+    assert view_with(None).recorded_resources is None
+    assert view_with(None).recorded_eda_tools == ""
+    assert (
+        view_with({"eda_tools": {"b": None, "a": "verilator"}}).recorded_eda_tools
+        == "a: verilator, b: not recorded"
+    )
+    assert view_with({"eda_tools": {"a": None}}).recorded_eda_tools == ""
+    assert view_with({"eda_tool": "yosys\t\n2"}).recorded_eda_tools == "yosys  2"
+    assert view_with({"eda_tool": "\x1b[31mverilator"}).recorded_eda_tools == ""
+
+
+def test_job_reader_discovers_log_and_transcript_dir(layout):
+    s_root = standalone_jobs_dir(layout.control)
+    m_root = layout.control / "job_logs" / "sess1" / ".runtime" / "jobs"
+    cases = []
+
+    def add_job(root, run_id, endpoint, argv, work_dir):
+        job_records.write_record(
+            job_records.JobRecord(
+                run_id,
+                endpoint,
+                "2026-10-08T10:00:00Z",
+                60,
+                argv=argv,
+                status="done",
+                exit_code=0,
+                work_dir=str(work_dir),
+            ),
+            root,
+        )
+
+    # Detached Standalone Specialist
+    log_det = standalone_log_path(layout.control, "st-det")
+    log_det.parent.mkdir(parents=True, exist_ok=True)
+    log_det.write_bytes(b"det log\n")
+    tr_det = standalone_transcript_dir(layout.control, "st-det")
+    tr_det.mkdir(parents=True, exist_ok=True)
+    add_job(s_root, "st-det", "specialist", ["booley", "specialist", "debug"], layout.main)
+    cases.append(("st-det", str(log_det), str(tr_det)))
+
+    # Foreground Standalone Specialist: relative, absolute =, checkout .booley, nested worktree
+    for run_id, work_dir, tr_path, argv in (
+        (
+            "st-rel",
+            layout.main,
+            layout.main / "rel_tr",
+            ["booley", "specialist", "debug", "--transcript-dir", "rel_tr"],
+        ),
+        (
+            "st-abs",
+            layout.main,
+            layout.main / "abs_tr",
+            ["booley", "specialist", "debug", f"--transcript-dir={layout.main / 'abs_tr'}"],
+        ),
+        (
+            "st-booley",
+            layout.main,
+            layout.control / "custom_tr",
+            [
+                "booley",
+                "specialist",
+                "debug",
+                "--transcript-dir",
+                str(layout.control / "custom_tr"),
+            ],
+        ),
+        (
+            "st-nested-wt",
+            layout.worktree,
+            layout.worktree / "wt_tr",
+            ["booley", "specialist", "debug", "--transcript-dir", "wt_tr"],
+        ),
+    ):
+        tr_path.mkdir(parents=True, exist_ok=True)
+        lp = standalone_log_path(layout.control, run_id)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_bytes(b"fg\n")
+        add_job(s_root, run_id, "specialist", argv, work_dir)
+        cases.append((run_id, str(lp), str(tr_path)))
+
+    # MCP Specialist: session runtime root and project .runtime root
+    tr_sess = m_root.parent / "transcripts" / "debug" / "1"
+    tr_proj = layout.control / ".runtime" / "transcripts" / "debug" / "2"
+    for run_id, tr_path in (("mcp-sess", tr_sess), ("mcp-proj", tr_proj)):
+        tr_path.mkdir(parents=True, exist_ok=True)
+        lp = job_records.job_log_path(run_id, m_root)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_bytes(b"mcp\n")
+        add_job(
+            m_root,
+            run_id,
+            "debug",
+            ["booley", "specialist", "debug", "--transcript-dir", str(tr_path)],
+            layout.main,
+        )
+        cases.append((run_id, str(lp), str(tr_path)))
+
+    by_id = {j.record.run_id: j for j in snapshot_jobs(layout.control).jobs}
+    for run_id, want_log, want_tr in cases:
+        assert by_id[run_id].log_path == want_log, run_id
+        assert by_id[run_id].transcript_dir == want_tr, run_id
+
+
+def _setup_unsafe_job_case(layout, tmp_path, case, run_id):
+    s_root = standalone_jobs_dir(layout.control)
+    m_root = layout.control / "job_logs" / "sess1" / ".runtime" / "jobs"
+    outside = tmp_path / "outside"
+    outside.mkdir(exist_ok=True)
+    secret = outside / "secret.log"
+    secret.write_bytes(b"secret\n")
+    if case.startswith("mcp_"):
+        bad_tr = {
+            "mcp_wrong_endpoint": m_root.parent / "transcripts" / "other" / "1",
+            "mcp_bad_seq_zero": m_root.parent / "transcripts" / "debug" / "0",
+            "mcp_bad_seq_nested": m_root.parent / "transcripts" / "debug" / "1" / "sub",
+            "mcp_arbitrary_booley": layout.control / "transcripts" / "debug" / "1",
+        }[case]
+        bad_tr.mkdir(parents=True)
+        return m_root, "debug", ["booley", "specialist", "debug", "--transcript-dir", str(bad_tr)]
+    fg_targets = {
+        "fg_outside": outside,
+        "fg_other_wt": layout.worktree / "tr",
+        "fg_t3_wt": layout.control / "t3-worktrees" / "x",
+        "fg_runtime_internal": layout.control / ".runtime" / "tr",
+        "fg_checkout_root": layout.main,
+        "fg_linked_wt_main_booley": layout.control / "linked_tr",
+    }
+    if case in fg_targets:
+        fg_targets[case].mkdir(parents=True, exist_ok=True)
+        return (
+            s_root,
+            "specialist",
+            ["booley", "specialist", "debug", "--transcript-dir", str(fg_targets[case])],
+        )
+    if case == "fg_nested_git":
+        (layout.main / "sub" / ".git").mkdir(parents=True)
+        (layout.main / "sub" / "tr").mkdir()
+        return (
+            s_root,
+            "specialist",
+            ["booley", "specialist", "debug", "--transcript-dir", str(layout.main / "sub" / "tr")],
+        )
+    if case == "fg_dotdot":
+        return s_root, "specialist", ["booley", "specialist", "debug", "--transcript-dir", "../x"]
+    if case == "standalone_flow":
+        (layout.main / "tr").mkdir()
+        standalone_transcript_dir(layout.control, run_id).mkdir(parents=True)
+        return s_root, "sim", ["booley", "flow", "sim", "--transcript-dir", "tr"]
+    _setup_unsafe_fs_case(layout, run_id, case, outside, secret)
+    return s_root, "specialist", ["booley", "specialist", "debug"]
+
+
+def _setup_unsafe_fs_case(layout, run_id, case, outside, secret):
+    if case == "log_is_dir":
+        standalone_log_path(layout.control, run_id).mkdir(parents=True)
+    elif case == "tr_is_file":
+        tr = standalone_transcript_dir(layout.control, run_id)
+        tr.parent.mkdir(parents=True)
+        tr.write_bytes(b"not a dir")
+    elif case == "log_symlink":
+        lp = standalone_log_path(layout.control, run_id)
+        lp.parent.mkdir(parents=True)
+        symlink_or_skip(lp, secret)
+    elif case == "tr_symlink":
+        tr = standalone_transcript_dir(layout.control, run_id)
+        tr.parent.mkdir(parents=True)
+        symlink_or_skip(tr, outside, target_is_directory=True)
+    elif case == "log_parent_symlink":
+        run_dir = standalone_log_path(layout.control, run_id).parent
+        run_dir.parent.mkdir(parents=True, exist_ok=True)
+        (outside / "job.log").write_bytes(b"x")
+        symlink_or_skip(run_dir, outside, target_is_directory=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "log_is_dir",
+        "tr_is_file",
+        "log_symlink",
+        "tr_symlink",
+        "log_parent_symlink",
+        "standalone_flow",
+        "fg_outside",
+        "fg_other_wt",
+        "fg_t3_wt",
+        "fg_nested_git",
+        "fg_runtime_internal",
+        "fg_checkout_root",
+        "fg_linked_wt_main_booley",
+        "fg_dotdot",
+        "mcp_wrong_endpoint",
+        "mcp_bad_seq_zero",
+        "mcp_bad_seq_nested",
+        "mcp_arbitrary_booley",
+    ],
+)
+def test_job_reader_ignores_unsafe_log_and_transcript_paths(layout, tmp_path, case):
+    run_id = f"bad-{case}"
+    root, endpoint, argv = _setup_unsafe_job_case(layout, tmp_path, case, run_id)
+    work_dir = layout.worktree if case == "fg_linked_wt_main_booley" else layout.main
+    job_records.write_record(
+        job_records.JobRecord(
+            run_id,
+            endpoint,
+            "2026-10-08T10:00:00Z",
+            60,
+            argv=argv,
+            status="done",
+            exit_code=0,
+            work_dir=str(work_dir),
+        ),
+        root,
+    )
+    (view,) = [j for j in snapshot_jobs(layout.control).jobs if j.record.run_id == run_id]
+    assert view.log_path == ""
+    assert view.transcript_dir == ""

@@ -143,8 +143,11 @@ Test and Variant of any such conflict.
 <details markdown>
 <summary>With a cocotb testbench</summary>
 
-On a [Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches) a Variant
-carries environment variables only.
+On a Verilator
+[Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches), a Variant may
+carry runtime plusargs (`+...`) and environment variables; `-`-prefixed
+switches are refused. On an Icarus Cocotb Target, a Variant carries
+environment variables only.
 
 </details>
 
@@ -172,7 +175,7 @@ How the seed reaches the simulation depends on the Target:
 |---|---|
 | Verilator, HDL testbench | `+verilator+seed+<seed>`, plus the `seed` template when the Target declares one |
 | Icarus, HDL testbench | the `seed` template; without one the Target is **unseeded** |
-| Cocotb Target | cocotb's seed variable: `COCOTB_RANDOM_SEED` on cocotb 2.x, `RANDOM_SEED` on 1.x |
+| Cocotb Target | cocotb's seed variable (`COCOTB_RANDOM_SEED` on cocotb 2.x, `RANDOM_SEED` on 1.x), plus `+verilator+seed+<seed>` on Verilator |
 
 ```toml
 [sim_soc]
@@ -210,9 +213,9 @@ seeded and with which Default Seed, or that they are unseeded and why.
 <details markdown>
 <summary>With Verilator</summary>
 
-Doctor also notes a Target with an HDL testbench that is not set up to start
-its initial values and explicit `X` values at random or at all ones, and says
-what to add.
+Doctor also notes a Verilator Target (HDL or cocotb testbench) that is not set
+up to start its initial values and explicit `X` values at random or at all
+ones, and says what to add.
 
 </details>
 

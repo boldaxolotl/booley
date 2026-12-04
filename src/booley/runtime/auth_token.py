@@ -720,8 +720,14 @@ def credential_warnings(plan: CredentialPlan) -> tuple[str, ...]:
     return ()
 
 
-def missing_credential_fix(cli: str, policy: str) -> str:
+def missing_credential_fix(cli: str, policy: str, *, sandbox_login: bool = False) -> str:
     """The sign-in that *policy* accepts for *cli* (see ``allowed_credential_keys``)."""
+    if sandbox_login and policy == "subscription":
+        from booley.runtime.t3code_policy import signin_action_name
+
+        action = signin_action_name(cli)
+        if action is not None:
+            return f"run '{action}' in T3 Code"
     if cli == APP_CLAUDE:
         if policy == "api_key":
             return f"export {API_KEY_ENV[cli]}"

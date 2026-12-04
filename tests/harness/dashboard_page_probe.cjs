@@ -115,8 +115,9 @@ const context = {
     clipboard.push(text);
     return Promise.resolve();
   } } },
-  location: { search: scenario.search },
+  location: { origin: 'http://127.0.0.1:8090', search: scenario.search },
   localStorage,
+  URL,
   URLSearchParams,
   fetch: fetchStandIn,
   setTimeout: (fn, ms) => {
@@ -194,8 +195,12 @@ async function step(one) {
     fire(el.listeners, 'blur', { type: 'blur', target: el });
   } else if (kind === 'toggle') {
     const el = byId(one.toggle);
-    el.open = Boolean(one.open);
-    fire(el.listeners, 'toggle', { type: 'toggle', target: el });
+    if (one.target) {
+      fire(el.listeners, 'toggle', { type: 'toggle', target: one.target });
+    } else {
+      el.open = Boolean(one.open);
+      fire(el.listeners, 'toggle', { type: 'toggle', target: el });
+    }
   } else if (kind === 'key') fire(documentListeners, 'keydown', { key: one.key });
   else {
     const el = byId(one[kind]);
