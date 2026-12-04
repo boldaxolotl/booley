@@ -540,3 +540,18 @@ def test_disabled_policy_rejects_invalid_explicit_substring_tier(tmp_path: Path)
     write_project(tmp_path, b'[stealth]\nenabled = false\nbanned_substrings = ["red"]\n')
     with pytest.raises(BoundaryError, match="reserved"):
         stealth_policy(tmp_path)
+
+
+def test_project_dir_refusal_ignores_is_file_permission_error(tmp_path: Path) -> None:
+    from booley.core.booley_layout import reject_project_dir_key
+
+    orig = Path.is_file
+
+    def denied(self: Path) -> bool:
+        if self.name == "booley.toml":
+            raise PermissionError("denied")
+        return orig(self)
+
+    with patch.object(Path, "is_file", denied):
+        reject_project_dir_key(tmp_path / ".booley" / "booley.toml")
+        reject_project_dir_config(tmp_path)

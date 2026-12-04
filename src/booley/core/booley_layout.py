@@ -84,9 +84,9 @@ def project_dir_refusal_message(toml_path: Path) -> str:
 
 def reject_project_dir_key(toml_path: Path) -> None:
     """Refuse a ``booley.toml`` that sets the removed ``[project].dir`` key."""
-    if not toml_path.is_file():
-        return
     try:
+        if not toml_path.is_file():
+            return
         with toml_path.open("rb") as f:
             data = tomllib.load(f)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):

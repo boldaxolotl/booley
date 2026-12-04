@@ -178,10 +178,12 @@ def reject_project_dir_config(
         candidates.append(Path(os.path.normpath(booley_dir.absolute())) / "booley.toml")
     seen: set[Path] = set()
     for toml_path in candidates:
-        if toml_path in seen or not toml_path.is_file():
+        if toml_path in seen:
             continue
         seen.add(toml_path)
         try:
+            if not toml_path.is_file():
+                continue
             with toml_path.open("rb") as f:
                 data = tomllib.load(f)
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
