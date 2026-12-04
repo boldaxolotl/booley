@@ -553,11 +553,13 @@ def _lint_error(detail: Mapping[str, object], target: str) -> str | None:
     return None
 
 
-def _lint_targets(detail: Mapping[str, object], tools: Mapping[str, object]) -> list[ResultLine]:
+def _lint_targets(
+    detail: Mapping[str, object], eda_tools: Mapping[str, object]
+) -> list[ResultLine]:
     targets: _Targets = []
-    for raw_name, tool in tools.items():
+    for raw_name, eda_tool in eda_tools.items():
         error = _lint_error(detail, raw_name)
-        row_data: dict[str, object] = {"eda_tool": tool}
+        row_data: dict[str, object] = {"eda_tool": eda_tool}
         if error is not None:
             row_data["error"] = error
         targets.append((_value(raw_name), row_data))
@@ -581,16 +583,16 @@ def _lint(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
             detail, dict.fromkeys(_mapping(detail.get("metrics")), "unavailable")
         )
     warnings = as_int(detail.get("total_warnings"))
-    tools = _mapping(detail.get("eda_tools"))
+    eda_tools = _mapping(detail.get("eda_tools"))
     if warnings is None and not (
-        tools
+        eda_tools
         or literal(detail.get("total_warnings"))
         or any(literal(target) for target in _sequence(detail.get("targets")))
     ):
         return "", []
-    rows = _lint_targets(detail, tools)
+    rows = _lint_targets(detail, eda_tools)
     rows.extend(_fields(detail, {"total_warnings": "Warnings"}))
-    if not tools:
+    if not eda_tools:
         fallback_targets = [
             target for target in _sequence(detail.get("targets")) if literal(target)
         ]
@@ -602,7 +604,9 @@ def _lint(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     headline = (
         f"Lint: {warnings} warnings" if warnings is not None else "Lint: warning count unavailable"
     )
-    names = list(dict.fromkeys(literal(tool) for tool in tools.values() if literal(tool)))
+    names = list(
+        dict.fromkeys(literal(eda_tool) for eda_tool in eda_tools.values() if literal(eda_tool))
+    )
     return headline + (" · " + ", ".join(names[:_ITEM_LIMIT]) if names else ""), rows
 
 

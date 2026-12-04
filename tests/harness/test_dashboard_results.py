@@ -1121,14 +1121,18 @@ def test_mutation_and_specialist_result_rows():
         "eligibility": "eligible",
         "recommendations": ["r1"],
         "waiver_candidates": [],
-        "hypotheses": "not_a_list",
+        "hypotheses": ["h1", "h2"],
     }
     cov = present_report(report_of("coverage_analyst", cov_d, 0))
     assert cov.result_rows == (
         ResultLine("Eligibility", "eligible", ""),
         ResultLine("Recommendations", "1", ""),
         ResultLine("Waiver candidates", "0", ""),
+        ResultLine("Hypotheses", "2", ""),
     )
+    assert present_report(
+        report_of("coverage_analyst", {"eligibility": "eligible", "hypotheses": "not_a_list"}, 0)
+    ).result_rows == (ResultLine("Eligibility", "eligible", ""),)
     assert (
         present_job_report(
             {"detail": cov_d}, endpoint="coverage_analyst", exit_code=0, argv=[]
