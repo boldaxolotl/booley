@@ -300,13 +300,11 @@ def default_view_rows(
     if cap_int <= 0:
         raise ViewUrlError("cap: must be a positive integer")
     prefix = f"{scope_prefix}." if scope_prefix else ""
-    rel_names = [
-        n.removeprefix(prefix) if prefix and n.startswith(prefix) else n for n in signal_names if n
-    ]
+    rel_names = [n for n in signal_names if n]
     if not rel_names:
         raise ViewUrlError("signals: at least one signal is required")
     min_depth = min(n.count(".") for n in rel_names)
-    top = sorted({f"{prefix}{n}" if prefix else n for n in rel_names if n.count(".") == min_depth})
+    top = sorted({f"{prefix}{n}" for n in rel_names if n.count(".") == min_depth})
     ordered = [clock, *(n for n in top if n != clock)] if include_clock and clock else top
     return tuple(ViewRow(name, "h") for name in ordered[:cap_int])
 

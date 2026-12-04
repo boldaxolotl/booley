@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
-import importlib.util
 import itertools
 import json
 import os
@@ -1234,12 +1233,9 @@ def _setup_waveform_view_project(
     if flag_on:
         (booley_dir / "booley.toml").write_bytes(b'[features]\nenable = ["waveform-view"]\n')
     monkeypatch.chdir(proj)
-    if importlib.util.find_spec("booley.bwave.gui_view") is not None:
-        from booley.bwave import gui_view
+    from tests.bwave.gui_view_support import isolate_dashboard_probe
 
-        monkeypatch.setattr(  # boundary: isolate unit tests from any live Dashboard on port 8090
-            gui_view, "probe_dashboard_waveform_flag", lambda *_a, **_kw: None
-        )
+    isolate_dashboard_probe(monkeypatch)
     return proj
 
 
@@ -1411,3 +1407,13 @@ def test_gui_waveform_view_refuses_append_and_lone_time_or_cursor(
         with pytest.raises(SystemExit) as exc:
             _gui("@dut", **kwargs)
         assert exc.value.code == _NO_VIEWER
+
+    # Flag-off from an unowned BOOLEY_DIR must not crash with ProjectRootDiscoveryError.
+    unowned = tmp_path / "unowned_booley"
+    unowned.mkdir()
+    (unowned / "booley.toml").write_bytes(b"[project]\nname = 'x'\n")
+    monkeypatch.setenv("BOOLEY_DIR", str(unowned))
+    monkeypatch.chdir(unowned)
+    with pytest.raises(SystemExit) as exc:
+        _gui(str(trace_off))
+    assert exc.value.code == _NO_VIEWER

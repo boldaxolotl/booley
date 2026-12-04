@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import shutil
 import socket
@@ -18,6 +17,7 @@ from starlette.testclient import TestClient
 
 from booley.bwave import sessions
 from booley.config.feature_flags import enabled_features
+from tests.bwave.gui_view_support import isolate_dashboard_probe
 from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
 from tests.bwave.session_store_support import isolate_temporary_store
 from tests.conftest import MINIMAL_FST_BYTES, symlink_or_skip
@@ -697,15 +697,6 @@ def _gui_ns(target: str | None = None, **kwargs: object) -> argparse.Namespace:
     )
 
 
-def _isolate_dashboard_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    if importlib.util.find_spec("booley.bwave.gui_view") is not None:
-        from booley.bwave import gui_view
-
-        monkeypatch.setattr(  # boundary: isolate unit tests from any live Dashboard on port 8090
-            gui_view, "probe_dashboard_waveform_flag", lambda *_a, **_kw: None
-        )
-
-
 def _assert_record_routes(client: TestClient, owner: Path, other: Path, rec_id: str) -> None:
     for path, extra in [
         ("/api/waveform/record", {}),
@@ -757,7 +748,7 @@ def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_ro
     from booley.bwave import view_url as vu
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    _isolate_dashboard_probe(monkeypatch)
+    isolate_dashboard_probe(monkeypatch)
     feature_flags.enable(world.booley, FLAG)
     _setup_long_fake(tmp_path, monkeypatch)
     monkeypatch.chdir(world.main)
@@ -820,12 +811,11 @@ def test_bwave_gui_reports_flag_mismatch_with_running_dashboard_server(
         while not server.started and time.monotonic() < deadline:
             time.sleep(0.02)
         assert server.started
-        if importlib.util.find_spec("booley.bwave.gui_view") is not None:
-            from booley.bwave import gui_view
+        from booley.bwave import gui_view
 
-            monkeypatch.setattr(  # boundary: redirect Dashboard loopback probe to ephemeral test port
-                gui_view, "DASHBOARD_PORT", port
-            )
+        monkeypatch.setattr(  # boundary: redirect Dashboard loopback probe to ephemeral test port
+            gui_view, "DASHBOARD_PORT", port
+        )
         feature_flags.enable(world.booley, FLAG)
         _named(world.main)
         monkeypatch.chdir(world.main)
@@ -851,7 +841,7 @@ def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
     from booley.bwave import view_url as vu
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    _isolate_dashboard_probe(monkeypatch)
+    isolate_dashboard_probe(monkeypatch)
     _engine(tmp_path, monkeypatch)
     feature_flags.enable(world.wt / ".booley", FLAG)
     trace = _named(world.wt)
@@ -870,3 +860,113 @@ def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
         assert page.headers["content-type"].startswith("text/html")
         assert _info(client, world.wt, trace).status_code == 200
         assert _info(client, world.main, trace).status_code == 404
+
+
+def test_bwave_gui_directory_vcd_progress_and_failed_conversion(
+    world, feature_flags, tmp_path, monkeypatch, capsys
+):
+    from booley.bwave import cli as bwave
+    from booley.bwave import view_url as vu
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    isolate_dashboard_probe(monkeypatch)
+    feature_flags.enable(world.booley, FLAG)
+    _setup_long_fake(tmp_path, monkeypatch)
+    monkeypatch.chdir(world.main)
+
+    # Successful directory conversion: progress goes to stderr, stdout is strictly one URL.
+    sim_ok = tmp_path / "sim_ok"
+    sim_ok.mkdir()
+    (sim_ok / "trace.vcd").write_bytes(b"$timescale 1ns $end\n$enddefinitions $end\n#0\n")
+    bwave.cmd_gui(_gui_ns(str(sim_ok)))
+    out, err = capsys.readouterr()
+    assert "[bwave]" not in out
+    assert "[bwave]" in err
+    assert isinstance(vu.parse_view_url(out.strip()), vu.ViewRecordRef)
+
+    # Failed directory conversion: exits cleanly via from_directory guard without retrying.
+    sim_bad = tmp_path / "sim_bad"
+    sim_bad.mkdir()
+    (sim_bad / "trace.vcd").write_bytes(b"not a vcd")
+    with pytest.raises(SystemExit) as exc:
+        bwave.cmd_gui(_gui_ns(str(sim_bad)))
+    assert "queryable .fst store" in str(exc.value)
+
+
+def test_bwave_gui_refuses_missing_worktree_booley_dir(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    from booley.bwave import cli as bwave
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    isolate_dashboard_probe(monkeypatch)
+    feature_flags.enable(world.booley, FLAG)
+    monkeypatch.setenv("BOOLEY_DIR", str(world.booley))
+    shutil.rmtree(world.wt / ".booley")
+    _setup_long_fake(tmp_path, monkeypatch)
+    monkeypatch.chdir(world.wt)
+
+    raw_vcd = tmp_path / "uninit.vcd"
+    raw_vcd.write_bytes(b"$timescale 1ns $end\n$enddefinitions $end\n#0\n")
+    with pytest.raises(SystemExit) as exc:
+        bwave.cmd_gui(_gui_ns(str(raw_vcd)))
+    assert "no Booley Directory" in str(exc.value)
+    assert not (world.wt / ".booley").exists()
+
+    direct_fst = tmp_path / "uninit.fst"
+    direct_fst.write_bytes(MINIMAL_FST_BYTES)
+    with pytest.raises(SystemExit) as exc:
+        bwave.cmd_gui(_gui_ns(str(direct_fst)))
+    assert "ERROR:" in str(exc.value)
+    assert not (world.wt / ".booley").exists()
+
+
+def test_bwave_gui_and_dashboard_retry_listing_past_one_million_signals(
+    world, feature_flags, tmp_path, monkeypatch, capsys
+):
+    from booley.bwave import cli as bwave
+    from booley.bwave import view_url as vu
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    isolate_dashboard_probe(monkeypatch)
+    feature_flags.enable(world.booley, FLAG)
+    monkeypatch.chdir(world.main)
+    trace = _named(world.main)
+
+    total = 1_000_005
+    truncated = {
+        "data": {
+            "scope_prefix": "tb",
+            "root_scopes": ["tb"],
+            "signal_count": total,
+            "total_ticks": 200,
+            "time_unit": "10ps",
+            "clock": "tb.clk",
+            "signals": [{"name": "clk", "width": 1}],
+        }
+    }
+    complete = {
+        "data": {
+            "scope_prefix": "tb",
+            "root_scopes": ["tb"],
+            "signal_count": 2,
+            "total_ticks": 200,
+            "time_unit": "10ps",
+            "clock": "tb.clk",
+            "signals": [{"name": "clk", "width": 1}, {"name": "a", "width": 4}],
+        }
+    }
+    fake = fake_native_binary(tmp_path / "engine_big", monkeypatch)
+    fake.rules = [rule for rule in fake.rules if rule["words"] != ["list"]]
+    fake.answer("list", "--limit", str(total), stdout=json.dumps(complete))
+    fake.answer("list", "--limit", "1000000", stdout=json.dumps(truncated))
+
+    bwave.cmd_gui(_gui_ns("@a"))
+    sel = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(sel, vu.ViewSelection)
+    assert [r.name for r in sel.rows] == ["tb.clk", "tb.a"]
+
+    with _client(world, feature_flags, on=False) as client:
+        resp = _info(client, world.main, trace)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["rows"] == [{"name": "tb.clk", "width": 1}]

@@ -466,13 +466,13 @@ def _native_binary() -> str:
     return binary
 
 
-def _listing(queries: EngineQueries, binary: str, store: Path) -> str:
+def _listing(queries: EngineQueries, binary: str, store: Path, *, limit: int = _LIST_LIMIT) -> str:
     """The engine's JSON listing of the whole hierarchy.
 
     Raises ``WaveformRefusedError``: 500 for a listing the engine fails, and what
     ``EngineQueries.run`` raises.
     """
-    command = [binary, "list", "--format", "json", "--limit", str(_LIST_LIMIT), "--", str(store)]
+    command = [binary, "list", "--format", "json", "--limit", str(limit), "--", str(store)]
     done = queries.run(command, timeout_s=LIST_TIMEOUT_S)
     if done.returncode != 0:
         raise WaveformRefusedError(500, f"B-Wave could not list the trace: {_engine_error(done)}")
@@ -490,7 +490,11 @@ def trace_info(
     rows = _validate_rows(raw_rows, empty_message="row is required: name a signal of the trace")
     binary = _native_binary()
     try:
-        info = waveform_store.decode_trace_info(_listing(queries, binary, store))
+        raw = _listing(queries, binary, store)
+        metadata = waveform_store.decode_list_metadata(raw)
+        if metadata.signal_count > _LIST_LIMIT:
+            raw = _listing(queries, binary, store, limit=metadata.signal_count)
+        info = waveform_store.decode_trace_info(raw)
     except ValueError as exc:
         raise WaveformRefusedError(500, f"B-Wave could not list the trace: {exc}") from exc
     return {

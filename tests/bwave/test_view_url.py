@@ -188,6 +188,17 @@ def test_default_view_selection_with_and_without_clock() -> None:
     nested = vu.default_view_selection("/w", "/w/t.fst", nested_only)
     assert [r.name for r in nested.rows] == ["dut.a", "dut.b", "rootio.x"]
 
+    # Child scope sharing the top scope's name must not be double-stripped.
+    repeated_scope = {
+        "scope_prefix": "top",
+        "clock": "top.clk",
+        "total_ticks": 10,
+        "signal_count": 2,
+        "signals": [{"name": "clk", "width": 1}, {"name": "top.internal_sig", "width": 8}],
+    }
+    repeated = vu.default_view_selection("/w", "/w/t.fst", repeated_scope)
+    assert [r.name for r in repeated.rows] == ["top.clk"]
+
     truncated = {**listing, "signal_count": 100}
     with pytest.raises(vu.ViewUrlError, match="truncated"):
         vu.default_view_selection("/w", "/w/t.fst", truncated)

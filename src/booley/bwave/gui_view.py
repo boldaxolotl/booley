@@ -20,13 +20,25 @@ from booley.bwave.waveform_store import ExistingStorePolicy, conversion_failure_
 from booley.config.feature_flags import feature_enabled, readable_features
 from booley.core.booley_dir import resolve_authoritative_booley_dir
 from booley.core.booley_layout import BooleyLayoutError
+from booley.core.boundary import as_dict, as_int, as_str
+from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.sandbox_layout import DASHBOARD_PORT
 from booley.core.sharing_retry import replace_file, unlink_file
-from booley.runtime.project_discovery import discover_project_root, session_store_checkout
+from booley.runtime.project_discovery import (
+    ProjectRootDiscoveryError,
+    discover_project_root,
+    session_store_checkout,
+)
 
 DASHBOARD_HOST = "127.0.0.1"
 _LIST_LIMIT = 1_000_000
 _RADIX = {"binary": "b", "hexadecimal": "h", "decimal": "d"}
+_DISCOVERY_ERRORS = (
+    BooleyLayoutError,
+    ProjectRootDiscoveryError,
+    SourceCheckoutProjectError,
+    OSError,
+)
 
 
 def dashboard_origin() -> str:
@@ -34,11 +46,11 @@ def dashboard_origin() -> str:
 
 
 def resolve_gui_worktree() -> Path | None:
-    if (checkout := session_store_checkout(Path.cwd())) is not None:
-        return checkout.resolve()
     try:
+        if (checkout := session_store_checkout(Path.cwd())) is not None:
+            return checkout.resolve()
         found = discover_project_root(Path.cwd(), required=True)
-    except (BooleyLayoutError, OSError):
+    except _DISCOVERY_ERRORS:
         return None
     return found.resolve() if found is not None else None
 
@@ -65,8 +77,8 @@ def probe_dashboard_waveform_flag(
         snap = conn.getresponse()
         raw = snap.read()
         if snap.status == 400:
-            body: object = json.loads(raw.decode("utf-8"))
-            if isinstance(body, dict) and "worktree" in str(body.get("error", "")).lower():
+            body = as_dict(json.loads(raw.decode("utf-8")))
+            if body is not None and "worktree" in (as_str(body.get("error")) or "").lower():
                 return False
         return None
     except (OSError, http.client.HTTPException, ValueError):
@@ -86,8 +98,21 @@ def require_dashboard_flag_agreement() -> None:
         raise SystemExit(1)
 
 
+def _require_booley_dir(worktree: Path) -> Path:
+    try:
+        data = resolve_authoritative_booley_dir(worktree)
+    except (BooleyLayoutError, OSError) as exc:
+        sys.exit(f"ERROR: worktree {worktree} has no Booley Directory: {exc}")
+    if not data.is_dir():
+        sys.exit(
+            f"ERROR: worktree {worktree} has no Booley Directory ({data}); "
+            "initialize it before opening unregistered traces or long selections."
+        )
+    return data
+
+
 def _convert_direct_vcd(worktree: Path, path: Path) -> str:
-    stores_dir = resolve_authoritative_booley_dir(worktree) / ".runtime" / "bwave" / "stores"
+    stores_dir = _require_booley_dir(worktree) / ".runtime" / "bwave" / "stores"
     path_hash = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:12]
     dest = stores_dir / f"{path.stem}-{path_hash}.fst"
     if (
@@ -130,8 +155,9 @@ def full_list_query(trace_abs: str) -> dict[str, Any]:
     from booley.bwave import cli
 
     data = cli.list_query(trace_abs, [], limit=_LIST_LIMIT)
-    count, signals = data.get("signal_count"), data.get("signals")
-    if isinstance(count, int) and isinstance(signals, list) and count > len(signals):
+    count = as_int(data.get("signal_count"))
+    signals = data.get("signals")
+    if count is not None and isinstance(signals, list) and count > len(signals):
         data = cli.list_query(trace_abs, [], limit=count)
     return data
 
@@ -143,11 +169,8 @@ def _row(sig: Any) -> view_url.ViewRow:
 def _session_markers(
     alias: str, resolver: Any, listing: Mapping[str, Any] | None
 ) -> tuple[view_url.ViewMarker, ...]:
-    if (
-        not isinstance(listing, Mapping)
-        or not isinstance(listing.get("clock"), str)
-        or not listing["clock"]
-    ):
+    listing_dict = as_dict(listing)
+    if listing_dict is None or not as_str(listing_dict.get("clock")):
         return ()
     stored = alias_markers(alias)
     return tuple(
@@ -161,8 +184,9 @@ def _session_markers(
 def _resolver(trace_abs: str, alias: str, listing: Mapping[str, Any] | None) -> Any:
     from booley.bwave import cli
 
-    raw = listing.get("total_ticks") if isinstance(listing, Mapping) else None
-    return cli.TickResolver(trace_abs, alias, total_ticks=raw if isinstance(raw, int) else None)
+    listing_dict = as_dict(listing)
+    total_ticks = as_int(listing_dict.get("total_ticks")) if listing_dict is not None else None
+    return cli.TickResolver(trace_abs, alias, total_ticks=total_ticks)
 
 
 def build_view_selection(
@@ -224,7 +248,10 @@ def publish_view_url(worktree: Path, selection: view_url.ViewSelection) -> str:
         and Path(selection.trace).resolve() in session_store(worktree).named_traces()
     ):
         return inline
-    return origin + view_records.write_view_record(worktree, selection).url
+    try:
+        return origin + view_records.write_view_record(worktree, selection).url
+    except view_records.ViewRecordError as exc:
+        sys.exit(f"ERROR: {exc}")
 
 
 def run_gui_waveform_view(args: argparse.Namespace, worktree: Path) -> None:
