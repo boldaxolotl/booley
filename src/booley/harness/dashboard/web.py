@@ -636,7 +636,6 @@ def create_app(
                 titles=titles,
                 worktree_count=count,
                 registrations=regs,
-                booley_dir=booley_dir,
                 features=features,
             )
         return JSONResponse(body)

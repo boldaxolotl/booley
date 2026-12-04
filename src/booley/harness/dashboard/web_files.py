@@ -686,7 +686,7 @@ def render_index_response(
     empty_message: str,
     notice: str = "",
 ) -> Response:
-    """Render a T3-themed Dashboard index page listing *rows* with a Back to Dashboard link."""
+    """Render a Booley Dashboard-themed index page listing *rows* with a Back to Dashboard link."""
     back = "/?" + urlencode({"worktree": str(worktree)}, errors="replace")
     actions = f'<a class="btn" href="{html.escape(back, quote=True)}">Back to Dashboard</a>'
     warn = (

@@ -69,8 +69,10 @@ def _middle_elide(text: str, limit: int) -> str:
 
 
 def _disambiguate_shortened(full: list[str], short: list[str], indices: list[int]) -> None:
-    first_diff = 0
     sample = full[indices[0]]
+    if all(full[i] == sample for i in indices):
+        return
+    first_diff = 0
     while all(
         first_diff < len(full[i]) and full[i][first_diff] == sample[first_diff] for i in indices
     ):
@@ -82,14 +84,24 @@ def _disambiguate_shortened(full: list[str], short: list[str], indices: list[int
         window = text[start : start + ARTIFACT_LABEL_LIMIT - len(prefix) - 1]
         suffix = "…" if start + len(window) < len(text) else ""
         short[i] = f"{prefix}{window}{suffix}"[:ARTIFACT_LABEL_LIMIT]
-    seen: dict[str, int] = {}
-    for i in indices:
-        base = short[i]
-        count = seen.get(base, 0) + 1
-        seen[base] = count
-        if count > 1:
-            tag = f" ({count})"
-            short[i] = f"{base[: ARTIFACT_LABEL_LIMIT - len(tag)]}{tag}"
+
+
+def _ensure_unique_labels(labels: list[str]) -> list[str]:
+    used: set[str] = set()
+    out: list[str] = []
+    for base in labels:
+        candidate = base
+        if candidate in used:
+            n = 2
+            while True:
+                tag = f" ({n})"
+                candidate = f"{base[: ARTIFACT_LABEL_LIMIT - len(tag)]}{tag}"
+                if candidate not in used:
+                    break
+                n += 1
+        used.add(candidate)
+        out.append(candidate)
+    return out
 
 
 def artifact_labels(artifacts: Sequence[PinnedFile]) -> list[str]:
@@ -121,7 +133,7 @@ def artifact_labels(artifacts: Sequence[PinnedFile]) -> list[str]:
     for idxs in by_short.values():
         if len(idxs) > 1:
             _disambiguate_shortened(full, short, idxs)
-    return short
+    return _ensure_unique_labels(short)
 
 
 def build_job_card_links(

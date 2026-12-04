@@ -67,7 +67,6 @@ def read_snapshot(
     titles: ThreadTitles,
     worktree_count: int = 1,
     registrations: Sequence[Registration] = (),
-    booley_dir: Path | None = None,
     features: frozenset[str] = frozenset(),
     link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
@@ -93,7 +92,7 @@ def read_snapshot(
             worktree,
             now,
             names,
-            booley_dir=reader.booley_dir if booley_dir is None else booley_dir,
+            booley_dir=reader.booley_dir,
             registrations=tuple(registrations),
             features=features,
             link_contributors=link_contributors,

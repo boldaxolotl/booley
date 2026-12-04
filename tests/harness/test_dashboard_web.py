@@ -1834,7 +1834,7 @@ def _assert_json_err(client: TestClient, route: str, params: dict[str, str], sta
 def test_transcript_directory_and_entry_viewer_render_safely(world, tmp_path, monkeypatch):
     tdir, out = _transcript_dir(world, "run-tr", 1), tmp_path / "out.txt"
     out.write_bytes(b"TOP_SECRET\n")
-    (tdir / "01_<tag>.jsonl").write_bytes(b'{"msg":"<script>x</script>"}\n')
+    (tdir / "01_a&b.jsonl").write_bytes(b'{"msg":"<script>x</script>"}\n')
     (tdir / "02_notes.md").write_bytes(b"| A | B |\n|---|---|\n| 1 | 2 |\n<script>bad</script>\n")
     (tdir / "03_prompt.json").write_bytes(b'{"k":"<v>"}')
     big = b"a" * (262144 - 2) + "\U0001f680".encode() + b"tail-marker\n"
@@ -1847,11 +1847,11 @@ def test_transcript_directory_and_entry_viewer_render_safely(world, tmp_path, mo
         assert rd.status_code == 200 and rd.headers["x-content-type-options"] == "nosniff"
         assert rd.headers["content-security-policy"] == "default-src 'self'"
         assert 'href="/assets/dashboard.css"' in rd.text and "Back to Dashboard" in rd.text
-        assert "01_&lt;tag&gt;.jsonl" in rd.text and "<tag>" not in rd.text
+        assert "01_a&amp;b.jsonl" in rd.text and "01_a&b.jsonl" not in rd.text
         assert "subdir" not in rd.text and "sym.txt" not in rd.text
         checks = (
             (
-                "01_<tag>.jsonl",
+                "01_a&b.jsonl",
                 ("&lt;script&gt;x&lt;/script&gt;", "Back to Transcripts", "raw=1", "download=1"),
             ),
             ("02_notes.md", ("<table>",)),
@@ -1881,7 +1881,7 @@ def test_transcript_directory_and_entry_viewer_render_safely(world, tmp_path, mo
             params={
                 "worktree": wt,
                 "dir": str(tdir),
-                "entry": "01_<tag>.jsonl",
+                "entry": "01_a&b.jsonl",
                 "raw": "1",
                 "download": "1",
             },
@@ -1987,6 +1987,7 @@ def _setup_ownership_dirs(world: World, tmp_path: Path) -> tuple[Path, Path, Pat
     outside_dir.mkdir()
     secret = outside_dir / "secret.txt"
     secret.write_bytes(b"TOP_SECRET\n")
+    (outside_dir / "a.txt").write_bytes(b"TOP_SECRET\n")
     main_t, other_t = (
         _transcript_dir(world, "run-own-t", 1, world.main),
         _transcript_dir(world, "run-oth-t", 2, world.other),
@@ -2037,6 +2038,11 @@ def test_transcript_and_artifact_index_enforce_ownership_and_symlink_safety(
         bad = (
             ("/view/transcripts", {"worktree": wt, "dir": str(other_t)}),
             ("/view/transcripts", {"worktree": wt, "dir": str(outside_dir)}),
+            ("/view/transcript", {"worktree": wt, "dir": str(outside_dir), "entry": "secret.txt"}),
+            (
+                "/view/transcript",
+                {"worktree": wt, "dir": str(outside_dir), "entry": "secret.txt", "raw": "1"},
+            ),
             ("/view/transcript", {"worktree": wt, "dir": str(other_t), "entry": "other.jsonl"}),
             (
                 "/view/transcript",
@@ -2058,17 +2064,29 @@ def test_transcript_and_artifact_index_enforce_ownership_and_symlink_safety(
         _assert_json_err(
             c, "/view/transcript", {"worktree": wt, "dir": str(main_t), "entry": "secret.txt"}, 404
         )
+        _assert_json_err(
+            c,
+            "/view/transcript",
+            {"worktree": wt, "dir": str(main_t), "entry": "secret.txt", "raw": "1"},
+            404,
+        )
+        own_dir = (
+            world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-own-a"
+        )
+        shutil.rmtree(own_dir)
+        symlink_or_skip(own_dir, outside_dir, target_is_directory=True)
+        _assert_json_err(c, "/view/artifacts", {"worktree": wt, "job": own_k}, 404)
     if os.name != "nt":
         from booley.harness.dashboard.web_files import open_dir_from_pinned_root, pin_trusted_root
 
         real = tmp_path / "pin_dir"
-        (real / "sub").mkdir(parents=True)
+        (real / "sub" / "nested").mkdir(parents=True)
         rfd = pin_trusted_root(real)
         try:
             shutil.rmtree(real / "sub")
             symlink_or_skip(real / "sub", outside_dir, target_is_directory=True)
             with pytest.raises(OSError):
-                open_dir_from_pinned_root(rfd, Path("sub"))
+                open_dir_from_pinned_root(rfd, Path("sub/nested"))
         finally:
             os.close(rfd)
 
@@ -2144,6 +2162,16 @@ def test_snapshot_results_include_card_links_overflow_and_flow_contributors(
         assert r_ov.status_code == 200 and r_ov.text.count("viewer-list-row") == 5
 
         from booley.harness.dashboard import card_links
+        from booley.harness.dashboard.web_files import PinnedFile
+
+        colliding = [
+            PinnedFile(Path("/repo"), Path("a"), "/repo/a/d1/d2/d3/d4/d5/out.txt", "artifact"),
+            PinnedFile(Path("/repo"), Path("b"), "/repo/b/d1/d2/d3/d4/d5/out.txt", "artifact"),
+            PinnedFile(Path("/repo"), Path("c"), "/repo/….txt", "artifact"),
+            PinnedFile(Path("/repo"), Path("d"), "/repo/d1/d2/d3/d4/d5/out.txt", "artifact"),
+        ]
+        clbls = card_links.artifact_labels(colliding)
+        assert len(set(clbls)) == 4 and all(len(lbl) <= 40 for lbl in clbls)
 
         def _contrib(ctx: card_links.CardLinkContext) -> list[card_links.CardLink]:
             return [
