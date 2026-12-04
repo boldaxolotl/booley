@@ -856,11 +856,17 @@ def test_page_and_its_assets_are_served_from_this_server(world, monkeypatch):
         references = _References()
         references.feed(page.text)
         assets = {url: client.get(url) for url in references.urls}
+        waveform_css = client.get("/assets/waveform.css")
 
     assert page.status_code == 200
     assert page.headers["content-type"].startswith("text/html")
     assert page.headers["content-security-policy"] == "default-src 'self'"
-    assert references.urls == ["/assets/dashboard.css", "/assets/dashboard.js", "/assets/run.js"]
+    assert references.urls == [
+        "/assets/dashboard.css",
+        "/assets/dashboard.js",
+        "/assets/run.js",
+        "/",
+    ]
     for url, response in assets.items():
         assert response.status_code == 200, url
         assert "http://" not in response.text
@@ -871,9 +877,17 @@ def test_page_and_its_assets_are_served_from_this_server(world, monkeypatch):
     css = assets["/assets/dashboard.css"].text
     assert "url(" not in css
     assert "@import" not in css
+    # ADR 0093: match T3 Code's default light and dark theme palette.
+    assert "prefers-color-scheme: dark" in css
+    for color in ("#fcfcfc", "#0a0a0a", "#1b4ed8", "#346bf1"):
+        assert color in css, color
+    assert "color: var(--muted);" not in waveform_css.text
+    assert "color: var(--muted-foreground)" in waveform_css.text
 
 
-def test_page_without_a_worktree_offers_the_main_checkout_and_t3_worktrees(world, monkeypatch):
+def test_page_without_a_worktree_offers_the_main_checkout_and_t3_worktrees(
+    world, monkeypatch, tmp_path
+):
     t3 = world.booley / "t3-worktrees" / "work" / "t3-1a2b3c4d"
     gone = world.booley / "t3-worktrees" / "work" / "gone"
 
@@ -882,6 +896,18 @@ def test_page_without_a_worktree_offers_the_main_checkout_and_t3_worktrees(world
         assert alone.status_code == 307
         (target,) = parse_qs(urlparse(alone.headers["location"]).query)["worktree"]
         assert Path(target) == world.main.resolve()
+        alone_snap = _reply(client, world.main)
+        js = _page_js(client)
+        probe_one = _run_page(
+            js,
+            {
+                "search": _search(world.main),
+                "hidden": ["worktree-switch", "worktree-stats"],
+                "responses": [alone_snap],
+                "steps": [],
+            },
+            tmp_path / "one",
+        )
         git(world.main, "worktree", "add", "-q", "-b", "t3code/a&b", str(t3), "HEAD")
         git(world.main, "worktree", "add", "-q", "--detach", str(gone), "HEAD")
         gone_picker = client.get("/", params={"worktree": ""}).text
@@ -897,13 +923,48 @@ def test_page_without_a_worktree_offers_the_main_checkout_and_t3_worktrees(world
         assert set(links) == {world.main.resolve(), t3.resolve()}
         picked = client.get(links[t3.resolve()])
         snapshot = client.get("/api/snapshot" + links[t3.resolve()].removeprefix("/"))
+        probe_two = _run_page(
+            js,
+            {
+                "search": _search(t3.resolve()),
+                "hidden": ["worktree-switch", "worktree-stats"],
+                "responses": [{"status": 200, "body": snapshot.json()}],
+                "steps": [],
+            },
+            tmp_path / "two",
+        )
 
+    assert alone_snap["body"]["header"]["worktree_count"] == 1
+    assert probe_one["views"][0]["worktree-switch"]["hidden"] is True
     assert picker.status_code == 200
     assert picker.headers["content-security-policy"] == "default-src 'self'"
     assert "Which worktree?" in picker.text and "t3code/a&amp;b" in picker.text
+    assert "picker-card" in picker.text and "Main checkout" in picker.text
+    assert "<ul>" not in picker.text
     assert "detached HEAD" in gone_picker
     assert (picked.status_code, snapshot.status_code) == (200, 200)
+    assert 'id="worktree-switch"' in picked.text and 'href="/"' in picked.text
     assert snapshot.json()["header"]["branch"] == "t3code/a&b"
+    assert snapshot.json()["header"]["worktree_count"] == 2
+    assert probe_two["views"][0]["worktree-switch"]["hidden"] is False
+
+
+def test_inaccessible_sibling_worktree_does_not_break_main_snapshot(world, monkeypatch):
+    t3 = world.booley / "t3-worktrees" / "work" / "t3-locked"
+    git(world.main, "worktree", "add", "-q", "-b", "t3code/locked", str(t3), "HEAD")
+    real_is_dir = Path.is_dir
+
+    def guarded_is_dir(self: Path) -> bool:
+        if self.name == "t3-locked":
+            raise PermissionError(f"cannot stat {self}")
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", guarded_is_dir)
+    with _client(world, monkeypatch) as client:
+        response = client.get("/api/snapshot", params={"worktree": str(world.main)})
+
+    assert response.status_code == 200
+    assert response.json()["header"]["worktree_count"] == 1
 
 
 def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monkeypatch, tmp_path):
@@ -916,6 +977,7 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
         report={"criterion_key": "k", "criterion_met": True},
     )
     _job(world, "run-f", world.wt, target="<b>x</b>", exit_code=1)
+    _job(world, "run-e", world.wt, target="t_err", exit_code=2)
     _job(world, "run-bare", world.wt, target=None, ended=None)
     _job(world, "run-leak", world.other, target="leak")
 
@@ -937,12 +999,21 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
     report_url = next(j for j in first["body"]["results"]["jobs"] if j["report_url"])["report_url"]
     for text in (
         str(world.wt),
+        f'title="{html.escape(str(world.wt))}"',
+        "wt-path mono",
         "booley/wt",
         "6.0 GiB",
         "position 1",
         '<details id="results-section">',
+        "pill-info",
+        "pill-warning",
+        "pill-success",
+        "pill-destructive",
+        "mono handle",
+        "mono target",
+        "(4)",
         "2 passed",
-        "1 failed",
+        "2 failed",
         f'href="{html.escape(report_url)}"',
         "&lt;b&gt;x&lt;/b&gt;",
     ):
@@ -953,7 +1024,7 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
     assert "leak" not in one
     assert "k · met" not in one
     assert "t_new" not in one
-    assert one.count(' failed"') == 1
+    assert one.count(' failed"') == 2
     assert "t_new" in two
 
 
@@ -973,8 +1044,11 @@ def test_a_rows_times_are_in_the_users_timezone_whatever_the_browsers(
         probe = _run_page(_page_js(client), scenario, tmp_path)
 
     render = probe["renders"][0]
-    row = r'started ([^<]+)</span><span class="result">PASSED</span><span>([^<]+)<'
-    assert re.findall(row, render) == [("10:00 · 08 OCT 2026", "10:00 · 08 OCT 2026")]
+    row = (
+        r'result">PASSED</span>.*?<span class="owner">[^<]*started ([^<]+)</span>'
+        r'<span class="ended">([^<]+)</span>'
+    )
+    assert re.findall(row, render, re.S) == [("10:00 · 08 OCT 2026", "10:00 · 08 OCT 2026")]
     assert "null" not in render
     rows = {row["target"]: row for row in reply["body"]["results"]["jobs"]}
     assert (rows["t_codex"]["ended_at"], rows["t_codex"]["ended_text"]) == (
@@ -1083,5 +1157,5 @@ def test_page_shows_the_snapshot_error_instead_of_jobs(world, tmp_path, monkeypa
         ) or responses[-1]["body"]["error"]
         assert expected in last, kind
         assert 'class="error"' in last, kind
-        for bad in ("leak", "earlier", "<details"):
+        for bad in ("leak", "earlier", "<details", "Memory Budget"):
             assert bad not in last, (kind, bad)

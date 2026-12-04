@@ -29,6 +29,13 @@ _SIGNIN_SCRIPTS: dict[str, dict[str, object]] = {
 }
 
 
+def signin_action_name(cli: str) -> str | None:
+    """Return the T3 Code sign-in action label for *cli*, or ``None`` if none is defined."""
+    script = _SIGNIN_SCRIPTS.get(cli)
+    name = script.get("name") if script is not None else None
+    return name if isinstance(name, str) else None
+
+
 def _lock_codex_instance(providers: dict[str, Any]) -> bool:
     """Ensure ``providers["instances"]["codex"]["locked"]`` is ``True``; return whether it changed."""
     if "instances" in providers:

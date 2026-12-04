@@ -29,16 +29,12 @@ from booley.flows import artifacts
 from booley.flows.base import SubprocessResult
 from booley.flows.baseline_worktree import baseline_worktree_path
 from booley.flows.edam import work_root_lease
+from booley.flows.implementation_flow import baseline_self_compare_warning
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import configure
 from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys.parsing import parse_stat
-from booley.flows.synth.flow import (
-    AsicSynthesizeFlow,
-    SynthMetrics,
-    _baseline_self_compare_warning,  # private: see test_baseline_self_compare_warning
-    synth_target_report_slug,
-)
+from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics, synth_target_report_slug
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.recipe import (
     default_recipe_args,
@@ -1583,14 +1579,14 @@ def test_config_error_surfaces_as_infra_error(synth_cli: SynthCli) -> None:
 
     A CLI run rejects a bad recipe while planning, so only a Target resolved at
     run time without a plan reaches the ``BoundaryError`` branch of
-    ``AsicSynthesizeFlow._synthesize_target``, which only ``_run_single_config``
+    ``AsicSynthesizeFlow._synthesize_target``, which only ``_execute_target``
     drives without one.
     """
     synth_cli.config("synth_mode = true\n")
     flow = AsicSynthesizeFlow()
     flow.parse_args(["--target", "lite", "--work-dir", str(synth_cli.project)])
 
-    metrics, output = flow._run_single_config("lite")
+    metrics, output = flow._execute_target("lite")
 
     assert metrics.returncode == 2
     assert "synth_mode" in (metrics.infra_error or "")
@@ -3385,9 +3381,8 @@ def test_baseline_self_compare_warning(synth_cli: SynthCli, tmp_path: Path, case
         _author_stealth_core(
             baseline, body if case == "relocated" else body.replace("clk", "clk, rst"), directory
         )
-        # Private: a real run mirrors the Booley Directory into its baseline checkout, so
-        # only the guard itself can see two trees that differ or sit in a relocated one.
-        warning = _baseline_self_compare_warning(current, baseline)
+        # The guard itself sees two trees that differ or sit in a relocated Booley Directory.
+        warning = baseline_self_compare_warning(current, baseline, verb="synthesized")
         if case == "relocated":
             assert not (current / ".booley").exists()
             assert warning is not None
@@ -4824,7 +4819,7 @@ def test_synth_output_matches_golden(
         patch("booley.flows.implementation_flow.git_short_sha", return_value="abc1234"),
         patch("booley.flows.synth.flow.git_full_sha", return_value="a" * 40),
         patch("booley.flows.implementation_flow.git_full_sha", return_value="a" * 40),
-        patch.object(flow, "_run_single_config", side_effect=run_one),
+        patch.object(flow, "_execute_target", side_effect=run_one),
     ):
         outcome = flow._run()
 

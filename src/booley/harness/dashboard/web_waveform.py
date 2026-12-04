@@ -1,11 +1,11 @@
-"""The Dashboard's waveform routes: trace info, window, and single-tick point queries.
+"""The Dashboard's waveform routes: view record, trace info, window, and point queries.
 
-All three answer only for a trace one of the worktree's own B-Wave sessions or finished
-Simulation Jobs names (a Job names the waveforms its Test Runs recorded), from a store that is
-already built; nothing is built and no other trace is read. Their engine processes run through one
-``EngineQueries``, which bounds how many run, for how long, and (for window and point queries)
-how much output they may buffer: at most 256 ``row`` parameters, ``columns`` up to 8,192, and
-16 MiB of serialized stdout (refused with HTTP 413 if exceeded).
+All four answer only for a trace one of the worktree's own B-Wave sessions, view records, or
+finished Simulation Jobs names (a Job names the waveforms its Test Runs recorded), from a store
+that is already built; nothing is built and no other trace is read. Their engine processes run
+through one ``EngineQueries``, which bounds how many run, for how long, and (for window and point
+queries) how much output they may buffer: at most 256 ``row`` parameters, ``columns`` up to 8,192,
+and 16 MiB of serialized stdout (refused with HTTP 413 if exceeded).
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from typing import IO, Any
 
 from starlette.datastructures import QueryParams
 
-from booley.bwave import waveform_store
+from booley.bwave import view_records, waveform_store
 from booley.bwave.sessions import session_store
 from booley.bwave.waveform_store import inspect_store
 from booley.core.boundary import require_dict, require_int, require_list, require_str_value
@@ -39,7 +39,7 @@ WINDOW_TIMEOUT_S: float = 30
 ENGINE_CAP = 4
 # How long a newer request waits for the process it stopped to be reaped.
 REAP_WAIT_S: float = 5
-MAX_WINDOW_ROWS = 256
+MAX_WINDOW_ROWS = view_records.MAX_VIEW_ROWS
 MAX_WINDOW_COLUMNS = 8192
 MAX_WINDOW_OUTPUT_BYTES = 16 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
@@ -121,28 +121,94 @@ def _resolved(traces: Iterable[Path]) -> frozenset[Path]:
     return frozenset(resolved)
 
 
+def _resolve_trace_path(trace: str) -> Path | None:
+    try:
+        return Path(trace).resolve()
+    except (OSError, RuntimeError, ValueError):  # a symlink loop or a NUL character
+        return None
+
+
+def _usable_store(trace: str) -> Path:
+    real = _resolve_trace_path(trace)
+    if real is None or not Path(trace).is_absolute():
+        raise WaveformRefusedError(404, "view record not found")
+    if not inspect_store(real, probe_reader=False).structurally_usable:
+        raise WaveformRefusedError(
+            409, f"{real} has no built waveform store: run `bwave gui` on it to build one"
+        )
+    return real
+
+
 def _named_store(worktree: Path, trace: str | None, recorded: RecordedTraces) -> Path:
-    """The resolved trace *trace* names when a session or Job of *worktree* names it too."""
+    """The resolved trace *trace* names when a session, view record, or Job of *worktree* names it."""
     if not trace:
         raise WaveformRefusedError(400, "trace is required: pass an absolute path as ?trace=")
     if not Path(trace).is_absolute():
         raise WaveformRefusedError(400, "trace must be an absolute path")
-    try:
-        real = Path(trace).resolve()
-    except (OSError, RuntimeError, ValueError):  # a symlink loop or a NUL character
-        real = None
-    # Sessions first: a trace one of them names reads no Job.
+    real = _resolve_trace_path(trace)
+    # Sessions and view records first: a trace one of them names reads no Job.
     if real is None or (
-        real not in session_store(worktree).named_traces() and real not in recorded.named(worktree)
+        real not in session_store(worktree).named_traces()
+        and real not in view_records.named_traces(worktree)
+        and real not in recorded.named(worktree)
     ):
         raise WaveformRefusedError(
-            404, "trace is not named by a B-Wave session or a Job of this worktree"
+            404, "trace is not named by a B-Wave session, view record, or Job of this worktree"
         )
     if not inspect_store(real, probe_reader=False).structurally_usable:
         raise WaveformRefusedError(
             409, f"{real} has no built waveform store: run `bwave gui` on it to build one"
         )
     return real
+
+
+def _load_record_param(worktree: Path, params: QueryParams) -> view_records.ViewRecord:
+    values = params.getlist("record")
+    if len(values) != 1:
+        raise WaveformRefusedError(404, "view record not found")
+    try:
+        return view_records.load_view_record(worktree, values[0])
+    except view_records.ViewRecordNotFoundError as exc:
+        raise WaveformRefusedError(404, str(exc)) from exc
+    except view_records.ViewRecordLimitError as exc:
+        raise WaveformRefusedError(400, str(exc)) from exc
+
+
+def view_record(worktree: Path, params: QueryParams) -> dict[str, Any]:
+    """Resolve one stored view record of *worktree* and report whether its trace changed."""
+    if "record" not in params:
+        raise WaveformRefusedError(400, "record is required: pass a view record id as ?record=")
+    record = _load_record_param(worktree, params)
+    store = _usable_store(record.selection.trace)
+    try:
+        changed = view_records.trace_changed(record, store)
+    except OSError as exc:
+        raise WaveformRefusedError(
+            409, f"{store} has no built waveform store: run `bwave gui` on it to build one"
+        ) from exc
+    return {
+        "record": record.record_id,
+        "selection": view_records.selection_payload(record.selection),
+        "trace_changed": changed,
+    }
+
+
+def _resolve_store_and_rows(
+    recorded: RecordedTraces, worktree: Path, params: QueryParams, *, with_radix: bool
+) -> tuple[Path, list[str]]:
+    if "record" in params:
+        if "trace" in params or "row" in params:
+            raise WaveformRefusedError(400, "record cannot be combined with trace or row")
+        record = _load_record_param(worktree, params)
+        store = _usable_store(record.selection.trace)
+        rows = (
+            [f"{row.name}%{row.radix}" for row in record.selection.all_rows]
+            if with_radix
+            else [row.name for row in record.selection.all_rows]
+        )
+        return store, rows
+    store = _named_store(worktree, params.get("trace"), recorded)
+    return store, params.getlist("row")
 
 
 class _Query:
@@ -414,22 +480,14 @@ def _listing(queries: EngineQueries, binary: str, store: Path) -> str:
 
 
 def trace_info(
-    queries: EngineQueries,
-    recorded: RecordedTraces,
-    worktree: Path,
-    trace: str | None,
-    rows: list[str],
+    queries: EngineQueries, recorded: RecordedTraces, worktree: Path, params: QueryParams
 ) -> dict[str, Any]:
-    """The time unit, end tick and width of each of *rows* (null when the trace lacks it).
+    """The time unit, end tick and width of each requested row (null when the trace lacks it).
 
-    Raises ``WaveformRefusedError``: 400 for a missing or relative trace or no row, 404 for a
-    trace no session or Job of *worktree* names, 409 for an unbuilt store, 503 without the native
-    B-Wave binary, 500 when the engine cannot list the trace completely, and what
-    ``EngineQueries.run`` raises.
+    Accepts either inline ``trace`` + ``row`` parameters or ``record=<id>``.
     """
-    store = _named_store(worktree, trace, recorded)
-    if not rows:
-        raise WaveformRefusedError(400, "row is required: name a signal of the trace")
+    store, raw_rows = _resolve_store_and_rows(recorded, worktree, params, with_radix=False)
+    rows = _validate_rows(raw_rows, empty_message="row is required: name a signal of the trace")
     binary = _native_binary()
     try:
         info = waveform_store.decode_trace_info(_listing(queries, binary, store))
@@ -450,24 +508,27 @@ class WindowQuery:
     options: tuple[str, ...]
 
 
-def _view_and_rows(params: QueryParams) -> tuple[str, list[str]]:
-    """The required ``view`` name and ``row`` values of a window or point request."""
+def _require_view(params: QueryParams) -> str:
     view = params.get("view")
     if not view:
         raise WaveformRefusedError(400, "view is required: name the view the request is for")
-    values = params.getlist("row")
+    return view
+
+
+def _validate_rows(values: list[str], *, empty_message: str) -> list[str]:
     if not values:
-        raise WaveformRefusedError(400, "row is required: name a signal as NAME%RADIX")
+        raise WaveformRefusedError(400, empty_message)
     if len(values) > MAX_WINDOW_ROWS:
         raise WaveformRefusedError(400, f"row: at most {MAX_WINDOW_ROWS} rows per request")
     if any("\0" in value for value in values):  # no process argument can carry it
         raise WaveformRefusedError(400, "row: must not contain a NUL character")
-    return view, values
+    return values
 
 
-def _window_query(params: QueryParams) -> WindowQuery:
-    """The window request *params* spell; a 400 naming the parameter that is wrong."""
-    view, values = _view_and_rows(params)
+def _window_query(params: QueryParams, rows: list[str]) -> WindowQuery:
+    """The window request *params* and *rows* spell; a 400 naming the parameter that is wrong."""
+    view = _require_view(params)
+    values = _validate_rows(rows, empty_message="row is required: name a signal as NAME%RADIX")
     try:
         options = waveform_store.window_options(
             values,
@@ -486,22 +547,14 @@ def window_command(binary: str, store: Path, query: WindowQuery) -> list[str]:
 
 
 def window(
-    queries: EngineQueries,
-    recorded: RecordedTraces,
-    worktree: Path,
-    trace: str | None,
-    params: QueryParams,
+    queries: EngineQueries, recorded: RecordedTraces, worktree: Path, params: QueryParams
 ) -> bytes:
-    """The engine window mode's output for the window *params* ask of *trace*.
+    """The engine window mode's output for the window *params* ask of a trace or view record.
 
     Accepts at most 256 ``row`` parameters, ``columns`` up to 8,192, and 16 MiB of stdout.
-    Raises ``WaveformRefusedError``: the trace refusals of ``trace_info``, 400 for a wrong
-    parameter or a request the engine rejects (such as an unknown row), 413 when engine
-    output exceeds 16 MiB, 503 without the native B-Wave binary, 500 when the engine fails
-    otherwise, and what ``EngineQueries.run`` raises.
     """
-    store = _named_store(worktree, trace, recorded)
-    query = _window_query(params)
+    store, rows = _resolve_store_and_rows(recorded, worktree, params, with_radix=True)
+    query = _window_query(params, rows)
     command = window_command(_native_binary(), store, query)
     done = queries.run(
         command,
@@ -534,9 +587,10 @@ def _parse_tick(value: str | None) -> int:
     return int(value)
 
 
-def _point_query(params: QueryParams) -> PointQuery:
-    """The point request *params* spell; a 400 naming the parameter that is wrong."""
-    view, values = _view_and_rows(params)
+def _point_query(params: QueryParams, rows: list[str]) -> PointQuery:
+    """The point request *params* and *rows* spell; a 400 naming the parameter that is wrong."""
+    view = _require_view(params)
+    values = _validate_rows(rows, empty_message="row is required: name a signal as NAME%RADIX")
     tick = _parse_tick(params.get("tick"))
     at_end = tick == _U64_MAX
     ticks = f"{_U64_MAX - 1}:{_U64_MAX}" if at_end else f"{tick}:{tick + 1}"
@@ -582,21 +636,14 @@ def _decode_point(raw: bytes, tick: int, *, at_end: bool = False) -> dict[str, A
 
 
 def point(
-    queries: EngineQueries,
-    recorded: RecordedTraces,
-    worktree: Path,
-    trace: str | None,
-    params: QueryParams,
+    queries: EngineQueries, recorded: RecordedTraces, worktree: Path, params: QueryParams
 ) -> dict[str, Any]:
-    """Each requested row's exact value at one tick of *trace*.
+    """Each requested row's exact value at one tick of a trace or view record.
 
     Accepts at most 256 ``row`` parameters and 16 MiB of stdout.
-    Raises ``WaveformRefusedError``: the trace and engine refusals of ``window``, 400 for a
-    missing or invalid ``tick``, 413 when engine output exceeds 16 MiB, and 500 when the
-    engine's JSON cannot be decoded.
     """
-    store = _named_store(worktree, trace, recorded)
-    query = _point_query(params)
+    store, rows = _resolve_store_and_rows(recorded, worktree, params, with_radix=True)
+    query = _point_query(params, rows)
     command = point_command(_native_binary(), store, query)
     done = queries.run(
         command,

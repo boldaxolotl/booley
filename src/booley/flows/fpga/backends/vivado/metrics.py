@@ -135,8 +135,8 @@ class FpgaMetrics:
     # the report instead of hiding behind the concise infra_error reason.
     failure_output: str = ""
     # Project-relative path of the persisted full run log (route reports + make
-    # log/stderr), written on pass AND fail. Empty when no log was persisted
-    # (e.g. a baseline worktree run, whose log dir is destroyed).
+    # log/stderr), written on pass AND fail — including baseline runs, which
+    # persist under the Project's baseline work root before the worktree is removed.
     log_path: str = ""
     # Work-dir-relative directories holding this run's artifacts (``build``,
     # ``impl``, ``synth``). The report names directories, not a file inventory
@@ -235,9 +235,9 @@ def _metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str
     path: a silently wrong one, which would make a baseline-vs-current
     comparison read two copies of the same numbers.
 
-    ``log_path`` is already blanked for baseline runs upstream for exactly
-    this reason; ``dirs`` is not, so the artifact block is suppressed here
-    instead of being filtered key by key.
+    ``log_path`` for baseline runs points at the log persisted under the
+    Project's baseline work root; ``dirs`` points inside the deleted worktree,
+    so the artifact block is suppressed here instead of being filtered key by key.
     """
     pointers: dict[str, Any] = (
         {}
