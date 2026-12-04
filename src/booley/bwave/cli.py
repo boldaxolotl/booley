@@ -44,7 +44,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, NamedTuple, NoReturn
 
-from booley.bwave import gui_view, view_url
+from booley.bwave import gui_guidance, gui_view, view_url
 from booley.bwave.contract import (
     BEYOND_RANGE_MARKER,
     DID_YOU_MEAN_MARKER,
@@ -479,6 +479,9 @@ def cmd_query(args: argparse.Namespace) -> None:
     # an optional leading alias before deciding.
     meta_idx = 1 if (extra and extra[0].startswith("@")) else 0
     if len(extra) > meta_idx and extra[meta_idx] in _V02_DIRECT_SUBCOMMANDS:
+        handled = _run_meta_command(extra[meta_idx:])
+        if handled is not None:
+            sys.exit(handled)
         sys.exit(_run([*_bwave_cmd(), *extra[meta_idx:]]))
 
     # Determine alias for marker lookup (before _resolve_trace consumes it)
@@ -1345,6 +1348,88 @@ def _run(cmd: list[str]) -> int:
         return 1
 
 
+def _waveform_view_active() -> bool:
+    return gui_view.waveform_view_enabled(gui_view.resolve_gui_worktree())
+
+
+def _run_capture_text(cmd: list[str]) -> tuple[int, str, str]:
+    """Run a command and return ``(returncode, stdout, stderr)``."""
+    try:
+        result = subprocess.run(
+            cmd,
+            timeout=120,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        return result.returncode, result.stdout, result.stderr
+    except subprocess.TimeoutExpired:
+        return 1, "ERROR: Command timed out (120s)\n", ""
+    except FileNotFoundError:
+        return 1, f"ERROR: Command not found: {cmd[0]}\n", ""
+
+
+def _capture_or_replay(tokens: list[str]) -> str | int:
+    rc, stdout, stderr = _run_capture_text([*_bwave_cmd(), *tokens])
+    if rc != 0:
+        if stdout:
+            sys.stdout.write(stdout)
+        if stderr:
+            sys.stderr.write(stderr)
+        return rc
+    return stdout
+
+
+def _single_positional(rest: list[str]) -> str | None:
+    if len(rest) == 1 and not rest[0].startswith("-"):
+        return rest[0]
+    if len(rest) == 2 and rest[0] == "--":
+        return rest[1]
+    return None
+
+
+def _run_meta_command(tokens: list[str]) -> int | None:
+    """Intercept agent-facing ``skill`` and ``docs`` commands when ``waveform-view`` is on."""
+    if not _waveform_view_active():
+        return None
+    if tokens in (["skill"], ["skill", "--"]):
+        out = _capture_or_replay(tokens)
+        if isinstance(out, int):
+            return out
+        _safe_print(gui_guidance.render_skill(out).rstrip("\n"))
+        return 0
+    if (
+        tokens[:2] == ["docs", "show"]
+        and (raw_topic := _single_positional(tokens[2:])) is not None
+    ):
+        topic = raw_topic.removesuffix(".md")
+        if topic == "commands/gui":
+            _safe_print(gui_guidance.COMMANDS_GUI_DOC_WAVEFORM_VIEW.rstrip("\n"))
+            return 0
+        if topic == "commands/overview":
+            out = _capture_or_replay(tokens)
+            if isinstance(out, int):
+                return out
+            _safe_print(gui_guidance.render_overview_doc(out).rstrip("\n"))
+            return 0
+    if tokens[:2] == ["docs", "search"] and (query := _single_positional(tokens[2:])) is not None:
+        out = _capture_or_replay(tokens)
+        if isinstance(out, int):
+            return out
+        overview_text: str | None = None
+        if gui_guidance.overview_search_needs_doc(out, query):
+            ov = _capture_or_replay(["docs", "show", "commands/overview"])
+            if isinstance(ov, int):
+                return ov
+            overview_text = ov
+        rendered = gui_guidance.render_docs_search(out, query, overview_text=overview_text)
+        _safe_print(rendered.rstrip("\n"))
+        return 0
+    return None
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1558,7 +1643,9 @@ def version_line() -> str:
 
 def _show_top_help() -> None:
     """Print the real wrapper entrypoints instead of argparse's stale subset."""
-    _safe_print(_TOP_HELP_TEXT)
+    _safe_print(
+        gui_guidance.render_top_help(_TOP_HELP_TEXT, waveform_view=_waveform_view_active())
+    )
     sys.exit(0)
 
 
@@ -1574,17 +1661,20 @@ def _safe_print(text: str) -> None:
             print(encoded.decode(sys.stdout.encoding or "utf-8", errors="replace"))
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(*, waveform_view: bool = False) -> argparse.ArgumentParser:
     """Build the bwave CLI argument parser."""
+    gui_help = gui_guidance.gui_parser_help(
+        waveform_view=waveform_view, flag_off_epilog=_GUI_EPILOG
+    )
     parser = argparse.ArgumentParser(
         prog="bwave",
         description="RTL debug helper: query waveform stores (.fst format)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
+        epilog=f"""
 Wrapper commands:
   register   Register a trace file/dir under an alias (for use as @ALIAS)
   markers    Manage named markers (cycles) on a registered trace
-  gui        Check a waveform selection (no viewer for now)
+  gui        {gui_help.summary}
   query      Query a trace (default if first arg isn't a wrapper command)
 
 Query subcommands (forwarded to the bwave binary — see `bwave query --help`):
@@ -1644,9 +1734,9 @@ Quick start:
 
     p_gui = sub.add_parser(
         "gui",
-        help="Check a waveform selection (no viewer for now)",
+        help=gui_help.summary,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=_GUI_EPILOG,
+        epilog=gui_help.epilog,
     )
     p_gui.add_argument(
         "target",
@@ -1673,23 +1763,9 @@ Quick start:
         help="Select GLOB as a named signal group (repeatable; "
         "repeat NAME to add patterns; optional %%b/%%h/%%d and @red/@blue/@green)",
     )
-    p_gui.add_argument(
-        "-t",
-        "--time",
-        metavar="START:END",
-        help="Time range; same tokens as query -t (cycles, Nc/Nt/Nns..., markers); "
-        "either end may be omitted",
-    )
-    p_gui.add_argument(
-        "--cursor",
-        metavar="T",
-        help="Time T to check (same time tokens); an error when past the end of the trace",
-    )
-    p_gui.add_argument(
-        "--append",
-        action="store_true",
-        help="Treat the selection as an addition to an existing one (no clock row is added)",
-    )
+    p_gui.add_argument("-t", "--time", metavar="START:END", help=gui_help.time)
+    p_gui.add_argument("--cursor", metavar="T", help=gui_help.cursor)
+    p_gui.add_argument("--append", action="store_true", help=gui_help.append)
     p_gui.add_argument(
         "--no-clock", action="store_true", help="Do not add the trace's clock to the selection"
     )
@@ -1832,7 +1908,7 @@ def main() -> None:
         cmd_query(ns)
         return
 
-    parser = _build_parser()
+    parser = _build_parser(waveform_view=_waveform_view_active())
     args = parser.parse_args()
     {"register": cmd_register, "markers": cmd_markers, "gui": cmd_gui, "query": cmd_query}[
         args.command
