@@ -1132,9 +1132,7 @@ def _checkout(path: Path, config: str | None = None) -> Path:
     [
         ("source", ["--status"], None),  # #1551: status keeps the source checkout's context
         ("subdirectory", ["--token-stdin"], "project"),  # #1571
-        ("external", ["--token-stdin"], "project"),  # #1571: [project] dir names the data
         ("nested", ["--token-stdin"], None),  # #1571: a nested checkout is not the ancestor's
-        ("nested-override", ["--token-stdin"], None),  # #1571: nor is its [project] dir
     ],
 )
 def test_auth_selects_only_the_owning_project(
@@ -1143,18 +1141,6 @@ def test_auth_selects_only_the_owning_project(
     project = tmp_path / "project"
     if layout == "source":
         cwd = _source_checkout(project)
-    elif layout == "external":
-        _checkout(project)
-        (tmp_path / "external").mkdir()
-        (project / "booley.toml").write_text('[project]\ndir="../external"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "external"))
-        cwd = project / "src"
-    elif layout == "nested-override":
-        _checkout(project)
-        (project / "external").mkdir()
-        (project / "booley.toml").write_text('[project]\ndir="external"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(project / "external"))
-        cwd = _checkout(project / "nested")
     else:
         _checkout(project, '[agent]\nprovider="claude"\nauth="subscription"\n')
         cwd = _checkout(project / "nested") if layout == "nested" else project / "src"

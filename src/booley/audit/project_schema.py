@@ -168,6 +168,13 @@ def audit_project_table(data: Mapping[str, Any]) -> ConfigTableAudit:
         )
     else:
         findings.append(_project_warning("booley.toml [project].name missing or empty"))
+    if "dir" in project:
+        findings.append(
+            fail_finding(
+                "booley.toml [project].dir is removed",
+                "move the Booley Directory to .booley at the Project Root and delete the key",
+            )
+        )
     if "description" in project:
         findings.append(
             _project_warning(

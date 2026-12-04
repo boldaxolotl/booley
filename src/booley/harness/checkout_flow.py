@@ -250,9 +250,7 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
     """Refuse a checkout whose Booley configuration would not come from inside it.
 
     The child reads every input from the checkout's own Booley Directory. A commit
-    without one would silently fall back to Main's (``BOOLEY_DIR``), and a
-    ``[project].dir`` in an ancestor ``booley.toml`` would select a directory
-    outside the checkout (or inside it, steered from outside). Either would make
+    without one would silently fall back to Main's (``BOOLEY_DIR``), which would make
     the run measure something other than the commit.
     """
     try:
@@ -278,14 +276,10 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
             f"checkout {checkout} selects its own root as its Booley Directory; "
             "use a directory inside the checkout"
         )
-    # Only the checkout's own ``booley.toml`` may choose the directory: a selection
-    # from an ancestor, even one landing inside the checkout, is steered from outside.
     if not selected.is_relative_to(checkout) or selected != own.resolve():
         raise CheckoutFlowError(
             f"checkout {checkout} would read its Booley configuration from {selected}, "
-            "which its own booley.toml does not select inside it; commit a Booley "
-            "Directory inside the checkout, remove any [project].dir above it and fix a "
-            "[project].dir of its own that names a missing directory"
+            "which is outside the checkout; commit a Booley Directory at .booley inside the checkout"
         )
 
 

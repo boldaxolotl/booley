@@ -1831,13 +1831,15 @@ def _validate_bind_sources(mounts: list[str]) -> None:
 def authorized_project_data_source(project_root: Path) -> Path:
     """Return the sole host-authorized Booley Directory for issuance."""
     project = project_root.resolve(strict=True)
+    _reject_project_dir_config(project)
     configured = os.environ.get("BOOLEY_DIR")
     if configured:
         candidate = Path(configured).expanduser()
     else:
-        _reject_project_authored_mount_override(project)
         candidate = project / ".booley"
-    return _validate_project_data_bind_source(project, candidate)
+    source = _validate_project_data_bind_source(project, candidate)
+    _reject_project_dir_key(source / "booley.toml")
+    return source
 
 
 def _load_sandbox_config(toml_path: Path) -> dict:
@@ -2147,20 +2149,22 @@ def _validate_project_data_bind_source(project: Path, candidate: Path) -> Path:
         ) from exc
 
 
-def _reject_project_authored_mount_override(project: Path) -> None:
-    config = project / "booley.toml"
-    if not config.is_file():
-        return
+def _reject_project_dir_config(project: Path) -> None:
+    from booley.core.booley_layout import BooleyLayoutError, require_current_layout
+
     try:
-        raw = tomllib.loads(config.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise RuntimeSpecError(f"cannot inspect Project mount configuration: {exc}") from exc
-    section = raw.get("project")
-    if isinstance(section, dict) and section.get("dir"):
-        raise RuntimeSpecError(
-            "Project-authored [project].dir cannot authorize a Sandbox host mount; "
-            "set BOOLEY_DIR in the trusted host environment"
-        )
+        require_current_layout(project)
+    except BooleyLayoutError as exc:
+        raise RuntimeSpecError(str(exc)) from exc
+
+
+def _reject_project_dir_key(toml_path: Path) -> None:
+    from booley.core.booley_layout import BooleyLayoutError, validate_selection
+
+    try:
+        validate_selection(toml_path.parent)
+    except BooleyLayoutError as exc:
+        raise RuntimeSpecError(str(exc)) from exc
 
 
 def _validate_project_data_source(project: Path, candidate: Path) -> Path:

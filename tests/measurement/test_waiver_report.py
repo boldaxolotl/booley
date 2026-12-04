@@ -176,17 +176,13 @@ def test_no_section_without_a_waiver_configuration_or_a_base(tmp_path: Path) -> 
     assert _view(lone, git(lone, "rev-parse", "HEAD"))["view"]["waiver_diff"] is None
 
 
-@pytest.mark.parametrize(
-    "case", ["config", "nested-config", "file-as-directory", "symlink", "booley-dir"]
-)
+@pytest.mark.parametrize("case", ["config", "nested-config", "file-as-directory", "symlink"])
 def test_waiver_inputs_that_cannot_be_read_turn_the_header_amber(
     tmp_path: Path, case: str
 ) -> None:
     invalid = _RTL_CONFIG.replace("rtl_repository", "nowhere")
-    outside = {"booley.toml": '[project]\ndir = "../out"\n'} if case == "booley-dir" else {}
     configs = {"config": invalid, "nested-config": _NESTED}
-    repo = _repository(tmp_path / "repo", configs.get(case, _RTL_CONFIG), outside)
-    (repo / "booley.toml").unlink(missing_ok=True)
+    repo = _repository(tmp_path / "repo", configs.get(case, _RTL_CONFIG), {})
     write(repo / ".booley" / "booley.toml", _RTL_CONFIG)
     if case == "file-as-directory":
         write(repo / "waivers", "not a directory")
@@ -201,7 +197,6 @@ def test_waiver_inputs_that_cannot_be_read_turn_the_header_amber(
         "config": (".booley/booley.toml", "base commit: coverage.waivers anchor is invalid"),
         "file-as-directory": ("waivers", "measured commit: not a directory"),
         "symlink": (_FILE, "measured commit: not a regular file"),
-        "booley-dir": ("booley.toml", "base commit: Booley Directory"),
         "nested-config": (".booley/booley.toml", "base commit: maximum recursion depth"),
     }[case]
     assert view["view"]["waiver_diff"]["unreadable"][0]["file"] == named
