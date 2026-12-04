@@ -296,12 +296,6 @@ def _credential_policy_inspectable(
     honestly, so no comparison (and no PASS) follows.
     """
     from booley.config.agent import BackendConfigError, project_credential_policies
-    from booley.config.feature_flags import (
-        SANDBOX_LOGIN_FLAG,
-        directory_features,
-        enabled_features,
-        feature_enabled,
-    )
     from booley.core.booley_layout import BooleyLayoutError
     from booley.core.checkout_role import SourceCheckoutProjectError
 
@@ -309,19 +303,13 @@ def _credential_policy_inspectable(
         found = project_credential_policies(
             request.project_root, booley_dir=request.booley_dir, selected=app
         )
-        features = (
-            directory_features(request.booley_dir)
-            if request.booley_dir is not None
-            else enabled_features(request.project_root)
-        )
-        sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, features)
         # Called only for its errors: a policy that cannot be planned cannot be seeded.
         # Every listed CLI is planned, as init plans them.
         for cli in found.clis if app in found.clis else (app,):
             auth_token.credential_plan(
                 cli,
                 found.policies.get(cli, found.policies[found.default]),
-                sandbox_login=sandbox_login,
+                include_login_file=False,
             )
     except (
         BackendConfigError,

@@ -279,7 +279,7 @@ def _fail_eda(monkeypatch, failure):
         (["bootstrap"], _fail_bootstrap),
         (["init"], _fail_init),
         (["doctor"], _fail_doctor),
-        (["auth", "--cli", "claude"], _fail_auth),
+        (["auth", "--cli", "codex"], _fail_auth),
         (["eda", "grant", "revoke", "/project", "--kind", "vivado"], _fail_eda),
     ],
     ids=["bootstrap", "init", "doctor", "auth", "eda"],
@@ -1169,13 +1169,7 @@ def test_auth_selects_only_the_owning_project(
 
 @pytest.mark.parametrize(
     ("in_project", "app", "expected_apps", "expected_rc"),
-    [
-        (False, None, ("claude", "codex"), 0),
-        (True, None, ("codex",), 0),
-        (True, "claude", ("claude",), 1),
-        (False, "claude", ("claude",), 1),
-        (False, "codex", ("codex",), 0),
-    ],
+    [(False, None, (), 0), (True, None, ("codex",), 0), (True, "claude", ("claude",), 0)],
 )
 def test_auth_status_reports_the_selected_clis(
     auth_main, tmp_path, monkeypatch, capsys, in_project, app, expected_apps, expected_rc
@@ -1193,27 +1187,26 @@ def test_auth_status_reports_the_selected_clis(
             '[agent]\nprovider="codex"\nauth="api_key"\n'
         )
         argv += ["--project", str(project)]
-    else:
-        # With no Project the policy is ``subscription``: Codex runs on its login, not the key.
-        login = tmp_path / "home" / ".codex"
-        login.mkdir()
-        (login / "auth.json").write_bytes(b'{"tokens": {"access_token": "SYNTHETIC"}}')
     if app:
         argv += ["--cli", app]
     assert auth_main(*argv) == expected_rc
     output = capsys.readouterr().out
-    for client in ("claude", "codex"):
-        assert (f"{client}:" in output) == (client in expected_apps)
+    if in_project:
+        for client in ("claude", "codex"):
+            assert (f"{client}:" in output) == (client in expected_apps)
+    else:
+        assert "checked inside the Sandbox" in output
     assert "SYNTHETIC_CODEX_KEY" not in output
 
 
-@pytest.mark.parametrize(("app", "expected"), [(None, "claude"), ("codex", "codex")])
-def test_auth_clear_keeps_the_historical_app_default(auth_main, tmp_path, capsys, app, expected):
+def test_auth_clear_refuses_removed_claude_and_allows_codex(auth_main, tmp_path, capsys):
     (tmp_path / ".booley" / "booley.toml").write_text(
         '[agent]\nprovider="codex"\nauth="api_key"\n'
     )
-    assert auth_main("--clear", "--project", str(tmp_path), *(["--cli", app] if app else [])) == 0
-    assert f"no stored {expected} credential" in capsys.readouterr().out
+    assert auth_main("--clear", "--project", str(tmp_path)) == 1
+    assert "Sign in to Claude" in capsys.readouterr().out
+    assert auth_main("--clear", "--project", str(tmp_path), "--cli", "codex") == 0
+    assert "no stored codex credential" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -1227,14 +1220,52 @@ def test_auth_status_refuses_a_corrupt_owned_project(auth_main, tmp_path, capsys
     assert "✗" in captured.out
 
 
-def test_auth_token_stdin_outside_a_project_stores_and_explains_pickup(
+def test_auth_token_stdin_outside_a_project_stores_codex_and_explains_pickup(
     auth_main, tmp_path, capsys
 ):
     """Storing needs no Project (#1571) and names the Sandbox steps that pick it up (#4204)."""
     from booley.runtime import auth_token
 
     shutil.rmtree(tmp_path / ".booley")
-    assert auth_main("--token-stdin") == 0, "auth incorrectly requires a Project"
-    assert auth_token.token_path().read_text().strip() == "sk-ant-oat01-synthetic-cli"
+    assert auth_main("--cli", "codex", "--token-stdin") == 0, "auth incorrectly requires a Project"
+    assert auth_token.token_path("codex").read_text().strip() == "sk-ant-oat01-synthetic-cli"
     assert " ".join(capsys.readouterr().out.split()).count(UNKNOWN_SANDBOX_STEPS) == 1
     assert not (tmp_path / ".booley").exists(), "outside auth must not initialize"
+
+
+def test_auth_status_runs_inside_sandbox(tmp_path, monkeypatch, capsys):
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    home = tmp_path / "home"
+    home.mkdir()
+    for var in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(var, str(home))
+    for var in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    project = _checkout(tmp_path / "project")
+    (project / ".booley").mkdir()
+    (project / ".booley" / "booley.toml").write_bytes(
+        b'[agent]\nclis = ["claude"]\nauth = "subscription"\n'
+    )
+    monkeypatch.setattr(sys, "argv", ["booley", "-C", str(project), "auth", "--status"])
+    rc = tlr.main()
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "Sign in to Claude" in captured.out
+    assert "host-only" not in captured.err
+
+
+def test_auth_mutating_command_stays_host_only_inside_sandbox(tmp_path, monkeypatch, capsys):
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    project = _checkout(tmp_path / "project")
+    (project / ".booley").mkdir()
+    (project / ".booley" / "booley.toml").write_bytes(
+        b'[agent]\nclis = ["codex"]\nauth = "api_key"\n'
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["booley", "-C", str(project), "auth", "--cli", "codex", "--clear"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        tlr.main()
+    captured = capsys.readouterr()
+    assert exc.value.code == 2
+    assert "host-side command" in captured.err

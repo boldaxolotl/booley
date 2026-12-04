@@ -48,7 +48,7 @@ and keeps the Developer Agent away from the rest of your computer.
 
 | Place | What goes there | Example |
 | --- | --- | --- |
-| **Host terminal** | Commands on your own computer, outside Docker | `booley doctor`, `booley auth` |
+| **Host terminal** | Commands on your own computer, outside Docker | `booley doctor`, `booley session up` |
 | **Container terminal** | Commands inside the Sandbox: a Booley UI thread's terminal, or `booley session enter` on the host | `booley measure`, `git diff` |
 | **Developer Agent chat** | Plain-language requests and skills that start with `/` | *"Run lint and explain every finding"* |
 
@@ -103,18 +103,18 @@ Don't continue until `booley doctor` shows no failures or warnings.
    the Sandbox serves, opens with your Project. The other `booley session`
    commands are in [SANDBOX.md](SANDBOX.md).
 
-3. In Booley UI, start a thread on the main checkout (your Project folder) and
-   choose Claude or Codex.
+3. For `subscription` CLIs, sign in once per Project inside Booley UI with the
+   **Sign in to Claude** or **Sign in to Codex** action (see
+   [Sign-in and billing](SETUP.md#sign-in-and-billing)). Then start a thread on
+   the main checkout (your Project folder) and choose Claude or Codex.
 
     Every Agent CLI listed in `[agent] clis` in `.booley/booley.toml` gets
     Booley's tools and skills and the sign-in its `[agent.auth]` policy allows;
     an unlisted one gets none. See
     [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
 
-    If the agent can't sign in, run `booley auth --status` in a
-    **host terminal** and follow its advice (usually `booley auth`). Then run
-    `booley session down` and `booley session up` there and try again. See
-    [Sign-in and billing](SETUP.md#sign-in-and-billing).
+    If the agent still can't sign in, run `booley auth --status` in a container
+    terminal and follow its advice.
 
 4. Type this first request into the chat:
 

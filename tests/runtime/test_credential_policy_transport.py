@@ -85,7 +85,10 @@ def _issued_transport_spec(root, image, app, policy, monkeypatch):
     data.mkdir(parents=True)
     (data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
     monkeypatch.setenv(auth_token.API_KEY_ENV[app], "SYNTHETIC_API_KEY")
-    auth_token.store_token("SYNTHETIC_STORED", app)
+    if app == "claude":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_OAUTH")
+    else:
+        auth_token.store_token("SYNTHETIC_STORED", app)
     login = auth_token.subscription_creds_path(app)
     login.parent.mkdir(parents=True)
     login.write_text(
@@ -178,10 +181,13 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
         )
         assert observed["key"] == (policy != "subscription")
         assert observed["oauth"] == (app == "claude" and policy != "api_key")
-        assert (
-            ".claude-creds-seed.json" in observed["seeds"]
-            or ".codex-auth-seed.json" in observed["seeds"]
-        ) == (policy != "api_key")
+        assert ".claude-creds-seed.json" not in observed["seeds"]
+        assert ".codex-auth-seed.json" not in observed["seeds"]
+        assert ".claude-config-seed.json" not in observed["seeds"]
+        assert ".booley-oauth-token-seed" not in observed["seeds"]
+        assert (".booley-api-key-seed" in observed["seeds"]) == (
+            app == "codex" and policy == "api_key"
+        )
         fragments = spec["postCreateCommand"].split("; ")[:-1]
         if fragments:
             _exec(name, "sh", "-c", "; ".join(fragments))

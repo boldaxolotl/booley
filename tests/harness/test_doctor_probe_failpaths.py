@@ -21,7 +21,12 @@ from booley.runtime import agent_config as runtime_agent_config
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 from tests.diagnostic_helpers import _Rec, _record_environment
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
-from tests.harness.doctor_run_support import finding_messages, run_doctor, write_project
+from tests.harness.doctor_run_support import (
+    enter_sandbox,
+    finding_messages,
+    run_doctor,
+    write_project,
+)
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -72,8 +77,9 @@ _CODEX_MISSING = (
     ],
     ids=["warning", "warning-deep", "healthy"],
 )
-def test_backend_health_row(project, cli, deep, rows):
+def test_backend_health_row(project, monkeypatch, cli, deep, rows):
     root, _calls = project
+    enter_sandbox(monkeypatch)
     config = root / ".booley" / "booley.toml"
     # Bytes keep LF on Windows, where Doctor would report a CRLF checkout.
     config.write_bytes(

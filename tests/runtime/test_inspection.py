@@ -683,7 +683,7 @@ def test_spec_remedies_name_the_main_checkout_from_a_linked_worktree(
         assert finding.fix == f"re-run {init}"
 
 
-def test_inspection_ignores_ambiguous_claude_config_under_sandbox_login(
+def test_inspection_ignores_ambiguous_host_claude_config_under_subscription(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
@@ -700,11 +700,5 @@ def test_inspection_ignores_ambiguous_claude_config_under_sandbox_login(
     request = inspection.RuntimeInspectionRequest(
         project, "booley-sandbox", None, booley_dir=project / ".booley"
     )
-    off_failures = _messages(inspection.inspect_runtime(request).configuration, "fail")
-    assert any("credential policy or seed could not be inspected" in msg for msg in off_failures)
-
-    toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude"]\n')
-    on_failures = _messages(inspection.inspect_runtime(request).configuration, "fail")
-    assert not any(
-        "credential policy or seed could not be inspected" in msg for msg in on_failures
-    )
+    failures = _messages(inspection.inspect_runtime(request).configuration, "fail")
+    assert not any("credential policy or seed could not be inspected" in msg for msg in failures)

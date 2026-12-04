@@ -20,20 +20,12 @@ import logging
 import os
 import re
 import subprocess
-import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from booley.config import gateway
-from booley.config.feature_flags import (
-    SANDBOX_LOGIN_FLAG,
-    FeatureConfigError,
-    directory_features,
-    feature_enabled,
-    readable_features,
-)
 from booley.core import docker_cli
 from booley.core.boundary import require_dict, require_str, require_str_value
 from booley.core.differences import format_differences
@@ -237,48 +229,20 @@ def sessions_on_stale_image(workspace: Path, image: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _local_env(name: str, *, skip_stored: frozenset[str] = frozenset()) -> str:
+def _local_env(name: str) -> str:
     """Resolve one ``${localEnv:NAME}``; a stored credential backs its own var.
 
-    Works for either agent app: the var name identifies the app (Claude's
-    CLAUDE_CODE_OAUTH_TOKEN, Codex's OPENAI_API_KEY).
+    Works for Codex's ``OPENAI_API_KEY`` (Claude has no stored host credential).
     """
     value = os.environ.get(name, "")
-    if not value and name not in skip_stored:
+    if not value:
         credential = auth_token.credential_for_env_var(name)
         if credential is not None:
             value = auth_token.resolve_token(credential.app) or ""
     return value
 
 
-def _runtime_features(workspace: Path) -> frozenset[str]:
-    """Read Feature Flags from the same authorized Booley Directory issuance uses."""
-    from booley.runtime.session_issuance import RuntimeSpecError, authorized_project_data_source
-
-    try:
-        source = authorized_project_data_source(workspace)
-    except (OSError, RuntimeSpecError):
-        return readable_features(workspace)
-    try:
-        return directory_features(source)
-    except (FeatureConfigError, tomllib.TOMLDecodeError) as exc:
-        raise SessionError(str(exc)) from exc
-    except OSError:
-        return frozenset()
-
-
-def _no_stored_env_keys(spec: dict[str, Any], workspace: Path) -> frozenset[str]:
-    """Env keys whose ``${localEnv:...}`` must not fall back to a host-stored token."""
-    if not feature_enabled(SANDBOX_LOGIN_FLAG, _runtime_features(workspace)):
-        return frozenset()
-    return frozenset(
-        auth_token.CREDENTIALS[cli].env_var
-        for cli, policy in _spec_record(spec).items()
-        if policy == "subscription" and cli in auth_token.CREDENTIALS
-    )
-
-
-def substitute(value: str, workspace: Path, *, skip_stored: frozenset[str] = frozenset()) -> str:
+def substitute(value: str, workspace: Path) -> str:
     """Resolve the devcontainer variables Booley's own spec uses.
 
     The Dev Containers CLI resolves these at container-create time; headlessly we
@@ -288,17 +252,14 @@ def substitute(value: str, workspace: Path, *, skip_stored: frozenset[str] = fro
     instead of quietly mounting the wrong path.
 
     ``${localEnv:VAR}`` resolves to the empty string when unset, matching the Dev
-    Containers CLI (that is how an absent ``CLAUDE_CODE_OAUTH_TOKEN`` is meant to
-    fall through to the mounted subscription credentials). The one exception is
-    that token itself: when it is not exported, a credential stored by
-    ``booley auth`` resolves instead. Booley's own paths therefore work with no
-    export at all — unlike VS Code, which only ever reads its own process env.
+    Containers CLI. When ``OPENAI_API_KEY`` is not exported, a Codex API key
+    stored by ``booley auth --cli codex`` resolves instead.
     """
     # Basename first: it is a prefix-extension of localWorkspaceFolder, so the
     # shorter key would otherwise consume the front of the longer one.
     value = value.replace("${localWorkspaceFolderBasename}", workspace.name)
     value = value.replace("${localWorkspaceFolder}", docker_mount_path(workspace))
-    return _LOCAL_ENV_RE.sub(lambda m: _local_env(m.group(1), skip_stored=skip_stored), value)
+    return _LOCAL_ENV_RE.sub(lambda m: _local_env(m.group(1)), value)
 
 
 class DockerRunArgv(list[str]):
@@ -373,11 +334,10 @@ def _append_environment(
     """
     credential_keys = auth_token.CREDENTIAL_ENV_KEYS | forwarded
     allowed = _allowed_credential_keys(spec) | forwarded
-    skip_stored = _no_stored_env_keys(spec, workspace)
     remote = spec.get("remoteEnv") or {}
     for section in (spec.get("containerEnv") or {}, remote):
         for key, value in section.items():
-            resolved = substitute(str(value), workspace, skip_stored=skip_stored)
+            resolved = substitute(str(value), workspace)
             if key in credential_keys:
                 if key not in allowed or str(value) != f"${{localEnv:{key}}}":
                     raise SessionError("credential environment violates Sandbox policy")
@@ -1165,20 +1125,16 @@ def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
 
 def _environment_matches(spec: dict, config: dict, workspace: Path, is_devcontainer: bool) -> bool:
     """True when the container's environment holds every variable the spec sets."""
-    skip_stored = _no_stored_env_keys(spec, workspace)
     remote_env = {
         key: value
         for key, value in (spec.get("remoteEnv") or {}).items()
-        if not (
-            _LOCAL_ENV_RE.search(str(value))
-            and not substitute(str(value), workspace, skip_stored=skip_stored)
-        )
+        if not (_LOCAL_ENV_RE.search(str(value)) and not substitute(str(value), workspace))
     }
     env_sections = (spec.get("containerEnv") or {},)
     if not is_devcontainer:
         env_sections += (remote_env,)
     expected_env = {
-        f"{key}={substitute(str(value), workspace, skip_stored=skip_stored)}"
+        f"{key}={substitute(str(value), workspace)}"
         for section in env_sections
         for key, value in section.items()
     }
