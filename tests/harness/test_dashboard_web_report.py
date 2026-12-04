@@ -1581,8 +1581,11 @@ def _assert_root_degrade(
         assert resp.status_code == 200 and expected in resp.text, (run_id, expected)
         if is_structured:
             assert "<h2>Additional fields</h2>" not in resp.text, run_id
-    for rid in ("disc-err-pass", "ver-bad-res"):
+    for rid in ("disc-err-pass", "ver-bad-res", "ver-bad-err", "ver-incomp-open"):
         assert "NOT REVIEWED" in pages[rid].text and ">REVIEWED<" not in pages[rid].text, rid
+    for rid in ("ver-mal-waiver", "ver-no-outcome"):
+        assert "NEEDS REVIEW" in pages[rid].text and ">REVIEWED<" not in pages[rid].text, rid
+    assert ">REVIEWED<" not in pages["bad-disc-status"].text
     assert "<h2>Run</h2>" in pages["ver-partial"].text
     mal = pages["ver-mal-pass"].text
     assert (
@@ -1591,6 +1594,45 @@ def _assert_root_degrade(
         and "Omitted 1 malformed" in mal
         and ">REVIEWED<" not in mal
     )
+
+
+def _extra_root_degrade_cases() -> list[tuple[str, str, dict[str, Any], str, bool]]:
+    bad_body = _measure_doc()
+    bad_body["view"]["commit"]["body"] = 123
+    bad_metric = _measure_doc()
+    bad_metric["rules"][0]["bounds"][0]["metric"] = 42
+    disc_status = _review_discovery_doc(clean=True)
+    disc_status["outcome"] = "open"
+    disc_status["reviews"][0]["outcome"] = "open"
+    disc_status["reviews"][0]["introduced"] = [_rrow("F-BAD", "CRITICAL", "bogus", "weird")]
+    ver_bad_err = _review_verify_doc(clean=True)
+    ver_bad_err["reviews"][0]["error"] = {"msg": "boom"}
+    ver_mal_waiver = _review_verify_doc(clean=True)
+    ver_mal_waiver["reviews"][0]["waivers"] = [
+        {"finding_id": "F-1", "accepted": 1, "justification": "j"}
+    ]
+    add = "<h2>Additional fields</h2>"
+    return [
+        ("bad-meas-body", "measure", bad_body, add, False),
+        ("bad-meas-metric", "measure", bad_metric, add, False),
+        ("bad-disc-status", "review", disc_status, add, False),
+        ("ver-bad-err", "review", ver_bad_err, "<h2>Errored verifications</h2>", True),
+        ("ver-mal-waiver", "review", ver_mal_waiver, "report-banner-warn", True),
+        (
+            "ver-incomp-open",
+            "review",
+            {"kind": "verify", "run_id": "v", "reviews": [{"outcome": "open"}]},
+            "<h2>Run</h2>",
+            True,
+        ),
+        (
+            "ver-no-outcome",
+            "review",
+            {"kind": "verify", "run_id": "v", "reviews": [{"outcome": "pass", "introduced": []}]},
+            "missing overall outcome",
+            True,
+        ),
+    ]
 
 
 def _root_degrade_cases() -> list[tuple[str, str, dict[str, Any], str, bool]]:
@@ -1665,6 +1707,7 @@ def _root_degrade_cases() -> list[tuple[str, str, dict[str, Any], str, bool]]:
             add,
             False,
         ),
+        *_extra_root_degrade_cases(),
     ]
 
 
@@ -1942,6 +1985,7 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
         argv=["--target", "core"],
     )
     _write_root_job(world, "meas-green", "measure", _measure_doc(failing=False))
+    _write_root_job(world, "meas-green-nz", "measure", _measure_doc(failing=False), exit_code=1)
 
     pages = _fetch_reports(world, monkeypatch)
     red_html = pages["meas-red"].text
@@ -1981,6 +2025,10 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
         and "Green: accepted" in pages["meas-green"].text
         and "pill-success" in pages["meas-green"].text
     )
+    assert (
+        "report-banner-pass" in pages["meas-green-nz"].text
+        and "Job exited with code 1" in pages["meas-green-nz"].text
+    )
 
 
 def test_report_page_renders_review_reports(world, monkeypatch):
@@ -1996,6 +2044,27 @@ def test_report_page_renders_review_reports(world, monkeypatch):
         "review",
         _review_discovery_doc(clean=True),
         argv=["--target", "core"],
+    )
+    _write_root_job(
+        world,
+        "rev-disc-tgteq",
+        "review",
+        _review_discovery_doc(clean=True),
+        argv=["--target=core"],
+    )
+    _write_root_job(
+        world,
+        "rev-disc-waive",
+        "review",
+        _review_discovery_doc(clean=True),
+        argv=["--waive", "F-1", "--target=core"],
+    )
+    _write_root_job(
+        world,
+        "rev-disc-dd",
+        "review",
+        _review_discovery_doc(clean=True),
+        argv=["--", "--target=core"],
     )
     _write_root_job(world, "rev-disc-ok", "review", _review_discovery_doc(clean=True))
     _write_root_job(world, "rev-ver", "review", verify_doc, exit_code=2)
@@ -2016,15 +2085,14 @@ def test_report_page_renders_review_reports(world, monkeypatch):
     ):
         assert tok in disc_html, tok
     assert "<h2>Additional fields</h2>" not in disc_html
-    assert (
-        "report-banner-warn" in pages["rev-disc-tgt"].text
-        and "Not Reviewed: not stored (--target)" in pages["rev-disc-tgt"].text
-        and ">PASSED<" not in pages["rev-disc-tgt"].text
-    )
-    assert (
-        "report-banner-pass" in pages["rev-disc-ok"].text
-        and ">REVIEWED<" in pages["rev-disc-ok"].text
-    )
+    for rid in ("rev-disc-tgt", "rev-disc-tgteq"):
+        assert (
+            "report-banner-warn" in pages[rid].text
+            and "Not Reviewed: not stored (--target)" in pages[rid].text
+            and ">PASSED<" not in pages[rid].text
+        ), rid
+    for rid in ("rev-disc-ok", "rev-disc-waive", "rev-disc-dd"):
+        assert "report-banner-pass" in pages[rid].text and ">REVIEWED<" in pages[rid].text, rid
 
     ver_html = pages["rev-ver"].text
     for tok in (

@@ -96,6 +96,8 @@ def _strict_int(value: object) -> bool:
 
 
 def _inline(text: str) -> str:
+    if not isinstance(text, str):
+        raise TypeError(f"expected str, got {type(text).__name__}")
     flat = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
     return "".join(
         f'<code class="mono">{_esc(p[1:-1])}</code>' if i % 2 else _esc(p)
@@ -137,6 +139,8 @@ def _render_blocks(blocks: Sequence[Block]) -> str:
         if isinstance(b, Rows):
             chunks.append(_render_rows(b))
         else:
+            if not isinstance(b.text, str):
+                raise TypeError(f"expected str, got {type(b.text).__name__}")
             note = (
                 '<p class="muted trunc-note">Output truncated to 16 KiB; inspect Raw JSON for full text.</p>'
                 if len(b.text) > _MAX_CODE
@@ -184,12 +188,11 @@ def _render_measure(report: Mapping[str, Any]) -> RootReportView | None:
         return None
     try:
         built = measurement_report_sections(report)
+        body_html = _render_sections(built.sections)
     except _PARSE_ERRORS:
         return None
     pill, tone = _MEAS_TONES.get(built.state.tone, ("MEASUREMENT", "unknown"))
-    return RootReportView(
-        pill, tone, built.state.text, built.verdict.text, _render_sections(built.sections)
-    )
+    return RootReportView(pill, tone, built.state.text, built.verdict.text, body_html)
 
 
 def _has_target_option(argv: Sequence[str]) -> bool:
@@ -212,7 +215,21 @@ def _review_label(review: Mapping[str, Any]) -> str:
 
 
 def _review_errored(review: Mapping[str, Any]) -> bool:
-    return review.get("outcome") == ERROR or bool(_s(review, "error"))
+    err = review.get("error")
+    return (
+        review.get("outcome") == ERROR
+        or (err is not None and not isinstance(err, str))
+        or bool(_s(review, "error"))
+    )
+
+
+def _valid_discovery_findings(rows: object) -> bool:
+    return isinstance(rows, list) and all(
+        isinstance(f, Mapping)
+        and isinstance(f.get("status"), str)
+        and f.get("status") in _VERIFY_STATUSES
+        for f in rows
+    )
 
 
 def _discovery_shape_ok(report: Mapping[str, Any]) -> bool:
@@ -226,8 +243,8 @@ def _discovery_shape_ok(report: Mapping[str, Any]) -> bool:
         and is_str_list(report.get("rules_changed"))
         and all(
             isinstance(r, Mapping)
-            and isinstance(r.get("introduced"), list)
-            and isinstance(r.get("pre_existing"), list)
+            and _valid_discovery_findings(r.get("introduced"))
+            and _valid_discovery_findings(r.get("pre_existing"))
             and (r.get("error") is None or isinstance(r.get("error"), str))
             for r in reviews
         )
@@ -239,23 +256,29 @@ def _render_review_discovery(report: Mapping[str, Any], *, stored: bool) -> Root
         return None
     try:
         built = review_report_sections([report], stored=stored)
+        errored: list[Block] = [
+            Text(f"{_review_label(r)}: {_s(r, 'error') or 'review failed'}", "fail")
+            for r in report["reviews"]
+            if _review_errored(r)
+        ]
+        sections = list(built.sections)
+        if errored:
+            sections.insert(
+                1 if sections and sections[0][0] == "Run" else 0, ("Errored reviews", errored)
+            )
+            pill, tone, state_text = "NOT REVIEWED", "fail", "Not Reviewed: a review failed"
+        elif built.state.tone == "met" and (
+            report.get("outcome") == OPEN
+            or any(r.get("outcome") == OPEN for r in report["reviews"])
+        ):
+            pill, tone, state_text = "NOT REVIEWED", "fail", "Not Reviewed: open findings remain"
+        else:
+            pill, tone = _REV_TONES.get(built.state.tone, ("REVIEW", "unknown"))
+            state_text = built.state.text
+        body_html = _render_sections(sections)
     except _PARSE_ERRORS:
         return None
-    errored: list[Block] = [
-        Text(f"{_review_label(r)}: {_s(r, 'error') or 'review failed'}", "fail")
-        for r in report["reviews"]
-        if _review_errored(r)
-    ]
-    sections = list(built.sections)
-    if errored:
-        sections.insert(
-            1 if sections and sections[0][0] == "Run" else 0, ("Errored reviews", errored)
-        )
-        pill, tone, state_text = "NOT REVIEWED", "fail", "Not Reviewed: a review failed"
-    else:
-        pill, tone = _REV_TONES.get(built.state.tone, ("REVIEW", "unknown"))
-        state_text = built.state.text
-    return RootReportView(pill, tone, state_text, "", _render_sections(sections))
+    return RootReportView(pill, tone, state_text, "", body_html)
 
 
 def _is_blocking(raw_severity: object, raw_resolve: object) -> tuple[bool, bool]:
@@ -330,6 +353,7 @@ class _VerifyBuckets:
     blocking_count: int = 0
     bad_findings: int = 0
     bad_waivers: int = 0
+    has_open_review: bool = False
     had_malformed: bool = False
 
 
@@ -396,6 +420,9 @@ def _collect_review_entries(
 ) -> None:
     for key, is_waiver in (("introduced", False), ("waivers", True)):
         raw = review.get(key)
+        if not is_waiver and review.get("outcome") != NOT_NEEDED and raw is None:
+            buckets.had_malformed = True
+            continue
         if raw is not None and not isinstance(raw, list):
             buckets.had_malformed = True
             continue
@@ -418,14 +445,20 @@ def _collect_review_entries(
 def _collect_verify_buckets(reviews: Sequence[Mapping[str, Any]]) -> _VerifyBuckets:
     buckets, by_id = _VerifyBuckets([], [], [], [], [], []), {}
     for review in reviews:
+        err = review.get("error")
+        bad_err = err is not None and not isinstance(err, str)
+        if bad_err:
+            buckets.had_malformed = True
         errored = _review_errored(review)
         if errored:
-            buckets.errored.append(
-                Text(
-                    f"{_review_label(review)}: {_s(review, 'error') or 'verification failed'}",
-                    "fail",
-                )
+            detail = (
+                "malformed error field"
+                if bad_err
+                else (_s(review, "error") or "verification failed")
             )
+            buckets.errored.append(Text(f"{_review_label(review)}: {detail}", "fail"))
+        if review.get("outcome") == OPEN:
+            buckets.has_open_review = True
         if review.get("outcome") == NOT_NEEDED:
             buckets.not_needed.append(Text(f"{_review_label(review)}: no changed file"))
         _collect_review_entries(review, errored, by_id, buckets)
@@ -456,7 +489,7 @@ def _verify_state(outcome: str, buckets: _VerifyBuckets, *, stored: bool) -> tup
             "fail",
             f"Not Reviewed: {n} finding{'s' if n != 1 else ''} {'need' if n != 1 else 'needs'} you",
         )
-    elif outcome == OPEN:
+    elif outcome == OPEN or buckets.has_open_review:
         state = ("NOT REVIEWED", "fail", "Not Reviewed: open findings remain")
     elif buckets.had_malformed:
         state = ("NEEDS REVIEW", "warn", "Needs Review: report contains malformed entries")
@@ -464,8 +497,10 @@ def _verify_state(outcome: str, buckets: _VerifyBuckets, *, stored: bool) -> tup
         state = ("NOT REVIEWED", "warn", "Not Reviewed: not stored (--target)")
     elif outcome == NOTHING_TO_REVIEW:
         state = ("REVIEWED", "pass", "Reviewed: nothing to review")
-    elif outcome in (PASS, ""):
+    elif outcome == PASS:
         state = ("REVIEWED", "pass", "Reviewed")
+    elif not outcome:
+        state = ("NEEDS REVIEW", "warn", "Needs Review: missing overall outcome")
     else:
         state = ("NOT REVIEWED", "warn", f"Not Reviewed: outcome {outcome}")
     return state
