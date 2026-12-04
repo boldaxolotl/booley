@@ -114,12 +114,12 @@ def read_snapshot(
     }
 
 
-def find_report(reader: JobReader, worktree: Path, report: str) -> Path | None:
-    """The report file a Job of *worktree* links to as *report*; ``None`` for any other path."""
+def find_report_job(reader: JobReader, worktree: Path, report: str) -> JobView | None:
+    """The Job of *worktree* whose report file is *report*; ``None`` for any other path."""
     jobs = _read_jobs(reader, worktree, wall_clock())
     return next(
         (
-            job.report_path
+            job
             for job in _worktree_jobs(worktree, jobs)
             if job.report_path is not None and str(job.report_path) == report
         ),
@@ -464,6 +464,7 @@ def _result_row(
         "eda_tool": bounded_text(job.recorded_eda_tools) or None,
         "resources": _recorded_resources(job),
         "report_url": report_url(worktree, job),
+        "raw_report_url": raw_report_url(worktree, job),
         "links": links,
         "facts": _line_items(presentation.result_rows) if has_report else [],
         "metrics": _line_items(presentation.metrics) if has_report else [],
@@ -503,9 +504,20 @@ def _results(
     return {"jobs": rows, "passed": passed, "failed": failed}
 
 
-def report_url(worktree: Path, job: JobView) -> str | None:
-    """Where the Job's report is served, or ``None`` when it has none."""
+def _report_link(route: str, worktree: Path, job: JobView) -> str | None:
     if job.report_path is None:
         return None
-    query = urlencode({"worktree": str(worktree), "report": str(job.report_path)})
-    return f"/api/report?{query}"
+    query = urlencode(
+        {"worktree": str(worktree), "report": str(job.report_path)}, errors="replace"
+    )
+    return f"{route}?{query}"
+
+
+def report_url(worktree: Path, job: JobView) -> str | None:
+    """Where the Job's HTML report page is served, or ``None`` when it has none."""
+    return _report_link("/report/job", worktree, job)
+
+
+def raw_report_url(worktree: Path, job: JobView) -> str | None:
+    """Where the Job's raw JSON report is served, or ``None`` when it has none."""
+    return _report_link("/api/report", worktree, job)
