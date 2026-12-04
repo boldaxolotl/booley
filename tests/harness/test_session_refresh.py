@@ -547,11 +547,11 @@ def test_devcontainers_container_refuses_refresh_before_any_change(host: _Host) 
     images = _images(host, _image())
     images.inspect.side_effect = AssertionError("refresh reached images.inspect")
 
-    with pytest.raises(sr.DevContainersContainerError) as caught:
+    with pytest.raises(sr.SandboxEntrySkippedError) as caught:
         session_refresh.refresh(host.project, images)
 
-    assert isinstance(caught.value, sr.SandboxEntrySkippedError)
     message = str(caught.value)
+    assert type(caught.value).__name__ == "DevContainersContainerError"
     assert "'vscode-box'" in message
     assert f"`{stop_cmd}`" in message
     assert f"`{rm_cmd}`" in message

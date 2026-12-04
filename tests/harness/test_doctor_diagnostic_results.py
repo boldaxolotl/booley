@@ -152,11 +152,17 @@ def _run_host_doctor(
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="daemon unavailable")
             rows = "".join(f"{name}\t{folder}\n" for name, folder in (devcontainers or {}).items())
             return subprocess.CompletedProcess(cmd, 0, stdout=rows, stderr="")
-        if argv == _INVENTORY_ARGV:
+        if argv[:4] == ["docker", "ps", "--filter", "label=booley.role=interactive"] and argv[
+            4:5
+        ] == ["--format"]:
             inventory_calls.append(argv)
             if listing_fails:
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="daemon unavailable")
-            listing = "".join(f"id-{name}\t{name}\t\n" for name in sandboxes)
+            with_folder = "devcontainer.local_folder" in argv[5]
+            listing = "".join(
+                f"id-{name}\t{name}\t\n" if with_folder else f"id-{name}\t{name}\n"
+                for name in sandboxes
+            )
             return subprocess.CompletedProcess(cmd, 0, stdout=listing, stderr="")
         if argv[:3] == ["docker", "container", "inspect"] and argv[3].startswith("id-"):
             document = sandboxes[argv[3].removeprefix("id-")]

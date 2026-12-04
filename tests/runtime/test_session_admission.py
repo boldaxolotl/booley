@@ -82,13 +82,15 @@ def _cap(max_sessions: int) -> None:
 
 def _serve(docker: FakeDocker, documents: dict[str, dict]) -> None:
     """Answer the listings and inspections of *documents*; serve again after editing one."""
-    running_with_folder, every = "", ""
+    running, running_with_folder, every = "", "", ""
     for container_id, document in documents.items():
         folder = document["Config"]["Labels"].get("devcontainer.local_folder", "")
         every += f"{container_id}\teditor\t{folder}\n"
         if document["State"]["Running"]:
+            running += f"{container_id}\teditor\n"
             running_with_folder += f"{container_id}\teditor\t{folder}\n"
         docker.answer("inspect", container_id, stdout=json.dumps(document))
+    docker.answer("ps", stdout=running)
     docker.answer("ps", "{{.Label", stdout=running_with_folder)
     docker.answer("ps", "-a", stdout=every)
 
