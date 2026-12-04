@@ -284,7 +284,7 @@ def test_native_open_ended_range_includes_tail_clock_events(
     # stubbed so the resolver takes no Markers from the host's session file.
     monkeypatch.setattr(cli, "_load_sessions", lambda *_args: {})
     monkeypatch.setattr(cli, "native_bwave_binary", _native_bwave_binary)
-    resolver = cli._TickResolver(str(store), "test")
+    resolver = cli.TickResolver(str(store), "test")
     assert resolver.range_to_ticks("170ns:") == (170, 200)
     result = _run(
         "find", str(store), "clk", "rising", "--async", "-t", "170t:200t", "--format", "json"

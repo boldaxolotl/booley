@@ -137,3 +137,72 @@ def test_view_selection_rejects_bool_float_and_negative_ticks() -> None:
         ViewBracket(bad_float, bad_end)
     with pytest.raises(ViewUrlError, match="cursor"):
         ViewSelection("/w", "/w/t.fst", (ViewRow("a", "h"),), 0, 9, cursor=True)
+
+
+def test_default_view_selection_with_and_without_clock() -> None:
+    from booley.bwave import view_url as vu
+
+    listing: dict[str, Any] = {
+        "scope_prefix": "tb",
+        "clock": "tb.clk",
+        "total_ticks": 200,
+        "signal_count": 5,
+        "signals": [
+            {"name": "dut.deep", "width": 8},
+            {"name": "b", "width": 1},
+            {"name": "clk", "width": 1},
+            {"name": "a", "width": 4},
+            {"name": "dut.other", "width": 1},
+        ],
+    }
+    with_clk = vu.default_view_selection("/w", "/w/t.fst", listing)
+    assert with_clk == vu.ViewSelection(
+        "/w",
+        "/w/t.fst",
+        (vu.ViewRow("tb.clk", "h"), vu.ViewRow("tb.a", "h"), vu.ViewRow("tb.b", "h")),
+        0,
+        200,
+    )
+    no_clk_flag = vu.default_view_selection("/w", "/w/t.fst", listing, include_clock=False)
+    assert [r.name for r in no_clk_flag.rows] == ["tb.a", "tb.b", "tb.clk"]
+    capped = vu.default_view_selection("/w", "/w/t.fst", listing, cap=2)
+    assert [r.name for r in capped.rows] == ["tb.clk", "tb.a"]
+
+    clockless = {**listing, "clock": None, "total_ticks": 0}
+    no_clk = vu.default_view_selection("/w", "/w/t.fst", clockless)
+    assert [r.name for r in no_clk.rows] == ["tb.a", "tb.b", "tb.clk"]
+    assert (no_clk.start, no_clk.end) == (0, 1)
+
+    nested_only = {
+        "scope_prefix": "",
+        "clock": None,
+        "total_ticks": 10,
+        "signal_count": 4,
+        "signals": [
+            {"name": "dut.b", "width": 1},
+            {"name": "dut.sub.c", "width": 1},
+            {"name": "dut.a", "width": 1},
+            {"name": "rootio.x", "width": 1},
+        ],
+    }
+    nested = vu.default_view_selection("/w", "/w/t.fst", nested_only)
+    assert [r.name for r in nested.rows] == ["dut.a", "dut.b", "rootio.x"]
+
+    # Child scope sharing the top scope's name must not be double-stripped.
+    repeated_scope = {
+        "scope_prefix": "top",
+        "clock": "top.clk",
+        "total_ticks": 10,
+        "signal_count": 2,
+        "signals": [{"name": "clk", "width": 1}, {"name": "top.internal_sig", "width": 8}],
+    }
+    repeated = vu.default_view_selection("/w", "/w/t.fst", repeated_scope)
+    assert [r.name for r in repeated.rows] == ["top.clk"]
+
+    truncated = {**listing, "signal_count": 100}
+    with pytest.raises(vu.ViewUrlError, match="truncated"):
+        vu.default_view_selection("/w", "/w/t.fst", truncated)
+    with pytest.raises(vu.ViewUrlError, match="cap"):
+        vu.default_view_selection("/w", "/w/t.fst", listing, cap=0)
+    with pytest.raises(vu.ViewUrlError, match="signal"):
+        vu.default_view_selection("/w", "/w/t.fst", {**listing, "signal_count": 0, "signals": []})

@@ -554,6 +554,11 @@ class MarkerLookup:
         return self._markers[token]
 
 
+def alias_markers(alias: str) -> dict[str, int]:
+    """Return the stored Markers for *alias* in the current session store."""
+    return _get_markers(_load_sessions(), alias)
+
+
 def _marker_set(sessions: dict, alias: str, extra: list[str], store: SessionStore) -> None:
     if len(extra) < 3:
         sys.exit(
