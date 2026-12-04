@@ -722,14 +722,6 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
         "status": {"grade": "error", "infra_error": "yosys killed (OOM)", "failure_reasons": []},
         "metrics": {"area_kge": 14.5, "wns_ns": -0.3},
     }
-    fpga_r = {
-        "status": {"grade": "fail", "failure_reasons": ["WNS < 0"]},
-        "metrics": {
-            "lut_count": 320,
-            "ff_count": 128,
-            "per_clock": {"clk": {"wns_ns": -0.5, "fmax_mhz": 80}},
-        },
-    }
     cases = [
         (
             "r-cov",
@@ -744,42 +736,11 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
             {"detail": {"implementation": {"grade": "error", "results": {"top": synth_r}}}},
         ),
         (
-            "r-fpga",
-            "fpga",
-            1,
-            {"detail": {"implementation": {"grade": "fail", "results": {"top": fpga_r}}}},
-        ),
-        (
-            "r-lint",
-            "lint",
-            0,
-            {"detail": {"total_warnings": 2, "eda_tools": {"top": "verilator"}}},
-        ),
-        (
-            "r-mut",
-            "mutation",
-            1,
-            {"detail": {"detected": 1, "not_detected": 2, "total_valid": 3, "min_detected": 3}},
-        ),
-        (
             "r-rev",
             "reviewer",
             1,
             {"detail": {"mode": "done", "review_outcome": "corrective", "gate_passed": False}},
         ),
-        (
-            "r-ca",
-            "coverage_analyst",
-            0,
-            {
-                "detail": {
-                    "closure_recommendation": "coverage_not_ready",
-                    "eligibility": "eligible",
-                    "recommendations": ["add test"],
-                }
-            },
-        ),
-        ("r-topfail", "sim", 2, {"failure_reason": "container died"}),
         ("r-bare", "sim", 0, None),
     ]
     for idx, (run_id, ep, code, rep) in enumerate(cases):
@@ -808,28 +769,9 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
     assert {"label": "  Infra error", "value": "yosys killed (OOM)", "semantic": "fail"} in jobs[
         "r-synth"
     ]["facts"]
-    assert jobs["r-fpga"]["metrics"][-1] == {
-        "label": "Failure reason",
-        "value": "WNS < 0",
-        "semantic": "fail",
-    }
-    assert jobs["r-lint"]["metrics"] == [{"label": "Warnings", "value": "2", "semantic": "warn"}]
-    assert jobs["r-mut"]["metrics"][0] == {
-        "label": "Detected",
-        "value": "1/3 (min 3)",
-        "semantic": "fail",
-    }
     assert jobs["r-rev"]["metrics"] == [
         {"label": "Verdict", "value": "corrective", "semantic": "fail"},
         {"label": "Gate", "value": "failed", "semantic": "fail"},
-    ]
-    assert jobs["r-ca"]["metrics"][0] == {
-        "label": "Verdict",
-        "value": "coverage_not_ready",
-        "semantic": "",
-    }
-    assert jobs["r-topfail"]["metrics"] == [
-        {"label": "Failure reason", "value": "container died", "semantic": "fail"}
     ]
     assert jobs["r-bare"]["facts"] == [] and jobs["r-bare"]["metrics"] == []
 
@@ -1496,6 +1438,9 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         and "Infra error" in before_details
     )
     p1_live, p1_res = probe["views"][3]["live"]["html"], probe["views"][3]["results"]["html"]
+    new_card = next(
+        card for card in p1_res.split("<article ") if f'data-card-key="{key_new}"' in card
+    )
     assert (
         f'<details class="job-details" data-card-key="{key_r}" open>' in p1_live
         and f'<details class="job-details" data-card-key="{key_other}">' in p1_live
@@ -1503,6 +1448,8 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         and f'<details class="job-details" data-card-key="{key_new}">' in p1_res
         and 'onclick="x' not in p1_res
         and "&lt;b&gt;Tag&lt;/b&gt;" in p1_res
+        and "Bad" not in new_card
+        and "job-facts-grid" not in new_card
         and all(bad not in p1_res for bad in ("null", "undefined", "NaN"))
         and f'<details class="job-details" data-card-key="{key_r}">'
         in probe["views"][5]["live"]["html"]

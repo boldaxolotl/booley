@@ -1177,7 +1177,7 @@ def test_report_presentation_metrics_highlights():
     }
     assert present_report(report_of("sim", cov_detail, 1)).metrics == (
         ResultLine("Coverage toggle", "95% (min 80%, met)", "pass"),
-        ResultLine("Tests", "3/3 passed", "fail"),
+        ResultLine("Tests", "3/3 passed", "pass"),
         ResultLine("Coverage line", "82.5% (min 90%, missed)", "fail"),
     )
     assert present_report(
@@ -1302,11 +1302,50 @@ def test_report_presentation_metrics_highlights():
     synth_warn = {
         "implementation": {
             "grade": "warn",
-            "results": {"top": {"status": {"grade": "warn", "warning_reasons": ["high fanout"]}}},
+            "results": {
+                "top": {
+                    "status": {"grade": "warn", "warning_reasons": [f"warn_{i}" for i in range(6)]}
+                }
+            },
         }
     }
     assert present_report(report_of("synth", synth_warn, 0)).metrics == (
-        ResultLine("Warning", "high fanout", "warn"),
+        ResultLine("Warning", "warn_0", "warn"),
+    )
+    synth_warn_count = {
+        "implementation": {
+            "grade": "warn",
+            "results": {
+                "top": {
+                    "status": {"grade": "warn", "warning_reasons": ["high fanout"]},
+                    "metrics": {"warnings": 4},
+                }
+            },
+        }
+    }
+    assert present_report(report_of("synth", synth_warn_count, 0)).metrics == (
+        ResultLine("Warnings", "4", "warn"),
+    )
+    mixed_fail = {
+        "implementation": {
+            "grade": "error",
+            "results": {
+                "a": {
+                    "status": {"grade": "fail", "failure_reasons": ["timing missed", "drc err"]}
+                },
+                "b": {
+                    "status": {
+                        "grade": "error",
+                        "infra_error": "yosys crash",
+                        "failure_reasons": ["late fail"],
+                    }
+                },
+            },
+        }
+    }
+    assert present_report(report_of("synth", mixed_fail, 2)).metrics == (
+        ResultLine("b · Infra error", "yosys crash", "fail"),
+        ResultLine("a · Failure reason", "timing missed", "fail"),
     )
     assert present_job_report(
         {"detail": {"mode": "clean", "issues": 2}}, endpoint="reviewer", exit_code=0, argv=[]

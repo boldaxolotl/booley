@@ -883,10 +883,7 @@ def _tests_highlight(total: tuple[int, int], flow_word: ResultLine) -> ResultLin
 
 
 def _coverage_highlights(
-    detail: Mapping[str, object],
-    targets: _Targets,
-    rows: Sequence[ResultLine],
-    flow_word: ResultLine,
+    detail: Mapping[str, object], targets: _Targets, rows: Sequence[ResultLine]
 ) -> list[ResultLine]:
     out = [
         ResultLine(row.label.strip(), row.value, row.semantic)
@@ -902,10 +899,17 @@ def _coverage_highlights(
                 _pass_fail(met == len(targets), True),
             )
         )
-    if _mapping(detail.get("records")) and (
-        total := _simulation_total(_targets(detail["records"]))
-    ):
-        out.append(_tests_highlight(total, flow_word))
+    if _mapping(detail.get("records")):
+        rec_targets = _targets(detail["records"])
+        if (total := _simulation_total(rec_targets)) is not None:
+            passed, count = total
+            rec_ok = passed == count and all(
+                literal(row.get("grade")) == "pass" for _, row in rec_targets
+            )
+            rec_bad = passed < count or any(_grade_failed(row) for _, row in rec_targets)
+            out.append(
+                ResultLine("Tests", f"{passed}/{count} passed", _pass_fail(rec_ok, rec_bad))
+            )
     return out
 
 
@@ -915,7 +919,7 @@ def _sim_highlights(
     if not _mapping(detail.get("records")) and _mapping(detail.get("campaigns")):
         return []
     if detail.get("coverage") is True and (targets := _targets(detail.get("targets"))):
-        return _coverage_highlights(detail, targets, rows, flow_word)
+        return _coverage_highlights(detail, targets, rows)
     if _mapping(detail.get("records")):
         targets = _targets(detail.get("records"))
         total = _simulation_total(targets)
@@ -948,7 +952,11 @@ def _impl_highlights(
                 r
                 for r in rows
                 if (leaf := _leaf(r.label))
-                and (leaf.startswith("Clock ") if kind == "Clock" else leaf == kind)
+                and (
+                    leaf.startswith("Clock ")
+                    if kind == "Clock"
+                    else (leaf == kind and (kind != "Warnings" or as_int(r.value) is not None))
+                )
             ),
             None,
         )

@@ -104,7 +104,10 @@ h2 { margin: 0.75rem 0 0.5rem; font-size: 0.82rem; font-weight: 600; text-transf
 .job-details-summary:hover { color: var(--foreground); }
 .job-details[open] > .job-details-summary .chev { transform: rotate(90deg); }
 .job-facts-grid, .job-meta-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.18rem 0.75rem; margin: 0.35rem 0 0.1rem; font-size: 0.78rem; }
-.job-facts-grid dt, .job-meta-grid dt { color: var(--muted-foreground); font-weight: 500; white-space: nowrap; }
+.job-facts-grid { grid-template-columns: fit-content(45%) minmax(0, 1fr); }
+.job-facts-grid dt, .job-meta-grid dt { color: var(--muted-foreground); font-weight: 500; }
+.job-meta-grid dt { white-space: nowrap; }
+.job-facts-grid dt { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .job-facts-grid dd, .job-meta-grid dd { margin: 0; color: var(--foreground); min-width: 0; overflow-wrap: anywhere; }
 .job-facts-grid dt.fact-indent { padding-left: 0.75rem; }
 .job-facts-grid + .job-meta-grid { border-top: 1px solid var(--border); padding-top: 0.35rem; margin-top: 0.35rem; }
