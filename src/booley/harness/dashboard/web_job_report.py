@@ -10,6 +10,7 @@ from typing import Any
 
 from booley.core.boundary import as_dict, as_float, as_int, as_str_list, require_dict
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
+from booley.harness.dashboard.web_job_report_flows import render_flow_sections
 from booley.harness.dashboard.web_snapshot import job_label
 from booley.presentation.report_results import present_job_report
 from booley.runtime import job_records
@@ -316,12 +317,15 @@ def _raw_preview(text: str, raw_report_url: str, *, clipped: bool | None = None)
     )
 
 
-def _body_sections(report: Mapping[str, Any]) -> str:
+def _body_sections(endpoint: str, report: Mapping[str, Any]) -> str:
     budget, sections = [_MAX_NODES], []
     if detail := as_dict(report.get("detail")):
-        sections.append(
-            f'<section class="card"><h2>Details</h2>{_render_mapping(detail, 0, budget)}</section>'
-        )
+        if flow_html := render_flow_sections(endpoint, detail):
+            sections.append(flow_html)
+        else:
+            sections.append(
+                f'<section class="card"><h2>Details</h2>{_render_mapping(detail, 0, budget)}</section>'
+            )
     if extras := {k: v for k, v in report.items() if k not in _ENVELOPE_KEYS}:
         sections.append(
             f'<section class="card"><h2>Additional fields</h2>'
@@ -381,7 +385,7 @@ def _valid_body(
         '<span class="chev">&#9656;</span><span>Raw JSON</span></summary>'
         f'<div class="raw-json-body">{_raw_preview(pretty, raw_report_url, clipped=pretty_clipped)}</div></details>'
     )
-    return banner + overview + _body_sections(report) + raw_section
+    return banner + overview + _body_sections(job.record.endpoint, report) + raw_section
 
 
 def _topbar_html(
