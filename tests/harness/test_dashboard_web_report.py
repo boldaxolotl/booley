@@ -306,6 +306,34 @@ def _write_flow(
     )
 
 
+def _write_specialist(
+    world_obj: Any,
+    run_id: str,
+    endpoint: str,
+    detail: dict[str, Any],
+    *,
+    exit_code: int = 0,
+    argv: list[str] | None = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "run_id": run_id,
+        "mcp_tool": endpoint,
+        "passed": exit_code == 0,
+        "detail": detail,
+    }
+    if argv is not None:
+        payload["argv"] = argv
+    _write_raw_job(
+        world_obj,
+        run_id,
+        json.dumps(payload).encode(),
+        endpoint=endpoint,
+        exit_code=exit_code,
+        argv=[] if argv is None else argv,
+        location="jobs",
+    )
+
+
 def _fetch_reports(world_obj: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     with _client(world_obj, monkeypatch) as client:
         rows = {
@@ -428,6 +456,63 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         {"detected": 0, "total_valid": 1, "survivors": [xss]},
         exit_code=1,
     )
+    rev_issue = {
+        "severity": f"sev-{xss}",
+        "status": f"st-{xss}",
+        "category": xss,
+        "file": f"rtl/{xss}.sv",
+        "line": 7,
+        "summary": xss,
+        "fix_suggestion": xss,
+    }
+    rev_contract = {
+        "category": xss,
+        "focus": xss,
+        "mode": xss,
+        "scope": [f"rtl/{xss}.sv"],
+        "spec_source": f"specs/{xss}.md",
+        "declared_guides": [f"guide-{xss}"],
+    }
+    _write_specialist(
+        world,
+        "run-rev-xss",
+        "reviewer",
+        {
+            "review_outcome": xss,
+            "gate_passed": False,
+            "recheck_of": f"ref-{xss}",
+            "CRITICAL": 1,
+            "contract": rev_contract,
+            "issue_list": [rev_issue],
+            "refused_waivers": [{"finding_id": f"F-{xss}", "ruling": xss}],
+        },
+        exit_code=1,
+    )
+    waiver = {
+        "point_id": f"W-{xss}",
+        "reason": xss,
+        "evidence": xss,
+        "proof_reference": f"proof/{xss}.log",
+        "screening": xss,
+        "screening_reason": xss,
+    }
+    _write_specialist(
+        world,
+        "run-cov-xss",
+        "coverage_analyst",
+        {
+            "closure_recommendation": xss,
+            "eligibility": xss,
+            "source_access": xss,
+            "target": {"selector": f"sel-{xss}", "identity": f"id-{xss}"},
+            "coverage_record_id": f"rec-{xss}",
+            "limitations": [xss],
+            "recommendations": [{"action": xss, "point_ids": [f"P-{xss}"]}],
+            "hypotheses": [{"explanation": xss, "point_ids": [f"H-{xss}"]}],
+            "waiver_candidates": [waiver],
+        },
+        exit_code=1,
+    )
 
     pages = _fetch_reports(world, monkeypatch)
     headings = {
@@ -437,6 +522,18 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         "run-fpga-xss": ("<h2>FPGA Targets</h2>",),
         "run-mut-xss": ("<h2>Mutation Summary</h2>", "<h2>Mutants</h2>"),
         "run-mut-surv-xss": ("<h2>Mutation Summary</h2>", "<h2>Surviving Mutants</h2>"),
+        "run-rev-xss": (
+            "<h2>Review Summary</h2>",
+            "<h2>Findings</h2>",
+            "<h2>Refused Waivers</h2>",
+        ),
+        "run-cov-xss": (
+            "<h2>Coverage Analysis</h2>",
+            "<h2>Limitations</h2>",
+            "<h2>Recommendations</h2>",
+            "<h2>Hypotheses</h2>",
+            "<h2>Waiver Candidates</h2>",
+        ),
     }
     for name, page in pages.items():
         assert page.status_code == 200, name
@@ -941,6 +1038,223 @@ def test_report_page_renders_mutation_flow(world, monkeypatch):
     assert '<li class="row-fail">branch · rtl/ctrl.sv:18</li>' in surv_html
 
 
+def _rev_issue(
+    sev: str, st: str, path: str, ln: int, msg: str, *, cat: str = "", fix: str = ""
+) -> dict[str, Any]:
+    return {
+        "severity": sev,
+        "status": st,
+        "category": cat,
+        "file": path,
+        "line": ln,
+        "summary": msg,
+        "fix_suggestion": fix,
+    }
+
+
+def test_report_page_renders_reviewer_specialist(world, monkeypatch):
+    done_detail = {
+        "review_outcome": "corrective",
+        "gate_passed": False,
+        "CRITICAL": 1,
+        "MAJOR": 1,
+        "MINOR": 1,
+        "NIT": 2,
+        "issues": 5,
+        "observation_count": 12,
+        "contract": {
+            "category": "rtl",
+            "focus": "clocking",
+            "mode": "done",
+            "scope": ["rtl/a.sv", "rtl/b.sv"],
+            "spec_source": "specs/uart.md",
+            "declared_guides": ["cdc-guide"],
+        },
+        "issue_list": [
+            _rev_issue("MINOR", "open", "rtl/b.sv", 10, "minor-item", cat="style"),
+            _rev_issue("NIT", "open", "rtl/b.sv", 2, "nit-item", cat="naming"),
+            _rev_issue("CRITICAL", "current", "rtl/top.sv", 42, "crit-item", cat="cdc", fix="2FF"),
+            _rev_issue(
+                "MAJOR", "open", "rtl/a.sv", 18, "major-item", cat="reset", fix="Reset reg"
+            ),
+        ],
+    }
+    recheck_detail = {
+        "review_outcome": "corrective",
+        "gate_passed": False,
+        "recheck_of": "rev-done",
+        "CRITICAL": 1,
+        "issues": 1,
+        "contract": {"guides": [{"name": "style-guide"}]},
+        "issue_list": [
+            _rev_issue("CRITICAL", "fixed", "rtl/top.sv", 42, "fixed-crit"),
+            _rev_issue("CRITICAL", "still_open", "rtl/top.sv", 99, "open-crit"),
+        ],
+        "refused_waivers": [{"finding_id": "F-01", "ruling": "insufficient justification"}],
+    }
+    clean_detail = {
+        "review_outcome": "no_findings",
+        "gate_passed": True,
+        "CRITICAL": 0,
+        "MAJOR": 0,
+        "MINOR": 0,
+        "issues": 0,
+        "contract": {"spec_text": "inline spec requirement"},
+        "issue_list": [],
+    }
+    _write_specialist(world, "rev-done", "reviewer", done_detail, exit_code=1)
+    _write_specialist(
+        world, "rev-recheck", "reviewer", recheck_detail, exit_code=1, argv=["--mode", "recheck"]
+    )
+    _write_specialist(world, "rev-clean", "reviewer", clean_detail)
+
+    pages = _fetch_reports(world, monkeypatch)
+    done_html = pages["rev-done"].text
+    done_toks = (
+        "<h2>Review Summary</h2>",
+        "<h2>Findings</h2>",
+        "corrective",
+        "failed",
+        "<dt>Mode</dt><dd>done</dd>",
+        "rtl",
+        "clocking",
+        "rtl/a.sv, rtl/b.sv",
+        "specs/uart.md",
+        "cdc-guide",
+        "NIT",
+        "Pending issues",
+        "Observations",
+        "rtl/top.sv:42",
+        "2FF",
+        "Reset reg",
+        "row-fail",
+        "row-warn",
+    )
+    assert all(t in done_html for t in done_toks) and "<h2>Details</h2>" not in done_html
+    order = [done_html.index(k) for k in ("crit-item", "major-item", "minor-item", "nit-item")]
+    assert order == sorted(order)
+
+    recheck_html = pages["rev-recheck"].text
+    recheck_toks = (
+        "<h2>Review Summary</h2>",
+        "<h2>Refused Waivers</h2>",
+        "rev-done",
+        "recheck",
+        "style-guide",
+        "F-01",
+        "insufficient justification",
+        "fixed",
+        "still_open",
+    )
+    assert all(t in recheck_html for t in recheck_toks)
+    fixed_row = '<tr class="row-fail"><td><span class="pill pill-destructive">CRITICAL</span></td><td><span class="pill pill-success">fixed</span></td>'
+    assert fixed_row not in recheck_html
+
+    clean_html = pages["rev-clean"].text
+    clean_toks = (
+        "<h2>Review Summary</h2>",
+        "<h2>Findings</h2>",
+        "No findings.",
+        "no_findings",
+        "passed",
+        "inline spec requirement",
+    )
+    assert all(t in clean_html for t in clean_toks) and "<h2>Details</h2>" not in clean_html
+
+
+def test_report_page_renders_coverage_analyst_specialist(world, monkeypatch):
+    full_detail = {
+        "coverage_record_id": "cov-rec-001",
+        "target": {"selector": "uart_tb", "identity": "sim:uart_tb:verilator"},
+        "eligibility": "eligible_with_limits",
+        "source_access": "verified",
+        "closure_recommendation": "coverage_not_ready",
+        "limitations": ["toggle coverage disabled"],
+        "observed_evidence": {"huge_sentinel": "OBSERVED_EVIDENCE_RAW_ONLY"},
+        "recommendations": [{"action": "Add burst reset test", "point_ids": ["P-01", "P-02"]}],
+        "hypotheses": [{"explanation": "FIFO full branch unreachable", "point_ids": ["P-03"]}],
+        "waiver_candidates": [
+            {
+                "point_id": "P-04",
+                "reason": "dead debug mux",
+                "evidence": "const tied low",
+                "proof_reference": "formal/mux.log",
+                "screening": "ready_for_human_review",
+                "screening_reason": "static proof verified",
+            },
+            {
+                "point_id": "P-05",
+                "reason": "untested reset",
+                "evidence": "manual inspect",
+                "screening": "forbidden",
+                "screening_reason": "safety-critical",
+            },
+        ],
+    }
+    empty_detail = {
+        "closure_recommendation": "coverage_ready",
+        "eligibility": "eligible",
+        "source_access": "report_only",
+        "target": "spi_tb",
+        "limitations": [],
+        "recommendations": [],
+        "hypotheses": [],
+        "waiver_candidates": [],
+    }
+    _write_specialist(world, "cov-full", "coverage_analyst", full_detail)
+    _write_specialist(world, "cov-empty", "coverage_analyst", empty_detail)
+
+    pages = _fetch_reports(world, monkeypatch)
+    full_html = pages["cov-full"].text
+    full_toks = (
+        "<h2>Coverage Analysis</h2>",
+        "<h2>Limitations</h2>",
+        "<h2>Recommendations</h2>",
+        "<h2>Hypotheses</h2>",
+        "<h2>Waiver Candidates</h2>",
+        "coverage_not_ready",
+        "eligible_with_limits",
+        "verified",
+        "uart_tb",
+        "sim:uart_tb:verilator",
+        "cov-rec-001",
+        "toggle coverage disabled",
+        "Add burst reset test",
+        "P-01",
+        "P-02",
+        "FIFO full branch unreachable",
+        "P-03",
+        "P-04",
+        "dead debug mux",
+        "const tied low",
+        "formal/mux.log",
+        "ready_for_human_review",
+        "static proof verified",
+        "P-05",
+        "forbidden",
+        "safety-critical",
+        "row-fail",
+    )
+    assert all(t in full_html for t in full_toks) and "<h2>Details</h2>" not in full_html
+    before_raw, _, after_raw = full_html.partition('<details id="raw-json-section"')
+    assert (
+        "OBSERVED_EVIDENCE_RAW_ONLY" not in before_raw
+        and "OBSERVED_EVIDENCE_RAW_ONLY" in after_raw
+    )
+
+    empty_html = pages["cov-empty"].text
+    empty_toks = (
+        "<h2>Coverage Analysis</h2>",
+        "coverage_ready",
+        "spi_tb",
+        "No recommendations.",
+        "No hypotheses.",
+        "No Waiver Candidates.",
+    )
+    assert all(t in empty_html for t in empty_toks)
+    assert "<h2>Limitations</h2>" not in empty_html and "<h2>Details</h2>" not in empty_html
+
+
 def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkeypatch):
     part_sim = {
         "records": {
@@ -1005,8 +1319,80 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
     for run_id, endpoint, detail, _, _ in cases:
         _write_flow(world, run_id, endpoint, detail)
 
+    part_rev = {
+        "review_outcome": "corrective",
+        "contract": "bad",
+        "CRITICAL": True,
+        "issues": True,
+        "issue_list": [None, {"severity": "major", "file": "a.sv", "line": True, "summary": "ok"}],
+        "refused_waivers": [None, {"finding_id": "F-1", "ruling": "denied"}],
+    }
+    part_cov = {
+        "closure_recommendation": "coverage_not_ready",
+        "target": True,
+        "limitations": [123],
+        "recommendations": ["bad"],
+        "hypotheses": [123],
+        "waiver_candidates": [None],
+    }
+    spec_cases: list[tuple[str, str, dict[str, Any], str, bool, list[str] | None]] = [
+        ("part-rev", "reviewer", part_rev, "<h2>Review Summary</h2>", True, None),
+        (
+            "part-rev-mal",
+            "reviewer",
+            {
+                "review_outcome": "corrective",
+                "issues": 1,
+                "issue_list": [None],
+                "refused_waivers": [None],
+            },
+            "<h2>Review Summary</h2>",
+            True,
+            None,
+        ),
+        (
+            "unrec-rev-dry",
+            "reviewer",
+            {"mode": "dry_run", "review_outcome": "advisory"},
+            "<h2>Details</h2>",
+            False,
+            None,
+        ),
+        (
+            "unrec-rev-guides",
+            "reviewer",
+            {"guide_calls": [{"name": "g"}]},
+            "<h2>Details</h2>",
+            False,
+            ["--mode", "done"],
+        ),
+        ("unrec-rev-badlist", "reviewer", {"issue_list": [None]}, "<h2>Details</h2>", False, None),
+        ("part-cov-mal", "coverage_analyst", part_cov, "<h2>Coverage Analysis</h2>", True, None),
+        (
+            "unrec-cov-badlist",
+            "coverage_analyst",
+            {"limitations": [], "recommendations": ["bad"]},
+            "<h2>Details</h2>",
+            False,
+            None,
+        ),
+        (
+            "unrec-cov-empty",
+            "coverage_analyst",
+            {"note": "skipped"},
+            "<h2>Details</h2>",
+            False,
+            None,
+        ),
+    ]
+    for run_id, endpoint, detail, _, _, argv in spec_cases:
+        _write_specialist(world, run_id, endpoint, detail, argv=argv)
+
     pages = _fetch_reports(world, monkeypatch)
-    for run_id, _, _, expected, is_structured in cases:
+    for run_id, _, _, expected, is_structured in [
+        *cases,
+        *((r, e, d, x, s) for r, e, d, x, s, _ in spec_cases),
+    ]:
         resp = pages[run_id]
         assert resp.status_code == 200, run_id
         assert expected in resp.text, (run_id, expected)
@@ -1014,6 +1400,24 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
             assert "<h2>Details</h2>" not in resp.text, run_id
     assert "<td>true</td>" not in pages["part-sim"].text.lower()
     assert "<dd>true</dd>" not in pages["part-mut"].text.lower()
+    assert (
+        "a.sv:1" not in pages["part-rev"].text
+        and "<dd>true</dd>" not in pages["part-rev"].text.lower()
+    )
+    assert "Omitted 1 malformed findings" in pages["part-rev"].text
+    assert "Omitted 1 malformed refused waivers" in pages["part-rev"].text
+    assert "Malformed findings entries omitted; inspect Raw JSON." in pages["part-rev-mal"].text
+    assert (
+        "Malformed refused waivers entries omitted; inspect Raw JSON."
+        in pages["part-rev-mal"].text
+    )
+    assert "No findings." not in pages["part-rev-mal"].text
+    cov_mal = pages["part-cov-mal"].text
+    assert "<dt>Target</dt>" not in cov_mal
+    for noun in ("limitations", "recommendations", "hypotheses", "Waiver Candidates"):
+        assert f"Malformed {noun} entries omitted; inspect Raw JSON." in cov_mal, noun
+    for false_empty in ("No recommendations.", "No hypotheses.", "No Waiver Candidates."):
+        assert false_empty not in cov_mal, false_empty
 
 
 def test_raw_json_disclosure_truncation_copy_js_and_api_report(world, monkeypatch, tmp_path):
