@@ -166,7 +166,6 @@ def test_write_then_read(_jobs_env) -> None:
     assert historical is not None
     assert (historical.run_id, historical.argv) == (rec.run_id, rec.argv)
     assert jobrec.list_records(_jobs_env) == [historical]
-    assert jobrec.strict_records(_jobs_env) == [historical]
     assert "lease_id" not in new_payload
     # write_record replaces atomically: the second write wins and no tmp file lingers.
     rec.status, rec.exit_code = jobrec.STATUS_DONE, 0
@@ -195,10 +194,7 @@ def test_unreadable_record_raises_instead_of_reading_as_absent(
     hold_opens(monkeypatch, {_jobs_env / "sim-held-1.json": 100})
     with pytest.raises(PermissionError):
         jobrec.read_record("sim-held-1", root=_jobs_env)
-    # Listing keeps its skip semantics; the Finish fence fails closed with the cause.
     assert jobrec.list_records(_jobs_env) == []
-    with pytest.raises(jobrec.JobRecordError, match=r"sim-held-1\.json"):
-        jobrec.strict_records(_jobs_env)
 
 
 def test_write_record_survives_a_transient_windows_reader(
@@ -273,8 +269,6 @@ def test_malformed_routing_envelope_is_job_error(tmp_path, field, value):
     (root / "bad-envelope.json").write_text(json.dumps(raw))
     with pytest.raises(jobrec.JobRecordError, match=field):
         jobrec.read_record("bad-envelope", root)
-    with pytest.raises(jobrec.JobRecordError, match=field):
-        jobrec.strict_records(root)
 
 
 def test_list_records_skips_malformed_envelope(tmp_path: Path) -> None:

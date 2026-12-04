@@ -21,6 +21,7 @@ from booley.runtime.image_lifecycle import (
     LifecycleResult,
     Status,
 )
+from tests.booley_checkouts_support import init_repo
 from tests.harness.init_agent_support import (
     empty_host,
     login,
@@ -182,6 +183,59 @@ def test_source_checkout_refusal_precedes_bootstrap_and_project_write(
     assert "cannot be initialized or used as a Project" in capsys.readouterr().out
     assert not (tmp_path / ".booley").exists()
     assert not (tmp_path / ".devcontainer").exists()
+
+
+def _tree_snapshot(root: Path) -> dict[str, bytes | None]:
+    entries: dict[str, bytes | None] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        entries[rel] = path.read_bytes() if path.is_file() else None
+    return entries
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    ["directory", "beside-current", "journal", "environment", "selection", "project-dir"],
+)
+@pytest.mark.parametrize("check_only", [False, True])
+def test_0_3_leftover_refusal_precedes_bootstrap_and_project_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    leftover: str,
+    check_only: bool,
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    if leftover in {"directory", "beside-current"}:
+        (root / ".booley_project").mkdir()
+    if leftover == "beside-current":
+        (root / ".booley").mkdir()
+    elif leftover == "journal":
+        init_repo(root)
+        journal_dir = root / ".git" / "booley"
+        journal_dir.mkdir(parents=True)
+        (journal_dir / "directory-migration.json").write_bytes(b"{}\n")
+    elif leftover == "environment":
+        monkeypatch.setenv("BOOLEY_PROJECT_DIR", "")
+    elif leftover == "selection":
+        monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley_project"))
+    elif leftover == "project-dir":
+        (root / "booley.toml").write_bytes(b'[project]\ndir = ".booley_project"\n')
+
+    before = _tree_snapshot(root)
+
+    def unexpected_bootstrap(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("0.3.x refusal must precede Host Bootstrap")
+
+    # boundary: Host Bootstrap inspects and builds Docker-backed host resources.
+    monkeypatch.setattr(init_cmd, "reconcile_bootstrap", unexpected_bootstrap)
+
+    assert init_cmd.run_init(_args(check_only=check_only), root) == 2
+    assert "upgrade through Booley 0.4.x" in capsys.readouterr().out
+    assert _tree_snapshot(root) == before
+    if leftover != "beside-current":
+        assert not (root / ".booley").exists()
 
 
 @pytest.mark.parametrize("check_only", [False, True])

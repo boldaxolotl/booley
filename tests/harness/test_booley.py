@@ -662,7 +662,7 @@ class TestVersionCommitDate:
         (RuntimeLocation.HAND_WRITTEN_SANDBOX, False, "`booley init --seed` is host-side setup"),
         (RuntimeLocation.ISSUED_SANDBOX, False, "cannot run inside a Booley-issued Sandbox"),
         # BOOLEY_CONTAINER=0 makes a container the host (#5584), unless it is an issued Sandbox.
-        (RuntimeLocation.HOST, True, "from the primary Project Root before --seed"),
+        (RuntimeLocation.HOST, True, "upgrade through Booley 0.4.x"),
         (RuntimeLocation.ISSUED_SANDBOX, True, "cannot run inside a Booley-issued Sandbox"),
     ],
     ids=["hand-written", "issued", "container-host", "container-host-in-issued"],
@@ -672,7 +672,7 @@ def test_init_seed_follows_the_venue(
 ):
     from booley.harness import init_cmd
 
-    # An old-only layout: only host init gets far enough to refuse --seed on it.
+    # An old-only layout: host init refuses it with the 0.4.x upgrade guidance.
     (tmp_path / ".booley_project").mkdir()
     if container_host:
         place(monkeypatch, RuntimeLocation.HOST, container_host=True)

@@ -162,7 +162,7 @@ _PREPARE_FAILURES = (
 
 def _prepare(path: Path) -> int:
     """``booley worktree prepare``: set up the linked worktree at *path*; 0 also outside a Project."""
-    from booley.core.layout_lock import layout_gate
+    from booley.core.worktree_lock import worktree_mutation_lock
 
     try:
         target = prepare_target(path)
@@ -170,7 +170,7 @@ def _prepare(path: Path) -> int:
             print("not in a Booley Project; nothing to prepare", file=sys.stderr)
             return 0
         worktree_booley_dir(target.main)
-        with layout_gate(target.main):
+        with worktree_mutation_lock(target.main):
             made, source = _prepare_locked(target)
     except _PREPARE_FAILURES as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -195,21 +195,21 @@ def _prepare(path: Path) -> int:
 
 def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
     """Create or repair the root guidance links, as init does; a failure only warns."""
-    from booley.core.layout_lock import layout_gate
+    from booley.core.worktree_lock import worktree_mutation_lock
     from booley.harness.setup.guidance_links import CANON_NAME, ensure_guidance_links
     from booley.runtime.init_plan import InitPreconditionError
 
     if not (booley_dir / CANON_NAME).is_file():
         return
     try:
-        with layout_gate(main):  # concurrent prepares share info/exclude
+        with worktree_mutation_lock(main):  # concurrent prepares share info/exclude
             ensure_guidance_links(worktree, booley_dir)
     except (OSError, InitPreconditionError, BooleyLayoutError) as exc:
         print(f"WARNING: root guidance links not created: {exc}", file=sys.stderr)
 
 
 def _prepare_locked(target: PrepareTarget) -> tuple[WorktreeBooleyDir, Path | None]:
-    """Run the prepare steps that need the layout gate; return the Booley Directory and its source."""
+    """Run the prepare steps that need the worktree mutation lock; return the Booley Directory and its source."""
     main_dir = own_booley_dir(target.main)
     _repair_mount_registrations(target.main)
     source = project_pairing_source(target.main)
@@ -225,11 +225,11 @@ def _prepare_locked(target: PrepareTarget) -> tuple[WorktreeBooleyDir, Path | No
 def _undo_prepare(
     target: PrepareTarget, made: WorktreeBooleyDir, source: Path | None, failure: BaseException
 ) -> None:
-    """Remove what the run created after the hook failed; the post-setup hook runs outside the gate."""
-    from booley.core.layout_lock import layout_gate
+    """Remove what the run created after the hook failed; the post-setup hook runs outside the worktree mutation lock."""
+    from booley.core.worktree_lock import worktree_mutation_lock
 
     try:
-        with layout_gate(target.main):
+        with worktree_mutation_lock(target.main):
             remove_booley_dir(target, made, source)
     except _PREPARE_FAILURES as cleanup:
         failure.add_note(f"rollback failed: {cleanup}")

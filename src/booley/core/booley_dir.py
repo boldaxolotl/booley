@@ -34,6 +34,7 @@ from booley.core.booley_dir_pin import require_pinned_entry
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     git_common_directory,
+    reject_retired_path,
     require_current_layout,
     validate_environment,
     validate_selection,
@@ -123,6 +124,16 @@ def _environment_selection() -> Path | None:
     return None
 
 
+def require_supported_layout(checkout_root: Path) -> None:
+    """Refuse a 0.3.x leftover or unsupported layout at the root or in a selection."""
+    validate_environment()
+    # Checked here because a root with its own `.booley/` never resolves BOOLEY_DIR.
+    if selection := os.environ.get("BOOLEY_DIR"):
+        reject_retired_path(Path(selection).absolute())
+    require_current_layout(checkout_root)
+    own_booley_dir(checkout_root)  # [project].dir is a selection too
+
+
 def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) -> Path:
     """Resolve the Booley Directory via 4-step discovery.
 
@@ -137,9 +148,7 @@ def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) 
     # environment override may select a separate Project (CI, Docker, tests,
     # and source-checkout development all rely on that supported boundary).
     current = Path(start or Path.cwd()).resolve()
-    if start is not None:
-        current = require_project_checkout(current)
-    if not os.environ.get("BOOLEY_DIR"):
+    if start is not None or not os.environ.get("BOOLEY_DIR"):
         current = require_project_checkout(current)
         _validate_walkup_layout(current)
     if _cache is not None:
@@ -260,7 +269,7 @@ def _main_checkout_root(checkout: Path) -> Path | None:
     """Return the main checkout of *checkout*'s repository, or ``None`` if unreadable.
 
     A bare repository, submodule or separate git dir has no ``.git`` directory
-    to take the main checkout from. A malformed marker or retired migration
+    to take the main checkout from. A malformed marker or retired Git
     pointer raises ``BooleyLayoutError``.
     """
     try:

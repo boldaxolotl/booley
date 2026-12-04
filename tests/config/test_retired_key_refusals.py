@@ -273,7 +273,7 @@ def _doctor_auth_auto(env: Env) -> str:
 
 
 def _env_project_dir(env: Env) -> str:
-    env.mp.setenv("BOOLEY_PROJECT_DIR", "x")
+    env.mp.setenv("BOOLEY_PROJECT_DIR", "")
     return _raised(booley_layout.validate_environment)
 
 
@@ -284,6 +284,24 @@ def _layout_retired_path(env: Env) -> str:
 def _layout_retired_dir(env: Env) -> str:
     (env.tmp / ".booley_project").mkdir()
     return _raised(lambda: booley_layout.require_current_layout(env.tmp))
+
+
+def _layout_retired_dir_beside_current(env: Env) -> str:
+    (env.tmp / ".booley_project").mkdir()
+    (env.tmp / ".booley").mkdir()
+    return _raised(lambda: booley_layout.require_current_layout(env.tmp))
+
+
+def _layout_migration_journal(env: Env) -> str:
+    (env.tmp / ".git" / "booley").mkdir(parents=True)
+    (env.tmp / ".git" / "booley" / "directory-migration.json").write_bytes(b"{}\n")
+    return _raised(lambda: booley_layout.require_current_layout(env.tmp))
+
+
+def _layout_retired_git_pointer(env: Env) -> str:
+    target = (env.tmp / ".booley_project" / "worktrees" / "x").as_posix()
+    (env.tmp / ".git").write_bytes(f"gitdir: {target}\n".encode())
+    return _raised(lambda: booley_layout.git_common_directory(env.tmp))
 
 
 # --- Cases ---
@@ -613,24 +631,45 @@ CASES: list[Refusal] = [
     ),
     Refusal(
         "env-booley-project-dir",
-        (f"{_LAYOUT}::validate_environment",),
+        (f"{_LAYOUT}::retired_layout_error",),
         "BOOLEY_PROJECT_DIR",
-        "BOOLEY_DIR",
+        "Booley 0.4.x",
         _env_project_dir,
     ),
     Refusal(
         "layout-retired-path",
-        (f"{_LAYOUT}::reject_retired_path",),
+        (f"{_LAYOUT}::retired_layout_error",),
         ".booley_project",
-        ".booley",
+        "Booley 0.4.x",
         _layout_retired_path,
     ),
     Refusal(
         "layout-retired-dir",
-        (f"{_LAYOUT}::require_current_layout",),
+        (f"{_LAYOUT}::retired_layout_error",),
         ".booley_project",
-        ".booley",
+        "Booley 0.4.x",
         _layout_retired_dir,
+    ),
+    Refusal(
+        "layout-retired-dir-beside-current",
+        (f"{_LAYOUT}::retired_layout_error",),
+        ".booley_project",
+        "Booley 0.4.x",
+        _layout_retired_dir_beside_current,
+    ),
+    Refusal(
+        "layout-migration-journal",
+        (f"{_LAYOUT}::retired_layout_error",),
+        "directory-migration.json",
+        "Booley 0.4.x",
+        _layout_migration_journal,
+    ),
+    Refusal(
+        "layout-retired-git-pointer",
+        (f"{_LAYOUT}::retired_layout_error",),
+        "Git pointer",
+        "Booley 0.4.x",
+        _layout_retired_git_pointer,
     ),
     Refusal(
         "endpoint-tools",
