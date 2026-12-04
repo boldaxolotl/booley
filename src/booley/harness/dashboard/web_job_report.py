@@ -11,6 +11,7 @@ from typing import Any
 from booley.core.boundary import as_dict, as_float, as_int, as_str_list, require_dict
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.harness.dashboard.web_job_report_flows import render_flow_sections
+from booley.harness.dashboard.web_job_report_specialists import render_specialist_sections
 from booley.harness.dashboard.web_snapshot import job_label
 from booley.presentation.report_results import present_job_report
 from booley.runtime import job_records
@@ -159,6 +160,19 @@ def _metrics_items(report: Mapping[str, Any]) -> list[tuple[str, str]]:
     return items
 
 
+def _resolved_mode(job: JobView, report: Mapping[str, Any]) -> str:
+    detail = as_dict(report.get("detail")) or {}
+    contract = as_dict(detail.get("contract")) or {}
+    modes = (
+        _str_items(report.get("mode"))
+        or _str_items(detail.get("mode"))
+        or _str_items(contract.get("mode"))
+        or _str_items(_argv_flag(job.record.argv, "--mode"))
+        or _str_items(_argv_flag(as_str_list(report.get("argv")), "--mode"))
+    )
+    return modes[0] if modes else ""
+
+
 def _overview_items(
     job: JobView, report: Mapping[str, Any], duration_s: float | None
 ) -> list[tuple[str, str]]:
@@ -177,18 +191,14 @@ def _overview_items(
         or _eda_tool_items(detail.get("eda_tools"))
         or _eda_tool_items(detail.get("eda_tool"))
     )
-    mode = (
-        _str_items(report.get("mode"))
-        or _str_items(detail.get("mode"))
-        or _str_items(_argv_flag(job.record.argv, "--mode"))
-    )
+    mode = _resolved_mode(job, report)
     items: list[tuple[str, str]] = []
     if targets:
         items.append(("Target" if len(targets) == 1 else "Targets", ", ".join(targets)))
     if eda_tools:
         items.append(("EDA tool" if len(eda_tools) == 1 else "EDA tools", ", ".join(eda_tools)))
     if mode:
-        items.append(("Mode", mode[0]))
+        items.append(("Mode", mode))
     if duration_s is not None:
         items.append(("Duration", format_duration(duration_s)))
     return items + _metrics_items(report)
@@ -317,10 +327,12 @@ def _raw_preview(text: str, raw_report_url: str, *, clipped: bool | None = None)
     )
 
 
-def _body_sections(endpoint: str, report: Mapping[str, Any]) -> str:
+def _body_sections(endpoint: str, report: Mapping[str, Any], *, mode: str = "") -> str:
     budget, sections = [_MAX_NODES], []
     if detail := as_dict(report.get("detail")):
-        if flow_html := render_flow_sections(endpoint, detail):
+        if flow_html := render_flow_sections(endpoint, detail) or render_specialist_sections(
+            endpoint, detail, mode=mode
+        ):
             sections.append(flow_html)
         else:
             sections.append(
@@ -385,7 +397,12 @@ def _valid_body(
         '<span class="chev">&#9656;</span><span>Raw JSON</span></summary>'
         f'<div class="raw-json-body">{_raw_preview(pretty, raw_report_url, clipped=pretty_clipped)}</div></details>'
     )
-    return banner + overview + _body_sections(job.record.endpoint, report) + raw_section
+    return (
+        banner
+        + overview
+        + _body_sections(job.record.endpoint, report, mode=_resolved_mode(job, report))
+        + raw_section
+    )
 
 
 def _topbar_html(
