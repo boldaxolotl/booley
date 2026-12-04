@@ -27,4 +27,13 @@
 .raw-json[open] > summary.results-summary .chev { transform: rotate(90deg); }
 .raw-json-body { padding: 0.65rem 0.85rem; border-top: 1px solid var(--border); }
 .raw-json-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.report-table tr.row-fail td { background: var(--destructive-surface); }
+.report-table tr.row-fail td:first-child { border-left: 3px solid var(--destructive); }
+.report-table tr.row-warn td { background: var(--warning-surface); }
+.report-table tr.row-warn td:first-child { border-left: 3px solid var(--warning); }
+.report-list li.row-fail { padding: 0.2rem 0.45rem; border-left: 3px solid var(--destructive); background: var(--destructive-surface); border-radius: calc(var(--radius) - 0.25rem); }
+.trunc-note { margin: 0.45rem 0 0; font-size: 0.78rem; }
+.cell-stack { display: flex; flex-direction: column; gap: 0.2rem; }
+.cell-fail { color: var(--destructive-foreground); }
+.cell-warn { color: var(--warning-foreground); }
 @media (max-width: 560px) { .kv-row { grid-template-columns: minmax(0, 1fr); } }

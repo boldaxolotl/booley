@@ -297,6 +297,24 @@ def test_malformed_reports_stay_linked_and_render_fallback_html(
     assert 'id="raw-json-text"' in page.text
 
 
+def _write_flow(
+    world_obj: Any, run_id: str, endpoint: str, detail: dict[str, Any], *, exit_code: int = 0
+) -> None:
+    payload = {"run_id": run_id, "flow": endpoint, "passed": exit_code == 0, "detail": detail}
+    _write_raw_job(
+        world_obj, run_id, json.dumps(payload).encode(), endpoint=endpoint, exit_code=exit_code
+    )
+
+
+def _fetch_reports(world_obj: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    with _client(world_obj, monkeypatch) as client:
+        rows = {
+            Path(parse_qs(urlparse(r["report_url"]).query)["report"][0]).parent.name: r
+            for r in _snapshot(client, world_obj.wt)["results"]["jobs"]
+        }
+        return {name: client.get(row["report_url"]) for name, row in rows.items()}
+
+
 def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
     xss = '<script>alert(1)</script><img src=x onerror=alert(1)></pre>"'
     _write_raw_job(
@@ -314,22 +332,551 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         exit_code=1,
     )
     _write_raw_job(world, "run-bad-xss", f"not json {xss}".encode(), location="jobs")
+    cov_t = {
+        "simulation": "pass",
+        "collection": "ok",
+        "evaluation": "fail",
+        "error": xss,
+        "coverage_metrics": {f"m-{xss}": {"percent": 40.0, "threshold": 80.0, "met": False}},
+    }
+    obs = {
+        "test": f"test-{xss}",
+        "functional": "fail",
+        "assertions": "fail",
+        "failure_class": xss,
+        "cycle_count": 7,
+        "detail": xss,
+    }
+    _write_flow(
+        world,
+        "run-sim-xss",
+        "sim",
+        {
+            "coverage": True,
+            "targets": {f"t-{xss}": cov_t},
+            "records": {f"t-{xss}": {"grade": "fail", "warnings": [xss], "observations": [obs]}},
+        },
+        exit_code=1,
+    )
+    finding = {
+        "severity": "error",
+        "rule": f"R-{xss}",
+        "file": f"rtl/{xss}.sv",
+        "line": 9,
+        "target": f"lt-{xss}",
+        "message": xss,
+    }
+    _write_flow(
+        world,
+        "run-lint-xss",
+        "lint",
+        {"targets": [f"lt-{xss}"], "eda_tools": {f"lt-{xss}": f"t-{xss}"}, "findings": [finding]},
+        exit_code=1,
+    )
+    st_row = {
+        "status": {
+            "grade": "error",
+            "infra_error": xss,
+            "failure_reasons": [xss],
+            "warning_reasons": [xss],
+        },
+        "metrics": {"area_kge": 1.2, "per_clock": {f"clk-{xss}": {"wns_ns": -0.5}}},
+        "comparison": {"basis_errors": [f"basis-{xss}"]},
+    }
+    _write_flow(
+        world,
+        "run-synth-xss",
+        "synth",
+        {"implementation": {"results": {f"s-{xss}": st_row}}},
+        exit_code=1,
+    )
+    ft_row = {"status": {"grade": "fail", "failure_reasons": [xss]}, "metrics": {"lut_count": 10}}
+    _write_flow(
+        world,
+        "run-fpga-xss",
+        "fpga",
+        {"implementation": {"results": {f"f-{xss}": ft_row}}},
+        exit_code=1,
+    )
+    mut = {
+        "id": f"M-{xss}",
+        "category": xss,
+        "file": f"rtl/{xss}.sv",
+        "line": 4,
+        "status": "not_detected",
+        "first_killing_test": xss,
+        "sim_output_snippet": xss,
+    }
+    _write_flow(
+        world,
+        "run-mut-xss",
+        "mutation",
+        {
+            "detected": 0,
+            "total_valid": 1,
+            "failed": True,
+            "phase": xss,
+            "reason": xss,
+            "classified": [mut],
+        },
+        exit_code=1,
+    )
+    _write_flow(
+        world,
+        "run-mut-surv-xss",
+        "mutation",
+        {"detected": 0, "total_valid": 1, "survivors": [xss]},
+        exit_code=1,
+    )
 
-    with _client(world, monkeypatch) as client:
-        rows = _snapshot(client, world.wt)["results"]["jobs"]
-        assert all(isinstance(r["report_url"], str) for r in rows)
-        pages = [client.get(r["report_url"]) for r in rows]
-
-    for page in pages:
-        assert page.status_code == 200
+    pages = _fetch_reports(world, monkeypatch)
+    headings = {
+        "run-sim-xss": ("<h2>Coverage</h2>", "<h2>Simulation Targets</h2>"),
+        "run-lint-xss": ("<h2>Lint Targets</h2>", "<h2>Lint Findings</h2>"),
+        "run-synth-xss": ("<h2>ASIC Synthesis Targets</h2>", "<h2>Per-Clock Timing</h2>"),
+        "run-fpga-xss": ("<h2>FPGA Targets</h2>",),
+        "run-mut-xss": ("<h2>Mutation Summary</h2>", "<h2>Mutants</h2>"),
+        "run-mut-surv-xss": ("<h2>Mutation Summary</h2>", "<h2>Surviving Mutants</h2>"),
+    }
+    for name, page in pages.items():
+        assert page.status_code == 200, name
         assert page.headers["content-security-policy"] == "default-src 'self'"
         audit = _HtmlAudit()
         audit.feed(page.text)
-        assert audit.styles == 0
-        assert audit.unsafe_attrs == []
+        assert audit.styles == 0 and audit.unsafe_attrs == []
         assert all(s.get("src") == "/assets/report.js" for s in audit.scripts)
         assert "<script>alert(1)</script>" not in page.text
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page.text
+        if name in headings:
+            assert "<h2>Details</h2>" not in page.text, name
+            for heading in headings[name]:
+                assert heading in page.text, (name, heading)
+
+
+def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
+    obs_pass = {
+        "test": "test_pass_first",
+        "functional": "pass",
+        "execution": "ok",
+        "assertions": "clean",
+        "cycle_count": 120,
+    }
+    obs_fail = {
+        "test": "test_fail_second",
+        "functional": "fail",
+        "execution": "timeout",
+        "assertions": "fail",
+        "failure_class": "protocol",
+        "failure_kind": "timeout",
+        "cycle_count": 4096,
+        "detail": {"addr": "0x10"},
+    }
+    counts = {
+        "functional": {"pass": 1, "fail": 1},
+        "execution": {"ok": 2},
+        "assertions": {"clean": 1, "fail": 1},
+    }
+    rec_row = {
+        "grade": "fail",
+        "complete": False,
+        "observation_counts": counts,
+        "warnings": ["clock skew warning"],
+        "observations_truncated": True,
+        "observation_total": 5,
+        "observations": [obs_pass, obs_fail],
+    }
+    _write_flow(world, "sim-rec", "sim", {"records": {"uart_tb": rec_row}}, exit_code=1)
+    cov_metrics = {
+        "line": {"percent": 92.5, "threshold": 80.0, "met": True},
+        "branch": {"percent": 60.0, "threshold": 75.0, "met": False},
+    }
+    cov_t = {
+        "simulation": "pass",
+        "collection": "ok",
+        "evaluation": "fail",
+        "coverage_metrics": cov_metrics,
+    }
+    cov_rec = {
+        "grade": "pass",
+        "observations": [{"test": "cov_smoke", "functional": "pass", "cycle_count": 50}],
+    }
+    _write_flow(
+        world,
+        "sim-cov",
+        "sim",
+        {"coverage": True, "targets": {"uart_tb": cov_t}, "records": {"uart_tb": cov_rec}},
+        exit_code=1,
+    )
+    elab_t = [
+        {"target": "ok_tb", "eda_tool": "verilator", "passed": True},
+        {
+            "target": "bad_tb",
+            "eda_tool": "verilator",
+            "passed": False,
+            "failure_class": "compile",
+            "reason": "syntax error",
+        },
+    ]
+    _write_flow(world, "sim-elab", "sim", {"mode": "elab-only", "targets": elab_t}, exit_code=1)
+    cyc = [
+        {"target": "uart", "test": "t_ok", "verdict": "PASS", "cycles": 10},
+        {"target": "spi", "test": "t_bad", "verdict": "FAIL", "cycles": 99},
+    ]
+    _write_flow(
+        world,
+        "sim-legacy",
+        "sim",
+        {"targets": 2, "targets_passed": 1, "elab_failed": 1, "cycle_counts": cyc},
+        exit_code=1,
+    )
+    _write_flow(world, "sim-old", "sim", {"campaigns": {"uart": {}}})
+
+    pages = _fetch_reports(world, monkeypatch)
+    rec = pages["sim-rec"].text
+    for tok in (
+        "<h2>Simulation Targets</h2>",
+        "<h2>Test Runs</h2>",
+        "clock skew warning",
+        "incomplete",
+        "row-fail",
+        "4096",
+        "120",
+        "protocol",
+        "Showing 2 of 5",
+    ):
+        assert tok in rec, tok
+    assert "<h2>Details</h2>" not in rec and rec.index("test_fail_second") < rec.index(
+        "test_pass_first"
+    )
+
+    cov = pages["sim-cov"].text
+    for tok in (
+        "<h2>Coverage</h2>",
+        "<h2>Simulation Targets</h2>",
+        "line: 92.5%",
+        "vs 80%",
+        "met",
+        "branch: 60%",
+        "vs 75%",
+        "unmet",
+    ):
+        assert tok in cov, tok
+    assert "<h2>Details</h2>" not in cov
+
+    elab = pages["sim-elab"].text
+    assert "<h2>Elaboration Check</h2>" in elab and "<h2>Details</h2>" not in elab
+    elab_body = elab[elab.index("<h2>Elaboration Check</h2>") :]
+    assert elab_body.index("bad_tb") < elab_body.index("ok_tb") and "syntax error" in elab
+
+    leg = pages["sim-legacy"].text
+    assert "<h2>Simulation (Legacy)</h2>" in leg and "<h2>Details</h2>" not in leg
+    assert leg.index("t_bad") < leg.index("t_ok") and "99" in leg
+
+    old = pages["sim-old"].text
+    assert (
+        'role="alert"' in old
+        and "Older simulation report" in old
+        and "<h2>Details</h2>" not in old
+    )
+
+
+def test_report_page_renders_lint_flow(world, monkeypatch):
+    f1 = {
+        "severity": "warning",
+        "rule": "WIDTH",
+        "file": "rtl/uart.sv",
+        "line": 12,
+        "target": "uart",
+        "message": "width mismatch",
+    }
+    f2 = {
+        "severity": "error",
+        "rule": "UNDRIVEN",
+        "file": "rtl/spi.sv",
+        "line": 44,
+        "target": "spi",
+        "message": "undriven net",
+    }
+    _write_flow(
+        world,
+        "lint-multi",
+        "lint",
+        {
+            "targets": ["uart", "spi"],
+            "eda_tools": {"uart": "verilator", "spi": "verible"},
+            "total_warnings": 3,
+            "findings_by_target": {
+                "uart": {"warnings": 2, "errors": 0},
+                "spi": {"warnings": 1, "errors": 1},
+            },
+            "findings_total": 25,
+            "findings_truncated": True,
+            "findings": [f1, f2],
+        },
+        exit_code=1,
+    )
+    _write_flow(
+        world,
+        "lint-scoped",
+        "lint",
+        {
+            "targets": ["uart"],
+            "eda_tools": {"uart": "verilator"},
+            "total_warnings": 1,
+            "findings": [],
+            "metrics": {"uart": {"plain": {"warnings": 10, "errors": 0}}},
+        },
+    )
+
+    pages = _fetch_reports(world, monkeypatch)
+    multi = pages["lint-multi"].text
+    for tok in (
+        "<h2>Lint Targets</h2>",
+        "<h2>Lint Findings</h2>",
+        "verilator",
+        "verible",
+        "rtl/spi.sv:44",
+        "undriven net",
+        "width mismatch",
+        "row-fail",
+        "Showing 2 of 25",
+    ):
+        assert tok in multi, tok
+    assert "<h2>Details</h2>" not in multi and multi.index("UNDRIVEN") < multi.index("WIDTH")
+
+    scoped = pages["lint-scoped"].text
+    assert "<h2>Lint Targets</h2>" in scoped and "No lint findings." in scoped
+    assert "<td>1</td>" in scoped and "<td>10</td>" not in scoped
+
+
+def test_report_page_renders_synth_and_fpga_flows(world, monkeypatch):
+    s_clk = {
+        "period_ns": 4.0,
+        "wns_ns": -0.35,
+        "whs_ns": 0.1,
+        "fmax_mhz": 229.8,
+        "critical_path_ps": 4350,
+    }
+    s_res = {
+        "core_ok": {
+            "status": {"grade": "pass"},
+            "metrics": {
+                "area_kge": 14.5,
+                "cell_count": 3200,
+                "wns_ns": 0.4,
+                "reg2reg_fmax_mhz": 250.0,
+            },
+            "conditions": {"latches": 0, "comb_loops": 0},
+        },
+        "core_fail": {
+            "status": {
+                "grade": "fail",
+                "infra_error": "license expired",
+                "failure_reasons": ["timing failed"],
+            },
+            "metrics": {
+                "area_kge": 22.0,
+                "wns_ns": -0.35,
+                "whs_ns": 0.1,
+                "per_clock": {"sys_clk": s_clk},
+            },
+            "conditions": {"latches": 2, "comb_loops": 1},
+        },
+        "core_basis": {
+            "status": {"grade": "error", "failure_reasons": []},
+            "metrics": {"area_kge": 15.0},
+            "comparison": {"basis_errors": ["PDK mismatch vs baseline"]},
+        },
+    }
+    _write_flow(world, "synth-full", "synth", {"implementation": {"results": s_res}}, exit_code=1)
+    f_clk = {
+        "wns_ns": 0.25,
+        "tns_ns": 0.0,
+        "fmax_mhz": 102.5,
+        "target_mhz": 100.0,
+        "period_ns": 10.0,
+    }
+    f_res = {
+        "arty": {
+            "status": {"grade": "warn", "warning_reasons": ["high BRAM"]},
+            "metrics": {
+                "lut_count": 1200,
+                "ff_count": 800,
+                "bram_count": 4,
+                "dsp_count": 2,
+                "wns_ns": 0.25,
+                "tns_ns": 0.0,
+                "per_clock": {"clk_100": f_clk},
+            },
+        }
+    }
+    _write_flow(world, "fpga-full", "fpga", {"implementation": {"results": f_res}})
+
+    pages = _fetch_reports(world, monkeypatch)
+    synth = pages["synth-full"].text
+    for tok in (
+        "<h2>ASIC Synthesis Targets</h2>",
+        "<h2>Per-Clock Timing</h2>",
+        "14.5 kGE",
+        "3200 cells",
+        "2 latches",
+        "1 comb_loops",
+        "license expired",
+        "timing failed",
+        "PDK mismatch vs baseline",
+        "sys_clk",
+        "-0.35 ns",
+        "4350 ps",
+        "row-fail",
+    ):
+        assert tok in synth, tok
+    assert "<h2>Details</h2>" not in synth
+
+    fpga = pages["fpga-full"].text
+    for tok in (
+        "<h2>FPGA Targets</h2>",
+        "<h2>Per-Clock Timing</h2>",
+        "1200 LUTs",
+        "800 FFs",
+        "4 BRAMs",
+        "2 DSPs",
+        "high BRAM",
+        "clk_100",
+        "102.5 MHz",
+        "100 MHz",
+        "row-warn",
+    ):
+        assert tok in fpga, tok
+    assert "<h2>Details</h2>" not in fpga
+
+
+def test_report_page_renders_mutation_flow(world, monkeypatch):
+    m1 = {
+        "index": 1,
+        "id": "M001",
+        "category": "arith",
+        "file": "rtl/alu.sv",
+        "line": 10,
+        "status": "detected",
+        "timed_out": True,
+        "first_killing_test": "test_add",
+    }
+    m2 = {
+        "index": 2,
+        "id": "M002",
+        "category": "branch",
+        "file": "rtl/alu.sv",
+        "line": 22,
+        "status": "not_detected",
+        "sim_output_snippet": "all checks passed",
+    }
+    _write_flow(
+        world,
+        "mut-cls",
+        "mutation",
+        {
+            "detected": 1,
+            "not_detected": 1,
+            "min_detected": 2,
+            "total_valid": 2,
+            "total_scored": 2,
+            "total_requested": 3,
+            "failed": True,
+            "phase": "score",
+            "reason": "below minimum",
+            "classified": [m1, m2],
+        },
+        exit_code=1,
+    )
+    _write_flow(
+        world,
+        "mut-surv",
+        "mutation",
+        {"detected": 3, "total_valid": 4, "survivors": ["branch · rtl/ctrl.sv:18"]},
+        exit_code=1,
+    )
+
+    pages = _fetch_reports(world, monkeypatch)
+    cls_html = pages["mut-cls"].text
+    for tok in (
+        "<h2>Mutation Summary</h2>",
+        "<h2>Mutants</h2>",
+        "1 / 2",
+        "below minimum",
+        "M002",
+        "rtl/alu.sv:22",
+        "all checks passed",
+        "Killed by test_add",
+        "timed out",
+        "row-fail",
+    ):
+        assert tok in cls_html, tok
+    assert "<h2>Details</h2>" not in cls_html and cls_html.index("M002") < cls_html.index("M001")
+
+    surv_html = pages["mut-surv"].text
+    assert "<h2>Mutation Summary</h2>" in surv_html and "<h2>Surviving Mutants</h2>" in surv_html
+    assert '<li class="row-fail">branch · rtl/ctrl.sv:18</li>' in surv_html
+
+
+def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkeypatch):
+    part_sim = {
+        "records": {
+            "t": {
+                "grade": "pass",
+                "observation_counts": "bad",
+                "observations": ["x", {"test": "t1", "functional": "pass", "cycle_count": True}],
+            }
+        }
+    }
+    part_lint = {
+        "targets": ["u"],
+        "findings": [
+            "bad",
+            {"severity": "warning", "file": "a.sv", "line": "bad", "message": "m"},
+        ],
+    }
+    part_synth = {
+        "implementation": {
+            "results": {"t": {"status": "bad", "metrics": {"per_clock": {"c": "bad"}}}}
+        }
+    }
+    part_mut = {"detected": True, "total_valid": 2, "classified": ["bad", {"id": "M1"}]}
+    cases = [
+        ("part-sim", "sim", part_sim, "<h2>Simulation Targets</h2>", True),
+        ("part-lint", "lint", part_lint, "<h2>Lint Findings</h2>", True),
+        ("part-synth", "synth", part_synth, "<h2>ASIC Synthesis Targets</h2>", True),
+        ("part-mut", "mutation", part_mut, "<h2>Mutants</h2>", True),
+        ("unrec-sim", "sim", {"error": "prep failed"}, "<h2>Details</h2>", False),
+        (
+            "unrec-lint",
+            "lint",
+            {"plan": {"ok": False}, "total_warnings": 0},
+            "<h2>Details</h2>",
+            False,
+        ),
+        (
+            "unrec-synth-miss",
+            "synth",
+            {"plan": {}, "t": {"infra_error": "boom"}},
+            "<h2>Details</h2>",
+            False,
+        ),
+        ("unrec-synth-null", "synth", {"implementation": None}, "<h2>Details</h2>", False),
+        ("unrec-synth-bad", "synth", {"implementation": "bad"}, "<h2>Details</h2>", False),
+        ("unrec-mut", "mutation", {"note": "skipped"}, "<h2>Details</h2>", False),
+    ]
+    for run_id, endpoint, detail, _, _ in cases:
+        _write_flow(world, run_id, endpoint, detail)
+
+    pages = _fetch_reports(world, monkeypatch)
+    for run_id, _, _, expected, is_structured in cases:
+        resp = pages[run_id]
+        assert resp.status_code == 200, run_id
+        assert expected in resp.text, (run_id, expected)
+        if is_structured:
+            assert "<h2>Details</h2>" not in resp.text, run_id
+    assert "<td>true</td>" not in pages["part-sim"].text.lower()
+    assert "<dd>true</dd>" not in pages["part-mut"].text.lower()
 
 
 def test_raw_json_disclosure_truncation_copy_js_and_api_report(world, monkeypatch, tmp_path):
