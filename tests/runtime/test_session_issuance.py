@@ -59,6 +59,7 @@ from booley.runtime import (
     inspection,
     issuance_invalidation,
     project_image,
+    session_argv,
     session_refresh,
     session_runtime,
 )
@@ -1573,7 +1574,7 @@ def test_licensed_seal_gives_vscode_and_headless_the_same_networks_and_labels(
     def flag_values(argv: list[str], flag: str) -> set[str]:
         return {argv[index + 1] for index, item in enumerate(argv) if item == flag}
 
-    headless = session_runtime.docker_run_argv(spec, project, "session")
+    headless = session_argv.docker_run_argv(spec, project, "session")
     assert flag_values(spec["runArgs"], "--network") == {shared, private}
     assert flag_values(headless, "--network") == {shared, private}
 

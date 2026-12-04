@@ -437,7 +437,7 @@ def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[str]:
     masking only one view leaves the same bytes readable through the other.
 
     Callers must place these AFTER the Booley Directory mount in the ``mounts``
-    list: the Dev Containers CLI and :func:`session_runtime.docker_run_argv`
+    list: the Dev Containers CLI and :func:`session_argv.docker_run_argv`
     both emit workspaceMount first, then ``mounts`` in order, so a later mask
     over-mounts its parent instead of being buried by it.
     """
