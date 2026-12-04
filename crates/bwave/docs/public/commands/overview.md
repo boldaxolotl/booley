@@ -23,6 +23,7 @@ command's live `--help`.
 |---|---|
 | `signal` | Transition list of N signals: when did each one change. |
 | `wave` | Horizontal waveform table: rows are signals, columns are cycles. The usual first query. |
+| `window` | Every change of exact signals in a tick window, thinned to columns (JSON). |
 | `value` | Snapshot of N signals at one time point. |
 | `find` | Cycles where PATTERN equals VALUE or an edge keyword. |
 | `sample` | Snapshot of N signals each time TRIGGER fires. |
@@ -56,7 +57,7 @@ The `bwave` installed with Booley wraps the native binary and adds:
 |---|---|
 | `register` | Register a store or sim directory as a session. See `reference/sessions`. |
 | `markers` | Name cycles on a session. See `reference/markers`. |
-| `gui` | Check a waveform selection; no viewer for now. See `commands/gui`. |
+| `gui` | Build a scoped Waveform Viewer URL for Booley UI's preview panel. See `commands/gui`. |
 
 ## Shared global options
 
@@ -90,7 +91,7 @@ Available on every query/introspect subcommand:
 
 Every query/introspect subcommand requires a built `.fst`
 store as the first positional argument: `list`, `signal`,
-`wave`, `value`, `find`, `sample`, `diff`, `distance`,
+`wave`, `window`, `value`, `find`, `sample`, `diff`, `distance`,
 `stats`, `stuck`, and `overview`. Pass a `.vcd` and you'll get exit code 2
 with a `bwave build` hint. Only `build` reads VCD input.
 
@@ -104,3 +105,9 @@ explains the verdict and the reset line.
 - Accepts `--clock`, `--reset`, and `--with-reset`; rejects `--sample-mode`.
 - `--format json` puts trace metadata in `data` and the verdict in
   `clock_regularity` and the reset facts in `reset`.
+
+## The `window` command
+
+`bwave window STORE_FILE -s NAME[%RADIX] -t START:END --columns N` emits JSON
+for every change of exact signal names inside a tick window, thinned to `N`
+columns. It does not accept the shared global options above.

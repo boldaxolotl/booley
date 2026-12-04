@@ -70,7 +70,11 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   checkout and Booley UI's worktrees to pick from, or goes to the main checkout
   when it is the only one. The page's **Run** button launches enabled built-in
   Booley Flows and Specialists as Standalone Jobs in that worktree
-  ([The dashboard](USAGE.md#the-dashboard)). For a worktree whose `metrics.toml`
+  ([The dashboard](USAGE.md#the-dashboard)). It also serves scoped waveform
+  views, opened in Booley UI's preview panel, and adds **Waveform** links on
+  finished traced simulation Job cards
+  ([Viewing waveforms](USAGE.md#viewing-waveforms)). For a worktree whose
+  `metrics.toml`
   declares Target Metrics, the header shows its Measurement status and links to
   the rendered Measurement Report when one exists.
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
