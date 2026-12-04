@@ -95,8 +95,9 @@ def test_registered_flags_are_well_formed() -> None:
         assert flag.summary.strip() and "\n" not in flag.summary, flag.name
         assert type(flag.issue) is int
         assert flag.issue > 0, flag.name
-    # Contract of #5982 (ADR 0095): #3605 tracks this flag. Delete with the flag.
-    assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["coverage-waivers-v2"] == 3605
+    assert "coverage-waivers-v2" not in names
+    with pytest.raises(flags.UnknownFeatureFlagError):
+        flags.feature_enabled("coverage-waivers-v2")
     # Contract of #5972 (ADR 0095): #4387 tracks this flag. Delete with the flag.
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}[
         "coverage-test-metrics-removal"

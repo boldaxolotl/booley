@@ -57,7 +57,7 @@ booley flow sim --target sim_soc --mode elab-only       # compile only
 | `--seed <N\|random>` | Run every selected Test Run with seed `N`, or with a separate random seed each. |
 | `--trace` | Capture a [waveform](#waveforms). Slows the simulation; use it for debugging, not for pass/fail runs. |
 | `--coverage` / `--cov` | Collect [coverage](COVERAGE.md) (Verilator only). |
-| `--no-waivers` | With `--coverage`, report coverage without applying approved waivers. See [Coverage](COVERAGE.md). |
+| `--no-waivers` | With `--coverage`, report coverage without applying coverage waivers. See [Coverage](COVERAGE.md). |
 | `--mode <simulate\|elab-only\|elab-only-standalone>` | Run the tests (default), or only [compile](#elaboration-checks). |
 | `--resume-from <manifest.json>` | [Resume](#resuming-an-interrupted-run) an interrupted run. |
 | `--verbose` | Deprecated: has no effect. The next minor release removes it. |

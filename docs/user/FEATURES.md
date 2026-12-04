@@ -244,10 +244,10 @@ Target, merged into one result. Only RTL counts toward the percentages;
 testbench code is reported but not scored.
 
 When coverage falls short, the Coverage Analyst Specialist explains where the
-gaps are, suggests tests to close them, and proposes waivers for points that
-can't or shouldn't be covered, such as unreachable code. Only you can approve a
-waiver, and an approved waiver counts only after a fresh coverage run.
-Coverage needs Verilator; Icarus Targets aren't supported. See
+gaps are, suggests tests to close them, and proposes Waiver Candidates for
+points that can't or shouldn't be covered, such as unreachable code. Waivers
+are plain per-point TOML entries reviewed in the diff and counted on the next
+coverage run. Coverage needs Verilator; Icarus Targets aren't supported. See
 [COVERAGE.md](COVERAGE.md).
 
 ## Checking the Agent's Work

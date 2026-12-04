@@ -313,7 +313,7 @@ def _waiver_line(verb: str, change: Mapping[str, Any], tone: Tone) -> Text:
 
 
 def _waiver_diff(view: Mapping[str, Any]) -> Section:
-    diff = view.get("waiver_diff")  # absent while ``coverage-waivers-v2`` is off
+    diff = view.get("waiver_diff")
     blocks: list[Block] = []
     if diff is not None:
         added = len(diff["added"]) + len(diff["unreadable"])

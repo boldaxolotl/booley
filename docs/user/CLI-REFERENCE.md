@@ -121,6 +121,8 @@ booley cheat --all                # the whole cheatsheet
 booley cheat --metrics            # the measuring rules, then each Target's metrics as metrics.toml text (needs a Project)
 booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
 booley coverage uncovered <coverage.json> --metric branch --source rtl/fifo.sv
+booley coverage uncovered <coverage.json> --waiver-entries  # pasteable waiver entries
+booley coverage convert-waivers   # convert v1 approval-record waiver files to v2 entries
 booley doctor                     # check setup and environment health
 booley doctor --concise           # show only problems
 booley doctor --deep              # also run short real simulations, lints, syntheses, and FPGA implementations

@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from booley.flows.sim.coverage_evidence import COVERAGE_POINT_REFERENCE_PATTERN
 
 
-def coverage_analysis_model_schema(*, proof_reference: bool = True) -> dict[str, object]:
+def coverage_analysis_model_schema() -> dict[str, object]:
     """Return a fresh provider-neutral schema for the untrusted model response."""
     reference = {"type": "string", "pattern": COVERAGE_POINT_REFERENCE_PATTERN}
     references = {"type": "array", "items": reference}
@@ -14,8 +14,6 @@ def coverage_analysis_model_schema(*, proof_reference: bool = True) -> dict[str,
         "reason": {"type": "string"},
         "evidence": {"type": "string"},
     }
-    if proof_reference:
-        candidate["proof_reference"] = {"type": "string"}
     return {
         "type": "object",
         "additionalProperties": False,

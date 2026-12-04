@@ -1,8 +1,8 @@
 """Coverage waiver entries added and removed between the Base and the measured commit (ADR 0097).
 
-Contract for the caller (:func:`booley.measurement.run_view.run_view`, only while
-``coverage-waivers-v2`` is on): pass the rules diff of the same commits to
-:func:`waiver_diff`, and read the amber reason with :func:`waiver_amber`.
+Contract for the caller (:func:`booley.measurement.run_view.run_view`): pass the rules
+diff of the same commits to :func:`waiver_diff`, and read the amber reason with
+:func:`waiver_amber`.
 
 Everything reads Git objects, never a working tree, and only reports. Each side reads
 ``[coverage.waivers]`` from its own commit. An entry is identified by waiver file
@@ -17,11 +17,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from booley.config.coverage_waiver_inputs import (
-    CoverageWaiverConfig,
-    approval_record_has_required_strings,
-    parse_coverage_waiver_config,
-)
+from booley.config.coverage_waiver_inputs import CoverageWaiverConfig, parse_coverage_waiver_config
 from booley.core.boundary import as_str, require_dict, require_list
 from booley.flows.sim.coverage_waiver_entries import UNCONVERTED_CODE, parse_waiver_entries
 from booley.measurement.rules_diff import AmberReason, RulesDiff, commit_file
@@ -197,13 +193,16 @@ def _rows(directory: tuple[_Location, str] | None) -> dict[bytes, bytes]:
 _Entry = tuple[WaiverChange, str | None]
 
 
+_BASE_APPROVAL_FIELDS = ("point_id", "target", "reason", "justification")
+
+
 def _approval_entries(raw: bytes, name: str) -> list[_Entry]:
-    """The entries of an approval-record file; one incomplete record spoils the file."""
+    """The entries of a Base approval-record file; one incomplete record spoils the file."""
     document = tomllib.loads(raw.decode("utf-8"))  # the entry reader already parsed it
     entries: list[_Entry] = []
     for item in require_list(document.get("approval", []), field="approval"):
         record = require_dict(item, field="approval")
-        if not approval_record_has_required_strings(record):
+        if not all(as_str(record.get(field)) for field in _BASE_APPROVAL_FIELDS):
             raise ValueError(_INCOMPLETE)
         change = WaiverChange(
             name,

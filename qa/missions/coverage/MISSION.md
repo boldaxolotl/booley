@@ -173,30 +173,32 @@ Look for: 66.67 rounded to met, AND read as OR, TB points in the denominator, a
 collector error read as met or unmet.
 Depends on: baseline.policy, baseline.custom.
 
-### 4. cov-waivers — Approved waivers and formal proof (~35 min)
-Intent: only exact, pre-approved, Target-bound waivers apply; any bad entry blocks the whole set.
+### 4. cov-waivers — Per-point coverage waivers (~35 min)
+Intent: only exact, current per-point waiver entries apply; file-level errors
+block the run, while a stale entry warns and is ignored without blocking valid
+siblings.
 Try:
-- Run `yosys -s ../../shared/coverage/proof/parity.ys` from the Project Root
-  (must prove induction), copy the log to `<approved-dir>/proof/parity.log`,
-  then bind (repeat with `excluded` on the `sim_properties4` half Coverage
-  Record): `python3 ../../shared/coverage/faults/approvals.py unreachable
-  <nested>/coverage.json --project <p> --directory <approved-dir> --inputs
-  ../../shared/coverage/approval-inputs.json` A measured `[sim_waiver.coverage]`
-  toggle bound on `[run]` (area 7) → two bit-zero points waived with provenance.
-- Anchors `rtl_repository` and `project_data_repository` (use a separately initialized Booley Directory repo);
-  approval digest change → new set digest, old Coverage Record unchanged;
-  approval for one Target never leaks to
-  another.
-- In separate copies, keep one valid approval and break the other: invalid anchor, absolute or `../`
-  directory, symlink, bad schema, duplicate table, zeroed source/proof digest, point from another source,
-  unknown Target identity (`COV_WAIVER_TARGET_UNKNOWN`), TB point, missing
-  proof file, proof path escape, proof on `excluded`, missing `approved_by`,
-  Analyst `waiver_candidates` pasted in → blocked, neither applied.
-- An approval retargeted to another known Target belongs to that Target's set
-  (#727): collecting the other Target blocks it (`COV_WAIVER_POINT_STALE`),
-  while the original Target alone applies its remaining valid approval.
-- Ungated run with an unreadable malformed approval dir → `blocked`, rc2, waiver diagnostics, and a `--no-waivers` hint. The same run with `--no-waivers` → no reads, `not_requested`, dir unchanged.
-Look for: partial application, symlink/path escapes, hardcoded Booley Directory path.
+- Bind both `unreachable` (`sim_waiver`) and `excluded` (`sim_properties4` half
+  Coverage Record) per-point waiver files:
+  `python3 ../../shared/coverage/faults/approvals.py unreachable <nested>/coverage.json --project <p> --directory <waiver-dir> --inputs ../../shared/coverage/approval-inputs.json`.
+  A measured `[sim_waiver.coverage]` toggle bound on `[run]` (area 7) → two
+  bit-zero points waived with provenance.
+- Anchors `rtl_repository` and `project_data_repository` (use a separately
+  initialized Booley Directory repo); waiver file byte change → new set digest,
+  old Coverage Record unchanged; Target-scoped waiver for one Target never
+  leaks to another.
+- In separate copies, test file-level errors (invalid anchor, absolute or `../`
+  directory, symlink, bad schema, duplicate scope, unknown field, bad reason,
+  unconverted v1 file naming `booley coverage convert-waivers`) → blocked with
+  exit 2, neither entry applied.
+- In separate copies, keep one valid entry and stale the other (changed source
+  lines, unknown Target identity, missing point, TB point) → valid sibling still
+  applies, stale entry warns and is ignored.
+- Ungated run with an unreadable malformed waiver dir → `blocked`, rc2, waiver
+  diagnostics, and a `--no-waivers` hint. The same run with `--no-waivers` → no
+  reads, `not_requested`, dir unchanged.
+Look for: partial file-error application, stale entry blocking valid siblings,
+symlink/path escapes, hardcoded Booley Directory path.
 Depends on: baseline.waiver.
 
 ### 5. cov-storage — Coverage Record layout, integrity and publication faults (~45 min)
@@ -272,15 +274,15 @@ Try:
   (the fixture Project's default branch gives its own commits no Base) → met but
   amber "rules loosened" with the note; without the note "(no note)".
 - Waivers, in a separate disposable Project: `[sim_waiver.coverage]
-  toggle_coverage_min = 100` with area 4's proof; collect, the Analyst screens
-  `waiver-candidates.json` (record `sim_waiver`'s observed toggle
+  toggle_coverage_min = 100`; collect, the Analyst screens Waiver Candidates
+  with each point's `source_lines_sha256` (record `sim_waiver`'s observed toggle
   numerator/denominator, not `sim_toggle`'s 8-point figures); measure → unmet.
   `faults/approvals.py` binds both bit-zero points at once and refuses an
   existing output file (`qa/shared/coverage/faults/approvals.py::select`
   requires exactly two, `bind` opens with `"x"`), so stage it: bind into an
   owned staging directory, install a copy of the TOML keeping only the first
-  `[[approval]]` table (with its `[approval.proof]`) plus the proof log, commit,
-  measure → still unmet; install the full file, commit, measure → Measured.
+  `[[waiver]]` table, commit, measure → still unmet; install the full file,
+  commit, measure → Measured with amber "coverage waivers added".
   Candidates never become waivers by themselves, and never waive the decoder gap
   in the main closure.
 Look for: Analyst self-approval, candidates treated as waivers, a stale Measured
