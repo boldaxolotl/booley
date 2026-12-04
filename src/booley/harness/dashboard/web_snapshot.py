@@ -53,23 +53,30 @@ def read_snapshot(
     branch: str | None,
     titles: ThreadTitles,
     worktree_count: int = 1,
+    results_limit: int | None = MAX_RESULTS,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
+    assert results_limit is None or results_limit >= 1
     now = wall_clock()
     jobs = _read_jobs(reader, worktree, now)
     resources = sampler.sample(worktree, now=monotonic())
     admission = _admission(jobs, slots, proc_root)
     mine = _worktree_jobs(worktree, jobs)
     unfinished, finished = _listed(mine)
+    shown = (
+        finished
+        if results_limit is None or results_limit >= len(finished)
+        else finished[:results_limit]
+    )
     names = titles.resolve(
         job.record.thread
-        for job in (*unfinished, *finished)
+        for job in (*unfinished, *shown)
         if job.record.client == "claude" and job.record.thread
     )
     return {
         "header": _header(worktree, branch, resources, admission, worktree_count),
         "now": _now_rows(unfinished, now, names),
-        "results": _results(finished, worktree, now, names),
+        "results": _results(finished, worktree, now, names, limit=results_limit),
     }
 
 
@@ -204,6 +211,19 @@ def _owner(job: JobView, titles: Mapping[str, str]) -> str:
     return f"{record.client} · started {format_human_datetime_safe(record.started_at)}"
 
 
+def _owner_key(job: JobView) -> str:
+    """Stable owner identity across thread title resolution and refresh."""
+    record = job.record
+    if record.thread:
+        return f"{record.client or 'thread'}:{record.thread}"
+    return record.client or "you"
+
+
+def _result_headline(word: str, flow_result: str) -> str | None:
+    prefix = f"{word} · "
+    return flow_result.removeprefix(prefix) if flow_result.startswith(prefix) else None
+
+
 def _started(job: JobView) -> float:
     return parse_timestamp(job.record.started_at).timestamp()
 
@@ -213,13 +233,13 @@ def _finished_at(job: JobView) -> float:
 
 
 def _listed(jobs: Sequence[JobView]) -> tuple[list[JobView], list[JobView]]:
-    """The unfinished Jobs, newest first, and the newest finished ones listed under Results."""
+    """The unfinished Jobs, newest first, and all retained finished Jobs, newest first."""
     unfinished = sorted(
         (job for job in jobs if job.state not in FINISHED_JOB_STATES), key=_started, reverse=True
     )
     finished = sorted(
         (job for job in jobs if job.state in FINISHED_JOB_STATES), key=_finished_at, reverse=True
-    )[:MAX_RESULTS]
+    )
     return unfinished, finished
 
 
@@ -241,13 +261,43 @@ def _now_rows(
     ]
 
 
-def _results(
-    finished: Sequence[JobView], worktree: Path, now: float, titles: Mapping[str, str]
+def _result_row(
+    job: JobView,
+    word: str,
+    headline: str | None,
+    worktree: Path,
+    now: float,
+    titles: Mapping[str, str],
 ) -> dict[str, Any]:
-    """The listed finished Jobs, with pass and fail counts over them."""
+    return {
+        "handle": job_label(job.handle, job.record.endpoint),
+        "flow": job.record.endpoint,
+        "target": job_records.target_arg(job.record.argv),
+        "owner": _owner(job, titles),
+        "owner_key": _owner_key(job),
+        "result": word,
+        "headline": headline,
+        "ended_at": job.record.ended_at,
+        "ended_text": (
+            format_human_datetime(job.record.ended_at) if job.record.ended_at else None
+        ),
+        "duration_s": job_elapsed_seconds(job, now),
+        "report_url": report_url(worktree, job),
+    }
+
+
+def _results(
+    finished: Sequence[JobView],
+    worktree: Path,
+    now: float,
+    titles: Mapping[str, str],
+    *,
+    limit: int | None = MAX_RESULTS,
+) -> dict[str, Any]:
+    """The listed finished Jobs, with pass/fail counts and totals over all retained Jobs."""
     rows: list[dict[str, Any]] = []
     passed = failed = 0
-    for job in finished:
+    for index, job in enumerate(finished):
         presentation = present_job_report(
             job.report or {},
             endpoint=job.record.endpoint,
@@ -257,21 +307,17 @@ def _results(
         semantic = presentation.flow_word.semantic
         passed += semantic in _PASSED
         failed += semantic in _FAILED
-        row = {
-            "handle": job_label(job.handle, job.record.endpoint),
-            "flow": job.record.endpoint,
-            "target": job_records.target_arg(job.record.argv),
-            "owner": _owner(job, titles),
-            "result": presentation.flow_word.value,
-            "ended_at": job.record.ended_at,
-            "ended_text": (
-                format_human_datetime(job.record.ended_at) if job.record.ended_at else None
-            ),
-            "duration_s": job_elapsed_seconds(job, now),
-            "report_url": report_url(worktree, job),
-        }
-        rows.append(row)
-    return {"jobs": rows, "passed": passed, "failed": failed}
+        if limit is None or index < limit:
+            word = presentation.flow_word.value
+            headline = _result_headline(word, presentation.flow_result.value)
+            rows.append(_result_row(job, word, headline, worktree, now, titles))
+    return {
+        "jobs": rows,
+        "total": len(finished),
+        "passed": passed,
+        "failed": failed,
+        "truncated": len(rows) < len(finished),
+    }
 
 
 def report_url(worktree: Path, job: JobView) -> str | None:

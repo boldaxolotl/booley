@@ -1,7 +1,8 @@
 """``booley dashboard``: each worktree's Jobs as a page and JSON on the loopback interface.
 
-``GET /api/snapshot?worktree=<absolute path>`` answers for the main checkout or one
-registered linked worktree; ``GET /api/report?...`` serves a report the snapshot links to.
+``GET /api/snapshot?worktree=<absolute path>[&results_limit=<N|all>]`` answers for the main
+checkout or one registered linked worktree (``results_limit`` defaults to 50; malformed values
+get 400); ``GET /api/report?...`` serves a report the snapshot links to.
 Every error is ``{"error": "<sentence>"}`` and carries no Jobs. ``GET /?worktree=<path>``
 serves the page that polls the snapshot, and its assets come from ``/assets/``. Without a
 worktree, ``GET /`` asks which one: the main checkout or one of T3 Code's worktrees; when
@@ -79,7 +80,12 @@ from booley.harness.dashboard.review import Occupants
 from booley.harness.dashboard.specialist_form import SimRun
 from booley.harness.dashboard.targets import TargetsReader
 from booley.harness.dashboard.thread_titles import ThreadTitles
-from booley.harness.dashboard.web_snapshot import find_report, finished_sim_runs, read_snapshot
+from booley.harness.dashboard.web_snapshot import (
+    MAX_RESULTS,
+    find_report,
+    finished_sim_runs,
+    read_snapshot,
+)
 from booley.runtime import job_slots, loopback_http
 
 HOST = "127.0.0.1"
@@ -436,6 +442,22 @@ def _waveform_routes(
     ]
 
 
+def _parse_results_limit(value: str | None) -> int | None:
+    """Parse ``results_limit``: omitted defaults to 50, ``all`` is uncapped, else a positive int."""
+    if value is None:
+        return MAX_RESULTS
+    if value == "all":
+        return None
+    if value.isascii() and value.isdigit():
+        try:
+            limit = int(value)
+        except ValueError:
+            limit = 0
+        if limit >= 1:
+            return limit
+    raise _RefusalError(400, "results_limit must be a positive integer or 'all'")
+
+
 def _report_response(
     main: Path, reader: JobReader, lock: threading.Lock, request: Request
 ) -> Response:
@@ -474,6 +496,7 @@ def create_app(
 
     def snapshot(request: Request) -> Response:
         wt, branch, count = _snapshot_worktree(main, booley_dir, request)
+        results_limit = _parse_results_limit(request.query_params.get("results_limit"))
         with lock:
             body = read_snapshot(
                 reader,
@@ -484,6 +507,7 @@ def create_app(
                 branch=branch,
                 titles=titles,
                 worktree_count=count,
+                results_limit=results_limit,
             )
         return JSONResponse(body)
 

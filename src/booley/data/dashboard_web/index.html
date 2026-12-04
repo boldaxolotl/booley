@@ -37,7 +37,31 @@
 </section>
 <main>
 <div id="live"><p>Loading</p></div>
-<div id="results"></div>
+<details id="results-section" hidden>
+<summary id="results-summary" class="results-summary"></summary>
+<div id="results-toolbar" class="results-toolbar" role="search" aria-label="Filter finished Jobs">
+<div class="results-search-row">
+<input id="results-search" type="text" placeholder="Search handle, flow, target, owner, headline…" aria-label="Search finished Jobs">
+<span id="results-match-count" class="muted results-match-count" hidden></span>
+<button id="results-clear" type="button" hidden>Clear filters</button>
+</div>
+<div class="results-filters">
+<label class="filter-field"><span class="filter-label">Status</span><select id="results-filter-status">
+<option value="">All</option>
+<option value="passed">Passed</option>
+<option value="failed">Failed</option>
+</select></label>
+<label class="filter-field"><span class="filter-label">Flow / Specialist</span><select id="results-filter-flow">
+<option value="">All</option>
+</select></label>
+<label class="filter-field"><span class="filter-label">Owner</span><select id="results-filter-owner">
+<option value="">All</option>
+</select></label>
+</div>
+</div>
+<div id="results-list"></div>
+<div id="results-footer" class="results-footer" hidden></div>
+</details>
 </main>
 </body>
 </html>
