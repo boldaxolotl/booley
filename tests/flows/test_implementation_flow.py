@@ -36,6 +36,7 @@ class _ProbeMetrics:
     infra_error: str = ""
     log_path: str = ""
     recipe_fingerprint: str = ""
+    rtl_source_digest: str = ""
     area: float = 1.0
 
 
@@ -364,3 +365,132 @@ def test_base_run_target_leases_and_persists_baseline_log(tmp_path: Path) -> Non
     assert "cannot lease" in (tmp_path / expected_rel).read_text(encoding="utf-8")
     assert ended == ["new", "new", "new"]
     assert len(published) == 3
+
+
+def _resolved_for_digest(
+    root: Path, rtl: bytes, hdr: bytes, *, tb: bytes = b"tb1\n", sdc: bytes = b"c1\n"
+) -> Any:
+    from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+
+    (root / "rtl").mkdir(parents=True, exist_ok=True)
+    for rel, body in (
+        ("rtl/a.sv", rtl),
+        ("rtl/defs.svh", hdr),
+        ("rtl/tb.sv", tb),
+        ("rtl/c.sdc", sdc),
+    ):
+        (root / rel).write_bytes(body)
+    build_root = root / "build"
+    build_root.mkdir(parents=True, exist_ok=True)
+    return ResolvedTarget(
+        name="a",
+        vlnv="::demo:0",
+        toplevel="dut",
+        eda_tool="yosys",
+        files=(
+            ResolvedFile(name=str(root / "rtl/a.sv"), file_type="systemVerilogSource"),
+            ResolvedFile(name="../rtl/defs.svh", file_type="systemVerilogSource", is_include=True),
+            ResolvedFile(name="../rtl/tb.sv", file_type="systemVerilogSource", tags=("tb",)),
+            ResolvedFile(name="../rtl/c.sdc", file_type="SDC"),
+        ),
+        parameters={},
+        build_root=build_root,
+        edam_path=build_root / "demo.eda.yml",
+    )
+
+
+def test_per_target_self_compare_guard(tmp_path: Path) -> None:
+    from booley.flows import implementation_flow as impl_flow
+    from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+    from tests.fusesoc_test_support import relocated_project
+
+    assert hasattr(impl_flow, "resolved_rtl_source_digest")
+    assert hasattr(impl_flow, "self_compared_targets")
+
+    cur_dir, base_dir = tmp_path / "cur", tmp_path / "base"
+    d_cur = impl_flow.resolved_rtl_source_digest(
+        _resolved_for_digest(cur_dir, b"mod a;\n", b"`define X 1\n"), work_dir=cur_dir
+    )
+    d_same = impl_flow.resolved_rtl_source_digest(
+        _resolved_for_digest(base_dir, b"mod a;\n", b"`define X 1\n", tb=b"tb2\n", sdc=b"c2\n"),
+        work_dir=base_dir,
+    )
+    d_hdr = impl_flow.resolved_rtl_source_digest(
+        _resolved_for_digest(base_dir, b"mod a;\n", b"`define X 2\n"), work_dir=base_dir
+    )
+    assert d_cur and d_cur == d_same and d_cur != d_hdr
+
+    for name, files in (
+        ("e", (ResolvedFile(name="c.xdc", file_type="xdc"),)),
+        ("m", (ResolvedFile(name="missing.sv", file_type="systemVerilogSource"),)),
+    ):
+        rt = ResolvedTarget(
+            name=name,
+            vlnv=f"::{name}:0",
+            toplevel=name,
+            eda_tool="yosys",
+            files=files,
+            parameters={},
+            build_root=cur_dir / "build",
+            edam_path=cur_dir / "build" / f"{name}.eda.yml",
+        )
+        assert impl_flow.resolved_rtl_source_digest(rt, work_dir=cur_dir) == ""
+
+    reloc = tmp_path / "reloc"
+    relocated_project(reloc)
+    (reloc / "state" / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
+    same_m = _ProbeMetrics(recipe_fingerprint="r1", rtl_source_digest=d_cur)
+    diff_m = _ProbeMetrics(recipe_fingerprint="r2", rtl_source_digest=d_cur)
+    err_m = _ProbeMetrics(recipe_fingerprint="r1", rtl_source_digest=d_cur, infra_error="boom")
+    empty_m = _ProbeMetrics(recipe_fingerprint="r1", rtl_source_digest="")
+    cur_map = {"alpha": same_m, "beta": diff_m, "err": err_m, "empty": empty_m, "renamed": same_m}
+    base_map = {
+        "alpha": same_m,
+        "beta": same_m,
+        "err": same_m,
+        "empty": empty_m,
+        "renamed": same_m,
+    }
+    pairs = (
+        SimpleNamespace(
+            baseline=SimpleNamespace(selector="alpha", identity="demo#alpha"),
+            candidate=SimpleNamespace(selector="alpha", identity="demo#alpha"),
+        ),
+        SimpleNamespace(
+            baseline=SimpleNamespace(selector="old", identity="demo#old"),
+            candidate=SimpleNamespace(selector="renamed", identity="demo#renamed"),
+        ),
+    )
+    assert impl_flow.self_compared_targets(
+        reloc, list(cur_map), cur_map, base_map, pairs=pairs
+    ) == ("alpha",)
+    warn = impl_flow.baseline_self_compare_warning(
+        reloc, ["alpha", "beta"], cur_map, base_map, verb="synthesized"
+    )
+    assert (
+        warn is not None
+        and "Target alpha:" in warn
+        and "beta" not in warn
+        and "synthesized" in warn
+    )
+
+    for name, toml_bytes in (
+        ("plain", None),
+        ("disabled", b"[stealth]\nenabled = false\n"),
+        ("omitted", b'[project]\nname = "x"\n'),
+        ("corrupt", b"[stealth\n"),
+    ):
+        proj = tmp_path / name
+        (proj / ".booley" / "cores").mkdir(parents=True)
+        if toml_bytes is not None:
+            (proj / ".booley" / "booley.toml").write_bytes(toml_bytes)
+        assert (
+            impl_flow.self_compared_targets(proj, ["alpha"], {"alpha": same_m}, {"alpha": same_m})
+            == ()
+        )
+        assert (
+            impl_flow.baseline_self_compare_warning(
+                proj, ["alpha"], {"alpha": same_m}, {"alpha": same_m}
+            )
+            is None
+        )

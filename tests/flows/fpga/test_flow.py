@@ -1905,16 +1905,57 @@ def test_fpga_workspace_lease_timeout_is_infra_error(tmp_path: Path, vivado: Fak
     assert str(work_root) in error
 
 
-@pytest.mark.parametrize("case", ["identical", "recipe-changed", "non-stealth", "failing-current"])
-def test_fpga_baseline_self_compare_warning(
+def _setup_fpga_self_compare_case(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, case: str
-) -> None:
+) -> str:
     _commit_project(tmp_path)
+    multi = case in (
+        "single-target-sibling-edited",
+        "mixed-rtl-changed",
+        "mixed-recipe-changed",
+        "all-changed",
+    )
+    if multi:
+        (tmp_path / "rtl" / "a.sv").write_bytes(b"module dut_top; endmodule\n")
+        (tmp_path / "rtl" / "b.sv").write_bytes(b"module dut_top; endmodule\n")
+        _git(tmp_path, "add", "rtl/a.sv", "rtl/b.sv")
+        _git(tmp_path, "commit", "-qm", "multi-target")
     if case != "non-stealth":
         cores = tmp_path / ".booley" / "cores"
         cores.mkdir(parents=True, exist_ok=True)
         (cores / "dut.core").write_bytes(b"CAPI=2:\nname: ::dut:0\n")
-    if case == "recipe-changed":
+        enabled = "false" if case == "stealth-disabled" else "true"
+        toml = tmp_path / ".booley" / "booley.toml"
+        toml.write_text(
+            toml.read_text(encoding="utf-8") + f"\n[stealth]\nenabled = {enabled}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    if case in ("single-target-sibling-edited", "mixed-rtl-changed"):
+        (tmp_path / "rtl" / "b.sv").write_bytes(b"module dut_top; wire x; endmodule\n")
+    if case == "all-changed":
+        (tmp_path / "rtl" / "a.sv").write_bytes(b"module dut_top; wire x; endmodule\n")
+    if multi:
+
+        def edit_multi(resolved: ResolvedTarget) -> ResolvedTarget:
+            src = "rtl/a.sv" if resolved.name == "target_a" else "rtl/b.sv"
+            updated = dataclasses.replace(
+                resolved,
+                files=(
+                    ResolvedFile(name=src, file_type="systemVerilogSource"),
+                    ResolvedFile(name="constraints/timing.xdc", file_type="xdc"),
+                ),
+            )
+            if (
+                case in ("mixed-recipe-changed", "all-changed")
+                and resolved.name == "target_b"
+                and resolved.build_root.resolve() != tmp_path.resolve()
+            ):
+                updated = _with_options(out_of_context=True)(updated)
+            return updated
+
+        resolution.edit = edit_multi
+    elif case == "recipe-changed":
         resolution.edit = lambda resolved: (
             _with_options(out_of_context=True)(resolved)
             if resolved.build_root.resolve() != tmp_path.resolve()
@@ -1922,22 +1963,57 @@ def test_fpga_baseline_self_compare_warning(
         )
     if case == "failing-current":
         vivado.answer(metrics=[{}, {"wns_ns": -0.5}])
+    return (
+        "target_a"
+        if case == "single-target-sibling-edited"
+        else ("target_a,target_b" if multi else "default")
+    )
 
-    outcome, _ = _run_fpga(tmp_path, "--baseline", "HEAD")
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "identical",
+        "recipe-changed",
+        "non-stealth",
+        "stealth-disabled",
+        "failing-current",
+        "single-target-sibling-edited",
+        "mixed-rtl-changed",
+        "mixed-recipe-changed",
+        "all-changed",
+    ],
+)
+def test_fpga_baseline_self_compare_warning(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, case: str
+) -> None:
+    targets = _setup_fpga_self_compare_case(tmp_path, vivado, resolution, case)
+    outcome, _ = _run_fpga(tmp_path, "--baseline", "HEAD", targets=targets)
 
     _, rows = _fpga_table(outcome.report_text)
-    default_row = next(row for row in rows if row.split()[0] == "default")
+    row_by_target = {
+        row.split()[0]: row
+        for row in rows
+        if row.split()[0] in ("default", "target_a", "target_b")
+    }
     result_line = _result_line(outcome.report_text)
-    if case == "identical":
-        assert outcome.exit_code == EXIT_SUCCESS
-        assert "no-op self-comparison" in outcome.report_text
-        assert "WARN (baseline)" in default_row
-        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
-    elif case == "failing-current":
+    warn_lines = [ln for ln in outcome.report_text.splitlines() if "no-op self-comparison" in ln]
+    if case == "failing-current":
         assert outcome.exit_code == EXIT_FAILURE
         assert result_line.startswith("RESULT: FAIL")
+        return
+    assert outcome.exit_code == EXIT_SUCCESS
+    if case in ("identical", "single-target-sibling-edited"):
+        tgt = "default" if case == "identical" else "target_a"
+        assert warn_lines and tgt in warn_lines[0]
+        assert "WARN (baseline)" in row_by_target[tgt]
+        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
+    elif case in ("mixed-rtl-changed", "mixed-recipe-changed"):
+        assert warn_lines and "target_a" in warn_lines[0] and "target_b" not in warn_lines[0]
+        assert "WARN (baseline)" in row_by_target["target_a"]
+        assert row_by_target["target_b"].rstrip().endswith("PASS")
+        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
     else:
-        assert outcome.exit_code == EXIT_SUCCESS
-        assert "no-op self-comparison" not in outcome.report_text
-        assert default_row.rstrip().endswith("PASS")
+        assert not warn_lines
+        assert all(row.rstrip().endswith("PASS") for row in row_by_target.values())
         assert result_line == "RESULT: PASS"

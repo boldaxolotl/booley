@@ -29,7 +29,6 @@ from booley.flows import artifacts
 from booley.flows.base import SubprocessResult
 from booley.flows.baseline_worktree import baseline_worktree_path
 from booley.flows.edam import work_root_lease
-from booley.flows.implementation_flow import baseline_self_compare_warning
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import configure
 from booley.flows.synth.backends import pipeline as syn_make
@@ -53,7 +52,6 @@ from booley.targets.domain import TargetHandle
 from tests.canned_process_support import canned_command
 from tests.conftest import symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
-from tests.fusesoc_test_support import relocated_project
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
@@ -220,9 +218,15 @@ def _fake_synth_resolved(
         / "syn_demo_0"
         / "syn"
     )
-    staged_sdc = build_root / "src" / "syn_demo_0" / "constraints" / "dut.sdc"
-    staged_sdc.parent.mkdir(parents=True, exist_ok=True)
-    staged_sdc.write_text("create_clock -name clk -period 4.0 [get_ports clk]\n", encoding="utf-8")
+    for rel, body in (
+        ("rtl/include/defs.svh", b"`define WIDTH 8\n"),
+        ("rtl/pkg.sv", b"package pkg; endpackage\n"),
+        ("rtl/dut.sv", b"module dut(input logic clk); endmodule\n"),
+        ("constraints/dut.sdc", b"create_clock -name clk -period 4.0 [get_ports clk]\n"),
+    ):
+        staged = build_root / "src" / "syn_demo_0" / rel
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(body)
     files = (
         fusesoc_registry.ResolvedFile(
             name="src/syn_demo_0/rtl/include/defs.svh",
@@ -3355,60 +3359,110 @@ _STEALTH_CORE_TEXT = (
 )
 
 
-def _author_stealth_core(root: Path, rtl_body: str, booley_dir: str = ".booley") -> None:
+def _author_stealth_core(
+    root: Path, rtl_body: str, booley_dir: str = ".booley", *, enabled: bool = True
+) -> None:
     """Author a stealth .core + its rtl source under ``root/<booley_dir>/cores/``."""
     cores = root / booley_dir / "cores"
     cores.mkdir(parents=True, exist_ok=True)
+    (root / booley_dir / "booley.toml").write_bytes(
+        f"[stealth]\nenabled = {'true' if enabled else 'false'}\n".encode()
+    )
     (cores / "design.core").write_text(_STEALTH_CORE_TEXT, encoding="utf-8")
     rtl = cores / "rtl" / "dut.sv"
     rtl.parent.mkdir(parents=True, exist_ok=True)
     rtl.write_text(rtl_body, encoding="utf-8")
 
 
-@pytest.mark.parametrize("case", ["identical", "relocated", "changed", "no-stealth-cores"])
-def test_baseline_self_compare_warning(synth_cli: SynthCli, tmp_path: Path, case: str) -> None:
-    body = "module dut(input logic clk); endmodule\n"
-    if case in ("relocated", "changed"):
-        # The run mirrors the live Booley Directory into its baseline checkout, so both
-        # sides are identical by construction there; trees that differ or sit in a
-        # relocated Booley Directory only meet in the guard itself.
-        current, baseline = tmp_path / "cur", tmp_path / "wt"
-        for root in (current, baseline):
-            if case == "relocated":
-                relocated_project(root)
-        directory = "state" if case == "relocated" else ".booley"
-        _author_stealth_core(current, body, directory)
-        _author_stealth_core(
-            baseline, body if case == "relocated" else body.replace("clk", "clk, rst"), directory
+def _setup_multi_target_stealth_synth(synth_cli: SynthCli, case: str) -> str:
+    project = synth_cli.project
+    (project / "rtl").mkdir(parents=True, exist_ok=True)
+    (project / "rtl" / "a.sv").write_bytes(b"module dut_a(input logic clk); endmodule\n")
+    (project / "rtl" / "b.sv").write_bytes(b"module dut_b(input logic clk); endmodule\n")
+    _git_project(project)
+    _author_stealth_core(project, "module dut(input logic clk); endmodule\n")
+    if case in ("single-target-sibling-edited", "mixed-rtl-changed"):
+        (project / "rtl" / "b.sv").write_bytes(b"module dut_b(input logic clk, rst); endmodule\n")
+    if case == "all-changed":
+        (project / "rtl" / "a.sv").write_bytes(b"module dut_a(input logic clk, rst); endmodule\n")
+
+    def resolve(handle, **_kwargs):
+        root = Path(handle.project_root)
+        resolved = _fake_synth_resolved(root, config=handle.selector)
+        src_name = "rtl/a.sv" if handle.selector == "target_a" else "rtl/b.sv"
+        (resolved.build_root / "src/syn_demo_0/rtl/dut.sv").write_bytes(
+            (root / src_name).read_bytes()
         )
-        # The guard itself sees two trees that differ or sit in a relocated Booley Directory.
-        warning = baseline_self_compare_warning(current, baseline, verb="synthesized")
-        if case == "relocated":
-            assert not (current / ".booley").exists()
-            assert warning is not None
-            assert "self-comparison" in warning
+        if (
+            case in ("mixed-recipe-changed", "all-changed")
+            and handle.selector == "target_b"
+            and root.resolve() != project.resolve()
+        ):
+            resolved = dataclasses.replace(
+                resolved, flow_options={**resolved.flow_options, "flatten": False}
+            )
+        return resolved
+
+    synth_cli.resolution.resolve = resolve
+    _by_target(synth_cli, {"target_a": _PASS_OUTPUT, "target_b": _PASS_OUTPUT})
+    return "target_a" if case == "single-target-sibling-edited" else "target_a,target_b"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "identical",
+        "no-stealth-cores",
+        "stealth-disabled",
+        "single-target-sibling-edited",
+        "mixed-rtl-changed",
+        "mixed-recipe-changed",
+        "all-changed",
+    ],
+)
+def test_baseline_self_compare_warning(synth_cli: SynthCli, case: str) -> None:
+    if case in ("identical", "no-stealth-cores", "stealth-disabled"):
+        _git_project(synth_cli.project)
+        if case != "no-stealth-cores":
+            _author_stealth_core(
+                synth_cli.project,
+                "module dut(input logic clk); endmodule\n",
+                enabled=(case == "identical"),
+            )
+        _by_target(
+            synth_cli,
+            {"core": _PASS_OUTPUT, "slow": _ok(_YOSYS_AREA + "STA_WORST_SLACK_NS: -0.100000\n")},
+        )
+        outcome = synth_cli.run("--baseline", "HEAD", target="core,slow")
+        statuses = TestSummaryTable._status_by_target(outcome.report_text)
+        result_line = TestSummaryTable._result_line(outcome.report_text)
+        if case == "identical":
+            assert statuses == {"core": "WARN (baseline)", "slow": "WARN (baseline, timing)"}
+            assert "core, slow" in outcome.report_text
+            assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
         else:
-            assert warning is None
+            assert statuses == {"core": "PASS", "slow": "WARN (timing)"}
+            assert "no-op self-comparison" not in outcome.report_text
+            assert result_line.startswith("RESULT: WARN -- timing VIOLATED")
         return
-    _git_project(synth_cli.project)
-    if case == "identical":
-        _author_stealth_core(synth_cli.project, body)
-    _by_target(
-        synth_cli,
-        {"core": _PASS_OUTPUT, "slow": _ok(_YOSYS_AREA + "STA_WORST_SLACK_NS: -0.100000\n")},
-    )
 
-    outcome = synth_cli.run("--baseline", "HEAD", target="core,slow")
-
+    targets = _setup_multi_target_stealth_synth(synth_cli, case)
+    outcome = synth_cli.run("--baseline", "HEAD", target=targets)
     statuses = TestSummaryTable._status_by_target(outcome.report_text)
     result_line = TestSummaryTable._result_line(outcome.report_text)
-    if case == "identical":
-        # The self-comparison outranks the timing violation of the second Target.
-        assert statuses == {"core": "WARN (baseline)", "slow": "WARN (baseline, timing)"}
+    warn_lines = [ln for ln in outcome.report_text.splitlines() if "no-op self-comparison" in ln]
+    if case == "all-changed":
+        assert statuses == {"target_a": "PASS", "target_b": "PASS"}
+        assert not warn_lines
+        assert result_line == "RESULT: PASS"
+    elif case == "single-target-sibling-edited":
+        assert statuses == {"target_a": "WARN (baseline)"}
+        assert warn_lines and "target_a" in warn_lines[0]
         assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
     else:
-        assert statuses == {"core": "PASS", "slow": "WARN (timing)"}
-        assert result_line.startswith("RESULT: WARN -- timing VIOLATED")
+        assert statuses == {"target_a": "WARN (baseline)", "target_b": "PASS"}
+        assert warn_lines and "target_a" in warn_lines[0] and "target_b" not in warn_lines[0]
+        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
 
 
 _TIMING_POLICY_CASES = {
