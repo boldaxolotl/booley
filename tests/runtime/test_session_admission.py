@@ -82,15 +82,13 @@ def _cap(max_sessions: int) -> None:
 
 def _serve(docker: FakeDocker, documents: dict[str, dict]) -> None:
     """Answer the listings and inspections of *documents*; serve again after editing one."""
-    running, running_with_folder, every = "", "", ""
+    running_with_folder, every = "", ""
     for container_id, document in documents.items():
         folder = document["Config"]["Labels"].get("devcontainer.local_folder", "")
         every += f"{container_id}\teditor\t{folder}\n"
         if document["State"]["Running"]:
-            running += f"{container_id}\teditor\n"
             running_with_folder += f"{container_id}\teditor\t{folder}\n"
         docker.answer("inspect", container_id, stdout=json.dumps(document))
-    docker.answer("ps", stdout=running)
     docker.answer("ps", "{{.Label", stdout=running_with_folder)
     docker.answer("ps", "-a", stdout=every)
 
@@ -321,8 +319,7 @@ def test_runtime_reports_legacy_host_policy_migration(
     assert path.read_bytes() == original.encode()
 
 
-@pytest.mark.parametrize("vscode", [False, True])
-@pytest.mark.parametrize("shell", ["posix", "nt"])
+@pytest.mark.parametrize(("vscode", "shell"), [(False, "posix"), (False, "nt"), (True, "posix")])
 def test_capacity_refusal_names_owner_recovery(tmp_path, monkeypatch, docker, vscode, shell):
     """The nt case also guards PowerShell quoting of a metacharacter Project Root."""
     from types import SimpleNamespace
@@ -330,21 +327,17 @@ def test_capacity_refusal_names_owner_recovery(tmp_path, monkeypatch, docker, vs
     project, other = tmp_path / "project", tmp_path / "A&B's $work"
     project.mkdir()
     other.mkdir()
+    _cap(1)
     if vscode:
         editor = _vscode_inspection(other, running=True, started="2026-09-27T08:00:00Z")
         _serve(docker, {"editor-id": editor})
-    else:
-        _listing(docker, ["abc\texisting\t"], _headless_inspection("abc", "existing", other))
-        docker.answer("ps", stdout="abc\texisting\n")
-        docker.answer("ps", "{{.Label", stdout="abc\texisting\t\n")
-    _cap(1)
+        session_admission.admit_start(project, target_name="headless")
+        return
+
+    _listing(docker, ["abc\texisting\t"], _headless_inspection("abc", "existing", other))
     fake_os = SimpleNamespace(name=shell, path=session_admission.os.path)
     for module in (session_admission, sandbox_apply, host_shell):
         monkeypatch.setattr(module, "os", fake_os)
-
-    if vscode:
-        session_admission.admit_start(project, target_name="headless")
-        return
 
     with pytest.raises(session_admission.AdmissionError) as caught:
         session_admission.admit_start(project, target_name="headless")
@@ -355,6 +348,18 @@ def test_capacity_refusal_names_owner_recovery(tmp_path, monkeypatch, docker, vs
     assert down in message
     if shell == "nt":
         assert f"'--project' '{tmp_path.resolve()}{os.sep}A&B''s $work'" in message
+
+
+def test_devcontainers_containers_preserves_trailing_space_in_folder(tmp_path, docker):
+    if os.name == "nt":
+        pytest.skip("Windows normalizes trailing spaces in directory names")
+    plain = tmp_path / "project"
+    spaced = tmp_path / "project "
+    plain.mkdir()
+    spaced.mkdir()
+    docker.answer("ps", "-a", stdout=f"spaced-editor\t{spaced}\nplain-editor\t{plain}\n")
+    assert session_admission.devcontainers_containers(plain) == ("plain-editor",)
+    assert session_admission.devcontainers_containers(spaced) == ("spaced-editor",)
 
 
 def test_project_root_identity_preserves_posix_case_and_symlinks(tmp_path, docker):

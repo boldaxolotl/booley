@@ -112,12 +112,12 @@ def devcontainers_containers(
     names: list[str] = []
     for line in result.stdout.splitlines():
         fields = line.split("\t")
-        if len(fields) != 2 or not fields[0].strip() or not fields[1].strip():
+        if len(fields) != 2 or not fields[0].strip() or not fields[1]:
             raise AdmissionError(
                 "cannot list containers that Dev Containers created: "
                 "Docker returned an incomplete listing"
             )
-        listed_name, raw_root = fields[0].strip(), fields[1].strip()
+        listed_name, raw_root = fields[0].strip(), fields[1]
         try:
             folder = _canonical_text(raw_root)
         except AdmissionError:
@@ -145,7 +145,7 @@ def running_project_sandboxes(
 ) -> tuple[Sandbox, ...]:
     """Read one Project's running inventory.
 
-    Listing hints exclude only positively identified foreign Projects. Every
+    Listing hints exclude Dev Containers containers and host sidecars. Every
     possibly relevant object is inspected, so uncertainty never means absence.
     """
     from booley.runtime.session_runtime import session_container_name

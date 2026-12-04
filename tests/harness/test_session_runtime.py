@@ -44,15 +44,15 @@ from booley.runtime import (
     sandbox_up,
     session_refresh,
 )
-from booley.runtime import session_admission as _session_admission_mod
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session_admission import (
+    devcontainers_containers as real_devcontainers_containers,
+)
+from booley.runtime.session_admission import (
     running_project_sandboxes as real_running_project_sandboxes,
 )
-
-_REAL_DEVCONTAINERS_CONTAINERS = getattr(_session_admission_mod, "devcontainers_containers", None)
 from booley.runtime.session_refresh import RefreshImage
 from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.devcontainer_spec_support import build_spec
@@ -84,10 +84,9 @@ def _isolate_session_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(session_admission, "admit_start", lambda *_args, **_kwargs: None)
-    if hasattr(session_admission, "devcontainers_containers"):
-        monkeypatch.setattr(
-            session_admission, "devcontainers_containers", lambda *_args, **_kwargs: ()
-        )
+    monkeypatch.setattr(
+        session_admission, "devcontainers_containers", lambda *_args, **_kwargs: ()
+    )
     monkeypatch.setattr(
         session_admission, "running_project_sandboxes", lambda *_args, **_kwargs: ()
     )
@@ -2306,10 +2305,9 @@ class TestT3CodeRelay:
         monkeypatch.setattr(
             session_admission, "running_project_sandboxes", real_running_project_sandboxes
         )
-        if _REAL_DEVCONTAINERS_CONTAINERS is not None:
-            monkeypatch.setattr(
-                session_admission, "devcontainers_containers", _REAL_DEVCONTAINERS_CONTAINERS
-            )
+        monkeypatch.setattr(
+            session_admission, "devcontainers_containers", real_devcontainers_containers
+        )
         started.containers["editor"] = _record(
             _sandbox_state(workspace, vscode=True, name="editor", running=running)
         )
@@ -3454,10 +3452,9 @@ def test_devcontainers_container_is_never_the_sandbox(
 ) -> None:
     from booley.runtime import session_admission
 
-    if _REAL_DEVCONTAINERS_CONTAINERS is not None:
-        monkeypatch.setattr(
-            session_admission, "devcontainers_containers", _REAL_DEVCONTAINERS_CONTAINERS
-        )
+    monkeypatch.setattr(
+        session_admission, "devcontainers_containers", real_devcontainers_containers
+    )
     if action in ("up", "enter"):
         image = project_image.project_image_name(workspace)
         _write_spec(workspace, _spec(egress="unproxied", image=image))
@@ -3469,9 +3466,9 @@ def test_devcontainers_container_is_never_the_sandbox(
     rm_cmd = "& 'docker' 'rm' 'editor'" if os.name == "nt" else "docker rm editor"
 
     if action in ("up", "enter"):
-        with pytest.raises(sr.SandboxEntrySkippedError) as caught:
+        with pytest.raises(sr.DevContainersContainerError) as caught:
             sr.up(workspace) if action == "up" else sr.enter(workspace, ["hostname"], tty=False)
-        assert type(caught.value).__name__ == "DevContainersContainerError"
+        assert isinstance(caught.value, sr.SandboxEntrySkippedError)
         message = str(caught.value)
         assert "'editor'" in message
         assert f"`{stop_cmd}`" in message
@@ -3488,6 +3485,29 @@ def test_devcontainers_container_is_never_the_sandbox(
         assert str(caught.value) == "no running Sandbox; run `booley session up`"
         assert "VS Code" not in str(caught.value)
 
+    assert _changes(attached.docker) == []
+    assert "editor" in attached.docker.containers
+
+
+def test_enter_attaches_to_running_headless_sandbox_alongside_devcontainers_container(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime import session_admission
+
+    monkeypatch.setattr(
+        session_admission, "devcontainers_containers", real_devcontainers_containers
+    )
+    headless_name = sr.session_container_name(workspace)
+    attached.docker.containers[headless_name] = _record(
+        _sandbox_state(workspace, vscode=False, name=headless_name, running=True)
+    )
+    attached.docker.containers["editor"] = _record(
+        _sandbox_state(workspace, vscode=True, name="editor", running=True)
+    )
+
+    assert sr.enter(workspace, ["hostname"], tty=False) == 0
+    assert len(attached.commands) == 1
+    assert attached.commands[0][-1]["sandbox_name"] == headless_name
     assert _changes(attached.docker) == []
     assert "editor" in attached.docker.containers
 

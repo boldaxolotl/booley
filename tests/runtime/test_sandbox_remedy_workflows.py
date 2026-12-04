@@ -36,7 +36,6 @@ UNKNOWN_MANAGED = (
 )
 UNKNOWN_EXTERNAL = f"in VS Code, {VSCODE_SEED}; headless, {HEADLESS_RESEED}"
 
-_SPELLED = ("session refresh", "session down", "session up", "--force", "stop")
 _OWN_IMAGE = "registry.example/own:1"
 _PATH_WITH_GIT = os.environ.get("PATH", "")
 _UNREACHABLE = (
@@ -62,18 +61,10 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 
 def _place(host: SimpleNamespace, owner: str | None, state: str) -> None:
-    """Add the *owner*'s Sandbox: ``vscode``, ``headless``, ``both`` or none."""
+    """Add the headless Sandbox when *owner* is ``headless``."""
     if owner is None:
         return
-    name = host.docker.add_headless_session(host.root, running=state == "running")
-    if owner == "headless":
-        return
-    record = dict(host.docker.containers[name])
-    record["Id"] = "id-vscode-box"
-    record["Labels"] = record["Labels"] | {"devcontainer.local_folder": str(host.root)}
-    host.docker.containers["vscode-box"] = record
-    if owner == "vscode":
-        del host.docker.containers[name]
+    host.docker.add_headless_session(host.root, running=state == "running")
 
 
 def _misname_stamp(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
@@ -148,8 +139,6 @@ def test_sandbox_remedy_names_owner_workflow(
     remedy = session_runtime.sandbox_remedy(host.root, checkout=checkout)
 
     assert remedy == expected
-    if owner == "vscode":
-        assert not any(word in remedy for word in _SPELLED)
 
 
 @pytest.mark.parametrize("stamp", ["corrupt", "misnamed"])

@@ -114,8 +114,12 @@ def _run_host_doctor(
     listing_fails: bool = False,
     devcontainers: dict[str, str] | None = None,
     setup_project: bool = True,
+    real_lazy_start: bool = False,
 ):
     """Run the real Doctor reporter on the host with a fixture Sandbox inventory."""
+    from booley.harness import doctor
+    from booley.runtime import session_runtime
+
     booley_dir = write_project(root) if setup_project else root / ".booley"
     bootstrap = host_diagnostics.bootstrap
     result = bootstrap.BootstrapResult(
@@ -123,7 +127,10 @@ def _run_host_doctor(
         (bootstrap.BootstrapFinding("docker", bootstrap.BootstrapState.CURRENT, "ok"),),
         policy=SandboxHostPolicy(egress=egress),
     )
+    real_up = session_runtime.up_without_recovery
     _use_real_host_checks(monkeypatch, root, booley_dir, result)
+    if real_lazy_start:
+        monkeypatch.setattr(doctor.session_runtime, "up_without_recovery", real_up)
     fixture_run = subprocess.run
     inventory_calls = []
     devc_argv = [
@@ -145,17 +152,11 @@ def _run_host_doctor(
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="daemon unavailable")
             rows = "".join(f"{name}\t{folder}\n" for name, folder in (devcontainers or {}).items())
             return subprocess.CompletedProcess(cmd, 0, stdout=rows, stderr="")
-        if argv[:4] == ["docker", "ps", "--filter", "label=booley.role=interactive"] and argv[
-            4:5
-        ] == ["--format"]:
+        if argv == _INVENTORY_ARGV:
             inventory_calls.append(argv)
             if listing_fails:
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="daemon unavailable")
-            with_folder = "devcontainer.local_folder" in argv[5]
-            listing = "".join(
-                f"id-{name}\t{name}\t\n" if with_folder else f"id-{name}\t{name}\n"
-                for name in sandboxes
-            )
+            listing = "".join(f"id-{name}\t{name}\t\n" for name in sandboxes)
             return subprocess.CompletedProcess(cmd, 0, stdout=listing, stderr="")
         if argv[:3] == ["docker", "container", "inspect"] and argv[3].startswith("id-"):
             document = sandboxes[argv[3].removeprefix("id-")]
@@ -195,6 +196,7 @@ def test_host_doctor_fails_once_for_a_devcontainers_container(tmp_path, monkeypa
         sandboxes={},
         devcontainers=devcontainers,
         setup_project=setup_project,
+        real_lazy_start=case != "other-folder",
     )
     stop_cmd = "& 'docker' 'stop' 'editor'" if os.name == "nt" else "docker stop editor"
     rm_cmd = "& 'docker' 'rm' 'editor'" if os.name == "nt" else "docker rm editor"
@@ -209,6 +211,11 @@ def test_host_doctor_fails_once_for_a_devcontainers_container(tmp_path, monkeypa
         assert len(editor_fails) == 1, result.findings
         assert editor_fails[0].fix == expected_fix
         assert len(failures) == 1, failures
+        if case == "this-folder":
+            skips = [
+                f for f in result.findings if f.severity == Severity.SKIP and "editor" in f.message
+            ]
+            assert skips, result.findings
 
 
 @pytest.mark.parametrize("egress", ["proxy", "unproxied"])
