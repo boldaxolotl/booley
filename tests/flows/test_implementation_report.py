@@ -6,6 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from booley.evidence.timing import ClockTiming, make_clock_timing
+from booley.flows import implementation_report as impl_report
+from booley.flows.fpga import implementation_report as fpga_impl_report
 from booley.flows.fpga.backends.vivado.metrics import FpgaMetrics
 from booley.flows.fpga.implementation_report import build_fpga_implementation_report
 from booley.flows.implementation_publication import (
@@ -23,8 +26,11 @@ from booley.flows.implementation_report import (
     build_implementation_report,
 )
 from booley.flows.progress_lifecycle import ProgressPublicationError
+from booley.flows.synth import implementation_report as synth_impl_report
 from booley.flows.synth.flow import SynthMetrics
 from booley.flows.synth.implementation_report import build_synth_implementation_report
+from booley.flows.synth.mode import SynthMode
+from booley.flows.synth.warnings import WarningGroup, WarningSummary
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 
 
@@ -373,3 +379,264 @@ def test_context_of_a_skipped_baseline_drops_its_refs_but_keeps_its_identity(
 
     assert (skipped.requested_baseline_ref, skipped.resolved_baseline_ref) == (None, None)
     assert skipped.baseline_target_identity == "acme:lib:dut:1#old"
+
+
+def _sample_warning_summary() -> WarningSummary:
+    reps = (
+        WarningGroup(
+            tool="yosys",
+            code=None,
+            category="other",
+            disposition="advisory",
+            message="Warning: signal unused",
+            message_sha256="a" * 64,
+            original_bytes=22,
+            truncated=False,
+            count=3,
+            rationale="earlier pass warning",
+        ),
+        WarningGroup(
+            tool="openroad",
+            code="STA-0503",
+            category="deprecation",
+            disposition="benign",
+            message="[WARNING STA-0503] deprecated",
+            message_sha256="b" * 64,
+            original_bytes=29,
+            truncated=False,
+            count=1,
+            rationale="benign query",
+        ),
+    )
+    return WarningSummary(
+        total_warnings=15,
+        unique_warnings=12,
+        by_tool={"openroad": 1, "yosys": 14},
+        by_category={"deprecation": 1, "other": 14},
+        by_disposition={"advisory": 14, "benign": 1},
+        representatives=reps,
+        actionable_unique_warnings=11,
+    )
+
+
+def _sample_synth_metrics(mode: SynthMode, *, wns_ns: float | None = 0.25) -> SynthMetrics:
+    physical = mode is SynthMode.PHYSICAL
+    per_clock = (
+        {
+            "clk_sys": make_clock_timing("clk_sys", 10.0, wns_ns, 0.15),
+            "clk_sys->clk_io": ClockTiming("clk_sys->clk_io", 10.0, -0.05, 0.08, None, None),
+        }
+        if physical
+        else {}
+    )
+    return SynthMetrics(
+        area_um2=1200.5,
+        area_source=mode.area_source,
+        area_kge=1.5,
+        cells=420,
+        cell_count_source=mode.area_source,
+        wire_count=310,
+        process_count=0,
+        wns_ns=wns_ns if physical else None,
+        per_clock=per_clock,
+        synth_mode=mode,
+        estimated_fmax_mhz=None if physical else 240.0,
+        reg2reg_slack_ns=0.45 if physical else None,
+        reg2reg_fmax_mhz=104.7 if physical else None,
+        elapsed_s=12.345,
+        latches=1,
+        expected_latches=1,
+        comb_loops=0,
+        expected_comb_loops=0,
+        multi_driven=0,
+        warning_summary=_sample_warning_summary(),
+        timing_complete=physical,
+        peak_rss_mb=512.5,
+        recipe_fingerprint="sha256:" + "1" * 64,
+        recipe_snapshot={"target": "asic", "mode": mode.value},
+        run_evidence={"run_id": "prod-synth-1", "source_revision": "deadbeef"},
+        log_path="reports/synth/1/artifacts/asic/run.log",
+        dirs={"build": "build/asic"},
+    )
+
+
+def _sample_fpga_metrics(*, wns_ns: float = 0.4, cached: bool = True) -> FpgaMetrics:
+    return FpgaMetrics(
+        lut_count=250,
+        ff_count=410,
+        bram_count=2.5,
+        dsp_count=4,
+        wns_ns=wns_ns,
+        whs_ns=0.12,
+        per_clock={
+            "clk_a": make_clock_timing("clk_a", 10.0, wns_ns, 0.12),
+            "clk_b": make_clock_timing("clk_b", 20.0, 1.5, 0.2),
+        },
+        elapsed_s=45.678,
+        cached=cached,
+        cache_fingerprint="cache-fp-1" if cached else "",
+        latches=1,
+        expected_latches=1,
+        comb_loops=0,
+        expected_comb_loops=0,
+        multi_driven=0,
+        route_completed=True,
+        recipe_fingerprint="sha256:" + "2" * 64,
+        recipe_snapshot={"target": "board", "part": "xc7a35t"},
+        run_evidence={"run_id": "prod-fpga-1", "source_revision": "cafebabe"},
+        cache_consumer_run_id="cons-fpga-1" if cached else "",
+        log_path="reports/fpga/1/artifacts/board/run.log",
+        dirs={"impl": "build/board/impl"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "wns_ns", "fatal_timing"),
+    [
+        pytest.param(SynthMode.PHYSICAL, 0.25, False, id="physical-pass"),
+        pytest.param(SynthMode.LOGICAL, None, False, id="logical-pass"),
+        pytest.param(SynthMode.PHYSICAL, -0.25, True, id="physical-fatal-timing"),
+    ],
+)
+def test_synth_baseline_payload_round_trips_metrics_and_reports(
+    mode: SynthMode, wns_ns: float | None, fatal_timing: bool
+) -> None:
+    metrics = _sample_synth_metrics(mode, wns_ns=wns_ns)
+    payload = synth_impl_report.synth_baseline_payload(
+        metrics, fatal_timing=fatal_timing, invocation_run_id="run-base"
+    )
+    raw = json.loads(json.dumps(payload, allow_nan=False))
+    restored = synth_impl_report.synth_metrics_from_baseline_payload(raw)
+
+    assert "artifacts" not in raw and "comparison" not in raw
+    assert restored.qor_detail() == metrics.qor_detail()
+    assert restored.structural_detail() == metrics.structural_detail()
+    assert restored.warning_summary == metrics.warning_summary
+    assert restored.synth_mode is metrics.synth_mode
+    assert restored.peak_rss_mb == metrics.peak_rss_mb
+    assert restored.recipe_fingerprint == metrics.recipe_fingerprint
+    assert restored.recipe_snapshot == metrics.recipe_snapshot
+    assert restored.run_evidence == metrics.run_evidence
+
+    ctx = _context(requested_baseline_ref="main~1", resolved_baseline_ref="a" * 40)
+    current = _sample_synth_metrics(mode, wns_ns=0.5 if mode is SynthMode.PHYSICAL else None)
+    fresh_baseline = _sample_synth_metrics(mode, wns_ns=wns_ns)
+    fresh_baseline.log_path = ""
+    fresh_baseline.dirs = {}
+    assert (
+        build_synth_implementation_report(
+            ctx, current, restored, fatal_timing=fatal_timing
+        ).canonical
+        == build_synth_implementation_report(
+            ctx, current, fresh_baseline, fatal_timing=fatal_timing
+        ).canonical
+    )
+
+
+@pytest.mark.parametrize(
+    ("wns_ns", "cached"),
+    [
+        pytest.param(0.4, True, id="routed-pass-cached"),
+        pytest.param(-0.3, False, id="routed-timing-violated"),
+    ],
+)
+def test_fpga_baseline_payload_round_trips_metrics_and_reports(
+    wns_ns: float, cached: bool
+) -> None:
+    metrics = _sample_fpga_metrics(wns_ns=wns_ns, cached=cached)
+    payload = fpga_impl_report.fpga_baseline_payload(metrics, invocation_run_id="run-fpga")
+    raw = json.loads(json.dumps(payload, allow_nan=False))
+    restored = fpga_impl_report.fpga_metrics_from_baseline_payload(raw)
+
+    assert "artifacts" not in raw and "comparison" not in raw
+    assert restored.per_clock == metrics.per_clock
+    assert (restored.lut_count, restored.ff_count, restored.bram_count, restored.dsp_count) == (
+        metrics.lut_count,
+        metrics.ff_count,
+        metrics.bram_count,
+        metrics.dsp_count,
+    )
+    assert (restored.wns_ns, restored.whs_ns) == (metrics.wns_ns, metrics.whs_ns)
+    assert (restored.cached, restored.cache_fingerprint, restored.cache_consumer_run_id) == (
+        metrics.cached,
+        metrics.cache_fingerprint,
+        metrics.cache_consumer_run_id,
+    )
+    assert restored.recipe_fingerprint == metrics.recipe_fingerprint
+    assert restored.recipe_snapshot == metrics.recipe_snapshot
+    assert restored.run_evidence == metrics.run_evidence
+
+    ctx = _context(
+        flow="fpga",
+        target="board",
+        eda_tool="vivado",
+        requested_baseline_ref="main~1",
+        resolved_baseline_ref="b" * 40,
+    )
+    current = _sample_fpga_metrics(wns_ns=0.6, cached=False)
+    fresh_baseline = _sample_fpga_metrics(wns_ns=wns_ns, cached=cached)
+    fresh_baseline.log_path = ""
+    fresh_baseline.dirs = {}
+    assert (
+        build_fpga_implementation_report(ctx, current, restored).canonical
+        == build_fpga_implementation_report(ctx, current, fresh_baseline).canonical
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "synth-infra-error",
+        "synth-timed-out",
+        "synth-nonzero-rc",
+        "synth-incomplete-ppa",
+        "synth-missing-area",
+        "synth-missing-recipe",
+        "synth-inconsistent-whs",
+        "fpga-unrouted",
+        "fpga-missing-lut",
+        "fpga-infra-error",
+        "flow-mismatch",
+        "non-impl-flow",
+    ],
+)
+def test_implementation_baseline_payload_rejects_incomplete_or_invalid_inputs(case: str) -> None:
+    synth_mutations: dict[str, tuple[str, object]] = {
+        "synth-infra-error": ("infra_error", "tool crashed"),
+        "synth-timed-out": ("timed_out", True),
+        "synth-nonzero-rc": ("returncode", 2),
+        "synth-incomplete-ppa": ("ppa_complete", False),
+        "synth-missing-area": ("area_kge", None),
+        "synth-missing-recipe": ("recipe_fingerprint", ""),
+    }
+    fpga_mutations: dict[str, tuple[str, object]] = {
+        "fpga-unrouted": ("route_completed", False),
+        "fpga-missing-lut": ("lut_count", None),
+        "fpga-infra-error": ("infra_error", "license error"),
+    }
+    if case in synth_mutations:
+        metrics = _sample_synth_metrics(SynthMode.PHYSICAL)
+        setattr(metrics, *synth_mutations[case])
+        with pytest.raises(ValueError):
+            synth_impl_report.synth_baseline_payload(metrics)
+        return
+    if case in fpga_mutations:
+        metrics_fpga = _sample_fpga_metrics()
+        setattr(metrics_fpga, *fpga_mutations[case])
+        with pytest.raises(ValueError):
+            fpga_impl_report.fpga_baseline_payload(metrics_fpga)
+        return
+    payload = synth_impl_report.synth_baseline_payload(_sample_synth_metrics(SynthMode.PHYSICAL))
+    expected_flow = (
+        "fpga"
+        if case == "flow-mismatch"
+        else "synth"
+        if case == "synth-inconsistent-whs"
+        else None
+    )
+    if case == "synth-inconsistent-whs":
+        payload["metrics"]["whs_ns"] = 9.99
+    elif case == "non-impl-flow":
+        payload["flow"] = "sim"
+    with pytest.raises(ValueError):
+        impl_report.validate_implementation_baseline(payload, expected_flow=expected_flow)
