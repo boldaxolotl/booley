@@ -1,8 +1,9 @@
 """``booley dashboard``: each worktree's Jobs as a page and JSON on the loopback interface.
 
-``GET /api/snapshot?worktree=<absolute path>`` answers for the main checkout or one
-registered linked worktree; ``GET /report/job?...`` renders a human-readable HTML Job
-report page, ``GET /api/report?...`` serves the raw JSON Job report the snapshot links to,
+``GET /api/snapshot?worktree=<absolute path>[&results_limit=<N|all>]`` answers for the main
+checkout or one registered linked worktree (``results_limit`` defaults to 50; malformed values
+get 400); ``GET /report/job?...`` renders a human-readable HTML Job report page,
+``GET /api/report?...`` serves the raw JSON Job report the snapshot links to,
 ``GET /report?worktree=&kind=&report=`` renders the worktree's Markdown Measurement or
 Review report as an HTML page (with ``Content-Security-Policy: default-src 'self'``),
 ``GET /view/file?worktree=<path>&path=<path>[&raw=0|1][&download=0|1]`` renders or
@@ -100,6 +101,7 @@ from booley.harness.dashboard.specialist_form import SimRun
 from booley.harness.dashboard.targets import TargetsReader
 from booley.harness.dashboard.thread_titles import ThreadTitles
 from booley.harness.dashboard.web_snapshot import (
+    MAX_RESULTS,
     find_report_job,
     finished_sim_runs,
     raw_report_url,
@@ -485,6 +487,22 @@ def _waveform_routes(
     ]
 
 
+def _parse_results_limit(value: str | None) -> int | None:
+    """Parse ``results_limit``: omitted defaults to 50, ``all`` is uncapped, else a positive int."""
+    if value is None:
+        return MAX_RESULTS
+    if value == "all":
+        return None
+    if value.isascii() and value.isdigit():
+        try:
+            limit = int(value)
+        except ValueError:
+            limit = 0
+        if limit >= 1:
+            return limit
+    raise _RefusalError(400, "results_limit must be a positive integer or 'all'")
+
+
 def _resolve_report(
     main: Path, reader: JobReader, lock: threading.Lock, request: Request
 ) -> tuple[Path, JobView, bytes]:
@@ -708,6 +726,7 @@ def create_app(
 
     def snapshot(request: Request) -> Response:
         wt, branch, count, regs = _snapshot_worktree(main, booley_dir, request)
+        results_limit = _parse_results_limit(request.query_params.get("results_limit"))
         with lock:
             body = read_snapshot(
                 reader,
@@ -719,6 +738,7 @@ def create_app(
                 branch=branch,
                 titles=titles,
                 worktree_count=count,
+                results_limit=results_limit,
                 registrations=regs,
                 booley_dir=booley_dir,
                 features=features,

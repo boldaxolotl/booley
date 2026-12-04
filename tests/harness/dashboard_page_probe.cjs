@@ -11,8 +11,8 @@ const vm = require('vm');
 const [jsPath, scenarioPath] = process.argv.slice(2);
 const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8'));
 
-function element() {
-  const el = { html: '', writes: 0, listeners: [] };
+function element(id) {
+  const el = { id, html: '', textContent: '', hidden: false, disabled: false, open: false, value: '', writes: 0, listeners: [] };
   Object.defineProperty(el, 'innerHTML', {
     get() { return el.html; },
     set(value) { el.html = value; el.writes += 1; },
@@ -37,7 +37,7 @@ const hiddenIds = new Set(scenario.hidden || []);
 const documentListeners = [];
 function byId(id) {
   if (!elements[id]) {
-    const el = element();
+    const el = element(id);
     el.hidden = hiddenIds.has(id);
     el.attributes = {};
     el.setAttribute = (name, value) => { el.attributes[name] = value; };
@@ -65,6 +65,7 @@ const fetches = [];
 const held = {};
 const delays = [];
 const timers = [];
+let nextTimerId = 1;
 let next = 0;
 function replyWith(response) {
   if (response.reject !== undefined) {
@@ -79,13 +80,24 @@ function replyWith(response) {
   });
 }
 
+function runNextTimer() {
+  while (timers.length) {
+    const entry = timers.shift();
+    if (!entry.cancelled) {
+      entry.fn();
+      return;
+    }
+  }
+}
+
 const routes = scenario.routes || {};
 function fetchStandIn(url, options) {
   const { cache, method, body } = options || {};
   fetches.push({ url, cache, method, body: body && JSON.parse(body) });
   const path = url.split('?')[0];
-  if (path === '/api/snapshot') return replyWith(scenario.responses[next++]);
-  const response = (routes[path] || []).shift() || { status: 404, text: 'Not Found' };
+  const response = path === '/api/snapshot'
+    ? scenario.responses[next++]
+    : ((routes[path] || []).shift() || { status: 404, text: 'Not Found' });
   if (!response.held) return replyWith(response);
   return new Promise((resolve) => {
     (held[path] = held[path] || []).push(() => resolve(replyWith(response)));
@@ -108,7 +120,16 @@ const context = {
   URL,
   URLSearchParams,
   fetch: fetchStandIn,
-  setTimeout: (fn, ms) => { delays.push(ms); timers.push(fn); },
+  setTimeout: (fn, ms) => {
+    const id = nextTimerId++;
+    delays.push(ms);
+    timers.push({ id, fn, cancelled: false });
+    return id;
+  },
+  clearTimeout: (id) => {
+    const entry = timers.find((t) => t.id === id);
+    if (entry) entry.cancelled = true;
+  },
   Date,
   String,
   Math,
@@ -132,19 +153,66 @@ function view() {
       text: el.textContent,
       hidden: el.hidden,
       disabled: el.disabled,
+      open: el.open,
+      value: el.value,
+      writes: el.writes,
       attributes: { ...el.attributes },
     };
+  }
+  if (elements['results-section'] && seen.results) {
+    seen.results.html = renderResultsHtml();
   }
   return seen;
 }
 
+function renderResultsHtml() {
+  const section = elements['results-section'];
+  if (!section) return elements.results.html;
+  if (section.hidden) return '';
+  const summary = elements['results-summary'] ? elements['results-summary'].html : '';
+  const list = elements['results-list'] ? elements['results-list'].html : '';
+  const footer = elements['results-footer'] && !elements['results-footer'].hidden
+    ? elements['results-footer'].html : '';
+  return '<details id="results-section"' + (section.open ? ' open' : '') + '>' +
+    '<summary class="results-summary">' + summary + '</summary>' + list + footer + '</details>';
+}
+
 async function step(one) {
   const [kind] = Object.keys(one);
-  if (kind === 'poll') timers.shift()();
-  else if (kind === 'release') (held[one.release] || []).forEach((release) => release());
-  else if (kind === 'focus') context.document.activeElement = { dataset: { dest: one.focus }, selectionStart: one.at };
-  else if (kind === 'key') fire(documentListeners, 'keydown', { key: one.key });
-  else fire(byId(one[kind]).listeners, kind, { type: kind, target: one.target });
+  if (kind === 'poll') runNextTimer();
+  else if (kind === 'release') {
+    const list = held[one.release] || [];
+    held[one.release] = [];
+    list.forEach((release) => release());
+  } else if (kind === 'focus') context.document.activeElement = { dataset: { dest: one.focus }, selectionStart: one.at };
+  else if (kind === 'focus_id') {
+    const el = byId(one.focus_id);
+    context.document.activeElement = el;
+    fire(el.listeners, 'focus', { type: 'focus', target: el });
+  } else if (kind === 'blur') {
+    const el = byId(one.blur);
+    if (context.document.activeElement === el) context.document.activeElement = null;
+    fire(el.listeners, 'blur', { type: 'blur', target: el });
+  } else if (kind === 'toggle') {
+    const el = byId(one.toggle);
+    if (one.target) {
+      fire(el.listeners, 'toggle', { type: 'toggle', target: one.target });
+    } else {
+      el.open = Boolean(one.open);
+      fire(el.listeners, 'toggle', { type: 'toggle', target: el });
+    }
+  } else if (kind === 'key') fire(documentListeners, 'keydown', { key: one.key });
+  else {
+    const el = byId(one[kind]);
+    if ((kind === 'input' || kind === 'change') && !one.target && one.value !== undefined) {
+      el.value = String(one.value);
+    }
+    const target = one.target || el;
+    if ((kind === 'input' || kind === 'change') && one.target && one.target.value !== undefined && !one.target.dataset) {
+      el.value = String(one.target.value);
+    }
+    fire(el.listeners, kind, { type: kind, target });
+  }
   await settle();
 }
 
@@ -163,14 +231,18 @@ async function step(one) {
     const headerHtml = (elements['worktree-header'] ? elements['worktree-header'].html : '') +
       (elements['worktree-status'] ? elements['worktree-status'].html : '') +
       (elements['worktree-stats'] ? elements['worktree-stats'].html : '');
-    renders.push(headerHtml + elements.live.html + elements.results.html);
+    renders.push(headerHtml + elements.live.html + renderResultsHtml());
     if (scenario.toggle_after === i) {
-      const details = { id: 'results-section', open: true };
-      for (const l of elements.results.listeners) {
-        if (l.type === 'toggle') l.fn({ target: details });
+      const section = elements['results-section'];
+      if (section && section.listeners.some((l) => l.type === 'toggle')) {
+        section.open = true;
+        fire(section.listeners, 'toggle', { type: 'toggle', target: section });
+      } else {
+        const details = { id: 'results-section', open: true };
+        fire(elements.results.listeners, 'toggle', { type: 'toggle', target: details });
       }
     }
-    if (i + 1 < scenario.responses.length) timers.shift()();
+    if (i + 1 < scenario.responses.length) runNextTimer();
   }
   process.stdout.write(JSON.stringify({
     fetches,
@@ -180,7 +252,10 @@ async function step(one) {
     focused,
     selections,
     clipboard,
-    writes: { live: elements.live.writes, results: elements.results.writes },
+    writes: {
+      live: elements.live.writes,
+      results: elements['results-list'] ? elements['results-list'].writes : elements.results.writes,
+    },
     storage: store,
   }));
 })();

@@ -105,5 +105,5 @@ def test_registered_flags_are_well_formed() -> None:
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["sim-run-view"] == 6401
     # Contract of #5939 (ADR 0095): #5939 tracks this flag. Delete with the flag.
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["egress-probes"] == 5939
-    # Contract of #6490 (ADR 0095): #6489 tracks this flag. Delete with the flag.
-    assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["sandbox-login"] == 6489
+    with pytest.raises(flags.FeatureConfigError, match="sandbox-login"):
+        flags.parse_enabled_features({"features": {"enable": ["sandbox-login"]}})

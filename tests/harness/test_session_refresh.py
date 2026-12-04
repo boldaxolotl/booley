@@ -434,7 +434,8 @@ def _reissue_with(project: Path) -> Callable:
 def test_start_failure_keeps_reissued_spec_for_session_up(
     project_local_booley_dir, issued, host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, _spec, _path, stamp = issued
+    project, spec, _path, stamp = issued
+    assert {"customizations", "postAttachCommand"}.isdisjoint(spec)
     host.project = project
     runtime_spec.invalidate_project(str(project))  # the previous stamp is gone
     images = _images(host, _image(stamp.image_id))

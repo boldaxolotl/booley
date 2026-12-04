@@ -66,7 +66,6 @@ _AUDITED_MODULES = (
     "runtime/core_repository_hygiene.py",
     "runtime/incontainer_setup.py",
     "runtime/project_image.py",
-    "runtime/bundled_extensions.py",
     "runtime/t3_inspection.py",
 )
 
@@ -103,7 +102,6 @@ _BASELINE: tuple[str, ...] = (
     'fail - harness/doctor.py::_grade_flow_check_result "f\'{label} produced incomplete synthesis "',
     'fail - harness/doctor.py::_grade_selftest_result "f\'{label} FALSE-PASSED (exit 0) on a kno"',
     "fail - harness/doctor.py::_run_container_checks \"f'{image} image missing'\"",
-    'fail - harness/doctor.py::_run_developer_probe "Specialist provider probe could not comp"',
     "fail - harness/doctor.py::_run_flow_check_subprocess \"f'{label} failed to start: {exc}'\"",
     "fail - harness/doctor.py::_run_flow_check_subprocess \"f'{label} timed out after {timeout_s}s'\"",
     'fail - harness/host_diagnostics.py::_inspect_host_installation "current Booley process does not match th"',
@@ -131,9 +129,6 @@ _BASELINE: tuple[str, ...] = (
     'warn agent.credential-missing harness/doctor.py::_check_cli_credentials "message"',
     'warn agent.credential-policy harness/doctor.py::_warn_ignored_gateway_handoff "BOOLEY_PRIMARY_AUTH=gateway is honored o"',
     'warn agent.model-fallback harness/doctor.py::_probe_model_list "Specialist model list for [models]"',
-    'warn agent.rotation-risk harness/doctor.py::_check_oauth_token "f\'{label}: stored credential is readable"',
-    'warn agent.rotation-risk harness/doctor.py::_report_refreshing_login "message"',
-    'warn agent.subscription-credential-expired harness/doctor.py::_check_subscription_creds_health "subscription login at"',
     'warn cocotb.module-file-missing flows/sim/backends/cocotb_target_checks.py::_inspect_target "cocotb Target \'"',
     'warn cocotb.tb-tag-missing flows/sim/backends/cocotb_target_checks.py::_inspect_target "cocotb Target \'"',
     'warn cocotb.test-name-missing flows/sim/backends/cocotb_target_checks.py::_check_test_names "cocotb Target \'"',
@@ -192,7 +187,6 @@ _UNRESOLVED: dict[str, str] = {
     'warn project.gitignore harness/doctor.py::_check_project_gitignore ".booley/.gitignore missing; transient Bo"': _INIT_COMMAND,
     'fail - audit/core_tree_inspection.py::inspect_core_security ".core security ["': "fix is CoreViolation.fix, built per violation by core_security",
     'warn core.security-scope-advisory audit/core_tree_inspection.py::inspect_core_security ".core security ["': "fix is CoreViolation.fix, built per violation by core_security",
-    'fail - runtime/bundled_extensions.py::_report_per_root "message"': "message joins the per-root findings built at runtime",
     'fail - audit/core_tree_inspection.py::_check_schema ".core schema"': _SCHEMA_FINDINGS,
     'fail - audit/project_schema.py::_feedback_field_findings "message"': _EXCEPTION_TEXT,
     'fail - audit/project_schema.py::audit_features_table "message"': _EXCEPTION_TEXT,

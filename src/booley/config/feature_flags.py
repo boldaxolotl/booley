@@ -21,7 +21,6 @@ from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.config_paths import resolve_toml
 
 FEATURES_TABLE = "features"
-SANDBOX_LOGIN_FLAG = "sandbox-login"
 
 
 @dataclass(frozen=True)
@@ -63,11 +62,6 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "egress-probes",
         "booley doctor: in a proxy Sandbox, connect to the egress proxy and check that direct egress is blocked",
         5939,
-    ),
-    FeatureFlag(
-        SANDBOX_LOGIN_FLAG,
-        "subscription Sandboxes sign Agent CLIs in inside the Sandbox instead of copying host logins",
-        6489,
     ),
 )
 

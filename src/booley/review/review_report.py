@@ -246,11 +246,27 @@ def _sections(chain: Sequence[_Run], findings: Sequence[_Finding]) -> list[Secti
     return [section for section in sections if section[1]]
 
 
+@dataclass(frozen=True)
+class ReviewReportSections:
+    """Canonical Review Report state and sections from a Review Run chain."""
+
+    state: Text
+    sections: tuple[Section, ...]
+
+
+def report_sections(chain: Sequence[_Run], *, stored: bool = True) -> ReviewReportSections:
+    """Build the canonical Review Report state and sections from *chain*."""
+    findings = _findings(chain)
+    return ReviewReportSections(
+        state=_state(chain, findings, stored=stored), sections=tuple(_sections(chain, findings))
+    )
+
+
 def markdown_report(chain: Sequence[_Run]) -> str:
     """The Markdown Review Report of *chain*: the discovery run, its verify runs, the reported run."""
-    findings = _findings(chain)
-    parts = ["# Review Report", f"**{_state(chain, findings, stored=True).text}**"]
-    parts.extend(markdown_sections(_sections(chain, findings)))
+    built = report_sections(chain, stored=True)
+    parts = ["# Review Report", f"**{built.state.text}**"]
+    parts.extend(markdown_sections(built.sections))
     return "\n\n".join(parts) + "\n"
 
 
@@ -259,8 +275,7 @@ def terminal_report(chain: Sequence[_Run], *, stored: bool = True) -> str:
 
     *stored* is false for a ``--target`` run, which is never Reviewed.
     """
-    findings = _findings(chain)
-    state = _state(chain, findings, stored=stored)
-    lines = [bold("Review Report"), paint(state.tone)(state.text)]
-    lines.extend(terminal_sections(_sections(chain, findings), None))
+    built = report_sections(chain, stored=stored)
+    lines = [bold("Review Report"), paint(built.state.tone)(built.state.text)]
+    lines.extend(terminal_sections(built.sections, None))
     return "\n".join(lines) + "\n"
