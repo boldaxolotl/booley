@@ -34,6 +34,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from booley.config.feature_flags import SANDBOX_LOGIN_FLAG, directory_features, feature_enabled
 from booley.config.gateway import GATEWAY_AUTH, HIDDEN_GATEWAY_ENV, gateway_settings_from_env
 from booley.harness.setup.common import banner, err, hint, info, note, ok, warn
 from booley.runtime import auth_token
@@ -124,6 +125,27 @@ def _host_policy(policy: str, *, handoff: bool) -> str:
     return policy
 
 
+def _status_booley_dir(project_root: Path) -> Path:
+    """The Booley Directory ``booley auth --status`` reads for *project_root*."""
+    from booley.core.booley_dir import resolve_authoritative_booley_dir
+    from booley.runtime import runtime_context
+
+    env = os.environ.get("BOOLEY_DIR")
+    if env:
+        if runtime_context.inside_session_runtime():
+            candidate = Path(env)
+            if candidate.is_dir():
+                return candidate
+        else:
+            from booley.runtime import session_issuance
+
+            try:
+                return session_issuance.authorized_project_data_source(project_root)
+            except (OSError, session_issuance.RuntimeSpecError):
+                pass
+    return resolve_authoritative_booley_dir(project_root)
+
+
 def _report_status(app: str | None = None, project_root: Path | None = None) -> int:
     """Report the launching process's credentials under the Project's policies.
 
@@ -135,46 +157,90 @@ def _report_status(app: str | None = None, project_root: Path | None = None) -> 
     from booley.config.agent import (
         DEFAULT_AUTH,
         VALID_AUTH_MODES,
+        BackendConfigError,
         env_auth_handoff,
         project_cli_policies,
     )
-    from booley.core.booley_dir import resolve_authoritative_booley_dir
 
     banner("Agent auth status")
     # Under BOOLEY_AGENT_APP=auto the registrar's choice names the app; it also
     # refuses (AgentAppError) outside a Sandbox.
     chosen = app or agent_app.resolved_app(None)
-    if project_root is None or not resolve_authoritative_booley_dir(project_root).is_dir():
+    booley_dir = _status_booley_dir(project_root) if project_root is not None else None
+    if project_root is None or booley_dir is None or not booley_dir.is_dir():
         apps = (chosen,) if chosen else tuple(auth_token.CREDENTIALS)
         handoff = env_auth_handoff()
         fallback = (
             handoff if handoff in (*VALID_AUTH_MODES, auth_token.VISITOR_AUTH) else DEFAULT_AUTH
         )
         return 0 if _report_policy(apps, fallback, label=None) else 1
+    try:
+        sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, directory_features(booley_dir))
+    except OSError as exc:
+        raise BackendConfigError("cannot read Project feature flags; repair booley.toml") from exc
     usable = 0
     # Only --cli filters; the auto choice only names an undeclared set.
-    for cli, policy in project_cli_policies(project_root, cli=app, selected=chosen):
+    for cli, policy in project_cli_policies(
+        project_root, booley_dir=booley_dir, cli=app, selected=chosen
+    ):
         try:
-            usable += _report_policy((cli,), policy, label=cli)
+            usable += _report_policy((cli,), policy, label=cli, sandbox_login=sandbox_login)
         except ValueError as exc:  # one CLI's unplannable credential must not hide the others
             err(f"{cli}: {exc}")
     return 0 if usable else 1
 
 
-def _report_policy(apps: tuple[str, ...], policy: str, *, label: str | None) -> int:
+def _report_policy(
+    apps: tuple[str, ...], policy: str, *, label: str | None, sandbox_login: bool = False
+) -> int:
     """Report *apps* under *policy*; the number of them with a usable credential."""
     from booley.config.agent import gateway_handoff_active
     from booley.core.sandbox_detection import inside_session_runtime
 
+    inside = inside_session_runtime()
     # A declared gateway policy is honored inside any Sandbox (hand-written specs
     # included), as the runtime and Doctor do; only outside one does it read as `subscription`.
-    handoff = gateway_handoff_active() or (policy == GATEWAY_AUTH and inside_session_runtime())
+    handoff = gateway_handoff_active() or (policy == GATEWAY_AUTH and inside)
     covered = apps[0] if len(apps) == 1 else None
     if handoff and _gateway_covers(covered):
         return int(_report_gateway_status(covered, label) == 0)
+    declared_policy = policy
     policy = _host_policy(policy, handoff=handoff)
+    if sandbox_login and declared_policy == "subscription":
+        return _report_sandbox_login_status(apps, label=label, inside=inside)
     _policy_note(policy, label)
     return sum(_report_cli(selected, policy) for selected in apps)
+
+
+def _report_sandbox_login_status(apps: tuple[str, ...], *, label: str | None, inside: bool) -> int:
+    """Report ``subscription`` CLIs when the ``sandbox-login`` Feature Flag is enabled."""
+    if not inside:
+        prefix = f"{label}: " if label else ""
+        note(
+            f"{prefix}auth policy 'subscription'; sign-in is checked inside the Sandbox — "
+            "run `booley auth --status` in a T3 Code thread's terminal to check it "
+            "(from a host shell: `booley session enter -- booley auth --status`)"
+        )
+        return len(apps)
+    _policy_note("subscription", label)
+    return sum(_report_sandbox_login_cli(selected) for selected in apps)
+
+
+def _report_sandbox_login_cli(selected: str) -> int:
+    """Report one CLI's in-Sandbox subscription state; 1 when signed in."""
+    plan = auth_token.credential_plan(selected, "subscription", sandbox_login=True)
+    effective = plan.selected
+    if effective is None:
+        fix = auth_token.missing_credential_fix(selected, "subscription", sandbox_login=True)
+        err(f"{selected}: not signed in inside the Sandbox — {fix}")
+        return 0
+    if effective.mode == auth_token.MODE_SUBSCRIPTION:
+        ok(f"{selected}: signed in inside the Sandbox ({effective.source})")
+        return 1
+    ok(f"{selected}: agents run on {effective.source} ({_MODE_DESC[effective.mode]})")
+    for loser in effective.overridden:
+        hint(f"{loser} is present but not used; the line above wins")
+    return 1
 
 
 def _report_cli(selected: str, policy: str) -> int:
