@@ -52,6 +52,7 @@ def read_snapshot(
     worktree: Path,
     branch: str | None,
     titles: ThreadTitles,
+    worktree_count: int = 1,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
     now = wall_clock()
@@ -66,7 +67,7 @@ def read_snapshot(
         if job.record.client == "claude" and job.record.thread
     )
     return {
-        "header": _header(worktree, branch, resources, admission),
+        "header": _header(worktree, branch, resources, admission, worktree_count),
         "now": _now_rows(unfinished, now, names),
         "results": _results(finished, worktree, now, names),
     }
@@ -118,11 +119,16 @@ def _worktree_jobs(worktree: Path, jobs: Sequence[JobView]) -> list[JobView]:
 
 
 def _header(
-    worktree: Path, branch: str | None, resources: Resources, admission: dict[str, Any]
+    worktree: Path,
+    branch: str | None,
+    resources: Resources,
+    admission: dict[str, Any],
+    worktree_count: int,
 ) -> dict[str, Any]:
     return {
         "worktree": str(worktree),
         "branch": branch,
+        "worktree_count": worktree_count,
         "resources": {
             "cpu_percent": resources.cpu_percent,
             "memory_bytes": resources.memory,
