@@ -735,6 +735,8 @@ class TestCoverageEvidenceTool:
 
 
 def test_bwave_definition_states_the_investigation_contract():
+    from dataclasses import replace
+
     definitions = catalog.visible_definitions(catalog.Exposure.from_mapping(_DEV), [])
     description = next(tool for tool in definitions if tool["name"] == "bwave")["description"]
 
@@ -749,6 +751,22 @@ def test_bwave_definition_states_the_investigation_contract():
     # Detailed syntax and presentation guidance are discovered through these entry points.
     assert 'extra_args=["skill"]' in description
     assert 'extra_args=["--help"]' in description
+    assert "preview_open" not in description
+
+    flag_on = catalog.visible_definitions(
+        replace(catalog.Exposure.from_mapping(_DEV), features=frozenset({"waveform-view"})), []
+    )
+    flag_on_desc = next(tool for tool in flag_on if tool["name"] == "bwave")["description"]
+    assert "before editing RTL" in flag_on_desc
+    assert 'extra_args=["skill"]' in flag_on_desc
+    for phrase in (
+        "preview_open",
+        "T3 Code's preview panel",
+        "loopback",
+        "host's browser cannot reach",
+        "repeat the full selection",
+    ):
+        assert phrase in flag_on_desc
 
 
 # ---------------------------------------------------------------------------

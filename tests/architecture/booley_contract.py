@@ -507,7 +507,7 @@ APPROVED_LEGACY_SCCS = (frozenset(("booley.fusesoc", "booley.targets")),)
 INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.agent_workspace": InterfaceCeiling(6, 2),
     "booley.audit": InterfaceCeiling(34, 14),
-    "booley.bwave": InterfaceCeiling(13, 3),
+    "booley.bwave": InterfaceCeiling(14, 4),
     "booley.commit_policy": InterfaceCeiling(13, 2),
     "booley.config": InterfaceCeiling(160, 18),
     "booley.core": InterfaceCeiling(175, 34),
