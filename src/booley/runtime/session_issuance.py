@@ -96,7 +96,7 @@ from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.private_store import session_store_repair
-from booley.runtime.t3code_policy import narrowed_policy_with_signin_status
+from booley.runtime.t3code_policy import narrowed_policy_with_status
 from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, detect_host_timezone, is_iana_zone
 
 _IS_WINDOWS = os.name == "nt"
@@ -887,7 +887,7 @@ def _narrowed_t3_policy(
         return None, False
     base = _image_t3_policy(spec["image"])
     try:
-        return narrowed_policy_with_signin_status(base, record, sandbox_login=sandbox_login)
+        return narrowed_policy_with_status(base, record, sandbox_login=sandbox_login)
     except ValueError as exc:
         raise RuntimeSpecError(
             f"Sandbox Image T3 Code policy {T3_POLICY_TARGET} is unusable: {exc}"
@@ -897,11 +897,11 @@ def _narrowed_t3_policy(
 def _sandbox_login_t3_policy(
     spec: dict[str, Any], project_data: Path
 ) -> tuple[bytes | None, str | None]:
-    """Return ``(policy_bytes, sha256)`` under ``sandbox-login`` (digest only if actions added)."""
+    """Return ``(policy_bytes, sha256)`` under ``sandbox-login`` (digest only if policy changed)."""
     if not feature_enabled(SANDBOX_LOGIN_FLAG, _project_features(project_data)):
         return None, None
-    t3_policy, signin_added = _narrowed_t3_policy(spec, sandbox_login=True)
-    if t3_policy is None or not signin_added:
+    t3_policy, policy_changed = _narrowed_t3_policy(spec, sandbox_login=True)
+    if t3_policy is None or not policy_changed:
         return t3_policy, None
     return t3_policy, hashlib.sha256(t3_policy).hexdigest()
 
@@ -1113,8 +1113,9 @@ def _validate_t3_policy_file(
 ) -> None:
     """Require the mounted T3 Code policy to hold exactly what issuance writes.
 
-    The expected bytes are derived again from the pinned image, not read from the stamp,
-    so a Sandbox issued before this check needs no reissue.
+    The expected bytes are derived again from the pinned image and Project
+    Feature Flags, not read from the stamp, so a Sandbox issued before this
+    check needs no reissue.
     """
     if expected is None:
         sandbox_login = feature_enabled(

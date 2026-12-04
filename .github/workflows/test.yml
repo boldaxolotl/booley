@@ -1426,7 +1426,7 @@ jobs:
       - name: Prepare isolated validation temp directories
         shell: bash
         run: |
-          for validation in agent-policy t3code t3code-tools claude-headers openroad verible chrome isolation fifo native-fst verilator coverage-release simulator cocotb; do
+          for validation in agent-policy t3code t3code-policy t3code-tools claude-headers openroad verible chrome isolation fifo native-fst verilator coverage-release simulator cocotb; do
             install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/${validation}"
           done
 
@@ -1536,6 +1536,19 @@ jobs:
               "${BOOLEY_DOCKER_NAME_PREFIX}"
               pytest tests/docker/test_sandbox_headless_chrome_e2e.py
               -q --tb=short -rs --basetemp "${VALIDATION_TMP}/pytest"
+
+          - name: Run T3 Code policy production-image test
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/t3code-policy
+              TMPDIR: ${{ runner.temp }}/bwave-smoke/t3code-policy
+              BOOLEY_DOCKER_NAME_PREFIX: booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-t3policy
+            run: |
+              .github/scripts/run_with_container_cleanup.sh \
+                "${BOOLEY_DOCKER_NAME_PREFIX}" \
+                pytest tests/docker/test_t3code_policy_e2e.py \
+                -q --tb=short -rs --basetemp "${VALIDATION_TMP}/pytest" \
+                --junitxml "${VALIDATION_TMP}/junit.xml"
+              python3 -c 'import sys, xml.etree.ElementTree as ET; r = ET.parse(sys.argv[1]).getroot(); ts = r if r.tag == "testsuite" else r.find("testsuite"); assert ts is not None and int(ts.attrib["tests"]) >= 2 and int(ts.attrib.get("skipped", 0)) == 0, ts.attrib if ts is not None else None' "${VALIDATION_TMP}/junit.xml"
 
           - name: Run sandbox isolation suite
             env:
@@ -1730,6 +1743,7 @@ jobs:
             ${{ runner.temp }}/bwave-smoke/t3code/t3code.json
             ${{ runner.temp }}/bwave-smoke/t3code-tools/t3code-tools.json
             ${{ runner.temp }}/bwave-smoke/claude-headers/claude-headers.json
+            ${{ runner.temp }}/bwave-smoke/t3code-policy/junit.xml
           if-no-files-found: warn
           retention-days: 14
 

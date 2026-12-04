@@ -30,6 +30,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/bwave/test_scope_relative_globs.py",
     "tests/bwave/test_session_checkouts.py",
     "tests/bwave/test_sessions.py",
+    "tests/bwave/test_view_records.py",
     "tests/bwave/test_waveform_store.py",
     "tests/bwave/test_waveform_store_streaming.py",
     "tests/ci/test_agent_readiness.py",

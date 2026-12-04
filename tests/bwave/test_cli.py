@@ -342,11 +342,15 @@ def fake_rust(monkeypatch):
                     for pattern in patterns
                 )
             ]
+            limit = int(cmd[cmd.index("--limit") + 1]) if "--limit" in cmd else None
+            total_matches = len(selected)
+            shown = selected[:limit] if limit is not None else selected
             data = {
-                "scope_prefix": "",
+                "scope_prefix": state.get("scope_prefix", ""),
                 "clock": state["clock"],
                 "total_ticks": state["total_ticks"],
-                "signals": [_list_row(s) for s in selected],
+                "signal_count": total_matches,
+                "signals": [_list_row(s) for s in shown],
             }
         elif sub == "value":
             token = cmd[cmd.index("--at") + 1]
@@ -1214,3 +1218,405 @@ def test_async_marker_bound_is_its_cycles_tick(fake_rust, tmp_path, cycle, bound
     value_probe = next(call for call in probes if call[1] == "value")
     assert "--async" in value_probe
     assert "--with-reset" in value_probe
+
+
+# ── waveform-view flag: URL building, default selection, row cap, refusals ──
+
+
+def _setup_waveform_view_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, flag_on: bool = True
+) -> Path:
+    """Create a Project checkout with optional `waveform-view` enabled and isolated probe."""
+    proj = tmp_path / "proj"
+    booley_dir = proj / ".booley"
+    booley_dir.mkdir(parents=True)
+    if flag_on:
+        (booley_dir / "booley.toml").write_bytes(b'[features]\nenable = ["waveform-view"]\n')
+    monkeypatch.chdir(proj)
+    from tests.bwave.gui_view_support import isolate_dashboard_probe
+
+    isolate_dashboard_probe(monkeypatch)
+    return proj
+
+
+def _register_in_project(
+    proj: Path, trace: Path, alias: str = "dut", markers: dict[str, int] | None = None
+) -> None:
+    from booley.bwave import sessions
+
+    store = sessions.session_store(proj)
+    sessions.register_trace(trace, alias, store=store)
+    if markers:
+        data = json.loads(store.path.read_text(encoding="utf-8"))
+        data[alias]["markers"] = markers
+        store.path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+
+def test_gui_waveform_view_builds_urls_from_flags(tmp_path, monkeypatch, fake_rust, capsys):
+    from booley.bwave import view_url as vu
+
+    proj = _setup_waveform_view_project(tmp_path, monkeypatch)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "dut", markers={"start_m": 10, "end_m": 20})
+
+    _gui(
+        "@dut",
+        signals=["tb.dut.fifo.full%b@green"],
+        groups=["Bus=tb.dut.fifo.count*%d@blue"],
+        time="start_m:end_m",
+        cursor="150c",
+    )
+    out, err = capsys.readouterr()
+    assert err == ""
+    url = out.strip()
+    assert url.startswith("http://127.0.0.1:8090/waveform?")
+    assert vu.parse_view_url(url) == vu.ViewSelection(
+        str(proj.resolve()),
+        str(trace.resolve()),
+        (vu.ViewRow("tb.clk", "h"), vu.ViewRow("tb.dut.fifo.full", "b", "green")),
+        100,
+        200,
+        groups=(vu.ViewGroup("Bus", (vu.ViewRow("tb.dut.fifo.count[3:0]", "d", "blue"),)),),
+        markers=(vu.ViewMarker("end_m", 200), vu.ViewMarker("start_m", 100)),
+        bracket=vu.ViewBracket(100, 200),
+        cursor=1500,
+    )
+
+    # Overlapping groups with --no-clock and on a clockless trace drop empty groups cleanly.
+    _gui("@dut", groups=["A=tb.dut.fifo.full", "B=tb.dut.fifo.full"], no_clock=True)
+    parsed_no_clk = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(parsed_no_clk, vu.ViewSelection)
+    assert [g.name for g in parsed_no_clk.groups] == ["A"]
+
+    fake_rust["clock"] = None
+    _gui("@dut", groups=["A=tb.dut.fifo.full", "B=tb.dut.fifo.full"])
+    parsed_clockless = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(parsed_clockless, vu.ViewSelection)
+    assert [g.name for g in parsed_clockless.groups] == ["A"]
+
+    # Header-only FST is refused with exit 2.
+    bad_fst = proj / "header_only.fst"
+    bad_fst.write_bytes(b"FST_BAD_HEADER")
+    with pytest.raises(SystemExit) as exc:
+        _gui(str(bad_fst))
+    assert exc.value.code == 2
+
+
+def test_gui_waveform_view_enforces_256_vs_257_row_boundary(
+    tmp_path, monkeypatch, fake_rust, capsys
+):
+    from booley.bwave import view_records
+    from booley.bwave import view_url as vu
+
+    proj = _setup_waveform_view_project(tmp_path, monkeypatch)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "dut")
+    fake_rust["clock"] = "tb.clk"
+    fake_rust["signals"] = [f"tb.s{i}" for i in range(256)]
+
+    # 255 explicit signals + 1 implicit clock = 256 rows -> allowed (spills to record).
+    _gui("@dut", signals=[f"tb.s{i}" for i in range(255)], max_signals=256)
+    ref_256 = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(ref_256, vu.ViewRecordRef)
+    assert len(view_records.load_view_record(proj, ref_256.record).selection.all_rows) == 256
+
+    # 256 explicit signals + 1 implicit clock = 257 rows -> refused with exit 2.
+    with pytest.raises(SystemExit) as exc:
+        _gui("@dut", signals=["tb.s*"], max_signals=256)
+    assert exc.value.code == 2
+    out, err = capsys.readouterr()
+    assert out == "" and "256" in err
+
+    # Same 256 explicit signals with --no-clock = 256 rows -> allowed.
+    _gui("@dut", signals=["tb.s*"], max_signals=256, no_clock=True)
+    ref_no_clk = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(ref_no_clk, vu.ViewRecordRef)
+    assert len(view_records.load_view_record(proj, ref_no_clk.record).selection.all_rows) == 256
+
+    # 257 explicit signals with --no-clock -> refused with exit 2.
+    fake_rust["signals"] = [f"tb.s{i}" for i in range(257)]
+    with pytest.raises(SystemExit) as exc:
+        _gui("@dut", signals=["tb.s*"], max_signals=257, no_clock=True)
+    assert exc.value.code == 2
+
+
+def test_gui_waveform_view_default_selection_with_and_without_clock(
+    tmp_path, monkeypatch, fake_rust, capsys
+):
+    from booley.bwave import view_url as vu
+
+    proj = _setup_waveform_view_project(tmp_path, monkeypatch)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "dut")
+    fake_rust["scope_prefix"] = "tb"
+    fake_rust["clock"] = "tb.clk"
+    fake_rust["signals"] = [("dut.z", 1), ("b", 1), ("clk", 1), ("a", 4)]
+
+    _gui("@dut")
+    sel = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert sel == vu.ViewSelection(
+        str(proj.resolve()),
+        str(trace.resolve()),
+        (vu.ViewRow("tb.clk", "h"), vu.ViewRow("tb.a", "h"), vu.ViewRow("tb.b", "h")),
+        0,
+        1_000_000,
+    )
+
+    fake_rust["clock"] = None
+    _gui("@dut")
+    sel_no_clk = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(sel_no_clk, vu.ViewSelection)
+    assert [r.name for r in sel_no_clk.rows] == ["tb.a", "tb.b", "tb.clk"]
+
+    # Complete listing: top-level signal declared after >10,000 nested signals is still found.
+    fake_rust["signals"] = [*(f"dut.n{i}" for i in range(10_001)), "top_late"]
+    _gui("@dut")
+    sel_late = vu.parse_view_url(capsys.readouterr().out.strip())
+    assert isinstance(sel_late, vu.ViewSelection)
+    assert [r.name for r in sel_late.rows] == ["tb.top_late"]
+
+
+def test_gui_waveform_view_refuses_append_and_lone_time_or_cursor(
+    tmp_path, monkeypatch, fake_rust, capsys
+):
+    proj = _setup_waveform_view_project(tmp_path, monkeypatch, flag_on=True)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "dut")
+
+    for kwargs, expected_msg in [
+        ({"append": True, "signals": ["tb.dut.fifo.full"]}, "append"),
+        ({"append": True}, "append"),
+        ({"time": "100c:200c"}, "--time"),
+        ({"cursor": "100c"}, "--cursor"),
+    ]:
+        with pytest.raises(SystemExit) as exc:
+            _gui("@dut", **kwargs)
+        assert exc.value.code == 2
+        out, err = capsys.readouterr()
+        assert out == "" and expected_msg in err.lower()
+
+    # With the flag off, nothing changes: --append and lone --time/--cursor still reach no-viewer.
+    proj_off = _setup_waveform_view_project(tmp_path / "off", monkeypatch, flag_on=False)
+    trace_off = _make_trace(proj_off)
+    _register_in_project(proj_off, trace_off, "dut")
+    for kwargs in [
+        {"append": True, "signals": ["tb.dut.fifo.full"]},
+        {"time": "100c:200c"},
+        {"cursor": "100c"},
+    ]:
+        with pytest.raises(SystemExit) as exc:
+            _gui("@dut", **kwargs)
+        assert exc.value.code == _NO_VIEWER
+
+    # Flag-off from an unowned BOOLEY_DIR must not crash with ProjectRootDiscoveryError.
+    unowned = tmp_path / "unowned_booley"
+    unowned.mkdir()
+    (unowned / "booley.toml").write_bytes(b"[project]\nname = 'x'\n")
+    monkeypatch.setenv("BOOLEY_DIR", str(unowned))
+    monkeypatch.chdir(unowned)
+    with pytest.raises(SystemExit) as exc:
+        _gui(str(trace_off))
+    assert exc.value.code == _NO_VIEWER
+
+
+def _install_guidance_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.bwave.native_binary import fake_native_binary
+
+    docs_root = BOOLEY_ROOT / "crates" / "bwave" / "docs"
+    skill_md = (docs_root / "skills" / "bwave.md").read_text(encoding="utf-8")
+    gui_md = (docs_root / "public" / "commands" / "gui.md").read_text(encoding="utf-8")
+    overview_md = (docs_root / "public" / "commands" / "overview.md").read_text(encoding="utf-8")
+
+    fake = fake_native_binary(tmp_path / "bin", monkeypatch)
+    fake.answer("skill", "--bogus", stderr="error: unexpected argument '--bogus'\n", returncode=2)
+    fake.answer("skill", stdout=skill_md)
+    fake.answer("docs", "show", "commands/gui.md", stdout=gui_md)
+    fake.answer("docs", "show", "commands/gui", stdout=gui_md)
+    fake.answer("docs", "show", "commands/overview.md", stdout=overview_md)
+    fake.answer("docs", "show", "commands/overview", stdout=overview_md)
+    fake.answer("docs", "show", "missing", stderr="unknown topic: missing\n", returncode=1)
+    fake.answer(
+        "docs",
+        "search",
+        "no viewer",
+        stdout=(
+            "commands/gui: Booley has no waveform viewer for now, so `gui` shows nothing.\n"
+            "commands/overview: | `gui` | Check a waveform selection; no viewer for now. See `commands/gui`. |\n"
+        ),
+    )
+    fake.answer("docs", "search", "preview_open", stdout='(no matches for "preview_open")\n')
+    fake.answer("docs", "search", "preview panel", stdout="intro: preview panel intro\n")
+
+
+def _assert_preview_guidance(text: str) -> None:
+    low = text.lower()
+    assert "no waveform viewer" not in low
+    assert "no viewer" not in low
+    assert "shows nothing" not in low
+    for phrase in (
+        "preview_open",
+        "t3 code's preview panel",
+        "loopback",
+        "host's browser cannot reach",
+        "repeat the full selection",
+    ):
+        assert phrase in low, f"missing {phrase!r} in:\n{text}"
+
+
+def test_waveform_view_guidance_depends_on_flag(tmp_path, monkeypatch, capfd):
+    from booley.bwave import cli
+    from tests.docs.test_current_version_docs import history_failures
+
+    _install_guidance_fake(tmp_path, monkeypatch)
+
+    def _run_cli(*argv: str) -> tuple[int, str, str]:
+        monkeypatch.setattr(sys, "argv", ["bwave", *argv])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        out, err = capfd.readouterr()
+        return (exc.value.code if isinstance(exc.value.code, int) else 1), out, err
+
+    _setup_waveform_view_project(tmp_path / "on", monkeypatch, flag_on=True)
+    rc, top_on, _ = _run_cli("--help")
+    assert rc == 0 and "no viewer" not in top_on.lower() and "preview panel" in top_on.lower()
+
+    rc, gui_help_on, _ = _run_cli("gui", "--help")
+    assert rc == 0 and "--append" not in gui_help_on
+    _assert_preview_guidance(gui_help_on)
+
+    skill_on = [_run_cli(*a) for a in (("skill",), ("skill", "--"), ("@dut", "skill"))]
+    for rc, out, _ in skill_on:
+        assert rc == 0 and "## Reach for `wave` first" in out
+        _assert_preview_guidance(out)
+
+    gui_doc_on = [
+        _run_cli(*a)
+        for a in (
+            ("docs", "show", "commands/gui"),
+            ("docs", "show", "commands/gui.md"),
+            ("docs", "show", "--", "commands/gui"),
+        )
+    ]
+    for rc, out, _ in gui_doc_on:
+        assert rc == 0 and out.startswith("# gui\n")
+        _assert_preview_guidance(out)
+
+    overview_on = [
+        _run_cli(*a)
+        for a in (
+            ("docs", "show", "commands/overview"),
+            ("docs", "show", "commands/overview.md"),
+            ("docs", "show", "--", "commands/overview"),
+        )
+    ]
+    for rc, out, _ in overview_on:
+        assert rc == 0 and "no viewer for now" not in out.lower()
+        assert "preview panel" in out.lower() and "| `wave` |" in out
+
+    rc, search_none, _ = _run_cli("docs", "search", "no viewer")
+    assert rc == 0 and search_none.strip() == '(no matches for "no viewer")'
+    for argv in (("docs", "search", "preview_open"), ("docs", "search", "--", "preview_open")):
+        rc, search_hit, _ = _run_cli(*argv)
+        assert rc == 0 and "commands/gui:" in search_hit and "preview_open" in search_hit
+    rc, search_panel, _ = _run_cli("docs", "search", "preview panel")
+    assert rc == 0 and all(
+        t in search_panel for t in ("commands/gui:", "commands/overview:", "intro:")
+    )
+
+    for argv, expected_rc, expected_err in (
+        (("docs", "show", "missing"), 1, "unknown topic"),
+        (("skill", "--bogus"), 2, "--bogus"),
+    ):
+        rc, _, err = _run_cli(*argv)
+        assert rc == expected_rc and expected_err in err
+
+    assert (
+        history_failures(
+            {
+                "bwave --help": top_on,
+                "bwave gui --help": gui_help_on,
+                "bwave skill": skill_on[0][1],
+                "commands/gui": gui_doc_on[0][1],
+                "commands/overview": overview_on[0][1],
+            }
+        )
+        == []
+    )
+
+    _setup_waveform_view_project(tmp_path / "off", monkeypatch, flag_on=False)
+    rc, top_off, _ = _run_cli("--help")
+    assert rc == 0 and "no viewer for now" in top_off and "preview_open" not in top_off
+    rc, gui_help_off, _ = _run_cli("gui", "--help")
+    assert rc == 0 and "Booley has no waveform viewer for now" in gui_help_off
+    assert "--append" in gui_help_off and "preview_open" not in gui_help_off
+    for argv, expected in (
+        (("skill",), "Booley has no waveform viewer for now"),
+        (("docs", "show", "commands/gui"), "Booley has no waveform viewer for now"),
+        (("docs", "show", "commands/overview"), "no viewer for now"),
+    ):
+        rc, out, _ = _run_cli(*argv)
+        assert rc == 0 and expected in out and "preview_open" not in out
+
+
+def test_skill_waveform_view_example_executes_cleanly(tmp_path, monkeypatch, fake_rust, capsys):
+    import shlex
+
+    from booley.bwave import cli, gui_guidance
+    from booley.bwave import view_url as vu
+
+    proj = _setup_waveform_view_project(tmp_path, monkeypatch, flag_on=True)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "dut")
+    fake_rust["signals"] = ["tb.clk", "tb.dut.valid", "tb.dut.ready", "tb.dut.data"]
+
+    rendered = gui_guidance.render_skill("## Showing the human a waveform\nold\n")
+    example = next(line for line in rendered.splitlines() if line.startswith("bwave gui "))
+    monkeypatch.setattr(sys, "argv", shlex.split(example))
+    cli.main()
+    url = capsys.readouterr().out.strip()
+    selection = vu.parse_view_url(url)
+    assert [(g.name, tuple(r.name for r in g.rows)) for g in selection.groups] == [
+        ("Control", ("tb.dut.valid", "tb.dut.ready")),
+        ("Data", ("tb.dut.data",)),
+    ]
+
+
+def test_waveform_view_guidance_error_propagation_and_fallbacks(tmp_path, monkeypatch, capfd):
+    from booley.bwave import cli
+    from tests.bwave.native_binary import fake_native_binary
+
+    _setup_waveform_view_project(tmp_path, monkeypatch, flag_on=True)
+    fake = fake_native_binary(tmp_path / "bin", monkeypatch)
+    fake.answer("skill", stdout="partial\n", stderr="skill err\n", returncode=2)
+    fake.answer("docs", "show", "commands/overview", stderr="ov err\n", returncode=3)
+    fake.answer("docs", "show", "--bad", stderr="bad flag\n", returncode=2)
+    fake.answer("docs", "search", "boom", stderr="search err\n", returncode=4)
+    fake.answer("docs", "search", "preview panel", stdout="intro: preview panel\n")
+
+    def _run_cli(*argv: str) -> tuple[int, str, str]:
+        monkeypatch.setattr(sys, "argv", ["bwave", *argv])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        out, err = capfd.readouterr()
+        return (exc.value.code if isinstance(exc.value.code, int) else 1), out, err
+
+    rc, out, err = _run_cli("skill")
+    assert rc == 2 and "partial" in out and "skill err" in err
+
+    rc, _, err = _run_cli("docs", "show", "commands/overview")
+    assert rc == 3 and "ov err" in err
+
+    rc, _, err = _run_cli("docs", "show", "--bad")
+    assert rc == 2 and "bad flag" in err
+
+    rc, _, err = _run_cli("docs", "search", "boom")
+    assert rc == 4 and "search err" in err
+
+    rc, _, err = _run_cli("docs", "search", "preview panel")
+    assert rc == 3 and "ov err" in err
+
+    fake2 = fake_native_binary(tmp_path / "bin2", monkeypatch)
+    fake2.answer("skill", stdout="# bwave skill\n\nQuery commands only.\n")
+    rc, out, _ = _run_cli("skill")
+    assert rc == 0 and "## Showing the human a waveform" in out
+    _assert_preview_guidance(out)

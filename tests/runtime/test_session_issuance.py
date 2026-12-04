@@ -27,6 +27,7 @@ from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.session_issuance_support import (
     SANDBOX_IMAGE_ID,
+    SHIPPED_T3_POLICY,
     install_trusted_validator,
     issue_project,
     reseal,
@@ -3524,6 +3525,8 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     }
 
     off_spec, off_path, _ = issue_project(project, agent_app="claude")
+    policy_file = runtime_spec.t3_policy_path(project)
+    assert policy_file.read_bytes() == SHIPPED_T3_POLICY
     expected_post_start = (
         "(cp /home/agent/.claude-creds-seed.json /home/agent/.claude/.credentials.json "
         "&& chmod 600 /home/agent/.claude/.credentials.json) 2>/dev/null || true; "
@@ -3531,23 +3534,16 @@ def test_sandbox_login_flag_controls_subscription_seeding(
         "&& chmod 600 /home/agent/.codex/auth.json) 2>/dev/null || true; "
         f"{dc._runtime_start_tail(off_spec['postStartCommand'].rsplit(' && ', 1)[-1])}"
     )
-    expected_post_create = (
+    assert off_spec["postCreateCommand"] == (
         "cp -n /home/agent/.claude-config-seed.json /home/agent/.claude.json 2>/dev/null || true; "
         f"{expected_post_start}"
     )
-    assert off_spec["postCreateCommand"] == expected_post_create
     assert off_spec["postStartCommand"] == expected_post_start
     assert seed_targets <= set(_targets(off_spec))
     assert (
         off_spec["remoteEnv"]["CLAUDE_CODE_OAUTH_TOKEN"] == "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
     )
-    policy_file = runtime_spec.t3_policy_path(project)
-    off_scripts = json.loads(policy_file.read_bytes())["settings"]["defaultProjectScripts"][
-        "value"
-    ]
-    assert [s["id"] for s in off_scripts] == ["booley-worktree-prepare", "booley-dashboard"]
-    off_volumes = _volumes(off_spec)
-    off_mounts = set(_targets(off_spec))
+    off_volumes, off_mounts = _volumes(off_spec), set(_targets(off_spec))
 
     _set_toml(project, request, _SANDBOX_LOGIN_TOML + _CLAUDE_AND_CODEX)
     (home / ".claude.json").write_bytes(json.dumps({"primaryApiKey": "SYNTHETIC"}).encode())
@@ -3563,11 +3559,14 @@ def test_sandbox_login_flag_controls_subscription_seeding(
     assert not any(t in _hooks(on_spec) for t in seed_targets)
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in on_spec["remoteEnv"]
     assert _volumes(on_spec) == off_volumes
-    assert on_outcome.mounts.login_seeds == ()
-    assert on_outcome.mounts.config_seed is False
+    assert on_outcome.mounts.login_seeds == () and on_outcome.mounts.config_seed is False
     on_policy_bytes = policy_file.read_bytes()
-    on_scripts = json.loads(on_policy_bytes)["settings"]["defaultProjectScripts"]["value"]
-    assert [s["id"] for s in on_scripts] == [
+    on_policy = json.loads(on_policy_bytes)
+    assert on_policy["limits"]["providers"] == {
+        "allowedDrivers": ["claudeAgent", "codex"],
+        "instances": {"codex": {"locked": True}},
+    }
+    assert [s["id"] for s in on_policy["settings"]["defaultProjectScripts"]["value"]] == [
         "booley-worktree-prepare",
         "booley-dashboard",
         "booley-signin-claude",
@@ -3586,6 +3585,13 @@ def test_sandbox_login_flag_controls_subscription_seeding(
         exp_spec["remoteEnv"]["CLAUDE_CODE_OAUTH_TOKEN"] == "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
     )
     runtime_spec.validate(project, exp_spec, exp_path)
+
+    _set_toml(project, request, _SANDBOX_LOGIN_TOML + _CLAUDE_ONLY)
+    claude_spec, claude_path, _ = issue_project(project, agent_app="claude")
+    assert json.loads(runtime_spec.t3_policy_path(project).read_bytes())["limits"][
+        "providers"
+    ] == {"allowedDrivers": ["claudeAgent"], "instances": {"codex": {"locked": True}}}
+    runtime_spec.validate(project, claude_spec, claude_path)
 
 
 def test_sandbox_login_toggle_without_host_seeds_invalidates_container_reuse(
@@ -3641,8 +3647,6 @@ def test_sandbox_login_toggle_without_host_seeds_invalidates_container_reuse(
 def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
     policy: str, issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
-    from booley.config import feature_flags
-
     auth_token.store_token("SYNTHETIC_STORED_CODEX", "codex")
     toml = _mixed_toml("api_key", policy)
     env = {
@@ -3650,16 +3654,42 @@ def test_sandbox_login_flag_leaves_non_subscription_specs_unchanged(
         **(_GATEWAY_ENV if policy == "gateway" else {}),
     }
     project, _ = _multi_cli_host(issued, monkeypatch, request, toml, env=env)
-    off_spec, _, _ = issue_project(project, agent_app="claude")
-    off_policy = runtime_spec.t3_policy_path(project).read_bytes()
+    off_spec, off_path, off_issuance = issue_project(project, agent_app="claude")
+    policy_file = runtime_spec.t3_policy_path(project)
+    assert policy_file.read_bytes() == SHIPPED_T3_POLICY
 
     _set_toml(project, request, _SANDBOX_LOGIN_TOML + toml)
-    assert feature_flags.feature_enabled("sandbox-login", feature_flags.enabled_features(project))
-    on_spec, on_path, _ = issue_project(project, agent_app="claude")
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy digest label"):
+        runtime_spec.validate(project, off_spec, off_path)
+    on_spec, on_path, on_issuance = issue_project(project, agent_app="claude")
 
-    assert dc.render_devcontainer_json(on_spec) == dc.render_devcontainer_json(off_spec)
-    assert runtime_spec.t3_policy_path(project).read_bytes() == off_policy
+    on_policy_bytes = policy_file.read_bytes()
+    on_body = runtime_spec.without_issuance_labels(on_spec)
+    off_body = runtime_spec.without_issuance_labels(off_spec)
+    digest_label = f"io.booley.t3-policy-sha256={hashlib.sha256(on_policy_bytes).hexdigest()}"
+    assert on_body["runArgs"] == [*off_body["runArgs"], "--label", digest_label]
+    assert {k: v for k, v in on_body.items() if k != "runArgs"} == {
+        k: v for k, v in off_body.items() if k != "runArgs"
+    }
+    assert on_issuance.spec_sha256 != off_issuance.spec_sha256
+    assert not runtime_spec.labels_cover(
+        on_issuance, dict(item.split("=", 1) for item in runtime_spec.labels(off_issuance))
+    )
+    assert not runtime_spec.labels_cover(
+        off_issuance, dict(item.split("=", 1) for item in runtime_spec.labels(on_issuance))
+    )
+    assert json.loads(on_policy_bytes)["limits"]["providers"]["instances"] == {
+        "codex": {"locked": True}
+    }
     runtime_spec.validate(project, on_spec, on_path)
+
+    policy_file.write_bytes(SHIPPED_T3_POLICY)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="issued T3 Code policy"):
+        runtime_spec.validate(project, on_spec, on_path)
+
+    _set_toml(project, request, toml)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="issuance labels differ"):
+        runtime_spec.validate(project, on_spec, on_path)
 
 
 def test_validate_rejects_mismatched_t3_policy_digest_label(

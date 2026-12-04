@@ -6,7 +6,10 @@ import contextlib
 import os
 import shutil
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
+
+from booley.runtime.pid import ProcessIdentity, capture_process_identity
 
 
 @dataclass(frozen=True)
@@ -70,3 +73,85 @@ def _cpu_capacity(cgroup: Path) -> float:
         return min(capacity, count) if count > 0 else capacity
     except (OSError, ValueError):
         return capacity
+
+
+@dataclass(frozen=True)
+class ProcessResources:
+    """Revalidated tree measurements; CPU percent uses one core as 100%."""
+
+    cpu_percent: float | None = None
+    memory: int | None = None
+    peak_memory: int | None = None
+
+
+def _process_tree(identity: ProcessIdentity, proc_root: Path) -> frozenset[ProcessIdentity]:
+    pending: list[int] = [identity.pid]
+    found: dict[int, ProcessIdentity] = {}
+    for _ in range(4096):
+        if not pending:
+            return frozenset(found.values())
+        pid = pending.pop()
+        if pid in found:
+            continue
+        current = capture_process_identity(pid, proc_root=proc_root)
+        if current is None or (pid == identity.pid and current != identity):
+            raise ValueError("process tree identity changed")
+        found[pid] = current
+        tasks = list(islice((proc_root / str(pid) / "task").iterdir(), 4097))
+        if not tasks or len(tasks) > 4096:
+            raise ValueError("process tree tasks unavailable or over bound")
+        for task in tasks:
+            children = (task / "children").read_text(encoding="utf-8").split()
+            if len(children) > 4096 or len(pending) + len(children) > 4096:
+                raise ValueError("process tree over bound")
+            pending.extend(int(child) for child in children)
+    raise ValueError("process tree over bound")
+
+
+def _process_sample(identity: ProcessIdentity, proc_root: Path) -> tuple[int, int]:
+    directory = proc_root / str(identity.pid)
+    fields = (directory / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+    status = dict(
+        line.split(":", 1)
+        for line in (directory / "status").read_text(encoding="utf-8").splitlines()
+        if ":" in line
+    )
+    return int(fields[11]) + int(fields[12]), int(status["VmRSS"].split()[0]) * 1024
+
+
+class ProcessSampler:
+    """Bounded, revalidated Job process-tree deltas; incomplete trees are unavailable."""
+
+    def __init__(self, proc_root: Path = Path("/proc")) -> None:
+        self.proc_root = proc_root
+        self._previous: dict[
+            ProcessIdentity, tuple[float, frozenset[ProcessIdentity], int, int]
+        ] = {}
+
+    def sample(self, identity: ProcessIdentity, *, now: float) -> ProcessResources:
+        """Sample the process tree rooted at *identity*; failures leave measurements absent."""
+        try:
+            tree = _process_tree(identity, self.proc_root)
+            samples = [_process_sample(member, self.proc_root) for member in tree]
+            ticks, memory = sum(s[0] for s in samples), sum(s[1] for s in samples)
+            if _process_tree(identity, self.proc_root) != tree:
+                return ProcessResources()
+            previous = self._previous.get(identity)
+            cpu: float | None = None
+            peak = memory if previous is None else max(memory, previous[3])
+            if (
+                previous is not None
+                and now > previous[0]
+                and previous[1] == tree
+                and hasattr(os, "sysconf")
+            ):
+                cpu = max(
+                    0.0,
+                    (ticks - previous[2]) / os.sysconf("SC_CLK_TCK") / (now - previous[0]) * 100,
+                )
+            if len(self._previous) >= 4096:
+                self._previous.clear()
+            self._previous[identity] = now, tree, ticks, peak
+            return ProcessResources(cpu, memory, peak)
+        except (OSError, ValueError, KeyError, IndexError, ZeroDivisionError):
+            return ProcessResources()

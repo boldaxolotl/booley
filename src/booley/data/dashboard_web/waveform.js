@@ -1,7 +1,9 @@
 'use strict';
 
 const VIEW_PATH = '/waveform';
-const ALLOWED_PARAMS = new Set(['worktree', 'trace', 'row', 'group', 'ticks', 'marker', 'bracket', 'cursor']);
+const INLINE_ONLY_PARAMS = new Set(['trace', 'row', 'group', 'ticks', 'marker', 'bracket', 'cursor']);
+const ALLOWED_PARAMS = new Set(['worktree', 'record', ...INLINE_ONLY_PARAMS]);
+const RECORD_ID_RE = /^[0-9a-f]{32}$/;
 const RADIXES = new Set(['h', 'd', 'b']), COLORS = new Set(['red', 'blue', 'green']);
 const TICKS_RE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/, TICK_RE = /^(0|[1-9][0-9]*)$/, NEG_RE = /^-[1-9][0-9]*$/;
 const U64_KEYS = new Set(['start', 'end', 'tick', 'count', 'end_tick']), U64_MAX = 18446744073709551615n;
@@ -43,6 +45,12 @@ function parseUrl(url, recover) {
   const pairs = Array.from(new URLSearchParams(qIdx === -1 ? '' : noHash.slice(qIdx + 1)).entries());
   const unknown = [...new Set(pairs.map(([k]) => k).filter((k) => !ALLOWED_PARAMS.has(k)))].sort();
   if (unknown.length > 0) throw new Error(`${unknown[0]}: not a view URL parameter`);
+  if (pairs.some(([k]) => k === 'record')) {
+    if (pairs.some(([k]) => INLINE_ONLY_PARAMS.has(k))) throw new Error('record: cannot be combined with inline selection parameters');
+    const [worktree, record] = [singleParam(pairs, 'worktree'), singleParam(pairs, 'record')];
+    if (!RECORD_ID_RE.test(record)) throw new Error('record: must be 32 lowercase hexadecimal characters');
+    return { recordRef: { worktree, record }, notices: [] };
+  }
   const [worktree, trace] = [singleParam(pairs, 'worktree'), singleParam(pairs, 'trace')];
   const [start, end] = parseTicks(singleParam(pairs, 'ticks'));
   const notices = [], rows = [], groups = [], markers = [];
@@ -65,27 +73,38 @@ function parseUrl(url, recover) {
   const cursor = rawC === null ? null : (recover && NEG_RE.test(rawC) ? (notices.push(`Cursor at tick ${rawC} is outside the trace.`), null) : parseTick(rawC, 'cursor'));
   return { selection: { worktree, trace, rows, groups, start, end, markers, bracket, cursor }, notices };
 }
-const parseViewUrl = (url) => parseUrl(url, false).selection, parsePageUrl = (url) => parseUrl(url, true);
+const parseViewUrl = (url) => { const r = parseUrl(url, false); return r.recordRef || r.selection; };
+const parsePageUrl = (url) => parseUrl(url, true);
 const allRows = (sel) => [...(sel.rows || []), ...(sel.groups || []).flatMap((g) => g.rows)];
+const buildRecordRequest = (worktree, recordId) => `/api/waveform/record?${new URLSearchParams({ worktree, record: recordId })}`;
 
-function buildRequests(selection, columns, viewId, range) {
+function buildRequests(selection, columns, viewId, range, recordId = null) {
   const r = range || { start: selection.start, end: selection.end };
-  const flat = allRows(selection), info = new URLSearchParams({ worktree: selection.worktree, trace: selection.trace });
-  flat.forEach((row) => info.append('row', row.name));
-  const win = new URLSearchParams({ worktree: selection.worktree, trace: selection.trace, view: viewId });
-  flat.forEach((row) => win.append('row', `${row.name}%${row.radix}`));
+  const info = recordId
+    ? new URLSearchParams({ worktree: selection.worktree, record: recordId })
+    : new URLSearchParams({ worktree: selection.worktree, trace: selection.trace });
+  const win = recordId
+    ? new URLSearchParams({ worktree: selection.worktree, record: recordId, view: viewId })
+    : new URLSearchParams({ worktree: selection.worktree, trace: selection.trace, view: viewId });
+  if (!recordId) {
+    const flat = allRows(selection);
+    flat.forEach((row) => info.append('row', row.name));
+    flat.forEach((row) => win.append('row', `${row.name}%${row.radix}`));
+  }
   win.append('ticks', `${r.start}:${r.end}`);
   win.append('columns', String(Math.max(1, Math.floor(columns))));
   return { infoUrl: `/api/waveform/info?${info}`, windowUrl: `/api/waveform/window?${win}` };
 }
-const buildCursorRequest = (sel, tick, viewId) => {
+const buildCursorRequest = (sel, tick, viewId, recordId = null) => {
   const c = BigInt(tick), [s, e] = c === U64_MAX ? [c - 1n, c] : [c, c + 1n];
-  return buildRequests({ ...sel, start: s.toString(), end: e.toString() }, 1, viewId).windowUrl;
+  return buildRequests({ ...sel, start: s.toString(), end: e.toString() }, 1, viewId, null, recordId).windowUrl;
 };
 
-function buildPointRequest(selection, tick, viewId) {
-  const pt = new URLSearchParams({ worktree: selection.worktree, trace: selection.trace, view: viewId });
-  allRows(selection).forEach((row) => pt.append('row', `${row.name}%${row.radix}`));
+function buildPointRequest(selection, tick, viewId, recordId = null) {
+  const pt = recordId
+    ? new URLSearchParams({ worktree: selection.worktree, record: recordId, view: viewId })
+    : new URLSearchParams({ worktree: selection.worktree, trace: selection.trace, view: viewId });
+  if (!recordId) allRows(selection).forEach((row) => pt.append('row', `${row.name}%${row.radix}`));
   pt.append('tick', BigInt(tick).toString());
   return `/api/waveform/point?${pt}`;
 }
@@ -404,7 +423,7 @@ function boot() {
   const [zoomInBtn, zoomOutBtn, fitBtn] = ['wave-zoom-in', 'wave-zoom-out', 'wave-fit'].map(byId);
   const [cornerEl, valuesHeadEl, namesEl, valuesEl, plotEl, canvasEl] = ['wave-corner', 'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas'].map(byId);
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
-  let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [];
+  let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
@@ -433,7 +452,7 @@ function boot() {
   const currentWidth = () => Math.max(1, Math.floor(plotEl.clientWidth));
   function fetchCursor(tick) {
     cursorBusy = true;
-    fetch(buildCursorRequest(selection, tick, `${viewId}-cursor`), { cache: 'no-store' }).then((r) => readResponse(r, parseWindowJson))
+    fetch(buildCursorRequest(selection, tick, `${viewId}-cursor`, recordId), { cache: 'no-store' }).then((r) => readResponse(r, parseWindowJson))
       .then((d) => { cursorBusy = false; if (!fatal) { cursorWindow = d; redraw(); } })
       .catch((e) => { cursorBusy = false; if (fatal) return; if (e?.status !== 409) cursorErr = `Cursor at tick ${tick}: could not read exact values (${e?.message || e}).`; redraw(); });
   }
@@ -467,7 +486,7 @@ function boot() {
     if (windowController) windowController.abort();
     const ctrl = (windowController = new AbortController()), seq = ++windowSeq;
     requestedWidth = width; windowBusy = true;
-    fetch(buildRequests(selection, width, viewId, { start: viewStart, end: viewEnd }).windowUrl, { cache: 'no-store', signal: ctrl.signal })
+    fetch(buildRequests(selection, width, viewId, { start: viewStart, end: viewEnd }, recordId).windowUrl, { cache: 'no-store', signal: ctrl.signal })
       .then((res) => readResponse(res, parseWindowJson))
       .then((data) => {
         if (fatal || seq !== windowSeq) return;
@@ -491,7 +510,7 @@ function boot() {
     cursorTick = tick; cursorData = null; cursorPending = true; redraw();
     if (pointController) pointController.abort();
     const ctrl = (pointController = new AbortController()), seq = ++pointSeq;
-    fetch(buildPointRequest(selection, tick, viewId), { cache: 'no-store', signal: ctrl.signal })
+    fetch(buildPointRequest(selection, tick, viewId, recordId), { cache: 'no-store', signal: ctrl.signal })
       .then((res) => readResponse(res, parseWindowJson))
       .then((data) => { if (!fatal && seq === pointSeq) { cursorPending = false; cursorData = data; clearTransientError(); redraw(); } })
       .catch((err) => {
@@ -506,16 +525,34 @@ function boot() {
   };
   const canvasX = (clientX) => clientX - (canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect().left : 0);
 
-  try { ({ selection, notices: parseNotices } = parsePageUrl(location.pathname + location.search)); } catch (err) { showError(err.message); return; }
-  viewStart = BigInt(selection.start); viewEnd = BigInt(selection.end);
-  showNotices(parseNotices); namesEl.replaceChildren(...labelElements(selection, null));
-  populateValues(null);
-  const initialWidth = currentWidth();
-  fetch(buildRequests(selection, initialWidth, viewId).infoUrl, { cache: 'no-store' })
-    .then((res) => readResponse(res, parseWindowJson))
-    .then((data) => { if (!fatal) { latestInfo = data; redraw(); } })
-    .catch((err) => { if (!fatal) onFail(err); });
-  fetchWindow(initialWidth);
+  function startSelection(sel, notices) {
+    selection = sel; parseNotices = notices;
+    viewStart = BigInt(selection.start); viewEnd = BigInt(selection.end);
+    showNotices(parseNotices); namesEl.replaceChildren(...labelElements(selection, null));
+    populateValues(null);
+    const initialWidth = currentWidth();
+    fetch(buildRequests(selection, initialWidth, viewId, null, recordId).infoUrl, { cache: 'no-store' })
+      .then((res) => readResponse(res, parseWindowJson))
+      .then((data) => { if (!fatal) { latestInfo = data; redraw(); } })
+      .catch((err) => { if (!fatal) onFail(err); });
+    fetchWindow(initialWidth);
+  }
+  let parsed;
+  try { parsed = parsePageUrl(location.pathname + location.search); } catch (err) { showError(err.message); return; }
+  if (parsed.recordRef) {
+    recordId = parsed.recordRef.record;
+    fetch(buildRecordRequest(parsed.recordRef.worktree, recordId), { cache: 'no-store' })
+      .then((res) => readResponse(res, parseWindowJson))
+      .then((data) => {
+        if (fatal) return;
+        if (!data || !data.selection) { showError('View record response was incomplete.'); return; }
+        const notices = data.trace_changed ? ['The trace changed since this view was made.'] : [];
+        startSelection(data.selection, notices);
+      })
+      .catch((err) => { if (!fatal) onFail(err); });
+  } else {
+    startSelection(parsed.selection, parsed.notices);
+  }
 
   canvasEl.addEventListener('wheel', (e) => {
     if (!isReady() || !e.deltaY) return;
@@ -568,7 +605,7 @@ function boot() {
   const media = matchMedia('(prefers-color-scheme: dark)');
   if (media && media.addEventListener) media.addEventListener('change', () => redraw());
   window.addEventListener('resize', () => {
-    if (fatal) return;
+    if (fatal || !selection) return;
     const nextWidth = currentWidth();
     if (nextWidth !== requestedWidth) fetchWindow(nextWidth);
   });
@@ -576,7 +613,7 @@ function boot() {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    parseViewUrl, parsePageUrl, buildRequests, buildCursorRequest, buildPointRequest, parseWindowJson,
+    parseViewUrl, parsePageUrl, buildRecordRequest, buildRequests, buildCursorRequest, buildPointRequest, parseWindowJson,
     zoomWindow, panWindow, fitWindow, xToTick, buildDrawing, renderWaveform, readPalette,
   };
 } else { boot(); }
