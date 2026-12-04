@@ -56,6 +56,20 @@ _PASSED = frozenset({"pass", "warn"})
 _FAILED = frozenset({"fail", "attention"})
 
 
+def _resolve_thread_titles(
+    titles: ThreadTitles,
+    unfinished: Sequence[JobView],
+    finished: Sequence[JobView],
+    limit: int | None,
+) -> Mapping[str, str]:
+    shown = finished if limit is None or limit >= len(finished) else finished[:limit]
+    return titles.resolve(
+        job.record.thread
+        for job in (*unfinished, *shown)
+        if job.record.client == "claude" and job.record.thread
+    )
+
+
 def read_snapshot(
     reader: JobReader,
     sampler: ResourceSampler,
@@ -84,16 +98,7 @@ def read_snapshot(
     review = read_review_status(worktree, main_booley_dir=booley_dir)
     unfinished, finished = _listed(mine)
     unfinished = _sample_live_jobs(unfinished, processes, sample_now)
-    shown = (
-        finished
-        if results_limit is None or results_limit >= len(finished)
-        else finished[:results_limit]
-    )
-    names = titles.resolve(
-        job.record.thread
-        for job in (*unfinished, *shown)
-        if job.record.client == "claude" and job.record.thread
-    )
+    names = _resolve_thread_titles(titles, unfinished, finished, results_limit)
     return {
         "header": _header(
             worktree, branch, resources, admission, worktree_count, measurement, review
