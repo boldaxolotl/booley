@@ -22,8 +22,9 @@
 .table-wrap { overflow-x: auto; }
 .report-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
 .report-table th, .report-table td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
-.report-table th { font-weight: 600; color: var(--muted-foreground); background: var(--muted); }
+.report-table th { font-weight: 600; color: var(--muted-foreground); background: var(--muted); white-space: nowrap; }
 .report-list { margin: 0; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.2rem; }
+.report-list li { min-width: 0; overflow-wrap: anywhere; }
 .report-pre { margin: 0.45rem 0 0; padding: 0.65rem 0.75rem; border: 1px solid var(--border); border-radius: calc(var(--radius) - 0.125rem); background: var(--code-background); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.8rem; }
 .raw-json { padding: 0; }
 .raw-json > summary.results-summary { margin: 0; border: none; }
