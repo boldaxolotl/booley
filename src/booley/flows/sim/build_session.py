@@ -36,6 +36,7 @@ from booley.flows import edam as edam_layer
 from booley.flows.run_log import RUN_LOG_NAME
 from booley.flows.terminal_progress import announce_unit
 from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
@@ -111,7 +112,7 @@ _RESERVED_PREFIXES = (".booley-adapter-", ".a-")
 def _has_unhashed_source_name(prepared: PreparedSimulationBuild) -> bool:
     """Report a generation file the build-input snapshot skips by its name or folder.
 
-    An isolated Project exports its sources and headers into the generation, where
+    A Stealth Project exports its sources and headers into the generation, where
     a listed file named like one Booley writes (a reserved prefix, ``run.log`` or a
     file under the runtime-input folder) would escape the reuse key, so its edit
     would reuse a stale build. Only Booley's own run log and overlay are exempt.
@@ -218,16 +219,11 @@ def _compile_input_identity(project_root: Path, path: Path) -> str:
     return identity
 
 
-def project_compile_surface(
-    surface: TargetCompileSurface, *, include_operational_cores: bool = False
-) -> dict[str, str]:
+def project_compile_surface(surface: TargetCompileSurface) -> dict[str, str]:
     """Snapshot one already-resolved Target compile-input surface."""
     result: dict[str, str] = {}
-    paths = surface.authored_paths
-    if include_operational_cores:
-        paths += surface.operational_paths
     try:
-        for path in paths:
+        for path in surface.authored_paths:
             identity = _compile_input_identity(surface.project_root, path)
             if identity in result:
                 continue
@@ -287,12 +283,15 @@ _REUSE_DECLINING_ENVIRONMENT = ("EDALIZE_LAUNCHER", "MAKEFLAGS", "MFLAGS")
 
 
 def _verilator_reuse_key(
-    prepared: PreparedSimulationBuild, inputs: Mapping[str, str], environment: Mapping[str, str]
+    prepared: PreparedSimulationBuild,
+    inputs: Mapping[str, str],
+    environment: Mapping[str, str],
+    variant: str,
 ) -> tuple[str, build_reuse.VerilatorIdentity] | None:
     """Key a stock Edalize Verilator recipe by its complete pre-build identity.
 
-    Trace and coverage variants each own a slot, so the variant needs no
-    gate; Doctor's deliberately broken self-test image is never retained.
+    The variant is keyed, so no two variants share a key even when their builds
+    are identical; Doctor's deliberately broken self-test image is never retained.
     Includes, dependency cores and C++/DPI sources are accepted: the
     post-build read closure proves what was actually read.
     """
@@ -312,8 +311,11 @@ def _verilator_reuse_key(
         python_recipe = _python_recipe_identity()
         if identity is None or python_recipe is None:
             return None
+        keyed_inputs = _jobs_neutral_inputs(prepared, inputs)
+        if keyed_inputs is None:
+            return None
         record = _verilator_key_record(
-            prepared, inputs, identity, python_recipe, build_environment
+            prepared, keyed_inputs, identity, python_recipe, build_environment, variant
         )
         return _json_digest(record), identity
     except (OSError, UnicodeError, yaml.YAMLError, importlib.metadata.PackageNotFoundError):
@@ -336,12 +338,14 @@ def _verilator_key_record(
     identity: build_reuse.VerilatorIdentity,
     python_recipe: str,
     build_environment: Mapping[str, str],
+    variant: str,
 ) -> dict[str, object]:
     """Assemble everything a Verilator reuse key hashes."""
     return {
         "schema": 1,
         "tool_kind": "verilator",
         "target": prepared.target_identity,
+        "variant": variant,
         "inputs": dict(inputs),
         "cores": dict(prepared.core_closure or {}),
         "tool": identity.digest,
@@ -351,6 +355,7 @@ def _verilator_key_record(
             build_environment, prepared.build_root, identity
         ),
         "target_environment": sorted(_generation_neutral(prepared).items()),
+        "option_patch": prepared.option_patch.to_json() if prepared.option_patch else None,
     }
 
 
@@ -366,6 +371,44 @@ def _generation_neutral(prepared: PreparedSimulationBuild) -> dict[str, str]:
         name: value.replace(generation, "<generation>")
         for name, value in prepared.environment.items()
     }
+
+
+def _jobs_neutral_inputs(
+    prepared: PreparedSimulationBuild, inputs: Mapping[str, str]
+) -> dict[str, str] | None:
+    """Return *inputs* with Booley's own make jobs count left out of the key.
+
+    The count follows the Job's core share, so it differs between otherwise
+    identical runs. FuseSoC writes it into the Makefile's compile line and the
+    EDAM's ``make_options`` list; each carrier is keyed by the text around that
+    one token. ``None`` when a carrier does not hold Booley's options exactly
+    once, so reuse declines instead of keying something unproven.
+    """
+    keyed = dict(inputs)
+    if not prepared.booley_make_options:
+        return keyed
+    jobs, *rest = (re.escape(option) for option in prepared.booley_make_options)
+    patterns = {
+        prepared.build_root / "Makefile": re.compile(
+            rf"(?m) (?P<jobs>{jobs})" + "".join(f" {option}" for option in rest) + "$"
+        ),
+        prepared.resolved.edam_path: re.compile(
+            rf"(?m)^(?P<indent>[ \t]*)- (?P<jobs>{jobs})"
+            + "".join(rf"\n(?P=indent)- {option}" for option in rest)
+            + "$"
+        ),
+    }
+    for path, pattern in patterns.items():
+        text = path.read_text(encoding="utf-8")
+        matches = list(pattern.finditer(text))
+        if len(matches) != 1:
+            return None
+        start, end = matches[0].span("jobs")
+        # The prefix keeps a neutral digest distinct from any raw SHA-256.
+        keyed[path.relative_to(prepared.work_root).as_posix()] = "booley-jobs-neutral:" + (
+            _json_digest([text[:start], text[end:]])
+        )
+    return keyed
 
 
 def _ambient_environment(prepared: PreparedSimulationBuild) -> dict[str, str]:
@@ -521,12 +564,12 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             hooks
             or prepared.eda_tool != "verilator"
             or (
-                fusesoc_registry.native_cores_ignored(self.handle.project_root)
+                stealth_cores_enabled(self.handle.project_root)
                 and _has_unhashed_source_name(prepared)
             )
         ):
             return None
-        keyed = _verilator_reuse_key(prepared, inputs, os.environ)
+        keyed = _verilator_reuse_key(prepared, inputs, os.environ, self.variant)
         if keyed is None:
             return None
         key, self._verilator_identity = keyed

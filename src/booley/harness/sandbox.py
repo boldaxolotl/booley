@@ -103,18 +103,6 @@ class DockerSandboxConfig:
 # ---------------------------------------------------------------------------
 
 
-def _append_auth_mounts(
-    docker_cmd: list[str], plans: tuple[auth_token.CredentialPlan, ...]
-) -> None:
-    """Mount only the logins of the Project's listed CLIs that their policies permit."""
-    for plan in plans:
-        if plan.subscription_seed:
-            relative = ".claude/.credentials.json" if plan.app == "claude" else ".codex/auth.json"
-            docker_cmd.extend(
-                ["-v", f"{_docker_mount_path(plan.subscription_seed)}:/home/agent/{relative}:ro"]
-            )
-
-
 def _append_persistent_volumes(docker_cmd: list[str]) -> None:
     """Append named Docker volumes for pip caching.
 
@@ -204,7 +192,6 @@ class DockerRunner:
 
         plans = self._credential_plans()
         self._append_api_key_env_file(docker_cmd, plans)
-        _append_auth_mounts(docker_cmd, plans)
         _append_persistent_volumes(docker_cmd)
         _append_extra_mounts(docker_cmd, self.config.extra_mounts)
         _append_env_vars(docker_cmd, self.config.extra_env, proxy_url)
@@ -315,6 +302,7 @@ class DockerRunner:
             resolve_default_cli,
         )
         from booley.config.agent_app import AgentAppError
+        from booley.core.booley_layout import BooleyLayoutError
 
         try:
             resolved = resolve_default_cli(None)
@@ -324,16 +312,19 @@ class DockerRunner:
             found = project_credential_policies(
                 self.worktree, selected=resolved[0] if resolved else None
             )
-        except BackendConfigError as exc:
-            # Fail closed: an invalid [agent.auth] may be what forbids a login, and the
-            # shell's job is EDA tools, so it starts without Agent CLI logins or keys.
+        except (BackendConfigError, BooleyLayoutError, OSError, ValueError) as exc:
+            # Fail closed: an invalid [agent.auth] may be what forbids a key,
+            # and the shell's job is EDA tools, so it starts without Agent CLI logins or keys.
             print(
                 f"warning: cannot resolve the Project's Agent CLIs ({exc}); "
                 "starting without Agent CLI logins or API keys",
                 file=sys.stderr,
             )
             return ()
-        return tuple(auth_token.credential_plan(cli, found.policies[cli]) for cli in found.clis)
+        return tuple(
+            auth_token.credential_plan(cli, found.policies[cli], include_login_file=False)
+            for cli in found.clis
+        )
 
     def _append_api_key_env_file(
         self, docker_cmd: list[str], plans: tuple[auth_token.CredentialPlan, ...] | None = None

@@ -45,7 +45,6 @@ from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEE
 from tests.sandbox_venue_fake import place
 
 issued = issuance_fixtures.issued
-issued_preview = issuance_fixtures.issued_preview
 docker = issuance_fixtures.docker
 trusted_validator = issuance_fixtures.trusted_validator
 issuable_project = issuance_fixtures.issuable_project
@@ -423,23 +422,24 @@ def project_local_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     reset_cache()
 
 
-def _reissue_with(prepared: runtime_spec.PreparedSessionSpec, project: Path) -> Callable:
+def _reissue_with(project: Path) -> Callable:
     """A ``reissue`` that issues the real spec and stamp, as the harness does."""
 
     def reissue(*_args, **_kwargs) -> None:
-        runtime_spec.issue_prepared(project, prepared)
+        runtime_spec.issue(runtime_spec.IssuanceRequest(project, None))
 
     return reissue
 
 
 def test_start_failure_keeps_reissued_spec_for_session_up(
-    project_local_booley_dir, issued_preview, host: _Host, monkeypatch: pytest.MonkeyPatch
+    project_local_booley_dir, issued, host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, prepared, _path, stamp = issued_preview
+    project, spec, _path, stamp = issued
+    assert {"customizations", "postAttachCommand"}.isdisjoint(spec)
     host.project = project
     runtime_spec.invalidate_project(str(project))  # the previous stamp is gone
     images = _images(host, _image(stamp.image_id))
-    images.reissue.side_effect = _reissue_with(prepared, project)
+    images.reissue.side_effect = _reissue_with(project)
     host.start_error = sr.SessionError("docker run failed")
 
     with pytest.raises(sr.SessionError, match="starting the new Sandbox"):
@@ -479,9 +479,9 @@ def test_interruption_after_reissue_keeps_old_sandbox_then_rerun_replaces(host: 
 
 
 def test_missing_or_withdrawn_stamp_refreshes(
-    project_local_booley_dir, issued_preview, host: _Host, monkeypatch: pytest.MonkeyPatch
+    project_local_booley_dir, issued, host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, prepared, _path, stamp = issued_preview
+    project, _spec, _path, stamp = issued
     host.project = project
     host.run_old_sandbox()
     root = str(project.resolve())
@@ -499,7 +499,7 @@ def test_missing_or_withdrawn_stamp_refreshes(
             assert issuance_invalidation.has_pending(project)
         assert not runtime_spec.stamp_path(project).exists(), case
         images = _images(host, _image(stamp.image_id))
-        images.reissue.side_effect = _reissue_with(prepared, project)
+        images.reissue.side_effect = _reissue_with(project)
 
         # Refresh completes the pending invalidation itself and carries on to replace.
         result = session_refresh.refresh(project, images)
@@ -824,7 +824,7 @@ def test_refresh_prepares_spec_in_host_egress_mode(project_local_booley_dir, iss
 
     images.prepare_spec(project, _image(stamp.image_id))
 
-    spec = images._spec.spec
+    spec = images._preview.spec
     networks = [spec["runArgs"][i + 1] for i, a in enumerate(spec["runArgs"]) if a == "--network"]
     assert networks == [dc.UNPROXIED_NETWORK]
     assert spec["containerEnv"]["BOOLEY_EGRESS"] == "unproxied"

@@ -20,7 +20,6 @@ import pytest
 from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
 from tests.conftest import MINIMAL_FST_BYTES
 from tests.flows.sim.test_simulation_record_crash_matrix import _KILLED, _run_killed
-from tests.flows.sim.test_trace_overlay import _needs_kill, _records
 from tests.time_budget import hang_guard_s, scaled
 
 from booley.bwave import waveform_store
@@ -31,8 +30,21 @@ from booley.flows.sim.backends import verilator as verilator_adapter
 from booley.flows.sim.backends.declared_streams import DeclaredTraceStreams
 from booley.flows.sim.staged_input_ledger import StagedInputLedger, sweep_cancelled_run_inputs
 from booley.flows.sim.trace_session import TraceSession
+from booley.runtime.pid import capture_process_identity
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="named pipes need POSIX")
+
+
+def _needs_kill(test):
+    test = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")(test)
+    return pytest.mark.skipif(
+        capture_process_identity(os.getpid()) is None, reason="needs a process identity"
+    )(test)
+
+
+def _records(project: Path) -> list[Path]:
+    return list((project / ".booley/.runtime/staged-runtime-inputs").glob("*.json"))
+
 
 _RUN_TIMEOUT_S = hang_guard_s()
 _VCD = (

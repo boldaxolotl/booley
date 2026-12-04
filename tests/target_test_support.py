@@ -108,7 +108,7 @@ def install_lenient_target_catalog(
 ) -> None:
     """Install the shared legacy-selection adapter for layer-focused Flow tests.
 
-    The adapter fakes Target selection and the setup argv only; tests that
+    The adapter fakes Target selection only; tests that
     resolve stub ``resolve_target_handle`` themselves.
     """
     monkeypatch.setattr(
@@ -116,24 +116,6 @@ def install_lenient_target_catalog(
         "build",
         classmethod(lambda _cls, root: _LenientCatalog(root, real_catalog_build, fallback_handle)),
     )
-
-    real_setup = fusesoc_registry.setup_command_for_handle
-
-    def setup_handle(handle: TargetHandle, *, library_plan=None, **kwargs):
-        if library_plan is None:
-            library_plan = fusesoc_registry.prepare_core_library_plan(handle.project_root)
-            try:
-                library_plan.operational_core(handle.core_file)
-            except fusesoc_registry.FuseSocError:
-                # A fallback handle names a .core no Project declares.
-                library_plan = fusesoc_registry.CoreLibraryPlan(
-                    library_plan.roots,
-                    library_plan.ignored_dirs,
-                    ((handle.core_file, handle.core_file),),
-                )
-        return real_setup(handle, library_plan=library_plan, **kwargs)
-
-    monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", setup_handle)
 
 
 def write_two_core_sim_project(root: Path, tests_toml: str, *, target: str = "sim") -> None:

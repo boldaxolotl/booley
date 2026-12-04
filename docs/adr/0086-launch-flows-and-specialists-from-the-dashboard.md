@@ -28,8 +28,9 @@ it cannot host a run that must outlive the Dashboard.
   a Sandbox shell's rights.
 - The worktree is fixed: it is the page's. The Run form offers the Flows and
   Specialists that worktree enables and, for a Flow, the Targets it can drive.
-- Rerun, cancel, waveform opening and other actions on an existing Job are out
-  of scope.
+- Rerun, cancel and other actions on an existing Job are out of scope; a
+  result card may link a waveform view
+  ([ADR 0098](0098-draw-scoped-waveform-views-from-b-wave-data.md)).
 
 ### Forms
 

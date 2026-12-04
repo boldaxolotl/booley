@@ -39,7 +39,7 @@ from booley.core.sandbox_layout import (
     T3_BASE_DIR_ENV,
     t3_project_base_dir,
 )
-from booley.runtime import auth_token, bundled_extensions
+from booley.runtime import auth_token
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.guarded_write import replace_regular_file
 from booley.runtime.incontainer_git_identity import (
@@ -85,7 +85,7 @@ SESSION_PIDS_LIMIT = 4096
 # --- Container-side paths (must match the booley-sandbox image) ---
 # BOOLEY_DIR_TARGET (imported above from ``sandbox_layout``) is where
 # ``.booley`` mounts; it is re-exported here for existing callers.
-AGENT_HOME = "/home/agent"  # non-root ``agent`` user (see data/docker/Dockerfile)
+AGENT_HOME = "/home/agent"  # non-root ``agent`` user (see data/docker/Dockerfile.base)
 
 # Workspace-relative basename of the Booley Directory. ``[sandbox] mask_paths``
 # needs it to notice entries that are visible through TWO container mounts:
@@ -102,131 +102,16 @@ BOOLEY_DIR_BASENAME = ".booley"
 # absolute host path instead of relying on env-var indirection here.
 DEFAULT_BOOLEY_DIR_SOURCE = "${localWorkspaceFolder}/.booley"
 
-# Verilog/SystemVerilog syntax highlighting: without an HDL grammar the
-# attached window renders every .v/.sv file as plain text. mshr-h's extension
-# ships the TextMate grammar (plus ctags-based navigation) and keeps linting
-# OFF by default, so it adds highlighting without competing with Booley's own
-# lint flow. Installed for every app — reading RTL isn't tied to which agent
-# is attached. It is the pinned VSIX bundled in the Sandbox
-# Image and installed by path: an egress-locked Sandbox cannot reach a gallery,
-# and VS Code pins a VSIX install so auto-update leaves it there.
-# ``Dockerfile.base`` carries the same version (tests enforce the lockstep).
-# The extension's ``package.json`` at ``_HDL_VERSION`` also claims the
-# ``.sdc``/``.xdc`` suffixes (recheck on a bump), so nothing else is required.
-_HDL_VERSION = "1.29.1"
-HDL_VSIX = f"/usr/local/libexec/booley/veriloghdl-{_HDL_VERSION}.vsix"
-
-# Microsoft's Live Preview hosts static HTML and renders it in an embedded
-# VS Code tab. Installed for every app so human-facing reports (including the
-# review HTML under the separately mounted Booley Directory) are viewable
-# without a browser in the sandbox. Bundled in the Sandbox Image and installed
-# by path, like the HDL extension above.
-_LIVE_PREVIEW_VERSION = "0.4.20"
-LIVE_PREVIEW_VSIX = f"/usr/local/libexec/booley/live-server-{_LIVE_PREVIEW_VERSION}.vsix"
-
-# The bundled extensions, as Doctor checks them in the attached window: built
-# from the same pins the spec installs.
-BUNDLED_EXTENSIONS = (
-    bundled_extensions.BundledExtension(
-        "Verilog-HDL", "mshr-h.veriloghdl", _HDL_VERSION, HDL_VSIX
-    ),
-    bundled_extensions.BundledExtension(
-        "Live Preview",
-        "ms-vscode.live-server",
-        _LIVE_PREVIEW_VERSION,
-        LIVE_PREVIEW_VSIX,
-        requirement="Live Preview needs VS Code 1.109 or newer",
-    ),
-)
-
-# Live Preview exposes its in-container HTTP/WebSocket servers through VS
-# Code's remote-port tunnel. VS Code's long-lived local process can retain a
-# dead tunnel after its original container exits, then hand that tunnel to a
-# later container asking for the same default 3000/3001 pair (F-14). Seed a
-# safe high port, disable restoration, and replace the seed with a fresh pair
-# from ``postAttachCommand`` before the extension activates.
-_LIVE_PREVIEW_SEED_PORT = 61000
-_LIVE_PREVIEW_SETTINGS = {
-    "remote.restoreForwardedPorts": False,
-    "livePreview.portNumber": _LIVE_PREVIEW_SEED_PORT,
-}
-
-# The Sandbox installs the framework and its Python dependencies system-wide;
-# a workspace ``.venv`` belongs to the host and is neither needed nor reliably
-# usable in the container.  VS Code's Python Environments extension otherwise
-# discovers it asynchronously and sends ``source .venv/bin/activate`` to every
-# new terminal.  Besides arriving several seconds after the prompt, that input
-# can land while an interactive CLI/TUI owns the terminal.  Set both the current
-# machine-scoped control and its legacy predecessor: the former takes
-# precedence in recent releases, while the latter covers older Python installs.
-_PYTHON_TERMINAL_SETTINGS = {
-    "python-envs.terminal.autoActivationType": "off",
-    "python.terminal.activateEnvironment": False,
-}
-
-# Where each app reads its auth token inside the container (agent user's home).
-_APP_AUTH_TARGET = {
-    APP_CLAUDE: f"{AGENT_HOME}/.claude/.credentials.json",
-    APP_CODEX: f"{AGENT_HOME}/.codex/auth.json",
-}
-
 # Per-app home-state dir to persist across container rebuilds. The container's
 # writable layer is discarded on rebuild, so without this the agent loses its
 # plans, session transcripts, and todos (e.g. ~/.claude/plans/*.md). Backed by a
 # named Docker volume (see :func:`_state_volume_mount`).
 _APP_STATE_DIR = {APP_CLAUDE: f"{AGENT_HOME}/.claude", APP_CODEX: f"{AGENT_HOME}/.codex"}
 
-# Claude Code's user config (``~/.claude.json``) caches statsig feature-gate
-# evaluations — including staged-rollout / promotional model grants (e.g.
-# Fable) — plus the install stableID and onboarding state. It lives at
-# ``$HOME/.claude.json``, a *sibling* of the persisted ``~/.claude/`` state dir
-# (see ``_APP_STATE_DIR``), so the state volume does NOT cover it and it is
-# reborn empty on every container (re)create. A fresh config re-rolls the
-# stableID and drops the cached grants, so gated models silently vanish from
-# the in-container ``/model`` picker even when the CLI and
-# credentials match the host. We seed the container's copy from the host's
-# config (read-only bind + copy) so the grants carry over;
-# ``incontainer_register`` then merges the container-local ``mcpServers.booley``
-# entry on top (``upsert_claude`` preserves existing keys). Only Claude keeps
-# this cache — Codex has no equivalent.
-_CLAUDE_CONFIG_TARGET = f"{AGENT_HOME}/.claude.json"
-_CLAUDE_CONFIG_SEED_TARGET = f"{AGENT_HOME}/.claude-config-seed.json"
-
-# Both apps keep a REFRESHING credential in the file we mount, and both REWRITE
-# that file when the token refreshes:
-#   - Claude's ``~/.claude/.credentials.json`` holds the OAuth access + refresh
-#     tokens and is rewritten on every refresh.
-#   - Codex's ``~/.codex/auth.json`` holds a static API key only when signed in
-#     with one; a ChatGPT-subscription login stores refreshing OAuth tokens in
-#     the same file, and Codex rewrites it too.
-# Binding the host file read-only directly onto that path makes the in-container
-# refresh write FAIL — and in a headless Sandbox nothing on the host
-# refreshes on its behalf — so the session 401s the moment the mounted token
-# expires. Instead we bind the host credential read-only at a sidecar *seed* path
-# (outside the app's state dir, to dodge state-volume nesting) and copy it onto
-# the real credentials file, which lives on the writable state volume. The
-# in-container refresh can then rewrite the copy freely and the host file is
-# never touched.
-#
-# The copy runs on postStart as well as postCreate: a credential is the one piece
-# of seeded state that goes STALE while a container merely sits stopped. A
-# container created days ago and resumed with `docker start` used to keep its
-# long-dead create-time token and fail every agent session with "Not logged in".
-_APP_CREDS_SEED_TARGET = {
-    APP_CLAUDE: f"{AGENT_HOME}/.claude-creds-seed.json",
-    APP_CODEX: f"{AGENT_HOME}/.codex-auth-seed.json",
-}
-
-# Sidecar for the ROTATION-FREE credential stored by ``booley auth`` (Claude's
-# one-year setup-token, Codex's API key). It rides in as its own read-only bind
-# because the remoteEnv ``${localEnv:...}`` route cannot deliver it to VS
-# Code's "Reopen in Container": VS Code resolves localEnv against its own
-# process env, where the stored file is invisible. ``incontainer_register``
-# reads this sidecar on every container start and applies it container-side
-# (see :func:`booley.runtime.incontainer_setup.apply_stored_credential`), so every
-# entry point — VS Code, ``booley session``, headless drivers — sees the same
-# credential with no manual export. Same home-sidecar placement rationale as
-# ``_APP_CREDS_SEED_TARGET`` above.
+# Sidecar for the stored Codex API key written by ``booley auth --cli codex``.
+# Mounted read-only so ``incontainer_register`` applies it container-side on
+# every start (see :func:`booley.runtime.incontainer_setup.apply_stored_credential`).
+# Kept outside ``~/.codex`` to dodge state-volume nesting.
 _APP_TOKEN_SEED_TARGET = {
     app: f"{AGENT_HOME}/{name}" for app, name in auth_token.TOKEN_SEED_BASENAME.items()
 }
@@ -261,26 +146,6 @@ def mcp_post_start_command() -> str:
     ``BOOLEY_AGENT_CLIS``.
     """
     return "python -m booley.harness.incontainer_register"
-
-
-def live_preview_port_command() -> str:
-    """Shell command that assigns Live Preview fresh remote ports on attach."""
-    return "python -m booley.runtime.incontainer_live_preview"
-
-
-def post_attach_command() -> str:
-    """Run container UI compatibility setup before attached extensions activate."""
-    return live_preview_port_command()
-
-
-def _auth_target_for_app(app: str) -> str | None:
-    """Return the container-side auth-token path for *app*, or ``None``."""
-    return _APP_AUTH_TARGET.get(app)
-
-
-def _creds_seed_target_for_app(app: str) -> str | None:
-    """Return the sidecar seed path *app*'s host credential is bound at."""
-    return _APP_CREDS_SEED_TARGET.get(app)
 
 
 def _bind_mount(source: str, target: str, *, readonly: bool = False) -> str:
@@ -454,8 +319,9 @@ def sandbox_visible_expectation(spec: dict) -> dict:
 
 
 def sandbox_visible(spec: dict) -> dict:
-    """The host-independent content of *spec*: VS Code customizations, attach hook, volumes.
+    """The host-independent content of *spec*: editor keys and state volumes.
 
+    Only a previous release issued the editor keys (VS Code customizations, attach hook).
     State-volume names carry the host Project ID, so only their container targets count.
     """
     return {
@@ -595,15 +461,12 @@ def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[str]:
 class CliSeeds:
     """One Agent CLI's credential plan and the docker-path sources its seeds mount from.
 
-    A login or token source is mounted only when the plan selected that seed (the plan,
-    not the caller, decides what the CLI's ``[agent.auth]`` policy lets into the Sandbox);
-    the Claude config source is the plan's own seed, which the issuance validator rechecks.
+    A token source is mounted only when the plan selected that seed (the plan,
+    not the caller, decides what the CLI's ``[agent.auth]`` policy lets into the Sandbox).
     """
 
     plan: auth_token.CredentialPlan
-    login_source: str | None = None
     token_source: str | None = None
-    config_source: str | None = None
     # Host variables a Codex-on-the-gateway plan forwards (URL and one token source);
     # empty for every other plan. Only the issuance builder sets it and the validator
     # refuses gateway keys unless the record puts Codex on the gateway.
@@ -616,9 +479,7 @@ class _Seed:
 
     app: str
     policy: str
-    login: str | None
     token: str | None
-    config: str | None
     env_keys: tuple[str, ...]
 
 
@@ -631,9 +492,7 @@ def _planned_seeds(app: str, cli_seeds: Sequence[CliSeeds]) -> list[_Seed]:
         _Seed(
             seeds.plan.app,
             seeds.plan.policy,
-            seeds.login_source if seeds.plan.subscription_seed else None,
             seeds.token_source if seeds.plan.token_seed else None,
-            seeds.config_source,
             (*(key for key, _ in seeds.plan.values), *seeds.gateway_env),
         )
         for seeds in cli_seeds
@@ -648,37 +507,15 @@ def _runs_t3_code(seeds: Sequence[_Seed]) -> bool:
 def _cli_seed_mounts(
     seeds: Sequence[_Seed], project_id: str, legacy_clis: frozenset[str]
 ) -> list[str]:
-    """Per CLI, in order: token seed, login seed, Claude config seed, state volume.
+    """Per CLI, in order: Codex API-key seed (when stored), state volume.
 
     Then T3 Code's state volume when an Agent CLI is allowed.
     """
     mounts: list[str] = []
     for seed in seeds:
-        # Rotation-free credential stored by `booley auth` (see
-        # _APP_TOKEN_SEED_TARGET): mounted read-only for incontainer_register to
-        # apply on every start. Re-minting rewrites the host file in place (same
-        # inode), so a running container sees the fresh value on its next start;
-        # only `booley auth --clear` (an unlink) needs a container rebuild.
         token_target = _APP_TOKEN_SEED_TARGET.get(seed.app)
         if seed.token and token_target:
             mounts.append(_bind_mount(seed.token, token_target, readonly=True))
-        # The CLI's credential file is refreshed in-container (see
-        # _APP_CREDS_SEED_TARGET): bind the host credential read-only at the sidecar
-        # seed path and copy it onto the writable real path, so the in-container
-        # refresh can write. A direct read-only bind at the auth target would make
-        # that write fail and 401 the session once the token expires.
-        creds_target = _APP_CREDS_SEED_TARGET.get(seed.app)
-        if seed.login and creds_target:
-            mounts.append(_bind_mount(seed.login, creds_target, readonly=True))
-        # Seed source for the user config (Claude only): a read-only bind at a
-        # sidecar path outside ~/.claude/, copied into ~/.claude.json at create
-        # time so cached feature-gate grants (e.g. Fable) survive. See
-        # _CLAUDE_CONFIG_SEED_TARGET. Kept off the state volume on purpose.
-        if seed.config and seed.app == APP_CLAUDE:
-            mounts.append(_bind_mount(seed.config, _CLAUDE_CONFIG_SEED_TARGET, readonly=True))
-        # Persist the CLI's home-state dir (plans, transcripts, todos) across
-        # rebuilds. The creds bind is a sidecar OUTSIDE this dir, so the volume owns
-        # the real credentials file and the seeded copy lands on it writably.
         legacy = seed.app in legacy_clis and seed.policy == "subscription"
         state_mount = state_volume_mount(seed.app, project_id, seed.policy, legacy=legacy)
         if state_mount:
@@ -778,84 +615,6 @@ def _build_run_args(memory: str, memory_swap: str, egress: str) -> list[str]:
         if memory_swap:
             run_args += ["--memory-swap", memory_swap]
     return run_args
-
-
-def _seed_commands(seeds: Sequence[_Seed]) -> tuple[str | None, list[str]]:
-    """The Claude config-seed command (create only) and each CLI's credential-seed command."""
-    config_command = (
-        f"cp -n {_CLAUDE_CONFIG_SEED_TARGET} {_CLAUDE_CONFIG_TARGET} 2>/dev/null || true"
-        if any(seed.config and seed.app == APP_CLAUDE for seed in seeds)
-        else None
-    )
-    creds_commands = [
-        command
-        for seed in seeds
-        if (
-            command := _build_creds_seed_command(
-                bool(seed.login) and seed.app in _APP_CREDS_SEED_TARGET,
-                _auth_target_for_app(seed.app),
-                _creds_seed_target_for_app(seed.app),
-            )
-        )
-    ]
-    return config_command, creds_commands
-
-
-def _build_post_create_command(
-    config_command: str | None, creds_commands: Sequence[str], mcp_start_command: str | None
-) -> str | None:
-    """Build the ``postCreateCommand`` string for :func:`build_devcontainer_spec`.
-
-    Runs once during creation, BEFORE the agent CLI starts its first
-    session — Claude Code reads ~/.claude.json only at session start, so both
-    the config seed and MCP registration land before anything reads it. The
-    seed MUST precede the registrar: incontainer_register's upsert_claude
-    merges mcpServers.booley INTO the existing config, so seeding first yields
-    host-gates + MCP; seeding after would merge into an empty file and lose the
-    grants. ``cp -n`` never clobbers an already-populated config (e.g. a
-    resumed container), and the config target is ephemeral so a rebuild
-    re-seeds fresh from the host. The config seed stays a create-time concern;
-    the credential seeds do NOT — see :func:`_build_creds_seed_command`.
-    """
-    return "; ".join(
-        command
-        for command in (config_command, *creds_commands, _runtime_start_tail(mcp_start_command))
-        if command
-    )
-
-
-def _build_creds_seed_command(
-    seeding_creds: bool, auth_target: str | None, seed_source: str | None
-) -> str | None:
-    """Build the credential-seeding fragment shared by postCreate and postStart.
-
-    Plain ``cp`` (not ``cp -n``): the host's OAuth token ROTATES, and a refresh
-    on the host invalidates the copy the container is holding. The credential
-    seed mount is a read-only bind of the host's credentials file, so
-    re-copying it makes the host the single source of truth at every container
-    entry point — not just at create.
-
-    KNOWN LIMIT: a single-file bind pins the file's INODE at container start,
-    and the host CLI rewrites credentials via atomic rename — so the seed goes
-    stale the moment the host refreshes, and every later copy re-seeds that
-    stale snapshot (whose refresh token the host rotation has revoked).
-    Recreating the container re-binds the current inode. Agent calls must not depend on the seeded file at all: the rotation-free
-    ``booley auth`` token (injected via ``_build_sdk_options`` ``options.env``)
-    is the credential that survives host refreshes.
-
-    This runs on postStart as well as postCreate because credentials are the one
-    piece of seeded state that goes STALE while a container merely sits stopped.
-    A container created days ago and resumed with ``docker start`` used to keep
-    its long-dead create-time token, and every agent session inside it failed
-    with "Not logged in" — a whole benchmark run's worth of infra errors that
-    looked like an agent bug. chmod 600 keeps the file agent-private (``cp``
-    drops the source's mode). The in-container refresh takes over from there.
-    (Unfixable edge: a host refresh token already dead at seed time can't be
-    salvaged by any copy.)
-    """
-    if not seeding_creds or not seed_source:
-        return None
-    return f"(cp {seed_source} {auth_target} && chmod 600 {auth_target}) 2>/dev/null || true"
 
 
 def _runtime_start_tail(mcp_start_command: str | None) -> str:
@@ -1056,35 +815,9 @@ def build_devcontainer_spec(
         fixed_container_env, identity_env, egress, seeds, project_id, local_timezone
     )
 
-    config_command, creds_commands = _seed_commands(seeds)
-    post_create = _build_post_create_command(config_command, creds_commands, mcp_start_command)
-    if post_create:
-        spec["postCreateCommand"] = post_create
-    # Re-seed credentials on every start, then revive the MCP endpoint: a resumed
-    # container must not run agents against the token it froze at create time.
-    post_start = "; ".join(
-        command for command in (*creds_commands, _runtime_start_tail(mcp_start_command)) if command
-    )
-    if post_start:
-        spec["postStartCommand"] = post_start
-
-    # The bundled extensions ride along for every app, including "none", so the
-    # customizations block is unconditional.
-    vscode: dict = {
-        "extensions": [
-            # Builds bundled in the image, installed by path: the egress-locked
-            # Sandbox cannot reach a gallery, and VS Code pins a VSIX install
-            # so auto-update leaves it there.
-            HDL_VSIX,
-            LIVE_PREVIEW_VSIX,
-        ],
-        "settings": {**_LIVE_PREVIEW_SETTINGS, **_PYTHON_TERMINAL_SETTINGS},
-    }
-    spec["customizations"] = {"vscode": vscode}
-
-    # The attach hook only fires when a UI client attaches, so headless
-    # Sandboxes skip it for free.
-    spec["postAttachCommand"] = post_attach_command()
+    start_tail = _runtime_start_tail(mcp_start_command)
+    spec["postCreateCommand"] = start_tail
+    spec["postStartCommand"] = start_tail
 
     return spec
 

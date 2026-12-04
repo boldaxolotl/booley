@@ -11,20 +11,31 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import struct
 import subprocess
 import tempfile
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from time import monotonic
 from typing import IO
 
-from booley.bwave.contract import BWaveListMetadata, decode_list_metadata
-from booley.core.boundary import BoundaryError
+from booley.bwave.contract import EXIT_USAGE, BWaveListMetadata, decode_list_metadata
+from booley.bwave.view_url import parse_row, parse_ticks
+from booley.core.booley_dir import resolve_authoritative_booley_dir
+from booley.core.booley_layout import BooleyLayoutError
+from booley.core.boundary import (
+    BoundaryError,
+    require_dict,
+    require_int,
+    require_list,
+    require_str_value,
+)
 from booley.runtime.filesystem_utils import make_directories
 
 _FST_HEADER_BLOCK = 0
@@ -37,6 +48,8 @@ _BWAVE_BUILD_TIMEOUT_SECONDS = 900
 _BUDGET_EXHAUSTED = "conversion budget exhausted"
 _BWAVE_EXIT_TIMEOUT_SECONDS = 15
 _BWAVE_KILL_TIMEOUT_SECONDS = 5
+_WINDOW_COLUMNS = re.compile(r"[1-9][0-9]{0,8}")
+_MAX_WINDOW_COLUMNS = 999_999_999
 
 
 class StoreStructure(Enum):
@@ -149,6 +162,61 @@ def conversion_failure_messages(result: ConversionResult, *, warning: str) -> tu
         result.detail,
         f"[bwave] WARNING: {warning} (rc={result.attempts[-1].return_code if result.attempts else None})",
     )
+
+
+@dataclass(frozen=True)
+class BWaveTraceInfo:
+    """A trace's time unit, end tick and listed signal widths by full name."""
+
+    time_unit: str | None
+    total_ticks: int
+    widths: dict[str, int]
+
+
+def decode_trace_info(text: str) -> BWaveTraceInfo:
+    """Decode a complete ``list`` response; refuse one cut by ``--limit``."""
+    payload = require_dict(json.loads(text), field="B-Wave list response")
+    data = require_dict(payload.get("data"), field="B-Wave list response.data")
+    metadata = decode_list_metadata(text)
+    if "time_unit" not in data:
+        raise BoundaryError("B-Wave list response.data.time_unit is missing: update the engine")
+    time_unit = data["time_unit"]
+    if time_unit is not None:
+        time_unit = require_str_value(time_unit, field="B-Wave list response.data.time_unit")
+    signals = require_list(data.get("signals"), field="B-Wave list response.data.signals")
+    widths: dict[str, int] = {}
+    for entry in signals:
+        signal = require_dict(entry, field="B-Wave list response.data.signals[]")
+        name = require_str_value(
+            signal.get("name"), field="B-Wave list response.data.signals[].name"
+        )
+        full = f"{metadata.scope_prefix}.{name}" if metadata.scope_prefix else name
+        widths[full] = require_int(
+            signal.get("width"), field="B-Wave list response.data.signals[].width"
+        )
+    if metadata.signal_count > len(signals):
+        raise BoundaryError(f"the listing holds {len(signals)} of {metadata.signal_count} signals")
+    return BWaveTraceInfo(time_unit, metadata.total_ticks, widths)
+
+
+def window_options(
+    rows: Sequence[str], ticks: str, columns: str, *, max_columns: int = _MAX_WINDOW_COLUMNS
+) -> tuple[str, ...]:
+    """The engine ``window`` options for rows spelled ``NAME%RADIX`` and ticks ``START:END``.
+
+    Each value is glued to its option. Raises ``ValueError`` naming the one that is wrong.
+    """
+    parsed = [parse_row(value) for value in rows]
+    start, end = parse_ticks(ticks)
+    if not _WINDOW_COLUMNS.fullmatch(columns) or int(columns) > max_columns:
+        raise ValueError(f"columns: must be a whole number from 1 to {max_columns}")
+    signals = (f"--signals={row.name}%{row.radix}" for row in parsed)
+    return (*signals, f"--time={start}t:{end}t", f"--columns={columns}")
+
+
+def rejected_caller_input(return_code: int) -> bool:
+    """Whether the engine's exit code blames the request, not the environment."""
+    return return_code == EXIT_USAGE
 
 
 def native_bwave_binary() -> str | None:
@@ -823,3 +891,19 @@ def _structure_detail(structure: StoreStructure) -> str:
         StoreStructure.NO_VALUE_CHANGES: "FST contains no value-change data",
         StoreStructure.VIABLE: "",
     }[structure]
+
+
+def existing_vcd_store(worktree: Path, source: Path) -> Path | None:
+    """Return the fresh, viable converted store for VCD *source* under *worktree*, if built."""
+    if source.suffix.lower() != ".vcd":
+        return None
+    try:
+        digest = hashlib.sha256(str(source.resolve()).encode("utf-8")).hexdigest()[:12]
+        stores = resolve_authoritative_booley_dir(worktree) / ".runtime" / "bwave" / "stores"
+        dest = stores / f"{source.stem}-{digest}.fst"
+        fresh = dest.is_file() and dest.stat().st_mtime_ns >= source.stat().st_mtime_ns
+        if fresh and inspect_store(dest, probe_reader=False).structurally_usable:
+            return dest.resolve()
+    except (BooleyLayoutError, OSError, RuntimeError, ValueError):
+        return None
+    return None

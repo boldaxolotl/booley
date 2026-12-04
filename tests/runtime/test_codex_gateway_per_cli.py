@@ -14,6 +14,7 @@ from pathlib import Path
 import anyio
 import pytest
 from tests.claude_cli_fake import record_sdk_options
+from tests.runtime import test_session_issuance as issuance_fixtures
 from tests.sandbox_venue_fake import place
 
 from booley.config import agent as agent_config
@@ -22,6 +23,11 @@ from booley.runtime import auth_token, session_issuance
 from booley.runtime import devcontainer as dc
 from booley.runtime._claude_backend import ClaudeSDKBackend
 from booley.runtime.runtime_context import RuntimeLocation
+
+# The sealed preview pins an image and a trusted launcher on the Docker fake.
+docker = issuance_fixtures.docker
+trusted_validator = issuance_fixtures.trusted_validator
+pytestmark = pytest.mark.usefixtures("trusted_validator")
 
 _CLAUDE_CREDS_SEED = f"{dc.AGENT_HOME}/.claude-creds-seed.json"
 _GATEWAY_URL = "https://gw.example/v1"
@@ -70,14 +76,9 @@ def _host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex: str = "gateway
 
 
 def _issue(project: Path) -> dict:
-    """The spec ``booley init`` would write for Claude (built, not sealed).
-
-    Not ``current_interactive_spec``: it seals the spec and probes the image through
-    Docker, while these tests read the unsealed build.
-    """
-    sources = session_issuance.current_sandbox_spec_sources(project, None, agent_app="claude")
-    inputs = session_issuance.SessionSpecInputs(sources.project_data_source, (), (), None, None)
-    return sources.build(inputs)
+    """The sealed spec ``booley init`` would write for Claude."""
+    ask = session_issuance.IssuanceRequest(project, None, agent_app="claude")
+    return session_issuance.preview_issuance(ask).spec
 
 
 def _targets(spec: dict) -> list[str]:
@@ -112,7 +113,7 @@ def test_issuance_forwards_gateway_refs_and_seeds_no_codex_login(tmp_path, monke
     }
     assert "OPENAI_API_KEY" not in remote
     targets = _targets(spec)
-    assert _CLAUDE_CREDS_SEED in targets
+    assert _CLAUDE_CREDS_SEED not in targets
     assert not [t for t in targets if t.endswith(auth_token.TOKEN_SEED_BASENAME["codex"])]
     assert ".codex/auth.json" not in _hooks(spec)
     project_id = dc.canonical_project_id(project)

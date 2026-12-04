@@ -60,8 +60,9 @@ detail.
 Every EDA tool executes inside the Sandbox. The standard image is
 `booley-sandbox`; it mounts the worktree at `/work`, and `fusesoc` is pinned in
 the image. Its
-authoritative build recipe is Booley's bundled `data/docker/Dockerfile` —
-there is **no** `.booley/` directory in a target project; the file ships
+authoritative build recipes are Booley's bundled `data/docker/Dockerfile.base`,
+`Dockerfile.substrate`, and `Dockerfile.wheel` —
+there is **no** `.booley/` directory in a target project; the files ship
 inside the installed `booley` package. Find the data dir with:
 
 ```
@@ -169,10 +170,11 @@ instead of silently widening the mapping.
   compile it once and vendor the prebuilt blob.
 - Inspect `.booley/hooks/post-setup.*` if present — evidence of
   project-specific sandbox setup.
-- Inspect the sandbox build recipe (the bundled `data/docker/Dockerfile`
-  above) and `/booley-docs/SANDBOX.md` when considering image provisioning or the
-  Linux x86-64 host-provisioned Vivado policy. Treat floating FlexNet behavior
-  as experimental until the required paid-site evidence exists.
+- Inspect the sandbox build recipes (the bundled `data/docker/Dockerfile.*`
+  files above) and `/booley-docs/SANDBOX.md` when considering image
+  provisioning or the Linux x86-64 host-provisioned Vivado policy. Treat
+  floating FlexNet behavior as experimental until the required paid-site
+  evidence exists.
 - Read representative RTL/testbench headers only as needed to identify source
   dirs, include dirs, top modules, packages, and testbench tops.
 - Read any existing `.core`, `.booley/tests.toml`, and
@@ -264,14 +266,16 @@ Authoring rules:
   `flow_options: {tool: verilator, verilator_options: [--timing, --main, --exe]}`
   (`--main`/`--exe` generate and build the C++ main wrapper — there is no
   Booley-injected default). Icarus needs none of this.
-- **Reset and X checking (Verilator, HDL testbench).** To every Verilator sim
-  Target with an HDL testbench that you write or adapt, add
-  `--x-assign, unique, --x-initial, unique` to `verilator_options`, and the
-  `xinit` Test Variant of §2b. Check the Target's main first: `--main` and
-  `--binary` qualify; a Target's own C++ main (a `cppSource` file, no `--main`)
-  qualifies only when it calls `commandArgs(argc, argv)` before it constructs
-  the model. If it does not, add neither the options nor the Variant, and log a
-  §3 deviation naming the file. Skip Cocotb and Icarus Targets.
+- **Reset and X checking (Verilator, HDL or Cocotb).** To every Verilator sim
+  Target that you write or adapt, add `--x-assign, unique, --x-initial, unique`
+  to `verilator_options`, and the `xinit` Test Variant of §2b. For an HDL
+  testbench, check the Target's main first: `--main` and `--binary` qualify; a
+  Target's own C++ main (a `cppSource` file, no `--main`) qualifies only when
+  it calls `commandArgs(argc, argv)` before it constructs the model. If it does
+  not, add neither the options nor the Variant, and log a §3 deviation naming
+  the file. A Cocotb+Verilator Target qualifies automatically (cocotb's
+  `verilator.cpp` calls `commandArgs` before model construction). Skip Icarus
+  Targets (HDL or Cocotb).
 - **Verilator 5 also promotes warning classes to hard errors** that the RTL's
   own era never tripped — `%Error-ENUMVALUE` (assigning a non-enum value to an
   enum) is the common one, and it hits **lint** Targets as well as sim. Nothing
@@ -367,8 +371,9 @@ Authoring rules:
   validator rules below).
 - **Trace: Icarus needs no wiring; an owned-main Verilator Target needs
   `trace_files`.** For **Icarus** sim Targets (including cocotb on Icarus),
-  `booley flow sim --trace` works without any fileset change — the trace overlay
-  injects the `booley_vcd_dump` dump module from Booley's `refs/` at run time.
+  `booley flow sim --trace` works without any fileset change — Booley
+  adds the `booley_vcd_dump` dump module from its `refs/` when it builds
+  the traced Target.
   Do **not** add it to the design's fileset: a tracked `booley_vcd_dump.sv`
   leaks Booley into the repo's git history (Stealth Mode). **Verilator** sim
   Targets get no dump module; they trace through their own C++ harness. For a
@@ -390,9 +395,8 @@ native core. Author its filesets relative to the **repository root**:
 file (plan row 10) lives at a path such as
 `.booley/cores/constraints/core.sdc`. Do not create
 resolution symlinks or use escaping `../../` paths. With explicit
-`[stealth] enabled = true`, `booley init` materializes ignored root-level core projections
-and every Booley resolution refreshes them. Validate raw FuseSoC only after the
-projection exists.
+`[stealth] enabled = true`, Booley uses these cores in place. Check them with
+`booley targets <name>` or `booley flow <flow> --dry-run`, never raw `fusesoc`.
 
 #### Editing a native `.core` in place (open footprint only)
 
@@ -613,6 +617,8 @@ targets:
       tool: icarus                 # v1: icarus or verilator
       cocotb_module: test_counter  # marks this as a Cocotb Target
       iverilog_options: [-g2012]   # SystemVerilog sources need -g2012
+      # For verilator, replace iverilog_options with:
+      # verilator_options: [--timing, --x-assign, unique, --x-initial, unique]
       timescale: 1ns/1ps
 ```
 
@@ -700,8 +706,9 @@ run. Full rules: `/booley-docs/TESTS.md`.
     the Target is unseeded and refuses every seed. Declare the template when
     the testbench reads a seed argument; otherwise leave the Target unseeded
     and say so in the plan.
-  - Cocotb Target: Booley sets cocotb's seed variable. Do **not** declare
-    `seed`; it is an error there.
+  - Cocotb Target: Booley sets cocotb's seed variable (and also passes
+    `+verilator+seed+<seed>` on Verilator). Do **not** declare `seed`; it is an
+    error there.
   - `default_seed` (1..2147483647) changes one Target's Default Seed. Set it
     only when the repository's regression uses a fixed seed other than `1`.
 - **Test Variants.** When the repository runs one test with several argument
@@ -710,8 +717,11 @@ run. Full rules: `/booley-docs/TESTS.md`.
   `default`. Do not register one Test per argument set, and do not move the
   arguments into the Target. A Variant is a list of arguments, or a table with
   `args` and `env`. A Variant argument cannot set the `select` option, the
-  `seed` option, `+verilator+seed+`, or a plusarg the `.core` Target declares
-  as a parameter. On a Cocotb Target a Variant carries `env` only.
+  `seed` option, `+verilator+seed+`, `+verilator+coverage+file+`, `+trace`, or
+  a plusarg the `.core` Target declares as a parameter. On a Verilator Cocotb
+  Target a Variant may carry runtime plusargs (`+...`) and `env` (`-`-prefixed
+  switches are refused); on other Cocotb simulators a Variant carries `env`
+  only.
 - **The `xinit` Variant.** For each Target that got the x-init options (§2a),
   add `xinit = ["+verilator+rand+reset+2"]` to the Variants of its reset Test
   and its smoke Test (plan row 6) where you can identify them, otherwise of its
@@ -909,7 +919,8 @@ Before writing:
   for the reason you recorded.
 - Run `booley doctor` (its "FuseSoC .core checks" phase runs exactly these
   audits). For a changed Target, use the focused `fusesoc run --setup` command
-  above during iteration; Step 4 owns the final deep gate.
+  above during iteration (for a stealth core, `booley targets <name>` instead);
+  Step 4 owns the final deep gate.
 - Where practical, run each Booley Flow in the sandbox against a resolved Target
   (`booley flow <name> --quiet …`) and prove the fail path with a deliberate
   mutation — a passing-only check is not evidence the Flow can detect a

@@ -60,8 +60,7 @@ _SOURCE_TIED = BooleyDirClass.SOURCE_TIED
 # them are not the Main Booley Directory's own.
 LINKED_WORKTREE_DIRECTORIES: tuple[str, ...] = ("worktrees/", "t3-worktrees/", ".baseline-wt-*/")
 
-# Names of the retired leftovers in :data:`RETIRED_LEFTOVER_PATHS`. Code that
-# still looks for one of them takes its name from here.
+# Shared names of some of the retired leftovers in :data:`RETIRED_LEFTOVER_PATHS`.
 RETIRED_GOALS_DIR = "goals"
 RETIRED_GOALSETS_DIR = "goalsets"
 RETIRED_TICKETS_DIR = "tickets"
@@ -124,8 +123,6 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         # resolves: kept per checkout and never copied.
         ".runtime/dashboard.log": _SOURCE_TIED,
         ".runtime/t3-serve.log": _SOURCE_TIED,
-        "tmp/fusesoc-isolated-cores/": _SOURCE_TIED,
-        "tmp/core-projection-publication/": _SOURCE_TIED,
         # Common: ADR rows.
         "runtime/jobs/": _COMMON,
         "runtime/job-handles/": _COMMON,
@@ -184,6 +181,8 @@ RETIRED_LEFTOVER_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         f"{RETIRED_TICKETS_DIR}/": _COMMON,
         f"{RETIRED_TICKET_HISTORY_DIR}/": _VERSIONED,
         f".runtime/{RETIRED_MUTATION_SCRATCH_DIR}/": _SOURCE_TIED,
+        "tmp/fusesoc-isolated-cores/": _SOURCE_TIED,
+        "tmp/core-projection-publication/": _SOURCE_TIED,
     }
 )
 

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Booley Waveform</title>
+<link rel="stylesheet" href="/assets/dashboard.css">
+<link rel="stylesheet" href="/assets/waveform.css">
+<script src="/assets/waveform.js" defer></script>
+</head>
+<body>
+<main class="wave-main">
+<header id="wave-header" class="header wave-header" hidden>
+<span id="wave-trace" class="path"></span>
+<span id="wave-range" class="muted"></span>
+<span id="wave-cursor" class="wave-cursor muted"></span>
+<div class="wave-controls">
+<button id="wave-zoom-in" type="button" title="Zoom in (+)" aria-label="Zoom in" disabled>+</button>
+<button id="wave-zoom-out" type="button" title="Zoom out (-)" aria-label="Zoom out" disabled>−</button>
+<button id="wave-fit" type="button" title="Zoom to fit whole trace (0)" disabled>Fit</button>
+</div>
+</header>
+<p id="wave-status" class="muted">Loading waveform…</p>
+<div id="wave-error" class="error" role="alert" hidden></div>
+<div id="wave-notice" class="wave-notice" role="status" hidden></div>
+<section id="wave-view" class="wave-view" data-state="loading">
+<div class="wave-labels"><div id="wave-corner" class="wave-corner"></div><div id="wave-names"></div></div>
+<div class="wave-values"><div id="wave-values-head" class="wave-corner">Value</div><div id="wave-values"></div></div>
+<div id="wave-plot" class="wave-plot"><canvas id="wave-canvas"></canvas></div>
+</section>
+</main>
+</body>
+</html>

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from booley.fusesoc.core_projection import PROJECTED_CORE_GLOB
+from booley.fusesoc.stealth_cores import PROJECTED_CORE_GLOB
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
 from booley.runtime import session_refresh as runtime_refresh
@@ -52,8 +52,6 @@ def test_refresh_restores_project_file_drift(initialized: Path) -> None:
     (root / "AGENTS.md").unlink()
     (root / ".git" / "hooks" / "commit-msg").unlink()
     _git(root, "config", "--unset", "gc.worktreePruneExpire")
-    for projection in root.glob(PROJECTED_CORE_GLOB):
-        projection.unlink()
     exclude = root / ".git" / "info" / "exclude"
     assert PROJECTED_CORE_GLOB in exclude.read_text(encoding="utf-8")
     exclude.write_text(
@@ -71,7 +69,6 @@ def test_refresh_restores_project_file_drift(initialized: Path) -> None:
     assert (root / "AGENTS.md").exists()
     assert (root / ".git" / "hooks" / "commit-msg").is_file()
     assert _git(root, "config", "--get", "gc.worktreePruneExpire").strip() == "never"
-    assert len(list(root.glob(PROJECTED_CORE_GLOB))) == 1
     assert PROJECTED_CORE_GLOB in exclude.read_text(encoding="utf-8")
 
 

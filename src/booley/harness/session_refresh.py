@@ -17,9 +17,8 @@ from booley.runtime.session_runtime import SessionError
 
 class _RuntimeImages:
     def __init__(self) -> None:
-        self._spec: issuance.PreparedSessionSpec | None = None
-        self._sources: issuance.SandboxSpecSources | None = None
-        self._image_id: str | None = None
+        self._request: issuance.IssuanceRequest | None = None
+        self._preview: issuance.IssuancePreview | None = None
 
     def inspect(self, project_root: Path) -> None:
         init_cmd.inspect_refreshable_runtime_image(project_root)
@@ -39,38 +38,25 @@ class _RuntimeImages:
             bool(result.changed_images),
         )
 
-    def _current_sources(
-        self, project_root: Path, image_id: str | None
-    ) -> issuance.SandboxSpecSources:
-        return init_cmd.sandbox_spec_sources(
-            project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
-        )
-
     def prepare_spec(self, project_root: Path, image: runtime_refresh.RefreshImage) -> None:
-        self._image_id = image.selected_id
-        self._sources = self._current_sources(project_root, image.selected_id)
-        self._spec = issuance.preview(
-            project_root, self._sources.build, expected_image_id=image.selected_id
+        self._request = issuance.IssuanceRequest(
+            project_root, image.selected_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
         )
+        self._preview = issuance.preview_issuance(self._request)
+        init_cmd.report_mask_paths_warning(self._preview.mounts)
 
     def spec_is_current(self, project_root: Path) -> bool:
-        assert self._spec is not None
-        try:
-            issuance.inspect_prepared(project_root, self._spec)
-        except issuance.RuntimeSpecError:
-            return False
-        return True
+        del project_root  # the preview already judged this Project
+        assert self._preview is not None
+        return self._preview.issued is not None
 
     def finalize(self, project_root: Path) -> None:
         runtime_refresh.finalize_project(project_root)
 
     def reissue(self, project_root: Path) -> None:
-        assert self._spec is not None and self._sources is not None
-        issuance.issue_prepared(
-            project_root,
-            self._spec,
-            current_builder=lambda: self._current_sources(project_root, self._image_id).build,
-        )
+        del project_root  # the request carries it
+        assert self._request is not None and self._preview is not None
+        issuance.issue(self._request, expected=self._preview)
 
 
 def _initialize_refreshed_project(

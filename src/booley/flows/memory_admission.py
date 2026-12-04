@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -31,7 +31,7 @@ from booley.flows.job_estimates import (
 )
 from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore, SlotToken
 from booley.runtime.memory_budget import compute_memory_budget
-from booley.runtime.resource_history import HistoryKey, load_records
+from booley.runtime.resource_history import HistoryKey, history_path, load_records
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +61,9 @@ class MemoryAdmissionPlan:
     #: estimate in MiB (a key repeats once per planned run). Empty when the Job
     #: holds its claim to the end: run-alone, lint, Custom Flow and coverage Jobs.
     phases: tuple[tuple[HistoryKey, float], ...] = ()
+    #: The claim runs alone only because some phase has no memory estimate yet,
+    #: so a later Resource History may size it (``PlannedClaim.replan``).
+    unsized: bool = False
 
     def alone(self) -> MemoryAdmissionPlan:
         """The same Job claiming the whole budget, never shrinking: a requeued Job's plan."""
@@ -93,15 +96,16 @@ def plan_memory_claim(
     if not requests:
         return MemoryAdmissionPlan(MemoryClaim(budget_mb=budget_mb, run_alone=True))
     estimate = ResourceEstimator(records, memory_margin=margin).estimate(requests)
-    claim, warning = _claim_for_estimate(estimate, budget_mb)
-    if claim.run_alone:
-        return MemoryAdmissionPlan(claim, warning)
+    plan = _claim_for_estimate(estimate, budget_mb)
+    if plan.claim.run_alone:
+        return plan
+    claim = plan.claim
     phases = _shrinkable_phases(requests, estimate) if _can_shrink(requests) else ()
     return MemoryAdmissionPlan(claim, phases=phases)
 
 
-def _claim_for_estimate(estimate: JobEstimate, budget_mb: float) -> tuple[MemoryClaim, str | None]:
-    """The claim a sized Job makes under *budget_mb*, and its warning.
+def _claim_for_estimate(estimate: JobEstimate, budget_mb: float) -> MemoryAdmissionPlan:
+    """The plan of a Job sized by *estimate* under *budget_mb*: its claim and warning.
 
     The warning names an over-budget estimate and any size-dependent phase with
     no measurement yet, one per line.
@@ -121,17 +125,20 @@ def _claim_for_estimate(estimate: JobEstimate, budget_mb: float) -> tuple[Memory
     )
     reservation = estimate.reservation_mb
     if reservation is None:
-        return alone, note
+        return MemoryAdmissionPlan(alone, note, unsized=True)
     fit = estimate.fit(budget_mb)
     if fit is Fit.OVER_BUDGET:
         over = (
             f"Memory estimate {reservation:.0f} MiB exceeds the Memory Budget "
             f"of {budget_mb:.0f} MiB; this Job ran alone."
         )
-        return alone, over if note is None else f"{over}\n{note}"
-    if fit is Fit.RUN_ALONE or reservation <= 0:
-        return alone, note
-    return MemoryClaim(budget_mb=budget_mb, reservation_mb=reservation, wall_s=wall_s), None
+        return MemoryAdmissionPlan(alone, over if note is None else f"{over}\n{note}")
+    if fit is Fit.RUN_ALONE:
+        return MemoryAdmissionPlan(alone, note, unsized=True)
+    if reservation <= 0:
+        return MemoryAdmissionPlan(alone, note)
+    claim = MemoryClaim(budget_mb=budget_mb, reservation_mb=reservation, wall_s=wall_s)
+    return MemoryAdmissionPlan(claim)
 
 
 def plan_work_item_claim(
@@ -142,16 +149,15 @@ def plan_work_item_claim(
     budget_mb: float | None,
     budget_error: str | None,
     margin: float = ESTIMATE_MARGIN,
-) -> tuple[MemoryClaim, str | None]:
-    """Size one Simulation Record work item's claim like a Job's, and its warning.
+) -> MemoryAdmissionPlan:
+    """Size one Simulation Record work item's plan like a Job's.
 
     *request* is ``None`` when the item cannot be sized (it runs alone). Its
     build phase counts only when *build* is true: a settled shared build is not
     the item's to reserve. An item never holds a licensed seat.
     """
     if request is None or budget_mb is None:
-        plan = plan_memory_claim(None, records, budget_mb, budget_error, margin)
-        return plan.claim, plan.warning
+        return plan_memory_claim(None, records, budget_mb, budget_error, margin)
     keys = dict.fromkeys(
         key for key in phase_occurrences(request) if build or key.phase != "sim_build"
     )
@@ -264,6 +270,53 @@ def measure_coordinator_claim() -> MemoryAdmissionPlan:
     return plan_coordinator_claim(budget_mb)
 
 
+def _history_signature(booley_dir: Path | None) -> tuple[int, int, int] | None:
+    """Which Resource History file is there now; ``None`` without one."""
+    if booley_dir is None:
+        return None
+    try:
+        stat = history_path(booley_dir).stat()
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+class PlannedClaim:
+    """A claim planned from the Resource History, planned again while it waits unsized.
+
+    A claim that runs alone only because a phase has no estimate is planned
+    again, as at submission, whenever the history file changed since the last
+    plan. Sized, over-budget and requeued claims never read the history again.
+    """
+
+    def __init__(
+        self, planner: Callable[[], MemoryAdmissionPlan], booley_dir: Path | None
+    ) -> None:
+        self._planner = planner
+        self._booley_dir = booley_dir
+        # The signature is read first: a record appended between the two reads shows at the next poll.
+        self._signature = _history_signature(booley_dir)
+        self.plan = planner()
+
+    @property
+    def claim(self) -> MemoryClaim:
+        return self.plan.claim
+
+    def replan(self, _current: MemoryClaim) -> MemoryClaim:
+        """The claim now, planned again when it is unsized and the history changed."""
+        if self.plan.unsized:
+            signature = _history_signature(self._booley_dir)
+            if signature != self._signature:
+                self._signature = signature
+                self.plan = self._planner()
+        return self.plan.claim
+
+    def alone(self) -> PlannedClaim:
+        """The same claim for the whole budget, never planned again: a requeued claim's."""
+        alone = self.plan.alone()
+        return PlannedClaim(lambda: alone, None)
+
+
 @dataclass
 class MemorySizing:
     """What an admitted Job lends its Simulation Record to size each work item's claim.
@@ -272,22 +325,35 @@ class MemorySizing:
     """
 
     booley_dir: Path | None
-    warnings: list[str] = field(default_factory=list[str], init=False)
+    _warnings: list[str] = field(default_factory=list[str], init=False)
+    _unsized: list[PlannedClaim] = field(default_factory=list[PlannedClaim], init=False)
 
-    def plan_work_item(self, request: JobRequest | None, *, build: bool) -> MemoryClaim:
+    @property
+    def warnings(self) -> list[str]:
+        """The distinct warnings so far; an unsized item adds its current plan's."""
+        current = [planned.plan.warning for planned in self._unsized]
+        return list(dict.fromkeys([*self._warnings, *(w for w in current if w is not None)]))
+
+    def plan_work_item(self, request: JobRequest | None, *, build: bool) -> PlannedClaim:
         """Size one item from the history as it is now (earlier items add to it)."""
-        records, budget_mb, budget_error, margin = _read_history_and_budget(self.booley_dir)
-        claim, warning = plan_work_item_claim(
-            request,
-            build=build,
-            records=records,
-            budget_mb=budget_mb,
-            budget_error=budget_error,
-            margin=margin,
-        )
-        if warning is not None and warning not in self.warnings:
-            self.warnings.append(warning)
-        return claim
+
+        def plan() -> MemoryAdmissionPlan:
+            records, budget_mb, budget_error, margin = _read_history_and_budget(self.booley_dir)
+            return plan_work_item_claim(
+                request,
+                build=build,
+                records=records,
+                budget_mb=budget_mb,
+                budget_error=budget_error,
+                margin=margin,
+            )
+
+        planned = PlannedClaim(plan, self.booley_dir)
+        if planned.plan.unsized:
+            self._unsized.append(planned)
+        elif planned.plan.warning is not None:
+            self._warnings.append(planned.plan.warning)
+        return planned
 
 
 def job_threads_at_start(

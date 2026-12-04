@@ -108,14 +108,21 @@ def test_openroad_source_archive_contract_matches_runtime_base() -> None:
         assert archive in image_contract.load_contract(CONTRACT, flavor)["required_paths"]
 
 
-def test_bundled_extension_paths_match_runtime_base() -> None:
-    dockerfile = (DOCKER_DIR / "Dockerfile.base").read_text(encoding="utf-8")
-    bundles = {"VERILOGHDL_VERSION": "veriloghdl", "LIVE_PREVIEW_VERSION": "live-server"}
+def test_retired_editor_extensions_are_absent_from_the_image() -> None:
+    retired = (
+        "/usr/local/libexec/booley/live-server-0.4.20.vsix",
+        "/usr/local/libexec/booley/veriloghdl-1.29.1.vsix",
+        "/usr/local/share/booley/licenses",
+    )
     for flavor in ("standard", "riscv"):
-        paths = image_contract.load_contract(CONTRACT, flavor)["required_paths"]
-        for argument, stem in bundles.items():
-            version = dockerfile_syntax.argument_default(dockerfile, argument)
-            assert f"/usr/local/libexec/booley/{stem}-{version}.vsix" in paths, argument
+        contract = image_contract.load_contract(CONTRACT, flavor)
+        for path in retired:
+            assert path in contract["absent_paths"], path
+            assert not any(kept.startswith(path) for kept in contract["required_paths"]), path
+    # Supply chain: the build pulls in no editor extension.
+    dockerfile = (DOCKER_DIR / "Dockerfile.base").read_text(encoding="utf-8")
+    assert "open-vsx.org" not in dockerfile
+    assert ".vsix" not in dockerfile
 
 
 def test_riscv_gcc_link_matches_the_tooling_pin() -> None:
@@ -587,18 +594,17 @@ def test_package_inventory_probe_changes_contract_status(
     assert (result.returncode == 0) is passes, result.stderr
 
 
-@pytest.mark.parametrize("filename", ["Dockerfile", "Dockerfile.substrate"])
-def test_images_install_same_verible_source_under_both_flow_module_names(filename):
+def test_images_install_same_verible_source_under_both_flow_module_names():
     docker = SCRIPT.parents[2] / "src/booley/data/docker"
-    text = (docker / filename).read_text(encoding="utf-8")
+    text = (docker / "Dockerfile.substrate").read_text(encoding="utf-8")
     assert "COPY src/booley/data/edalize/verible.py /tmp/booley-build/verible.py" in text
     assert 'shutil.copyfile(src, dst / "verible.py")' in text
     assert 'shutil.copyfile(src, dst / "veriblelint.py")' in text
 
 
-@pytest.mark.parametrize("filename", ["Dockerfile", "Dockerfile.wheel"])
-def test_image_sanity_imports_both_verible_flow_modules(filename):
-    text = (SCRIPT.parents[2] / "src/booley/data/docker" / filename).read_text(encoding="utf-8")
+def test_image_sanity_imports_both_verible_flow_modules():
+    docker = SCRIPT.parents[2] / "src/booley/data/docker"
+    text = (docker / "Dockerfile.wheel").read_text(encoding="utf-8")
     assert "edalize.tools.verible, edalize.tools.veriblelint" in text
 
 

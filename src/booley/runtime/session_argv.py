@@ -35,8 +35,7 @@ LOCAL_ENV_RE = re.compile(r"\$\{localEnv:([^}:]+)\}")
 def _local_env(name: str) -> str:
     """Resolve one ``${localEnv:NAME}``; a stored credential backs its own var.
 
-    Works for either agent app: the var name identifies the app (Claude's
-    CLAUDE_CODE_OAUTH_TOKEN, Codex's OPENAI_API_KEY).
+    Works for Codex's ``OPENAI_API_KEY`` (Claude has no stored host credential).
     """
     value = os.environ.get(name, "")
     if not value:
@@ -56,11 +55,8 @@ def substitute(value: str, workspace: Path) -> str:
     instead of quietly mounting the wrong path.
 
     ``${localEnv:VAR}`` resolves to the empty string when unset, matching the Dev
-    Containers CLI (that is how an absent ``CLAUDE_CODE_OAUTH_TOKEN`` is meant to
-    fall through to the mounted subscription credentials). The one exception is
-    that token itself: when it is not exported, a credential stored by
-    ``booley auth`` resolves instead. Booley's own paths therefore work with no
-    export at all — unlike VS Code, which only ever reads its own process env.
+    Containers CLI. When ``OPENAI_API_KEY`` is not exported, a Codex API key
+    stored by ``booley auth --cli codex`` resolves instead.
     """
     # Basename first: it is a prefix-extension of localWorkspaceFolder, so the
     # shorter key would otherwise consume the front of the longer one.
@@ -234,5 +230,6 @@ def exec_argv(
     for key, value in (env or {}).items():
         argv += ["-e", f"{key}={value}"]
     if cwd is not None:
-        argv += ["--workdir", cwd]
+        # A shell would set PWD; without one, Claude's checkout header would stay unexpanded.
+        argv += ["-e", f"PWD={cwd}", "--workdir", cwd]
     return [*argv, "-i", name, *command]

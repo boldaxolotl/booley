@@ -19,14 +19,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from booley.audit import design_size, eda_environment, host_environment, project_schema
+from booley.audit import design_size, eda_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.config.agent import AgentSettings
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc import core_projection, selftest_overlay, target_inspection
+from booley.fusesoc import selftest_overlay, target_inspection
 from booley.harness import (
     developer_probe,
     doctor,
@@ -280,6 +280,7 @@ def test_doctor_passes_interactive_checks_when_seeded(tmp_path, monkeypatch, cap
     assert rc == 0
     assert "devcontainer.json matches the spec `booley init` would write" in output
     assert "Booley files excluded from git" in output
+    assert "Bundled VS Code extensions" not in output
 
 
 @pytest.mark.parametrize("concise", [False, True])
@@ -782,7 +783,7 @@ def test_doctor_fails_when_devcontainer_tracked(tmp_path, monkeypatch, capsys):
     inner = doctor.subprocess.run
 
     def fake_run(cmd, **kwargs):
-        if cmd[:2] == ["git", "ls-files"] and ".devcontainer" in cmd:
+        if cmd[0] == "git" and "ls-files" in cmd and ".devcontainer" in cmd:
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=".devcontainer/devcontainer.json\n", stderr=""
             )
@@ -2263,7 +2264,6 @@ def _staleness_run(
     *,
     created: dict[str, str | None],
     image: str | None = None,
-    invalid: bool = False,
     dockerfile_mtime: float | None = None,
     bakes: doctor.image_identity.Comparison | None = None,
     owner: Attachment | None = None,
@@ -2275,8 +2275,6 @@ def _staleness_run(
     ``None`` makes that image absent.
     """
     booley_dir = write_project(tmp_path, sandbox_image=image)
-    if invalid:
-        (booley_dir / "booley.toml").write_text("[project\n", encoding="utf-8")
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     names = {"base": doctor.DOCKER_IMAGE, "derived": doctor.pi.project_image_name(tmp_path)}
     for role, stamp in created.items():
@@ -2301,12 +2299,13 @@ _UNKNOWN = doctor.image_identity.Comparison(doctor.image_identity.Status.UNKNOWN
 _CUSTOM = {"image": "openc910-booley-sandbox"}
 # row: (image build times, run options, warn | pass | silent, text the check's row has or lacks)
 _STALENESS_ROWS = {
-    # An invalid Project is the only way a run reaches the base image check.
-    "base-stale": ({"base": _OLD}, {"invalid": True}, "warn", "predates Dockerfile"),
-    "base-fresh": ({"base": _NEW}, {"invalid": True}, "pass", "is newer than Dockerfile"),
-    "derived-stale": ({"base": _NEW, "derived": _OLD}, {}, "warn", "predates its base"),
-    "derived-fresh": ({"base": _OLD, "derived": _NEW}, {}, "pass", "newer than its base"),
-    "derived-base-absent": ({"base": None, "derived": _OLD}, {}, "silent", "its base"),
+    # Provenance alone judges a generated image: one older than `booley-sandbox` is current (#6358).
+    "derived-older-than-base": (
+        {"base": _NEW, "derived": _OLD},
+        {},
+        "pass",
+        "provenance matches the current settings",
+    ),
     "custom-stale": (
         {_CUSTOM["image"]: _OLD},
         {**_CUSTOM, "dockerfile_mtime": 2e9},
@@ -2342,7 +2341,7 @@ _STALENESS_ROWS = {
 @pytest.mark.parametrize("row", _STALENESS_ROWS)
 def test_sandbox_image_staleness(row, tmp_path, monkeypatch):
     created, options, kind, text = _STALENESS_ROWS[row]
-    bound = kind == "warn" and row != "base-stale"
+    bound = kind == "warn"
     result = _staleness_run(
         tmp_path,
         monkeypatch,
@@ -2361,13 +2360,8 @@ def test_sandbox_image_staleness(row, tmp_path, monkeypatch):
     else:
         (warning,) = warns
         assert text in warning
-        if row == "base-stale":
-            assert warning.endswith(UNKNOWN_SANDBOX_STEPS)
-        else:
-            assert _REBUILD in warning
-            assert not any(
-                w in warning for w in ("--force", "session refresh", "will not rebuild")
-            )
+        assert _REBUILD in warning
+        assert not any(w in warning for w in ("--force", "session refresh", "will not rebuild"))
 
 
 @pytest.mark.parametrize(
@@ -2381,11 +2375,7 @@ def test_sandbox_image_staleness(row, tmp_path, monkeypatch):
 )
 def test_image_stale_names_each_owner_workflow(owner, managed, steps, tmp_path, monkeypatch):
     result = _staleness_run(
-        tmp_path,
-        monkeypatch,
-        created={"base": _NEW, "derived": _OLD},
-        owner=owner,
-        managed=managed,
+        tmp_path, monkeypatch, created={}, bakes=_MISMATCH, owner=owner, managed=managed
     )
 
     (warning,) = finding_messages(result, Severity.WARN, check_id="sandbox.image-stale")
@@ -3885,175 +3875,6 @@ def _findings(report: DiagnosticReport, severity: Severity) -> list[DiagnosticFi
     return [finding for finding in report.findings if finding.severity is severity]
 
 
-# =============================================================
-
-
-# _check_subscription_creds_health — expired-creds gap (2026-07-23 incident)
-# =============================================================
-
-
-class TestSubscriptionCredsHealth:
-    """A PRESENT-but-DEAD subscription login must not sail through green.
-
-    Regression: the container's .credentials.json sat wedged at expiresAt: 0
-    (and the seed sidecar was inode-pinned to a pre-refresh snapshot), every
-    ticket crashed at launch — and doctor, checking existence only, was green.
-    """
-
-    _EXPIRED = json.dumps({"claudeAiOauth": {"expiresAt": 0}})
-    _VALID = json.dumps({"claudeAiOauth": {"expiresAt": 4102444800000}})  # 2100-01-01
-
-    @pytest.fixture
-    def creds_home(self, tmp_path, monkeypatch):
-        """Isolated HOME/XDG with Claude detected and no auth env leaking in."""
-        home = tmp_path / "home"
-        (home / ".claude").mkdir(parents=True)
-        monkeypatch.setenv("HOME", str(home))
-        monkeypatch.setenv("USERPROFILE", str(home))
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
-        for var in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
-            monkeypatch.delenv(var, raising=False)
-        monkeypatch.setattr(
-            host_environment,
-            "inspect_agent_installation",
-            lambda _app: host_environment.AgentInstallation(True, None),
-        )
-        set_venue(monkeypatch, False)
-        return home
-
-    def _run(self, provider: str = auth_token.APP_CLAUDE) -> _Rec:
-        rec = _Rec()
-        # Private: each case needs its own credential-file state, read through this one check (not yet moved onto the public run).
-        doctor._check_subscription_creds_health(provider, rec.p, rec.w)
-        return rec
-
-    def test_codex_project_skips_the_claude_only_check(self, creds_home):
-        # Claude's expiry field has no Codex counterpart; a codex project must
-        # not be judged by a login it never uses.
-        (creds_home / ".claude" / ".credentials.json").write_text(self._EXPIRED)
-        assert self._run(auth_token.APP_CODEX).events == []
-
-    def test_expired_login_without_rotation_free_token_warns(self, creds_home):
-        (creds_home / ".claude" / ".credentials.json").write_text(self._EXPIRED)
-        rec = self._run()
-        assert rec.kinds() == {"warn"}
-        assert "expired" in rec.events[0][1]
-
-    @pytest.mark.parametrize("seeded", [False, True], ids=["unseeded", "seeded"])
-    def test_expired_login_fix_follows_seed(self, creds_home, monkeypatch, tmp_path, seeded):
-        """Only a seeded Sandbox (or the host) can blame host rotation / offer `booley auth`."""
-        creds = creds_home / ".claude" / ".credentials.json"
-        creds.write_text(self._EXPIRED)
-        seed = tmp_path / "seed-creds.json"
-        # Private: the seed path is a fixed in-Sandbox path under the agent home; a host test cannot create it.
-        monkeypatch.setitem(dc._APP_CREDS_SEED_TARGET, auth_token.APP_CLAUDE, str(seed))
-        if seeded:
-            seed.write_text(self._VALID)  # valid seed: the seed-expired WARN stays quiet
-        set_venue(monkeypatch, True)
-        # Private: the seeded-vs-unseeded fix text is chosen inside this one check, whose inputs are credential files a whole run cannot vary per case.
-        reporter = doctor._Reporter.create()
-
-        doctor._check_subscription_creds_health(
-            auth_token.APP_CLAUDE, reporter.pass_, reporter.warn_
-        )
-
-        (finding,) = [f for f in reporter.findings if f.severity is Severity.WARN]
-        assert finding.check_id == "agent.subscription-credential-expired"
-        message = finding.message.replace(str(creds), "")
-        if seeded:
-            assert "host has rotated" in message
-            assert "booley auth --cli claude" in finding.fix
-        else:
-            assert "host" not in message and "rotat" not in message
-            assert "booley auth" not in finding.fix and "/login" in finding.fix
-
-    def test_expired_login_with_stored_token_is_harmless(self, creds_home):
-        (creds_home / ".claude" / ".credentials.json").write_text(self._EXPIRED)
-        auth_token.store_token("sk-ant-oat01-x")
-        rec = self._run()
-        assert rec.kinds() == {"pass"}
-        assert "harmless" in rec.events[0][1]
-
-    def test_valid_login_passes_with_expiry_date(self, creds_home):
-        (creds_home / ".claude" / ".credentials.json").write_text(self._VALID)
-        rec = self._run()
-        assert rec.kinds() == {"pass"}
-        assert "valid until" in rec.events[0][1]
-
-    def test_expiry_clock_preserves_finding_and_transcript(self, creds_home, monkeypatch, capsys):
-        from datetime import UTC, datetime
-
-        now = datetime(2026, 10, 8, 10, 30, tzinfo=UTC).timestamp()
-        monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+04:00")
-        monkeypatch.setattr(doctor, "wall_clock", lambda: now)
-        place(monkeypatch, RuntimeLocation.HOST, container_host=True)
-        # Private: these stubs isolate the expiry display from the other credential checks (not yet moved onto the public run).
-        monkeypatch.setenv("BOOLEY_AGENT_APP", auth_token.APP_CLAUDE)
-        monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
-        monkeypatch.setattr(doctor, "_check_agent_auth_token", lambda *_a, **_k: None)
-        monkeypatch.setattr(doctor, "_check_oauth_token", lambda *_a, **_k: None)
-        monkeypatch.setattr(doctor, "_check_auth_recorded", lambda *_a, **_k: None)
-        published = []
-        monkeypatch.setattr(
-            doctor.health, "publish_result", lambda _root, **kw: published.append(kw)
-        )
-        path = auth_token.subscription_creds_path(auth_token.APP_CLAUDE)
-        for hour, human in ((11, "15:00:00"), (10, "14:00:00")):
-            expiry = datetime(2026, 10, 8, hour, tzinfo=UTC).timestamp()
-            path.write_text(json.dumps({"claudeAiOauth": {"expiresAt": expiry * 1000}}))
-            # Private: the expiry transcript needs the stubs above, which a whole run cannot isolate.
-            reporter = doctor._Reporter.create()
-            doctor._run_agent_credential_checks(
-                SimpleNamespace(booley_toml={"agent": {"default": "claude", "auth": "visitor"}}),
-                reporter,
-            )
-            result = reporter.result(0)
-            legacy = f"{hour + 4:02d}:00 · 08 OCT 2026"
-            expected = (
-                f"subscription login valid until {legacy}"
-                if hour == 11
-                else f"subscription login at {path} is expired ({legacy}) and refresh "
-                "fails once the host has rotated the shared refresh token — agents then crash at launch"
-            )
-            assert result.findings[0].message == expected, (
-                "doctor expiry display/record contract missing"
-            )
-            assert human in capsys.readouterr().out, (
-                "doctor expiry display/record contract missing"
-            )
-            doctor.record_manual_result(creds_home, result)
-            assert published[-1]["diagnostics"].findings[0].message == expected
-            assert (
-                published[-1]["transcript"]
-                == f"{result.findings[0].severity.value.upper()}: {expected}\n"
-            )
-
-    def test_absent_or_unparseable_login_is_silent(self, creds_home):
-        assert self._run().events == []  # absent
-        (creds_home / ".claude" / ".credentials.json").write_text("not json")
-        assert self._run().events == []  # unparseable: presence checks own it
-
-    def test_expired_seed_sidecar_warns_in_container(self, creds_home, monkeypatch):
-        set_venue(monkeypatch, True)
-        seed = creds_home / ".claude-creds-seed.json"
-        seed.write_text(self._EXPIRED)
-        # Private: the in-Sandbox seed path is a fixed path under the agent home that a host test cannot create.
-        monkeypatch.setitem(dc._APP_CREDS_SEED_TARGET, auth_token.APP_CLAUDE, str(seed))
-        rec = self._run()
-        assert "warn" in rec.kinds()
-        assert any("pinned" in m for _, m in rec.events)
-
-    def test_expired_seed_with_stored_token_is_quiet(self, creds_home, monkeypatch):
-        set_venue(monkeypatch, True)
-        seed = creds_home / ".claude-creds-seed.json"
-        seed.write_text(self._EXPIRED)
-        # Private: same fixed in-Sandbox seed path as above.
-        monkeypatch.setitem(dc._APP_CREDS_SEED_TARGET, auth_token.APP_CLAUDE, str(seed))
-        auth_token.store_token("sk-ant-oat01-x")
-        rec = self._run()
-        assert "warn" not in rec.kinds()
-
-
 @pytest.mark.parametrize("verbose", [False, True])
 def test_flow_check_doctor_output_is_stable(tmp_path, monkeypatch, capsys, verbose):
     """Characterization: dry-run rows, hints, and excerpts print as before the report move.
@@ -4744,17 +4565,13 @@ def _seed_mount_policy_project(tmp_path, monkeypatch, app, policy):
     data = tmp_path / "project" / ".booley"
     data.mkdir(parents=True)
     (data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
-    auth_token.store_token("SYNTHETIC", app)
+    if app == "codex":
+        auth_token.store_token("SYNTHETIC", app)
     return data
 
 
 def test_seed_mount_policy_unavailable_fails_without_comparing(tmp_path, monkeypatch):
-    for damage in (
-        "invalid-policy",
-        "ambiguous-seed",
-        "directory-conflict",
-        "non-default-ambiguous-seed",
-    ):
+    for damage in ("invalid-policy", "directory-conflict"):
         (tmp_path / damage).mkdir()
         _assert_unavailable_policy_fails_without_comparing(tmp_path / damage, monkeypatch, damage)
 
@@ -5028,6 +4845,108 @@ def test_sim_copyto_run_cwd_decides_the_collision(tmp_path, monkeypatch, run_cwd
     assert bool(_warnings(result, "sim.runtime-input-collision")) is collides
 
 
+def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
+    """A `sim-run-view` Project with simulation outputs and other files at its top level.
+
+    The Target names `boot.hex` and `lut[1].hex` (`copyto`), `wave.ghw` (`trace_files`) and
+    `SIM.VCD` (C++ main). Runs still use `live.vcd` (absolute `trace_files`), `sandbox.vcd`
+    (its Sandbox path), `main.vcd` (absolute in the C++ main) and `back.vcd` (`..` there).
+    `results.xml` is ignored; *tracked* names are committed.
+    """
+    if git:
+        _committed_repo(tmp_path)
+    live = (tmp_path / "live.vcd").as_posix()
+    opens = ["SIM.VCD", (tmp_path / "main.vcd").as_posix(), "sim/../back.vcd"]
+    main = _MAIN.format(body=" ".join(f'tfp->open("{name}");' for name in opens))
+    fs = _RTL_TB + (
+        "  cpp: {files: [sim/main.cpp], file_type: cppSource, tags: [tb]}\n"
+        "  data: {file_type: user, files: [{sim/boot.bin: {copyto: boot.hex}},"
+        " {sim/lut.bin: {copyto: 'lut[1].hex'}}, {sim/log.bin: {copyto: sub/console.log}},"
+        " {sim/note.bin: {copyto: sub/../notes.txt}}]}\n"
+    )
+    target = _target(
+        "sim_main",
+        options="tool: verilator, verilator_options: [--exe]",
+        filesets="rtl, cpp, data",
+        top="dut",
+    )
+    outputs = "dump.vcd results.xml notes.txt console.log boot.hex wave.ghw SIM.VCD lut[1].hex"
+    outputs += " lut1.hex live.vcd sandbox.vcd main.vcd back.vcd"
+    sources = ["sim/boot.bin", "sim/lut.bin", "sim/log.bin", "sim/note.bin"]
+    files = dict.fromkeys([*outputs.split(), *sources], "x\n")
+    files |= {"design.core": _core("design", target, fs), "sim/main.cpp": main}
+    files[".gitignore"] = "results.xml\n"
+    booley_dir = _core_project(
+        tmp_path,
+        monkeypatch,
+        files,
+        sim=f'trace_files = ["wave.ghw", "{live}", "/work/sandbox.vcd"]\n',
+        toml='\n[features]\nenable = ["sim-run-view"]\n',
+    )
+    for name in tracked:
+        run_bounded_child(["git", "add", "-f", name], cwd=tmp_path, check=True)
+        _git_commit_all(tmp_path)
+    _forward_to_git(monkeypatch, "ls-files")
+    return booley_dir
+
+
+def _stale_findings(result: doctor.DoctorRunResult) -> list:
+    return [f for f in result.findings if f.check_id == "sim.stale-output"]
+
+
+@pytest.mark.parametrize(
+    ("tracked", "named"),
+    [
+        ((), "SIM.VCD, boot.hex, dump.vcd, lut[1].hex, results.xml, wave.ghw"),
+        (("dump.vcd",), "SIM.VCD, boot.hex, lut[1].hex, results.xml, wave.ghw"),
+    ],
+    ids=["untracked", "tracked"],
+)
+def test_stale_top_level_sim_outputs_are_named_for_deletion(tmp_path, monkeypatch, tracked, named):
+    _stale_output_project(tmp_path, monkeypatch, tracked=tracked)
+
+    [finding] = _stale_findings(run_doctor(tmp_path))
+
+    assert finding.severity is Severity.WARN
+    assert finding.message.endswith(f": {named}")
+    assert "can be deleted" in finding.fix
+
+
+def test_stale_sim_output_finding_needs_the_flag_and_a_stale_file(tmp_path, monkeypatch):
+    config = _stale_output_project(tmp_path, monkeypatch) / "booley.toml"
+    flagged = config.read_text(encoding="utf-8")
+    assert len(_stale_findings(run_doctor(tmp_path))) == 1
+
+    config.write_text(
+        flagged.replace('enable = ["sim-run-view"]', "enable = []"), encoding="utf-8"
+    )
+    assert not _stale_findings(run_doctor(tmp_path))
+
+    config.write_text(flagged, encoding="utf-8")
+    for name in ["SIM.VCD", "boot.hex", "dump.vcd", "lut[1].hex", "results.xml", "wave.ghw"]:
+        (tmp_path / name).unlink()
+    assert not _stale_findings(run_doctor(tmp_path))
+
+
+def test_stale_sim_output_check_skips_when_git_cannot_list_files(tmp_path, monkeypatch):
+    _stale_output_project(tmp_path, monkeypatch, git=False)
+
+    result = run_doctor(tmp_path)
+
+    assert _rows(result, Severity.SKIP, "stale simulation output check skipped")
+    assert not _stale_findings(result)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a file name that is not UTF-8")
+def test_stale_sim_output_name_that_is_not_utf8_is_printed_escaped(tmp_path, monkeypatch):
+    _stale_output_project(tmp_path, monkeypatch)
+    (tmp_path / os.fsdecode(b"z\xe9.vcd")).write_bytes(b"x\n")
+
+    [finding] = _stale_findings(run_doctor(tmp_path))
+
+    assert finding.message.endswith(", wave.ghw, z\\xe9.vcd")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
 def test_doctor_fails_on_booley_dir_pin_mismatch(tmp_path, monkeypatch, capsys):
     """An unpinned or retargeted linked entry is one FAIL; Doctor then stops."""
@@ -5078,6 +4997,33 @@ def test_doctor_fails_on_booley_dir_pin_mismatch(tmp_path, monkeypatch, capsys):
     inner.mkdir()
     run_bounded_child(["git", "init", str(inner)], check=True)
     assert run_cli("doctor", cwd=inner)[0] == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
+@pytest.mark.parametrize("case", ["host-linked", "host-directory", "sandbox-linked"])
+def test_doctor_warns_that_a_linked_booley_dir_is_deprecated(tmp_path, monkeypatch, case):
+    from booley.core import booley_dir_pin
+
+    venue, layout = case.split("-")
+    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+    write_project(tmp_path)
+    entry, ext = tmp_path / ".booley", tmp_path / "ext"
+    if layout == "linked":
+        entry.rename(ext)
+        entry.symlink_to(ext, target_is_directory=True)
+        booley_dir_pin.write_pin(tmp_path, booley_dir_pin.current_target(entry))
+    patch_doctor_environment(monkeypatch, tmp_path, entry)
+    if venue == "sandbox":
+        enter_sandbox(monkeypatch)
+        fake_sandbox_meminfo(monkeypatch, tmp_path)
+    got = {f.check_id: f for f in run_doctor(tmp_path).findings}
+    assert "project.booley-dir-pin" not in got
+    warn = got.get("project.booley-dir-link")
+    assert (warn is None) == (layout == "directory")
+    if warn:
+        assert warn.severity is Severity.WARN and str(entry) in warn.message
+        assert str(ext) in warn.message
+        assert all(s in warn.fix for s in ("booley init", "Versioned", "recreate"))
 
 
 class TestDoctorCommonStateFromWorktree:
@@ -5234,20 +5180,16 @@ def test_invalid_endpoint_config_is_left_to_the_endpoint_check(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("location", "where", "refresh"),
+    ("location", "where"),
     [
-        ("HOST", "booley init", ", or run booley init"),
-        (
-            "HAND_WRITTEN_SANDBOX",
-            "booley init in this Sandbox",
-            ", or run booley init in this Sandbox",
-        ),
-        ("ISSUED_SANDBOX", "booley init on the host", ""),
+        ("HOST", "booley init"),
+        ("HAND_WRITTEN_SANDBOX", "booley init in this Sandbox"),
+        ("ISSUED_SANDBOX", "booley init on the host"),
     ],
     ids=["host", "hand-written", "issued"],
 )
 def test_init_fix_hints_name_where_to_run_init(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str, where: str, refresh: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str, where: str
 ) -> None:
     """Plain `booley init` fix hints follow the runtime location, in Doctor and readiness."""
     _core_project(
@@ -5264,132 +5206,39 @@ def test_init_fix_hints_name_where_to_run_init(
     missing = ".booley/.gitignore missing; transient Booley state may be tracked"
     assert _warnings(result, "project.gitignore") == {"None": missing}
     assert _fixes(result, missing) == [where]
-    assert _warnings(result, "stealth.projections-not-current") == {
-        "None": "stealth core projections are missing or stale: missing .booley-projected-hidden.core"
-    }
-    assert _fixes(result, "missing or stale") == [f"run any Booley Flow to refresh them{refresh}"]
-    projection = "stealth core projections are not excluded from host git status"
-    assert _fixes(result, projection) == [
-        f"run {where} to add the generated projection pattern to .git/info/exclude"
-    ]
 
 
-_REFRESH = "run any Booley Flow to refresh them, or run booley init"
-_STALE_ROW = (
-    "warn",
-    "stealth.projections-not-current",
-    "stealth core projections are missing or stale: missing .booley-projected-b.core, "
-    "stale .booley-projected-a.core",
-    _REFRESH,
-)
-# #5290: no Flow can remove a copy whose authored core is gone, so its hint names the delete.
-_ORPHAN_ROW = (
-    "warn",
-    "stealth.projections-not-current",
-    "stealth core projections outlive their authored cores: .booley-projected-c.core",
-    "delete .booley-projected-c.core from the Project Root",
-)
-_FOREIGN_ROW = (
-    "fail",
-    None,
-    "foreign files block stealth core projections: .booley-projected-b.core",
-    "move or delete each listed file; Booley writes its projection there on the next Flow run",
-)
-
-
-@pytest.mark.parametrize(
-    ("case", "rows", "exit_code"),
-    [
-        ("drift", [_STALE_ROW, _ORPHAN_ROW], 0),
-        (
-            "waived",
-            [
-                ("waived", *row[1:3], "Accepted for the #5252 regression test.")
-                for row in (_STALE_ROW, _ORPHAN_ROW)
-            ],
-            0,
-        ),
-        (
-            "foreign",
-            [
-                (
-                    "warn",
-                    "stealth.projections-not-current",
-                    "stealth core projections are missing or stale: stale .booley-projected-a.core",
-                    _REFRESH,
-                ),
-                _FOREIGN_ROW,
-            ],
-            1,
-        ),
-        (
-            "unrenderable",
-            [
-                (
-                    "fail",
-                    None,
-                    "could not inspect stealth core projections: authoritative core lacks "
-                    "leading CAPI=2: marker: {core}",
-                    "fix the authored core, then run any Booley Flow to refresh the "
-                    "projections, or run booley init",
-                )
-            ],
-            1,
-        ),
-    ],
-    ids=["drift", "waived", "foreign", "unrenderable"],
-)
-def test_stealth_projection_rows_split_refreshable_from_blocking(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-    rows: list[tuple[str, str | None, str, str]],
-    exit_code: int,
+@pytest.mark.parametrize("case", ["leftovers", "foreign", "non-utf8"])
+def test_doctor_ignores_files_older_versions_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """Missing or stale copies WARN (waivable); a foreign file or bad core still FAILs."""
-    names = ("a", "b", "c")
-    cores = {f".booley/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in names}
+    """Leftover copies and their state change no Doctor row; a core that cannot be read still fails."""
+    cores = {f".booley/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
     booley_dir = _core_project(tmp_path, monkeypatch, cores, toml="\n[stealth]\nenabled = true\n")
-    core_projection.reconcile_projected_cores(tmp_path)
-    git_init(tmp_path)
-    exclude = tmp_path / ".git" / "info" / "exclude"
-    exclude.parent.mkdir(exist_ok=True)
-    exclude.write_text(f"/{core_projection.PROJECTED_CORE_GLOB}\n", encoding="utf-8")
-    body = "CAPI=2:\nname: ::a:1\n" if case != "unrenderable" else "name: ::a:1\n"
-    (booley_dir / "cores" / "a.core").write_text(body, encoding="utf-8")
-    projected_b = tmp_path / ".booley-projected-b.core"
+    owned = b"CAPI=2:\n# Booley stealth core projection: .booley/cores/c.core\n"
+    leftover = tmp_path / ".booley-projected-c.core"
+    if case != "foreign":
+        leftover.write_bytes(owned)
+        (booley_dir / "tmp" / "fusesoc-isolated-cores").mkdir(parents=True)
+        (booley_dir / ".runtime" / "edalize" / "lint" / "x" / "core-mirror").mkdir(parents=True)
     if case == "foreign":
-        projected_b.write_text("CAPI=2:\nname: ::b:0\n", encoding="utf-8")
-    elif case != "unrenderable":
-        projected_b.unlink()
-    if case in {"drift", "waived"}:
-        (booley_dir / "cores" / "c.core").unlink()
-    if case == "waived":
-        (booley_dir / "doctor-waivers.toml").write_text(
-            'version = 1\n[[waiver]]\ncheck = "stealth.projections-not-current"\n'
-            'reason = "Accepted for the #5252 regression test."\npermanent = true\n',
-            encoding="utf-8",
-        )
+        leftover = tmp_path / ".booley-projected-b.core"
+        leftover.write_bytes(b"CAPI=2:\nname: ::b:0\n")
+    if case == "non-utf8":
+        (booley_dir / "cores" / "a.core").write_bytes(b"CAPI=2:\nname: ::a:\xff\n")
+    before = leftover.read_bytes()
 
     result = run_doctor(tmp_path)
 
-    shown = [
-        (f.severity.value, f.check_id, f.message, f.fix)
-        for f in result.findings
-        if "stealth core projections" in f.message
-        and f.severity is not Severity.SKIP
-        and "excluded" not in f.message
+    messages = finding_messages(result)
+    assert not [m for m in messages if "projection" in m.lower() or ".booley-projected-" in m]
+    assert not [
+        m for m in messages if m.startswith(("Flow dry-runs skipped", ".core audit skipped"))
     ]
-    assert shown == [
-        (sev, cid, msg.replace("{core}", str(booley_dir / "cores" / "a.core")), fix)
-        for sev, cid, msg, fix in rows
-    ]
-    assert result.exit_code == exit_code
-    skip = "skipped - stealth core projections are not current"
-    assert [m for m in finding_messages(result) if m.endswith(skip)] == [
-        f"Flow dry-runs {skip}",
-        f".core audit {skip}",
-    ]
+    assert "lint dry-run [lint_fast] passed" in messages
+    assert leftover.read_bytes() == before
+    unreadable = _rows(result, Severity.FAIL, ".core schema a.core: could not read .core")
+    assert len(unreadable) == (case == "non-utf8")
 
 
 _FIXED_EVIDENCE_PATTERNS = (

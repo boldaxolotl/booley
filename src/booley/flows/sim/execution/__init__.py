@@ -37,6 +37,7 @@ from .engine import (
     SimulationLaunch,
     target_test_plan,
 )
+from .stale_outputs import stale_top_level_outputs
 
 __all__ = [
     "SIM_INFRA_ERROR_PREFIX",
@@ -70,6 +71,7 @@ __all__ = [
     "has_simulation_timeout",
     "literal_run_cwd_problem",
     "parse_results_line",
+    "stale_top_level_outputs",
     "target_test_plan",
     "unstaged_runtime_input_diagnostic",
 ]

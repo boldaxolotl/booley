@@ -1,7 +1,7 @@
-"""Project readiness: read-only checks of configuration, guidance, and projections.
+"""Project readiness: read-only checks of configuration and guidance.
 
 These fixed operations run at separate composition points so Doctor can retain
-its config, upgrade, guidance, Git, line-ending, projection, orphan ordering.
+its config, upgrade, guidance, Git, line-ending, orphan ordering.
 Every check only inspects; a finding's fix hint names the command that repairs
 it. No command rendering, Sandbox issuance, or full Init here.
 """
@@ -23,8 +23,7 @@ from booley.core.booley_dir_parts import in_linked_worktree
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
-from booley.fusesoc import core_projection, fusesoc_registry
-from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
+from booley.fusesoc import fusesoc_registry, stealth_cores
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup.git_hooks import (
     WORKTREE_RELATIVE_KEY,
@@ -50,7 +49,6 @@ from booley.runtime.booley_dir import (
     resolve_common_booley_dir,
     resolve_main_checkout_root,
 )
-from booley.runtime.git import _git_common_dir
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.worktrees import list_worktrees
 from booley.targets.catalog import TargetCatalog
@@ -123,18 +121,8 @@ def check_guidance(project: ProjectAudit) -> DiagnosticReport:
     return report.report()
 
 
-def stealth_projections_current(project: ProjectAudit) -> bool:
-    """Whether resolving a Target would leave the root-level core projections as they are."""
-    if not core_projection.projection_enabled(project.project_root):
-        return True
-    try:
-        return not core_projection.projection_issues(project.project_root)
-    except (core_projection.CoreProjectionError, OSError):
-        return False
-
-
 def check_stealth_cores(project: ProjectAudit) -> DiagnosticReport:
-    """Grade authored cores and inspect generated projections; never repairs."""
+    """Grade authored cores; never repairs."""
     report = Findings()
     stealth = project.booley_toml.get("stealth")
     enabled = isinstance(stealth, Mapping) and stealth.get("enabled") is True
@@ -685,8 +673,8 @@ def _scope_warning(canon: Path, report: Findings, message: str, fix: str = "") -
 def _check_stealth_cores(
     project_root: Path, booley_dir: Path, report: Findings, *, stealth_enabled: bool
 ) -> None:
-    """Diagnose stranded/colliding authored cores and inspect projections."""
-    stealth_root = booley_dir / core_projection.STATE_CORES_SUBDIR
+    """Diagnose stranded/colliding authored cores."""
+    stealth_root = booley_dir / stealth_cores.STATE_CORES_SUBDIR
     authored = tuple(sorted(stealth_root.rglob("*.core"))) if stealth_root.is_dir() else ()
     if stealth_enabled is False and authored:
         report.fail(
@@ -694,8 +682,8 @@ def _check_stealth_cores(
             "set [stealth] enabled = true, or move the cores into the tracked repository",
         )
     elif stealth_enabled is True:
-        _check_core_projections(project_root, report)
         _check_scaffold_root_cores(project_root, booley_dir, report)
+        _check_shadowed_sources(project_root, report)
 
     stranded = [
         p
@@ -703,7 +691,6 @@ def _check_stealth_cores(
         if not p.is_relative_to(stealth_root)
         and not _STATE_TRANSIENT_DIR_NAMES.intersection(p.relative_to(booley_dir).parts)
         and not in_linked_worktree(p.relative_to(booley_dir))
-        and TRACE_OVERLAY_MARKER not in p.name
     ]
     if stranded:
         names = ", ".join(str(p.relative_to(booley_dir)) for p in sorted(stranded))
@@ -723,6 +710,21 @@ def _check_stealth_cores(
         return
     else:
         report.pass_("no VLNV collision between repo-tree and .booley/cores/ cores")
+
+
+def _check_shadowed_sources(project_root: Path, report: Findings) -> None:
+    """Fail a Stealth core whose fileset path also exists at the Project Root."""
+    pairs = [
+        pair
+        for core in fusesoc_registry.discover_cores(project_root)
+        for pair in fusesoc_registry.shadowed_core_sources(project_root, core)
+    ]
+    for beside, rooted in pairs:
+        report.fail(
+            fusesoc_registry.shadowed_source_problem(beside, rooted), f"remove or rename {beside}"
+        )
+    if not pairs:
+        report.pass_("no Stealth core fileset path exists both beside the core and at the root")
 
 
 def _tracked_core_paths(project_root: Path) -> list[str] | None:
@@ -759,9 +761,9 @@ def _check_scaffold_root_cores(project_root: Path, booley_dir: Path, report: Fin
     flagged = False
     for relative in tracked:
         core = project_root / relative
-        if Path(relative).name.startswith(core_projection.PROJECTED_CORE_PREFIX):
-            continue  # a projection copy: _check_projection_exclude owns it
-        if core_projection.stealth_core_relative(project_root, core) is not None:
+        if Path(relative).name.startswith(stealth_cores.PROJECTED_CORE_PREFIX):
+            continue  # a copy older versions wrote, not an authored core
+        if stealth_cores.stealth_core_relative(project_root, core) is not None:
             continue
         try:
             description = fusesoc_registry.read_core(core).get("description")
@@ -781,81 +783,3 @@ def _check_scaffold_root_cores(project_root: Path, booley_dir: Path, report: Fin
         )
     if not flagged:
         report.pass_("no scaffold-authored core tracked outside .booley/cores/")
-
-
-def _check_core_projections(project_root: Path, report: Findings) -> None:
-    """Audit the derived root-level core copies."""
-    try:
-        issues = core_projection.projection_issues(project_root)
-    except (core_projection.CoreProjectionError, OSError) as exc:
-        report.fail(
-            f"could not inspect stealth core projections: {exc}",
-            f"fix the authored core, then run any Booley Flow to refresh the projections{_init_alternative(project_root)}",
-        )
-    else:
-        _report_projection_issues(project_root, issues, report)
-    _check_projection_exclude(project_root, report)
-
-
-def _report_projection_issues(
-    project_root: Path, issues: tuple[core_projection.ProjectionIssue, ...], report: Findings
-) -> None:
-    """WARN for copies a Flow run refreshes or a person deletes; FAIL for a foreign file.
-
-    An orphaned copy gets the delete hint: a Flow removes it only after resolving a
-    Target, and with the last authored core gone none may be selectable (#5290).
-    """
-    drift = core_projection.ProjectionDrift
-    by_drift = {kind: [issue for issue in issues if issue.drift is kind] for kind in drift}
-    drifted = by_drift[drift.MISSING] + by_drift[drift.STALE]
-    orphaned = [issue.name for issue in by_drift[drift.ORPHANED]]
-    foreign = [issue.name for issue in by_drift[drift.FOREIGN]]
-    if drifted:
-        report.warn(
-            f"stealth core projections are missing or stale: {', '.join(map(str, drifted))}",
-            f"run any Booley Flow to refresh them{_init_alternative(project_root)}",
-            check_id="stealth.projections-not-current",
-        )
-    if orphaned:
-        names = ", ".join(orphaned)
-        report.warn(
-            f"stealth core projections outlive their authored cores: {names}",
-            f"delete {names} from the Project Root",
-            check_id="stealth.projections-not-current",
-        )
-    if foreign:
-        report.fail(
-            f"foreign files block stealth core projections: {', '.join(foreign)}",
-            "move or delete each listed file; Booley writes its projection there on the next Flow run",
-        )
-    if not issues:
-        report.pass_("stealth core projections match .booley/cores/")
-
-
-def _init_alternative(project_root: Path) -> str:
-    """Name `booley init` beside a Flow run, except where it is refused or cannot help.
-
-    In a linked worktree, `booley init` does not write that worktree's projections.
-    """
-    if linked_worktree_main(project_root) is not None:
-        return ""
-    if runtime_context.runtime_location() is runtime_context.RuntimeLocation.ISSUED_SANDBOX:
-        return ""
-    return f", or run {runtime_context.booley_init_hint()}"
-
-
-def _check_projection_exclude(project_root: Path, report: Findings) -> None:
-    """Require generated core projections to stay out of host git status."""
-    common = _git_common_dir(project_root)
-    if common is None:
-        return
-    exclude = common / "info" / "exclude"
-    lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.is_file() else []
-    pattern = f"/{core_projection.PROJECTED_CORE_GLOB}"
-    if pattern not in lines:
-        report.fail(
-            "stealth core projections are not excluded from host git status",
-            f"run {runtime_context.booley_init_hint(checkout=project_root)} to add the generated projection pattern to .git/info/exclude",
-        )
-    else:
-        report.pass_("stealth core projections are excluded through .git/info/exclude")

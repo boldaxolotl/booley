@@ -74,6 +74,7 @@ from booley.runtime.execution_records import ExecutionId
 from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore, SlotToken
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
+from tests.booley_checkouts_support import commit_all, init_repo
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import (
@@ -188,6 +189,7 @@ def outcome_stub(selector: str, **fields: object) -> SimpleNamespace:
             "target": target,
             "acceptance_facts": SimpleNamespace(document=facts),
             "coverage_reference": None,
+            "diagnostics": (),
             **fields,
         }
     )
@@ -313,13 +315,19 @@ def _two_item_manifest() -> object:
     return _named_manifest(("alpha", "beta"))
 
 
-def _named_manifest(names: tuple[str, ...]) -> object:
+def _named_manifest(
+    names: tuple[str, ...], run_cwd: tuple[str, ...] = ("runs/{test}/{attempt}", "templated")
+) -> object:
+    configured, kind, *view = run_cwd  # an optional third value is the in-directory ``cwd``
     document = _manifest()
     document.pop("fingerprints")
     document["workload"]["run_cwd"] = {  # type: ignore[index]
-        "configured": "runs/{test}/{attempt}",
-        "kind": "templated",
-        "placeholders": ["test", "attempt"],
+        "configured": configured,
+        "kind": kind,
+        "placeholders": [
+            name for name in ("record", "test", "attempt") if "{" + name in configured
+        ],
+        **({"cwd": view[0]} if view else {}),
     }
     runtime_identity = {"source_artifact_path": "input.bin", "destination": "inputs/input.bin"}
     document["workload"]["runtime_inputs"] = [  # type: ignore[index]
@@ -340,7 +348,7 @@ def _named_manifest(names: tuple[str, ...]) -> object:
     target = document["target"]
     variant = document["build_variants"][0]  # type: ignore[index]
     document["work_items"] = [
-        _work_item(ordinal, name, target, variant["build_variant_id"])
+        _work_item(ordinal, name, target, variant["build_variant_id"], run_cwd)
         for ordinal, name in enumerate(names)
     ]
     return finalize_manifest(document)
@@ -394,7 +402,13 @@ def _single_item_selection_manifest(kind: str, names: tuple[str, ...]) -> object
     return finalize_manifest(document)
 
 
-def _work_item(ordinal: int, name: str, target: object, variant_id: object) -> dict:
+def _work_item(
+    ordinal: int,
+    name: str,
+    target: object,
+    variant_id: object,
+    run_cwd: tuple[str, ...] = ("runs/{test}/{attempt}", "templated"),
+) -> dict:
     identity = {
         "ordinal": ordinal,
         "kind": "ordinary_hdl",
@@ -406,9 +420,10 @@ def _work_item(ordinal: int, name: str, target: object, variant_id: object) -> d
         "arguments": [name],
         "build_variant_id": variant_id,
         "run_directory": {
-            "configured": "runs/{test}/{attempt}",
-            "kind": "templated",
-            "collision_template": "runs/test/attempt",
+            "configured": run_cwd[0],
+            "kind": run_cwd[1],
+            "collision_template": run_cwd[0].replace("{", "").replace("}", ""),
+            **({"cwd": run_cwd[2]} if len(run_cwd) > 2 else {}),
         },
     }
     fingerprint = _sha(identity)
@@ -517,10 +532,7 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
             self.build_root = build_root
             self.artifact_paths = (build_root / "simv",)
             self.compile_surface = SimpleNamespace(
-                project_root=build_root.parent.resolve(),
-                authored_paths=(),
-                operational_paths=(),
-                optional_paths=(),
+                project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
             )
             self.reused = False
 
@@ -594,10 +606,7 @@ class _TestGroup:
         self.name = name
         self.artifact_paths = (build_root / "simv", build_root / "helper.so")
         self.compile_surface = SimpleNamespace(
-            project_root=build_root.parent.resolve(),
-            authored_paths=(),
-            operational_paths=(),
-            optional_paths=(),
+            project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
         )
 
     def planning_disclosure(self) -> dict[str, object]:
@@ -799,7 +808,7 @@ class _Group:
     ) -> None:
         self.names = names
         self.build_root = build_root
-        self.compile_surface = TargetCompileSurface(build_root.parent, (), ())
+        self.compile_surface = TargetCompileSurface(build_root.parent, ())
         self.artifact_paths = (build_root / "simv",)
         self._counters = counters
         self._mutate_bundle = mutate_bundle
@@ -1036,6 +1045,13 @@ def _outer_claim(store: SlotStore) -> SlotToken:
     )
 
 
+def _planned(claim: MemoryClaim) -> Any:
+    """*claim* as an item takes it: planned once, never planned again."""
+    from booley.flows.memory_admission import MemoryAdmissionPlan, PlannedClaim
+
+    return PlannedClaim(lambda: MemoryAdmissionPlan(claim), None)
+
+
 class _FixedSizing:
     """Stands in for ``MemorySizing``: every work item claims the same reservation."""
 
@@ -1043,8 +1059,8 @@ class _FixedSizing:
         self.claim = claim
         self.warnings: list[str] = []
 
-    def plan_work_item(self, _request: object, *, build: bool) -> MemoryClaim:
-        return self.claim
+    def plan_work_item(self, _request: object, *, build: bool) -> Any:
+        return _planned(self.claim)
 
 
 def _managed(store: SlotStore, outer, *, holders: int = 2, **overrides: Any) -> AdmissionContext:
@@ -1081,7 +1097,8 @@ def _item_capacity(
     """Capacity whose every work item takes the admission's claim for itself."""
     sizing = admission.memory_sizing
     claim = sizing.claim if isinstance(sizing, _FixedSizing) else _holder_claim(lanes)
-    return _pinned_lanes(admission, manifest, project_data, lambda _item: claim, lanes=lanes)
+    planned = _planned(claim)
+    return _pinned_lanes(admission, manifest, project_data, lambda _item: planned, lanes=lanes)
 
 
 def _capacity(
@@ -1185,6 +1202,7 @@ class _ParallelState:
         self.intervals: list[tuple[str, float, float]] = []
         self.completion_order: list[str] = []
         self.compile_count = 0
+        self.on_launch: Callable[[Path], None] | None = None  # sees each launch's run_cwd
 
 
 class _ParallelGroup:
@@ -1194,10 +1212,7 @@ class _ParallelGroup:
         self.build_root = state.build_root
         self.artifact_paths = (state.build_root / "simv",)
         self.compile_surface = SimpleNamespace(
-            project_root=state.build_root.parent.resolve(),
-            authored_paths=(),
-            operational_paths=(),
-            optional_paths=(),
+            project_root=state.build_root.parent.resolve(), authored_paths=(), optional_paths=()
         )
 
     def planning_disclosure(self):
@@ -1217,7 +1232,9 @@ class _ParallelGroup:
         assert evidence == _build_execution()
 
     def launch_bundle(self, bundle_root: Path, evidence_root: Path, run_cwd: Path):
-        del bundle_root, evidence_root, run_cwd
+        del bundle_root, evidence_root
+        if self.state.on_launch is not None:
+            self.state.on_launch(run_cwd)
         name = self.names[0]
         started = self.state.clock()
         finished = self.state.clock()
@@ -1496,15 +1513,27 @@ def _coverage_runtime_input(root: Path) -> None:
 
 
 def _coverage_simulation_record_plan(
-    root: Path, *, runtime_input: bool = False, pre_sim_commands: tuple[str, ...] = ()
+    root: Path,
+    *,
+    runtime_input: bool = False,
+    pre_sim_commands: tuple[str, ...] = (),
+    own: bool = False,
+    run_cwd: str | None = None,
 ):
+    """Plan the coverage aggregate; *own* turns on ``sim-run-view`` in a Git Project that
+    tracks a ``data/stimulus.bin`` (below *run_cwd*) of other bytes than the runtime input."""
     context = project(root)
     if runtime_input:
         _coverage_runtime_input(root)
     project_data = root / ".booley"
     project_data.mkdir()
     (project_data / "booley.toml").write_text(
-        "[flows.sim]\npre_run_commands = " + json.dumps(pre_sim_commands) + "\n", encoding="utf-8"
+        "[flows.sim]\npre_run_commands = "
+        + json.dumps(pre_sim_commands)
+        + (f"\nrun_cwd = {json.dumps(run_cwd)}" if run_cwd else "")
+        + ('\n\n[features]\nenable = ["sim-run-view"]' if own else "")
+        + "\n",
+        encoding="utf-8",
     )
     (project_data / "tests.toml").write_text(
         '[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8"
@@ -1536,6 +1565,11 @@ def _coverage_simulation_record_plan(
         trace=False,
         kind="coverage_aggregate",
     )
+    if own:
+        (root / (run_cwd or ".") / "data").mkdir(parents=True)
+        (root / (run_cwd or ".") / "data/stimulus.bin").write_bytes(b"tracked")
+        init_repo(root)
+        commit_all(root)
     return plan, target
 
 
@@ -1545,9 +1579,15 @@ def _run_coverage_simulation_record(
     *,
     runtime_input: bool = False,
     pre_sim_commands: tuple[str, ...] = (),
+    own: bool = False,
+    run_cwd: str | None = None,
 ):
     plan, target = _coverage_simulation_record_plan(
-        root, runtime_input=runtime_input, pre_sim_commands=pre_sim_commands
+        root,
+        runtime_input=runtime_input,
+        pre_sim_commands=pre_sim_commands,
+        own=own,
+        run_cwd=run_cwd,
     )
     assert tuple(plan.manifest.document["workload"]["source_recipe"]["pre_sim_commands"]) == (
         pre_sim_commands

@@ -1,0 +1,136 @@
+{
+  "cases": [
+    {
+      "url": "/waveform?worktree=/w/proj&trace=/w/proj/run/dump.fst&row=tb.dut.count%25h&ticks=0:1000",
+      "selection": {
+        "worktree": "/w/proj",
+        "trace": "/w/proj/run/dump.fst",
+        "rows": [{"name": "tb.dut.count", "radix": "h", "color": null}],
+        "groups": [],
+        "start": "0",
+        "end": "1000",
+        "markers": [],
+        "bracket": null,
+        "cursor": null
+      }
+    },
+    {
+      "url": "/waveform?worktree=/w/proj&trace=/w/proj/run/dump.fst&row=tb.dut.state%25b&row=tb.clk%25d&row=tb.dut.count%25h&ticks=10:20",
+      "selection": {
+        "worktree": "/w/proj",
+        "trace": "/w/proj/run/dump.fst",
+        "rows": [
+          {"name": "tb.dut.state", "radix": "b", "color": null},
+          {"name": "tb.clk", "radix": "d", "color": null},
+          {"name": "tb.dut.count", "radix": "h", "color": null}
+        ],
+        "groups": [],
+        "start": "10",
+        "end": "20",
+        "markers": [],
+        "bracket": null,
+        "cursor": null
+      }
+    },
+    {
+      "url": "/waveform?worktree=/w/my%20proj&trace=/w/my%20proj/run/dump%201.fst&row=tb.dut.data%5B3%5D%25h&row=tb.a%2Bb%25d&row=tb.%5Cesc%24id%20%25b&ticks=0:50",
+      "selection": {
+        "worktree": "/w/my proj",
+        "trace": "/w/my proj/run/dump 1.fst",
+        "rows": [
+          {"name": "tb.dut.data[3]", "radix": "h", "color": null},
+          {"name": "tb.a+b", "radix": "d", "color": null},
+          {"name": "tb.\\esc$id ", "radix": "b", "color": null}
+        ],
+        "groups": [],
+        "start": "0",
+        "end": "50",
+        "markers": [],
+        "bracket": null,
+        "cursor": null
+      }
+    },
+    {
+      "url": "/waveform?worktree=/w/proj&trace=/w/proj/run/dump.fst&row=tb.clk%25b&ticks=9007199254740993:18446744073709551615",
+      "selection": {
+        "worktree": "/w/proj",
+        "trace": "/w/proj/run/dump.fst",
+        "rows": [{"name": "tb.clk", "radix": "b", "color": null}],
+        "groups": [],
+        "start": "9007199254740993",
+        "end": "18446744073709551615",
+        "markers": [],
+        "bracket": null,
+        "cursor": null
+      }
+    },
+    {
+      "url": "/waveform?worktree=/w/proj&trace=/w/proj/run/dump.fst&row=tb.clk%25b&row=tb.%5Csig%401%20%25h&group=Control&row=tb.valid%25b%40green&row=tb.err%25b%40red&group=Data%20Path&row=tb.data%25h%40blue&row=tb.%5Csig%401%20%25h%40red&ticks=0:500",
+      "selection": {
+        "worktree": "/w/proj",
+        "trace": "/w/proj/run/dump.fst",
+        "rows": [
+          {"name": "tb.clk", "radix": "b", "color": null},
+          {"name": "tb.\\sig@1 ", "radix": "h", "color": null}
+        ],
+        "groups": [
+          {"name": "Control", "rows": [{"name": "tb.valid", "radix": "b", "color": "green"}, {"name": "tb.err", "radix": "b", "color": "red"}]},
+          {"name": "Data Path", "rows": [{"name": "tb.data", "radix": "h", "color": "blue"}, {"name": "tb.\\sig@1 ", "radix": "h", "color": "red"}]}
+        ],
+        "start": "0",
+        "end": "500",
+        "markers": [],
+        "bracket": null,
+        "cursor": null
+      }
+    },
+    {
+      "url": "/waveform?worktree=/w/proj&trace=/w/proj/run/dump.fst&group=Handshake&row=tb.req%25b%40green&row=tb.ack%25b%40blue&ticks=0:200&marker=reset_done:20&marker=fault:0:150&bracket=40:120&cursor=0",
+      "selection": {
+        "worktree": "/w/proj",
+        "trace": "/w/proj/run/dump.fst",
+        "rows": [],
+        "groups": [
+          {"name": "Handshake", "rows": [{"name": "tb.req", "radix": "b", "color": "green"}, {"name": "tb.ack", "radix": "b", "color": "blue"}]}
+        ],
+        "start": "0",
+        "end": "200",
+        "markers": [{"name": "reset_done", "tick": "20"}, {"name": "fault:0", "tick": "150"}],
+        "bracket": {"start": "40", "end": "120"},
+        "cursor": "0"
+      }
+    },
+    {
+      "url": "/waveform?worktree=/w/proj&trace=/w/proj/run/dump.fst&group=AXI:%20wr%3D1%20%4050%25&row=tb.awvalid%25b%40red&ticks=9007199254740993:18446744073709551615&marker=hi:9007199254740995&bracket=9007199254740994:9007199254740999&cursor=9007199254740996",
+      "selection": {
+        "worktree": "/w/proj",
+        "trace": "/w/proj/run/dump.fst",
+        "rows": [],
+        "groups": [
+          {"name": "AXI: wr=1 @50%", "rows": [{"name": "tb.awvalid", "radix": "b", "color": "red"}]}
+        ],
+        "start": "9007199254740993",
+        "end": "18446744073709551615",
+        "markers": [{"name": "hi", "tick": "9007199254740995"}],
+        "bracket": {"start": "9007199254740994", "end": "9007199254740999"},
+        "cursor": "9007199254740996"
+      }
+    }
+  ],
+  "record_cases": [
+    {
+      "url": "/waveform?worktree=/w/proj&record=0123456789abcdef0123456789abcdef",
+      "record": {
+        "worktree": "/w/proj",
+        "record": "0123456789abcdef0123456789abcdef"
+      }
+    },
+    {
+      "url": "/waveform?worktree=/w/my%20proj&record=fedcba9876543210fedcba9876543210",
+      "record": {
+        "worktree": "/w/my proj",
+        "record": "fedcba9876543210fedcba9876543210"
+      }
+    }
+  ]
+}

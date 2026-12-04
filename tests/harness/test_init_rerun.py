@@ -277,7 +277,7 @@ class TestFullInitRerun:
         before = _filesystem_snapshot(repo)
         monkeypatch.setattr(
             runtime_spec,
-            "issue_prepared",
+            "issue",
             lambda *_args, **_kwargs: pytest.fail("check-only issued Runtime state"),
         )
         monkeypatch.setattr(
@@ -1403,8 +1403,8 @@ def test_symlinked_booley_dir_file_is_refused(repo, capsys, name):
     assert "refusing symlinked" in capsys.readouterr().out
 
 
-def test_core_projection_step_excludes_relocated_booley_dir_in_stealth(tmp_path, monkeypatch):
-    """Stealth init hides both `.booley` and the relocated Booley Directory."""
+def test_stealth_step_excludes_booley_dirs_and_sweeps_leftovers(tmp_path, monkeypatch):
+    """Stealth init hides both `.booley` and the relocated Booley Directory, and sweeps leftovers."""
     root = tmp_path / "proj"
     root.mkdir()
     run_bounded_child(["git", "init", "-q", str(root)], check=True)
@@ -1412,7 +1412,7 @@ def test_core_projection_step_excludes_relocated_booley_dir_in_stealth(tmp_path,
     project = root / "tools" / "booley"
     project.mkdir(parents=True)
     (project / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
-    # Core projection still reads the default `.booley` entry, which full init creates.
+    # The step still reads the default `.booley` entry, which full init creates.
     (root / ".booley").mkdir()
     (root / ".booley/booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -1420,12 +1420,37 @@ def test_core_projection_step_excludes_relocated_booley_dir_in_stealth(tmp_path,
 
     # private: `initialize_project` also adds these exclusions from later steps, which would
     # mask this step dropping them.
-    init_cmd._step_core_projections(InitContext(project_root=root))
+    owned = root / ".booley-projected-old.core"
+    owned.write_bytes(b"CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n")
+    registry = project / "tmp" / "fusesoc-isolated-cores"
+    registry.mkdir(parents=True)
+    init_cmd._step_stealth_excludes(InitContext(project_root=root, check_only=True))
+    assert owned.exists()
+    assert registry.exists()
+    init_cmd._step_stealth_excludes(InitContext(project_root=root))
 
     exclude = (root / ".git/info/exclude").read_text(encoding="utf-8").splitlines()
     assert "/.booley" in exclude
     assert "/tools/booley" in exclude
+    assert "/.booley-projected-*.core" in exclude
+    assert not owned.exists()
+    assert not registry.exists()
     reset_cache()
+
+
+@pytest.mark.parametrize("check_only", [True, False])
+def test_stealth_step_reports_a_leftover_sweep_that_fails(tmp_path, monkeypatch, check_only):
+    def refuse(_root):
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr(init_cmd, "leftover_paths", refuse)  # boundary: file lock
+    monkeypatch.setattr(init_cmd, "sweep_leftovers", refuse)  # boundary: file lock
+    (tmp_path / ".git").mkdir()
+    ctx = InitContext(project_root=tmp_path, check_only=check_only)
+
+    init_cmd._step_stealth_excludes(ctx)
+
+    assert [r.status for r in ctx.results] == ["err"]
 
 
 EXPECTED_FRESH_INIT = (
@@ -1433,7 +1458,7 @@ EXPECTED_FRESH_INIT = (
         "Host Bootstrap",
         "Booley Directory",
         "agent provider and authentication policy",
-        "stealth core projections",
+        "Stealth Git excludes",
         "Sandbox Image lifecycle",
         "project Git-hook bundle",
         "worktree prune guard",
@@ -1447,7 +1472,7 @@ EXPECTED_FRESH_INIT = (
     [
         ("booley_dir", "current"),
         ("agent_config", "ok"),
-        ("core_projections", "ok"),
+        ("stealth_excludes", "ok"),
         ("auth", "skip"),
         ("docker_image", "current"),
         ("git_hooks", "skip"),
@@ -1467,7 +1492,7 @@ EXPECTED_RERUN_INIT = (
         "Host Bootstrap",
         "Booley Directory",
         "agent provider and authentication policy",
-        "stealth core projections",
+        "Stealth Git excludes",
         "Sandbox Image lifecycle",
         "project Git-hook bundle",
         "worktree prune guard",
@@ -1481,7 +1506,7 @@ EXPECTED_RERUN_INIT = (
     [
         ("booley_dir", "current"),
         ("agent_config", "skip"),
-        ("core_projections", "ok"),
+        ("stealth_excludes", "ok"),
         ("auth", "skip"),
         ("docker_image", "current"),
         ("git_hooks", "skip"),

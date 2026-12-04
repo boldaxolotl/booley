@@ -20,13 +20,12 @@ import socket
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from time import time as wall_clock
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import booley
 from booley.agent_workspace.isolation import get_category_dirs
@@ -50,6 +49,7 @@ from booley.audit.doctor_waivers import (
 )
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
+from booley.config.feature_flags import feature_enabled, readable_features
 from booley.config.gateway import (
     GATEWAY_AUTH,
     GATEWAY_EFFORT_ENV,
@@ -86,7 +86,6 @@ from booley.flows.invocation import default_timeout_ms
 from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
-    literal_run_cwd_error,
     parse_run_cwd_template,
     resolve_run_cwd,
     resolve_sim_build_timeout_ms,
@@ -96,9 +95,10 @@ from booley.flows.sim.config import (
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.core_projection import STATE_CORES_SUBDIR
+from booley.fusesoc.stealth_cores import STATE_CORES_SUBDIR
 from booley.harness import (
     doctor_deep,
+    egress_probes,
     host_diagnostics,
     image_lifecycle,
     sandbox_git_identity,
@@ -116,7 +116,6 @@ from booley.presentation.colors import bold, bold_green, bold_red, dim, yellow
 from booley.presentation.terminal_table import render_table, width_budget
 from booley.runtime import (
     auth_token,
-    bundled_extensions,
     core_repository_hygiene,
     core_resolution,
     doctor_stamp,
@@ -158,7 +157,7 @@ from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment, unknown_sandbox_steps
 from booley.runtime.session_argv import exec_argv
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
-from booley.runtime.timefmt import format_clock, format_duration, format_human_datetime
+from booley.runtime.timefmt import format_duration
 from booley.runtime.worktree_evidence import untracked_common_paths
 from booley.runtime.worktree_snapshot import unclassified_paths
 from booley.targets.catalog import TargetCatalog
@@ -178,6 +177,7 @@ if TYPE_CHECKING:
     from booley.config.agent_app import AgentAppChoice
     from booley.harness import developer_probe
     from booley.runtime.worktrees import WorktreeEntry
+    from booley.targets.domain import TargetInput
 
 _DRY_RUN_TIMEOUT_S = 60
 _DEEP_TIMEOUTS_S = {
@@ -256,6 +256,7 @@ _CONTAINER_CLI = "doc" + "ker"
 Check = Callable[[str], None]
 Fail = Callable[[str, str], None]
 Warn = Callable[..., None]
+FailWithId = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
 
 
@@ -1060,6 +1061,7 @@ def _run_project_phase(
     _check_legacy_source_stashes(project_root, reporter)
     _check_goal_leftovers(common_dir, booley_dir, reporter)
     _check_job_logs_leftover(common_dir, reporter)
+    _check_booley_dir_link(project_root, reporter)
     if project is None:
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
@@ -1436,6 +1438,20 @@ def _check_job_logs_leftover(main_booley_dir: Path | None, reporter: _Reporter) 
     )
 
 
+def _check_booley_dir_link(project_root: Path, reporter: _Reporter) -> None:
+    """Warn that a symlinked Booley Directory entry is deprecated (#6372)."""
+    entry = project_root / BOOLEY_DIR_NAME
+    if not entry.is_symlink():
+        return
+    _warning_sink(reporter.warn_, "project.booley-dir-link")(
+        f"{entry} is a symlink to {os.path.realpath(entry)}; a symlinked "
+        f"{BOOLEY_DIR_NAME} is deprecated and a coming minor release refuses it",
+        "on the host, remove the link; move its target to .booley at the Project Root, or, "
+        "if the target is its own Git repository, clone that repository there as a "
+        "Versioned Booley Directory; rerun `booley init`; then recreate a running Sandbox",
+    )
+
+
 def _check_upgrade_review(booley_dir: Path | None, reporter: _Reporter) -> None:
     """Observe the running version and render its durable review status."""
     if booley_dir is None:
@@ -1500,7 +1516,7 @@ def _run_runtime_phase(
     # Before the Flow phase, which can start a stopped Sandbox.
     _run_t3_code_checks(sandbox, docker_exe, sandbox_image, reporter, checkout=checkout)
     progress("Project checks")
-    _run_project_checks(project, reporter)
+    _run_project_checks(project, reporter, sandbox=sandbox)
 
 
 def _run_t3_code_checks(
@@ -1534,15 +1550,6 @@ def _run_t3_code_checks(
         reporter.diagnostics(t3_inspection.inspect_ui(project.project_root))
 
 
-def _target_checks_blocker(project: ProjectAudit | None) -> str | None:
-    """Why checks that resolve Targets cannot run; resolving one rewrites stale projections."""
-    if project is None:
-        return "project config invalid"
-    if not readiness.stealth_projections_current(project):
-        return "stealth core projections are not current"
-    return None
-
-
 def _run_flow_and_core_phase(
     project: ProjectAudit | None,
     flow_runtime: _DoctorFlowRuntime | None,
@@ -1550,11 +1557,10 @@ def _run_flow_and_core_phase(
     progress: Check,
 ) -> None:
     """Run Flow dry-runs and the authored FuseSoC core audit."""
-    blocker = _target_checks_blocker(project)
     progress("Flow dry-runs")
     _section("Booley Flow setup checks")
-    if project is None or blocker is not None:
-        reporter.skip_(f"Flow dry-runs skipped - {blocker}")
+    if project is None:
+        reporter.skip_("Flow dry-runs skipped - project config invalid")
     else:
         assert flow_runtime is not None
         _run_flow_audit(
@@ -1569,8 +1575,8 @@ def _run_flow_and_core_phase(
         )
     progress("FuseSoC .core audit")
     _section("FuseSoC .core checks")
-    if project is None or blocker is not None:
-        reporter.skip_(f".core audit skipped - {blocker}")
+    if project is None:
+        reporter.skip_(".core audit skipped - project config invalid")
     else:
         _run_core_audit(
             project,
@@ -1590,10 +1596,6 @@ def _run_deep_phase(
     if project is None:
         reporter.skip_("deep checks skipped - project config invalid")
         return doctor_deep.DeepAttemptSummary(("project-config",))
-    blocker = _target_checks_blocker(project)
-    if blocker is not None:
-        reporter.skip_(f"deep checks skipped - {blocker}")
-        return doctor_deep.DeepAttemptSummary(("stealth-projections",))
     assert flow_runtime is not None
     tracker = doctor_deep.DeepCheckTracker()
     image_id, sandbox_version = _observe_sandbox_identity(
@@ -2277,8 +2279,7 @@ def _run_developer_probe(
                 _fail(
                     f"Specialist provider probe could not complete a trivial call — every "
                     f"Specialist using this provider will fail the same way at launch: {exc}",
-                    "check agent auth at THIS Sandbox location (booley auth, or claude login + "
-                    "container recreate); see the harness log for the provider's error",
+                    _DEVELOPER_PROBE_FIX,
                 )
             return record
         _skip(f"Specialist provider memory probe skipped - {exc}")
@@ -2296,6 +2297,11 @@ def _run_developer_probe(
 
 
 _MODEL_REFUSAL_FIX = "re-run `booley doctor --deep` after changing the setting named above"
+_DEVELOPER_PROBE_FIX = (
+    "run `booley auth --status` inside the Sandbox and sign in via Booley UI "
+    "(Sign in to Claude / Sign in to Codex) or check your API key; see the "
+    "harness log for the provider's error"
+)
 
 
 def _run_model_access_probes(
@@ -2480,16 +2486,6 @@ def _probe_model_list(
     return True
 
 
-def _booley_dockerfile() -> Path | None:
-    """Locate the Booley sandbox Dockerfile shipped with the package."""
-    try:
-        import booley
-    except ImportError:
-        return None
-    path = Path(booley.__file__).resolve().parent / "data" / "docker" / "Dockerfile"
-    return path if path.is_file() else None
-
-
 def _parse_docker_created(value: str) -> float | None:
     """Parse a docker ``.Created`` RFC3339 timestamp into a UTC epoch."""
     match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?", value.strip())
@@ -2576,84 +2572,6 @@ def _check_sandbox_image_provenance(
         _pass(f"Sandbox Image '{image}' provenance matches the current settings")
 
 
-def _check_image_freshness(
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    image: str,
-    _pass: Check,
-    _warn: Check,
-    *,
-    checkout: Path | None,
-) -> None:
-    """Warn when the built sandbox image predates the Booley Dockerfile.
-
-    A Dockerfile edit (e.g. the agent-uid fix) reaches a Sandbox only once the
-    Sandbox is recreated on the rebuilt image.
-    """
-    _warn = _warning_sink(_warn, "sandbox.image-stale", subject=image, dedupe=image)
-    if not docker_exe or image != DOCKER_IMAGE:
-        return
-    dockerfile = _booley_dockerfile()
-    if dockerfile is None:
-        return
-    created = _image_created_epoch(docker_exe, image)
-    if created is None:
-        return
-    try:
-        dockerfile_mtime = dockerfile.stat().st_mtime
-    except OSError:
-        return
-    if dockerfile_mtime > created:
-        _warn(
-            f"sandbox image '{image}' predates {dockerfile.name}; "
-            f"recreate the Sandbox: {_image_stale_remedy(project, checkout)}"
-        )
-    else:
-        _pass(f"sandbox image '{image}' is newer than {dockerfile.name}")
-
-
-def _check_derived_image_freshness(
-    project: ProjectAudit | None,
-    docker_exe: str | None,
-    image: str,
-    _pass: Check,
-    _warn: Check,
-    *,
-    checkout: Path | None,
-) -> None:
-    """Warn when a project's derived sandbox image predates its base image.
-
-    The auto-generated project image (``<slug>-booley-sandbox``) is built
-    ``FROM booley-sandbox`` and freezes the base layers present at *its* build
-    time. Rebuilding the base alone (e.g. after a Booley upgrade that adds a
-    new flow stage) does **not** propagate — the derived image keeps running the
-    old baked-in Booley wheel until it too is rebuilt. That drift is invisible:
-    the container silently executes stale code. Flag it so a base rebuild can't
-    orphan project images unnoticed.
-
-    Scoped to the *auto-generated* derived image only: a user-managed
-    ``[sandbox].image`` (which need not derive from the base at all) is left
-    alone, as is the base image itself (handled by ``_check_image_freshness``).
-    """
-    _warn = _warning_sink(_warn, "sandbox.image-stale", subject=image, dedupe=image)
-    if not docker_exe or project is None:
-        return
-    if image != pi.project_image_name(project.project_root):
-        return  # user-managed or base image — not ours to judge
-    base_created = _image_created_epoch(docker_exe, DOCKER_IMAGE)
-    derived_created = _image_created_epoch(docker_exe, image)
-    if base_created is None or derived_created is None:
-        return  # base absent or unreadable — nothing to compare against
-    if derived_created < base_created:
-        _warn(
-            f"project image '{image}' predates its base '{DOCKER_IMAGE}'; it "
-            "carries a stale Booley build (e.g. missing a newer flow stage). "
-            f"Recreate the Sandbox: {_image_stale_remedy(project, checkout)}."
-        )
-    else:
-        _pass(f"project image '{image}' is newer than its base '{DOCKER_IMAGE}'")
-
-
 def _check_custom_image_freshness(
     project: ProjectAudit | None,
     docker_exe: str | None,
@@ -2665,8 +2583,7 @@ def _check_custom_image_freshness(
 ) -> None:
     """Warn when a hand-named ``[sandbox].image`` predates its project Dockerfile.
 
-    ``_check_image_freshness`` guards the base image and
-    ``_check_derived_image_freshness`` the auto-generated ``<slug>-booley-sandbox``.
+    The provenance check judges the base and the auto-generated ``<slug>-booley-sandbox``.
     A *custom* ``[sandbox].image`` (e.g. ``openc910-booley-sandbox``, built from a
     hand-maintained ``.booley/docker/Dockerfile``) falls through both — so
     the classic "edited the Dockerfile, forgot to rebuild, container runs the old
@@ -2677,7 +2594,7 @@ def _check_custom_image_freshness(
     if not docker_exe or project is None:
         return
     if image == DOCKER_IMAGE or image == pi.project_image_name(project.project_root):
-        return  # base / auto-generated derived — covered by the sibling checks
+        return  # base / auto-generated derived — judged by provenance
     dockerfile = project.common_booley_dir / "docker" / "Dockerfile"
     if not dockerfile.is_file():
         return  # no project Dockerfile to compare against (e.g. externally built)
@@ -2869,8 +2786,23 @@ def _check_current_runtime_git_identity(
             _pass(result.passed)
 
 
-def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: Fail) -> None:
-    """Report the declared Sandbox egress mode and whether the proxy host resolves."""
+def _effective_proxy_url() -> str:
+    """The first proxy variable set, else Booley's own.
+
+    Doctor runs after the entry point forced the proxy variables, so the first
+    one set is Booley's unless one was delivered."""
+    proxy_urls = (
+        os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+    )
+    return next((url for url in proxy_urls if url), dc.PROXY_URL)
+
+
+def _check_current_runtime_egress(
+    _pass: Check, _warn: Check, _fail: FailWithId, *, probes: bool = False
+) -> None:
+    """Report the declared Sandbox egress mode and whether the proxy answers.
+
+    Without *probes* only the proxy host's resolution is checked."""
     from booley.runtime import runtime_context
 
     if os.environ.get("BOOLEY_CONTAINER") != "1":
@@ -2889,12 +2821,10 @@ def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: Fail) -> No
             "egress proxy, so egress is not mediated by Booley"
         )
         return
-    # Doctor runs after the entry point forced the proxy variables, so the
-    # effective proxy is the first one set (Booley's, unless one was delivered).
-    proxy_urls = (
-        os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
-    )
-    proxy_url = next((url for url in proxy_urls if url), dc.PROXY_URL)
+    proxy_url = _effective_proxy_url()
+    if probes:
+        _check_egress_probes(proxy_url, _pass, _fail)
+        return
     # A scheme-less value such as `corp:3128` parses with no hostname unless
     # given the netloc marker.
     host = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}").hostname or dc.PROXY_HOST
@@ -2907,6 +2837,54 @@ def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: Fail) -> No
         )
         return
     _pass(f"egress proxy {host} resolves")
+
+
+_DEFAULT_PROXY_PORTS = {"": 80, "http": 80, "https": 443}
+
+
+def _proxy_port(parts: SplitResult) -> int | None:
+    """The port the proxy URL names, else its scheme's default; None when neither is valid."""
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    return port if port is not None else _DEFAULT_PROXY_PORTS.get(parts.scheme)
+
+
+def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> None:
+    """FAIL a `proxy` Sandbox whose proxy does not answer or whose direct egress is open.
+
+    Neither FAIL is waivable: `_fail` never consults the Project's waivers."""
+    parts = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}")
+    host = parts.hostname or dc.PROXY_HOST
+    port = _proxy_port(parts)
+    failed = port is None
+    if port is None:
+        _fail(
+            f"proxy URL for host {host} names no valid port; agent and model-service calls cannot leave this Sandbox",
+            "set a port in the proxy URL that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv",
+            check_id="sandbox.egress-proxy",
+        )
+    result = egress_probes.probe_egress(None if port is None else (host, port))
+    target = egress_probes.label(host, port or 0)
+    if result.proxy_error is not None:
+        failed = True
+        _fail(
+            f"egress proxy {target} {result.proxy_error}; agent and model-service calls cannot leave this Sandbox",
+            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (or start the Sandbox from a Booley-issued devcontainer spec), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied",
+            check_id="sandbox.egress-proxy",
+        )
+    seen = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct if probe.open)
+    if seen:
+        failed = True
+        _fail(
+            f"direct egress is open, bypassing the egress proxy ({seen})",
+            "restore the Sandbox's block on direct egress (Booley's internal network, or the spec's own rules), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied, which Doctor reports as the waivable WARN `sandbox.unproxied`",
+            check_id="sandbox.direct-egress",
+        )
+    if not failed:
+        tried = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct)
+        _pass(f"egress proxy {target} accepts connections; direct connects blocked ({tried})")
 
 
 def _check_container_runtime_payload(check: Callable[[str, list[str], str], None]) -> None:
@@ -2957,7 +2935,9 @@ def _run_container_checks(
     if runtime_context.inside_session_runtime():
         _check_current_runtime_web_isolation(_pass, _fail)
         _check_current_runtime_git_identity(project, checkout, _pass, _warn, _skip)
-        _check_current_runtime_egress(_pass, _warn, _fail)
+        flags = readable_features(None if checkout is None else checkout.project_root)
+        probes = feature_enabled("egress-probes", flags)
+        _check_current_runtime_egress(_pass, _warn, _fail, probes=probes)
         _skip(_no_docker_skip_reason())
         return
     if not docker_exe:
@@ -2973,10 +2953,6 @@ def _run_container_checks(
         return
 
     _check_sandbox_image_provenance(project, image, _pass, _warn, _skip, checkout=checkout_root)
-    _check_image_freshness(project, docker_exe, image, _pass, _warn, checkout=checkout_root)
-    _check_derived_image_freshness(
-        project, docker_exe, image, _pass, _warn, checkout=checkout_root
-    )
     _check_custom_image_freshness(project, docker_exe, image, _pass, _warn, checkout=checkout_root)
     _check_image_bakes_current_booley(
         project, docker_exe, image, _pass, _warn, checkout=checkout_root
@@ -3114,11 +3090,6 @@ def _run_mcp_checks(
         )
     )
     _run_agent_credential_checks(sandbox, reporter, checkout=project.project_root)
-    reporter.diagnostics(
-        bundled_extensions.inspect_bundled_extensions(
-            bundled_extensions.BundledExtensionsRequest(sandbox.project_root, docker_exe)
-        )
-    )
     reporter.diagnostics(inspection.inspect_retained_resources(sandbox.project_root, docker_exe))
 
     if not docker_exe:
@@ -3162,6 +3133,24 @@ def _mcp_server_inspection_request(
         image=image,
         booley_toml=project.booley_toml,
         fpga_covered=_fpga_doctor_applicable(project),
+    )
+
+
+def _is_sandbox_subscription(project: ProjectAudit | None, cli: str, auth_policy: str) -> bool:
+    """Whether *cli* runs under ``subscription`` rather than host/gateway."""
+    return (
+        auth_policy == "subscription"
+        and _recorded_auth(_declared_agent(project), cli) != GATEWAY_AUTH
+    )
+
+
+def _sandbox_subscription_host_note(cli: str, reporter: _Reporter) -> None:
+    """Note on the host that *cli*'s subscription sign-in is graded inside the Sandbox."""
+    label = _AGENT_APP_LABELS[cli]
+    reporter.note_(
+        f"{label}: subscription sign-in is checked inside the Sandbox; "
+        "run `booley doctor` in a T3 Code thread's terminal to check it "
+        "(from a host shell: `booley session enter -- booley doctor`)"
     )
 
 
@@ -3253,6 +3242,15 @@ def _check_auth_recorded(
         )
 
 
+def _check_gateway_cli(
+    cli: str, reporter: _Reporter, *, auto_choice: AgentAppChoice | None, required: bool
+) -> None:
+    if _gateway_hidden_here():
+        reporter.note_(_HIDDEN_GATEWAY_NOTE)
+        return
+    _check_gateway_auth(cli, reporter, chosen_by_auto=auto_choice is not None or not required)
+
+
 def _check_cli_credentials(
     project: ProjectAudit | None,
     cli: str,
@@ -3263,20 +3261,13 @@ def _check_cli_credentials(
     auto_choice: AgentAppChoice | None,
     auth_policy: str,
 ) -> None:
-    """Audit one allowed Agent CLI's credential, policy, and rotation risk.
-
-    The default CLI keeps its grading (FAIL under a pinned policy, WARN under
-    the visitor mode). Another allowed CLI WARNs for a missing credential unless it is
-    *required* (:func:`booley.config.agent.required_agent_clis`): then it FAILs under every policy,
-    because that Specialist's calls would fail. Every CLI's row carries its own login fix.
-    """
-    if auth_policy == GATEWAY_AUTH and _gateway_hidden_here():
-        # A Claude session has no gateway values by design; only a shell that kept them can grade it.
-        reporter.note_(_HIDDEN_GATEWAY_NOTE)
-        return
+    """Audit one allowed Agent CLI's credential and policy."""
     if auth_policy == GATEWAY_AUTH:
-        # Under BOOLEY_AGENT_APP=auto the policy comes from the start's choice record.
-        _check_gateway_auth(cli, reporter, chosen_by_auto=auto_choice is not None or not required)
+        _check_gateway_cli(cli, reporter, auto_choice=auto_choice, required=required)
+        return
+    sandbox_sub = _is_sandbox_subscription(project, cli, auth_policy)
+    if sandbox_sub and not runtime_context.inside_session_runtime():
+        _sandbox_subscription_host_note(cli, reporter)
         return
     try:
         plan = auth_token.credential_plan(cli, auth_policy)
@@ -3296,49 +3287,28 @@ def _check_cli_credentials(
                     message, fix, check_id="agent.credential-missing", subject=cli
                 )
             )
-            if required
+            if (required or sandbox_sub)
             else None
         ),
         missing_fix=auth_token.missing_credential_fix(cli, auth_policy),
         is_default=is_default,
         missing_fails=required and not is_default,
     )
-    if plan.selected is None and not is_default:
-        return  # the missing-credential WARN already names the fix; no login to rotate
-    recorded = _recorded_auth(_declared_agent(project), cli) == auth_policy
-    _check_cli_rotation_risk(
-        cli, reporter, auth_policy, plan, is_default=is_default, policy_recorded=recorded
-    )
+    _check_stored_credential_permissions(cli, auth_policy, reporter)
 
 
-def _check_cli_rotation_risk(
-    cli: str,
-    reporter: _Reporter,
-    policy: str,
-    plan: auth_token.CredentialPlan,
-    *,
-    is_default: bool,
-    policy_recorded: bool = True,
-) -> None:
-    """Check *cli*'s OAuth token and subscription credential health."""
-    _check_oauth_token(
-        cli,
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        policy=policy,
-        _note=reporter.note_,
-        plan=plan,
-        is_default=is_default,
-        policy_recorded=policy_recorded,
-    )
-    _check_subscription_creds_health(
-        cli,
-        reporter.pass_,
-        reporter.warn_,
-        policy=policy,
-        plan=plan,
-        display_overrides=reporter.display_overrides,
+def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: _Reporter) -> None:
+    if (
+        not auth_token.uses_stored_credential(cli, auth_policy)
+        or auth_token.stored_token_mode(cli) is None
+        or auth_token.stored_token_is_private(cli)
+    ):
+        return
+    path = auth_token.token_path(cli)
+    warn = _warning_sink(reporter.warn_, "agent.stored-credential-permissions", subject=cli)
+    warn(
+        f"{_AGENT_APP_LABELS[cli]}: stored credential is readable by others: {path}",
+        f"run `chmod 600 {quote_arg(str(path))}`",
     )
 
 
@@ -3589,6 +3559,27 @@ def _provider_not_installed_reason(provider: str, *, is_default: bool = True) ->
     return f"the allowed Agent CLI ({provider}) is not installed on this host"
 
 
+def _missing_pinned_credential_message(provider: str, policy: str, missing_fix: str) -> str:
+    if policy == "subscription":
+        return f"{provider}: not signed in inside the Sandbox; {missing_fix}"
+    return (
+        f"{provider}: no usable credential under auth = '{policy}'; provide the pinned credential"
+    )
+
+
+def _missing_cli_credential_message(provider: str, label: str, policy: str) -> str:
+    hint = (
+        f"[agent] auth = '{policy}' pins the billing mode — provide that credential "
+        "or change the knob"
+        if not auth_token.defers_to_cli(policy)
+        else "run its login or export an API key"
+    )
+    return (
+        f"{label} detected but no usable credential under auth = '{policy}' "
+        f"(login file: {auth_token.subscription_creds_path(provider)}) — {hint}"
+    )
+
+
 def _check_agent_auth_token(
     provider: str,
     _pass: Check,
@@ -3602,23 +3593,11 @@ def _check_agent_auth_token(
     is_default: bool = True,
     missing_fails: bool = False,
 ) -> None:
-    """ADR 0018: verify the agent's credential where it actually lives (not assumed).
-
-    Reports the credential that WINS under the agent CLI's own precedence (see
-    :func:`auth_token.effective_credential`), naming anything it outranks — a
-    subscription login outranked by an exported API key used to be reported as
-    the active auth, which misstated what bills. *policy* is the project's
-    ``[agent] auth`` knob: under ``subscription`` Booley scrubs the API keys
-    from agent envs, so the resolution here mirrors that.
-
-    Scoped to one allowed CLI (see :class:`_AgentAudit`): a CLI the Project does
-    not list is never audited. *missing_fix* names the sign-in for a missing credential;
-    *missing_fails* grades a missing credential FAIL (through *_fail*) even in the visitor mode.
-    """
+    """ADR 0018: verify the agent's credential where it actually lives (not assumed)."""
     _warn = _warning_sink(_warn, "agent.credential-missing", subject=provider)
     plan = plan or auth_token.credential_plan(provider, policy)
     if not auth_token.defers_to_cli(policy) and plan.selected is None:
-        message = f"{provider}: no usable credential under auth = '{policy}'; provide the pinned credential"
+        message = _missing_pinned_credential_message(provider, policy, missing_fix)
         if _fail:
             _fail(message, missing_fix)
         else:
@@ -3631,16 +3610,7 @@ def _check_agent_auth_token(
     label = _AGENT_APP_LABELS[provider]
     effective = plan.selected
     if effective is None:
-        hint = (
-            f"[agent] auth = '{policy}' pins the billing mode — provide that credential "
-            "or change the knob"
-            if not auth_token.defers_to_cli(policy)
-            else "run its login or export an API key"
-        )
-        message = (
-            f"{label} detected but no usable credential under auth = '{policy}' "
-            f"(login file: {auth_token.subscription_creds_path(provider)}) — {hint}"
-        )
+        message = _missing_cli_credential_message(provider, label, policy)
         if missing_fails and _fail:
             _fail(message, missing_fix)
         else:
@@ -3652,274 +3622,9 @@ def _check_agent_auth_token(
     _pass(line)
 
 
-def _rotation_free_state(
-    provider: str, policy: str, plan: auth_token.CredentialPlan | None = None
-) -> tuple[bool, bool, str | None]:
-    """The credentials that could cover *provider*: ``(api_key, env_token, stored)``.
-
-    An exported API key outranks every other credential under the agent CLI's
-    precedence AND never rotates, so it satisfies the rotation-free check — it
-    also makes a `booley auth` token inert, so recommending one would steer the
-    user to a credential the key overrides anyway.
-
-    Under ``auth = "subscription"`` Booley scrubs the API keys from agent envs,
-    so none of them can be the rotation-free credential. For Codex that covers
-    its env/stored key too (its token IS an API key).
-    """
-    plan = plan or auth_token.credential_plan(provider, policy)
-    credential = auth_token.CREDENTIALS[provider]
-    values = dict(plan.values)
-    api_key = credential.env_var != auth_token.API_KEY_ENV[provider] and bool(
-        values.get(auth_token.API_KEY_ENV[provider])
-    )
-    env_token = credential.env_var in plan.allowed_env and bool(os.environ.get(credential.env_var))
-    stored = (
-        auth_token.read_stored_token(provider) if credential.env_var in plan.allowed_env else None
-    )
-    return api_key, env_token, stored
-
-
-def _host_login_can_rotate(provider: str) -> bool:
-    """Whether a host-side login may hold *provider*'s refresh token too.
-
-    On the host the agents use the host login itself. In a Sandbox only a
-    credential seeded from the host shares its refresh token, and Booley
-    binds that seed at the app's sidecar path.
-    """
-    if not runtime_context.inside_session_runtime():
-        return True
-    return Path(dc._APP_CREDS_SEED_TARGET[provider]).is_file()
-
-
-def _subscription_basis(policy_recorded: bool) -> str:
-    """Why the rotation-risk NOTE accepts the risk: a recorded ``subscription`` or the fallback."""
-    if policy_recorded:
-        return "accepted by explicit auth = 'subscription'"
-    return "the fallback policy auth = 'subscription' applies"
-
-
-def _report_refreshing_login(
-    provider: str, policy: str, policy_recorded: bool, note_sink: Check, warn: Warn
+def _run_project_checks(
+    project: ProjectAudit | None, reporter: _Reporter, *, sandbox: ProjectAudit | None = None
 ) -> None:
-    """Report that *provider*'s agents use a refreshing login, with no rotation-free credential."""
-    label = _AGENT_APP_LABELS[provider]
-    if not _host_login_can_rotate(provider):
-        note_sink(
-            f"{label}: no rotation-free credential; agents use a refreshing login made "
-            "inside the Sandbox, which no host-side login can revoke"
-        )
-        return
-    message = (
-        f"{label}: no rotation-free credential; agents use a refreshing one, which a "
-        "host-side login can revoke mid-run"
-    )
-    if policy == "subscription":
-        note_sink(f"{message} ({_subscription_basis(policy_recorded)})")
-    else:
-        warn(message, f"booley auth --cli {provider}")
-
-
-def _check_oauth_token(
-    provider: str,
-    _pass: Check,
-    _warn: Warn,
-    _skip: Check,
-    policy: str = "subscription",
-    *,
-    _note: Check | None = None,
-    plan: auth_token.CredentialPlan | None = None,
-    is_default: bool = True,
-    policy_recorded: bool = True,
-) -> None:
-    """Report whether agents run on a rotation-free credential or a refreshing one.
-
-    The default credential of BOTH apps refreshes, and refreshing ROTATES it: the
-    host and the container hold copies of the same refresh token, so an unrelated
-    agent session on the host can revoke a running container's copy and turn every
-    in-flight agent into "Not logged in". The rotation-free alternative is
-    per-app — Claude's one-year `claude setup-token`, Codex's API key — and
-    neither can be revoked by a refresh elsewhere. Advisory: plenty of short runs
-    are fine on subscription creds, but a multi-hour headless run is not.
-
-    Stays a WARN (see :class:`_Reporter`) in the visitor mode and under ``api_key``:
-    it names a real, reachable failure mode with a one-command remedy. A
-    ``subscription`` policy accepts that tradeoff, so it is a NOTE: "explicit" when
-    booley.toml records it, the fallback policy otherwise (``policy_recorded``).
-    In a Sandbox without the app's seed sidecar the login was made inside it, no
-    host-side login shares its refresh token, and the finding is a NOTE too.
-    A CLI the Project does not list gets no line -- see :class:`_AgentAudit`.
-    """
-    note_sink = _note or _pass
-    _warn = _warning_sink(_warn, "agent.rotation-risk", subject=provider)
-    if not _agent_app_installed(provider):
-        reason = _provider_not_installed_reason(provider, is_default=is_default)
-        _skip(f"rotation-free credential check skipped - {reason}")
-        return
-    plan = plan or auth_token.credential_plan(provider, policy)
-    if policy == "api_key" and plan.selected is None:
-        return
-    label = _AGENT_APP_LABELS[provider]
-    credential = auth_token.CREDENTIALS[provider]
-    api_key_var = auth_token.API_KEY_ENV[provider]
-    api_key, env_token, stored = _rotation_free_state(provider, policy, plan)
-    if not api_key and not env_token and not stored:
-        _report_refreshing_login(provider, policy, policy_recorded, note_sink, _warn)
-        return
-    # F-18: `stored` is truthy when the token comes from the read-only sidecar
-    # seed too (the in-container case), but the privacy check only stats the
-    # config-dir path. When that file is absent the mode is None → "not
-    # private", firing an unfixable "chmod 600 <missing file>" WARN. Gate on the
-    # config file actually existing (mode is not None), so the hint is only
-    # shown where the chmod is real and actionable.
-    if (
-        stored
-        and auth_token.stored_token_mode(provider) is not None
-        and not auth_token.stored_token_is_private(provider)
-    ):
-        _warn(
-            f"{label}: stored credential is readable by others: {auth_token.token_path(provider)}",
-            f"chmod 600 {quote_arg(str(auth_token.token_path(provider)))}",
-        )
-        return
-    if api_key:
-        note = f" — it outranks the stored {credential.label}" if env_token or stored else ""
-        _pass(f"{label}: rotation-free API key configured ({api_key_var}, bills per token){note}")
-        return
-    source = credential.env_var if env_token else str(auth_token.token_path(provider))
-    _pass(f"{label}: rotation-free {credential.label} configured ({source})")
-
-
-def _claude_creds_expiry(path: Path) -> float | None:
-    """``claudeAiOauth.expiresAt`` (epoch seconds) from *path*, or ``None``.
-
-    ``None`` covers absent AND unparseable/field-less files — the presence
-    checks elsewhere own those; this helper only feeds the expiry check.
-    """
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        expires_ms = data["claudeAiOauth"]["expiresAt"]
-        return float(expires_ms) / 1000.0
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
-
-
-def _subscription_expiry_message(
-    expiry: float,
-    now: float,
-    prefix: str,
-    suffix: str = "",
-    *,
-    display_overrides: dict[str, str] | None = None,
-) -> str:
-    """Keep a frozen diagnostic message and an independent console clock."""
-    legacy = (
-        format_human_datetime(datetime.fromtimestamp(expiry).astimezone())
-        if expiry > 0
-        else "epoch 0"
-    )
-    recorded = f"{prefix}{legacy}{suffix}"
-    if display_overrides is not None:
-        shown = format_clock(expiry, now=now) if expiry > 0 else "epoch 0"
-        display_overrides[recorded] = f"{prefix}{shown}{suffix}"
-    return recorded
-
-
-def _check_subscription_creds_health(
-    provider: str,
-    _pass: Check,
-    _warn: Warn,
-    policy: str = "subscription",
-    *,
-    plan: auth_token.CredentialPlan | None = None,
-    display_overrides: dict[str, str] | None = None,
-) -> None:
-    """A PRESENT subscription login can still be DEAD — check what's checkable.
-
-    Claude's ``.credentials.json`` carries a machine-readable
-    ``claudeAiOauth.expiresAt``; an expired one means the CLI must refresh at
-    session start, and in-container that routinely fails (the host's own
-    refresh ROTATES the shared refresh token; the 2026-07-23 incident wedged
-    the file at ``expiresAt: 0`` and crashed every ticket at launch while
-    doctor stayed green). In-container the seed SIDECAR is checked too: a
-    single-file bind pins the host file's inode at container start, so after a
-    host refresh the postStart re-copy re-seeds an already-dead snapshot.
-
-    Only a WARN, and only when no rotation-free credential covers agent runs —
-    with one present the creds file is an unused fallback (Codex has no
-    comparable expiry field, so this is Claude-only).
-    """
-    _warn = _warning_sink(_warn, "agent.subscription-credential-expired", subject=provider)
-
-    from booley.runtime import runtime_context
-
-    if (
-        provider != auth_token.APP_CLAUDE
-        or not host_environment.inspect_agent_installation("claude").installed
-    ):
-        return
-    app = auth_token.APP_CLAUDE
-    selected = (plan or auth_token.credential_plan(app, policy)).selected
-    rotation_free = bool(selected and selected.rotation_free)
-    if policy == "api_key":
-        return
-
-    now = wall_clock()
-    creds_path = auth_token.subscription_creds_path(app)
-    expiry = _claude_creds_expiry(creds_path)
-    if expiry is not None and expiry <= now:
-        if rotation_free:
-            _pass(
-                _subscription_expiry_message(
-                    expiry,
-                    now,
-                    f"subscription login at {creds_path} is expired (",
-                    ") — harmless: agents run on the rotation-free credential",
-                    display_overrides=display_overrides,
-                )
-            )
-        else:
-            if _host_login_can_rotate(app):
-                suffix, fix = (
-                    ") and refresh fails once the host has rotated the shared refresh token — agents then crash at launch",
-                    f"booley auth --cli {app}  (or refresh the host login and recreate the container)",
-                )
-            else:
-                suffix, fix = (
-                    ") and must refresh when an agent starts — agents crash at launch if that refresh fails",
-                    "sign in again inside the Sandbox: run claude and use /login",
-                )
-            _warn(
-                _subscription_expiry_message(
-                    expiry,
-                    now,
-                    f"subscription login at {creds_path} is expired (",
-                    suffix,
-                    display_overrides=display_overrides,
-                ),
-                fix,
-            )
-    elif expiry is not None:
-        _pass(
-            _subscription_expiry_message(
-                expiry, now, "subscription login valid until ", display_overrides=display_overrides
-            )
-        )
-
-    if not runtime_context.inside_session_runtime():
-        return
-    seed_path = Path(dc._APP_CREDS_SEED_TARGET[app])
-    seed_expiry = _claude_creds_expiry(seed_path)
-    if seed_expiry is not None and seed_expiry <= now and not rotation_free:
-        _warn(
-            f"credentials seed {seed_path} is expired — the single-file bind is pinned "
-            "to a pre-refresh inode, so every container (re)start re-seeds dead "
-            "credentials",
-            "recreate the container to re-bind the current host file — or store a "
-            f"rotation-free credential: booley auth --cli {app}",
-        )
-
-
-def _run_project_checks(project: ProjectAudit | None, reporter: _Reporter) -> None:
     """Run shared Project configuration, repository, and backend checks."""
     _section("Project checks")
     if project is None:
@@ -3948,6 +3653,7 @@ def _run_project_checks(project: ProjectAudit | None, reporter: _Reporter) -> No
             reporter.warn_,
             _note=reporter.note_,
             deep=reporter.profile.deep,
+            authority=sandbox or project,
         )
 
 
@@ -4359,6 +4065,7 @@ def _check_agent_backend_health(
     *,
     _note: Check | None = None,
     deep: bool = False,
+    authority: ProjectAudit | None = None,
 ) -> None:
     _warn = _warning_sink(_warn, "agent.backend-health")
     try:
@@ -4372,6 +4079,17 @@ def _check_agent_backend_health(
             (_note or _pass)("worker backend health check skipped - set [agent] auth first")
             return
         cfg = get_backend_config()
+        if authority is not None and not runtime_context.inside_session_runtime():
+            default_cli = cfg.settings.default_cli
+            if _is_sandbox_subscription(
+                authority, default_cli, cfg.settings.auth_for(default_cli)
+            ):
+                if not deep:
+                    (_note or _pass)(
+                        f"worker backend ({cfg.active_backend.name}): "
+                        "subscription sign-in is checked inside the Sandbox"
+                    )
+                return
         warning = cfg.active_backend.health_check()
     except (ImportError, AttributeError, RuntimeError, OSError, ValueError) as exc:
         _warn(f"worker backend health check failed: {exc}")
@@ -4723,12 +4441,14 @@ def _check_target_sources(
     _check_toplevel_interface_ports(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
     _check_sim_dump_declared(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
     _check_sim_copyto_collisions(audit.root, refs, inputs, audit.warn)
+    _check_stale_sim_outputs(audit, refs, inputs)
 
 
 def _check_sim_copyto_collisions(
     root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs, warn: Check
 ) -> None:
     """Warn about declared inputs that would conflict at a usable literal run cwd."""
+    from booley.flows.sim.execution import literal_run_cwd_problem
     from booley.flows.sim.runtime_inputs import (
         RuntimeInputError,
         destination_parent_conflict,
@@ -4739,11 +4459,9 @@ def _check_sim_copyto_collisions(
 
     configured = resolve_run_cwd(root)
     try:
-        if parse_run_cwd_template(configured):
+        if parse_run_cwd_template(configured) or literal_run_cwd_problem(root) is not None:
             return
         run = (root / configured).absolute()
-        if literal_run_cwd_error(run) is not None:
-            return
     except (ValueError, OSError):
         return  # Configuration and cwd audits own unusable run directories.
     for name, ref in sorted(refs.items()):
@@ -4773,6 +4491,62 @@ def _check_sim_copyto_collisions(
                 "Rename the copyto destination, remove the checked-in copy, or choose a "
                 "literal run_cwd without the collision.",
             )
+
+
+def _sim_target_inputs(
+    refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> Iterator[tuple[TargetInput, ...]]:
+    """Yield the declared inputs of each sim Target Doctor can inspect."""
+    for name, ref in sorted(refs.items()):
+        if not flow_can_drive("sim", ref):
+            continue
+        try:
+            yield inputs.inspection_for(name).inputs
+        except (fusesoc_registry.FuseSocError, OSError):
+            continue  # Source diagnostics own unavailable inspections.
+
+
+def _main_dump_names(
+    root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> Iterator[str]:
+    """Yield the dump names the owned Verilator C++ mains open."""
+    for name, _ref in _owned_main_verilator_sims(refs):
+        try:
+            yield from sim_dump.owned_main_dump_literals(root, inputs.inspection_for(name))
+        except (fusesoc_registry.FuseSocError, OSError):
+            continue  # Source diagnostics own unavailable inspections.
+
+
+def _check_stale_sim_outputs(
+    audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
+) -> None:
+    """Under ``sim-run-view``, name the untracked top-level outputs that can be deleted.
+
+    Silent unless runs use their own run directory, and when no such file exists.
+    """
+    from booley.flows.sim.execution import stale_top_level_outputs
+
+    try:
+        stale = stale_top_level_outputs(
+            audit.root,
+            _sim_target_inputs(refs, inputs),
+            _main_dump_names(audit.root, refs, inputs),
+            sim_dump.glob_covers,
+        )
+    except RuntimeError as exc:
+        audit.skip(f"stale simulation output check skipped - {exc}")
+        return
+    if not stale:
+        return
+    # A file name that is not valid UTF-8 must still print.
+    listed = ", ".join(
+        os.fsencode(name).decode("utf-8", "backslashreplace") for name in sorted(stale)
+    )
+    _warning_sink(audit.warn, "sim.stale-output")(
+        "the Project Root holds simulation outputs that no run writes or reads since "
+        f"sim-run-view runs each attempt in its own run directory: {listed}",
+        "delete them: they can be deleted since Git does not track them",
+    )
 
 
 def _run_core_audit(
@@ -5063,7 +4837,7 @@ _VERILATOR_AUTO_MAIN_FLAGS = frozenset({"--main", "--binary"})
 def _check_sim_traceable(refs: dict, _pass: Check, _warn: Check) -> None:
     """Warn when a Verilator sim Target cannot produce a waveform under --trace.
 
-    Booley traces a Verilator Target through a generated overlay ``.core``. It
+    Booley traces a Verilator Target through a launcher option patch. It
     preserves an authored VCD/FST recipe, or injects VCD tracing when no format
     is authored, and never *synthesises* a tracer. A Target built with Verilator's
     auto ``--main`` (or ``--binary``) has no C++ main to construct a
@@ -5077,9 +4851,9 @@ def _check_sim_traceable(refs: dict, _pass: Check, _warn: Check) -> None:
     ``+trace``/``+tracefile=<file>`` (or the project's declared
     ``[flows.sim].trace_args``), and drop ``--main``/``--binary``.
 
-    Verilator-only by design: for Icarus/Xcelium/VCS the trace overlay
+    Verilator-only by design: for Icarus/Xcelium/VCS the traced build
     *auto-supplies* the ``booley_vcd_dump`` module from Booley's ``refs/`` when
-    the design lacks it (:func:`booley.flows.sim.trace_overlay._inject_dump_module`),
+    the design lacks it (:func:`booley.flows.sim.trace_patch.trace_option_patch`),
     so those EDA tools self-heal — a pre-flight check earns nothing there. The
     findings are aggregated into a single WARN: a project with many untraced unit
     TBs (each independently fixable) should not spray one WARN per Target and
@@ -5144,7 +4918,7 @@ def _check_sim_dump_declared(
     """Warn when an owned C++ main's hardcoded dump is not in ``trace_files``.
 
     ``sim --trace`` adopts a Verilator owned-main dump only when
-    ``[flows.sim].trace_files`` declares it (the trace overlay injects nothing for
+    ``[flows.sim].trace_files`` declares it (the trace patch adds no dump module for
     Verilator), so an undeclared ``tfp->open("sim.vcd")`` makes every traced run
     inconclusive. The C++ sources are scanned textually
     (:mod:`booley.harness.doctor_sim_dump`): a non-literal open, a macro or a
@@ -5352,8 +5126,10 @@ def _check_sim_run_cwd(project: ProjectAudit, _pass: Check, _warn: Check) -> Non
     configured = _literal_sim_run_cwd(project)
     if configured is None:
         return
+    from booley.flows.sim.execution import literal_run_cwd_problem
+
     path = (project.project_root / configured).absolute()
-    problem = literal_run_cwd_error(path)
+    problem = literal_run_cwd_problem(project.project_root)
     if problem is not None:
         _warning_sink(_warn, "sim.run-cwd-missing", subject=configured)(
             problem, LITERAL_RUN_CWD_REMEDY

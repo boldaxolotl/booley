@@ -15,8 +15,7 @@ manage worktrees itself.
 T3 does not give a worktree its own Booley configuration, run the Project's
 post-setup hook, or tell Booley which worktree a Codex call comes from. Every
 Codex thread runs in one shared `codex app-server` process whose cwd is T3's
-own, so the calling process's cwd, which places a Claude call, says nothing
-about a Codex call.
+own, so Codex's directory says nothing about a thread's worktree.
 
 ## Decision
 
@@ -42,8 +41,11 @@ about a Codex call.
   server's cwd otherwise. An explicit `work_dir` wins. A Project-defined
   endpoint without a `work_dir` parameter is refused for a routed caller
   rather than run on the main checkout.
-  - Claude runs one process per thread, so the calling process's cwd names
-    the checkout.
+  - Claude runs one process per thread, and its MCP entry declares the
+    thread's checkout and T3 thread id in request headers, so Booley takes the
+    checkout from the header. T3's launcher sets the directory by changing
+    into the checkout; a CI probe fails when a pin change stops that. Another
+    HTTP client passes `work_dir` or sends the checkout header.
   - Codex names the thread's workspace root in each call's turn metadata.
     When the metadata names none, which happens on a thread's first call, the
     call is refused with a retry message instead of silently testing the main

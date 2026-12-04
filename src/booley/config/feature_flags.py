@@ -34,7 +34,6 @@ class FeatureFlag:
 
 #: Every registered flag; deleting an entry enables its feature.
 FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
-    FeatureFlag("web-run-panel", "booley dashboard: the Run panel", 3874),
     FeatureFlag(
         "reviewed-commits", "booley review: Declared Reviews of a commit and its Review Runs", 3064
     ),
@@ -53,6 +52,19 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "metrics.toml: a coverage table declares coverage metrics only; "
         "booley init writes the test bound under [defaults.sim]",
         4387,
+    ),
+    FeatureFlag(
+        "sim-run-view",
+        "booley flow sim: each attempt runs in its own run directory that looks like the Project Root",
+        6401,
+    ),
+    FeatureFlag(
+        "egress-probes",
+        "booley doctor: in a proxy Sandbox, connect to the egress proxy and check that direct egress is blocked",
+        5939,
+    ),
+    FeatureFlag(
+        "waveform-view", "booley dashboard: scoped waveform views drawn from B-Wave data", 4373
     ),
 )
 

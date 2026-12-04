@@ -19,16 +19,12 @@ from pathlib import Path
 from typing import NoReturn
 from uuid import uuid4
 
-from booley.core import docker_cli
-from booley.harness.setup.common import err, hint, info, ok, warn
+from booley.harness.setup.common import err, hint, info, warn
 from booley.harness.setup.docker_image import (
     DOCKER_IMAGE,
-    LABEL_FINGERPRINT,
-    LOCAL_RUNTIME_BASE_IMAGE,
     remote_tag,
     wheel_build_environment_error,
 )
-from booley.runtime import host_docker as idk
 from booley.runtime import image_lifecycle as runtime_lifecycle
 from booley.runtime import project_image
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
@@ -44,7 +40,7 @@ from booley.runtime.build_stamp import (
     wheel_embedded_commit,
     wheel_embedded_source_fingerprint,
 )
-from booley.runtime.docker_build import DockerBuildResult, run_docker_build
+from booley.runtime.docker_build import SANDBOX_IMAGE_BUILD, DockerBuildResult, run_docker_build
 from booley.runtime.docker_capacity import (
     BuildEstimateClass,
     DockerBuildPlan,
@@ -60,9 +56,8 @@ from booley.runtime.image_lifecycle import (
     BASE_IMAGE,
     FLAVOR_RECIPES,
     ArtifactPolicy,
-    ArtifactSource,
-    BuildPort,
     DockerPort,
+    HostImageScope,
     ImageLifecycleError,
     ImageNode,
     ImageRole,
@@ -75,21 +70,14 @@ from booley.runtime.image_lifecycle import (
     Status,
 )
 from booley.runtime.image_provenance import (
-    LABEL_BUILD_ORIGIN,
     LABEL_PARENT_ARTIFACT,
     LABEL_PARENT_ARTIFACT_KIND,
-    LABEL_PAYLOAD_FINGERPRINT,
-    LABEL_RECIPE_FINGERPRINT,
-    LABEL_RUNTIME_BASE_CONTRACT,
-    LABEL_SCHEMA,
     PARENT_ARTIFACT_LOCAL_IMAGE_ID,
-    PROVENANCE_SCHEMA,
-    resolve_recipe_fingerprint,
 )
 from booley.runtime.paths import docker_data_dir
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_resources import own_tag_snapshot, record_superseded_images
-from booley.runtime.timefmt import format_duration, utc_now_rfc3339
+from booley.runtime.timefmt import format_duration
 from booley.runtime.version_attribution import VersionOrigin
 
 logger = logging.getLogger(__name__)
@@ -112,30 +100,10 @@ def _expected_version(booley_root: Path) -> str:
     return booley.__version__
 
 
-def _image_label(image: str, label: str) -> str | None:
-    """Return *image*'s *label* value, or ``None`` if absent/unavailable."""
-    try:
-        return docker_cli.inspect_label(idk.relay_docker, "image", image, label, timeout=15)
-    except (docker_cli.InspectError, subprocess.SubprocessError, FileNotFoundError):
-        return None
-
-
-def _image_build_fingerprint(booley_root: Path) -> str | None:
-    """SHA-256 over every source baked into the sandbox image.
-
-    Returns ``None`` when the source tree is absent (e.g. a pip-installed Booley
-    with no checkout), which disables the staleness check. Path-then-content is
-    hashed so a rename or deletion changes the digest, not just an edit.
-    """
-    return resolve_payload_fingerprint(booley_root) or embedded_payload_fingerprint()
-
-
 def _image_build_metadata_args(booley_root: Path) -> list[str]:
     """Docker build args that make image provenance visible in-container."""
-    built_at = utc_now_rfc3339()
     is_checkout = (booley_root / ".git").exists()
     values = {
-        "BOOLEY_IMAGE_BUILT_AT": built_at,
         "BOOLEY_PAYLOAD_FINGERPRINT": (
             resolve_payload_fingerprint(booley_root) or embedded_payload_fingerprint() or "unknown"
         ),
@@ -161,7 +129,6 @@ class _DockerBuildSpec:
     dockerfile: Path
     context: Path
     exists: bool
-    fingerprint: str | None = None
     image: str = DOCKER_IMAGE
     build_note: str = "this can take 20-30 minutes on first build"
     build_contexts: tuple[tuple[str, str], ...] = ()
@@ -215,185 +182,6 @@ def _try_pull_image(version: str, image: str = DOCKER_IMAGE) -> bool:
     return True
 
 
-def _local_build_inputs(docker_dir: Path) -> tuple[Path, Path, Path]:
-    """Validate and return candidate Dockerfile, base Dockerfile, and Booley repository root."""
-    dockerfile = docker_dir / "Dockerfile"
-    base_dockerfile = docker_dir / "Dockerfile.base"
-    missing_dockerfile = next(
-        (path for path in (base_dockerfile, dockerfile) if not path.is_file()), None
-    )
-    if missing_dockerfile:
-        err(f"Dockerfile not found at {missing_dockerfile}")
-        raise ImageLifecycleError("Dockerfile missing")
-
-    booley_root = docker_dir.parent.parent.parent.parent
-    if not (booley_root / "pyproject.toml").is_file():
-        err("cannot determine Booley repository root for docker build context")
-        info("  build manually: ./src/booley/data/docker/build.sh")
-        raise ImageLifecycleError("Booley repository root not found")
-    return dockerfile, base_dockerfile, booley_root
-
-
-def _docker_local_build(
-    docker_dir: Path,
-    exists: bool,
-    fingerprint: str | None = None,
-    *,
-    verbose: bool,
-    preserve_build_stamp: bool = False,
-    rebuild_runtime_base: bool = False,
-    capacity_plan: DockerBuildPlan | None = None,
-) -> None:
-    """Build the runtime base, wheel, and candidate image from local sources."""
-    dockerfile, base_dockerfile, booley_root = _local_build_inputs(docker_dir)
-    if fingerprint is None:
-        fingerprint = _image_build_fingerprint(booley_root)
-    try:
-        capacity_plan = _resolved_local_capacity_plan(
-            base_dockerfile,
-            dockerfile,
-            booley_root,
-            fingerprint,
-            rebuild_runtime_base=rebuild_runtime_base,
-            supplied=capacity_plan,
-        )
-    except (OSError, ValueError) as error:
-        err(f"stable runtime-base contract failed: {error}")
-        raise ImageLifecycleError("runtime-base contract failed") from error
-    except ImageLifecycleError as error:
-        err(f"Sandbox Image capacity check failed: {error}")
-        raise ImageLifecycleError(f"Sandbox Image capacity check failed: {error}") from error
-    runtime_base_id = _acquire_runtime_base(
-        booley_root, rebuild=rebuild_runtime_base, verbose=verbose, capacity_plan=capacity_plan
-    )
-    _complete_local_sandbox_build(
-        dockerfile,
-        booley_root,
-        exists=exists,
-        fingerprint=fingerprint,
-        runtime_base_id=runtime_base_id,
-        capacity_plan=capacity_plan.tail_from_output(DOCKER_IMAGE),
-        preserve_build_stamp=preserve_build_stamp,
-        verbose=verbose,
-    )
-
-
-def _complete_local_sandbox_build(
-    dockerfile: Path,
-    booley_root: Path,
-    *,
-    exists: bool,
-    fingerprint: str | None,
-    runtime_base_id: str,
-    capacity_plan: DockerBuildPlan,
-    preserve_build_stamp: bool,
-    verbose: bool,
-) -> None:
-    """Build the wheel and final Sandbox candidate after the base is ready."""
-    _docker_build_wheel(booley_root, verbose=verbose, preserve_stamp=preserve_build_stamp)
-    returncode = _build_local_sandbox_candidate(
-        dockerfile,
-        booley_root,
-        exists=exists,
-        fingerprint=fingerprint,
-        runtime_base_id=runtime_base_id,
-        capacity_plan=capacity_plan,
-        verbose=verbose,
-    )
-    if returncode != 0:
-        err("docker build failed — re-run with -v for full output")
-        raise ImageLifecycleError("build failed")
-
-    ok(f"{DOCKER_IMAGE} image built successfully")
-    _report_build_cache()
-
-
-def _resolved_local_capacity_plan(
-    base_dockerfile: Path,
-    dockerfile: Path,
-    booley_root: Path,
-    fingerprint: str | None,
-    *,
-    rebuild_runtime_base: bool,
-    supplied: DockerBuildPlan | None,
-) -> DockerBuildPlan:
-    """Replan the local prefix while retaining any later command-level builds."""
-    local_requests = _local_build_capacity_requests(
-        base_dockerfile,
-        dockerfile,
-        booley_root,
-        fingerprint,
-        rebuild_runtime_base=rebuild_runtime_base,
-    )
-    if supplied is None:
-        return DockerBuildPlan(local_requests)
-    local_outputs = {LOCAL_RUNTIME_BASE_IMAGE, DOCKER_IMAGE}
-    future = tuple(
-        request for request in supplied.requests if request.output_tag not in local_outputs
-    )
-    return DockerBuildPlan((*local_requests, *future))
-
-
-def _build_local_sandbox_candidate(
-    dockerfile: Path,
-    booley_root: Path,
-    *,
-    exists: bool,
-    fingerprint: str | None,
-    runtime_base_id: str,
-    capacity_plan: DockerBuildPlan | None,
-    verbose: bool,
-) -> int:
-    try:
-        base_before = idk.image_id(LOCAL_RUNTIME_BASE_IMAGE)
-    except idk.ImageInspectError as exc:
-        err(f"cannot verify the stable runtime-base tag before the Sandbox Image build: {exc}")
-        raise ImageLifecycleError(str(exc)) from exc
-    if base_before != runtime_base_id:
-        err("stable runtime-base tag changed before the Sandbox Image build")
-        raise ImageLifecycleError("runtime-base identity changed")
-    build = _DockerBuildSpec(
-        dockerfile=dockerfile,
-        context=booley_root,
-        exists=exists,
-        fingerprint=fingerprint,
-        build_contexts=(("booley-runtime-base", f"docker-image://{LOCAL_RUNTIME_BASE_IMAGE}"),),
-        build_args=("--build-arg", f"BOOLEY_RUNTIME_BASE_IMAGE={runtime_base_id}"),
-        parent_artifact=runtime_base_id,
-        capacity_request=capacity_plan.current if capacity_plan is not None else None,
-        capacity_plan=capacity_plan,
-    )
-    returncode = _docker_build_image(build, verbose=verbose)
-    if returncode != 0:
-        return returncode
-    try:
-        base_after = idk.image_id(LOCAL_RUNTIME_BASE_IMAGE)
-    except idk.ImageInspectError as exc:
-        err(f"cannot verify the stable runtime-base tag after the Sandbox Image build: {exc}")
-        raise ImageLifecycleError(str(exc)) from exc
-    if base_after != runtime_base_id:
-        err("stable runtime-base tag changed during the Sandbox Image build")
-        raise ImageLifecycleError("runtime-base identity changed")
-    return returncode
-
-
-def _acquire_runtime_base(
-    booley_root: Path,
-    *,
-    rebuild: bool,
-    verbose: bool,
-    capacity_plan: DockerBuildPlan | None = None,
-) -> str:
-    """Return one compatible immutable runtime-base ID, building when required."""
-    try:
-        return acquire(booley_root, rebuild=rebuild, capacity_plan=capacity_plan, verbose=verbose)
-    except RuntimeBaseBuildError as exc:
-        _report_runtime_base_build_failure(exc)
-    except (OSError, ValueError, RuntimeError) as exc:
-        err(f"runtime-base acquisition failed: {exc}")
-        raise ImageLifecycleError(str(exc)) from exc
-
-
 def _report_runtime_base_build_failure(failure: RuntimeBaseBuildError) -> NoReturn:
     """Report a failed runtime-base build the way every Docker image build reports it."""
     result = failure.result
@@ -410,56 +198,6 @@ def _report_runtime_base_build_failure(failure: RuntimeBaseBuildError) -> NoRetu
         raise ImageLifecycleError("build timed out") from failure
     err("stable runtime-base build failed — re-run with -v for full output")
     raise ImageLifecycleError("runtime-base build failed") from failure
-
-
-def _local_build_capacity_requests(
-    base_dockerfile: Path,
-    dockerfile: Path,
-    booley_root: Path,
-    fingerprint: str | None,
-    *,
-    rebuild_runtime_base: bool,
-) -> tuple[DockerBuildRequest, ...]:
-    """Resolve the exact legacy local-build sequence before Docker mutation."""
-    contract = source_image_build_contracts(booley_root).runtime_base
-    try:
-        runtime_id = idk.image_id(LOCAL_RUNTIME_BASE_IMAGE)
-    except idk.ImageInspectError as exc:
-        raise ImageLifecycleError(str(exc)) from exc
-    runtime_current = (
-        runtime_id is not None
-        and _image_label(runtime_id, LABEL_RUNTIME_BASE_CONTRACT) == contract
-        and not rebuild_runtime_base
-    )
-    requests: list[DockerBuildRequest] = []
-    if not runtime_current:
-        requests.append(
-            DockerBuildRequest(
-                "runtime base",
-                LOCAL_RUNTIME_BASE_IMAGE,
-                BuildEstimateClass.HEAVYWEIGHT,
-                DockerCacheEvidence(
-                    LOCAL_RUNTIME_BASE_IMAGE,
-                    (
-                        (LABEL_RUNTIME_BASE_CONTRACT, contract),
-                        (LABEL_RECIPE_FINGERPRINT, resolve_recipe_fingerprint((base_dockerfile,))),
-                    ),
-                ),
-            )
-        )
-    sandbox_labels = (
-        (LABEL_FINGERPRINT, fingerprint or ""),
-        (LABEL_RECIPE_FINGERPRINT, resolve_recipe_fingerprint((dockerfile,))),
-    )
-    requests.append(
-        DockerBuildRequest(
-            "Sandbox Image",
-            DOCKER_IMAGE,
-            BuildEstimateClass.HEAVYWEIGHT,
-            DockerCacheEvidence(DOCKER_IMAGE, sandbox_labels),
-        )
-    )
-    return tuple(requests)
 
 
 def _size_to_gb(size: str) -> float:
@@ -602,35 +340,19 @@ def _local_parent_label_args(parent_artifact: str) -> list[str]:
 
 def _docker_build_command(spec: _DockerBuildSpec) -> list[str]:
     """Translate a build specification into the Docker CLI command."""
-    build_cmd = ["docker", "build"]
+    build_cmd = [*SANDBOX_IMAGE_BUILD]
     if spec.network is not None:
         if spec.network != "none":
             raise ValueError("unsupported layout build network")
         build_cmd += ["--network", "none", "--pull=false"]
-    # ``ctx.force`` means "run the local build even if the image fingerprint is
-    # current"; it must not mean "discard Docker's layer cache".  The current
-    # wheel COPY invalidates Booley's own layers, while changed Dockerfile inputs
-    # invalidate their normal descendants.  Keeping earlier EDA-tool layers is
-    # what makes an explicit session refresh practical instead of another cold
-    # 20-60 minute build.
-    if spec.fingerprint:
-        build_cmd += ["--label", f"{LABEL_FINGERPRINT}={spec.fingerprint}"]
-        build_cmd += [
-            "--label",
-            f"{LABEL_SCHEMA}={PROVENANCE_SCHEMA}",
-            "--label",
-            f"{LABEL_PAYLOAD_FINGERPRINT}={spec.fingerprint}",
-            "--label",
-            f"{LABEL_RECIPE_FINGERPRINT}={resolve_recipe_fingerprint((spec.dockerfile,))}",
-            "--label",
-            f"{LABEL_BUILD_ORIGIN}=local",
-        ]
+    # A refresh must not discard Docker's layer cache.  The current wheel COPY
+    # invalidates Booley's own layers, while changed Dockerfile inputs invalidate
+    # their normal descendants.  Keeping earlier EDA-tool layers is what makes an
+    # explicit refresh practical instead of another cold 20-60 minute build.
     if spec.parent_artifact:
         build_cmd += _local_parent_label_args(spec.parent_artifact)
     for name, value in spec.labels:
         build_cmd += ["--label", f"{name}={value}"]
-    if spec.image == DOCKER_IMAGE:
-        build_cmd += _image_build_metadata_args(spec.context)
     build_cmd += spec.build_args
     for name, source in sorted(spec.build_contexts):
         build_cmd += ["--build-context", f"{name}={source}"]
@@ -681,72 +403,8 @@ def _report_build_timeout(timeout_seconds: int) -> NoReturn:
     raise ImageLifecycleError("build timed out")
 
 
-class _LegacyBuildAdapter:
-    def __init__(
-        self,
-        project_root: Path,
-        docker: DockerPort,
-        *,
-        verbose: bool,
-        refresh_runtime_base: bool = False,
-        capacity_plan: DockerBuildPlan | None = None,
-    ) -> None:
-        self.project_root = project_root
-        self.docker = docker
-        self.verbose = verbose
-        self.refresh_runtime_base = refresh_runtime_base
-        self.capacity_plan = capacity_plan
-
-    def build(self, node: ImageNode, *, force: bool, source: ArtifactSource) -> str | None:
-        del force  # BuildPort contract; the local build never read it
-        if node.reference != BASE_IMAGE:
-            raise ImageLifecycleError("legacy builder is restricted to Host Bootstrap")
-        if source is ArtifactSource.VERIFIED_RELEASE_PULL:
-            return self._pull_release(node)
-        self._build_base(node)
-        return None
-
-    def _pull_release(self, node: ImageNode) -> str:
-        if not _try_pull_image(node.payload.version, node.reference):
-            raise ImageLifecycleError(
-                f"could not pull current packaged Sandbox Image {node.reference}"
-            )
-        return remote_tag(node.reference, node.payload.version)
-
-    def _build_base(self, node: ImageNode) -> None:
-        import booley
-
-        exists = self.docker.image_id(BASE_IMAGE) is not None
-        if booley.version_attribution.origin is VersionOrigin.SOURCE:
-            docker_dir = docker_data_dir()
-            _docker_local_build(
-                docker_dir,
-                exists,
-                _image_build_fingerprint(docker_dir.parent.parent.parent.parent),
-                verbose=self.verbose,
-                rebuild_runtime_base=self.refresh_runtime_base,
-                capacity_plan=self.capacity_plan,
-            )
-            return
-        try:
-            with extracted_development_context() as root:
-                _docker_local_build(
-                    root / "src" / "booley" / "data" / "docker",
-                    exists,
-                    node.payload.fingerprint,
-                    verbose=self.verbose,
-                    preserve_build_stamp=True,
-                    rebuild_runtime_base=self.refresh_runtime_base,
-                    capacity_plan=self.capacity_plan,
-                )
-        except (OSError, ValueError) as error:
-            raise ImageLifecycleError(
-                f"cannot verify the development Sandbox Image build context: {error}"
-            ) from error
-
-
 def _built_role(node: ImageNode) -> ImageRole:
-    """A built image node always has a role; only legacy-built host nodes lack one."""
+    """A built image node always has a role."""
     assert node.role is not None, "a built image node has a role"
     return node.role
 
@@ -793,7 +451,7 @@ class _IncrementalBuildAdapter:
 
     def __init__(
         self,
-        project_root: Path,
+        project_root: Path | None,
         docker: DockerPort,
         *,
         verbose: bool,
@@ -804,6 +462,7 @@ class _IncrementalBuildAdapter:
         self.verbose = verbose
         self._wheel_sha256: str | None = None
         self.preserve_stamp = False
+        self.rebuild_runtime_base = False
         self._requests = requests
         self._next_request_index = 0
         import booley
@@ -814,9 +473,7 @@ class _IncrementalBuildAdapter:
         self, node: ImageNode, *, candidate_reference: str, parent_reference: str | None
     ) -> str:
         if node.role is ImageRole.RUNTIME_BASE:
-            raise ImageLifecycleError(
-                "Project builders cannot acquire the runtime base; run booley bootstrap"
-            )
+            return self._acquire_runtime_base(node)
         if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
             return self._pull_complete_release(node)
         parent_id = self.docker.image_id(parent_reference) if parent_reference else None
@@ -834,6 +491,30 @@ class _IncrementalBuildAdapter:
         if node.manual_parent is not None:
             self._verify_manual_ancestry(candidate_reference, parent_id)
         return candidate_reference
+
+    def _acquire_runtime_base(self, node: ImageNode) -> str:
+        """Host Bootstrap builds, or relabels a contract-compatible, runtime base."""
+        if self.project_root is not None:
+            raise ImageLifecycleError(
+                "Project builders cannot acquire the runtime base; run booley bootstrap"
+            )
+        if self.source_root is None:
+            raise ImageLifecycleError("runtime-base acquisition has no verified source context")
+        remaining = self._requests[self._next_request_index + 1 :]
+        try:
+            acquire(
+                self.source_root,
+                rebuild=self.rebuild_runtime_base,
+                capacity_plan=DockerBuildPlan((_capacity_request(node), *remaining)),
+                verbose=self.verbose,
+            )
+        except RuntimeBaseBuildError as exc:
+            _report_runtime_base_build_failure(exc)
+        except (OSError, ValueError, RuntimeError) as exc:
+            err(f"runtime-base acquisition failed: {exc}")
+            raise ImageLifecycleError(str(exc)) from exc
+        self._next_request_index += 1
+        return node.reference
 
     def _verify_manual_ancestry(self, candidate: str, parent_id: str | None) -> None:
         parent = self.docker.inspect(parent_id) if parent_id else None
@@ -946,13 +627,16 @@ class _IncrementalBuildAdapter:
             )
         return remote_tag(published, node.payload.version)
 
+    def _project_docker_dir(self) -> Path:
+        assert self.project_root is not None, "only a Project build reads its Docker directory"
+        return resolve_checkout_booley_dir(self.project_root) / "docker"
+
     def _materialize_managed_project_recipe(self, node: ImageNode) -> None:
         if node.role not in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:
             return
         if node.manual_parent is not None:
             return
-        root = resolve_checkout_booley_dir(self.project_root)
-        docker_dir = root / "docker"
+        docker_dir = self._project_docker_dir()
         docker_dir.mkdir(parents=True, exist_ok=True)
         for name, body in node.generated_files:
             target = docker_dir / name
@@ -1083,7 +767,7 @@ class _IncrementalBuildAdapter:
             return docker_data_dir(), (("booley-standard-substrate", parent),), ()
         if node.role in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:
             return (
-                resolve_checkout_booley_dir(self.project_root) / "docker",
+                self._project_docker_dir(),
                 ((node.manual_parent or project_image.MANAGED_PROJECT_PARENT, parent),),
                 (),
             )
@@ -1135,25 +819,8 @@ def _docker_adapter() -> DockerPort:
     return runtime_lifecycle._docker_adapter()
 
 
-def _build_adapter(
-    project_root: Path,
-    docker: DockerPort,
-    *,
-    verbose: bool,
-    refresh_runtime_base: bool = False,
-    capacity_plan: DockerBuildPlan | None = None,
-) -> BuildPort:
-    return _LegacyBuildAdapter(
-        project_root,
-        docker,
-        verbose=verbose,
-        refresh_runtime_base=refresh_runtime_base,
-        capacity_plan=capacity_plan,
-    )
-
-
 def _transaction_build_adapter(
-    project_root: Path,
+    project_root: Path | None,
     docker: DockerPort,
     *,
     verbose: bool,
@@ -1195,30 +862,36 @@ def _uses_managed_project_overlay(project_root: Path) -> bool:
 def reconcile(
     intent: Intent, *, verbose: bool = False, capacity_plan: DockerBuildPlan | None = None
 ) -> LifecycleResult:
-    """Reconcile the host base image with Project Initialization build adapters.
+    """Plan, prepare, and commit the host chain under the installation's artifact policy.
 
-    Project images converge through ``reconcile_planned``.
+    The host plan pulls and verifies the published image on an official release and
+    builds the local chain otherwise. Project images converge through
+    ``reconcile_planned``.
     """
     docker = _docker_adapter()
-    import booley
-
-    if booley.version_attribution.origin is VersionOrigin.DISTRIBUTION:
-        runtime_lifecycle._expected_image_build_contracts()
-    root = booley.version_attribution.source_root or Path.cwd().resolve()
-    builder = (
-        None
-        if intent is Intent.CHECK
-        else _build_adapter(
-            root,
-            docker,
-            verbose=verbose,
-            refresh_runtime_base=intent is Intent.REFRESH,
-            capacity_plan=capacity_plan,
-        )
+    observed = runtime_lifecycle.plan(
+        HostImageScope(), docker=docker, artifact_policy=_artifact_policy(), intent=intent
     )
-    return runtime_lifecycle.reconcile(
-        intent, verbose=verbose, docker=docker, builder=builder, artifact_policy=_artifact_policy()
+    if intent is Intent.CHECK:
+        return runtime_lifecycle.planned_result(observed, docker)
+    host_nodes = {node.reference for node in observed.nodes}
+    future = tuple(
+        request
+        for request in (capacity_plan.requests if capacity_plan is not None else ())
+        if request.output_tag not in host_nodes
     )
+    builds = any(step.action is PlanAction.BUILD for step in observed.steps)
+    if not builds:
+        future = ()
+    prepared = prepare(observed, verbose=verbose, future_requests=future)
+    try:
+        result = commit(prepared)
+    except BaseException:
+        abort(prepared)
+        raise
+    if result.status is Status.CHANGED and builds:
+        _report_build_cache()
+    return result
 
 
 def plan(scope: ProjectImageScope, *, intent: Intent = Intent.ENSURE) -> LifecyclePlan:
@@ -1230,31 +903,15 @@ def plan(scope: ProjectImageScope, *, intent: Intent = Intent.ENSURE) -> Lifecyc
 
 
 def host_capacity_requests(intent: Intent) -> tuple[DockerBuildRequest, ...]:
-    """Return the exact local Host Bootstrap build sequence without mutation."""
-    docker = _docker_adapter()
-    policy = _artifact_policy()
-    if policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
-        return ()
-    checked = runtime_lifecycle.reconcile(Intent.CHECK, docker=docker, artifact_policy=policy)
-    if intent is not Intent.REFRESH and checked.status is Status.CURRENT:
-        return ()
-    import booley
-
-    root = booley.version_attribution.source_root
-    if root is None:
-        return (
-            DockerBuildRequest("runtime base", LOCAL_RUNTIME_BASE_IMAGE),
-            DockerBuildRequest("Sandbox Image", DOCKER_IMAGE),
-        )
-    docker_dir = docker_data_dir()
-    fingerprint = _image_build_fingerprint(root)
-    return _local_build_capacity_requests(
-        docker_dir / "Dockerfile.base",
-        docker_dir / "Dockerfile",
-        root,
-        fingerprint,
-        rebuild_runtime_base=intent is Intent.REFRESH,
+    """Return the local Host Bootstrap build sequence the host plan makes, without mutation."""
+    observed = runtime_lifecycle.plan(
+        HostImageScope(),
+        docker=_docker_adapter(),
+        artifact_policy=_artifact_policy(),
+        intent=intent,
     )
+    planned = capacity_plan(observed)
+    return planned.requests if planned is not None else ()
 
 
 @contextmanager
@@ -1321,6 +978,10 @@ def prepare(
             requests=build_plan.requests if build_plan is not None else (),
         )
         builder.source_root = source_root
+        builder.rebuild_runtime_base = any(
+            step.role is ImageRole.RUNTIME_BASE and step.reason.code == "refresh"
+            for step in lifecycle_plan.steps
+        )
         builder.preserve_stamp = (
             needs_source and booley.version_attribution.origin is VersionOrigin.DISTRIBUTION
         )

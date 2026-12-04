@@ -261,77 +261,6 @@ RUN echo ">>> Installing Verible ${VERIBLE_VERSION}..." \
     && rm -rf /tmp/verible.tar.gz /tmp/verible-${VERIBLE_VERSION} \
     && verible-verilog-lint --version
 
-# Verilog-HDL and Live Preview (pinned MIT VSIXs). They install by file path
-# from the generated devcontainer spec, so an egress-locked local Sandbox needs
-# no extension gallery and VS Code pins the install. Each
-# VERILOGHDL_VERSION / LIVE_PREVIEW_VERSION must equal the version in the
-# matching booley.runtime.devcontainer VSIX path (tests enforce the lockstep).
-# Both are MIT: the build fails unless the shipped LICENSE.txt says so, and the
-# license, third-party notices and a source pointer ship beside the image.
-# renovate: datasource=custom.openvsx depName=mshr-h/veriloghdl
-ARG VERILOGHDL_VERSION=1.29.1
-# pin-companion: VERILOGHDL_VERSION
-ARG VERILOGHDL_SHA256=eb7f4a046cd579e92247bc05b6e2fcff14fd6b7f8703a748a3e22a1d44b86a32
-# pin-companion: VERILOGHDL_VERSION
-ARG VERILOGHDL_SOURCE_TAG=v1.29.1
-# pin-companion: VERILOGHDL_VERSION
-ARG VERILOGHDL_SOURCE_COMMIT=44a5534c66e78bd8472eb6803b0a122ebeee8aba
-RUN echo ">>> Bundling Verilog-HDL ${VERILOGHDL_VERSION} VSIX..." \
-    && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors "https://open-vsx.org/api/mshr-h/veriloghdl/${VERILOGHDL_VERSION}/file/mshr-h.veriloghdl-${VERILOGHDL_VERSION}.vsix" \
-    -o /tmp/veriloghdl.vsix \
-    && echo "${VERILOGHDL_SHA256}  /tmp/veriloghdl.vsix" | sha256sum -c - \
-    && install -d -m 0755 /usr/local/libexec/booley /usr/local/share/booley/licenses/veriloghdl \
-    && unzip -p /tmp/veriloghdl.vsix extension/LICENSE.txt \
-        > /usr/local/share/booley/licenses/veriloghdl/LICENSE.txt \
-    && unzip -p /tmp/veriloghdl.vsix extension/THIRD_PARTY_NOTICES.md \
-        > /usr/local/share/booley/licenses/veriloghdl/THIRD_PARTY_NOTICES.md \
-    && grep -q "MIT License" /usr/local/share/booley/licenses/veriloghdl/LICENSE.txt \
-    && grep -q "Permission is hereby granted, free of charge" /usr/local/share/booley/licenses/veriloghdl/LICENSE.txt \
-    && install -m 0644 /tmp/veriloghdl.vsix "/usr/local/libexec/booley/veriloghdl-${VERILOGHDL_VERSION}.vsix" \
-    && printf '%s\n' \
-        "Verilog-HDL ${VERILOGHDL_VERSION} (mshr-h.veriloghdl), MIT, see LICENSE.txt and THIRD_PARTY_NOTICES.md." \
-        "Redistributed unmodified as /usr/local/libexec/booley/veriloghdl-${VERILOGHDL_VERSION}.vsix" \
-        "(Open VSX build, sha256 ${VERILOGHDL_SHA256})." \
-        "Source: https://github.com/mshr-h/vscode-verilog-hdl-support" \
-        "  tag ${VERILOGHDL_SOURCE_TAG}, commit ${VERILOGHDL_SOURCE_COMMIT}" \
-        > /usr/local/share/booley/licenses/veriloghdl/SOURCE.txt \
-    && chmod 0644 /usr/local/share/booley/licenses/veriloghdl/LICENSE.txt \
-        /usr/local/share/booley/licenses/veriloghdl/THIRD_PARTY_NOTICES.md \
-        /usr/local/share/booley/licenses/veriloghdl/SOURCE.txt \
-    && rm -f /tmp/veriloghdl.vsix
-
-# renovate: datasource=custom.openvsx depName=ms-vscode/live-server
-ARG LIVE_PREVIEW_VERSION=0.4.20
-# pin-companion: LIVE_PREVIEW_VERSION
-ARG LIVE_PREVIEW_SHA256=672ff5bbed08a3d2387a63837c0087ba95108db1ca3f4656837cace48884a133
-# pin-companion: LIVE_PREVIEW_VERSION
-ARG LIVE_PREVIEW_SOURCE_TAG=v0.4.20
-# pin-companion: LIVE_PREVIEW_VERSION
-ARG LIVE_PREVIEW_SOURCE_COMMIT=5b3ce20cdd17ca462825606863a1b95f368695fc
-RUN echo ">>> Bundling Live Preview ${LIVE_PREVIEW_VERSION} VSIX..." \
-    && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors "https://open-vsx.org/api/ms-vscode/live-server/${LIVE_PREVIEW_VERSION}/file/ms-vscode.live-server-${LIVE_PREVIEW_VERSION}.vsix" \
-    -o /tmp/live-server.vsix \
-    && echo "${LIVE_PREVIEW_SHA256}  /tmp/live-server.vsix" | sha256sum -c - \
-    && install -d -m 0755 /usr/local/libexec/booley /usr/local/share/booley/licenses/live-server \
-    && unzip -p /tmp/live-server.vsix extension/LICENSE.txt \
-        > /usr/local/share/booley/licenses/live-server/LICENSE.txt \
-    && unzip -p /tmp/live-server.vsix extension/out/extension.js.LICENSE.txt \
-        > /usr/local/share/booley/licenses/live-server/extension.js.LICENSE.txt \
-    && grep -q "MIT License" /usr/local/share/booley/licenses/live-server/LICENSE.txt \
-    && grep -q "Permission is hereby granted, free of charge" /usr/local/share/booley/licenses/live-server/LICENSE.txt \
-    && install -m 0644 /tmp/live-server.vsix "/usr/local/libexec/booley/live-server-${LIVE_PREVIEW_VERSION}.vsix" \
-    && printf '%s\n' \
-        "Live Preview ${LIVE_PREVIEW_VERSION} (ms-vscode.live-server), MIT, see LICENSE.txt and extension.js.LICENSE.txt." \
-        "Redistributed unmodified as /usr/local/libexec/booley/live-server-${LIVE_PREVIEW_VERSION}.vsix" \
-        "(Open VSX build, sha256 ${LIVE_PREVIEW_SHA256})." \
-        "Source: https://github.com/microsoft/vscode-livepreview" \
-        "  tag ${LIVE_PREVIEW_SOURCE_TAG}, commit ${LIVE_PREVIEW_SOURCE_COMMIT}" \
-        > /usr/local/share/booley/licenses/live-server/SOURCE.txt \
-    && chmod 0644 /usr/local/share/booley/licenses/live-server/LICENSE.txt \
-        /usr/local/share/booley/licenses/live-server/extension.js.LICENSE.txt \
-        /usr/local/share/booley/licenses/live-server/SOURCE.txt \
-    && rm -f /tmp/live-server.vsix
-
 # Headless Chrome for T3 Code's preview panel: every Sandbox
 # Image carries it. Chrome for Testing's headless shell at the version T3
 # Code pins (apps/server/src/preview/PreviewBrowser.ts). Sandbox start links
@@ -608,12 +537,8 @@ USER agent
 RUN python -I /usr/local/libexec/booley/base_package_inventory.py validate \
         /usr/local/share/booley/base-package-inventory.json
 
-ARG BOOLEY_BASE_SOURCE_REVISION=unknown
 ARG BOOLEY_BASE_CONTRACT=unknown
-ARG BOOLEY_BASE_BUILT_AT=unknown
 LABEL org.opencontainers.image.source=https://github.com/boldaxolotl/booley \
-      org.opencontainers.image.revision=${BOOLEY_BASE_SOURCE_REVISION} \
-      org.opencontainers.image.created=${BOOLEY_BASE_BUILT_AT} \
       io.booley.runtime-base.contract=${BOOLEY_BASE_CONTRACT} \
       io.booley.runtime-base.package-inventory=/usr/local/share/booley/base-package-inventory.json \
       io.booley.openroad.source-revision=${OPENROAD_SOURCE_REF} \

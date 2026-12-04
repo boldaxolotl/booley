@@ -1,22 +1,52 @@
 """``booley dashboard``: each worktree's Jobs as a page and JSON on the loopback interface.
 
-``GET /api/snapshot?worktree=<absolute path>`` answers for the main checkout or one
-registered linked worktree; ``GET /api/report?...`` serves a report the snapshot links to.
+``GET /api/snapshot?worktree=<absolute path>[&results_limit=<N|all>]`` answers for the main
+checkout or one registered linked worktree (``results_limit`` defaults to 50; malformed values
+get 400); ``GET /report/job?...`` renders a human-readable HTML Job report page,
+``GET /api/report?...`` serves the raw JSON Job report the snapshot links to,
+``GET /report?worktree=&kind=&report=`` renders the worktree's Markdown Measurement or
+Review report as an HTML page (with ``Content-Security-Policy: default-src 'self'``),
+``GET /view/file?worktree=<path>&path=<path>[&raw=0|1][&download=0|1]`` renders or
+streams an allowlisted Job log or side artifact of that worktree,
+``GET /view/transcripts?worktree=<path>&dir=<path>`` lists regular files in an owned
+Specialist transcript directory,
+``GET /view/transcript?worktree=<path>&dir=<path>&entry=<name>[&raw=0|1][&download=0|1]``
+renders or streams one transcript file, and ``GET /view/artifacts?worktree=<path>&job=<key>``
+lists all trusted side artifacts for an owned Job.
 Every error is ``{"error": "<sentence>"}`` and carries no Jobs. ``GET /?worktree=<path>``
 serves the page that polls the snapshot, and its assets come from ``/assets/``. Without a
 worktree, ``GET /`` asks which one: the main checkout or one of T3 Code's worktrees; when
 the main checkout is the only choice it redirects there.
 
-While the ``web-run-panel`` Feature Flag is on for the Project, ``GET /api/run/entries``,
-``/api/run/targets``, ``/api/run/tests`` and ``/api/run/form`` answer the Run form's choices
-for the same ``?worktree=``, with the same refusals; with the flag off they are unknown routes.
-With the flag on, ``POST /api/run/command``, ``/check`` and ``/submit`` take a JSON body
+``GET /api/run/entries``, ``/api/run/targets``, ``/api/run/tests`` and ``/api/run/form`` answer
+the Run form's choices for the same ``?worktree=``, with the same refusals.
+``POST /api/run/command``, ``/check`` and ``/submit`` take a JSON body
 ``{"kind", "name", "values", "extra"}``: the equivalent CLI command, the review screen's lines
 and refusal, and the start of a Standalone Job. Each requires a page of this server (an ``Origin``
 of ``http://`` and the Host's own ``127.0.0.1:<port>`` or ``localhost:<port>``) and a JSON body,
 so no other site can launch; errors are 403, 415, 400 (a bad body), 404 (an unknown Flow or
 Specialist), 422 (the form or the parser refuses; on submit, also the Agent CLI's sign-in check)
 and 500 (the argument check itself failed, or the Job record cannot be written).
+
+While the ``waveform-view`` Feature Flag is on, ``GET /waveform`` serves the scoped Waveform
+Viewer page (with ``Content-Security-Policy: default-src 'self'``),
+``GET /waveform/open?worktree=&trace=`` redirects to ``/waveform`` with the trace's default view
+selection (spilling over to a view record when needed),
+``GET /api/waveform/record?worktree=&record=<id>`` resolves a stored view record of the worktree
+(returning ``{"record", "selection", "trace_changed"}``),
+``GET /api/waveform/info?worktree=&trace=&row=...`` (or ``?worktree=&record=<id>``)
+answers ``{"time_unit", "end_tick", "rows": [{"name", "width"}]}`` for a trace one of the worktree's
+own B-Wave sessions, view records, or finished Simulation Jobs names, with a ``null`` width for a
+row the trace lacks.
+``GET /api/waveform/window`` and ``GET /api/waveform/point`` accept the same inline parameters or
+``?record=<id>``, plus ``view=`` and ``ticks=``/``columns=`` or ``tick=``; ``row`` and ``ticks``
+are spelled as in a view URL, and ``view`` is any non-empty name the page gives one view. All
+waveform routes accept at most 256 rows, and window/point routes cap engine output at 16 MiB
+(window ``columns`` up to 8192). A newer window or point request for a view stops the older engine
+process of that kind. The Host of these routes must be ``127.0.0.1`` or ``localhost``, as for the
+POST routes; errors are 400, 403, 404, 409 (no built store, or a superseded request), 413 (output
+over 16 MiB), 429 (too many engine processes running), 500 and 503 (no native B-Wave binary, or an
+engine process past its deadline). With the flag off they are unknown routes.
 """
 
 from __future__ import annotations
@@ -26,11 +56,12 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import QueryParams
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
@@ -42,31 +73,49 @@ from starlette.responses import (
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from booley.bwave import view_url
 from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_checkout_root
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
 from booley.core.resources import package_data_dir
-from booley.harness.dashboard import web_run
+from booley.harness.dashboard import (
+    card_links,
+    web_files,
+    web_job_report,
+    web_report,
+    web_run,
+    web_waveform,
+)
 from booley.harness.dashboard.git_worktrees import (
     Registration,
     WorktreeGitError,
     worktree_registrations,
 )
-from booley.harness.dashboard.jobs import JobReader
+from booley.harness.dashboard.jobs import JobReader, JobView
 from booley.harness.dashboard.launch import Launcher
 from booley.harness.dashboard.model import read_occupants
-from booley.harness.dashboard.resources import ResourceSampler
+from booley.harness.dashboard.resources import ProcessSampler, ResourceSampler
 from booley.harness.dashboard.review import Occupants
 from booley.harness.dashboard.specialist_form import SimRun
 from booley.harness.dashboard.targets import TargetsReader
 from booley.harness.dashboard.thread_titles import ThreadTitles
-from booley.harness.dashboard.web_snapshot import find_report, finished_sim_runs, read_snapshot
+from booley.harness.dashboard.web_snapshot import (
+    MAX_RESULTS,
+    find_report_job,
+    finished_sim_runs,
+    raw_report_url,
+    read_snapshot,
+    worktree_jobs,
+)
 from booley.runtime import job_slots, loopback_http
+
+if TYPE_CHECKING:
+    from booley.flows.base import BuiltinFlow
 
 HOST = "127.0.0.1"
 # T3 Code's preview panel names this server ``localhost``; any other name may be rebound.
-_LAUNCH_HOSTS = frozenset({HOST, "localhost"})
+_OWN_HOSTS = frozenset({HOST, "localhost"})
 # The browser refuses any load from outside this server.
 _PAGE_HEADERS = {"Content-Security-Policy": "default-src 'self'"}
 
@@ -98,8 +147,10 @@ def _branch_name(registration: Registration) -> str | None:
     return None if branch is None else branch.removeprefix("refs/heads/")
 
 
-def _accepted_worktree(main: Path, value: str | None) -> tuple[Path, str | None]:
-    """The resolved main checkout or linked worktree *value* names, with its branch.
+def _accepted_worktree_with_registrations(
+    main: Path, value: str | None
+) -> tuple[Path, str | None, list[Registration]]:
+    """The resolved checkout *value* names, its branch, and all Git worktree registrations.
 
     Raises ``_RefusalError``: 400 for a missing or relative path, 404 for any path that is
     not a registered worktree whose directory is still its checkout, 503 when Git cannot list them.
@@ -119,22 +170,48 @@ def _accepted_worktree(main: Path, value: str | None) -> tuple[Path, str | None]
                 and registration.path.resolve() == real
                 and git_common_directory(real) == git_common_directory(main)
             ):
-                return real, _branch_name(registration)
+                return real, _branch_name(registration), registrations
     except (OSError, ValueError, RuntimeError, BooleyLayoutError):
         pass
     raise _RefusalError(404, "worktree is not the main checkout or a worktree of this Project")
 
 
+def _accepted_worktree(main: Path, value: str | None) -> tuple[Path, str | None]:
+    real, branch, _ = _accepted_worktree_with_registrations(main, value)
+    return real, branch
+
+
+def _selectable_worktrees(
+    registrations: list[Registration], booley_dir: Path
+) -> list[tuple[Path, str | None]]:
+    """The main checkout, then each T3 Code worktree whose directory exists, with branches."""
+    first, *linked = registrations
+    t3_worktrees = (booley_dir / "t3-worktrees").resolve()
+    chosen: list[tuple[Path, str | None]] = [(first.path.resolve(), _branch_name(first))]
+    for entry in linked:
+        try:
+            if not entry.path.is_dir():
+                continue
+            real = entry.path.resolve()
+        except OSError:
+            continue
+        if real.is_relative_to(t3_worktrees):
+            chosen.append((real, _branch_name(entry)))
+    return chosen
+
+
+def _snapshot_worktree(
+    main: Path, booley_dir: Path, request: Request
+) -> tuple[Path, str | None, int, list[Registration]]:
+    real, branch, regs = _accepted_worktree_with_registrations(
+        main, request.query_params.get("worktree")
+    )
+    return real, branch, len(_selectable_worktrees(regs, booley_dir)), regs
+
+
 def _choices(main: Path, booley_dir: Path) -> list[tuple[Path, str | None]]:
     """The main checkout, then each T3 Code worktree whose directory exists, with branches."""
-    first, *linked = _registrations(main)
-    t3_worktrees = (booley_dir / "t3-worktrees").resolve()
-    chosen = [
-        entry
-        for entry in linked
-        if entry.path.is_dir() and entry.path.resolve().is_relative_to(t3_worktrees)
-    ]
-    return [(entry.path.resolve(), _branch_name(entry)) for entry in (first, *chosen)]
+    return _selectable_worktrees(_registrations(main), booley_dir)
 
 
 def _page_link(worktree: Path) -> str:
@@ -142,18 +219,28 @@ def _page_link(worktree: Path) -> str:
 
 
 def _picker(choices: list[tuple[Path, str | None]]) -> Response:
-    """The page that asks which worktree to show: one link per choice."""
-    items = "".join(
-        f'<li><a href="{html.escape(_page_link(path))}">{html.escape(str(path))}</a> '
-        f'<span class="muted">{html.escape(branch or "detached HEAD")}</span></li>\n'
-        for path, branch in choices
-    )
+    """The page that asks which worktree to show: one styled card link per choice."""
+    cards: list[str] = []
+    for index, (path, branch) in enumerate(choices):
+        branch_cls = "wt-branch" if branch is not None else "wt-branch muted"
+        branch_text = html.escape(branch or "detached HEAD")
+        badge = '<span class="pill pill-neutral">Main checkout</span>' if index == 0 else ""
+        path_text = html.escape(str(path))
+        href = html.escape(_page_link(path))
+        cards.append(
+            f'<a class="card picker-card" href="{href}">'
+            f'<div class="picker-card-hd"><span class="{branch_cls}">{branch_text}</span>{badge}</div>'
+            f'<div class="wt-path mono" title="{path_text}">{path_text}</div></a>\n'
+        )
     page = (
         '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         "<title>Booley Dashboard</title>\n"
         '<link rel="stylesheet" href="/assets/dashboard.css">\n</head>\n<body>\n'
-        f"<main>\n<h2>Which worktree?</h2>\n<ul>\n{items}</ul>\n</main>\n</body>\n</html>\n"
+        '<header class="topbar"><div class="topbar-inner"><div class="topbar-row">'
+        '<span class="brand">Booley Dashboard</span></div></div></header>\n'
+        '<main class="picker">\n<h2>Which worktree?</h2>\n'
+        f'<div class="picker-list">\n{"".join(cards)}</div>\n</main>\n</body>\n</html>\n'
     )
     # A branch or path that is not UTF-8 shows "?" for what cannot be encoded.
     return HTMLResponse(page.encode(errors="replace"), headers=_PAGE_HEADERS)
@@ -205,6 +292,14 @@ def _run_form(
     return web_run.form(launcher, worktree, kind, name, given, lambda: records(worktree))
 
 
+def _require_own_host(request: Request, refusal: str) -> str:
+    """The Host of *request* when its name is this server's own, else a 403 saying *refusal*."""
+    host = request.headers.get("host", "")
+    if host.split(":")[0] not in _OWN_HOSTS:
+        raise _RefusalError(403, refusal)
+    return host
+
+
 async def _guarded_json(request: Request) -> dict[str, Any]:
     """The JSON object of a launch request from this server's own page, else a refusal.
 
@@ -213,9 +308,8 @@ async def _guarded_json(request: Request) -> dict[str, Any]:
     Code's preview panel's name for it), so a rebound name is refused too; 415 for another
     content type, 400 for a body that is not a JSON object.
     """
-    host = request.headers.get("host", "")
-    from_page = request.headers.get("origin") == f"http://{host}"
-    if not from_page or host.split(":")[0] not in _LAUNCH_HOSTS:
+    host = _require_own_host(request, "a launch must come from this Dashboard's own page")
+    if request.headers.get("origin") != f"http://{host}":
         raise _RefusalError(403, "a launch must come from this Dashboard's own page")
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
         raise _RefusalError(415, "a launch takes a JSON body")
@@ -283,15 +377,13 @@ def _run_posts(
 
 
 def _run_routes(
-    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, features: frozenset[str]
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock
 ) -> list[Route]:
-    """The ``/api/run/*`` routes while the Feature Flag is on, else none.
+    """The ``/api/run/*`` routes.
 
     Each accepts the worktree first, so its refusals are the snapshot's, then reads its own
     parameters.
     """
-    if not feature_enabled("web-run-panel", features):
-        return []
     launcher = Launcher(booley_dir)
     targets = TargetsReader()
 
@@ -328,6 +420,292 @@ def _run_routes(
     ]
 
 
+def _waveform_open_route(
+    main: Path, queries: web_waveform.EngineQueries, recorded: web_waveform.RecordedTraces
+) -> Callable[[Request], Response]:
+    def route(request: Request) -> Response:
+        host = _require_own_host(request, "a waveform request must name this Dashboard's own host")
+        worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+        try:
+            target = web_waveform.default_view_target(
+                queries, recorded, worktree, request.query_params, origin=f"http://{host}"
+            )
+        except web_waveform.WaveformRefusedError as exc:
+            raise _RefusalError(exc.status, str(exc)) from exc
+        return RedirectResponse(target, status_code=307)
+
+    return route
+
+
+def _waveform_routes(
+    main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
+) -> list[Route]:
+    """``GET /waveform``, ``/waveform/open``, and ``/api/waveform/*`` while flag is on."""
+    if not feature_enabled("waveform-view", features):
+        return []
+    assets = package_data_dir() / "dashboard_web"
+    queries = web_waveform.EngineQueries()
+    recorded = web_waveform.RecordedTraces(
+        JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
+    )
+
+    def waveform_page(_request: Request) -> Response:
+        return FileResponse(assets / "waveform.html", headers=_PAGE_HEADERS)
+
+    def served(read: Callable[[Path, QueryParams], Response]) -> Callable[[Request], Response]:
+        def route(request: Request) -> Response:
+            _require_own_host(request, "a waveform request must name this Dashboard's own host")
+            worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+            try:
+                return read(worktree, request.query_params)
+            except web_waveform.WaveformRefusedError as exc:
+                raise _RefusalError(exc.status, str(exc)) from exc
+
+        return route
+
+    return [
+        Route("/waveform", waveform_page),
+        Route(view_url.VIEW_OPEN_PATH, _waveform_open_route(main, queries, recorded)),
+        Route(
+            "/api/waveform/record",
+            served(lambda wt, q: JSONResponse(web_waveform.view_record(wt, q))),
+        ),
+        Route(
+            "/api/waveform/info",
+            served(lambda wt, q: JSONResponse(web_waveform.trace_info(queries, recorded, wt, q))),
+        ),
+        Route(
+            "/api/waveform/window",
+            served(
+                lambda wt, q: Response(
+                    web_waveform.window(queries, recorded, wt, q), media_type="application/json"
+                )
+            ),
+        ),
+        Route(
+            "/api/waveform/point",
+            served(lambda wt, q: JSONResponse(web_waveform.point(queries, recorded, wt, q))),
+        ),
+    ]
+
+
+def _parse_results_limit(value: str | None) -> int | None:
+    """Parse ``results_limit``: omitted defaults to 50, ``all`` is uncapped, else a positive int."""
+    if value is None:
+        return MAX_RESULTS
+    if value == "all":
+        return None
+    if value.isascii() and value.isdigit():
+        try:
+            limit = int(value)
+        except ValueError:
+            limit = 0
+        if limit >= 1:
+            return limit
+    raise _RefusalError(400, "results_limit must be a positive integer or 'all'")
+
+
+def _resolve_report(
+    main: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> tuple[Path, JobView, bytes]:
+    worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+    wanted = request.query_params.get("report")
+    if not wanted:
+        raise _RefusalError(400, "report is required: use the report_url of a snapshot Job")
+    with lock:
+        job = find_report_job(reader, worktree, wanted)
+    try:
+        data = None if job is None or job.report_path is None else job.report_path.read_bytes()
+    except OSError:
+        data = None
+    if job is None or data is None:
+        raise _RefusalError(404, "no such report in this worktree")
+    return worktree, job, data
+
+
+def _report_response(
+    main: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    _worktree, _job, data = _resolve_report(main, reader, lock, request)
+    return Response(data, media_type="application/json")
+
+
+def _report_page_response(
+    main: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, job, data = _resolve_report(main, reader, lock, request)
+    raw_url = raw_report_url(worktree, job)
+    assert raw_url is not None
+    page = web_job_report.render_report_page(
+        job, data, dashboard_url=_page_link(worktree), raw_report_url=raw_url
+    )
+    return HTMLResponse(page, headers=_PAGE_HEADERS)
+
+
+def _markdown_report_response(main: Path, booley_dir: Path, request: Request) -> Response:
+    worktree, branch = _accepted_worktree(main, request.query_params.get("worktree"))
+    kind_hint, kind_error = web_report.kind_error_detail(worktree)
+    kind = _required(request.query_params, "kind", kind_hint)
+    if kind not in web_report.REPORT_KINDS:
+        raise _RefusalError(400, kind_error)
+    wanted = _required(request.query_params, "report", "use a report link from the Dashboard")
+    path = web_report.resolve_markdown_report(worktree, kind, wanted, main_booley_dir=booley_dir)
+    try:
+        data = None if path is None else path.read_bytes()
+    except OSError:
+        data = None
+    if data is None:
+        raise _RefusalError(404, "no such report in this worktree")
+    page = web_report.render_report_page(
+        worktree, branch, kind, data.decode("utf-8", errors="replace")
+    )
+    return HTMLResponse(page, headers=_PAGE_HEADERS)
+
+
+def _parse_bool_flag(query: Mapping[str, str], name: str) -> bool:
+    raw = query.get(name)
+    if raw is None:
+        return False
+    if raw in {"0", "1"}:
+        return raw == "1"
+    raise _RefusalError(400, f"{name} must be 0 or 1")
+
+
+def _clean_abs_param(query: Mapping[str, str], name: str, meaning: str) -> str:
+    wanted = query.get(name)
+    if not wanted:
+        raise _RefusalError(400, f"{name} is required: {meaning}")
+    if "\x00" in wanted or not Path(wanted).is_absolute() or ".." in Path(wanted).parts:
+        raise _RefusalError(400, f"{name} must be a clean absolute path")
+    return wanted
+
+
+def _file_view_response(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, _branch, registrations = _accepted_worktree_with_registrations(
+        main, request.query_params.get("worktree")
+    )
+    wanted = _clean_abs_param(request.query_params, "path", "pass an absolute file path as ?path=")
+    raw = _parse_bool_flag(request.query_params, "raw")
+    download = _parse_bool_flag(request.query_params, "download")
+    with lock:
+        jobs = worktree_jobs(reader, worktree)
+    opened = web_files.resolve_and_open_viewable_file(
+        jobs, worktree, registrations, booley_dir, wanted
+    )
+    if opened is None:
+        raise _RefusalError(404, "no such file in this worktree")
+    pinned, fd, st = opened
+    if raw or download:
+        return web_files.stream_raw_response(pinned, fd, download=download)
+    return web_files.render_file_response(pinned, worktree, fd, st)
+
+
+def _transcript_dir_response(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+    wanted_dir = _clean_abs_param(
+        request.query_params, "dir", "pass an absolute transcript directory as ?dir="
+    )
+    with lock:
+        jobs = worktree_jobs(reader, worktree)
+    listed = web_files.resolve_and_list_transcript_dir(jobs, worktree, booley_dir, wanted_dir)
+    if listed is None:
+        raise _RefusalError(404, "no such transcript directory in this worktree")
+    entries, list_truncated, scan_truncated = listed
+    return web_files.render_transcript_dir_response(
+        worktree, wanted_dir, entries, list_truncated=list_truncated, scan_truncated=scan_truncated
+    )
+
+
+def _transcript_entry_response(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+    wanted_dir = _clean_abs_param(
+        request.query_params, "dir", "pass an absolute transcript directory as ?dir="
+    )
+    entry = request.query_params.get("entry")
+    if not entry or not web_files.is_valid_entry_name(entry):
+        raise _RefusalError(400, "entry must be a single filename without path separators")
+    raw = _parse_bool_flag(request.query_params, "raw")
+    download = _parse_bool_flag(request.query_params, "download")
+    with lock:
+        jobs = worktree_jobs(reader, worktree)
+    opened = web_files.resolve_and_open_transcript_entry(
+        jobs, worktree, booley_dir, wanted_dir, entry
+    )
+    if opened is None:
+        raise _RefusalError(404, "no such transcript file in this worktree")
+    pinned, fd, st = opened
+    if raw or download:
+        return web_files.stream_raw_response(pinned, fd, download=download)
+    return web_files.render_file_response(
+        pinned,
+        worktree,
+        fd,
+        st,
+        raw_url=web_files.transcript_entry_url(worktree, wanted_dir, entry, raw=True),
+        dl_url=web_files.transcript_entry_url(
+            worktree, wanted_dir, entry, raw=True, download=True
+        ),
+        extra_back=("Back to Transcripts", web_files.transcript_dir_url(worktree, wanted_dir)),
+    )
+
+
+def _artifacts_index_response(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, _branch, registrations = _accepted_worktree_with_registrations(
+        main, request.query_params.get("worktree")
+    )
+    job_key = request.query_params.get("job")
+    if not job_key or not web_files.is_valid_card_key(job_key):
+        raise _RefusalError(400, "job must be a valid Job card key")
+    with lock:
+        jobs = worktree_jobs(reader, worktree)
+    resolved = web_files.resolve_job_artifacts(jobs, worktree, registrations, booley_dir, job_key)
+    if resolved is None:
+        raise _RefusalError(404, "no side artifacts for that Job in this worktree")
+    job, artifacts = resolved
+    return web_files.render_artifacts_index_response(
+        worktree, job, artifacts, card_links.artifact_labels(artifacts)
+    )
+
+
+def _view_routes(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock
+) -> list[Route]:
+    return [
+        Route("/view/file", lambda req: _file_view_response(main, booley_dir, reader, lock, req)),
+        Route(
+            "/view/transcripts",
+            lambda req: _transcript_dir_response(main, booley_dir, reader, lock, req),
+        ),
+        Route(
+            "/view/transcript",
+            lambda req: _transcript_entry_response(main, booley_dir, reader, lock, req),
+        ),
+        Route(
+            "/view/artifacts",
+            lambda req: _artifacts_index_response(main, booley_dir, reader, lock, req),
+        ),
+    ]
+
+
+def _report_routes(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock
+) -> list[Route]:
+    """``GET /report``, ``/report/job``, and ``/api/report``."""
+    return [
+        Route("/report", lambda req: _markdown_report_response(main, booley_dir, req)),
+        Route("/report/job", lambda req: _report_page_response(main, reader, lock, req)),
+        Route("/api/report", lambda req: _report_response(main, reader, lock, req)),
+    ]
+
+
 def create_app(
     main: Path,
     booley_dir: Path,
@@ -335,53 +713,49 @@ def create_app(
     proc_root: Path = Path("/proc"),
     cgroup: Path = Path("/sys/fs/cgroup"),
     features: frozenset[str] = frozenset(),
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
 ) -> Starlette:
     """The page and JSON application of the Project whose main checkout is *main*.
 
-    Requests run one at a time: the Job reader's artifact cache and the CPU sampler
-    keep state between reads.
+    The Jobs feed reads Jobs one request at a time: its Job reader's artifact cache and
+    the CPU sampler keep state between reads. The waveform routes read Jobs through a
+    reader and lock of their own.
     """
     slots = job_slots.slots_dir(booley_dir)
     reader = JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
-    sampler = ResourceSampler(cgroup)
-    titles = ThreadTitles()
-    lock = threading.Lock()
+    sampler, processes = ResourceSampler(cgroup), ProcessSampler(proc_root)
+    titles, lock = ThreadTitles(), threading.Lock()
 
     def snapshot(request: Request) -> Response:
-        worktree, branch = _accepted_worktree(main, request.query_params.get("worktree"))
+        wt, branch, count, regs = _snapshot_worktree(main, booley_dir, request)
+        results_limit = _parse_results_limit(request.query_params.get("results_limit"))
         with lock:
             body = read_snapshot(
                 reader,
                 sampler,
+                processes=processes,
                 slots=slots,
                 proc_root=proc_root,
-                worktree=worktree,
+                worktree=wt,
                 branch=branch,
                 titles=titles,
+                worktree_count=count,
+                results_limit=results_limit,
+                registrations=regs,
+                booley_dir=booley_dir,
+                features=features,
+                flow_classes=flow_classes,
             )
         return JSONResponse(body)
-
-    def report(request: Request) -> Response:
-        worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
-        wanted = request.query_params.get("report")
-        if not wanted:
-            raise _RefusalError(400, "report is required: use the report_url of a snapshot Job")
-        with lock:
-            path = find_report(reader, worktree, wanted)
-        try:
-            data = None if path is None else path.read_bytes()
-        except OSError:
-            data = None
-        if data is None:
-            raise _RefusalError(404, "no such report in this worktree")
-        return Response(data, media_type="application/json")
 
     return Starlette(
         routes=[
             *_page_routes(main, booley_dir),
+            *_report_routes(main, booley_dir, reader, lock),
             Route("/api/snapshot", snapshot),
-            Route("/api/report", report),
-            *_run_routes(main, booley_dir, reader, lock, features),
+            *_view_routes(main, booley_dir, reader, lock),
+            *_run_routes(main, booley_dir, reader, lock),
+            *_waveform_routes(main, booley_dir, slots, proc_root, features),
         ],
         exception_handlers={_RefusalError: _refuse},
     )

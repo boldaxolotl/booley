@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
@@ -14,6 +14,7 @@ from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     CoverageCollectionRequest,
     CoverageSource,
+    CoverageSourceKind,
     CoverageTarget,
     SelectedCoverageRun,
     SimulationBuildResult,
@@ -1077,73 +1078,105 @@ def test_native_source_presence_precedes_metric_filtering(
         assert result.unrecognized_records
 
 
-@pytest.mark.parametrize("isolated", [True, False], ids=["isolated", "non-isolated"])
-def test_native_entry_in_a_mirrored_header_is_named_by_project_path(
-    tmp_path: Path, isolated: bool
+_V1 = "src/acme_demo_counter_1"
+_DEFS = "rtl/inc/defs.svh"
+_HDR: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    (f"{_V1}/{_DEFS}", _DEFS, "foreign", True),
+)
+_OVERLAP: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    ("defs.svh", "defs.svh", "rtl", False),
+    (f"{_V1}/rtl/defs.svh", "rtl/defs.svh", "foreign", True),
+)
+_AMBIG_BARE: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    ("defs.svh", "defs.svh", "rtl", False),
+    ("rtl/defs.svh", "rtl/defs.svh", "rtl", False),
+)
+_AMBIG_EXP: tuple[tuple[str, str, CoverageSourceKind, bool], ...] = (
+    (f"{_V1}/rtl/defs.svh", "a/defs.svh", "foreign", True),
+    (f"{_V1}/rtl/defs.svh", "b/defs.svh", "foreign", True),
+)
+
+
+@pytest.mark.parametrize(
+    ("specs", "native_path", "expected_source"),
+    [
+        (_HDR, f"{_V1}/{_DEFS}", _DEFS),
+        (_HDR, f"/build/{_V1}/{_DEFS}", _DEFS),
+        (_HDR, f"./{_V1}/rtl/../{_DEFS}", _DEFS),
+        (_HDR, r"src\acme_demo_counter_1\rtl\inc\defs.svh", _DEFS),
+        (_OVERLAP, f"/build/{_V1}/rtl/defs.svh", "rtl/defs.svh"),
+        (
+            _HDR,
+            "/usr/local/share/verilator/include/verilated.v",
+            "/usr/local/share/verilator/include/verilated.v",
+        ),
+        (_HDR, f"src/external_lib_1/{_DEFS}", f"src/external_lib_1/{_DEFS}"),
+        (_HDR, f"{_V1}/rtl/inc/unlisted.svh", f"{_V1}/rtl/inc/unlisted.svh"),
+        (_AMBIG_BARE, f"{_V1}/rtl/defs.svh", f"{_V1}/rtl/defs.svh"),
+        (_AMBIG_EXP, f"{_V1}/rtl/defs.svh", f"{_V1}/rtl/defs.svh"),
+    ],
+    ids=[
+        "project-exact",
+        "project-build-prefix",
+        "project-dot-segments",
+        "project-windows-sep",
+        "export-beats-bare-suffix",
+        "external-eda-tool",
+        "external-core",
+        "unlisted",
+        "ambiguous-bare",
+        "ambiguous-export",
+    ],
+)
+def test_exported_header_normalization(
+    tmp_path: Path,
+    specs: tuple[tuple[str, str, CoverageSourceKind, bool], ...],
+    native_path: str,
+    expected_source: str,
 ) -> None:
-    """AC3: a header the build read through its private mirror shows its Project path."""
-    request = _request(tmp_path, "mirrored-header")
-    if isolated:
-        target = replace(
-            request.target,
-            foreign_paths={
-                "src/acme_demo_counter-booleycoverage_1/rtl/inc/defs.svh": "rtl/inc/defs.svh"
-            },
-        )
-        request = replace(request, target=target)
-    export = "src/acme_demo_counter-booleycoverage_1/rtl/inc/defs.svh"
-    payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", export)
-
-    result = collect(request, _PresenceExecution(payload))
-
+    sources = tuple(CoverageSource(n, p, k, export_qualified=eq) for n, p, k, eq in specs)
+    payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", native_path)
+    result = collect(_request(tmp_path, "hdr", sources=sources), _PresenceExecution(payload))
     assert result.status == "complete", _collection_detail(result)
-    # Non-isolated Projects keep the native name, as before.
-    assert result.native_sources == (("rtl/inc/defs.svh",) if isolated else (export,))
+    assert result.native_sources == (expected_source,)
     (point,) = result.points
-    assert point.identity.source == result.native_sources[0]
+    assert point.identity.source == expected_source and point.disposition == {"kind": "unscored"}
+    if expected_source == _DEFS:
+        v2_exp = f"src/acme_demo_counter_2/{_DEFS}"
+        v2_src = (CoverageSource(v2_exp, _DEFS, "foreign", export_qualified=True),)
+        v2_pay = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", v2_exp)
+        assert (
+            collect(_request(tmp_path / "v2", "hdr", sources=v2_src), _PresenceExecution(v2_pay))
+            .points[0]
+            .id
+            == point.id
+        )
+        dup_pay = payload + _native_entry("line", "block", hits=2).replace(
+            "rtl/counter.sv", f"{_V1}/{_DEFS}"
+        )
+        dup = collect(
+            _request(tmp_path / "dup", "hdr", sources=sources), _PresenceExecution(dup_pay)
+        )
+        assert dup.status == "complete" and len(dup.points) == 1
+        assert dict(dup.points[0].hits_by_run) == {"run:001:hdr": 3}
 
 
-def test_native_entry_in_the_authored_source_matches_through_the_mirror_name(
+def test_native_entry_in_the_authored_source_matches_through_the_export_name(
     tmp_path: Path,
 ) -> None:
     """A native ``src/<core>/rtl/counter.sv`` suffix-matches the Project-relative input."""
-    export = "src/acme_demo_counter-booleycoverage_1/rtl/counter.sv"
+    export = "src/acme_demo_counter_1/rtl/counter.sv"
     payload = _HEADER + _native_entry("line", "block").replace("rtl/counter.sv", export)
 
-    result = collect(_request(tmp_path, "mirrored-source"), _PresenceExecution(payload))
+    request = _request(tmp_path, "exported-source")
+
+    result = collect(request, _PresenceExecution(payload))
 
     assert result.status == "complete", _collection_detail(result)
     (point,) = result.points
     assert point.identity.source == "rtl/counter.sv"
-
-
-def test_mirror_export_name_settles_inputs_that_share_a_name_suffix(tmp_path: Path) -> None:
-    """``tb.sv`` beside ``rtl/tb.sv`` stay two sources, not a header-looking foreign file."""
-    prefix = "src/acme_demo_counter-booleycoverage_1/"
-    exports = {
-        prefix + "tb.sv": "tb.sv",
-        prefix + "rtl/tb.sv": "rtl/tb.sv",
-        prefix + "rtl/tb.vh": "rtl/tb.vh",
-    }
-    sources = (
-        CoverageSource("tb.sv", "tb.sv", "testbench"),
-        CoverageSource("rtl/tb.sv", "rtl/tb.sv", "rtl"),
-    )
-    request = _request(tmp_path, "mirror", sources=sources)
-    request = replace(request, target=replace(request.target, foreign_paths=exports))
-    payload = _HEADER + "".join(
-        _native_entry("line", "block").replace("rtl/counter.sv", prefix + name)
-        for name in ("rtl/tb.sv", "rtl/tb.vh")
-    )
-
-    result = collect(request, _PresenceExecution(payload))
-
-    assert result.status == "complete", _collection_detail(result)
-    assert result.native_sources == ("rtl/tb.sv", "rtl/tb.vh")
-    assert {point.identity.source: point.disposition["kind"] for point in result.points} == {
-        "rtl/tb.sv": "eligible",
-        "rtl/tb.vh": "unscored",
-    }
+    # No mapping step: the target carries no export-name table.
+    assert "foreign_paths" not in {field.name for field in fields(request.target)}
 
 
 def test_run_stems_and_ids_name_the_raw_files_collect_asks_for(tmp_path: Path) -> None:

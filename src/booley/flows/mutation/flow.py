@@ -1011,7 +1011,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     def _validate_scope_against_target(self, scope_files: list[str]) -> EndpointOutcome | None:
         """Fail fast when a ``--scope`` entry isn't a source file of ``--target``.
 
-        A plausible-but-wrong scope (classically the stealth-cores mirror
+        A plausible-but-wrong scope (classically the stealth-cores path
         ``.booley/cores/rtl/foo.sv`` instead of the repo-relative
         ``rtl/foo.sv``) would otherwise be discovered only after Mutant
         generation. Resolving the scope against the Target's fileset up front (a
@@ -1851,14 +1851,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         prepared: PreparedSimulationBuild,
     ) -> None:
         """Apply one replacement to the private copies of the sources *prepared* names."""
-        mirror_root = (
-            prepared.work_root / "core-mirror"
-            if fusesoc_registry.native_cores_ignored(work_dir)
-            else None
-        )
-        materialize_build_mutation(
-            mutation[0], mutation[1], work_dir, prepared.resolved, mirror_root=mirror_root
-        )
+        materialize_build_mutation(mutation[0], mutation[1], work_dir, prepared.resolved)
 
     def cocotb_target(self, target: str, work_dir: Path) -> CocotbSimTarget | None:
         """Resolve *target*'s cocotb identity, or ``None`` for a classic Target.
@@ -1991,8 +1984,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         try:
             catalog = TargetCatalog.build(work_dir)
             handle = catalog.select(target, for_flow="sim")
-            parameters = catalog.inspect(handle).parameters
-            return target_test_plan(handle, adapter, parameters), parameters
+            inspection = catalog.inspect(handle)
+            parameters = inspection.parameters
+            return target_test_plan(
+                handle, adapter, parameters, eda_tool=inspection.eda_tool
+            ), parameters
         except (fusesoc_registry.FuseSocError, ValueError) as exc:
             raise UnsupportedSimTargetError(f"mutation: {exc}") from exc
 

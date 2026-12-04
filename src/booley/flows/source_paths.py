@@ -22,15 +22,18 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 
 
-def core_files_roots(catalog: TargetCatalog, handle: TargetHandle) -> dict[str, Path]:
+def core_files_roots(
+    catalog: TargetCatalog, handle: TargetHandle, *, include_providers: bool = True
+) -> dict[str, Path]:
     """The file root of every core in the Target's closure, keyed by VLNV."""
     root = handle.project_root.resolve()
-    return {
-        str(Vlnv(str(fusesoc_registry.read_core(core)["name"]))): fusesoc_registry.core_files_root(
-            core, root
-        )
-        for core in catalog.core_closure((handle,)) or ()
-    }
+    roots: dict[str, Path] = {}
+    for core in catalog.core_closure((handle,)) or ():
+        doc = fusesoc_registry.read_core(core)
+        if not include_providers and doc.get("provider"):
+            continue
+        roots[str(Vlnv(str(doc["name"])))] = fusesoc_registry.core_files_root(core, root)
+    return roots
 
 
 def _normalized(name: str) -> str:
@@ -59,11 +62,6 @@ class ProjectSourcePaths:
             roots = core_files_roots(TargetCatalog.build(handle.project_root), handle)
         except FuseSocError:
             return cls()  # an unreadable core leaves every name as reported
-        own = str(Vlnv(handle.vlnv))
-        if own in roots:
-            # An overlay core is the Target's core under a derived VLNV, written
-            # beside it, so its files share the Target's file root.
-            roots.setdefault(str(Vlnv(resolved.vlnv)), roots[own])
         by_name: dict[str, str] = {}
         for item in resolved.files:
             if item.core is None or item.core not in roots:

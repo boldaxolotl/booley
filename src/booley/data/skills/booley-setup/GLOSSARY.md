@@ -61,14 +61,9 @@ correctly.
 ## Stealth Mode
 Aliases: stealth, stealth mode
 Stealth mode keeps Booley out of the RTL repo's history by rejecting commit
-messages that name protected terms and, when Booley authors hidden cores, projecting
-ignored copies where FuseSoC can find them. Interactive setup enables it when
+messages that name protected terms and, when Booley authors hidden cores, using
+them in place from `.booley/cores/`. Interactive setup enables it when
 you choose to keep Booley out of your git history.
-
-## Hidden-core projection
-Booley keeps an authored build description under `.booley/cores/` and
-makes an ignored copy at the Project Root for FuseSoC to discover. The hidden
-copy remains authoritative, so you do not edit the projected copy.
 
 ## Commit-message scrub
 The commit-message scrub keeps configured protected words, such as AI and

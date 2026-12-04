@@ -9,7 +9,7 @@ selection; flags, existing configuration, or terminal answers override those
 defaults.
 
 Project Initialization is the location-neutral part: :func:`initialize_project`
-reconciles every Project file (Booley Directory, ``[agent]``, core projections,
+reconciles every Project file (Booley Directory, ``[agent]``,
 Git integration, line endings, guidance links) with no Docker, host
 credentials or Sandbox Issuance (ADR 0085). Host ``booley init`` runs it and then
 the host-only steps; ``booley session refresh`` runs it through
@@ -71,13 +71,11 @@ from booley.config.host_config import retired_project_policy_message
 from booley.core.booley_dir_pin import BooleyDirPinError, EntryPin
 from booley.core.boundary import as_dict, as_str, require_dict
 from booley.core.host_shell import quote_arg
-from booley.fusesoc.core_projection import (
+from booley.fusesoc.stealth_cores import (
     PROJECTED_CORE_GLOB,
-    CoreProjectionError,
-    authoritative_cores,
-    projection_enabled,
-    projection_issues,
-    reconcile_projected_cores,
+    leftover_paths,
+    stealth_cores_enabled,
+    sweep_leftovers,
 )
 from booley.harness import image_lifecycle, nangate_pdk
 from booley.harness.bootstrap import (
@@ -167,7 +165,7 @@ from booley.runtime.project_gitignore import (
     PROJECT_GITIGNORE_PATTERNS,
     missing_gitignore_patterns,
 )
-from booley.runtime.session_issuance import RuntimeSpecError
+from booley.runtime.session_issuance import RuntimeSpecError, devcontainer_tracked
 
 # ---------------------------------------------------------------------------
 # Layout constants
@@ -509,24 +507,22 @@ def _init_project_git_repo(target: Path, ctx: InitContext) -> None:
         warn(f"could not `git init` {target}: {result.stderr.strip()}")
 
 
-def _step_core_projections(ctx: InitContext) -> None:
-    """Reconcile stealth core projections at the repository root."""
-    ctx.step_banner("stealth core projections")
-    enabled = projection_enabled(ctx.project_root)
-    cores = authoritative_cores(ctx.project_root)
+def _step_stealth_excludes(ctx: InitContext) -> None:
+    """Hide Booley's files from Git status and delete what older versions left."""
+    ctx.step_banner("Stealth Git excludes")
     if ctx.check_only:
         try:
-            issues = projection_issues(ctx.project_root)
-        except (CoreProjectionError, OSError) as exc:
-            err(f"could not inspect stealth core projections: {exc}")
-            ctx.record("core_projections", "err", str(exc))
+            leftovers = leftover_paths(ctx.project_root)
+        except OSError as exc:
+            err(f"could not inspect files older Booley versions left: {exc}")
+            ctx.record("stealth_excludes", "err", str(exc))
             return
-        if issues:
-            warn(f"would reconcile projected cores: {', '.join(map(str, issues))}")
-            ctx.record("core_projections", "warn", f"{len(issues)} change(s)")
+        if leftovers:
+            warn(f"would remove {len(leftovers)} item(s) older Booley versions left")
+            ctx.record("stealth_excludes", "warn", f"{len(leftovers)} change(s)")
         else:
-            current("stealth core projections already reconciled")
-            ctx.record("core_projections", "current", "current")
+            current("no files left by older Booley versions")
+            ctx.record("stealth_excludes", "current", "current")
         return
 
     # Explicit Stealth also hides the Booley Directory itself, so the hidden
@@ -534,22 +530,20 @@ def _step_core_projections(ctx: InitContext) -> None:
     add_git_excludes(
         ctx.project_root,
         [PROJECTED_CORE_GLOB, *stealth_exclude_names(ctx.project_root)]
-        if enabled
+        if stealth_cores_enabled(ctx.project_root)
         else [PROJECTED_CORE_GLOB],
     )
     try:
-        result = reconcile_projected_cores(ctx.project_root)
-    except (CoreProjectionError, OSError) as exc:
-        err(f"could not reconcile stealth core projections: {exc}")
-        ctx.record("core_projections", "err", str(exc))
+        removed = sweep_leftovers(ctx.project_root)
+    except OSError as exc:
+        err(f"could not remove files older Booley versions left: {exc}")
+        ctx.record("stealth_excludes", "err", str(exc))
         return
-    changed = len(result.written) + len(result.removed)
-    if not enabled or not cores:
-        note = "stealth disabled" if not enabled else "no authored stealth cores"
-        skip(f"core projection inactive ({note})")
+    if removed:
+        ok(f"removed {len(removed)} item(s) older Booley versions left")
     else:
-        ok(f"projected {len(cores)} stealth core(s) into the repository root")
-    ctx.record("core_projections", "ok", f"{changed} change(s)")
+        current("no files left by older Booley versions")
+    ctx.record("stealth_excludes", "ok", f"{len(removed)} change(s)")
 
 
 # ---------------------------------------------------------------------------
@@ -859,8 +853,7 @@ def _step_agent_config(ctx: InitContext, selection: AgentSelection, path: Path) 
 def _detect_auth_mode(provider: str, policy: str) -> str | None:
     """The auth mode *provider*'s agents would actually run (and bill) under.
 
-    Resolved with the agent CLI's own precedence (env API key first, then the
-    rotation-free token, then the refreshing login file — see
+    Resolved with the agent CLI's own precedence (see
     :func:`auth_token.effective_credential`), NOT by mere presence of the login
     file: with both an exported API key and a subscription login, the key is
     what bills, and reporting "subscription" here would misstate that.
@@ -908,14 +901,21 @@ def _step_auth(
 
 def _report_cli_auth(cli: str, policy: str) -> str:
     """Report one allowed CLI's credential; the record piece for it."""
+    from booley.runtime import runtime_context
+
+    if policy == "subscription" and not runtime_context.inside_session_runtime():
+        info(
+            f"{cli}: subscription sign-in happens inside the Sandbox "
+            f"({auth_token.missing_credential_fix(cli, 'subscription')})"
+        )
+        return f"{cli}/subscription (in Sandbox)"
     mode = _detect_auth_mode(cli, policy)
     if mode:
         ok(f"detected {mode} auth for {cli}")
         _check_provider_creds(cli, mode, policy)
         return f"{cli}/{mode}"
-    key_var = "ANTHROPIC_API_KEY" if cli == "claude" else "OPENAI_API_KEY"
-    login = "claude login" if cli == "claude" else "codex login"
-    warn(f"no {policy} auth available for {cli} — set {key_var} or run '{login}' as appropriate")
+    fix = auth_token.missing_credential_fix(cli, policy)
+    warn(f"no {policy} auth available for {cli} — {fix}")
     return f"{cli}/{policy} unavailable"
 
 
@@ -1083,80 +1083,46 @@ def inspect_refreshable_runtime_image(project_root: Path) -> None:
         )
 
 
-def _report_seeded_mounts(
-    auth_apps: list[str],
-    seeding_config: bool,
-    host_skills: list[tuple[str, str]],
-    mask_paths: list[str],
-) -> None:
+def _report_seeded_mounts(mounts: session_issuance.SandboxMounts) -> None:
     """Print the ``ok`` lines for what the seeded devcontainer spec mounts."""
-    for app in auth_apps:
-        ok(f"mounting {app} auth token read-only")
-    if seeding_config:
-        ok("seeding ~/.claude.json (carries feature-gate grants, e.g. Fable)")
-    if host_skills:
+    if mounts.host_skills:
         ok(
-            f"mounting {len(host_skills)} host skill(s) read-only "
-            f"({', '.join(name for name, _ in host_skills)})"
+            f"mounting {len(mounts.host_skills)} host skill(s) read-only "
+            f"({', '.join(mounts.host_skills)})"
         )
-    if mask_paths:
+    if mounts.mask_paths:
         ok(
-            f"masking {len(mask_paths)} path(s) from the container: "
-            f"{', '.join(mask_paths)} (read-only empty binds over /work — and "
+            f"masking {len(mounts.mask_paths)} path(s) from the container: "
+            f"{', '.join(mounts.mask_paths)} (read-only empty binds over /work — and "
             f"over {dc.BOOLEY_DIR_TARGET} for .booley subtrees)"
         )
 
 
-def _devcontainer_is_tracked(project_root: Path) -> bool:
-    """True if ``.devcontainer/`` is tracked by git (must not be clobbered)."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(project_root), "ls-files", "--", ".devcontainer"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return False
-    return result.returncode == 0 and bool(result.stdout.strip())
-
-
-def sandbox_spec_sources(
-    project_root: Path,
-    image_id: str | None,
-    *,
-    agent_app: str | None = None,
-    nangate_pdk_root: Path | None,
-) -> session_issuance.SandboxSpecSources:
-    """The current Sandbox spec sources; reports an ignored ``mask_paths`` knob."""
-    sources = session_issuance.current_sandbox_spec_sources(
-        project_root, image_id, agent_app=agent_app, nangate_pdk_root=nangate_pdk_root
-    )
-    if sources.mask_paths_warning:
-        err(sources.mask_paths_warning)
-    return sources
+def report_mask_paths_warning(mounts: session_issuance.SandboxMounts) -> None:
+    """Report an ignored ``mask_paths`` knob."""
+    if mounts.mask_paths_warning:
+        err(mounts.mask_paths_warning)
 
 
 def current_interactive_spec(project_root: Path, image_id: str | None) -> dict:
     """The sealed spec ``booley init`` would write now, pinned to *image_id*.
 
-    It writes nothing: it builds through the same sources and ``preview`` as init and
-    refresh, so it may probe the image with a short-lived container. Every failure to
-    build it is reported as ``RuntimeSpecError``.
+    It writes nothing: it builds through the same preview as init and refresh, so
+    it may probe the image with a short-lived container. Every failure to build it
+    is reported as ``RuntimeSpecError``.
     """
     try:
-        sources = sandbox_spec_sources(
-            project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
-        )
-        prepared = session_issuance.preview(
-            project_root, sources.build, expected_image_id=image_id
+        preview = session_issuance.preview_issuance(
+            session_issuance.IssuanceRequest(
+                project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
+            )
         )
     except RuntimeSpecError:
         raise
     except (RuntimeError, OSError, ValueError) as exc:
         raise RuntimeSpecError(str(exc)) from exc
-    return prepared.spec
+    report_mask_paths_warning(preview.mounts)
+    return preview.spec
 
 
 def _report_sandbox_state(ctx: InitContext, plan: interactive_init.InteractiveInitPlan) -> None:
@@ -1170,30 +1136,24 @@ def _report_sandbox_state(ctx: InitContext, plan: interactive_init.InteractiveIn
 
 
 def _report_sandbox_changes(
-    ctx: InitContext,
-    sources: session_issuance.SandboxSpecSources,
-    changes: interactive_init.InteractiveInitChanges,
+    ctx: InitContext, changes: interactive_init.InteractiveInitChanges
 ) -> None:
     if not changes.changed:
         current("Sandbox specification, issuance, and exclusions are current")
         ctx.record("interactive", "current", "current")
         return
+    mounts = changes.mounts
     if changes.issued:
         path = dc.devcontainer_path(ctx.project_root)
-        ok(f"wrote {path.relative_to(ctx.project_root)} (app={sources.app})")
-        _report_seeded_mounts(
-            [plan.app for plan in sources.credential_plans if plan.subscription_seed],
-            any(plan.config_seed for plan in sources.credential_plans),
-            list(sources.host_skills),
-            list(sources.mask_paths),
-        )
+        ok(f"wrote {path.relative_to(ctx.project_root)} (app={mounts.agent_app})")
+        _report_seeded_mounts(mounts)
     if changes.relay_removed:
         ok("removed orphaned license relay from unlicensed Project")
     if changes.runtime_reconciled:
         ok("reconciled stopped Sandbox resources from their prior issuance")
     if changes.exclusions_changed:
         ok("reconciled Sandbox git exclusions (info/exclude); existing exclusions retained")
-    notes = [f"app={sources.app}"]
+    notes = [f"app={mounts.agent_app}"]
     if changes.issuance.license_profile is not None:
         notes.append("license-relay-image:present")
     ctx.record("interactive", "ok", ", ".join(notes))
@@ -1205,7 +1165,7 @@ def _sandbox_precondition_failed(
     *,
     init_will_create_booley_dir: bool = False,
 ) -> bool:
-    if _devcontainer_is_tracked(ctx.project_root):
+    if devcontainer_tracked(ctx.project_root):
         err(".devcontainer/ is tracked by git — refusing to clobber it")
         info("  the Sandbox is unavailable for this repo until it is removed")
         ctx.record("interactive", "err", "tracked .devcontainer")
@@ -1242,7 +1202,7 @@ def _init_owned_booley_dir_missing(ctx: InitContext, *, init_will_create_booley_
 
 
 def _inspect_sandbox_plan(
-    ctx: InitContext, request: interactive_init.InteractiveInitRequest
+    ctx: InitContext, request: session_issuance.IssuanceRequest
 ) -> interactive_init.InteractiveInitPlan | None:
     from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
     from booley.runtime import session_issuance, session_runtime
@@ -1251,7 +1211,7 @@ def _inspect_sandbox_plan(
         return interactive_init.inspect(request)
     except (session_issuance.RuntimeSpecError, RelayDockerError) as exc:
         detail = str(exc)
-        err(f"commercial EDA authorization failed closed: {detail}")
+        err(f"Sandbox authorization failed closed: {detail}")
     except session_runtime.SessionError as exc:
         detail = str(exc)
         err(f"could not reconcile the Sandbox: {detail}")
@@ -1291,31 +1251,23 @@ def _step_sandbox(
     ):
         return
 
-    try:
-        sources = sandbox_spec_sources(
-            ctx.project_root,
-            runtime_image_id,
-            agent_app=agent_app,
-            nangate_pdk_root=nangate_pdk_root if isinstance(nangate_pdk_root, Path) else None,
-        )
-    except RuntimeSpecError as exc:
-        detail = str(exc)
-        err(f"Sandbox authorization failed closed: {detail}")
-        ctx.record("interactive", "err", detail)
-        return
-    request = interactive_init.InteractiveInitRequest(
-        project_root=ctx.project_root, build_spec=sources.build, expected_image_id=runtime_image_id
+    request = session_issuance.IssuanceRequest(
+        ctx.project_root,
+        runtime_image_id,
+        nangate_pdk_root=nangate_pdk_root if isinstance(nangate_pdk_root, Path) else None,
+        agent_app=agent_app,
     )
     plan = _inspect_sandbox_plan(ctx, request)
     if plan is None:
         return
+    report_mask_paths_warning(plan.preview.mounts)
     if ctx.check_only or (not plan.pending_details and not ctx.force):
         _report_sandbox_state(ctx, plan)
         return
     changes = _apply_sandbox_plan(ctx, plan)
     if changes is None:
         return
-    _report_sandbox_changes(ctx, sources, changes)
+    _report_sandbox_changes(ctx, changes)
 
 
 def _step_sandbox_files(ctx: InitContext) -> None:
@@ -2250,7 +2202,7 @@ def initialize_project(ctx: InitContext, request: ProjectInitialization) -> bool
     """
     if not _initialize_project_configuration(ctx, request.agent, request.agent_config_path):
         return False
-    _step_core_projections(ctx)
+    _step_stealth_excludes(ctx)
     facts = request.host_facts()
     _step_git_hooks(ctx)
     _step_project_git_hooks(ctx)

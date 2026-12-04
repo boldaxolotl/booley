@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,9 +15,9 @@ import pytest
 import booley
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness.setup.docker_image import remote_tag
+from booley.runtime import host_base_acquisition, project_image, timefmt
 from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime import project_image
-from booley.runtime.docker_capacity import BuildEstimateClass, DockerBuildPlan, DockerBuildRequest
+from booley.runtime.docker_capacity import BuildEstimateClass, DockerBuildRequest
 from booley.runtime.image_identity import ImageMetadata
 from booley.runtime.image_provenance import ENV_SANDBOX_FLAVOR
 from booley.runtime.version_attribution import VersionOrigin
@@ -157,92 +159,6 @@ def test_capacity_plan_projects_only_build_steps_by_role(tmp_path: Path) -> None
 
 
 @pytest.fixture
-def host_policy(monkeypatch: pytest.MonkeyPatch):
-    """Select Host Bootstrap policy through the real installation identity."""
-
-    def configure(
-        origin: VersionOrigin, status: lifecycle.Status, source_root: Path | None
-    ) -> None:
-        monkeypatch.setattr(
-            booley, "version_attribution", SimpleNamespace(origin=origin, source_root=source_root)
-        )
-        monkeypatch.setattr(harness_lifecycle, "embedded_official_release", lambda: True)
-        monkeypatch.setattr(
-            harness_lifecycle.runtime_lifecycle,
-            "reconcile",
-            lambda *_args, **_kwargs: SimpleNamespace(status=status),
-        )
-
-    return configure
-
-
-@pytest.mark.parametrize(
-    ("origin", "status", "expected"),
-    [
-        pytest.param(VersionOrigin.DISTRIBUTION, lifecycle.Status.STALE, [], id="release"),
-        pytest.param(VersionOrigin.SOURCE, lifecycle.Status.CURRENT, [], id="current"),
-        pytest.param(
-            VersionOrigin.SOURCE,
-            lifecycle.Status.STALE,
-            ["runtime base", "Sandbox Image"],
-            id="no-source-root",
-        ),
-    ],
-)
-def test_host_capacity_requests_follow_policy_and_check(
-    host_policy, origin: VersionOrigin, status: lifecycle.Status, expected: list[str]
-) -> None:
-    host_policy(origin, status, None)
-
-    requests = harness_lifecycle.host_capacity_requests(lifecycle.Intent.ENSURE)
-
-    assert [request.managed_image for request in requests] == expected
-
-
-def test_host_capacity_requests_use_local_build_projection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_policy
-) -> None:
-    expected = (DockerBuildRequest("base", "base"),)
-    observed = []
-    host_policy(VersionOrigin.SOURCE, lifecycle.Status.STALE, tmp_path)
-    monkeypatch.setattr(harness_lifecycle, "docker_data_dir", lambda: tmp_path / "docker")
-    # Private seam: the projection reads the source tree's build fingerprint and
-    # delegates the plan to the setup module; the test pins what it is asked for.
-    monkeypatch.setattr(harness_lifecycle, "_image_build_fingerprint", lambda _root: "fingerprint")
-    monkeypatch.setattr(
-        harness_lifecycle,
-        "_local_build_capacity_requests",
-        lambda *args, **kwargs: observed.append((args, kwargs)) or expected,
-    )
-
-    assert harness_lifecycle.host_capacity_requests(lifecycle.Intent.REFRESH) == expected
-    assert observed[0][1]["rebuild_runtime_base"] is True
-
-
-def test_host_capacity_requests_reports_inspect_failure_as_lifecycle_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_policy, docker_cli
-) -> None:
-    """An unanswerable runtime-base lookup is a lifecycle error, not a silent rebuild plan."""
-    docker_dir = tmp_path / "docker"
-    docker_dir.mkdir()
-    (docker_dir / "Dockerfile.base").write_bytes(b"FROM scratch\n")
-    (docker_dir / "Dockerfile").write_bytes(b"FROM booley-runtime-base\n")
-    host_policy(VersionOrigin.SOURCE, lifecycle.Status.STALE, tmp_path)
-    monkeypatch.setattr(harness_lifecycle, "docker_data_dir", lambda: docker_dir)
-    monkeypatch.setattr(
-        harness_lifecycle,
-        "source_image_build_contracts",
-        lambda _root: SimpleNamespace(runtime_base="contract"),
-    )
-
-    with (
-        docker_cli.absent(),
-        pytest.raises(lifecycle.ImageLifecycleError, match="cannot inspect Docker image"),
-    ):
-        harness_lifecycle.host_capacity_requests(lifecycle.Intent.ENSURE)
-
-
-@pytest.fixture
 def stub_transaction(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Stub plan, prepare, commit and abort around ``reconcile_planned``."""
     tx = SimpleNamespace(
@@ -316,33 +232,6 @@ def test_reconcile_planned_aborts_failed_commit(stub_transaction: SimpleNamespac
     assert stub_transaction.aborted == [stub_transaction.prepared]
 
 
-# BuildPort stand-in for planning and transactions; Docker commands are tested on the shared fake.
-class FakeBuilder:
-    def __init__(self, docker: FakeDocker) -> None:
-        self.docker = docker
-        self.built: list[str] = []
-
-    def build(self, node, *, force: bool, source: lifecycle.ArtifactSource) -> None:
-        del force, source
-        self.built.append(node.reference)
-        labels = dict(node.expected_labels)
-        labels[lifecycle.LABEL_BUILD_ORIGIN] = "local"
-        labels[lifecycle.LABEL_PARENT_ARTIFACT_KIND] = lifecycle.PARENT_ARTIFACT_LOCAL_IMAGE_ID
-        if node.reference == lifecycle.BASE_IMAGE:
-            labels[lifecycle.LABEL_PARENT_ARTIFACT] = (
-                self.docker.image_id(lifecycle.STABLE_RUNTIME_BASE_IMAGE) or ""
-            )
-        if node.parent is not None:
-            labels[lifecycle.LABEL_PARENT_ARTIFACT] = self.docker.image_id(node.parent) or ""
-        self.docker.images[node.reference] = (f"sha256:{len(self.built):064x}", labels)
-
-
-class FailingBuilder(FakeBuilder):
-    def build(self, node, *, force: bool, source: lifecycle.ArtifactSource) -> None:
-        super().build(node, force=force, source=source)
-        raise lifecycle.ImageLifecycleError("build failed")
-
-
 def _install_planned_graph(docker: FakeDocker, nodes: tuple[lifecycle.ImageNode, ...]) -> None:
     for index, node in enumerate(nodes, start=1):
         image_id = f"sha256:{index:064x}"
@@ -356,7 +245,7 @@ def _install_planned_graph(docker: FakeDocker, nodes: tuple[lifecycle.ImageNode,
         docker.images[node.reference] = (image_id, labels)
 
 
-# BuildPort stand-in for the transaction; Docker commands are tested on the shared fake.
+# TransactionBuildPort stand-in for the transaction; Docker commands are tested on the shared fake.
 class TransactionBuilder:
     def __init__(self, docker: FakeDocker) -> None:
         self.docker = docker
@@ -416,7 +305,6 @@ def _source_recipe_tree(tmp_path: Path) -> tuple[Path, Path]:
     docker_dir = source_root / "src" / "booley" / "data" / "docker"
     docker_dir.mkdir(parents=True)
     (source_root / "pyproject.toml").write_text("[project]\nname='booley'\n", encoding="utf-8")
-    (docker_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
     (docker_dir / "Dockerfile.riscv").write_text("FROM booley-sandbox\n", encoding="utf-8")
     (docker_dir / "stable-base-inputs.txt").write_text("pyproject.toml\n", encoding="utf-8")
     edalize = source_root / "src" / "booley" / "data" / "edalize" / "verible.py"
@@ -444,23 +332,13 @@ def pin_image_inputs(
         monkeypatch.setattr(lifecycle, "_expected_image_build_contracts", lambda: contracts)
 
 
-def _host_base_node(
-    fingerprint: str = "payload-new", schema: str = lifecycle.PROVENANCE_SCHEMA
-) -> lifecycle.ImageNode:
-    """The runtime-base node a host reconcile plans for the given payload."""
-    # Private seam: the host base node is built inside ``reconcile``; no public
-    # call returns it.
-    return lifecycle._base_node(lifecycle.PayloadProvenance(schema, "0.2.6", fingerprint))
-
-
 def _wire(
     monkeypatch: pytest.MonkeyPatch, docker: FakeDocker, *, pin_contracts: bool = True
-) -> FakeBuilder:
+) -> None:
     # Private seam: the lifecycle reads its payload, wheel, version, Docker and
     # builders from the running installation; this is the one place a test replaces them.
     from booley.runtime import docker_base_contract
 
-    builder = FakeBuilder(docker)
     stable_id = "sha256:" + "9" * 64
     docker.images.setdefault(
         lifecycle.STABLE_RUNTIME_BASE_IMAGE,
@@ -475,7 +353,6 @@ def _wire(
             docker.images[lifecycle.BASE_IMAGE][1].setdefault(
                 lifecycle.LABEL_PARENT_ARTIFACT_KIND, lifecycle.PARENT_ARTIFACT_LOCAL_IMAGE_ID
             )
-    monkeypatch.setattr(lifecycle, "_expected_payload_fingerprint", lambda: "payload-new")
     monkeypatch.setattr(lifecycle, "_expected_wheel_source_fingerprint", lambda: "wheel")
     monkeypatch.setattr(
         lifecycle,
@@ -485,7 +362,6 @@ def _wire(
     monkeypatch.setattr(lifecycle, "_expected_version", lambda: "0.2.6")
     monkeypatch.setattr(docker_base_contract, "contract", lambda _root: "stable-contract")
     monkeypatch.setattr(lifecycle, "_docker_adapter", lambda: docker)
-    monkeypatch.setattr(lifecycle, "_build_adapter", lambda *_args, **_kwargs: builder)
     try:
         contracts = lifecycle._expected_image_build_contracts()
     except (lifecycle.ImageLifecycleError, ValueError):
@@ -508,7 +384,20 @@ def _wire(
         stable_id,
         dict(base.expected_labels) | {lifecycle.LABEL_BUILD_ORIGIN: "local"},
     )
-    return builder
+
+
+def _reconcile_host(
+    docker: FakeDocker,
+    intent: lifecycle.Intent,
+    artifact_policy: lifecycle.ArtifactPolicy = lifecycle.ArtifactPolicy.LOCAL_ONLY,
+) -> lifecycle.LifecycleResult:
+    """Plan the host chain, then report it (CHECK) or build or pull and adopt it."""
+    observed = lifecycle.plan(
+        lifecycle.HostImageScope(), docker=docker, artifact_policy=artifact_policy, intent=intent
+    )
+    if intent is lifecycle.Intent.CHECK:
+        return lifecycle.planned_result(observed, docker)
+    return lifecycle.commit(lifecycle.prepare(observed, docker=docker), docker=docker)
 
 
 def test_incremental_plan_builds_only_wheel_overlay_for_python_change(
@@ -587,6 +476,65 @@ def test_incremental_plan_propagates_standard_change_only_to_descendants(
     assert all(step.reason.code == "parent-changed" for step in refreshed.steps[2:])
 
 
+def test_wheel_overlay_build_args_ignore_the_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Clock(datetime):  # boundary: the wall clock
+        moment = datetime(2026, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.moment
+
+    monkeypatch.setattr(timefmt, "datetime", Clock)
+    # private: the provenance arguments are the only part of the overlay build the clock could reach.
+    first = harness_lifecycle._image_build_metadata_args(tmp_path)
+    Clock.moment = datetime(2027, 6, 7, tzinfo=UTC)
+    assert harness_lifecycle._image_build_metadata_args(tmp_path) == first
+
+
+@pytest.mark.parametrize("same_id", [True, False], ids=["same_id", "new_id"])
+def test_rebuilt_runtime_base_keeps_project_nodes_current_only_at_the_same_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_id: bool
+) -> None:
+    if os.name == "nt":
+        pytest.skip("the fake Docker CLI is a .cmd launcher that the bare name docker misses")
+    monkeypatch.setenv("BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT", "1")
+    cli = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})
+
+    class Clock(datetime):  # boundary: the wall clock
+        moment = datetime(2026, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.moment
+
+    monkeypatch.setattr(timefmt, "datetime", Clock)
+    for moment in (Clock.moment, datetime(2027, 6, 7, tzinfo=UTC)):
+        Clock.moment = moment
+        host_base_acquisition.acquire(Path(__file__).resolve().parents[2], rebuild=True)
+    first, second = (call for call in cli.calls if call[0] == "build")
+
+    root = _project(tmp_path, "booley-sandbox-riscv")
+    docker = FakeDocker({})
+    _wire(monkeypatch, docker)
+    initial = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
+    _install_planned_graph(docker, initial.nodes)
+    base_id, labels = docker.images[initial.nodes[0].reference]
+    # BuildKit keeps an image ID when the build command is identical and its layers are cached.
+    rebuilt_id = base_id if same_id and first == second else f"sha256:{'e' * 64}"
+    docker.images[initial.nodes[0].reference] = (rebuilt_id, dict(labels))
+
+    refreshed = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
+
+    assert refreshed.steps[0].action is lifecycle.PlanAction.REUSE
+    for step in refreshed.steps[1:]:
+        assert step.action is (
+            lifecycle.PlanAction.REUSE if same_id else lifecycle.PlanAction.BUILD
+        )
+        assert step.reason.code == ("current" if same_id else "parent-changed")
+
+
 def test_prepare_uses_realized_parent_ids_and_commit_adopts_after_verification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -610,6 +558,81 @@ def test_prepare_uses_realized_parent_ids_and_commit_adopts_after_verification(
     assert result.wheel_sha256 == "e" * 64
 
 
+@pytest.mark.parametrize(
+    "host_substrate", ["present", "missing"], ids=["host-chain", "host-substrate-missing"]
+)
+def test_project_after_host_bootstrap_reuses_host_images_and_never_retags_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_substrate: str
+) -> None:
+    docker = FakeDocker({})
+    _wire(monkeypatch, docker)
+    _reconcile_host(docker, lifecycle.Intent.ENSURE)
+    if host_substrate == "missing":
+        del docker.images[lifecycle.STANDARD_SUBSTRATE_IMAGE]
+    shared = (
+        lifecycle.STABLE_RUNTIME_BASE_IMAGE,
+        lifecycle.STANDARD_SUBSTRATE_IMAGE,
+        lifecycle.BASE_IMAGE,
+    )
+    before = {reference: docker.image_id(reference) for reference in shared}
+    docker.mutations.clear()
+    builder = TransactionBuilder(docker)
+    planned = lifecycle.plan(lifecycle.ProjectImageScope(_project(tmp_path)), docker=docker)
+
+    lifecycle.commit(lifecycle.prepare(planned, docker=docker, builder=builder), docker=docker)
+
+    built = [role for role, _parent in builder.built]
+    assert built == (
+        []
+        if host_substrate == "present"
+        else [lifecycle.ImageRole.STANDARD_SUBSTRATE, lifecycle.ImageRole.WHEEL_OVERLAY]
+    )
+    assert not [m for m in docker.mutations if m[0] in {"tag", "remove_tag"} and m[-1] in shared]
+    assert {reference: docker.image_id(reference) for reference in shared} == before
+
+
+def test_host_bootstrap_adopts_a_compatible_image_a_project_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = FakeDocker({})
+    _wire(monkeypatch, docker)
+    builder = TransactionBuilder(docker)
+    # private: no public entry point takes a builder; the host reconcile reads this adapter.
+    monkeypatch.setattr(lifecycle, "_transaction_build_adapter", lambda *_a, **_k: builder)
+    project = lifecycle.plan(lifecycle.ProjectImageScope(_project(tmp_path)), docker=docker)
+    lifecycle.commit(lifecycle.prepare(project, docker=docker, builder=builder), docker=docker)
+    built = len(builder.built)
+
+    checked = _reconcile_host(docker, lifecycle.Intent.CHECK)
+    result = _reconcile_host(docker, lifecycle.Intent.ENSURE)
+
+    assert [item.message.split(": ")[0] for item in checked.diagnostics] == [
+        lifecycle.STANDARD_SUBSTRATE_IMAGE,
+        lifecycle.BASE_IMAGE,
+    ]
+    assert all("would adopt the compatible image" in item.message for item in checked.diagnostics)
+    assert len(builder.built) == built
+    assert result.changed_images == (lifecycle.STANDARD_SUBSTRATE_IMAGE, lifecycle.BASE_IMAGE)
+    assert docker.image_id(lifecycle.BASE_IMAGE) == docker.image_id(project.selected_reference)
+
+
+@pytest.mark.parametrize(
+    ("project", "message"),
+    [(True, "Project builders cannot acquire the runtime base"), (False, "no verified source")],
+)
+def test_runtime_base_acquisition_is_refused_without_host_ownership_or_source(
+    tmp_path: Path, project: bool, message: str
+) -> None:
+    adapter = harness_lifecycle._IncrementalBuildAdapter(
+        tmp_path if project else None, FakeDocker({}), verbose=False
+    )
+    adapter.source_root = None
+    node = _incremental_node(tmp_path, lifecycle.ImageRole.RUNTIME_BASE)
+
+    with pytest.raises(lifecycle.ImageLifecycleError, match=message):
+        adapter.prepare(node, candidate_reference="candidate", parent_reference=None)
+
+
 def test_parent_artifact_kind_is_part_of_reuse_ancestry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -626,6 +649,7 @@ def test_parent_artifact_kind_is_part_of_reuse_ancestry(
     refreshed = lifecycle.plan(lifecycle.ProjectImageScope(root), docker=docker)
 
     assert refreshed.steps[1].reason.code == "parent-changed"
+    assert lifecycle.planned_result(refreshed, docker).status is lifecycle.Status.STALE
 
 
 def test_validate_rejects_candidates_changed_after_preparation(
@@ -787,6 +811,13 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
         assert spec.build_contexts == ((key, "docker-image://" + parent.candidate_reference),)
         assert spec.parent_artifact == parent.image_id
     assert specs[-1].build_args[-2:] == ("--build-arg", "BOOLEY_WHEEL_SHA256=" + _WHEEL_SHA256)
+    assert {arg.partition("=")[0] for arg in specs[-1].build_args[1::2]} == {
+        "BOOLEY_PAYLOAD_FINGERPRINT",
+        "BOOLEY_SOURCE_REVISION",
+        "BOOLEY_SOURCE_UPDATED_AT",
+        "BOOLEY_VERSION",
+        "BOOLEY_WHEEL_SHA256",
+    }
     assert (lifecycle.LABEL_WHEEL_SHA256, _WHEEL_SHA256) in specs[-1].labels
     assert candidates[-1].wheel_sha256 == _WHEEL_SHA256
     recipe = root / ".booley" / "docker" / "Dockerfile"
@@ -960,17 +991,6 @@ def test_runtime_plan_rejects_wrong_scope_and_external_image(tmp_path: Path) -> 
         )
 
 
-class _CandidateBuilder(FakeBuilder):
-    """BuildPort stand-in for the transaction's candidate references; no Docker command runs."""
-
-    def build(self, node, *, force: bool, source: lifecycle.ArtifactSource) -> str:
-        super().build(node, force=force, source=source)
-        candidate = f"candidate-{node.reference}"
-        _id, labels = self.docker.images.pop(node.reference)
-        self.docker.images[candidate] = (f"sha256:{0xCA:064x}", labels)
-        return candidate
-
-
 def _installed_project_graph(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[FakeDocker, lifecycle.LifecyclePlan]:
@@ -982,25 +1002,12 @@ def _installed_project_graph(
     return docker, planned
 
 
-# Private seam: the next four checks call ``_planned_reason``, ``_inspect_nodes``,
-# ``_verify_prepared_image`` and ``_mutate`` directly. ``_inspect_nodes`` and ``_mutate``
-# run only on Project nodes in these tests; production passes them the host base node alone, and
-# the plan and prepare paths read the selected image more than once by design.
+# Private seam: the next three checks call ``_planned_reason`` and
+# ``_verify_prepared_image`` directly; the plan and prepare paths read the selected
+# image more than once by design.
 def _check_planned_reason(docker: FakeDocker, planned: lifecycle.LifecyclePlan) -> str:
     node = planned.nodes[-1]
     assert lifecycle._planned_reason(node, docker, parent_invalid=False) is None
-    return node.reference
-
-
-# Private seam: see the note above ``_check_planned_reason``.
-def _check_inspect_nodes(docker: FakeDocker, planned: lifecycle.LifecyclePlan) -> str:
-    # The schema-two substrate node is checked for staleness.
-    node = planned.nodes[1]
-    stale, last_id = lifecycle._inspect_nodes(
-        (node,), docker, (lifecycle.ArtifactSource.LOCAL_BUILD,)
-    )
-    assert stale == ()
-    assert last_id == docker.images[node.reference][0]
     return node.reference
 
 
@@ -1020,30 +1027,9 @@ def _check_verify_prepared(docker: FakeDocker, planned: lifecycle.LifecyclePlan)
     return node.reference
 
 
-# Private seam: see the note above ``_check_planned_reason``.
-def _check_mutate_adopts_candidate(docker: FakeDocker, planned: lifecycle.LifecyclePlan) -> str:
-    node = replace(planned.nodes[-1], effective_inputs="changed-inputs")
-    changed = lifecycle._mutate(
-        "scope",
-        (node,),
-        lifecycle.Intent.ENSURE,
-        docker,
-        _CandidateBuilder(docker),
-        shipped_sources=(lifecycle.ArtifactSource.LOCAL_BUILD,),
-    )
-    assert changed == (node.reference,)
-    return f"candidate-{node.reference}"
-
-
 @pytest.mark.parametrize(
     "check",
-    [
-        _check_planned_reason,
-        _check_inspect_nodes,
-        _check_planned_result,
-        _check_verify_prepared,
-        _check_mutate_adopts_candidate,
-    ],
+    [_check_planned_reason, _check_planned_result, _check_verify_prepared],
     ids=lambda check: check.__name__,
 )
 def test_per_image_check_inspects_checked_image_once(
@@ -1057,18 +1043,6 @@ def test_per_image_check_inspects_checked_image_once(
     # Reads of other images (parent, runtime base) are separate and not counted.
     reads = [read for read in docker.reads if read[1] == checked]
     assert reads == [("inspect", checked)]
-
-
-def test_host_check_inspects_base_image_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    docker = FakeDocker({lifecycle.BASE_IMAGE: ("sha256:" + "a" * 64, {})})
-    _wire(monkeypatch, docker)
-    docker.reads.clear()
-
-    result = lifecycle.reconcile(lifecycle.Intent.CHECK)
-
-    assert result.selected_id == "sha256:" + "a" * 64
-    reads = [read for read in docker.reads if read[1] == lifecycle.BASE_IMAGE]
-    assert reads == [("inspect", lifecycle.BASE_IMAGE)]
 
 
 def test_descends_from_needs_both_images_and_a_nonempty_layer_prefix() -> None:
@@ -1119,8 +1093,6 @@ def test_plan_and_prepare_reject_wrong_provenance(
 
 def test_runtime_mutation_requires_an_orchestrator_adapter(tmp_path: Path) -> None:
     docker = FakeDocker({})
-    with pytest.raises(TypeError, match="build adapter"):
-        lifecycle.reconcile(lifecycle.Intent.ENSURE, docker=docker)
     with pytest.raises(TypeError, match="transaction build adapter"):
         lifecycle.prepare(SimpleNamespace(project_root=tmp_path), docker=docker)
 
@@ -1404,13 +1376,6 @@ def _labels(*, payload: str, recipe: str, parent: str | None = None) -> dict[str
     return values
 
 
-def _current_registry_base() -> tuple[str, dict[str, str]]:
-    node = _host_base_node()
-    image_id = "sha256:" + "a" * 64
-    labels = _registry_labels(node, "ghcr.io/boldaxolotl/booley-sandbox-base@sha256:" + "e" * 64)
-    return image_id, labels
-
-
 def _registry_labels(
     node: lifecycle.ImageNode, parent: str, *, overrides: dict[str, str] | None = None
 ) -> dict[str, str]:
@@ -1446,7 +1411,7 @@ def _stage_registry_candidate(
 def test_host_reconcile_never_reads_project_configuration(monkeypatch):
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
-    # Private seam: host reconcile takes no Project root, so the only observable
+    # Private seam: the host plan takes no Project root, so the only observable
     # proof that it reads no Project configuration is a tripwire on the reader.
     monkeypatch.setattr(
         lifecycle,
@@ -1454,7 +1419,7 @@ def test_host_reconcile_never_reads_project_configuration(monkeypatch):
         lambda _root: (_ for _ in ()).throw(AssertionError("Project config read")),
     )
 
-    result = lifecycle.reconcile(lifecycle.Intent.CHECK)
+    result = _reconcile_host(docker, lifecycle.Intent.CHECK)
 
     assert result.selected_reference == lifecycle.BASE_IMAGE
     assert result.status is lifecycle.Status.STALE
@@ -1465,25 +1430,21 @@ def test_host_base_without_current_provenance_schema_is_stale_and_rebuilt(
     monkeypatch: pytest.MonkeyPatch, schema: str | None
 ) -> None:
     """Pre-0.3.0 schema one and schema-less base images are no longer migrated."""
-    labels = _local_build_labels(_host_base_node(), "sha256:" + "9" * 64)
-    if schema is None:
-        del labels[lifecycle.LABEL_SCHEMA]
-        labels["booley.build-fingerprint"] = "payload-new"
-    else:
-        labels[lifecycle.LABEL_SCHEMA] = schema
+    labels = {} if schema is None else {lifecycle.LABEL_SCHEMA: schema}
     docker = FakeDocker({lifecycle.BASE_IMAGE: ("sha256:" + "a" * 64, labels)})
-    builder = _wire(monkeypatch, docker)
+    _wire(monkeypatch, docker)
 
-    checked = lifecycle.reconcile(lifecycle.Intent.CHECK)
+    checked = _reconcile_host(docker, lifecycle.Intent.CHECK)
 
     assert checked.status is lifecycle.Status.STALE
-    assert [item.code for item in checked.diagnostics] == ["stale"]
-    assert lifecycle.BASE_IMAGE in checked.diagnostics[0].message
-    assert not builder.built
+    assert lifecycle.BASE_IMAGE in [item.message.split(": ")[0] for item in checked.diagnostics]
+    assert not docker.mutations
 
-    lifecycle.reconcile(lifecycle.Intent.ENSURE)
+    _reconcile_host(docker, lifecycle.Intent.ENSURE)
 
-    assert builder.built == [lifecycle.BASE_IMAGE]
+    assert docker.images[lifecycle.BASE_IMAGE][1][lifecycle.LABEL_SCHEMA] == (
+        lifecycle.PROVENANCE_SCHEMA
+    )
 
 
 def test_host_ensure_removes_all_bootstrap_release_tags_when_base_is_current(
@@ -1500,13 +1461,12 @@ def test_host_ensure_removes_all_bootstrap_release_tags_when_base_is_current(
         }
     )
     docker.used_image_ids = frozenset({image_id})
-    builder = _wire_official_release(monkeypatch, docker)
+    _wire_official_release(monkeypatch, docker)
 
-    result = lifecycle.reconcile(
-        lifecycle.Intent.ENSURE, artifact_policy=lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
+    result = _reconcile_host(
+        docker, lifecycle.Intent.ENSURE, lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
     )
 
-    assert not builder.built
     assert result.status is lifecycle.Status.CHANGED
     assert result.changed_images == ()
     assert result.cleanup.removed == (prior_release, current_release)
@@ -1530,8 +1490,8 @@ def test_host_check_reports_release_cleanup_without_mutating(
     )
     _wire_official_release(monkeypatch, docker)
 
-    result = lifecycle.reconcile(
-        lifecycle.Intent.CHECK, artifact_policy=lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
+    result = _reconcile_host(
+        docker, lifecycle.Intent.CHECK, lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
     )
 
     assert result.status is lifecycle.Status.CURRENT
@@ -1549,7 +1509,7 @@ def test_host_ensure_retains_release_image_required_by_container(
     docker.used_image_ids = frozenset({prior_id})
     _wire(monkeypatch, docker)
 
-    result = lifecycle.reconcile(lifecycle.Intent.ENSURE)
+    result = _reconcile_host(docker, lifecycle.Intent.ENSURE)
 
     assert result.cleanup.retained_required == (prior_release,)
     assert docker.image_id(prior_release) == prior_id
@@ -1570,7 +1530,7 @@ def test_host_cleanup_refuses_reference_that_changed_after_inventory(
     _wire(monkeypatch, docker)
 
     with pytest.raises(lifecycle.ImageLifecycleError, match="refused to clean changed"):
-        lifecycle.reconcile(lifecycle.Intent.ENSURE)
+        _reconcile_host(docker, lifecycle.Intent.ENSURE)
 
     assert not any(mutation == ("remove_tag", release) for mutation in docker.mutations)
 
@@ -1587,12 +1547,11 @@ def test_host_cleanup_failure_does_not_roll_back_reconciled_base(
             super().remove_tag(image)
 
     docker = CleanupFailureDocker({release: ("sha256:" + "b" * 64, {})})
-    builder = _wire(monkeypatch, docker)
+    _wire(monkeypatch, docker)
 
     with pytest.raises(lifecycle.ImageLifecycleError, match="cleanup denied"):
-        lifecycle.reconcile(lifecycle.Intent.ENSURE)
+        _reconcile_host(docker, lifecycle.Intent.ENSURE)
 
-    assert builder.built == [lifecycle.BASE_IMAGE]
     assert docker.image_id(lifecycle.BASE_IMAGE) is not None
     assert docker.image_id(release) is not None
 
@@ -1607,20 +1566,19 @@ def test_check_rejects_same_version_with_different_payload(tmp_path: Path, monke
             )
         }
     )
-    builder = _wire(monkeypatch, docker)
+    _wire(monkeypatch, docker)
 
     result = _check_project(root, docker)
 
     assert result.status is lifecycle.Status.STALE
     assert result.selected_id is None
-    assert not builder.built
     assert not docker.mutations
 
 
 def test_check_rejects_local_base_when_stable_contract_changed(tmp_path: Path, monkeypatch):
     root = _project(tmp_path)
     stable_id = "sha256:" + "9" * 64
-    recipe = _host_base_node(schema="1").build.recipe_fingerprint
+    recipe = "recipe"
     docker = FakeDocker(
         {
             lifecycle.STABLE_RUNTIME_BASE_IMAGE: (
@@ -1641,6 +1599,10 @@ def test_check_rejects_local_base_when_stable_contract_changed(tmp_path: Path, m
     with pytest.raises(lifecycle.ImageLifecycleError, match="booley bootstrap"):
         _check_project(root, docker)
 
+    # Bootstrap owns the runtime base: its own plan rebuilds it instead of naming itself.
+    host = _reconcile_host(docker, lifecycle.Intent.CHECK)
+    assert host.diagnostics[0].message.startswith(lifecycle.STABLE_RUNTIME_BASE_IMAGE)
+
 
 def test_packaged_install_rejects_exact_local_parent_when_contract_is_unavailable(
     tmp_path: Path, monkeypatch
@@ -1650,7 +1612,7 @@ def test_packaged_install_rejects_exact_local_parent_when_contract_is_unavailabl
 
     root = _project(tmp_path)
     stable_id = "sha256:" + "9" * 64
-    recipe = _host_base_node(schema="1").build.recipe_fingerprint
+    recipe = "recipe"
     docker = FakeDocker(
         {
             lifecycle.STABLE_RUNTIME_BASE_IMAGE: (stable_id, {}),
@@ -1679,14 +1641,17 @@ def test_packaged_install_rejects_exact_local_parent_when_contract_is_unavailabl
 
 
 def _wire_distribution_pull(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, stamped: bool = True
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stamped: bool = True,
+    outcome: str = "published",
 ) -> tuple[FakeDocker, list[tuple[str, str]]]:
     import booley
     from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 
     docker_dir = tmp_path / "site-packages" / "booley" / "data" / "docker"
     docker_dir.mkdir(parents=True)
-    (docker_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
     (docker_dir / "Dockerfile.wheel").write_text("FROM booley-substrate\n", encoding="utf-8")
     monkeypatch.setattr(harness_lifecycle, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)
@@ -1700,16 +1665,20 @@ def _wire_distribution_pull(
     docker = FakeDocker({})
     if stamped:
         _wire_official_release(monkeypatch, docker)
+        # boundary: official-release install attribution has no public entry point
+        monkeypatch.setattr(harness_lifecycle, "embedded_official_release", lambda: True)
     else:
         _wire(monkeypatch, docker)
     pulls: list[tuple[str, str]] = []
 
     def pull(version: str, image: str = lifecycle.BASE_IMAGE) -> bool:
         pulls.append((version, image))
-        docker.images[remote_tag(image, version)] = (
-            "sha256:" + "a" * 64,
-            _published_release_labels(version=version),
+        if outcome == "fails":
+            return False
+        labels = (
+            _stale_release_labels() if outcome == "unverifiable" else _published_release_labels()
         )
+        docker.images[remote_tag(image, version)] = ("sha256:" + "a" * 64, labels)
         return True
 
     # Private seam: the registry pull is the network boundary.
@@ -1719,36 +1688,20 @@ def _wire_distribution_pull(
     return docker, pulls
 
 
-def test_source_policy_replaces_current_registry_base(monkeypatch: pytest.MonkeyPatch) -> None:
-    docker = FakeDocker({lifecycle.BASE_IMAGE: _current_registry_base()})
-    builder = _wire(monkeypatch, docker)
-
-    lifecycle.reconcile(lifecycle.Intent.ENSURE)
-
-    assert builder.built == [lifecycle.BASE_IMAGE]
-    assert docker.images[lifecycle.BASE_IMAGE][1][lifecycle.LABEL_BUILD_ORIGIN] == "local"
-
-
 @pytest.mark.parametrize(
-    ("origin", "attribution_kwargs", "expected_action"),
-    [
-        ("source", {"source_root": Path("/tmp/booley-source")}, "would build locally"),
-        ("distribution", {"distribution_name": "booley-rtl"}, "would pull verified release"),
-    ],
+    ("origin", "expected_action"),
+    [("source", "would build locally"), ("distribution", "would pull verified release")],
 )
 def test_check_reports_selected_artifact_source_without_mutation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    origin: str,
-    attribution_kwargs: dict[str, Path | str],
-    expected_action: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: str, expected_action: str
 ) -> None:
     import booley
     from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 
-    docker_dir = tmp_path / "src" / "booley" / "data" / "docker"
-    docker_dir.mkdir(parents=True)
-    (docker_dir / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    source_root, docker_dir = _source_recipe_tree(tmp_path)
+    attribution_kwargs: dict[str, Path | str] = (
+        {"source_root": source_root} if origin == "source" else {"distribution_name": "booley-rtl"}
+    )
     (docker_dir / "Dockerfile.wheel").write_text("FROM booley-substrate\n", encoding="utf-8")
     monkeypatch.setattr(harness_lifecycle, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)
@@ -1775,118 +1728,6 @@ def test_check_reports_selected_artifact_source_without_mutation(
     assert not docker.mutations
 
 
-def test_wrong_verified_pull_falls_back_to_exact_local_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    release = "ghcr.io/boldaxolotl/booley-sandbox:0.2.6"
-
-    class PullThenLocalBuilder(FakeBuilder):
-        def __init__(self, docker: FakeDocker) -> None:
-            super().__init__(docker)
-            self.sources: list[lifecycle.ArtifactSource] = []
-
-        def build(self, node, *, force: bool, source: lifecycle.ArtifactSource) -> str | None:
-            self.sources.append(source)
-            if source is lifecycle.ArtifactSource.LOCAL_BUILD:
-                super().build(node, force=force, source=source)
-                return None
-            return _stage_registry_candidate(
-                self.docker,
-                node,
-                release,
-                label_overrides={lifecycle.LABEL_PAYLOAD_FINGERPRINT: "wrong-payload"},
-            )
-
-    docker = FakeDocker({})
-    _wire(monkeypatch, docker)
-    builder = PullThenLocalBuilder(docker)
-
-    result = lifecycle.reconcile(
-        lifecycle.Intent.ENSURE,
-        docker=docker,
-        builder=builder,
-        artifact_policy=lifecycle.ArtifactPolicy.VERIFIED_RELEASE_THEN_LOCAL,
-    )
-
-    assert builder.sources == [
-        lifecycle.ArtifactSource.VERIFIED_RELEASE_PULL,
-        lifecycle.ArtifactSource.LOCAL_BUILD,
-    ]
-    assert result.status is lifecycle.Status.CHANGED
-    assert docker.images[lifecycle.BASE_IMAGE][1][lifecycle.LABEL_BUILD_ORIGIN] == "local"
-    assert docker.image_id(release) is None
-    assert ("tag", "sha256:" + "a" * 64, lifecycle.BASE_IMAGE) not in docker.mutations
-
-
-def test_verified_pull_is_validated_before_canonical_adoption(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    release = "ghcr.io/boldaxolotl/booley-sandbox:0.2.6"
-
-    class StagedPullBuilder:
-        def __init__(self, docker: FakeDocker) -> None:
-            self.docker = docker
-
-        def build(self, node, *, force: bool, source: lifecycle.ArtifactSource) -> str:
-            del force
-            assert source is lifecycle.ArtifactSource.VERIFIED_RELEASE_PULL
-            _stage_registry_candidate(self.docker, node, release)
-            assert self.docker.image_id(node.reference) is None
-            return release
-
-    docker = FakeDocker({})
-    _wire(monkeypatch, docker)
-
-    result = lifecycle.reconcile(
-        lifecycle.Intent.ENSURE,
-        docker=docker,
-        builder=StagedPullBuilder(docker),
-        artifact_policy=lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY,
-    )
-
-    assert result.selected_id == "sha256:" + "a" * 64
-    assert ("tag", "sha256:" + "a" * 64, lifecycle.BASE_IMAGE) in docker.mutations
-
-
-def test_pull_and_local_fallback_failure_restore_prior_tag(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    release = "ghcr.io/boldaxolotl/booley-sandbox:0.2.6"
-
-    class FailedRecoveryBuilder:
-        def __init__(self, docker: FakeDocker) -> None:
-            self.docker = docker
-
-        def build(self, node, *, force: bool, source: lifecycle.ArtifactSource) -> str | None:
-            del force
-            if source is lifecycle.ArtifactSource.LOCAL_BUILD:
-                raise lifecycle.ImageLifecycleError("local compiler failed")
-            return _stage_registry_candidate(
-                self.docker,
-                node,
-                release,
-                label_overrides={lifecycle.LABEL_PAYLOAD_FINGERPRINT: "wrong-payload"},
-            )
-
-    prior_id = "sha256:" + "d" * 64
-    docker = FakeDocker({lifecycle.BASE_IMAGE: (prior_id, {lifecycle.LABEL_SCHEMA: "stale"})})
-    _wire(monkeypatch, docker)
-
-    with pytest.raises(lifecycle.ImageLifecycleError) as error:
-        lifecycle.reconcile(
-            lifecycle.Intent.ENSURE,
-            docker=docker,
-            builder=FailedRecoveryBuilder(docker),
-            artifact_policy=lifecycle.ArtifactPolicy.VERIFIED_RELEASE_THEN_LOCAL,
-        )
-
-    assert "verified-release-pull" in str(error.value)
-    assert "local-build" in str(error.value)
-    assert docker.image_id(lifecycle.BASE_IMAGE) == prior_id
-    assert ("tag", "sha256:" + "a" * 64, lifecycle.BASE_IMAGE) not in docker.mutations
-    assert not any(reference.startswith("booley-lifecycle-backup-") for reference in docker.images)
-
-
 def _set_source_installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     import booley
     from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
@@ -1902,63 +1743,10 @@ def _set_source_installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     return docker_dir
 
 
-def _install_stale_outer_base(docker: FakeDocker) -> None:
-    labels = _local_build_labels(
-        _host_base_node(), docker.image_id(lifecycle.STABLE_RUNTIME_BASE_IMAGE) or ""
-    )
-    labels[lifecycle.LABEL_PAYLOAD_FINGERPRINT] = "payload-old"
-    docker.images[lifecycle.BASE_IMAGE] = ("sha256:" + "b" * 64, labels)
-
-
-@pytest.mark.parametrize(
-    ("intent", "expected"), [(lifecycle.Intent.ENSURE, False), (lifecycle.Intent.REFRESH, True)]
-)
-def test_source_reconcile_separates_outer_replacement_from_runtime_base_refresh(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, intent: lifecycle.Intent, expected: bool
-) -> None:
-    _set_source_installation(tmp_path, monkeypatch)
-    docker = FakeDocker({})
-    _wire(monkeypatch, docker)
-    _install_stale_outer_base(docker)
-    plan = DockerBuildPlan(
-        (
-            DockerBuildRequest("base", lifecycle.BASE_IMAGE),
-            DockerBuildRequest("proxy", "proxy", BuildEstimateClass.THIN_OVERLAY),
-        )
-    )
-    calls: list[tuple[bool, DockerBuildPlan]] = []
-
-    def build_base(*_args, rebuild_runtime_base, capacity_plan, **_kwargs) -> None:
-        calls.append((rebuild_runtime_base, capacity_plan))
-        FakeBuilder(docker).build(
-            _host_base_node(), force=True, source=lifecycle.ArtifactSource.LOCAL_BUILD
-        )
-
-    # Private seam: the source build runs only through this local build.
-    monkeypatch.setattr(  # boundary: the Docker daemon build
-        harness_lifecycle, "_docker_local_build", build_base
-    )
-    harness_lifecycle.reconcile(intent, capacity_plan=plan)
-
-    assert calls == [(expected, plan)]
-
-
-def _local_build_labels(node: lifecycle.ImageNode, parent_id: str) -> dict[str, str]:
-    labels = dict(node.expected_labels)
-    labels.update(
-        {
-            lifecycle.LABEL_BUILD_ORIGIN: "local",
-            lifecycle.LABEL_PARENT_ARTIFACT_KIND: lifecycle.PARENT_ARTIFACT_LOCAL_IMAGE_ID,
-            lifecycle.LABEL_PARENT_ARTIFACT: parent_id,
-        }
-    )
-    return labels
-
-
 def test_explicit_external_image_receives_zero_mutations(tmp_path: Path, monkeypatch):
     root = _project(tmp_path, "registry.example/team/custom:latest")
     docker = FakeDocker({"registry.example/team/custom:latest": ("sha256:external", {})})
-    builder = _wire(monkeypatch, docker)
+    _wire(monkeypatch, docker)
 
     def fail_prepare(*_args: object, **_kwargs: object) -> None:
         pytest.fail("an explicit external image must never be prepared")
@@ -1970,7 +1758,6 @@ def test_explicit_external_image_receives_zero_mutations(tmp_path: Path, monkeyp
     )
 
     assert result.status is lifecycle.Status.EXTERNAL
-    assert not builder.built
     assert not docker.mutations
 
 
@@ -2025,23 +1812,6 @@ def test_checkout_booley_dir_override_wins_over_literal_directory(tmp_path: Path
     assert _check_project(root, docker).status is lifecycle.Status.STALE
 
 
-def test_packaged_refresh_uses_pull_capable_builder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _docker, pulls = _wire_distribution_pull(tmp_path, monkeypatch)
-    monkeypatch.setattr(harness_lifecycle, "embedded_official_release", lambda: True)
-    # Private seam: a source build is the bug; it runs only through this local build.
-    monkeypatch.setattr(  # boundary: the Docker daemon build
-        harness_lifecycle,
-        "_docker_local_build",
-        lambda *_args, **_kwargs: pytest.fail("packaged refresh attempted a source build"),
-    )
-
-    harness_lifecycle.reconcile(lifecycle.Intent.REFRESH)
-
-    assert pulls == [("0.2.6", lifecycle.BASE_IMAGE)]
-
-
 @pytest.fixture
 def docker_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDockerCli:
     """A store-backed ``docker`` for the real adapter."""
@@ -2071,6 +1841,14 @@ def _fail(docker_cli: FakeDockerCli, words: tuple[str, ...], reply) -> AbstractC
     return nullcontext()
 
 
+def _host_release_check() -> lifecycle.LifecycleResult:
+    return _reconcile_host(
+        lifecycle._docker_adapter(),
+        lifecycle.Intent.CHECK,
+        lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY,
+    )
+
+
 _DAEMON = _fails("Cannot connect to the Docker daemon", 125)
 _NO_FILE = "[Errno 2] No such file or directory: 'docker'"
 
@@ -2089,7 +1867,7 @@ _NO_FILE = "[Errno 2] No such file or directory: 'docker'"
         (lifecycle.Intent.ENSURE, ("image", "inspect", ".Id}}"), _DAEMON, "Docker daemon"),
         (lifecycle.Intent.ENSURE, ("tag",), _fails("tag rejected"), "tag rejected"),
         (lifecycle.Intent.ENSURE, ("tag",), {"stdout": "tag refused", "code": 1}, "tag refused"),
-        (lifecycle.Intent.ENSURE, ("tag",), _lost("inspect .Id}}"), "retain image"),
+        (lifecycle.Intent.ENSURE, ("tag",), _lost(), "retain image"),
     ],
 )
 def test_host_reconcile_distinguishes_absent_images_from_docker_failures(
@@ -2099,11 +1877,17 @@ def test_host_reconcile_distinguishes_absent_images_from_docker_failures(
         docker_cli.images[lifecycle.BASE_IMAGE] = _ID
     with _fail(docker_cli, words, reply):
         if outcome == "absent":
-            result = lifecycle.reconcile(intent)
+            result = _host_release_check()
             assert (result.status, result.selected_id) == (lifecycle.Status.STALE, None)
             return
         with pytest.raises(lifecycle.ImageLifecycleError, match=outcome):
-            lifecycle.reconcile(intent, builder=object())  # a build would fail the test
+            if intent is lifecycle.Intent.CHECK:
+                _host_release_check()
+            # Private seam: a tag moves only in a ``commit`` that needs a whole verified chain.
+            elif words[0] == "tag":
+                lifecycle._DockerCli().tag(_ID, lifecycle.BASE_IMAGE)
+            else:
+                lifecycle._DockerCli().image_id(lifecycle.BASE_IMAGE)
 
 
 def _plant_owned(tmp_path, monkeypatch) -> None:
@@ -2198,7 +1982,6 @@ def test_owned_image_cleanup_refuses_incomplete_docker_inventory(
     [
         (False, None),
         (True, None),
-        (False, (("container", "ls"), _lost("ls --format"), "inventory Docker containers")),
         (False, (("container", "ls"), _fails("denied"), "denied")),
         (False, (("container", "inspect"), _lost("container ls"), _NO_FILE)),
         (False, (("container", "inspect"), _fails("disappeared"), "disappeared")),
@@ -2216,12 +1999,12 @@ def test_host_check_reads_the_container_inventory(docker_cli, digest_only_alias,
             _fail(docker_cli, words, reply),
             pytest.raises(lifecycle.ImageLifecycleError, match=re.escape(message)),
         ):
-            lifecycle.reconcile(lifecycle.Intent.CHECK)
+            _host_release_check()
         if "after" in reply:  # the CLI vanished just before the call under test
             assert set(reply["after"].split()) <= set(docker_cli.calls[-1])
         return
 
-    result = lifecycle.reconcile(lifecycle.Intent.CHECK)
+    result = _host_release_check()
 
     assert result.cleanup.retained_required == (_RELEASE,)
     assert result.cleanup.pending == ()
@@ -2335,145 +2118,6 @@ def test_missing_parent_artifact_is_a_parent_change(tmp_path):
     reason = lifecycle._node_ancestry_reason(node, docker.inspect(node.reference), docker)
 
     assert reason is not None and reason.code == "parent-changed"
-
-
-@pytest.mark.parametrize(
-    ("source", "message"),
-    [
-        (lifecycle.ArtifactSource.VERIFIED_RELEASE_PULL, "could not pull"),
-        (lifecycle.ArtifactSource.LOCAL_BUILD, "Dockerfile missing"),
-    ],
-)
-def test_legacy_builder_reports_acquisition_failure(
-    tmp_path, monkeypatch, source, message
-) -> None:
-    from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
-
-    recipe = tmp_path / "Dockerfile"
-    recipe.write_text("FROM scratch\n", encoding="utf-8")
-    monkeypatch.setattr(harness_lifecycle, "docker_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(
-        booley,
-        "version_attribution",
-        VersionAttribution(version="0.2.6", origin=VersionOrigin.SOURCE, source_root=tmp_path),
-    )
-    # Private seam: the registry pull is the network boundary; the local build needs no
-    # stand-in because the recipe folder holds no `Dockerfile.base`.
-    monkeypatch.setattr(  # boundary: the registry pull
-        harness_lifecycle, "_try_pull_image", lambda *_a, **_k: False
-    )
-    payload = lifecycle.PayloadProvenance("1", "0.2.6", "payload")
-    node = lifecycle.ImageNode(
-        lifecycle.BASE_IMAGE, recipe, payload, lifecycle.BuildProvenance("recipe", None)
-    )
-
-    with pytest.raises(lifecycle.ImageLifecycleError, match=message):
-        harness_lifecycle._build_adapter(_project(tmp_path), FakeDocker({}), verbose=False).build(
-            node, force=True, source=source
-        )
-
-
-def test_legacy_builder_builds_a_distribution_from_the_extracted_context(
-    tmp_path, monkeypatch
-) -> None:
-    from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
-
-    monkeypatch.setattr(
-        booley,
-        "version_attribution",
-        VersionAttribution(
-            version="0.2.6", origin=VersionOrigin.DISTRIBUTION, distribution_name="booley-rtl"
-        ),
-    )
-    monkeypatch.setattr(
-        harness_lifecycle, "extracted_development_context", lambda: nullcontext(tmp_path)
-    )
-    built: list[tuple[tuple[object, ...], dict[str, object]]] = []
-    # Private seam: the build itself needs a Docker daemon; this pins what it is asked to build.
-    monkeypatch.setattr(  # boundary: the Docker daemon build
-        harness_lifecycle, "_docker_local_build", lambda *a, **k: built.append((a, k))
-    )
-    node = lifecycle.ImageNode(
-        lifecycle.BASE_IMAGE,
-        tmp_path / "Dockerfile",
-        lifecycle.PayloadProvenance("1", "0.2.6", "payload"),
-        lifecycle.BuildProvenance("recipe", None),
-    )
-
-    harness_lifecycle._build_adapter(_project(tmp_path), FakeDocker({}), verbose=True).build(
-        node, force=False, source=lifecycle.ArtifactSource.LOCAL_BUILD
-    )
-
-    docker_dir = tmp_path / "src" / "booley" / "data" / "docker"
-    assert [args for args, _ in built] == [(docker_dir, False, "payload")]
-    assert built[0][1]["verbose"] is True
-    assert built[0][1]["preserve_build_stamp"] is True
-
-
-def test_failed_backup_creation_cleans_earlier_backup(tmp_path) -> None:
-    class BackupFailureDocker(FakeDocker):
-        def tag(self, source: str, target: str) -> None:
-            if source == "sha256:second":
-                raise lifecycle.ImageLifecycleError("second backup failed")
-            super().tag(source, target)
-
-    docker = BackupFailureDocker({"first": ("sha256:first", {}), "second": ("sha256:second", {})})
-    base = _incremental_node(tmp_path, lifecycle.ImageRole.STANDARD_SUBSTRATE)
-    nodes = tuple(replace(base, reference=name) for name in ("first", "second"))
-
-    # Private seam: the host reconcile hands the helper one node, so the cleanup of
-    # earlier backups when a later one fails is reachable only by calling it.
-    with pytest.raises(lifecycle.ImageLifecycleError, match="second backup failed"):
-        lifecycle._retain_prior_tags(tmp_path, nodes, docker)
-
-    assert [mutation[0] for mutation in docker.mutations] == ["tag", "remove_tag"]
-
-
-def test_mutation_retries_unstamped_build_then_fails(monkeypatch) -> None:
-    class NoOpBuilder:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def build(self, _node, *, force: bool, source: lifecycle.ArtifactSource) -> None:
-            del force, source
-            self.calls += 1
-
-    docker = FakeDocker({})
-    _wire(monkeypatch, docker)
-    builder = NoOpBuilder()
-
-    with pytest.raises(lifecycle.ImageLifecycleError, match="expected provenance"):
-        lifecycle.reconcile(lifecycle.Intent.ENSURE, docker=docker, builder=builder)
-
-    assert builder.calls == 2
-
-
-def test_mutation_reports_failed_rollback_with_recovery_tag(monkeypatch) -> None:
-    class RestoreFailureDocker(FakeDocker):
-        def tag(self, source: str, target: str) -> None:
-            if source.startswith("booley-lifecycle-backup-"):
-                raise lifecycle.ImageLifecycleError("restore rejected")
-            super().tag(source, target)
-
-    docker = RestoreFailureDocker(
-        {lifecycle.BASE_IMAGE: ("sha256:old", {lifecycle.LABEL_SCHEMA: "stale"})}
-    )
-    _wire(monkeypatch, docker)
-
-    with pytest.raises(lifecycle.ImageLifecycleError, match="recovery names"):
-        lifecycle.reconcile(
-            lifecycle.Intent.REFRESH, docker=docker, builder=FailingBuilder(docker)
-        )
-
-
-def test_failed_mutation_untags_base_without_prior_image(monkeypatch) -> None:
-    docker = FakeDocker({})
-    _wire(monkeypatch, docker)
-
-    with pytest.raises(lifecycle.ImageLifecycleError, match="build failed"):
-        lifecycle.reconcile(lifecycle.Intent.ENSURE, docker=docker, builder=FailingBuilder(docker))
-
-    assert docker.image_id(lifecycle.BASE_IMAGE) is None
 
 
 def _unexpected_call(*_args, **_kwargs):
@@ -3001,33 +2645,15 @@ def _published_release_labels(*, version: str = "0.2.6") -> dict[str, str]:
     }
 
 
-def _wire_official_release(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> FakeBuilder:
-    builder = _wire(monkeypatch, docker)
+def _wire_official_release(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None:
+    _wire(monkeypatch, docker)
     pin_image_inputs(monkeypatch, wheel=_PUBLISHED_WHEEL_SOURCE, contracts=_PUBLISHED_CONTRACTS)
-    return builder
-
-
-class PublishedReleasePuller:
-    """BuildPort stand-in for adoption: pull what the release publishes; no Docker command runs."""
-
-    def __init__(self, docker: FakeDocker) -> None:
-        self.docker = docker
-        self.pulled: list[str] = []
-
-    def build(
-        self, node: lifecycle.ImageNode, *, force: bool, source: lifecycle.ArtifactSource
-    ) -> str:
-        del force
-        assert source is lifecycle.ArtifactSource.VERIFIED_RELEASE_PULL
-        self.pulled.append(node.reference)
-        release = f"{lifecycle.PUBLISHED_REGISTRY}/{node.reference}:0.2.6"
-        self.docker.images[release] = ("sha256:" + "8" * 64, _published_release_labels())
-        return release
 
 
 @pytest.mark.parametrize(
     ("wheel_source", "status"),
     [(_PUBLISHED_WHEEL_SOURCE, lifecycle.Status.CURRENT), ("0" * 64, lifecycle.Status.STALE)],
+    ids=["current", "stale"],
 )
 def test_official_host_check_accepts_only_a_release_for_the_current_wheel_sources(
     monkeypatch, wheel_source, status: lifecycle.Status
@@ -3038,34 +2664,85 @@ def test_official_host_check_accepts_only_a_release_for_the_current_wheel_source
     docker = FakeDocker({lifecycle.BASE_IMAGE: ("sha256:" + "8" * 64, labels)})
     _wire_official_release(monkeypatch, docker)
 
-    result = lifecycle.reconcile(
-        lifecycle.Intent.CHECK, artifact_policy=lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
-    )
+    release = lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
+
+    result = _reconcile_host(docker, lifecycle.Intent.CHECK, release)
 
     assert result.status is status
     if status is lifecycle.Status.CURRENT:
         assert result.payload_fingerprint == _PUBLISHED_WHEEL_SOURCE
+        ensured = _reconcile_host(docker, lifecycle.Intent.ENSURE, release)
+        assert ensured.status is lifecycle.Status.CURRENT
+        assert not docker.mutations
 
 
-def test_official_host_bootstrap_pulls_and_verifies_the_published_release_image(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("version", ["0.2.5", None], ids=["other-version", "no-version"])
+def test_official_host_check_rejects_a_release_image_of_another_version(
+    monkeypatch, version: str | None
 ) -> None:
-    """Regression: bootstrap pulled the release, then rejected its overlay labels."""
-    docker = FakeDocker({})
+    labels = _published_release_labels()
+    if version is None:
+        del labels[lifecycle.LABEL_VERSION]
+    else:
+        labels[lifecycle.LABEL_VERSION] = version
+    docker = FakeDocker({lifecycle.BASE_IMAGE: ("sha256:" + "8" * 64, labels)})
     _wire_official_release(monkeypatch, docker)
-    puller = PublishedReleasePuller(docker)
 
-    result = lifecycle.reconcile(
-        lifecycle.Intent.ENSURE,
-        docker=docker,
-        builder=puller,
-        artifact_policy=lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY,
+    result = _reconcile_host(
+        docker, lifecycle.Intent.CHECK, lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY
     )
 
-    assert puller.pulled == [lifecycle.BASE_IMAGE]
+    assert result.status is lifecycle.Status.STALE
+
+
+def _stale_release_labels() -> dict[str, str]:
+    labels = _published_release_labels()
+    labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = "0" * 64
+    labels[lifecycle.LABEL_EFFECTIVE_INPUTS] = "0" * 64
+    return labels
+
+
+def _backup_tags(docker: FakeDocker) -> list[tuple[object, ...]]:
+    return [m for m in docker.mutations if str(m[-1]).startswith("booley-lifecycle-backup-")]
+
+
+@pytest.mark.parametrize("prior", ["missing", "stale", "refresh"])
+def test_official_host_bootstrap_pulls_and_verifies_the_published_release_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior: str
+) -> None:
+    """Regression: bootstrap pulled the release, then rejected its overlay labels."""
+    docker, pulls = _wire_distribution_pull(tmp_path, monkeypatch)
+    if prior != "missing":
+        labels = _stale_release_labels() if prior == "stale" else _published_release_labels()
+        docker.images[lifecycle.BASE_IMAGE] = ("sha256:" + "c" * 64, labels)
+    intent = lifecycle.Intent.REFRESH if prior == "refresh" else lifecycle.Intent.ENSURE
+
+    result = harness_lifecycle.reconcile(intent)
+
+    assert pulls == [("0.2.6", lifecycle.BASE_IMAGE)]
     assert result.status is lifecycle.Status.CHANGED
-    assert docker.image_id(lifecycle.BASE_IMAGE) == "sha256:" + "8" * 64
+    assert docker.image_id(lifecycle.BASE_IMAGE) == "sha256:" + "a" * 64
+    assert docker.image_id(remote_tag(lifecycle.BASE_IMAGE, "0.2.6")) is None
     assert result.payload_fingerprint == _PUBLISHED_WHEEL_SOURCE
+    assert not _backup_tags(docker)
+
+
+@pytest.mark.parametrize("outcome", ["fails", "unverifiable"])
+@pytest.mark.parametrize("prior", ["stale", "missing"])
+def test_official_host_bootstrap_keeps_the_previous_image_when_the_pull_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior: str, outcome: str
+) -> None:
+    docker, _pulls = _wire_distribution_pull(tmp_path, monkeypatch, outcome=outcome)
+    previous = "sha256:" + "c" * 64 if prior == "stale" else None
+    if previous:
+        docker.images[lifecycle.BASE_IMAGE] = (previous, _stale_release_labels())
+
+    with pytest.raises(lifecycle.ImageLifecycleError, match=lifecycle.BASE_IMAGE):
+        harness_lifecycle.reconcile(lifecycle.Intent.ENSURE)
+
+    assert docker.image_id(lifecycle.BASE_IMAGE) == previous
+    assert not [m for m in docker.mutations if m[0] == "tag"]
+    assert docker.image_id(remote_tag(lifecycle.BASE_IMAGE, "0.2.6")) is None
 
 
 @pytest.mark.parametrize("held_by", ["project-tag", "published-name"])

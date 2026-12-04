@@ -160,12 +160,6 @@ The pin sits on a local branch `qa/<short>` (never push it): on a detached
 checkout a New worktree thread offers `main`, the upstream tip, as its base,
 not the pin. Choose `qa/<short>` as the base of every New worktree thread.
 
-Turn on the Run form's Feature Flag for this clone only: add
-`enable = ["web-run-panel"]` under `[features]` in `.booley/booley.toml`, and
-commit it on a local branch `qa/<short>` (never push it). User `qa` has no Git
-identity, so give the commit one:
-`qa$ git -C $QA_PROJECT/.booley -c user.name=qa -c user.email=qa@qa-host.invalid commit -qam 'QA: enable web-run-panel'`.
-
 Until [#5907](https://github.com/boldaxolotl/booley/issues/5907) is fixed,
 T3 Code runs `git fetch origin` before it creates a New worktree, even from a
 local base, and the default egress proxy refuses GitHub, so the setup fails at
@@ -355,7 +349,7 @@ one refresh before calling a mismatch.
 | GUI surface | Oracle |
 |---|---|
 | T3 Code project list, threads and their checkouts | `booley session enter -- git -C /work worktree list`, and what you started |
-| Dashboard Now and Results lists | `booley session enter -- curl -s 'http://127.0.0.1:8090/api/snapshot?worktree=<path>'` for what the page should render; the Job records for the data: `booley session enter -- sh -c 'for f in /work/.booley/{,logs/,logs/*/,job_logs/*/}.runtime/jobs/*.json; do jq -c "{run_id,endpoint,status,exit_code,client,thread,started_at,work_dir}" "$f"; done 2>/dev/null'`, plus `ps -eo pid,etime,args` for running ones |
+| Dashboard Now and Results lists | `booley session enter -- curl -s 'http://127.0.0.1:8090/api/snapshot?worktree=<path>'` for what the page should render; the Job records for the data: `booley session enter -- find /work/.booley -type f -path '*/.runtime/jobs/*.json' ! -path '*/.runtime/jobs/*/*' -exec jq -c '{run_id,endpoint,status,exit_code,client,thread,started_at,work_dir}' {} +`, plus `ps -eo pid,etime,args` for running ones |
 | Job owner | Claude: the thread's T3 Code title, else `claude · <short thread id>`. Codex: `codex · started <time>`, where `<time>` is the record's `started_at` in the user's timezone. `you` for a Standalone Job (CLI-REFERENCE, `booley dashboard`) |
 | Dashboard resource figures | The snapshot JSON; roughly, `nproc`, `cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max` and `df -h /work` |
 | Run form choices and review screen | `booley targets`, `booley specialist <name> --help`, the `[agent]` settings; the shown command run in the Sandbox, whose Job record must match the form's |

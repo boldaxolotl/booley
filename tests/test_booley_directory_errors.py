@@ -14,13 +14,11 @@ from booley.core.host_shell import quote_arg
 from booley.eda.provisioning.authority import AuthorityError, grant_project_identity
 from booley.evidence.acceptance import PairedProjectBaseline
 from booley.flows import baseline_worktree as baseline
-from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness import init_cmd
 from booley.harness.setup import guidance_links, readiness
 from booley.harness.setup.common import InitContext
 from booley.projects import inventory
 from booley.runtime import project_worktree_pairing
-from booley.runtime.image_lifecycle import ImageLifecycleError
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.flows.test_baseline_worktree import _init_repo, _paired_checkout_without_upstream
 from tests.harness.doctor_environment_support import patch_doctor_environment
@@ -153,20 +151,6 @@ def test_interactive_init_banner_names_selected_project_root(tmp_path, monkeypat
     seed_init(root)
 
     assert f"Project Root  : {root}" in capsys.readouterr().out
-
-
-def test_local_image_build_reports_missing_source_checkout(tmp_path, capsys):
-    docker_dir = tmp_path / "src" / "booley" / "data" / "docker"
-    docker_dir.mkdir(parents=True)
-    for name in ("Dockerfile", "Dockerfile.base"):
-        (docker_dir / name).write_text("FROM example", encoding="utf-8")
-    # private: the image build finds the Dockerfiles inside the installed package; no
-    # public entry point can point it at a directory outside a source checkout.
-    with pytest.raises(ImageLifecycleError, match="Booley repository root not found"):
-        harness_lifecycle._local_build_inputs(docker_dir)
-    output = capsys.readouterr()
-    assert "cannot determine Booley repository root" in output.out
-    assert "build manually" in output.out
 
 
 def test_guidance_rejects_another_project_roots_plan_before_writing(tmp_path):

@@ -799,13 +799,19 @@ def _cycle_publication_fault(flow, monkeypatch, failure):
     if failure == "acceptance":
         monkeypatch.setattr(module, "publish_simulation_record_projections", fail)
     if failure in {"render", "structured"}:
-        # Private: "render" is looked up by the presentation helpers, "structured" by the flow; no public fault seam.
-        target, name = (
-            (record_presentation, "_simulation_record_test_run_lines")
-            if failure == "render"
-            else (module, "_simulation_record_structured_details")
-        )
-        monkeypatch.setattr(target, name, fail)
+        # Seam: "render" is looked up by the presentation helpers; "structured" is the public `simulation_record_detail`,
+        # looked up by the flow and by `simulation_record_report`.
+        if failure == "render":
+            monkeypatch.setattr(
+                record_presentation, "_simulation_record_test_run_lines", fail
+            )  # boundary: fault injection in rendering
+        else:
+            monkeypatch.setattr(
+                module, "simulation_record_detail", fail
+            )  # boundary: fault injection in detail
+            monkeypatch.setattr(
+                record_presentation, "simulation_record_detail", fail
+            )  # boundary: fault injection in detail
     return writes
 
 
@@ -1370,8 +1376,10 @@ def test_simulation_record_kinds_refuse_without_admission(tmp_path: Path, kind: 
 def test_coverage_failure_without_a_prepared_target_reports_the_unmatched_target(
     tmp_path: Path,
 ) -> None:
-    def fail(_request: object) -> None:
-        raise RuntimeError("boom")
+    def fail(_requests: object) -> None:
+        from booley.flows.sim.record import SimulationRecordBatchError
+
+        raise SimulationRecordBatchError("run", 0, request, RuntimeError("boom"))
 
     # Keeps the private call: a public run prepares every requested Target, so only a direct
     # call reaches a failed Target with no prepared Coverage plan.
@@ -1389,7 +1397,7 @@ def test_coverage_failure_without_a_prepared_target_reports_the_unmatched_target
     progress = SimpleNamespace(invocation_dir=tmp_path, checkpoint=lambda **_kwargs: None)
 
     result = flow._execute_coverage_simulation_record_requests(
-        SimpleNamespace(run=fail), [request], progress
+        SimpleNamespace(iter_batch=fail), [request], progress
     )
 
     assert result.exit_code == 2
@@ -1412,9 +1420,7 @@ def test_invoke_endpoint_hands_the_admission_only_to_an_invocation_that_borrows_
 
     admission, invocation = object(), Invocation()
     endpoint = SimpleNamespace(name="sim", _run_roots=None, _finalize_result=lambda _outcome: None)
-    invoke_endpoint(
-        endpoint, SimpleNamespace(invocation=invocation), admission=admission, started=0.0
-    )  # type: ignore[arg-type]
+    invoke_endpoint(endpoint, SimpleNamespace(invocation=invocation), admission=admission)  # type: ignore[arg-type]
 
     assert invocation.received is (admission if borrows else None)
 

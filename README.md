@@ -12,7 +12,8 @@ checks and thorough reviews by engineers and LLMs. Agents get every tool
 hardware design needs, safely sandboxed. You get a control panel to orchestrate
 them and metrics you can trust.
 
-**Website:** [booley.dev](https://booley.dev/) for the full feature tour, videos, and blog.
+**Website:** [booley.dev](https://booley.dev/) for the full feature tour, docs,
+and blog.
 
 ## What it does
 
@@ -51,14 +52,14 @@ access limited to the LLM provider. You can leave it running unattended; it
 can't touch the rest of your machine. The same container gives everyone on the
 team identical tool versions.
 
-Run several agents at once. T3 Code gives each one a separate git worktree
-and branch, which Booley prepares, so they work independently and never
-overwrite each other. A built-in scheduler learns how much memory each
-simulation or synthesis run needs and starts as many together as your machine
-can hold, so small runs don't wait behind big ones and nothing runs out of
-memory.
+Run several agents at once. Booley gives each one a separate git worktree and
+branch, so they work independently and never overwrite each other. A built-in
+scheduler learns how much memory each simulation or synthesis run needs and
+starts as many together as your machine can hold, so small runs don't wait
+behind big ones and nothing runs out of memory.
 
-Agent chats and terminals sit in T3 Code, a web UI in your browser, and a
+Agent chats and terminals sit in Booley UI, a web interface in your browser
+built on open-source [T3 Code](https://github.com/pingdotgg/t3code), and a
 dashboard there shows each worktree's Jobs.
 
 <picture>
@@ -96,16 +97,11 @@ recorded numbers show how the design moved over time.
 
 ## Quick Start
 
-Three ways in, ordered by how much you want to invest:
+Two ways in, ordered by how much you want to invest:
 
-1. **[Watch](#watch).** See an engineer drive Booley on a demo project, start to finish. Zero setup.
-2. **[Demo](#demo).** Clone a demo project already set up for Booley, then type
+1. **[Demo](#demo).** Clone a demo project already set up for Booley, then type
    your first request to the agent.
-3. **[Your own project](#your-own-project).** Full integration on your own RTL.
-
-### Watch
-
-Two videos on the [Videos page](https://booley.dev/videos/) show an engineer driving Booley on a demo project end to end, so you can see the workflow before touching anything.
+2. **[Your own project](#your-own-project).** Full integration on your own RTL.
 
 ### Demo
 
@@ -121,9 +117,8 @@ After you [install Booley](#installation):
 2. Run `/booley-setup` in your Claude Code or Codex chat. It plans the setup
    with you.
 3. Run `booley session up`. It starts the Sandbox and prints a pairing link.
-   Open it in your browser: T3 Code, Booley's user interface, shows your
-   Project. Run `/booley-setup` again in a thread on the main checkout to
-   finish.
+   Open it in your browser: Booley UI shows your Project. Run `/booley-setup`
+   again in a thread on the main checkout to finish.
 4. Commit what setup wrote. Then start a thread in a new worktree and give the
    agent its first task.
 
@@ -186,6 +181,8 @@ For suspected vulnerabilities, follow the private reporting process in [SECURITY
 
 Booley stands on a lot of other people's work. Thank you to:
 
+- **The authors of [T3 Code](https://github.com/pingdotgg/t3code)**, for the
+  open-source agent control plane that powers Booley UI.
 - **The authors of [Edalize](https://github.com/olofk/edalize) and [FuseSoC](https://github.com/olofk/fusesoc)**, and especially their lead maintainer, Olof Kindgren, for the framework that makes Booley's whole idea of a simple, unified CLI-over-EDA interface possible.
 - **The author of [vcdvcd](https://github.com/cirosantilli/vcdvcd), Ciro Santilli**, for the VCD-parsing work that seeded the `bwave` idea.
 - **The author of [wavepeek](https://github.com/kleverhq/wavepeek)**, another neat waveform-to-CLI EDA tool, for the clean top-level CLI interface that inspired `bwave`'s top-level CLI (the internals started well before wavepeek and are quite different).

@@ -21,9 +21,11 @@ in the wrong place stops and prints how to run it in the right one.
 
 `booley flow` and `booley specialist` run and list only in the Sandbox, but
 `booley flow <name> --help` and `booley specialist <name> --help` also work on
-the host inside an initialized Project. `booley targets` lists Targets
+the host inside an initialized Project. `booley auth --status` also runs inside
+the Sandbox to report in-Sandbox sign-in state. `booley targets` lists Targets
 anywhere; showing one Target in full detail needs the Sandbox.
-`booley cheat --metrics` lists a Project's Targets, so it needs an initialized Project.
+`booley cheat --metrics` lists a Project's Targets, so it needs an initialized
+Project.
 
 `booley help`, `booley --help` and bare `booley` print the same command list;
 on the host, bare `booley` adds a getting-started hint.
@@ -39,9 +41,9 @@ booley bootstrap --update         # rerun after every Booley upgrade
 booley bootstrap --check-only     # report pending work; change nothing
 booley bootstrap --egress unproxied  # record the Sandbox egress mode, then bootstrap
 booley init                       # set up the Project in the current directory
-booley auth                       # save a long-lived Claude login so long runs stay signed in
-booley auth --cli codex           # the same for Codex: paste an API key
-booley auth --status              # show which login each agent would use
+booley auth --cli codex           # save an OpenAI API key for Codex
+booley auth --cli codex --clear   # remove the saved Codex API key
+booley auth --status              # show auth status (run in Sandbox for subscription)
 ```
 
 Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);
@@ -61,20 +63,29 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
 ```
 
 - `booley dashboard` serves a page and JSON on `127.0.0.1` until you stop it,
-  on port 8090 unless `--port` names another. A Sandbox that starts T3 Code
-  already runs this server on 8090, so to start another, pass `--port`.
+  on port 8090 unless `--port` names another. A Sandbox with Booley UI already
+  runs this server on 8090, so to start another, pass `--port`.
   Open `http://127.0.0.1:<port>/?worktree=<absolute path>` for a worktree's
   page, which refreshes every 3 s. Without `?worktree=`, `/` lists the main
-  checkout and T3 Code's worktrees to pick from, or goes to the main checkout
-  when it is the only one.
+  checkout and Booley UI's worktrees to pick from, or goes to the main checkout
+  when it is the only one. The page's **Run** button launches enabled built-in
+  Booley Flows and Specialists as Standalone Jobs in that worktree
+  ([The dashboard](USAGE.md#the-dashboard)). For a worktree whose `metrics.toml`
+  declares Target Metrics, the header shows its Measurement status and links to
+  the rendered Measurement Report when one exists.
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
   a linked worktree with that worktree's Jobs only: the unfinished Jobs, the
-  newest 50 finished Jobs with a `report_url` for each report, and the
-  Sandbox's CPU, memory, disk and Job admission figures. A Job started from an
-  agent's thread has an `owner`. For Claude it is the thread's T3 Code title,
-  else the agent and a short thread id. For Codex it is the agent and the time
-  the Job was submitted. A Standalone Job's `owner` is `you`. A missing,
-  relative or unknown `worktree` gets a JSON error (status 400 or 404) and no
+  newest 50 finished Jobs by default (set `results_limit` to any positive
+  integer or `all`) with a `report_url` (HTML report page), `raw_report_url`
+  (raw JSON) for each report, and `links` for the Job log, artifacts, and
+  Specialist transcripts, aggregate `total`, `passed`, and `failed` counts over
+  all retained finished Jobs of the worktree plus a boolean `truncated` flag
+  when older finished Jobs are omitted, and the Sandbox's CPU, memory, disk and
+  Job admission figures. A Job started from an agent's thread has an `owner`.
+  For Claude it is the thread's Booley UI title, else the agent and a short
+  thread id. For Codex it is the agent and the time the Job was submitted. A
+  Standalone Job's `owner` is `you`. A missing, relative or unknown `worktree`,
+  or an invalid `results_limit`, gets a JSON error (status 400 or 404) and no
   Jobs.
 
 Sessions and parallel work are explained in
@@ -84,7 +95,7 @@ Sessions and parallel work are explained in
 ### Worktrees
 
 ```bash
-booley worktree prepare [PATH]           # give a worktree made with Git or T3 Code its own Booley Directory
+booley worktree prepare [PATH]           # give a worktree made with Git or Booley UI its own Booley Directory
 ```
 
 Run it in a container terminal. What it creates, checks, and keeps is in

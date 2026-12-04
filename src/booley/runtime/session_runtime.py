@@ -2,8 +2,9 @@
 
 This is the supported way into the Sandbox: the spec's host hook refuses VS
 Code's "Reopen in Container". The module reads the generated
-``.devcontainer/devcontainer.json`` and derives the ``docker run`` argv from it through
-:mod:`session_argv`: mounts, env, network, user, and the ``postCreateCommand``. It is emphatically
+``.devcontainer/devcontainer.json`` and derives the ``docker run`` argv from it
+through :mod:`session_argv`: mounts, env, network, user, and the
+``postCreateCommand``. It is emphatically
 *not* the ``booley up`` daemon the lineage rejected (see ``host_docker``):
 nothing is supervised here.
 The container carries the same ``booley.role=interactive`` label as one VS Code
@@ -176,8 +177,7 @@ def vscode_session_container(workspace: Path) -> str | None:
     Recognised by the ``devcontainer.local_folder`` label the Dev Containers CLI
     stamps — our own headless `session up` container never carries it, so this
     distinguishes the two container origins. The label does not prove that a
-    renderer or extension host is still attached; callers such as Doctor's
-    bundled-extension check must probe their live service after finding the container.
+    renderer or extension host is still attached.
     """
     selected = resolve_running_sandbox(workspace)
     return selected.name if selected is not None and selected.vscode else None

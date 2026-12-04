@@ -1,26 +1,13 @@
-"""``booley auth`` — store the agent's rotation-free credential.
+"""``booley auth`` — store a Codex API key or inspect Agent CLI auth status.
 
-Wraps the dance (mint the credential → export it → re-seed the devcontainer
-spec) into one command, and fixes the part of that dance that was quietly broken:
-exporting a value in a shell does NOT make it visible to VS Code's "Reopen in
-Container", because the Dev Containers CLI resolves ``${localEnv:...}`` against
-VS Code's own process environment, not your terminal's. Storing the credential
-where Booley can find it (see :mod:`auth_token`) makes every path work with no
-export at all: Booley-driven runs inject it themselves, and the re-seeded spec
-mounts it read-only for ``incontainer_register`` to apply on every container
-start — which is how it reaches VS Code sessions too.
+Under ``subscription``, each Agent CLI signs in inside the Sandbox (ADR 0100);
+``booley auth --status`` reports in-Sandbox sign-in state when run inside the
+Sandbox and defers to the Sandbox when run on the host.
 
-Why it matters: the credential both apps ship with by default REFRESHES, and
-refreshing rotates it — so a long headless run can be killed stone dead by an
-unrelated agent session on the host revoking the container's copy. The
-rotation-free alternative differs per app:
-
-* **Claude** — ``claude setup-token`` mints a one-year token. Booley runs it.
-* **Codex** — there is no ``setup-token`` equivalent; ``codex login`` writes the
-  *refreshing* credential we are trying not to depend on. Codex's only
-  rotation-free credential is an API key, which must be pasted in — and which
-  bills per token instead of against a subscription. That is a real trade-off, so
-  the command states it rather than quietly swapping your billing.
+Under ``api_key``, Codex can use an OpenAI API key stored outside every repo
+(``~/.config/booley/openai-api-key``, mode 0600) via ``booley auth --cli codex``.
+Storing a Claude ``setup-token`` is removed; sign in to Claude inside the
+Sandbox instead.
 """
 
 from __future__ import annotations
@@ -29,8 +16,6 @@ import argparse
 import contextlib
 import getpass
 import os
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -40,21 +25,20 @@ from booley.runtime import auth_token
 from booley.runtime.auth_token import APP_CLAUDE, APP_CODEX, AppCredential
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 
-# Where each app's rotation-free credential comes from, in words.
+# Where Codex's stored API key comes from, in words.
 _ACQUIRE_HINT = {
-    APP_CLAUDE: "Booley will run `claude setup-token` and store the one-year token.",
     APP_CODEX: (
-        "Codex has no `setup-token`: paste an OpenAI API key "
-        "(platform.openai.com/api-keys). Note it bills per token, not to a subscription."
-    ),
+        "Paste an OpenAI API key (platform.openai.com/api-keys). "
+        "Note it bills per token, not to a subscription."
+    )
 }
 
 
-# What each effective-credential mode means for billing and rotation, in words.
+# What each effective-credential mode means for billing, in words.
 _MODE_DESC = {
-    auth_token.MODE_API_KEY: "API key — rotation-free, bills per token",
-    auth_token.MODE_OAUTH_TOKEN: "rotation-free, bills against the subscription",
-    auth_token.MODE_SUBSCRIPTION: "refreshing subscription login",
+    auth_token.MODE_API_KEY: "API key — bills per token",
+    auth_token.MODE_OAUTH_TOKEN: "OAuth token — bills against the subscription",
+    auth_token.MODE_SUBSCRIPTION: "subscription login",
 }
 
 
@@ -124,6 +108,27 @@ def _host_policy(policy: str, *, handoff: bool) -> str:
     return policy
 
 
+def _status_booley_dir(project_root: Path) -> Path:
+    """The Booley Directory ``booley auth --status`` reads for *project_root*."""
+    from booley.core.booley_dir import resolve_authoritative_booley_dir
+    from booley.runtime import runtime_context
+
+    env = os.environ.get("BOOLEY_DIR")
+    if env:
+        if runtime_context.inside_session_runtime():
+            candidate = Path(env)
+            if candidate.is_dir():
+                return candidate
+        else:
+            from booley.runtime import session_issuance
+
+            try:
+                return session_issuance.authorized_project_data_source(project_root)
+            except (OSError, session_issuance.RuntimeSpecError):
+                pass
+    return resolve_authoritative_booley_dir(project_root)
+
+
 def _report_status(app: str | None = None, project_root: Path | None = None) -> int:
     """Report the launching process's credentials under the Project's policies.
 
@@ -138,13 +143,13 @@ def _report_status(app: str | None = None, project_root: Path | None = None) -> 
         env_auth_handoff,
         project_cli_policies,
     )
-    from booley.core.booley_dir import resolve_authoritative_booley_dir
 
     banner("Agent auth status")
     # Under BOOLEY_AGENT_APP=auto the registrar's choice names the app; it also
     # refuses (AgentAppError) outside a Sandbox.
     chosen = app or agent_app.resolved_app(None)
-    if project_root is None or not resolve_authoritative_booley_dir(project_root).is_dir():
+    booley_dir = _status_booley_dir(project_root) if project_root is not None else None
+    if project_root is None or booley_dir is None or not booley_dir.is_dir():
         apps = (chosen,) if chosen else tuple(auth_token.CREDENTIALS)
         handoff = env_auth_handoff()
         fallback = (
@@ -153,7 +158,9 @@ def _report_status(app: str | None = None, project_root: Path | None = None) -> 
         return 0 if _report_policy(apps, fallback, label=None) else 1
     usable = 0
     # Only --cli filters; the auto choice only names an undeclared set.
-    for cli, policy in project_cli_policies(project_root, cli=app, selected=chosen):
+    for cli, policy in project_cli_policies(
+        project_root, booley_dir=booley_dir, cli=app, selected=chosen
+    ):
         try:
             usable += _report_policy((cli,), policy, label=cli)
         except ValueError as exc:  # one CLI's unplannable credential must not hide the others
@@ -166,38 +173,66 @@ def _report_policy(apps: tuple[str, ...], policy: str, *, label: str | None) -> 
     from booley.config.agent import gateway_handoff_active
     from booley.core.sandbox_detection import inside_session_runtime
 
+    inside = inside_session_runtime()
     # A declared gateway policy is honored inside any Sandbox (hand-written specs
     # included), as the runtime and Doctor do; only outside one does it read as `subscription`.
-    handoff = gateway_handoff_active() or (policy == GATEWAY_AUTH and inside_session_runtime())
+    handoff = gateway_handoff_active() or (policy == GATEWAY_AUTH and inside)
     covered = apps[0] if len(apps) == 1 else None
     if handoff and _gateway_covers(covered):
         return int(_report_gateway_status(covered, label) == 0)
+    declared_policy = policy
     policy = _host_policy(policy, handoff=handoff)
+    if declared_policy == "subscription":
+        return _report_subscription_status(apps, label=label, inside=inside)
     _policy_note(policy, label)
     return sum(_report_cli(selected, policy) for selected in apps)
+
+
+def _report_subscription_status(apps: tuple[str, ...], *, label: str | None, inside: bool) -> int:
+    """Report ``subscription`` CLIs: in-Sandbox state inside the Sandbox, deferred on the host."""
+    if not inside:
+        prefix = f"{label}: " if label else ""
+        note(
+            f"{prefix}auth policy 'subscription'; sign-in is checked inside the Sandbox — "
+            "run `booley auth --status` in a T3 Code thread's terminal to check it "
+            "(from a host shell: `booley session enter -- booley auth --status`)"
+        )
+        return len(apps)
+    _policy_note("subscription", label)
+    return sum(_report_subscription_cli(selected) for selected in apps)
+
+
+def _report_subscription_cli(selected: str) -> int:
+    """Report one CLI's in-Sandbox subscription state; 1 when signed in."""
+    plan = auth_token.credential_plan(selected, "subscription")
+    effective = plan.selected
+    if effective is None:
+        fix = auth_token.missing_credential_fix(selected, "subscription")
+        err(f"{selected}: not signed in inside the Sandbox — {fix}")
+        return 0
+    if effective.mode == auth_token.MODE_SUBSCRIPTION:
+        ok(f"{selected}: signed in inside the Sandbox ({effective.source})")
+        return 1
+    ok(f"{selected}: agents run on {effective.source} ({_MODE_DESC[effective.mode]})")
+    for loser in effective.overridden:
+        hint(f"{loser} is present but not used; the line above wins")
+    return 1
 
 
 def _report_cli(selected: str, policy: str) -> int:
     """Report one CLI's credential under *policy*; 1 when it has a usable one."""
     plan = auth_token.credential_plan(selected, policy)
-    for message in auth_token.credential_warnings(plan):
-        warn(message)
     effective = plan.selected
     if effective is None:
         warn(
             f"{selected}: no credential found under auth = '{policy}' — agents cannot authenticate"
         )
         if auth_token.defers_to_cli(policy):
-            hint(f"run the app's login, export an API key, or booley auth --cli {selected}")
+            hint(
+                f"sign in inside the Sandbox, export an API key, or {auth_token.missing_credential_fix(selected, policy)}"
+            )
         return 0
-    line = f"{selected}: agents run on {effective.source} ({_MODE_DESC[effective.mode]})"
-    if effective.rotation_free:
-        ok(line)
-    else:
-        warn(line)
-        hint("a host-side login can revoke a running container's copy mid-run")
-        if auth_token.defers_to_cli(policy):
-            hint(f"booley auth --cli {selected}")
+    ok(f"{selected}: agents run on {effective.source} ({_MODE_DESC[effective.mode]})")
     for loser in effective.overridden:
         hint(f"{loser} is present but not used; the line above wins")
     if auth_token.read_stored_token(selected) and not auth_token.stored_token_is_private(selected):
@@ -226,40 +261,6 @@ def _safe_report_status(app: str | None, project_root: Path | None) -> int:
         return 1
 
 
-def _mint_claude_token(credential: AppCredential, project_root: Path | None) -> str | None:
-    """Run ``claude setup-token`` and collect the token it prints."""
-    assert credential.mint_cmd is not None
-    command = list(credential.mint_cmd)
-    in_project = project_root is not None
-    if not in_project and shutil.which(command[0]) is None:
-        err(
-            f"{command[0]} CLI not found on PATH — run this from an initialized Booley "
-            "Project to use its Sandbox, or install the CLI on the host"
-        )
-        return None
-
-    location = " in the Project's Sandbox" if in_project else ""
-    info(f"Running `{' '.join(command)}`{location} — authorize in the browser when prompted.")
-    print()
-    # stdio is inherited on purpose: the flow prints a URL, waits, then prints the
-    # token. Capturing stdout would hide the URL and leave the user staring at a
-    # frozen terminal.
-    if in_project:
-        from booley.runtime import session_runtime
-
-        returncode = session_runtime.run_project_command(
-            project_root, command, tty=sys.stdin.isatty() and sys.stdout.isatty()
-        )
-    else:
-        returncode = subprocess.run(credential.mint_cmd, check=False).returncode
-    print()
-    if returncode != 0:
-        err(f"`{' '.join(command)}` failed (exit {returncode})")
-        return None
-    info("Paste the token printed above (input is hidden):")
-    return _prompt_secret()
-
-
 def _prompt_secret() -> str | None:
     try:
         value = getpass.getpass("  credential: ").strip()
@@ -271,9 +272,8 @@ def _prompt_secret() -> str | None:
 
 
 def _read_token_from_stdin(credential: AppCredential) -> str | None:
-    """Read a credential piped in, e.g. ``claude setup-token | booley auth --token-stdin``."""
+    """Read a credential piped in on stdin."""
     data = sys.stdin.read()
-    # A piped mint command prints chatter around the value; take the shaped line.
     for line in data.splitlines():
         candidate = line.strip()
         if candidate and candidate.startswith(credential.prefix):
@@ -296,11 +296,10 @@ def _reseed_spec(project_root: Path | None) -> bool:
 
 
 def _clear(app: str, project_root: Path | None) -> int:
-    """Drop *app*'s stored credential, falling back to the refreshing one."""
+    """Drop *app*'s stored credential."""
     banner("Agent auth")
     if auth_token.clear_stored_token(app):
         ok(f"removed {auth_token.token_path(app)}")
-        info(f"{app} falls back to its refreshing subscription credential")
         # Drop the token-seed mount from the spec. Deleting the file breaks the
         # bind (docker mounts the inode), so existing containers must rebuild.
         if not _reseed_spec(project_root):
@@ -315,16 +314,13 @@ def _clear(app: str, project_root: Path | None) -> int:
     return 0
 
 
-def _acquire(credential: AppCredential, from_stdin: bool, project_root: Path | None) -> str | None:
-    """Get the credential: piped in, minted, or pasted."""
+def _acquire(credential: AppCredential, from_stdin: bool) -> str | None:
+    """Get the credential: piped in or pasted."""
     if from_stdin:
         token = _read_token_from_stdin(credential)
         if token is None:
             err("could not find a credential on stdin")
         return token
-    if credential.mint_cmd is not None:
-        return _mint_claude_token(credential, project_root)
-    # No mint command (Codex): the user supplies the key.
     info(_ACQUIRE_HINT[credential.app])
     return _prompt_secret()
 
@@ -338,7 +334,19 @@ def _resolve_app(args: argparse.Namespace) -> str | None:
     return app
 
 
-_STORED_CREDENTIAL_POLICY = {APP_CLAUDE: "subscription", APP_CODEX: "api_key"}
+def _refuse_claude_setup_token() -> int:
+    """Explain that stored Claude setup-tokens were removed and how to sign in instead."""
+    err("storing a Claude setup-token with `booley auth` has been removed")
+    info("Sign in to Claude inside the Sandbox instead:")
+    hint("1. Start the Sandbox with `booley session up` and open Booley UI")
+    hint("2. Run 'Sign in to Claude' (or run `claude auth login` in a container terminal)")
+    hint(
+        "For API-key billing, export `ANTHROPIC_API_KEY`; to store a Codex API key, run `booley auth --cli codex`"
+    )
+    return 1
+
+
+_STORED_CREDENTIAL_POLICY = {APP_CODEX: "api_key"}
 
 
 def _store_and_reseed(
@@ -389,7 +397,7 @@ def _preflight(app: str, project_root: Path | None) -> bool:
 
 
 def run_auth(args: argparse.Namespace, project_root: Path | None) -> int:
-    """Store and wire up an agent's rotation-free credential."""
+    """Store a Codex API key or report Agent CLI auth status."""
     with contextlib.suppress(AttributeError, ValueError):
         sys.stdout.reconfigure(line_buffering=True)  # type: ignore[attr-defined]
 
@@ -399,6 +407,8 @@ def run_auth(args: argparse.Namespace, project_root: Path | None) -> int:
     app = _resolve_app(args)
     if app is None:
         return 1
+    if app == APP_CLAUDE:
+        return _refuse_claude_setup_token()
     if getattr(args, "clear", False):
         return _clear(app, project_root)
 
@@ -454,13 +464,6 @@ def _report_stored(credential: AppCredential, project_root: Path | None) -> None
         "start the Sandbox with `booley session up`, open the pairing link it prints "
         "and work in a T3 Code thread."
     )
-    if project_root is None:
-        info(
-            "In those Projects it does not refresh, so a host-side login can no longer "
-            "revoke a running agent."
-        )
-    else:
-        info("It does not refresh, so a host-side login can no longer revoke a running agent.")
     info("Existing containers: rebuild once to add the mount; after that a restart suffices.")
     info(f"Escape hatch: an exported {credential.env_var} still overrides the stored value.")
 
@@ -473,18 +476,9 @@ def _run_store(args: argparse.Namespace, app: str, project_root: Path | None) ->
     if not _preflight(app, project_root):
         return 2
 
-    from booley.runtime import session_runtime
-
-    session_refused = False
-    try:
-        token = _acquire(credential, getattr(args, "token_stdin", False), project_root)
-    except session_runtime.SessionError as exc:
-        assert credential.mint_cmd is not None
-        err(f"could not run `{' '.join(credential.mint_cmd)}` in the Sandbox: {exc}")
-        token = None
-        session_refused = True
+    token = _acquire(credential, getattr(args, "token_stdin", False))
     if token is None:
-        return 2 if session_refused else 1
+        return 1
 
     if not token.startswith(credential.prefix):
         # Warn, don't reject: a prefix could change, and locking someone out of

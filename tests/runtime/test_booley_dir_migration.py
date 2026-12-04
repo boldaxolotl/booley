@@ -18,6 +18,7 @@ from tests.subprocess_budget import run_bounded_child
 from booley.core.booley_dir import reset_cache, resolve_booley_dir
 from booley.core.booley_layout import BooleyLayoutError, ensure_layout_metadata
 from booley.core.project_identity import project_label_id
+from booley.fusesoc.stealth_cores import sweep_leftovers
 from booley.harness.init_cmd import run_init
 from booley.harness.setup.directory_migration import inspect_migration
 from booley.runtime import booley_dir_migration as migration
@@ -294,19 +295,25 @@ def test_existing_integrations_and_freshness_are_repaired_in_transaction(tmp_pat
     (tmp_path / "AGENTS.md").symlink_to(f"{OLD}/AGENTS.md")
     (old / "AGENTS.md").write_text("user guidance\n")
     projection = tmp_path / ".booley-projected-top.core"
+    left = f"CAPI=2:\n# Booley stealth core projection: {OLD}/cores/top.core\n".encode()
+    projection.write_bytes(left)
+    spec = tmp_path / ".devcontainer/devcontainer.json"
+    spec.parent.mkdir()
     # Only path components and the exact retired variable are rewritten.
     text = (
-        f"CAPI=2:\n# Booley stealth core projection: {OLD}/cores/top.core\n"
-        f"/tmp/x{OLD}s/{OLD}/inputs {OLD}_suffix BOOLEY_PROJECT_DIR BOOLEY_PROJECT_DIRTY\n"
+        '{"name": "Booley Interactive (x)", "text": '
+        f'"/tmp/x{OLD}s/{OLD}/inputs {OLD}_suffix BOOLEY_PROJECT_DIR BOOLEY_PROJECT_DIRTY"}}'
     )
-    projection.write_bytes(text.encode())
+    spec.write_bytes(text.encode())
     migration.apply_migration(inspect_migration(tmp_path))
     assert (tmp_path / "AGENTS.md").readlink() == Path(NEW) / "AGENTS.md"
     assert (tmp_path / NEW / "runtime/doctor_stamp.json").read_text() == "{}\n"
-    assert projection.read_bytes().decode() == (
-        f"CAPI=2:\n# Booley stealth core projection: {NEW}/cores/top.core\n"
-        f"/tmp/x{OLD}s/{NEW}/inputs {OLD}_suffix BOOLEY_DIR BOOLEY_PROJECT_DIRTY\n"
+    assert spec.read_bytes().decode() == (
+        '{"name": "Booley Interactive (x)", "text": '
+        f'"/tmp/x{OLD}s/{NEW}/inputs {OLD}_suffix BOOLEY_DIR BOOLEY_PROJECT_DIRTY"}}'
     )
+    assert projection.read_bytes() == left  # left for the next sweep, not rewritten
+    assert sweep_leftovers(tmp_path) == (projection,)
 
 
 def test_affected_missing_checkout_refuses_before_mutation(tmp_path):

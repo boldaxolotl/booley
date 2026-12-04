@@ -1,0 +1,30 @@
+# Vendored from crates.io fst-reader 0.17.1 (BSD-3-Clause, Kevin Laeufer).
+# Vendored for window reads the upstream API cannot express: a read that
+# starts in a later block must still see the values at that block's start
+# (its frame). The one change is in `DataReader::read` in src/reader.rs;
+# every read that starts in the file's first block behaves as upstream.
+[package]
+edition = "2024"
+name = "fst-reader"
+version = "0.17.1"
+authors = ["Kevin Laeufer <laeufer@cornell.edu>"]
+description = "FST wavedump format reader implemented in safe Rust. Formerly known as fst-native."
+license = "BSD-3-Clause"
+repository = "https://github.com/ekiwi/fst-reader"
+
+[lib]
+name = "fst_reader"
+path = "src/lib.rs"
+
+[dependencies.lz4_flex]
+version = "0.13.0"
+
+[dependencies.miniz_oxide]
+version = "0.9.1"
+features = ["std"]
+
+[dependencies.num_enum]
+version = "0.7"
+
+[dependencies.thiserror]
+version = "2.0"

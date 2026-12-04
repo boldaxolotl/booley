@@ -165,6 +165,8 @@ def _inspect(state: _State, args: list[str]) -> _Result:
     containers = args[0] == "container"
     values = state["containers" if containers else "images"]
     key = (_container if containers else _find)(values, reference)
+    if key is None and not containers:  # a listed ``name:latest`` also names ``name``
+        key = _find(values, reference.removesuffix(":latest"))
     if key is None:
         return 1, "", f"Error: No such {'container' if containers else 'image'}: {reference}\n"
     answers = (_container_answers if containers else _image_answers)(key, values[key], template)
@@ -434,7 +436,7 @@ def _network_command(state: _State, args: list[str]) -> _Result:
 def _pull(state: _State, args: list[str]) -> _Result:
     if args[-1] not in state["images"]:
         state["counter"] += 1
-        state["images"][args[-1]] = f"sha256:image-{state['counter']}"
+        state["images"][args[-1]] = f"sha256:{state['counter']:064x}"
     return 0, "", ""
 
 
@@ -469,11 +471,12 @@ def _build(state: _State, args: list[str]) -> _Result:
     labels = _pairs(args, "--label")
     output = args[args.index("-t") + 1]
     recipe = Path(args[args.index("-f") + 1]).read_text(encoding="utf-8")
-    parent = next(line.split()[1] for line in recipe.splitlines() if line.startswith("FROM "))
+    final = [line.split()[1] for line in recipe.splitlines() if line.startswith("FROM ")][-1]
+    parent = _pairs(args, "--build-context").get(final, final).removeprefix("docker-image://")
     state["counter"] += 1
     number = state["counter"]
     layers = _layers(images[parent]) if parent in images else [f"sha256:layer-{number}"]
-    built = {"Id": f"sha256:image-{number}", "Labels": labels, "Layers": layers, "Parent": parent}
+    built = {"Id": f"sha256:{number:064x}", "Labels": labels, "Layers": layers, "Parent": parent}
     images[output] = built
     edits, state["after_build"] = state["after_build"], {}
     for reference, fields in edits.items():

@@ -256,9 +256,10 @@ class CodexBackend:
                 "export it, run `booley auth --cli codex`, or switch auth"
             )
         if self._auth_mode == "subscription" and plan.selected is None:
+            fix = auth_token.missing_credential_fix(auth_token.APP_CODEX, self._auth_mode)
             return (
-                "[agent] auth = 'subscription' but no Codex login found at ~/.codex/auth.json — "
-                "run `codex login` or switch auth"
+                "[agent] auth = 'subscription' but codex is not signed in inside the Sandbox "
+                f"— {fix}"
             )
         return None
 

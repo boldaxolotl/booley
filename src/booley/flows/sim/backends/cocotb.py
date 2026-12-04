@@ -38,9 +38,9 @@ XML cannot see: ``count_sva_errors`` still runs (the RTL under a cocotb TB can
 pass** — the exit code alone decides nothing (a failing cocotb test exits 0).
 
 **Trace** (decision 12, spikes S2/S3): file → postprocess, no FIFO. Icarus
-reuses the trace-overlay ``booley_vcd_dump`` second top (``+trace`` plusarg →
+reuses Booley's ``booley_vcd_dump`` second top (``+trace`` plusarg →
 ``dump.vcd`` in the run cwd); Verilator uses cocotb's built-in main flags
-(``--trace --trace-file dump.vcd`` — the overlay's ``--trace`` build enables
+(``--trace --trace-file dump.vcd`` — Booley's ``--trace`` build enables
 ``VM_TRACE``). Both feed the same ``TraceSession`` VCD→bwave postprocess the
 Icarus run-half already uses.
 """
@@ -58,9 +58,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from booley.config.tests_toml_rules import VERILATOR_SEED_OPTION
 from booley.core.boundary import BoundaryError
 from booley.flows.run_log import write_run_log
-from booley.flows.sim.adapter_contract import PreparedSimulationWork, run_adapter_entry
+from booley.flows.sim.adapter_contract import (
+    COCOTB_CAPABILITIES,
+    PreparedSimulationWork,
+    run_adapter_entry,
+)
 from booley.flows.sim.adapter_transport import (
     AdapterFailureKind,
     AdapterResult,
@@ -108,6 +113,8 @@ from booley.flows.sim.run_guard import DEFAULT_SIM_TIME_GRACE_S, find_sim_time_s
 from booley.flows.sim.trace_session import TraceSession
 from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.python_artifacts import python_artifact_root, relocate_python_artifacts
+
+ADAPTER_CAPABILITIES = COCOTB_CAPABILITIES
 
 
 def _publish_adapter_result(
@@ -511,14 +518,15 @@ def _build_cocotb_env(
 
 
 def _build_run_cmd(
-    *, eda_tool: str, build_dir: Path, plusargs: list[str], vcd: bool
+    *, eda_tool: str, build_dir: Path, plusargs: list[str], vcd: bool, seed: int | None = None
 ) -> list[str] | None:
     """Assemble the sim invocation for one cocotb run; None when unbuilt.
 
     Plusargs follow SETUP-7: a ``+…`` token is a plusarg, a ``-…`` token is
     forwarded verbatim. Trace flags are owned here (mirroring the other
-    run-halves): Icarus gets ``+trace`` (fires the overlay's dump module),
-    Verilator gets cocotb's ``--trace --trace-file`` main flags.
+    run-halves): Icarus gets ``+trace`` (fires the traced build's dump module),
+    Verilator gets cocotb's ``--trace --trace-file`` main flags and, when
+    seeded, ``+verilator+seed+<seed>``.
     """
     plus = [pa if pa.startswith(("+", "-")) else f"+{pa}" for pa in plusargs]
     if eda_tool == "icarus":
@@ -535,6 +543,8 @@ def _build_run_cmd(
     if exe is None:
         return None
     cmd = [str(exe), *plus]
+    if seed is not None:
+        cmd.append(f"{VERILATOR_SEED_OPTION}{seed}")
     if vcd:
         cmd += ["--trace", "--trace-file", _DEFAULT_VCD_NAME]
     return cmd
@@ -794,7 +804,9 @@ def _prepare_invocation(
     """
     try:
         env = _build_cocotb_env(build_dir, cocotb_module, tests, results_file, seed)
-        cmd = _build_run_cmd(eda_tool=eda_tool, build_dir=build_dir, plusargs=plusargs, vcd=vcd)
+        cmd = _build_run_cmd(
+            eda_tool=eda_tool, build_dir=build_dir, plusargs=plusargs, vcd=vcd, seed=seed
+        )
     except FileNotFoundError:
         return _reported_infra_failure(work_dir, COCOTB_CONFIG_MISSING_MSG)
     except subprocess.CalledProcessError as exc:
@@ -1048,7 +1060,11 @@ def run_cocotb_sim(
     seed: int | None = None,
     trace_convert_timeout: int = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S,
 ) -> int:
-    """Run the edalize-built Cocotb simulator once; *seed* seeds cocotb's Python side."""
+    """Run the edalize-built Cocotb simulator once.
+
+    *seed* seeds cocotb's Python side and, on Verilator, Verilator's
+    ``+verilator+seed+<seed>``.
+    """
     tests = list(tests or [])
     run = _prepare_cocotb_run(
         build_dir,

@@ -84,7 +84,7 @@ def test_render_rewrites_links(text: str, expected: str) -> None:
     [
         ("[x](NEW.md)", "docs/user/NEW.md"),
         ("[x](https://booley.dev/docs/nope/)", "not a user doc"),
-        ("[x](https://booley.dev/videos/)", "not a user doc"),
+        ("[x](https://booley.dev/blog/)", "not a user doc"),
         (
             "[x](https://github.com/boldaxolotl/booley/blob/main/src/booley/x.py)",
             "src/booley/x.py",

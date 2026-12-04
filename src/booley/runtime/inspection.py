@@ -135,19 +135,6 @@ def inspect_retained_resources(project_root: Path, docker_exe: str | None) -> Di
     return report.report()
 
 
-def _devcontainer_tracked(project_root: Path) -> bool:
-    try:
-        result = platform_paths.run_captured_bounded(
-            ["git", "ls-files", "--", ".devcontainer"],
-            timeout=10,
-            cwd=project_root,
-            errors="strict",
-        )
-    except (FileNotFoundError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0 and bool(result.stdout.strip())
-
-
 _NO_SPEC_BASELINE_NOTES = {
     True: "devcontainer.json is hand-written (BOOLEY_AGENT_APP 'auto'): drift against "
     "`booley init` is not checked",
@@ -165,7 +152,7 @@ def _check_devcontainer_spec(request: RuntimeInspectionRequest, report: Findings
     spec's recorded Agent CLI set must match them. Beyond those preconditions the spec
     is compared against a rebuild of what ``booley init`` would write now.
     """
-    if _devcontainer_tracked(request.project_root):
+    if runtime_spec.devcontainer_tracked(request.project_root):
         report.fail(
             ".devcontainer/ is tracked by git - Sandbox unavailable",
             "remove it from git history; Booley keeps the spec untracked",
@@ -319,7 +306,11 @@ def _credential_policy_inspectable(
         # Called only for its errors: a policy that cannot be planned cannot be seeded.
         # Every listed CLI is planned, as init plans them.
         for cli in found.clis if app in found.clis else (app,):
-            auth_token.credential_plan(cli, found.policies.get(cli, found.policies[found.default]))
+            auth_token.credential_plan(
+                cli,
+                found.policies.get(cli, found.policies[found.default]),
+                include_login_file=False,
+            )
     except (
         BackendConfigError,
         BooleyLayoutError,

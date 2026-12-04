@@ -30,7 +30,11 @@ from pathlib import Path
 
 from booley.bwave.waveform_store import StreamingConversion
 from booley.flows.run_log import write_run_log
-from booley.flows.sim.adapter_contract import PreparedSimulationWork, run_adapter_entry
+from booley.flows.sim.adapter_contract import (
+    VERILATOR_CAPABILITIES,
+    PreparedSimulationWork,
+    run_adapter_entry,
+)
 from booley.flows.sim.adapter_transport import (
     AdapterTraceResult,
     AdapterTransportIdentity,
@@ -50,6 +54,7 @@ from booley.flows.sim.trace_session import TraceSession
 from booley.runtime.filesystem_utils import make_directories
 
 _publish_adapter_result = publish_native_adapter_result
+ADAPTER_CAPABILITIES = VERILATOR_CAPABILITIES
 
 
 def _find_binary(bin_dir: Path, top_module: str) -> Path | None:

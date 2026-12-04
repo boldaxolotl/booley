@@ -3,19 +3,19 @@
 A **worktree** is a second checkout of your Project where a separate Developer
 Agent can work without touching your files, for example one for each task you
 run in parallel; see [Several agents at once](USAGE.md#several-agents-at-once).
-A T3 Code thread started on a new worktree gets one in `t3-worktrees/` in the
-Main Booley Directory (`.booley/t3-worktrees/` by default). T3 Code creates
-it, names its branch, and deletes it with the last thread that uses it.
-Booley prepares it. Read this page to see what Booley gives a worktree,
-prepare one made with Git, or remove one. Run the commands in a container
+A Booley UI thread started on a new worktree gets one in `t3-worktrees/` in the
+Main Booley Directory (`.booley/t3-worktrees/` by default). Booley creates it,
+names its branch, prepares it, and deletes it with the last thread that uses
+it. Read this page to see what Booley gives a worktree, prepare one made with
+Git, or remove one. Run the commands in a container
 terminal.
 
 ## Preparing a worktree
 
 A new worktree has no Booley Directory of its own and uses the main checkout's
-configuration until it is prepared. T3 Code in the Sandbox prepares each
-worktree it creates before the thread's first turn; if that fails, the thread
-does not start. For one made with `git worktree add`, run this in it:
+configuration until it is prepared. Booley prepares each worktree created from
+Booley UI before the thread's first turn; if that fails, the thread does not
+start. For one made with `git worktree add`, run this in it:
 
 ```bash
 booley worktree prepare [PATH]
@@ -44,10 +44,6 @@ its last commit on branch `booley-worktree/<folder>`. Uncommitted and untracked
 files are left out, and one warning names them. Commit them first if the
 worktree needs them.
 
-In both a Snapshot and a Paired Checkout, Prepare also writes the worktree's
-root copies of the cores in `.booley/cores/` after the hook, so you don't need
-to run a Flow there first.
-
 Each run also deletes the `booley-worktree/*` branches whose worktree is gone
 and whose commits are all on the Booley Directory's branch. Doctor warns about
 the others (`project-data.worktree-branch-kept`) with the command that merges or
@@ -61,9 +57,9 @@ main checkout.
 
 ## Removing a worktree
 
-Deleting the last thread that uses a worktree in T3 Code deletes the worktree.
-To remove one made with Git, run `git worktree remove <worktree>` from the main
-checkout or another worktree.
+Deleting the last thread that uses a worktree in Booley UI deletes the
+worktree. To remove one made with Git, run `git worktree remove <worktree>`
+from the main checkout or another worktree.
 
 Nothing copies anything out first. Deleting a worktree deletes the Flow reports
 and build trees kept in it, and uncommitted edits in its Paired Checkout. Its

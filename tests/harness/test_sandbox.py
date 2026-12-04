@@ -224,7 +224,29 @@ _CREDENTIAL_CASES = {
     "ambiguous-agent-app": SimpleNamespace(
         toml='[agent]\nclis = ["claude", "codex"]\n',
         env={"BOOLEY_AGENT_APP": "auto"},
-        mounts=["/home/agent/.claude/.credentials.json:ro", "/home/agent/.codex/auth.json:ro"],
+        absent=[".credentials.json", ".codex", "--env-file"],
+    ),
+    "subscription": SimpleNamespace(
+        toml='[agent]\nclis = ["claude", "codex"]\n',
+        env={},
+        absent=[".credentials.json", ".codex", "--env-file"],
+        absent_env=["CLAUDE_CODE_OAUTH_TOKEN"],
+    ),
+    "subscription-exported-token": SimpleNamespace(
+        toml='[agent]\nclis = ["claude", "codex"]\n',
+        env={"CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_EXPORT"},
+        env_file=["CLAUDE_CODE_OAUTH_TOKEN=SYNTHETIC_EXPORT"],
+        absent=[".credentials.json", ".codex"],
+    ),
+    "api-key": SimpleNamespace(
+        toml='[agent]\nclis = ["claude", "codex"]\nauth = "api_key"\n',
+        env={"ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC"},
+        stored={"codex": "SYNTHETIC_STORED_CODEX"},
+        env_file=[
+            "ANTHROPIC_API_KEY=SYNTHETIC_ANTHROPIC",
+            "OPENAI_API_KEY=SYNTHETIC_STORED_CODEX",
+        ],
+        absent=[".credentials.json", ".codex"],
     ),
 }
 
@@ -236,8 +258,10 @@ def test_shell_forwards_only_the_credentials_the_project_permits(
     spec = _CREDENTIAL_CASES[case]
     for key, value in spec.env.items():
         monkeypatch.setenv(key, value)
+    for app, token in getattr(spec, "stored", {}).items():
+        auth_token.store_token(token, app)
     _write_logins()
-    (project / ".booley" / "booley.toml").write_text(spec.toml, encoding="utf-8")
+    (project / ".booley" / "booley.toml").write_text(spec.toml, encoding="utf-8", newline="\n")
     runner = _runner(project)
 
     argv = runner.ephemeral_argv(["true"], tty=False)

@@ -5,18 +5,20 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import posixpath
 import re
 import shlex
 import stat
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, cast
 
 from fusesoc.vlnv import Vlnv
 
+from booley.flows import source_paths
 from booley.flows.base import DEFAULT_TIMEOUT_S, SubprocessResult
 from booley.flows.job_estimates import sim_resource_flags
 from booley.flows.job_resources import resolved_source_bytes
@@ -30,7 +32,6 @@ from booley.flows.sim.build_session import (
     verify_existing_build_inputs,
 )
 from booley.flows.sim.config import resolve_pre_sim_build_access, resolve_pre_sim_commands
-from booley.flows.sim.coverage_overlay import coverage_overlay_vlnv
 from booley.flows.sim.coverage_record import CoverageFinding
 from booley.flows.sim.execution.attempt import ProcessInvoker
 from booley.flows.sim.execution.contract import (
@@ -45,7 +46,6 @@ from booley.flows.sim.execution.engine import (
     BUILD_LEASE_ENDED,
     PreparedOrdinaryGroup,
     SimulationExecution,
-    simulation_adapter_kind,
     simulation_target_environment,
     target_test_plan,
 )
@@ -56,14 +56,14 @@ from booley.flows.sim.execution.freshness import (
 )
 from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
+from booley.flows.target_test_plan_loading import simulation_adapter_kind
 from booley.flows.terminal_progress import announce_unit
 from booley.flows.test_runs import TestRun
 from booley.fusesoc.fusesoc_registry import (
     FuseSocError,
+    canonical_project_path,
     core_target_coverage_errors,
     coverage_target_metadata_errors,
-    mirrored_export_name,
-    native_cores_ignored,
 )
 from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
@@ -296,7 +296,7 @@ class VerilatorCoverageExecution:
             timeout_s=DEFAULT_TIMEOUT_S,
             simulator_environment=simulation_target_environment(self._handle),
             commands=self._commands(),
-            run_cwd=work.run_cwd,
+            run_cwd=Path(work.run_cwd),
             working_directory=self._handle.project_root,
             resource_flags=sim_resource_flags(coverage=True, trace=work.trace),
         )
@@ -429,7 +429,8 @@ def prepare_coverage_collection(
     coverage_errors = core_target_coverage_errors(handle.core_file, handle.name)
     if coverage_errors:
         raise ValueError("; ".join(coverage_errors))
-    inspection = TargetCatalog.build(handle.project_root).inspect(handle)
+    catalog = TargetCatalog.build(handle.project_root)
+    inspection = catalog.inspect(handle)
     if inspection.eda_tool != "verilator":
         raise ValueError("Verilator-native coverage requires a Verilator sim Target")
     resolved_errors = _resolved_coverage_errors(inspection, handle.name)
@@ -445,9 +446,8 @@ def prepare_coverage_collection(
             selector=handle.selector,
             toplevel=inspection.toplevel,
             harness=harness,
-            sources=tuple(_coverage_source(item) for item in inspection.inputs if _is_hdl(item)),
+            sources=_coverage_sources(catalog, handle, inspection),
             custom_main_hooks=hooks,
-            foreign_paths=MappingProxyType(_mirror_export_paths(handle, inspection, trace=trace)),
         ),
         selected_tests=_selected_runs(handle, inspection, selected_tests, test_runs),
         artifact_root=artifact_root,
@@ -467,7 +467,9 @@ def _selected_runs(
         return ()
     if test_runs is None:
         adapter = simulation_adapter_kind(inspection.eda_tool, inspection.flow_options)
-        plan = target_test_plan(handle, adapter, inspection.parameters)
+        plan = target_test_plan(
+            handle, adapter, inspection.parameters, eda_tool=inspection.eda_tool
+        )
         test_runs = plan.default_runs_for(selected_tests)
     names = [run.name for run in test_runs]
     tests = tuple(dict.fromkeys(run.test for run in test_runs))
@@ -544,31 +546,89 @@ def _is_hdl(item: TargetInput) -> bool:
     )
 
 
-def _mirror_export_paths(
-    handle: TargetHandle, inspection: TargetInspection, *, trace: bool
-) -> dict[str, str]:
-    """Map each input's private-mirror export name to its Project-relative path.
-
-    Empty unless the Project isolates native cores. The coverage build resolves
-    the Target's own core under the coverage overlay VLNV, so its files export
-    under that name; dependency cores keep their own.
-    """
-    if not native_cores_ignored(handle.project_root):
-        return {}
-    target_core = str(Vlnv(handle.vlnv))
-    overlay_core = coverage_overlay_vlnv(handle.vlnv, trace=trace)
-    return {
-        mirrored_export_name(
-            overlay_core if str(Vlnv(item.core)) == target_core else item.core, item.path
-        ): item.path
-        for item in inspection.inputs
-    }
-
-
 def _coverage_source(item: TargetInput) -> CoverageSource:
     return CoverageSource(
         native_path=item.path, path=item.path, kind="testbench" if "tb" in item.tags else "rtl"
     )
+
+
+def _coverage_sources(
+    catalog: TargetCatalog, handle: TargetHandle, inspection: TargetInspection
+) -> tuple[CoverageSource, ...]:
+    sources = [_coverage_source(item) for item in inspection.inputs if _is_hdl(item)]
+    compiled_paths = {posixpath.normpath(source.path.replace("\\", "/")) for source in sources}
+    seen_headers: set[tuple[str, str]] = set()
+    root = handle.project_root.resolve()
+    core_roots = source_paths.core_files_roots(catalog, handle, include_providers=False)
+    for item in inspection.inputs:
+        if not item.is_include or item.file_type in {"cSource", "cppSource"}:
+            continue
+        for header in _exported_header_sources(item, root, core_roots, compiled_paths):
+            key = (header.native_path, header.path)
+            if key not in seen_headers:
+                seen_headers.add(key)
+                sources.append(header)
+    return tuple(sources)
+
+
+def _header_copyto_path(item: TargetInput, project_path: str) -> str | None:
+    copyto = item.attributes.get("copyto")
+    if not isinstance(copyto, str) or not copyto:
+        return None
+    raw = copyto.replace("\\", "/")
+    if raw.endswith("/"):
+        raw = f"{raw}{PurePosixPath(project_path).name}"
+    if (
+        PurePosixPath(raw).is_absolute()
+        or Path(raw).is_absolute()
+        or ".." in PurePosixPath(raw).parts
+    ):
+        return None
+    normalized = posixpath.normpath(raw)
+    return None if normalized == "." else normalized
+
+
+def _exported_header_sources(
+    item: TargetInput, root: Path, core_roots: Mapping[str, Path], compiled_paths: set[str]
+) -> tuple[CoverageSource, ...]:
+    raw_path = item.path.replace("\\", "/")
+    if (
+        not raw_path
+        or PurePosixPath(raw_path).is_absolute()
+        or Path(raw_path).is_absolute()
+        or ".." in PurePosixPath(raw_path).parts
+    ):
+        return ()
+    project_path = posixpath.normpath(raw_path)
+    if project_path == "." or project_path in compiled_paths:
+        return ()
+    candidate = root / project_path
+    if not candidate.is_file() or Path(canonical_project_path(root, candidate)).is_absolute():
+        return ()
+    core_vlnv = Vlnv(item.core)
+    files_root = core_roots.get(str(core_vlnv))
+    if files_root is None:
+        return ()
+    try:
+        rel_to_core = os.path.relpath(candidate, files_root.resolve()).replace("\\", "/")
+    except ValueError:
+        return ()
+    export_path = posixpath.normpath(f"src/{core_vlnv.sanitized_name}/{rel_to_core}")
+    mappings: list[CoverageSource] = []
+    if not export_path.startswith("..") and export_path != ".":
+        mappings.append(
+            CoverageSource(
+                native_path=export_path, path=project_path, kind="foreign", export_qualified=True
+            )
+        )
+    copyto_path = _header_copyto_path(item, project_path)
+    if copyto_path is not None:
+        mappings.append(
+            CoverageSource(
+                native_path=copyto_path, path=project_path, kind="foreign", export_qualified=True
+            )
+        )
+    return tuple(mappings)
 
 
 def _failed_build_result(
@@ -616,7 +676,7 @@ def _snapshot_pre_sim_state(
     surface = resolve_target_compile_surface(handle)
     return _PreSimSnapshot(
         compile_surface=surface,
-        compile_hashes=project_compile_surface(surface, include_operational_cores=True),
+        compile_hashes=project_compile_surface(surface),
         build_inputs=snapshot_build_inputs(prepared),
         image=_image_identity(prepared.build_root, artifact_paths),
         raw=snapshot_artifact(request.raw_path),
@@ -635,10 +695,7 @@ def _verify_pre_sim_state(
     before: _PreSimSnapshot,
 ) -> None:
     verify_existing_build_inputs(prepared, before.build_inputs)
-    if (
-        project_compile_surface(before.compile_surface, include_operational_cores=True)
-        != before.compile_hashes
-    ):
+    if project_compile_surface(before.compile_surface) != before.compile_hashes:
         raise SimulationBuildSlotError("Project compile inputs changed during Pre-Sim Commands")
     if _image_identity(prepared.build_root, artifact_paths) != before.image:
         raise SimulationBuildSlotError("coverage image changed during Pre-Sim Commands")

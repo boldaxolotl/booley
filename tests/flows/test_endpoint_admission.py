@@ -28,7 +28,7 @@ from booley.flows.endpoint_state import EndpointState
 from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.runtime import job_slots
+from booley.runtime import job_slots, resource_history
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EndpointOutcome,
@@ -38,6 +38,7 @@ from booley.runtime.endpoint_execution import (
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV, ExecutionId
 from booley.runtime.filesystem_utils import safe_rmtree
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.timefmt import utc_now_rfc3339
 from tests.flows.run_root_removal_support import NEEDS_PROC, RemovalRun, wait_until
 from tests.memory_budget_support import fail_budget
 from tests.oom_priority_support import (
@@ -195,6 +196,28 @@ def test_withdrawn_queued_run_reports_cancelled(
         "withdrawn (booley_cancel) before it started."
     )
     assert harness.invocations == []
+
+
+def _only_report_elapsed(runtime: Path, harness: _Harness) -> float:
+    (path,) = (runtime / "reports" / harness.flow.name).glob("*/report.json")
+    return json.loads(path.read_text(encoding="utf-8"))["elapsed_s"]
+
+
+@pytest.mark.usefixtures("memory_runtime")
+def test_admission_rejection_elapsed_is_its_own_wait(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    report_clock: Callable[[float], None],
+    runtime: Path,
+) -> None:
+    def refusing_acquire(*_args: object, **_kwargs: object) -> object:
+        report_clock(2.0)
+        raise job_slots.ClaimLostError("vanished")
+
+    monkeypatch.setattr(job_slots.SlotStore, "acquire", refusing_acquire)  # boundary: slot store
+    harness.execute()
+
+    assert _only_report_elapsed(runtime, harness) == 2.0
 
 
 @pytest.mark.usefixtures("memory_runtime")
@@ -1241,13 +1264,16 @@ def test_requeued_job_reports_only_its_final_attempt(
     runtime: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    report_clock: Callable[[float], None],
 ) -> None:
     def first() -> EndpointOutcome:
         print("attempt 1 verdict")
+        report_clock(3.0)
         return _killed("attempt 1 report")
 
     def second() -> EndpointOutcome:
         print("attempt 2 verdict")
+        report_clock(4.0)
         return EndpointOutcome(report_text="attempt 2 report")
 
     harness = _requeue_harness("synth", memory_runtime, runtime, monkeypatch)
@@ -1261,6 +1287,8 @@ def test_requeued_job_reports_only_its_final_attempt(
     assert "attempt 2 report" in report["report_text"]
     assert "attempt 1" not in report_path.read_text(encoding="utf-8")
     assert report["detail"]["oom_requeue"]["attempts"] == 2
+    # The Job's time from the start of the invocation: both attempts.
+    assert report["elapsed_s"] == 7.0
     assert "attempt 1" not in result.outcome.report_text
     # The streams keep the killed attempt's output, with the marker line before attempt 2's.
     assert capsys.readouterr().out.splitlines() == [
@@ -1611,3 +1639,76 @@ def test_failed_thread_count_releases_the_memory_reservation(
 
     # The claim was admitted before the count failed; nothing may stay reserved.
     assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
+
+
+def _append_peaks(booley_dir: Path, *peaks: tuple[str, float]) -> None:
+    """Add each Target's synth peak (MiB) to the Resource History, as a finished Job would."""
+    records = [
+        {
+            "key": {"target": target, "phase": "synth", "flags": [], "test_run": ""},
+            "peak_memory_mb": peak,
+            "wall_s": 1.0,
+            "finished_at": utc_now_rfc3339(),
+        }
+        for target, peak in peaks
+    ]
+    resource_history.append_records(booley_dir, records)
+
+
+@pytest.mark.parametrize(
+    ("first", "later", "reservation_mb", "warning"),
+    (
+        pytest.param((), (("a", 400.0),), 500.0, None, id="measured"),
+        pytest.param(
+            (),
+            (("a", 2000.0),),
+            None,
+            "Memory estimate 2500 MiB exceeds the Memory Budget of 1000 MiB; this Job ran alone.",
+            id="over-budget",
+        ),
+        pytest.param(
+            (),
+            (("b", 400.0),),
+            None,
+            "No memory measurement yet for synth on Target a; this Job ran alone, "
+            "and later runs are sized from its measurement.",
+            id="still-unknown",
+        ),
+        pytest.param((("a", 400.0),), (("a", 600.0),), 500.0, None, id="already-sized"),
+    ),
+)
+def test_a_queued_job_is_planned_again_from_the_history(
+    memory_runtime: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: tuple[tuple[str, float], ...],
+    later: tuple[tuple[str, float], ...],
+    reservation_mb: float | None,
+    warning: str | None,
+) -> None:
+    """A Job queued behind a run-alone Job is sized by the history as it is when it starts."""
+    if first:
+        _append_peaks(memory_runtime, *first)
+    holder_store = job_slots.SlotStore(job_slots.slots_dir(memory_runtime))
+    holders: list[job_slots.SlotToken] = []
+
+    def finish_first_run(_seconds: float) -> None:
+        _append_peaks(memory_runtime, *later)
+        holder_store.release(holders[0])
+
+    class ReleasingStore(job_slots.SlotStore):
+        def __init__(self, root: Path, **kwargs: Any) -> None:
+            super().__init__(root, sleep=finish_first_run, **kwargs)
+
+    monkeypatch.setattr(job_slots, "SlotStore", ReleasingStore)  # boundary: store poll sleep
+    flow = AsicSynthesizeFlow()
+    alone = job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True)
+    with _holding(memory_runtime, alone) as tokens:
+        holders.extend(tokens)
+        with AdmissionGate(flow, _selection_prepared(flow, runtime)).enter() as context:
+            (holder,) = _held(memory_runtime, job_slots.CLASS_MEMORY)
+            assert (holder.memory.reservation_mb, holder.memory.run_alone) == (
+                reservation_mb,
+                reservation_mb is None,
+            )
+            assert context.memory_warning == warning

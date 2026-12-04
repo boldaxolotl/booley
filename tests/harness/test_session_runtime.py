@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from _thread import interrupt_main
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from pathlib import Path
@@ -95,17 +95,19 @@ def workspace(tmp_path: Path) -> Path:
     return ws
 
 
+@pytest.mark.parametrize("entry", [sr.up, sr.ensure])  # `ensure` is what starts the relay
 def test_session_up_waits_for_lifecycle_lock(
     workspace: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    entry: Callable[[Path], object],
 ) -> None:
     lock_path = tmp_path / "host-config" / "locks" / "docker-lifecycle.lock"
     waiting = observe_lifecycle_contention(monkeypatch)
 
     with held_lifecycle_lock(lock_path) as holder, ThreadPoolExecutor(max_workers=1) as executor:
-        result = executor.submit(sr.up, workspace)
+        result = executor.submit(entry, workspace)
         assert waiting.wait(hang_guard_s())
         # Without a spec `up` refuses at once, so only a held lock keeps it pending.
         assert not result.done()
@@ -133,16 +135,40 @@ def test_doctor_start_checks_recovery_after_taking_lifecycle_lock(
     assert issuance_invalidation.pending_invalidations() == (str(tmp_path / "another-project"),)
 
 
-def _spec(**kwargs) -> dict:
+def _spec(app: str = "claude", **kwargs) -> dict:
     defaults = {
         "booley_dir_source": "/c/ws/i2c/.booley",
         "mcp_start_command": dc.mcp_post_start_command(),
     }
-    return build_spec("claude", **{**defaults, **kwargs})
+    return build_spec(app, **{**defaults, **kwargs})
 
 
 def _flag_values(argv: list[str], flag: str) -> list[str]:
     return [argv[i + 1] for i, a in enumerate(argv) if a == flag]
+
+
+def test_container_matches_issuance_ignores_leftover_claude_token(
+    pinnable: FakeDocker, workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    legacy = tmp_path / "config" / "booley" / "claude-oauth-token"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"SYNTHETIC_STORED_TOKEN\n")
+    (workspace / ".booley").mkdir()
+    (workspace / ".booley" / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\n')
+    spec = _issued_spec(workspace, credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
+    state = _issued_container(spec, workspace)
+    state["Config"]["Env"] = [
+        item for item in state["Config"]["Env"] if not item.startswith("CLAUDE_CODE_OAUTH_TOKEN=")
+    ]
+
+    assert _resumes(pinnable, spec, workspace, state)
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED_TOKEN")
+    assert not _resumes(pinnable, spec, workspace, state)
+    state["Config"]["Env"].append("CLAUDE_CODE_OAUTH_TOKEN=SYNTHETIC_EXPORTED_TOKEN")
+    assert _resumes(pinnable, spec, workspace, state)
 
 
 class TestContainerName:
@@ -1632,7 +1658,7 @@ class TestImageDriftWarning:
 
 
 class TestStaleBooleyBakeWarning:
-    """The stale-wheel guard: `up` compares the image's build-fingerprint label
+    """The stale-wheel guard: `up` compares the image's wheel-source fingerprint label
     against the current checkout and warns when the session would run stale
     Booley code. Advisory only — no verdict (pip install, unlabeled image) must
     stay silent."""
@@ -1912,9 +1938,11 @@ class TestT3CodeRelay:
         other = tmp_path / "other"
         other.mkdir()
         _issue_on(started, other, monkeypatch)
+        (other / ".booley" / "booley.toml").write_text('[project]\nname = "other"\n', newline="\n")
 
         first, _ = relay_cli.up(workspace)
         second, _ = relay_cli.up(other)
+        relay_cli.down(other)  # stopped, its root still there: its record keeps its port
         relay_cli.down(workspace)
         again, notice = relay_cli.up(workspace)
         relay_cli.down(workspace)
@@ -1930,6 +1958,7 @@ class TestT3CodeRelay:
         assert moved not in {first, second}
         assert f"127.0.0.1:{first} is held" in warning
         assert "must pair again" in warning
+        assert relay_cli.up(other) == (second, "")
 
     def record_port(self, root: Path, port: int) -> None:
         """Record *port* for the Project at *root*, as an earlier `session up` and `down` did."""
@@ -1943,6 +1972,128 @@ class TestT3CodeRelay:
             "process": None,
         }
         t3_relay.relay_store().write(str(root.resolve()), json.dumps(document))
+
+    @pytest.mark.parametrize("gone", ["missing-root", "no-project-file", "root-is-file"])
+    def test_session_up_drops_relay_records_of_projects_that_are_gone(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+        gone: str,
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        roots = [tmp_path / "gone-a", tmp_path / "gone-b"]
+        for root in roots:
+            if gone == "no-project-file":
+                (root / ".booley" / "logs").mkdir(parents=True)
+                (root / ".booley" / "logs" / "run.log").write_bytes(b"left over\n")
+            elif gone == "root-is-file":
+                root.write_bytes(b"")
+        for root, port in zip(roots, relay_ports, strict=False):
+            self.record_port(root, port)
+
+        assert relay_cli.up(workspace) == (relay_ports[0], "")
+
+        assert not any(t3_relay.relay_store().path(str(root.resolve())).exists() for root in roots)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+    @pytest.mark.skipif(
+        sys.platform != "win32" and os.geteuid() == 0, reason="root ignores permissions"
+    )
+    def test_session_up_keeps_the_relay_record_of_an_unreadable_root(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        locked = tmp_path / "locked"
+        (locked / "project" / ".booley").mkdir(parents=True)
+        self.record_port(locked / "project", relay_ports[0])
+        locked.chmod(0)
+        try:
+            port, _ = relay_cli.up(workspace)
+        finally:
+            locked.chmod(0o700)
+
+        assert port != relay_ports[0]
+        assert t3_relay.relay_store().path(str((locked / "project").resolve())).exists()
+
+    def test_session_up_keeps_the_relay_record_of_a_running_relay_whose_root_is_gone(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        t3_relay.start(gone, "c")
+        key = str(gone.resolve())
+        gone.rmdir()
+        try:
+            relay_cli.up(workspace)
+            record = t3_relay.relay_store().read(key)
+        finally:
+            assert t3_relay.stop(gone)
+
+        assert record is not None
+        assert record["process"] is not None
+
+    def test_session_up_drops_the_relay_record_whose_process_has_exited(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from booley.core.process_identity import ProcessIdentity
+
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        t3_relay.start(gone, "c")
+        key = str(gone.resolve())
+        document = t3_relay.relay_store().read(key)
+        assert document is not None
+        identity = ProcessIdentity.from_payload(document["process"])
+        assert identity is not None
+        t3_relay._terminate(identity.pid)  # the relay dies; its record still names it
+
+        assert relay_cli.up(workspace) == (relay_ports[0], "")
+
+        assert not t3_relay.relay_store().path(key).exists()
+
+    def test_session_up_keeps_the_relay_record_of_a_project_with_an_external_booley_dir(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        external = tmp_path / "external"
+        external.mkdir()
+        (external / "booley.toml").write_text('[project]\nname = "ext"\n', newline="\n")
+        stopped = tmp_path / "stopped"
+        stopped.mkdir()
+        with monkeypatch.context() as scoped:
+            scoped.setenv("BOOLEY_DIR", str(external))
+            kept = t3_relay.start(stopped, "c").port
+            t3_relay.stop(stopped)
+
+        port, _ = relay_cli.up(workspace)
+
+        assert port != kept
+        assert t3_relay.relay_store().path(str(stopped.resolve())).exists()
 
     def test_a_held_recorded_port_moves_to_the_next_port_up_not_the_first_free_one(
         self, workspace: Path, relay_cli: SimpleNamespace, relay_ports: range
@@ -3750,6 +3901,10 @@ def test_enter_passes_worktree_cwd_to_docker_exec(tmp_path, monkeypatch):
     argv = runs[0].argv
     assert argv[argv.index("--workdir") + 1] == cwd, "linked worktree cwd must reach docker exec"
     assert argv.index("--workdir") < argv.index(container)
+    # No shell starts the command, so Booley sets the PWD a shell would (Claude's header).
+    at = argv.index(f"PWD={cwd}")
+    assert argv[at - 1] == "-e"
+    assert at < argv.index(container)
     assert argv[-2:] == ["printf", "a b;$HOME"]
     assert any(argv[i : i + 3] == ["python3", "-P", "-m"] for i in range(len(argv))), (
         "supervisor bootstrap must ignore worktree import shadowing"

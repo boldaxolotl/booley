@@ -22,16 +22,14 @@ from booley.flows.sim.adapter_transport import (
     AdapterTestResult,
     AdapterTraceResult,
     AdapterTransportIdentity,
+    partial_result_identity,
     write_adapter_result,
 )
 from booley.flows.sim.build import PreparedSimulationBuild
-from booley.flows.sim.coverage_overlay import CoverageOverlay
 from booley.flows.sim.execution import engine
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
 from booley.flows.sim.flow import SimRequest, SimulateFlow
 from booley.flows.sim.record.coverage_execution import _coverage_observation
-from booley.flows.sim.staged_input_ledger import StagedInputLedger
-from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     VERILATOR_COVERAGE_INSTRUMENTATION,
@@ -55,6 +53,8 @@ from booley.runtime import resource_history
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.targets.catalog import TargetCatalog
 from tests.canned_process_support import canned_command, measured_flow
+from tests.flows.sim.test_verilator_coverage_collector import _HEADER as _COV_HEADER
+from tests.flows.sim.test_verilator_coverage_collector import _native_entry, _PresenceExecution
 
 
 def _pre_sim_config(root: Path, text: str) -> None:
@@ -207,7 +207,11 @@ def test_execution_uses_simulation_build_and_authenticated_run_adapters(
         assert build.collector == PINNED_VERILATOR
         assert captured["prepare"]["variant"] == "coverage"
         assert "g" in captured["prepare"]["build_root"].parts
-        assert captured["prepare"]["resolution_vlnv"] == "::coverage:0"
+        patch = captured["prepare"]["option_patch"]
+        assert patch is not None, "a coverage build resolves the authored Target with a patch"
+        switches = VERILATOR_COVERAGE_INSTRUMENTATION
+        assert patch.add_options["verilator_options"] == switches
+        assert patch.remove_options["verilator_options"] == ("--coverage", *switches)
         assert captured["work"].plusargs[-1] == f"+verilator+coverage+file+{raw_path}"
         assert "BOOLEY_COVERAGE_RUN_ID=run:001:wrap" in captured["run_script"]
         assert run.verdict == "pass"
@@ -855,7 +859,7 @@ def _execution_fixture(
         target=handle.selector,
         target_identity=handle.identity,
         resolved=SimpleNamespace(
-            vlnv="acme:demo:counter-booleycoverage:1",
+            vlnv="acme:demo:counter:1",
             cocotb_module="test_counter" if cocotb else "",
             parameters={},
             files=files,
@@ -873,9 +877,6 @@ def _execution_fixture(
     captured["cocotb"] = cocotb
     raw_path = tmp_path / "artifacts" / "raw.dat"
     monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.write_coverage_overlay", _fake_overlay(tmp_path)
-    )
-    monkeypatch.setattr(
         "booley.flows.sim.execution.engine.prepare_simulation_build",
         _fake_prepare(prepared, captured),
     )
@@ -891,18 +892,6 @@ def _execution_fixture(
     )
     target = CoverageTarget(handle.identity, handle.selector, "counter_tb", "generated_main", ())
     return execution, target, raw_path, captured
-
-
-def _fake_overlay(tmp_path: Path):
-    def fake_overlay(*args, **kwargs):
-        return CoverageOverlay(
-            tmp_path / "missing-overlay.core",
-            "::coverage:0",
-            TraceMode.VCD_FIFO,
-            StagedInputLedger(tmp_path / ".booley", tmp_path),
-        )
-
-    return fake_overlay
 
 
 def _fake_prepare(prepared, captured):
@@ -986,6 +975,8 @@ def _fake_simulator(captured, script: str) -> None:
             selected_tests=work.tests,
             result_path=Path(work.adapter_result_path),
         )
+        if captured.get("partial"):
+            identity = partial_result_identity(identity)
         write_adapter_result(identity, result)
     if "hook_events" in captured and "BOOLEY_COVERAGE_HOOK_EVIDENCE" in exports:
         document = {
@@ -1520,6 +1511,19 @@ _OUTCOME_CASES = [
     ),
     pytest.param(
         {
+            "result": replace(
+                _row("timeout", detail="t", termination="timeout", failure_kind="timeout"),
+                trace=AdapterTraceResult("incident", detail="trace conversion had not finished"),
+            ),
+            "partial": True,
+            "process": SubprocessResult(returncode=1),
+        },
+        ("timeout", _ABORTED),
+        ["COV_SIMULATION_ABORTED"],
+        id="pending-partial-timeout",
+    ),
+    pytest.param(
+        {
             "result": _row(
                 "fail", detail="d", termination="fatal_init", failure_kind="missing_input"
             )
@@ -1688,3 +1692,206 @@ def _observations(node) -> list[dict]:
     if isinstance(node, list):
         return [item for value in node for item in _observations(value)]
     return []
+
+
+def _write_exported_header_project(root: Path, mode: str, *, version: int = 1) -> None:
+    rels = (
+        "rtl/counter.sv",
+        "tb/counter_tb.sv",
+        "defs.svh",
+        "rtl/inc/defs.svh",
+        "rtl/inc/untyped.svh",
+        "rtl/inc/copied.svh",
+        "shared/defs.svh",
+        "sub/inc/dep.vh",
+    )
+    for rel in rels:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("// stub\n", encoding="utf-8", newline="\n")
+    dep_file = "inc/dep.vh" if mode == "native" else "sub/inc/dep.vh"
+    dep_shared = (
+        "      - ../shared/defs.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+        if mode == "native"
+        else ""
+    )
+    outside = ""
+    if mode == "native":
+        ext = root.parent / "outside" / "ext.svh"
+        ext.parent.mkdir(parents=True, exist_ok=True)
+        ext.write_text("// ext\n", encoding="utf-8", newline="\n")
+        outside = (
+            "      - ../outside/ext.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+        )
+        esc = root / "rtl" / "inc" / "escape.svh"
+        try:
+            esc.symlink_to(ext)
+        except OSError:
+            pass
+        else:
+            outside += "      - rtl/inc/escape.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+    dep_core = (
+        f"CAPI=2:\nname: acme:demo:dep:1\nfilesets:\n  rtl:\n    files:\n"
+        f"      - {dep_file}: {{file_type: verilogSource, is_include_file: true}}\n{dep_shared}"
+        "targets:\n  default:\n    filesets: [rtl]\n"
+    )
+    main_core = (
+        f"CAPI=2:\nname: acme:demo:counter:{version}\nfilesets:\n  rtl:\n    files:\n"
+        "      - rtl/counter.sv: {file_type: systemVerilogSource}\n"
+        "      - defs.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+        "      - rtl/inc/defs.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+        "      - rtl/inc/copied.svh: {file_type: systemVerilogSource, is_include_file: true, copyto: include/copied.svh}\n"
+        f"      - rtl/inc/untyped.svh: {{is_include_file: true}}\n{outside}"
+        "    depend: [acme:demo:dep:1]\n  dup_inc:\n    files:\n"
+        "      - rtl/counter.sv: {file_type: systemVerilogSource, is_include_file: true}\n"
+        "  tb:\n    files:\n      - tb/counter_tb.sv: {file_type: systemVerilogSource}\n    tags: [tb]\n"
+        "targets:\n  sim:\n    flow: sim\n    default_tool: verilator\n    flow_options:\n"
+        "      tool: verilator\n    filesets: [rtl, dup_inc, tb]\n    toplevel: counter_tb\n"
+    )
+    if mode == "native":
+        (root / "counter.core").write_text(main_core, encoding="utf-8", newline="\n")
+        (root / "sub" / "dep.core").write_text(dep_core, encoding="utf-8", newline="\n")
+        return
+    ignore = "ignore_native_cores = true\n" if mode == "ignore-native-cores" else ""
+    _pre_sim_config(root, f"[stealth]\nenabled = true\n{ignore}")
+    cores_dir = root / ".booley" / "cores"
+    cores_dir.mkdir(parents=True, exist_ok=True)
+    (cores_dir / "counter.core").write_text(main_core, encoding="utf-8", newline="\n")
+    (cores_dir / "dep.core").write_text(dep_core, encoding="utf-8", newline="\n")
+
+
+@pytest.mark.parametrize("mode", ["native", "plain-stealth", "ignore-native-cores"])
+def test_prepare_and_collect_normalizes_exported_headers_in_every_project_mode(
+    tmp_path: Path, mode: str
+) -> None:
+    proj, proj_v2 = tmp_path / "proj", tmp_path / "proj_v2"
+    _write_exported_header_project(proj, mode, version=1)
+    _write_exported_header_project(proj_v2, mode, version=2)
+    dep_rel = "inc/dep.vh" if mode == "native" else "sub/inc/dep.vh"
+    c1 = "src/acme_demo_counter_1"
+    own = (
+        "rtl/counter.sv",
+        "tb/counter_tb.sv",
+        "defs.svh",
+        "rtl/inc/defs.svh",
+        "rtl/inc/untyped.svh",
+    )
+    ext = ("/usr/local/share/verilator/include/verilated.v", "src/external_lib_1/defs.svh")
+    raw_files = [
+        *(f"{c1}/{p}" for p in own),
+        "include/copied.svh",
+        f"src/acme_demo_dep_1/{dep_rel}",
+        *ext,
+    ]
+    expected = {*own, "rtl/inc/copied.svh", "sub/inc/dep.vh", *ext}
+    if mode == "native":
+        raw_files.extend(["src/shared/defs.svh", f"{c1}/../outside/ext.svh"])
+        expected.update({"shared/defs.svh", f"{c1}/../outside/ext.svh"})
+    payload = _COV_HEADER + "".join(
+        _native_entry("line", "block", line=idx).replace("rtl/counter.sv", path)
+        for idx, path in enumerate(raw_files, start=1)
+    )
+    req = prepare_coverage_collection(
+        TargetCatalog.build(proj).select("sim", for_flow="sim"),
+        selected_tests=("wrap",),
+        artifact_root=tmp_path / "artifacts",
+    )
+    declared = {s.path for s in req.target.sources}
+    assert not ({"../outside/ext.svh", "rtl/inc/escape.svh"} & declared)
+    result = collect(req, _PresenceExecution(payload))
+    assert result.status == "complete"
+    by_src = {p.identity.source: p for p in result.points}
+    assert set(by_src) == expected and set(result.native_sources) == expected
+    assert by_src["rtl/counter.sv"].disposition == {"kind": "eligible"}
+    assert all(
+        by_src[s].disposition == {"kind": "unscored"} for s in expected - {"rtl/counter.sv"}
+    )
+    req_v2 = prepare_coverage_collection(
+        TargetCatalog.build(proj_v2).select("sim", for_flow="sim"),
+        selected_tests=("wrap",),
+        artifact_root=tmp_path / "artifacts_v2",
+    )
+    res_v2 = collect(
+        req_v2, _PresenceExecution(payload.replace("acme_demo_counter_1", "acme_demo_counter_2"))
+    )
+    assert {p.identity.source: p.id for p in res_v2.points}["rtl/inc/defs.svh"] == by_src[
+        "rtl/inc/defs.svh"
+    ].id
+
+
+def test_exported_header_collisions_and_provider_cores(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    for rel in (
+        "rtl/top.sv",
+        "c1/defs.svh",
+        "c2/defs.svh",
+        "rtl/inc/dir_hdr.svh",
+        "rtl/inc/c_hdr.h",
+        "inc/prov.svh",
+    ):
+        (proj / rel).parent.mkdir(parents=True, exist_ok=True)
+        (proj / rel).write_text("// stub\n", encoding="utf-8", newline="\n")
+    (proj / "c1" / "a.core").write_text(
+        "CAPI=2:\nname: acme:demo:c1:1\nfilesets:\n  rtl:\n    files:\n"
+        "      - defs.svh: {file_type: systemVerilogSource, is_include_file: true, copyto: shared/defs.svh}\n"
+        "targets:\n  default:\n    filesets: [rtl]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (proj / "c2" / "b.core").write_text(
+        "CAPI=2:\nname: acme:demo:c2:1\nfilesets:\n  rtl:\n    files:\n"
+        "      - defs.svh: {file_type: systemVerilogSource, is_include_file: true, copyto: shared/defs.svh}\n"
+        "targets:\n  default:\n    filesets: [rtl]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _pre_sim_config(proj, "[stealth]\nenabled = true\n")
+    cores = proj / ".booley" / "cores"
+    cores.mkdir(parents=True, exist_ok=True)
+    (cores / "prov.core").write_text(
+        "CAPI=2:\nname: acme:demo:prov:1\n"
+        "provider: {name: github, user: acme, repo: prov, version: v1}\n"
+        "filesets:\n  rtl:\n    files:\n"
+        "      - inc/prov.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+        "targets:\n  default:\n    filesets: [rtl]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (cores / "top.core").write_text(
+        "CAPI=2:\nname: acme:demo:top:1\nfilesets:\n  rtl:\n    files:\n"
+        "      - rtl/top.sv: {file_type: systemVerilogSource}\n"
+        "      - rtl/inc/dir_hdr.svh: {file_type: systemVerilogSource, is_include_file: true, copyto: incdir/}\n"
+        "      - rtl/inc/missing.svh: {file_type: systemVerilogSource, is_include_file: true}\n"
+        "    depend: [acme:demo:c1:1, acme:demo:c2:1, acme:demo:prov:1]\n"
+        "  chdr:\n    files:\n      - rtl/inc/c_hdr.h: {file_type: cSource, is_include_file: true}\n"
+        "targets:\n  sim:\n    flow: sim\n    default_tool: verilator\n    flow_options:\n"
+        "      tool: verilator\n    filesets: [rtl]\n    toplevel: top\n"
+        "  sim_c:\n    flow: sim\n    default_tool: verilator\n    flow_options:\n"
+        "      tool: verilator\n    filesets: [rtl, chdr]\n    toplevel: top\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    catalog = TargetCatalog.build(proj)
+    req = prepare_coverage_collection(
+        catalog.select("sim", for_flow="sim"),
+        selected_tests=("wrap",),
+        artifact_root=tmp_path / "artifacts",
+    )
+    req_c = prepare_coverage_collection(
+        catalog.select("sim_c", for_flow="sim"),
+        selected_tests=("wrap",),
+        artifact_root=tmp_path / "artifacts_c",
+    )
+    assert "rtl/inc/missing.svh" not in {s.path for s in req.target.sources}
+    assert "rtl/inc/c_hdr.h" not in {s.path for s in req_c.target.sources}
+    raw = ("shared/defs.svh", "src/acme_demo_prov_1/inc/prov.svh", "incdir/dir_hdr.svh")
+    payload = _COV_HEADER + "".join(
+        _native_entry("line", "block", line=idx).replace("rtl/counter.sv", path)
+        for idx, path in enumerate(raw, start=1)
+    )
+    result = collect(req, _PresenceExecution(payload))
+    assert result.status == "complete"
+    assert set(result.native_sources) == {
+        "shared/defs.svh",
+        "src/acme_demo_prov_1/inc/prov.svh",
+        "rtl/inc/dir_hdr.svh",
+    }

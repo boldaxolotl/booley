@@ -296,7 +296,7 @@ def test_shard_benchmark_selects_the_ordinary_python_job_set(
             )
             for override in (
                 {"shard-count": "1"},
-                {"shard-count": "3"},
+                {"shard-count": "2"},
                 {"scheduler": "worksteal"},
             )
         ),
@@ -422,7 +422,7 @@ def test_package_inventory_inputs_select_their_image_gates(path: str, stable_bas
     ("paths", "categories", "jobs"),
     [
         pytest.param(
-            ["docs/setup.md", "src/booley/data/docker/Dockerfile"],
+            ["docs/setup.md", "src/booley/data/docker/Dockerfile.wheel"],
             {"docs", "docker_toolchain"},
             {"docs-check", "package-artifacts", "bwave-smoke"},
             id="docker-and-docs",
@@ -673,10 +673,88 @@ def test_pull_request_test_changes_require_flake_stress(
     if registered:
         legs["windows"] = list(registered)
     assert json.loads(outputs["stress_matrix"])["include"] == [
-        {"name": f"{os_}-3.14", "os": f"{os_}-latest", "python": "3.14", "modules": modules}
+        {
+            "name": f"{os_}-3.14",
+            "os": f"{os_}-latest",
+            "python": "3.14",
+            "modules": modules,
+            "count": 10,
+        }
         for os_, modules in legs.items()
     ]
-    assert outputs["stress_count"] == "10"
+    assert "stress_count" not in outputs
+    assert _jobs(outputs)[STRESS_JOB] is True
+    assert STRESS_JOB in _required(outputs)
+
+
+_SESSION_6 = tuple(f"tests/session/test_m{i}.py" for i in range(6))
+
+
+@pytest.mark.parametrize(
+    ("modified", "added", "registered", "expected"),
+    [
+        pytest.param(
+            dict.fromkeys(_SESSION_6, 55),
+            {},
+            _SESSION_6,
+            [("ubuntu", [*_SESSION_6], 7), ("windows", [*_SESSION_6], 4)],
+            id="mid-sized-diff",
+        ),
+        pytest.param(
+            dict.fromkeys(_SESSION_6, 90),
+            {"tests/session/test_new.py": 10},
+            (*_SESSION_6, "tests/session/test_new.py"),
+            [
+                ("ubuntu", [*_SESSION_6, "tests/session/test_new.py"], 4),
+                ("windows", ["tests/session/test_new.py"], 10),
+            ],
+            id="windows-degrades-to-added",
+        ),
+        pytest.param(
+            dict.fromkeys(_SESSION_6, 90),
+            {},
+            _SESSION_6,
+            [("ubuntu", [*_SESSION_6], 4)],
+            id="windows-omitted-linux-kept",
+        ),
+        pytest.param(
+            {
+                **{f"tests/unit/test_u{i}.py": 150 for i in range(6)},
+                "tests/session/test_win.py": 10,
+            },
+            {},
+            ("tests/session/test_win.py",),
+            [("windows", ["tests/session/test_win.py"], 10)],
+            id="linux-omitted-windows-kept",
+        ),
+    ],
+)
+def test_flake_stress_plans_windows_budget_and_degradation_independently(
+    tmp_path: Path,
+    modified: dict[str, int],
+    added: dict[str, int],
+    registered: tuple[str, ...],
+    expected: list[tuple[str, list[str], int]],
+) -> None:
+    repo, _ = _repository(tmp_path)
+    _write(repo, "tests/os_specific.py", f"OS_SPECIFIC_TESTS: tuple[str, ...] = {registered!r}\n")
+    for path in modified:
+        _write(repo, path, "def test_seed():\n    pass\n")
+    _commit(repo, "seed")
+    _git(repo, "checkout", "-b", "feature")
+    for path, count in (modified | added).items():
+        _write(repo, path, "".join(f"def test_case_{i}():\n    pass\n" for i in range(count)))
+    _commit(repo, "change tests")
+    _git(repo, "checkout", "main")
+    head = _merge(repo, "feature")
+
+    outputs = _classify(repo, "", head, event_name="pull_request", head_ref="codex/feature")
+
+    assert json.loads(outputs["stress_matrix"])["include"] == [
+        {"name": f"{o}-3.14", "os": f"{o}-latest", "python": "3.14", "modules": m, "count": n}
+        for o, m, n in expected
+    ]
+    assert "stress_count" not in outputs
     assert _jobs(outputs)[STRESS_JOB] is True
     assert STRESS_JOB in _required(outputs)
 
@@ -739,8 +817,8 @@ def test_rename_classifies_both_old_and_new_paths(tmp_path: Path) -> None:
         RISCV_IMAGE_FILES
         | {
             ".dockerignore",
-            "src/booley/data/docker/Dockerfile",
             "src/booley/data/docker/Dockerfile.riscv",
+            "src/booley/data/docker/Dockerfile.substrate",
             # The tooling key and its publisher decide which toolchain the
             # RISC-V candidate composes, so they must run the full lane.
             ".github/scripts/riscv_tooling.py",
@@ -939,7 +1017,7 @@ _TODAYS_LINUX_FULL_COMMAND = (
 )
 
 
-def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(tmp_path: Path) -> None:
+def test_default_linux_inputs_shard_ubuntu_in_three_and_keep_linux_command(tmp_path: Path) -> None:
     repo, base, head = _merged_source_change(tmp_path)
     workflow = yaml.safe_load((_ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8"))
     full_step = next(
@@ -951,17 +1029,17 @@ def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(tmp_pat
         "include": [
             *(
                 {
-                    "name": f"ubuntu-{python}-shard-{index + 1}-of-2",
+                    "name": f"ubuntu-{python}-shard-{index + 1}-of-3",
                     "os": "ubuntu-latest",
                     "python": python,
                     "mode": "shard",
                     "group": f"linux-{python}",
                     "shard_index": index,
-                    "shard_count": 2,
+                    "shard_count": 3,
                     "mark_expression": "not native_bwave",
                 }
                 for python in ("3.11",)
-                for index in range(2)
+                for index in range(3)
             ),
             {
                 "name": "windows-3.11-compatibility",
@@ -992,6 +1070,8 @@ def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(tmp_pat
             ),
         ]
     }
+    assert build_test_matrix(10) == todays_matrix
+    default_opts = {"shard-count": "3", "scheduler": "loadscope", "shard-benchmark": "false"}
 
     for event in ("pull_request", "push", "workflow_call"):
         outputs = _classify(
@@ -1000,22 +1080,18 @@ def test_default_linux_inputs_shard_ubuntu_in_two_and_keep_linux_command(tmp_pat
             head,
             event_name=event,
             windows_shard_count=10,
-            linux_options={
-                "shard-count": "2",
-                "scheduler": "loadscope",
-                "shard-benchmark": "false",
-            },
+            linux_options=None if event == "push" else default_opts,
         )
         rendered = full_step["run"].replace(
             "${{ needs.changes.outputs.linux_scheduler }}", outputs["linux_scheduler"]
         )
 
         assert json.loads(outputs["test_matrix"]) == todays_matrix
-        assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("2", "loadscope")
+        assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("3", "loadscope")
         assert " ".join(rendered.split()) == _TODAYS_LINUX_FULL_COMMAND
 
 
-@pytest.mark.parametrize("count", [1, 3])
+@pytest.mark.parametrize("count", [1, 2])
 def test_linux_shard_dispatch_emits_matrix_for_a_count_and_scheduler(
     tmp_path: Path, count: int
 ) -> None:

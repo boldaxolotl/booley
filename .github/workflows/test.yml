@@ -36,7 +36,7 @@ on:
         description: Ubuntu Python 3.11 shard count (1 = one complete-suite job)
         required: true
         type: choice
-        default: "2"
+        default: "3"
         options:
           - "1"
           - "2"
@@ -115,7 +115,6 @@ jobs:
       linux_shard_count: ${{ steps.classify.outputs.linux_shard_count }}
       linux_scheduler: ${{ steps.classify.outputs.linux_scheduler }}
       stress_matrix: ${{ steps.classify.outputs.stress_matrix }}
-      stress_count: ${{ steps.classify.outputs.stress_count }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,7 +142,7 @@ jobs:
           --event-name "${EVENT_NAME}" --head-ref "${HEAD_REF}" --ref "${REF}"
           --windows-shard-count "${{ inputs.windows_shard_count || '4' }}"
           --windows-shard-benchmark "${{ inputs.windows_shard_benchmark || false }}"
-          --linux-shard-count "${{ inputs.linux_shard_count || '2' }}"
+          --linux-shard-count "${{ inputs.linux_shard_count || '3' }}"
           --linux-scheduler "${{ inputs.linux_scheduler || 'loadscope' }}"
           --linux-shard-benchmark "${{ inputs.linux_shard_benchmark || false }}"
           --riscv-measurement "${{ inputs.riscv_measurement || 'automatic' }}"
@@ -153,7 +152,10 @@ jobs:
     name: release-semantic
     needs: changes
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    # Step runtime stays bounded by the 60 s budget below; 10 m only backstops
+    # hangs without cancelling a finished job during runner finalization stalls
+    # or a cold pip-cache purge plus retries.
+    timeout-minutes: 10
     steps:
       - name: Start duration budget clock
         id: duration-clock
@@ -492,7 +494,8 @@ jobs:
       PYTHONFAULTHANDLER: "1"
     strategy:
       fail-fast: false
-      # The Windows leg exists only when a changed module is registered OS-specific.
+      # Each leg carries its own modules and repeat count; the Windows leg exists
+      # only when OS-specific changed modules fit its budget.
       matrix: ${{ fromJSON(needs.changes.outputs.stress_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -523,7 +526,7 @@ jobs:
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
           STRESS_MODULES: ${{ toJSON(matrix.modules) }}
-          STRESS_COUNT: ${{ needs.changes.outputs.stress_count }}
+          STRESS_COUNT: ${{ matrix.count }}
           HEADROOM: ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }}
           TEST_TIMEOUT: ${{ runner.os == 'Windows' && '120' || '60' }}
         run: |
@@ -1426,7 +1429,7 @@ jobs:
       - name: Prepare isolated validation temp directories
         shell: bash
         run: |
-          for validation in agent-policy t3code t3code-tools openroad verible chrome isolation fifo native-fst verilator coverage-release simulator cocotb; do
+          for validation in agent-policy t3code t3code-policy t3code-tools claude-headers openroad verible chrome isolation fifo native-fst verilator coverage-release simulator cocotb; do
             install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/${validation}"
           done
 
@@ -1498,6 +1501,23 @@ jobs:
               booley-test python /work/.github/scripts/verify_t3code_agent_tools.py
               --evidence /validation-tmp/t3code-tools.json
 
+          # Booley routes Claude calls by the PWD and thread id that T3 Code's launcher gives it
+          # (#6290). This fails when a T3 Code or Claude Code pin change stops that.
+          - name: Run T3 Code Claude header probe
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/claude-headers
+            run: >-
+              .github/scripts/run_with_container_cleanup.sh
+              booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-claude-headers
+              docker run --rm --init --network none --user agent
+              --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-claude-headers
+              --tmpfs /home/agent:uid=1000,gid=1000,mode=700
+              --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
+              --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
+              -e TMPDIR=/validation-tmp
+              booley-test python /work/.github/scripts/verify_t3code_claude_headers.py
+              --evidence /validation-tmp/claude-headers.json
+
           - name: Run Verible production-image end-to-end test
             env:
               VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/verible
@@ -1519,6 +1539,19 @@ jobs:
               "${BOOLEY_DOCKER_NAME_PREFIX}"
               pytest tests/docker/test_sandbox_headless_chrome_e2e.py
               -q --tb=short -rs --basetemp "${VALIDATION_TMP}/pytest"
+
+          - name: Run T3 Code policy production-image test
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/t3code-policy
+              TMPDIR: ${{ runner.temp }}/bwave-smoke/t3code-policy
+              BOOLEY_DOCKER_NAME_PREFIX: booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-t3policy
+            run: |
+              .github/scripts/run_with_container_cleanup.sh \
+                "${BOOLEY_DOCKER_NAME_PREFIX}" \
+                pytest tests/docker/test_t3code_policy_e2e.py \
+                -q --tb=short -rs --basetemp "${VALIDATION_TMP}/pytest" \
+                --junitxml "${VALIDATION_TMP}/junit.xml"
+              python3 -c 'import sys, xml.etree.ElementTree as ET; r = ET.parse(sys.argv[1]).getroot(); ts = r if r.tag == "testsuite" else r.find("testsuite"); assert ts is not None and int(ts.attrib["tests"]) >= 2 and int(ts.attrib.get("skipped", 0)) == 0, ts.attrib if ts is not None else None' "${VALIDATION_TMP}/junit.xml"
 
           - name: Run sandbox isolation suite
             env:
@@ -1712,6 +1745,8 @@ jobs:
           path: |
             ${{ runner.temp }}/bwave-smoke/t3code/t3code.json
             ${{ runner.temp }}/bwave-smoke/t3code-tools/t3code-tools.json
+            ${{ runner.temp }}/bwave-smoke/claude-headers/claude-headers.json
+            ${{ runner.temp }}/bwave-smoke/t3code-policy/junit.xml
           if-no-files-found: warn
           retention-days: 14
 

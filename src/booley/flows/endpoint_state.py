@@ -313,11 +313,9 @@ class EndpointState(ABC):
         self._reserved_invocation_dir = None
 
     def invoke_endpoint(
-        self, prepared: PreparedExecution, *, admission: object | None, started: float
+        self, prepared: PreparedExecution, *, admission: object | None
     ) -> EndpointOutcome:
-        return endpoint_session.invoke_endpoint(
-            self, prepared, admission=admission, started=started
-        )
+        return endpoint_session.invoke_endpoint(self, prepared, admission=admission)
 
     def finish_execution(
         self, prepared: PreparedExecution, outcome: EndpointOutcome

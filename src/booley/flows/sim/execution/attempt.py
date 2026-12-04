@@ -107,7 +107,7 @@ def _authenticate_attempt(
         )
     except OSError as exc:
         return AdapterAttemptOutcome(process, None, str(exc), "runtime")
-    if fallback and not (process.timed_out or result.termination == "completed"):
+    if fallback and not (process.timed_out or _published_after_simulation(result)):
         return AdapterAttemptOutcome(process, None, None, "runtime")
     if fallback:
         try:
@@ -117,6 +117,15 @@ def _authenticate_attempt(
                 process, result, f"could not promote adapter partial evidence: {exc}", "cleanup"
             )
     return AdapterAttemptOutcome(process, result, None)
+
+
+def _published_after_simulation(partial: AdapterResult) -> bool:
+    """Whether a partial was published after the Simulation ended.
+
+    Every pending trace partial carries trace evidence, and the mid-run progress
+    partial never does, so the partial's termination stands after a plain exit.
+    """
+    return partial.trace is not None
 
 
 __all__ = [

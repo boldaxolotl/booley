@@ -26,6 +26,7 @@ from booley.core.build_paths import work_root_for
 from booley.flows.base import SubprocessResult
 from booley.flows.builtin_cli import parse_request
 from booley.flows.reservation_phases import ReservationShrinker
+from booley.flows.synth import openroad_reuse
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import fusesoc_registry
 from booley.mcp.base import EXIT_SUCCESS
@@ -75,7 +76,7 @@ class Bench:
     #: Every boundary command, in order.
     commands: list[list[str]] = field(default_factory=list)
     openroad_calls: int = 0
-    #: Read the SDC in place in the Project, as projection mode (ignore_native_cores) does.
+    #: Read the SDC in place in the Project, as an SDC the export leaves in place does.
     sdc_in_place: bool = False
     #: Runs after the Yosys stage's file writes when set; may return a result.
     on_yosys: Callable[[], SubprocessResult | None] | None = None
@@ -248,7 +249,13 @@ def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Bench:
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
     monkeypatch.setenv("PRJ_LIB_DIR", str(bench.lib))
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    monkeypatch.setenv("BOOLEY_IMAGE_BUILT_AT", "2026-11-01T00:00:00Z")
+    monkeypatch.delenv("BOOLEY_IMAGE_BUILT_AT", raising=False)
+    for name, value in _IMAGE_VALUES.items():
+        monkeypatch.setenv(name, value)
+    (tmp_path / "dpkg-status").write_text("Package: base\n")
+    monkeypatch.setattr(  # boundary: the Sandbox's package database
+        openroad_reuse, "_DPKG_STATUS", tmp_path / "dpkg-status", raising=False
+    )
     for name in ("BOOLEY_RUN_ID", "LD_PRELOAD", "LD_AUDIT", "RSZ_MT_SLEW_BIAS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("BOOLEY_STATE_FILE", str(tmp_path / "state.json"))
@@ -310,6 +317,14 @@ def test_unchanged_rerun_reuses_openroad_with_producer_label(bench: Bench) -> No
     assert f"BOOLEY_OPENROAD_REUSED: run_id={producer}" in run_log.read_text()
 
 
+_IMAGE_VALUES = {
+    "BOOLEY_PAYLOAD_FINGERPRINT": "payload-1",
+    "BOOLEY_VERSION": "1.0.0",
+    "BOOLEY_SOURCE_REVISION": "abc123",
+    "BOOLEY_SANDBOX_FLAVOR": "full",
+}
+
+
 def _append(path: Path, text: str) -> None:
     path.write_text(path.read_text() + text)
 
@@ -325,7 +340,11 @@ _KEYED_CHANGES: dict[str, Callable[[Bench, pytest.MonkeyPatch], None]] = {
     "wire_rc": lambda b, _: _append(b.lib / "nangate45/Nangate45.rc", "# changed\n"),
     "sdc_content": lambda b, _: setattr(b, "sdc", SDC.replace("4.0", "5.0")),
     "openroad_binary": lambda b, _: _append_bytes(b.root / "bin" / "openroad", b"\0"),
-    "image_identity": lambda _, mp: mp.setenv("BOOLEY_IMAGE_BUILT_AT", "2026-11-02T00:00:00Z"),
+    "package_inventory": lambda b, _: _append(b.root / "dpkg-status", "Package: extra\n"),
+    "payload_fingerprint": lambda _, mp: mp.setenv("BOOLEY_PAYLOAD_FINGERPRINT", "payload-2"),
+    "image_version": lambda _, mp: mp.setenv("BOOLEY_VERSION", "1.0.1"),
+    "revision": lambda _, mp: mp.setenv("BOOLEY_SOURCE_REVISION", "def456"),
+    "flavor": lambda _, mp: mp.setenv("BOOLEY_SANDBOX_FLAVOR", "slim"),
     "booley_version": lambda _, mp: mp.setattr(booley, "__version__", "0.0.0+changed"),
     "environment": lambda _, mp: mp.setenv("RSZ_MT_SLEW_BIAS", "1"),
 }
@@ -346,6 +365,37 @@ def test_changing_one_keyed_input_misses(
 
     bench.run_fresh()
     bench.run_hit()
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("BOOLEY_CONTAINER", None),
+        ("BOOLEY_PAYLOAD_FINGERPRINT", ""),
+        ("BOOLEY_PAYLOAD_FINGERPRINT", "unknown"),
+        ("BOOLEY_VERSION", ""),
+        ("BOOLEY_VERSION", "unknown"),
+    ],
+    ids=[
+        "outside_sandbox",
+        "payload_empty",
+        "payload_unknown",
+        "version_empty",
+        "version_unknown",
+    ],
+)
+def test_unidentifiable_sandbox_never_reuses(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, name: str, value: str | None
+) -> None:
+    monkeypatch.setenv("BOOLEY_IMAGE_BUILT_AT", "2026-11-01T00:00:00Z")  # ignored, never trusted
+    if value is None:
+        monkeypatch.delenv(name)
+    else:
+        monkeypatch.setenv(name, value)
+
+    bench.run_fresh()
+    bench.run_fresh()
+    assert not (bench.slot_root / "slot.json").exists()
 
 
 _UNPROVABLE_SDC_LINES = {

@@ -33,7 +33,6 @@ from .record.planning import (
     WorkloadDiagnostic,
     workload_diagnostic,
 )
-from .record_presentation import _simulation_record_recovery_detail
 from .record_scaffold import _SimulationRecordRun, _SimulationRecordSteps
 from .test_selection import _get_test_names
 
@@ -53,6 +52,18 @@ if TYPE_CHECKING:
 def _manifest_run_groups(manifest: SimulationRecordManifest) -> tuple[tuple[TestRun, ...], ...]:
     """The Test Runs of each work item, exactly as the manifest froze them."""
     return SimulationRecordManifestView(manifest).test_run_groups
+
+
+def _simulation_record_recovery_detail(
+    status: SimulationRecordRecoveryStatus,
+) -> dict[str, object]:
+    """Translate record-owned recovery state into the endpoint's flat shape."""
+    return {
+        "manifest_sha256": status.manifest_sha256,
+        "completed": list(status.completed),
+        "interrupted": list(status.interrupted),
+        "pending": list(status.pending),
+    }
 
 
 def _fresh_simulation_record_recovery_detail(
@@ -78,6 +89,7 @@ class SimulationRecordResumeMixin:
         endpoint_kind: str
         _args: SimRequest
         _target_handles: dict[str, TargetHandle]
+        _resumed_run_cwd: Mapping[str, object] | None
         _test_runs: TestRunInvocation
 
         @property
@@ -274,6 +286,7 @@ class SimulationRecordResumeMixin:
         # frozen Test is a changed workload, not a selection error.
         self._test_runs.resolved[(str(Path(request.work_dir)), selector)] = runs
         self._target_handles = {selector: validated.target_handles[0]}
+        self._resumed_run_cwd = view.run_cwd
         return (selector,), _get_test_names(request.work_dir)
 
     def _resume_simulation_record(

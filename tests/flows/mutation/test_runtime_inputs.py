@@ -28,6 +28,7 @@ from booley.flows.sim.backends import cocotb_results as cr
 from booley.flows.sim.execution import engine
 from booley.fusesoc.fusesoc_registry import ResolvedFile
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_SUCCESS, EndpointOutcome
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.flows.mutation.test_flow import (
     _SCOPE,
     _fake_proc,
@@ -71,12 +72,16 @@ def _copyto_run(
     launch: Any = None,
     staged_before: str | None = None,
     staged_inode: list[int] | None = None,
+    run_cwd: str | None = "run",
+    view: bool = False,
 ) -> tuple[EndpointOutcome, Path]:
     """Run a whole one-Mutant campaign whose Target ``copyto``s ``vectors.hex`` (issue #2061).
 
     The adapter's run half is real and starts the stand-in ``Vtb`` of *binary* in the
-    configured ``run_cwd`` (``run``); *launch(cmd, original)* may replace a launch of the
-    run half.  Returns the campaign result and the ``run`` directory.
+    configured *run_cwd* (``run``; ``None`` leaves it unset under ``sim-run-view``, in a Git
+    Project that tracks a ``vectors.hex`` of other bytes; *view* does so with ``run`` set);
+    *launch(cmd, original)* may
+    replace a launch of the run half.  Returns the campaign result and the ``run`` directory.
     """
     # The real run half is a child `python -m booley...` started in the checkout.
     monkeypatch.setenv("PYTHONPATH", str(Path(booley.__file__).resolve().parents[1]))
@@ -100,11 +105,20 @@ def _copyto_run(
 
     monkeypatch.setattr(engine, "prepare_simulation_build", _prepare)
     (tmp_path / ".booley").mkdir(exist_ok=True)
-    (tmp_path / ".booley" / "booley.toml").write_text(
-        '[project]\nname = "demo"\n\n[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
-    )
+    toml = '[project]\nname = "demo"\n\n[flows.sim]\n'
+    if run_cwd is not None:
+        toml += f'run_cwd = "{run_cwd}"\n'
+    if run_cwd is None or view:
+        isolate_git(tmp_path, monkeypatch)
+        init_repo(tmp_path)
+        (tmp_path / (run_cwd or ".")).mkdir(exist_ok=True)
+        (tmp_path / (run_cwd or ".") / "vectors.hex").write_bytes(b"other\n")
+        commit_all(tmp_path)
+        toml += '\n[features]\nenable = ["sim-run-view"]\n'
+    (tmp_path / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
     run_dir = tmp_path / "run"
-    run_dir.mkdir(exist_ok=True)
+    if run_cwd is not None and "{" not in run_cwd:
+        run_dir.mkdir(exist_ok=True)
     if staged_before is not None:
         (run_dir / "vectors.hex").write_text(staged_before, encoding="utf-8")
         if staged_inode is not None:
@@ -149,12 +163,17 @@ def test_a_run_stages_the_copyto_input_for_baseline_and_mutant(
     assert _ledger_records(tmp_path) == []
 
 
+@pytest.mark.parametrize(
+    ("run_cwd", "view"),
+    [("run", False), ("runs/{attempt}", False), (None, False), ("run", True)],
+    ids=["fixed", "templated", "own", "view"],
+)
 @pytest.mark.parametrize("adapter", _ADAPTERS)
 def test_pinned_runs_stage_inputs_for_every_adapter(
-    tmp_path: Path, monkeypatch, adapter: str
+    tmp_path: Path, monkeypatch, adapter: str, run_cwd: str | None, view: bool
 ) -> None:
     seen: list[tuple[tuple[str, ...], str | None]] = []
-    run_dir = tmp_path / "run"
+    launched_in: list[Path] = []
     passing_line = cr.format_results_line(
         cr.results_payload(
             cr.CocotbResults(state=cr.STATE_OK, tests=(cr.CocotbTest("t", "tb", cr.VERDICT_PASS),))
@@ -162,17 +181,80 @@ def test_pinned_runs_stage_inputs_for_every_adapter(
     )
 
     def _launch(cmd):
-        staged = run_dir / "vectors.hex"
+        work = launched_work(cmd)
+        launched_in.append(Path(work.run_cwd))
+        staged = Path(work.run_cwd) / "vectors.hex"
         text = staged.read_text(encoding="utf-8") if staged.is_file() else None
-        seen.append((launched_work(cmd).runtime_inputs, text))
+        seen.append((work.runtime_inputs, text))
         return _fake_proc(rc=0, stdout=passing_line if adapter == "cocotb" else "passed")
 
-    result, _ = _copyto_run(tmp_path, monkeypatch, adapter, launch=_launch)
+    result, run_dir = _copyto_run(
+        tmp_path, monkeypatch, adapter, launch=_launch, run_cwd=run_cwd, view=view
+    )
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     assert seen == [(("vectors.hex",), _PAYLOAD)] * 2  # the baseline and the Mutant
-    assert list(run_dir.iterdir()) == []
     assert _overlays(tmp_path) == []
+    assert [p for p in tmp_path.rglob("*") if "{" in p.name or "}" in p.name] == []
+    if run_cwd == "run" and not view:
+        assert launched_in == [run_dir] * 2
+        assert list(run_dir.iterdir()) == []
+        return
+    # A templated run_cwd: each launch ran in its own filled directory, removed afterwards.
+    assert len(set(launched_in)) == 2
+    if run_cwd is None or view:  # the own directory leaves the tracked file as it was (#6424)
+        assert all(
+            tmp_path.joinpath(".booley/.runtime/sim-runs") in p.parents for p in launched_in
+        )
+        assert all(p.name == run_cwd for p in launched_in if view)
+        assert not any(tmp_path.joinpath(".booley/.runtime/sim-runs").rglob("*"))
+        assert (tmp_path / (run_cwd or ".") / "vectors.hex").read_bytes() == b"other\n"
+        return
+    assert all(p.parent == tmp_path / "runs" for p in launched_in)
+    assert list((tmp_path / "runs").iterdir()) == []
+
+
+def test_unusable_templated_run_directory_is_an_infrastructure_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A claim that fails (``runs`` is a link) ends the baseline without launching anything."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "foreign.txt").write_text("keep\n", encoding="utf-8")
+    (tmp_path / "runs").symlink_to(elsewhere, target_is_directory=True)
+    launches: list[object] = []
+
+    result, _ = _copyto_run(
+        tmp_path,
+        monkeypatch,
+        launch=lambda cmd: launches.append(cmd) or _fake_proc(),
+        run_cwd="runs/{attempt}",
+    )
+
+    assert result.exit_code == EXIT_ERROR
+    assert "RESULT: ERROR (baseline:" in result.report_text
+    assert "contains a link" in result.report_text
+    assert launches == []
+    assert [p.name for p in elsewhere.iterdir()] == ["foreign.txt"]
+    locks = resolve_checkout_booley_dir(tmp_path) / ".runtime/simulation-run-locks"
+    assert list(locks.glob("*.lock")) == []
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_unremovable_templated_run_directory_keeps_the_launch_an_infrastructure_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A launch that leaves a FIFO in its run directory cannot be cleaned: not a Target verdict."""
+
+    def _launch(cmd):
+        os.mkfifo(Path(launched_work(cmd).run_cwd) / "pipe")
+        return _fake_proc(rc=0, stdout="passed")
+
+    result, _ = _copyto_run(tmp_path, monkeypatch, launch=_launch, run_cwd="runs/{attempt}")
+
+    assert result.exit_code == EXIT_ERROR
+    assert "RESULT: ERROR (baseline:" in result.report_text
+    assert "unsafe run-directory entry" in result.report_text
 
 
 def test_staged_input_is_removed_after_timeout(tmp_path: Path, monkeypatch) -> None:

@@ -25,12 +25,13 @@ concurrency:
 
 jobs:
   # Selects the runtime base every image of this run builds on. A release-tag
-  # push must find the published `:main` base compatible with this tree and
-  # fails here otherwise. A dispatch builds, pushes and verifies its own
-  # candidate-scoped base when `:main` lacks this tree's contract, so a branch
-  # that changes the base can still produce candidate images. The candidate
-  # build only reads the shared runtime-base cache scope: `docker-base-publish.yml`
-  # is its only writer, and nothing here moves `:main`.
+  # push must find a published `:contract-<hash>` or `:main` base compatible
+  # with this tree and fails here otherwise. A dispatch builds, pushes and
+  # verifies its own candidate-scoped base when neither carries this tree's
+  # contract, so a branch that changes the base can still produce candidate
+  # images. The candidate build only reads the shared runtime-base cache scope:
+  # `docker-base-publish.yml` is its only writer, and nothing here moves `:main`
+  # or `:contract-<hash>`.
   runtime-base:
     name: Stable runtime base
     runs-on: ubuntu-latest
@@ -67,6 +68,7 @@ jobs:
         run: >-
           python .github/scripts/docker_base_contract.py --repo .
           --publish-decision "${BASE_REF}"
+          --try-contract-tag
           --github-output "${GITHUB_OUTPUT}"
 
       - name: Resolve compatible stable runtime base
@@ -81,6 +83,7 @@ jobs:
         run: >-
           python .github/scripts/docker_base_contract.py --repo .
           --resolver remote --resolve-image "${BASE_REF}"
+          --try-contract-tag
           --github-output "${GITHUB_OUTPUT}"
 
       - name: Compute candidate stable-base metadata
@@ -144,7 +147,7 @@ jobs:
           else
             source=published
             image="${PUBLISHED_IMAGE}"
-            line="Stable runtime base: published :main ${image}"
+            line="Stable runtime base: published ${image}"
           fi
           {
             echo "image=${image}"
@@ -182,7 +185,6 @@ jobs:
             echo "version=$(cat VERSION)"
             echo "revision=$(git rev-parse --short HEAD)"
             echo "source_updated_at=$(git log -1 --format=%cI HEAD)"
-            echo "image_built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
             echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
             echo "substrate_inputs=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
@@ -269,7 +271,6 @@ jobs:
             BOOLEY_VERSION=${{ steps.version.outputs.version }}
             BOOLEY_SOURCE_REVISION=${{ steps.version.outputs.revision }}
             BOOLEY_SOURCE_UPDATED_AT=${{ steps.version.outputs.source_updated_at }}
-            BOOLEY_IMAGE_BUILT_AT=${{ steps.version.outputs.image_built_at }}
             BOOLEY_PAYLOAD_FINGERPRINT=${{ steps.version.outputs.wheel_source_fingerprint }}
             BOOLEY_WHEEL_SHA256=${{ steps.wheel.outputs.wheel_sha256 }}
           labels: |
@@ -313,7 +314,6 @@ jobs:
             echo "version=$(cat VERSION)"
             echo "revision=$(git rev-parse --short HEAD)"
             echo "source_updated_at=$(git log -1 --format=%cI HEAD)"
-            echo "image_built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
             echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
             echo "standard_substrate_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
@@ -395,7 +395,6 @@ jobs:
             BOOLEY_VERSION=${{ steps.version.outputs.version }}
             BOOLEY_SOURCE_REVISION=${{ steps.version.outputs.revision }}
             BOOLEY_SOURCE_UPDATED_AT=${{ steps.version.outputs.source_updated_at }}
-            BOOLEY_IMAGE_BUILT_AT=${{ steps.version.outputs.image_built_at }}
             BOOLEY_PAYLOAD_FINGERPRINT=${{ steps.version.outputs.wheel_source_fingerprint }}
             BOOLEY_WHEEL_SHA256=${{ steps.wheel.outputs.wheel_sha256 }}
           labels: |

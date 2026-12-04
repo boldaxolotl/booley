@@ -160,9 +160,4 @@ def resolve_target_execution_ref(
             f"Target execution reference {ref.identity!r} does not match "
             f"selected handle {handle.identity!r}"
         )
-    return fusesoc_registry.resolve_target_handle(
-        handle,
-        build_root=build_root,
-        library_plan=fusesoc_registry.build_library_plan(handle.project_root, build_root),
-        runner=runner,
-    )
+    return fusesoc_registry.resolve_target_handle(handle, build_root=build_root, runner=runner)

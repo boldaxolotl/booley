@@ -28,7 +28,6 @@ from booley.flows.sim.build_session import (
     snapshot_generation_files,
 )
 from booley.fusesoc import selftest_overlay
-from booley.fusesoc.core_projection import isolated_core_path
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.test_build_reuse import _handle
@@ -106,62 +105,6 @@ def test_slot_uses_durable_target_identity_not_selector_spelling(tmp_path: Path)
     assert simulation_build_slot(first) == simulation_build_slot(alias)
     assert simulation_build_slot(first) != simulation_build_slot(second)
     assert len(simulation_build_slot(first).name) <= 20
-
-
-def test_compile_surface_includes_only_resolved_operational_core_projections(
-    tmp_path: Path,
-) -> None:
-    authored = tmp_path / ".booley" / "cores" / "design.core"
-    authored.parent.mkdir(parents=True)
-    authored.write_text("CAPI=2:\nname: ::design:0\n", encoding="utf-8")
-    overlay = authored.with_name("design.booleytrace.core")
-    generated = isolated_core_path(tmp_path, overlay)
-    generated.parent.mkdir(parents=True)
-    generated.write_text(
-        "CAPI=2:\n"
-        "# Booley stealth core projection: .booley/cores/design.booleytrace.core\n"
-        "name: ::design-booleytrace:0\n",
-        encoding="utf-8",
-    )
-    foreign = generated.parent / "foreign.core"
-    foreign.write_text("CAPI=2:\nname: ::foreign:0\n", encoding="utf-8")
-    linked = generated.parent / "booley-isolated-linked.core"
-    linked.symlink_to(generated.name)
-
-    compile_surface = TargetCompileSurface(tmp_path, (authored, foreign, linked), (generated,))
-    surface = project_compile_surface(compile_surface)
-    assert authored.relative_to(tmp_path).as_posix() in surface
-    assert generated.relative_to(tmp_path).as_posix() not in surface
-    assert foreign.relative_to(tmp_path).as_posix() in surface
-    assert any(name.startswith(linked.relative_to(tmp_path).as_posix()) for name in surface)
-
-    linked.unlink()
-    compile_surface = TargetCompileSurface(tmp_path, (authored, foreign), (generated,))
-    surface = project_compile_surface(compile_surface)
-    prepared_surface = project_compile_surface(compile_surface, include_operational_cores=True)
-    assert generated.relative_to(tmp_path).as_posix() in prepared_surface
-    generated.write_text(generated.read_text(encoding="utf-8") + "# mutated\n", encoding="utf-8")
-    assert project_compile_surface(compile_surface) == surface
-    assert (
-        project_compile_surface(compile_surface, include_operational_cores=True)
-        != prepared_surface
-    )
-
-
-def test_compile_surface_hashes_foreign_isolated_cores_without_decoding(tmp_path: Path) -> None:
-    registry = isolated_core_path(tmp_path, tmp_path / ".booley/cores/design.core").parent
-    registry.mkdir(parents=True)
-    invalid_utf8 = registry / "booley-isolated-invalid.core"
-    invalid_utf8.write_bytes(b"\xff\n")
-    invalid_source = registry / "booley-isolated-foreign.core"
-    invalid_source.write_text(
-        "CAPI=2:\n# Booley stealth core projection: outside.core\n", encoding="utf-8"
-    )
-
-    compile_surface = TargetCompileSurface(tmp_path, (invalid_utf8, invalid_source), ())
-    surface = project_compile_surface(compile_surface)
-    assert invalid_utf8.relative_to(tmp_path).as_posix() in surface
-    assert invalid_source.relative_to(tmp_path).as_posix() in surface
 
 
 def test_generation_requires_lease(tmp_path: Path) -> None:
@@ -336,7 +279,7 @@ def test_compile_surface_tracks_symlinks_and_rejects_broken_inputs(tmp_path: Pat
     source.write_text("module source; endmodule", encoding="utf-8")
     link = tmp_path / "alias.sv"
     link.symlink_to(source.name)
-    surface = TargetCompileSurface(tmp_path, (link,), ())
+    surface = TargetCompileSurface(tmp_path, (link,))
     assert "alias.sv -> source.sv" in project_compile_surface(surface)
     source.unlink()
     with pytest.raises(SimulationBuildSlotError, match="not a file"):

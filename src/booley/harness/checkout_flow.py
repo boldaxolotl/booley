@@ -31,8 +31,8 @@ included) per run and is bounded by ``max(timeout, 60)`` seconds (the standalone
 timeout without one), so the caller's bound caps the call at ``max(t, 60) + t``.
 Outside ``ignore_native_cores`` Projects it prepares the Project's shared core view,
 which projects stealth cores into the checkout exactly as the Flow's own resolution
-does. It resolves the Target's own core: a Booley-generated overlay of a Flow is
-derived from the same base core and names the same files.
+does. It resolves the Target's own core, as the Flow does; a Flow's launcher patch
+adds only options and Booley's packaged files.
 
 The caller's ``PRJ_LIB_DIR`` is passed on resolved and refused inside a live root,
 also before the Job record and admission.
@@ -187,8 +187,8 @@ class CheckoutFlowResult:
     # Why the run failed or measured nothing: the Flow's own failure text, bounded; ``None``
     # when the run passed with values for every Target.
     excerpt: str | None = None
-    # The last report's ``elapsed_s``: the Flow's own time after admission; ``None`` when
-    # the run left no readable report.
+    # The last report's ``elapsed_s``: the Flow's whole invocation, its wait for admission
+    # included; ``None`` when the run left no readable report.
     elapsed_s: float | None = None
 
 
@@ -574,10 +574,7 @@ def preflight_main(argv: list[str] | None = None) -> int:
     else:
         try:
             resolved = fusesoc_registry.resolve_target_handle(
-                handle,
-                build_root=build_dir,
-                library_plan=fusesoc_registry.build_library_plan(root, build_dir),
-                export=False,
+                handle, build_root=build_dir, export=False
             )
         except fusesoc_registry.FuseSocError as exc:
             return _report_resolution_failure(exc)

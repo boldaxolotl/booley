@@ -18,15 +18,15 @@ def workspace(tmp_path: Path) -> Path:
     return ws
 
 
-def _spec(**kwargs) -> dict:
+def _spec(app: str = "claude", **kwargs) -> dict:
     defaults = {
         "booley_dir_source": "/c/ws/i2c/.booley",
         "mcp_start_command": dc.mcp_post_start_command(),
     }
-    return build_spec("claude", **{**defaults, **kwargs})
+    return build_spec(app, **{**defaults, **kwargs})
 
 
-def _argv(spec: dict, workspace: Path) -> list[str]:
+def _argv(spec: dict, workspace: Path) -> session_argv.DockerRunArgv:
     return session_argv.docker_run_argv(spec, workspace, "booley-session-i2c")
 
 
@@ -82,10 +82,18 @@ class TestDockerRunArgv:
         assert f"source={docker_mount_path(workspace)},target=/work,type=bind" in mounts
         assert "source=/c/ws/i2c/.booley,target=/booley,type=bind" in mounts
 
-    def test_readonly_credential_mounts_survive_translation(self, workspace: Path):
-        spec = _spec(login_source="/c/home/.credentials.json")
+    def test_readonly_credential_mounts_survive_translation(
+        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_CODEX_KEY")
+        spec = _spec(
+            app=dc.APP_CODEX,
+            policy="api_key",
+            token_source="/c/home/openai-api-key",
+            credentials={"OPENAI_API_KEY": "SYNTHETIC_CODEX_KEY"},
+        )
         mounts = _flag_values(_argv(spec, workspace), "--mount")
-        creds = [m for m in mounts if "claude-creds-seed" in m]
+        creds = [m for m in mounts if "booley-api-key-seed" in m]
         assert creds and creds[0].endswith(",readonly")
 
     def test_state_volume_basename_is_substituted(self, workspace: Path):
@@ -126,6 +134,26 @@ class TestDockerRunArgv:
         assert "CLAUDE_CODE_OAUTH_TOKEN" in env
         assert "sk-tok" not in str(argv)
         assert argv.environment["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-tok"
+
+
+def test_docker_run_argv_ignores_leftover_claude_token_and_forwards_export(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    legacy = tmp_path / "config" / "booley" / "claude-oauth-token"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"SYNTHETIC_STORED_TOKEN\n")
+    (workspace / ".booley").mkdir()
+    (workspace / ".booley" / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\n')
+    spec = _spec(credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
+
+    argv_unset = _argv(spec, workspace)
+    assert argv_unset.environment["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED_TOKEN")
+    argv_exported = _argv(spec, workspace)
+    assert argv_exported.environment["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_EXPORTED_TOKEN"
 
 
 class TestExecArgv:

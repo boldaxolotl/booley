@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import functools
+import os
 import shutil
 import sys
 import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from booley.core.host_shell import quote_arg
 from booley.flows.synth.recipe import synth_target_tools
-from booley.fusesoc import core_projection, fusesoc_registry, selftest_overlay
-from booley.fusesoc.core_projection import CoreProjectionError
+from booley.fusesoc import fusesoc_registry, selftest_overlay, stealth_cores
 from booley.fusesoc.fusesoc_registry import (
     DEFAULT_FUSESOC_CMD,
     CoreCollisionError,
@@ -65,10 +66,12 @@ from tests.fusesoc_test_support import (
     INHERITED_CORE_TEXT,
     fusesoc_setup_runner,
     relocated_project,
+    shadowed_stealth_project,
     symlinked_booley_dir,
     touch_declared_sources,
 )
 from tests.fusesoc_test_support import write_core as _write_core
+from tests.git_support import git
 
 detail_payload = functools.partial(_detail_payload, synth_tools=synth_target_tools)
 surface_payload = functools.partial(_surface_payload, synth_tools=synth_target_tools)
@@ -402,7 +405,7 @@ class TestStealthCores:
         cmd = _setup_cmd(tmp_path)
         assert cmd.count("--cores-root") == 1
 
-    def test_explicit_stealth_projects_core_into_repo_root(self, tmp_path: Path):
+    def test_explicit_stealth_uses_core_in_place(self, tmp_path: Path):
         booley_dir = tmp_path / ".booley"
         booley_dir.mkdir()
         (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
@@ -416,48 +419,14 @@ class TestStealthCores:
             (tmp_path / name).touch()
 
         cmd = _setup_cmd(tmp_path)
-        projected = tmp_path / ".booley-projected-design.core"
 
-        assert cmd.count("--cores-root") == 1
-        assert projected.is_file()
+        assert cmd.count("--cores-root") == 2
+        assert f"--stealth-core-root={_stealth_root(tmp_path).resolve()}" in cmd
         assert discover_cores(tmp_path) == [canonical]
         sources = _sources(tmp_path)
         assert sources.rtl_source_files == ("counter_pkg.sv", "counter.sv")
         assert sources.tb_files == ("tb_counter.sv",)
         assert _missing_sources(tmp_path) == []
-
-    def test_native_core_ignore_uses_only_private_stealth_registry(self, tmp_path: Path):
-        from booley.fusesoc.core_projection import isolated_registry_root
-
-        booley_dir = tmp_path / ".booley"
-        booley_dir.mkdir()
-        (booley_dir / "booley.toml").write_text(
-            "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"
-        )
-        canonical = _write_core(_stealth_root(tmp_path), create_sources=False)
-        (tmp_path / "native.core").write_text("CAPI=1\n", encoding="utf-8")
-
-        cmd = _setup_cmd(tmp_path)
-
-        roots = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--cores-root"]
-        assert roots == [str(isolated_registry_root(tmp_path))]
-        assert discover_cores(tmp_path) == [canonical]
-
-    def test_setup_command_refuses_foreign_expected_projection(self, tmp_path: Path):
-        from booley.fusesoc.core_projection import projected_core_path
-
-        booley_dir = tmp_path / ".booley"
-        booley_dir.mkdir()
-        (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-        canonical = _write_core(_stealth_root(tmp_path), create_sources=False)
-        projected = projected_core_path(tmp_path, canonical)
-        foreign_content = "CAPI=2:\nname: foreign::core:0\n"
-        projected.write_text(foreign_content, encoding="utf-8")
-
-        with pytest.raises(TargetResolutionError, match="refusing to overwrite non-Booley file"):
-            _setup_cmd(tmp_path)
-
-        assert projected.read_text(encoding="utf-8") == foreign_content
 
 
 # ---------------------------------------------------------------------------
@@ -933,6 +902,43 @@ def _edam_at(build_root: Path) -> tuple[Path, str]:
 
 
 class TestResolveTargetHandleMocked:
+    @pytest.mark.parametrize("case", ["unpatched", "stale", "stale-both-layouts"])
+    def test_unconfirmed_option_patch_fails_naming_the_target(self, tmp_path: Path, case: str):
+        from booley.fusesoc.launcher import OptionPatch
+
+        project = tmp_path / "proj"
+        _write_core(project / "ip")
+        build_root = tmp_path / "build"
+        patch = OptionPatch({"verilator_options": ("--trace",)}, {}, ())
+        edam_path, text = _edam_at(build_root)
+        runner = fusesoc_setup_runner(edam=(edam_path, text) if case == "unpatched" else None)
+        if case != "unpatched":  # a reused work root holds EDAMs that already have the patch
+            patched = text.replace(
+                "flatten: false\n", "flatten: false\n  verilator_options: [--trace]\n"
+            )
+            stale = [edam_path]
+            if case == "stale-both-layouts":
+                stale.append(edam_path.parent.with_name("sim-verilator") / edam_path.name)
+            for path in stale:
+                path.parent.mkdir(parents=True)
+                path.write_text(patched, encoding="utf-8")
+        calls: list[dict[str, object]] = []
+
+        with pytest.raises(TargetResolutionError, match="Target 'sim'"):
+            resolve_target_handle(
+                _handle(project),
+                build_root=build_root,
+                runner=lambda cmd, **kw: (calls.append({"cmd": cmd}), runner(cmd, **kw))[1],
+                option_patch=patch,
+            )
+
+        cmd = calls[0]["cmd"]
+        assert Path(cmd[2]).name == "launcher.py"
+        assert [a for a in cmd if a.startswith("--option-patch=")] == [
+            f"--option-patch={patch.to_json()}"
+        ]
+        assert not any(a.startswith("--stealth-core-root") for a in cmd)
+
     def test_builds_expected_cli_and_parses_edam(self, tmp_path: Path):
         project = tmp_path / "proj"
         _write_core(project / "ip")
@@ -974,19 +980,108 @@ class TestResolveTargetHandleMocked:
         assert result.toplevel == "tb_counter"
         assert result.edam_path == build_root / "demo_core_0" / "sim" / "demo_core_0.eda.yml"
 
-    def test_resolution_reads_the_tool_api_edam_layout(self, tmp_path: Path):
-        project = tmp_path / "proj"
-        _write_core(project / "ip")
-        build_root = tmp_path / "build"
-        edam = build_root / "demo_core_0" / "sim-verilator" / "demo_core_0.eda.yml"
+    @pytest.mark.parametrize(
+        ("target_yaml", "work_dir"),
+        [
+            ("default_tool: verilator", "sim-verilator"),
+            ("flags: {tool: icarus}", "sim-icarus"),
+            ("default_tool: verilator\n    flags: {tool: icarus}", "sim-verilator"),
+            ("default_tool: icarus\n    flow_options: {tool: verilator}", "sim-icarus"),
+            ("default_tool: verilator\n    flags: {flow: sim}", "sim"),
+        ],
+    )
+    def test_resolution_reads_the_tool_api_edam_layout(
+        self, tmp_path: Path, target_yaml: str, work_dir: str
+    ):
+        p, b = tmp_path / "proj", tmp_path / "build"
+        core = f"CAPI=2:\nname: ::demo_core:0\ntargets:\n  sim:\n    {target_yaml}\n"
+        _write_core(p / "ip", core)
+        edam = b / "demo_core_0" / work_dir / "demo_core_0.eda.yml"
+        r = resolve_target_handle(
+            _handle(p), build_root=b, runner=fusesoc_setup_runner(edam=(edam, _EDAM_TEXT))
+        )
+        assert r.edam_path == edam
 
-        result = resolve_target_handle(
-            _handle(project),
-            build_root=build_root,
+    @pytest.mark.parametrize("with_patch", [False, True], ids=["plain", "option-patch"])
+    def test_shared_build_root_never_yields_or_removes_other_edams(
+        self, tmp_path: Path, with_patch: bool
+    ):
+        from booley.fusesoc.launcher import OptionPatch
+
+        p, b = tmp_path / "proj", tmp_path / "build"
+        core = "CAPI=2:\nname: ::demo_core:0\ntargets:\n  sim: {default_tool: verilator}\n"
+        _write_core(p / "ip", core)
+        foreign = [
+            b / "aaa_other_0/sim/aaa_other_0.eda.yml",
+            b / "demo_core_0/sim-strict/demo_core_0.eda.yml",
+        ]
+        for path in (*foreign, b / "demo_core_0/sim/demo_core_0.eda.yml"):
+            path.parent.mkdir(parents=True)
+            path.write_text("name: stale\ntoplevel: stale_top\nfiles: []\n", encoding="utf-8")
+        edam = b / "demo_core_0/sim-verilator/demo_core_0.eda.yml"
+        txt = _EDAM_TEXT.replace(
+            "flatten: false\n", "flatten: false\n  verilator_options: [--trace]\n"
+        )
+        opt = OptionPatch({"verilator_options": ("--trace",)}, {}, ()) if with_patch else None
+        run = fusesoc_setup_runner(edam=(edam, txt))
+        r = resolve_target_handle(_handle(p), build_root=b, runner=run, option_patch=opt)
+        assert r.edam_path == edam and all(f.is_file() for f in foreign)
+        empty = fusesoc_setup_runner()
+        with pytest.raises(TargetResolutionError, match=r"no \.eda\.yml for ::demo_core:0"):
+            resolve_target_handle(_handle(p), build_root=b, runner=empty, option_patch=opt)
+        assert all(f.is_file() for f in foreign)
+
+    @pytest.mark.parametrize(
+        ("first", "second"), [("sim", "sim-verilator"), ("sim-verilator", "sim")]
+    )
+    def test_shared_build_root_rejects_colliding_target_work_dir(
+        self, tmp_path: Path, first: str, second: str
+    ):
+        p, b = tmp_path / "proj", tmp_path / "build"
+        core = (
+            "CAPI=2:\nname: ::demo_core:0\ntargets:\n  sim: {default_tool: verilator}\n"
+            "  sim-verilator: {flow: sim, flow_options: {tool: verilator}}\n"
+        )
+        _write_core(p / "ip", core)
+        edam = b / "demo_core_0/sim-verilator/demo_core_0.eda.yml"
+        run = fusesoc_setup_runner(edam=(edam, _EDAM_TEXT))
+        for _ in range(2):
+            resolve_target_handle(_handle(p, first), build_root=b, runner=run)
+        # Failed setup that writes expected_edam before exiting nonzero must keep ownership.
+        with pytest.raises(TargetResolutionError, match="exit 1"):
+            resolve_target_handle(
+                _handle(p, first),
+                build_root=b,
+                runner=fusesoc_setup_runner(edam=(edam, _EDAM_TEXT), returncode=1),
+            )
+        calls: list[dict[str, object]] = []
+        spy = fusesoc_setup_runner(calls=calls)
+        with pytest.raises(TargetResolutionError, match=f"{second!r}.*{first!r}"):
+            resolve_target_handle(_handle(p, second), build_root=b, runner=spy)
+        # Unmarked legacy EDAM must also be rejected when another Target maps to the same dir.
+        (b / "demo_core_0/.booley-target-sim-verilator").unlink()
+        with pytest.raises(TargetResolutionError, match=f"{second!r}.*{first!r}"):
+            resolve_target_handle(_handle(p, second), build_root=b, runner=spy)
+        assert calls == [] and edam.read_text(encoding="utf-8") == _EDAM_TEXT
+
+    def test_shared_build_root_rejects_colliding_vlnv_work_dir(self, tmp_path: Path):
+        p, b = tmp_path / "proj", tmp_path / "build"
+        for sub, vlnv in (("c1", "a_b:c:d:0"), ("c2", "a:b_c:d:0")):
+            _write_core(
+                p / sub, f"CAPI=2:\nname: {vlnv}\ntargets:\n  sim: {{default_tool: verilator}}\n"
+            )
+        edam = b / "a_b_c_d_0/sim-verilator/a_b_c_d_0.eda.yml"
+        resolve_target_handle(
+            _handle(p, "a_b:c:d:0#sim"),
+            build_root=b,
             runner=fusesoc_setup_runner(edam=(edam, _EDAM_TEXT)),
         )
-
-        assert result.edam_path == edam
+        calls: list[dict[str, object]] = []
+        with pytest.raises(TargetResolutionError, match=r"a:b_c:d:0.*a_b:c:d:0"):
+            resolve_target_handle(
+                _handle(p, "a:b_c:d:0#sim"), build_root=b, runner=fusesoc_setup_runner(calls=calls)
+            )
+        assert calls == [] and edam.read_text(encoding="utf-8") == _EDAM_TEXT
 
     @pytest.mark.parametrize("others", [1, 2])
     def test_resolution_refuses_another_cores_edam_when_ambiguous(
@@ -1199,6 +1294,82 @@ class TestMissingSourcePreflight:
             f"{quote_arg('worktrees/scalar_1bfe1733')} <commit-ish>"
         ) in msg
 
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            "own-core",
+            "dependency-core",
+            "conditional-append",
+            "virtual-provider",
+            "literal-bracket",
+            "root-only",
+            "isolated-registry",
+        ],
+    )
+    def test_stealth_path_beside_core_and_at_root_is_refused(self, tmp_path: Path, shape: str):
+        kept = shape in {"root-only", "isolated-registry"}
+        name = "x[0].sv" if shape == "literal-bracket" else "x.sv"
+        cores = shadowed_stealth_project(
+            tmp_path,
+            "own-core" if kept or name != "x.sv" else shape,
+            beside=shape != "root-only",
+            name=name,
+        )
+        if shape == "isolated-registry":
+            (tmp_path / ".booley" / "booley.toml").write_text(
+                "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"
+            )
+        handle = _handle(tmp_path, "top#sim" if shape.endswith(("core", "provider")) else "sim")
+        if kept:
+            preflight_target_sources_for_ref(
+                tmp_path, TargetRef(handle.name, handle.vlnv, handle.core_file)
+            )
+            return
+        calls: list[dict[str, object]] = []
+        with pytest.raises(TargetResolutionError) as exc_info:
+            resolve_target_handle(
+                handle, build_root=tmp_path / "build", runner=fusesoc_setup_runner(calls=calls)
+            )
+        message = str(exc_info.value)
+        assert str(cores / "rtl" / name) in message
+        assert str(tmp_path / "rtl" / name) in message
+        assert f"remove or rename {cores / 'rtl' / name}" in message
+        assert calls == []
+
+    def test_stealth_path_only_beside_core_is_a_missing_source_not_a_shadow(self, tmp_path: Path):
+        # A Stealth core's files root is the Project Root, so the existing check owns this case.
+        shadowed_stealth_project(tmp_path, "own-core", rooted=False)
+        handle = _handle(tmp_path, "sim")
+        with pytest.raises(MissingSourceError, match=r"rtl/x\.sv") as exc_info:
+            preflight_target_sources_for_ref(
+                tmp_path, TargetRef(handle.name, handle.vlnv, handle.core_file)
+            )
+        assert "remove or rename" not in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "core_text",
+        [
+            "CAPI=2:\nname: [unclosed\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: 3}\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: {files: ['$ROOT/x.sv']}}\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: {files: ['/abs/x.sv']}}\n",
+            "CAPI=2:\nname: ::top:0\nfilesets: {rtl: {files: ['rtl/x.sv']}}\n",
+        ],
+        ids=["unreadable", "bad-fileset", "variable", "absolute", "unreadable-path"],
+    )
+    def test_stealth_shadowed_scan_skips_what_it_cannot_compare(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, core_text: str
+    ):
+        cores = shadowed_stealth_project(tmp_path, "own-core")
+        core = cores / "stealth.core"
+        core.write_text(core_text, encoding="utf-8")
+
+        def fail(_self: Path, _other: Path) -> bool:
+            raise OSError("unreadable")
+
+        monkeypatch.setattr(Path, "samefile", fail)
+        assert fusesoc_registry.shadowed_core_sources(tmp_path, core) == []
+
     def test_worktree_hint_quotes_the_root(self, tmp_path: Path):
         root = "worktrees/it's base"
         core = self._BASELINE_CORE.replace("worktrees/scalar_1bfe1733", root)
@@ -1298,7 +1469,7 @@ class TestMissingSourcePreflight:
 
 
 class TestResolveTargetHandleReal:
-    def test_isolated_constraint_is_absolute_but_file_parameter_remains_authored(
+    def test_isolated_constraint_is_exported_and_file_parameter_remains_authored(
         self, tmp_path: Path
     ) -> None:
         pytest.importorskip("fusesoc")
@@ -1339,40 +1510,108 @@ class TestResolveTargetHandleReal:
             encoding="utf-8",
         )
 
-        resolved = resolve_target_handle(
-            _handle(project, "synth"), build_root=project / "out", fusesoc_cmd=_fusesoc_cmd()
-        )
+        resolved = resolve_target_handle(_handle(project, "synth"), build_root=project / "out")
 
-        assert resolved.sdc_files[0].name == physical.resolve().as_posix()
+        assert (
+            Path(resolved.sdc_files[0].name).as_posix() == "src/isolated_0/constraints/timing.sdc"
+        )
         assert resolved.parameters["CONFIG"]["default"] == "config/authored.cfg"
 
-    def test_real_setup_resolves_projected_stealth_core(self, tmp_path: Path):
+    def test_reused_work_root_switches_layout_and_eda_tool(self, tmp_path: Path) -> None:
         pytest.importorskip("fusesoc")
-        project = tmp_path / "proj"
-        (project / ".booley" / "cores").mkdir(parents=True)
-        (project / ".booley" / "booley.toml").write_text(
-            "[stealth]\nenabled = true\n", encoding="utf-8"
+        p, b = tmp_path / "proj", tmp_path / "out"
+        (p / "rtl").mkdir(parents=True)
+        for i in range(1, 5):
+            (p / "rtl" / f"top_v{i}.v").write_text(
+                f"module top_v{i}; endmodule\n", encoding="utf-8"
+            )
+        foreign = [b / "other_0/sim/other_0.eda.yml", b / "design_0/sim-strict/design_0.eda.yml"]
+        for f in foreign:
+            f.parent.mkdir(parents=True)
+            f.write_text("name: foreign\ntoplevel: foreign\nfiles: []\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != "FUSESOC_CORES"}
+        env.update(
+            {f"XDG_{k}_HOME": str(tmp_path / f"xdg-{k}") for k in ("CONFIG", "CACHE", "DATA")}
         )
-        (project / ".booley" / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
-        (project / "rtl").mkdir()
-        (project / "tb").mkdir()
-        (project / "rtl" / "counter_pkg.sv").write_text(
-            "package counter_pkg; parameter int W=8; endpackage\n", encoding="utf-8"
-        )
-        (project / "rtl" / "counter.sv").write_text(
-            "module counter(input logic clk); endmodule\n", encoding="utf-8"
-        )
-        (project / "tb" / "tb_counter.sv").write_text(
-            "module tb_counter; counter dut(.clk(1'b0)); endmodule\n", encoding="utf-8"
-        )
-        _write_core(project / ".booley" / "cores", create_sources=False)
+        cmd = _fusesoc_cmd()
+        steps = [
+            ("flow: sim\n    flow_options: {tool: verilator}", "top_v1", "sim", "verilator"),
+            ("default_tool: icarus", "top_v2", "sim-icarus", "icarus"),
+            ("default_tool: verilator", "top_v3", "sim-verilator", "verilator"),
+            ("flow: sim\n    flow_options: {tool: verilator}", "top_v4", "sim", "verilator"),
+        ]
+        for cfg, top, wd, eda_tool in steps:
+            text = (
+                f"CAPI=2:\nname: ::design:0\nfilesets:\n  rtl: {{files: [rtl/{top}.v], file_type: verilogSource}}\n"
+                f"targets:\n  sim:\n    {cfg}\n    filesets: [rtl]\n    toplevel: {top}\n"
+            )
+            (p / "design.core").write_text(text, encoding="utf-8")
+            r = resolve_target_handle(_handle(p, "sim"), build_root=b, fusesoc_cmd=cmd, env=env)
+            assert (r.edam_path.parent.name, r.toplevel, r.configured_eda_tool) == (
+                wd,
+                top,
+                eda_tool,
+            )
+        assert all(f.is_file() for f in foreign)
 
-        resolved = resolve_target_handle(
-            _handle(project, "sim"), build_root=project / "out", fusesoc_cmd=_fusesoc_cmd()
+    @pytest.mark.parametrize(
+        ("layout", "root_file"),
+        [
+            ("plain", "none"),
+            ("symlinked", "none"),
+            ("relocated", "none"),
+            ("plain", "owned"),
+            ("plain", "foreign"),
+            ("plain", "foreign-registered"),
+        ],
+        ids=str,
+    )
+    def test_real_setup_resolves_stealth_core_in_place(
+        self, tmp_path: Path, layout: str, root_file: str
+    ):
+        pytest.importorskip("fusesoc")
+        if layout == "relocated":
+            project, state = _relocated_stealth_project(tmp_path, _SYMLINK_MODES["projected"])
+        else:
+            project = _stealth_layout(tmp_path, "projected", symlinked=layout == "symlinked")
+            state = project / ".booley"
+        git(project, "init", "-q", "-b", "main")
+        (project / ".git" / "info" / "exclude").write_text(
+            f"{state.name}\n.booley\n", encoding="utf-8"
         )
+        core = next(iter(discover_cores(project)))
+        stray = project / ".booley-projected-design.core"
+        body = core.read_text(encoding="utf-8").split("\n", 1)[1].replace("tb_counter", "other")
+        marker = "# Booley stealth core projection: .booley/cores/design.core\n"
+        if root_file.startswith("foreign"):
+            stray.write_text("CAPI=2:\n" + body, encoding="utf-8")
+        if root_file == "foreign-registered":
+            (project / "fusesoc.conf").write_text(
+                f"[library.stealth]\nlocation = {core.parent.resolve()}\nsync-type = local\n",
+                encoding="utf-8",
+            )
+        git(project, "add", "-A")
+        git(project, "commit", "-qm", "fixture")
+        if root_file == "owned":
+            stray.write_text("CAPI=2:\n" + marker + body, encoding="utf-8")
+
+        resolved = resolve_target_handle(_handle(project, "sim"), build_root=tmp_path / "out")
 
         assert resolved.toplevel == "tb_counter"
-        assert (project / ".booley-projected-design.core").is_file()
+        assert stray.exists() is (root_file != "none")
+        assert list(project.glob(".booley-projected-*")) == ([stray] if stray.exists() else [])
+        assert git(project, "status", "--porcelain", "--untracked-files=no") == ""
+
+    def test_plain_fusesoc_command_rejects_the_launcher_options(self, tmp_path: Path):
+        pytest.importorskip("fusesoc")
+        project = _stealth_layout(tmp_path, "projected", symlinked=False)
+
+        with pytest.raises(
+            TargetResolutionError, match="unrecognized arguments: --stealth-core-root="
+        ):
+            resolve_target_handle(
+                _handle(project, "sim"), build_root=tmp_path / "out", fusesoc_cmd=_fusesoc_cmd()
+            )
 
     def test_real_setup_ignores_invalid_native_core(self, tmp_path: Path):
         pytest.importorskip("fusesoc")
@@ -1392,11 +1631,73 @@ class TestResolveTargetHandleReal:
             encoding="utf-8",
         )
 
-        resolved = resolve_target_handle(
-            _handle(project, "sim"), build_root=project / "out", fusesoc_cmd=_fusesoc_cmd()
-        )
+        resolved = resolve_target_handle(_handle(project, "sim"), build_root=project / "out")
 
         assert resolved.toplevel == "tb_counter"
+
+    @pytest.mark.parametrize("kind", ["generator", "script", "provider"])
+    def test_isolated_project_resolves_imperative_cores(self, tmp_path: Path, kind: str):
+        pytest.importorskip("fusesoc")
+        project = tmp_path / "proj"
+        (project / ".booley" / "cores").mkdir(parents=True)
+        (project / ".booley" / "booley.toml").write_text(
+            "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"
+        )
+        (project / "rtl").mkdir()
+        (project / "rtl" / "top.v").write_text("module top; endmodule\n", encoding="utf-8")
+        (project / "gen.py").write_text(
+            "import pathlib; pathlib.Path('generated.txt').write_text('ran')\n", encoding="utf-8"
+        )
+        (project / "broken.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
+        upstream = tmp_path / "upstream" / "dep.v"
+        upstream.parent.mkdir()
+        upstream.write_text("module dep; endmodule\n", encoding="utf-8")
+        python = Path(sys.executable).as_posix()
+        top: dict = {
+            "name": "::design:0",
+            "filesets": {"rtl": {"files": ["rtl/top.v"], "file_type": "verilogSource"}},
+            "targets": {"sim": {"filesets": ["rtl"], "toplevel": "top", "default_tool": "icarus"}},
+        }
+        if kind == "generator":
+            top["generators"] = {"gen": {"interpreter": python, "command": "gen.py"}}
+            top["generate"] = {"gen1": {"generator": "gen"}}
+            top["targets"]["sim"]["generate"] = ["gen1"]
+        elif kind == "script":
+            top["scripts"] = {"hook": {"cmd": [python, "-c", "pass"]}}
+            top["targets"]["sim"]["hooks"] = {"pre_build": ["hook"]}
+        else:
+            top["filesets"]["rtl"]["depend"] = ["::dep:0"]
+            dep = {
+                "name": "::dep:0",
+                "provider": {
+                    "name": "url",
+                    "url": f"file:{upstream.as_posix()}",
+                    "filetype": "simple",
+                },
+                "filesets": {"rtl": {"files": ["dep.v"], "file_type": "verilogSource"}},
+                "targets": {"default": {"filesets": ["rtl"]}},
+            }
+            (project / ".booley" / "cores" / "dep.core").write_text(
+                "CAPI=2:\n" + yaml.safe_dump(dep), encoding="utf-8"
+            )
+        (project / ".booley" / "cores" / "design.core").write_text(
+            "CAPI=2:\n" + yaml.safe_dump(top), encoding="utf-8"
+        )
+        env = {
+            **os.environ,
+            "XDG_CONFIG_HOME": str(tmp_path / "config"),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+            "XDG_DATA_HOME": str(tmp_path / "data"),
+        }
+
+        resolved = resolve_target_handle(_handle(project), build_root=project / "out", env=env)
+
+        edam = yaml.safe_load(resolved.edam_path.read_text(encoding="utf-8"))
+        assert {
+            "generator": bool(list((project / "out").rglob("generated.txt"))),
+            "script": bool(edam.get("hooks", {}).get("pre_build")),
+            "provider": any(Path(file.name).name == "dep.v" for file in resolved.files),
+        }[kind]
 
     def test_real_setup_resolves_edam(self, tmp_path: Path):
         pytest.importorskip("fusesoc")
@@ -2152,32 +2453,28 @@ def _stealth_layout(tmp_path: Path, mode: str, *, symlinked: bool) -> Path:
 class TestSymlinkedBooleyDirectory:
     @pytest.mark.parametrize("mode", sorted(_SYMLINK_MODES))
     def test_core_library_plan_matches_real_layout(self, tmp_path: Path, mode: str):
-        def operational_view(project: Path) -> list[tuple[str, str]]:
+        def plan_view(project: Path) -> tuple[list[str], list[str]]:
             plan = fusesoc_registry.prepare_core_library_plan(project)
-            view = []
-            for core in discover_cores(project):
-                operational = plan.operational_core(core)
-                marker = operational.read_text(encoding="utf-8").splitlines()[1]
-                assert marker.startswith("# Booley stealth core projection: ")
-                view.append((operational.name, marker))
-            return view
+            stealth_root = stealth_cores.stealth_core_root(project).resolve()
+            assert plan.launcher_roots == (stealth_root, project.resolve())
+            assert plan.roots[-1] == stealth_root
+            assert (plan.roots == (stealth_root,)) is (mode == "isolated")
+            return [path.name for path in plan.roots], [
+                core.name for core in discover_cores(project)
+            ]
 
-        real = operational_view(_stealth_layout(tmp_path, mode, symlinked=False))
-        linked = operational_view(_stealth_layout(tmp_path, mode, symlinked=True))
+        real = plan_view(_stealth_layout(tmp_path, mode, symlinked=False))
+        linked = plan_view(_stealth_layout(tmp_path, mode, symlinked=True))
 
-        assert linked == real
-        assert real and real[0][1].endswith(".booley/cores/design.core")
+        assert real[1] == linked[1] == ["design.core"]
+        assert real[0][-1] == linked[0][-1] == "cores"
 
     @pytest.mark.parametrize("mode", sorted(_SYMLINK_MODES))
     def test_targets_detail_reaches_fusesoc(self, tmp_path: Path, mode: str):
         pytest.importorskip("fusesoc")
         project = _stealth_layout(tmp_path, mode, symlinked=True)
         listing = surface_payload(collect_surface(project), project)
-        payload = detail_payload(
-            project,
-            "sim",
-            fusesoc_cmd=[sys.executable, "-c", "from fusesoc.main import main; main()"],
-        )
+        payload = detail_payload(project, "sim")
 
         assert payload.get("resolved_error") is None
         assert payload["resolved"]["toplevel"] == "tb_counter"
@@ -2256,7 +2553,7 @@ class TestSymlinkedBooleyDirectory:
     def test_link_inside_core_root_pointing_outside_keeps_today_outcome(
         self, tmp_path: Path, mode: str
     ):
-        """A `.core` link leaving the core root is not adopted (AC6)."""
+        """An outward `.core` link is refused under `ignore_native_cores`, an ordinary core otherwise."""
         project = tmp_path / "project"
         project.mkdir()
         external = symlinked_booley_dir(project, tmp_path / "external-booley")
@@ -2269,13 +2566,41 @@ class TestSymlinkedBooleyDirectory:
 
         if mode == "isolated":
             with pytest.raises(
-                CoreProjectionError, match=r"outside the stealth core root.*foreign\.core"
+                fusesoc_registry.StealthCoreLinkError,
+                match=r"cores[\\/]foreign\.core points outside the stealth core root",
             ):
                 fusesoc_registry.prepare_core_library_plan(project)
+            # FuseSoC's scan also walks below a directory the Booley scan prunes.
+            (external / "cores" / "foreign.core").unlink()
+            (external / "cores" / "build").mkdir()
+            symlink_or_skip(external / "cores" / "build" / "foreign.core", foreign)
+            with pytest.raises(
+                fusesoc_registry.StealthCoreLinkError,
+                match=r"build[\\/]foreign\.core points outside",
+            ):
+                fusesoc_registry.prepare_core_library_plan(project)
+            # A link inside the root to a folder the scan prunes is walked, and a
+            # directory link to a folder holding no core stays accepted.
+            (external / "cores" / "build" / "foreign.core").unlink()
+            hidden = external / "cores" / ".git" / "hidden"
+            hidden.mkdir(parents=True)
+            symlink_or_skip(hidden / "foreign.core", foreign)
+            symlink_or_skip(external / "cores" / "imported", hidden)
+            with pytest.raises(
+                fusesoc_registry.StealthCoreLinkError, match=r"foreign\.core points outside"
+            ):
+                fusesoc_registry.prepare_core_library_plan(project)
+            (hidden / "foreign.core").unlink()
+            include = tmp_path / "outside" / "inc"
+            include.mkdir()
+            symlink_or_skip(external / "cores" / "inc", include)
+            assert fusesoc_registry.prepare_core_library_plan(project).roots
             return
         plan = fusesoc_registry.prepare_core_library_plan(project)
-        # The outside core stays its own operational core, not a projection.
-        assert plan.operational_core(foreign).samefile(foreign)
+        assert plan.launcher_roots == (
+            stealth_cores.stealth_core_root(project).resolve(),
+            project.resolve(),
+        )
 
 
 _VERDICT_CORE = """\
@@ -2313,70 +2638,6 @@ def test_fusesoc_core_rejection_ignores_files_fusesoc_skips_silently(tmp_path: P
 
 
 # ---------------------------------------------------------------------------
-# #2893: build_library_plan gives isolated builds a fresh private mirror
-# ---------------------------------------------------------------------------
-
-
-def _library_plan_project(tmp_path: Path, stealth: str | None) -> Path:
-    root = tmp_path / "proj"
-    (root / ".booley" / "cores").mkdir(parents=True)
-    (root / ".booley" / "booley.toml").write_text(stealth or "", encoding="utf-8")
-    return root
-
-
-@pytest.mark.parametrize("stealth", [None, "[stealth]\nenabled = true\n"])
-def test_build_library_plan_is_none_without_isolation(tmp_path: Path, stealth: str | None) -> None:
-    root = _library_plan_project(tmp_path, stealth)
-    build = tmp_path / "build"
-    (build / "old-tree").mkdir(parents=True)
-    assert fusesoc_registry.build_library_plan(root, build) is None
-    assert (build / "old-tree").is_dir()
-    assert not (build / "core-mirror").exists()
-
-
-def test_build_library_plan_clears_build_root_directories(tmp_path: Path) -> None:
-    root = _library_plan_project(
-        tmp_path, "[stealth]\nenabled = true\nignore_native_cores = true\n"
-    )
-    build = tmp_path / "build"
-    (build / "design_0" / "lint").mkdir(parents=True)
-    (build / "core-mirror").mkdir()
-    (build / "run.log").write_text("keep\n", encoding="utf-8")
-    plan = fusesoc_registry.build_library_plan(root, build)
-    assert plan is not None
-    assert plan.roots == ((build / "core-mirror").resolve(),)
-    assert not (build / "design_0").exists()
-    assert (build / "run.log").read_text(encoding="utf-8") == "keep\n"
-
-
-def test_build_library_plan_accepts_missing_build_root(tmp_path: Path) -> None:
-    root = _library_plan_project(
-        tmp_path, "[stealth]\nenabled = true\nignore_native_cores = true\n"
-    )
-    build = tmp_path / "not" / "yet"
-    plan = fusesoc_registry.build_library_plan(root, build)
-    assert plan is not None
-    assert (build / "core-mirror").is_dir()
-
-
-def test_build_library_plan_reports_unclearable_build_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = _library_plan_project(
-        tmp_path, "[stealth]\nenabled = true\nignore_native_cores = true\n"
-    )
-    build = tmp_path / "build"
-    (build / "old-tree").mkdir(parents=True)
-
-    def _refuse(_path: object) -> None:
-        raise OSError("busy")
-
-    monkeypatch.setattr(fusesoc_registry.shutil, "rmtree", _refuse)
-    with pytest.raises(fusesoc_registry.TargetResolutionError, match="could not mirror"):
-        fusesoc_registry.build_library_plan(root, build)
-
-
-# ---------------------------------------------------------------------------
 # #2917: core discovery follows a relocated Booley Directory
 # ---------------------------------------------------------------------------
 
@@ -2390,7 +2651,10 @@ def _relocated_stealth_project(tmp_path: Path, mode: str = "") -> tuple[Path, Pa
     project = tmp_path / "proj"
     state = relocated_project(project)
     (state / "booley.toml").write_text(mode, encoding="utf-8")
-    _write_core(state / "cores", _CORE_TEXT.replace("::demo_core:0", "::stealth:0"))
+    # Sources only at the Project Root: a copy beside the core would be refused (#6324).
+    _write_core(
+        state / "cores", _CORE_TEXT.replace("::demo_core:0", "::stealth:0"), create_sources=False
+    )
     for relative in ("rtl/counter_pkg.sv", "rtl/counter.sv", "tb/tb_counter.sv"):
         (project / relative).parent.mkdir(parents=True, exist_ok=True)
         (project / relative).write_text("// fixture\n", encoding="utf-8")
@@ -2428,22 +2692,7 @@ class TestRelocatedBooleyDirectory:
     def test_core_library_plan_follows_the_directory(self, tmp_path: Path, mode: str):
         project, state = _relocated_stealth_project(tmp_path, _SYMLINK_MODES[mode])
         plan = fusesoc_registry.prepare_core_library_plan(project)
-        (core,) = discover_cores(project)
-        operational = plan.operational_core(core)
-        marker = operational.read_text(encoding="utf-8").splitlines()[1]
-        assert marker.endswith(" state/cores/design.core")
-        if mode == "isolated":
-            assert operational.parent == (state / "tmp" / "fusesoc-isolated-cores").resolve()
-            assert operational == core_projection.isolated_core_path(project, core).resolve()
-        else:
-            assert operational == core_projection.projected_core_path(project, core).resolve()
+        roots = ((state / "cores").resolve(),)
+        assert plan.roots == (roots if mode == "isolated" else (project.resolve(), *roots))
+        assert plan.launcher_roots == ((state / "cores").resolve(), project.resolve())
         assert not (project / ".booley").exists()
-
-    def test_private_mirror_marker_names_the_relocated_core(self, tmp_path: Path):
-        project, state = _relocated_stealth_project(tmp_path, _SYMLINK_MODES["isolated"])
-        plan = fusesoc_registry.build_library_plan(project, tmp_path / "build")
-        assert plan is not None
-        mirror = plan.operational_core(state / "cores" / "design.core")
-        assert (
-            mirror.read_text(encoding="utf-8").splitlines()[1].endswith(" state/cores/design.core")
-        )

@@ -10,9 +10,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.baseline_worktree import baseline_worktree
-from booley.flows.sim.trace_overlay import write_trace_overlay
 from booley.fusesoc import fusesoc_registry, selftest_overlay, target_inspection
-from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
 from booley.harness import doctor
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.project_repositories import paired_project_repository
@@ -186,18 +184,6 @@ def test_catalog_rejects_same_root_drift(project: Path) -> None:
         catalog.core_closure([handle])
     with pytest.raises(StaleTargetCatalogError):
         fusesoc_registry.setup_command_for_handle(handle, build_root=project / "build")
-
-
-def test_trace_overlay_rejects_stale_handle_before_writing(project: Path) -> None:
-    handle = TargetCatalog.build(project).select("alpha#sim", for_flow="sim")
-    (project / "alpha.core").write_text(
-        (project / "alpha.core").read_text(encoding="utf-8") + "\n# drifted\n", encoding="utf-8"
-    )
-
-    with pytest.raises(StaleTargetCatalogError):
-        write_trace_overlay(handle)
-
-    assert not tuple(project.rglob(f"*{TRACE_OVERLAY_MARKER}*"))
 
 
 def test_catalog_rejects_handle_from_another_snapshot(project: Path) -> None:

@@ -10,7 +10,12 @@ from typing import TYPE_CHECKING
 
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.endpoint_cli import runtime_report_root
-from booley.flows.endpoint_reporting import _StdoutWitness, removed_root, report_root_removed
+from booley.flows.endpoint_reporting import (
+    _StdoutWitness,
+    removed_root,
+    report_root_removed,
+    start_elapsed_clock,
+)
 from booley.flows.run_root_watchdog import RunRootWatchdog
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
@@ -126,6 +131,7 @@ def _live_roots(endpoint: EndpointState) -> list[Path]:
 
 def prepare_execution(endpoint: EndpointState) -> PreparedExecution | EndpointOutcome:
     """Adapt CLI arguments into one prepared execution request."""
+    start_elapsed_clock(endpoint)
     endpoint.reset_report_metadata()
     endpoint._requeue_cleanup_errors.clear()
     endpoint._stdout_witness = None
@@ -220,14 +226,9 @@ def _run_watched(
 
 
 def invoke_endpoint(
-    endpoint: EndpointState,
-    prepared: PreparedExecution,
-    *,
-    admission: object | None,
-    started: float,
+    endpoint: EndpointState, prepared: PreparedExecution, *, admission: object | None
 ) -> EndpointOutcome:
     """Run the prepared invocation under the neutral coordinator."""
-    endpoint._start_time = started
     witness = _StdoutWitness(sys.stdout)
     endpoint._stdout_witness = witness
     sys.stdout = witness  # type: ignore[assignment]

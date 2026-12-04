@@ -129,9 +129,12 @@ same Target, then anywhere in the Project. ASIC synthesis and FPGA
 implementation borrow only from the same Target, because their memory grows
 with the design: the first run of such a Target runs alone, and Booley says
 it has no measurement yet. A step with no record at all also runs alone. A
-Simulation Record runs independent tests in parallel while their reservations
-fit. A physical-mode ASIC synthesis Job lowers its reservation to what OpenROAD
-needs once Yosys finishes. A Target's
+Simulation Record runs its tests in parallel while their reservations fit, if
+each Test Run has its own
+[run directory](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd); in the
+default, the Project Root, they run one at a time. A physical-mode ASIC
+synthesis Job lowers its reservation to what OpenROAD needs once Yosys
+finishes. A Target's
 [Pre-Sim Commands](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands)
 reserve as much as that Target's build until Booley has measured them.
 
@@ -201,14 +204,13 @@ default = "claude"           # the one used unless you pick another
   [`[models]`](#model-selection-models) entry needs the other CLI. Without it,
   the first entry of `clis` is the default.
 - **`clis`**: listing a second CLI lets a `[models]` entry run a Specialist on
-  it and gives the Sandbox its login (see
+  it and makes it available inside the Sandbox (see
   [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox)).
-  It also decides which agents T3 Code offers in the Sandbox. Without `clis`,
+  It also decides which agents Booley UI offers in the Sandbox. Without `clis`,
   the Project uses only `default`.
 
 `booley init` asks for the default CLI (Enter picks `claude`) and keeps your
-answer on re-runs. `booley init --provider codex` skips the prompt. `provider`
-is the older name for `default` and still works.
+answer on re-runs. `booley init --provider codex` skips the prompt.
 
 ### Pinning what bills (`[agent] auth`)
 
@@ -246,12 +248,14 @@ A table may name only CLIs listed in `clis`.
 `booley doctor` checks that the credential you picked exists, so Booley never
 quietly bills the other one:
 
-- **Any CLI in `clis`** whose `auth` is missing or `"auto"`: fails, naming the
-  value `booley init` would record (`subscription` with a login, `api_key` with
-  only a key). Set it under `[agent]` or `[agent.auth]`, or re-run `booley init`.
-- **Default CLI**, with `subscription` or `api_key`: a missing credential fails.
-- **Another CLI in `clis`**: a missing credential warns. If a `[models]` entry
-  runs a Specialist on that CLI, it fails whatever `auth` says.
+- **Any CLI in `clis`** whose `auth` is missing: fails, naming the value
+  `booley init` would record (`subscription` with a login, `api_key` with only
+  a key). Set it under `[agent]` or `[agent.auth]`, or re-run `booley init`.
+- **`subscription`**: inside the Sandbox, every listed CLI fails if it is not
+  signed in. On the host, Doctor defers `subscription` sign-in checks to the
+  Sandbox.
+- **`api_key`**: the default CLI (or any CLI a `[models]` entry runs a
+  Specialist on) fails without a key; another CLI in `clis` warns.
 
 `booley init` records the policy it detects for each CLI in `clis`: one string
 when they agree, an `[agent.auth]` table when they differ. It keeps an explicit
@@ -294,9 +298,9 @@ reviewer = "gpt-6-astra"   # runs on Codex
 The `[models]` keys are `reviewer` and `coverage_analyst`. Any other key, a
 model that is neither `claude-*` nor `gpt-*`, or a model whose CLI isn't in
 `clis` stops Booley from loading the config, and `booley doctor` names the
-entry. `[models]` chooses Specialist models only: you choose a T3 Code thread's
-model in T3 Code, and a Developer Agent outside T3 Code uses your Agent CLI's
-own model setting.
+entry. `[models]` chooses Specialist models only: you choose a thread's model
+in Booley UI, and a Developer Agent outside it uses your Agent CLI's own model
+setting.
 
 A Specialist without an entry uses the default CLI's built-in model, so most
 Projects need no `[models]` at all:

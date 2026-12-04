@@ -8,6 +8,7 @@ rebuild ``booley doctor`` injects on the host.
 
 from __future__ import annotations
 
+import copy
 import functools
 import json
 import os
@@ -15,14 +16,22 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from tests import eda_grant_support
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import install_trusted_validator, sandbox_image
+from tests.session_issuance_support import (
+    PREVIOUS_EDITOR_KEYS,
+    install_trusted_validator,
+    sandbox_image,
+)
 
 from booley.audit.diagnostic_results import DiagnosticFinding, Findings
 from booley.config.agent import RetiredAuthError
 from booley.config.host_config import host_config_path
+from booley.core.user_paths import config_dir
+from booley.eda.provisioning import authority
+from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
 from booley.runtime import (
@@ -75,7 +84,8 @@ def project(
         tmp_path / "docker-bin",
         monkeypatch,
         {"run --rm --entrypoint=python3": (0, "directory")},
-        images={image: sandbox_image(image) for image in (_IMAGE_A, _IMAGE_B)},
+        images={image: sandbox_image(image) for image in (_IMAGE_A, _IMAGE_B)}
+        | {flexnet_docker.RELAY_IMAGE: "sha256:" + "d" * 64},
     )
     monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
     place(monkeypatch, RuntimeLocation.HOST)
@@ -116,16 +126,19 @@ def _seed(
     nangate: Path | None = None,
     auth: str | None = None,
     memory: str = "",
+    extra_toml: str = "",
+    force: bool = True,
 ) -> dict:
     """Seed the spec the way full init and ``--seed`` do; return it as written."""
     auth_line = "" if auth is None else f'auth = "{auth}"\n'
     toml = "" if app == dc.APP_NONE else f'[agent]\nprovider = "{app}"\n{auth_line}'
     if memory:
         toml += f'[sandbox]\nmemory = "{memory}"\n'
+    toml += extra_toml
     (root / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
     _set_host_egress(egress)
     init_cmd._step_sandbox(
-        InitContext(project_root=root, force=True, verbose=False),
+        InitContext(project_root=root, force=force, verbose=False),
         nangate_pdk_root=nangate if nangate is not None else init_cmd.NANGATE_PDK_NOT_REQUESTED,
         agent_app=app,
         runtime_image_id=image_id,
@@ -180,10 +193,6 @@ def _drift(findings: tuple[DiagnosticFinding, ...]) -> DiagnosticFinding:
     return found
 
 
-def _vscode(spec: dict) -> dict:
-    return spec["customizations"]["vscode"]
-
-
 def test_freshly_seeded_spec_has_no_drift(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Every supported agent app under both egress modes, each reseeded over the last."""
     for egress in ("proxy", "unproxied"):
@@ -220,7 +229,8 @@ def test_freshly_seeded_spec_with_non_default_credential_policy_has_no_drift(
     project: Path, monkeypatch: pytest.MonkeyPatch, app: str, policy: str
 ) -> None:
     """A policy that deliberately omits the stored token's seed mount is not drift."""
-    auth_token.store_token("SYNTHETIC", app)
+    if app == dc.APP_CODEX:
+        auth_token.store_token("SYNTHETIC", app)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
     _seed(project, app, auth=policy)
 
@@ -338,40 +348,15 @@ def _remove_state_volume(spec: dict) -> None:
 
 
 def _remove_token_seed(spec: dict) -> None:
-    target = dc._APP_TOKEN_SEED_TARGET[dc.APP_CLAUDE]
+    target = dc._APP_TOKEN_SEED_TARGET[dc.APP_CODEX]
     spec["mounts"] = [m for m in spec["mounts"] if dc._parse_mount(m).get("target") != target]
 
 
-def _remove_extension(entry: str) -> Callable[[dict], None]:
+def _add_previous_editor_key(key: str) -> Callable[[dict], None]:
     def mutate(spec: dict) -> None:
-        _vscode(spec)["extensions"].remove(entry)
+        spec[key] = copy.deepcopy(PREVIOUS_EDITOR_KEYS[key])
 
     return mutate
-
-
-def _add_extension(entry: str) -> Callable[[dict], None]:
-    def mutate(spec: dict) -> None:
-        _vscode(spec)["extensions"].append(entry)
-
-    return mutate
-
-
-def _set_setting(key: str, value: object) -> Callable[[dict], None]:
-    def mutate(spec: dict) -> None:
-        _vscode(spec)["settings"][key] = value
-
-    return mutate
-
-
-def _remove_setting(key: str) -> Callable[[dict], None]:
-    def mutate(spec: dict) -> None:
-        del _vscode(spec)["settings"][key]
-
-    return mutate
-
-
-def _remove_post_attach(spec: dict) -> None:
-    del spec["postAttachCommand"]
 
 
 def _post_attach_secret(spec: dict) -> None:
@@ -383,25 +368,14 @@ def _post_attach_secret(spec: dict) -> None:
 _DRIFT_CASES = {
     "state-volume": (_remove_state_volume, "mounts[]"),
     "token-seed-mount": (_remove_token_seed, "mounts[]"),
-    "post-attach": (_remove_post_attach, "postAttachCommand"),
+    "previous-release-attach-hook": (
+        _add_previous_editor_key("postAttachCommand"),
+        "postAttachCommand",
+    ),
     "post-attach-secret": (_post_attach_secret, "postAttachCommand"),
-    "hdl-vsix": (_remove_extension(dc.HDL_VSIX), "customizations.vscode.extensions[]"),
-    "retired-extension": (_add_extension("bitwisecook.tcl"), "customizations.vscode.extensions[]"),
-    "retired-file-association": (
-        _set_setting("files.associations", {"*.sdc": "tcl"}),
-        "customizations.vscode.settings.files.associations.*.sdc",
-    ),
-    "retired-extension-kind": (
-        _set_setting("remote.extensionKind", {"Anthropic.claude-code": ["ui"]}),
-        "customizations.vscode.settings.remote.extensionKind.Anthropic.claude-code",
-    ),
-    "live-preview-setting": (
-        _set_setting("livePreview.portNumber", 3000),
-        "customizations.vscode.settings.livePreview.portNumber",
-    ),
-    "python-activation": (
-        _remove_setting("python-envs.terminal.autoActivationType"),
-        "customizations.vscode.settings.python-envs.terminal.autoActivationType",
+    "previous-release-customizations": (
+        _add_previous_editor_key("customizations"),
+        "customizations.vscode",
     ),
 }
 
@@ -417,9 +391,12 @@ def test_drift_finding_diff_names_the_changed_key(
 def _assert_drift_diff_names_key(
     project: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    # A stored `booley auth` token makes init mount the token seed (one case damages it).
-    auth_token.store_token("SYNTHETIC_STORED_TOKEN", dc.APP_CLAUDE)
-    spec = _seed(project, dc.APP_CLAUDE)
+    # A stored `booley auth --cli codex` API key makes init mount the token seed.
+    if case == "token-seed-mount":
+        auth_token.store_token("SYNTHETIC_STORED_TOKEN", dc.APP_CODEX)
+        spec = _seed(project, dc.APP_CODEX, auth="api_key")
+    else:
+        spec = _seed(project, dc.APP_CLAUDE)
     mutate, key_path = _DRIFT_CASES[case]
     mutate(spec)
     _write(project, spec)
@@ -482,7 +459,8 @@ def test_missing_t3_volume_reports_lost_threads_not_transcripts(
 
 def test_long_diff_is_capped(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     spec = _seed(project, dc.APP_CLAUDE)
-    _vscode(spec)["settings"].update({f"extra.setting{index}": index for index in range(30)})
+    settings = {f"extra.setting{index}": index for index in range(30)}
+    spec["customizations"] = {"vscode": {"settings": settings}}
     _write(project, spec)
 
     message = _drift(_inspect(project, monkeypatch, expected_spec=_host(project))).message
@@ -606,17 +584,20 @@ def test_hand_written_sandbox_keeps_compatibility_checks(
 def test_inside_sandbox_compares_visible_parts(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for case in ("extension", "volume", "token-seed"):
+    for case in ("previous-release-customizations", "volume", "token-seed"):
         _assert_sandbox_compares_visible_part(project, monkeypatch, case)
 
 
 def _assert_sandbox_compares_visible_part(
     project: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    auth_token.store_token("SYNTHETIC_STORED_TOKEN", dc.APP_CLAUDE)
-    spec = _seed(project, dc.APP_CLAUDE)
+    if case == "token-seed":
+        auth_token.store_token("SYNTHETIC_STORED_TOKEN", dc.APP_CODEX)
+        spec = _seed(project, dc.APP_CODEX, auth="api_key")
+    else:
+        spec = _seed(project, dc.APP_CLAUDE)
     {
-        "extension": _remove_extension(dc.HDL_VSIX),
+        "previous-release-customizations": _add_previous_editor_key("customizations"),
         "volume": _remove_state_volume,
         "token-seed": _remove_token_seed,
     }[case](spec)
@@ -631,7 +612,7 @@ def _assert_sandbox_compares_visible_part(
         ]
         return
     message = _drift(findings).message
-    if case == "extension":
+    if case == "previous-release-customizations":
         assert "customizations.vscode.extensions[]" in message
     else:
         assert "+stateVolumeTargets[]" in message
@@ -734,3 +715,31 @@ def test_without_issuance_labels_removes_only_issuance_pairs() -> None:
     assert len(spec["runArgs"]) == 6
     with pytest.raises(runtime_spec.RuntimeSpecError, match="runArgs"):
         runtime_spec.without_issuance_labels({})
+
+
+_VIVADO = '[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "image"\n'
+
+
+def _tree(*roots: Path) -> dict[Path, bytes | None]:
+    return {
+        path: path.read_bytes() if path.is_file() else None
+        for root in roots
+        for path in sorted(root.rglob("*"))
+    }
+
+
+@pytest.mark.parametrize("licensed", [False, True], ids=["unlicensed", "licensed"])
+def test_doctor_and_init_check_write_nothing(project: Path, licensed: bool) -> None:
+    if licensed:
+        eda_grant_support.register_license("site")
+        eda_grant_support.add_grant(project, "vivado", license_profile="site")
+    _seed(project, dc.APP_CLAUDE, extra_toml=_VIVADO if licensed else "", force=False)
+    (authority.state_dir() / "authority.lock").unlink(missing_ok=True)
+    before = _tree(project, config_dir())
+    ctx = InitContext(project_root=project, check_only=True, verbose=False)
+
+    _host(project)(_IMAGE_A)
+    init_cmd._step_sandbox(ctx, agent_app=dc.APP_CLAUDE, runtime_image_id=_IMAGE_A)
+
+    assert _tree(project, config_dir()) == before
+    assert ctx.results[-1] == init_cmd.StepResult("interactive", "current", "current")

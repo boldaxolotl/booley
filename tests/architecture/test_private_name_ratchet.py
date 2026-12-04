@@ -15,7 +15,7 @@ import pytest
 _SOURCE_ROOT = Path(__file__).parents[2] / "src"
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
-PRIVATE_NAME_CEILING = 197
+PRIVATE_NAME_CEILING = 155
 
 # A local name keeps every import target it gets, as in a try/except ImportError fallback.
 _Bindings = dict[str, set[str]]
@@ -70,7 +70,7 @@ class _Module:
         is_package = relative_path.endswith("/__init__.py")
         self.package = self.name if is_package else self.name.rpartition(".")[0]
         self.modules = modules
-        self.sites: list[tuple[int, str]] = []
+        self.sites: list[tuple[int, str, str]] = []  # (line, name, owner module)
 
     def _other_source_module(self, name: str) -> bool:
         return name in self.modules and name != self.name
@@ -93,7 +93,7 @@ class _Module:
                 # `from pkg import _module` imports a module: not a use of a name.
                 is_name = _is_private(alias.name) and target not in self.modules
                 if is_name and self._other_source_module(base):
-                    self.sites.append((node.lineno, alias.name))
+                    self.sites.append((node.lineno, alias.name, base))
 
     def visit(self, scope: ast.AST, inherited: _Bindings) -> None:
         own, nested = _scope_nodes(scope)
@@ -105,11 +105,15 @@ class _Module:
         for node in own:
             if not isinstance(node, ast.Attribute) or not isinstance(node.ctx, ast.Load):
                 continue
-            if _is_private(node.attr) and any(
-                self._other_source_module(target) and f"{target}.{node.attr}" not in self.modules
-                for target in _targets(node.value, bindings)
-            ):
-                self.sites.append((node.lineno, node.attr))
+            if not _is_private(node.attr):
+                continue
+            for target in sorted(_targets(node.value, bindings)):
+                if (
+                    self._other_source_module(target)
+                    and f"{target}.{node.attr}" not in self.modules
+                ):
+                    self.sites.append((node.lineno, node.attr, target))
+                    break
         # A class body's imports are not visible to the functions inside it.
         passed_on = inherited if isinstance(scope, ast.ClassDef) else bindings
         for child in nested:
@@ -121,7 +125,7 @@ def _private_name_uses(
 ) -> list[tuple[int, str]]:
     module = _Module(relative_path, modules)
     module.visit(ast.parse(source), {})
-    return sorted(module.sites)
+    return sorted((line, name) for line, name, _owner in module.sites)
 
 
 def _ceiling_failure(sites: list[str], ceiling: int) -> str | None:
@@ -135,20 +139,62 @@ def _ceiling_failure(sites: list[str], ceiling: int) -> str | None:
     return None
 
 
-def test_private_names_across_modules_stay_at_the_ceiling() -> None:
+def _source_sites() -> list[tuple[str, int, str, str]]:
+    """Every site in the source tree: (user module, line, name, owner module)."""
     paths = {
         path.relative_to(_SOURCE_ROOT).as_posix(): path
         for path in sorted((_SOURCE_ROOT / "booley").rglob("*.py"))
     }
     modules = {_module_name(relative) for relative in paths}
-    sites = [
-        f"{relative.removeprefix('booley/')}:{line} {name}"
-        for relative, path in paths.items()
-        for line, name in _private_name_uses(path.read_text(encoding="utf-8"), relative, modules)
-    ]
+    sites: list[tuple[str, int, str, str]] = []
+    for relative, path in paths.items():
+        module = _Module(relative, modules)
+        module.visit(ast.parse(path.read_text(encoding="utf-8")), {})
+        sites.extend((module.name, line, name, owner) for line, name, owner in module.sites)
+    return sites
+
+
+def test_private_names_across_modules_stay_at_the_ceiling() -> None:
+    sites = [f"{user}:{line} {name}" for user, line, name, _owner in _source_sites()]
 
     failure = _ceiling_failure(sites, PRIVATE_NAME_CEILING)
     assert failure is None, failure
+
+
+@pytest.mark.parametrize(
+    ("owner", "user"),
+    [
+        ("booley.flows.sim.record_presentation", None),
+        ("booley.flows.sim.record.coverage_execution", "booley.flows.sim.record_presentation"),
+    ],
+    ids=["record-presentation", "coverage-executor-by-presentation"],
+)
+def test_private_names_stay_in_their_module(owner: str, user: str | None) -> None:
+    """Another source module (or *user* alone) uses none of *owner*'s private names."""
+    sites = [
+        f"{site_user}:{line} {name}"
+        for site_user, line, name, site_owner in _source_sites()
+        if site_owner == owner and user in (None, site_user)
+    ]
+
+    assert sites == []
+
+
+def test_record_presentation_has_at_most_four_operations() -> None:
+    path = _SOURCE_ROOT / "booley/flows/sim/record_presentation.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    operations = [
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
+    ]
+
+    assert sorted(operations) == [
+        "coverage_failure_outcome",
+        "coverage_target_outcome",
+        "simulation_record_detail",
+        "simulation_record_report",
+    ]
 
 
 _USER = "booley/pkg/user.py"

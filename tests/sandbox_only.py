@@ -84,7 +84,7 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     "tests/mcp_tools/test_live_catalog.py",
     "tests/mcp_tools/test_mcp_dispatch.py",
     "tests/mcp_tools/test_owned_job_poll.py",
-    "tests/mcp_tools/test_peer_checkout.py",
+    "tests/mcp_tools/test_caller_checkout.py",
     "tests/mcp_tools/test_report_encoding.py",
     "tests/mcp_tools/test_schema_extractor.py",
     "tests/mcp_tools/test_session_attribution.py",
@@ -99,7 +99,6 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     # In-Sandbox registrars, heartbeat, and MCP transport tests (root and runtime directories).
     "tests/runtime/test_incontainer_gateway_provider.py",
     "tests/test_heartbeat.py",
-    "tests/test_incontainer_live_preview.py",
     "tests/test_incontainer_register.py",
     "tests/test_mcp_server.py",
     "tests/test_mcp_v2_adapter.py",

@@ -1,7 +1,7 @@
 """Native-coverage build reuse through the unpatched key and read-closure path.
 
-``VerilatorCoverageExecution.build`` runs end to end: the real coverage
-overlay, real FuseSoC/Edalize preparation (stock flow-API ``Makefile`` plus
+``VerilatorCoverageExecution.build`` runs end to end: the real launcher
+patch, real FuseSoC/Edalize preparation (stock flow-API ``Makefile`` plus
 ``.vc``), the real ``make`` build stage, and the production
 ``SimulationBuildSession`` reuse key (stock-recipe check, toolchain identity,
 environment digest) and read closure (``build_reuse.collect_read_closure`` /
@@ -26,15 +26,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+import yaml
 
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import build_reuse
-from booley.flows.sim.build_session import (
-    SimulationBuildSlotError,
-    resolve_target_compile_surface,
-    simulation_build_slot,
-)
+from booley.flows.sim.build_session import SimulationBuildSlotError, simulation_build_slot
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.execution.engine import SimulationExecution
 from booley.flows.sim.verilator_coverage import (
@@ -54,6 +51,8 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.canned_process_support import measured_flow
 from tests.flows.sim import test_verilator_build_reuse_engine as engine
+from tests.flows.sim.test_execution_engine import _project_bytes
+from tests.fusesoc_test_support import is_fusesoc_command
 from tests.time_budget import hang_guard_s, scaled
 
 pytestmark = pytest.mark.skipif(
@@ -104,7 +103,7 @@ class _Invoker:
         self.builds += "BOOLEY_BUILD_STAGE" in command[-1]
         if _ADAPTER_MODULE in command[-1]:
             self.launches.append(result.stdout)
-        if self.after_setup is not None and "fusesoc" in command[0]:
+        if self.after_setup is not None and is_fusesoc_command(command):
             self.after_setup()
         return SubprocessResult(
             returncode=result.returncode,
@@ -225,9 +224,9 @@ def test_unchanged_coverage_target_reuses_its_verified_image(coverage_env: Path)
     assert len(invoker.launches) == 1 and "IMAGE=OLD" in invoker.launches[0]
 
 
-def _build_plain(project: Path, invoker: _Invoker) -> bool:
+def _build_plain(project: Path, invoker: _Invoker, *, trace: bool = False) -> bool:
     """Build the Target without coverage; return whether it reused a build."""
-    execution = SimulationExecution(invoke=invoker, options=SimulationOptions())
+    execution = SimulationExecution(invoke=invoker, options=SimulationOptions(trace=trace))
     with execution.ordinary_group(_handle(project), ()) as group:
         build = group.compile()
     assert build.passed, build.output
@@ -430,12 +429,11 @@ def test_killed_compiler_with_a_passing_record_authorizes_no_image(coverage_env:
     assert build.output == "successful build has no authenticated image"
 
 
-def test_pre_sim_change_to_an_operational_core_is_refused(coverage_env: Path) -> None:
+def test_pre_sim_change_to_an_isolated_stealth_core_is_refused(coverage_env: Path) -> None:
     engine._isolate_native_cores(coverage_env)
-    operational = resolve_target_compile_surface(_handle(coverage_env)).operational_paths
-    assert operational
+    core = coverage_env / ".booley" / "cores" / "demo.core"
     invoker = _Invoker(coverage_env)
-    command = f"echo '# changed' >> {shlex.quote(str(operational[0]))}"
+    command = f"echo '# changed' >> {shlex.quote(str(core))}"
     execution = _execution(coverage_env, invoker, pre_sim_commands=(command,))
 
     with execution.retaining_build_lease():
@@ -566,3 +564,48 @@ def test_retained_build_lease_covers_the_image_copy_then_prunes(
     else:
         # The first build was reusable and kept; the unreusable second one is gone.
         assert names == first
+
+
+def _resolved_edam(project: Path, variant: SimulationBuildVariant) -> dict:
+    """The build description FuseSoC resolved for the *variant* slot's current build."""
+    (edam,) = _current_build_root(project, variant).rglob("*.eda.yml")
+    return yaml.safe_load(edam.read_bytes())
+
+
+@pytest.mark.parametrize("trace", [False, True], ids=["coverage", "trace-coverage"])
+@pytest.mark.parametrize("stealth", [False, True], ids=["plain", "stealth"])
+def test_coverage_build_writes_nothing_into_the_project(
+    coverage_env: Path, stealth: bool, trace: bool
+) -> None:
+    if stealth:
+        engine._isolate_native_cores(coverage_env)
+    before = _project_bytes(coverage_env)
+    invoker = _Invoker(coverage_env)
+    during_setup: list[dict[str, bytes]] = []
+    invoker.after_setup = lambda: during_setup.append(_project_bytes(coverage_env))
+
+    _build(_execution(coverage_env, invoker), coverage_env, _TRACED if trace else _PLAIN)
+
+    assert during_setup == [before]
+    assert _project_bytes(coverage_env) == before
+
+
+@pytest.mark.parametrize(
+    "options", ["--timing", "--timing, --trace-fst"], ids=["no-format", "authored-fst"]
+)
+def test_build_variants_key_apart_over_the_authored_core(coverage_env: Path, options: str) -> None:
+    engine._write_core(coverage_env, options=options)
+    invoker = _Invoker(coverage_env)
+    execution = _execution(coverage_env, invoker)
+    keys = []
+    for trace, coverage in itertools.product((False, True), repeat=2):
+        variant = SimulationBuildVariant(trace=trace, coverage=coverage)
+        if coverage:
+            _build(execution, coverage_env, variant)
+        else:
+            _build_plain(coverage_env, invoker, trace=trace)
+        keys.append(_manifest(coverage_env, variant)["input_key"])
+        assert list(_resolved_edam(coverage_env, variant)["cores"]) == ["acme:lib:demo:1"]
+
+    assert None not in keys
+    assert len(set(keys)) == 4

@@ -719,9 +719,9 @@ def test_baseline_build_runs_the_exact_command_of_the_shared_preparer(
     assert callable(kwargs.pop("setup_runner"))  # the measured FuseSoC setup
     assert kwargs == {
         "variant": "",
-        "resolution_vlnv": None,
         "lane_kind": "unreserved",
         "environment": {},
+        "option_patch": None,
     }
     assert "\ncustom-build --exact-command\n" in commands[0][2]
     # The baseline build records the version of the Verilator it builds with.
