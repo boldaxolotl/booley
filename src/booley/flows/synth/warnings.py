@@ -22,9 +22,22 @@ import re
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
+
+from booley.core.boundary import (
+    BoundaryError,
+    require_bool_value,
+    require_dict,
+    require_int,
+    require_list,
+    require_opt_str,
+    require_str_value,
+)
 
 WarningDisposition = Literal["benign", "advisory", "structural", "informational"]
+_VALID_DISPOSITIONS: frozenset[str] = frozenset(
+    {"benign", "advisory", "structural", "informational"}
+)
 # Identity of one warning group: the `_WarningRecord` fields `_warning_summary` counts by
 # (tool, code, category, disposition, message_sha256, message, original_bytes, truncated, rationale).
 _GroupKey = tuple[str, str | None, str, WarningDisposition, str, str, int, bool, str | None]
@@ -104,6 +117,26 @@ class WarningGroup:
             detail["rationale"] = self.rationale
         return detail
 
+    @classmethod
+    def from_detail(cls, raw: Mapping[str, Any]) -> WarningGroup:
+        """Reconstruct one :class:`WarningGroup` from its serialized detail mapping."""
+        d = require_dict(raw, field="warning_group")
+        disp = require_str_value(d.get("disposition"), field="disposition")
+        if disp not in _VALID_DISPOSITIONS:
+            raise BoundaryError(f"unsupported warning disposition: {disp!r}")
+        return cls(
+            tool=require_str_value(d.get("tool"), field="tool"),
+            code=require_opt_str(d, "code"),
+            category=require_str_value(d.get("category"), field="category"),
+            disposition=cast(WarningDisposition, disp),
+            message=require_str_value(d.get("message"), field="message", allow_empty=True),
+            message_sha256=require_str_value(d.get("message_sha256"), field="message_sha256"),
+            original_bytes=_non_negative_warning_int(d.get("original_bytes"), "original_bytes"),
+            truncated=require_bool_value(d.get("truncated"), field="truncated"),
+            count=_non_negative_warning_int(d.get("count"), "count"),
+            rationale=require_opt_str(d, "rationale"),
+        )
+
 
 @dataclass(frozen=True)
 class WarningSummary:
@@ -143,6 +176,45 @@ class WarningSummary:
         if include_representatives:
             detail["representatives"] = [item.to_detail() for item in self.representatives]
         return detail
+
+    @classmethod
+    def from_detail(
+        cls, raw: Mapping[str, Any], *, actionable_unique_warnings: int | None = None
+    ) -> WarningSummary:
+        """Reconstruct one :class:`WarningSummary` from its serialized detail mapping."""
+        d = require_dict(raw, field="warning_summary")
+        reps = tuple(
+            WarningGroup.from_detail(item)
+            for item in require_list(d.get("representatives", []), field="representatives")
+        )
+        actionable = (
+            actionable_unique_warnings
+            if actionable_unique_warnings is not None
+            else sum(item.disposition in {"advisory", "structural"} for item in reps)
+        )
+        return cls(
+            total_warnings=_non_negative_warning_int(d.get("total_warnings"), "total_warnings"),
+            unique_warnings=_non_negative_warning_int(d.get("unique_warnings"), "unique_warnings"),
+            by_tool=_non_negative_count_map(d.get("by_tool"), "by_tool"),
+            by_category=_non_negative_count_map(d.get("by_category"), "by_category"),
+            by_disposition=_non_negative_count_map(d.get("by_disposition"), "by_disposition"),
+            representatives=reps,
+            actionable_unique_warnings=actionable,
+        )
+
+
+def _non_negative_warning_int(value: Any, field: str) -> int:
+    parsed = require_int(value, field=field)
+    if parsed < 0:
+        raise BoundaryError(f"{field} must be non-negative, got {value!r}")
+    return parsed
+
+
+def _non_negative_count_map(raw: Any, field: str) -> dict[str, int]:
+    return {
+        require_str_value(k, field=f"{field} key"): _non_negative_warning_int(v, f"{field}[{k!r}]")
+        for k, v in require_dict(raw, field=field).items()
+    }
 
 
 @dataclass(frozen=True)
