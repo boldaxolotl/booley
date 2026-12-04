@@ -12,7 +12,6 @@ from typing import NamedTuple
 from booley.core.booley_layout import JOB_LOGS_DIR_NAME
 from booley.core.boundary import as_dict, as_float
 from booley.harness.standalone_job import standalone_jobs_dir
-from booley.presentation.report_results import literal
 from booley.runtime import job_records
 from booley.runtime.handles import HandleStore, job_handle_expired
 from booley.runtime.job_observation import JobObservation, JobObserver
@@ -21,9 +20,18 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TARGET_AWARE_FLOWS, FuseSocError
 
 MAX_INTERACTIVE_ROOTS = 64
+_TEXT_LIMIT = 180
 TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled"})
 # An orphaned process is known dead even though its Job record never finalized.
 FINISHED_JOB_STATES = TERMINAL_JOB_STATES | {"orphaned"}
+
+
+def bounded_text(value: str, *, limit: int = _TEXT_LIMIT) -> str:
+    """Drop terminal control characters, collapse whitespace, and cap length."""
+    if any((ord(char) < 32 and char not in "\n\r\t") or 127 <= ord(char) < 160 for char in value):
+        return ""
+    value = value.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    return value[:limit] + ("…" if len(value) > limit else "")
 
 
 @dataclass(frozen=True)
@@ -60,14 +68,14 @@ class JobView(JobObservation):
         report = self.report or {}
         if tools := as_dict(report.get("eda_tools")):
             pairs = sorted(
-                (literal(k), literal(v) if isinstance(v, str) else "")
+                (bounded_text(k), bounded_text(v) if isinstance(v, str) else "")
                 for k, v in tools.items()
-                if isinstance(k, str) and literal(k)
+                if isinstance(k, str) and bounded_text(k)
             )
             if any(v for _, v in pairs):
                 return ", ".join(f"{k}: {v or 'not recorded'}" for k, v in pairs)
         eda_tool = report.get("eda_tool") or report.get("tool")
-        return literal(eda_tool) if isinstance(eda_tool, str) else ""
+        return bounded_text(eda_tool) if isinstance(eda_tool, str) else ""
 
 
 @dataclass(frozen=True)

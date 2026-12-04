@@ -22,12 +22,13 @@ from booley.harness.dashboard.jobs import (
     FINISHED_JOB_STATES,
     JobReader,
     JobView,
+    bounded_text,
     job_elapsed_seconds,
 )
 from booley.harness.dashboard.resources import ProcessSampler, Resources, ResourceSampler
 from booley.harness.dashboard.specialist_form import SimRun, sim_runs
 from booley.harness.dashboard.thread_titles import ThreadTitles
-from booley.presentation.report_results import literal, present_job_report
+from booley.presentation.report_results import present_job_report
 from booley.runtime import job_records, job_slots
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.handles import job_prefix
@@ -261,7 +262,7 @@ def _queue_detail(job: JobView) -> str | None:
         if job.queue_position is not None
         else job.queue
     )
-    return literal(text, limit=_QUEUE_DETAIL_LIMIT) or None
+    return bounded_text(text, limit=_QUEUE_DETAIL_LIMIT) or None
 
 
 def _recorded_resources(job: JobView) -> dict[str, Any] | None:
@@ -330,7 +331,7 @@ def _now_rows(
             "elapsed_s": job_elapsed_seconds(job, now),
             "queue_position": job.queue_position,
             "queue_detail": _queue_detail(job),
-            "eda_tool": literal(job.recorded_eda_tools or job.eda_tool) or None,
+            "eda_tool": bounded_text(job.recorded_eda_tools or job.eda_tool) or None,
             "resources": (
                 None
                 if job.cpu_percent is None and job.memory is None and job.peak_memory is None
@@ -378,7 +379,7 @@ def _results(
             "read_at": job.record.read_at,
             "read_text": _read_text(job),
             "unread": bool(job.record.owner is not None and not job.record.read_at),
-            "eda_tool": literal(job.recorded_eda_tools) or None,
+            "eda_tool": bounded_text(job.recorded_eda_tools) or None,
             "resources": _recorded_resources(job),
             "report_url": report_url(worktree, job),
             **_extra_meta(job, presentation.args),
