@@ -245,7 +245,7 @@ class SimulateFlow(
         report_path: Path | None,
         report: Mapping[str, Any] | None,  # noqa: ARG003
         *,
-        features: frozenset[str] = frozenset(),  # noqa: ARG003
+        features: frozenset[str] = frozenset(),  # noqa: ARG003 — required by BuiltinFlow.result_card_links
     ) -> tuple[ResultCardLink, ...]:
         """Waveform links or unbuilt-store notes for this finished Simulation Job."""
         return sim_result_card_links(worktree, report_path)

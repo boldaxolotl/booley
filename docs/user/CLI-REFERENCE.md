@@ -69,8 +69,8 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   when it is the only one. The page's **Run** button launches enabled built-in
   Booley Flows and Specialists as Standalone Jobs in that worktree
   ([The dashboard](USAGE.md#the-dashboard)). It also serves scoped waveform
-  views on `/waveform` in Booley UI's preview panel and adds **Waveform** links
-  on finished simulation Job cards
+  views, opened in Booley UI's preview panel, and adds **Waveform** links on
+  finished traced simulation Job cards
   ([Viewing waveforms](USAGE.md#viewing-waveforms)). For a worktree whose
   `metrics.toml`
   declares Target Metrics, the header shows its Measurement status and links to

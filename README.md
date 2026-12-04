@@ -28,10 +28,10 @@ Verilog for simulation.
 
 It also gets tools for checking its own work. Waveform queries let it ask
 questions about real simulation traces ("when did `data_o` equal `0xDEADBEEF`?")
-instead of guessing from the RTL, and open scoped waveform views for you in
-Booley UI's preview panel. Mutation testing plants small bugs in the RTL and
-counts how many the testbench catches, which shows whether the tests would
-notice a real bug.
+instead of guessing from the RTL, and the agent can open scoped waveform views
+for you in Booley UI's preview panel. Mutation testing plants small bugs in the
+RTL and counts how many the testbench catches, which shows whether the tests
+would notice a real bug.
 
 For a second opinion, the agent can call an independent reviewer that didn't
 write the code. Reviewers follow guides written by hardware engineers, covering

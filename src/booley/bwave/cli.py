@@ -742,7 +742,7 @@ def _apply_limit_default(cmd_args: list[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Subcommand: gui (selection check; no viewer)
+# Subcommand: gui (scoped Waveform Viewer URL builder)
 # ---------------------------------------------------------------------------
 # Cap on the glob expansion of `gui --signals`. A selection of hundreds of
 # signals is a query bug, so overflow is a hard error, not a silent truncation.
@@ -1276,7 +1276,7 @@ def cmd_gui(args: argparse.Namespace) -> None:
     """Print a Dashboard Waveform Viewer URL for T3 Code's preview panel."""
     worktree = gui_view.resolve_gui_worktree()
     if worktree is None:
-        sys.exit("ERROR: bwave gui must run inside a Booley Project checkout.")
+        sys.exit("ERROR: bwave gui must run inside a Booley Project.")
     gui_view.run_gui_view(args, worktree)
 
 
@@ -1709,7 +1709,8 @@ and the host's browser cannot reach it. To change a view, repeat the full select
 To read values directly, use `signal`/`find`/`value`/`stats`.
 
 The target resolves like `query`: `@ALIAS` uses a registered session, an
-explicit path is used as-is, and no argument means the latest registered trace.
+explicit `.fst` path is used directly, an explicit `.vcd` path is converted to
+a cached `.fst` store, and no argument means the latest registered trace.
 A sim directory is accepted like `register` (finds `.fst`, falls back to `.vcd`).
 
 Selection: omitting `--signals` and `--group` opens a default view of top-level

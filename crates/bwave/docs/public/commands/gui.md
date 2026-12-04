@@ -1,20 +1,19 @@
 # gui
 
 `bwave gui` prints a Waveform Viewer URL served by the Sandbox's Dashboard.
-Open that URL with T3 Code's `preview_open` when that MCP tool is offered.
-Otherwise, give the engineer the link and say it opens only in
-T3 Code's preview panel, because the server listens on the Sandbox's loopback
-and the host's browser cannot reach it. To change a view,
-repeat the full selection.
+Open the URL in Booley UI's preview panel; it is served inside the Sandbox and
+cannot open in a host browser tab. To change what is shown, repeat the full
+selection.
 
 `gui` is a command of the Booley wrapper, not of the native binary. Run
 `bwave gui --help` for the full flag list.
 
 ## Target resolution
 
-`@ALIAS` uses a registered session, an explicit `.fst` or `.vcd` path is used
-as-is, a sim directory resolves like `register`, and omitting the target uses
-the latest registered trace.
+`@ALIAS` uses a registered session, an explicit `.fst` path is used directly,
+an explicit `.vcd` path is converted to a cached `.fst` store, a sim directory
+resolves like `register`, and omitting the target uses the latest registered
+trace.
 
 ## Composing views
 

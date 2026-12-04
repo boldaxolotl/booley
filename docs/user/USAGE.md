@@ -295,13 +295,11 @@ UI's preview panel.
    example: *"show the FIFO handshake signals around the failure"*.
 2. The agent opens the scoped Waveform Viewer in Booley UI's preview panel, or
    gives you a link to open there. Waveform links open only in Booley UI's
-   preview panel, because the Sandbox serves them on its loopback address that
-   your host browser cannot reach directly. To add or change signals, ask the
-   agent for a new view.
-3. To reopen a traced simulation later, click **Waveform** on its finished Job
-   card in the Dashboard to open a default view of its top-level signals. If a
-   run only has a raw VCD without a converted store yet, the card notes to ask
-   the Developer Agent to open it.
+   preview panel, because they are served inside the Sandbox and cannot open in
+   a host browser tab. To add or change signals, ask the agent for a new view.
+
+To reopen a traced simulation later, click **Waveform** on its finished Job
+card in the Dashboard to open a default view of its top-level signals.
 
 Inside the Waveform Viewer:
 

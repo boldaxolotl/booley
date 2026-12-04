@@ -345,12 +345,11 @@ specific time ranges, use one signal as a trigger for sampling another, and
 trace data through the design: systematic debugging instead of guesswork.
 
 **Built-in Waveform Viewer.** Ask the Developer Agent to show specific signals
-and a time window, or click **Waveform** on a finished simulation Job card in
-the Dashboard. Views open in Booley UI's preview panel (links open only there)
-and stream only the visible window from B-Wave data, so multi-gigabyte traces
-stay interactive with zoom, pan, fit, and cursor value readout without loading
-the whole file into the browser
-([Viewing waveforms](USAGE.md#viewing-waveforms)).
+and a time window, or click **Waveform** on a finished traced simulation Job
+card in the Dashboard. Views open in Booley UI's preview panel and load only
+the visible time window, so multi-gigabyte traces stay interactive with zoom,
+pan, fit, and cursor value readout without loading the whole file into the
+browser ([Viewing waveforms](USAGE.md#viewing-waveforms)).
 
 **FST trace store.** Raw VCD files from complex designs can reach 10 GB+, so
 Booley's successful trace artifact is FST: the open, transition-based waveform

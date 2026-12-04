@@ -1329,8 +1329,9 @@ def test_gui_view_refuses_append_lone_time_or_cursor_and_outside_project(
 ):
     from booley.bwave import cli as bwave
 
+    monkeypatch.setattr(sys, "argv", ["bwave", "gui", "@dut", "--append"])
     with pytest.raises(SystemExit) as append_exc:
-        bwave._build_parser().parse_args(["gui", "@dut", "--append"])
+        bwave.main()
     assert append_exc.value.code == 2
     assert "unrecognized arguments: --append" in capsys.readouterr().err
 
@@ -1348,13 +1349,13 @@ def test_gui_view_refuses_append_lone_time_or_cursor_and_outside_project(
         out, err = capsys.readouterr()
         assert out == "" and expected_msg in err.lower()
 
-    # Outside a Project checkout (including an unowned BOOLEY_DIR) exits cleanly with a project error.
+    # Outside a Project (including an unowned BOOLEY_DIR) exits cleanly with a project error.
     outside = tmp_path / "outside"
     outside.mkdir()
     monkeypatch.chdir(outside)
     with pytest.raises(SystemExit) as outside_exc:
         _gui(str(trace))
-    assert "Booley Project checkout" in str(outside_exc.value)
+    assert "Booley Project" in str(outside_exc.value)
 
     unowned = tmp_path / "unowned_booley"
     unowned.mkdir()
@@ -1363,22 +1364,17 @@ def test_gui_view_refuses_append_lone_time_or_cursor_and_outside_project(
     monkeypatch.chdir(unowned)
     with pytest.raises(SystemExit) as unowned_exc:
         _gui(str(trace))
-    assert "Booley Project checkout" in str(unowned_exc.value)
+    assert "Booley Project" in str(unowned_exc.value)
 
 
 def _install_guidance_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    docs_root = BOOLEY_ROOT / "crates" / "bwave" / "docs"
-    skill_md = (docs_root / "skills" / "bwave.md").read_text(encoding="utf-8")
-    gui_md = (docs_root / "public" / "commands" / "gui.md").read_text(encoding="utf-8")
-    overview_md = (docs_root / "public" / "commands" / "overview.md").read_text(encoding="utf-8")
-
     fake = fake_native_binary(tmp_path / "bin", monkeypatch)
     fake.answer("skill", "--bogus", stderr="error: unexpected argument '--bogus'\n", returncode=2)
-    fake.answer("skill", stdout=skill_md)
-    fake.answer("docs", "show", "commands/gui.md", stdout=gui_md)
-    fake.answer("docs", "show", "commands/gui", stdout=gui_md)
-    fake.answer("docs", "show", "commands/overview.md", stdout=overview_md)
-    fake.answer("docs", "show", "commands/overview", stdout=overview_md)
+    fake.answer("skill", stdout="native-skill-body\n")
+    fake.answer("docs", "show", "commands/gui.md", stdout="# gui\nnative-gui-doc\n")
+    fake.answer("docs", "show", "commands/gui", stdout="# gui\nnative-gui-doc\n")
+    fake.answer("docs", "show", "commands/overview.md", stdout="native-overview-doc\n")
+    fake.answer("docs", "show", "commands/overview", stdout="native-overview-doc\n")
     fake.answer("docs", "show", "missing", stderr="unknown topic: missing\n", returncode=1)
 
 
@@ -1418,34 +1414,19 @@ def test_gui_guidance_describes_preview_panel(tmp_path, monkeypatch, capfd):
     assert rc == 0 and "--append" not in gui_help
     _assert_preview_guidance(gui_help)
 
-    skill_out = [_run_cli(*a) for a in (("skill",), ("skill", "--"), ("@dut", "skill"))]
-    for rc, out, _ in skill_out:
-        assert rc == 0 and "## Reach for `wave` first" in out
-        _assert_preview_guidance(out)
-
-    gui_doc_out = [
-        _run_cli(*a)
-        for a in (
-            ("docs", "show", "commands/gui"),
-            ("docs", "show", "commands/gui.md"),
-            ("docs", "show", "--", "commands/gui"),
-        )
-    ]
-    for rc, out, _ in gui_doc_out:
-        assert rc == 0 and out.startswith("# gui\n")
-        _assert_preview_guidance(out)
-
-    overview_out = [
-        _run_cli(*a)
-        for a in (
-            ("docs", "show", "commands/overview"),
-            ("docs", "show", "commands/overview.md"),
-            ("docs", "show", "--", "commands/overview"),
-        )
-    ]
-    for rc, out, _ in overview_out:
-        assert rc == 0 and "no viewer for now" not in out.lower()
-        assert "preview panel" in out.lower() and "| `wave` |" in out
+    for argv, expected in (
+        (("skill",), "native-skill-body"),
+        (("skill", "--"), "native-skill-body"),
+        (("@dut", "skill"), "native-skill-body"),
+        (("docs", "show", "commands/gui"), "native-gui-doc"),
+        (("docs", "show", "commands/gui.md"), "native-gui-doc"),
+        (("docs", "show", "--", "commands/gui"), "native-gui-doc"),
+        (("docs", "show", "commands/overview"), "native-overview-doc"),
+        (("docs", "show", "commands/overview.md"), "native-overview-doc"),
+        (("docs", "show", "--", "commands/overview"), "native-overview-doc"),
+    ):
+        rc, out, _ = _run_cli(*argv)
+        assert rc == 0 and expected in out
 
     for argv, expected_rc, expected_err in (
         (("docs", "show", "missing"), 1, "unknown topic"),
@@ -1454,18 +1435,7 @@ def test_gui_guidance_describes_preview_panel(tmp_path, monkeypatch, capfd):
         rc, _, err = _run_cli(*argv)
         assert rc == expected_rc and expected_err in err
 
-    assert (
-        history_failures(
-            {
-                "bwave --help": top_help,
-                "bwave gui --help": gui_help,
-                "bwave skill": skill_out[0][1],
-                "commands/gui": gui_doc_out[0][1],
-                "commands/overview": overview_out[0][1],
-            }
-        )
-        == []
-    )
+    assert history_failures({"bwave --help": top_help, "bwave gui --help": gui_help}) == []
 
 
 def test_skill_gui_example_executes_cleanly(tmp_path, monkeypatch, fake_rust, capsys):

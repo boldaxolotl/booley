@@ -28,7 +28,7 @@ mission; to check one PR's GUI change, use `booley-gui-check` instead.
   (runbook step 1, `qa$ booley auth --status`), and Claude too for area 3's
   second thread. Area 3's Zbb request runs about half an hour of agent time
   and area 4's reviewer a few minutes. Run at most one such request at a time.
-- Budget: 4 h: 230 area minutes plus 10 contingency, not counting the
+- Budget: 4 h: 235 area minutes plus 5 contingency, not counting the
   candidate build (runbook step 2), which the run logs separately. Areas are
   in priority order. Areas 4 (its warnings item) and 6 need area 3's child or
   its measurement still running, and that work (about 30 min) usually ends
@@ -171,13 +171,15 @@ and the CLI run's record.
 Intent: `bwave gui` checks its request, prints a Dashboard Waveform Viewer URL
 for valid selections, opens cleanly in the preview panel, and rejects bad
 selections or `--append`.
-Try: in a thread's terminal drawer, with a trace registered from area 3's
-`sim_core` run, run `bwave gui` with a valid `-s` glob, with no selection, and
-with `-g NAME=GLOB`, and open one returned URL in T3 Code's preview panel
-(testing zoom, pan, fit, and cursor readout). Also open a finished simulation
-Job's **Waveform** link from the Dashboard. Then run `bwave gui` with a missing
-trace, `--append`, `-s` globs that all match nothing, a `--time` start past the
-trace end, and a `--cursor` past the trace end.
+Try: in a thread's terminal drawer, run `booley flow sim --target sim_core --trace`
+(if not already traced) and register its trace, then run `bwave gui` with a
+valid `-s` glob, with no selection, and with `-g NAME=GLOB`, and open one
+returned URL in T3 Code's preview panel (testing zoom, pan, fit, and cursor
+readout). Also open that finished traced simulation Job's **Waveform** link
+from the Dashboard. Then run `bwave gui` with a missing trace, `--append`,
+`-s` globs that all match nothing, bare `--time`/`--cursor` without `-s`, and
+`-s` with a `--time` start past the trace end or a `--cursor` past the trace
+end.
 Look for: a valid request that fails or prints a broken URL, a preview-panel
 page that fails to load or loses navigation/cursor values, a failing request or
 `--append` that exits 0, or a selector error that is silent or unclear.
