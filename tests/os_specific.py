@@ -249,6 +249,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/harness/test_dashboard_run.py",
     "tests/harness/test_dashboard_targets.py",
     "tests/harness/test_dashboard_web.py",
+    "tests/harness/test_dashboard_web_status.py",
     "tests/harness/test_dashboard_web_waveform.py",
     "tests/harness/test_dashboard_web_waveform_engine.py",
     "tests/harness/test_dashboard_web_waveform_load.py",
