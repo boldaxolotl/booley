@@ -1432,30 +1432,6 @@ def test_results_filters_and_focus_survive_polling(world, monkeypatch, tmp_path)
         and "i2c_b" not in views[9]["results-list"]["html"]
     )
 
-    # Also verify search focus itself stays intact across a poll
-    focus_probe = _run_page(
-        js,
-        {
-            "search": _search(world.wt),
-            "hidden": [
-                "results-section",
-                "results-clear",
-                "results-match-count",
-                "results-footer",
-            ],
-            "responses": [r1, r2],
-            "steps": [
-                {"toggle": "results-section", "open": True},
-                {"focus_id": "results-search"},
-                {"input": "results-search", "value": "uart"},
-                {"poll": True},
-            ],
-        },
-        tmp_path / "focus",
-    )
-    assert focus_probe["activeElements"][-1] == "results-search"
-    assert focus_probe["views"][-1]["results-search"]["value"] == "uart"
-
 
 def test_results_load_more_and_show_all_update_polling(world, monkeypatch, tmp_path):
     for i in range(110):

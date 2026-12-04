@@ -71,9 +71,10 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   ([The dashboard](USAGE.md#the-dashboard)).
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
   a linked worktree with that worktree's Jobs only: the unfinished Jobs, the
-  newest 50 finished Jobs (or more with `results_limit=<N|all>`) with a
-  `report_url` for each report, aggregate `total`, `passed`, `failed`, and
-  `truncated` counts over all retained finished Jobs of the worktree, and the
+  newest 50 finished Jobs by default (set `results_limit` to any positive
+  integer or `all`) with a `report_url` for each report, aggregate `total`,
+  `passed`, and `failed` counts over all retained finished Jobs of the worktree
+  plus a boolean `truncated` flag when older finished Jobs are omitted, and the
   Sandbox's CPU, memory, disk and Job admission figures. A Job started from an
   agent's thread has an `owner`. For Claude it is the thread's Booley UI title,
   else the agent and a short thread id. For Codex it is the agent and the time

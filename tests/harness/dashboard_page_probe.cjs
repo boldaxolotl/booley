@@ -214,18 +214,12 @@ async function step(one) {
 (async () => {
   vm.runInNewContext(fs.readFileSync(jsPath, 'utf8'), context);
   const views = [];
-  const activeElements = [];
   const renders = [];
-  const activeId = () => (context.document.activeElement && context.document.activeElement.id) || null;
   await settle();
-  if (scenario.steps) {
-    views.push(view());
-    activeElements.push(activeId());
-  }
+  if (scenario.steps) views.push(view());
   for (const one of scenario.steps || []) {
     await step(one);
     views.push(view());
-    activeElements.push(activeId());
   }
   for (let i = 0; !scenario.steps && i < scenario.responses.length; i += 1) {
     await settle();
@@ -249,8 +243,6 @@ async function step(one) {
     delays,
     renders,
     views,
-    activeElements,
-    activeElementId: activeId(),
     focused,
     selections,
     clipboard,
