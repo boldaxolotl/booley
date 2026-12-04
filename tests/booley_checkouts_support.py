@@ -38,7 +38,7 @@ def main_project(tmp_path: Path, *, relative: str = ".booley", toml: str = "") -
     init_repo(main)
     (main / relative).mkdir(parents=True)
     (main / relative / "booley.toml").write_text("", encoding="utf-8")
-    (main / "README.md").write_text("fixture\n", encoding="utf-8")
+    (main / "fixture.txt").write_text("fixture\n", encoding="utf-8")
     if toml:
         (main / "booley.toml").write_text(toml, encoding="utf-8")
     if relative == ".booley":
@@ -143,7 +143,7 @@ def committed_linked_worktree(
     with monkeypatch.context() as patch:
         patch.setenv("PATH", path)
         init_repo(root)
-        (root / "README.md").write_bytes(b"fixture\n")
+        (root / "fixture.txt").write_bytes(b"fixture\n")
         commit_all(root)
         git(root, "worktree", "add", "-q", "--detach", str(location))
     return location
