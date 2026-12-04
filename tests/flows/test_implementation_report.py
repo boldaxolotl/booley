@@ -593,6 +593,12 @@ def test_fpga_baseline_payload_round_trips_metrics_and_reports(
         "synth-missing-area",
         "synth-missing-recipe",
         "synth-inconsistent-whs",
+        "status-error-grade",
+        "synth-bad-peak-rss-bool",
+        "synth-bad-peak-rss-str",
+        "synth-bad-area-source",
+        "synth-bad-warning-summary",
+        "synth-bad-warning-group",
         "fpga-unrouted",
         "fpga-missing-lut",
         "fpga-infra-error",
@@ -636,6 +642,18 @@ def test_implementation_baseline_payload_rejects_incomplete_or_invalid_inputs(ca
     )
     if case == "synth-inconsistent-whs":
         payload["metrics"]["whs_ns"] = 9.99
+    elif case == "status-error-grade":
+        payload["status"]["grade"] = "error"
+    elif case == "synth-bad-peak-rss-bool":
+        payload["status"]["resources"]["peak_rss_mb"] = True
+    elif case == "synth-bad-peak-rss-str":
+        payload["status"]["resources"]["peak_rss_mb"] = "inf"
+    elif case == "synth-bad-area-source":
+        payload["metrics"]["area_source"] = None
+    elif case == "synth-bad-warning-summary":
+        payload["conditions"]["warning_summary"] = {}
+    elif case == "synth-bad-warning-group":
+        payload["conditions"]["warning_summary"]["representatives"] = [{"tool": "yosys"}]
     elif case == "non-impl-flow":
         payload["flow"] = "sim"
     with pytest.raises(ValueError):

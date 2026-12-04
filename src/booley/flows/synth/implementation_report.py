@@ -171,10 +171,10 @@ def synth_metrics_from_baseline_payload(payload: Mapping[str, Any]) -> SynthMetr
     )
     return SynthMetrics(
         area_um2=_opt_float(m, "area_um2"),
-        area_source=str(m.get("area_source", "")),
+        area_source=m.get("area_source", ""),
         area_kge=float(m["area_kge"]),
         cells=m.get("cell_count"),
-        cell_count_source=str(m.get("cell_count_source", "")),
+        cell_count_source=m.get("cell_count_source", ""),
         wire_count=int(m["wire_count"]),
         process_count=int(c["process_count"]),
         wns_ns=_opt_float(m, "wns_ns"),

@@ -37,6 +37,10 @@ ENVELOPE_KEY = "implementation"
 IMPLEMENTATION_FLOWS: frozenset[str] = frozenset({"synth", "fpga"})
 _DIAGNOSTIC_LIMIT = 4_000
 _GRADE_SEVERITY: dict[Grade, int] = {"pass": 0, "warn": 1, "fail": 2, "error": 3}
+_COMPLETED_GRADES: frozenset[str] = frozenset({"pass", "warn", "fail"})
+_WARNING_DISPOSITIONS: frozenset[str] = frozenset(
+    {"benign", "advisory", "structural", "informational"}
+)
 
 
 def _json_copy(value: Any) -> Any:
@@ -141,7 +145,17 @@ class ImplementationRun:
 
     def baseline_payload(self, flow: str, *, invocation_run_id: str = "") -> dict[str, Any]:
         """Build and validate a self-contained persisted baseline payload for *flow*."""
-        return implementation_baseline_payload(flow, self, invocation_run_id=invocation_run_id)
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "flow": flow,
+            "status": _status(self),
+            "metrics": _json_copy(self.metrics),
+            "conditions": _json_copy(self.conditions),
+            "recipe": _recipe(self),
+            "provenance": _provenance(self, invocation_run_id),
+            "cache": _json_copy(self.cache) or None,
+        }
+        return validate_implementation_baseline(payload, expected_flow=flow)
 
 
 @dataclass(frozen=True)
@@ -406,7 +420,7 @@ def _require_non_neg_ints(mapping: Mapping[str, Any], keys: tuple[str, ...], pre
 
 def _validate_baseline_status(raw: Any) -> dict[str, Any]:
     st = require_dict(raw, field="status")
-    if require_str_value(st.get("grade"), field="status.grade") not in _GRADE_SEVERITY:
+    if require_str_value(st.get("grade"), field="status.grade") not in _COMPLETED_GRADES:
         raise BoundaryError(f"invalid status.grade: {st.get('grade')!r}")
     require_bool_value(st.get("passed"), field="status.passed")
     _require_eq(
@@ -421,8 +435,42 @@ def _validate_baseline_status(raw: Any) -> dict[str, Any]:
         for item in require_list(st.get(key), field=f"status.{key}"):
             require_str_value(item, field=f"status.{key}[]", allow_empty=True)
     require_dict(st.get("completion"), field="status.completion")
-    require_dict(st.get("resources"), field="status.resources")
+    resources = require_dict(st.get("resources"), field="status.resources")
+    if "peak_rss_mb" in resources:
+        _optional_finite(resources["peak_rss_mb"], "status.resources.peak_rss_mb")
     return st
+
+
+def _validate_non_neg_count_map(raw: Any, field: str) -> None:
+    for key, value in require_dict(raw, field=field).items():
+        require_str_value(key, field=f"{field} key")
+        _non_negative_int(value, f"{field}[{key!r}]")
+
+
+def _validate_warning_group(raw: Any) -> None:
+    group = require_dict(raw, field="warning_group")
+    disp = require_str_value(group.get("disposition"), field="warning_group.disposition")
+    if disp not in _WARNING_DISPOSITIONS:
+        raise BoundaryError(f"unsupported warning disposition: {disp!r}")
+    for key in ("tool", "category", "message_sha256"):
+        require_str_value(group.get(key), field=f"warning_group.{key}")
+    require_str_value(group.get("message"), field="warning_group.message", allow_empty=True)
+    for key in ("code", "rationale"):
+        require_opt_str(group, key, field=f"warning_group.{key}")
+    _require_non_neg_ints(group, ("original_bytes", "count"), "warning_group")
+    require_bool_value(group.get("truncated"), field="warning_group.truncated")
+
+
+def _validate_warning_summary(raw: Any) -> None:
+    summary = require_dict(raw, field="conditions.warning_summary")
+    _require_non_neg_ints(summary, ("total_warnings", "unique_warnings"), "warning_summary")
+    for key in ("by_tool", "by_category", "by_disposition"):
+        _validate_non_neg_count_map(summary.get(key), f"warning_summary.{key}")
+    reps = require_list(
+        summary.get("representatives", []), field="warning_summary.representatives"
+    )
+    for item in reps:
+        _validate_warning_group(item)
 
 
 def _validate_baseline_per_clock(raw: Any) -> dict[str, dict[str, float | None]]:
@@ -466,9 +514,12 @@ def _validate_synth_baseline(
     _require_eq(whs_ns, min(clock_whs) if clock_whs else None, "metrics.whs_ns")
     for k in ("area_um2", "wns_ns", "reg2reg_slack_ns", "reg2reg_fmax_mhz", "estimated_fmax_mhz"):
         _optional_finite(metrics.get(k), f"metrics.{k}")
+    for key in ("area_source", "cell_count_source"):
+        if key in metrics:
+            require_str_value(metrics[key], field=f"metrics.{key}", allow_empty=True)
     require_bool_value(conditions.get("has_critical"), field="conditions.has_critical")
     _require_non_neg_ints(conditions, (*_STRUCTURAL_KEYS, "process_count"), "conditions")
-    require_dict(conditions.get("warning_summary"), field="conditions.warning_summary")
+    _validate_warning_summary(conditions.get("warning_summary"))
 
 
 def _validate_fpga_baseline(
@@ -524,23 +575,6 @@ def validate_implementation_baseline(
     else:
         _validate_fpga_baseline(status, metrics, conditions, data.get("cache"))
     return _json_copy(data)
-
-
-def implementation_baseline_payload(
-    flow: str, run: ImplementationRun, *, invocation_run_id: str = ""
-) -> dict[str, Any]:
-    """Build and validate a self-contained persisted baseline payload from *run*."""
-    payload = {
-        "schema_version": SCHEMA_VERSION,
-        "flow": flow,
-        "status": _status(run),
-        "metrics": _json_copy(run.metrics),
-        "conditions": _json_copy(run.conditions),
-        "recipe": _recipe(run),
-        "provenance": _provenance(run, invocation_run_id),
-        "cache": _json_copy(run.cache) or None,
-    }
-    return validate_implementation_baseline(payload, expected_flow=flow)
 
 
 def extract_implementation_baseline(
