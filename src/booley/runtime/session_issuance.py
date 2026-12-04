@@ -116,9 +116,7 @@ _ALLOWED_TOP_LEVEL_KEYS = frozenset(
         "updateRemoteUserUID",
         "postCreateCommand",
         "postStartCommand",
-        "postAttachCommand",
         "initializeCommand",
-        "customizations",
     }
 )
 _ESCAPE_KEYS = frozenset({"dockerComposeFile", "service", "runServices", "workspaceFolder"})
@@ -127,7 +125,6 @@ _FIXED_GIT_IDENTITY = "python -m booley.runtime.incontainer_git_identity_cleanup
 _ACCEPTED_FIXED_START_TAILS = frozenset(
     {_FIXED_GIT_IDENTITY, f"{_FIXED_GIT_IDENTITY} && {_FIXED_REGISTRAR}"}
 )
-_FIXED_ATTACH = "python -m booley.runtime.incontainer_live_preview"
 _FIXED_SEED_FRAGMENTS = frozenset(
     {
         "cp -n /home/agent/.claude-config-seed.json /home/agent/.claude.json 2>/dev/null || true",
@@ -1335,7 +1332,10 @@ def _validate_generated_spec(
 ) -> bytes | None:
     unknown = set(spec) - _ALLOWED_TOP_LEVEL_KEYS
     if unknown or any(key in spec for key in _ESCAPE_KEYS - {"workspaceFolder"}):
-        raise RuntimeSpecError("devcontainer.json contains an unsupported escape surface")
+        raise RuntimeSpecError(
+            "devcontainer.json contains an unsupported escape surface: "
+            + ", ".join(sorted(unknown))
+        )
     _validate_egress_mode(spec, egress)
     app = _validate_spec_identity(spec)
     expected_workspace = "source=${localWorkspaceFolder},target=/work,type=bind"
@@ -1752,10 +1752,6 @@ def _validate_environment(
 
 
 def _validate_lifecycle(spec: dict[str, Any]) -> None:
-    if spec.get("postAttachCommand") != _FIXED_ATTACH:
-        raise RuntimeSpecError(
-            "devcontainer.json postAttachCommand differs from fixed Booley policy"
-        )
     for key in ("postCreateCommand", "postStartCommand"):
         raw = spec.get(key)
         if not isinstance(raw, str):
