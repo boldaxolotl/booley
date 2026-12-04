@@ -118,12 +118,23 @@ def _client(world: World, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     return TestClient(app)
 
 
-def _live_process(world: World, pid: int) -> dict:
+def _live_process(
+    world: World, pid: int, *, utime: int = 0, stime: int = 0, rss_kb: int | None = None
+) -> dict:
     """A running process in the fake `/proc`, as the identity a Job record carries."""
     directory = world.proc / str(pid)
     (directory / "ns").mkdir(parents=True, exist_ok=True)
-    symlink_or_skip(directory / "ns/pid", Path(SCOPE))
-    (directory / "stat").write_bytes(f"{pid} (job) S {'0 ' * 18}101 0\n".encode())
+    ns_link = directory / "ns/pid"
+    if not ns_link.is_symlink():
+        symlink_or_skip(ns_link, Path(SCOPE))
+    (directory / "stat").write_bytes(
+        f"{pid} (job) S {'0 ' * 10}{utime} {stime} {'0 ' * 6}101 0\n".encode()
+    )
+    if rss_kb is not None:
+        (directory / "status").write_bytes(f"Name:\tjob\nVmRSS:\t{rss_kb} kB\n".encode())
+        task_dir = directory / "task" / str(pid)
+        task_dir.mkdir(parents=True, exist_ok=True)
+        (task_dir / "children").write_bytes(b"")
     return ProcessIdentity(pid, SCOPE, 101).to_payload()
 
 
@@ -137,14 +148,18 @@ def _job(
     work_dir: Path | None,
     *,
     target: str | None = "uart",
+    extra_argv: tuple[str, ...] = (),
     session: str | None = "sess1",
     client: str | None = None,
     thread: str | None = None,
+    owner: str | None = None,
+    read_at: str | None = None,
     status: str = "done",
     exit_code: int | None = 0,
     started: str = STARTED,
     ended: str | None = STARTED,
     pid: int | None = None,
+    rss_kb: int | None = None,
     report: dict | None = None,
     standalone_report_root: Path | None = None,
 ) -> Path:
@@ -155,20 +170,23 @@ def _job(
         root = standalone_jobs_dir(world.booley)
     else:
         root = world.booley / "job_logs" / session / ".runtime" / "jobs"
-    identity = None if pid is None else _live_process(world, pid)
+    identity = None if pid is None else _live_process(world, pid, rss_kb=rss_kb)
     running = status == "running"
+    argv = ([] if target is None else ["--target", target]) + list(extra_argv)
     job_records.write_record(
         job_records.JobRecord(
             run_id,
             "sim",
             started,
             60,
-            argv=[] if target is None else ["--target", target],
+            argv=argv,
             pid=pid,
             status=status,
             exit_code=exit_code,
             run_started_at=started if running and pid else None,
             work_dir=None if work_dir is None else str(work_dir),
+            owner=owner,
+            read_at=read_at,
             client=client,
             thread=thread,
             process_identity=identity,
@@ -466,7 +484,32 @@ def test_report_route_serves_only_reports_of_the_named_worktree(world, monkeypat
 
 
 def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatch):
+    monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+02:00")
+    (world.wt / "demo.core").write_bytes(
+        b"CAPI=2:\nname: demo:ip:top:1.0\ntargets:\n"
+        b"  t_run:\n    flow: sim\n    flow_options:\n      tool: verilator\n    toplevel: top\n"
+    )
     _queued_world(world)
+    _live_process(world, LIVE_PID, rss_kb=2048)
+    _job(
+        world,
+        "run-r",
+        world.wt,
+        target="t_run",
+        extra_argv=("--test", "smoke", "--mode", "fast"),
+        status="running",
+        pid=LIVE_PID,
+        rss_kb=2048,
+    )
+    _job(
+        world,
+        "run-auto",
+        world.wt,
+        target=None,
+        status="running",
+        started="2026-10-08T10:00:16Z",
+        pid=7004,
+    )
     _job(
         world,
         "run-s",
@@ -475,11 +518,28 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
         status="running",
         started="2026-10-08T10:00:18Z",
     )
+    ticks = iter((100.0, 102.0))
+    client = _client(world, monkeypatch)
+    monkeypatch.setattr(
+        _snapshot_module(), "monotonic", lambda: next(ticks)
+    )  # boundary: monotonic clock
 
-    with _client(world, monkeypatch) as client:
-        body = _snapshot(client, world.wt)
+    with client:
+        first = _snapshot(client, world.wt)
+        clk = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        _live_process(world, LIVE_PID, utime=clk, rss_kb=2048)
+        second = _snapshot(client, world.wt)
 
-    queued_row = {
+    assert [(row["target"], row["state"], row["queue_position"]) for row in first["now"]] == [
+        ("t_spawn", "spawning", None),
+        (None, "running", None),
+        ("t_queued", "queued", 1),
+        ("t_run", "running", None),
+    ]
+    by_id = {row["run_id"]: row for row in first["now"]}
+    assert by_id["run-q"] == {
+        "card_key": by_id["run-q"]["card_key"],
+        "run_id": "run-q",
         "handle": "J-SIM?",
         "flow": "sim",
         "target": "t_queued",
@@ -487,35 +547,73 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
         "state": "queued",
         "stage": "",
         "elapsed_s": 5.0,
+        "started_at": "2026-10-08T10:00:15Z",
+        "started_text": "12:00 · 08 OCT 2026",
         "queue_position": 1,
+        "queue_detail": by_id["run-q"]["queue_detail"],
+        "eda_tool": None,
+        "args": [{"label": "Target", "value": "t_queued"}],
+        "resources": None,
     }
-    assert [(row["target"], row["state"], row["queue_position"]) for row in body["now"]] == [
-        ("t_spawn", "spawning", None),
-        ("t_queued", "queued", 1),
-        ("t_run", "running", None),
+    assert by_id["run-q"]["queue_detail"]
+    assert not by_id["run-q"]["queue_detail"].startswith("position 1:")
+    assert by_id["run-r"]["eda_tool"] == "verilator"
+    assert by_id["run-r"]["args"] == [
+        {"label": "Target", "value": "t_run"},
+        {"label": "Test", "value": "smoke"},
+        {"label": "Mode", "value": "fast"},
     ]
-    assert body["now"][1] == queued_row
-    assert body["now"][2]["elapsed_s"] == 20.0
-    assert body["results"] == {"jobs": [], "passed": 0, "failed": 0}
+    assert by_id["run-r"]["elapsed_s"] == 20.0
+    assert by_id["run-r"]["resources"] == {
+        "cpu_percent": None,
+        "memory_bytes": 2048 * 1024,
+        "peak_memory_bytes": 2048 * 1024,
+    }
+    assert by_id["run-auto"]["eda_tool"] == "verilator"
+    assert by_id["run-s"]["resources"] is None
+    second_run = next(row for row in second["now"] if row["run_id"] == "run-r")
+    if hasattr(os, "sysconf"):
+        assert second_run["resources"]["cpu_percent"] == pytest.approx(50.0)
+    assert first["results"] == {"jobs": [], "passed": 0, "failed": 0}
 
 
 def test_results_are_newest_first_capped_with_counts_and_report_links(world, monkeypatch):
     monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+02:00")
     standalone_booley = world.wt / ".booley"
+    sim_detail = {
+        "records": {
+            "t12": {"grade": "pass", "observation_counts": {"functional": {"pass": 2, "fail": 0}}}
+        }
+    }
+    overrides: dict[int, dict] = {
+        12: {
+            "report": {
+                "detail": sim_detail,
+                "eda_tool": "verilator",
+                "resources": {"cpu_user_s": 1.25, "cpu_sys_s": 0.75, "peak_rss_mb": 64.0},
+            },
+            "extra_argv": ("--test", "smoke", "--mode", "fast"),
+            "owner": "agent-1",
+            "read_at": "2026-10-08T10:00:42Z",
+        },
+        13: {"owner": "agent-1"},
+        14: {"report": {"resources": {"cpu_user_s": 0, "cpu_sys_s": 0, "peak_rss_mb": 1e308}}},
+        15: {"owner": "agent-1", "read_at": "2026-10-08T10:00:10Z"},
+        16: {
+            "started": "2026-10-08T10:00:16Z",
+            "ended": None,
+            "owner": "agent-1",
+            "read_at": "2026-10-08T10:00:16Z",
+        },
+    }
     for i in range(52):
-        ended = f"2026-10-08T10:00:{i:02d}Z"
         status, code = ("cancelled", 130) if i == 10 else ("done", i % 3)
-        report = None if i == 20 else {"criterion_key": "k", "criterion_met": i % 2 == 0}
-        _job(
-            world,
-            f"run-{i}",
-            world.wt,
-            target=f"t{i}",
-            status=status,
-            exit_code=code,
-            ended=ended,
-            report=report,
-        )
+        kwargs: dict = {
+            "ended": f"2026-10-08T10:00:{i:02d}Z",
+            "report": None if i == 20 else {"criterion_key": "k", "criterion_met": i % 2 == 0},
+        }
+        kwargs.update(overrides.get(i, {}))
+        _job(world, f"run-{i}", world.wt, target=f"t{i}", status=status, exit_code=code, **kwargs)
     _job(
         world,
         "run-sa",
@@ -532,29 +630,64 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         linked = client.get(body["results"]["jobs"][0]["report_url"])
 
     jobs = body["results"]["jobs"]
-    ended = [row["ended_at"] for row in jobs]
     assert len(jobs) == 50
-    assert ended == sorted(ended, reverse=True)
-    assert (jobs[0]["target"], jobs[1]["target"], jobs[-1]["target"]) == ("sa", "t51", "t3")
-    assert jobs[0]["owner"] == "you"
+    stamps = [row["ended_at"] or row["started_at"] for row in jobs]
+    assert stamps == sorted(stamps, reverse=True)
+    assert (jobs[0]["target"], jobs[1]["target"], jobs[-1]["target"], jobs[0]["owner"]) == (
+        "sa",
+        "t51",
+        "t3",
+        "you",
+    )
     assert (body["results"]["passed"], body["results"]["failed"]) == (18, 31)
-    assert jobs[1]["result"] == "PASSED"
     by_target = {row["target"]: row for row in jobs}
-    assert by_target["t10"]["result"] == "CANCELLED"
+    assert (jobs[1]["result"], by_target["t10"]["result"]) == ("PASSED", "CANCELLED")
     assert by_target["t12"] == {
+        "card_key": by_target["t12"]["card_key"],
+        "run_id": "run-12",
         "handle": "J-SIM?",
         "flow": "sim",
         "target": "t12",
         "owner": "you",
         "result": "PASSED",
+        "headline": "2/2 tests passed · grade pass",
+        "exit_code": 0,
+        "started_at": STARTED,
+        "started_text": "12:00 · 08 OCT 2026",
         "ended_at": "2026-10-08T10:00:12Z",
         "ended_text": "12:00 · 08 OCT 2026",
         "duration_s": 12.0,
+        "read_at": "2026-10-08T10:00:42Z",
+        "read_text": "12:00 · 08 OCT 2026 · 30s after end",
+        "unread": False,
+        "eda_tool": "verilator",
+        "args": [
+            {"label": "Target", "value": "t12"},
+            {"label": "Test", "value": "smoke"},
+            {"label": "Mode", "value": "fast"},
+        ],
+        "resources": {"cpu_s": 2.0, "peak_rss_bytes": 64 * MIB},
         "report_url": by_target["t12"]["report_url"],
     }
-    assert by_target["t13"]["result"] == "FAILED"
+    assert (
+        by_target["t13"]["result"],
+        by_target["t13"]["read_text"],
+        by_target["t13"]["unread"],
+    ) == ("FAILED", "unread", True)
+    assert (
+        by_target["t14"]["resources"],
+        by_target["t15"]["read_text"],
+        by_target["t16"]["read_text"],
+    ) == (None, "12:00 · 08 OCT 2026 · 0s after end", "12:00 · 08 OCT 2026")
+    assert (
+        by_target["t20"]["report_url"],
+        by_target["t20"]["headline"],
+        by_target["t20"]["eda_tool"],
+        by_target["t20"]["resources"],
+        by_target["t20"]["read_text"],
+        by_target["t20"]["unread"],
+    ) == (None, None, None, None, None, False)
     assert all("criterion" not in row for row in jobs)
-    assert by_target["t20"]["report_url"] is None
     assert linked.status_code == 200
     assert linked.json() == {"run_id": "run-sa", "criterion_key": "k", "criterion_met": True}
 
@@ -969,12 +1102,33 @@ def test_inaccessible_sibling_worktree_does_not_break_main_snapshot(world, monke
 
 def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monkeypatch, tmp_path):
     _queued_world(world)
+    _slot(
+        world,
+        "h",
+        4,
+        7103,
+        {
+            "memory": _claim(300.0),
+            "job": job_slots.JobLabel("blocker", "sim", "x" * 450).to_payload(),
+        },
+    )
     _job(
         world,
         "run-p",
         world.wt,
         target="t_pass",
-        report={"criterion_key": "k", "criterion_met": True},
+        report={
+            "criterion_key": "k",
+            "criterion_met": True,
+            "detail": {
+                "records": {
+                    "t_pass": {
+                        "grade": "pass",
+                        "observation_counts": {"functional": {"pass": 2, "fail": 0}},
+                    }
+                }
+            },
+        },
     )
     _job(world, "run-f", world.wt, target="<b>x</b>", exit_code=1)
     _job(world, "run-e", world.wt, target="t_err", exit_code=2)
@@ -1004,6 +1158,9 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
         "booley/wt",
         "6.0 GiB",
         "position 1",
+        "queue-detail",
+        "…</span>",
+        '<div class="card-headline">2/2 tests passed · grade pass</div>',
         '<details id="results-section">',
         "pill-info",
         "pill-warning",
@@ -1021,11 +1178,104 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
     assert "<b>x</b>" not in one
     for bad in ("null", "undefined", "NaN", "1970"):
         assert bad not in one, bad
+    bare_key = next(
+        j["card_key"] for j in first["body"]["results"]["jobs"] if j["run_id"] == "run-bare"
+    )
+    bare_card = next(
+        card for card in one.split("<article ") if f'data-card-key="{bare_key}"' in card
+    )
+    for absent in ("EDA tool", "Read", "CPU time", "Peak memory"):
+        assert absent not in bare_card, absent
     assert "leak" not in one
     assert "k · met" not in one
     assert "t_new" not in one
     assert one.count(' failed"') == 2
     assert "t_new" in two
+
+
+def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_path):
+    monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+00:00")
+    _queued_world(world)
+    _job(world, "run-r", world.wt, target="t_run", status="running", pid=LIVE_PID, rss_kb=4096)
+    _job(
+        world,
+        "run-r",
+        world.wt,
+        target="t_run_other",
+        session="sess2",
+        status="running",
+        started="2026-10-08T10:00:05Z",
+    )
+    _job(
+        world,
+        "run-p",
+        world.wt,
+        target="t_pass",
+        extra_argv=("--test", "smoke"),
+        owner="agent-1",
+        read_at="2026-10-08T10:00:30Z",
+        ended="2026-10-08T10:00:10Z",
+        exit_code=0,
+        report={
+            "eda_tool": "verilator",
+            "resources": {"cpu_user_s": 1.0, "cpu_sys_s": 0.5, "peak_rss_mb": 32.0},
+        },
+    )
+    with _client(world, monkeypatch) as client:
+        first = _reply(client, world.wt)
+        _live_process(world, LIVE_PID, rss_kb=8192)
+        _job(world, "run-new", world.wt, target="t_new", ended="2026-10-08T10:00:25Z")
+        second = _reply(client, world.wt)
+        third = _reply(client, world.wt)
+        js = _page_js(client)
+
+    live_by_target = {row["target"]: row["card_key"] for row in first["body"]["now"]}
+    res_by_target = {row["target"]: row["card_key"] for row in second["body"]["results"]["jobs"]}
+    key_r, key_other = live_by_target["t_run"], live_by_target["t_run_other"]
+    key_p, key_new = res_by_target["t_pass"], res_by_target["t_new"]
+    assert key_r != key_other
+
+    probe = _run_page(
+        js,
+        {
+            "search": _search(world.wt),
+            "responses": [first, second, third],
+            "steps": [
+                {"toggle": "live", "target": {"dataset": {"cardKey": key_r}, "open": True}},
+                {"toggle": "results", "target": {"dataset": {"cardKey": key_p}, "open": True}},
+                {"poll": True},
+                {"toggle": "live", "target": {"dataset": {"cardKey": key_r}, "open": False}},
+                {"poll": True},
+            ],
+        },
+        tmp_path,
+    )
+    initial_live = probe["views"][0]["live"]["html"]
+    initial_res = probe["views"][0]["results"]["html"]
+    assert "live-res" in initial_live and "4.0 MiB" in initial_live
+    assert f'<details class="job-details" data-card-key="{key_r}">' in initial_live
+    assert f'<details class="job-details" data-card-key="{key_other}">' in initial_live
+    assert f'<details class="job-details" data-card-key="{key_p}">' in initial_res
+    for text in ("Exit code", ">0<", "verilator", "Test: smoke", "20s after end", "32.0 MiB"):
+        assert text in initial_res, text
+    after_poll1 = probe["views"][3]
+    assert (
+        f'<details class="job-details" data-card-key="{key_r}" open>'
+        in after_poll1["live"]["html"]
+    )
+    assert (
+        f'<details class="job-details" data-card-key="{key_other}">' in after_poll1["live"]["html"]
+    )
+    assert (
+        f'<details class="job-details" data-card-key="{key_p}" open>'
+        in after_poll1["results"]["html"]
+    )
+    assert (
+        f'<details class="job-details" data-card-key="{key_new}">'
+        in after_poll1["results"]["html"]
+    )
+    after_poll2 = probe["views"][5]
+    assert f'<details class="job-details" data-card-key="{key_r}">' in after_poll2["live"]["html"]
 
 
 def test_a_rows_times_are_in_the_users_timezone_whatever_the_browsers(

@@ -34,6 +34,8 @@ class ReportPresentation:
 
     flow_result: ResultLine
     flow_word: ResultLine
+    headline: str = ""
+    args: tuple[ResultLine, ...] = ()
 
 
 def _mapping(value: object) -> Mapping[str, object]:
@@ -332,4 +334,9 @@ def present_report(report: Mapping[str, object]) -> ReportPresentation:
     if code == EXIT_SUCCESS:
         word, semantic = _success_result(report)
     flow_result = _row("Flow result", word + (f" · {headline}" if headline else ""), semantic)
-    return ReportPresentation(flow_result, _row("Flow result", word, semantic))
+    return ReportPresentation(
+        flow_result,
+        _row("Flow result", word, semantic),
+        headline,
+        configuration(report.get("argv")),
+    )
