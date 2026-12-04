@@ -173,21 +173,27 @@ class SimulationRecordPlan:
 
     manifest: SimulationRecordManifest
     work_item_ids: tuple[str, ...]
+    diagnostics: tuple[str, ...]
 
     def __new__(cls) -> SimulationRecordPlan:
         raise TypeError("use create_simulation_record_plan()")
 
     @classmethod
-    def _from_validated_manifest(cls, manifest: SimulationRecordManifest) -> SimulationRecordPlan:
+    def _from_validated_manifest(
+        cls, manifest: SimulationRecordManifest, diagnostics: tuple[str, ...] = ()
+    ) -> SimulationRecordPlan:
         items = cast(tuple[Mapping[str, FrozenJson], ...], manifest.document["work_items"])
         instance = object.__new__(cls)
         object.__setattr__(instance, "manifest", manifest)
         object.__setattr__(
             instance, "work_item_ids", tuple(cast(str, item["work_item_id"]) for item in items)
         )
+        object.__setattr__(instance, "diagnostics", tuple(diagnostics))
         return instance
 
 
-def create_simulation_record_plan(manifest: SimulationRecordManifest) -> SimulationRecordPlan:
+def create_simulation_record_plan(
+    manifest: SimulationRecordManifest, *, diagnostics: tuple[str, ...] = ()
+) -> SimulationRecordPlan:
     """Derive the immutable scheduled work-item order of a decoded manifest."""
-    return SimulationRecordPlan._from_validated_manifest(manifest)
+    return SimulationRecordPlan._from_validated_manifest(manifest, diagnostics)
