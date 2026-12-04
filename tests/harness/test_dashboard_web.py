@@ -1409,3 +1409,74 @@ def test_page_shows_the_snapshot_error_instead_of_jobs(world, tmp_path, monkeypa
         assert 'class="error"' in last, kind
         for bad in ("leak", "earlier", "<details", "Memory Budget"):
             assert bad not in last, (kind, bad)
+
+
+def test_flow_declared_result_card_links_render_on_the_card(world, tmp_path):
+    from booley.flows import base as flow_base
+
+    assert flow_base.BuiltinFlow.result_card_links(world.wt, None, None) == ()
+    for bad in (
+        {"label": "", "url": "/ok"},
+        {"label": "x"},
+        {"label": "x", "url": "/ok", "note": "n"},
+        {"label": "x", "note": ""},
+        {"label": "x", "url": "https://evil.example/a"},
+        {"label": "x", "url": "//evil.example/a"},
+        {"label": "x", "url": "/\\evil.example/path"},
+        {"label": "x", "url": "/ok\\bad"},
+        {"label": "x", "url": "/ok\nbad"},
+        {"label": "x", "url": "javascript:alert(1)"},
+    ):
+        with pytest.raises(ValueError):
+            flow_base.ResultCardLink(**bad)
+
+    class _CardLinkFlow(flow_base.BuiltinFlow):
+        name = "sim"
+
+        @classmethod
+        def result_card_links(cls, worktree, report_path, report, *, features=frozenset()):
+            assert worktree.resolve() == world.wt.resolve()
+            assert report_path is not None and report is not None
+            return (
+                flow_base.ResultCardLink("Wave & <view>", url="/waveform/open?a=1&b=2"),
+                flow_base.ResultCardLink("Second", note="Ask the agent <now>"),
+            )
+
+    _job(world, "run-links", world.wt, target="uart", report={"status": "PASS"})
+    app = _web().create_app(
+        world.main,
+        world.booley,
+        proc_root=world.proc,
+        cgroup=world.cgroup,
+        flow_classes={"sim": _CardLinkFlow},
+    )
+    with TestClient(app) as client:
+        reply = _reply(client, world.wt)
+        js = _page_js(client)
+
+    (job,) = reply["body"]["results"]["jobs"]
+    assert job["links"] == [
+        {"label": "Wave & <view>", "url": "/waveform/open?a=1&b=2"},
+        {"label": "Second", "note": "Ask the agent <now>"},
+    ]
+    # Verify dashboard.js escapes HTML and drops unsafe URLs if injected into snapshot JSON.
+    tainted = json.loads(json.dumps(reply))
+    tainted["body"]["results"]["jobs"][0]["links"].extend(
+        [
+            {"label": "ProtoRel", "url": "//evil.example/x"},
+            {"label": "Backslash", "url": "/\\evil.example/path"},
+            {"label": "Slash", "url": "/ok\\bad"},
+            {"label": "Ctrl", "url": "/ok\nbad"},
+            {"label": "JS", "url": "javascript:alert(1)"},
+        ]
+    )
+    probe = _run_page(js, {"search": _search(world.wt), "responses": [tainted]}, tmp_path)
+    (render,) = probe["renders"]
+    assert (
+        '<a class="card-link" href="/waveform/open?a=1&amp;b=2">Wave &amp; &lt;view&gt;</a>'
+        in render
+    )
+    assert '<span class="card-link-note">Ask the agent &lt;now&gt;</span>' in render
+    assert '<a class="report-link"' in render
+    for bad in ("ProtoRel", "Backslash", "Slash", "Ctrl", "javascript:", "evil.example"):
+        assert bad not in render

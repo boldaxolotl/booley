@@ -171,6 +171,30 @@
     }).join('');
   }
 
+  function isSafeCardUrl(url) {
+    if (typeof url !== 'string' || url.charAt(0) !== '/' || url.indexOf('//') === 0 || /[\x00-\x1f\x7f\\]/.test(url)) {
+      return false;
+    }
+    if (typeof URL === 'function' && location && location.origin) {
+      try { return new URL(url, location.origin).origin === location.origin; } catch (_err) { return false; }
+    }
+    return true;
+  }
+
+  function cardLinksHtml(job) {
+    var report = job.report_url ? '<a class="report-link" href="' + escapeHtml(job.report_url) + '">Report</a>' : '';
+    var items = Array.isArray(job.links) ? job.links.map(function (item) {
+      if (!item || typeof item !== 'object') return '';
+      if (isSafeCardUrl(item.url) && typeof item.label === 'string' && item.label) {
+        return '<a class="card-link" href="' + escapeHtml(item.url) + '">' + escapeHtml(item.label) + '</a>';
+      }
+      return typeof item.note === 'string' && item.note ? '<span class="card-link-note">' + escapeHtml(item.note) + '</span>' : '';
+    }).filter(Boolean) : [];
+    if (!items.length) return report;
+    if (report) items.push(report);
+    return '<span class="card-links">' + items.join('') + '</span>';
+  }
+
   function resultCardHtml(job) {
     var failed = FAILED.indexOf(job.result) !== -1;
     var passed = job.result.indexOf(PASSED) === 0;
@@ -184,7 +208,7 @@
     var headline = job.headline ? '<div class="card-headline">' + escapeHtml(job.headline) + '</div>' : '';
     var ended = job.ended_text ? '<span class="ended">' + escapeHtml(job.ended_text) + '</span>' : '';
     var unread = job.unread ? '<span class="pill pill-neutral unread-pill">unread</span>' : '';
-    var report = job.report_url ? '<a class="report-link" href="' + escapeHtml(job.report_url) + '">Report</a>' : '';
+    var links = cardLinksHtml(job);
     var r = job.resources;
     var meta = metaRow('Run ID', job.run_id, true) +
       metaRow('Exit code', hasVal(job.exit_code) ? String(job.exit_code) : '', true) +
@@ -199,7 +223,7 @@
       '</strong><span class="mono handle">' + escapeHtml(job.handle) + '</span>' +
       target + when + '</div>' + headline +
       '<div class="card-meta muted"><span class="owner">' + escapeHtml(job.owner) + '</span>' +
-      ended + unread + report + '</div>' + detailsHtml(cardKey(job), meta) + '</article>';
+      ended + unread + links + '</div>' + detailsHtml(cardKey(job), meta) + '</article>';
   }
 
   function resultsInner(r) {

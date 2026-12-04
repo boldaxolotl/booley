@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -23,10 +24,17 @@ from typing import IO, Any
 
 from starlette.datastructures import QueryParams
 
-from booley.bwave import view_records, waveform_store
+from booley.bwave import view_records, view_url, waveform_store
 from booley.bwave.sessions import session_store
 from booley.bwave.waveform_store import inspect_store
-from booley.core.boundary import require_dict, require_int, require_list, require_str_value
+from booley.core.boundary import (
+    BoundaryError,
+    require_dict,
+    require_int,
+    require_list,
+    require_str_value,
+)
+from booley.flows.sim.record_reports import projection_traces
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.dashboard.web_snapshot import finished_sim_runs
 
@@ -92,6 +100,8 @@ def _read_projections(reader: JobReader, worktree: Path, known: _Projections) ->
             projection = directory / "simulation.json"
             try:
                 status = projection.stat()
+                if not stat.S_ISREG(status.st_mode):
+                    continue
                 key = (status.st_mtime_ns, status.st_size)
                 entry = known.get(projection)
                 if entry is None or entry[0] != key:
@@ -104,10 +114,7 @@ def _read_projections(reader: JobReader, worktree: Path, known: _Projections) ->
 
 def _projection_traces(projection: Path) -> tuple[Path, ...]:
     """The ``trace`` files the ``tests`` rows of one Target's *projection* name, unresolved."""
-    document = require_dict(json.loads(projection.read_text(encoding="utf-8")))
-    rows = (require_dict(row) for row in require_list(document.get("tests")))
-    traces = (row.get("trace") for row in rows)
-    return tuple(projection.parent / trace for trace in traces if isinstance(trace, str) and trace)
+    return tuple(entry.path for entry in projection_traces(projection))
 
 
 def _resolved(traces: Iterable[Path]) -> frozenset[Path]:
@@ -479,6 +486,43 @@ def _listing(queries: EngineQueries, binary: str, store: Path, *, limit: int = _
     return done.stdout.decode()
 
 
+def _full_listing(queries: EngineQueries, binary: str, store: Path) -> str:
+    """Return the complete ``bwave list --format json`` payload, retrying past ``_LIST_LIMIT``."""
+    raw = _listing(queries, binary, store)
+    metadata = waveform_store.decode_list_metadata(raw)
+    if metadata.signal_count > _LIST_LIMIT:
+        raw = _listing(queries, binary, store, limit=metadata.signal_count)
+    return raw
+
+
+def default_view_target(
+    queries: EngineQueries,
+    recorded: RecordedTraces,
+    worktree: Path,
+    params: QueryParams,
+    *,
+    origin: str,
+) -> str:
+    """Return the ``/waveform?...`` URL for *trace*'s default selection (or a view record if long)."""
+    store = _named_store(worktree, params.get("trace"), recorded)
+    try:
+        raw = _full_listing(queries, _native_binary(), store)
+        data = require_dict(require_dict(json.loads(raw)).get("data"))
+    except (ValueError, BoundaryError) as exc:
+        raise WaveformRefusedError(500, f"B-Wave could not list the trace: {exc}") from exc
+    try:
+        selection = view_url.default_view_selection(str(worktree), str(store), data)
+    except view_url.ViewUrlError as exc:
+        raise WaveformRefusedError(409, f"cannot open default waveform view: {exc}") from exc
+    target = view_url.view_url(selection)
+    if len(origin + target) <= view_url.MAX_INLINE_URL_LENGTH:
+        return target
+    try:
+        return view_records.write_view_record(worktree, selection).url
+    except view_records.ViewRecordError as exc:
+        raise WaveformRefusedError(500, f"cannot store waveform view record: {exc}") from exc
+
+
 def trace_info(
     queries: EngineQueries, recorded: RecordedTraces, worktree: Path, params: QueryParams
 ) -> dict[str, Any]:
@@ -488,12 +532,8 @@ def trace_info(
     """
     store, raw_rows = _resolve_store_and_rows(recorded, worktree, params, with_radix=False)
     rows = _validate_rows(raw_rows, empty_message="row is required: name a signal of the trace")
-    binary = _native_binary()
     try:
-        raw = _listing(queries, binary, store)
-        metadata = waveform_store.decode_list_metadata(raw)
-        if metadata.signal_count > _LIST_LIMIT:
-            raw = _listing(queries, binary, store, limit=metadata.signal_count)
+        raw = _full_listing(queries, _native_binary(), store)
         info = waveform_store.decode_trace_info(raw)
     except ValueError as exc:
         raise WaveformRefusedError(500, f"B-Wave could not list the trace: {exc}") from exc

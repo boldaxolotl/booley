@@ -121,6 +121,10 @@ summary.results-summary::-webkit-details-marker { display: none; }
 .chev { display: inline-block; transition: transform 0.12s ease; color: var(--muted-foreground); }
 details#results-section[open] > summary.results-summary .chev { transform: rotate(90deg); }
 .results-pills { margin-left: auto; display: inline-flex; flex-wrap: wrap; gap: 0.35rem; }
+.card-links { margin-left: auto; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.65rem; }
+.card-links .report-link { margin-left: 0; }
+.card-link { font-weight: 500; }
+.card-link-note { color: var(--muted-foreground); font-style: italic; }
 
 .picker-list, .run-review { display: flex; flex-direction: column; gap: 0.45rem; }
 .picker-card { gap: 0.25rem; color: var(--foreground); transition: background 0.12s ease, border-color 0.12s ease; }

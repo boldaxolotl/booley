@@ -23,6 +23,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_int, require_list
 
 VIEW_PATH = "/waveform"
+VIEW_OPEN_PATH = "/waveform/open"
 MAX_VIEW_ROWS = 256
 MAX_INLINE_URL_LENGTH = 2000
 DEFAULT_SIGNAL_CAP = 64
@@ -143,6 +144,16 @@ class ViewSelection:
 
 def _row_str(row: ViewRow) -> str:
     return f"{row.name}%{row.radix}" + (f"@{row.color}" if row.color is not None else "")
+
+
+def waveform_open_url(worktree: str, trace: str) -> str:
+    """Return the Dashboard redirect URL that opens *trace* of *worktree* with default rows."""
+    if not worktree:
+        raise ViewUrlError("worktree: must not be empty")
+    if not trace:
+        raise ViewUrlError("trace: must not be empty")
+    pairs = [("worktree", worktree), ("trace", trace)]
+    return f"{VIEW_OPEN_PATH}?{urlencode(pairs, quote_via=quote, safe='/:')}"
 
 
 def view_url(selection: ViewSelection | ViewRecordRef) -> str:
