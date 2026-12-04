@@ -594,6 +594,7 @@ def _ensure_unlocked(
     """Reuse the selected Sandbox, or run the headless startup transaction."""
     from booley.runtime import sandbox_up
 
+    sandbox_up.validate_up_spec(workspace)
     refuse_devcontainers_containers(workspace)
     request = replace(sandbox_up.prepare_up_request(workspace), ui=ui)
     _warn_on_unforwarded_credentials(request.spec)
@@ -710,6 +711,7 @@ def up_without_recovery(workspace: Path) -> str:
     with host_lifecycle_lock("Doctor Sandbox start"):
         if recovery_pending():
             raise RecoveryPendingError
+        refuse_devcontainers_containers(workspace)
         return _up_unlocked(workspace)
 
 
@@ -1307,6 +1309,7 @@ def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str
     """Select the one current runtime, or create/resume the headless Sandbox."""
     from booley.runtime import sandbox_up
 
+    sandbox_up.validate_up_spec(workspace)
     selected = resolve_running_sandbox(workspace)
     if selected is None:
         refuse_devcontainers_containers(workspace)

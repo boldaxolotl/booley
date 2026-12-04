@@ -317,7 +317,8 @@ class UpRequest:
     ui: bool = True
 
 
-def prepare_up_request(workspace: Path) -> UpRequest:
+def validate_up_spec(workspace: Path) -> tuple[dict[str, Any], Any]:
+    """Load and validate the host-issued Sandbox spec without touching Docker."""
     from booley.runtime import session_issuance as runtime_spec
 
     spec = sr.load_spec(workspace)
@@ -327,6 +328,13 @@ def prepare_up_request(workspace: Path) -> UpRequest:
         raise SessionError(
             f"refusing Sandbox startup: {exc}; {sr.spec_refusal_remedy(workspace, exc)}"
         ) from exc
+    return spec, issuance
+
+
+def prepare_up_request(workspace: Path) -> UpRequest:
+    from booley.runtime import session_issuance as runtime_spec
+
+    spec, issuance = validate_up_spec(workspace)
     _warn_on_image_drift(spec, workspace)
     profile = sr.requested_issued_license(workspace, issuance)
     _preflight(spec, license_required=profile is not None)
