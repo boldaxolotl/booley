@@ -76,3 +76,23 @@ Recorded while implementing
   worktree. Migration still moves Goal Records byte for byte. The paragraph that
   begins "Finished/abandoned records and sealed results retain their original
   bytes" no longer describes Goal behavior.
+
+## Amendments (2026-12-05)
+
+Recorded while implementing
+[#6371](https://github.com/boldaxolotl/booley/issues/6371) (part of
+[#6288](https://github.com/boldaxolotl/booley/issues/6288)).
+
+- **Sandboxes refuse an external host `BOOLEY_DIR`.** Issuing or refreshing a
+  Sandbox (including `booley init --seed`) refuses any host `BOOLEY_DIR` outside
+  the Project Root before any Docker or image work, naming `BOOLEY_DIR`, its
+  value, and the fix: unset `BOOLEY_DIR` or move the Booley Directory to
+  `.booley` at the Project Root.
+- **No project-data-layout image.** The derived project-data-layout image role,
+  build, verification, identity projection, lifecycle, and recipe are removed.
+  Already-built layout images remain untouched in Docker and are never selected
+  again.
+- **Preserved host and Sandbox paths.** Host-only commands and CI with an
+  external `BOOLEY_DIR`, the default `.booley`, a pinned symlinked `.booley`
+  entry, and images whose `/booley` is a real directory (`legacy` layout)
+  remain supported.

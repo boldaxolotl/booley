@@ -743,12 +743,12 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["claude"]\nauth = "subscription"\n',
+            '[agent]\nclis = ["codex"]\nauth = "api_key"\n',
             (),
             '[agent]\nclis = ["claude"]\nauth = "subscription"\n',
             0,
-            ["checked inside the Sandbox"],
-            ["cannot authenticate"],
+            ["claude: auth policy 'subscription'", "checked inside the Sandbox"],
+            ["codex", "api_key", "cannot authenticate"],
             id="host-external-booley-dir",
         ),
         pytest.param(

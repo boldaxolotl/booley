@@ -1008,18 +1008,17 @@ def _project_data_mount_root_is_pinned(
     state: dict[str, Any], workspace: Path, pending_project_data: Path, *, layout: str
 ) -> bool:
     local_source = workspace.resolve() / ".booley"
+    expected_local = (
+        pending_project_data
+        if isinstance(workspace, Path) and pending_project_data == workspace / ".booley"
+        else local_source
+    )
     mounts = state.get("Mounts")
     if not isinstance(mounts, list) or any(not isinstance(item, dict) for item in mounts):
         return False
     by_target = {item.get("Destination"): item for item in mounts}
-    if pending_project_data != local_source:
-        # An external Booley Directory is bound straight at the target.
-        external = _writable_bind(by_target.get(BOOLEY_DIR_TARGET))
-        raw_external = external.get("Source", "") if external is not None else None
-        return (
-            isinstance(raw_external, str)
-            and host_path_from_docker_mount(raw_external) == pending_project_data
-        )
+    if pending_project_data != expected_local:
+        return False
     canonical_alias = layout == "canonical-alias"
     # The container's own image proves its alias: a Sandbox started before the mount
     # point moved has the same /work/.booley bind as a new one.
@@ -1041,7 +1040,7 @@ def _project_data_mount_root_is_pinned(
         return False
     raw_source = project_data.get("Source", "")
     source = host_path_from_docker_mount(raw_source) if isinstance(raw_source, str) else None
-    if source is None or source != local_source:
+    if source is None or source != expected_local:
         return False
     workspace_view = _writable_bind(by_target.get("/work/.booley"))
     if workspace_view is None:

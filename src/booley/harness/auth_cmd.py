@@ -110,7 +110,7 @@ def _host_policy(policy: str, *, handoff: bool) -> str:
 
 def _status_booley_dir(project_root: Path) -> Path:
     """The Booley Directory ``booley auth --status`` reads for *project_root*."""
-    from booley.core.booley_dir import resolve_authoritative_booley_dir
+    from booley.core.booley_dir import resolve_authoritative_booley_dir, resolve_booley_dir
     from booley.runtime import runtime_context
 
     env = os.environ.get("BOOLEY_DIR")
@@ -120,12 +120,13 @@ def _status_booley_dir(project_root: Path) -> Path:
             if candidate.is_dir():
                 return candidate
         else:
-            from booley.runtime import session_issuance
-
             try:
-                return session_issuance.authorized_project_data_source(project_root)
-            except (OSError, session_issuance.RuntimeSpecError):
+                candidate = resolve_booley_dir(project_root, cache_result=False)
+            except (OSError, RuntimeError, ValueError):
                 pass
+            else:
+                if candidate.is_dir():
+                    return candidate
     return resolve_authoritative_booley_dir(project_root)
 
 

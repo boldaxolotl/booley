@@ -18,7 +18,7 @@ from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import issuance_invalidation, license_relay
+from booley.runtime import issuance_invalidation, license_relay, session_issuance
 from booley.runtime import session_runtime as sr
 from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
@@ -319,6 +319,10 @@ def refresh(
     ``before_stop`` is called before a running Sandbox is stopped for replacement.
     """
     project = project_root.resolve(strict=True)
+    try:
+        session_issuance.reject_external_booley_dir(project)
+    except session_issuance.RuntimeSpecError as exc:
+        raise sr.SessionError(str(exc)) from exc
     with host_lifecycle_lock("session refresh"):
         # A withdrawn stamp is what refresh repairs, so it completes pending invalidations
         # and continues instead of asking for a rerun.
