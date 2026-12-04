@@ -434,35 +434,51 @@ def test_a_job_without_a_thread_is_owned_by_its_client_or_you(client, owner):
     assert _owner(SimpleNamespace(record=record), {}) == owner
 
 
-def test_report_route_serves_only_reports_of_the_named_worktree(world, monkeypatch):
+@pytest.mark.parametrize("route", ["/api/report", "/report"], ids=["api-report", "html-report"])
+def test_report_route_serves_only_reports_of_the_named_worktree(world, monkeypatch, route):
     _job(world, "run-wt", world.wt, report={"passed": True})
     _job(world, "run-other", world.other, report={"secret": 1})
     (world.wt / "secret.json").write_bytes(b'{"secret": 2}')
     other_report = world.booley / "job_logs/sess1/.runtime/flow-reports/sim/run-other"
 
     with _client(world, monkeypatch) as client:
-        url = _snapshot(client, world.wt)["results"]["jobs"][0]["report_url"]
+        row = _snapshot(client, world.wt)["results"]["jobs"][0]
+        url = row["raw_report_url"] if route == "/api/report" else row["report_url"]
+        assert url.startswith(f"{route}?")
         served = client.get(url)
         foreign = client.get(
-            "/api/report",
-            params={"worktree": str(world.wt), "report": str(other_report / "report.json")},
+            route, params={"worktree": str(world.wt), "report": str(other_report / "report.json")}
         )
         stray = client.get(
-            "/api/report",
-            params={"worktree": str(world.wt), "report": str(world.wt / "secret.json")},
+            route, params={"worktree": str(world.wt), "report": str(world.wt / "secret.json")}
         )
-        bare = client.get("/api/report", params={"worktree": str(world.wt)})
+        bare = client.get(route, params={"worktree": str(world.wt)})
+        missing_wt = client.get(route, params={"report": "x"})
+        relative_wt = client.get(route, params={"worktree": "wt", "report": "x"})
+        unknown_wt = client.get(
+            route, params={"worktree": str(world.main.parent / "nowhere"), "report": "x"}
+        )
         elsewhere = client.get(
             url.replace(quote(str(world.wt), safe=""), quote(str(world.main), safe=""))
         )
+        (world.main / ".git" / "HEAD").write_bytes(b"garbage\n")
+        unlistable = client.get(url)
 
     assert served.status_code == 200
-    assert served.json() == {"run_id": "run-wt", "passed": True}
-    assert served.headers["content-type"].startswith("application/json")
+    if route == "/api/report":
+        assert served.json() == {"run_id": "run-wt", "passed": True}
+        assert served.headers["content-type"].startswith("application/json")
+    else:
+        assert served.headers["content-type"].startswith("text/html")
+        assert "Back to Dashboard" in served.text
     assert (foreign.status_code, stray.status_code) == (404, 404)
     assert "secret" not in foreign.text + stray.text
-    assert bare.status_code == 400
-    assert elsewhere.status_code == 404
+    assert (bare.status_code, missing_wt.status_code, relative_wt.status_code) == (400, 400, 400)
+    assert (unknown_wt.status_code, elsewhere.status_code, unlistable.status_code) == (
+        404,
+        404,
+        503,
+    )
 
 
 def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatch):
@@ -529,7 +545,10 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
 
     with _client(world, monkeypatch) as client:
         body = _snapshot(client, world.wt)
-        linked = client.get(body["results"]["jobs"][0]["report_url"])
+        first_job = body["results"]["jobs"][0]
+        assert isinstance(first_job.get("raw_report_url"), str)
+        linked = client.get(first_job["report_url"])
+        raw = client.get(first_job["raw_report_url"])
 
     jobs = body["results"]["jobs"]
     ended = [row["ended_at"] for row in jobs]
@@ -551,12 +570,19 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         "ended_text": "12:00 · 08 OCT 2026",
         "duration_s": 12.0,
         "report_url": by_target["t12"]["report_url"],
+        "raw_report_url": by_target["t12"]["raw_report_url"],
     }
+    assert by_target["t12"]["report_url"].startswith("/report?")
+    assert by_target["t12"]["raw_report_url"].startswith("/api/report?")
     assert by_target["t13"]["result"] == "FAILED"
     assert all("criterion" not in row for row in jobs)
     assert by_target["t20"]["report_url"] is None
+    assert by_target["t20"]["raw_report_url"] is None
     assert linked.status_code == 200
-    assert linked.json() == {"run_id": "run-sa", "criterion_key": "k", "criterion_met": True}
+    assert linked.headers["content-type"].startswith("text/html")
+    assert "Back to Dashboard" in linked.text
+    assert raw.status_code == 200
+    assert raw.json() == {"run_id": "run-sa", "criterion_key": "k", "criterion_met": True}
 
 
 @pytest.mark.parametrize("t3", ["available", "stalled", "unavailable"])
@@ -997,6 +1023,7 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
     assert probe["delays"] == [3000, 3000]
     one, two = probe["renders"]
     report_url = next(j for j in first["body"]["results"]["jobs"] if j["report_url"])["report_url"]
+    assert report_url.startswith("/report?")
     for text in (
         str(world.wt),
         f'title="{html.escape(str(world.wt))}"',

@@ -1,7 +1,8 @@
 """``booley dashboard``: each worktree's Jobs as a page and JSON on the loopback interface.
 
 ``GET /api/snapshot?worktree=<absolute path>`` answers for the main checkout or one
-registered linked worktree; ``GET /api/report?...`` serves a report the snapshot links to.
+registered linked worktree; ``GET /report?...`` renders a human-readable HTML report page
+and ``GET /api/report?...`` serves the raw JSON report the snapshot links to.
 Every error is ``{"error": "<sentence>"}`` and carries no Jobs. ``GET /?worktree=<path>``
 serves the page that polls the snapshot, and its assets come from ``/assets/``. Without a
 worktree, ``GET /`` asks which one: the main checkout or one of T3 Code's worktrees; when
@@ -71,7 +72,7 @@ from booley.harness.dashboard.git_worktrees import (
     WorktreeGitError,
     worktree_registrations,
 )
-from booley.harness.dashboard.jobs import JobReader
+from booley.harness.dashboard.jobs import JobReader, JobView
 from booley.harness.dashboard.launch import Launcher
 from booley.harness.dashboard.model import read_occupants
 from booley.harness.dashboard.resources import ResourceSampler
@@ -79,7 +80,13 @@ from booley.harness.dashboard.review import Occupants
 from booley.harness.dashboard.specialist_form import SimRun
 from booley.harness.dashboard.targets import TargetsReader
 from booley.harness.dashboard.thread_titles import ThreadTitles
-from booley.harness.dashboard.web_snapshot import find_report, finished_sim_runs, read_snapshot
+from booley.harness.dashboard.web_report import render_report_page
+from booley.harness.dashboard.web_snapshot import (
+    find_report_job,
+    finished_sim_runs,
+    raw_report_url,
+    read_snapshot,
+)
 from booley.runtime import job_slots, loopback_http
 
 HOST = "127.0.0.1"
@@ -436,22 +443,41 @@ def _waveform_routes(
     ]
 
 
-def _report_response(
+def _resolve_report(
     main: Path, reader: JobReader, lock: threading.Lock, request: Request
-) -> Response:
+) -> tuple[Path, JobView, bytes]:
     worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
     wanted = request.query_params.get("report")
     if not wanted:
         raise _RefusalError(400, "report is required: use the report_url of a snapshot Job")
     with lock:
-        path = find_report(reader, worktree, wanted)
+        job = find_report_job(reader, worktree, wanted)
     try:
-        data = None if path is None else path.read_bytes()
+        data = None if job is None or job.report_path is None else job.report_path.read_bytes()
     except OSError:
         data = None
-    if data is None:
+    if job is None or data is None:
         raise _RefusalError(404, "no such report in this worktree")
+    return worktree, job, data
+
+
+def _report_response(
+    main: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    _worktree, _job, data = _resolve_report(main, reader, lock, request)
     return Response(data, media_type="application/json")
+
+
+def _report_page_response(
+    main: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, job, data = _resolve_report(main, reader, lock, request)
+    raw_url = raw_report_url(worktree, job)
+    assert raw_url is not None
+    page = render_report_page(
+        job, data, dashboard_url=_page_link(worktree), raw_report_url=raw_url
+    )
+    return HTMLResponse(page, headers=_PAGE_HEADERS)
 
 
 def create_app(
@@ -490,9 +516,13 @@ def create_app(
     def report(request: Request) -> Response:
         return _report_response(main, reader, lock, request)
 
+    def report_page(request: Request) -> Response:
+        return _report_page_response(main, reader, lock, request)
+
     return Starlette(
         routes=[
             *_page_routes(main, booley_dir),
+            Route("/report", report_page),
             Route("/api/snapshot", snapshot),
             Route("/api/report", report),
             *_run_routes(main, booley_dir, reader, lock),

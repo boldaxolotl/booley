@@ -71,8 +71,9 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   ([The dashboard](USAGE.md#the-dashboard)).
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
   a linked worktree with that worktree's Jobs only: the unfinished Jobs, the
-  newest 50 finished Jobs with a `report_url` for each report, and the
-  Sandbox's CPU, memory, disk and Job admission figures. A Job started from an
+  newest 50 finished Jobs with a `report_url` (HTML report page) and
+  `raw_report_url` (raw JSON) for each report, and the Sandbox's CPU, memory,
+  disk and Job admission figures. A Job started from an
   agent's thread has an `owner`. For Claude it is the thread's Booley UI title,
   else the agent and a short thread id. For Codex it is the agent and the time
   the Job was submitted. A Standalone Job's `owner` is `you`. A missing,
