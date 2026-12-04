@@ -229,6 +229,7 @@ async function step(one) {
   for (let i = 0; !scenario.steps && i < scenario.responses.length; i += 1) {
     await settle();
     const headerHtml = (elements['worktree-header'] ? elements['worktree-header'].html : '') +
+      (elements['worktree-status'] ? elements['worktree-status'].html : '') +
       (elements['worktree-stats'] ? elements['worktree-stats'].html : '');
     renders.push(headerHtml + elements.live.html + renderResultsHtml());
     if (scenario.toggle_after === i) {

@@ -9,6 +9,7 @@
 
   var headerEl = document.getElementById('worktree-header');
   var switchEl = document.getElementById('worktree-switch');
+  var statusEl = document.getElementById('worktree-status');
   var statsEl = document.getElementById('worktree-stats');
   var live = document.getElementById('live');
   var resultsSection = document.getElementById('results-section');
@@ -22,7 +23,7 @@
   var flowSelect = document.getElementById('results-filter-flow');
   var ownerSelect = document.getElementById('results-filter-owner');
   var worktree = new URLSearchParams(location.search).get('worktree') || '';
-  var lastHeader = null, lastResultsData = null, lastSummary = null;
+  var lastHeader = null, lastStatus = null, lastResultsData = null, lastSummary = null;
   var lastResultsList = null, lastResultsFooter = null, lastFlowOptions = null, lastOwnerOptions = null;
   var filterStatus = '', filterFlow = '', filterOwner = '', filterOwnerLabel = '', filterQuery = '';
   var resultsLimit = null, loadingMore = false, pollTimer = null, pollSeq = 0;
@@ -102,6 +103,24 @@
     return a.running_alone ? text + ' · a Job runs alone' : text;
   }
 
+  var STATUS_PILL = {
+    measured: 'pill-success',
+    measuring: 'pill-info',
+    unmet: 'pill-warning',
+    error: 'pill-destructive',
+    unmeasured: 'pill-neutral',
+    reviewed: 'pill-success',
+  };
+
+  function statusItemHtml(item, label) {
+    var cls = STATUS_PILL[item.state] || 'pill-neutral';
+    var link = item.report_url ?
+      '<a class="status-link" href="' + escapeHtml(item.report_url) +
+      '" aria-label="Open ' + label + '">Report</a>' : '';
+    return '<span class="status-item"><span class="pill ' + cls + ' status-pill">' +
+      escapeHtml(item.text) + '</span>' + link + '</span>';
+  }
+
   function renderHeader(h) {
     var key = h.worktree + '\0' + (h.branch === null ? '' : h.branch);
     if (key !== lastHeader) {
@@ -113,6 +132,13 @@
         '<span class="wt-path mono" title="' + pathText + '">' + pathText + '</span>';
     }
     switchEl.hidden = !(h.worktree_count > 1);
+    var statusHtml = (h.measurement ? statusItemHtml(h.measurement, 'Measurement Report') : '') +
+      (h.review ? statusItemHtml(h.review, 'Review Report') : '');
+    if (statusHtml !== lastStatus) {
+      lastStatus = statusHtml;
+      statusEl.innerHTML = statusHtml;
+      statusEl.hidden = statusHtml === '';
+    }
     var r = h.resources;
     var cpu = r.cpu_percent === null ? 'measuring' : Math.round(r.cpu_percent) + '%';
     var disk = r.disk_free_bytes === null ? 'unknown' : formatBytes(r.disk_free_bytes) + ' free';
@@ -413,8 +439,11 @@
 
   function showError(message) {
     lastHeader = null;
+    lastStatus = null;
     headerEl.innerHTML = '<span class="brand">Booley Dashboard</span>';
     switchEl.hidden = true;
+    statusEl.innerHTML = '';
+    statusEl.hidden = true;
     statsEl.innerHTML = '';
     statsEl.hidden = true;
     live.innerHTML = '<div class="error">' + escapeHtml(message) + '</div>';

@@ -290,7 +290,10 @@ def as_float(value: Any, default: float | None = None) -> float | None:
     """
     number = _finite_number(value)
     if number is not None:
-        return float(number)
+        try:
+            return float(number)
+        except OverflowError:
+            return default
     if isinstance(value, str):
         try:
             parsed = float(value)

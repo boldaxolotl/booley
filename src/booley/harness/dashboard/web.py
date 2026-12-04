@@ -2,9 +2,12 @@
 
 ``GET /api/snapshot?worktree=<absolute path>[&results_limit=<N|all>]`` answers for the main
 checkout or one registered linked worktree (``results_limit`` defaults to 50; malformed values
-get 400); ``GET /api/report?...`` serves a report the snapshot links to, and
-``GET /view/file?worktree=<path>&path=<path>[&raw=0|1][&download=0|1]`` renders or streams an
-allowlisted Job log or side artifact of that worktree.
+get 400); ``GET /report/job?...`` renders a human-readable HTML Job report page,
+``GET /api/report?...`` serves the raw JSON Job report the snapshot links to,
+``GET /report?worktree=&kind=&report=`` renders the worktree's Markdown Measurement or
+Review report as an HTML page (with ``Content-Security-Policy: default-src 'self'``),
+and ``GET /view/file?worktree=<path>&path=<path>[&raw=0|1][&download=0|1]`` renders or
+streams an allowlisted Job log or side artifact of that worktree.
 Every error is ``{"error": "<sentence>"}`` and carries no Jobs. ``GET /?worktree=<path>``
 serves the page that polls the snapshot, and its assets come from ``/assets/``. Without a
 worktree, ``GET /`` asks which one: the main checkout or one of T3 Code's worktrees; when
@@ -71,13 +74,13 @@ from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_check
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
 from booley.core.resources import package_data_dir
-from booley.harness.dashboard import web_files, web_run, web_waveform
+from booley.harness.dashboard import web_files, web_job_report, web_report, web_run, web_waveform
 from booley.harness.dashboard.git_worktrees import (
     Registration,
     WorktreeGitError,
     worktree_registrations,
 )
-from booley.harness.dashboard.jobs import JobReader
+from booley.harness.dashboard.jobs import JobReader, JobView
 from booley.harness.dashboard.launch import Launcher
 from booley.harness.dashboard.model import read_occupants
 from booley.harness.dashboard.resources import ProcessSampler, ResourceSampler
@@ -87,8 +90,9 @@ from booley.harness.dashboard.targets import TargetsReader
 from booley.harness.dashboard.thread_titles import ThreadTitles
 from booley.harness.dashboard.web_snapshot import (
     MAX_RESULTS,
-    find_report,
+    find_report_job,
     finished_sim_runs,
+    raw_report_url,
     read_snapshot,
 )
 from booley.runtime import job_slots, loopback_http
@@ -488,22 +492,61 @@ def _parse_results_limit(value: str | None) -> int | None:
     raise _RefusalError(400, "results_limit must be a positive integer or 'all'")
 
 
-def _report_response(
+def _resolve_report(
     main: Path, reader: JobReader, lock: threading.Lock, request: Request
-) -> Response:
+) -> tuple[Path, JobView, bytes]:
     worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
     wanted = request.query_params.get("report")
     if not wanted:
         raise _RefusalError(400, "report is required: use the report_url of a snapshot Job")
     with lock:
-        path = find_report(reader, worktree, wanted)
+        job = find_report_job(reader, worktree, wanted)
+    try:
+        data = None if job is None or job.report_path is None else job.report_path.read_bytes()
+    except OSError:
+        data = None
+    if job is None or data is None:
+        raise _RefusalError(404, "no such report in this worktree")
+    return worktree, job, data
+
+
+def _report_response(
+    main: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    _worktree, _job, data = _resolve_report(main, reader, lock, request)
+    return Response(data, media_type="application/json")
+
+
+def _report_page_response(
+    main: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, job, data = _resolve_report(main, reader, lock, request)
+    raw_url = raw_report_url(worktree, job)
+    assert raw_url is not None
+    page = web_job_report.render_report_page(
+        job, data, dashboard_url=_page_link(worktree), raw_report_url=raw_url
+    )
+    return HTMLResponse(page, headers=_PAGE_HEADERS)
+
+
+def _markdown_report_response(main: Path, booley_dir: Path, request: Request) -> Response:
+    worktree, branch = _accepted_worktree(main, request.query_params.get("worktree"))
+    kind_hint, kind_error = web_report.kind_error_detail(worktree)
+    kind = _required(request.query_params, "kind", kind_hint)
+    if kind not in web_report.REPORT_KINDS:
+        raise _RefusalError(400, kind_error)
+    wanted = _required(request.query_params, "report", "use a report link from the Dashboard")
+    path = web_report.resolve_markdown_report(worktree, kind, wanted, main_booley_dir=booley_dir)
     try:
         data = None if path is None else path.read_bytes()
     except OSError:
         data = None
     if data is None:
         raise _RefusalError(404, "no such report in this worktree")
-    return Response(data, media_type="application/json")
+    page = web_report.render_report_page(
+        worktree, branch, kind, data.decode("utf-8", errors="replace")
+    )
+    return HTMLResponse(page, headers=_PAGE_HEADERS)
 
 
 def _parse_bool_flag(query: Mapping[str, str], name: str) -> bool:
@@ -538,6 +581,17 @@ def _file_view_response(
     if raw or download:
         return web_files.stream_raw_response(pinned, fd, download=download)
     return web_files.render_file_response(pinned, worktree, fd, st)
+
+
+def _report_routes(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock
+) -> list[Route]:
+    """``GET /report``, ``/report/job``, and ``/api/report``."""
+    return [
+        Route("/report", lambda req: _markdown_report_response(main, booley_dir, req)),
+        Route("/report/job", lambda req: _report_page_response(main, reader, lock, req)),
+        Route("/api/report", lambda req: _report_response(main, reader, lock, req)),
+    ]
 
 
 def create_app(
@@ -575,13 +629,11 @@ def create_app(
                 titles=titles,
                 worktree_count=count,
                 results_limit=results_limit,
+                booley_dir=booley_dir,
                 features=features,
                 flow_classes=flow_classes,
             )
         return JSONResponse(body)
-
-    def report(request: Request) -> Response:
-        return _report_response(main, reader, lock, request)
 
     def file_view(request: Request) -> Response:
         return _file_view_response(main, booley_dir, reader, lock, request)
@@ -589,8 +641,8 @@ def create_app(
     return Starlette(
         routes=[
             *_page_routes(main, booley_dir),
+            *_report_routes(main, booley_dir, reader, lock),
             Route("/api/snapshot", snapshot),
-            Route("/api/report", report),
             Route("/view/file", file_view),
             *_run_routes(main, booley_dir, reader, lock),
             *_waveform_routes(main, booley_dir, slots, proc_root, features),

@@ -405,7 +405,9 @@ def dashboard_results(project: Path, flow: str) -> list[tuple[str, Any]]:
         return [
             (
                 row["result"],
-                None if row["report_url"] is None else client.get(row["report_url"]).json(),
+                None
+                if row["raw_report_url"] is None
+                else client.get(row["raw_report_url"]).json(),
             )
             for row in snapshot["results"]["jobs"]
             if row["flow"] == flow

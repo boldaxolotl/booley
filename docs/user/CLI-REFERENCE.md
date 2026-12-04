@@ -68,11 +68,14 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   checkout and Booley UI's worktrees to pick from, or goes to the main checkout
   when it is the only one. The page's **Run** button launches enabled built-in
   Booley Flows and Specialists as Standalone Jobs in that worktree
-  ([The dashboard](USAGE.md#the-dashboard)).
+  ([The dashboard](USAGE.md#the-dashboard)). For a worktree whose `metrics.toml`
+  declares Target Metrics, the header shows its Measurement status and links to
+  the rendered Measurement Report when one exists.
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
   a linked worktree with that worktree's Jobs only: the unfinished Jobs, the
   newest 50 finished Jobs by default (set `results_limit` to any positive
-  integer or `all`) with a `report_url` for each report, aggregate `total`,
+  integer or `all`) with a `report_url` (HTML report page) and
+  `raw_report_url` (raw JSON) for each report, aggregate `total`,
   `passed`, and `failed` counts over all retained finished Jobs of the worktree
   plus a boolean `truncated` flag when older finished Jobs are omitted, and the
   Sandbox's CPU, memory, disk and Job admission figures. A Job started from an

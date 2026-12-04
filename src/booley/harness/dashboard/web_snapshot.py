@@ -26,9 +26,12 @@ from booley.harness.dashboard.jobs import (
     job_elapsed_seconds,
 )
 from booley.harness.dashboard.launch import builtin_flow_class
+from booley.harness.dashboard.measurement import MeasurementStatus, read_measurement_status
 from booley.harness.dashboard.resources import ProcessSampler, Resources, ResourceSampler
+from booley.harness.dashboard.reviewed_commit import ReviewStatus, read_review_status
 from booley.harness.dashboard.specialist_form import SimRun, sim_runs
 from booley.harness.dashboard.thread_titles import ThreadTitles
+from booley.harness.dashboard.web_report import report_viewer_url
 from booley.presentation.report_results import present_job_report
 from booley.runtime import job_records, job_slots
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
@@ -65,6 +68,7 @@ def read_snapshot(
     titles: ThreadTitles,
     worktree_count: int = 1,
     results_limit: int | None = MAX_RESULTS,
+    booley_dir: Path | None = None,
     features: frozenset[str] = frozenset(),
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
 ) -> dict[str, Any]:
@@ -76,6 +80,8 @@ def read_snapshot(
     resources = sampler.sample(worktree, now=sample_now)
     admission = _admission(jobs, slots, proc_root)
     mine = _worktree_jobs(worktree, jobs)
+    measurement = read_measurement_status(worktree, mine, now, main_booley_dir=booley_dir)
+    review = read_review_status(worktree, main_booley_dir=booley_dir)
     unfinished, finished = _listed(mine)
     unfinished = _sample_live_jobs(unfinished, processes, sample_now)
     shown = (
@@ -89,7 +95,9 @@ def read_snapshot(
         if job.record.client == "claude" and job.record.thread
     )
     return {
-        "header": _header(worktree, branch, resources, admission, worktree_count),
+        "header": _header(
+            worktree, branch, resources, admission, worktree_count, measurement, review
+        ),
         "now": _now_rows(unfinished, now, names),
         "results": _results(
             finished,
@@ -103,12 +111,12 @@ def read_snapshot(
     }
 
 
-def find_report(reader: JobReader, worktree: Path, report: str) -> Path | None:
-    """The report file a Job of *worktree* links to as *report*; ``None`` for any other path."""
+def find_report_job(reader: JobReader, worktree: Path, report: str) -> JobView | None:
+    """The Job of *worktree* whose report file is *report*; ``None`` for any other path."""
     jobs = _read_jobs(reader, worktree, wall_clock())
     return next(
         (
-            job.report_path
+            job
             for job in _worktree_jobs(worktree, jobs)
             if job.report_path is not None and str(job.report_path) == report
         ),
@@ -159,8 +167,10 @@ def _header(
     resources: Resources,
     admission: dict[str, Any],
     worktree_count: int,
+    measurement: MeasurementStatus | None = None,
+    review: ReviewStatus | None = None,
 ) -> dict[str, Any]:
-    return {
+    header: dict[str, Any] = {
         "worktree": str(worktree),
         "branch": branch,
         "worktree_count": worktree_count,
@@ -172,6 +182,19 @@ def _header(
         },
         "admission": admission,
     }
+    if measurement is not None:
+        header["measurement"] = {
+            "text": measurement.text,
+            "state": measurement.state,
+            "report_url": report_viewer_url(worktree, "measurement", measurement.report),
+        }
+    if review is not None:
+        header["review"] = {
+            "text": review.text,
+            "state": "reviewed",
+            "report_url": report_viewer_url(worktree, "review", review.report),
+        }
+    return header
 
 
 def _admission(jobs: Sequence[JobView], slots: Path | None, proc_root: Path) -> dict[str, Any]:
@@ -436,6 +459,7 @@ def _result_row(
         "eda_tool": bounded_text(job.recorded_eda_tools) or None,
         "resources": _recorded_resources(job),
         "report_url": report_url(worktree, job),
+        "raw_report_url": raw_report_url(worktree, job),
         "facts": _line_items(presentation.result_rows) if has_report else [],
         "metrics": _line_items(presentation.metrics) if has_report else [],
         **_extra_meta(job, presentation.args),
@@ -489,9 +513,20 @@ def _results(
     }
 
 
-def report_url(worktree: Path, job: JobView) -> str | None:
-    """Where the Job's report is served, or ``None`` when it has none."""
+def _report_link(route: str, worktree: Path, job: JobView) -> str | None:
     if job.report_path is None:
         return None
-    query = urlencode({"worktree": str(worktree), "report": str(job.report_path)})
-    return f"/api/report?{query}"
+    query = urlencode(
+        {"worktree": str(worktree), "report": str(job.report_path)}, errors="replace"
+    )
+    return f"{route}?{query}"
+
+
+def report_url(worktree: Path, job: JobView) -> str | None:
+    """Where the Job's HTML report page is served, or ``None`` when it has none."""
+    return _report_link("/report/job", worktree, job)
+
+
+def raw_report_url(worktree: Path, job: JobView) -> str | None:
+    """Where the Job's raw JSON report is served, or ``None`` when it has none."""
+    return _report_link("/api/report", worktree, job)
