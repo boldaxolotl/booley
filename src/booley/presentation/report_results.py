@@ -5,14 +5,35 @@ The web Dashboard's result cards and the MCP Job notice read the same presentati
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import json
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 
 from booley.core.boundary import as_float, as_int
 from booley.core.exit_codes import EXIT_CANCELLED, EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 
 _ITEM_LIMIT = 5
+_ROW_LIMIT = 24
 _TEXT_LIMIT = 180
+_FAILED_GRADES = frozenset({"inconclusive", "fail", "error"})
+_BAD_FUNCTIONAL = frozenset({"fail", "inconclusive", "not_observed"})
+_BAD_EXECUTION = frozenset(
+    {
+        "error",
+        "timeout",
+        "cancelled",
+        "crash",
+        "aborted",
+        "setup_error",
+        "blocked_by_build",
+        "not_run",
+    }
+)
+_BAD_ASSERTIONS = frozenset({"fail", "dirty"})
+_JSON_MARKERS = ("{'", '{"', "[{'", '[{"', "json.dumps")
+_JSON_DELIMITERS = frozenset({"{", "}", "[", "]", "},", "],"})
+_Targets = list[tuple[str, Mapping[str, object]]]
 # Headline for a Simulation report an older Booley wrote; matches the Flow's refusal in wording only.
 _OLDER_SIMULATION_REPORT = "written by an older Booley; no longer supported"
 # Endpoints whose reports are Flow reports; any other endpoint is an MCP tool.
@@ -30,12 +51,13 @@ class ResultLine:
 
 @dataclass(frozen=True)
 class ReportPresentation:
-    """The execution result, alone and with the report's headline."""
+    """The execution result, alone, with the report's headline, and bounded facts."""
 
     flow_result: ResultLine
     flow_word: ResultLine
     headline: str = ""
     args: tuple[ResultLine, ...] = ()
+    result_rows: tuple[ResultLine, ...] = ()
 
 
 def _mapping(value: object) -> Mapping[str, object]:
@@ -46,7 +68,7 @@ def _sequence(value: object) -> Sequence[object]:
     return value if isinstance(value, (list, tuple)) else ()
 
 
-def literal(value: object) -> str:
+def literal(value: object, *, limit: int = _TEXT_LIMIT) -> str:
     """Accept only finite scalar values; terminal controls never reach the UI."""
     if isinstance(value, str):
         if any(
@@ -54,7 +76,7 @@ def literal(value: object) -> str:
         ):
             return ""
         value = value.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
-        return value[:_TEXT_LIMIT] + ("…" if len(value) > _TEXT_LIMIT else "")
+        return value[:limit] + ("…" if len(value) > limit else "")
     if isinstance(value, bool):
         return "yes" if value else "no"
     if as_float(value) is not None:
@@ -70,16 +92,58 @@ def _row(label: str, value: object, semantic: str = "") -> ResultLine:
     return ResultLine(label, _value(value), semantic)
 
 
-def _targets(value: object) -> list[tuple[str, Mapping[str, object]]]:
+def _targets(value: object) -> _Targets:
     if isinstance(value, Mapping):
-        return [(literal(key), _mapping(row)) for key, row in value.items()]
+        return [(_value(key), _mapping(row)) for key, row in value.items()]
     return [
         (
-            literal(row) if isinstance(row, str) else _value(_mapping(row).get("target")),
+            _value(row) if isinstance(row, str) else _value(_mapping(row).get("target")),
             _mapping(row),
         )
         for row in _sequence(value)
     ]
+
+
+def _fields(data: Mapping[str, object], labels: Mapping[str, str]) -> list[ResultLine]:
+    return [
+        _row(label, data[key])
+        for key, label in labels.items()
+        if key in data and literal(data.get(key))
+    ]
+
+
+def _cap(rows: list[ResultLine]) -> tuple[ResultLine, ...]:
+    if len(rows) <= _ROW_LIMIT:
+        return tuple(rows)
+    fail_count = sum(row.semantic == "fail" for row in rows)
+    room = max(_ROW_LIMIT - 1 - fail_count, 0)
+    kept: list[ResultLine] = []
+    for row in rows:
+        if row.semantic == "fail":
+            kept.append(row)
+        elif room > 0:
+            kept.append(row)
+            room -= 1
+    dropped = len(rows) - len(kept)
+    if dropped > 0:
+        return (*kept, _row("More", f"{dropped} facts in report"))
+    return tuple(kept)
+
+
+def _listed(targets: _Targets, failed: Callable[[Mapping[str, object]], bool]) -> _Targets:
+    return [item for index, item in enumerate(targets) if index < _ITEM_LIMIT or failed(item[1])]
+
+
+def _more_targets(targets: _Targets, listed: _Targets) -> list[ResultLine]:
+    hidden = len(targets) - len(listed)
+    return [_row("Targets", f"{hidden} more Targets in report")] if hidden > 0 else []
+
+
+def _non_negative_int(value: object) -> int | None:
+    if isinstance(value, str) and not literal(value):
+        return None
+    parsed = as_int(value)
+    return parsed if parsed is not None and parsed >= 0 else None
 
 
 def _functional(row: Mapping[str, object]) -> Mapping[str, object]:
@@ -97,7 +161,65 @@ def _ratio(counts: tuple[int, int] | None) -> str:
     return "test counts unavailable" if counts is None else f"{counts[0]}/{counts[1]} tests passed"
 
 
-def _simulation_records(detail: Mapping[str, object]) -> str:
+def _axis_bad_count(counts: Mapping[str, object], keys: frozenset[str]) -> int:
+    total = 0
+    for key in keys:
+        value = as_int(counts.get(key))
+        if value is not None and value > 0:
+            total += value
+    return total
+
+
+def _simulation_record_failure_count(simulation_record: Mapping[str, object], preview: int) -> int:
+    obs_counts = _mapping(simulation_record.get("observation_counts"))
+    return max(
+        preview,
+        _axis_bad_count(_mapping(obs_counts.get("functional")), _BAD_FUNCTIONAL),
+        _axis_bad_count(_mapping(obs_counts.get("execution")), _BAD_EXECUTION),
+        _axis_bad_count(_mapping(obs_counts.get("assertions")), _BAD_ASSERTIONS),
+    )
+
+
+def _is_failed_observation(row: Mapping[str, object]) -> bool:
+    return (
+        literal(row.get("functional")) in _BAD_FUNCTIONAL
+        or literal(row.get("execution")) in _BAD_EXECUTION
+        or literal(row.get("assertions")) in _BAD_ASSERTIONS
+    )
+
+
+def _simulation_record_failures(simulation_record: Mapping[str, object]) -> list[ResultLine]:
+    observations = [_mapping(item) for item in _sequence(simulation_record.get("observations"))]
+    failures = [row for row in observations if _is_failed_observation(row)]
+    rows: list[ResultLine] = []
+    shown = failures[:_ITEM_LIMIT]
+    for row in shown:
+        reason = literal(row.get("failure_kind")) or literal(row.get("failure_class"))
+        detail = _value(row.get("test")) + (f" · {reason}" if reason else "")
+        rows.append(_row("  Failed", detail, "fail"))
+    total = _simulation_record_failure_count(simulation_record, len(failures))
+    if total > len(shown):
+        rows.append(_row("  Failures", f"at least {total - len(shown)} more failures in report"))
+    if simulation_record.get("observations_truncated") is True or total > len(failures):
+        rows.append(
+            _row("  Observations", "truncated preview; full report has remaining observations")
+        )
+    cycles = [
+        str(count)
+        for row in observations
+        if (count := _non_negative_int(row.get("cycle_count"))) is not None
+    ]
+    if cycles:
+        extra = f" (+{len(cycles) - _ITEM_LIMIT} more)" if len(cycles) > _ITEM_LIMIT else ""
+        rows.append(_row("  Cycles", ", ".join(cycles[:_ITEM_LIMIT]) + extra))
+    return rows
+
+
+def _grade_failed(row: Mapping[str, object]) -> bool:
+    return literal(row.get("grade")) in _FAILED_GRADES
+
+
+def _simulation_records(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     targets = _targets(detail.get("records"))
     counts = [_counts(_functional(row)) for _, row in targets]
     known = [count for count in counts if count is not None]
@@ -113,37 +235,175 @@ def _simulation_records(detail: Mapping[str, object]) -> str:
         if grades and all(value in severity for value in grades)
         else "unavailable"
     )
-    return _ratio(total) + f" · grade {grade}"
+    headline = _ratio(total) + f" · grade {grade}"
+    listed = _listed(targets, _grade_failed)
+    rows: list[ResultLine] = [
+        _row(
+            name,
+            f"{_ratio(_counts(_functional(row)))} · grade {_value(row.get('grade'))}",
+            "fail" if _grade_failed(row) else "",
+        )
+        for name, row in listed
+    ]
+    rows.extend(_more_targets(targets, listed))
+    multi = len(targets) > 1
+    for name, row in listed:
+        for fact in _simulation_record_failures(row):
+            label = f"  {name} · {fact.label.strip()}" if multi else fact.label
+            rows.append(ResultLine(label, fact.value, fact.semantic))
+    return headline, rows
 
 
-def _coverage(detail: Mapping[str, object]) -> str:
+def _compact_number(value: float) -> str:
+    if value == 0:
+        return "0"
+    if 1e-6 <= abs(value) < 1e9:
+        return format(Decimal(str(value)).normalize(), "f")
+    return str(value)
+
+
+def _coverage_metric_row(metric: object, entry: object) -> ResultLine | None:
+    name = literal(metric)
+    data = _mapping(entry)
+    percent = as_float(data.get("percent"))
+    threshold = as_float(data.get("threshold"))
+    raw_met = data.get("met")
+    met = raw_met if isinstance(raw_met, bool) else None
+    if not name or (percent is None and threshold is None and met is None):
+        return None
+    base = f"{_compact_number(percent)}%" if percent is not None else "n/a"
+    if threshold is not None and met is not None:
+        suffix = f" (min {_compact_number(threshold)}%, {'met' if met else 'missed'})"
+    elif threshold is not None:
+        suffix = f" (min {_compact_number(threshold)}%)"
+    elif met is not None:
+        suffix = f" ({'met' if met else 'missed'})"
+    else:
+        suffix = ""
+    semantic = "fail" if met is False else "pass" if met is True else ""
+    return _row(f"  Coverage {name}", base + suffix, semantic)
+
+
+def _coverage_metric_rows(row: Mapping[str, object]) -> list[ResultLine]:
+    all_rows = [
+        metric_row
+        for metric, entry in _mapping(row.get("coverage_metrics")).items()
+        if (metric_row := _coverage_metric_row(metric, entry)) is not None
+    ]
+    kept = [
+        metric_row
+        for index, metric_row in enumerate(all_rows)
+        if index < _ITEM_LIMIT or metric_row.semantic == "fail"
+    ]
+    hidden = len(all_rows) - len(kept)
+    if hidden > 0:
+        kept.append(_row("  Coverage metrics", f"{hidden} more metrics in report"))
+    return kept
+
+
+def _coverage_failed(row: Mapping[str, object]) -> bool:
+    return row.get("evaluation") == "fail" or bool(literal(row.get("error")).strip())
+
+
+def _coverage(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     targets = _targets(detail.get("targets"))
-    if not any(literal(row.get("evaluation")) for _, row in targets):
-        return "Coverage: evaluation unavailable"
-    met = sum(row.get("evaluation") == "pass" for _, row in targets)
-    return f"Coverage: {met}/{len(targets)} Targets met"
+    if any(literal(row.get("evaluation")) for _, row in targets):
+        met = sum(row.get("evaluation") == "pass" for _, row in targets)
+        headline = f"Coverage: {met}/{len(targets)} Targets met"
+    else:
+        headline = "Coverage: evaluation unavailable"
+    listed = _listed(targets, _coverage_failed)
+    rows: list[ResultLine] = []
+    for name, row in listed:
+        if any(literal(row.get(key)) for key in ("simulation", "collection", "evaluation")):
+            summary = (
+                f"simulation {_value(row.get('simulation'))}"
+                f" · collection {_value(row.get('collection'))}"
+                f" · evaluation {_value(row.get('evaluation'))}"
+            )
+        else:
+            summary = "evaluation unavailable"
+        semantic = (
+            "fail"
+            if _coverage_failed(row)
+            else "pass"
+            if row.get("evaluation") == "pass"
+            else "unknown"
+        )
+        rows.append(_row(name, summary, semantic))
+    rows.extend(_more_targets(targets, listed))
+    multi = len(targets) > 1
+    for name, row in listed:
+        for metric_row in _coverage_metric_rows(row):
+            label = f"  {name} · {metric_row.label.strip()}" if multi else metric_row.label
+            rows.append(ResultLine(label, metric_row.value, metric_row.semantic))
+    if _mapping(detail.get("records")):
+        rec_headline, rec_rows = _simulation_records(detail)
+        rows.append(_row("Simulation Record", rec_headline))
+        rows.extend(rec_rows)
+    return headline, rows
 
 
-def _simulation(detail: Mapping[str, object]) -> str:
+def _elab_failed(row: Mapping[str, object]) -> bool:
+    return row.get("passed") is False
+
+
+def _elab_only(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
+    targets = _targets(detail.get("targets"))
+    passed = sum(row.get("passed") is True for _, row in targets)
+    headline = f"{passed}/{len(targets)} Targets elaborated"
+    listed = _listed(targets, _elab_failed)
+    rows: list[ResultLine] = []
+    for name, row in listed:
+        verdict = "elaborated" if row.get("passed") is True else _value(row.get("verdict"))
+        extras = _fields(row, {"failure_class": "Failure class", "reason": "Reason"})
+        parts = [verdict, *(f"{field.label}: {field.value}" for field in extras)]
+        rows.append(_row(name, " · ".join(parts), "fail" if _elab_failed(row) else ""))
+    rows.extend(_more_targets(targets, listed))
+    return headline, rows
+
+
+def _simulation(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     if not _mapping(detail.get("records")) and _mapping(detail.get("campaigns")):
         # Booley 0.4.0 wrote ``detail.campaigns``; say so rather than render it as a result.
-        return _OLDER_SIMULATION_REPORT
+        return _OLDER_SIMULATION_REPORT, [
+            _row(
+                "Result",
+                "delete its Simulation invocation directory and start a fresh run",
+                "attention",
+            )
+        ]
     if detail.get("coverage") is True and _targets(detail.get("targets")):
         return _coverage(detail)
     if _mapping(detail.get("records")):
         return _simulation_records(detail)
     if literal(detail.get("mode")).replace("_", "-").startswith("elab-only"):
-        targets = _targets(detail.get("targets"))
-        passed = sum(row.get("passed") is True for _, row in targets)
-        return f"{passed}/{len(targets)} Targets elaborated"
+        return _elab_only(detail)
     return _legacy_simulation(detail)
 
 
-def _legacy_simulation(detail: Mapping[str, object]) -> str:
+def _legacy_simulation(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     total, passed = as_int(detail.get("targets")), as_int(detail.get("targets_passed"))
     if total is None:
-        return ""
-    return f"{passed if passed is not None else 'unavailable'}/{total} Targets passed"
+        return "", []
+    headline = f"{passed if passed is not None else 'unavailable'}/{total} Targets passed"
+    rows = _fields(detail, {"elab_failed": "Elaboration failed"})
+    failures = [
+        row
+        for item in _sequence(detail.get("cycle_counts"))
+        if (row := _mapping(item)) and literal(row.get("verdict")).upper() != "PASS"
+    ]
+    for row in failures[:_ITEM_LIMIT]:
+        rows.append(
+            _row(
+                "  Failed",
+                f"{_value(row.get('target'))} · {_value(row.get('test'))} · {_value(row.get('verdict'))}",
+                "fail",
+            )
+        )
+    if len(failures) > _ITEM_LIMIT:
+        rows.append(_row("Failures", f"{len(failures) - _ITEM_LIMIT} more in report"))
+    return headline, rows
 
 
 def _implementation(endpoint: str, detail: Mapping[str, object]) -> str:
@@ -256,22 +516,61 @@ def _mode(report: Mapping[str, object]) -> str:
     )
 
 
-def _headline(report: Mapping[str, object]) -> str:
+def _looks_like_json(clean: str) -> bool:
+    if any(marker in clean for marker in _JSON_MARKERS) or clean in _JSON_DELIMITERS:
+        return True
+    if clean.startswith('"') and '":' in clean:
+        return True
+    if clean.startswith(("{", "[")):
+        try:
+            parsed: object = json.loads(clean)
+        except ValueError:
+            return False
+        return isinstance(parsed, (dict, list))
+    return False
+
+
+def _fallback(report: Mapping[str, object]) -> list[ResultLine]:
+    text = report.get("report_text")
+    if isinstance(text, str):
+        stripped = text.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed: object = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return [_row("Result", "Summary unavailable", "unknown")]
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        rows: list[ResultLine] = []
+        for line in lines[:20]:
+            clean = literal(line, limit=120).strip()
+            if not clean or _looks_like_json(clean):
+                continue
+            rows.append(_row("Report", clean))
+            if len(rows) == 3:
+                break
+        if rows:
+            return rows
+    return [_row("Result", "Summary unavailable", "unknown")]
+
+
+def _report_rows(report: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     endpoint = literal(report.get("flow")) or literal(report.get("mcp_tool"))
     detail = _mapping(report.get("detail"))
     if not detail:
-        return ""
+        return "", []
     mode = _mode(report)
     if endpoint == "sim":
         return _simulation(detail)
     if endpoint in {"synth", "fpga"}:
-        return _implementation(str(endpoint), detail)
+        return _implementation(str(endpoint), detail), []
     if endpoint == "lint":
-        return _lint(detail)
+        return _lint(detail), []
     if endpoint == "reviewer":
-        return _review(detail, mode)
+        return _review(detail, mode), []
     renderer = {"mutation": _mutation, "coverage_analyst": _analysis}.get(str(endpoint))
-    return renderer(detail) if renderer is not None else ""
+    return (renderer(detail), []) if renderer is not None else ("", [])
 
 
 def _warning(report: Mapping[str, object]) -> bool:
@@ -318,7 +617,7 @@ def present_job_report(
 
 def present_report(report: Mapping[str, object]) -> ReportPresentation:
     """Project producer-owned report fields without IO, UI objects, or inference."""
-    headline = _headline(report)
+    headline, rows = _report_rows(report)
     code = as_int(report.get("exit_code"))
     unavailable = ("unavailable", "unknown")
     word, semantic = (
@@ -334,9 +633,14 @@ def present_report(report: Mapping[str, object]) -> ReportPresentation:
     if code == EXIT_SUCCESS:
         word, semantic = _success_result(report)
     flow_result = _row("Flow result", word + (f" · {headline}" if headline else ""), semantic)
+    if literal(report.get("failure_reason")).strip():
+        rows.append(_row("Failure reason", report["failure_reason"], "fail"))
+    if not headline and not rows:
+        rows = _fallback(report)
     return ReportPresentation(
         flow_result,
         _row("Flow result", word, semantic),
         headline,
         configuration(report.get("argv")),
+        _cap(rows),
     )
