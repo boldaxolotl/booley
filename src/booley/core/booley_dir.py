@@ -30,9 +30,9 @@ from contextvars import ContextVar
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_dir_pin import require_pinned_entry
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
+    SymlinkedBooleyDirError,
     git_common_directory,
     require_current_layout,
     validate_environment,
@@ -82,6 +82,13 @@ def init_booley_dir_scope(project_root: Path) -> Generator[Path]:
         reset_cache()
 
 
+def _is_non_project_home_entry(candidate: Path) -> bool:
+    """Whether *candidate* is a user-home ``~/.booley`` state directory without Project config."""
+    return candidate == Path.home() / BOOLEY_DIR_NAME and not any(
+        (candidate / name).is_file() for name in ("booley.toml", "pipeline.toml")
+    )
+
+
 def _resolve_from_toml(current: Path) -> Path | None:
     """Walk up from *current* looking for booley.toml [project].dir override."""
     for parent in [current, *current.parents]:
@@ -90,9 +97,9 @@ def _resolve_from_toml(current: Path) -> Path | None:
             dir_val = _configured_dir(toml_path)
             if dir_val:
                 p = Path(dir_val)
-                if not p.is_absolute():
-                    p = (parent / p).resolve()
-                validate_selection(p)
+                lexical = p if p.is_absolute() else Path(os.path.normpath(parent / p))
+                validate_selection(lexical)
+                p = lexical if p.is_absolute() else lexical.resolve()
                 if p.is_dir():
                     return p
             # booley.toml found but no override — fall through
@@ -103,8 +110,10 @@ def _resolve_from_toml(current: Path) -> Path | None:
 def _validate_walkup_layout(current: Path) -> None:
     """Local retired layouts outrank ancestor selections, including warmed caches."""
     for parent in (current, *current.parents):
-        require_current_layout(parent)
-        if (parent / BOOLEY_DIR_NAME).is_dir() or (parent / "booley.toml").is_file():
+        candidate = parent / BOOLEY_DIR_NAME
+        if not (candidate.is_symlink() and _is_non_project_home_entry(candidate)):
+            require_current_layout(parent)
+        if candidate.is_dir() or (parent / "booley.toml").is_file():
             break
 
 
@@ -164,11 +173,9 @@ def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) 
     # 3. Walk up from start looking for .booley/
     for parent in [current, *current.parents]:
         candidate = parent / ".booley"
-        if candidate.is_dir() and (
-            candidate != Path.home() / BOOLEY_DIR_NAME
-            or any((candidate / name).is_file() for name in ("booley.toml", "pipeline.toml"))
-        ):
-            require_pinned_entry(parent)
+        if candidate.is_symlink() and not _is_non_project_home_entry(candidate):
+            raise SymlinkedBooleyDirError(candidate)
+        if candidate.is_dir() and not _is_non_project_home_entry(candidate):
             if cache_result:
                 _cache = candidate
             return candidate
@@ -185,7 +192,6 @@ def _resolve_explicit_booley_dir(root: Path) -> Path | None:
     local = root / BOOLEY_DIR_NAME
     if not local.is_dir():
         return None
-    require_pinned_entry(root)
     return local
 
 

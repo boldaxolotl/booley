@@ -20,7 +20,7 @@ What the scan cannot reach, besides the runtime text above:
 
 * Findings forwarded from owner records the scan does not enumerate (``BootstrapFinding``,
   the model probe, the upgrade presentation, ``SkippedEndpoint``,
-  ``BooleyDirPinError``): the forwarding site is an ``_UNRESOLVED`` entry. Forwards of
+  ``SymlinkedBooleyDirError``): the forwarding site is an ``_UNRESOLVED`` entry. Forwards of
   ``EnvironmentFinding``, ``EdaEnvironmentFinding``, ``ConfigFinding`` and ``DiagnosticFinding``
   are checked where their owner builds them.
 * A sink stored in a container or attribute, or handed to code outside ``src/booley``:
@@ -174,7 +174,7 @@ _MODEL_PROBE = "forwards a model probe's message and fix, built where the probe 
 _BOOTSTRAP_FIX = "fix is BootstrapFinding.doctor_fix, built at runtime by the bootstrap owner"
 _DISCOVERY_ERROR = "fix is the first reported discovery error, built at runtime"
 _RUNTIME_FIX = "the fix is computed at runtime, so the scan cannot read it"
-_PIN_ERROR = "message is a BooleyDirPinError detail and its remedy comes from the error"
+_LINK_ERROR = "message is a SymlinkedBooleyDirError detail and its remedy comes from the error"
 _PROBE_WARNING = "forwards a probe result's warning text, built by the probe"
 _UPGRADE_PRESENTATION = (
     "forwards the upgrade presentation's summary and action, built by its owner"
@@ -225,7 +225,7 @@ _UNRESOLVED: dict[str, str] = {
     'fail agent.credential-policy harness/doctor.py::_check_cli_credentials "str(exc)"': _EXCEPTION_TEXT,
     'fail agent.credential-policy harness/doctor.py::_check_gateway_model_pin "str(exc)"': _EXCEPTION_TEXT,
     'fail agent.credential-policy harness/doctor.py::_report_agent_app_choice "str(exc)"': _EXCEPTION_TEXT,
-    'fail project.booley-dir-pin harness/doctor.py::_booley_dir_pin_failure "exc.detail"': _PIN_ERROR,
+    'fail project.booley-dir-link harness/doctor.py::_booley_dir_link_failure "exc.detail"': _LINK_ERROR,
     'warn - harness/doctor.py::_Reporter.diagnostics "finding.message"': _OWNER_RECORD,
     'warn - harness/doctor.py::_check_current_runtime_git_identity "result.warning"': _PROBE_WARNING,
     'warn - harness/doctor.py::_check_upgrade_review "presentation.summary"': _UPGRADE_PRESENTATION,

@@ -625,14 +625,6 @@ class TestProjectGitHookMigration:
         assert line == f"BUNDLE={shlex.quote(str(bundle.resolve()))}\n"
 
     def test_adapter_follows_only_the_booley_dir_entry_link(self, tmp_path: Path) -> None:
-        root = tmp_path / "project"
-        root.mkdir()
-        symlink_or_skip(root / ".booley", self._real_directory(tmp_path))
-
-        linked = self._installed_bundle_line(root)
-
-        assert linked == f'BUNDLE="$ROOT/.booley/.managed/{BUNDLE_NAME}"\n'
-
         # A link below the entry still points outside the checkout: absolute fallback.
         plain = tmp_path / "plain"
         (plain / ".booley").mkdir(parents=True)
@@ -1439,26 +1431,6 @@ def test_partial_release_failure_keeps_the_locked_links_bytes_and_reports_it(
     assert results["guidance_links"].status == "ok"
     assert canonical.read_bytes() == b"guidance\r\n"
     assert all((tmp_path / name).samefile(canonical) for name in ("AGENTS.md", "CLAUDE.md"))
-
-
-@_NEEDS_HARDLINKS
-def test_linked_project_data_guidance_is_repaired(tmp_path, monkeypatch):
-    original = _guidance_project(tmp_path)
-    data = tmp_path / "project-data"
-    original.rename(data)
-    symlink_or_skip(original, data, target_is_directory=True)
-    plan = plan_guidance_links(tmp_path, original)
-    baseline = sample_worktree_cleanliness(tmp_path, original)
-
-    results = _init(tmp_path, monkeypatch, guidance_plan=plan, line_ending_baseline=baseline)
-
-    assert (results["line_endings"].status, results["guidance_links"].status) == ("ok", "ok")
-    assert (data / "AGENTS.md").read_bytes() == GUIDANCE
-    assert all(
-        (tmp_path / name).samefile(data / "AGENTS.md") for name in ("AGENTS.md", "CLAUDE.md")
-    )
-    final = _init(tmp_path, monkeypatch, check_only=True)
-    assert (final["line_endings"].status, final["guidance_links"].status) == ("ok", "ok")
 
 
 @_NEEDS_HARDLINKS

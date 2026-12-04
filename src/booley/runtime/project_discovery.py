@@ -15,8 +15,7 @@ from booley.core.booley_dir import (
     own_booley_dir,
     resolve_authoritative_booley_dir,
 )
-from booley.core.booley_dir_pin import BooleyDirPinError
-from booley.core.booley_layout import BooleyLayoutError
+from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
 from booley.runtime.booley_dir import contains
@@ -155,9 +154,9 @@ def discover_project_root(
     def checkout_data(root):
         try:
             return resolve_authoritative_booley_dir(require_project_checkout(root))
-        except (SourceCheckoutProjectError, BooleyDirPinError):
-            # An unpinned or retargeted linked entry is no match here; commands
-            # run inside that Project are refused by the dispatch guard.
+        except (SourceCheckoutProjectError, SymlinkedBooleyDirError):
+            # A symlinked .booley is no match here; commands run inside that
+            # Project are refused by the dispatch guard.
             return None
 
     current, checkouts = _checkout_candidates(start)

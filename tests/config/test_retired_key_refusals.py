@@ -675,9 +675,6 @@ NOT_A_KEY: dict[str, str] = {
         "conflicting values, not a retired key"
     ),
     "src/booley/eda/cli.py::run": "a deprecated CLI command, not configuration",
-    "src/booley/harness/doctor.py::_check_booley_dir_link": (
-        "warns that a symlinked .booley is deprecated; it names a directory layout, not a key"
-    ),
     "src/booley/harness/setup/readiness.py::_check_project_setup": (
         "warns that a leftover configs.toml file is ignored; it names a file, not a key"
     ),

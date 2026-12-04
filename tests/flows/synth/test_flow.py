@@ -966,44 +966,6 @@ def test_unusable_sdc_fails_physical_planning(
     assert message in outcome.report_text, outcome.report_text
 
 
-def _linked_booley_project(tmp_path: Path) -> tuple[Path, Callable[[Path], object]]:
-    """A Project whose ``.booley`` is a link, plus a resolver factory for one SDC path."""
-    root = tmp_path / "project"
-    data = tmp_path / "booley-data"
-    elsewhere = tmp_path / "elsewhere"
-    for directory in (root, data / "cores", elsewhere):
-        directory.mkdir(parents=True)
-    symlink_or_skip(root / ".booley", data)
-    symlink_or_skip(data / "linked", elsewhere)
-    for sdc in (data / "cores" / "top.sdc", elsewhere / "top.sdc"):
-        sdc.write_text("create_clock -period 4 [get_ports clk]\n", encoding="utf-8")
-
-    def resolver(sdc: Path):
-        resolved = dataclasses.replace(
-            _with_synth_mode(_fake_synth_resolved(root), "physical"),
-            files=(fusesoc_registry.ResolvedFile(name=str(sdc), file_type="SDC"),),
-        )
-        return lambda *_a, **_k: resolved
-
-    return root, resolver
-
-
-def test_sta_sdc_follows_symlinked_booley_dir_entry(synth_cli: SynthCli, tmp_path: Path) -> None:
-    """A stealth core's SDC under a linked entry is named through the entry."""
-    root, resolver = _linked_booley_project(tmp_path)
-    synth_cli.project = root
-
-    synth_cli.resolution.resolve = resolver(root / ".booley" / "cores" / "top.sdc")
-    synth_cli.run()
-    assert _operands(synth_cli.configured["lite"], "--sta-sdc") == [".booley/cores/top.sdc"]
-
-    # A link below the entry still leaves the selected checkout.
-    synth_cli.resolution.resolve = resolver(root / ".booley" / "linked" / "top.sdc")
-    outcome = synth_cli.run("--dry-run")
-    assert outcome.exit_code == EXIT_ERROR
-    assert "escapes the selected checkout" in outcome.report_text
-
-
 def test_paths_resolve_from_a_worktree_behind_a_linked_ancestor(
     synth_cli: SynthCli, tmp_path: Path
 ) -> None:

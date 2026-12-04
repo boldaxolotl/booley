@@ -237,7 +237,7 @@ def test_hung_docker_inventory_times_out_to_the_connectivity_remedy(
     assert remedy == _UNREACHABLE
 
 
-@pytest.mark.parametrize("setting", ["invalid-value", "unpinned-link"])
+@pytest.mark.parametrize("setting", ["invalid-value", "symlinked-booley-dir"])
 def test_an_unreadable_image_setting_counts_as_managed(
     host: SimpleNamespace, tmp_path: Path, setting: str
 ) -> None:
@@ -249,7 +249,6 @@ def test_an_unreadable_image_setting_counts_as_managed(
         elsewhere = tmp_path / "elsewhere"
         elsewhere.mkdir()
         (elsewhere / "booley.toml").write_bytes(f'[sandbox]\nimage = "{_OWN_IMAGE}"\n'.encode())
-        # Not symlink_or_skip: it would pin the link, and the unpinned link is the case.
         (host.root / ".booley").symlink_to(elsewhere, target_is_directory=True)
     _place(host, "vscode", "running")
 

@@ -76,3 +76,25 @@ Recorded while implementing
   worktree. Migration still moves Goal Records byte for byte. The paragraph that
   begins "Finished/abandoned records and sealed results retain their original
   bytes" no longer describes Goal behavior.
+
+## Amendments (2026-12-04)
+
+Recorded while implementing
+[#6373](https://github.com/boldaxolotl/booley/issues/6373).
+
+- **`.booley` must be a real directory.** A symlinked `.booley` entry at the
+  Project Root is refused on both the host and inside the Sandbox, including
+  at discovery, `booley init`, Flows, and Sandbox issuance. The refusal names
+  the link, its target, and the host conversion steps (remove the link, move
+  its target to `.booley` or clone it as a Versioned Booley Directory, rerun
+  `booley init`, and recreate a running Sandbox).
+- **Doctor FAILs and stops.** `booley doctor` reports a symlinked `.booley` at
+  the Project Root as a single `FAIL` under `project.booley-dir-link` and
+  stops before running later checks.
+- **In-Sandbox identity refuses a symlinked `.booley`.** The 2026-10-29
+  amendment above is revised: `<Project Root>/.booley` must be a real
+  directory, not a symlink. The `/booley` fixed alias remains accepted.
+- **Host pins removed.** Booley Directory pins, `booley init
+  --repin-booley-dir`, and `project.booley-dir-pin` are removed. Pin files
+  left from older releases are ignored. Host `BOOLEY_DIR` selections pointing
+  to a real directory remain supported.
