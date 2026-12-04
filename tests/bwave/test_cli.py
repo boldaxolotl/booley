@@ -1579,3 +1579,44 @@ def test_skill_waveform_view_example_executes_cleanly(tmp_path, monkeypatch, fak
         ("Control", ("tb.dut.valid", "tb.dut.ready")),
         ("Data", ("tb.dut.data",)),
     ]
+
+
+def test_waveform_view_guidance_error_propagation_and_fallbacks(tmp_path, monkeypatch, capfd):
+    from booley.bwave import cli
+    from tests.bwave.native_binary import fake_native_binary
+
+    _setup_waveform_view_project(tmp_path, monkeypatch, flag_on=True)
+    fake = fake_native_binary(tmp_path / "bin", monkeypatch)
+    fake.answer("skill", stdout="partial\n", stderr="skill err\n", returncode=2)
+    fake.answer("docs", "show", "commands/overview", stderr="ov err\n", returncode=3)
+    fake.answer("docs", "show", "--bad", stderr="bad flag\n", returncode=2)
+    fake.answer("docs", "search", "boom", stderr="search err\n", returncode=4)
+    fake.answer("docs", "search", "preview panel", stdout="intro: preview panel\n")
+
+    def _run_cli(*argv: str) -> tuple[int, str, str]:
+        monkeypatch.setattr(sys, "argv", ["bwave", *argv])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        out, err = capfd.readouterr()
+        return (exc.value.code if isinstance(exc.value.code, int) else 1), out, err
+
+    rc, out, err = _run_cli("skill")
+    assert rc == 2 and "partial" in out and "skill err" in err
+
+    rc, _, err = _run_cli("docs", "show", "commands/overview")
+    assert rc == 3 and "ov err" in err
+
+    rc, _, err = _run_cli("docs", "show", "--bad")
+    assert rc == 2 and "bad flag" in err
+
+    rc, _, err = _run_cli("docs", "search", "boom")
+    assert rc == 4 and "search err" in err
+
+    rc, _, err = _run_cli("docs", "search", "preview panel")
+    assert rc == 3 and "ov err" in err
+
+    fake2 = fake_native_binary(tmp_path / "bin2", monkeypatch)
+    fake2.answer("skill", stdout="# bwave skill\n\nQuery commands only.\n")
+    rc, out, _ = _run_cli("skill")
+    assert rc == 0 and "## Showing the human a waveform" in out
+    _assert_preview_guidance(out)
