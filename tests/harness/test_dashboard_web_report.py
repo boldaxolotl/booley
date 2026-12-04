@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import html
 import json
 import os
@@ -513,6 +514,13 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         },
         exit_code=1,
     )
+    _write_root_job(world, "run-measure-xss", "measure", _measure_doc(xss=xss), exit_code=1)
+    _write_root_job(
+        world, "run-review-disc-xss", "review", _review_discovery_doc(xss=xss), exit_code=2
+    )
+    _write_root_job(
+        world, "run-review-ver-xss", "review", _review_verify_doc(xss=xss), exit_code=2
+    )
 
     pages = _fetch_reports(world, monkeypatch)
     headings = {
@@ -534,6 +542,9 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
             "<h2>Hypotheses</h2>",
             "<h2>Waiver Candidates</h2>",
         ),
+        "run-measure-xss": ("<h2>Run</h2>", "<h2>Failing</h2>", "<h2>Metrics</h2>"),
+        "run-review-disc-xss": ("<h2>Run</h2>", "<h2>Errored reviews</h2>", "<h2>Needs you</h2>"),
+        "run-review-ver-xss": ("<h2>Run</h2>", "<h2>Waivers</h2>", "<h2>Needs you</h2>"),
     }
     for name, page in pages.items():
         assert page.status_code == 200, name
@@ -546,6 +557,7 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page.text
         if name in headings:
             assert "<h2>Details</h2>" not in page.text, name
+            assert "<h2>Additional fields</h2>" not in page.text, name
             for heading in headings[name]:
                 assert heading in page.text, (name, heading)
 
@@ -1388,6 +1400,10 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
     for run_id, endpoint, detail, _, _, argv in spec_cases:
         _write_specialist(world, run_id, endpoint, detail, argv=argv)
 
+    root_cases = _root_degrade_cases()
+    for run_id, endpoint, doc, _, _ in root_cases:
+        _write_root_job(world, run_id, endpoint, doc)
+
     pages = _fetch_reports(world, monkeypatch)
     for run_id, _, _, expected, is_structured in [
         *cases,
@@ -1398,6 +1414,7 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
         assert expected in resp.text, (run_id, expected)
         if is_structured:
             assert "<h2>Details</h2>" not in resp.text, run_id
+    _assert_root_degrade(pages, root_cases)
     assert "<td>true</td>" not in pages["part-sim"].text.lower()
     assert "<dd>true</dd>" not in pages["part-mut"].text.lower()
     assert (
@@ -1496,3 +1513,562 @@ def test_raw_json_disclosure_truncation_copy_js_and_api_report(world, monkeypatc
     ok_res, err_res = json.loads(done.stdout)
     assert ok_res == {"copied": '{"ok":true}', "status": "Copied"}
     assert err_res["status"] == "Copy failed: select the text below"
+
+
+def _write_root_job(
+    world_obj: Any,
+    run_id: str,
+    endpoint: str,
+    doc: dict[str, Any],
+    *,
+    exit_code: int = 0,
+    argv: list[str] | None = None,
+) -> Path:
+    return _write_raw_job(
+        world_obj,
+        run_id,
+        json.dumps(doc).encode(),
+        endpoint=endpoint,
+        exit_code=exit_code,
+        argv=[] if argv is None else argv,
+        location="jobs",
+    )
+
+
+def _rrow(fid: str, sev: Any, status: str, summary: str, line: int = 5) -> dict[str, Any]:
+    return {
+        "finding_id": fid,
+        "severity": sev,
+        "status": status,
+        "file": "rtl/a.sv",
+        "line": line,
+        "summary": summary,
+    }
+
+
+def _rev_entry(
+    role: str,
+    focus: str,
+    outcome: str,
+    intro: list[Any] | None = None,
+    *,
+    resolve: Any = "major",
+    pre: list[Any] | None = None,
+    waivers: list[Any] | None = None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "role": role,
+        "focus": focus,
+        "spec": None,
+        "resolve": resolve,
+        "outcome": outcome,
+        "introduced": intro or [],
+        "error": error,
+    }
+    if pre is not None:
+        entry["pre_existing"] = pre
+    if waivers is not None:
+        entry["waivers"] = waivers
+    return entry
+
+
+def _assert_root_degrade(
+    pages: dict[str, Any], root_cases: list[tuple[str, str, dict[str, Any], str, bool]]
+) -> None:
+    for run_id, _, _, expected, is_structured in root_cases:
+        resp = pages[run_id]
+        assert resp.status_code == 200 and expected in resp.text, (run_id, expected)
+        if is_structured:
+            assert "<h2>Additional fields</h2>" not in resp.text, run_id
+    for rid in ("disc-err-pass", "ver-bad-res"):
+        assert "NOT REVIEWED" in pages[rid].text and ">REVIEWED<" not in pages[rid].text, rid
+    assert "<h2>Run</h2>" in pages["ver-partial"].text
+    mal = pages["ver-mal-pass"].text
+    assert (
+        "unknown status" in mal
+        and "<h2>Waivers</h2>" in mal
+        and "Omitted 1 malformed" in mal
+        and ">REVIEWED<" not in mal
+    )
+
+
+def _root_degrade_cases() -> list[tuple[str, str, dict[str, Any], str, bool]]:
+    bad_amber = _measure_doc()
+    bad_amber["view"]["amber"] = "rules loosened"
+    disc_fixed = _review_discovery_doc()
+    disc_fixed["reviews"][0]["introduced"][0]["status"] = "fixed"
+    disc_bad_res = _review_discovery_doc()
+    disc_bad_res["reviews"][0]["resolve"] = "bogus"
+    disc_err_pass = _review_discovery_doc(clean=True)
+    disc_err_pass["reviews"][0]["error"] = "runner error"
+    ver_partial = {
+        "kind": "verify",
+        "run_id": "ver-part",
+        "outcome": "open",
+        "reviews": [_rev_entry("rtl", "bugs", "open", [_rrow("F-P", "MAJOR", "still_open", "s")])],
+    }
+    ver_bad_res = {
+        "kind": "verify",
+        "run_id": "ver-res",
+        "outcome": "pass",
+        "reviews": [
+            _rev_entry(
+                "rtl",
+                "bugs",
+                "pass",
+                [_rrow(f"F-{i}", sev, "still_open", "x")],
+                resolve=bad_res,
+                waivers=[],
+            )
+            for i, (bad_res, sev) in enumerate(
+                [(None, "MAJOR"), (123, "MAJOR"), ([], "MAJOR"), ("bogus", "MAJOR"), ("major", 99)]
+            )
+        ],
+    }
+    ver_mal_pass = {
+        "kind": "verify",
+        "run_id": "ver-mal-pass",
+        "outcome": "pass",
+        "reviews": [
+            _rev_entry(
+                "rtl",
+                "bugs",
+                "pass",
+                ["bad", _rrow("F-U", "CRITICAL", "bogus", "weird")],
+                waivers=["bad", {"finding_id": "F-U", "accepted": 1, "justification": "j"}],
+            )
+        ],
+    }
+    add = "<h2>Additional fields</h2>"
+    return [
+        ("bad-meas-refused", "measure", {"error": "refused", "extra": 1}, add, False),
+        (
+            "bad-meas-view",
+            "measure",
+            {"run_id": "m", "status": "completed", "view": "bad", "rules": [], "tables": []},
+            add,
+            False,
+        ),
+        ("bad-meas-amber", "measure", bad_amber, add, False),
+        ("bad-disc-fixed", "review", disc_fixed, add, False),
+        ("bad-disc-res", "review", disc_bad_res, add, False),
+        ("bad-rev-kind", "review", {"kind": "weird", "run_id": "r", "reviews": []}, add, False),
+        ("disc-err-pass", "review", disc_err_pass, "<h2>Errored reviews</h2>", True),
+        ("ver-partial", "review", ver_partial, "<h2>Needs you</h2>", True),
+        ("ver-bad-res", "review", ver_bad_res, "<h2>Needs you</h2>", True),
+        ("ver-mal-pass", "review", ver_mal_pass, "<h2>Needs you</h2>", True),
+        (
+            "bad-ver-revs",
+            "review",
+            {"kind": "verify", "run_id": "v", "reviews": "bad"},
+            add,
+            False,
+        ),
+    ]
+
+
+def _measure_doc(
+    *,
+    failing: bool = True,
+    amber: list[str] | None = None,
+    target: str | None = None,
+    xss: str = "",
+) -> dict[str, Any]:
+    s = f"-{xss}" if xss else ""
+    results = [
+        {
+            "key": "area_um2_max",
+            "value": 9 if failing else 4,
+            "bound": {"limit": "max", "value": 5},
+            "verdict": "unmet" if failing else "met",
+        },
+        {
+            "key": "area_kge_max",
+            "value": None if failing else 1.2,
+            "bound": {"limit": "max", "value": 2},
+            "verdict": "error" if failing else "met",
+        },
+    ]
+    counts = dict.fromkeys(
+        (
+            "met",
+            "unmet",
+            "error",
+            "tracked",
+            "not_evaluated",
+            "enforced",
+            "enforced_error",
+            "tracked_error",
+            "enforced_not_evaluated",
+            "tracked_not_evaluated",
+        ),
+        0,
+    )
+    counts.update(
+        {
+            "enforced": 2,
+            "met": 0 if failing else 2,
+            "unmet": int(failing),
+            "error": int(failing),
+            "enforced_error": int(failing),
+        }
+    )
+    changes = (
+        [
+            {
+                "target": "core",
+                "flow": "synth",
+                "key": "area_um2_max",
+                "kind": "bound",
+                "direction": "loosened",
+                "old": 4,
+                "new": 5,
+                "note": "",
+            }
+        ]
+        if (failing or amber)
+        else []
+    )
+    bounds = [
+        {"key": k, "metric": m, "limit": "max", "value": v, "test_run": None, "prefix": None}
+        for k, m, v in (("area_um2_max", "area_um2", 5), ("area_kge_max", "area_kge", 2))
+    ]
+    deltas = [
+        {"identity": "core#synth", "flow": "synth", "key": k, "delta": d, "missing": ms}
+        for k, d, ms in (
+            ("area_um2_max", 4 if failing else -1, None),
+            ("area_kge_max", None, "error" if failing else None),
+        )
+    ]
+    return {
+        "run_id": f"m-r1{s}",
+        "status": "completed",
+        "wall_time_s": 12.5,
+        "toolchain": {
+            "image": "booley:1",
+            "booley": "0.1",
+            "booley_kind": "dev",
+            "booley_note": None,
+            "tools": {"yosys": "0.4"},
+        },
+        "rules": [
+            {
+                "identity": "core#synth",
+                "flow": "synth",
+                "target": f"core{s}",
+                "bounds": bounds,
+                "tracked": [],
+            }
+        ],
+        "tables": [
+            {
+                "identity": "core#synth",
+                "flow": "synth",
+                "wall_time_s": 10.0,
+                "values": {"plain": {}, "counted_items": {}},
+                "results": results,
+            }
+        ],
+        "view": {
+            "counts": counts,
+            "amber": list(amber or []),
+            "target": target,
+            "commit": {
+                "sha": "a" * 40,
+                "tree": "b" * 40,
+                "measured_as": None,
+                "booley_tree": None,
+                "booley_commit": None,
+                "subject": f"Add ALU{s}",
+                "body": "",
+            },
+            "base": {
+                "commit": "c" * 40,
+                "choice": "merge-base",
+                "requested": None,
+                "no_base": None,
+            },
+            "rules_base": None,
+            "base_run": {
+                "problem": None,
+                "base_run_id": "base-r0",
+                "rules_differ": False,
+                "command": None,
+                "deltas": deltas,
+                "tests_dropped": [],
+                "toolchain_changes": ["yosys"] if failing else [],
+                "worsened": [],
+            },
+            "history": None
+            if target
+            else {"position": 1, "total": 1, "earlier": [], "problems": []},
+            "excerpts": [
+                {
+                    "identity": "core#synth",
+                    "flow": "synth",
+                    "key": "area_um2_max",
+                    "verdict": "unmet",
+                    "excerpt": f"too big{s}",
+                }
+            ]
+            if failing
+            else [],
+            "rules_diff": {
+                "changes": changes,
+                "not_compared": None,
+                "unreadable": None,
+                "tests_diff": "",
+            },
+            "targets_without_table": [],
+            "changed": {
+                "file_count": 1,
+                "submodule_count": 0,
+                "files": [
+                    {
+                        "status": "M",
+                        "path": f"rtl/alu{s}.sv",
+                        "protected": False,
+                        "constraint": False,
+                    }
+                ],
+                "submodules": [],
+            },
+            "protected_edits": {"repository": [], "booley_directory": []},
+            "evidence": [
+                {
+                    "identity": "core#synth",
+                    "flow": "synth",
+                    "reports": [".booley/r1/report.json"],
+                    "dropped": [],
+                }
+            ],
+            "paths": {"markdown": ".booley/r1/report.md", "json": ".booley/r1/report.json"},
+        },
+    }
+
+
+def _review_discovery_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
+    s = f"-{xss}" if xss else ""
+    reviews = (
+        [_rev_entry("rtl", "bugs", "pass", pre=[])]
+        if clean
+        else [
+            _rev_entry(
+                "rtl",
+                "bugs",
+                "open",
+                [
+                    _rrow(f"F-BLK{s}", "MAJOR", "current", f"latch{s}", 10),
+                    _rrow("F-MIN", "MINOR", "current", "style", 12),
+                ],
+                pre=[_rrow("F-OLD", "MINOR", "current", "old", 3)],
+            ),
+            _rev_entry("rtl", "security", "error", pre=[], error=f"timeout{s}"),
+            _rev_entry("tb", "quality", "not-needed", pre=[]),
+        ]
+    )
+    return {
+        "schema_version": 1,
+        "kind": "discovery",
+        "run_id": f"disc-1{s}",
+        "commit": "a" * 40,
+        "base": {"commit": "b" * 40, "choice": "merge-base", "requested": None},
+        "message": f"Edit alu{s}\n\nBody detail{s}.",
+        "rules_changed": [],
+        "reviews": reviews,
+        "outcome": "pass" if clean else "error",
+    }
+
+
+def _review_verify_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
+    s = f"-{xss}" if xss else ""
+    waivers = [
+        {"finding_id": "F-WOK", "accepted": True, "justification": f"safe{s}", "ruling": "ok"},
+        {"finding_id": "F-WNO", "accepted": False, "justification": "nope", "ruling": "denied"},
+        {"finding_id": "F-WNJ", "accepted": None, "justification": "pending", "ruling": None},
+    ]
+    reviews = (
+        [_rev_entry("rtl", "bugs", "pass", [_rrow("F-1", "MAJOR", "fixed", "ok", 1)], waivers=[])]
+        if clean
+        else [
+            _rev_entry(
+                "rtl",
+                "bugs",
+                "open",
+                [
+                    _rrow(f"F-OPEN{s}", "MAJOR", "still_open", f"still open{s}", 5),
+                    _rrow("F-FIX", "CRITICAL", "fixed", "fixed ok", 6),
+                    _rrow("F-WOK", "MAJOR", "waived", "waived ok", 7),
+                ],
+                waivers=waivers,
+            ),
+            _rev_entry(
+                "rtl",
+                "spec",
+                "error",
+                [_rrow("F-ERRFIX", "CRITICAL", "fixed", "must not be fixed", 8)],
+                waivers=[],
+                error=f"crash{s}",
+            ),
+            _rev_entry("tb", "quality", "not-needed", waivers=[]),
+        ]
+    )
+    return {
+        "schema_version": 1,
+        "kind": "verify",
+        "run_id": f"ver-1{s}",
+        "commit": "c" * 40,
+        "base": {"commit": "b" * 40, "choice": "merge-base", "requested": None},
+        "discovery": {"commit": "a" * 40, "run_id": "20261008T100000-rev1"},
+        "commits": ["d" * 40, "c" * 40],
+        "message": f"Fix findings{s}\n\nVerify body{s}.",
+        "rules_changed": [],
+        "reviews": reviews,
+        "outcome": "pass" if clean else "error",
+    }
+
+
+def test_report_page_renders_measurement_reports(world, monkeypatch):
+    _write_root_job(world, "meas-red", "measure", _measure_doc(failing=True), exit_code=1)
+    _write_root_job(
+        world, "meas-amber", "measure", _measure_doc(failing=False, amber=["rules loosened"])
+    )
+    _write_root_job(
+        world,
+        "meas-target",
+        "measure",
+        _measure_doc(failing=False, target="core"),
+        argv=["--target", "core"],
+    )
+    _write_root_job(world, "meas-green", "measure", _measure_doc(failing=False))
+
+    pages = _fetch_reports(world, monkeypatch)
+    red_html = pages["meas-red"].text
+    for tok in (
+        "report-banner-fail",
+        "NOT ACCEPTED",
+        "Red: not accepted",
+        "1 unmet, 1 error of 2 enforced",
+        "<h2>Run</h2>",
+        "<h2>Failing</h2>",
+        "too big",
+        "booley measure --target core",
+        "<h2>Metrics</h2>",
+        "row-fail",
+        "pill-destructive",
+        "<h2>Wall time</h2>",
+        "<h2>Rules changes</h2>",
+        "<h2>Warnings</h2>",
+        "<h2>Changed files</h2>",
+        "<h2>Files</h2>",
+    ):
+        assert tok in red_html, tok
+    assert "<h2>Additional fields</h2>" not in red_html
+    assert (
+        "report-banner-warn" in pages["meas-amber"].text
+        and "Amber: needs review (rules loosened)" in pages["meas-amber"].text
+        and ">PASSED<" not in pages["meas-amber"].text
+    )
+    assert (
+        "report-banner-warn" in pages["meas-target"].text
+        and "Amber: needs review (not stored)" in pages["meas-target"].text
+        and ">PASSED<" not in pages["meas-target"].text
+    )
+    assert (
+        "report-banner-pass" in pages["meas-green"].text
+        and "ACCEPTED" in pages["meas-green"].text
+        and "Green: accepted" in pages["meas-green"].text
+        and "pill-success" in pages["meas-green"].text
+    )
+
+
+def test_report_page_renders_review_reports(world, monkeypatch):
+    sentinel = world.booley / "reviews" / ("a" * 40) / "20261008T100000-rev1.json"
+    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    sentinel.write_text('{"sentinel": "DISCOVERY-SENTINEL-DO-NOT-READ"}', encoding="utf-8")
+
+    verify_doc = _review_verify_doc(clean=False)
+    _write_root_job(world, "rev-disc", "review", _review_discovery_doc(clean=False), exit_code=2)
+    _write_root_job(
+        world,
+        "rev-disc-tgt",
+        "review",
+        _review_discovery_doc(clean=True),
+        argv=["--target", "core"],
+    )
+    _write_root_job(world, "rev-disc-ok", "review", _review_discovery_doc(clean=True))
+    _write_root_job(world, "rev-ver", "review", verify_doc, exit_code=2)
+    _write_root_job(world, "rev-ver-ok", "review", _review_verify_doc(clean=True))
+
+    pages = _fetch_reports(world, monkeypatch)
+    disc_html = pages["rev-disc"].text
+    for tok in (
+        "report-banner-fail",
+        "NOT REVIEWED",
+        "<h2>Run</h2>",
+        "<h2>Errored reviews</h2>",
+        "<h2>Needs you</h2>",
+        "<h2>Non-blocking: introduced</h2>",
+        "<h2>Non-blocking: pre-existing</h2>",
+        "<h2>Reviews not needed</h2>",
+        '<pre class="report-pre mono">Body detail.</pre>',
+    ):
+        assert tok in disc_html, tok
+    assert "<h2>Additional fields</h2>" not in disc_html
+    assert (
+        "report-banner-warn" in pages["rev-disc-tgt"].text
+        and "Not Reviewed: not stored (--target)" in pages["rev-disc-tgt"].text
+        and ">PASSED<" not in pages["rev-disc-tgt"].text
+    )
+    assert (
+        "report-banner-pass" in pages["rev-disc-ok"].text
+        and ">REVIEWED<" in pages["rev-disc-ok"].text
+    )
+
+    ver_html = pages["rev-ver"].text
+    for tok in (
+        "report-banner-fail",
+        "NOT REVIEWED",
+        "<h2>Run</h2>",
+        "20261008T100000-rev1",
+        "<h2>Errored verifications</h2>",
+        "<h2>Waivers</h2>",
+        "accepted",
+        "refused",
+        "not judged",
+        "<h2>Needs you</h2>",
+        "unverified (review errored)",
+        "<h2>Fixed</h2>",
+        "F-FIX",
+        "<h2>Reviews not needed</h2>",
+    ):
+        assert tok in ver_html, tok
+    assert (
+        "<h2>Additional fields</h2>" not in ver_html
+        and "DISCOVERY-SENTINEL-DO-NOT-READ" not in ver_html
+    )
+    fixed_sec = ver_html.split("<h2>Fixed</h2>", 1)[1].split("</section>", 1)[0]
+    assert "F-FIX" in fixed_sec and "F-ERRFIX" not in fixed_sec
+    assert (
+        "report-banner-pass" in pages["rev-ver-ok"].text
+        and ">REVIEWED<" in pages["rev-ver-ok"].text
+    )
+
+    from booley.harness.dashboard.web_job_report_runs import render_root_report
+
+    def _forbid(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("render_root_report must not probe or read the filesystem")
+
+    for obj, attr in (
+        (Path, "stat"),
+        (Path, "exists"),
+        (Path, "open"),
+        (Path, "read_bytes"),
+        (Path, "read_text"),
+        (os, "stat"),
+        (builtins, "open"),
+    ):
+        monkeypatch.setattr(obj, attr, _forbid)
+    view = render_root_report("review", verify_doc)
+    assert view is not None and "F-FIX" in view.body_html

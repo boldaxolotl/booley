@@ -6,6 +6,9 @@
 .report-banner-warn { border-left-color: var(--warning); background: var(--warning-surface); }
 .report-banner-fail { border-left-color: var(--destructive); background: var(--destructive-surface); }
 .report-banner-neutral { border-left-color: var(--input); }
+.report-verdict { margin: 0.15rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
+.report-banner-fail .pill-destructive, .report-table tr.row-fail .pill-destructive { background: var(--card); border: 1px solid var(--destructive); }
+.report-banner-warn .pill-warning, .report-table tr.row-warn .pill-warning { background: var(--card); border: 1px solid var(--warning); }
 .report-reason, .report-warning p { margin: 0.25rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .report-warning { border-color: var(--warning); border-left: 3px solid var(--warning); background: var(--warning-surface); color: var(--warning-foreground); }
 .overview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0.6rem 1rem; margin: 0; }
@@ -32,6 +35,9 @@
 .report-table tr.row-warn td { background: var(--warning-surface); }
 .report-table tr.row-warn td:first-child { border-left: 3px solid var(--warning); }
 .report-list li.row-fail { padding: 0.2rem 0.45rem; border-left: 3px solid var(--destructive); background: var(--destructive-surface); border-radius: calc(var(--radius) - 0.25rem); }
+.report-list li.row-warn { padding: 0.2rem 0.45rem; border-left: 3px solid var(--warning); background: var(--warning-surface); border-radius: calc(var(--radius) - 0.25rem); }
+.report-list li.row-pass { padding: 0.2rem 0.45rem; border-left: 3px solid var(--success); background: var(--success-surface); border-radius: calc(var(--radius) - 0.25rem); }
+.report-list code.mono { padding: 0.05rem 0.3rem; border-radius: calc(var(--radius) - 0.35rem); background: var(--code-background); }
 .trunc-note { margin: 0.45rem 0 0; font-size: 0.78rem; }
 .cell-stack { display: flex; flex-direction: column; gap: 0.2rem; }
 .cell-fail { color: var(--destructive-foreground); }
