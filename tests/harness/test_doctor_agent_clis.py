@@ -585,6 +585,7 @@ def test_doctor_warns_when_stored_codex_api_key_is_world_readable(home, tmp_path
     path.chmod(0o644)
     if os.name == "nt":
         monkeypatch.setattr(auth_token, "stored_token_mode", lambda _app: 0o644)
+        monkeypatch.setattr(auth_token, "stored_token_is_private", lambda _app: False)
     findings = _findings(tmp_path, clis=["codex"], default="codex", auth="api_key")
     (perm,) = _with_id(findings, "agent.stored-credential-permissions", "codex")
     assert perm.severity is Severity.WARN
