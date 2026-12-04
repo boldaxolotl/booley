@@ -379,6 +379,10 @@ def _result_links(
     ]
 
 
+def _line_items(rows: Sequence[Any]) -> list[dict[str, str]]:
+    return [{"label": r.label, "value": r.value, "semantic": r.semantic} for r in rows]
+
+
 def _results(
     finished: Sequence[JobView],
     worktree: Path,
@@ -402,6 +406,7 @@ def _results(
         passed += semantic in _PASSED
         failed += semantic in _FAILED
         links = _result_links(job, worktree, features, flow_classes)
+        has_report = job.report is not None
         row: dict[str, Any] = {
             "handle": job_label(job.handle, job.record.endpoint),
             "flow": job.record.endpoint,
@@ -411,9 +416,9 @@ def _results(
             "headline": presentation.headline or None,
             "exit_code": job.record.exit_code,
             "ended_at": job.record.ended_at,
-            "ended_text": (
-                format_human_datetime(job.record.ended_at) if job.record.ended_at else None
-            ),
+            "ended_text": format_human_datetime(job.record.ended_at)
+            if job.record.ended_at
+            else None,
             "duration_s": job_elapsed_seconds(job, now),
             "read_at": job.record.read_at,
             "read_text": _read_text(job),
@@ -421,6 +426,8 @@ def _results(
             "eda_tool": bounded_text(job.recorded_eda_tools) or None,
             "resources": _recorded_resources(job),
             "report_url": report_url(worktree, job),
+            "facts": _line_items(presentation.result_rows) if has_report else [],
+            "metrics": _line_items(presentation.metrics) if has_report else [],
             **_extra_meta(job, presentation.args),
         }
         if links:

@@ -134,14 +134,42 @@
     if (full && hasVal(r.peak_memory_bytes)) parts.push('Peak ' + formatBytes(r.peak_memory_bytes));
     return parts.join(' · ');
   }
+  var SEMANTIC_CLASS = { fail: 'sem-fail', attention: 'sem-warn', warn: 'sem-warn', pass: 'sem-pass', unknown: 'sem-muted' };
+  function semanticClass(s) { return typeof s === 'string' && Object.prototype.hasOwnProperty.call(SEMANTIC_CLASS, s) ? SEMANTIC_CLASS[s] : ''; }
+  function metricText(v) { return v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v)) ? '' : String(v); }
+  function metricsHtml(metrics) {
+    if (!Array.isArray(metrics) || !metrics.length) return '';
+    var items = metrics.map(function (m) {
+      if (!m || typeof m !== 'object') return '';
+      var label = metricText(m.label).trim(), value = metricText(m.value);
+      if (!label || !value) return '';
+      var sem = semanticClass(m.semantic);
+      return '<span class="metric-chip' + (sem ? ' ' + sem : '') + '"><span class="metric-label">' +
+        escapeHtml(label) + '</span><span class="metric-value mono">' + escapeHtml(value) + '</span></span>';
+    }).filter(Boolean);
+    return items.length ? '<div class="card-metrics">' + items.join('') + '</div>' : '';
+  }
+  function factsHtml(facts) {
+    if (!Array.isArray(facts) || !facts.length) return '';
+    var items = facts.map(function (f) {
+      if (!f || typeof f !== 'object') return '';
+      var raw = metricText(f.label), label = raw.trim(), value = metricText(f.value);
+      if (!label || !value) return '';
+      var indent = raw.length > raw.replace(/^\s+/, '').length, sem = semanticClass(f.semantic);
+      var dtCls = (indent ? 'fact-indent' : '') + (sem ? (indent ? ' ' : '') + sem : '');
+      return '<dt' + (dtCls ? ' class="' + dtCls + '"' : '') + '>' + escapeHtml(label) +
+        '</dt><dd class="mono' + (sem ? ' ' + sem : '') + '">' + escapeHtml(value) + '</dd>';
+    }).filter(Boolean);
+    return items.length ? '<dl class="job-facts-grid">' + items.join('') + '</dl>' : '';
+  }
   function cardKey(job) { return job.card_key || job.run_id || ''; }
-  function detailsHtml(key, rowsHtml) {
-    if (!rowsHtml) return '';
+  function detailsHtml(key, rowsHtml, factsSectionHtml) {
+    var body = (factsSectionHtml || '') + (rowsHtml ? '<dl class="job-meta-grid">' + rowsHtml + '</dl>' : '');
+    if (!body) return '';
     var openAttr = key && openCards[key] ? ' open' : '';
     var idAttr = key ? ' data-card-key="' + escapeHtml(key) + '"' : '';
     return '<details class="job-details"' + idAttr + openAttr + '><summary class="job-details-summary">' +
-      '<span class="chev" aria-hidden="true">&#9656;</span>Details</summary><dl class="job-meta-grid">' +
-      rowsHtml + '</dl></details>';
+      '<span class="chev" aria-hidden="true">&#9656;</span>Details</summary>' + body + '</details>';
   }
 
   function queueHtml(row) {
@@ -219,9 +247,9 @@
       '<div class="card-hd"><span class="pill ' + pill + ' result">' + escapeHtml(job.result) +
       '</span><strong class="flow-name">' + escapeHtml(job.flow) +
       '</strong><span class="mono handle">' + escapeHtml(job.handle) + '</span>' +
-      target + when + '</div>' + headline +
+      target + when + '</div>' + headline + metricsHtml(job.metrics) +
       '<div class="card-meta muted"><span class="owner">' + escapeHtml(job.owner) + '</span>' +
-      ended + unread + links + '</div>' + detailsHtml(cardKey(job), meta) + '</article>';
+      ended + unread + links + '</div>' + detailsHtml(cardKey(job), meta, factsHtml(job.facts)) + '</article>';
   }
 
   function resultsInner(r) {
