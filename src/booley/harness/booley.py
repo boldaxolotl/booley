@@ -26,7 +26,7 @@ import sys
 import textwrap
 import warnings
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import UTC
 from enum import Enum
 from pathlib import Path
@@ -2196,11 +2196,8 @@ def _require_command_project(command: str, project_root: Path) -> None:
         return
     local_symlink = (project_root / BOOLEY_DIR_NAME).is_symlink()
     if command == "doctor":
-        try:
+        with suppress(SymlinkedBooleyDirError):
             require_current_layout(project_root)
-        except SymlinkedBooleyDirError:
-            if not local_symlink:
-                raise
     try:
         with warnings.catch_warnings():
             # Replace the stale-selection warning with the CLI's actionable error.

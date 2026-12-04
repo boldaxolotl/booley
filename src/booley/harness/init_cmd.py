@@ -2547,7 +2547,7 @@ def _initialize_sandbox_project(ctx: InitContext) -> int:
 def run_sandbox_init(args: argparse.Namespace, project_root: Path) -> int:
     """Project Initialization alone, for a hand-written Sandbox (issue 2751).
 
-    No Docker, Host Bootstrap, image work, Sandbox Issuance, pin, inventory or
+    No Docker, Host Bootstrap, image work, Sandbox Issuance, inventory or
     advisories. Idempotent, so a spec can call it from ``onCreateCommand``.
     Exits 2 only on a real failure or a refusal.
     """

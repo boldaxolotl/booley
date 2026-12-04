@@ -84,7 +84,7 @@ Recorded while implementing
 
 - **`.booley` must be a real directory.** A symlinked `.booley` entry at the
   Project Root is refused on both the host and inside the Sandbox, including
-  at discovery, `booley init`, Flows, and Sandbox issuance. The refusal names
+  at discovery, `booley init`, Flows, and Sandbox Issuance. The refusal names
   the link, its target, and the host conversion steps (remove the link, move
   its target to `.booley` or clone it as a Versioned Booley Directory, rerun
   `booley init`, and recreate a running Sandbox).

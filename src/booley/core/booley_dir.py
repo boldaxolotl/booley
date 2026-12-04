@@ -97,9 +97,12 @@ def _resolve_from_toml(current: Path) -> Path | None:
             dir_val = _configured_dir(toml_path)
             if dir_val:
                 p = Path(dir_val)
-                lexical = p if p.is_absolute() else Path(os.path.normpath(parent / p))
-                validate_selection(lexical)
-                p = lexical if p.is_absolute() else lexical.resolve()
+                joined = p if p.is_absolute() else parent / p
+                if joined.name == BOOLEY_DIR_NAME and not p.is_absolute():
+                    validate_selection(joined.parent.resolve() / BOOLEY_DIR_NAME)
+                else:
+                    validate_selection(joined)
+                p = joined if p.is_absolute() else joined.resolve()
                 if p.is_dir():
                     return p
             # booley.toml found but no override — fall through

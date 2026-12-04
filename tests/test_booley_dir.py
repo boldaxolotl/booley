@@ -393,8 +393,8 @@ def _crossing_case(tmp_path: Path, case: str) -> tuple[Path, Path | None]:
 @pytest.mark.parametrize(
     "case", ["entry", "worktree", "plain", "below", "above", "misnamed", "nested"]
 )
-def test_crossed_booley_dir_entry_names_only_the_entry(tmp_path, monkeypatch, case):
-    """Only the exact Booley Directory entry of a Git checkout counts as crossed (#2192)."""
+def test_crossed_booley_dir_entry_returns_none_for_all_paths(tmp_path, monkeypatch, case):
+    """Symlinked .booley entries are refused, so crossed_booley_dir_entry returns None."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     path, expected = _crossing_case(tmp_path, case)
 
@@ -633,9 +633,24 @@ def test_resolvers_refuse_symlinked_booley_dir_with_conversion_steps(
     symlink_or_skip(fake_home / ".booley", home_state, target_is_directory=True)
     empty = fake_home / "empty"
     empty.mkdir()
-    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home.resolve()))
     with pytest.raises(FileNotFoundError, match="booley init"):
         resolve_booley_dir(start=empty)
+
+
+def test_relative_toml_dir_preserves_symlinked_parent_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relative ``[project].dir`` with a symlinked parent keeps POSIX ``..`` resolution."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    p_dir = tmp_path / "p_dir"
+    q_dir = tmp_path / "q_dir"
+    (q_dir / "child").mkdir(parents=True)
+    (q_dir / "state").mkdir(parents=True)
+    write_config(p_dir, '[project]\ndir = "alias/../state"\n')
+    symlink_or_skip(p_dir / "alias", q_dir / "child", target_is_directory=True)
+    reset_cache()
+    assert resolve_booley_dir(start=p_dir) == (q_dir / "state").resolve()
 
 
 def test_no_pin_files_read_or_written_for_symlinked_booley_dir(

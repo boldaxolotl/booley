@@ -849,10 +849,8 @@ def run_doctor(args: argparse.Namespace, project_root: Path) -> int:
     try:
         validate_environment()
         require_current_layout(project_root)
-    except SymlinkedBooleyDirError as exc:
-        if not (project_root / BOOLEY_DIR_NAME).is_symlink():
-            print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
-            return 2
+    except SymlinkedBooleyDirError:
+        pass
     except BooleyLayoutError as exc:
         print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
         return 2

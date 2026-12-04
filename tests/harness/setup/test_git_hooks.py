@@ -624,7 +624,9 @@ class TestProjectGitHookMigration:
         bundle = external / ".managed" / BUNDLE_NAME
         assert line == f"BUNDLE={shlex.quote(str(bundle.resolve()))}\n"
 
-    def test_adapter_follows_only_the_booley_dir_entry_link(self, tmp_path: Path) -> None:
+    def test_adapter_falls_back_to_absolute_bundle_for_symlink_below_booley_dir(
+        self, tmp_path: Path
+    ) -> None:
         # A link below the entry still points outside the checkout: absolute fallback.
         plain = tmp_path / "plain"
         (plain / ".booley").mkdir(parents=True)

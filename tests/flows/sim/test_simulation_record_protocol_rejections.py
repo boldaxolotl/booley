@@ -38,8 +38,9 @@ def test_child_records_reject_unvalidated_linked_project_data(tmp_path: Path) ->
     }
     execution_id = ExecutionId(uuid.uuid4().hex)
 
+    # First prepare publishes; second prepare verifies the existing record and rejects the link.
+    registry.prepare(execution_id, **fields)
     with pytest.raises(SimulationRecordIntegrityError, match="link"):
-        registry.prepare(execution_id, **fields)
         registry.prepare(execution_id, **fields)
 
 
