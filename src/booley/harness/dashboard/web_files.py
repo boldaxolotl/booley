@@ -21,9 +21,14 @@ from starlette.responses import HTMLResponse, Response, StreamingResponse
 from booley.core.booley_layout import JOB_LOGS_DIR_NAME
 from booley.harness import standalone_job
 from booley.harness.dashboard.git_worktrees import Registration
-from booley.harness.dashboard.jobs import JobReader, JobView, verify_no_symlink_components
+from booley.harness.dashboard.jobs import (
+    JobReader,
+    JobView,
+    checkout_booley_dir,
+    match_root_relative,
+    verify_no_symlink_components,
+)
 from booley.harness.dashboard.web_snapshot import worktree_jobs
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.regular_file import open_regular_nofollow
 
 VIEW_MAX_BYTES = 256 * 1024
@@ -39,7 +44,13 @@ _VIEW_PAGE_HEADERS = {
 }
 _MD = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
 _SHARED_REPORT_DIRS = frozenset({"flow-reports", "mcp-tool-reports"})
-_FORBIDDEN_BROAD_DIRS = (JOB_LOGS_DIR_NAME, "runtime", ".runtime")
+_FORBIDDEN_BROAD_DIRS = (
+    JOB_LOGS_DIR_NAME,
+    "runtime",
+    ".runtime",
+    "flow-reports",
+    "mcp-tool-reports",
+)
 
 
 @dataclass(frozen=True)
@@ -71,37 +82,44 @@ def _safe_resolve(path: Path) -> Path | None:
         return None
 
 
-def _relative_under(candidate: Path, root: Path) -> Path | None:
-    for base in (root, _safe_resolve(root)):
-        if base is None:
-            continue
-        try:
-            rel = candidate.relative_to(base)
-        except ValueError:
-            continue
-        if rel.parts:
-            return rel
-    return None
+def _root_pair(path: Path | None) -> tuple[Path, Path] | None:
+    if path is None:
+        return None
+    return path, _safe_resolve(path) or path
 
 
-def _anchor_for(scope: Path, anchors: Sequence[Path]) -> Path:
-    for anchor in anchors:
-        if _relative_under(scope, anchor) is not None or scope == anchor:
-            return anchor
-    return _safe_resolve(scope) or scope
+def _anchor_for(scope: Path, anchors: Sequence[tuple[Path, Path]]) -> tuple[Path, Path]:
+    scope_res = _safe_resolve(scope)
+    for logical, resolved in anchors:
+        if (
+            match_root_relative(scope, logical) is not None
+            or scope == logical
+            or (scope_res is not None and scope_res == resolved)
+        ):
+            return logical, resolved
+    return scope, scope_res or scope
 
 
 def _job_scopes(
-    job: JobView, worktree: Path, booley_res: Path, cb_res: Path | None, booley_dir: Path
-) -> list[tuple[Path, Path]]:
-    anchors = [a for a in (booley_res, cb_res, _safe_resolve(job.root), worktree) if a is not None]
+    job: JobView, worktree: Path, cb: Path | None, booley_dir: Path
+) -> list[tuple[Path, Path, Path]]:
+    anchors = [
+        p
+        for p in (
+            _root_pair(booley_dir),
+            _root_pair(cb),
+            _root_pair(job.root),
+            (worktree, worktree),
+        )
+        if p is not None
+    ]
     scopes: list[Path] = []
     if job.report_path is not None and job.report_path.parent.name not in _SHARED_REPORT_DIRS:
         scopes.append(job.report_path.parent)
     scopes.append(job.root / job.record.run_id)
     if job.root == standalone_job.standalone_jobs_dir(booley_dir):
         scopes.append(standalone_job.standalone_log_root(booley_dir) / job.record.run_id)
-    return [(s, _anchor_for(s, anchors)) for s in scopes]
+    return [(s, *_anchor_for(s, anchors)) for s in scopes]
 
 
 def _broad_exclusions(
@@ -127,23 +145,24 @@ def _broad_exclusions(
 
 def _match_artifact_scope(
     candidate: Path,
-    per_job: Sequence[tuple[Path, Path]],
-    broad: Sequence[Path],
+    per_job: Sequence[tuple[Path, Path, Path]],
+    broad: Sequence[tuple[Path, Path]],
     excluded: Sequence[Path],
 ) -> tuple[Path, Path] | None:
-    for scope, anchor in per_job:
-        if _relative_under(candidate, scope) is not None:
-            rel = _relative_under(candidate, anchor)
-            if rel is not None:
-                return anchor, rel
-    for root in broad:
-        rel = _relative_under(candidate, root)
-        if rel is None:
+    for scope, anchor_logical, anchor_resolved in per_job:
+        if match_root_relative(candidate, scope) is not None:
+            matched = match_root_relative(candidate, anchor_logical)
+            if matched is not None:
+                return anchor_resolved, matched[1]
+    for root_logical, root_resolved in broad:
+        matched = match_root_relative(candidate, root_logical)
+        if matched is None:
             continue
-        full = root / rel
+        rel = matched[1]
+        full = root_resolved / rel
         if any(full == ex or full.is_relative_to(ex) for ex in excluded):
             return None
-        return root, rel
+        return root_resolved, rel
     return None
 
 
@@ -165,12 +184,10 @@ def trusted_side_artifacts(
 ) -> tuple[PinnedFile, ...]:
     """Resolve and deduplicate trusted side artifacts owned by *job* under *worktree*."""
     booley_res = _safe_resolve(booley_dir) or booley_dir
-    try:
-        cb_res: Path | None = _safe_resolve(resolve_checkout_booley_dir(worktree))
-    except (OSError, ValueError, RuntimeError):
-        cb_res = None
-    per_job = _job_scopes(job, worktree, booley_res, cb_res, booley_dir)
-    broad = [r for r in (cb_res, worktree) if r is not None]
+    cb = checkout_booley_dir(worktree)
+    cb_res = _safe_resolve(cb) if cb is not None else None
+    per_job = _job_scopes(job, worktree, cb, booley_dir)
+    broad = [p for p in (_root_pair(cb), (worktree, worktree)) if p is not None]
     excluded = _broad_exclusions(worktree, registrations, booley_res, cb_res)
     primary_str, seen_ids = _primary_ids(job)
     out: list[PinnedFile] = []
@@ -258,11 +275,12 @@ def _match_job_file(
     booley_dir: Path,
 ) -> PinnedFile | None:
     if job.log_path and job.log_path == wanted:
-        booley_res = _safe_resolve(booley_dir) or booley_dir
-        for anchor in (booley_res, _safe_resolve(job.root) or job.root):
-            rel = _relative_under(Path(job.log_path), anchor)
-            if rel is not None:
-                return PinnedFile(anchor, rel, job.log_path, "log")
+        for logical, resolved in (
+            (booley_dir, _safe_resolve(booley_dir) or booley_dir),
+            (job.root, _safe_resolve(job.root) or job.root),
+        ):
+            if (matched := match_root_relative(Path(job.log_path), logical)) is not None:
+                return PinnedFile(resolved, matched[1], job.log_path, "log")
     for artifact in trusted_side_artifacts(job, worktree, registrations, booley_dir):
         if artifact.display_path == wanted:
             return artifact
@@ -283,8 +301,10 @@ def resolve_and_open_viewable_file(
         if os.name != "nt":
             booley_res = _safe_resolve(booley_dir) or booley_dir
             roots: list[Path] = [worktree, booley_res]
-            with contextlib.suppress(OSError, ValueError, RuntimeError):
-                roots.append(resolve_checkout_booley_dir(worktree).resolve())
+            if (cb := checkout_booley_dir(worktree)) is not None and (
+                cb_res := _safe_resolve(cb)
+            ) is not None:
+                roots.append(cb_res)
             for job in jobs:
                 jr = _safe_resolve(job.root)
                 if jr is not None and not jr.is_relative_to(booley_res):
@@ -341,6 +361,20 @@ def _decode_preview(prefix: bytes, *, truncated: bool) -> str | None:
         return None
 
 
+def _pretty_json(text: str) -> str:
+    depth = 0
+    for ch in text:
+        if ch in "{[":
+            depth += 1
+            if depth > 64:
+                return text
+        elif ch in "}]":
+            depth -= 1
+    with contextlib.suppress(ValueError, RecursionError):
+        return json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+    return text
+
+
 def _render_body(
     pinned: PinnedFile, text: str | None, *, truncated: bool, total: int, dl_url: str
 ) -> str:
@@ -354,15 +388,14 @@ def _render_body(
     if pinned.kind == "artifact" and suffix in {".md", ".markdown"}:
         return f'<article class="card viewer-md">{_MD.render(text)}</article>'
     if pinned.kind == "artifact" and suffix == ".json" and not truncated:
-        with contextlib.suppress(ValueError):
-            text = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+        text = _pretty_json(text)
     return f'<pre class="card viewer-pre"><code>{html.escape(text, quote=True)}</code></pre>'
 
 
 def render_file_response(
     pinned: PinnedFile, worktree: Path, fd: int, st: os.stat_result
 ) -> Response:
-    """Read a bounded prefix from *fd* and render a T3-themed HTML viewer page."""
+    """Read a bounded prefix from *fd* and render a Booley Dashboard-themed HTML viewer page."""
     raw = _read_bounded(fd, VIEW_MAX_BYTES + 1)
     truncated = len(raw) > VIEW_MAX_BYTES or st.st_size > VIEW_MAX_BYTES
     total = max(st.st_size, len(raw))

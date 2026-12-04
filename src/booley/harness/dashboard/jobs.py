@@ -15,7 +15,7 @@ from booley.core.booley_layout import JOB_LOGS_DIR_NAME
 from booley.core.boundary import as_dict, as_float
 from booley.harness import standalone_job
 from booley.runtime import job_records
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
+from booley.runtime.booley_dir import own_booley_dir
 from booley.runtime.handles import HandleStore, job_handle_expired
 from booley.runtime.job_observation import JobObservation, JobObserver
 from booley.runtime.timefmt import parse_timestamp
@@ -253,7 +253,19 @@ def _transcript_dir_arg(argv: Sequence[str]) -> str | None:
     return found
 
 
-def _match_root_relative(candidate: Path, root: Path) -> tuple[Path, Path] | None:
+def checkout_booley_dir(worktree: Path) -> Path | None:
+    """Return *worktree*'s own existing Booley Directory without ambient fallback."""
+    try:
+        cb = own_booley_dir(worktree)
+        if not cb.is_dir():
+            return None
+        cb.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return cb
+
+
+def match_root_relative(candidate: Path, root: Path) -> tuple[Path, Path] | None:
     """Match *candidate* strictly under *root* (lexical or resolved) without resolving the suffix."""
     candidates = [root]
     try:
@@ -280,7 +292,7 @@ def _discover_log_path(job: JobObservation, booley_dir: Path, standalone: Path) 
         rel = Path(JOB_LOGS_DIR_NAME) / "standalone" / run_id / standalone_job.JOB_LOG_NAME
         ok = booley_dir.is_dir() and verify_no_symlink_components(booley_dir, rel, directory=False)
         return str(standalone_job.standalone_log_path(booley_dir, run_id)) if ok else ""
-    if matched := _match_root_relative(job.root, booley_dir):
+    if matched := match_root_relative(job.root, booley_dir):
         ok = matched[0].is_dir() and verify_no_symlink_components(
             matched[0], matched[1] / run_id / standalone_job.JOB_LOG_NAME, directory=False
         )
@@ -308,12 +320,9 @@ def _foreground_transcript_dir(raw: str, checkout: str) -> str:
     if not wt.is_dir():
         return ""
     candidate = Path(raw) if Path(raw).is_absolute() else wt / raw
-    try:
-        cb: Path | None = resolve_checkout_booley_dir(wt)
-    except (OSError, ValueError, RuntimeError):
-        cb = None
+    cb = checkout_booley_dir(wt)
     if cb is not None and (
-        (mb := _match_root_relative(candidate, cb)) is not None or candidate in {cb, cb.resolve()}
+        (mb := match_root_relative(candidate, cb)) is not None or candidate in {cb, cb.resolve()}
     ):
         ok = (
             mb is not None
@@ -322,7 +331,7 @@ def _foreground_transcript_dir(raw: str, checkout: str) -> str:
             and bool(verify_no_symlink_components(*mb, directory=True))
         )
         return str(candidate) if ok else ""
-    mw = _match_root_relative(candidate, wt)
+    mw = match_root_relative(candidate, wt)
     ok = (
         mw is not None
         and mw[1].parts[0] != ".git"
@@ -338,7 +347,7 @@ def _discover_mcp_transcript_dir(job: JobObservation, booley_dir: Path) -> str:
         return ""
     candidate = Path(raw)
     for rt_root in (job.root.parent, booley_dir / ".runtime"):
-        if (matched := _match_root_relative(candidate, rt_root)) is None:
+        if (matched := match_root_relative(candidate, rt_root)) is None:
             continue
         base, rel = matched
         if len(rel.parts) != 3 or rel.parts[:2] != ("transcripts", job.record.endpoint):
@@ -346,7 +355,7 @@ def _discover_mcp_transcript_dir(job: JobObservation, booley_dir: Path) -> str:
         seq = rel.parts[2]
         if not (seq.isascii() and seq.isdigit() and int(seq) > 0 and str(int(seq)) == seq):
             continue
-        if ub := _match_root_relative(base, booley_dir):
+        if ub := match_root_relative(base, booley_dir):
             if ub[0].is_dir() and verify_no_symlink_components(ub[0], ub[1] / rel, directory=True):
                 return str(candidate)
         elif _is_non_symlink_dir(base) and verify_no_symlink_components(base, rel, directory=True):

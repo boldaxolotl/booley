@@ -1424,6 +1424,7 @@ def _setup_viewer_files(world: World) -> dict[str, Path]:
         "md": art_dir / "summary.md",
         "json": art_dir / "data.json",
         "bad_json": art_dir / "broken.json",
+        "deep_json": art_dir / "deep.json",
         "bin": art_dir / "wave.bin",
     }
     _job(world, "run-view", world.main, report={"artifacts": [str(p) for p in files.values()]})
@@ -1434,6 +1435,7 @@ def _setup_viewer_files(world: World) -> dict[str, Path]:
     )
     files["json"].write_bytes(b'{"k":"<tag>"}')
     files["bad_json"].write_bytes(b"{not json <x>")
+    files["deep_json"].write_bytes(b"[" * 2000 + b"]" * 2000)
     files["bin"].write_bytes(b"\x00\xff\xfehello")
     nested_art = world.other / "nested.txt"
     nested_art.write_bytes(b"nested ok\n")
@@ -1476,6 +1478,7 @@ def test_file_viewer_renders_logs_text_markdown_json_and_binary(world, monkeypat
             ("md", ("<table>",)),
             ("json", ("  &quot;k&quot;: &quot;&lt;tag&gt;&quot;",)),
             ("bad_json", ("{not json &lt;x&gt;",)),
+            ("deep_json", ("[[[[",)),
             ("bin", ("download=1", "Binary")),
         ):
             r = client.get("/view/file", params={"worktree": str(world.main), "path": str(f[key])})
@@ -1630,23 +1633,31 @@ def test_file_viewer_rejects_unaccepted_worktrees_and_invalid_params(
             assert list(body) == ["error"] and isinstance(body["error"], str)
 
 
-def _setup_ownership_world(world: World, tmp_path: Path) -> tuple[Path, tuple[Path, ...]]:
+def _setup_ownership_world(
+    world: World, tmp_path: Path
+) -> tuple[Path, str, tuple[Path, ...], tuple[Path, ...]]:
     outside = tmp_path / "outside_secret.txt"
     outside.write_bytes(b"TOP_SECRET_OUTSIDE\n")
     other_secret = world.other / "secret_other.txt"
     other_secret.write_bytes(b"TOP_SECRET_OTHER_WT\n")
     unlisted = world.main / "unlisted.txt"
     unlisted.write_bytes(b"TOP_SECRET_UNLISTED\n")
+    main_cfg = world.booley / "booley.toml"
+    main_cfg.write_bytes(b"TOP_SECRET_CONFIG\n")
+    non_sess_other = world.booley / "flow-reports" / "sim" / "other-run" / "secret.txt"
+    non_sess_other.parent.mkdir(parents=True)
+    non_sess_other.write_bytes(b"TOP_SECRET_NON_SESS\n")
     sess_reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
     sibling_secret = sess_reports / "run-sibling" / "secret.txt"
     evicted_secret = sess_reports / "old-foreign" / "secret.txt"
     evicted_secret.parent.mkdir(parents=True)
     evicted_secret.write_bytes(b"TOP_SECRET_EVICTED\n")
     own_dir = sess_reports / "run-main"
-    own_art, sym_art, anc_dir = own_dir / "ok.txt", own_dir / "sym.txt", own_dir / "anc"
+    own_art = own_dir / "ok.txt"
     own_log = world.booley / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-main" / "job.log"
     own_log.parent.mkdir(parents=True)
     own_log.write_bytes(b"own log\n")
+    (world.main / "sub").mkdir()
     traversal = str(world.main / "sub" / ".." / ".." / "outside_secret.txt")
     _job(
         world,
@@ -1662,62 +1673,80 @@ def _setup_ownership_world(world: World, tmp_path: Path) -> tuple[Path, tuple[Pa
                 str(other_secret),
                 str(sibling_secret),
                 str(evicted_secret),
+                str(non_sess_other),
                 traversal,
-                str(sym_art),
-                str(anc_dir / "outside_secret.txt"),
             ]
         },
     )
     own_art.write_bytes(b"ALLOWED_CONTENT\n")
-    symlink_or_skip(sym_art, outside)
-    symlink_or_skip(anc_dir, tmp_path, target_is_directory=True)
-    _job(world, "run-sibling", world.other, report={"artifacts": [str(sibling_secret)]})
-    sibling_secret.write_bytes(b"TOP_SECRET_SIBLING\n")
-    bad_paths = (
-        outside,
-        other_secret,
-        unlisted,
-        sibling_secret,
-        evicted_secret,
-        sym_art,
-        anc_dir / "outside_secret.txt",
+    _job(
+        world,
+        "run-sibling",
+        world.other,
+        report={"artifacts": [str(sibling_secret), str(main_cfg), str(non_sess_other)]},
     )
-    return own_art, bad_paths
+    sibling_secret.write_bytes(b"TOP_SECRET_SIBLING\n")
+    main_bad = (outside, other_secret, unlisted, sibling_secret, evicted_secret, non_sess_other)
+    other_bad = (main_cfg, non_sess_other)
+    return own_art, traversal, main_bad, other_bad
 
 
 def test_file_viewer_enforces_ownership_trusted_roots_and_symlink_safety(
     world, tmp_path, monkeypatch
 ):
-    own_art, bad_paths = _setup_ownership_world(world, tmp_path)
+    own_art, traversal, main_bad, other_bad = _setup_ownership_world(world, tmp_path)
     with _client(world, monkeypatch) as client:
         ok = client.get("/view/file", params={"worktree": str(world.main), "path": str(own_art)})
         assert ok.status_code == 200 and "ALLOWED_CONTENT" in ok.text
-        for bad_path in bad_paths:
-            for extra in ({}, {"raw": "1"}):
-                resp = client.get(
-                    "/view/file",
-                    params={"worktree": str(world.main), "path": str(bad_path), **extra},
-                )
-                assert resp.status_code == 404, (bad_path, extra)
-                assert resp.headers["content-type"].startswith("application/json")
-                assert "TOP_SECRET" not in resp.text
+        for wt, bad_list in ((world.main, main_bad), (world.other, other_bad)):
+            for bad_path in bad_list:
+                for extra in ({}, {"raw": "1"}):
+                    resp = client.get(
+                        "/view/file", params={"worktree": str(wt), "path": str(bad_path), **extra}
+                    )
+                    assert resp.status_code == 404, (wt, bad_path, extra)
+                    assert resp.headers["content-type"].startswith("application/json")
+                    assert "TOP_SECRET" not in resp.text
 
     from booley.harness.dashboard.git_worktrees import worktree_registrations
     from booley.harness.dashboard.jobs import JobReader
-    from booley.harness.dashboard.web_files import (
-        open_from_pinned_root,
-        pin_trusted_root,
-        trusted_side_artifacts,
-    )
+    from booley.harness.dashboard.web_files import trusted_side_artifacts
 
     reader = JobReader(world.booley, main=world.main)
     main_job = next(j for j in reader.read().jobs if j.record.run_id == "run-main")
+    assert traversal in main_job.artifacts
     trusted = trusted_side_artifacts(
         main_job, world.main.resolve(), worktree_registrations(world.main), world.booley
     )
     assert [p.display_path for p in trusted] == [str(own_art)]
 
+
+def test_file_viewer_rejects_symlink_artifacts_and_ancestors(world, tmp_path, monkeypatch):
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_bytes(b"TOP_SECRET_OUTSIDE\n")
+    own_dir = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-sym"
+    sym_art, anc_dir = own_dir / "sym.txt", own_dir / "anc"
+    _job(
+        world,
+        "run-sym",
+        world.main,
+        report={"artifacts": [str(sym_art), str(anc_dir / "outside_secret.txt")]},
+    )
+    symlink_or_skip(sym_art, outside)
+    symlink_or_skip(anc_dir, tmp_path, target_is_directory=True)
+    with _client(world, monkeypatch) as client:
+        for bad_path in (sym_art, anc_dir / "outside_secret.txt"):
+            for extra in ({}, {"raw": "1"}):
+                resp = client.get(
+                    "/view/file",
+                    params={"worktree": str(world.main), "path": str(bad_path), **extra},
+                )
+                assert resp.status_code == 404
+                assert "TOP_SECRET" not in resp.text
+
     if os.name != "nt":
+        from booley.harness.dashboard.web_files import open_from_pinned_root, pin_trusted_root
+
         real_root = tmp_path / "pin_real"
         (real_root / "sub").mkdir(parents=True)
         (real_root / "sub" / "f.txt").write_bytes(b"ok")
@@ -1737,3 +1766,48 @@ def test_file_viewer_enforces_ownership_trusted_roots_and_symlink_safety(
                 open_from_pinned_root(root_fd, Path("sub/outside_secret.txt"))
         finally:
             os.close(root_fd)
+
+
+def test_file_viewer_serves_files_through_symlinked_booley_dir(tmp_path, monkeypatch):
+    main = tmp_path / "repo"
+    main.mkdir()
+    git(main, "init", "-q")
+    git(main, "config", "user.email", "t@example.com")
+    git(main, "config", "user.name", "t")
+    (main / "a.txt").write_bytes(b"a\n")
+    git(main, "add", "a.txt")
+    git(main, "commit", "-q", "-m", "init")
+    real_booley = tmp_path / "real_booley"
+    real_booley.mkdir()
+    sym_booley = main / ".booley"
+    symlink_or_skip(sym_booley, real_booley, target_is_directory=True)
+    log_file = sym_booley / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-sym" / "job.log"
+    log_file.parent.mkdir(parents=True)
+    log_file.write_bytes(b"symlink booley log\n")
+    rep_dir = sym_booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-sym"
+    rep_dir.mkdir(parents=True)
+    art = rep_dir / "note.txt"
+    art.write_bytes(b"symlink booley art\n")
+    (rep_dir / "report.json").write_bytes(
+        json.dumps({"run_id": "run-sym", "artifacts": [str(art)]}).encode()
+    )
+    job_records.write_record(
+        job_records.JobRecord(
+            "run-sym",
+            "sim",
+            "2026-10-08T10:00:00Z",
+            60,
+            status="done",
+            exit_code=0,
+            work_dir=str(main),
+        ),
+        sym_booley / "job_logs" / "sess1" / ".runtime" / "jobs",
+    )
+    from booley.harness.dashboard import web
+
+    monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
+    app = web.create_app(main, sym_booley, proc_root=tmp_path / "proc", cgroup=tmp_path / "cg")
+    with TestClient(app) as client:
+        for path, needle in ((log_file, "symlink booley log"), (art, "symlink booley art")):
+            r = client.get("/view/file", params={"worktree": str(main), "path": str(path)})
+            assert r.status_code == 200 and needle in r.text

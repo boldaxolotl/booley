@@ -672,6 +672,7 @@ def _setup_unsafe_job_case(layout, tmp_path, case, run_id):
         "fg_t3_wt": layout.control / "t3-worktrees" / "x",
         "fg_runtime_internal": layout.control / ".runtime" / "tr",
         "fg_checkout_root": layout.main,
+        "fg_linked_wt_main_booley": layout.control / "linked_tr",
     }
     if case in fg_targets:
         fg_targets[case].mkdir(parents=True, exist_ok=True)
@@ -736,6 +737,7 @@ def _setup_unsafe_fs_case(layout, run_id, case, outside, secret):
         "fg_nested_git",
         "fg_runtime_internal",
         "fg_checkout_root",
+        "fg_linked_wt_main_booley",
         "fg_dotdot",
         "mcp_wrong_endpoint",
         "mcp_bad_seq_zero",
@@ -746,6 +748,7 @@ def _setup_unsafe_fs_case(layout, run_id, case, outside, secret):
 def test_job_reader_ignores_unsafe_log_and_transcript_paths(layout, tmp_path, case):
     run_id = f"bad-{case}"
     root, endpoint, argv = _setup_unsafe_job_case(layout, tmp_path, case, run_id)
+    work_dir = layout.worktree if case == "fg_linked_wt_main_booley" else layout.main
     job_records.write_record(
         job_records.JobRecord(
             run_id,
@@ -755,7 +758,7 @@ def test_job_reader_ignores_unsafe_log_and_transcript_paths(layout, tmp_path, ca
             argv=argv,
             status="done",
             exit_code=0,
-            work_dir=str(layout.main),
+            work_dir=str(work_dir),
         ),
         root,
     )
