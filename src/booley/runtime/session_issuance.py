@@ -1775,9 +1775,9 @@ def reject_external_booley_dir(project_root: Path) -> None:
         raise RuntimeSpecError("BOOLEY_DIR must be an absolute host path")
     if _is_external_booley_dir(project, candidate):
         raise RuntimeSpecError(
-            f"Sandbox does not support an external host BOOLEY_DIR={configured!r} "
-            f"(outside Project Root {project}); unset BOOLEY_DIR or move the "
-            f"Booley Directory to {project / '.booley'}"
+            f"Sandbox does not support an external host BOOLEY_DIR={configured} "
+            f"(outside Project Root {project}); move the Booley Directory to "
+            f"{project / '.booley'} and unset BOOLEY_DIR"
         )
 
 

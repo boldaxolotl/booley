@@ -1429,7 +1429,7 @@ def _prepare_upstream(lifecycle_plan, transaction_id, resolved_docker, resolved_
             candidate_references, resolved_docker, {**expected, **owned.refs}
         )
         raise
-    return prepared, realized, candidate_references
+    return prepared
 
 
 def _discard_candidate_references(references, docker, expected, *, checked=()) -> None:
@@ -1448,14 +1448,9 @@ def _prepare_graph(lifecycle_plan, transaction_id, resolved_docker, resolved_bui
         for node in lifecycle_plan.nodes
         if node.role not in {ImageRole.RUNTIME_BASE, ImageRole.EXTERNAL}
     )
-    candidate_references: list[str] = []
-    try:
-        prepared, _realized, candidate_references = _prepare_upstream(
-            lifecycle_plan, transaction_id, resolved_docker, resolved_builder, owned
-        )
-    except BaseException:
-        _discard_candidate_references(candidate_references, resolved_docker, owned.refs)
-        raise
+    prepared = _prepare_upstream(
+        lifecycle_plan, transaction_id, resolved_docker, resolved_builder, owned
+    )
     return PreparedConvergence(lifecycle_plan, tuple(prepared), prior_tags)
 
 

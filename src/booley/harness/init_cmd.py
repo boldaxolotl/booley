@@ -1906,8 +1906,6 @@ def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
     folder needs its own untracked ``.devcontainer/`` and exclude entry, since a
     folder without the seeded config has no Sandbox spec.
     """
-    if not _reject_seed_external_booley_dir(ctx):
-        return _print_summary(ctx)
     observed = _step_image_lifecycle(ctx, intent=ImageLifecycleIntent.CHECK)
     if observed is None or observed.status is ImageLifecycleStatus.STALE:
         if observed is not None and not ctx.check_only:
