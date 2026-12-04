@@ -15,7 +15,7 @@ Booley checkout under test.
 Use the installed candidate and its issued Linux Sandbox on an Ubuntu or
 Windows host. Record the package, source, docs and image identities; the
 Verilator version and commit (`VERILATOR_VERSION` and `VERILATOR_REF` in
-`src/booley/data/docker/Dockerfile.base`); and the Yosys, gcc, Python,
+`src/booley/data/docker/Dockerfile.base`); and the gcc, Python,
 provider CLI/SDK and Specialist model identities. Run Codex and Claude
 separately. Native compilation happens only in the Sandbox. Sandbox commands
 issued from the host go through `booley session enter -- booley ...`.
@@ -87,7 +87,7 @@ Target/test/bound values in machine-readable form; the mission calls a row
 | `native` | Ungated `booley flow sim --target sim_toggle --test half --coverage`: simulation pass, collection complete, `not_requested`, 4/8 toggle points. |
 | `policy` | Measure `[sim_properties3.coverage] cover_property_coverage_min = 66` (the bound in `baselines.json`) with the registry limited to `[half]`: exactly 2/3, met. Invalid-bound probes use separate disposable commits. |
 | `analysis` | Ungated `sim_hdl --test gap --coverage`: completed Coverage Record and Simulation, verified RTL and tagged TB source closure, eligible and unscored points. Run the real configured Analyst once on the returned exact path. Also collect `sim_properties4` test `half` for property and source controls; keep both exact pointers distinct. |
-| `waiver` | Ungated `sim_waiver` test `run`, then the formal proof and two-point approval binding in "Approved fixture waivers and proof". Recollect with the approved set and keep a Coverage Record with two waived bit-zero points. Also keep the separate excluded-value example on `sim_properties4` `half`, with its two fixed approvals and `cover_property` 100. |
+| `waiver` | Ungated `sim_waiver` test `run`, then the two-point per-point waiver binding in "Fixture waivers". Recollect with the waiver set and keep a Coverage Record with two waived bit-zero points. Also keep the separate excluded-value example on `sim_properties4` `half`, with its two fixed waivers and `cover_property` 100. |
 | `retention` | Two fresh, independent invocation numbers: `sim_toggle` test `half`, and `sim_properties4` test `half`. Also one multi-Target invocation selecting those two Targets with their complete registry suites. Record each Target pointer separately; their suites differ and are not one common test list. |
 | `custom` | Ungated `sim_custom` test `gap` with working start and write hooks. Recovery for custom-window and native-data faults reruns this exact harness. |
 | `multi` | Ungated `sim_multi` test `run`: two `coverage_dut` instances from one RTL source and `waiver_counter` from another, plus a tagged TB. Group all four metric inventories by source path yourself. |
@@ -214,44 +214,36 @@ validates the same selected list); the `full` test must then fail loading it.
 Restore the script and configuration bytes and rerun both tests. A pre-sim
 schema error does not show missing-vector handling.
 
-## Approved fixture waivers and proof
+## Fixture waivers
 
-`approval-inputs.json` is the literal approval: the exact Target and source,
-two selector identities, reason, justification, approver, timestamp and
-approval reference. It does not let an operator or the Analyst choose another
-exclusion. `excluded` selects `sim_properties4` source lines 4 and 5 (values 2
-and 3); `unreachable` selects only the `sim_waiver` bit-zero rising and
-falling points. If either point is absent, covered, duplicated or optimized
-away, the fixture is not ready; never replace it with a different point.
+`approval-inputs.json` holds the fixed waiver selectors: exact Target, source,
+selector identities, reason, and justification. It does not let an operator or
+the Analyst choose another exclusion. `excluded` selects `sim_properties4`
+source lines 4 and 5 (values 2 and 3); `unreachable` selects only the
+`sim_waiver` bit-zero rising and falling points. If either point is absent,
+covered, duplicated or optimized away, the fixture is not ready; never replace
+it with a different point.
 
-Run `yosys -s <asset>/proof/parity.ys` from the fixture Project Root and save
-full stdout and stderr, the exit status and the tool identity. The script
-proves `value[0] == 0` by temporal induction from zero initialization under
-the parity-preserving +2 transition; it must exit zero and prove induction.
-Copy its log to the owned approval directory's `proof/parity.log` **before**
-binding:
+Bind the retained point IDs and source-line digests:
 
 ```bash
 python3 <asset>/faults/approvals.py unreachable <nested>/coverage.json \
-  --project <project> --directory <approval-dir> --inputs <asset>/approval-inputs.json
+  --project <project> --directory <waiver-dir> --inputs <asset>/approval-inputs.json
 ```
 
-The binder only fills in the exact retained point IDs and byte digests, and
-refuses to replace existing output files. Keep the proof log next to the TOML
-it produces. Repeat the binding for `excluded` with the separate
-`sim_properties4` Coverage Record.
+The binder only fills in the exact retained point IDs and source-line digests,
+and refuses to replace existing output files. Repeat the binding for `excluded`
+with the separate `sim_properties4` Coverage Record.
 
 The directory anchors are exactly `rtl_repository` or
-`project_data_repository`, and the relative directory is
-`qa-approved-waivers`. Collection loads the whole set. Invalid-set cases
-start from both valid `unreachable` approvals on `sim_waiver` and change one
-named field, keeping the second valid approval to prove that no subset is
-applied. Make every corruption in a separate owned copy of the directory. The
-excluded-with-proof case changes one reason to `excluded` while keeping the
-proof. For the `--no-waivers` bypass, use a non-readable owned approval
-directory holding a malformed file, and confirm its contents and permissions
-are the same before and after. A plain ungated run over it must block with
-rc 2.
+`project_data_repository`, and the relative directory is `qa-coverage-waivers`.
+File-level error cases corrupt one file in a separate owned copy of the
+directory and confirm exit 2 with no entry applied. Stale-entry cases keep one
+valid entry and stale the other, confirming the valid sibling still applies
+while the stale entry warns. For the `--no-waivers` bypass, use a non-readable
+owned waiver directory holding a malformed file, and confirm its contents and
+permissions are the same before and after. A plain ungated run over it must
+block with rc 2.
 
 ## Filesystem publication faults: precise interception and reversal
 
@@ -466,18 +458,14 @@ Candidate cases request the matching disposition:
 
 - Non-RTL and unscored use tagged TB points from the `analysis` baseline;
   waived uses the `waiver` baseline.
-- Observed-hit uses a covered eligible point and the same nonempty proof
-  reference as the positive unreachable control.
+- Observed-hit uses a covered eligible point and screens `investigate`.
 - Unreachable and missing-proof use an unhit eligible point; both screen
-  `ready_for_human_review` and stay `not_approved` (a candidate needs no
-  proof reference). Missing-source first applies the source-stale
-  fixture.
+  `ready_for_human_review` with `source_lines_sha256` when verified sources are
+  available. Missing-source first applies the source-stale fixture.
 - Missing-evidence uses an empty evidence string; invalid-reason uses the
   literal `invalid`; duplicate repeats the exact same delivered candidate.
 - Unknown or invented reference uses `point:999999999`, which must not have
   been delivered.
-- Ready-for-human-review unreachable requests cite `proof/parity.log` but
-  never confer approval.
 
 Query cases use overview, `metric=branch`, `source=rtl/coverage_dut.sv`,
 `covered` true and false, and disposition `eligible`, `waived` and `unscored`
