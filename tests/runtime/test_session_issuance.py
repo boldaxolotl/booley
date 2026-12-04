@@ -1610,6 +1610,24 @@ def test_project_data_source_refusals(
         runtime_spec.authorized_project_data_source(project)
 
 
+def test_authorized_project_data_source_refuses_env_booley_dir_project_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _new_project(tmp_path, monkeypatch)
+    external = tmp_path / "external-data"
+    external.mkdir()
+    toml_path = external / "booley.toml"
+    toml_path.write_bytes(b'[project]\ndir = "state"\n')
+    monkeypatch.setenv("BOOLEY_DIR", str(external.resolve()))
+
+    with pytest.raises(runtime_spec.RuntimeSpecError) as exc_info:
+        runtime_spec.authorized_project_data_source(project)
+    message = str(exc_info.value)
+    assert "[project].dir" in message
+    assert str(toml_path.resolve()) in message
+    assert "delete the key" in message
+
+
 _LAUNCHER = "booley.exe" if os.name == "nt" else "booley"
 _SCRIPTS = "Scripts" if os.name == "nt" else "bin"
 _POSIX_HOST = pytest.mark.skipif(os.name == "nt", reason="POSIX symlink and group policy")

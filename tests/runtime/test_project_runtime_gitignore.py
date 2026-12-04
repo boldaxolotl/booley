@@ -405,8 +405,7 @@ def test_retained_ticket_storage_families_keep_project_clean(versioned_project):
 
 
 def test_stealth_exclude_names_returns_default(tmp_path):
-    from booley.runtime.booley_dir import reset_cache
     from booley.runtime.git import stealth_exclude_names
 
-    reset_cache()
+    (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
     assert stealth_exclude_names(tmp_path) == (".booley",)

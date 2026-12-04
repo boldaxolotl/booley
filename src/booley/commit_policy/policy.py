@@ -186,8 +186,8 @@ def reject_project_dir_config(
                 data = tomllib.load(f)
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
             continue
-        project = data.get("project")
-        if isinstance(project, dict) and "dir" in project:
+        project = as_dict(data.get("project"))
+        if project is not None and "dir" in project:
             raise RetiredProjectDirError(
                 f"[project].dir in {toml_path} is removed; "
                 f"move the Booley Directory to {_DEFAULT_BOOLEY_DIR} "

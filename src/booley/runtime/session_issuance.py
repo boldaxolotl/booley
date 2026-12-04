@@ -1831,14 +1831,15 @@ def _validate_bind_sources(mounts: list[str]) -> None:
 def authorized_project_data_source(project_root: Path) -> Path:
     """Return the sole host-authorized Booley Directory for issuance."""
     project = project_root.resolve(strict=True)
-    _reject_project_dir_config(project)
+    _require_current_project_layout(project)
     configured = os.environ.get("BOOLEY_DIR")
     if configured:
         candidate = Path(configured).expanduser()
     else:
         candidate = project / ".booley"
     source = _validate_project_data_bind_source(project, candidate)
-    _reject_project_dir_key(source / "booley.toml")
+    if configured:
+        _validate_selected_project_data(source)
     return source
 
 
@@ -2149,7 +2150,7 @@ def _validate_project_data_bind_source(project: Path, candidate: Path) -> Path:
         ) from exc
 
 
-def _reject_project_dir_config(project: Path) -> None:
+def _require_current_project_layout(project: Path) -> None:
     from booley.core.booley_layout import BooleyLayoutError, require_current_layout
 
     try:
@@ -2158,11 +2159,11 @@ def _reject_project_dir_config(project: Path) -> None:
         raise RuntimeSpecError(str(exc)) from exc
 
 
-def _reject_project_dir_key(toml_path: Path) -> None:
+def _validate_selected_project_data(source: Path) -> None:
     from booley.core.booley_layout import BooleyLayoutError, validate_selection
 
     try:
-        validate_selection(toml_path.parent)
+        validate_selection(source)
     except BooleyLayoutError as exc:
         raise RuntimeSpecError(str(exc)) from exc
 

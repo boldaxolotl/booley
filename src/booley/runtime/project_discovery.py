@@ -112,6 +112,16 @@ def _owning_checkouts(
     return owners
 
 
+def _reraise_owning_layout_error(data: Path, layout_errors: dict[Path, BooleyLayoutError]) -> None:
+    for root, exc in layout_errors.items():
+        try:
+            candidate_dir = root / BOOLEY_DIR_NAME
+            if candidate_dir.exists() and candidate_dir.samefile(data):
+                raise exc
+        except OSError:
+            pass
+
+
 @overload
 def discover_project_root(
     start: Path | None = None,
@@ -132,11 +142,16 @@ def discover_project_root(
 ) -> Path | None:
     """Resolve explicit selection or an independently proven owning checkout."""
 
+    layout_errors: dict[Path, BooleyLayoutError] = {}
+
     @cache
-    def checkout_data(root):
+    def checkout_data(root: Path) -> Path | None:
         try:
             return resolve_authoritative_booley_dir(require_project_checkout(root))
-        except (SourceCheckoutProjectError, BooleyDirPinError, BooleyLayoutError):
+        except BooleyLayoutError as exc:
+            layout_errors[root] = exc
+            return None
+        except (SourceCheckoutProjectError, BooleyDirPinError):
             # An unpinned, retargeted, or retired-layout ancestor is no match here;
             # commands run inside that Project are refused by the dispatch guard.
             return None
@@ -165,6 +180,8 @@ def discover_project_root(
             owners = _owning_checkouts(cwd_checkouts, data, checkout_data)
         if len(owners) == 1 and explicit is None:
             return owners.pop()
+        if not owners and explicit is None:
+            _reraise_owning_layout_error(data, layout_errors)
         raise ProjectRootDiscoveryError(
             "Cannot determine Project Root from Booley Directory; "
             "run from the Project Root or set RTL_PROJECT_ROOT to it."

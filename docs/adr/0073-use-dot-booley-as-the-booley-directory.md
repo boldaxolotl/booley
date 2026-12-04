@@ -82,12 +82,17 @@ Recorded while implementing
 Recorded while implementing
 [#6369](https://github.com/boldaxolotl/booley/issues/6369).
 
-- **Refuse `[project].dir` in `booley.toml`.** A Project whose `booley.toml`
-  sets `[project].dir` (relative or absolute) is refused by discovery, Doctor,
-  `booley init`, Session Issuance, and the commit-policy Git hooks. The refusal
+- **Refuse `[project].dir` in `booley.toml`.** Project-authored configuration
+  must not relocate the Booley Directory across discovery, Git hooks, and
+  Sandbox Issuance, and silent fallback to `.booley` would hide a Project's
+  old layout. Any `booley.toml` that sets `[project].dir` (at the Project Root,
+  in `.booley`, or in `BOOLEY_DIR`) is refused by discovery, Doctor,
+  `booley init`, Sandbox Issuance, and the commit-policy Git hooks. The refusal
   names `[project].dir`, the `booley.toml` file path, and the fix: move the
   Booley Directory to `.booley` at the Project Root and delete the key.
 - **Fixed checkout location.** Without `[project].dir`, a checkout's Booley
-  Directory is always `<Project Root>/.booley`. The checkout-local helpers
-  return that constant location, and no production code reads `[project].dir`
-  except to refuse it. Host `BOOLEY_DIR` selection is unchanged.
+  Directory is always `<Project Root>/.booley`. No production code reads
+  `[project].dir` except to refuse it; the checkout-local helpers temporarily
+  keep their signatures and return that constant location until `#6370`. Host
+  `BOOLEY_DIR` selection still works once `[project].dir` is deleted and does
+  not bypass the refusal.

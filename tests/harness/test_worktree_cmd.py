@@ -340,6 +340,41 @@ def test_prepare_refuses_the_main_checkout_and_invalid_targets(
         assert (target / "README.md").read_text(encoding="utf-8") == "edited\n"
 
 
+@pytest.mark.parametrize("location", ["main-without-booley-dir", "worktree"])
+def test_prepare_refuses_project_dir_key(location: str, tmp_path: Path, capsys) -> None:
+    if location == "main-without-booley-dir":
+        root = tmp_path / "repo"
+        root.mkdir()
+        assert _git(root, "init").returncode == 0
+        assert _git(root, "config", "user.email", "test@example.com").returncode == 0
+        assert _git(root, "config", "user.name", "Test").returncode == 0
+        _write(root / "README.md", "hello\n")
+        assert _git(root, "add", "README.md").returncode == 0
+        assert _git(root, "commit", "-m", "init").returncode == 0
+        target = _git_worktree(root, "t3-refused")
+        toml_path = root / "booley.toml"
+    else:
+        root = tmp_path / "repo"
+        root.mkdir()
+        assert _git(root, "init").returncode == 0
+        assert _git(root, "config", "user.email", "test@example.com").returncode == 0
+        assert _git(root, "config", "user.name", "Test").returncode == 0
+        _write(root / "README.md", "hello\n")
+        _write(root / ".booley/booley.toml", "[project]\n")
+        assert _git(root, "add", "README.md").returncode == 0
+        assert _git(root, "commit", "-m", "init").returncode == 0
+        target = _git_worktree(root, "t3-refused")
+        toml_path = target / "booley.toml"
+    _write(toml_path, '[project]\ndir = "state"\n')
+
+    assert _prepare(target) == 1
+    err = capsys.readouterr().err
+    assert "[project].dir" in err
+    assert str(toml_path) in err
+    assert "delete the key" in err
+    assert not (target / ".booley").exists()
+
+
 @pytest.mark.parametrize("layout", ["tracked", "snapshot", "versioned"])
 def test_prepare_gives_the_worktree_its_booley_directory(layout: str, request, capsys) -> None:
     if layout == "versioned":

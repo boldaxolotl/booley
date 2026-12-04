@@ -268,3 +268,22 @@ def test_retired_project_dir_ancestor_does_not_block_nested_discovery(tmp_path):
         _git("init", str(root))
 
     assert discover_project_root(inner) == inner
+
+
+def test_discover_project_root_inside_booley_dir_propagates_project_dir_refusal(tmp_path):
+    from booley.core.booley_layout import BooleyLayoutError
+    from booley.runtime.project_discovery import discover_project_root
+
+    outer = tmp_path / "outer"
+    (outer / ".booley").mkdir(parents=True)
+    toml_path = outer / "booley.toml"
+    toml_path.write_bytes(b'[project]\ndir = "state"\n')
+    _git("init", str(outer))
+
+    with pytest.raises(BooleyLayoutError) as exc_info:
+        discover_project_root(outer / ".booley")
+    message = str(exc_info.value)
+    assert "[project].dir" in message
+    assert str(toml_path.resolve()) in message
+    assert ".booley" in message
+    assert "delete the key" in message

@@ -1,4 +1,4 @@
-"""Tests for booley_dir: 4-step Booley Directory discovery."""
+"""Tests for booley_dir: 3-step Booley Directory discovery."""
 
 from __future__ import annotations
 
@@ -159,13 +159,63 @@ class TestBooleyToml:
         assert "delete the key" in message
 
     def test_malformed_toml_falls_through(self, tmp_path: Path, monkeypatch):
-        """Broken booley.toml should fall through to step 3."""
+        """Broken booley.toml should fall through to step 2."""
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
         write_config(tmp_path, "INVALID{{{")
         sibling = tmp_path / ".booley"
         write_config(sibling, "# Project\n")
 
         assert resolve_booley_dir(start=tmp_path) == sibling
+
+    def test_booley_dir_env_ignores_unrelated_cwd_project_dir(self, tmp_path: Path, monkeypatch):
+        clean_a = tmp_path / "project_a" / ".booley"
+        clean_a.mkdir(parents=True)
+        bad_b = tmp_path / "project_b"
+        write_config(bad_b, '[project]\ndir = "state"\n')
+        monkeypatch.chdir(bad_b)
+        monkeypatch.setenv("BOOLEY_DIR", str(clean_a))
+
+        assert resolve_booley_dir() == clean_a.resolve()
+
+    def test_cached_host_selection_refuses_project_dir_added_later(
+        self, tmp_path: Path, monkeypatch
+    ):
+        repo = tmp_path / "repo"
+        init_repo(repo)
+        state = repo / "state"
+        state.mkdir()
+        clean_cwd = tmp_path / "elsewhere"
+        clean_cwd.mkdir()
+        monkeypatch.chdir(clean_cwd)
+        monkeypatch.setenv("BOOLEY_DIR", str(state))
+        assert resolve_booley_dir() == state.resolve()
+
+        write_config(repo, '[project]\ndir = "state"\n')
+        with pytest.raises(BooleyLayoutError, match=r"\[project\]\.dir"):
+            resolve_booley_dir()
+
+    @pytest.mark.parametrize("location", ["dot-booley", "external-env"])
+    def test_refuses_project_dir_in_dot_booley_and_env_booley_dir(
+        self, tmp_path: Path, monkeypatch, location
+    ):
+        if location == "dot-booley":
+            monkeypatch.delenv("BOOLEY_DIR", raising=False)
+            dot_booley = tmp_path / ".booley"
+            write_config(dot_booley, '[project]\ndir = "state"\n')
+            toml_path = dot_booley / "booley.toml"
+            with pytest.raises(BooleyLayoutError) as exc_info:
+                resolve_booley_dir(start=tmp_path)
+        else:
+            external = tmp_path / "external_state"
+            write_config(external, '[project]\ndir = "state"\n')
+            toml_path = external / "booley.toml"
+            monkeypatch.setenv("BOOLEY_DIR", str(external))
+            with pytest.raises(BooleyLayoutError) as exc_info:
+                resolve_booley_dir()
+        message = str(exc_info.value)
+        assert "[project].dir" in message
+        assert str(toml_path) in message
+        assert "delete the key" in message
 
 
 def test_walk_up_finds_booley_directory(tmp_path: Path, monkeypatch):

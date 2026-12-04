@@ -9,6 +9,7 @@ import tomllib
 from enum import StrEnum
 from pathlib import Path
 
+from booley.core.boundary import as_dict
 from booley.core.checkout_role import is_booley_source_checkout
 from booley.core.private_store import PrivateStore
 from booley.core.user_paths import config_dir
@@ -90,8 +91,8 @@ def reject_project_dir_key(toml_path: Path) -> None:
             data = tomllib.load(f)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return
-    project = data.get("project")
-    if isinstance(project, dict) and "dir" in project:
+    project = as_dict(data.get("project"))
+    if project is not None and "dir" in project:
         raise BooleyLayoutError(project_dir_refusal_message(toml_path))
 
 

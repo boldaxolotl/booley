@@ -130,12 +130,16 @@ def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) 
     current = Path(start or Path.cwd()).resolve()
     if start is not None:
         current = require_project_checkout(current)
-    _reject_walkup_project_dir(current)
-    if not os.environ.get("BOOLEY_DIR"):
+    if os.environ.get("BOOLEY_DIR"):
+        if start is not None:
+            _reject_walkup_project_dir(current)
+    else:
         current = require_project_checkout(current)
         _validate_walkup_layout(current)
     if _cache is not None:
         validate_selection(_cache)
+        if (owner := owning_checkout(_cache)) is not None:
+            reject_project_dir_config(owner)
         return _cache
 
     explicit = _environment_selection()
