@@ -1,9 +1,11 @@
 """The view URL: the address of one scoped waveform view.
 
 A view URL is a path and query without an origin. The format is fixed by
-``tests/bwave/fixtures/view_urls.json``, which the page tests also read:
+``tests/bwave/fixtures/view_urls.json``, which the page tests also read. It has
+two mutually exclusive forms — an inline selection or a stored view record:
 
     /waveform?worktree=<path>&trace=<path>&row=<NAME%RADIX>...&ticks=<START>:<END>
+    /waveform?worktree=<path>&record=<32-hex-id>
 
 ``row`` repeats in display order and uses the engine's own ``-s`` form, the name
 split at its last ``%`` (with optional ``@COLOR``). Optional ``group``, ``marker``,

@@ -644,8 +644,6 @@ def test_waveform_routes_resolve_view_record_and_enforce_limits_and_refusals(
 def test_view_record_named_trace_is_isolated_to_its_worktree(
     world, feature_flags, tmp_path, monkeypatch
 ):
-    from booley.bwave import view_records, view_url
-
     fake = _engine(tmp_path, monkeypatch)
     trace = _view_record(world, world.main)
     main_views = world.main / ".booley" / ".runtime" / "bwave" / "views"
@@ -676,5 +674,3 @@ def test_view_record_named_trace_is_isolated_to_its_worktree(
             ).status_code
             == 409
         )
-    # Silence unused import check for view_records/view_url if needed.
-    assert view_records.MAX_VIEW_ROWS == view_url.MAX_VIEW_ROWS

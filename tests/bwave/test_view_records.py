@@ -107,32 +107,55 @@ def test_view_record_refuses_invalid_inputs_and_corrupt_files(tmp_path: Path) ->
     (views_dir / f"{'c' * 32}.json").write_bytes(
         json.dumps({"schema_version": 99}).encode("utf-8")
     )
-    for bad_id in ("a" * 32, "c" * 32):
+    # Bool schema_version, foreign worktree, and mismatched id are rejected by load and named_traces.
+    foreign_trace = other_wt / "sim" / "dump.fst"
+    bool_trace = worktree / "sim" / "bool_ver.fst"
+    bool_trace.write_bytes(MINIMAL_FST_BYTES)
+    good = vr.write_view_record(worktree, _selection(worktree, trace, row_count=1))
+    base_doc = json.loads((views_dir / f"{good.record_id}.json").read_text(encoding="utf-8"))
+    for rec_id, overrides in (
+        ("d" * 32, {"schema_version": True, "id": "d" * 32, "trace": str(bool_trace)}),
+        (
+            "e" * 32,
+            {
+                "id": "e" * 32,
+                "worktree": str(other_wt),
+                "trace": str(foreign_trace),
+                "selection": {
+                    **base_doc["selection"],
+                    "worktree": str(other_wt),
+                    "trace": str(foreign_trace),
+                },
+            },
+        ),
+        ("f" * 32, {"id": "0" * 32}),
+    ):
+        (views_dir / f"{rec_id}.json").write_bytes(json.dumps({**base_doc, **overrides}).encode())
+    for bad_id in ("a" * 32, "c" * 32, "d" * 32, "e" * 32, "f" * 32):
         with pytest.raises(vr.ViewRecordNotFoundError):
             vr.load_view_record(worktree, bad_id)
+    named = vr.named_traces(worktree)
+    assert bool_trace.resolve() not in named
+    assert foreign_trace.resolve() not in named
 
 
-def test_writing_a_view_record_prunes_only_records_whose_trace_is_gone(tmp_path: Path) -> None:
+def test_writing_a_view_record_prunes_only_records_whose_trace_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from booley.bwave import view_records as vr
 
     worktree, live_trace = _init_worktree(tmp_path, "wt")
     other_wt, other_trace = _init_worktree(tmp_path, "other")
     gone_trace = worktree / "sim" / "gone.fst"
     gone_trace.write_bytes(MINIMAL_FST_BYTES)
-    link_target = worktree / "sim" / "target.fst"
-    link_target.write_bytes(MINIMAL_FST_BYTES)
-    link_trace = worktree / "sim" / "link.fst"
-    symlink_or_skip(link_trace, link_target)
 
     keep_rec = vr.write_view_record(worktree, _selection(worktree, live_trace, row_count=1))
     gone_rec = vr.write_view_record(worktree, _selection(worktree, gone_trace, row_count=1))
-    link_rec = vr.write_view_record(worktree, _selection(worktree, link_trace, row_count=1))
     other_rec = vr.write_view_record(other_wt, _selection(other_wt, other_trace, row_count=1))
 
-    # Modify live_trace, delete gone_trace and link_target, and plant a NUL-trace corrupt record.
+    # Modify live_trace, delete gone_trace, and plant a NUL-trace corrupt record.
     live_trace.write_bytes(MINIMAL_FST_BYTES + b"x")
     gone_trace.unlink()
-    link_target.unlink()
     views_dir = worktree / ".booley" / ".runtime" / "bwave" / "views"
     corrupt_file = views_dir / f"{'b' * 32}.json"
     corrupt_file.write_bytes(json.dumps({"trace": "bad\u0000path.fst"}).encode("utf-8"))
@@ -145,5 +168,32 @@ def test_writing_a_view_record_prunes_only_records_whose_trace_is_gone(tmp_path:
     assert corrupt_file.exists()
     with pytest.raises(vr.ViewRecordNotFoundError):
         vr.load_view_record(worktree, gone_rec.record_id)
+
+    # A transient OSError while unlinking a stale record must not abort write_view_record.
+    locked_trace = worktree / "sim" / "locked.fst"
+    locked_trace.write_bytes(MINIMAL_FST_BYTES)
+    vr.write_view_record(worktree, _selection(worktree, locked_trace, row_count=1))
+    locked_trace.unlink()
+
+    def _fail_unlink(_path: Path, *, missing_ok: bool = False) -> None:
+        raise PermissionError("file locked")
+
+    monkeypatch.setattr(vr, "unlink_file", _fail_unlink)
+    after_lock = vr.write_view_record(worktree, _selection(worktree, live_trace, row_count=1))
+    assert vr.load_view_record(worktree, after_lock.record_id) == after_lock
+
+
+def test_writing_a_view_record_prunes_dangling_symlink_trace(tmp_path: Path) -> None:
+    from booley.bwave import view_records as vr
+
+    worktree, live_trace = _init_worktree(tmp_path, "wt")
+    link_target = worktree / "sim" / "target.fst"
+    link_target.write_bytes(MINIMAL_FST_BYTES)
+    link_trace = worktree / "sim" / "link.fst"
+    symlink_or_skip(link_trace, link_target)
+
+    link_rec = vr.write_view_record(worktree, _selection(worktree, link_trace, row_count=1))
+    link_target.unlink()
+    vr.write_view_record(worktree, _selection(worktree, live_trace, row_count=1))
     with pytest.raises(vr.ViewRecordNotFoundError):
         vr.load_view_record(worktree, link_rec.record_id)

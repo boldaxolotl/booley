@@ -6,6 +6,7 @@ worktree that created it, never creating a Booley Directory or using a shared te
 
 from __future__ import annotations
 
+import contextlib
 import json
 import secrets
 import stat
@@ -28,6 +29,7 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.sharing_retry import unlink_file
 
 MAX_VIEW_ROWS = view_url.MAX_VIEW_ROWS
 SCHEMA_VERSION = 1
@@ -163,7 +165,8 @@ def _prune_stale(views_dir: Path, *, keep: str) -> None:
         try:
             Path(trace).stat()
         except (FileNotFoundError, NotADirectoryError):
-            candidate.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                unlink_file(candidate, missing_ok=True)
         except (ValueError, RuntimeError, OSError):
             continue
 
@@ -238,20 +241,14 @@ def named_traces(worktree: Path) -> frozenset[Path]:
     named: set[Path] = set()
     for candidate in views_dir.glob("*.json"):
         try:
-            doc = as_dict(json.loads(candidate.read_text(encoding="utf-8")))
-            if doc is None or doc.get("schema_version") != SCHEMA_VERSION:
+            doc = require_dict(json.loads(candidate.read_text(encoding="utf-8")), field="record")
+            if require_int(doc.get("schema_version"), field="schema_version") != SCHEMA_VERSION:
                 continue
-            wt_str, trace_str = doc.get("worktree"), doc.get("trace")
-            if (
-                isinstance(wt_str, str)
-                and wt_str
-                and Path(wt_str).resolve() == wt_resolved
-                and isinstance(trace_str, str)
-                and trace_str
-                and Path(trace_str).is_absolute()
-            ):
+            wt_str = require_str(doc, "worktree")
+            trace_str = require_str(doc, "trace")
+            if Path(wt_str).resolve() == wt_resolved and Path(trace_str).is_absolute():
                 named.add(Path(trace_str).resolve())
-        except (OSError, RuntimeError, ValueError):
+        except (BoundaryError, OSError, RuntimeError, ValueError):
             continue
     return frozenset(named)
 
