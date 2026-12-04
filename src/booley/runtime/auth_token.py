@@ -628,8 +628,6 @@ def missing_credential_fix(cli: str, policy: str) -> str:
             return f"export {API_KEY_ENV[cli]}"
         return "run claude and use /login"
     host_login = f"booley auth --cli {cli}"
-    if policy == "subscription":
-        return "codex login --device-auth"
     if policy == "api_key":
         return f"export {API_KEY_ENV[cli]}, or on the host: {host_login}"
     return f"codex login --device-auth, or on the host: {host_login}"

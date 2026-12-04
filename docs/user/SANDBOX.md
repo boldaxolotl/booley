@@ -388,10 +388,9 @@ preview the change.
 The Sandbox allows only the Agent CLIs listed in
 [`[agent] clis`](CONFIG.md#agent-clis-agent). Under `subscription`, the Sandbox
 never reads or copies host logins; sign each listed CLI in inside Booley UI
-(**Sign in to Claude** / **Sign in to Codex**), and the login persists in that
-CLI's Sandbox state volume across restarts and rebuilds. Under `api_key`, keys
-come from your shell environment or, for Codex, from `booley auth --cli codex`.
-Session history is kept across rebuilds.
+(**Sign in to Claude** / **Sign in to Codex**), and the login and session
+history stay across restarts and rebuilds. Under `api_key`, keys come from your
+shell environment or, for Codex, from `booley auth --cli codex`.
 
 Booley's tools and skills work in every listed CLI, so a plain `claude` or
 `codex` in a container terminal has them. Specialists use the `default` CLI
@@ -399,8 +398,9 @@ unless their model needs another listed one.
 
 After changing `clis`, `auth`, or `default`,
 [apply the change](#after-changing-sandbox-settings). Until you do, a changed
-CLI set or `auth` stops the Sandbox from starting. Adding a CLI hands its login
-to the Sandbox, and the agent inside can edit `booley.toml`, so review `[agent]`
+CLI set or `auth` stops the Sandbox from starting. Changing `clis` or `auth`
+changes which Agent CLIs Booley UI offers and which API keys the Sandbox
+receives, and the agent inside can edit `booley.toml`, so review `[agent]`
 edits before you apply them.
 
 ## Git credential helpers in the Sandbox
@@ -500,7 +500,8 @@ If Claude reports `No such tool available` for one of them, or Codex reports
 - **Devices:** `device_open`, `device_close`, `device_list`,
   `device_screenshot`.
 - **Secrets:** `request_secret`. Booley
-  [forwards your agent logins](#agent-cli-logins-in-the-sandbox) itself.
+  [handles Agent CLI sign-in and API keys](#agent-cli-logins-in-the-sandbox)
+  itself.
 
 ### Opening files in a host editor
 

@@ -103,7 +103,6 @@ _BASELINE: tuple[str, ...] = (
     'fail - harness/doctor.py::_grade_flow_check_result "f\'{label} produced incomplete synthesis "',
     'fail - harness/doctor.py::_grade_selftest_result "f\'{label} FALSE-PASSED (exit 0) on a kno"',
     "fail - harness/doctor.py::_run_container_checks \"f'{image} image missing'\"",
-    'fail - harness/doctor.py::_run_developer_probe "Specialist provider probe could not comp"',
     "fail - harness/doctor.py::_run_flow_check_subprocess \"f'{label} failed to start: {exc}'\"",
     "fail - harness/doctor.py::_run_flow_check_subprocess \"f'{label} timed out after {timeout_s}s'\"",
     'fail - harness/host_diagnostics.py::_inspect_host_installation "current Booley process does not match th"',

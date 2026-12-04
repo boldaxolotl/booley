@@ -1087,8 +1087,7 @@ def _validate_t3_policy_file(
     """Require the mounted T3 Code policy to hold exactly what issuance writes.
 
     The expected bytes are derived again from the pinned image and Project
-    Feature Flags, not read from the stamp, so a Sandbox issued before this
-    check needs no reissue.
+    auth policies, not read from the stamp.
     """
     if expected is None:
         expected, _ = _narrowed_t3_policy(spec)
@@ -1988,7 +1987,7 @@ def _credential_plans(
 
     ``none`` gets its single plan under the default policy, which only carries that
     policy into the spec. A CLI whose host credentials conflict with its policy
-    (for example an ambiguous ``~/.claude.json``) fails the whole issuance, naming it.
+    fails the whole issuance, naming it.
     """
     from booley.config.agent import project_credential_policies
 

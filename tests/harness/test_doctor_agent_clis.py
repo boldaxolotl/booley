@@ -407,7 +407,6 @@ def test_auto_choice_does_not_undo_a_refused_agent_table(tmp_path, monkeypatch):
     assert audit.policy("claude") == "subscription"
 
 
-_SANDBOX_LOGIN = {"enable": ["sandbox-login"]}
 _GW_ENV = {"BOOLEY_GATEWAY_URL": "https://gw.example/v1", "BOOLEY_GATEWAY_TOKEN": "SYNTHETIC_GW"}
 
 
@@ -575,3 +574,18 @@ def test_sandbox_login_in_sandbox_mounted_booley_dir(home, tmp_path, monkeypatch
     (missing,) = _with_id(findings, "agent.credential-missing", "claude")
     assert missing.severity is Severity.FAIL
     assert "Sign in to Claude" in missing.message
+
+
+def test_doctor_warns_when_stored_codex_api_key_is_world_readable(home, tmp_path, monkeypatch):
+    """Doctor keeps warning on a world-readable stored Codex API key under api_key."""
+    import os
+
+    pin_venue(monkeypatch, inside=False)
+    path = auth_token.store_token("sk-synthetic-codex-key", auth_token.APP_CODEX)
+    path.chmod(0o644)
+    if os.name == "nt":
+        monkeypatch.setattr(auth_token, "stored_token_mode", lambda _app: 0o644)
+    findings = _findings(tmp_path, clis=["codex"], default="codex", auth="api_key")
+    (perm,) = _with_id(findings, "agent.stored-credential-permissions", "codex")
+    assert perm.severity is Severity.WARN
+    assert "chmod 600" in perm.fix

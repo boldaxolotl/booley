@@ -6,12 +6,12 @@ Decided in [#6489](https://github.com/boldaxolotl/booley/issues/6489).
 
 ## Context
 
-Under the `subscription` policy, Booley copies the host's Claude and Codex
-logins into every Sandbox, again on each start. The host and the Sandbox then
-refresh the same OAuth refresh token. Each refresh rotates it, so whichever
-side refreshes second is signed out. Most login issues come from this race.
-`booley auth` added a stored one-year Claude `setup-token` to work around it,
-and Doctor gained checks for it.
+Under the `subscription` policy, copying the host's Claude and Codex logins
+into every Sandbox on each start meant the host and the Sandbox refreshed the
+same OAuth refresh token. Each refresh rotated it, so whichever side refreshed
+second was signed out. Most login issues came from that race. `booley auth` had
+added a stored one-year Claude `setup-token` to work around it, and Doctor had
+gained checks for it.
 
 Both Agent CLIs can sign in from inside a container with no open port:
 `claude auth login` takes a pasted code and `codex login --device-auth` takes
@@ -38,9 +38,9 @@ both logins survived recreating the Sandbox.
   can't read the token T3 stores. It would also sit in T3's state volume,
   which is shared across policies and so would carry the login into gateway
   Sandboxes.
-- **The stored `setup-token` goes away.** An exported
-  `CLAUDE_CODE_OAUTH_TOKEN` still reaches the Sandbox for CI, and the API-key
-  policy, the gateway ([ADR 0080][adr-0080]) and the visitor mode
+- **No stored `setup-token`.** An exported `CLAUDE_CODE_OAUTH_TOKEN` still
+  reaches the Sandbox for CI, and the API-key policy, the gateway
+  ([ADR 0080][adr-0080]) and the visitor mode
   ([ADR 0094](0094-record-the-visitor-mode-explicitly.md)) are unchanged.
 - **Existing Sandboxes start clean.** The first start under this rule removes
   the copied login and any stored token in the `subscription` volume, so a

@@ -43,7 +43,7 @@ booley bootstrap --egress unproxied  # record the Sandbox egress mode, then boot
 booley init                       # set up the Project in the current directory
 booley auth --cli codex           # save an OpenAI API key for Codex
 booley auth --cli codex --clear   # remove the saved Codex API key
-booley auth --status              # show which login each agent would use
+booley auth --status              # show auth status (run in Sandbox for subscription)
 ```
 
 Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);

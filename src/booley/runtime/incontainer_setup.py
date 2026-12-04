@@ -13,10 +13,10 @@ booley.harness.incontainer_register``, does two things on every container start:
    user's container-side config (NOT a tracked file under ``/work``, which
    would violate Stealth Mode). Every allowed Agent CLI is registered (``BOOLEY_AGENT_APP``
    and ``BOOLEY_AGENT_CLIS``; see ``booley.config.agent.sandbox_agent_clis``).
-3. **Applies the rotation-free credential** stored by ``booley auth``, from
-   the read-only sidecar the spec mounts it at (Claude: settings.json ``env``;
-   Codex: ``auth.json``) — the delivery path that works for VS Code's "Reopen
-   in Container", where ``${localEnv:...}`` cannot see the stored file.
+3. **Applies the stored Codex API key** from ``booley auth --cli codex`` via
+   the read-only sidecar the spec mounts it at (written to Codex's
+   ``auth.json``) — the delivery path that works when ``${localEnv:...}``
+   cannot see the stored file.
 4. **Pins the agent's no-prompt permission mode** because the hardened
    container is the security boundary. These settings live only in the
    per-project container home, never in the host's agent configuration.
@@ -1044,16 +1044,14 @@ def _prepare_codex_registration(path: Path) -> tuple[str, str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Rotation-free credential (`booley auth`) — apply the mounted seed
+# Stored Codex API key (`booley auth --cli codex`) — apply the mounted seed
 # ---------------------------------------------------------------------------
 #
-# The devcontainer spec bind-mounts the credential stored by `booley auth`
-# read-only at a home sidecar (see devcontainer._APP_TOKEN_SEED_TARGET). It
-# must be applied HERE, container-side, because the spec's other delivery
-# route — a `${localEnv:...}` remoteEnv reference — is invisible to VS Code's
-# "Reopen in Container": VS Code resolves localEnv against its own process
-# env, not the shell `booley auth` ran in. This hook runs on every container
-# start, so a re-minted credential propagates on the next start.
+# For Codex under ``api_key`` or ``visitor``, the devcontainer spec bind-mounts
+# the API key stored by `booley auth --cli codex` read-only at a home sidecar
+# (see devcontainer._APP_TOKEN_SEED_TARGET). Applying it container-side on
+# every container start lets an updated key propagate on the next start without
+# baking the secret into the spec.
 #
 # Precedence (the export escape hatch): a NON-EMPTY ambient env var wins over
 # the mounted seed. Claude Code applies settings.json `env` ON TOP of the

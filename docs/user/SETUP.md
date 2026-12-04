@@ -151,15 +151,14 @@ one that has only a key (a Claude OAuth token counts as a login, a Codex
 With neither, it records `subscription` and prints how to sign in.
 
 Init records the choice so `booley doctor` can check it. A missing `auth` bills
-the subscription, and an exported API key is ignored. With a recorded choice,
-`booley doctor` fails when the default Agent CLI's credential is missing instead
-of quietly using another one (for another allowed CLI it only warns, unless a Specialist runs on it). A Project that also runs a Specialist on the other Agent CLI can
-bill each CLI differently. All values are in
+the subscription, and an exported API key is ignored. A Project that runs a
+Specialist on a second Agent CLI can bill each CLI differently. All values and
+Doctor grading rules are in
 [CONFIG.md](CONFIG.md#pinning-what-bills-agent-auth).
 
-`booley doctor` fails for each listed CLI whose `auth` is missing or
-`"auto"`, naming the value init would record. Set it in `booley.toml`, or re-run
-`booley init` to record it for you.
+`booley doctor` fails for each listed CLI whose `auth` is missing, naming the
+value init would record. Set it in `booley.toml`, or re-run `booley init` to
+record it for you.
 
 To see which login each Agent CLI your Project allows would use, run
 `booley auth --status` in a container terminal inside the Sandbox (or from a
@@ -176,13 +175,12 @@ Where each credential comes from:
 
 - **Subscription:** usage counts against your plan. Each Project's Sandbox
   signs in on its own inside Booley UI (**Sign in to Claude** or **Sign in to
-  Codex**), and its login persists in the Sandbox's state volume across
-  restarts and rebuilds. Codex sign-in uses a device code, so enable
-  device-code login in your ChatGPT security settings (or ask your workspace
-  admin to allow it). When you hit a Claude rate limit, Booley waits and
-  retries a Specialist call if the limit resets soon; if the reset is too far
-  off, the call stops with a usage-limit error. A Codex call stops and must be
-  invoked again after the limit resets.
+  Codex**), and the login stays across restarts and rebuilds. Codex sign-in
+  uses a device code, so enable device-code login in your ChatGPT security
+  settings (or ask your workspace admin to allow it). When you hit a Claude
+  rate limit, Booley waits and retries a Specialist call if the limit resets
+  soon; if the reset is too far off, the call stops with a usage-limit error. A
+  Codex call stops and must be invoked again after the limit resets.
 - **API key:** you pay per token.
 
 With `auth = "api_key"`, export `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` before
@@ -195,8 +193,7 @@ To save a Codex API key without exporting it in every shell, run
 `booley auth --cli codex` on the host, paste the key, set
 [`[agent.auth] codex = "api_key"`](CONFIG.md#pinning-what-bills-agent-auth),
 and run `booley session refresh`. The saved key lives in `~/.config/booley/`,
-outside every project, so it can't be committed by accident; an already-running
-Sandbox picks it up after `booley session down` and `booley session up`.
+outside every project, so it can't be committed by accident.
 
 ### What `/booley-setup new` asks and writes
 
@@ -376,7 +373,10 @@ preview panel.
    treat it like a password; `booley session pair` prints a new one, for
    example for a second browser, or if Booley UI shows "Invalid pairing token"
    because the link was used or expired.
-3. Start a thread on the main checkout and choose Claude or Codex. During
+3. Under `subscription`, sign in once per Project inside Booley UI with
+   **Sign in to Claude** or **Sign in to Codex** (see
+   [Sign-in and billing](#sign-in-and-billing)).
+4. Start a thread on the main checkout and choose Claude or Codex. During
    Setup, this is where you run `/booley-setup` again.
 
 For the other `booley session` commands, see
@@ -420,7 +420,7 @@ build trees; to import a Project nested inside another, name its path directly.
 
 `forget` releases the Project's Sandbox Image tag and cleans up its older
 unused Sandbox Images. It then lists what the Project still holds in Docker,
-with sizes: images, agent state volumes (a copy of the agent's login and
+with sizes: images, agent state volumes (the Sandbox's agent login and session
 history), Booley UI's state volume (its threads and browser pairings),
 containers, and networks. These stay until you add `--purge`, which
 removes the unused ones, even for a Project already forgotten or deleted.

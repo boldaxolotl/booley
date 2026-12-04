@@ -415,15 +415,9 @@ def _claude_env_overrides(auth_mode: str) -> dict[str, str]:
     is expressed as an empty value — which the CLI treats as absent (empty
     string is falsy on every process.env read).
 
-    Outside ``api_key``, the rotation-free ``booley auth`` credential is handed
-    to the CLI via its env. The registrar's settings.json ``env`` route does
-    NOT reach SDK runs: ``setting_sources`` excludes "user" settings, so
-    without this the agent falls back to the seeded
-    ``~/.claude/.credentials.json`` — whose refresh token the HOST rotates out
-    from under long-lived containers, crashing every ticket at launch with
-    "OAuth session expired and could not be refreshed". An ambient
-    ``CLAUDE_CODE_OAUTH_TOKEN`` still wins (``resolve_token`` checks env
-    first); in the visitor mode an exported ``ANTHROPIC_API_KEY`` still outranks it
+    Outside ``api_key``, an exported ``CLAUDE_CODE_OAUTH_TOKEN`` is forwarded
+    to the CLI via its env; otherwise the CLI uses its own in-Sandbox sign-in.
+    In ``visitor`` mode an exported ``ANTHROPIC_API_KEY`` still outranks it
     CLI-side, so precedence holds.
     """
     from booley.runtime import auth_token

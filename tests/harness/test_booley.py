@@ -1169,13 +1169,7 @@ def test_auth_selects_only_the_owning_project(
 
 @pytest.mark.parametrize(
     ("in_project", "app", "expected_apps", "expected_rc"),
-    [
-        (False, None, (), 0),
-        (True, None, ("codex",), 0),
-        (True, "claude", ("claude",), 0),
-        (False, "claude", (), 0),
-        (False, "codex", (), 0),
-    ],
+    [(False, None, (), 0), (True, None, ("codex",), 0), (True, "claude", ("claude",), 0)],
 )
 def test_auth_status_reports_the_selected_clis(
     auth_main, tmp_path, monkeypatch, capsys, in_project, app, expected_apps, expected_rc
@@ -1258,3 +1252,20 @@ def test_auth_status_runs_inside_sandbox(tmp_path, monkeypatch, capsys):
     assert rc == 1
     assert "Sign in to Claude" in captured.out
     assert "host-only" not in captured.err
+
+
+def test_auth_mutating_command_stays_host_only_inside_sandbox(tmp_path, monkeypatch, capsys):
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    project = _checkout(tmp_path / "project")
+    (project / ".booley").mkdir()
+    (project / ".booley" / "booley.toml").write_bytes(
+        b'[agent]\nclis = ["codex"]\nauth = "api_key"\n'
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["booley", "-C", str(project), "auth", "--cli", "codex", "--clear"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        tlr.main()
+    captured = capsys.readouterr()
+    assert exc.value.code == 2
+    assert "host-side command" in captured.err

@@ -362,11 +362,13 @@ class TestTokenSeedMount:
     def test_token_value_never_baked_into_spec(self):
         # The spec must carry only the mount reference — never file contents.
         spec = build_spec(
-            dc.APP_CLAUDE,
-            token_source="/home/u/.config/booley/claude-oauth-token",
-            credentials={"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-synthetic"},
+            dc.APP_CODEX,
+            token_source="/home/u/.config/booley/openai-api-key",
+            credentials={"OPENAI_API_KEY": "sk-synthetic"},
+            policy="api_key",
         )
-        assert "sk-ant-" not in json.dumps(spec)
+        assert "sk-synthetic" not in json.dumps(spec)
+        assert any(dc._APP_TOKEN_SEED_TARGET[dc.APP_CODEX] in m for m in spec["mounts"])
 
 
 class TestStateVolume:

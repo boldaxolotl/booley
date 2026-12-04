@@ -210,8 +210,7 @@ default = "claude"           # the one used unless you pick another
   the Project uses only `default`.
 
 `booley init` asks for the default CLI (Enter picks `claude`) and keeps your
-answer on re-runs. `booley init --provider codex` skips the prompt. `provider`
-is the older name for `default` and still works.
+answer on re-runs. `booley init --provider codex` skips the prompt.
 
 ### Pinning what bills (`[agent] auth`)
 
@@ -249,9 +248,9 @@ A table may name only CLIs listed in `clis`.
 `booley doctor` checks that the credential you picked exists, so Booley never
 quietly bills the other one:
 
-- **Any CLI in `clis`** whose `auth` is missing or `"auto"`: fails, naming the
-  value `booley init` would record (`subscription` with a login, `api_key` with
-  only a key). Set it under `[agent]` or `[agent.auth]`, or re-run `booley init`.
+- **Any CLI in `clis`** whose `auth` is missing: fails, naming the value
+  `booley init` would record (`subscription` with a login, `api_key` with only
+  a key). Set it under `[agent]` or `[agent.auth]`, or re-run `booley init`.
 - **`subscription`**: inside the Sandbox, every listed CLI fails if it is not
   signed in. On the host, Doctor defers `subscription` sign-in checks to the
   Sandbox.

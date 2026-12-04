@@ -2283,8 +2283,7 @@ def _run_developer_probe(
                 _fail(
                     f"Specialist provider probe could not complete a trivial call — every "
                     f"Specialist using this provider will fail the same way at launch: {exc}",
-                    "check agent auth at THIS Sandbox location (booley auth, or claude login + "
-                    "container recreate); see the harness log for the provider's error",
+                    _DEVELOPER_PROBE_FIX,
                 )
             return record
         _skip(f"Specialist provider memory probe skipped - {exc}")
@@ -2302,6 +2301,11 @@ def _run_developer_probe(
 
 
 _MODEL_REFUSAL_FIX = "re-run `booley doctor --deep` after changing the setting named above"
+_DEVELOPER_PROBE_FIX = (
+    "run `booley auth --status` inside the Sandbox and sign in via Booley UI "
+    "(Sign in to Claude / Sign in to Codex) or check your API key; see the "
+    "harness log for the provider's error"
+)
 
 
 def _run_model_access_probes(
@@ -3298,6 +3302,22 @@ def _check_cli_credentials(
         missing_fix=auth_token.missing_credential_fix(cli, auth_policy),
         is_default=is_default,
         missing_fails=required and not is_default,
+    )
+    _check_stored_credential_permissions(cli, auth_policy, reporter)
+
+
+def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: _Reporter) -> None:
+    if (
+        not auth_token.uses_stored_credential(cli, auth_policy)
+        or auth_token.stored_token_mode(cli) is None
+        or auth_token.stored_token_is_private(cli)
+    ):
+        return
+    path = auth_token.token_path(cli)
+    warn = _warning_sink(reporter.warn_, "agent.stored-credential-permissions", subject=cli)
+    warn(
+        f"{_AGENT_APP_LABELS[cli]}: stored credential is readable by others: {path}",
+        f"run `chmod 600 {quote_arg(str(path))}`",
     )
 
 
