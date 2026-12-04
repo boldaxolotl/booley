@@ -9,12 +9,13 @@ from types import SimpleNamespace
 import pytest
 
 from booley.core.booley_dir import reset_cache
-from booley.harness.dashboard.jobs import JobReader
+from booley.harness.dashboard.jobs import JobReader, JobView
 from booley.harness.dashboard.resources import Resources, ResourceSampler
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.runtime import job_records, job_slots
 from booley.runtime.pid import ProcessIdentity
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.conftest import symlink_or_skip
 from tests.git_support import git
 from tests.sandbox_venue_fake import place
 
@@ -425,3 +426,128 @@ def test_refresh_skips_records_of_unchanged_old_sessions(tmp_path):
     old.write_text(old.read_text().replace('"done"', '"running"'))
     os.utime(old, (2_000, 2_000))
     assert len(reader.read().jobs) == MAX_INTERACTIVE_ROOTS
+
+
+def _write_fake_proc(
+    proc_root,
+    pid: int,
+    *,
+    start: int = 101,
+    utime: int = 0,
+    stime: int = 0,
+    rss_kb: int = 100,
+    children: tuple[int, ...] = (),
+) -> ProcessIdentity:
+    scope = "pid:[4026531836]"
+    directory = proc_root / str(pid)
+    (directory / "ns").mkdir(parents=True, exist_ok=True)
+    ns_link = directory / "ns/pid"
+    if not ns_link.is_symlink():
+        symlink_or_skip(ns_link, directory.parent / scope)
+    (directory / "stat").write_bytes(
+        f"{pid} (eda) S {'0 ' * 10}{utime} {stime} {'0 ' * 6}{start} 0\n".encode()
+    )
+    (directory / "status").write_bytes(f"Name:\teda\nVmRSS:\t{rss_kb} kB\n".encode())
+    task_dir = directory / "task" / str(pid)
+    task_dir.mkdir(parents=True, exist_ok=True)
+    (task_dir / "children").write_bytes(" ".join(str(c) for c in children).encode())
+    return ProcessIdentity(pid, str(directory.parent / scope), start)
+
+
+def test_process_sampler_aggregates_descendants_tracks_peak_and_rejects_reuse(tmp_path):
+    from booley.harness.dashboard import resources as dash_resources
+
+    proc_root = tmp_path / "proc"
+    parent_pid, child_pid = 4_194_320, 4_194_321
+    parent_id = _write_fake_proc(proc_root, parent_pid, rss_kb=100, children=(child_pid,))
+    _write_fake_proc(proc_root, child_pid, rss_kb=250)
+
+    sampler = dash_resources.ProcessSampler(proc_root)
+    first = sampler.sample(parent_id, now=10.0)
+    assert first == dash_resources.ProcessResources(None, 350 * 1024, 350 * 1024)
+
+    ticks = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    _write_fake_proc(
+        proc_root, parent_pid, utime=ticks, stime=0, rss_kb=100, children=(child_pid,)
+    )
+    _write_fake_proc(proc_root, child_pid, utime=0, stime=ticks, rss_kb=150)
+    second = sampler.sample(parent_id, now=12.0)
+    assert (second.memory, second.peak_memory) == (250 * 1024, 350 * 1024)
+    if hasattr(os, "sysconf"):
+        assert second.cpu_percent == pytest.approx(100.0)
+
+    # Changed child tree drops CPU delta; reused root PID invalidates the whole sample.
+    _write_fake_proc(proc_root, child_pid, start=999, rss_kb=50)
+    changed = sampler.sample(parent_id, now=14.0)
+    assert changed == dash_resources.ProcessResources(None, 150 * 1024, 350 * 1024)
+    _write_fake_proc(proc_root, parent_pid, start=999, rss_kb=100, children=(child_pid,))
+    assert sampler.sample(parent_id, now=16.0) == dash_resources.ProcessResources()
+    assert (
+        dash_resources.ProcessSampler(tmp_path / "missing").sample(parent_id, now=1.0)
+        == dash_resources.ProcessResources()
+    )
+
+
+def test_job_view_enrichment_records_tools_resources_and_rejects_invalid(tmp_path):
+    checkout = tmp_path / "proj"
+    checkout.mkdir()
+    (checkout / "demo.core").write_bytes(
+        b"CAPI=2:\nname: demo:ip:top:1.0\ntargets:\n"
+        b"  uart:\n    flow: sim\n    flow_options:\n      tool: verilator\n    toplevel: top\n"
+    )
+    root = tmp_path / "job_logs/sess1/.runtime/jobs"
+    job_records.write_record(
+        rec("live-explicit", status="running", argv=["--target", "uart"], work_dir=str(checkout)),
+        root,
+    )
+    job_records.write_record(
+        rec("live-omitted", status="running", argv=[], work_dir=str(checkout)), root
+    )
+    job_records.write_record(
+        rec(
+            "done-job",
+            status="done",
+            exit_code=0,
+            argv=["--target", "uart"],
+            work_dir=str(checkout),
+        ),
+        root,
+    )
+    by_id = {
+        job.record.run_id: job
+        for job in JobReader(tmp_path, main=checkout).read(interactive_root=root).jobs
+    }
+    assert by_id["live-explicit"].eda_tool == "verilator"
+    assert by_id["live-omitted"].eda_tool == "verilator"
+    assert by_id["done-job"].eda_tool == ""
+
+    def view_with(report):
+        return JobView(root=root, record=rec(), state="completed", report=report)
+
+    assert view_with(
+        {"resources": {"cpu_user_s": 1.5, "cpu_sys_s": 0.5, "peak_rss_mb": 128.0}}
+    ).recorded_resources == (2.0, 128.0)
+    assert view_with(
+        {"resources": {"cpu_user_s": 0, "cpu_sys_s": 0, "peak_rss_mb": 0}}
+    ).recorded_resources == (0.0, 0.0)
+    assert (
+        view_with(
+            {"resources": {"cpu_user_s": -1, "cpu_sys_s": 0, "peak_rss_mb": 10}}
+        ).recorded_resources
+        is None
+    )
+    assert (
+        view_with(
+            {"resources": {"cpu_user_s": 10**400, "cpu_sys_s": 0, "peak_rss_mb": 10}}
+        ).recorded_resources
+        is None
+    )
+    assert view_with(None).recorded_resources is None
+    assert view_with(None).recorded_eda_tools == ""
+    assert (
+        view_with({"eda_tools": {"b": None, "a": "verilator"}}).recorded_eda_tools
+        == "a: verilator, b: not recorded"
+    )
+    assert view_with({"eda_tools": {"a": None}}).recorded_eda_tools == ""
+    assert view_with({"eda_tool": "yosys\t\n2"}).recorded_eda_tools == "yosys  2"
+    assert view_with({"eda_tool": "\x1b[31mverilator"}).recorded_eda_tools == ""

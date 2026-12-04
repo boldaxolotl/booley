@@ -172,7 +172,9 @@ def test_each_flow_report_headline():
     for endpoint, detail, headline in HEADLINES:
         result = present_report(report_of(endpoint, detail))
         assert headline in result.flow_result.value, "each Flow needs its own compact headline"
+        assert headline in result.headline, "each Flow needs its own compact headline"
         assert "{'" not in result.flow_result.value and '{"' not in result.flow_result.value
+        assert "{'" not in result.headline and '{"' not in result.headline
         if endpoint == "coverage_analyst" or (
             endpoint == "reviewer" and detail.get("mode") == "done"
         ):
@@ -244,11 +246,14 @@ def test_headlines_aggregate_over_every_target():
 def test_unrecognized_detail_adds_no_headline(endpoint, detail):
     result = present_report(report_of(endpoint, detail, 2))
     assert result.flow_result.value == "ERROR"
+    assert result.headline == ""
 
 
 def test_lint_preparation_failure_adds_no_headline():
     detail = {"plan": {}, "metrics": {"t0": {"unavailable": "lint setup failed: boom"}}}
-    assert present_report(report_of("lint", detail, 2)).flow_result.value == "ERROR"
+    result = present_report(report_of("lint", detail, 2))
+    assert result.flow_result.value == "ERROR"
+    assert result.headline == ""
 
 
 @pytest.mark.parametrize(
