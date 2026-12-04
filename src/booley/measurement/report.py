@@ -21,6 +21,7 @@ lint or mutation bound lists the first findings or survived Mutants behind it af
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -509,14 +510,29 @@ def _sections(document: Mapping[str, Any]) -> list[Section]:
     return [section for section in sections if section[1]]
 
 
+@dataclass(frozen=True)
+class MeasurementReportSections:
+    """Canonical Measurement Report state, verdict, and sections from view JSON."""
+
+    state: Text
+    verdict: Text
+    sections: tuple[Section, ...]
+
+
+def report_sections(document: Mapping[str, Any]) -> MeasurementReportSections:
+    """Build the canonical Measurement Report state, verdict, and sections from *document*."""
+    return MeasurementReportSections(
+        state=Text(_state_line(document), _tone(document)),
+        verdict=_verdict_line(document),
+        sections=tuple(_sections(document)),
+    )
+
+
 def markdown_report(document: Mapping[str, Any]) -> str:
     """The Markdown Measurement Report of a view JSON (``run_view`` output)."""
-    parts = [
-        "# Measurement Report",
-        f"**{_state_line(document)}**",
-        f"**{_verdict_line(document).text}**",
-    ]
-    parts.extend(markdown_sections(_sections(document)))
+    built = report_sections(document)
+    parts = ["# Measurement Report", f"**{built.state.text}**", f"**{built.verdict.text}**"]
+    parts.extend(markdown_sections(built.sections))
     return "\n\n".join(parts) + "\n"
 
 
@@ -529,9 +545,9 @@ def write_markdown_report(document: Mapping[str, Any]) -> Path:
 
 def terminal_report(document: Mapping[str, Any], *, width: int | None = None) -> str:
     """The terminal Measurement Report of a view JSON; plain text when colour is off."""
-    verdict = _verdict_line(document)
-    lines = [bold("Measurement Report"), paint(verdict.tone)(verdict.text)]
-    lines.extend(terminal_sections(_sections(document), width))
+    built = report_sections(document)
+    lines = [bold("Measurement Report"), paint(built.verdict.tone)(built.verdict.text)]
+    lines.extend(terminal_sections(built.sections, width))
     return "\n".join(lines) + "\n"
 
 
