@@ -266,14 +266,16 @@ Authoring rules:
   `flow_options: {tool: verilator, verilator_options: [--timing, --main, --exe]}`
   (`--main`/`--exe` generate and build the C++ main wrapper — there is no
   Booley-injected default). Icarus needs none of this.
-- **Reset and X checking (Verilator, HDL testbench).** To every Verilator sim
-  Target with an HDL testbench that you write or adapt, add
-  `--x-assign, unique, --x-initial, unique` to `verilator_options`, and the
-  `xinit` Test Variant of §2b. Check the Target's main first: `--main` and
-  `--binary` qualify; a Target's own C++ main (a `cppSource` file, no `--main`)
-  qualifies only when it calls `commandArgs(argc, argv)` before it constructs
-  the model. If it does not, add neither the options nor the Variant, and log a
-  §3 deviation naming the file. Skip Cocotb and Icarus Targets.
+- **Reset and X checking (Verilator, HDL or Cocotb).** To every Verilator sim
+  Target that you write or adapt, add `--x-assign, unique, --x-initial, unique`
+  to `verilator_options`, and the `xinit` Test Variant of §2b. For an HDL
+  testbench, check the Target's main first: `--main` and `--binary` qualify; a
+  Target's own C++ main (a `cppSource` file, no `--main`) qualifies only when
+  it calls `commandArgs(argc, argv)` before it constructs the model. If it does
+  not, add neither the options nor the Variant, and log a §3 deviation naming
+  the file. A Cocotb+Verilator Target qualifies automatically (cocotb's
+  `verilator.cpp` calls `commandArgs` before model construction). Skip Icarus
+  Targets (HDL or Cocotb).
 - **Verilator 5 also promotes warning classes to hard errors** that the RTL's
   own era never tripped — `%Error-ENUMVALUE` (assigning a non-enum value to an
   enum) is the common one, and it hits **lint** Targets as well as sim. Nothing
@@ -615,6 +617,8 @@ targets:
       tool: icarus                 # v1: icarus or verilator
       cocotb_module: test_counter  # marks this as a Cocotb Target
       iverilog_options: [-g2012]   # SystemVerilog sources need -g2012
+      # For verilator, replace iverilog_options with:
+      # verilator_options: [--timing, --x-assign, unique, --x-initial, unique]
       timescale: 1ns/1ps
 ```
 
@@ -702,8 +706,9 @@ run. Full rules: `/booley-docs/TESTS.md`.
     the Target is unseeded and refuses every seed. Declare the template when
     the testbench reads a seed argument; otherwise leave the Target unseeded
     and say so in the plan.
-  - Cocotb Target: Booley sets cocotb's seed variable. Do **not** declare
-    `seed`; it is an error there.
+  - Cocotb Target: Booley sets cocotb's seed variable (and also passes
+    `+verilator+seed+<seed>` on Verilator). Do **not** declare `seed`; it is an
+    error there.
   - `default_seed` (1..2147483647) changes one Target's Default Seed. Set it
     only when the repository's regression uses a fixed seed other than `1`.
 - **Test Variants.** When the repository runs one test with several argument
@@ -712,8 +717,11 @@ run. Full rules: `/booley-docs/TESTS.md`.
   `default`. Do not register one Test per argument set, and do not move the
   arguments into the Target. A Variant is a list of arguments, or a table with
   `args` and `env`. A Variant argument cannot set the `select` option, the
-  `seed` option, `+verilator+seed+`, or a plusarg the `.core` Target declares
-  as a parameter. On a Cocotb Target a Variant carries `env` only.
+  `seed` option, `+verilator+seed+`, `+verilator+coverage+file+`, `+trace`, or
+  a plusarg the `.core` Target declares as a parameter. On a Verilator Cocotb
+  Target a Variant may carry runtime plusargs (`+...`) and `env` (`-`-prefixed
+  switches are refused); on other Cocotb simulators a Variant carries `env`
+  only.
 - **The `xinit` Variant.** For each Target that got the x-init options (§2a),
   add `xinit = ["+verilator+rand+reset+2"]` to the Variants of its reset Test
   and its smoke Test (plan row 6) where you can identify them, otherwise of its

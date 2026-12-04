@@ -103,19 +103,37 @@ def _write(root: Path, files: dict[str, str]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _assert_xinit(files, sim) -> None:
-    x_init = ["--x-assign", "unique", "--x-initial", "unique"]
-    assert sim["flow_options"]["verilator_options"] == ["--timing", "--exe", *x_init]
+@pytest.mark.parametrize(
+    ("tb_style", "expected_options", "expected_tests"),
+    [
+        pytest.param(
+            "sv",
+            ["--timing", "--exe", "--x-assign", "unique", "--x-initial", "unique"],
+            ("reset", "count"),
+            id="sv",
+        ),
+        pytest.param(
+            "cocotb",
+            ["--timing", "-Wno-fatal", "--x-assign", "unique", "--x-initial", "unique"],
+            ("test_reset", "test_count"),
+            id="cocotb",
+        ),
+    ],
+)
+def test_verilator_scaffolds_get_xinit(
+    tb_style: str, expected_options: list[str], expected_tests: tuple[str, ...]
+) -> None:
+    files = scaffold_files(_choices(sim_eda_tool="verilator", tb_style=tb_style))
+    sim = _core(files)["targets"]["sim_my_ip"]
+    assert sim["flow_options"]["verilator_options"] == expected_options
     xinit = {"default": "plain", "plain": [], "xinit": ["+verilator+rand+reset+2"]}
     tests_cfg = tomllib.loads(files[".booley/tests.toml"])
-    assert tests_cfg["sim_my_ip"]["variants"] == {"reset": xinit, "count": xinit}
+    assert tests_cfg["sim_my_ip"]["variants"] == dict.fromkeys(expected_tests, xinit)
 
 
-@pytest.mark.parametrize(
-    ("sim_eda_tool", "tb_style"), [("icarus", "sv"), ("icarus", "cocotb"), ("verilator", "cocotb")]
-)
-def test_only_verilator_hdl_scaffolds_get_xinit(sim_eda_tool, tb_style) -> None:
-    files = scaffold_files(_choices(sim_eda_tool=sim_eda_tool, tb_style=tb_style))
+@pytest.mark.parametrize("tb_style", ["sv", "cocotb"])
+def test_icarus_scaffolds_omit_xinit(tb_style) -> None:
+    files = scaffold_files(_choices(sim_eda_tool="icarus", tb_style=tb_style))
 
     assert "variants" not in tomllib.loads(files[".booley/tests.toml"])["sim_my_ip"]
     for marker in ("--x-assign", "--x-initial", "rand+reset"):
@@ -143,8 +161,6 @@ def test_default_combo_files_and_shapes() -> None:
     sim = core["targets"]["sim_my_ip"]
     assert sim["flow"] == "sim"
     assert sim["flow_options"]["tool"] == "verilator"
-    # The owned C++ main drives the event scheduler and trace lifecycle.
-    _assert_xinit(files, sim)
     assert sim["toplevel"] == "tb_my_ip"
     assert core["filesets"]["tb"]["tags"] == ["tb"]
 
@@ -329,7 +345,14 @@ def test_asic_scaffold_sdc_excludes_clock_and_asynchronous_reset_from_data_timin
                 "booley": {"doctor": ["sim"]},
                 "cocotb_module": "test_my_ip",
                 "timescale": "1ns/1ps",
-                "verilator_options": ["--timing", "-Wno-fatal"],
+                "verilator_options": [
+                    "--timing",
+                    "-Wno-fatal",
+                    "--x-assign",
+                    "unique",
+                    "--x-initial",
+                    "unique",
+                ],
             },
             id="cocotb-verilator",
         ),
@@ -739,7 +762,8 @@ def test_scaffold_variants_have_no_doctor_warnings_and_enabled_header(
     _initialize(tmp_path, ctx)
     _git(tmp_path, "add", "-A")
     _git(tmp_path, "commit", "-qm", "scaffold")
-    _doctor_findings(tmp_path, monkeypatch)
+    findings = _doctor_findings(tmp_path, monkeypatch)
+    assert not [f for f in findings if "randomized-initialization" in f.message]
 
 
 @pytest.mark.parametrize("category", ["rtl", "tb"])
