@@ -201,7 +201,7 @@ def _print_waiver_entries(coverage_record: CoverageRecord, selection: UncoveredP
     """Print the listing as the body of a waiver file; the listing text becomes comments."""
     from booley.runtime.project_discovery import ProjectRootDiscoveryError, discover_project_root
 
-    # RTL comes from the Project whose Booley Directory turned this option on.
+    # RTL comes from the current Project checkout.
     try:
         project_root = discover_project_root(resolve_booley_dir(cache_result=False))
     except ProjectRootDiscoveryError as exc:

@@ -22,7 +22,7 @@ from types import MappingProxyType
 from booley.flows.sim.coverage_policy import (
     CoverageCriterion,
     CoverageThreshold,
-    WaiverEntrySet,
+    WaiverSet,
     evaluate_coverage_record,
 )
 from booley.flows.sim.coverage_provenance import coverage_digest
@@ -239,7 +239,7 @@ def test_criterion_fingerprint_golden() -> None:
         ),
         tests=("smoke",),
     )
-    waivers = WaiverEntrySet(
+    waivers = WaiverSet(
         configuration=MappingProxyType(
             {"directory": "waivers-zähler", "anchor": "project_data_repository"}
         ),

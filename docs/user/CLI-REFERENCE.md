@@ -195,10 +195,12 @@ booley session -C ../other status
 ```
 
 Give it once, before or after the command name. Every command that works on a
-Project accepts it; `bootstrap`, `projects`, and `eda` don't, because they work
-on the whole machine. Inside the Sandbox, `booley -C <path>` picks the Project
-the Developer Agent opens in. The directory must exist; only `booley init`
-accepts one that Booley hasn't set up yet.
+Project accepts it except `coverage` (run `coverage convert-waivers` and
+`coverage uncovered --waiver-entries` from inside the Project checkout);
+`bootstrap`, `projects`, and `eda` don't, because they work on the whole
+machine. Inside the Sandbox, `booley -C <path>` picks the Project the Developer
+Agent opens in. The directory must exist; only `booley init` accepts one that
+Booley hasn't set up yet.
 
 If a command misbehaves or this page is wrong, see
 [When Booley itself misbehaves](USAGE.md#when-booley-itself-misbehaves).

@@ -14,9 +14,9 @@ it before area 1.
   expected values beside it in `expected.json`, `policies.json` and
   `baselines.json`.
 - Tools/host needs: pinned Verilator (`VERILATOR_VERSION` and `VERILATOR_REF` in
-  `src/booley/data/docker/Dockerfile.base`) in the issued Sandbox, Yosys with
-  SAT/induction, gcc, Python, Docker; ~8 GiB RAM and ~20 GiB free disk for the
-  large `sim_scale` Coverage Record; a Codex or Claude client for the Analyst.
+  `src/booley/data/docker/Dockerfile.base`) in the issued Sandbox, gcc, Python,
+  Docker; ~8 GiB RAM and ~20 GiB free disk for the large `sim_scale` Coverage
+  Record; a Codex or Claude client for the Analyst.
 - Budget: 8 h total: 405 area minutes plus 75 contingency. Areas run in
   priority order; log areas not reached as skipped. Run areas sequentially;
   a child's measured work and Interactive children never share a worktree.
@@ -252,14 +252,14 @@ Look for: number reuse, a restored work item that reruns.
 Depends on: baseline.retention.
 
 ### 7. cov-closure — Test-gap closure as a Measured Commit; waivers decided by the operator (~65 min)
-Intent: only fresh strict coverage evidence meets a bound; an approval cannot
+Intent: only fresh strict coverage evidence meets a bound; a waiver cannot
 replace collection.
-Depends on: area 1's working collection; area 4's proof; read
-`docs/user/COVERAGE.md#coverage-waivers` before approvals.
+Depends on: area 1's working collection; read
+`docs/user/COVERAGE.md#coverage-waivers` before adding waivers.
 Try:
 - Install `../../shared/coverage/closure/tests.toml` (`sim_generated` = `[gap]`
   only) and `../../shared/coverage/closure/metrics.toml`, configure
-  `[coverage.waivers]` with an approval directory, and commit. `booley measure`:
+  `[coverage.waivers]` with a waiver directory, and commit. `booley measure`:
   unmet, exit 1, sim passes, `cover_property` below 100, failing rows first.
 - Start a child per the [Developer Agent child
   rules](../../shared/DEVELOPER-CHILD.md) with
@@ -313,10 +313,9 @@ Try:
   of 2, changed filter, exact reference, scope on `sim_scale`); rejects (another
   Coverage Record, bad cursor,
   cursor+new filter, undelivered ref, limit 100000, 64 KiB response, total budget); candidates
-  (excluded/unreachable → `not_approved`; an unhit `unreachable` with
-  evidence but no proof reference → `ready_for_human_review`, still
-  `not_approved`; missing evidence, observed hit, report-only →
-  investigate;
+  (unhit `excluded`/`unreachable` with evidence → `ready_for_human_review`
+  carrying `source_lines_sha256` when verified sources are available; missing
+  evidence, observed hit, report-only → investigate;
   TB, unscored, waived, duplicate, bad reason, `point:999999999` → forbidden); model faults (malformed JSON,
   missing fields, incomplete, invented ref, context exhausted) → failed report, state unchanged. Restore the
   real executable and do one real call.
@@ -326,9 +325,10 @@ servers.
 Depends on: baseline.analysis, baseline.scale, area 4 for waived points.
 
 ### 9. cleanup — Coverage cleanup (~20 min)
-Reap simulators, Analyst clients, nested MCP servers and fault controllers; remove wrappers, `boundary.so`,
-redirection env, altered permissions, approval-dir copies; undo `tests.toml`/config swaps; release the
-fixture Project, child worktrees and branches in `resources.md`.
+Reap simulators, Analyst clients, nested MCP servers and fault controllers;
+remove wrappers, `boundary.so`, redirection env, altered permissions,
+waiver-dir copies; undo `tests.toml`/config swaps; release the fixture Project,
+child worktrees and branches in `resources.md`.
 
 ## Known traps
 - `sim_toggle` and the `--main` HDL TBs write no waveform, so `--trace` on them

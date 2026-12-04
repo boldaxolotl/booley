@@ -121,25 +121,26 @@ _CASES = {
     ),
     "justification-changed": (_document(_ONE), _document(_CHANGED), True, _REWORDED),
     "digest-changed": (_document(_ONE), _document(_entry(_POINT_ID, b"z")), True, _BOTH),
-    "converted": (
-        _records(_ONE, _TWO),
-        _document(_entry(_POINT_ID, b"x", target=_TARGET)),
-        False,
-        ["0 added, 1 removed", _line("removed", _BRANCH_POINT_ID, f"Target `{_TARGET}`")],
-    ),
     "unchanged": (_document(_ONE), None, False, []),
 }
 
 
-@pytest.mark.parametrize("case", [*_CASES, "measured-unreadable", "base-unreadable", "nested"])
+@pytest.mark.parametrize(
+    "case", [*_CASES, "measured-unreadable", "base-v1-unreadable", "base-unreadable", "nested"]
+)
 def test_waivers_are_compared_by_entry_identity(tmp_path: Path, case: str) -> None:
     unreadable = {
         "measured-unreadable": (_document(_ONE), "not toml [", "measured commit: "),
         "nested": (_document(_ONE), _NESTED, "measured commit: maximum recursion depth"),
+        "base-v1-unreadable": (
+            _records(_ONE, _TWO),
+            _document(_entry(_POINT_ID, b"x", target=_TARGET)),
+            "base commit: ",
+        ),
         "base-unreadable": (
             _records(_ONE, _INCOMPLETE),
             _document(_entry(_POINT_ID, b"x", target=_TARGET)),
-            "base commit: approval records are incomplete",
+            "base commit: ",
         ),
     }
     base, head_text = (unreadable[case] if case in unreadable else _CASES[case])[:2]

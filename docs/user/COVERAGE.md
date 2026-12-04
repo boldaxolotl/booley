@@ -172,8 +172,8 @@ Target decides the exit code.
 ### Finding uncovered points
 
 `booley coverage uncovered` lists every point no test hit. It works in a host
-terminal and in the Sandbox, and only reads the file you give it. Pass the
-`Coverage Record:` path the run printed:
+terminal and in the Sandbox; without `--waiver-entries`, it only reads the file
+you give it. Pass the `Coverage Record:` path the run printed:
 
 ```bash
 # In the Sandbox
@@ -221,16 +221,18 @@ splitting on them.
 - `--waiver-entries` prints each uncovered point as a `[[waiver]]` TOML entry
   with its `point_id`, `target`, and `source_lines_sha256` computed from the
   Project's verified RTL source, plus placeholder `reason` and `justification`
-  fields ready to paste into a waiver file. When a source file has changed or
-  is missing since collection, the entry comments that `source_lines_sha256` is
+  fields ready to paste into a waiver file. Run it from inside the Project
+  checkout so it can read the RTL sources. When a source file has changed or is
+  missing since collection, the entry comments that `source_lines_sha256` is
   unavailable.
 - The path must be the exact `sim/<N>/targets/<target>/coverage.json`, reached
   without passing through symlinked folders other than `.booley`. For a
   per-file count, pipe the list:
   `booley coverage uncovered <coverage.json> | awk -F: 'NF > 1 {print $1}' | sort | uniq -c | sort -rn`.
 
-Ask the agent, which runs the [Coverage Analyst](#analyzing-a-coverage-record),
-to explain why points are uncovered.
+Ask the Developer Agent, which runs the
+[Coverage Analyst](#analyzing-a-coverage-record), to explain why points are
+uncovered.
 
 ## Coverage waivers
 
@@ -246,11 +248,13 @@ Every coverage run applies current waivers: waived points are reported as
 
 - **Stale entries only warn.** Each entry binds to one point and hashes its RTL
   source lines (`source_lines_sha256`). An entry becomes stale when its point
-  is absent from the Target's Coverage Record, belongs to another RTL file, is
-  not scorable, names an unknown Target, when the RTL file is unavailable as
-  collected, or when those source lines change. Because a `point_id` encodes
-  line numbers, inserting or deleting lines in an RTL file stales waivers on
-  lines below the edit. A stale entry is ignored with a warning in the report;
+  belongs to another RTL file, is not scorable, names an unknown Target, or
+  when those source lines change. For an entry that sets `target`, it also
+  becomes stale when its point is absent from that Target's Coverage Record;
+  because a `point_id` encodes line numbers, inserting or deleting lines in an
+  RTL file stales Target-scoped waivers on lines below the edit. (An entry
+  without `target` is skipped silently when a Target's Coverage Record lacks
+  that `point_id`.) A stale entry is ignored with a warning in the report;
   other valid entries still apply.
 - **File-level errors block evaluation.** A malformed TOML file, an unsupported
   schema (including an unconverted `booley.coverage-waivers/v1` file), an
@@ -262,7 +266,7 @@ How to add a waiver:
 
 1. Find the point's `point_id` and `source_lines_sha256`. Run
    `booley coverage uncovered <coverage.json> --waiver-entries` to print
-   ready-to-paste `[[waiver]]` entries, or ask the agent to run the
+   ready-to-paste `[[waiver]]` entries, or ask the Developer Agent to run the
    [Coverage Analyst](#analyzing-a-coverage-record), which reports screened
    Waiver Candidates with each point's `point_id` and `source_lines_sha256`.
 2. Add the `[[waiver]]` entry to the mirrored `.toml` file in your
@@ -292,7 +296,8 @@ The converter rewrites each `booley.coverage-waivers/v1` file in the waiver
 directory as `booley.coverage-waivers/v2` per-point entries. Entries whose RTL
 file matches the recorded digest are carried with fresh `source_lines_sha256`
 digests; entries whose RTL file changed or is missing are dropped and printed
-so you can re-author them if still needed. Non-TOML files in the waiver
+so you can re-author them if still needed. A file with no carried entries is
+deleted after its dropped entries are printed. Non-TOML files in the waiver
 directory are left untouched and listed so you can remove them if unused.
 
 ## Analyzing a Coverage Record

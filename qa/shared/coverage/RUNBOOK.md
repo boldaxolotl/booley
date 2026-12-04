@@ -15,7 +15,7 @@ Booley checkout under test.
 Use the installed candidate and its issued Linux Sandbox on an Ubuntu or
 Windows host. Record the package, source, docs and image identities; the
 Verilator version and commit (`VERILATOR_VERSION` and `VERILATOR_REF` in
-`src/booley/data/docker/Dockerfile.base`); and the Yosys, gcc, Python,
+`src/booley/data/docker/Dockerfile.base`); and the gcc, Python,
 provider CLI/SDK and Specialist model identities. Run Codex and Claude
 separately. Native compilation happens only in the Sandbox. Sandbox commands
 issued from the host go through `booley session enter -- booley ...`.

@@ -289,7 +289,7 @@ def test_closure_recommendations_use_persisted_policy_not_simulation(status, rec
     from booley.flows.sim.coverage_policy import (
         CoverageCriterion,
         CoverageThreshold,
-        WaiverEntrySet,
+        WaiverSet,
         evaluate_coverage_record,
     )
     from booley.flows.sim.coverage_record import derive_coverage_rollups
@@ -317,7 +317,7 @@ def test_closure_recommendations_use_persisted_policy_not_simulation(status, rec
         )
     )
     coverage_record = evaluate_coverage_record(
-        coverage_record, criterion, WaiverEntrySet({}, "sha256:" + "a" * 64)
+        coverage_record, criterion, WaiverSet({}, "sha256:" + "a" * 64)
     )
     report = (
         CoverageAnalyzer(

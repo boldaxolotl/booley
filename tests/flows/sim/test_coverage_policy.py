@@ -11,7 +11,7 @@ from booley.flows.sim.coverage_policy import (
     CoverageCriterion,
     CoverageThreshold,
     StoredEvaluationError,
-    WaiverEntrySet,
+    WaiverSet,
     criterion_from_evaluation,
     evaluate_coverage_record,
 )
@@ -127,8 +127,8 @@ def _criterion(minimum: Fraction = Fraction(50)) -> CoverageCriterion:
     )
 
 
-def _empty_waivers() -> WaiverEntrySet:
-    return WaiverEntrySet(
+def _empty_waivers() -> WaiverSet:
+    return WaiverSet(
         configuration=MappingProxyType({"status": "disabled"}),
         digest="sha256:empty",
         sources=MappingProxyType({"rtl/counter.sv": _RTL}),

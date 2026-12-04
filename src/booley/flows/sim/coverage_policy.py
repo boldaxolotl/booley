@@ -19,12 +19,7 @@ from booley.flows.sim.coverage_record import (
     DurableTargetIdentity,
     apply_point_dispositions,
 )
-from booley.flows.sim.coverage_waivers import (
-    ApprovedWaiver,
-    ApprovedWaiverMatch,
-    WaiverEntrySet,
-    WaiverSet,
-)
+from booley.flows.sim.coverage_waivers import ApprovedWaiver, ApprovedWaiverMatch, WaiverSet
 
 __all__ = [
     "ApprovedWaiver",
@@ -33,7 +28,6 @@ __all__ = [
     "EvaluatedCoverageRecord",
     "StoredEvaluationError",
     "ThresholdScore",
-    "WaiverEntrySet",
     "WaiverSet",
     "coverage_metrics",
     "coverage_threshold",

@@ -84,7 +84,7 @@ class ApprovedWaiverMatch:
 
 
 @dataclass(frozen=True)
-class WaiverEntrySet:
+class WaiverSet:
     """Immutable project-wide per-point waiver entries and the RTL bytes they mirror."""
 
     configuration: Mapping[str, FrozenJson]
@@ -97,8 +97,6 @@ class WaiverEntrySet:
         """Apply every current entry; warn about each stale one and ignore it."""
         return _match_entries(self, coverage_record)
 
-
-WaiverSet = WaiverEntrySet
 
 WaivablePointProblem = Literal["missing", "ambiguous", "source", "ineligible"]
 
@@ -181,7 +179,7 @@ def _load_enabled_set(
     config: CoverageWaiverConfig,
     roots: CoverageRepositoryRoots,
     known_targets: Collection[DurableTargetIdentity],
-) -> WaiverEntrySet:
+) -> WaiverSet:
     waiver_root = getattr(roots, config.anchor)
     try:
         with SecureTree(waiver_root) as waiver_tree, SecureTree(roots.rtl_repository) as rtl_tree:
@@ -196,7 +194,7 @@ def _load_enabled_set(
         raise CoverageWaiverValidationError((_configured_directory_finding(error),)) from error
 
 
-def _absent_directory_set(config: CoverageWaiverConfig) -> WaiverEntrySet:
+def _absent_directory_set(config: CoverageWaiverConfig) -> WaiverSet:
     configuration = {"anchor": config.anchor, "directory": config.directory}
     projection = {"schema": _ENTRY_SET_SCHEMA, "config": configuration, "files": []}
     note = CoverageFinding(
@@ -205,7 +203,7 @@ def _absent_directory_set(config: CoverageWaiverConfig) -> WaiverEntrySet:
         "/directory",
         f"No waivers found: waiver directory {config.directory} ({config.anchor}) does not exist.",
     )
-    return WaiverEntrySet(
+    return WaiverSet(
         configuration=freeze_coverage_mapping(configuration),
         digest=content_digest(WAIVER_SET_JSON.encode(projection)),
         advisories=(note,),
@@ -262,7 +260,7 @@ def _load_entry_set(
     scan: SecureFileScan,
     rtl_tree: SecureTree,
     known_targets: Collection[DurableTargetIdentity],
-) -> WaiverEntrySet:
+) -> WaiverSet:
     parsed = _parse_entry_files(scan)
     known = frozenset(str(target) for target in known_targets)
     entries: list[WaiverEntry] = []
@@ -281,7 +279,7 @@ def _load_entry_set(
         "config": configuration,
         "files": [{"path": path, "file_sha256": content_digest(raw)} for path, raw, _ in parsed],
     }
-    return WaiverEntrySet(
+    return WaiverSet(
         configuration=freeze_coverage_mapping(configuration),
         digest=content_digest(WAIVER_SET_JSON.encode(projection)),
         entries=tuple(entries),
@@ -308,11 +306,11 @@ def load_approved_waiver_set(
     config: CoverageWaiverConfig | None,
     roots: CoverageRepositoryRoots,
     known_targets: Collection[DurableTargetIdentity],
-) -> WaiverEntrySet:
+) -> WaiverSet:
     """Load the immutable project-wide waiver set."""
     if config is None:
         projection = {"schema": _SET_SCHEMA, "config": {"enabled": False}, "files": []}
-        return WaiverEntrySet(
+        return WaiverSet(
             configuration=MappingProxyType({"enabled": False}),
             digest=content_digest(WAIVER_SET_JSON.encode(projection)),
         )
@@ -377,9 +375,7 @@ def _entry_waiver(entry: WaiverEntry) -> ApprovedWaiver:
     )
 
 
-def _match_entries(
-    entry_set: WaiverEntrySet, coverage_record: CoverageRecord
-) -> ApprovedWaiverMatch:
+def _match_entries(entry_set: WaiverSet, coverage_record: CoverageRecord) -> ApprovedWaiverMatch:
     if not _normalized(coverage_record):
         return ApprovedWaiverMatch(waivers=())
     identity = coverage_record.target.identity

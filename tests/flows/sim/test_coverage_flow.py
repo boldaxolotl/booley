@@ -1086,7 +1086,7 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
     from booley.flows.sim.coverage_policy import (
         CoverageCriterion,
         CoverageThreshold,
-        WaiverEntrySet,
+        WaiverSet,
         evaluate_coverage_record,
     )
     from booley.flows.sim.coverage_record import DurableTargetIdentity
@@ -1117,7 +1117,7 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         (CoverageThreshold("line", Fraction(50)),),
         None,
     )
-    waivers = WaiverEntrySet(MappingProxyType({"status": "disabled"}), "sha256:empty")
+    waivers = WaiverSet(MappingProxyType({"status": "disabled"}), "sha256:empty")
     assert evaluate_coverage_record(record, criterion, waivers).evaluation["status"] == "blocked"
 
 

@@ -246,7 +246,7 @@ testbench code is reported but not scored.
 When coverage falls short, the Coverage Analyst Specialist explains where the
 gaps are, suggests tests to close them, and proposes Waiver Candidates for
 points that can't or shouldn't be covered, such as unreachable code. Waivers
-are plain per-point TOML entries reviewed in the diff and counted on the next
+are plain per-point TOML entries reviewed in the diff and applied on the next
 coverage run. Coverage needs Verilator; Icarus Targets aren't supported. See
 [COVERAGE.md](COVERAGE.md).
 

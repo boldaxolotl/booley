@@ -18,8 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from booley.config.coverage_waiver_inputs import CoverageWaiverConfig, parse_coverage_waiver_config
-from booley.core.boundary import as_str, require_dict, require_list
-from booley.flows.sim.coverage_waiver_entries import UNCONVERTED_CODE, parse_waiver_entries
+from booley.flows.sim.coverage_waiver_entries import parse_waiver_entries
 from booley.measurement.rules_diff import AmberReason, RulesDiff, commit_file
 from booley.measurement.run_key import KeyedCommit, booley_dir_at
 from booley.runtime.commit_export import has_commit, versioned_booley_dir
@@ -27,7 +26,6 @@ from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows
 
 _BASE = "base commit"
 _MEASURED = "measured commit"
-_INCOMPLETE = "approval records are incomplete"
 _FILE_MODES = (b"100644", b"100755")
 _TREE_MODE = b"040000"
 _GITLINK_MODE = b"160000"
@@ -189,35 +187,11 @@ def _rows(directory: tuple[_Location, str] | None) -> dict[bytes, bytes]:
     }
 
 
-# An entry with its source-line digest; an approval record (v1) has none.
-_Entry = tuple[WaiverChange, str | None]
+# An entry with its source-line digest.
+_Entry = tuple[WaiverChange, str]
 
 
-_BASE_APPROVAL_FIELDS = ("point_id", "target", "reason", "justification")
-
-
-def _approval_entries(raw: bytes, name: str) -> list[_Entry]:
-    """The entries of a Base approval-record file; one incomplete record spoils the file."""
-    document = tomllib.loads(raw.decode("utf-8"))  # the entry reader already parsed it
-    entries: list[_Entry] = []
-    for item in require_list(document.get("approval", []), field="approval"):
-        record = require_dict(item, field="approval")
-        if not all(as_str(record.get(field)) for field in _BASE_APPROVAL_FIELDS):
-            raise ValueError(_INCOMPLETE)
-        change = WaiverChange(
-            name,
-            str(record["point_id"]),
-            as_str(record["target"]),
-            str(record["reason"]),
-            str(record["justification"]),
-        )
-        entries.append((change, None))
-    if not entries:
-        raise ValueError(_INCOMPLETE)
-    return entries
-
-
-def _entries(location: _Location, name: str, row: bytes | None, *, is_base: bool) -> list[_Entry]:
+def _entries(location: _Location, name: str, row: bytes | None) -> list[_Entry]:
     """The entries of the file behind *row*; none when the side has no such file.
 
     Raises:
@@ -231,8 +205,6 @@ def _entries(location: _Location, name: str, row: bytes | None, *, is_base: bool
         raise ValueError("not a regular file")
     raw = raw_git(location.repository, "cat-file", "blob", oid.decode("ascii"))
     parsed, findings = parse_waiver_entries(raw, name)
-    if is_base and [finding.code for finding in findings] == [UNCONVERTED_CODE]:
-        return _approval_entries(raw, name)
     if findings:
         raise ValueError("; ".join(finding.message for finding in findings))
     return [
@@ -245,15 +217,9 @@ def _entries(location: _Location, name: str, row: bytes | None, *, is_base: bool
 
 
 def _missing_from(entries: list[_Entry], others: list[_Entry]) -> list[WaiverChange]:
-    """The *entries* that no entry of *others* equals; an absent digest equals any."""
-    return [
-        change
-        for change, digest in entries
-        if not any(
-            change == other and (digest is None or other_digest in (None, digest))
-            for other, other_digest in others
-        )
-    ]
+    """The *entries* that no entry of *others* equals."""
+    other_set = set(others)
+    return [change for change, digest in entries if (change, digest) not in other_set]
 
 
 def _order(change: WaiverChange) -> tuple[str, str, str]:
@@ -285,7 +251,7 @@ def _compare_files(
                 read.append([])
                 continue
             try:
-                read.append(_entries(directory[0], name, row, is_base=label == _BASE))
+                read.append(_entries(directory[0], name, row))
             except _UNREADABLE as exc:
                 problems.setdefault(name, []).append(f"{label}: {exc}")
         if len(read) == len(sides):
