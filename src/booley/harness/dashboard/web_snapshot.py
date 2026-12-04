@@ -62,6 +62,20 @@ _PASSED = frozenset({"pass", "warn"})
 _FAILED = frozenset({"fail", "attention"})
 
 
+def _resolve_thread_titles(
+    titles: ThreadTitles,
+    unfinished: Sequence[JobView],
+    finished: Sequence[JobView],
+    limit: int | None,
+) -> Mapping[str, str]:
+    shown = finished if limit is None or limit >= len(finished) else finished[:limit]
+    return titles.resolve(
+        job.record.thread
+        for job in (*unfinished, *shown)
+        if job.record.client == "claude" and job.record.thread
+    )
+
+
 def read_snapshot(
     reader: JobReader,
     sampler: ResourceSampler,
@@ -73,6 +87,7 @@ def read_snapshot(
     branch: str | None,
     titles: ThreadTitles,
     worktree_count: int = 1,
+    results_limit: int | None = MAX_RESULTS,
     registrations: Sequence[Registration] = (),
     booley_dir: Path | None = None,
     features: frozenset[str] = frozenset(),
@@ -80,6 +95,7 @@ def read_snapshot(
     link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
+    assert results_limit is None or results_limit >= 1
     now = wall_clock()
     jobs = _read_jobs(reader, worktree, now)
     sample_now = monotonic()
@@ -90,11 +106,7 @@ def read_snapshot(
     review = read_review_status(worktree, main_booley_dir=booley_dir)
     unfinished, finished = _listed(mine)
     unfinished = _sample_live_jobs(unfinished, processes, sample_now)
-    names = titles.resolve(
-        job.record.thread
-        for job in (*unfinished, *finished)
-        if job.record.client == "claude" and job.record.thread
-    )
+    names = _resolve_thread_titles(titles, unfinished, finished, results_limit)
     return {
         "header": _header(
             worktree, branch, resources, admission, worktree_count, measurement, review
@@ -105,6 +117,7 @@ def read_snapshot(
             worktree,
             now,
             names,
+            limit=results_limit,
             booley_dir=reader.booley_dir,
             registrations=tuple(registrations),
             features=features,
@@ -265,6 +278,14 @@ def _owner(job: JobView, titles: Mapping[str, str]) -> str:
     return f"{record.client} · started {format_human_datetime_safe(record.started_at)}"
 
 
+def _owner_key(job: JobView) -> str:
+    """Stable owner identity across thread title resolution and refresh."""
+    record = job.record
+    if record.thread:
+        return f"{record.client or 'thread'}:{record.thread}"
+    return record.client or "you"
+
+
 def _started(job: JobView) -> float:
     return parse_timestamp(job.record.started_at).timestamp()
 
@@ -274,13 +295,13 @@ def _finished_at(job: JobView) -> float:
 
 
 def _listed(jobs: Sequence[JobView]) -> tuple[list[JobView], list[JobView]]:
-    """The unfinished Jobs, newest first, and the newest finished ones listed under Results."""
+    """The unfinished Jobs, newest first, and all retained finished Jobs, newest first."""
     unfinished = sorted(
         (job for job in jobs if job.state not in FINISHED_JOB_STATES), key=_started, reverse=True
     )
     finished = sorted(
         (job for job in jobs if job.state in FINISHED_JOB_STATES), key=_finished_at, reverse=True
-    )[:MAX_RESULTS]
+    )
     return unfinished, finished
 
 
@@ -452,6 +473,7 @@ def _result_row(
         "flow": job.record.endpoint,
         "target": job_records.target_arg(job.record.argv),
         "owner": _owner(job, titles),
+        "owner_key": _owner_key(job),
         "result": presentation.flow_word.value,
         "headline": presentation.headline or None,
         "exit_code": job.record.exit_code,
@@ -478,16 +500,17 @@ def _results(
     now: float,
     titles: Mapping[str, str],
     *,
+    limit: int | None = MAX_RESULTS,
     booley_dir: Path,
     registrations: tuple[Registration, ...],
     features: frozenset[str] = frozenset(),
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
     link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
-    """The listed finished Jobs, with pass and fail counts over them."""
+    """The listed finished Jobs, with pass/fail counts and totals over all retained Jobs."""
     rows: list[dict[str, Any]] = []
     passed = failed = 0
-    for job in finished:
+    for index, job in enumerate(finished):
         presentation = present_job_report(
             job.report or {},
             endpoint=job.record.endpoint,
@@ -497,11 +520,18 @@ def _results(
         semantic = presentation.flow_word.semantic
         passed += semantic in _PASSED
         failed += semantic in _FAILED
-        links = _job_card_links(
-            job, worktree, booley_dir, registrations, features, flow_classes, link_contributors
-        )
-        rows.append(_result_row(job, presentation, worktree, now, titles, links))
-    return {"jobs": rows, "passed": passed, "failed": failed}
+        if limit is None or index < limit:
+            links = _job_card_links(
+                job, worktree, booley_dir, registrations, features, flow_classes, link_contributors
+            )
+            rows.append(_result_row(job, presentation, worktree, now, titles, links))
+    return {
+        "jobs": rows,
+        "total": len(finished),
+        "passed": passed,
+        "failed": failed,
+        "truncated": len(rows) < len(finished),
+    }
 
 
 def _report_link(route: str, worktree: Path, job: JobView) -> str | None:
