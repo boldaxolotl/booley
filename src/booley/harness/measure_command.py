@@ -49,8 +49,6 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn, TypeVar
 
-from booley.config.feature_flags import feature_enabled, readable_features
-from booley.flows.sim.coverage_waiver_entries import WAIVER_ENTRIES_FLAG
 from booley.harness.checkout_flow import CheckoutFlowError, run_post_setup_hook
 from booley.harness.measure_children import (
     ChildPlan,
@@ -391,25 +389,10 @@ def _show(
         "(--again measures it again)",
         file=sys.stderr,
     )
-    view = _reported(
-        hooks,
-        run_view(
-            project_root,
-            store,
-            stored,
-            commit,
-            base=request.base,
-            waiver_entries=_waiver_entries_on(project_root),
-        ),
-    )
+    view = _reported(hooks, run_view(project_root, store, stored, commit, base=request.base))
     _publish(hooks, 0, view)  # before the print: a server that is gone cannot lose it
     _print_report(view, request)
     return 0
-
-
-def _waiver_entries_on(project_root: Path) -> bool:
-    """Whether the Project has the ``coverage-waivers-v2`` Feature Flag on."""
-    return feature_enabled(WAIVER_ENTRIES_FLAG, readable_features(project_root))
 
 
 def _reported(hooks: _JobHooks, view: dict[str, Any]) -> dict[str, Any]:
@@ -588,7 +571,6 @@ def _view_builder(
         commit,
         base=request.base,
         target=target,
-        waiver_entries=_waiver_entries_on(project_root),
     )
 
 
