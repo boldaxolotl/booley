@@ -1,4 +1,4 @@
-"""`booley dashboard`: human-readable HTML Job report page (GET /report)."""
+"""`booley dashboard`: human-readable HTML Job report page (GET /report/job)."""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ def test_report_page_navigation_topbar_and_assets(world, monkeypatch):
 
     with _client(world, monkeypatch) as client:
         row = _snapshot(client, world.wt)["results"]["jobs"][0]
-        assert row["report_url"].startswith("/report?")
+        assert row["report_url"].startswith("/report/job?")
         assert row["raw_report_url"].startswith("/api/report?")
         page = client.get(row["report_url"])
         audit = _HtmlAudit()
@@ -283,7 +283,7 @@ def test_malformed_reports_stay_linked_and_render_fallback_html(
     with _client(world, monkeypatch) as client:
         row = _snapshot(client, world.wt)["results"]["jobs"][0]
         assert row["result"] == "PASSED"
-        assert isinstance(row["report_url"], str) and row["report_url"].startswith("/report?")
+        assert isinstance(row["report_url"], str) and row["report_url"].startswith("/report/job?")
         assert isinstance(row.get("raw_report_url"), str) and row["raw_report_url"].startswith(
             "/api/report?"
         )

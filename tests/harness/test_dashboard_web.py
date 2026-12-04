@@ -458,7 +458,9 @@ def test_a_job_without_a_thread_is_owned_by_its_client_or_you(client, owner):
     assert _owner(SimpleNamespace(record=record), {}) == owner
 
 
-@pytest.mark.parametrize("route", ["/api/report", "/report"], ids=["api-report", "html-report"])
+@pytest.mark.parametrize(
+    "route", ["/api/report", "/report/job"], ids=["api-report", "html-report"]
+)
 def test_report_route_serves_only_reports_of_the_named_worktree(world, monkeypatch, route):
     _job(world, "run-wt", world.wt, report={"passed": True})
     _job(world, "run-other", world.other, report={"secret": 1})
@@ -697,7 +699,7 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         "facts": [{"label": "t12", "value": "2/2 tests passed · grade pass", "semantic": ""}],
         "metrics": [{"label": "Tests", "value": "2/2 passed", "semantic": "pass"}],
     }
-    assert by_target["t12"]["report_url"].startswith("/report?")
+    assert by_target["t12"]["report_url"].startswith("/report/job?")
     assert by_target["t12"]["raw_report_url"].startswith("/api/report?")
     assert (
         by_target["t13"]["result"],
@@ -1261,7 +1263,7 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
     assert probe["delays"] == [3000, 3000]
     one, two = probe["renders"]
     report_url = next(j for j in first["body"]["results"]["jobs"] if j["report_url"])["report_url"]
-    assert report_url.startswith("/report?")
+    assert report_url.startswith("/report/job?")
     for text in (
         str(world.wt),
         f'title="{html.escape(str(world.wt))}"',

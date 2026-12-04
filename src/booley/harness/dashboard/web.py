@@ -1,10 +1,12 @@
 """``booley dashboard``: each worktree's Jobs as a page and JSON on the loopback interface.
 
 ``GET /api/snapshot?worktree=<absolute path>`` answers for the main checkout or one
-registered linked worktree; ``GET /report?...`` renders a human-readable HTML report page,
-``GET /api/report?...`` serves the raw JSON report the snapshot links to, and
-``GET /view/file?worktree=<path>&path=<path>[&raw=0|1][&download=0|1]`` renders or streams
-an allowlisted Job log or side artifact of that worktree.
+registered linked worktree; ``GET /report/job?...`` renders a human-readable HTML Job
+report page, ``GET /api/report?...`` serves the raw JSON Job report the snapshot links to,
+``GET /report?worktree=&kind=&report=`` renders the worktree's Markdown Measurement or
+Review report as an HTML page (with ``Content-Security-Policy: default-src 'self'``),
+and ``GET /view/file?worktree=<path>&path=<path>[&raw=0|1][&download=0|1]`` renders or
+streams an allowlisted Job log or side artifact of that worktree.
 Every error is ``{"error": "<sentence>"}`` and carries no Jobs. ``GET /?worktree=<path>``
 serves the page that polls the snapshot, and its assets come from ``/assets/``. Without a
 worktree, ``GET /`` asks which one: the main checkout or one of T3 Code's worktrees; when
@@ -71,7 +73,7 @@ from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_check
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
 from booley.core.resources import package_data_dir
-from booley.harness.dashboard import web_files, web_run, web_waveform
+from booley.harness.dashboard import web_files, web_job_report, web_report, web_run, web_waveform
 from booley.harness.dashboard.git_worktrees import (
     Registration,
     WorktreeGitError,
@@ -85,7 +87,6 @@ from booley.harness.dashboard.review import Occupants
 from booley.harness.dashboard.specialist_form import SimRun
 from booley.harness.dashboard.targets import TargetsReader
 from booley.harness.dashboard.thread_titles import ThreadTitles
-from booley.harness.dashboard.web_report import render_report_page
 from booley.harness.dashboard.web_snapshot import (
     find_report_job,
     finished_sim_runs,
@@ -504,8 +505,28 @@ def _report_page_response(
     worktree, job, data = _resolve_report(main, reader, lock, request)
     raw_url = raw_report_url(worktree, job)
     assert raw_url is not None
-    page = render_report_page(
+    page = web_job_report.render_report_page(
         job, data, dashboard_url=_page_link(worktree), raw_report_url=raw_url
+    )
+    return HTMLResponse(page, headers=_PAGE_HEADERS)
+
+
+def _markdown_report_response(main: Path, booley_dir: Path, request: Request) -> Response:
+    worktree, branch = _accepted_worktree(main, request.query_params.get("worktree"))
+    kind_hint, kind_error = web_report.kind_error_detail(worktree)
+    kind = _required(request.query_params, "kind", kind_hint)
+    if kind not in web_report.REPORT_KINDS:
+        raise _RefusalError(400, kind_error)
+    wanted = _required(request.query_params, "report", "use a report link from the Dashboard")
+    path = web_report.resolve_markdown_report(worktree, kind, wanted, main_booley_dir=booley_dir)
+    try:
+        data = None if path is None else path.read_bytes()
+    except OSError:
+        data = None
+    if data is None:
+        raise _RefusalError(404, "no such report in this worktree")
+    page = web_report.render_report_page(
+        worktree, branch, kind, data.decode("utf-8", errors="replace")
     )
     return HTMLResponse(page, headers=_PAGE_HEADERS)
 
@@ -544,6 +565,17 @@ def _file_view_response(
     return web_files.render_file_response(pinned, worktree, fd, st)
 
 
+def _report_routes(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock
+) -> list[Route]:
+    """``GET /report``, ``/report/job``, and ``/api/report``."""
+    return [
+        Route("/report", lambda req: _markdown_report_response(main, booley_dir, req)),
+        Route("/report/job", lambda req: _report_page_response(main, reader, lock, req)),
+        Route("/api/report", lambda req: _report_response(main, reader, lock, req)),
+    ]
+
+
 def create_app(
     main: Path,
     booley_dir: Path,
@@ -577,16 +609,11 @@ def create_app(
                 branch=branch,
                 titles=titles,
                 worktree_count=count,
+                booley_dir=booley_dir,
                 features=features,
                 flow_classes=flow_classes,
             )
         return JSONResponse(body)
-
-    def report(request: Request) -> Response:
-        return _report_response(main, reader, lock, request)
-
-    def report_page(request: Request) -> Response:
-        return _report_page_response(main, reader, lock, request)
 
     def file_view(request: Request) -> Response:
         return _file_view_response(main, booley_dir, reader, lock, request)
@@ -594,9 +621,8 @@ def create_app(
     return Starlette(
         routes=[
             *_page_routes(main, booley_dir),
-            Route("/report", report_page),
+            *_report_routes(main, booley_dir, reader, lock),
             Route("/api/snapshot", snapshot),
-            Route("/api/report", report),
             Route("/view/file", file_view),
             *_run_routes(main, booley_dir, reader, lock),
             *_waveform_routes(main, booley_dir, slots, proc_root, features),
