@@ -1,7 +1,9 @@
 """``booley dashboard``: each worktree's Jobs as a page and JSON on the loopback interface.
 
 ``GET /api/snapshot?worktree=<absolute path>`` answers for the main checkout or one
-registered linked worktree; ``GET /api/report?...`` serves a report the snapshot links to.
+registered linked worktree; ``GET /api/report?...`` serves a report the snapshot links to,
+and ``GET /view/file?worktree=<path>&path=<path>[&raw=0|1][&download=0|1]`` renders or
+streams an allowlisted Job log or side artifact of that worktree.
 Every error is ``{"error": "<sentence>"}`` and carries no Jobs. ``GET /?worktree=<path>``
 serves the page that polls the snapshot, and its assets come from ``/assets/``. Without a
 worktree, ``GET /`` asks which one: the main checkout or one of T3 Code's worktrees; when
@@ -65,7 +67,7 @@ from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_check
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
 from booley.core.resources import package_data_dir
-from booley.harness.dashboard import web_run, web_waveform
+from booley.harness.dashboard import web_files, web_run, web_waveform
 from booley.harness.dashboard.git_worktrees import (
     Registration,
     WorktreeGitError,
@@ -458,6 +460,40 @@ def _report_response(
     return Response(data, media_type="application/json")
 
 
+def _parse_bool_flag(query: Mapping[str, str], name: str) -> bool:
+    raw = query.get(name)
+    if raw is None:
+        return False
+    if raw in {"0", "1"}:
+        return raw == "1"
+    raise _RefusalError(400, f"{name} must be 0 or 1")
+
+
+def _file_view_response(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, _branch, registrations = _accepted_worktree_with_registrations(
+        main, request.query_params.get("worktree")
+    )
+    wanted = request.query_params.get("path")
+    if not wanted:
+        raise _RefusalError(400, "path is required: pass an absolute file path as ?path=")
+    if "\x00" in wanted or not Path(wanted).is_absolute() or ".." in Path(wanted).parts:
+        raise _RefusalError(400, "path must be a clean absolute path")
+    raw = _parse_bool_flag(request.query_params, "raw")
+    download = _parse_bool_flag(request.query_params, "download")
+    with lock:
+        opened = web_files.resolve_and_open_viewable_file(
+            reader, worktree, registrations, booley_dir, wanted
+        )
+    if opened is None:
+        raise _RefusalError(404, "no such file in this worktree")
+    pinned, fd, st = opened
+    if raw or download:
+        return web_files.stream_raw_response(pinned, fd, download=download)
+    return web_files.render_file_response(pinned, worktree, fd, st)
+
+
 def create_app(
     main: Path,
     booley_dir: Path,
@@ -496,11 +532,15 @@ def create_app(
     def report(request: Request) -> Response:
         return _report_response(main, reader, lock, request)
 
+    def file_view(request: Request) -> Response:
+        return _file_view_response(main, booley_dir, reader, lock, request)
+
     return Starlette(
         routes=[
             *_page_routes(main, booley_dir),
             Route("/api/snapshot", snapshot),
             Route("/api/report", report),
+            Route("/view/file", file_view),
             *_run_routes(main, booley_dir, reader, lock),
             *_waveform_routes(main, booley_dir, slots, proc_root, features),
         ],

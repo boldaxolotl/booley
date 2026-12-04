@@ -1409,3 +1409,331 @@ def test_page_shows_the_snapshot_error_instead_of_jobs(world, tmp_path, monkeypa
         assert 'class="error"' in last, kind
         for bad in ("leak", "earlier", "<details", "Memory Budget"):
             assert bad not in last, (kind, bad)
+
+
+def _setup_viewer_files(world: World) -> dict[str, Path]:
+    log_dir = world.booley / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-view"
+    log_dir.mkdir(parents=True)
+    log_file = log_dir / "job.log"
+    log_file.write_bytes(b"line 1 <script>alert(1)</script>\n")
+    art_dir = (
+        world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-view"
+    )
+    files = {
+        "txt": art_dir / "note_&'a.txt",
+        "md": art_dir / "summary.md",
+        "json": art_dir / "data.json",
+        "bad_json": art_dir / "broken.json",
+        "bin": art_dir / "wave.bin",
+    }
+    _job(world, "run-view", world.main, report={"artifacts": [str(p) for p in files.values()]})
+    files["txt"].write_bytes(b"plain <b>text</b>\n")
+    files["md"].write_bytes(
+        b"| A | B |\n|---|---|\n| 1 | 2 |\n\n<script>x</script>\n"
+        b"<img src=x onerror=1>\n![pic](http://evil/x.png)\n[js](javascript:alert(1))\n"
+    )
+    files["json"].write_bytes(b'{"k":"<tag>"}')
+    files["bad_json"].write_bytes(b"{not json <x>")
+    files["bin"].write_bytes(b"\x00\xff\xfehello")
+    nested_art = world.other / "nested.txt"
+    nested_art.write_bytes(b"nested ok\n")
+    _job(world, "run-other", world.other, report={"artifacts": [str(nested_art)]})
+    wt_note = (
+        world.booley
+        / "job_logs"
+        / "sess1"
+        / ".runtime"
+        / "flow-reports"
+        / "sim"
+        / "run-wt"
+        / "wt.txt"
+    )
+    _job(world, "run-wt", world.wt, report={"artifacts": [str(wt_note)]})
+    wt_note.write_bytes(b"wt ok\n")
+    return {"log": log_file, **files, "nested": nested_art, "wt": wt_note}
+
+
+def test_file_viewer_renders_logs_text_markdown_json_and_binary(world, monkeypatch):
+    f = _setup_viewer_files(world)
+    with _client(world, monkeypatch) as client:
+        r_log = client.get(
+            "/view/file", params={"worktree": str(world.main), "path": str(f["log"])}
+        )
+        assert r_log.status_code == 200
+        assert r_log.headers["content-security-policy"] == "default-src 'self'"
+        assert r_log.headers["x-content-type-options"] == "nosniff"
+        assert 'href="/assets/dashboard.css"' in r_log.text and "Back to Dashboard" in r_log.text
+        back_href = html.escape(
+            f"/?{urllib.parse.urlencode({'worktree': str(world.main.resolve())})}"
+        )
+        assert back_href in r_log.text
+        assert (
+            "&lt;script&gt;alert(1)&lt;/script&gt;" in r_log.text and "<script>" not in r_log.text
+        )
+
+        for key, needles in (
+            ("txt", ("note_&amp;&#x27;a.txt", "&lt;b&gt;text&lt;/b&gt;")),
+            ("md", ("<table>",)),
+            ("json", ("  &quot;k&quot;: &quot;&lt;tag&gt;&quot;",)),
+            ("bad_json", ("{not json &lt;x&gt;",)),
+            ("bin", ("download=1", "Binary")),
+        ):
+            r = client.get("/view/file", params={"worktree": str(world.main), "path": str(f[key])})
+            assert r.status_code == 200
+            for needle in needles:
+                assert needle in r.text, (key, needle)
+            if key == "md":
+                assert "<script>" not in r.text and "<img" not in r.text
+                assert 'href="javascript:' not in r.text
+
+        for key, want_body, disp in (
+            ("txt", b"plain <b>text</b>\n", "inline;"),
+            ("bin", b"\x00\xff\xfehello", "attachment;"),
+        ):
+            r = client.get(
+                "/view/file", params={"worktree": str(world.main), "path": str(f[key]), "raw": "1"}
+            )
+            assert r.status_code == 200 and r.content == want_body
+            assert r.headers["x-content-type-options"] == "nosniff"
+            assert r.headers["content-security-policy"] == "default-src 'none'; sandbox"
+            assert r.headers["content-disposition"].startswith(disp)
+
+        for wt_path, art_path, snippet in (
+            (world.other, f["nested"], "nested ok"),
+            (world.wt, f["wt"], "wt ok"),
+        ):
+            r_wt = client.get(
+                "/view/file", params={"worktree": str(wt_path), "path": str(art_path)}
+            )
+            assert r_wt.status_code == 200 and snippet in r_wt.text
+
+
+def test_file_viewer_bounds_large_files_with_utf8_boundary_and_raw_stream(
+    world, tmp_path, monkeypatch
+):
+    art_dir = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-big"
+    big = art_dir / "big.log"
+    payload = b"a" * (262144 - 2) + "\U0001f680".encode() + b"tail-marker\n"
+    _job(world, "run-big", world.main, report={"artifacts": [str(big)]})
+    big.write_bytes(payload)
+
+    with _client(world, monkeypatch) as client:
+        r_html = client.get("/view/file", params={"worktree": str(world.main), "path": str(big)})
+        assert r_html.status_code == 200
+        assert "\ufffd" not in r_html.text
+        assert "tail-marker" not in r_html.text
+        assert "raw=1" in r_html.text and "download=1" in r_html.text
+        assert str(len(payload)) in r_html.text or "KiB" in r_html.text
+
+        r_raw = client.get(
+            "/view/file", params={"worktree": str(world.main), "path": str(big), "raw": "1"}
+        )
+        assert r_raw.status_code == 200
+        assert "content-length" not in r_raw.headers
+        assert r_raw.content == payload
+
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+
+    from booley.harness.dashboard.web_files import PinnedFile, stream_raw_response
+
+    for mode in ("append", "truncate"):
+        live = tmp_path / f"live-{mode}.log"
+        live.write_bytes(b"initial-data\n" * 1000)
+
+        def make_endpoint(p: Path = live, m: str = mode):
+            def endpoint(_request):
+                fd = os.open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                resp = stream_raw_response(
+                    PinnedFile(p.parent, Path(p.name), str(p), "log"), fd, download=False
+                )
+                if m == "append":
+                    with p.open("ab") as fh:
+                        fh.write(b"appended-tail\n")
+                else:
+                    p.write_bytes(b"short\n")
+                return resp
+
+            return endpoint
+
+        with TestClient(Starlette(routes=[Route("/live", make_endpoint())])) as live_client:
+            resp = live_client.get("/live")
+            assert resp.status_code == 200
+            assert "content-length" not in resp.headers
+            if mode == "append":
+                assert b"appended-tail\n" in resp.content
+
+
+@pytest.mark.parametrize(
+    ("kind", "status"),
+    [
+        ("missing", 400),
+        ("empty", 400),
+        ("relative", 400),
+        ("unknown", 404),
+        ("deleted", 404),
+        ("recreated", 404),
+        ("foreign", 404),
+        ("outside", 404),
+        ("unlistable", 503),
+        ("no_path", 400),
+        ("empty_path", 400),
+        ("rel_path", 400),
+        ("dotdot_path", 400),
+        ("nul_path", 400),
+        ("bad_raw", 400),
+        ("bad_download", 400),
+    ],
+)
+def test_file_viewer_rejects_unaccepted_worktrees_and_invalid_params(
+    world, tmp_path, monkeypatch, kind, status
+):
+    deleted = tmp_path / "deleted"
+    git(world.main, "worktree", "add", "-q", "-b", "booley/deleted", str(deleted), "HEAD")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sample = world.main / "base.txt"
+    shutil.rmtree(deleted)
+    if kind == "unlistable":
+        (world.main / ".git" / "HEAD").write_bytes(b"garbage\n")
+    if kind in {"recreated", "foreign"}:
+        deleted.mkdir()
+    if kind == "foreign":
+        git(deleted, "init", "-q")
+
+    base_params: dict[str, str] = {
+        "missing": {"path": str(sample)},
+        "empty": {"worktree": "", "path": str(sample)},
+        "relative": {"worktree": "wt", "path": str(sample)},
+        "unknown": {"worktree": str(tmp_path / "nowhere"), "path": str(sample)},
+        "deleted": {"worktree": str(deleted), "path": str(sample)},
+        "recreated": {"worktree": str(deleted), "path": str(sample)},
+        "foreign": {"worktree": str(deleted), "path": str(sample)},
+        "outside": {"worktree": str(outside), "path": str(sample)},
+        "unlistable": {"worktree": str(world.wt), "path": str(sample)},
+        "no_path": {"worktree": str(world.main)},
+        "empty_path": {"worktree": str(world.main), "path": ""},
+        "rel_path": {"worktree": str(world.main), "path": "rel/file.txt"},
+        "dotdot_path": {"worktree": str(world.main), "path": str(world.main / ".." / "x")},
+        "nul_path": {"worktree": str(world.main), "path": f"{sample}\x00x"},
+        "bad_raw": {"worktree": str(world.main), "path": str(sample), "raw": "yes"},
+        "bad_download": {"worktree": str(world.main), "path": str(sample), "download": "2"},
+    }[kind]
+
+    variants = [base_params] if kind == "bad_raw" else [base_params, {**base_params, "raw": "1"}]
+    with _client(world, monkeypatch) as client:
+        for params in variants:
+            response = client.get("/view/file", params=params)
+            assert response.status_code == status
+            assert response.headers["content-type"].startswith("application/json")
+            body = response.json()
+            assert list(body) == ["error"] and isinstance(body["error"], str)
+
+
+def _setup_ownership_world(world: World, tmp_path: Path) -> tuple[Path, tuple[Path, ...]]:
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_bytes(b"TOP_SECRET_OUTSIDE\n")
+    other_secret = world.other / "secret_other.txt"
+    other_secret.write_bytes(b"TOP_SECRET_OTHER_WT\n")
+    unlisted = world.main / "unlisted.txt"
+    unlisted.write_bytes(b"TOP_SECRET_UNLISTED\n")
+    sess_reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    sibling_secret = sess_reports / "run-sibling" / "secret.txt"
+    evicted_secret = sess_reports / "old-foreign" / "secret.txt"
+    evicted_secret.parent.mkdir(parents=True)
+    evicted_secret.write_bytes(b"TOP_SECRET_EVICTED\n")
+    own_dir = sess_reports / "run-main"
+    own_art, sym_art, anc_dir = own_dir / "ok.txt", own_dir / "sym.txt", own_dir / "anc"
+    own_log = world.booley / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-main" / "job.log"
+    own_log.parent.mkdir(parents=True)
+    own_log.write_bytes(b"own log\n")
+    traversal = str(world.main / "sub" / ".." / ".." / "outside_secret.txt")
+    _job(
+        world,
+        "run-main",
+        world.main,
+        report={
+            "artifacts": [
+                str(own_art),
+                str(own_art),
+                str(own_dir / "report.json"),
+                str(own_log),
+                str(outside),
+                str(other_secret),
+                str(sibling_secret),
+                str(evicted_secret),
+                traversal,
+                str(sym_art),
+                str(anc_dir / "outside_secret.txt"),
+            ]
+        },
+    )
+    own_art.write_bytes(b"ALLOWED_CONTENT\n")
+    symlink_or_skip(sym_art, outside)
+    symlink_or_skip(anc_dir, tmp_path, target_is_directory=True)
+    _job(world, "run-sibling", world.other, report={"artifacts": [str(sibling_secret)]})
+    sibling_secret.write_bytes(b"TOP_SECRET_SIBLING\n")
+    bad_paths = (
+        outside,
+        other_secret,
+        unlisted,
+        sibling_secret,
+        evicted_secret,
+        sym_art,
+        anc_dir / "outside_secret.txt",
+    )
+    return own_art, bad_paths
+
+
+def test_file_viewer_enforces_ownership_trusted_roots_and_symlink_safety(
+    world, tmp_path, monkeypatch
+):
+    own_art, bad_paths = _setup_ownership_world(world, tmp_path)
+    with _client(world, monkeypatch) as client:
+        ok = client.get("/view/file", params={"worktree": str(world.main), "path": str(own_art)})
+        assert ok.status_code == 200 and "ALLOWED_CONTENT" in ok.text
+        for bad_path in bad_paths:
+            for extra in ({}, {"raw": "1"}):
+                resp = client.get(
+                    "/view/file",
+                    params={"worktree": str(world.main), "path": str(bad_path), **extra},
+                )
+                assert resp.status_code == 404, (bad_path, extra)
+                assert resp.headers["content-type"].startswith("application/json")
+                assert "TOP_SECRET" not in resp.text
+
+    from booley.harness.dashboard.git_worktrees import worktree_registrations
+    from booley.harness.dashboard.jobs import JobReader
+    from booley.harness.dashboard.web_files import (
+        open_from_pinned_root,
+        pin_trusted_root,
+        trusted_side_artifacts,
+    )
+
+    reader = JobReader(world.booley, main=world.main)
+    main_job = next(j for j in reader.read().jobs if j.record.run_id == "run-main")
+    trusted = trusted_side_artifacts(
+        main_job, world.main.resolve(), worktree_registrations(world.main), world.booley
+    )
+    assert [p.display_path for p in trusted] == [str(own_art)]
+
+    if os.name != "nt":
+        real_root = tmp_path / "pin_real"
+        (real_root / "sub").mkdir(parents=True)
+        (real_root / "sub" / "f.txt").write_bytes(b"ok")
+        sym_root = tmp_path / "pin_sym"
+        symlink_or_skip(sym_root, real_root, target_is_directory=True)
+        with pytest.raises(OSError):
+            pin_trusted_root(sym_root)
+        with pytest.raises(OSError):
+            pin_trusted_root(sym_root / "sub")
+        root_fd = pin_trusted_root(real_root)
+        try:
+            fd_ok, _st = open_from_pinned_root(root_fd, Path("sub/f.txt"))
+            os.close(fd_ok)
+            shutil.rmtree(real_root / "sub")
+            symlink_or_skip(real_root / "sub", tmp_path, target_is_directory=True)
+            with pytest.raises(OSError):
+                open_from_pinned_root(root_fd, Path("sub/outside_secret.txt"))
+        finally:
+            os.close(root_fd)
