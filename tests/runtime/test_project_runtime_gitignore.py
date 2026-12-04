@@ -402,10 +402,3 @@ def test_retained_ticket_storage_families_keep_project_clean(versioned_project):
         assert atomic_write_once(record_dir / name, b"{}\n", mode=0o644)
         assert (record_dir / name).is_file()
     assert_clean(repo)
-
-
-def test_stealth_exclude_names_returns_default(tmp_path):
-    from booley.runtime.git import stealth_exclude_names
-
-    (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
-    assert stealth_exclude_names(tmp_path) == (".booley",)

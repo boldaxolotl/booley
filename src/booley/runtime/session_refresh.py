@@ -390,12 +390,11 @@ def _current_container(
 def finalize_project(project: Path) -> None:
     """Reconcile the ancillary Git excludes; safe to repeat."""
     from booley.commit_policy import stealth_enabled
-    from booley.runtime.git import add_git_excludes, stealth_exclude_names
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
+    from booley.runtime.git import add_git_excludes
 
     names = (".devcontainer", ".claude")
-    add_git_excludes(
-        project, (*names, *stealth_exclude_names(project)) if stealth_enabled(project) else names
-    )
+    add_git_excludes(project, (*names, BOOLEY_DIR_NAME) if stealth_enabled(project) else names)
 
 
 def _cleanup_owned_images(project: Path) -> None:

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from booley.core.booley_layout import BooleyLayoutError
 from booley.flows.execution import FlowConfigError, flow_enabled
-from booley.runtime.booley_dir import own_booley_dir
+from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
 from booley.runtime.project_worktree_pairing import (
     ProjectPairingError,
@@ -180,7 +180,7 @@ def _prepare(path: Path) -> int:
     if made.left_out and source is not None:
         print(_left_out_warning(made.left_out, source), file=sys.stderr)
     try:
-        run_post_setup(own_booley_dir(target.main), target.worktree, target.name)
+        run_post_setup(target.main / BOOLEY_DIR_NAME, target.worktree, target.name)
     except BaseException as exc:
         _undo_prepare(target, made, source, exc)
         if not isinstance(exc, _PREPARE_FAILURES):
@@ -210,7 +210,7 @@ def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
 
 def _prepare_locked(target: PrepareTarget) -> tuple[WorktreeBooleyDir, Path | None]:
     """Run the prepare steps that need the layout gate; return the Booley Directory and its source."""
-    main_dir = own_booley_dir(target.main)
+    main_dir = target.main / BOOLEY_DIR_NAME
     _repair_mount_registrations(target.main)
     source = project_pairing_source(target.main)
     check_booley_dir(target, source)  # refuse before anything is written

@@ -24,7 +24,7 @@ import os
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from booley.core.booley_dir_links import lexical_booley_path
 from booley.core.booley_dir_pin import require_pinned_entry
@@ -334,16 +334,16 @@ def is_main_checkout(project_root: Path) -> bool:
     Main Booley Directory counts. Directories are compared by file identity, so
     the Sandbox's ``/booley`` and ``/work`` mounts of one directory match.
     """
-    root = project_root.absolute()
+    root = Path(os.path.normpath(project_root.absolute()))
     checkout = root if (root / ".git").exists() else owning_checkout(root)
     try:
         if checkout is None:
-            return own_booley_dir(root).samefile(resolve_common_booley_dir(root))
+            return (root / BOOLEY_DIR_NAME).samefile(resolve_common_booley_dir(root))
         main = _main_checkout_root(checkout)
         if main is None or main.resolve() != checkout.resolve():
             return False
         selected = resolve_common_booley_dir(checkout)
-        own = own_booley_dir(checkout)
+        own = checkout / BOOLEY_DIR_NAME
         if own.exists() and own.samefile(selected):
             return True
         # A selection outside every checkout is the host's own choice for this one.
@@ -367,47 +367,6 @@ def checkout_booley_dir_relative_to(project_root: Path) -> Path:
     if relative == Path():
         raise ValueError("Booley Directory cannot be the checkout root")
     return relative
-
-
-class BooleyDirOutsideCheckoutError(ValueError):
-    """A checkout's Booley Directory is not strictly inside the checkout."""
-
-    def __init__(self, directory: Path | str, root: Path | str) -> None:
-        super().__init__(
-            f"Booley Directory {directory} is outside the checkout {root}; "
-            f"worktrees need the Booley Directory at {BOOLEY_DIR_NAME} inside the checkout"
-        )
-
-
-def own_booley_dir(checkout_root: Path) -> Path:
-    """Return one checkout's own Booley Directory, spelled lexically under its root.
-
-    Always ``<root>/.booley``. Unlike :func:`resolve_checkout_booley_dir` this
-    never reads ``BOOLEY_DIR`` or the process cache, resolves no symlink, and
-    does not require the directory to exist, so a Sandbox mount spelling such as
-    ``/booley`` can never leak into a path built from it.
-    """
-    return Path(os.path.normpath(checkout_root.absolute())) / BOOLEY_DIR_NAME
-
-
-def own_booley_dir_relative(checkout_root: Path) -> PurePosixPath:  # noqa: ARG001 - signature preserved until #6370
-    """Return :func:`own_booley_dir` relative to the root (always ``.booley``)."""
-    return PurePosixPath(BOOLEY_DIR_NAME)
-
-
-def booley_dir_relative(configured: str = "") -> PurePosixPath:  # noqa: ARG001 - signature preserved until #6370
-    """Return the in-checkout Booley Directory relative path (always ``.booley``)."""
-    return PurePosixPath(BOOLEY_DIR_NAME)
-
-
-def own_booley_dir_repo_path(checkout_root: Path) -> PurePosixPath:  # noqa: ARG001 - signature preserved until #6370
-    """Return the checkout's own Booley Directory as a repository-relative path."""
-    return PurePosixPath(BOOLEY_DIR_NAME)
-
-
-def in_checkout_booley_dir(checkout_root: Path) -> Path:
-    """Return the checkout's own Booley Directory (``<root>/.booley``)."""
-    return checkout_root / BOOLEY_DIR_NAME
 
 
 def reset_cache() -> None:

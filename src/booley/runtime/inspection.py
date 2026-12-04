@@ -50,7 +50,7 @@ from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.devcontainer import devcontainer_path
 from booley.runtime.filesystem_utils import read_file_bytes
-from booley.runtime.git import _git_common_dir, stealth_exclude_names
+from booley.runtime.git import _git_common_dir
 from booley.runtime.platform_paths import run_captured_bounded, same_host_path
 from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS, Attachment
 
@@ -921,9 +921,7 @@ def _check_devcontainer_excludes(project_root: Path, report: Findings) -> None:
     exclude = (common / "info" / "exclude") if common else None
     body = exclude.read_text(encoding="utf-8") if exclude and exclude.is_file() else ""
     required = (
-        (".devcontainer", *stealth_exclude_names(project_root))
-        if stealth_enabled(project_root)
-        else (".devcontainer",)
+        (".devcontainer", BOOLEY_DIR_NAME) if stealth_enabled(project_root) else (".devcontainer",)
     )
     missing = [name for name in required if f"/{name}" not in body]
     if not missing:

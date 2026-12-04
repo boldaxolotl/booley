@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from booley.commit_policy.policy import checkout_booley_dir
-from booley.core.booley_dir import booley_dir_relative, in_checkout_booley_dir
 from booley.core.booley_layout import BooleyLayoutError
 from booley.runtime.booley_dir import (
     booley_dir_for_init,
@@ -16,9 +15,6 @@ from booley.runtime.booley_dir import (
     contains,
     crossed_booley_dir_entry,
     is_main_checkout,
-    own_booley_dir,
-    own_booley_dir_relative,
-    own_booley_dir_repo_path,
     reset_cache,
     resolve_booley_dir,
     resolve_checkout_booley_dir,
@@ -563,15 +559,59 @@ def test_only_the_selected_projects_checkout_is_its_main_checkout(tmp_path, monk
 
 
 class TestCheckoutOwnBooleyDir:
-    """Checkout-local Booley Directory helpers always return ``.booley``."""
+    """Checkout-local Booley Directory helpers are removed; only the hook helper remains."""
 
-    def test_own_booley_dir_helpers_return_constant_default(self, tmp_path: Path) -> None:
+    def test_checkout_local_helpers_and_outside_error_are_removed(self, tmp_path: Path) -> None:
+        from booley.core import booley_dir as core_booley_dir
+        from booley.measurement import run_key
+        from booley.runtime import booley_dir as runtime_booley_dir
+        from booley.runtime import git as runtime_git
+
+        removed = (
+            (
+                core_booley_dir,
+                (
+                    "BooleyDirOutsideCheckoutError",
+                    "own_booley_dir",
+                    "own_booley_dir_relative",
+                    "booley_dir_relative",
+                    "own_booley_dir_repo_path",
+                    "in_checkout_booley_dir",
+                ),
+            ),
+            (
+                runtime_booley_dir,
+                (
+                    "BooleyDirOutsideCheckoutError",
+                    "own_booley_dir",
+                    "own_booley_dir_relative",
+                    "own_booley_dir_repo_path",
+                    "in_checkout_booley_dir",
+                    "sandbox_booley_dir",
+                ),
+            ),
+            (run_key, ("booley_dir_at",)),
+            (runtime_git, ("stealth_exclude_names",)),
+        )
+        for module, names in removed:
+            for name in names:
+                assert not hasattr(module, name), f"{module.__name__}.{name} still exists"
+
         root = tmp_path / "root"
-        write_config(root, '[project]\ndir = "state"\n')
-
-        assert own_booley_dir(root) == root / ".booley"
-        assert own_booley_dir_relative(root).as_posix() == ".booley"
-        assert own_booley_dir_repo_path(root).as_posix() == ".booley"
-        assert in_checkout_booley_dir(root) == root / ".booley"
-        assert booley_dir_relative("state").as_posix() == ".booley"
         assert checkout_booley_dir(root) == root / ".booley"
+
+    def test_resolve_booley_toml_normalizes_relative_and_parent_segments(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.core.config_paths import resolve_booley_toml
+
+        project_a = tmp_path / "a"
+        target_b = tmp_path / "b" / "child"
+        write_config(project_a / ".booley", "")
+        target_b.mkdir(parents=True)
+        monkeypatch.chdir(project_a)
+        assert resolve_booley_toml(Path()) == project_a / ".booley" / "booley.toml"
+
+        link = project_a / "link"
+        symlink_or_skip(link, target_b, target_is_directory=True)
+        assert resolve_booley_toml(link / "..") == project_a / ".booley" / "booley.toml"

@@ -78,7 +78,12 @@ from booley.core.boundary import (
     require_str_value,
 )
 from booley.core.host_shell import quote_arg
-from booley.core.sandbox_layout import CHROME_VERSION_RECORD, T3_BROWSER_VERSION_RECORD, WORK_DIR
+from booley.core.sandbox_layout import (
+    CHROME_VERSION_RECORD,
+    PROJECT_DATA_MOUNT_PATH,
+    T3_BROWSER_VERSION_RECORD,
+    WORK_DIR,
+)
 from booley.flows import execution, runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.fpga import vivado_startup
@@ -137,12 +142,9 @@ from booley.runtime.booley_dir import (
     BOOLEY_DIR_NAME,
     contains,
     is_main_checkout,
-    own_booley_dir,
-    own_booley_dir_repo_path,
     resolve_authoritative_booley_dir,
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
-    sandbox_booley_dir,
 )
 from booley.runtime.checkout_role import SourceCheckoutProjectError
 from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
@@ -1154,7 +1156,7 @@ def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> N
     from booley.core.booley_layout import BooleyLayoutError
     from booley.runtime.directory_migration_git import primary_checkout
 
-    local = own_booley_dir(project_root)
+    local = Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
     is_copy = local.is_dir() and not local.is_symlink() and not (local / ".git").exists()
     if not (project_root / ".git").is_file() or not is_copy:
         return
@@ -1162,7 +1164,7 @@ def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> N
         primary = primary_checkout(project_root)
     except (BooleyLayoutError, OSError, subprocess.TimeoutExpired):
         return  # Git layout problems are reported by the Git state checks.
-    versioned = own_booley_dir(primary)
+    versioned = primary / BOOLEY_DIR_NAME
     if primary == project_root.resolve() or not project_repositories.is_standalone_git_repository(
         versioned
     ):
@@ -1286,16 +1288,8 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
     scanned = 0
     warned = False
     for entry in linked:
-        try:
-            booley_dir = own_booley_dir(entry.path)
-        except BooleyLayoutError:
-            continue  # A retired layout in that worktree is not this scan's finding.
-        if (
-            not booley_dir.is_relative_to(entry.path)
-            or booley_dir.is_symlink()
-            or not booley_dir.is_dir()
-            or booley_dir.resolve() == main_dir
-        ):
+        booley_dir = entry.path / BOOLEY_DIR_NAME
+        if booley_dir.is_symlink() or not booley_dir.is_dir() or booley_dir.resolve() == main_dir:
             continue
         try:
             untracked = untracked_common_paths(entry.path, booley_dir)
@@ -5719,17 +5713,13 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
     repo-relative rendering that resolves on both host and runtime; any other Booley Directory
     (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
     """
-    if project.booley_dir.as_posix() not in {
-        dc.BOOLEY_DIR_TARGET,
-        sandbox_booley_dir(project.project_root),
-    }:
+    if project.booley_dir.as_posix() not in {dc.BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH}:
         return str(report_dir)
-    own_dir = own_booley_dir_repo_path(project.project_root)
     canonical = contains(report_dir, booley_dir=project.booley_dir)
     if canonical is None:
         return str(report_dir)
     rel = canonical.relative_to(project.booley_dir.resolve())
-    return f"{own_dir}/{rel.as_posix()} (under the Project Root)"
+    return f"{BOOLEY_DIR_NAME}/{rel.as_posix()} (under the Project Root)"
 
 
 def _run_flow_check_subprocess(

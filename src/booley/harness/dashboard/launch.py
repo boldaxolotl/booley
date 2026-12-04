@@ -337,10 +337,10 @@ class Launcher:
 
         Raises ``WorktreeGitError`` when Git fails and ``BooleyLayoutError`` for a retired layout.
         """
-        from booley.core.booley_dir import own_booley_dir_repo_path
+        from booley.core.booley_layout import BOOLEY_DIR_NAME
         from booley.harness.dashboard.git_worktrees import count_uncommitted
 
-        return count_uncommitted(worktree, own_booley_dir_repo_path(worktree).as_posix())
+        return count_uncommitted(worktree, BOOLEY_DIR_NAME)
 
     def start(self, worktree: Path, kind: str, name: str, argv: tuple[str, ...]) -> str:
         """Start the Standalone Job; return its run ID. ``OSError`` if it cannot be recorded."""

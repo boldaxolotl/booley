@@ -178,12 +178,9 @@ def _initialized_project(project_root: Path) -> Path:
 
 def _has_booley_dir(project: Path) -> bool:
     """Whether *project* has its own Booley Directory (``.booley``)."""
-    from booley.core.booley_dir import BooleyDirOutsideCheckoutError, own_booley_dir_relative
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
 
-    try:
-        return (project / own_booley_dir_relative(project)).is_dir()
-    except BooleyDirOutsideCheckoutError:
-        return False
+    return (project / BOOLEY_DIR_NAME).is_dir()
 
 
 def _existing_search_root(search_root: Path) -> Path:
