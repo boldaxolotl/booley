@@ -214,10 +214,11 @@ or to start a built-in Flow or Specialist yourself.
    worktrees. Each has its own page. With no Booley UI worktree, the page opens
    the main checkout.
 
-The page shows the running and queued Jobs, and the finished ones with a link
-to each report. Click **Run** in the Dashboard's top bar to launch any enabled
-built-in Booley Flow or Specialist in that worktree after reviewing its
-equivalent CLI command and warnings, or copy the command to run it yourself.
+The page shows the running and queued Jobs, and the finished ones with links to
+each report, job log, side artifacts, and Specialist transcripts. Click **Run**
+in the Dashboard's top bar to launch any enabled built-in Booley Flow or
+Specialist in that worktree after reviewing its equivalent CLI command and
+warnings, or copy the command to run it yourself.
 Jobs started from **Run** or typed as `booley flow` or `booley specialist` in
 a container terminal are Standalone Jobs, owned by `you`, and are admitted
 against the same Memory Budget.

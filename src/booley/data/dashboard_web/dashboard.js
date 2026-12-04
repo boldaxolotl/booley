@@ -171,6 +171,33 @@
     }).join('');
   }
 
+  function safeLinkHref(url) {
+    if (typeof url !== 'string' || !url) return '';
+    if ((url.charAt(0) === '/' && url.charAt(1) !== '/') || /^https?:\/\//i.test(url)) return url;
+    return '';
+  }
+
+  function linkAnchor(cls, label, url) {
+    var href = safeLinkHref(url);
+    if (!href || !hasVal(label)) return '';
+    return '<a class="' + cls + '" href="' + escapeHtml(href) + '">' + escapeHtml(label) + '</a>';
+  }
+
+  function cardLinksHtml(job) {
+    var items = [];
+    if (job.report_url) items.push(linkAnchor('card-link report-link', 'Report', job.report_url));
+    if (Array.isArray(job.links)) {
+      job.links.forEach(function (link) {
+        if (!link) return;
+        var kind = typeof link.kind === 'string' && /^[a-z0-9-]+$/.test(link.kind) ? ' card-link-' + link.kind : '';
+        var html = linkAnchor('card-link' + kind, link.label, link.url);
+        if (html) items.push(html);
+      });
+    }
+    items = items.filter(Boolean);
+    return items.length ? '<div class="card-links">' + items.join('') + '</div>' : '';
+  }
+
   function resultCardHtml(job) {
     var failed = FAILED.indexOf(job.result) !== -1;
     var passed = job.result.indexOf(PASSED) === 0;
@@ -184,7 +211,6 @@
     var headline = job.headline ? '<div class="card-headline">' + escapeHtml(job.headline) + '</div>' : '';
     var ended = job.ended_text ? '<span class="ended">' + escapeHtml(job.ended_text) + '</span>' : '';
     var unread = job.unread ? '<span class="pill pill-neutral unread-pill">unread</span>' : '';
-    var report = job.report_url ? '<a class="report-link" href="' + escapeHtml(job.report_url) + '">Report</a>' : '';
     var r = job.resources;
     var meta = metaRow('Run ID', job.run_id, true) +
       metaRow('Exit code', hasVal(job.exit_code) ? String(job.exit_code) : '', true) +
@@ -199,7 +225,7 @@
       '</strong><span class="mono handle">' + escapeHtml(job.handle) + '</span>' +
       target + when + '</div>' + headline +
       '<div class="card-meta muted"><span class="owner">' + escapeHtml(job.owner) + '</span>' +
-      ended + unread + report + '</div>' + detailsHtml(cardKey(job), meta) + '</article>';
+      ended + unread + '</div>' + cardLinksHtml(job) + detailsHtml(cardKey(job), meta) + '</article>';
   }
 
   function resultsInner(r) {

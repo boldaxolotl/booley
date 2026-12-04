@@ -9,7 +9,6 @@ carry its start time, both formatted in the user's timezone.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -18,6 +17,12 @@ from time import time as wall_clock
 from typing import Any
 from urllib.parse import urlencode
 
+from booley.harness.dashboard.card_links import (
+    CardLinkContext,
+    FlowLinkContributor,
+    build_job_card_links,
+)
+from booley.harness.dashboard.git_worktrees import Registration
 from booley.harness.dashboard.jobs import (
     FINISHED_JOB_STATES,
     JobReader,
@@ -28,6 +33,7 @@ from booley.harness.dashboard.jobs import (
 from booley.harness.dashboard.resources import ProcessSampler, Resources, ResourceSampler
 from booley.harness.dashboard.specialist_form import SimRun, sim_runs
 from booley.harness.dashboard.thread_titles import ThreadTitles
+from booley.harness.dashboard.web_files import card_key
 from booley.presentation.report_results import present_job_report
 from booley.runtime import job_records, job_slots
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
@@ -60,6 +66,10 @@ def read_snapshot(
     branch: str | None,
     titles: ThreadTitles,
     worktree_count: int = 1,
+    registrations: Sequence[Registration] = (),
+    booley_dir: Path | None = None,
+    features: frozenset[str] = frozenset(),
+    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
     now = wall_clock()
@@ -78,7 +88,16 @@ def read_snapshot(
     return {
         "header": _header(worktree, branch, resources, admission, worktree_count),
         "now": _now_rows(unfinished, now, names),
-        "results": _results(finished, worktree, now, names),
+        "results": _results(
+            finished,
+            worktree,
+            now,
+            names,
+            booley_dir=reader.booley_dir if booley_dir is None else booley_dir,
+            registrations=tuple(registrations),
+            features=features,
+            link_contributors=link_contributors,
+        ),
     }
 
 
@@ -299,11 +318,6 @@ def _read_text(job: JobView) -> str | None:
     return "unread" if rec.owner is not None else None
 
 
-def _card_key(job: JobView) -> str:
-    root, run_id = job.key
-    return f"{hashlib.sha256(root.encode()).hexdigest()[:12]}:{run_id}"
-
-
 def _extra_meta(job: JobView, args: Sequence[Any] | None = None) -> dict[str, Any]:
     started_at = job.record.run_started_at or job.record.started_at
     rows = (
@@ -314,7 +328,7 @@ def _extra_meta(job: JobView, args: Sequence[Any] | None = None) -> dict[str, An
         else args
     )
     return {
-        "card_key": _card_key(job),
+        "card_key": card_key(job),
         "run_id": job.record.run_id,
         "started_at": started_at,
         "started_text": format_human_datetime_safe(started_at) if started_at else None,
@@ -353,7 +367,15 @@ def _now_rows(
 
 
 def _results(
-    finished: Sequence[JobView], worktree: Path, now: float, titles: Mapping[str, str]
+    finished: Sequence[JobView],
+    worktree: Path,
+    now: float,
+    titles: Mapping[str, str],
+    *,
+    booley_dir: Path,
+    registrations: tuple[Registration, ...],
+    features: frozenset[str],
+    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None,
 ) -> dict[str, Any]:
     """The listed finished Jobs, with pass and fail counts over them."""
     rows: list[dict[str, Any]] = []
@@ -368,6 +390,7 @@ def _results(
         semantic = presentation.flow_word.semantic
         passed += semantic in _PASSED
         failed += semantic in _FAILED
+        link_ctx = CardLinkContext(job, worktree, booley_dir, registrations, features)
         row = {
             "handle": job_label(job.handle, job.record.endpoint),
             "flow": job.record.endpoint,
@@ -387,6 +410,7 @@ def _results(
             "eda_tool": bounded_text(job.recorded_eda_tools) or None,
             "resources": _recorded_resources(job),
             "report_url": report_url(worktree, job),
+            "links": build_job_card_links(link_ctx, contributors=link_contributors),
             **_extra_meta(job, presentation.args),
         }
         rows.append(row)
