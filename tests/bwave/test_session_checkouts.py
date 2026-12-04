@@ -144,20 +144,17 @@ def test_subdirectory_of_a_non_git_project_reads_its_store(tmp_path: Path) -> No
     assert _resolve(project / "rtl", shell_env, "@dut", "list") == trace
 
 
-def test_subdirectory_of_a_relocated_non_git_project_resolves_against_the_root(
-    tmp_path: Path,
-) -> None:
+def test_subdirectory_of_a_non_git_project_resolves_against_the_root(tmp_path: Path) -> None:
     project = tmp_path / "project"
-    (project / "data").mkdir(parents=True)
+    (project / ".booley").mkdir(parents=True)
     (project / "rtl").mkdir()
-    (project / "booley.toml").write_text('[project]\ndir = "data"\n', encoding="utf-8")
     env = _env(tmp_path / "shared-tmp")
     trace = _trace(project / "sim", "dut.fst")
 
     _register(project, env, trace, "dut")
 
     # The run recorded the trace relative to the Project Root, whatever the shell's directory.
-    assert (project / "data" / ".runtime" / "bwave" / "bwave_sessions.json").is_file()
+    assert (project / ".booley" / ".runtime" / "bwave" / "bwave_sessions.json").is_file()
     assert _resolve(project / "rtl", env, "@dut", "list") == trace
 
 

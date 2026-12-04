@@ -240,8 +240,7 @@ def _portable_target(project_root: Path, canon: Path) -> Path:
     the repo that does not exist. The host then sees two dangling links and an
     editor or host-side agent reads no guidance at all.
 
-    ``<own Booley Directory>/AGENTS.md`` (``<project_root>/.booley`` unless a
-    relative ``[project].dir`` relocates it) names the same file in both
+    ``<project_root>/.booley/AGENTS.md`` names the same file in both
     contexts (the container reaches it through the workspace mount), so prefer it
     whenever it exists. Falls back to *canon* when the Booley Directory is
     outside the Project Root, where no such repo-local path exists.
