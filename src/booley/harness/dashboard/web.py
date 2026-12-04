@@ -19,21 +19,21 @@ and 500 (the argument check itself failed, or the Job record cannot be written).
 
 While the ``waveform-view`` Feature Flag is on, ``GET /waveform`` serves the scoped Waveform
 Viewer page (with ``Content-Security-Policy: default-src 'self'``),
-``GET /api/waveform/info?worktree=&trace=&row=...``
+``GET /api/waveform/record?worktree=&record=<id>`` resolves a stored view record of the worktree
+(returning ``{"record", "selection", "trace_changed"}``),
+``GET /api/waveform/info?worktree=&trace=&row=...`` (or ``?worktree=&record=<id>``)
 answers ``{"time_unit", "end_tick", "rows": [{"name", "width"}]}`` for a trace one of the worktree's
-own B-Wave sessions or finished Simulation Jobs names, with a ``null`` width for a row the trace
-lacks.
-``GET /api/waveform/window?worktree=&trace=&view=&row=NAME%RADIX...&ticks=START:END&columns=N``
-answers the B-Wave engine's window mode output for the same traces;
-``GET /api/waveform/point?worktree=&trace=&view=&row=NAME%RADIX...&tick=T`` answers each row's
-exact value at one tick; ``row`` and ``ticks`` are spelled as in a view URL, and ``view`` is any
-non-empty name the page gives one view. Window and point requests accept at most 256 ``row``
-parameters and 16 MiB of engine output (window ``columns`` up to 8192). A newer window or point
-request for a view stops the older engine process of that kind. The Host of these routes must be
-``127.0.0.1`` or ``localhost``, as for the POST routes; errors are 400, 403, 404, 409 (no built
-store, or a superseded request), 413 (output over 16 MiB), 429 (too many engine processes
-running), 500 and 503 (no native B-Wave binary, or an engine process past its deadline). With
-the flag off they are unknown routes.
+own B-Wave sessions, view records, or finished Simulation Jobs names, with a ``null`` width for a
+row the trace lacks.
+``GET /api/waveform/window`` and ``GET /api/waveform/point`` accept the same inline parameters or
+``?record=<id>``, plus ``view=`` and ``ticks=``/``columns=`` or ``tick=``; ``row`` and ``ticks``
+are spelled as in a view URL, and ``view`` is any non-empty name the page gives one view. All
+waveform routes accept at most 256 rows, and window/point routes cap engine output at 16 MiB
+(window ``columns`` up to 8192). A newer window or point request for a view stops the older engine
+process of that kind. The Host of these routes must be ``127.0.0.1`` or ``localhost``, as for the
+POST routes; errors are 400, 403, 404, 409 (no built store, or a superseded request), 413 (output
+over 16 MiB), 429 (too many engine processes running), 500 and 503 (no native B-Wave binary, or an
+engine process past its deadline). With the flag off they are unknown routes.
 """
 
 from __future__ import annotations
@@ -392,7 +392,7 @@ def _run_routes(
 def _waveform_routes(
     main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
 ) -> list[Route]:
-    """``GET /waveform`` and ``/api/waveform/{info,window,point}`` while ``waveform-view`` is on."""
+    """``GET /waveform`` and ``/api/waveform/{record,info,window,point}`` while flag is on."""
     if not feature_enabled("waveform-view", features):
         return []
     assets = package_data_dir() / "dashboard_web"
@@ -403,19 +403,6 @@ def _waveform_routes(
 
     def waveform_page(_request: Request) -> Response:
         return FileResponse(assets / "waveform.html", headers=_PAGE_HEADERS)
-
-    def info(worktree: Path, query: QueryParams) -> Response:
-        rows = query.getlist("row")
-        body = web_waveform.trace_info(queries, recorded, worktree, query.get("trace"), rows)
-        return JSONResponse(body)
-
-    def window(worktree: Path, query: QueryParams) -> Response:
-        body = web_waveform.window(queries, recorded, worktree, query.get("trace"), query)
-        return Response(body, media_type="application/json")
-
-    def point(worktree: Path, query: QueryParams) -> Response:
-        body = web_waveform.point(queries, recorded, worktree, query.get("trace"), query)
-        return JSONResponse(body)
 
     def served(read: Callable[[Path, QueryParams], Response]) -> Callable[[Request], Response]:
         def route(request: Request) -> Response:
@@ -430,9 +417,26 @@ def _waveform_routes(
 
     return [
         Route("/waveform", waveform_page),
-        Route("/api/waveform/info", served(info)),
-        Route("/api/waveform/window", served(window)),
-        Route("/api/waveform/point", served(point)),
+        Route(
+            "/api/waveform/record",
+            served(lambda wt, q: JSONResponse(web_waveform.view_record(wt, q))),
+        ),
+        Route(
+            "/api/waveform/info",
+            served(lambda wt, q: JSONResponse(web_waveform.trace_info(queries, recorded, wt, q))),
+        ),
+        Route(
+            "/api/waveform/window",
+            served(
+                lambda wt, q: Response(
+                    web_waveform.window(queries, recorded, wt, q), media_type="application/json"
+                )
+            ),
+        ),
+        Route(
+            "/api/waveform/point",
+            served(lambda wt, q: JSONResponse(web_waveform.point(queries, recorded, wt, q))),
+        ),
     ]
 
 

@@ -97,7 +97,23 @@ def _session(world, checkout: Path) -> Path:
     return _named(checkout)
 
 
-_NAMERS = pytest.mark.parametrize("name", [_session, _recorded], ids=["session", "job"])
+def _view_record(world, checkout: Path) -> Path:
+    """A trace named only by a view record of *checkout* (no B-Wave session or Job)."""
+    from booley.bwave import view_records, view_url
+
+    trace = checkout / "sim" / "record_only.fst"
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    trace.write_bytes(MINIMAL_FST_BYTES)
+    sel = view_url.ViewSelection(
+        str(checkout), str(trace), (view_url.ViewRow("tb.clk", "h"),), 0, 10
+    )
+    view_records.write_view_record(checkout, sel)
+    return trace
+
+
+_NAMERS = pytest.mark.parametrize(
+    "name", [_session, _recorded, _view_record], ids=["session", "job", "view_record"]
+)
 
 
 def _info(client, worktree, trace, rows=("tb.clk",), **headers):
@@ -357,7 +373,7 @@ def test_waveform_routes_refuse_a_trace_no_session_or_job_of_the_worktree_names(
     assert ("bwave gui" in response.json()["error"]) == (status == 409)
     assert fake.calls() == []
     if status == 404:
-        assert "a B-Wave session or a Job of this worktree" in response.json()["error"]
+        assert "a B-Wave session, view record, or Job of this worktree" in response.json()["error"]
     if status == 409:
         assert not trace.exists()
 
@@ -438,6 +454,20 @@ def test_waveform_routes_refuse_a_foreign_host(
     assert len(fake.calls()) == (status == 200)
 
 
+def _record(client, worktree, trace, **headers):
+    from booley.bwave import view_records, view_url
+
+    sel = view_url.ViewSelection(
+        str(worktree), str(trace), (view_url.ViewRow("tb.clk", "h"),), 0, 10
+    )
+    rec = view_records.write_view_record(worktree, sel)
+    return client.get(
+        "/api/waveform/record",
+        params={"worktree": str(worktree), "record": rec.record_id},
+        headers=headers,
+    )
+
+
 def _page(client, worktree, trace, **headers):
     return client.get(
         "/waveform", params={"worktree": str(worktree), "trace": str(trace)}, headers=headers
@@ -457,7 +487,9 @@ def _assert_waveform_assets(client: TestClient, html_text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "send", [_info, _window, _point, _page], ids=["info", "window", "point", "page"]
+    "send",
+    [_info, _window, _point, _record, _page],
+    ids=["info", "window", "point", "record", "page"],
 )
 def test_waveform_routes_are_unknown_while_the_flag_is_off(
     world, feature_flags, tmp_path, monkeypatch, send
@@ -476,3 +508,169 @@ def test_waveform_routes_are_unknown_while_the_flag_is_off(
             assert on.headers["content-type"].startswith("text/html")
             assert on.headers["content-security-policy"] == "default-src 'self'"
             _assert_waveform_assets(client, on.text)
+
+
+def test_waveform_routes_resolve_view_record_and_enforce_limits_and_refusals(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    from booley.bwave import view_records, view_url
+
+    fake = _engine(tmp_path, monkeypatch)
+    point_win = {
+        "start": 10,
+        "end": 11,
+        "columns": 1,
+        "rows": [
+            {"name": "tb.clk", "width": 1, "initial": {"bits": "1", "value": "1"}, "changes": []},
+            {
+                "name": "tb.dut.data[7:0]",
+                "width": 8,
+                "initial": {"bits": "00001010", "value": "0A"},
+                "changes": [],
+            },
+        ],
+    }
+    fake.answer("window", "--time=10t:11t", stdout=json.dumps(point_win))
+    trace = world.wt / "sim" / "rec.fst"
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    trace.write_bytes(MINIMAL_FST_BYTES)
+    sel = view_url.ViewSelection(
+        str(world.wt),
+        str(trace),
+        (view_url.ViewRow("tb.clk", "b", "green"),),
+        10,
+        20,
+        groups=(view_url.ViewGroup("Bus", (view_url.ViewRow("tb.dut.data[7:0]", "h"),)),),
+    )
+    rec = view_records.write_view_record(world.wt, sel)
+
+    with _client(world, feature_flags) as client:
+        r_rec = client.get(
+            "/api/waveform/record", params={"worktree": str(world.wt), "record": rec.record_id}
+        )
+        r_info = client.get(
+            "/api/waveform/info", params={"worktree": str(world.wt), "record": rec.record_id}
+        )
+        r_win = client.get(
+            "/api/waveform/window",
+            params={
+                "worktree": str(world.wt),
+                "record": rec.record_id,
+                "view": "v",
+                "ticks": "10:20",
+                "columns": "3",
+            },
+        )
+        r_pt = client.get(
+            "/api/waveform/point",
+            params={"worktree": str(world.wt), "record": rec.record_id, "view": "v", "tick": "10"},
+        )
+        # Missing, unknown, malformed, duplicate, foreign-host, and mixed record params refused.
+        assert (
+            client.get("/api/waveform/record", params={"worktree": str(world.wt)}).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                "/api/waveform/record", params={"worktree": str(world.wt), "record": "0" * 32}
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                "/api/waveform/record", params={"worktree": str(world.wt), "record": "../bad"}
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                "/api/waveform/record",
+                params={"worktree": str(world.wt), "record": [rec.record_id, rec.record_id]},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                "/api/waveform/record",
+                params={"worktree": str(world.wt), "record": rec.record_id},
+                headers={"Host": "evil.example"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.get(
+                "/api/waveform/window",
+                params={
+                    "worktree": str(world.wt),
+                    "record": rec.record_id,
+                    "trace": str(trace),
+                    "view": "v",
+                    "ticks": "10:20",
+                    "columns": "3",
+                },
+            ).status_code
+            == 400
+        )
+        # 257-row inline trace_info and tampered 257-row record are refused with 400.
+        assert _info(client, world.wt, trace, [f"tb.s{i}" for i in range(257)]).status_code == 400
+        rec_file = world.wt / ".booley" / ".runtime" / "bwave" / "views" / f"{rec.record_id}.json"
+        tampered = json.loads(rec_file.read_text(encoding="utf-8"))
+        tampered["selection"]["rows"] = [
+            {"name": f"tb.s{i}", "radix": "h", "color": None} for i in range(257)
+        ]
+        rec_file.write_bytes(json.dumps(tampered).encode("utf-8"))
+        assert (
+            client.get(
+                "/api/waveform/record", params={"worktree": str(world.wt), "record": rec.record_id}
+            ).status_code
+            == 400
+        )
+
+    assert r_rec.status_code == 200 and r_rec.json()["trace_changed"] is False
+    assert r_rec.json()["record"] == rec.record_id
+    assert r_info.status_code == 200 and [r["name"] for r in r_info.json()["rows"]] == [
+        "tb.clk",
+        "tb.dut.data[7:0]",
+    ]
+    assert r_win.status_code == 200 and r_win.json() == WINDOW
+    assert r_pt.status_code == 200 and r_pt.json()["tick"] == 10
+    win_call, pt_call = fake.calls()[1], fake.calls()[2]
+    assert (
+        "--signals=tb.clk%b" in win_call.args and "--signals=tb.dut.data[7:0]%h" in win_call.args
+    )
+    assert "--signals=tb.clk%b" in pt_call.args and "--signals=tb.dut.data[7:0]%h" in pt_call.args
+
+
+def test_view_record_named_trace_is_isolated_to_its_worktree(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    fake = _engine(tmp_path, monkeypatch)
+    trace = _view_record(world, world.main)
+    main_views = world.main / ".booley" / ".runtime" / "bwave" / "views"
+    rec_id = next(main_views.glob("*.json")).stem
+
+    with _client(world, feature_flags) as client:
+        # Linked worktree cannot read main's record or inline-access main's record-only trace.
+        assert (
+            client.get(
+                "/api/waveform/record", params={"worktree": str(world.wt), "record": rec_id}
+            ).status_code
+            == 404
+        )
+        assert _info(client, world.wt, trace).status_code == 404
+        assert _window(client, world.wt, trace).status_code == 404
+        assert _point(client, world.wt, trace).status_code == 404
+        assert fake.calls() == []
+        # Changing the trace flips trace_changed=True; removing it returns 409 unbuilt store.
+        trace.write_bytes(MINIMAL_FST_BYTES + b"!")
+        changed = client.get(
+            "/api/waveform/record", params={"worktree": str(world.main), "record": rec_id}
+        )
+        assert changed.status_code == 200 and changed.json()["trace_changed"] is True
+        trace.unlink()
+        assert (
+            client.get(
+                "/api/waveform/record", params={"worktree": str(world.main), "record": rec_id}
+            ).status_code
+            == 409
+        )
