@@ -9,7 +9,6 @@ carry its start time, both formatted in the user's timezone.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -18,6 +17,12 @@ from time import time as wall_clock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
+from booley.harness.dashboard.card_links import (
+    CardLinkContext,
+    FlowLinkContributor,
+    build_job_card_links,
+)
+from booley.harness.dashboard.git_worktrees import Registration
 from booley.harness.dashboard.jobs import (
     FINISHED_JOB_STATES,
     JobReader,
@@ -26,9 +31,13 @@ from booley.harness.dashboard.jobs import (
     job_elapsed_seconds,
 )
 from booley.harness.dashboard.launch import builtin_flow_class
+from booley.harness.dashboard.measurement import MeasurementStatus, read_measurement_status
 from booley.harness.dashboard.resources import ProcessSampler, Resources, ResourceSampler
+from booley.harness.dashboard.reviewed_commit import ReviewStatus, read_review_status
 from booley.harness.dashboard.specialist_form import SimRun, sim_runs
 from booley.harness.dashboard.thread_titles import ThreadTitles
+from booley.harness.dashboard.web_files import card_key
+from booley.harness.dashboard.web_report import report_viewer_url
 from booley.presentation.report_results import present_job_report
 from booley.runtime import job_records, job_slots
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
@@ -53,6 +62,20 @@ _PASSED = frozenset({"pass", "warn"})
 _FAILED = frozenset({"fail", "attention"})
 
 
+def _resolve_thread_titles(
+    titles: ThreadTitles,
+    unfinished: Sequence[JobView],
+    finished: Sequence[JobView],
+    limit: int | None,
+) -> Mapping[str, str]:
+    shown = finished if limit is None or limit >= len(finished) else finished[:limit]
+    return titles.resolve(
+        job.record.thread
+        for job in (*unfinished, *shown)
+        if job.record.client == "claude" and job.record.thread
+    )
+
+
 def read_snapshot(
     reader: JobReader,
     sampler: ResourceSampler,
@@ -64,38 +87,52 @@ def read_snapshot(
     branch: str | None,
     titles: ThreadTitles,
     worktree_count: int = 1,
+    results_limit: int | None = MAX_RESULTS,
+    registrations: Sequence[Registration] = (),
+    booley_dir: Path | None = None,
     features: frozenset[str] = frozenset(),
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
+    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
+    assert results_limit is None or results_limit >= 1
     now = wall_clock()
     jobs = _read_jobs(reader, worktree, now)
     sample_now = monotonic()
     resources = sampler.sample(worktree, now=sample_now)
     admission = _admission(jobs, slots, proc_root)
     mine = _worktree_jobs(worktree, jobs)
+    measurement = read_measurement_status(worktree, mine, now, main_booley_dir=booley_dir)
+    review = read_review_status(worktree, main_booley_dir=booley_dir)
     unfinished, finished = _listed(mine)
     unfinished = _sample_live_jobs(unfinished, processes, sample_now)
-    names = titles.resolve(
-        job.record.thread
-        for job in (*unfinished, *finished)
-        if job.record.client == "claude" and job.record.thread
-    )
+    names = _resolve_thread_titles(titles, unfinished, finished, results_limit)
     return {
-        "header": _header(worktree, branch, resources, admission, worktree_count),
+        "header": _header(
+            worktree, branch, resources, admission, worktree_count, measurement, review
+        ),
         "now": _now_rows(unfinished, now, names),
         "results": _results(
-            finished, worktree, now, names, features=features, flow_classes=flow_classes
+            finished,
+            worktree,
+            now,
+            names,
+            limit=results_limit,
+            booley_dir=reader.booley_dir,
+            registrations=tuple(registrations),
+            features=features,
+            flow_classes=flow_classes,
+            link_contributors=link_contributors,
         ),
     }
 
 
-def find_report(reader: JobReader, worktree: Path, report: str) -> Path | None:
-    """The report file a Job of *worktree* links to as *report*; ``None`` for any other path."""
+def find_report_job(reader: JobReader, worktree: Path, report: str) -> JobView | None:
+    """The Job of *worktree* whose report file is *report*; ``None`` for any other path."""
     jobs = _read_jobs(reader, worktree, wall_clock())
     return next(
         (
-            job.report_path
+            job
             for job in _worktree_jobs(worktree, jobs)
             if job.report_path is not None and str(job.report_path) == report
         ),
@@ -146,8 +183,10 @@ def _header(
     resources: Resources,
     admission: dict[str, Any],
     worktree_count: int,
+    measurement: MeasurementStatus | None = None,
+    review: ReviewStatus | None = None,
 ) -> dict[str, Any]:
-    return {
+    header: dict[str, Any] = {
         "worktree": str(worktree),
         "branch": branch,
         "worktree_count": worktree_count,
@@ -159,6 +198,19 @@ def _header(
         },
         "admission": admission,
     }
+    if measurement is not None:
+        header["measurement"] = {
+            "text": measurement.text,
+            "state": measurement.state,
+            "report_url": report_viewer_url(worktree, "measurement", measurement.report),
+        }
+    if review is not None:
+        header["review"] = {
+            "text": review.text,
+            "state": "reviewed",
+            "report_url": report_viewer_url(worktree, "review", review.report),
+        }
+    return header
 
 
 def _admission(jobs: Sequence[JobView], slots: Path | None, proc_root: Path) -> dict[str, Any]:
@@ -226,6 +278,14 @@ def _owner(job: JobView, titles: Mapping[str, str]) -> str:
     return f"{record.client} · started {format_human_datetime_safe(record.started_at)}"
 
 
+def _owner_key(job: JobView) -> str:
+    """Stable owner identity across thread title resolution and refresh."""
+    record = job.record
+    if record.thread:
+        return f"{record.client or 'thread'}:{record.thread}"
+    return record.client or "you"
+
+
 def _started(job: JobView) -> float:
     return parse_timestamp(job.record.started_at).timestamp()
 
@@ -235,13 +295,13 @@ def _finished_at(job: JobView) -> float:
 
 
 def _listed(jobs: Sequence[JobView]) -> tuple[list[JobView], list[JobView]]:
-    """The unfinished Jobs, newest first, and the newest finished ones listed under Results."""
+    """The unfinished Jobs, newest first, and all retained finished Jobs, newest first."""
     unfinished = sorted(
         (job for job in jobs if job.state not in FINISHED_JOB_STATES), key=_started, reverse=True
     )
     finished = sorted(
         (job for job in jobs if job.state in FINISHED_JOB_STATES), key=_finished_at, reverse=True
-    )[:MAX_RESULTS]
+    )
     return unfinished, finished
 
 
@@ -307,11 +367,6 @@ def _read_text(job: JobView) -> str | None:
     return "unread" if rec.owner is not None else None
 
 
-def _card_key(job: JobView) -> str:
-    root, run_id = job.key
-    return f"{hashlib.sha256(root.encode()).hexdigest()[:12]}:{run_id}"
-
-
 def _extra_meta(job: JobView, args: Sequence[Any] | None = None) -> dict[str, Any]:
     started_at = job.record.run_started_at or job.record.started_at
     rows = (
@@ -322,7 +377,7 @@ def _extra_meta(job: JobView, args: Sequence[Any] | None = None) -> dict[str, An
         else args
     )
     return {
-        "card_key": _card_key(job),
+        "card_key": card_key(job),
         "run_id": job.record.run_id,
         "started_at": started_at,
         "started_text": format_human_datetime_safe(started_at) if started_at else None,
@@ -379,8 +434,64 @@ def _result_links(
     ]
 
 
+def _job_card_links(
+    job: JobView,
+    worktree: Path,
+    booley_dir: Path,
+    registrations: tuple[Registration, ...],
+    features: frozenset[str],
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None,
+    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None,
+) -> list[dict[str, str]]:
+    ctx = CardLinkContext(job, worktree, booley_dir, registrations, features)
+    links = build_job_card_links(ctx, contributors=link_contributors)
+    seen = {item["url"] for item in links if "url" in item}
+    for extra in _result_links(job, worktree, features, flow_classes):
+        url = extra.get("url")
+        if url is None or url not in seen:
+            if url is not None:
+                seen.add(url)
+            links.append(extra)
+    return links
+
+
 def _line_items(rows: Sequence[Any]) -> list[dict[str, str]]:
     return [{"label": r.label, "value": r.value, "semantic": r.semantic} for r in rows]
+
+
+def _result_row(
+    job: JobView,
+    presentation: Any,
+    worktree: Path,
+    now: float,
+    titles: Mapping[str, str],
+    links: list[dict[str, str]],
+) -> dict[str, Any]:
+    has_report = job.report is not None
+    return {
+        "handle": job_label(job.handle, job.record.endpoint),
+        "flow": job.record.endpoint,
+        "target": job_records.target_arg(job.record.argv),
+        "owner": _owner(job, titles),
+        "owner_key": _owner_key(job),
+        "result": presentation.flow_word.value,
+        "headline": presentation.headline or None,
+        "exit_code": job.record.exit_code,
+        "ended_at": job.record.ended_at,
+        "ended_text": format_human_datetime(job.record.ended_at) if job.record.ended_at else None,
+        "duration_s": job_elapsed_seconds(job, now),
+        "read_at": job.record.read_at,
+        "read_text": _read_text(job),
+        "unread": bool(job.record.owner is not None and not job.record.read_at),
+        "eda_tool": bounded_text(job.recorded_eda_tools) or None,
+        "resources": _recorded_resources(job),
+        "report_url": report_url(worktree, job),
+        "raw_report_url": raw_report_url(worktree, job),
+        "links": links,
+        "facts": _line_items(presentation.result_rows) if has_report else [],
+        "metrics": _line_items(presentation.metrics) if has_report else [],
+        **_extra_meta(job, presentation.args),
+    }
 
 
 def _results(
@@ -389,13 +500,17 @@ def _results(
     now: float,
     titles: Mapping[str, str],
     *,
+    limit: int | None = MAX_RESULTS,
+    booley_dir: Path,
+    registrations: tuple[Registration, ...],
     features: frozenset[str] = frozenset(),
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
+    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
-    """The listed finished Jobs, with pass and fail counts over them."""
+    """The listed finished Jobs, with pass/fail counts and totals over all retained Jobs."""
     rows: list[dict[str, Any]] = []
     passed = failed = 0
-    for job in finished:
+    for index, job in enumerate(finished):
         presentation = present_job_report(
             job.report or {},
             endpoint=job.record.endpoint,
@@ -405,40 +520,34 @@ def _results(
         semantic = presentation.flow_word.semantic
         passed += semantic in _PASSED
         failed += semantic in _FAILED
-        links = _result_links(job, worktree, features, flow_classes)
-        has_report = job.report is not None
-        row: dict[str, Any] = {
-            "handle": job_label(job.handle, job.record.endpoint),
-            "flow": job.record.endpoint,
-            "target": job_records.target_arg(job.record.argv),
-            "owner": _owner(job, titles),
-            "result": presentation.flow_word.value,
-            "headline": presentation.headline or None,
-            "exit_code": job.record.exit_code,
-            "ended_at": job.record.ended_at,
-            "ended_text": format_human_datetime(job.record.ended_at)
-            if job.record.ended_at
-            else None,
-            "duration_s": job_elapsed_seconds(job, now),
-            "read_at": job.record.read_at,
-            "read_text": _read_text(job),
-            "unread": bool(job.record.owner is not None and not job.record.read_at),
-            "eda_tool": bounded_text(job.recorded_eda_tools) or None,
-            "resources": _recorded_resources(job),
-            "report_url": report_url(worktree, job),
-            "facts": _line_items(presentation.result_rows) if has_report else [],
-            "metrics": _line_items(presentation.metrics) if has_report else [],
-            **_extra_meta(job, presentation.args),
-        }
-        if links:
-            row["links"] = links
-        rows.append(row)
-    return {"jobs": rows, "passed": passed, "failed": failed}
+        if limit is None or index < limit:
+            links = _job_card_links(
+                job, worktree, booley_dir, registrations, features, flow_classes, link_contributors
+            )
+            rows.append(_result_row(job, presentation, worktree, now, titles, links))
+    return {
+        "jobs": rows,
+        "total": len(finished),
+        "passed": passed,
+        "failed": failed,
+        "truncated": len(rows) < len(finished),
+    }
+
+
+def _report_link(route: str, worktree: Path, job: JobView) -> str | None:
+    if job.report_path is None:
+        return None
+    query = urlencode(
+        {"worktree": str(worktree), "report": str(job.report_path)}, errors="replace"
+    )
+    return f"{route}?{query}"
 
 
 def report_url(worktree: Path, job: JobView) -> str | None:
-    """Where the Job's report is served, or ``None`` when it has none."""
-    if job.report_path is None:
-        return None
-    query = urlencode({"worktree": str(worktree), "report": str(job.report_path)})
-    return f"/api/report?{query}"
+    """Where the Job's HTML report page is served, or ``None`` when it has none."""
+    return _report_link("/report/job", worktree, job)
+
+
+def raw_report_url(worktree: Path, job: JobView) -> str | None:
+    """Where the Job's raw JSON report is served, or ``None`` when it has none."""
+    return _report_link("/api/report", worktree, job)

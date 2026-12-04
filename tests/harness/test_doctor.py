@@ -280,6 +280,7 @@ def test_doctor_passes_interactive_checks_when_seeded(tmp_path, monkeypatch, cap
     assert rc == 0
     assert "devcontainer.json matches the spec `booley init` would write" in output
     assert "Booley files excluded from git" in output
+    assert "Bundled VS Code extensions" not in output
 
 
 @pytest.mark.parametrize("concise", [False, True])

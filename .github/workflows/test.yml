@@ -152,7 +152,10 @@ jobs:
     name: release-semantic
     needs: changes
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    # Step runtime stays bounded by the 60 s budget below; 10 m only backstops
+    # hangs without cancelling a finished job during runner finalization stalls
+    # or a cold pip-cache purge plus retries.
+    timeout-minutes: 10
     steps:
       - name: Start duration budget clock
         id: duration-clock

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -26,6 +27,8 @@ from tests.devcontainer_spec_support import build_spec
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.session_issuance_support import (
+    PREVIOUS_EDITOR_KEYS,
+    RELEASE_051_EDITOR_KEYS,
     SANDBOX_IMAGE_ID,
     install_trusted_validator,
     issue_project,
@@ -574,6 +577,15 @@ def _issue_with_retired_mcp_variable(project: Path) -> None:
     reseal(project, retire)
 
 
+def _issue_with_editor_keys(editor_keys: dict):
+    """Re-issue the Sandbox as a release that still wrote *editor_keys* (issue 6097)."""
+
+    def damage(project: Path) -> None:
+        reseal(project, lambda spec: spec.update(copy.deepcopy(editor_keys)))
+
+    return damage
+
+
 @pytest.mark.parametrize(
     ("damage", "fix", "detail"),
     [
@@ -607,6 +619,18 @@ def _issue_with_retired_mcp_variable(project: Path) -> None:
             "booley session refresh",
             "BOOLEY_MCP_DEVELOPER_AGENT",
             id="retired-mcp-variable",
+        ),
+        pytest.param(
+            _issue_with_editor_keys(PREVIOUS_EDITOR_KEYS),
+            "booley session refresh",
+            "postAttachCommand",
+            id="pre-change-spec",
+        ),
+        pytest.param(
+            _issue_with_editor_keys(RELEASE_051_EDITOR_KEYS),
+            "booley session refresh",
+            "postAttachCommand",
+            id="release-0.5.1-spec",
         ),
     ],
 )
@@ -650,6 +674,10 @@ def _write_host_egress(_project: Path, _devcontainer: Path) -> None:
     config.write_bytes(b'[sandbox]\negress = "proxied"\n')
 
 
+def _issue_previous_release_spec(project: Path, _devcontainer: Path) -> None:
+    _issue_with_editor_keys(PREVIOUS_EDITOR_KEYS)(project)
+
+
 _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
 _INIT_REMEDY = "on the host run `booley init`, then use Dev Containers: Rebuild Container"
 
@@ -675,6 +703,7 @@ _INIT_REMEDY = "on the host run `booley init`, then use Dev Containers: Rebuild 
             _write_project_toml("[agent.git]\nname = 42\n"), _CONFIG_REMEDY, id="invalid-agent-git"
         ),
         pytest.param(_edit_remote_user, None, id="devcontainer-drift"),
+        pytest.param(_issue_previous_release_spec, None, id="pre-change-spec"),
         pytest.param(
             _write_host_egress,
             "fix {config} on the host, then start the Sandbox again",
@@ -852,6 +881,8 @@ def test_no_eda_issuance_and_validation_never_open_authority_store(
     registry.chmod(0o400)
 
     spec, path, stamp = issue_project(project)
+
+    assert PREVIOUS_EDITOR_KEYS.keys().isdisjoint(spec)
 
     assert runtime_spec.validate(project, spec, path) == stamp
     docker.networks[dc.EGRESS_NETWORK] = {}
@@ -1468,6 +1499,20 @@ _CREDENTIALS = "credential environment has drifted"
             _edit_mount("/booley", lambda m: [m + ",readonly"]),
             "one exact host-authorized bind",
             id="directory-readonly",
+        ),
+        pytest.param(
+            lambda spec: spec.__setitem__(
+                "postAttachCommand", copy.deepcopy(PREVIOUS_EDITOR_KEYS["postAttachCommand"])
+            ),
+            "unsupported escape surface: postAttachCommand",
+            id="previous-release-attach-hook",
+        ),
+        pytest.param(
+            lambda spec: spec.__setitem__(
+                "customizations", copy.deepcopy(PREVIOUS_EDITOR_KEYS["customizations"])
+            ),
+            "unsupported escape surface: customizations",
+            id="previous-release-customizations",
         ),
     ],
 )

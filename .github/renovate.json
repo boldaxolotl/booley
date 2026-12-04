@@ -80,13 +80,6 @@
     "managerFilePatterns": ["/(^|/)agent-clis-package\\.json$/"]
   },
   "customDatasources": {
-    "openvsx": {
-      "defaultRegistryUrlTemplate": "https://open-vsx.org/api/-/query?namespaceName={{ lookup (split packageName '/') 0 }}&extensionName={{ lookup (split packageName '/') 1 }}&includeAllVersions=true",
-      "format": "json",
-      "transformTemplates": [
-        "{ \"releases\": extensions.{ \"version\": version, \"releaseTimestamp\": timestamp } }"
-      ]
-    },
     "chrome-for-testing": {
       "defaultRegistryUrlTemplate": "https://googlechromelabs.github.io/chrome-for-testing/known-good-versions.json",
       "format": "json",
@@ -317,34 +310,6 @@
       "currentValueTemplate": "master"
     },
     {
-      "description": "Copies of the Verilog-HDL extension pin: the devcontainer constant and the session runtime bundle list.",
-      "customType": "regex",
-      "managerFilePatterns": [
-        "/^src/booley/runtime/devcontainer\\.py$/",
-        "/^\\.github/contracts/session-runtime\\.toml$/"
-      ],
-      "matchStrings": [
-        "_HDL_VERSION = \\\"(?<currentValue>\\d+\\.\\d+\\.\\d+)\\\"",
-        "veriloghdl-(?<currentValue>\\d+\\.\\d+\\.\\d+)\\.vsix"
-      ],
-      "datasourceTemplate": "custom.openvsx",
-      "depNameTemplate": "mshr-h/veriloghdl"
-    },
-    {
-      "description": "Copies of the Live Preview extension pin: the devcontainer constant and the session runtime bundle list.",
-      "customType": "regex",
-      "managerFilePatterns": [
-        "/^src/booley/runtime/devcontainer\\.py$/",
-        "/^\\.github/contracts/session-runtime\\.toml$/"
-      ],
-      "matchStrings": [
-        "_LIVE_PREVIEW_VERSION = \\\"(?<currentValue>\\d+\\.\\d+\\.\\d+)\\\"",
-        "live-server-(?<currentValue>\\d+\\.\\d+\\.\\d+)\\.vsix"
-      ],
-      "datasourceTemplate": "custom.openvsx",
-      "depNameTemplate": "ms-vscode/live-server"
-    },
-    {
       "description": "Copy of the Ubuntu parent image tag: the supported-tools base image row.",
       "customType": "regex",
       "managerFilePatterns": ["/^docs/user/SUPPORTED-EDA-TOOLS\\.md$/"],
@@ -393,8 +358,7 @@
         "pypi",
         "npm",
         "crate",
-        "node-version",
-        "custom.openvsx"
+        "node-version"
       ],
       "minimumReleaseAge": "3 days"
     },
@@ -498,11 +462,9 @@
       "schedule": ["* * * * 1"]
     },
     {
-      "description": "sandbox-base: Node, the editor extensions and the Ubuntu parent image (also pinned in Dockerfile.riscv, held equal by tests/docker/test_sandbox_dockerfile.py).",
+      "description": "sandbox-base: Node and the Ubuntu parent image (also pinned in Dockerfile.riscv, held equal by tests/docker/test_sandbox_dockerfile.py).",
       "matchDepNames": [
         "node",
-        "mshr-h/veriloghdl",
-        "ms-vscode/live-server",
         "docker.io/library/ubuntu"
       ],
       "groupName": "sandbox-base",
@@ -567,13 +529,6 @@
       "matchDepNames": ["cocotb"],
       "prBodyNotes": [
         "Re-verify these places, which cite cocotb releases: the frozen results parser in `src/booley/flows/sim/backends/cocotb_results.py` and the example versions in `src/booley/harness/init_cmd.py` and `src/booley/runtime/project_image.py`."
-      ]
-    },
-    {
-      "description": "PR note: Verilog-HDL grammar comment.",
-      "matchDepNames": ["mshr-h/veriloghdl"],
-      "prBodyNotes": [
-        "Re-verify the grammar comment that cites this release in `src/booley/runtime/devcontainer.py`."
       ]
     },
     {

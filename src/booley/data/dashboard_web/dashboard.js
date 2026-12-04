@@ -2,18 +2,31 @@
   'use strict';
 
   var POLL_MS = 3000;
+  var RESULTS_PAGE_STEP = 50;
   var STORAGE_KEY = 'booley.dashboard.results-open';
   var FAILED = ['FAILED', 'ERROR'];
   var PASSED = 'PASSED';
 
   var headerEl = document.getElementById('worktree-header');
   var switchEl = document.getElementById('worktree-switch');
+  var statusEl = document.getElementById('worktree-status');
   var statsEl = document.getElementById('worktree-stats');
   var live = document.getElementById('live');
-  var results = document.getElementById('results');
+  var resultsSection = document.getElementById('results-section');
+  var resultsSummary = document.getElementById('results-summary');
+  var resultsList = document.getElementById('results-list');
+  var resultsFooter = document.getElementById('results-footer');
+  var searchInput = document.getElementById('results-search');
+  var matchCountEl = document.getElementById('results-match-count');
+  var clearButton = document.getElementById('results-clear');
+  var statusSelect = document.getElementById('results-filter-status');
+  var flowSelect = document.getElementById('results-filter-flow');
+  var ownerSelect = document.getElementById('results-filter-owner');
   var worktree = new URLSearchParams(location.search).get('worktree') || '';
-  var lastHeader = null;
-  var lastResultsKey = null;
+  var lastHeader = null, lastStatus = null, lastResultsData = null, lastSummary = null;
+  var lastResultsList = null, lastResultsFooter = null, lastFlowOptions = null, lastOwnerOptions = null;
+  var filterStatus = '', filterFlow = '', filterOwner = '', filterOwnerLabel = '', filterQuery = '';
+  var resultsLimit = null, loadingMore = false, pollTimer = null, pollSeq = 0;
   var openCards = Object.create(null);
   var resultsOpen = false;
   try {
@@ -21,6 +34,7 @@
   } catch (e) {
     resultsOpen = false;
   }
+  resultsSection.open = resultsOpen;
 
   function escapeHtml(value) {
     return String(value).replace(/[&<>"']/g, function (c) {
@@ -89,6 +103,24 @@
     return a.running_alone ? text + ' · a Job runs alone' : text;
   }
 
+  var STATUS_PILL = {
+    measured: 'pill-success',
+    measuring: 'pill-info',
+    unmet: 'pill-warning',
+    error: 'pill-destructive',
+    unmeasured: 'pill-neutral',
+    reviewed: 'pill-success',
+  };
+
+  function statusItemHtml(item, label) {
+    var cls = STATUS_PILL[item.state] || 'pill-neutral';
+    var link = item.report_url ?
+      '<a class="status-link" href="' + escapeHtml(item.report_url) +
+      '" aria-label="Open ' + label + '">Report</a>' : '';
+    return '<span class="status-item"><span class="pill ' + cls + ' status-pill">' +
+      escapeHtml(item.text) + '</span>' + link + '</span>';
+  }
+
   function renderHeader(h) {
     var key = h.worktree + '\0' + (h.branch === null ? '' : h.branch);
     if (key !== lastHeader) {
@@ -100,6 +132,13 @@
         '<span class="wt-path mono" title="' + pathText + '">' + pathText + '</span>';
     }
     switchEl.hidden = !(h.worktree_count > 1);
+    var statusHtml = (h.measurement ? statusItemHtml(h.measurement, 'Measurement Report') : '') +
+      (h.review ? statusItemHtml(h.review, 'Review Report') : '');
+    if (statusHtml !== lastStatus) {
+      lastStatus = statusHtml;
+      statusEl.innerHTML = statusHtml;
+      statusEl.hidden = statusHtml === '';
+    }
     var r = h.resources;
     var cpu = r.cpu_percent === null ? 'measuring' : Math.round(r.cpu_percent) + '%';
     var disk = r.disk_free_bytes === null ? 'unknown' : formatBytes(r.disk_free_bytes) + ' free';
@@ -199,6 +238,71 @@
     }).join('');
   }
 
+  function isFailed(job) { return FAILED.indexOf(job.result) !== -1; }
+  function isPassed(job) { return job.result.indexOf(PASSED) === 0; }
+  function jobOwnerKey(job) { return job.owner_key || job.owner || ''; }
+  function resultsTotal(r) { return typeof r.total === 'number' ? r.total : r.jobs.length; }
+  function hasActiveFilters() { return Boolean(filterStatus || filterFlow || filterOwner || filterQuery); }
+
+  function matchesFilters(job) {
+    if (filterStatus === 'passed' && !isPassed(job)) return false;
+    if (filterStatus === 'failed' && !isFailed(job)) return false;
+    if (filterFlow && job.flow !== filterFlow) return false;
+    if (filterOwner && jobOwnerKey(job) !== filterOwner) return false;
+    var q = filterQuery.trim().toLowerCase();
+    if (!q) return true;
+    return [job.handle, job.flow, job.target, job.owner, job.headline].some(function (v) {
+      return Boolean(v) && String(v).toLowerCase().indexOf(q) !== -1;
+    });
+  }
+
+  function flowOptions(jobs) {
+    var seen = {}, values = [];
+    jobs.forEach(function (j) {
+      if (j.flow && !seen[j.flow]) { seen[j.flow] = true; values.push(j.flow); }
+    });
+    if (filterFlow && !seen[filterFlow]) values.push(filterFlow);
+    values.sort();
+    return [['', 'All']].concat(values.map(function (v) { return [v, v]; }));
+  }
+
+  function ownerOptions(jobs) {
+    var labels = {}, keys = [];
+    jobs.forEach(function (j) {
+      var k = jobOwnerKey(j);
+      if (k && !Object.prototype.hasOwnProperty.call(labels, k)) {
+        labels[k] = j.owner || k;
+        keys.push(k);
+      }
+    });
+    if (filterOwner) {
+      if (Object.prototype.hasOwnProperty.call(labels, filterOwner)) filterOwnerLabel = labels[filterOwner];
+      else { labels[filterOwner] = filterOwnerLabel || filterOwner; keys.push(filterOwner); }
+    }
+    keys.sort(function (a, b) {
+      var la = labels[a].toLowerCase(), lb = labels[b].toLowerCase();
+      return la < lb ? -1 : la > lb ? 1 : (a < b ? -1 : a > b ? 1 : 0);
+    });
+    return [['', 'All']].concat(keys.map(function (k) { return [k, labels[k]]; }));
+  }
+
+  function syncSelectOptions(selectEl, options, currentValue, lastKey) {
+    if (document.activeElement === selectEl) return lastKey;
+    var key = options.map(function (o) { return o[0] + '\0' + o[1]; }).join('\x01');
+    if (key === lastKey) return lastKey;
+    selectEl.innerHTML = options.map(function (o) {
+      return '<option value="' + escapeHtml(o[0]) + '">' + escapeHtml(o[1]) + '</option>';
+    }).join('');
+    selectEl.value = currentValue;
+    return key;
+  }
+
+  function reconcileSelects() {
+    if (!lastResultsData) return;
+    lastFlowOptions = syncSelectOptions(flowSelect, flowOptions(lastResultsData.jobs), filterFlow, lastFlowOptions);
+    lastOwnerOptions = syncSelectOptions(ownerSelect, ownerOptions(lastResultsData.jobs), filterOwner, lastOwnerOptions);
+  }
+
   function isSafeCardUrl(url) {
     if (typeof url !== 'string' || url.charAt(0) !== '/' || url.indexOf('//') === 0 || /[\x00-\x1f\x7f\\]/.test(url)) return false;
     if (typeof URL === 'function' && location && location.origin) {
@@ -207,23 +311,34 @@
     return true;
   }
 
+  function linkAnchor(cls, label, url) {
+    if (!isSafeCardUrl(url) || !hasVal(label)) return '';
+    return '<a class="' + cls + '" href="' + escapeHtml(url) + '">' + escapeHtml(label) + '</a>';
+  }
+
   function cardLinksHtml(job) {
-    var report = job.report_url ? '<a class="report-link" href="' + escapeHtml(job.report_url) + '">Report</a>' : '';
-    var items = Array.isArray(job.links) ? job.links.map(function (item) {
-      if (!item || typeof item !== 'object') return '';
-      if (isSafeCardUrl(item.url) && typeof item.label === 'string' && item.label) {
-        return '<a class="card-link" href="' + escapeHtml(item.url) + '">' + escapeHtml(item.label) + '</a>';
-      }
-      return typeof item.note === 'string' && item.note ? '<span class="card-link-note">' + escapeHtml(item.note) + '</span>' : '';
-    }).filter(Boolean) : [];
-    if (!items.length) return report;
-    if (report) items.push(report);
-    return '<span class="card-links">' + items.join('') + '</span>';
+    var items = [];
+    if (job.report_url) items.push(linkAnchor('card-link report-link', 'Report', job.report_url));
+    if (Array.isArray(job.links)) {
+      job.links.forEach(function (item) {
+        if (!item || typeof item !== 'object') return;
+        if (isSafeCardUrl(item.url) && typeof item.label === 'string' && item.label) {
+          var kind = typeof item.kind === 'string' && /^[a-z0-9-]+$/.test(item.kind) ? ' card-link-' + item.kind : '';
+          items.push('<a class="card-link' + kind + '" href="' + escapeHtml(item.url) + '">' + escapeHtml(item.label) + '</a>');
+          return;
+        }
+        if (typeof item.note === 'string' && item.note) {
+          items.push('<span class="card-link-note">' + escapeHtml(item.note) + '</span>');
+        }
+      });
+    }
+    items = items.filter(Boolean);
+    return items.length ? '<div class="card-links">' + items.join('') + '</div>' : '';
   }
 
   function resultCardHtml(job) {
-    var failed = FAILED.indexOf(job.result) !== -1;
-    var passed = job.result.indexOf(PASSED) === 0;
+    var failed = isFailed(job);
+    var passed = isPassed(job);
     var pill = failed ? 'pill-destructive' :
       job.result === PASSED ? 'pill-success' :
       passed ? 'pill-warning' : 'pill-neutral';
@@ -234,7 +349,6 @@
     var headline = job.headline ? '<div class="card-headline">' + escapeHtml(job.headline) + '</div>' : '';
     var ended = job.ended_text ? '<span class="ended">' + escapeHtml(job.ended_text) + '</span>' : '';
     var unread = job.unread ? '<span class="pill pill-neutral unread-pill">unread</span>' : '';
-    var links = cardLinksHtml(job);
     var r = job.resources;
     var meta = metaRow('Run ID', job.run_id, true) +
       metaRow('Exit code', hasVal(job.exit_code) ? String(job.exit_code) : '', true) +
@@ -249,25 +363,76 @@
       '</strong><span class="mono handle">' + escapeHtml(job.handle) + '</span>' +
       target + when + '</div>' + headline + metricsHtml(job.metrics) +
       '<div class="card-meta muted"><span class="owner">' + escapeHtml(job.owner) + '</span>' +
-      ended + unread + links + '</div>' + detailsHtml(cardKey(job), meta, factsHtml(job.facts)) + '</article>';
+      ended + unread + '</div>' + cardLinksHtml(job) + detailsHtml(cardKey(job), meta, factsHtml(job.facts)) + '</article>';
   }
 
-  function resultsInner(r) {
+  function summaryHtml(r) {
     var passCls = r.passed > 0 ? 'pill-success' : 'pill-neutral';
     var failCls = r.failed > 0 ? 'pill-destructive' : 'pill-neutral';
-    return '<summary class="results-summary"><span class="chev" aria-hidden="true">&#9656;</span>' +
-      '<span>Results</span><span class="muted results-count">(' + r.jobs.length + ')</span>' +
+    return '<span class="chev" aria-hidden="true">&#9656;</span>' +
+      '<span>Results</span><span class="muted results-count">(' + resultsTotal(r) + ')</span>' +
       '<span class="results-pills"><span class="pill ' + passCls + '">' + r.passed + ' passed</span>' +
-      '<span class="pill ' + failCls + '">' + r.failed + ' failed</span></span></summary>' +
-      r.jobs.map(resultCardHtml).join('');
+      '<span class="pill ' + failCls + '">' + r.failed + ' failed</span></span>';
   }
 
-  function writeResults(resultsData) {
-    var key = resultsData && resultsData.jobs.length ? JSON.stringify(resultsData) : '';
-    if (key === lastResultsKey) return;
-    lastResultsKey = key;
-    results.innerHTML = key === '' ? '' :
-      '<details id="results-section"' + (resultsOpen ? ' open' : '') + '>' + resultsInner(resultsData) + '</details>';
+  function footerHtml(r) {
+    if (!r.truncated) return '';
+    var dis = loadingMore ? ' disabled' : '';
+    return '<span class="muted">Showing ' + r.jobs.length + ' of ' + resultsTotal(r) + '</span>' +
+      '<span class="results-footer-actions"><button type="button" data-action="load-more"' + dis +
+      '>Load more</button><button type="button" data-action="show-all"' + dis + '>Show all</button></span>';
+  }
+
+  function hideResults() {
+    lastResultsData = null;
+    resultsSection.hidden = true;
+    resultsFooter.hidden = true;
+    if (lastSummary !== null) { lastSummary = null; resultsSummary.innerHTML = ''; }
+    if (lastResultsList !== null) { lastResultsList = null; resultsList.innerHTML = ''; }
+    if (lastResultsFooter !== null) { lastResultsFooter = null; resultsFooter.innerHTML = ''; }
+    lastFlowOptions = lastOwnerOptions = null;
+  }
+
+  function renderResultsBody(r) {
+    var active = hasActiveFilters();
+    var matched = active ? r.jobs.filter(matchesFilters) : r.jobs;
+    clearButton.hidden = !active;
+    matchCountEl.hidden = !active;
+    matchCountEl.textContent = active ? (matched.length + ' of ' + r.jobs.length + ' shown') : '';
+    var listHtml = matched.length ? matched.map(resultCardHtml).join('') :
+      '<div class="card results-empty"><p class="muted">No Jobs match the current filters.</p>' +
+      '<button type="button" data-action="clear-filters">Clear filters</button></div>';
+    if (listHtml !== lastResultsList) { lastResultsList = listHtml; resultsList.innerHTML = listHtml; }
+    var foot = footerHtml(r);
+    resultsFooter.hidden = foot === '';
+    if (foot !== lastResultsFooter) { lastResultsFooter = foot; resultsFooter.innerHTML = foot; }
+  }
+
+  function renderResults(r) {
+    if (resultsTotal(r) === 0) { hideResults(); return; }
+    lastResultsData = r;
+    resultsSection.hidden = false;
+    var sum = summaryHtml(r);
+    if (sum !== lastSummary) { lastSummary = sum; resultsSummary.innerHTML = sum; }
+    reconcileSelects();
+    renderResultsBody(r);
+  }
+
+  function clearFilters() {
+    filterStatus = filterFlow = filterOwner = filterOwnerLabel = filterQuery = '';
+    statusSelect.value = flowSelect.value = ownerSelect.value = searchInput.value = '';
+    reconcileSelects();
+    if (lastResultsData) renderResultsBody(lastResultsData);
+  }
+
+  function requestMore(nextLimit) {
+    resultsLimit = nextLimit;
+    loadingMore = true;
+    if (lastResultsData) {
+      var foot = footerHtml(lastResultsData);
+      if (foot !== lastResultsFooter) { lastResultsFooter = foot; resultsFooter.innerHTML = foot; }
+    }
+    poll();
   }
 
   function showSnapshot(s) {
@@ -275,21 +440,30 @@
     s.now.concat(s.results.jobs).forEach(function (j) { var k = cardKey(j); if (k) alive[k] = true; });
     Object.keys(openCards).forEach(function (id) { if (!alive[id]) delete openCards[id]; });
     renderHeader(s.header);
-    var empty = s.now.length === 0 && s.results.jobs.length === 0;
+    var empty = s.now.length === 0 && resultsTotal(s.results) === 0;
     live.innerHTML = empty ?
       '<p class="muted empty-state">No Jobs have run in this worktree yet.</p>' :
       (s.now.length ? nowHtml(s.now) : '');
-    writeResults(s.results);
+    renderResults(s.results);
   }
 
   function showError(message) {
     lastHeader = null;
+    lastStatus = null;
     headerEl.innerHTML = '<span class="brand">Booley Dashboard</span>';
     switchEl.hidden = true;
+    statusEl.innerHTML = '';
+    statusEl.hidden = true;
     statsEl.innerHTML = '';
     statsEl.hidden = true;
     live.innerHTML = '<div class="error">' + escapeHtml(message) + '</div>';
-    writeResults(null);
+    hideResults();
+  }
+
+  function clickAction(event) {
+    var t = event.target;
+    if (t && typeof t.closest === 'function') t = t.closest('[data-action]');
+    return t && t.dataset ? t.dataset.action : '';
   }
 
   function handleCardToggle(event) {
@@ -299,38 +473,66 @@
     else delete openCards[t.dataset.cardKey];
   }
   live.addEventListener('toggle', handleCardToggle, true);
-  results.addEventListener('toggle', function (event) {
-    var target = event.target;
-    if (!target) return;
-    if (target.dataset && target.dataset.cardKey) { handleCardToggle(event); return; }
-    if (target.id !== 'results-section') return;
-    resultsOpen = Boolean(target.open);
-    try {
-      localStorage.setItem(STORAGE_KEY, resultsOpen ? 'true' : 'false');
-    } catch (e) {
-      // Storage is blocked: the state lasts until the page closes.
+  resultsList.addEventListener('toggle', handleCardToggle, true);
+
+  resultsSection.addEventListener('toggle', function () {
+    resultsOpen = Boolean(resultsSection.open);
+    try { localStorage.setItem(STORAGE_KEY, resultsOpen ? 'true' : 'false'); } catch (e) { /* blocked */ }
+  });
+
+  function rerender() { if (lastResultsData) renderResultsBody(lastResultsData); }
+  searchInput.addEventListener('input', function () { filterQuery = searchInput.value || ''; rerender(); });
+  statusSelect.addEventListener('change', function () { filterStatus = statusSelect.value || ''; rerender(); });
+  flowSelect.addEventListener('change', function () { filterFlow = flowSelect.value || ''; rerender(); });
+  ownerSelect.addEventListener('change', function () {
+    filterOwner = ownerSelect.value || '';
+    filterOwnerLabel = '';
+    if (filterOwner && lastResultsData) {
+      var found = lastResultsData.jobs.find(function (j) { return jobOwnerKey(j) === filterOwner; });
+      if (found) filterOwnerLabel = found.owner || filterOwner;
     }
-  }, true);
+    rerender();
+  });
+  flowSelect.addEventListener('blur', reconcileSelects);
+  ownerSelect.addEventListener('blur', reconcileSelects);
+  clearButton.addEventListener('click', clearFilters);
+  resultsList.addEventListener('click', function (e) { if (clickAction(e) === 'clear-filters') clearFilters(); });
+  resultsFooter.addEventListener('click', function (e) {
+    var action = clickAction(e);
+    if (action === 'load-more') {
+      var loaded = lastResultsData ? lastResultsData.jobs.length : 0;
+      var base = typeof resultsLimit === 'number' ? resultsLimit : RESULTS_PAGE_STEP;
+      requestMore(Math.max(base, loaded) + RESULTS_PAGE_STEP);
+    } else if (action === 'show-all') requestMore('all');
+  });
+
+  function snapshotUrl() {
+    var params = { worktree: worktree };
+    if (resultsLimit !== null) params.results_limit = String(resultsLimit);
+    return '/api/snapshot?' + new URLSearchParams(params);
+  }
 
   function poll() {
-    fetch('/api/snapshot?' + new URLSearchParams({ worktree: worktree }), { cache: 'no-store' })
+    if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
+    var seq = ++pollSeq;
+    fetch(snapshotUrl(), { cache: 'no-store' })
       .then(function (response) {
         return response.json().then(function (body) {
-          if (response.ok) {
-            showSnapshot(body);
-          } else {
-            showError(body.error);
-          }
+          if (seq !== pollSeq) return;
+          loadingMore = false;
+          if (response.ok) showSnapshot(body); else showError(body.error);
         }, function () {
+          if (seq !== pollSeq) return;
+          loadingMore = false;
           showError('The Dashboard server answered HTTP ' + response.status + ' without an error message.');
         });
       })
       .catch(function (err) {
+        if (seq !== pollSeq) return;
+        loadingMore = false;
         showError('The Dashboard server did not answer: ' + (err && err.message ? err.message : err));
       })
-      .then(function () {
-        setTimeout(poll, POLL_MS);
-      });
+      .then(function () { if (seq === pollSeq) pollTimer = setTimeout(poll, POLL_MS); });
   }
 
   poll();

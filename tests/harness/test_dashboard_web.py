@@ -232,8 +232,13 @@ def _claim(mib: float, **kw) -> dict:
     return job_slots.MemoryClaim(6144.0, reservation_mb=mib, **kw).to_payload()
 
 
-def _snapshot(client: TestClient, worktree: Path | str) -> dict:
-    response = client.get("/api/snapshot", params={"worktree": str(worktree)})
+def _snapshot(
+    client: TestClient, worktree: Path | str, *, results_limit: int | str | None = None
+) -> dict:
+    params = {"worktree": str(worktree)}
+    if results_limit is not None:
+        params["results_limit"] = str(results_limit)
+    response = client.get("/api/snapshot", params=params)
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -458,35 +463,53 @@ def test_a_job_without_a_thread_is_owned_by_its_client_or_you(client, owner):
     assert _owner(SimpleNamespace(record=record), {}) == owner
 
 
-def test_report_route_serves_only_reports_of_the_named_worktree(world, monkeypatch):
+@pytest.mark.parametrize(
+    "route", ["/api/report", "/report/job"], ids=["api-report", "html-report"]
+)
+def test_report_route_serves_only_reports_of_the_named_worktree(world, monkeypatch, route):
     _job(world, "run-wt", world.wt, report={"passed": True})
     _job(world, "run-other", world.other, report={"secret": 1})
     (world.wt / "secret.json").write_bytes(b'{"secret": 2}')
     other_report = world.booley / "job_logs/sess1/.runtime/flow-reports/sim/run-other"
 
     with _client(world, monkeypatch) as client:
-        url = _snapshot(client, world.wt)["results"]["jobs"][0]["report_url"]
+        row = _snapshot(client, world.wt)["results"]["jobs"][0]
+        url = row["raw_report_url"] if route == "/api/report" else row["report_url"]
+        assert url.startswith(f"{route}?")
         served = client.get(url)
         foreign = client.get(
-            "/api/report",
-            params={"worktree": str(world.wt), "report": str(other_report / "report.json")},
+            route, params={"worktree": str(world.wt), "report": str(other_report / "report.json")}
         )
         stray = client.get(
-            "/api/report",
-            params={"worktree": str(world.wt), "report": str(world.wt / "secret.json")},
+            route, params={"worktree": str(world.wt), "report": str(world.wt / "secret.json")}
         )
-        bare = client.get("/api/report", params={"worktree": str(world.wt)})
+        bare = client.get(route, params={"worktree": str(world.wt)})
+        missing_wt = client.get(route, params={"report": "x"})
+        relative_wt = client.get(route, params={"worktree": "wt", "report": "x"})
+        unknown_wt = client.get(
+            route, params={"worktree": str(world.main.parent / "nowhere"), "report": "x"}
+        )
         elsewhere = client.get(
             url.replace(quote(str(world.wt), safe=""), quote(str(world.main), safe=""))
         )
+        (world.main / ".git" / "HEAD").write_bytes(b"garbage\n")
+        unlistable = client.get(url)
 
     assert served.status_code == 200
-    assert served.json() == {"run_id": "run-wt", "passed": True}
-    assert served.headers["content-type"].startswith("application/json")
+    if route == "/api/report":
+        assert served.json() == {"run_id": "run-wt", "passed": True}
+        assert served.headers["content-type"].startswith("application/json")
+    else:
+        assert served.headers["content-type"].startswith("text/html")
+        assert "Back to Dashboard" in served.text
     assert (foreign.status_code, stray.status_code) == (404, 404)
     assert "secret" not in foreign.text + stray.text
-    assert bare.status_code == 400
-    assert elsewhere.status_code == 404
+    assert (bare.status_code, missing_wt.status_code, relative_wt.status_code) == (400, 400, 400)
+    assert (unknown_wt.status_code, elsewhere.status_code, unlistable.status_code) == (
+        404,
+        404,
+        503,
+    )
 
 
 def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatch):
@@ -580,7 +603,13 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
     second_run = next(row for row in second["now"] if row["run_id"] == "run-r")
     if hasattr(os, "sysconf"):
         assert second_run["resources"]["cpu_percent"] == pytest.approx(50.0)
-    assert first["results"] == {"jobs": [], "passed": 0, "failed": 0}
+    assert first["results"] == {
+        "jobs": [],
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "truncated": False,
+    }
 
 
 def test_results_are_newest_first_capped_with_counts_and_report_links(world, monkeypatch):
@@ -633,9 +662,17 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
 
     with _client(world, monkeypatch) as client:
         body = _snapshot(client, world.wt)
-        linked = client.get(body["results"]["jobs"][0]["report_url"])
+        first_job = body["results"]["jobs"][0]
+        assert isinstance(first_job.get("raw_report_url"), str)
+        linked = client.get(first_job["report_url"])
+        raw = client.get(first_job["raw_report_url"])
+        limits = {
+            k: _snapshot(client, world.wt, results_limit=k)["results"]
+            for k in (52, "all", 10, "999999999999999999999999999999")
+        }
 
-    jobs = body["results"]["jobs"]
+    res = body["results"]
+    jobs = res["jobs"]
     assert len(jobs) == 50
     stamps = [row["ended_at"] or row["started_at"] for row in jobs]
     assert stamps == sorted(stamps, reverse=True)
@@ -645,7 +682,7 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         "t3",
         "you",
     )
-    assert (body["results"]["passed"], body["results"]["failed"]) == (18, 31)
+    assert (res["passed"], res["failed"], res["total"], res["truncated"]) == (19, 33, 53, True)
     by_target = {row["target"]: row for row in jobs}
     assert (jobs[1]["result"], by_target["t10"]["result"]) == ("PASSED", "CANCELLED")
     assert by_target["t12"] == {
@@ -655,6 +692,7 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         "flow": "sim",
         "target": "t12",
         "owner": "you",
+        "owner_key": "you",
         "result": "PASSED",
         "headline": "2/2 tests passed · grade pass",
         "exit_code": 0,
@@ -674,9 +712,13 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         ],
         "resources": {"cpu_s": 2.0, "peak_rss_bytes": 64 * MIB},
         "report_url": by_target["t12"]["report_url"],
+        "raw_report_url": by_target["t12"]["raw_report_url"],
+        "links": [],
         "facts": [{"label": "t12", "value": "2/2 tests passed · grade pass", "semantic": ""}],
         "metrics": [{"label": "Tests", "value": "2/2 passed", "semantic": "pass"}],
     }
+    assert by_target["t12"]["report_url"].startswith("/report/job?")
+    assert by_target["t12"]["raw_report_url"].startswith("/api/report?")
     assert (
         by_target["t13"]["result"],
         by_target["t13"]["read_text"],
@@ -697,6 +739,7 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
     ) == (None, "12:00 · 08 OCT 2026 · 0s after end", "12:00 · 08 OCT 2026")
     assert (
         by_target["t20"]["report_url"],
+        by_target["t20"]["raw_report_url"],
         by_target["t20"]["headline"],
         by_target["t20"]["eda_tool"],
         by_target["t20"]["resources"],
@@ -704,10 +747,51 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         by_target["t20"]["unread"],
         by_target["t20"]["facts"],
         by_target["t20"]["metrics"],
-    ) == (None, None, None, None, None, False, [], [])
+    ) == (None, None, None, None, None, None, False, [], [])
     assert all("criterion" not in row for row in jobs)
-    assert linked.status_code == 200
-    assert linked.json() == {"run_id": "run-sa", "criterion_key": "k", "criterion_met": True}
+    assert linked.status_code == 200 and linked.headers["content-type"].startswith("text/html")
+    assert "Back to Dashboard" in linked.text
+    assert raw.status_code == 200
+    assert raw.json() == {"run_id": "run-sa", "criterion_key": "k", "criterion_met": True}
+    lim52, lim_all, lim10, lim_huge = limits.values()
+    assert (
+        len(lim52["jobs"]),
+        lim52["jobs"][-1]["target"],
+        lim52["truncated"],
+        lim52["total"],
+        lim52["passed"],
+        lim52["failed"],
+    ) == (52, "t1", True, 53, 19, 33)
+    assert (
+        len(lim_all["jobs"]),
+        lim_all["jobs"][-1]["target"],
+        lim_all["truncated"],
+        lim_all["total"],
+        lim_all["passed"],
+        lim_all["failed"],
+    ) == (53, "t0", False, 53, 19, 33)
+    assert (
+        len(lim10["jobs"]),
+        lim10["total"],
+        lim10["truncated"],
+        len(lim_huge["jobs"]),
+        lim_huge["truncated"],
+    ) == (10, 53, True, 53, False)
+
+
+def test_snapshot_rejects_invalid_results_limit(world, monkeypatch):
+    _job(world, "run-leak", world.wt, target="leak")
+    bad_values = ("", "0", "-1", "abc", "1.5", "+5", " 5 ", "1_0", "ALL", "9" * 5000)
+
+    with _client(world, monkeypatch) as client:
+        for value in bad_values:
+            response = client.get(
+                "/api/snapshot", params={"worktree": str(world.wt), "results_limit": value}
+            )
+            assert response.status_code == 400, value
+            body = response.json()
+            assert list(body) == ["error"], value
+            assert "leak" not in response.text, value
 
 
 def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
@@ -1023,9 +1107,14 @@ def _page_js(client: TestClient) -> str:
     return response.text
 
 
-def _reply(client: TestClient, worktree: Path | str) -> dict:
+def _reply(
+    client: TestClient, worktree: Path | str, *, results_limit: int | str | None = None
+) -> dict:
     """What the page's `fetch` would get: the status and JSON body of one snapshot request."""
-    response = client.get("/api/snapshot", params={"worktree": str(worktree)})
+    params = {"worktree": str(worktree)}
+    if results_limit is not None:
+        params["results_limit"] = str(results_limit)
+    response = client.get("/api/snapshot", params=params)
     return {"status": response.status_code, "body": response.json()}
 
 
@@ -1235,6 +1324,7 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
     assert probe["delays"] == [3000, 3000]
     one, two = probe["renders"]
     report_url = next(j for j in first["body"]["results"]["jobs"] if j["report_url"])["report_url"]
+    assert report_url.startswith("/report/job?")
     for text in (
         str(world.wt),
         f'title="{html.escape(str(world.wt))}"',
@@ -1391,7 +1481,10 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
             "responses": [first, second, third],
             "steps": [
                 {"toggle": "live", "target": {"dataset": {"cardKey": key_r}, "open": True}},
-                {"toggle": "results", "target": {"dataset": {"cardKey": key_p}, "open": True}},
+                {
+                    "toggle": "results-list",
+                    "target": {"dataset": {"cardKey": key_p}, "open": True},
+                },
                 {"poll": True},
                 {"toggle": "live", "target": {"dataset": {"cardKey": key_r}, "open": False}},
                 {"poll": True},
@@ -1589,6 +1682,294 @@ def test_page_shows_the_snapshot_error_instead_of_jobs(world, tmp_path, monkeypa
             assert bad not in last, (kind, bad)
 
 
+def _copy_reply_with_owner(reply: dict, owner_key: str, new_owner: str) -> dict:
+    body = json.loads(json.dumps(reply["body"]))
+    for row in body["results"]["jobs"]:
+        if row.get("owner_key") == owner_key:
+            row["owner"] = new_owner
+    return {"status": reply["status"], "body": body}
+
+
+def test_dashboard_js_element_ids_exist_in_index_html(world, monkeypatch):
+    with _client(world, monkeypatch) as client:
+        html = client.get("/", params={"worktree": str(world.wt)}).text
+        js = client.get("/assets/dashboard.js").text
+    html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+    js_ids = set(re.findall(r"document\.getElementById\(['\"]([^'\"]+)['\"]\)", js))
+    assert js_ids <= html_ids
+
+
+def test_results_filters_search_and_clear(world, monkeypatch, tmp_path):
+    sim_report = {
+        "detail": {
+            "records": {
+                "uart": {"observation_counts": {"functional": {"pass": 2}}, "grade": "pass"}
+            }
+        }
+    }
+    lint_report = {"detail": {"total_warnings": 3, "eda_tools": {"lint_rtl": "verilator"}}}
+    _job(world, "r-sim", world.wt, endpoint="sim", target="uart_tb", report=sim_report)
+    _job(
+        world,
+        "r-lint",
+        world.wt,
+        endpoint="lint",
+        target="alu_rtl",
+        client="claude",
+        thread="t3-claude-thread-1a2b3c4d",
+        report=lint_report,
+    )
+    _job(world, "r-fail", world.wt, endpoint="sim", target="fifo_tb", exit_code=1)
+    _job(
+        world,
+        "r-err",
+        world.wt,
+        endpoint="reviewer",
+        target="dma_rtl",
+        client="codex",
+        thread="codex-thread-9c0d1e2f",
+        exit_code=2,
+    )
+    _job(
+        world,
+        "r-can",
+        world.wt,
+        endpoint="sim",
+        target="spi_tb",
+        status="cancelled",
+        exit_code=130,
+    )
+
+    with _client(world, monkeypatch) as client:
+        snap = _reply(client, world.wt)
+        js = _page_js(client)
+
+    by_target = {row["target"]: row for row in snap["body"]["results"]["jobs"]}
+    assert by_target["uart_tb"].get("headline") == "2/2 tests passed · grade pass"
+    assert by_target["alu_rtl"].get("headline") == "Lint: 3 warnings · verilator"
+    assert by_target["alu_rtl"].get("owner_key") == "claude:t3-claude-thread-1a2b3c4d"
+    assert by_target["uart_tb"].get("owner_key") == "you"
+
+    steps = [
+        {"toggle": "results-section", "open": True},
+        {"change": "results-filter-status", "value": "failed"},
+        {"change": "results-filter-status", "value": "passed"},
+        {"change": "results-filter-flow", "value": "lint"},
+        {"click": "results-clear"},
+        {"change": "results-filter-owner", "value": "codex:codex-thread-9c0d1e2f"},
+        {"click": "results-clear"},
+        {"input": "results-search", "value": "VERILATOR"},
+        {"input": "results-search", "value": "2/2 TESTS PASSED"},
+        {"input": "results-search", "value": "no-such-job"},
+        {"click": "results-list", "target": {"dataset": {"action": "clear-filters"}}},
+    ]
+    probe = _run_page(
+        js,
+        {
+            "search": _search(world.wt),
+            "hidden": [
+                "results-section",
+                "results-clear",
+                "results-match-count",
+                "results-footer",
+            ],
+            "responses": [snap],
+            "steps": steps,
+        },
+        tmp_path,
+    )
+    views = probe["views"]
+    assert all(f in views[0]["results-filter-flow"]["html"] for f in ("sim", "lint", "reviewer"))
+    assert "claude:t3-claude-thread-1a2b3c4d" in views[0]["results-filter-owner"]["html"]
+    # Step 2: status=failed -> fifo_tb and dma_rtl only
+    assert (
+        "fifo_tb" in views[2]["results-list"]["html"]
+        and "dma_rtl" in views[2]["results-list"]["html"]
+    )
+    assert (
+        "uart_tb" not in views[2]["results-list"]["html"]
+        and "spi_tb" not in views[2]["results-list"]["html"]
+    )
+    # Step 3: status=passed -> uart_tb (PASSED) and alu_rtl (PASSED with warnings)
+    assert (
+        "uart_tb" in views[3]["results-list"]["html"]
+        and "alu_rtl" in views[3]["results-list"]["html"]
+    )
+    assert "fifo_tb" not in views[3]["results-list"]["html"]
+    # Step 4: status=passed + flow=lint -> alu_rtl only; match count & clear visible
+    assert (
+        "alu_rtl" in views[4]["results-list"]["html"]
+        and "uart_tb" not in views[4]["results-list"]["html"]
+    )
+    assert views[4]["results-clear"]["hidden"] is False
+    assert views[4]["results-match-count"]["text"] == "1 of 5 shown"
+    # Step 5: toolbar clear resets all
+    assert views[5]["results-clear"]["hidden"] is True
+    assert (
+        "fifo_tb" in views[5]["results-list"]["html"]
+        and "uart_tb" in views[5]["results-list"]["html"]
+    )
+    # Step 6: owner=codex thread -> dma_rtl only
+    assert (
+        "dma_rtl" in views[6]["results-list"]["html"]
+        and "alu_rtl" not in views[6]["results-list"]["html"]
+    )
+    # Step 8 & 9: case-insensitive search matches real snapshot headlines
+    assert (
+        "alu_rtl" in views[8]["results-list"]["html"]
+        and "uart_tb" not in views[8]["results-list"]["html"]
+    )
+    assert (
+        "uart_tb" in views[9]["results-list"]["html"]
+        and "alu_rtl" not in views[9]["results-list"]["html"]
+    )
+    # Step 10: zero-match message + Clear filters button; step 11: empty-state clear restores all
+    assert "No Jobs match the current filters." in views[10]["results-list"]["html"]
+    assert 'data-action="clear-filters"' in views[10]["results-list"]["html"]
+    assert views[11]["results-search"]["value"] == ""
+    assert "spi_tb" in views[11]["results-list"]["html"]
+
+
+def test_results_filters_and_focus_survive_polling(world, monkeypatch, tmp_path):
+    thread = "t3-claude-thread-1a2b3c4d"
+    owner_key = f"claude:{thread}"
+    _job(world, "r-1", world.wt, endpoint="sim", target="uart_a", client="claude", thread=thread)
+    _job(world, "r-2", world.wt, endpoint="lint", target="spi_a")
+
+    with _client(world, monkeypatch) as client:
+        r1 = _reply(client, world.wt)
+        _job(
+            world,
+            "r-3",
+            world.wt,
+            endpoint="synth",
+            target="uart_b",
+            client="claude",
+            thread=thread,
+            ended="2026-10-08T10:00:10Z",
+        )
+        _job(world, "r-4", world.wt, endpoint="lint", target="i2c_b", ended="2026-10-08T10:00:11Z")
+        r2 = _copy_reply_with_owner(_reply(client, world.wt), owner_key, "Fix the UART")
+        r3 = _copy_reply_with_owner(_reply(client, world.wt), owner_key, "UART ready")
+        js = _page_js(client)
+
+    steps = [
+        {"toggle": "results-section", "open": True},
+        {"focus_id": "results-search"},
+        {"input": "results-search", "value": "uart"},
+        {"focus_id": "results-filter-flow"},
+        {"poll": True},
+        {"blur": "results-filter-flow"},
+        {"click": "results-clear"},
+        {"change": "results-filter-owner", "value": owner_key},
+        {"poll": True},
+    ]
+    probe = _run_page(
+        js,
+        {
+            "search": _search(world.wt),
+            "hidden": [
+                "results-section",
+                "results-clear",
+                "results-match-count",
+                "results-footer",
+            ],
+            "responses": [r1, r2, r3],
+            "steps": steps,
+        },
+        tmp_path,
+    )
+    views = probe["views"]
+    # While #results-search had "uart" and #results-filter-flow was focused across poll 2:
+    assert "uart_b" in views[5].get("results-list", {}).get("html", "")
+    assert "i2c_b" not in views[5]["results-list"]["html"]
+    assert views[5]["results-section"]["open"] is True
+    assert views[5]["results-section"]["writes"] == 0
+    assert views[5].get("results-toolbar", {}).get("writes", 0) == 0
+    assert views[5]["results-search"]["writes"] == 0
+    assert views[5]["results-filter-status"]["writes"] == 0
+    assert views[5]["results-search"]["value"] == "uart"
+    # Focused flow select deferred adding "synth" until blur
+    assert views[5]["results-filter-flow"]["writes"] == views[4]["results-filter-flow"]["writes"]
+    assert "synth" not in views[5]["results-filter-flow"]["html"]
+    assert "synth" in views[6]["results-filter-flow"]["html"]
+    # Owner filter stays matched across title resolution ("Fix the UART" -> "UART ready")
+    assert (
+        "uart_a" in views[8]["results-list"]["html"]
+        and "spi_a" not in views[8]["results-list"]["html"]
+    )
+    assert "Fix the UART" in views[8]["results-filter-owner"]["html"]
+    assert views[9]["results-filter-owner"]["value"] == owner_key
+    assert "UART ready" in views[9]["results-filter-owner"]["html"]
+    assert (
+        "uart_a" in views[9]["results-list"]["html"]
+        and "i2c_b" not in views[9]["results-list"]["html"]
+    )
+
+
+def test_results_load_more_and_show_all_update_polling(world, monkeypatch, tmp_path):
+    for i in range(110):
+        mm, ss = divmod(i, 60)
+        _job(
+            world, f"run-{i}", world.wt, target=f"t{i}", ended=f"2026-10-08T10:{mm:02d}:{ss:02d}Z"
+        )
+
+    with _client(world, monkeypatch) as client:
+        r50 = _reply(client, world.wt)
+        r100 = _reply(client, world.wt, results_limit=100)
+        r_all = _reply(client, world.wt, results_limit="all")
+        js = _page_js(client)
+
+    steps = [
+        {"toggle": "results-section", "open": True},
+        {"click": "results-footer", "target": {"dataset": {"action": "load-more"}}},
+        {"poll": True},
+        {"poll": True},  # held stale 50-job response
+        {"click": "results-footer", "target": {"dataset": {"action": "show-all"}}},
+        {"release": "/api/snapshot"},
+        {"poll": True},
+    ]
+    probe = _run_page(
+        js,
+        {
+            "search": _search(world.wt),
+            "hidden": [
+                "results-section",
+                "results-clear",
+                "results-match-count",
+                "results-footer",
+            ],
+            "responses": [r50, r100, r100, {**r50, "held": True}, r_all, r_all],
+            "steps": steps,
+        },
+        tmp_path,
+    )
+    views = probe["views"]
+    assert "(110)" in views[0].get("results-summary", {}).get("html", "")
+    assert views[0]["results-footer"]["hidden"] is False
+    assert "Showing 50 of 110" in views[0]["results-footer"]["html"]
+    assert "Load more" in views[0]["results-footer"]["html"]
+    assert "Show all" in views[0]["results-footer"]["html"]
+    assert "Showing 100 of 110" in views[2]["results-footer"]["html"]
+    assert (
+        "t10" in views[2]["results-list"]["html"] and "t0" not in views[2]["results-list"]["html"]
+    )
+    # After Show all and after releasing stale held response: all 110 loaded, footer hidden
+    assert views[5]["results-footer"]["hidden"] is True
+    assert "t0" in views[5]["results-list"]["html"]
+    assert views[6]["results-footer"]["hidden"] is True
+    assert "t0" in views[6]["results-list"]["html"]
+    queries = [parse_qs(urlparse(f["url"]).query) for f in probe["fetches"]]
+    assert [q.get("results_limit") for q in queries] == [
+        None,
+        ["100"],
+        ["100"],
+        ["100"],
+        ["all"],
+        ["all"],
+    ]
+
+
 def test_flow_declared_result_card_links_render_on_the_card(world, tmp_path):
     from booley.flows import base as flow_base
 
@@ -1655,7 +2036,7 @@ def test_flow_declared_result_card_links_render_on_the_card(world, tmp_path):
         in render
     )
     assert '<span class="card-link-note">Ask the agent &lt;now&gt;</span>' in render
-    assert '<a class="report-link"' in render
+    assert '<a class="card-link report-link"' in render
     for bad in ("ProtoRel", "Backslash", "Slash", "Ctrl", "javascript:", "evil.example"):
         assert bad not in render
 
@@ -2060,3 +2441,450 @@ def test_file_viewer_serves_files_through_symlinked_booley_dir(tmp_path, monkeyp
         for path, needle in ((log_file, "symlink booley log"), (art, "symlink booley art")):
             r = client.get("/view/file", params={"worktree": str(main), "path": str(path)})
             assert r.status_code == 200 and needle in r.text
+
+
+def _transcript_dir(world: World, run_id: str, seq: int, wd: Path | None = None) -> Path:
+    tdir = world.booley / "job_logs" / "sess1" / ".runtime" / "transcripts" / "sim" / str(seq)
+    tdir.mkdir(parents=True, exist_ok=True)
+    _job(
+        world, run_id, world.main if wd is None else wd, extra_argv=("--transcript-dir", str(tdir))
+    )
+    return tdir
+
+
+def _assert_json_err(client: TestClient, route: str, params: dict[str, str], status: int) -> None:
+    r = client.get(route, params=params)
+    assert r.status_code == status, (route, params, r.status_code)
+    assert r.headers["content-type"].startswith("application/json")
+    body = r.json()
+    assert list(body) == ["error"] and isinstance(body["error"], str)
+
+
+def test_transcript_directory_and_entry_viewer_render_safely(world, tmp_path, monkeypatch):
+    tdir, out = _transcript_dir(world, "run-tr", 1), tmp_path / "out.txt"
+    out.write_bytes(b"TOP_SECRET\n")
+    (tdir / "01_a&b.jsonl").write_bytes(b'{"msg":"<script>x</script>"}\n')
+    (tdir / "02_notes.md").write_bytes(b"| A | B |\n|---|---|\n| 1 | 2 |\n<script>bad</script>\n")
+    (tdir / "03_prompt.json").write_bytes(b'{"k":"<v>"}')
+    big = b"a" * (262144 - 2) + "\U0001f680".encode() + b"tail-marker\n"
+    (tdir / "04_big.jsonl").write_bytes(big)
+    (tdir / "subdir").mkdir()
+    symlink_or_skip(tdir / "sym.txt", out)
+    wt = str(world.main)
+    with _client(world, monkeypatch) as c:
+        rd = c.get("/view/transcripts", params={"worktree": wt, "dir": str(tdir)})
+        assert rd.status_code == 200 and rd.headers["x-content-type-options"] == "nosniff"
+        assert rd.headers["content-security-policy"] == "default-src 'self'"
+        assert 'href="/assets/dashboard.css"' in rd.text and "Back to Dashboard" in rd.text
+        assert "01_a&amp;b.jsonl" in rd.text and "01_a&b.jsonl" not in rd.text
+        assert "subdir" not in rd.text and "sym.txt" not in rd.text
+        checks = (
+            (
+                "01_a&b.jsonl",
+                ("&lt;script&gt;x&lt;/script&gt;", "Back to Transcripts", "raw=1", "download=1"),
+            ),
+            ("02_notes.md", ("<table>",)),
+            ("03_prompt.json", ("  &quot;k&quot;: &quot;&lt;v&gt;&quot;",)),
+        )
+        for entry, needles in checks:
+            r = c.get(
+                "/view/transcript", params={"worktree": wt, "dir": str(tdir), "entry": entry}
+            )
+            assert (
+                r.status_code == 200
+                and "<script>" not in r.text
+                and all(n in r.text for n in needles)
+            )
+        rb = c.get(
+            "/view/transcript", params={"worktree": wt, "dir": str(tdir), "entry": "04_big.jsonl"}
+        )
+        assert rb.status_code == 200 and "\ufffd" not in rb.text and "tail-marker" not in rb.text
+        rr = c.get(
+            "/view/transcript",
+            params={"worktree": wt, "dir": str(tdir), "entry": "04_big.jsonl", "raw": "1"},
+        )
+        assert rr.status_code == 200 and rr.content == big and "content-length" not in rr.headers
+        assert rr.headers["content-security-policy"] == "default-src 'none'; sandbox"
+        dl = c.get(
+            "/view/transcript",
+            params={
+                "worktree": wt,
+                "dir": str(tdir),
+                "entry": "01_a&b.jsonl",
+                "raw": "1",
+                "download": "1",
+            },
+        )
+        assert dl.status_code == 200 and dl.headers["content-disposition"].startswith(
+            "attachment;"
+        )
+
+
+def test_transcript_directory_empty_and_bounded_listing(world, monkeypatch):
+    d_empty, d_many, d_noisy = (
+        _transcript_dir(world, "run-e", 1),
+        _transcript_dir(world, "run-m", 2),
+        _transcript_dir(world, "run-n", 3),
+    )
+    for i in range(205):
+        (d_many / f"f{i:03d}.jsonl").write_bytes(b"{}\n")
+    for i in range(1005):
+        (d_noisy / f"d{i:04d}").mkdir()
+    (d_noisy / "z.jsonl").write_bytes(b"{}\n")
+    wt = str(world.main)
+    with _client(world, monkeypatch) as c:
+        r0 = c.get("/view/transcripts", params={"worktree": wt, "dir": str(d_empty)})
+        assert r0.status_code == 200 and "Back to Dashboard" in r0.text
+        assert "viewer-notice" in r0.text and "viewer-list-row" not in r0.text
+        r1 = c.get("/view/transcripts", params={"worktree": wt, "dir": str(d_many)})
+        assert r1.status_code == 200 and r1.text.count("viewer-list-row") == 200
+        assert "viewer-warn" in r1.text and "200" in r1.text
+        r2 = c.get("/view/transcripts", params={"worktree": wt, "dir": str(d_noisy)})
+        assert r2.status_code == 200 and "viewer-warn" in r2.text and "1000" in r2.text
+
+
+def test_transcript_and_artifact_index_reject_invalid_worktrees_and_params(
+    world, tmp_path, monkeypatch
+):
+    deleted = tmp_path / "deleted"
+    git(world.main, "worktree", "add", "-q", "-b", "booley/del-tr", str(deleted), "HEAD")
+    shutil.rmtree(deleted)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    tdir, wt, key = _transcript_dir(world, "run-val", 1), str(world.main), "0123456789ab:run-val"
+    (tdir / "a.jsonl").write_bytes(b"{}\n")
+    wts = [
+        ({}, 400),
+        ({"worktree": ""}, 400),
+        ({"worktree": "rel"}, 400),
+        ({"worktree": str(tmp_path / "no")}, 404),
+        ({"worktree": str(deleted)}, 404),
+        ({"worktree": str(outside)}, 404),
+    ]
+    with _client(world, monkeypatch) as c:
+        for base, st in wts:
+            for route, extra in (
+                ("/view/transcripts", {"dir": str(tdir)}),
+                ("/view/transcript", {"dir": str(tdir), "entry": "a.jsonl"}),
+                ("/view/transcript", {"dir": str(tdir), "entry": "a.jsonl", "raw": "1"}),
+                ("/view/artifacts", {"job": key}),
+            ):
+                _assert_json_err(c, route, {**base, **extra}, st)
+        for bad_dir in (None, "", "rel", str(tdir / ".." / "x"), f"{tdir}\x00x"):
+            p = {"worktree": wt} if bad_dir is None else {"worktree": wt, "dir": bad_dir}
+            _assert_json_err(c, "/view/transcripts", p, 400)
+            _assert_json_err(c, "/view/transcript", {**p, "entry": "a.jsonl"}, 400)
+        for bad_e in (None, "", ".", "..", "a/b", "a\\b", "a\x00b"):
+            p = {"worktree": wt, "dir": str(tdir), **({} if bad_e is None else {"entry": bad_e})}
+            _assert_json_err(c, "/view/transcript", p, 400)
+            _assert_json_err(c, "/view/transcript", {**p, "raw": "1"}, 400)
+        for flag in ({"raw": "yes"}, {"download": "2"}):
+            _assert_json_err(
+                c,
+                "/view/transcript",
+                {"worktree": wt, "dir": str(tdir), "entry": "a.jsonl", **flag},
+                400,
+            )
+        for bad_j in (
+            None,
+            "",
+            "bad",
+            "ZZZZZZZZZZZZ:r",
+            "0123456789ab:..",
+            "0123456789ab:a/b",
+            "0123456789ab:a\x00b",
+            "/etc/passwd",
+        ):
+            _assert_json_err(
+                c,
+                "/view/artifacts",
+                {"worktree": wt, **({} if bad_j is None else {"job": bad_j})},
+                400,
+            )
+        deleted.mkdir()
+        _assert_json_err(c, "/view/transcripts", {"worktree": str(deleted), "dir": str(tdir)}, 404)
+        git(deleted, "init", "-q")
+        _assert_json_err(c, "/view/artifacts", {"worktree": str(deleted), "job": key}, 404)
+        (world.main / ".git" / "HEAD").write_bytes(b"garbage\n")
+        _assert_json_err(
+            c, "/view/transcripts", {"worktree": str(world.wt), "dir": str(tdir)}, 503
+        )
+
+
+def _setup_ownership_dirs(world: World, tmp_path: Path) -> tuple[Path, Path, Path]:
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    secret = outside_dir / "secret.txt"
+    secret.write_bytes(b"TOP_SECRET\n")
+    (outside_dir / "a.txt").write_bytes(b"TOP_SECRET\n")
+    main_t, other_t = (
+        _transcript_dir(world, "run-own-t", 1, world.main),
+        _transcript_dir(world, "run-oth-t", 2, world.other),
+    )
+    (main_t / "ok.jsonl").write_bytes(b"ok\n")
+    symlink_or_skip(main_t / "sym.jsonl", secret)
+    (other_t / "other.jsonl").write_bytes(b"TOP_SECRET\n")
+    base = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    a_own, a_oth, a_sym = (
+        base / "run-own-a" / "a.txt",
+        base / "run-oth-a" / "b.txt",
+        base / "run-sym-a" / "s.txt",
+    )
+    _job(world, "run-own-a", world.main, report={"artifacts": [str(a_own)]})
+    _job(world, "run-oth-a", world.other, report={"artifacts": [str(a_oth)]})
+    _job(world, "run-sym-a", world.main, report={"artifacts": [str(a_sym)]})
+    a_own.write_bytes(b"ok\n")
+    a_oth.write_bytes(b"TOP_SECRET\n")
+    symlink_or_skip(a_sym, secret)
+    return outside_dir, main_t, other_t
+
+
+def test_transcript_and_artifact_index_enforce_ownership_and_symlink_safety(
+    world, tmp_path, monkeypatch
+):
+    outside_dir, main_t, other_t = _setup_ownership_dirs(world, tmp_path)
+    wt = str(world.main)
+    with _client(world, monkeypatch) as c:
+        sm = c.get("/api/snapshot", params={"worktree": wt}).json()["results"]["jobs"]
+        so = c.get("/api/snapshot", params={"worktree": str(world.other)}).json()["results"][
+            "jobs"
+        ]
+        own_k = next(j["card_key"] for j in sm if j["run_id"] == "run-own-a")
+        sym_k = next(j["card_key"] for j in sm if j["run_id"] == "run-sym-a")
+        oth_k = next(j["card_key"] for j in so if j["run_id"] == "run-oth-a")
+        assert (
+            c.get("/view/transcripts", params={"worktree": wt, "dir": str(main_t)}).status_code
+            == 200
+        )
+        assert (
+            c.get(
+                "/view/transcript",
+                params={"worktree": wt, "dir": str(main_t), "entry": "ok.jsonl"},
+            ).status_code
+            == 200
+        )
+        assert c.get("/view/artifacts", params={"worktree": wt, "job": own_k}).status_code == 200
+        bad = (
+            ("/view/transcripts", {"worktree": wt, "dir": str(other_t)}),
+            ("/view/transcripts", {"worktree": wt, "dir": str(outside_dir)}),
+            ("/view/transcript", {"worktree": wt, "dir": str(outside_dir), "entry": "secret.txt"}),
+            (
+                "/view/transcript",
+                {"worktree": wt, "dir": str(outside_dir), "entry": "secret.txt", "raw": "1"},
+            ),
+            ("/view/transcript", {"worktree": wt, "dir": str(other_t), "entry": "other.jsonl"}),
+            (
+                "/view/transcript",
+                {"worktree": wt, "dir": str(other_t), "entry": "other.jsonl", "raw": "1"},
+            ),
+            ("/view/transcript", {"worktree": wt, "dir": str(main_t), "entry": "sym.jsonl"}),
+            (
+                "/view/transcript",
+                {"worktree": wt, "dir": str(main_t), "entry": "sym.jsonl", "raw": "1"},
+            ),
+            ("/view/artifacts", {"worktree": wt, "job": oth_k}),
+            ("/view/artifacts", {"worktree": wt, "job": sym_k}),
+        )
+        for route, params in bad:
+            _assert_json_err(c, route, params, 404)
+        shutil.rmtree(main_t)
+        symlink_or_skip(main_t, outside_dir, target_is_directory=True)
+        _assert_json_err(c, "/view/transcripts", {"worktree": wt, "dir": str(main_t)}, 404)
+        _assert_json_err(
+            c, "/view/transcript", {"worktree": wt, "dir": str(main_t), "entry": "secret.txt"}, 404
+        )
+        _assert_json_err(
+            c,
+            "/view/transcript",
+            {"worktree": wt, "dir": str(main_t), "entry": "secret.txt", "raw": "1"},
+            404,
+        )
+        own_dir = (
+            world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-own-a"
+        )
+        shutil.rmtree(own_dir)
+        symlink_or_skip(own_dir, outside_dir, target_is_directory=True)
+        _assert_json_err(c, "/view/artifacts", {"worktree": wt, "job": own_k}, 404)
+    if os.name != "nt":
+        from booley.harness.dashboard.web_files import open_dir_from_pinned_root, pin_trusted_root
+
+        real = tmp_path / "pin_dir"
+        (real / "sub" / "nested").mkdir(parents=True)
+        rfd = pin_trusted_root(real)
+        try:
+            shutil.rmtree(real / "sub")
+            symlink_or_skip(real / "sub", outside_dir, target_is_directory=True)
+            with pytest.raises(OSError):
+                open_dir_from_pinned_root(rfd, Path("sub/nested"))
+        finally:
+            os.close(rfd)
+
+
+def test_snapshot_results_include_card_links_overflow_and_flow_contributors(
+    world, tmp_path, monkeypatch
+):
+    log_f = world.booley / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-rich" / "job.log"
+    log_f.parent.mkdir(parents=True)
+    log_f.write_bytes(b"log ok\n")
+    tdir = world.booley / "job_logs" / "sess1" / ".runtime" / "transcripts" / "sim" / "9"
+    tdir.mkdir(parents=True)
+    rep = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-rich"
+    p_a = rep / "long_common_prefix_alpha_common_suffix_directory_name" / "out.txt"
+    p_b = rep / "long_common_prefix_beta__common_suffix_directory_name" / "out.txt"
+    p_c, p_d, p_e, outside = (
+        rep / "very_long_artifact_filename_exceeding_forty_characters_summary.md",
+        rep / "metrics.json",
+        rep / "trace.log",
+        tmp_path / "out.txt",
+    )
+    outside.write_bytes(b"no\n")
+    arts = [
+        str(p)
+        for p in (
+            p_a,
+            p_a,
+            p_b,
+            p_c,
+            p_d,
+            p_e,
+            rep / "report.json",
+            log_f,
+            rep / "missing.txt",
+            outside,
+        )
+    ]
+    _job(
+        world,
+        "run-rich",
+        world.main,
+        extra_argv=("--transcript-dir", str(tdir)),
+        report={"artifacts": arts},
+    )
+    for p in (p_a, p_b, p_c, p_d, p_e):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"data\n")
+    _job(world, "run-bare", world.main)
+    wt = str(world.main)
+    with _client(world, monkeypatch) as c:
+        rows = {
+            r["run_id"]: r
+            for r in c.get("/api/snapshot", params={"worktree": wt}).json()["results"]["jobs"]
+        }
+        assert "links" in rows["run-rich"] and rows["run-bare"]["links"] == []
+        links = rows["run-rich"]["links"]
+        assert [i["kind"] for i in links] == [
+            "log",
+            "artifact",
+            "artifact",
+            "artifact",
+            "artifacts",
+            "transcripts",
+        ]
+        assert (links[0]["label"], links[4]["label"], links[5]["label"]) == (
+            "Log",
+            "+2 more",
+            "Transcripts",
+        )
+        labels = [links[1]["label"], links[2]["label"], links[3]["label"]]
+        assert len(set(labels)) == 3 and all(len(lbl) <= 40 for lbl in labels)
+        r_ov = c.get(links[4]["url"])
+        assert r_ov.status_code == 200 and r_ov.text.count("viewer-list-row") == 5
+
+        from booley.harness.dashboard import card_links
+        from booley.harness.dashboard.web_files import PinnedFile
+
+        colliding = [
+            PinnedFile(Path("/repo"), Path("a"), "/repo/a/d1/d2/d3/d4/d5/out.txt", "artifact"),
+            PinnedFile(Path("/repo"), Path("b"), "/repo/b/d1/d2/d3/d4/d5/out.txt", "artifact"),
+            PinnedFile(Path("/repo"), Path("c"), "/repo/….txt", "artifact"),
+            PinnedFile(Path("/repo"), Path("d"), "/repo/d1/d2/d3/d4/d5/out.txt", "artifact"),
+        ]
+        clbls = card_links.artifact_labels(colliding)
+        assert len(set(clbls)) == 4 and all(len(lbl) <= 40 for lbl in clbls)
+
+        def _contrib(ctx: card_links.CardLinkContext) -> list[card_links.CardLink]:
+            return [
+                card_links.CardLink("Wave", f"/waveform?job={ctx.job.record.run_id}", "waveform"),
+                card_links.CardLink("Dup", f"/waveform?job={ctx.job.record.run_id}", "waveform"),
+                card_links.CardLink("", "/bad", "waveform"),
+            ]
+
+        card_links.register_flow_link_contributor("sim", _contrib)
+        try:
+            extra = {
+                r["run_id"]: r
+                for r in c.get("/api/snapshot", params={"worktree": wt}).json()["results"]["jobs"]
+            }
+            assert extra["run-rich"]["links"][-1] == {
+                "label": "Wave",
+                "url": "/waveform?job=run-rich",
+                "kind": "waveform",
+            }
+        finally:
+            card_links._CONTRIBUTORS["sim"].remove(_contrib)
+
+
+def _synth_job(key: str, result: str, report_url: str | None, links: list[dict[str, str]]) -> dict:
+    return {
+        "card_key": key,
+        "run_id": key,
+        "handle": "J-SIM1",
+        "flow": "sim",
+        "target": "t1",
+        "owner": "you",
+        "result": result,
+        "headline": "h",
+        "exit_code": 0,
+        "started_at": STARTED,
+        "started_text": None,
+        "ended_at": STARTED,
+        "ended_text": None,
+        "duration_s": 1.0,
+        "read_at": None,
+        "read_text": None,
+        "unread": False,
+        "eda_tool": None,
+        "args": [],
+        "resources": None,
+        "report_url": report_url,
+        "links": links,
+    }
+
+
+def test_page_renders_result_card_link_bar_with_escaping(world, monkeypatch, tmp_path):
+    with _client(world, monkeypatch) as c:
+        js = _page_js(c)
+        base = _reply(c, world.wt)
+    base["body"]["results"] = {
+        "passed": 2,
+        "failed": 1,
+        "jobs": [
+            _synth_job(
+                "k1",
+                "PASSED",
+                "/api/report?w=1&r=2",
+                [
+                    {"label": "Log", "url": "/view/file?w=1&p=2", "kind": "log"},
+                    {
+                        "label": "<script>a</script>",
+                        "url": '/view/file?a=1&b="2"',
+                        "kind": 'bad" onclick=x',
+                    },
+                    {"label": "Evil", "url": "javascript:alert(1)", "kind": "artifact"},
+                ],
+            ),
+            _synth_job(
+                "k2", "FAILED", None, [{"label": "Log", "url": "/view/file?p=f", "kind": "log"}]
+            ),
+            _synth_job("k3", "PASSED", None, []),
+        ],
+    }
+    cards = _run_page(js, {"search": _search(world.wt), "responses": [base]}, tmp_path)["renders"][
+        0
+    ].split("<article ")[1:]
+    assert 'class="card-links"' in cards[0] and 'class="card-link report-link"' in cards[0]
+    assert 'class="card-link card-link-log"' in cards[0]
+    assert "&lt;script&gt;a&lt;/script&gt;" in cards[0] and "<script>" not in cards[0]
+    assert "javascript:" not in cards[0] and "onclick=" not in cards[0]
+    assert 'failed"' in cards[1] and 'class="card-links"' in cards[1]
+    assert "card-links" not in cards[2]

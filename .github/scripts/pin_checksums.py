@@ -2,7 +2,7 @@
 """Rewrite the checksums and paired values of a bumped download pin (#2560).
 
 Renovate bumps a pinned version but cannot know the sha256 the image build
-verifies, the source tag and commit a VSIX notice cites, or the npm version
+verifies, or the npm version
 bundled with Node. For every upgraded pin this script downloads exactly the
 artifact the build downloads for the new version and rewrites those paired
 values in ``Dockerfile.base``, ``Dockerfile.riscv``, the ``Tests`` workflow, the
@@ -20,8 +20,7 @@ default ``executionMode: "update"``; ``.github/renovate.json`` uses
 ``executionMode: "branch"`` and a ``dataFileTemplate`` with triple braces (double
 braces HTML-escape).
 
-Pins are known by depName: a GitHub repository (release assets), an Open VSX
-extension (``<namespace>/<name>``, VSIX files), ``node`` or
+Pins are known by depName: a GitHub repository (release assets), ``node`` or
 ``chrome-headless-shell`` (a download whose upstream publishes no digest). Only the canonical
 upgrade, whose ``packageFile`` holds the pin's version, is acted on: literal
 copies of the pin arrive as further upgrades of the same name and are skipped, as
@@ -35,13 +34,13 @@ renders an empty ``newValue``: that is fine for an unknown pin.
 
 The URL is read from the build's own download line, so the script hashes what
 the build downloads. It fetches only from the hosts each pin already uses plus
-``api.github.com`` (release asset digests, VSIX source tags: the API Renovate's
+``api.github.com`` (release asset digests: the API Renovate's
 GitHub datasources query). Redirects (to CDN hosts) are followed; only the URL
 the script builds is checked against the hosts. ``GITHUB_TOKEN``, when set, goes
 to ``api.github.com`` only (60 unauthenticated requests per hour per IP).
 
 Trust on first download: a recomputed sha256 trusts whatever upstream serves at
-that moment. The cross-checks (GitHub release digest, Open VSX ``.sha256``, Node
+that moment. The cross-checks (GitHub release digest, Node
 ``SHASUMS256.txt``) only catch upstream metadata disagreeing with its own
 artifact, and only where upstream publishes one (sv2v, the RISC-V documents and
 Chrome for Testing publish none). Renovate's ``minimumReleaseAge`` (not for Chrome
@@ -80,7 +79,6 @@ Opener = Callable[[urllib.request.Request], IO[bytes]]
 
 _API = "https://api.github.com"
 _CHUNK_BYTES = 1 << 20
-_MAX_TAG_PEEL = 5
 _ARG_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _RELEASE_URL = re.compile(r"https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/]+)")
 # Upstream strings land in Dockerfiles: nothing that could end a line or a quoted string.
@@ -129,25 +127,13 @@ class Download:
 
 
 @dataclass(frozen=True)
-class Vsix:
-    """The Open VSX extension, its source repository, and where its notice cites the tag."""
-
-    extension: str
-    repo: str
-    tag_format: str
-    tag: Value
-    commit: Value
-
-
-@dataclass(frozen=True)
 class Pin:
     """Everything the script knows about one pinned download."""
 
-    kind: Literal["release", "openvsx", "node", "download"]
+    kind: Literal["release", "node", "download"]
     version: Value
     downloads: tuple[Download, ...]
     hosts: frozenset[str]
-    vsix: Vsix | None = None
     npm: Value | None = None
 
 
@@ -157,7 +143,6 @@ _RISCV = "src/booley/data/docker/Dockerfile.riscv"
 _WORKFLOW = ".github/workflows/test.yml"
 _DEMO = ".github/contracts/picorv32-demo.toml"
 _GITHUB = frozenset({"github.com", "api.github.com"})
-_OPEN_VSX = frozenset({"open-vsx.org", "api.github.com"})
 _ACTIONLINT_URL = (
     r"(https://github\.com/rhysd/actionlint/releases/download/v([0-9][^/\s]*)"
     r"/actionlint_\2_linux_amd64\.tar\.gz)"
@@ -175,18 +160,6 @@ def _release(
     base = f"https://github.com/{repo}/releases/download/{tag}"
     downloads = tuple(Download(f"{base}/{name}", (ArgValue(file, sha),)) for name, sha in assets)
     return Pin("release", ArgValue(file, version_arg), downloads, _GITHUB)
-
-
-def _vsix(prefix: str, extension: str, repo: str, tag_format: str) -> Pin:
-    namespace, name = extension.split("/")
-    version = f"${{{prefix}_VERSION}}"
-    url = f"https://open-vsx.org/api/{extension}/{version}/file/{namespace}.{name}-{version}.vsix"
-
-    def arg(suffix: str) -> ArgValue:
-        return ArgValue(_BASE, f"{prefix}_{suffix}")
-
-    vsix = Vsix(extension, repo, tag_format, arg("SOURCE_TAG"), arg("SOURCE_COMMIT"))
-    return Pin("openvsx", arg("VERSION"), (Download(url, (arg("SHA256"),)),), _OPEN_VSX, vsix)
 
 
 PINS: dict[str, Pin] = {
@@ -249,12 +222,6 @@ PINS: dict[str, Pin] = {
             ),
         ),
         _GITHUB,
-    ),
-    "mshr-h/veriloghdl": _vsix(
-        "VERILOGHDL", "mshr-h/veriloghdl", "mshr-h/vscode-verilog-hdl-support", "v{version}"
-    ),
-    "ms-vscode/live-server": _vsix(
-        "LIVE_PREVIEW", "ms-vscode/live-server", "microsoft/vscode-livepreview", "v{version}"
     ),
     "pingdotgg/t3code": Pin(
         "release",
@@ -441,44 +408,6 @@ def _check_release(
     return []
 
 
-def _tag_commit(upstream: Upstream, hosts: frozenset[str], repo: str, tag: str) -> str:
-    """Resolve a tag to its commit, peeling annotated tags."""
-    target = _get(upstream.json_at(f"{_API}/repos/{repo}/git/ref/tags/{tag}", hosts), "object")
-    for _ in range(_MAX_TAG_PEEL):
-        kind, sha = _get(target, "type"), require_str_value(_get(target, "sha"), field="sha")
-        if kind == "commit":
-            return sha
-        if kind != "tag":
-            break
-        target = _get(upstream.json_at(f"{_API}/repos/{repo}/git/tags/{sha}", hosts), "object")
-    raise PinError(f"tag {tag} of {repo} does not resolve to a commit")
-
-
-def _repository_key(url: str) -> str:
-    return url.lower().removeprefix("git+").removesuffix("/").removesuffix(".git")
-
-
-def _check_openvsx(
-    pin: Pin, tree: Tree, url: str, digest: str, upstream: Upstream
-) -> list[PendingValue]:
-    """Cross-check Open VSX metadata and resolve the source tag and commit."""
-    vsix = pin.vsix
-    assert vsix is not None, "an openvsx pin always carries a Vsix"
-    version = tree.read(pin.version)
-    meta = upstream.json_at(f"https://open-vsx.org/api/{vsix.extension}/{version}", pin.hosts)
-    if _get(meta, "version") != version or _get(meta, "files", "download") != url:
-        raise PinError(f"Open VSX describes a different file than the build downloads ({url})")
-    repository = require_str_value(_get(meta, "repository"), field="repository")
-    if _repository_key(repository) != _repository_key(f"https://github.com/{vsix.repo}"):
-        raise PinError(f"Open VSX points at {repository}, not {vsix.repo}")
-    sha_url = require_str_value(_get(meta, "files", "sha256"), field="files.sha256")
-    published = (upstream.text(sha_url, pin.hosts).split() or [""])[0].lower()
-    if published != digest:
-        raise PinError(f"downloaded sha256 {digest} but Open VSX publishes {published!r}")
-    tag = vsix.tag_format.format(version=version)
-    return [(vsix.tag, tag), (vsix.commit, _tag_commit(upstream, pin.hosts, vsix.repo, tag))]
-
-
 def _check_node(
     pin: Pin, tree: Tree, url: str, digest: str, upstream: Upstream
 ) -> list[PendingValue]:
@@ -511,12 +440,7 @@ def _check_unpublished(
     return []
 
 
-_CHECKS = {
-    "release": _check_release,
-    "openvsx": _check_openvsx,
-    "node": _check_node,
-    "download": _check_unpublished,
-}
+_CHECKS = {"release": _check_release, "node": _check_node, "download": _check_unpublished}
 
 
 def _apply(pin: Pin, new_value: str, tree: Tree, upstream: Upstream) -> None:
