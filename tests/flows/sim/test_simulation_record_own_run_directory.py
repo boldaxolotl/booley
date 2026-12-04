@@ -877,3 +877,23 @@ def test_no_symlink_probe_when_flag_off_or_non_view_run_cwd(
     (manifest,) = (tmp_path / "reports").rglob("manifest.json")
     expected_kind = "templated" if run_cwd == "runs/{attempt}" else "literal"
     assert json.loads(manifest.read_bytes())["workload"]["run_cwd"]["kind"] == expected_kind
+
+
+def test_dry_run_surfaces_symlink_fallback_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_flag_project(tmp_path, monkeypatch, None, require_links=False)
+    _install_probe_failure(
+        monkeypatch,
+        tmp_path / ".booley/.runtime/sim-runs",
+        PermissionError("symlink denied"),
+        "symlink",
+    )
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", dry_run=True
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    preview = cast(dict[str, Any], run.result.outcome.detail)["record_preview"][0]
+    assert len(preview["warnings"]) == 1 and "symlink denied" in preview["warnings"][0]
+    assert f"  warning: {preview['warnings'][0]}" in run.result.outcome.report_text
