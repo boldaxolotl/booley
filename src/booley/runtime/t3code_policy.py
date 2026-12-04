@@ -80,15 +80,14 @@ def _append_signin_scripts(
 
 
 def narrowed_policy_with_status(
-    base: bytes, cli_policies: Mapping[str, str], *, sandbox_login: bool = False
+    base: bytes, cli_policies: Mapping[str, str]
 ) -> tuple[bytes, bool]:
-    """Return ``(policy_bytes, sandbox_login_changed)`` for *base* narrowed to *cli_policies*.
+    """Return ``(policy_bytes, policy_changed)`` for *base* narrowed to *cli_policies*.
 
-    Drivers are only removed, never added. When *sandbox_login* is true,
-    ``limits.providers.instances.codex.locked`` is set to ``True`` and sign-in
-    actions are appended for allowed ``subscription`` CLIs. When nothing changes,
-    *base* is returned byte for byte. Raises ``ValueError`` when *base* lacks the
-    expected JSON structure.
+    Drivers are only removed, never added. ``limits.providers.instances.codex.locked``
+    is set to ``True`` and sign-in actions are appended for allowed ``subscription``
+    CLIs. When nothing changes, *base* is returned byte for byte. Raises
+    ``ValueError`` when *base* lacks the expected JSON structure.
     """
     try:
         policy: object = json.loads(base)
@@ -107,22 +106,20 @@ def narrowed_policy_with_status(
     drivers_changed = kept != drivers
     if drivers_changed:
         providers["allowedDrivers"] = kept
-    codex_locked = _lock_codex_instance(providers) if sandbox_login else False
+    codex_locked = _lock_codex_instance(providers)
     if drivers_changed or codex_locked:
         root["limits"] = limits | {"providers": providers}
-    scripts_changed = _append_signin_scripts(root, cli_policies, kept) if sandbox_login else False
-    sandbox_login_changed = codex_locked or scripts_changed
-    if not drivers_changed and not sandbox_login_changed:
+    scripts_changed = _append_signin_scripts(root, cli_policies, kept)
+    policy_changed = codex_locked or scripts_changed
+    if not drivers_changed and not policy_changed:
         return base, False
-    return (json.dumps(root, indent=2) + "\n").encode("utf-8"), sandbox_login_changed
+    return (json.dumps(root, indent=2) + "\n").encode("utf-8"), policy_changed
 
 
-def narrowed_policy(
-    base: bytes, cli_policies: Mapping[str, str], *, sandbox_login: bool = False
-) -> bytes:
-    """Return *base* narrowed to *cli_policies* and, under *sandbox_login*, locked with sign-in actions.
+def narrowed_policy(base: bytes, cli_policies: Mapping[str, str]) -> bytes:
+    """Return *base* narrowed to *cli_policies*, with Codex locked and sign-in actions added.
 
     Drivers are only removed, never added. When nothing changes, *base* is returned
     byte for byte. Raises ``ValueError`` when *base* lacks the expected JSON structure.
     """
-    return narrowed_policy_with_status(base, cli_policies, sandbox_login=sandbox_login)[0]
+    return narrowed_policy_with_status(base, cli_policies)[0]

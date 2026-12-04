@@ -111,9 +111,12 @@ Don't continue until `booley doctor` shows no failures or warnings.
     an unlisted one gets none. See
     [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
 
-    If the agent can't sign in, run `booley auth --status` in a
-    **host terminal** and follow its advice (usually `booley auth`). Then run
-    `booley session down` and `booley session up` there and try again. See
+    For `subscription` CLIs, sign in once per Project inside Booley UI with the
+    **Sign in to Claude** or **Sign in to Codex** action (Codex uses a device
+    code, which must be enabled in your ChatGPT security settings or by your
+    workspace admin). If the agent still can't sign in, run
+    `booley auth --status` in a container terminal (or from a host shell:
+    `booley session enter -- booley auth --status`) and follow its advice. See
     [Sign-in and billing](SETUP.md#sign-in-and-billing).
 
 4. Type this first request into the chat:

@@ -385,12 +385,13 @@ preview the change.
 
 ## Agent CLI logins in the Sandbox
 
-The Sandbox gets a login only for the Agent CLIs listed in
-[`[agent] clis`](CONFIG.md#agent-clis-agent). An unlisted CLI gets nothing,
-even if you are logged in to it on the host. Each listed CLI receives what its
-[`[agent.auth]`](CONFIG.md#pinning-what-bills-agent-auth) policy allows: your
-host login, the `booley auth` token, or the API key from your shell. Its
-session history is kept across rebuilds.
+The Sandbox allows only the Agent CLIs listed in
+[`[agent] clis`](CONFIG.md#agent-clis-agent). Under `subscription`, the Sandbox
+never reads or copies host logins; sign each listed CLI in inside Booley UI
+(**Sign in to Claude** / **Sign in to Codex**), and the login persists in that
+CLI's Sandbox state volume across restarts and rebuilds. Under `api_key`, keys
+come from your shell environment or, for Codex, from `booley auth --cli codex`.
+Session history is kept across rebuilds.
 
 Booley's tools and skills work in every listed CLI, so a plain `claude` or
 `codex` in a container terminal has them. Specialists use the `default` CLI

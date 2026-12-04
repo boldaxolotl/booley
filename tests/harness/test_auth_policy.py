@@ -107,35 +107,26 @@ _STORED = {auth_token.ENV_VAR: _TOKEN}
             "login",
             {**_TRAFFIC_ENV, **_BLANK, "ANTHROPIC_AUTH_TOKEN": ""},
         ),
-        ("api_key", {"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, "stored", _TRAFFIC_ENV),
-        (_VISITOR, _BEARER_ENV, "stored", {**_TRAFFIC_ENV, **_STORED}),
-        ("subscription", {}, "stored", {**_TRAFFIC_ENV, **_BLANK, **_STORED}),
-        (_VISITOR, {auth_token.ENV_VAR: "sk-ant-oat01-ambient"}, "stored", _TRAFFIC_ENV),
-        (_VISITOR, {}, "seed", {**_TRAFFIC_ENV, **_STORED}),
+        ("api_key", {"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, None, _TRAFFIC_ENV),
+        (_VISITOR, _BEARER_ENV, None, _TRAFFIC_ENV),
+        ("subscription", {auth_token.ENV_VAR: _TOKEN}, None, {**_TRAFFIC_ENV, **_BLANK}),
+        (_VISITOR, {auth_token.ENV_VAR: "sk-ant-oat01-ambient"}, None, _TRAFFIC_ENV),
     ],
     ids=[
         "visitor-traffic-off",
         "visitor-ambient-traffic",
         "subscription-login",
         "api-key-no-token",
-        "visitor-stored",
-        "subscription-stored",
+        "visitor-bearer",
+        "subscription-exported-token",
         "visitor-ambient-token",
-        "visitor-seed",
     ],
 )
 def test_claude_child_env_follows_the_policy(clean_env, monkeypatch, mode, env, setup, expected):
     """The env the Claude CLI receives: ``options.env`` only merges OVER the inherited env,
-    so "unset" is an empty value, and the rotation-free ``booley auth`` credential is handed
-    over here because SDK runs exclude "user" settings."""
+    so "unset" is an empty value."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    if setup == "stored":
-        auth_token.store_token(_TOKEN)
-    if setup == "seed":
-        # In-container there is no ~/.config/booley store; the spec bind-mounts the host's
-        # stored credential at a home sidecar instead.
-        (Path.home() / auth_token.TOKEN_SEED_BASENAME[auth_token.APP_CLAUDE]).write_text(_TOKEN)
     if setup == "login":
         creds = auth_token.subscription_creds_path("claude")
         creds.parent.mkdir(parents=True, exist_ok=True)
@@ -151,35 +142,19 @@ def test_claude_child_env_follows_the_policy(clean_env, monkeypatch, mode, env, 
 
 
 @pytest.mark.parametrize(
-    ("backend", "mode", "env", "fragment", "sandbox_login"),
+    ("backend", "mode", "env", "fragment"),
     [
-        ("claude", auth_token.VISITOR_AUTH, {}, None, False),
-        ("claude", "api_key", {}, "ANTHROPIC_API_KEY", False),
-        ("claude", "subscription", {}, "subscription", False),
-        ("claude", "api_key", {"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, None, False),
-        ("codex", "api_key", {}, "OPENAI_API_KEY", False),
-        ("codex", "subscription", {}, "codex login", False),
-        ("codex", auth_token.VISITOR_AUTH, {}, None, False),
-        pytest.param(
-            "claude",
-            "subscription",
-            {},
-            "Sign in to Claude",
-            True,
-            id="claude-subscription-sandbox-login",
-        ),
-        pytest.param(
-            "codex",
-            "subscription",
-            {},
-            "Sign in to Codex",
-            True,
-            id="codex-subscription-sandbox-login",
-        ),
+        ("claude", auth_token.VISITOR_AUTH, {}, None),
+        ("claude", "api_key", {}, "ANTHROPIC_API_KEY"),
+        ("claude", "subscription", {}, "Sign in to Claude"),
+        ("claude", "api_key", {"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, None),
+        ("codex", "api_key", {}, "OPENAI_API_KEY"),
+        ("codex", "subscription", {}, "Sign in to Codex"),
+        ("codex", auth_token.VISITOR_AUTH, {}, None),
     ],
 )
 def test_health_check_fails_loud_without_the_policy_credential(
-    clean_env, monkeypatch, backend, mode, env, fragment, sandbox_login
+    clean_env, monkeypatch, backend, mode, env, fragment
 ):
     from booley.runtime import _codex_backend
 
@@ -192,7 +167,7 @@ def test_health_check_fails_loud_without_the_policy_credential(
     else:
         checked = ClaudeSDKBackend(auth_mode=mode)
 
-    warning = checked.health_check(sandbox_login=True) if sandbox_login else checked.health_check()
+    warning = checked.health_check()
 
     if fragment is None:
         assert warning is None
@@ -208,7 +183,7 @@ def test_shell_env_file_under_subscription_carries_only_the_oauth_token(clean_en
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-x")
-    auth_token.store_token(_TOKEN)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", _TOKEN)
     # Codex's stored credential IS an API key; under subscription it is not injected either.
     auth_token.store_token("sk-proj-stored", auth_token.APP_CODEX)
     root = clean_env / "project"
@@ -244,8 +219,7 @@ def test_shell_env_file_under_subscription_carries_only_the_oauth_token(clean_en
 def test_doctor_grades_an_exported_key_under_the_policy(
     clean_env, monkeypatch, inside, policy, env, expected_note, expected_pass
 ):
-    """Under subscription the key never reaches the agents, so it cannot count as the
-    rotation-free credential (an accepted NOTE, no WARN); the visitor mode accepts it."""
+    """Under subscription on the host, Doctor defers to the Sandbox; visitor accepts the key."""
 
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -262,8 +236,8 @@ def test_doctor_grades_an_exported_key_under_the_policy(
         for name in ("pass", "note", "warn", "fail")
     }
     assert by_severity["warn"] == []
-    assert any("revoke" in m and "accepted" in m for m in by_severity["note"]) == expected_note
-    assert any("API key" in m for m in by_severity["pass"]) == expected_pass
+    assert any("checked inside the Sandbox" in m for m in by_severity["note"]) == expected_note
+    assert any("ANTHROPIC_API_KEY" in m for m in by_severity["pass"]) == expected_pass
 
 
 def test_unconfigured_policy_is_subscription(clean_env, monkeypatch):
@@ -279,11 +253,14 @@ def test_unconfigured_policy_is_subscription(clean_env, monkeypatch):
 
 
 def _give_credentials(app, key, stored, login, monkeypatch):
-    """Set up the exported key, stored token and native login a matrix case names."""
+    """Set up the exported key, stored/exported token and native login a matrix case names."""
     if key:
         monkeypatch.setenv(auth_token.API_KEY_ENV[app], "SYNTHETIC_API_KEY")
     if stored:
-        auth_token.store_token("SYNTHETIC_STORED", app)
+        if app == "claude":
+            monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_STORED")
+        else:
+            auth_token.store_token("SYNTHETIC_STORED", app)
     if login:
         path = auth_token.subscription_creds_path(app)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -336,13 +313,13 @@ def test_issued_policy_matrix(clean_env, monkeypatch, app, policy, key, stored, 
     assert spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == policy
     assert "SYNTHETIC" not in json.dumps(spec)
     mounts = "\n".join(spec["mounts"])
-    assert (".claude-creds-seed.json" in mounts or ".codex-auth-seed.json" in mounts) == (
-        login and policy != "api_key"
+    assert ".claude-creds-seed.json" not in mounts
+    assert ".codex-auth-seed.json" not in mounts
+    assert ".claude-config-seed.json" not in mounts
+    assert ".booley-oauth-token-seed" not in mounts
+    assert (".booley-api-key-seed" in mounts) == (
+        stored and app == "codex" and policy == "api_key"
     )
-    token_allowed = (app == "claude" and policy == "subscription") or (
-        app == "codex" and policy == "api_key"
-    )
-    assert (auth_token.TOKEN_SEED_BASENAME[app] in mounts) == (stored and token_allowed)
 
 
 @pytest.mark.parametrize(
@@ -393,6 +370,7 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
 
     from booley.harness import auth_cmd
 
+    pin_venue(monkeypatch, inside=True)
     root = clean_env / "project"
     data = root / ".booley"
     data.mkdir(parents=True)
@@ -424,10 +402,14 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
     elif expected == "oauth_token":
         assert "bills against the subscription" in output
     elif expected == "subscription":
-        assert "refreshing subscription login" in output
+        assert "signed in inside the Sandbox" in output
 
 
 _PROJECT_NOTE = "credentials come from the environment this command inherited"
+_DEFERRED_NOTE = (
+    "sign-in is checked inside the Sandbox — run `booley auth --status` in a T3 Code "
+    "thread's terminal to check it (from a host shell: `booley session enter -- booley auth --status`)"
+)
 
 
 @pytest.mark.parametrize(
@@ -438,7 +420,7 @@ _PROJECT_NOTE = "credentials come from the environment this command inherited"
             True,
             False,
             [
-                f"codex: auth policy 'subscription'; {_PROJECT_NOTE}",
+                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
                 f"claude: auth policy 'api_key'; {_PROJECT_NOTE}",
             ],
             0,
@@ -448,8 +430,8 @@ _PROJECT_NOTE = "credentials come from the environment this command inherited"
             "codex",
             True,
             False,
-            [f"codex: auth policy 'subscription'; {_PROJECT_NOTE}"],
-            1,
+            [f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}"],
+            0,
             id="filter-codex",
         ),
         pytest.param(
@@ -465,7 +447,7 @@ _PROJECT_NOTE = "credentials come from the environment this command inherited"
             True,
             True,
             [
-                f"codex: auth policy 'subscription'; {_PROJECT_NOTE}",
+                f"codex: auth policy 'subscription'; {_DEFERRED_NOTE}",
                 f"claude: auth policy 'api_key'; {_PROJECT_NOTE}",
             ],
             0,
@@ -475,8 +457,8 @@ _PROJECT_NOTE = "credentials come from the environment this command inherited"
             None,
             False,
             False,
-            [f"auth policy 'subscription'; {_PROJECT_NOTE}"],
-            1,
+            [f"auth policy 'subscription'; {_DEFERRED_NOTE}"],
+            0,
             id="outside-project",
         ),
     ],
@@ -502,12 +484,7 @@ def test_auth_status_reports_each_project_cli_under_its_policy(
     )
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_API_KEY")
     if broken:
-        login = auth_token.subscription_creds_path("codex")
-        login.parent.mkdir(parents=True, exist_ok=True)
-        login.write_text('{"tokens":{"access_token":"SYNTHETIC"}}', encoding="utf-8")
-        (Path.home() / ".claude.json").write_text(
-            '{"primaryApiKey": "SYNTHETIC"}', encoding="utf-8"
-        )
+        monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "bad:workspace")
 
     result = auth_cmd.run_auth(
         argparse.Namespace(status=True, app=app), root if in_project else None
@@ -521,8 +498,7 @@ def test_auth_status_reports_each_project_cli_under_its_policy(
         assert "claude:" not in captured.out + captured.err
     if broken:
         assert any(
-            line.split("  ", 2)[-1].startswith("claude: Claude config seed contains ambiguous")
-            for line in lines
+            line.split("  ", 2)[-1].startswith("claude: ANTHROPIC_WORKSPACE_ID") for line in lines
         )
 
 
@@ -575,7 +551,7 @@ async def test_registrar_and_child_policy_matrix(
         or (app == "claude" and policy == "subscription")
         or (app == "codex" and policy == "api_key")
     )
-    if stored and token_allowed:
+    if stored and token_allowed and app in auth_token.TOKEN_SEED_BASENAME:
         (container / auth_token.TOKEN_SEED_BASENAME[app]).write_text("SYNTHETIC_STORED")
     incontainer_setup.apply_stored_credential(app, container)
     if app == "claude":
@@ -623,37 +599,6 @@ async def _captured_codex_child(root, monkeypatch, policy, key, stored, login):
         return None
     await spawn_codex(["codex"], params, policy)
     return captured["env"] or dict(os.environ)
-
-
-@pytest.mark.parametrize("policy", ["subscription", "api_key"])
-@pytest.mark.parametrize(
-    "payload",
-    [
-        '{"primaryApiKey":"SYNTHETIC_SECRET"}',
-        '{"apiKeyHelper":"SYNTHETIC_SECRET"}',
-        '{"customApiKeyResponses":{"rejected":["SYNTHETIC_SECRET"]}}',
-        "not-json",
-    ],
-)
-def test_explicit_policy_refuses_ambiguous_claude_seed_without_mutation(
-    clean_env, policy, payload
-):
-    config = Path.home() / ".claude.json"
-    config.write_text(payload)
-    with pytest.raises(ValueError, match="config seed") as caught:
-        auth_token.credential_plan("claude", policy)
-    assert "SYNTHETIC_SECRET" not in str(caught.value)
-    assert config.read_text() == payload
-
-
-def test_explicit_api_policy_keeps_ordinary_claude_config(clean_env, monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
-    config = Path.home() / ".claude.json"
-    config.write_text('{"hasCompletedOnboarding":true,"cachedStatsigGates":{"ordinary":true}}')
-    plan = auth_token.credential_plan("claude", "api_key")
-    assert plan.config_seed == config
-    assert plan.subscription_seed is None
-    assert plan.token_seed is None
 
 
 def test_malformed_or_unreadable_codex_login_never_establishes_subscription(
@@ -758,7 +703,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
     [
         pytest.param(
             True,
-            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
             (),
             None,
             1,
@@ -768,7 +713,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             True,
-            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
             ("claude", "codex"),
             None,
             0,
@@ -778,7 +723,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
             (),
             None,
             0,
@@ -788,7 +733,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            '[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
             ("claude", "codex"),
             None,
             0,
@@ -800,7 +745,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
             False,
             '[agent]\nclis = ["claude"]\nauth = "subscription"\n',
             (),
-            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude"]\nauth = "subscription"\n',
+            '[agent]\nclis = ["claude"]\nauth = "subscription"\n',
             0,
             ["checked inside the Sandbox"],
             ["cannot authenticate"],
@@ -808,7 +753,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\n'
+            '[agent]\nclis = ["claude", "codex"]\n'
             '[agent.auth]\nclaude = "subscription"\ncodex = "api_key"\n',
             (),
             None,
@@ -822,7 +767,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\n'
+            '[agent]\nclis = ["claude", "codex"]\n'
             '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n',
             ("codex",),
             None,
@@ -875,10 +820,8 @@ def test_auth_status_sandbox_login(
         assert text not in output
 
 
-def test_auth_status_in_sandbox_mounted_booley_dir_and_unreadable_toml(
-    clean_env, monkeypatch, capsys
-):
-    """F2/F4: in-Sandbox BOOLEY_DIR bypasses host mount checks; unreadable booley.toml is handled."""
+def test_auth_status_in_sandbox_mounted_booley_dir(clean_env, monkeypatch, capsys):
+    """In-Sandbox BOOLEY_DIR bypasses host mount checks and grades in-Sandbox sign-in."""
     import argparse
 
     from booley.harness import auth_cmd
@@ -891,27 +834,10 @@ def test_auth_status_in_sandbox_mounted_booley_dir_and_unreadable_toml(
     )
     mounted = root / "mounted-booley"
     mounted.mkdir()
-    (mounted / "booley.toml").write_bytes(
-        b'[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude"]\nauth = "subscription"\n'
-    )
+    (mounted / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\nauth = "subscription"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(mounted))
     code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
     output = capsys.readouterr().out
     assert code == 1
     assert "Sign in to Claude" in output
     assert "revoke" not in output
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    toml_path = root / ".booley" / "booley.toml"
-    original_open = Path.open
-
-    def unreadable(self, *args, **kwargs):
-        if self == toml_path:
-            raise PermissionError("synthetic permission refusal")
-        return original_open(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", unreadable)
-    err_code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
-    err_out = capsys.readouterr().out
-    assert err_code == 1
-    assert "cannot read Project feature flags" in err_out

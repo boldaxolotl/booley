@@ -204,7 +204,7 @@ default = "claude"           # the one used unless you pick another
   [`[models]`](#model-selection-models) entry needs the other CLI. Without it,
   the first entry of `clis` is the default.
 - **`clis`**: listing a second CLI lets a `[models]` entry run a Specialist on
-  it and gives the Sandbox its login (see
+  it and makes it available inside the Sandbox (see
   [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox)).
   It also decides which agents Booley UI offers in the Sandbox. Without `clis`,
   the Project uses only `default`.
@@ -252,9 +252,11 @@ quietly bills the other one:
 - **Any CLI in `clis`** whose `auth` is missing or `"auto"`: fails, naming the
   value `booley init` would record (`subscription` with a login, `api_key` with
   only a key). Set it under `[agent]` or `[agent.auth]`, or re-run `booley init`.
-- **Default CLI**, with `subscription` or `api_key`: a missing credential fails.
-- **Another CLI in `clis`**: a missing credential warns. If a `[models]` entry
-  runs a Specialist on that CLI, it fails whatever `auth` says.
+- **`subscription`**: inside the Sandbox, every listed CLI fails if it is not
+  signed in. On the host, Doctor defers `subscription` sign-in checks to the
+  Sandbox.
+- **`api_key`**: the default CLI (or any CLI a `[models]` entry runs a
+  Specialist on) fails without a key; another CLI in `clis` warns.
 
 `booley init` records the policy it detects for each CLI in `clis`: one string
 when they agree, an `[agent.auth]` table when they differ. It keeps an explicit

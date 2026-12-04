@@ -1,6 +1,6 @@
 # Sign Agent CLIs in inside the Sandbox
 
-Status: proposed (2026-12-03)
+Status: accepted (2026-12-04)
 
 Decided in [#6489](https://github.com/boldaxolotl/booley/issues/6489).
 
@@ -45,9 +45,9 @@ both logins survived recreating the Sandbox.
 - **Existing Sandboxes start clean.** The first start under this rule removes
   the copied login and any stored token in the `subscription` volume, so a
   leftover never outranks the new sign-in.
-- **This is a breaking change to the default.** It ships behind a Feature Flag
-  ([ADR 0095](0095-gate-major-features-behind-feature-flags.md)) and becomes
-  the default in a minor release. The release notes say how to sign in.
+- **Breaking change to the default.** This is the only behavior for
+  `subscription` Sandboxes; the release notes tell upgrading users how to sign
+  in once inside each Project's Sandbox.
 
 ## Considered options
 

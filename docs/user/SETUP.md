@@ -126,10 +126,11 @@ Initialization walks through:
 
 `booley init --check-only` reports what init would change and changes nothing.
 It exits 0 when everything is current, 1 when work is pending or a required
-Agent CLI has no credential, and 2 when the check cannot finish or the
+`api_key` CLI has no key, and 2 when the check cannot finish or the
 environment is invalid. A required Agent CLI is the default, or one a
-`[models]` entry runs a Specialist on; another CLI in `clis` without a
-credential gets a warning only.
+`[models]` entry runs a Specialist on; another `api_key` CLI in `clis` without
+a key gets a warning only. `subscription` sign-in is checked inside the
+Sandbox, not on the host.
 
 ### Sign-in and billing
 
@@ -160,46 +161,42 @@ bill each CLI differently. All values are in
 `"auto"`, naming the value init would record. Set it in `booley.toml`, or re-run
 `booley init` to record it for you.
 
-To see which login each Agent CLI your Project allows would use, run `booley auth --status`
-on the host; add `--cli <name>` to see one.
+To see which login each Agent CLI your Project allows would use, run
+`booley auth --status` in a container terminal inside the Sandbox (or from a
+host shell: `booley session enter -- booley auth --status`); add `--cli <name>`
+to see one. On the host, `booley auth --status` checks `api_key` CLIs and
+defers `subscription` CLIs to the Sandbox.
 
 Where each credential comes from:
 
 | Agent CLI | Subscription | API key |
 |---|---|---|
-| `claude` | Claude Pro/Max/Team/Enterprise (your login in `~/.claude/.credentials.json`) | `ANTHROPIC_API_KEY` |
-| `codex` | your Codex login (`codex login`, saved in `~/.codex/auth.json`) | `OPENAI_API_KEY` |
+| `claude` | Claude Pro/Max/Team/Enterprise (sign in inside the Sandbox via **Sign in to Claude** in Booley UI) | `ANTHROPIC_API_KEY` |
+| `codex` | ChatGPT subscription (sign in inside the Sandbox via **Sign in to Codex** in Booley UI) | `OPENAI_API_KEY` |
 
-- **Subscription:** usage counts against your plan. When you hit a Claude
-  rate limit, Booley waits and retries a Specialist call if the limit resets
-  soon; if the reset is too far off, the call stops with a usage-limit error.
-  A Codex call stops and must be invoked again after the limit resets.
+- **Subscription:** usage counts against your plan. Each Project's Sandbox
+  signs in on its own inside Booley UI (**Sign in to Claude** or **Sign in to
+  Codex**), and its login persists in the Sandbox's state volume across
+  restarts and rebuilds. Codex sign-in uses a device code, so enable
+  device-code login in your ChatGPT security settings (or ask your workspace
+  admin to allow it). When you hit a Claude rate limit, Booley waits and
+  retries a Specialist call if the limit resets soon; if the reset is too far
+  off, the call stops with a usage-limit error. A Codex call stops and must be
+  invoked again after the limit resets.
 - **API key:** you pay per token.
 
 With `auth = "api_key"`, export `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` before
 you run `booley init`, which reads the key from your shell. So does a command
 that creates or rebuilds the Sandbox (`booley session up`,
 `booley session enter` or `booley session refresh`). Once the Sandbox holds the
-key, later commands that reuse the Sandbox don't need it exported. A Codex key
-saved with `booley auth` needs no export.
+key, later commands that reuse the Sandbox don't need it exported.
 
-**For long runs, run `booley auth`.** The normal login renews itself
-periodically, and a renewal can sign out every running Developer Agent or
-Specialist in the middle of a run.
-`booley auth` saves a login that doesn't need renewing:
-
-| App | Login that doesn't expire | How |
-|---|---|---|
-| Claude | a one-year token | `booley auth` (it runs `claude setup-token` for you) |
-| Codex | an API key | `booley auth --cli codex` and paste the key; set [`[agent.auth] codex = "api_key"`](CONFIG.md#pinning-what-bills-agent-auth), then `booley session refresh` |
-
-Codex has no long-lived subscription token, so for Codex this means paying per
-token instead of using your subscription.
-
-The saved login lives in `~/.config/booley/`, outside every project, so it can't
-be committed by accident. Booley passes it to every Sandbox on its own; a
-Sandbox that already runs picks it up after `booley session down` and
-`booley session up`.
+To save a Codex API key without exporting it in every shell, run
+`booley auth --cli codex` on the host, paste the key, set
+[`[agent.auth] codex = "api_key"`](CONFIG.md#pinning-what-bills-agent-auth),
+and run `booley session refresh`. The saved key lives in `~/.config/booley/`,
+outside every project, so it can't be committed by accident; an already-running
+Sandbox picks it up after `booley session down` and `booley session up`.
 
 ### What `/booley-setup new` asks and writes
 
