@@ -1398,7 +1398,7 @@ def _run_meta_command(tokens: list[str]) -> int | None:
         out = _capture_or_replay(tokens)
         if isinstance(out, int):
             return out
-        _safe_print(gui_guidance.render_skill(out, waveform_view=True).rstrip("\n"))
+        _safe_print(gui_guidance.render_skill(out).rstrip("\n"))
         return 0
     if (
         tokens[:2] == ["docs", "show"]
@@ -1412,7 +1412,7 @@ def _run_meta_command(tokens: list[str]) -> int | None:
             out = _capture_or_replay(tokens)
             if isinstance(out, int):
                 return out
-            _safe_print(gui_guidance.render_overview_doc(out, waveform_view=True).rstrip("\n"))
+            _safe_print(gui_guidance.render_overview_doc(out).rstrip("\n"))
             return 0
     if tokens[:2] == ["docs", "search"] and (query := _single_positional(tokens[2:])) is not None:
         out = _capture_or_replay(tokens)

@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 PREVIEW_PANEL_GUIDANCE = (
     "`bwave gui` prints a Waveform Viewer URL served by the Sandbox's Dashboard. "
-    "Open that URL with T3 Code's `preview_open` when that tool is offered. "
+    "Open that URL with T3 Code's `preview_open` when that MCP tool is offered. "
     "Otherwise, give the engineer the link and say it opens only in T3 Code's "
     "preview panel, because the server listens on the Sandbox's loopback and "
     "the host's browser cannot reach it. To change a view, repeat the full selection."
@@ -77,7 +77,7 @@ _SKILL_VIEWER_SECTION = f"""\
 {PREVIEW_PANEL_GUIDANCE}
 
 ```bash
-bwave gui @dut -g "Control=tb.dut.valid,tb.dut.ready" -g "Data=tb.dut.data%h" -t 100:200
+bwave gui @dut -g "Control=tb.dut.valid" -g "Control=tb.dut.ready" -g "Data=tb.dut.data%h" -t 100:200
 ```
 """
 _OVERVIEW_GUI_ROW_RE = re.compile(r"^\| `gui` \|.*\|$", re.MULTILINE)
@@ -96,10 +96,8 @@ def render_top_help(base_text: str, *, waveform_view: bool) -> str:
     return base_text.replace(_TOP_HELP_OLD_SUMMARY, GUI_SUMMARY_WAVEFORM_VIEW, 1)
 
 
-def render_skill(base_text: str, *, waveform_view: bool) -> str:
-    """Return ``bwave skill`` markdown for the active ``waveform-view`` state."""
-    if not waveform_view:
-        return base_text
+def render_skill(base_text: str) -> str:
+    """Return ``bwave skill`` markdown with ``waveform-view`` guidance."""
     idx = base_text.find(_SKILL_VIEWER_HEADING)
     if idx == -1:
         return f"{base_text.rstrip()}\n\n{_SKILL_VIEWER_SECTION}"
@@ -108,10 +106,8 @@ def render_skill(base_text: str, *, waveform_view: bool) -> str:
     return f"{base_text[:idx]}{_SKILL_VIEWER_SECTION}{tail}"
 
 
-def render_overview_doc(base_text: str, *, waveform_view: bool) -> str:
-    """Return ``commands/overview`` markdown for the active ``waveform-view`` state."""
-    if not waveform_view:
-        return base_text
+def render_overview_doc(base_text: str) -> str:
+    """Return ``commands/overview`` markdown with ``waveform-view`` guidance."""
     return _OVERVIEW_GUI_ROW_RE.sub(_OVERVIEW_GUI_ROW_WAVEFORM_VIEW, base_text, count=1)
 
 
@@ -148,9 +144,7 @@ def render_docs_search(base_output: str, query: str, *, overview_text: str | Non
     if gui_hit is not None:
         entries["commands/gui"] = gui_hit
     if overview_text is not None:
-        overview_hit = _first_matching_line(
-            render_overview_doc(overview_text, waveform_view=True), needle
-        )
+        overview_hit = _first_matching_line(render_overview_doc(overview_text), needle)
         if overview_hit is not None:
             entries["commands/overview"] = overview_hit
     if not entries:
@@ -158,10 +152,8 @@ def render_docs_search(base_output: str, query: str, *, overview_text: str | Non
     return "\n".join(f"{topic}: {entries[topic]}" for topic in sorted(entries)) + "\n"
 
 
-def bwave_mcp_description(base_description: str, *, waveform_view: bool) -> str:
-    """Return the ``bwave`` MCP tool description for the active ``waveform-view`` state."""
-    if not waveform_view:
-        return base_description
+def bwave_mcp_description(base_description: str) -> str:
+    """Return the ``bwave`` MCP tool description with ``waveform-view`` guidance."""
     return base_description.replace(_MCP_GUI_CLAUSE, _MCP_GUI_CLAUSE_WAVEFORM_VIEW, 1)
 
 

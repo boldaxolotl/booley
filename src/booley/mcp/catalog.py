@@ -530,7 +530,7 @@ def _bwave_tool_def(tool: dict[str, Any], features: frozenset[str]) -> dict[str,
         return tool
     from booley.bwave.gui_guidance import bwave_mcp_description
 
-    return {**tool, "description": bwave_mcp_description(tool["description"], waveform_view=True)}
+    return {**tool, "description": bwave_mcp_description(tool["description"])}
 
 
 def visible_definitions(

@@ -1556,3 +1556,26 @@ def test_waveform_view_guidance_depends_on_flag(tmp_path, monkeypatch, capfd):
     ):
         rc, out, _ = _run_cli(*argv)
         assert rc == 0 and expected in out and "preview_open" not in out
+
+
+def test_skill_waveform_view_example_executes_cleanly(tmp_path, monkeypatch, fake_rust, capsys):
+    import shlex
+
+    from booley.bwave import cli, gui_guidance
+    from booley.bwave import view_url as vu
+
+    proj = _setup_waveform_view_project(tmp_path, monkeypatch, flag_on=True)
+    trace = _make_trace(proj)
+    _register_in_project(proj, trace, "dut")
+    fake_rust["signals"] = ["tb.clk", "tb.dut.valid", "tb.dut.ready", "tb.dut.data"]
+
+    rendered = gui_guidance.render_skill("## Showing the human a waveform\nold\n")
+    example = next(line for line in rendered.splitlines() if line.startswith("bwave gui "))
+    monkeypatch.setattr(sys, "argv", shlex.split(example))
+    cli.main()
+    url = capsys.readouterr().out.strip()
+    selection = vu.parse_view_url(url)
+    assert [(g.name, tuple(r.name for r in g.rows)) for g in selection.groups] == [
+        ("Control", ("tb.dut.valid", "tb.dut.ready")),
+        ("Data", ("tb.dut.data",)),
+    ]
