@@ -16,6 +16,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
+from booley.flows.implementation_report import validate_implementation_baseline
 from booley.flows.metric_declarations import FlowMetricValues
 from booley.measurement.metrics_file import MetricsRules
 from booley.measurement.run_key import KeyedCommit
@@ -62,6 +63,7 @@ class TableRun:
     # The table whose child Flow run this table was evaluated from; None for its own child,
     # or when no run ended to evaluate it from.
     evaluated_from: str | None = None
+    implementation_baseline: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +120,27 @@ def tables_in_rules_order(run: MeasurementRun) -> list[tuple[TableRun, list[Metr
     return ordered
 
 
+def _table_document(table: TableRun, results: Sequence[MetricResult]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "identity": table.identity,
+        "flow": table.flow,
+        "wall_time_s": table.wall_time_s,
+        "values": None if table.values is None else asdict(table.values),
+        "results": [asdict(result) for result in results],
+    }
+    if table.evaluated_from is not None:
+        entry["evaluated_from"] = table.evaluated_from
+    if table.implementation_baseline is not None:
+        if any(result.verdict in (Verdict.ERROR, Verdict.NOT_EVALUATED) for result in results):
+            raise ValueError(
+                f"{table.identity} {table.flow} cannot persist implementation_baseline on an errored/unevaluated table"
+            )
+        entry["implementation_baseline"] = validate_implementation_baseline(
+            table.implementation_baseline, expected_flow=table.flow
+        )
+    return entry
+
+
 def run_document(
     run: MeasurementRun, kept: Sequence[Mapping[str, Any]], dropped: Sequence[Mapping[str, Any]]
 ) -> dict[str, Any]:
@@ -140,19 +163,7 @@ def run_document(
         "protected_paths": run.protected_paths,
         "targets": run.targets,
         "tables": [
-            {
-                "identity": table.identity,
-                "flow": table.flow,
-                "wall_time_s": table.wall_time_s,
-                "values": None if table.values is None else asdict(table.values),
-                "results": [asdict(result) for result in results],
-                **(
-                    {}
-                    if table.evaluated_from is None
-                    else {"evaluated_from": table.evaluated_from}
-                ),
-            }
-            for table, results in tables_in_rules_order(run)
+            _table_document(table, results) for table, results in tables_in_rules_order(run)
         ],
         "reports": list(kept),
         "dropped_reports": list(dropped),
