@@ -244,14 +244,20 @@ def test_link_new_entries_links_inputs_a_hook_made_beside_a_private_output(
 
 
 def _write_flag_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str | None, *, flag: bool = True
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_cwd: str | None,
+    *,
+    flag: bool = True,
+    require_links: bool = True,
 ) -> None:
     """Commit the Project the flag test runs: its files live below *run_cwd*, or at the root.
 
     A *run_cwd* in ``tools/booley`` puts the Booley Directory there and a Pre-Sim Command
     stages ``data/vec.hex`` into it.
     """
-    require_symlinks(tmp_path)
+    if require_links:
+        require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
     nested = run_cwd is not None and run_cwd.startswith("tools/booley")
@@ -303,6 +309,18 @@ def _assert_kept_run_directories(
         assert "sim-runs" not in json.dumps(document)
 
 
+def _spy_probe_symlinks(monkeypatch: pytest.MonkeyPatch, sim_runs: Path) -> list[Path]:
+    probes, real_symlink = [], os.symlink
+
+    def spy(src: str | Path, dst: str | Path, *args: Any, **kwargs: Any) -> None:
+        if Path(dst).parent.resolve() == sim_runs.resolve():
+            probes.append(Path(dst))
+        real_symlink(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "symlink", spy)
+    return probes
+
+
 @pytest.mark.parametrize(
     ("traced", "run_cwd"),
     [
@@ -318,6 +336,8 @@ def test_flag_runs_each_attempt_in_its_own_run_directory(
     nested = run_cwd is not None and run_cwd.startswith("tools/booley")
     base = tmp_path / (run_cwd or ".")
     _write_flag_project(tmp_path, monkeypatch, run_cwd)
+    sim_runs = tmp_path / ("tools/booley" if nested else ".booley") / ".runtime/sim-runs"
+    probes = _spy_probe_symlinks(monkeypatch, sim_runs)
     seen: list[tuple[Path, bytes]] = []
 
     def simulate(launch: Launch) -> SubprocessResult:
@@ -348,9 +368,13 @@ def test_flag_runs_each_attempt_in_its_own_run_directory(
     )
 
     assert run.result.exit_code == 0, run.result.outcome.report_text
+    assert len(probes) == 1 and not os.path.lexists(probes[0])
+    assert (
+        "warning:" not in run.result.outcome.report_text
+        and "warnings" not in cast(dict[str, Any], run.result.outcome.detail)["records"]["sim"]
+    )
     runs = sorted(path for path, _ in seen)
     assert len(runs) == 2 and {raw for _, raw in seen} == {b"tracked\n"}
-    sim_runs = tmp_path / ("tools/booley" if nested else ".booley") / ".runtime/sim-runs"
     assert all(path.is_relative_to(sim_runs.resolve()) for path in runs)
     assert all(
         path.parts[-len(Path(run_cwd).parts) :] == Path(run_cwd).parts for path in runs if run_cwd
@@ -397,6 +421,7 @@ def test_flag_places_only_a_relative_literal_run_cwd_in_the_attempt_directory(
 def test_flag_outside_a_git_project_fails_the_attempt_naming_the_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     files = {".booley/booley.toml": '[features]\nenable = ["sim-run-view"]\n'}
     run = run_simulation_record_sim(
@@ -681,3 +706,194 @@ def test_an_unlistable_directory_leaves_no_snapshot_to_compare(tmp_path: Path) -
 def _snapshot_entry(path: Path) -> tuple[int, int, int]:
     info = path.lstat()
     return info.st_size, info.st_mtime_ns, info.st_ino
+
+
+def _install_probe_failure(
+    monkeypatch: pytest.MonkeyPatch, sim_runs: Path, exc: BaseException, fail_at: str
+) -> tuple[list[Path], Any]:
+    leftovers: list[Path] = []
+    real_symlink, real_unlink = os.symlink, os.unlink
+
+    def fake_symlink(src: str | Path, dst: str | Path, *args: Any, **kwargs: Any) -> None:
+        if fail_at == "symlink":
+            raise exc
+        link = Path(dst)
+        if link.parent.resolve() == sim_runs.resolve():
+            link.write_bytes(b"")
+            leftovers.append(link)
+            return
+        real_symlink(src, dst, *args, **kwargs)
+
+    def fake_unlink(path: str | Path, *args: Any, **kwargs: Any) -> None:
+        if Path(path).parent.resolve() == sim_runs.resolve():
+            raise exc
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "symlink", fake_symlink)
+    if fail_at == "unlink":
+        monkeypatch.setattr(os, "unlink", fake_unlink)
+    return leftovers, real_unlink
+
+
+@pytest.mark.parametrize(
+    ("run_cwd", "exc", "fail_at"),
+    [
+        pytest.param(None, PermissionError("symlink denied"), "symlink", id="unset-oserror"),
+        pytest.param(
+            "tests/work", OSError("operation not supported"), "symlink", id="literal-oserror"
+        ),
+        pytest.param(
+            None, NotImplementedError("symlinks unsupported"), "symlink", id="unset-notimplemented"
+        ),
+        pytest.param(None, PermissionError("unlink denied"), "unlink", id="unset-unlink-error"),
+    ],
+)
+def test_flag_falls_back_to_shared_run_directory_when_symlinks_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_cwd: str | None,
+    exc: BaseException,
+    fail_at: str,
+) -> None:
+    _write_flag_project(tmp_path, monkeypatch, run_cwd, require_links=False)
+    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    leftovers, real_unlink = _install_probe_failure(monkeypatch, sim_runs, exc, fail_at)
+    seen: list[Path] = []
+
+    def simulate(launch: Launch) -> SubprocessResult:
+        run_dir = Path(launch.work.run_cwd).resolve()
+        seen.append(run_dir)
+        (run_dir / f"{launch.tests[0]}.out").write_bytes(launch.tests[0].encode())
+        return PASS_PROCESS
+
+    try:
+        run = run_simulation_record_sim(
+            tmp_path, monkeypatch, {"sim": ["t0", "t1"]}, simulate, target="sim"
+        )
+    finally:
+        for path in leftovers:
+            if os.path.lexists(path):
+                real_unlink(path)
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    expected_dir = (tmp_path / (run_cwd or ".")).resolve()
+    assert seen == [expected_dir, expected_dir]
+    assert (expected_dir / "t0.out").read_bytes() == b"t0" and (
+        expected_dir / "t1.out"
+    ).read_bytes() == b"t1"
+    attempts = [
+        json.loads(p.read_bytes())["run_directory"]
+        for p in (tmp_path / "reports").rglob("attempt.json")
+    ]
+    assert (
+        len(attempts) == 2
+        and all(not a["owned"] for a in attempts)
+        and len({a["collision_key"] for a in attempts}) == 1
+    )
+    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    assert json.loads(manifest.read_bytes())["workload"]["run_cwd"] == {
+        "configured": run_cwd or ".",
+        "kind": "literal",
+        "placeholders": [],
+    }
+    warnings = cast(dict[str, Any], run.result.outcome.detail)["records"]["sim"]["warnings"]
+    assert len(warnings) == 1 and str(exc) in warnings[0]
+    assert (f"{run_cwd!r}" if run_cwd else "the Project Root") in warnings[0]
+    assert run.result.outcome.report_text.count("warning:") == 1
+    assert f"warning: {warnings[0]}" in run.result.outcome.report_text
+    if fail_at == "symlink":
+        assert not os.path.lexists(sim_runs)
+
+
+def test_probe_retries_when_concurrent_probe_removes_sim_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_flag_project(tmp_path, monkeypatch, None)
+    sim_runs = tmp_path / ".booley/.runtime/sim-runs"
+    probes, raced, real_symlink = [], False, os.symlink
+
+    def racing_symlink(src: str | Path, dst: str | Path, *args: Any, **kwargs: Any) -> None:
+        nonlocal raced
+        link = Path(dst)
+        if link.parent.resolve() == sim_runs.resolve():
+            probes.append(link)
+            if not raced:
+                raced = True
+                sim_runs.rmdir()
+        real_symlink(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "symlink", racing_symlink)
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim"
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    assert raced and len(probes) == 2 and not any(os.path.lexists(p) for p in probes)
+    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    assert json.loads(manifest.read_bytes())["workload"]["run_cwd"]["kind"] == "own"
+    assert "warning:" not in run.result.outcome.report_text
+    assert "warnings" not in cast(dict[str, Any], run.result.outcome.detail)["records"]["sim"]
+
+
+@pytest.mark.parametrize(
+    ("flag", "run_cwd"),
+    [
+        pytest.param(False, None, id="flag-off"),
+        pytest.param(True, "runs/{attempt}", id="templated"),
+        pytest.param(True, "abs", id="absolute"),
+    ],
+)
+def test_no_symlink_probe_when_flag_off_or_non_view_run_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: bool, run_cwd: str | None
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / "tracked.txt").write_bytes(b"x\n")
+    commit_all(tmp_path)
+    if run_cwd == "abs":
+        (tmp_path / "abs-work").mkdir()
+        effective: str | None = (tmp_path / "abs-work").as_posix()
+    else:
+        effective = run_cwd
+    toml = (f'[flows.sim]\nrun_cwd = "{effective}"\n' if effective else "") + (
+        '[features]\nenable = ["sim-run-view"]\n' if flag else ""
+    )
+
+    def forbid_symlink(_src: str | Path, dst: str | Path, *_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError(f"unexpected symlink call: {dst}")
+
+    monkeypatch.setattr(os, "symlink", forbid_symlink)
+    run = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"sim": ["t0"]},
+        PASS_PROCESS,
+        target="sim",
+        files={".booley/booley.toml": toml} if toml else {},
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    assert "warning:" not in run.result.outcome.report_text
+    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    expected_kind = "templated" if run_cwd == "runs/{attempt}" else "literal"
+    assert json.loads(manifest.read_bytes())["workload"]["run_cwd"]["kind"] == expected_kind
+
+
+def test_dry_run_surfaces_symlink_fallback_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_flag_project(tmp_path, monkeypatch, None, require_links=False)
+    _install_probe_failure(
+        monkeypatch,
+        tmp_path / ".booley/.runtime/sim-runs",
+        PermissionError("symlink denied"),
+        "symlink",
+    )
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", dry_run=True
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    preview = cast(dict[str, Any], run.result.outcome.detail)["record_preview"][0]
+    assert len(preview["warnings"]) == 1 and "symlink denied" in preview["warnings"][0]
+    assert f"  warning: {preview['warnings'][0]}" in run.result.outcome.report_text

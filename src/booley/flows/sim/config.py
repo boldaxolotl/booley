@@ -54,6 +54,11 @@ def _view_cwd(configured: str) -> PurePosixPath | None:
     return None if ".." in view.parts else view
 
 
+def sim_runs_root(work_dir: Path | str) -> Path:
+    """Return the Booley Directory's simulation runs root without creating it."""
+    return resolve_checkout_booley_dir(Path(work_dir)) / ".runtime" / "sim-runs"
+
+
 def own_run_cwd(work_dir: Path | str | None = None) -> str | None:
     """Return the per-attempt template of the ``sim-run-view`` Feature Flag, or ``None``.
 
@@ -70,7 +75,7 @@ def own_run_cwd(work_dir: Path | str | None = None) -> str | None:
     root = Path(work_dir)
     if not feature_enabled("sim-run-view", readable_features(root)):
         return None
-    runs = resolve_checkout_booley_dir(root) / ".runtime" / "sim-runs"
+    runs = sim_runs_root(root)
     for base in (root, root.resolve()):
         if runs.is_relative_to(base):
             runs = runs.relative_to(base)
