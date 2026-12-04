@@ -98,12 +98,12 @@ def read_snapshot(
     }
 
 
-def find_report(reader: JobReader, worktree: Path, report: str) -> Path | None:
-    """The report file a Job of *worktree* links to as *report*; ``None`` for any other path."""
+def find_report_job(reader: JobReader, worktree: Path, report: str) -> JobView | None:
+    """The Job of *worktree* whose report file is *report*; ``None`` for any other path."""
     jobs = _read_jobs(reader, worktree, wall_clock())
     return next(
         (
-            job.report_path
+            job
             for job in _worktree_jobs(worktree, jobs)
             if job.report_path is not None and str(job.report_path) == report
         ),
@@ -430,6 +430,7 @@ def _results(
         failed += semantic in _FAILED
         links = _result_links(job, worktree, features, flow_classes)
         has_report = job.report is not None
+        ended = job.record.ended_at
         row: dict[str, Any] = {
             "handle": job_label(job.handle, job.record.endpoint),
             "flow": job.record.endpoint,
@@ -438,10 +439,8 @@ def _results(
             "result": presentation.flow_word.value,
             "headline": presentation.headline or None,
             "exit_code": job.record.exit_code,
-            "ended_at": job.record.ended_at,
-            "ended_text": format_human_datetime(job.record.ended_at)
-            if job.record.ended_at
-            else None,
+            "ended_at": ended,
+            "ended_text": format_human_datetime(ended) if ended else None,
             "duration_s": job_elapsed_seconds(job, now),
             "read_at": job.record.read_at,
             "read_text": _read_text(job),
@@ -449,19 +448,30 @@ def _results(
             "eda_tool": bounded_text(job.recorded_eda_tools) or None,
             "resources": _recorded_resources(job),
             "report_url": report_url(worktree, job),
+            "raw_report_url": raw_report_url(worktree, job),
             "facts": _line_items(presentation.result_rows) if has_report else [],
             "metrics": _line_items(presentation.metrics) if has_report else [],
             **_extra_meta(job, presentation.args),
+            **({"links": links} if links else {}),
         }
-        if links:
-            row["links"] = links
         rows.append(row)
     return {"jobs": rows, "passed": passed, "failed": failed}
 
 
-def report_url(worktree: Path, job: JobView) -> str | None:
-    """Where the Job's report is served, or ``None`` when it has none."""
+def _report_link(route: str, worktree: Path, job: JobView) -> str | None:
     if job.report_path is None:
         return None
-    query = urlencode({"worktree": str(worktree), "report": str(job.report_path)})
-    return f"/api/report?{query}"
+    query = urlencode(
+        {"worktree": str(worktree), "report": str(job.report_path)}, errors="replace"
+    )
+    return f"{route}?{query}"
+
+
+def report_url(worktree: Path, job: JobView) -> str | None:
+    """Where the Job's HTML report page is served, or ``None`` when it has none."""
+    return _report_link("/report/job", worktree, job)
+
+
+def raw_report_url(worktree: Path, job: JobView) -> str | None:
+    """Where the Job's raw JSON report is served, or ``None`` when it has none."""
+    return _report_link("/api/report", worktree, job)

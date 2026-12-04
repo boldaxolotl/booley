@@ -15,7 +15,7 @@ from booley.runtime.filesystem_utils import is_transient_read_error, read_file_b
 
 MAX_ARTIFACTS = 4096
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
-Artifact = tuple[dict[str, Any], Path]
+Artifact = tuple[dict[str, Any] | None, Path]
 FileEntry = tuple[int, int, dict[str, Any] | None]
 
 
@@ -160,8 +160,8 @@ class JobArtifactCache:
         candidates.sort(key=lambda item: item[0], reverse=True)
         result: dict[str, Artifact] = {}
         for entry in candidates[: self._bounded(candidates, str(root))]:
-            data = self._parsed(entry)
-            if data is not None:
+            ok, data = self._parsed(entry)
+            if ok:
                 result[entry[2].parent.name] = data, entry[2]
         return result
 
@@ -175,8 +175,8 @@ class JobArtifactCache:
                 return index
         return len(candidates)
 
-    def _parsed(self, entry: tuple[int, int, Path]) -> dict[str, Any] | None:
-        """The parsed object of one candidate file, reused while its stamp and size hold."""
+    def _parsed(self, entry: tuple[int, int, Path]) -> tuple[bool, dict[str, Any] | None]:
+        """Whether *entry* was readable and its parsed object, reused while stamp and size hold."""
         stamp, size, path = entry
         cached = self._next.get(path, self._committed.get(path))
         try:
@@ -186,30 +186,39 @@ class JobArtifactCache:
             if is_transient_read_error(exc):
                 # Surface a lasting sharing error per item instead of as absent.
                 self.diagnostics.append(f"Job artifact unavailable: {path}: {exc}")
-            return None
+            return False, None
         self._next[path] = cached
-        return cached[2]
+        return True, cached[2]
 
     def _load(
         self, entry: tuple[int, int, Path], endpoint: str, result: dict[tuple[str, str], Artifact]
     ) -> None:
         path = entry[2]
-        data = self._parsed(entry)
-        if data is None or not isinstance(data.get("run_id"), str):
+        ok, data = self._parsed(entry)
+        if not ok:
             return
         kind = "progress" if path.name == "progress.json" else "report"
+        if data is None:
+            if kind == "report" and path.name == "report.json" and not path.parent.name.isdigit():
+                result.setdefault(("report", path.parent.name), (None, path))
+            return
+        run_id = data.get("run_id")
+        if not isinstance(run_id, str):
+            return
         if kind == "progress" and data.get("flow") != endpoint:
             return
-        key = kind, data["run_id"]
-        # The unnumbered <flow>.json copies the newest invocation report; that run's own wins.
-        if key not in result or result[key][1].parent.name == "flow-reports":
+        key = kind, run_id
+        # The unnumbered <flow>.json copies the newest invocation report; a valid run report wins.
+        existing = result.get(key)
+        if existing is None or existing[0] is None or existing[1].parent.name == "flow-reports":
             result[key] = data, path
 
     def _read(self, path: Path) -> dict[str, Any] | None:
         try:
-            data = require_dict(json.loads(read_file_bytes(path)), field="Job artifact")
+            text = read_file_bytes(path).decode("utf-8")
+            data = require_dict(json.loads(text), field="Job artifact")
             if path.name == "progress.json":
                 validate_progress_shape(data)
             return data
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             return None
