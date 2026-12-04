@@ -1249,7 +1249,7 @@ def test_transient_booley_target_uses_booley_dir_class(
     (project / "tools/tmp/input.v").write_text("live-only\n", encoding="utf-8")
 
     with (
-        pytest.raises(BaselineWorktreeError, match=r"\.booley/cores/ip/tmp_input"),
+        pytest.raises(BaselineWorktreeError, match=r"\.booley[/\\]cores[/\\]ip[/\\]tmp_input"),
         baseline_worktree(outer, "HEAD"),
     ):
         pass

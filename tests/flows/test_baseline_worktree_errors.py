@@ -9,66 +9,51 @@ from typing import cast
 
 import pytest
 
-from booley.config.flow_enablement import FlowConfigError
+from booley.core.booley_dir import reset_cache
 from booley.evidence.acceptance import PairedProjectBaseline
 from booley.flows import baseline_worktree as bw
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_state import EndpointState
-from booley.runtime.project_repositories import RepositoryCheckoutError
-from booley.runtime.worktree_snapshot import SnapshotError
+from booley.runtime.job_slots import _default_execution_is_terminal
 
 
-def test_main_booley_dir_returns_none_on_resolution_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def _fail(_root: Path) -> Path:
-        raise ValueError("not a project")
-
-    monkeypatch.setattr(bw, "main_booley_dir_of", _fail)
+def test_main_booley_dir_returns_none_on_resolution_error(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.booley]\nsource_checkout = true\n", encoding="utf-8"
+    )
 
     assert bw._main_booley_dir(tmp_path) is None
 
 
-def test_resolve_paired_booley_commit_wraps_repository_checkout_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def _fail(_root: Path) -> None:
-        raise RepositoryCheckoutError("broken paired checkout")
+def test_resolve_paired_booley_commit_wraps_repository_checkout_error(tmp_path: Path) -> None:
+    paired = tmp_path / ".booley"
+    paired.mkdir()
+    (paired / ".git").write_text("gitdir: /nonexistent/booley-paired-gitdir\n", encoding="utf-8")
 
-    monkeypatch.setattr(bw, "paired_project_repository", _fail)
-
-    with pytest.raises(bw.BaselineWorktreeError, match="broken paired checkout"):
+    with pytest.raises(bw.BaselineWorktreeError, match="Paired Checkout is unavailable"):
         bw._resolve_paired_booley_commit(tmp_path, PairedProjectBaseline.standalone())
 
 
 def test_cleanup_baseline_export_logs_warning_on_oserror(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def _fail(_path: Path, *, protect_git_root: bool = True) -> None:
-        raise OSError("permission denied")
-
-    monkeypatch.setattr(bw, "safe_rmtree", _fail)
+    not_a_dir = tmp_path / "scratch-file"
+    not_a_dir.write_text("not a directory\n", encoding="utf-8")
 
     with caplog.at_level(logging.WARNING, logger=bw.logger.name):
-        bw._cleanup_baseline_export(tmp_path / "scratch")
+        bw._cleanup_baseline_export(not_a_dir)
 
     assert "baseline export cleanup failed" in caplog.text
-    assert "permission denied" in caplog.text
 
 
-def test_run_post_setup_wraps_flow_config_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    hook = tmp_path / "post-setup.sh"
-    hook.write_text("#!/bin/sh\n", encoding="utf-8")
+def test_run_post_setup_wraps_flow_config_error(tmp_path: Path) -> None:
+    booley_dir = tmp_path / ".booley"
+    hooks_dir = booley_dir / "hooks"
+    hooks_dir.mkdir(parents=True)
+    (hooks_dir / "post-setup.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (booley_dir / "booley.toml").write_text('[flows.sim]\nenabled = "yes"\n', encoding="utf-8")
 
-    def _bad_flow(_name: str, _root: Path) -> bool:
-        raise FlowConfigError("invalid [flows.sim]")
-
-    monkeypatch.setattr(bw, "find_post_setup_hook", lambda _root: hook)
-    monkeypatch.setattr(bw, "flow_enabled", _bad_flow)
-
-    with pytest.raises(bw.BaselineWorktreeError, match=r"invalid \[flows\.sim\]"):
+    with pytest.raises(bw.BaselineWorktreeError, match=r"flows\.sim"):
         bw._run_post_setup(tmp_path, "HEAD~1")
 
 
@@ -81,31 +66,20 @@ def test_prepare_baseline_booley_dir_returns_empty_when_live_booley_dir_missing(
     project.mkdir()
     checkout.mkdir()
     scratch.mkdir()
-
-    def _missing(_root: Path) -> Path:
-        raise FileNotFoundError("no .booley")
-
-    monkeypatch.setattr(bw, "resolve_checkout_booley_dir", _missing)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    reset_cache()
 
     assert bw._prepare_baseline_booley_dir(project, checkout, scratch, None) == []
 
 
-def test_populate_snapshot_booley_dir_wraps_snapshot_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    src = tmp_path / "src"
+def test_populate_snapshot_booley_dir_wraps_snapshot_error(tmp_path: Path) -> None:
+    missing_src = tmp_path / "missing-src"
     dst = tmp_path / "dst"
     scratch = tmp_path / "scratch"
-    src.mkdir()
     scratch.mkdir()
 
-    def _fail(_src: Path, _dst: Path) -> list[str]:
-        raise SnapshotError("snapshot copy failed")
-
-    monkeypatch.setattr(bw, "copy_snapshot", _fail)
-
-    with pytest.raises(bw.BaselineWorktreeError, match="snapshot copy failed"):
-        bw._populate_snapshot_booley_dir(src, dst, scratch)
+    with pytest.raises(bw.BaselineWorktreeError, match="cannot list the Booley Directory"):
+        bw._populate_snapshot_booley_dir(missing_src, dst, scratch)
 
 
 def test_merge_missing_entries_copies_missing_file_and_symlink_only(tmp_path: Path) -> None:
@@ -155,17 +129,28 @@ def test_repoint_external_falls_back_to_absolute_path_on_relpath_value_error(
 
 
 def test_admission_root_returns_none_without_booley_dir_or_work_dir(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv(endpoint_admission.job_slots.INHERITED_SLOT_ENV, raising=False)
-
-    def _missing() -> Path:
-        raise FileNotFoundError("no .booley")
-
-    monkeypatch.setattr(endpoint_admission, "resolve_common_booley_dir", _missing)
-    monkeypatch.setattr(endpoint_admission.job_slots, "slots_dir", lambda _project: None)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    reset_cache()
     endpoint = cast(
         EndpointState, SimpleNamespace(name="synth", _args=SimpleNamespace(work_dir=None))
     )
 
     assert endpoint_admission._admission_root(endpoint) is None
+
+
+def test_default_execution_is_terminal_returns_false_from_source_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.booley]\nsource_checkout = true\n", encoding="utf-8"
+    )
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    reset_cache()
+
+    assert _default_execution_is_terminal("exec-123") is False

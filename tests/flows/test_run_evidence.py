@@ -98,21 +98,28 @@ targets:
     assert core.read_bytes() == definition
 
 
-def test_run_evidence_uses_explicit_source_revision_without_git(tmp_path, monkeypatch):
-    monkeypatch.setattr(run_evidence, "git_full_sha", lambda *_args: None)
-    monkeypatch.setattr(
-        run_evidence,
-        "compute_source_fingerprint",
-        lambda *_args, **_kwargs: {
-            "algorithm": "sha256",
-            "rtl": {"digest": "b" * 64},
-            "tb": {"digest": "c" * 64},
-        },
+def test_run_evidence_uses_explicit_source_revision_without_git(tmp_path):
+    (tmp_path / "top.v").write_text("module top; endmodule\n", encoding="utf-8")
+    (tmp_path / "top.core").write_text(
+        """CAPI=2:
+name: acme:demo:top:1
+filesets:
+  rtl:
+    files: [top.v]
+    file_type: verilogSource
+targets:
+  synth:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx}
+    filesets: [rtl]
+    toplevel: top
+""",
+        encoding="utf-8",
     )
 
     evidence = run_evidence.build_flow_run_evidence(
         flow="synth",
-        target="core",
+        target="synth",
         recipe_sha256="d" * 64,
         work_dir=tmp_path,
         run_id="run-baseline",
@@ -120,3 +127,4 @@ def test_run_evidence_uses_explicit_source_revision_without_git(tmp_path, monkey
     )
 
     assert evidence.source_revision == "e" * 40
+    assert len(evidence.source_sha256) == 64
