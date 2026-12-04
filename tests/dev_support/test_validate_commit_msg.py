@@ -43,28 +43,40 @@ def _stage(repo: Path, name: str, content: str) -> None:
     _run_checked(["git", "-C", str(repo), "add", name])
 
 
-def test_bundled_commit_msg_hook_honors_relocated_booley_dir(tmp_path: Path) -> None:
-    """The installed hook reads ``[project].dir`` without importing Booley (``-S``)."""
+@pytest.mark.parametrize("spelling", ["relative", "absolute"])
+def test_bundled_commit_msg_hook_refuses_project_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, spelling: str
+) -> None:
+    """The installed hook and validator refuse ``[project].dir`` without importing Booley."""
     from booley.harness.setup.project_git_hook_bundle import build_project_git_hook_bundle
 
     repo = _init_repo(tmp_path / "repo", stealth=None)
-    (repo / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
-    (repo / "state").mkdir()
-    (repo / "state" / "booley.toml").write_bytes(
-        b"[stealth]\nenabled = true\nmax_body_lines = 0\n"
-    )
-    bundle = repo / "state" / ".managed" / "project-git-hooks.pyz"
-    bundle.parent.mkdir()
+    value = "state" if spelling == "relative" else (tmp_path / "ext").as_posix()
+    toml_path = repo / "booley.toml"
+    toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
+    bundle = repo / ".booley" / ".managed" / "project-git-hooks.pyz"
+    bundle.parent.mkdir(parents=True)
     bundle.write_bytes(build_project_git_hook_bundle().content)
     message = tmp_path / "message.txt"
-    message.write_bytes(b"Update ALU\n\nA body line over the cap.\n")
+    message.write_bytes(b"Update ALU\n")
 
     result = run_bounded_child(
         [sys.executable, "-I", "-S", str(bundle), "commit-msg", str(message)], cwd=repo
     )
 
     assert result.returncode == 1, result.stderr
-    assert "Commit message validation FAILED" in result.stderr
+    assert "[project].dir" in result.stderr
+    assert str(toml_path) in result.stderr
+    assert ".booley" in result.stderr
+    assert "delete the key" in result.stderr
+
+    monkeypatch.chdir(repo)
+    assert main([str(message)]) == 1
+    err = capsys.readouterr().err
+    assert "[project].dir" in err
+    assert str(toml_path) in err
+    assert ".booley" in err
+    assert "delete the key" in err
 
 
 # ---------------------------------------------------------------------------

@@ -25,15 +25,14 @@ def _coverage_record_with_waiver():
     document["points"][0]["disposition"] = {
         "kind": "waived",
         "reason": "unreachable",
-        "waiver_id": "waiver:counter-line",
         "waiver_file": "coverage/waivers.toml",
         "waiver_fingerprint": "sha256:" + "8" * 64,
         "provenance": {
+            "waiver_file": "coverage/waivers.toml",
+            "point_id": document["points"][0]["id"],
+            "target": None,
+            "reason": "unreachable",
             "justification": "Reset prevents this state",
-            "approved_by": "reviewer",
-            "approved_at": "2026-09-10T08:00:00Z",
-            "approval_ref": "review:42",
-            "proof": {"kind": "formal", "reference": "proof:counter"},
         },
     }
     document["rollups"][0].update(
@@ -52,8 +51,8 @@ def test_points_view_keeps_complete_approved_waiver_disposition():
     disposition = result["points"][0]["disposition"]
     assert disposition["kind"] == "waived"
     assert disposition["reason"] == "unreachable"
-    assert disposition["waiver_id"] == "waiver:counter-line"
-    assert disposition["provenance"]["proof"]["reference"] == "proof:counter"
+    assert disposition["waiver_file"] == "coverage/waivers.toml"
+    assert disposition["provenance"]["justification"] == "Reset prevents this state"
 
 
 def test_overview_counts_waivers_without_expanding_every_point():
@@ -658,7 +657,6 @@ def test_points_view_shows_the_source_line_digest_only_for_verified_sources(
         (tmp_path / "rtl/counter.sv").write_bytes(TEN_LINE_RTL + b"// edited\n")
     monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", str(path))
     monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", str(tmp_path))
-    monkeypatch.setenv("BOOLEY_COVERAGE_LINE_DIGESTS", "1")
 
     point = query_active_coverage_evidence({"view": "points"})["points"][0]
 

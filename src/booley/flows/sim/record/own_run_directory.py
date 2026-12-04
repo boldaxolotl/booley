@@ -8,15 +8,79 @@ from __future__ import annotations
 
 import glob
 import os
+import uuid
 from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import cast
 
 from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
+from booley.flows.sim.config import sim_runs_root
 from booley.runtime.worktree_snapshot import git_ls_files
 
 from .model import SimulationRecordManifest
+
+_PROBE_ATTEMPTS = 3
+
+
+def _ensure_probe_directory(directory: Path, created: list[Path]) -> None:
+    """Create missing directories under *directory* top-down and record each one created."""
+    missing: list[Path] = []
+    current = directory
+    while not os.path.lexists(current) and current != current.parent:
+        missing.append(current)
+        current = current.parent
+    for path in reversed(missing):
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        created.append(path)
+
+
+def probe_run_view_symlinks(project_root: Path) -> str | None:
+    """Return ``None`` if symlinks can be created and removed under the simulation runs root.
+
+    Returns a single-line failure reason on ``OSError`` or ``NotImplementedError``.
+    """
+    runs = sim_runs_root(project_root)
+    target = project_root.resolve()
+    reason = ""
+    for attempt in range(_PROBE_ATTEMPTS):
+        probe = runs / f".booley-symlink-probe-{uuid.uuid4().hex}"
+        created: list[Path] = []
+        try:
+            _ensure_probe_directory(runs, created)
+            probe.symlink_to(target, target_is_directory=True)
+            probe.unlink()
+            return None
+        except (OSError, NotImplementedError) as exc:
+            if (
+                isinstance(exc, FileNotFoundError)
+                and attempt + 1 < _PROBE_ATTEMPTS
+                and not os.path.lexists(runs)
+            ):
+                continue
+            reason = str(exc) or type(exc).__name__
+            break
+        finally:
+            with suppress(OSError):
+                probe.unlink(missing_ok=True)
+            for directory in reversed(created):
+                with suppress(OSError):
+                    directory.rmdir()
+    return reason
+
+
+def run_view_fallback_warning(shared_run_cwd: str, reason: str) -> str:
+    """Format the warning emitted when Run Views fall back to the shared run directory."""
+    detail = " ".join(reason.split())
+    location = "the Project Root" if shared_run_cwd == "." else f"{shared_run_cwd!r}"
+    return (
+        f"Run Views skipped because symlinks cannot be created in the Booley Directory "
+        f"({detail}); running attempts serially in the shared run directory ({location})."
+    )
 
 
 def plans_own_run_directory(manifest: SimulationRecordManifest) -> bool:

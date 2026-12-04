@@ -58,6 +58,7 @@ from booley.runtime import (
     inspection,
     issuance_invalidation,
     project_image,
+    session_argv,
     session_refresh,
     session_runtime,
 )
@@ -1570,7 +1571,7 @@ def test_licensed_seal_gives_vscode_and_headless_the_same_networks_and_labels(
     def flag_values(argv: list[str], flag: str) -> set[str]:
         return {argv[index + 1] for index, item in enumerate(argv) if item == flag}
 
-    headless = session_runtime.docker_run_argv(spec, project, "session")
+    headless = session_argv.docker_run_argv(spec, project, "session")
     assert flag_values(spec["runArgs"], "--network") == {shared, private}
     assert flag_values(headless, "--network") == {shared, private}
 
@@ -1597,22 +1598,31 @@ def test_issue_refuses_an_image_id_docker_resolves_elsewhere(
     assert runtime_spec.stamp_is_absent(project)
 
 
-@pytest.mark.parametrize("case", ["mount-grammar", "project-authored", "ordinary-file"])
+@pytest.mark.parametrize(
+    "case",
+    ["mount-grammar", "project-authored-relative", "project-authored-absolute", "ordinary-file"],
+)
 def test_project_data_source_refusals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     if case == "mount-grammar":
         project = _new_project(tmp_path / "evil,data", monkeypatch)
         refused = "unsafe Docker mount grammar"
-    elif case == "project-authored":
+    elif case in ("project-authored-relative", "project-authored-absolute"):
         project = _new_project(tmp_path, monkeypatch)
-        (project / "booley.toml").write_bytes(b'[project]\ndir = "/home"\n')
-        refused = "cannot authorize"
+        value = "state" if case == "project-authored-relative" else "/home"
+        toml_path = project / "booley.toml"
+        toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
+        refused = (
+            r"\[project\]\.dir.*"
+            + re.escape(str(toml_path))
+            + r".*is removed.*\.booley.*delete the key"
+        )
     else:
         project = _new_project(tmp_path, monkeypatch)
         shutil.rmtree(project / ".booley")
         (project / ".booley").write_bytes(b"keep")
-        refused = "mount source is not a directory"
+        refused = "expected a real directory"
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match=refused):
@@ -1661,6 +1671,23 @@ def test_external_booley_dir_refused_with_variable_value_and_fix(
     with pytest.raises(runtime_spec.RuntimeSpecError, match="outside Project Root"):
         runtime_spec.validate(project, spec, spec_path)
     assert docker.calls == []
+
+
+def test_authorized_project_data_source_refuses_env_booley_dir_project_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _new_project(tmp_path, monkeypatch)
+    booley_dir = project / ".booley"
+    toml_path = booley_dir / "booley.toml"
+    toml_path.write_bytes(b'[project]\ndir = "state"\n')
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir.resolve()))
+
+    with pytest.raises(runtime_spec.RuntimeSpecError) as exc_info:
+        runtime_spec.authorized_project_data_source(project)
+    message = str(exc_info.value)
+    assert "[project].dir" in message
+    assert str(toml_path.resolve()) in message
+    assert "delete the key" in message
 
 
 _LAUNCHER = "booley.exe" if os.name == "nt" else "booley"

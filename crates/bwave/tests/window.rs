@@ -1,4 +1,4 @@
-//! `bwave window`, the hidden mode that lists every change of exact signals
+//! `bwave window`, the mode that lists every change of exact signals
 //! in a tick window, thinned to columns. Runs the compiled binary on stores
 //! built from the fixture VCDs.
 
@@ -567,12 +567,12 @@ fn window_resolves_open_negative_and_large_bounds() {
 }
 
 #[test]
-fn window_is_hidden_from_help() {
+fn window_appears_in_help() {
     for args in [["--help"], ["help"]] {
         let (out, _, code) = run(&args);
         assert_eq!(code, 0);
         assert!(
-            !out.lines().any(|l| l.trim_start().starts_with("window")),
+            out.lines().any(|l| l.trim_start().starts_with("window")),
             "{out}"
         );
     }

@@ -1,9 +1,11 @@
 """Public durable resume refusal diagnostics and immutable attempt evidence."""
 
 import json
+import os
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -608,3 +610,62 @@ def test_resume_under_the_flag_keeps_the_own_run_directory(
     assert resumed_in.as_posix().endswith(run_cwd or "")
     kept = [path.resolve() for path in sim_runs.glob("*/*/*") if path.is_dir()]
     assert kept == ([] if run_cwd else [resumed_in])  # nothing is kept when run_cwd is set
+
+
+@pytest.mark.parametrize("run_cwd", [None, "tests/work"], ids=["unset", "literal"])
+def test_resume_keeps_shared_run_directory_frozen_by_symlink_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str | None
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / "tests/work").mkdir(parents=True)
+    (tmp_path / "tests/work/tracked.txt").write_bytes(b"x\n")
+    commit_all(tmp_path)
+    toml = (f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else "") + (
+        '[features]\nenable = ["sim-run-view"]\n'
+    )
+    flow, targets, real_symlink = SimulateFlow(), {"sim": ["t0", "t1"]}, os.symlink
+
+    def fail_symlink(*_args: object, **_kwargs: object) -> None:
+        raise OSError("operation not supported")
+
+    def interrupt(launch: Launch):
+        if launch.tests == ("t1",):
+            raise KeyboardInterrupt("interrupted at t1")
+        return PASS_PROCESS
+
+    monkeypatch.setattr(os, "symlink", fail_symlink)
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(
+            tmp_path,
+            monkeypatch,
+            targets,
+            interrupt,
+            flow=flow,
+            files={".booley/booley.toml": toml},
+        )
+    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    assert json.loads(manifest.read_bytes())["workload"]["run_cwd"] == {
+        "configured": run_cwd or ".",
+        "kind": "literal",
+        "placeholders": [],
+    }
+    symlink_calls: list[Path] = []
+
+    def spy_symlink(src: str | Path, dst: str | Path, *args: Any, **kwargs: Any) -> None:
+        symlink_calls.append(Path(dst))
+        real_symlink(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "symlink", spy_symlink)
+    resumed = run_simulation_record_sim(
+        tmp_path, monkeypatch, targets, PASS_PROCESS, flow=flow, resume_from=manifest
+    )
+
+    assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
+    assert resumed.launched == [("sim", ("t1",))]
+    assert (
+        Path(resumed.launches[0].work.run_cwd).resolve() == (tmp_path / (run_cwd or ".")).resolve()
+    )
+    assert symlink_calls == []
+    assert "warning:" not in resumed.result.outcome.report_text
+    assert "warnings" not in resumed.result.outcome.detail["records"]["sim"]

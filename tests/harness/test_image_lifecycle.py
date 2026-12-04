@@ -1793,22 +1793,6 @@ def test_missing_configured_requirement_fails_loudly(
         _check_project(root, docker)
 
 
-def test_checkout_booley_dir_override_wins_over_literal_directory(tmp_path: Path, monkeypatch):
-    root = tmp_path / "project"
-    local = root / ".booley"
-    custom = root / "control"
-    local.mkdir(parents=True)
-    custom.mkdir()
-    (root / "booley.toml").write_text('[project]\ndir = "control"\n', encoding="utf-8")
-    # Only the override directory is readable: the literal one cannot be parsed.
-    (local / "booley.toml").write_text("[sandbox\n", encoding="utf-8")
-    (custom / "booley.toml").write_text("[sandbox]\n", encoding="utf-8")
-    docker = FakeDocker({})
-    _wire(monkeypatch, docker)
-
-    assert _check_project(root, docker).status is lifecycle.Status.STALE
-
-
 @pytest.fixture
 def docker_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDockerCli:
     """A store-backed ``docker`` for the real adapter."""

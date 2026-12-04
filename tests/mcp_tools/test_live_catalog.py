@@ -116,10 +116,9 @@ def test_custom_endpoint_set_and_schema_refresh(project):
 
 
 def test_custom_endpoint_refresh_in_redirected_booley_directory(project, monkeypatch):
-    monkeypatch.delenv("BOOLEY_DIR")
     redirected = project.parent / "selected"
     redirected.mkdir()
-    (project.parent / "booley.toml").write_text('[project]\ndir = "selected"\n')
+    monkeypatch.setenv("BOOLEY_DIR", str(redirected))
     project.rmdir()
     reset_cache()
     sdk, _ = build_server()
@@ -365,20 +364,14 @@ def test_poll_and_cancel_bypass_failed_and_waiting_catalog_refresh(project):
     asyncio.run(exercise())
 
 
-def test_observation_generation_is_independent_and_root_selector_does_not_relocate(
-    project, monkeypatch
-):
+def test_observation_generation_is_independent(project, monkeypatch):
     monkeypatch.delenv("BOOLEY_DIR")
-    selector = project.parent / "booley.toml"
-    selector.write_text('[project]\ndir = ".booley"\n')
     reset_cache()
     application, _, _ = build_catalog()
     catalog = application.live_catalog
 
     async def exercise():
         assert not await catalog.observe_change()
-        (project.parent / "other").mkdir()
-        selector.write_text('[project]\ndir = "other"\n')
         custom = write_endpoint(project)
         custom.write_text(
             custom.read_text()

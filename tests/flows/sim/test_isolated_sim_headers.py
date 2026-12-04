@@ -45,7 +45,6 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.test_verilator_coverage_build_reuse import _Invoker
 from tests.flows.test_isolated_build_headers import real_fusesoc  # noqa: F401  (fixture)
-from tests.fusesoc_test_support import relocated_project
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -114,7 +113,6 @@ def _write_project(
     *,
     dependency: bool = False,
     absolute_include: Path | None = None,
-    relocated: bool = False,
 ) -> Path:
     """Create a Project: ``isolated`` or ``projected`` (stealth, native core) or ``plain``.
 
@@ -128,7 +126,7 @@ def _write_project(
         (root / "data" / f"{name}.hex").write_text("00\n", encoding="utf-8")
     for name in ("listed", "keep", "unlisted"):
         (root / "rtl" / "inc" / f"{name}.vh").write_text(f"// {name} v1\n", encoding="utf-8")
-    booley = relocated_project(root) if relocated else root / ".booley"
+    booley = root / ".booley"
     booley.mkdir(exist_ok=True)
     if variant == "isolated":
         (root / "broken.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
@@ -185,13 +183,10 @@ def _holds(folders: list[Path], name: str) -> bool:
 
 
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
 @pytest.mark.parametrize("selector", ["sim_icarus", "sim_verilator"])
-def test_isolated_sim_include_dirs_hold_only_listed_headers(
-    tmp_path: Path, selector: str, relocated: bool
-) -> None:
+def test_isolated_sim_include_dirs_hold_only_listed_headers(tmp_path: Path, selector: str) -> None:
     """AC1: every include directory is inside the build's FuseSoC export."""
-    root = _write_project(tmp_path / "proj", relocated=relocated)
+    root = _write_project(tmp_path / "proj")
     prepared = _prepare(root, selector)
     export = prepared.build_root.resolve()
     folders = [Path(folder).resolve() for folder in prepared.resolved.rtl_include_dirs]
@@ -211,12 +206,11 @@ def test_isolated_sim_include_dirs_hold_only_listed_headers(
 
 
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
-def test_isolated_traced_sim_resolves_in_place(tmp_path: Path, relocated: bool) -> None:
+def test_isolated_traced_sim_resolves_in_place(tmp_path: Path) -> None:
     """AC1 for traced Simulation: the dump module is Booley's own file, named by its real path."""
     from booley.flows.sim.trace_patch import packaged_vcd_dump_source, trace_option_patch
 
-    root = _write_project(tmp_path / "proj", relocated=relocated)
+    root = _write_project(tmp_path / "proj")
     handle = _handle(root, "sim_icarus")
     prepared = prepare_simulation_build(
         handle,
@@ -321,12 +315,9 @@ def _coverage_build_description(root: Path, seen: Path, *, trace: bool) -> Path:
 @pytest.mark.skipif(os.name == "nt", reason="Verilator coverage builds run in the POSIX Sandbox")
 @pytest.mark.usefixtures("real_fusesoc")
 @pytest.mark.parametrize("trace", [False, True], ids=["plain", "trace"])
-@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
-def test_isolated_coverage_build_resolves_in_place(
-    tmp_path: Path, trace: bool, relocated: bool
-) -> None:
+def test_isolated_coverage_build_resolves_in_place(tmp_path: Path, trace: bool) -> None:
     """Coverage builds read only listed headers and name sources by Project path."""
-    root = _write_project(tmp_path / "proj", dependency=True, relocated=relocated)
+    root = _write_project(tmp_path / "proj", dependency=True)
     seen = _coverage_build_description(root, tmp_path / "seen", trace=trace)
     (edam,) = seen.glob("*.eda.yml")
     resolved = parse_edam(edam, target="sim_verilator", vlnv="acme:lib:design:1")
