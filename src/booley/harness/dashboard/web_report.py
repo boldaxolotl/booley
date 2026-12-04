@@ -1,4 +1,4 @@
-"""Safe Markdown report viewer URLs, scoped path resolution, and T3-themed HTML rendering."""
+"""Safe Markdown report viewer URLs, scoped path resolution, and Booley UI-themed HTML rendering."""
 
 from __future__ import annotations
 
@@ -8,11 +8,20 @@ from urllib.parse import urlencode
 
 from markdown_it import MarkdownIt
 
+from booley.config.feature_flags import feature_enabled, readable_features
 from booley.harness.dashboard.measurement import stored_measurement_status
+from booley.harness.dashboard.reviewed_commit import FLAG as REVIEW_FLAG
 from booley.harness.dashboard.reviewed_commit import read_review_status
 
 REPORT_KINDS: dict[str, str] = {"measurement": "Measurement Report", "review": "Review Report"}
 _MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table")
+
+
+def kind_error_detail(worktree: Path) -> tuple[str, str]:
+    """Allowed ``kind`` hint and refusal text for *worktree*, omitting gated ``review`` when off."""
+    if feature_enabled(REVIEW_FLAG, readable_features(worktree)):
+        return "measurement or review", "kind must be 'measurement' or 'review'"
+    return "measurement", "kind must be 'measurement'"
 
 
 def report_viewer_url(worktree: Path, kind: str, report: Path | None) -> str | None:
@@ -37,7 +46,7 @@ def resolve_markdown_report(
 
 
 def render_report_page(worktree: Path, branch: str | None, kind: str, markdown_text: str) -> bytes:
-    """Render *markdown_text* into a T3-themed HTML page with a link back to *worktree*."""
+    """Render *markdown_text* into a Booley UI-themed HTML page with a link back to *worktree*."""
     title = REPORT_KINDS[kind]
     rendered = _MARKDOWN.render(markdown_text)
     branch_cls = "wt-branch" if branch is not None else "wt-branch muted"

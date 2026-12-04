@@ -58,10 +58,8 @@ def first_parent_history(checkout: Path, head: str) -> list[tuple[str, str]]:
     ]
 
 
-def stored_measurement_status(
-    worktree: Path, *, main_booley_dir: Path | None = None
-) -> MeasurementStatus | None:
-    """Stored Measurement status of *worktree*, or ``None`` without ``metrics.toml`` tables."""
+def _readable_head(worktree: Path) -> str | None:
+    """HEAD commit SHA when *worktree* declares ``metrics.toml`` tables and Git can read HEAD."""
     try:
         raw = (resolve_checkout_booley_dir(worktree) / METRICS_FILE).read_bytes()
         data = tomllib.loads(raw.decode("utf-8"))
@@ -71,19 +69,31 @@ def stored_measurement_status(
             if name != "defaults"
         ):
             return None
-        head = (
+        return (
             raw_git(worktree, "rev-parse", "--verify", "HEAD^{commit}")
             .decode("utf-8", "replace")
             .strip()
         )
-        history = first_parent_history(worktree, head)
-        store = MeasurementStore(main_booley_dir or main_booley_dir_of(worktree))
     except (FileCommitError, OSError, ValueError, RuntimeError):
         return None
+
+
+def stored_measurement_status(
+    worktree: Path, *, main_booley_dir: Path | None = None
+) -> MeasurementStatus | None:
+    """Stored Measurement status of *worktree*, or ``None`` without ``metrics.toml`` tables."""
+    head = _readable_head(worktree)
+    if head is None:
+        return None
     try:
-        booley_tree = resolve_measurement_key(worktree, head).key.booley_tree
-    except RulesNotVersionedError:
-        booley_tree = None
+        history = first_parent_history(worktree, head)
+        store = MeasurementStore(main_booley_dir or main_booley_dir_of(worktree))
+        try:
+            booley_tree: str | None = resolve_measurement_key(worktree, head).key.booley_tree
+        except RulesNotVersionedError:
+            booley_tree = None
+    except (FileCommitError, OSError, ValueError, RuntimeError):
+        return None
     return None if not history else _status_from_store(store, head, booley_tree, history)
 
 
@@ -91,16 +101,15 @@ def read_measurement_status(
     worktree: Path, jobs: Sequence[JobView], now: float, *, main_booley_dir: Path | None = None
 ) -> MeasurementStatus | None:
     """Live ``measuring`` status when a ``measure`` Job runs in *worktree*, else stored status."""
-    stored = stored_measurement_status(worktree, main_booley_dir=main_booley_dir)
-    if stored is None:
+    if _readable_head(worktree) is None:
         return None
     running = _running_measure_job(worktree, jobs)
-    if running is None:
-        return stored
-    progress = running.record.progress or read_progress(running.root / running.record.run_id)
-    return MeasurementStatus(
-        measuring_text(progress, job_elapsed_seconds(running, now)), "measuring"
-    )
+    if running is not None:
+        progress = running.record.progress or read_progress(running.root / running.record.run_id)
+        return MeasurementStatus(
+            measuring_text(progress, job_elapsed_seconds(running, now)), "measuring"
+        )
+    return stored_measurement_status(worktree, main_booley_dir=main_booley_dir)
 
 
 def _status_from_store(

@@ -367,6 +367,8 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
         ):
             bad = client.get("/report", params=params)
             assert bad.status_code == 400 and "error" in bad.json(), params
+            if params.get("kind") in (None, "bogus"):
+                assert "review" not in bad.json()["error"]
         # 404 scope enforcement without leaking content
         for params in (
             {
@@ -439,6 +441,22 @@ def test_snapshot_omits_status_on_missing_invalid_or_corrupt_inputs(world, monke
         corrupt.parent.mkdir(parents=True, exist_ok=True)
         corrupt.write_bytes(b"{corrupt")
         assert "measurement" not in _snapshot(client, world.wt)["header"]
+        # Running measure Job still surfaces live progress when stored HEAD data is corrupt.
+        _measure_job(
+            world,
+            "m-corrupt",
+            world.wt,
+            pid=7320,
+            session=None,
+            progress={"finished": 1, "total": 2},
+        )
+        measuring = _snapshot(client, world.wt)["header"].get("measurement")
+        assert measuring is not None
+        assert (measuring["text"], measuring["state"]) == ("measuring 1/2 · 20s", "measuring")
+        # Broken Paired Checkout (.booley/.git) omits stored status without returning HTTP 500.
+        _commit_metrics(world.other)
+        (world.other / ".booley" / ".git").write_bytes(b"gitdir: /nonexistent-booley-paired-git\n")
+        assert "measurement" not in _snapshot(client, world.other)["header"]
 
     unborn = tmp_path / "unborn"
     unborn.mkdir()
