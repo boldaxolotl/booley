@@ -523,13 +523,27 @@ def discover_builtin_definitions(
     return definitions, errors
 
 
+def _bwave_tool_def(tool: dict[str, Any], features: frozenset[str]) -> dict[str, Any]:
+    from booley.config.feature_flags import feature_enabled
+
+    if not feature_enabled("waveform-view", features):
+        return tool
+    from booley.bwave.gui_guidance import bwave_mcp_description
+
+    return {**tool, "description": bwave_mcp_description(tool["description"])}
+
+
 def visible_definitions(
     exposure: Exposure, endpoint_definitions: Sequence[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Assemble supplemental tools with already-filtered endpoints, preserving objects."""
     definitions = [
         *endpoint_definitions,
-        *(tool for tool in _BWAVE_MCP_TOOLS if tool_visible(tool["name"], exposure)),
+        *(
+            _bwave_tool_def(tool, exposure.features)
+            for tool in _BWAVE_MCP_TOOLS
+            if tool_visible(tool["name"], exposure)
+        ),
     ]
     for visible, builder in (
         (status_visible(exposure), _status_mcp_tool_def),

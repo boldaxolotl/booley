@@ -32,11 +32,32 @@ _CHILD = """\
 import base64, json, os, sys, time
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+
+def _append_log(path, entry):
+    data = (json.dumps(entry) + "\\n").encode("utf-8")
+    with path.open("ab", buffering=0) as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        view = memoryview(data)
+        while view:
+            view = view[handle.write(view) :]
+
+
 here = Path(__file__).resolve().parent
 args = sys.argv[1:]
 rules = json.loads((here / "NAME_rules.json").read_text(encoding="utf-8"))
 log = here / "NAME_calls.jsonl"
-done = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+# A line still being appended has no newline yet, so it is not a complete call yet.
+done = (
+    [json.loads(line) for line in log.read_text(encoding="utf-8").split("\\n")[:-1]]
+    if log.exists()
+    else []
+)
 first = next((rule for rule in rules if all(word in args for word in rule["words"])), None)
 if first is None:
     sys.stderr.write("path tool fake: no answer for " + " ".join(args) + "\\n")
@@ -47,8 +68,7 @@ rule = sequence[min(seen, len(sequence) - 1)]
 text = sys.stdin.read() if rule["reads_input"] else None
 entry = {"args": args, "words": first["words"], "input": text, "env": sorted(os.environ)}
 if rule["hang_s"] is not None:
-    with log.open("a", encoding="utf-8", newline="\\n") as handle:
-        handle.write(json.dumps(entry) + "\\n")
+    _append_log(log, entry)
     time.sleep(rule["hang_s"])
     raise SystemExit(rule["returncode"])
 output = None if rule["output"] is None else base64.b64decode(rule["output"])
@@ -60,8 +80,7 @@ sys.stdout.write(answer["stdout"])
 sys.stdout.flush()
 sys.stderr.write(answer["stderr"])
 sys.stderr.flush()
-with log.open("a", encoding="utf-8", newline="\\n") as handle:
-    handle.write(json.dumps(entry) + "\\n")
+_append_log(log, entry)
 raise SystemExit(answer["returncode"])
 """
 

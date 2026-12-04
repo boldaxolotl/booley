@@ -151,19 +151,35 @@ def test_claude_child_env_follows_the_policy(clean_env, monkeypatch, mode, env, 
 
 
 @pytest.mark.parametrize(
-    ("backend", "mode", "env", "fragment"),
+    ("backend", "mode", "env", "fragment", "sandbox_login"),
     [
-        ("claude", auth_token.VISITOR_AUTH, {}, None),
-        ("claude", "api_key", {}, "ANTHROPIC_API_KEY"),
-        ("claude", "subscription", {}, "subscription"),
-        ("claude", "api_key", {"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, None),
-        ("codex", "api_key", {}, "OPENAI_API_KEY"),
-        ("codex", "subscription", {}, "codex login"),
-        ("codex", auth_token.VISITOR_AUTH, {}, None),
+        ("claude", auth_token.VISITOR_AUTH, {}, None, False),
+        ("claude", "api_key", {}, "ANTHROPIC_API_KEY", False),
+        ("claude", "subscription", {}, "subscription", False),
+        ("claude", "api_key", {"ANTHROPIC_API_KEY": "sk-ant-api03-x"}, None, False),
+        ("codex", "api_key", {}, "OPENAI_API_KEY", False),
+        ("codex", "subscription", {}, "codex login", False),
+        ("codex", auth_token.VISITOR_AUTH, {}, None, False),
+        pytest.param(
+            "claude",
+            "subscription",
+            {},
+            "Sign in to Claude",
+            True,
+            id="claude-subscription-sandbox-login",
+        ),
+        pytest.param(
+            "codex",
+            "subscription",
+            {},
+            "Sign in to Codex",
+            True,
+            id="codex-subscription-sandbox-login",
+        ),
     ],
 )
 def test_health_check_fails_loud_without_the_policy_credential(
-    clean_env, monkeypatch, backend, mode, env, fragment
+    clean_env, monkeypatch, backend, mode, env, fragment, sandbox_login
 ):
     from booley.runtime import _codex_backend
 
@@ -176,7 +192,7 @@ def test_health_check_fails_loud_without_the_policy_credential(
     else:
         checked = ClaudeSDKBackend(auth_mode=mode)
 
-    warning = checked.health_check()
+    warning = checked.health_check(sandbox_login=True) if sandbox_login else checked.health_check()
 
     if fragment is None:
         assert warning is None
@@ -735,3 +751,167 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
 
     assert code == 0
     assert "ANTHROPIC_API_KEY" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("inside", "toml", "logins", "ext_toml", "expected_code", "expected", "forbidden"),
+    [
+        pytest.param(
+            True,
+            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            (),
+            None,
+            1,
+            ["Sign in to Claude", "Sign in to Codex", "not signed in inside the Sandbox"],
+            ["revoke"],
+            id="sandbox-signed-out",
+        ),
+        pytest.param(
+            True,
+            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            ("claude", "codex"),
+            None,
+            0,
+            ["claude: signed in inside the Sandbox", "codex: signed in inside the Sandbox"],
+            ["revoke"],
+            id="sandbox-signed-in",
+        ),
+        pytest.param(
+            False,
+            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            (),
+            None,
+            0,
+            ["checked inside the Sandbox"],
+            ["cannot authenticate", "revoke"],
+            id="host-signed-out-defers",
+        ),
+        pytest.param(
+            False,
+            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\nauth = "subscription"\n',
+            ("claude", "codex"),
+            None,
+            0,
+            ["checked inside the Sandbox"],
+            ["agents run on", "revoke"],
+            id="host-signed-in-defers",
+        ),
+        pytest.param(
+            False,
+            '[agent]\nclis = ["claude"]\nauth = "subscription"\n',
+            (),
+            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude"]\nauth = "subscription"\n',
+            0,
+            ["checked inside the Sandbox"],
+            ["cannot authenticate"],
+            id="host-external-booley-dir",
+        ),
+        pytest.param(
+            False,
+            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\n'
+            '[agent.auth]\nclaude = "subscription"\ncodex = "api_key"\n',
+            (),
+            None,
+            0,
+            [
+                "claude: auth policy 'subscription'; sign-in is checked inside the Sandbox",
+                "codex: auth policy 'api_key'",
+            ],
+            [],
+            id="host-mixed-api-key",
+        ),
+        pytest.param(
+            False,
+            '[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude", "codex"]\n'
+            '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n',
+            ("codex",),
+            None,
+            0,
+            [
+                "claude: auth policy 'subscription'; sign-in is checked inside the Sandbox",
+                "auth policy 'gateway' applies inside a Sandbox only; showing 'subscription'",
+            ],
+            [],
+            id="host-mixed-gateway",
+        ),
+    ],
+)
+def test_auth_status_sandbox_login(
+    clean_env,
+    monkeypatch,
+    capsys,
+    inside,
+    toml,
+    logins,
+    ext_toml,
+    expected_code,
+    expected,
+    forbidden,
+):
+    """AC3: booley auth --status reports in-Sandbox state inside the Sandbox and defers on the host."""
+    import argparse
+
+    from booley.harness import auth_cmd
+
+    pin_venue(monkeypatch, inside=inside)
+    for app in logins:
+        _give_credentials(app, False, False, True, monkeypatch)
+    root = clean_env / "project"
+    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "booley.toml").write_bytes(toml.encode("utf-8"))
+    if ext_toml is not None:
+        ext = clean_env / "ext-booley"
+        ext.mkdir()
+        (ext / "booley.toml").write_bytes(ext_toml.encode("utf-8"))
+        monkeypatch.setenv("BOOLEY_DIR", str(ext))
+
+    code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
+
+    output = capsys.readouterr().out
+    assert code == expected_code
+    for text in expected:
+        assert text in output
+    for text in forbidden:
+        assert text not in output
+
+
+def test_auth_status_in_sandbox_mounted_booley_dir_and_unreadable_toml(
+    clean_env, monkeypatch, capsys
+):
+    """F2/F4: in-Sandbox BOOLEY_DIR bypasses host mount checks; unreadable booley.toml is handled."""
+    import argparse
+
+    from booley.harness import auth_cmd
+
+    pin_venue(monkeypatch, inside=True)
+    root = clean_env / "project"
+    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "booley.toml").write_bytes(
+        b'[agent]\nclis = ["claude"]\nauth = "subscription"\n'
+    )
+    mounted = root / "mounted-booley"
+    mounted.mkdir()
+    (mounted / "booley.toml").write_bytes(
+        b'[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude"]\nauth = "subscription"\n'
+    )
+    monkeypatch.setenv("BOOLEY_DIR", str(mounted))
+    code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
+    output = capsys.readouterr().out
+    assert code == 1
+    assert "Sign in to Claude" in output
+    assert "revoke" not in output
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    toml_path = root / ".booley" / "booley.toml"
+    original_open = Path.open
+
+    def unreadable(self, *args, **kwargs):
+        if self == toml_path:
+            raise PermissionError("synthetic permission refusal")
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", unreadable)
+    err_code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
+    err_out = capsys.readouterr().out
+    assert err_code == 1
+    assert "cannot read Project feature flags" in err_out

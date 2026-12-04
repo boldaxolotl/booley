@@ -8,20 +8,25 @@ carry its start time, both formatted in the user's timezone.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import monotonic
 from time import time as wall_clock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from booley.harness.dashboard.jobs import (
     FINISHED_JOB_STATES,
     JobReader,
     JobView,
+    bounded_text,
     job_elapsed_seconds,
 )
-from booley.harness.dashboard.resources import Resources, ResourceSampler
+from booley.harness.dashboard.launch import builtin_flow_class
+from booley.harness.dashboard.resources import ProcessSampler, Resources, ResourceSampler
 from booley.harness.dashboard.specialist_form import SimRun, sim_runs
 from booley.harness.dashboard.thread_titles import ThreadTitles
 from booley.presentation.report_results import present_job_report
@@ -29,16 +34,21 @@ from booley.runtime import job_records, job_slots
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.handles import job_prefix
 from booley.runtime.memory_budget import compute_memory_budget
-from booley.runtime.pid import DEAD_PROCESS_STATES, observe_process
+from booley.runtime.pid import DEAD_PROCESS_STATES, ProcessIdentity, observe_process
 from booley.runtime.timefmt import (
+    format_duration,
     format_human_datetime,
     format_human_datetime_safe,
     parse_timestamp,
 )
 
+if TYPE_CHECKING:
+    from booley.flows.base import BuiltinFlow
+
 # The newest finished Jobs listed under Results.
 MAX_RESULTS = 50
 _MIB = 2**20
+_QUEUE_DETAIL_LIMIT = 400
 _PASSED = frozenset({"pass", "warn"})
 _FAILED = frozenset({"fail", "attention"})
 
@@ -47,20 +57,25 @@ def read_snapshot(
     reader: JobReader,
     sampler: ResourceSampler,
     *,
+    processes: ProcessSampler,
     slots: Path | None,
     proc_root: Path,
     worktree: Path,
     branch: str | None,
     titles: ThreadTitles,
     worktree_count: int = 1,
+    features: frozenset[str] = frozenset(),
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
     now = wall_clock()
     jobs = _read_jobs(reader, worktree, now)
-    resources = sampler.sample(worktree, now=monotonic())
+    sample_now = monotonic()
+    resources = sampler.sample(worktree, now=sample_now)
     admission = _admission(jobs, slots, proc_root)
     mine = _worktree_jobs(worktree, jobs)
     unfinished, finished = _listed(mine)
+    unfinished = _sample_live_jobs(unfinished, processes, sample_now)
     names = titles.resolve(
         job.record.thread
         for job in (*unfinished, *finished)
@@ -69,7 +84,9 @@ def read_snapshot(
     return {
         "header": _header(worktree, branch, resources, admission, worktree_count),
         "now": _now_rows(unfinished, now, names),
-        "results": _results(finished, worktree, now, names),
+        "results": _results(
+            finished, worktree, now, names, features=features, flow_classes=flow_classes
+        ),
     }
 
 
@@ -89,6 +106,11 @@ def find_report_job(reader: JobReader, worktree: Path, report: str) -> JobView |
 def finished_sim_runs(reader: JobReader, worktree: Path) -> tuple[SimRun, ...]:
     """The finished Simulation Jobs of *worktree*, read now: their directories hold Coverage Records."""
     return sim_runs(_worktree_jobs(worktree, _read_jobs(reader, worktree, wall_clock())))
+
+
+def worktree_jobs(reader: JobReader, worktree: Path) -> list[JobView]:
+    """The Jobs owned by *worktree*, read now through the shared reader."""
+    return _worktree_jobs(worktree, _read_jobs(reader, worktree, wall_clock()))
 
 
 def _read_jobs(reader: JobReader, worktree: Path, now: float) -> tuple[JobView, ...]:
@@ -223,6 +245,91 @@ def _listed(jobs: Sequence[JobView]) -> tuple[list[JobView], list[JobView]]:
     return unfinished, finished
 
 
+def _sample_live_jobs(
+    unfinished: Sequence[JobView], processes: ProcessSampler, sample_now: float
+) -> list[JobView]:
+    out: list[JobView] = []
+    for job in unfinished:
+        ident = (
+            ProcessIdentity.from_payload(job.record.process_identity)
+            if job.state == "running"
+            else None
+        )
+        if ident is None:
+            out.append(job)
+        else:
+            r = processes.sample(ident, now=sample_now)
+            out.append(
+                dataclasses.replace(
+                    job, cpu_percent=r.cpu_percent, memory=r.memory, peak_memory=r.peak_memory
+                )
+            )
+    return out
+
+
+def _queue_detail(job: JobView) -> str | None:
+    if job.state != "queued" or not job.queue:
+        return None
+    text = (
+        job.queue.removeprefix(f"position {job.queue_position}: ")
+        if job.queue_position is not None
+        else job.queue
+    )
+    return bounded_text(text, limit=_QUEUE_DETAIL_LIMIT) or None
+
+
+def _recorded_resources(job: JobView) -> dict[str, Any] | None:
+    if job.recorded_resources is None:
+        return None
+    cpu, peak_mb = job.recorded_resources
+    peak_bytes = peak_mb * _MIB
+    if not math.isfinite(peak_bytes):
+        return None
+    try:
+        return {"cpu_s": cpu, "peak_rss_bytes": round(peak_bytes)}
+    except OverflowError:
+        return None
+
+
+def _read_text(job: JobView) -> str | None:
+    rec = job.record
+    if rec.read_at:
+        read_ts = job_records.parse_stamp(rec.read_at)
+        if read_ts is None:
+            return None
+        formatted = format_human_datetime(rec.read_at)
+        end_ts = job_records.parse_stamp(rec.ended_at) if rec.ended_at else None
+        return (
+            formatted
+            if end_ts is None
+            else f"{formatted} · {format_duration(max(0.0, read_ts - end_ts))} after end"
+        )
+    return "unread" if rec.owner is not None else None
+
+
+def _card_key(job: JobView) -> str:
+    root, run_id = job.key
+    return f"{hashlib.sha256(root.encode()).hexdigest()[:12]}:{run_id}"
+
+
+def _extra_meta(job: JobView, args: Sequence[Any] | None = None) -> dict[str, Any]:
+    started_at = job.record.run_started_at or job.record.started_at
+    rows = (
+        present_job_report(
+            {}, endpoint=job.record.endpoint, exit_code=None, argv=job.record.argv
+        ).args
+        if args is None
+        else args
+    )
+    return {
+        "card_key": _card_key(job),
+        "run_id": job.record.run_id,
+        "started_at": started_at,
+        "started_text": format_human_datetime_safe(started_at) if started_at else None,
+        "args": [{"label": r.label, "value": r.value} for r in rows],
+    }
+
+
 def _now_rows(
     unfinished: Sequence[JobView], now: float, titles: Mapping[str, str]
 ) -> list[dict[str, Any]]:
@@ -236,13 +343,54 @@ def _now_rows(
             "stage": job.stage,
             "elapsed_s": job_elapsed_seconds(job, now),
             "queue_position": job.queue_position,
+            "queue_detail": _queue_detail(job),
+            "eda_tool": bounded_text(job.recorded_eda_tools or job.eda_tool) or None,
+            "resources": (
+                None
+                if job.cpu_percent is None and job.memory is None and job.peak_memory is None
+                else {
+                    "cpu_percent": job.cpu_percent,
+                    "memory_bytes": job.memory,
+                    "peak_memory_bytes": job.peak_memory,
+                }
+            ),
+            **_extra_meta(job),
         }
         for job in unfinished
     ]
 
 
+def _result_links(
+    job: JobView,
+    worktree: Path,
+    features: frozenset[str],
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None,
+) -> list[dict[str, str]]:
+    endpoint = job.record.endpoint
+    flow_cls = (flow_classes or {}).get(endpoint) or builtin_flow_class(endpoint)
+    if flow_cls is None:
+        return []
+    links = flow_cls.result_card_links(worktree, job.report_path, job.report, features=features)
+    return [
+        {"label": lk.label, "url": lk.url}
+        if lk.url is not None
+        else {"label": lk.label, "note": lk.note or ""}
+        for lk in links
+    ]
+
+
+def _line_items(rows: Sequence[Any]) -> list[dict[str, str]]:
+    return [{"label": r.label, "value": r.value, "semantic": r.semantic} for r in rows]
+
+
 def _results(
-    finished: Sequence[JobView], worktree: Path, now: float, titles: Mapping[str, str]
+    finished: Sequence[JobView],
+    worktree: Path,
+    now: float,
+    titles: Mapping[str, str],
+    *,
+    features: frozenset[str] = frozenset(),
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
 ) -> dict[str, Any]:
     """The listed finished Jobs, with pass and fail counts over them."""
     rows: list[dict[str, Any]] = []
@@ -257,20 +405,34 @@ def _results(
         semantic = presentation.flow_word.semantic
         passed += semantic in _PASSED
         failed += semantic in _FAILED
-        row = {
+        links = _result_links(job, worktree, features, flow_classes)
+        has_report = job.report is not None
+        row: dict[str, Any] = {
             "handle": job_label(job.handle, job.record.endpoint),
             "flow": job.record.endpoint,
             "target": job_records.target_arg(job.record.argv),
             "owner": _owner(job, titles),
             "result": presentation.flow_word.value,
+            "headline": presentation.headline or None,
+            "exit_code": job.record.exit_code,
             "ended_at": job.record.ended_at,
-            "ended_text": (
-                format_human_datetime(job.record.ended_at) if job.record.ended_at else None
-            ),
+            "ended_text": format_human_datetime(job.record.ended_at)
+            if job.record.ended_at
+            else None,
             "duration_s": job_elapsed_seconds(job, now),
+            "read_at": job.record.read_at,
+            "read_text": _read_text(job),
+            "unread": bool(job.record.owner is not None and not job.record.read_at),
+            "eda_tool": bounded_text(job.recorded_eda_tools) or None,
+            "resources": _recorded_resources(job),
             "report_url": report_url(worktree, job),
             "raw_report_url": raw_report_url(worktree, job),
+            "facts": _line_items(presentation.result_rows) if has_report else [],
+            "metrics": _line_items(presentation.metrics) if has_report else [],
+            **_extra_meta(job, presentation.args),
         }
+        if links:
+            row["links"] = links
         rows.append(row)
     return {"jobs": rows, "passed": passed, "failed": failed}
 

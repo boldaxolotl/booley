@@ -158,8 +158,15 @@ def test_native_point_returns_exact_value_inside_a_thinned_column(
     recorded = _NamedTraces(frozenset({store.resolve(), big.resolve()}))
 
     def query_point(target: Path, rows: tuple[str, ...], tick: int) -> dict[str, object]:
-        params = QueryParams([("view", "v"), ("tick", str(tick)), *(("row", r) for r in rows)])
-        return point(queries, recorded, tmp_path, str(target), params)
+        params = QueryParams(
+            [
+                ("trace", str(target)),
+                ("view", "v"),
+                ("tick", str(tick)),
+                *(("row", r) for r in rows),
+            ]
+        )
+        return point(queries, recorded, tmp_path, params)
 
     at_35 = query_point(store, ("tb.data[7:0]%h", "tb.clk%b"), 35)
     assert [(r["value"], r["bits"]) for r in at_35["rows"]] == [("2", "00000010"), ("1", "1")]
@@ -277,7 +284,7 @@ def test_native_open_ended_range_includes_tail_clock_events(
     # stubbed so the resolver takes no Markers from the host's session file.
     monkeypatch.setattr(cli, "_load_sessions", lambda *_args: {})
     monkeypatch.setattr(cli, "native_bwave_binary", _native_bwave_binary)
-    resolver = cli._TickResolver(str(store), "test")
+    resolver = cli.TickResolver(str(store), "test")
     assert resolver.range_to_ticks("170ns:") == (170, 200)
     result = _run(
         "find", str(store), "clk", "rising", "--async", "-t", "170t:200t", "--format", "json"
