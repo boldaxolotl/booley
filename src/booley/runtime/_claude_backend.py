@@ -124,30 +124,20 @@ class ClaudeSDKBackend:
     def name(self) -> str:
         return "Claude SDK"
 
-    def health_check(self, *, sandbox_login: bool = False) -> str | None:
+    def health_check(self) -> str | None:
         from booley.runtime import auth_token
 
-        plan = auth_token.credential_plan(
-            auth_token.APP_CLAUDE, self._auth_mode, sandbox_login=sandbox_login
-        )
+        plan = auth_token.credential_plan(auth_token.APP_CLAUDE, self._auth_mode)
         if self._auth_mode == "api_key" and plan.selected is None:
             return (
                 "[agent] auth = 'api_key' but ANTHROPIC_API_KEY is not set — "
                 "export it, or switch auth to 'subscription'"
             )
         if self._auth_mode == "subscription" and (plan.selected is None):
-            if sandbox_login:
-                fix = auth_token.missing_credential_fix(
-                    auth_token.APP_CLAUDE, self._auth_mode, sandbox_login=True
-                )
-                return (
-                    "[agent] auth = 'subscription' but claude is not signed in inside the Sandbox "
-                    f"— {fix}"
-                )
+            fix = auth_token.missing_credential_fix(auth_token.APP_CLAUDE, self._auth_mode)
             return (
-                "[agent] auth = 'subscription' but no subscription credential found "
-                "(no login at ~/.claude/.credentials.json and no CLAUDE_CODE_OAUTH_TOKEN) — "
-                "run `claude login` or `booley auth`"
+                "[agent] auth = 'subscription' but claude is not signed in inside the Sandbox "
+                f"— {fix}"
             )
         return None
 
@@ -425,15 +415,9 @@ def _claude_env_overrides(auth_mode: str) -> dict[str, str]:
     is expressed as an empty value — which the CLI treats as absent (empty
     string is falsy on every process.env read).
 
-    Outside ``api_key``, the rotation-free ``booley auth`` credential is handed
-    to the CLI via its env. The registrar's settings.json ``env`` route does
-    NOT reach SDK runs: ``setting_sources`` excludes "user" settings, so
-    without this the agent falls back to the seeded
-    ``~/.claude/.credentials.json`` — whose refresh token the HOST rotates out
-    from under long-lived containers, crashing every ticket at launch with
-    "OAuth session expired and could not be refreshed". An ambient
-    ``CLAUDE_CODE_OAUTH_TOKEN`` still wins (``resolve_token`` checks env
-    first); in the visitor mode an exported ``ANTHROPIC_API_KEY`` still outranks it
+    Outside ``api_key``, an exported ``CLAUDE_CODE_OAUTH_TOKEN`` is forwarded
+    to the CLI via its env; otherwise the CLI uses its own in-Sandbox sign-in.
+    In ``visitor`` mode an exported ``ANTHROPIC_API_KEY`` still outranks it
     CLI-side, so precedence holds.
     """
     from booley.runtime import auth_token

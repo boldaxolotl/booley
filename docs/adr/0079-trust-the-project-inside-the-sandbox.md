@@ -4,11 +4,10 @@ Status: accepted
 
 ## Context
 
-A Sandbox without a seeded host agent config, such as a Codespace or any host
-with nothing to seed from, starts `claude` and `codex` as first-time installs:
-a theme picker, a login picker, and a "do you trust this folder?" dialog
-([#2258](https://github.com/boldaxolotl/booley/issues/2258)). The host seed
-that does carry trust names host paths, which do not exist in the Sandbox.
+A Sandbox starts `claude` and `codex` without a host agent config, so they
+open as first-time installs: a theme picker, a login picker, and a "do you
+trust this folder?" dialog
+([#2258](https://github.com/boldaxolotl/booley/issues/2258)).
 
 ## Decision
 
@@ -28,9 +27,15 @@ merges first-run state into the per-Sandbox agent home, set-if-absent:
 - **Onboarding, only with a credential.** Claude `hasCompletedOnboarding` and
   a default `theme` (`dark`, in the Claude settings file, only when neither
   Claude file sets one) are written only when the registrar's own credential
-  resolution finds one (OAuth token, API key, stored token, or login file).
-  Without a credential the login flow stays as it was. Codex needs no
-  onboarding write; its credential writer already stores the API key.
+  resolution finds one (exported `CLAUDE_CODE_OAUTH_TOKEN`, API key, or
+  in-Sandbox login file). Without a credential the login flow stays as it was.
+  Codex needs no onboarding write; its credential writer already stores the API
+  key.
+- **Auto-mode nudge, always.** Claude `hasSeenAutoDefaultNudge` is set in the
+  agent-home `.claude.json`, credential or not, set-if-absent. The registrar
+  pins `bypassPermissions` as the default mode, so Claude Code would otherwise
+  show its auto-mode default nudge on the first chat; the nudge is unrelated
+  to login, so it is not gated like onboarding.
 - **Existing values win.** A present value, including `false` and
   `untrusted`, is never changed, and neither is any other key of an existing
   project entry. Comments and other bytes of the Codex file are preserved.
@@ -75,17 +80,6 @@ the only gate the user could not pre-answer in a Codespace.
   instead of silently losing the file.
 - The Codex edit uses the existing in-place TOML editor; its rewrite is
   tracked in [#1666](https://github.com/boldaxolotl/booley/issues/1666).
-
-## Amendments (2026-11-09)
-
-Recorded while implementing
-[#2757](https://github.com/boldaxolotl/booley/issues/2757).
-
-- **Auto-mode nudge, always.** Claude `hasSeenAutoDefaultNudge` is set in the
-  agent-home `.claude.json`, credential or not, set-if-absent. The registrar
-  pins `bypassPermissions` as the default mode, so Claude Code would otherwise
-  show its auto-mode default nudge on the first chat; the nudge is unrelated
-  to login, so it is not gated like onboarding.
 
 ## Amendments (2026-12-04)
 

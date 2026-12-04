@@ -16,22 +16,6 @@ RUN T3CODE_VERSION="$(t3code_pin version)" \
         "https://github.com/pingdotgg/t3code/releases/download/v${T3CODE_VERSION}/t3-${T3CODE_VERSION}-linux-x64.tar.gz" \
         -o /tmp/t3code.tar.gz
 
-ARG VERILOGHDL_VERSION=1.29.0
-ARG VERILOGHDL_SHA256=f657680f6eaf485923a3c2b07efd8cc3a8231f327762b2c8eb70062b4730709c
-ARG VERILOGHDL_SOURCE_TAG=v1.29.0
-ARG VERILOGHDL_SOURCE_COMMIT=53484f7c5bc6313cf648955d050dbffcd3fe6855
-RUN echo ">>> Bundling Verilog-HDL ${VERILOGHDL_VERSION} VSIX..." \
-    && curl --proto '=https' --tlsv1.2 -fsSL "https://open-vsx.org/api/mshr-h/veriloghdl/${VERILOGHDL_VERSION}/file/mshr-h.veriloghdl-${VERILOGHDL_VERSION}.vsix" \
-    -o /tmp/veriloghdl.vsix
-
-ARG LIVE_PREVIEW_VERSION=0.4.20
-ARG LIVE_PREVIEW_SHA256=9a06d671fa59ba9d29e53dcc452c463b03964bb929d93ab826325cd6c67c0397
-ARG LIVE_PREVIEW_SOURCE_TAG=v0.4.20
-ARG LIVE_PREVIEW_SOURCE_COMMIT=5b3ce20cdd17ca462825606863a1b95f368695fc
-RUN echo ">>> Bundling Live Preview ${LIVE_PREVIEW_VERSION} VSIX..." \
-    && curl --proto '=https' --tlsv1.2 -fsSL "https://open-vsx.org/api/ms-vscode/live-server/${LIVE_PREVIEW_VERSION}/file/ms-vscode.live-server-${LIVE_PREVIEW_VERSION}.vsix" \
-    -o /tmp/live-server.vsix
-
 ARG CHROME_HEADLESS_SHELL_VERSION=157.0.8103.78
 ARG CHROME_HEADLESS_SHELL_SHA256=7c08cebbed94d2120b977ddf5a202f960ec710c6fa654008a680eeb1a9ae05ff
 RUN echo ">>> Installing chrome-headless-shell ${CHROME_HEADLESS_SHELL_VERSION}..." \

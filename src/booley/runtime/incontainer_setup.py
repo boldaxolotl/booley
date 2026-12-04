@@ -13,10 +13,10 @@ booley.harness.incontainer_register``, does two things on every container start:
    user's container-side config (NOT a tracked file under ``/work``, which
    would violate Stealth Mode). Every allowed Agent CLI is registered (``BOOLEY_AGENT_APP``
    and ``BOOLEY_AGENT_CLIS``; see ``booley.config.agent.sandbox_agent_clis``).
-3. **Applies the rotation-free credential** stored by ``booley auth``, from
-   the read-only sidecar the spec mounts it at (Claude: settings.json ``env``;
-   Codex: ``auth.json``) — the delivery path that works for VS Code's "Reopen
-   in Container", where ``${localEnv:...}`` cannot see the stored file.
+3. **Applies the stored Codex API key** from ``booley auth --cli codex`` via
+   the read-only sidecar the spec mounts it at (written to Codex's
+   ``auth.json``) — the delivery path that works when ``${localEnv:...}``
+   cannot see the stored file.
 4. **Pins the agent's no-prompt permission mode** because the hardened
    container is the security boundary. These settings live only in the
    per-project container home, never in the host's agent configuration.
@@ -1044,16 +1044,14 @@ def _prepare_codex_registration(path: Path) -> tuple[str, str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Rotation-free credential (`booley auth`) — apply the mounted seed
+# Stored Codex API key (`booley auth --cli codex`) — apply the mounted seed
 # ---------------------------------------------------------------------------
 #
-# The devcontainer spec bind-mounts the credential stored by `booley auth`
-# read-only at a home sidecar (see devcontainer._APP_TOKEN_SEED_TARGET). It
-# must be applied HERE, container-side, because the spec's other delivery
-# route — a `${localEnv:...}` remoteEnv reference — is invisible to VS Code's
-# "Reopen in Container": VS Code resolves localEnv against its own process
-# env, not the shell `booley auth` ran in. This hook runs on every container
-# start, so a re-minted credential propagates on the next start.
+# For Codex under ``api_key`` or ``visitor``, the devcontainer spec bind-mounts
+# the API key stored by `booley auth --cli codex` read-only at a home sidecar
+# (see devcontainer._APP_TOKEN_SEED_TARGET). Applying it container-side on
+# every container start lets an updated key propagate on the next start without
+# baking the secret into the spec.
 #
 # Precedence (the export escape hatch): a NON-EMPTY ambient env var wins over
 # the mounted seed. Claude Code applies settings.json `env` ON TOP of the
@@ -1309,50 +1307,13 @@ def _validate_codex_persisted_policy(policy: str, home: Path | None) -> None:
             )
 
 
-_CREDS_SEED_BASENAME = {
-    auth_token.APP_CLAUDE: ".claude-creds-seed.json",
-    auth_token.APP_CODEX: ".codex-auth-seed.json",
-}
+_SUBSCRIPTION_APPS = frozenset({auth_token.APP_CLAUDE, auth_token.APP_CODEX})
 _SANDBOX_LOGIN_MARKER = ".booley-sandbox-login"
 
 
-def _sandbox_login_enabled() -> bool:
-    """Whether the Project enables ``sandbox-login``."""
-    from booley.config.feature_flags import SANDBOX_LOGIN_FLAG, feature_enabled
-
-    return feature_enabled(SANDBOX_LOGIN_FLAG, _project_features())
-
-
-def _invalidate_seeded_sandbox_login_marker(app: str, home: Path | None) -> None:
-    """Drop the in-Sandbox-owned marker when a flag-off start mounts a host login seed."""
-    from booley.config.agent import sandbox_cli_policy, unrecorded_cli_policy
-
-    seed_name = _CREDS_SEED_BASENAME.get(app)
-    if seed_name is None or _sandbox_login_enabled():
-        return
-    policy = sandbox_cli_policy(app) or unrecorded_cli_policy(app, Path.cwd())
-    if policy != "subscription":
-        return
-    base = home or _agent_home()
-    if (base / seed_name).exists():
-        marker = auth_token.subscription_creds_path(app, home=base).parent / _SANDBOX_LOGIN_MARKER
-        atomic_files.durable_unlink(marker)
-
-
-def invalidate_seeded_sandbox_login_markers(home: Path | None = None) -> None:
-    """Drop in-Sandbox markers for every CLI whose flag-off host login seed is mounted."""
-    for app in _CREDS_SEED_BASENAME:
-        _invalidate_seeded_sandbox_login_marker(app, home)
-
-
-def _reconcile_subscription_login(
-    app: str, policy: str, home: Path, *, sandbox_login: bool
-) -> None:
-    """Clean a pre-flag copied login once on first start under ``sandbox-login``."""
-    if app not in _CREDS_SEED_BASENAME or policy != "subscription":
-        return
-    if not sandbox_login:
-        _invalidate_seeded_sandbox_login_marker(app, home)
+def _reconcile_subscription_login(app: str, policy: str, home: Path) -> None:
+    """Clean a pre-upgrade copied host login once on first start."""
+    if app not in _SUBSCRIPTION_APPS or policy != "subscription":
         return
     login = auth_token.subscription_creds_path(app, home=home)
     marker = login.parent / _SANDBOX_LOGIN_MARKER
@@ -1378,9 +1339,8 @@ def apply_stored_credential(app: str, home: Path | None = None) -> str:
         # untouched and validate nothing.
         return "none"
     base = home or _agent_home()
-    sandbox_login = _sandbox_login_enabled()
-    _reconcile_subscription_login(app, policy, base, sandbox_login=sandbox_login)
-    plan = auth_token.credential_plan(app, policy, home=base, sandbox_login=sandbox_login)
+    _reconcile_subscription_login(app, policy, base)
+    plan = auth_token.credential_plan(app, policy, home=base)
     credential = auth_token.credential_for_app(app)
     token = dict(plan.values).get(credential.env_var) if credential else None
     if not auth_token.defers_to_cli(policy):
@@ -1434,10 +1394,7 @@ def _claude_credential_present(home: Path | None) -> bool:
         auth_token.APP_CLAUDE, Path.cwd()
     )
     credential = auth_token.effective_credential(
-        auth_token.APP_CLAUDE,
-        policy,
-        home=home or _agent_home(),
-        sandbox_login=_sandbox_login_enabled(),
+        auth_token.APP_CLAUDE, policy, home=home or _agent_home()
     )
     return credential is not None
 
@@ -1771,7 +1728,6 @@ def register(app: str, *, home: Path | None = None, trust_paths: Sequence[str] =
     *trust_paths* are the config keys (see :func:`trust_keys`) the app should
     trust without asking.
     """
-    _invalidate_seeded_sandbox_login_marker(app, home)
     if app == "claude":
         _preflight_claude(home, trust_paths)
         changed = upsert_claude(claude_config_path(home))

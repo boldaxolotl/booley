@@ -18,7 +18,7 @@ from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import issuance_invalidation, license_relay
+from booley.runtime import issuance_invalidation, license_relay, session_argv
 from booley.runtime import session_runtime as sr
 from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
@@ -236,7 +236,7 @@ def _check_refresh_start(workspace: Path) -> sandbox_up.UpRequest:
 
     request = sandbox_up.prepare_up_request(workspace)
     # Built and discarded: it checks the gateway export and credential policy with no Docker call.
-    sr.docker_run_argv(request.spec, workspace, request.name)
+    session_argv.docker_run_argv(request.spec, workspace, request.name)
     return request
 
 

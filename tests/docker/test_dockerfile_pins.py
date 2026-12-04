@@ -166,6 +166,8 @@ def test_sandbox_dockerfile_pins_are_annotated_or_allowlisted() -> None:
     problems = [problem for name, text in contents.items() for problem in pin_problems(name, text)]
 
     assert not problems, "\n".join(problems)
+    # Renovate's config defines no Open VSX datasource: a pin naming it would never update.
+    assert [name for name, text in contents.items() if "datasource=custom.openvsx" in text] == []
 
     # Stale exemptions: every exempt name still has a default in its own
     # Dockerfile, and every allowlisted image still appears in a FROM there.

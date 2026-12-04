@@ -852,8 +852,7 @@ def _step_agent_config(ctx: InitContext, selection: AgentSelection, path: Path) 
 def _detect_auth_mode(provider: str, policy: str) -> str | None:
     """The auth mode *provider*'s agents would actually run (and bill) under.
 
-    Resolved with the agent CLI's own precedence (env API key first, then the
-    rotation-free token, then the refreshing login file — see
+    Resolved with the agent CLI's own precedence (see
     :func:`auth_token.effective_credential`), NOT by mere presence of the login
     file: with both an exported API key and a subscription login, the key is
     what bills, and reporting "subscription" here would misstate that.
@@ -901,14 +900,21 @@ def _step_auth(
 
 def _report_cli_auth(cli: str, policy: str) -> str:
     """Report one allowed CLI's credential; the record piece for it."""
+    from booley.runtime import runtime_context
+
+    if policy == "subscription" and not runtime_context.inside_session_runtime():
+        info(
+            f"{cli}: subscription sign-in happens inside the Sandbox "
+            f"({auth_token.missing_credential_fix(cli, 'subscription')})"
+        )
+        return f"{cli}/subscription (in Sandbox)"
     mode = _detect_auth_mode(cli, policy)
     if mode:
         ok(f"detected {mode} auth for {cli}")
         _check_provider_creds(cli, mode, policy)
         return f"{cli}/{mode}"
-    key_var = "ANTHROPIC_API_KEY" if cli == "claude" else "OPENAI_API_KEY"
-    login = "claude login" if cli == "claude" else "codex login"
-    warn(f"no {policy} auth available for {cli} — set {key_var} or run '{login}' as appropriate")
+    fix = auth_token.missing_credential_fix(cli, policy)
+    warn(f"no {policy} auth available for {cli} — {fix}")
     return f"{cli}/{policy} unavailable"
 
 
@@ -1078,10 +1084,6 @@ def inspect_refreshable_runtime_image(project_root: Path) -> None:
 
 def _report_seeded_mounts(mounts: session_issuance.SandboxMounts) -> None:
     """Print the ``ok`` lines for what the seeded devcontainer spec mounts."""
-    for app in mounts.login_seeds:
-        ok(f"mounting {app} auth token read-only")
-    if mounts.config_seed:
-        ok("seeding ~/.claude.json (carries feature-gate grants, e.g. Fable)")
     if mounts.host_skills:
         ok(
             f"mounting {len(mounts.host_skills)} host skill(s) read-only "
