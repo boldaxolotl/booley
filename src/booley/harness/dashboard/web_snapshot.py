@@ -100,6 +100,11 @@ def finished_sim_runs(reader: JobReader, worktree: Path) -> tuple[SimRun, ...]:
     return sim_runs(_worktree_jobs(worktree, _read_jobs(reader, worktree, wall_clock())))
 
 
+def worktree_jobs(reader: JobReader, worktree: Path) -> list[JobView]:
+    """The Jobs owned by *worktree*, read now through the shared reader."""
+    return _worktree_jobs(worktree, _read_jobs(reader, worktree, wall_clock()))
+
+
 def _read_jobs(reader: JobReader, worktree: Path, now: float) -> tuple[JobView, ...]:
     # A checkout outside the Main Booley Directory keeps its Standalone Jobs' reports in
     # its own Booley Directory.
