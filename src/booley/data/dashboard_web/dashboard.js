@@ -234,18 +234,29 @@
     return true;
   }
 
+  function linkAnchor(cls, label, url) {
+    if (!isSafeCardUrl(url) || !hasVal(label)) return '';
+    return '<a class="' + cls + '" href="' + escapeHtml(url) + '">' + escapeHtml(label) + '</a>';
+  }
+
   function cardLinksHtml(job) {
-    var report = job.report_url ? '<a class="report-link" href="' + escapeHtml(job.report_url) + '">Report</a>' : '';
-    var items = Array.isArray(job.links) ? job.links.map(function (item) {
-      if (!item || typeof item !== 'object') return '';
-      if (isSafeCardUrl(item.url) && typeof item.label === 'string' && item.label) {
-        return '<a class="card-link" href="' + escapeHtml(item.url) + '">' + escapeHtml(item.label) + '</a>';
-      }
-      return typeof item.note === 'string' && item.note ? '<span class="card-link-note">' + escapeHtml(item.note) + '</span>' : '';
-    }).filter(Boolean) : [];
-    if (!items.length) return report;
-    if (report) items.push(report);
-    return '<span class="card-links">' + items.join('') + '</span>';
+    var items = [];
+    if (job.report_url) items.push(linkAnchor('card-link report-link', 'Report', job.report_url));
+    if (Array.isArray(job.links)) {
+      job.links.forEach(function (item) {
+        if (!item || typeof item !== 'object') return;
+        if (isSafeCardUrl(item.url) && typeof item.label === 'string' && item.label) {
+          var kind = typeof item.kind === 'string' && /^[a-z0-9-]+$/.test(item.kind) ? ' card-link-' + item.kind : '';
+          items.push('<a class="card-link' + kind + '" href="' + escapeHtml(item.url) + '">' + escapeHtml(item.label) + '</a>');
+          return;
+        }
+        if (typeof item.note === 'string' && item.note) {
+          items.push('<span class="card-link-note">' + escapeHtml(item.note) + '</span>');
+        }
+      });
+    }
+    items = items.filter(Boolean);
+    return items.length ? '<div class="card-links">' + items.join('') + '</div>' : '';
   }
 
   function resultCardHtml(job) {
@@ -261,7 +272,6 @@
     var headline = job.headline ? '<div class="card-headline">' + escapeHtml(job.headline) + '</div>' : '';
     var ended = job.ended_text ? '<span class="ended">' + escapeHtml(job.ended_text) + '</span>' : '';
     var unread = job.unread ? '<span class="pill pill-neutral unread-pill">unread</span>' : '';
-    var links = cardLinksHtml(job);
     var r = job.resources;
     var meta = metaRow('Run ID', job.run_id, true) +
       metaRow('Exit code', hasVal(job.exit_code) ? String(job.exit_code) : '', true) +
@@ -276,7 +286,7 @@
       '</strong><span class="mono handle">' + escapeHtml(job.handle) + '</span>' +
       target + when + '</div>' + headline + metricsHtml(job.metrics) +
       '<div class="card-meta muted"><span class="owner">' + escapeHtml(job.owner) + '</span>' +
-      ended + unread + links + '</div>' + detailsHtml(cardKey(job), meta, factsHtml(job.facts)) + '</article>';
+      ended + unread + '</div>' + cardLinksHtml(job) + detailsHtml(cardKey(job), meta, factsHtml(job.facts)) + '</article>';
   }
 
   function resultsInner(r) {

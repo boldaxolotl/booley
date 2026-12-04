@@ -1119,7 +1119,7 @@ def test_sim_job_result_card_maps_recorded_traces_and_omits_missing_or_deleted(
             "Waveform (smoke[seed=1])",
             "Waveform (smoke[seed=2])",
         ]
-        assert "links" not in rows["run-none"]
+        assert rows["run-none"]["links"] == []
         st_url = rows["run-standalone"]["links"][0]["url"]
         assert parse_qs(urlsplit(st_url).query)["trace"] == [str(st_first.resolve())]
 
@@ -1128,7 +1128,7 @@ def test_sim_job_result_card_maps_recorded_traces_and_omits_missing_or_deleted(
         st_link.unlink()
         symlink_or_skip(st_link, st_second)
         rows_after = _snapshot_by_run(client, world.wt)
-        assert "links" not in rows_after["run-single"]
+        assert rows_after["run-single"]["links"] == []
         assert client.get(st_url, follow_redirects=False).status_code == 404
 
 
@@ -1234,12 +1234,13 @@ def test_sim_result_cards_are_unchanged_with_flag_off(world, feature_flags, tmp_
         off_reply = web_tests._reply(client, world.wt)
         js = web_tests._page_js(client)
     off_jobs = {row["run_id"]: row for row in off_reply["body"]["results"]["jobs"]}
-    assert "links" not in off_jobs["run-built"] and "links" not in off_jobs["run-vcd"]
+    assert off_jobs["run-built"]["links"] == [] and off_jobs["run-vcd"]["links"] == []
     off_probe = web_tests._run_page(
         js, {"search": web_tests._search(world.wt), "responses": [off_reply]}, tmp_path / "off"
     )
-    assert "card-link" not in off_probe["renders"][0]
-    assert 'class="report-link"' in off_probe["renders"][0]
+    assert "Waveform" not in off_probe["renders"][0]
+    assert "card-link-note" not in off_probe["renders"][0]
+    assert 'class="card-link report-link"' in off_probe["renders"][0]
 
     with _client(world, feature_flags, on=True) as client:
         on_reply = web_tests._reply(client, world.wt)

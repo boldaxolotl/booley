@@ -146,6 +146,11 @@ class JobReader:
         self._main = main
         self._observer = JobObserver(booley_dir, slots_root=slots_root, proc_root=proc_root)
 
+    @property
+    def booley_dir(self) -> Path:
+        """The Main Booley Directory this reader observes."""
+        return self._booley_dir
+
     def read(
         self,
         *,
@@ -201,7 +206,8 @@ def _configured_eda_tool(
     return ", ".join(dict.fromkeys(h.eda_tool for h in handles if h.eda_tool))
 
 
-def _is_link_stat(st: os.stat_result) -> bool:
+def is_link_stat(st: os.stat_result) -> bool:
+    """Return True when *st* describes a POSIX symlink or Windows reparse point."""
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR)
 
 
@@ -220,7 +226,7 @@ def verify_no_symlink_components(
         except OSError:
             return None
         want_dir = directory if i == len(parts) - 1 else True
-        if _is_link_stat(st) or not (
+        if is_link_stat(st) or not (
             stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)
         ):
             return None
@@ -232,10 +238,11 @@ def _is_non_symlink_dir(path: Path) -> bool:
         st = path.lstat()
     except OSError:
         return False
-    return not _is_link_stat(st) and stat.S_ISDIR(st.st_mode)
+    return not is_link_stat(st) and stat.S_ISDIR(st.st_mode)
 
 
-def _safe_segment(value: str) -> bool:
+def safe_segment(value: str) -> bool:
+    """Return True when *value* is a single safe path segment without separators or NUL."""
     return bool(value) and value not in {".", ".."} and not any(c in value for c in "/\\\x00")
 
 
@@ -286,7 +293,7 @@ def match_root_relative(candidate: Path, root: Path) -> tuple[Path, Path] | None
 
 def _discover_log_path(job: JobObservation, booley_dir: Path, standalone: Path) -> str:
     run_id = job.record.run_id
-    if not _safe_segment(run_id):
+    if not safe_segment(run_id):
         return ""
     if job.root == standalone:
         rel = Path(JOB_LOGS_DIR_NAME) / "standalone" / run_id / standalone_job.JOB_LOG_NAME
@@ -373,7 +380,7 @@ def _discover_transcript_dir(
         return ""
     det_rel = Path(JOB_LOGS_DIR_NAME) / "standalone" / run_id / "transcripts"
     if (
-        _safe_segment(run_id)
+        safe_segment(run_id)
         and booley_dir.is_dir()
         and verify_no_symlink_components(booley_dir, det_rel, directory=True)
     ):
