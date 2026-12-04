@@ -407,6 +407,7 @@ def _results(
         failed += semantic in _FAILED
         links = _result_links(job, worktree, features, flow_classes)
         has_report = job.report is not None
+        ended = job.record.ended_at
         row: dict[str, Any] = {
             "handle": job_label(job.handle, job.record.endpoint),
             "flow": job.record.endpoint,
@@ -415,10 +416,8 @@ def _results(
             "result": presentation.flow_word.value,
             "headline": presentation.headline or None,
             "exit_code": job.record.exit_code,
-            "ended_at": job.record.ended_at,
-            "ended_text": format_human_datetime(job.record.ended_at)
-            if job.record.ended_at
-            else None,
+            "ended_at": ended,
+            "ended_text": format_human_datetime(ended) if ended else None,
             "duration_s": job_elapsed_seconds(job, now),
             "read_at": job.record.read_at,
             "read_text": _read_text(job),
@@ -430,9 +429,8 @@ def _results(
             "facts": _line_items(presentation.result_rows) if has_report else [],
             "metrics": _line_items(presentation.metrics) if has_report else [],
             **_extra_meta(job, presentation.args),
+            **({"links": links} if links else {}),
         }
-        if links:
-            row["links"] = links
         rows.append(row)
     return {"jobs": rows, "passed": passed, "failed": failed}
 
