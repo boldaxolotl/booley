@@ -1,10 +1,9 @@
 """Booley Directory selection.
 
-Runtime lookups route through :func:`resolve_booley_dir` with 4-step discovery:
+Runtime lookups route through :func:`resolve_booley_dir` with 3-step discovery:
   1. $BOOLEY_DIR env var (CI, Docker, tests)
-  2. Walk up from start dir to find booley.toml [project] dir override
-  3. Walk up from start dir looking for .booley/
-  4. Raise with actionable error
+  2. Walk up from start dir looking for .booley/
+  3. Raise with actionable error
 
 Three resolvers name the parts of Booley state (ADR 0082):
 :func:`resolve_booley_dir` selects the active Booley Directory,
@@ -15,30 +14,28 @@ Directory shared by every checkout of the Project (Common Booley State).
 Full initialization instead uses :func:`booley_dir_for_init` because it owns
 the prospective directory in the explicitly selected checkout.
 
-Stdlib-only (tomllib). Module-level cache with reset_cache() for tests.
+Module-level cache with reset_cache() for tests.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-import posixpath
-import tomllib
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath
 
 from booley.core.booley_dir_links import lexical_booley_path
 from booley.core.booley_dir_pin import require_pinned_entry
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     git_common_directory,
+    reject_project_dir_config,
     require_current_layout,
     validate_environment,
     validate_selection,
 )
-from booley.core.boundary import as_dict, as_str
 from booley.core.checkout_role import require_project_checkout
 
 logger = logging.getLogger(__name__)
@@ -54,7 +51,9 @@ def booley_dir_for_init(project_root: Path) -> Path:
     may not exist yet; this is the path initialization will create.
     """
     validate_environment()
-    return require_project_checkout(project_root) / BOOLEY_DIR_NAME
+    root = require_project_checkout(project_root)
+    reject_project_dir_config(root)
+    return root / BOOLEY_DIR_NAME
 
 
 @contextmanager
@@ -82,29 +81,19 @@ def init_booley_dir_scope(project_root: Path) -> Generator[Path]:
         reset_cache()
 
 
-def _resolve_from_toml(current: Path) -> Path | None:
-    """Walk up from *current* looking for booley.toml [project].dir override."""
-    for parent in [current, *current.parents]:
-        toml_path = parent / "booley.toml"
-        if toml_path.is_file():
-            dir_val = _configured_dir(toml_path)
-            if dir_val:
-                p = Path(dir_val)
-                if not p.is_absolute():
-                    p = (parent / p).resolve()
-                validate_selection(p)
-                if p.is_dir():
-                    return p
-            # booley.toml found but no override — fall through
-            break
-    return None
-
-
 def _validate_walkup_layout(current: Path) -> None:
     """Local retired layouts outrank ancestor selections, including warmed caches."""
     for parent in (current, *current.parents):
         require_current_layout(parent)
-        if (parent / BOOLEY_DIR_NAME).is_dir() or (parent / "booley.toml").is_file():
+        if (parent / BOOLEY_DIR_NAME).is_dir():
+            break
+
+
+def _reject_walkup_project_dir(current: Path) -> None:
+    """Refuse ``[project].dir`` on the walk-up path even when ``BOOLEY_DIR`` is set."""
+    for parent in (current, *current.parents):
+        reject_project_dir_config(parent)
+        if (parent / BOOLEY_DIR_NAME).is_dir() or (parent / ".git").exists():
             break
 
 
@@ -114,6 +103,8 @@ def _environment_selection() -> Path | None:
     if env:
         validate_selection(Path(env))
         p = require_project_checkout(Path(env))
+        if (owner := owning_checkout(p)) is not None:
+            reject_project_dir_config(owner)
         if not p.is_dir():
             import warnings
 
@@ -124,7 +115,7 @@ def _environment_selection() -> Path | None:
 
 
 def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) -> Path:
-    """Resolve the Booley Directory via 4-step discovery.
+    """Resolve the Booley Directory via 3-step discovery.
 
     Args:
         start: Directory to start walking up from. Defaults to cwd.
@@ -139,11 +130,16 @@ def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) 
     current = Path(start or Path.cwd()).resolve()
     if start is not None:
         current = require_project_checkout(current)
-    if not os.environ.get("BOOLEY_DIR"):
+    if os.environ.get("BOOLEY_DIR"):
+        if start is not None:
+            _reject_walkup_project_dir(current)
+    else:
         current = require_project_checkout(current)
         _validate_walkup_layout(current)
     if _cache is not None:
         validate_selection(_cache)
+        if (owner := owning_checkout(_cache)) is not None:
+            reject_project_dir_config(owner)
         return _cache
 
     explicit = _environment_selection()
@@ -154,14 +150,7 @@ def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) 
 
     current = require_project_checkout(current)
 
-    # 2. Walk up to find booley.toml [project] dir override
-    toml_result = _resolve_from_toml(current)
-    if toml_result is not None:
-        if cache_result:
-            _cache = toml_result
-        return toml_result
-
-    # 3. Walk up from start looking for .booley/
+    # 2. Walk up from start looking for .booley/
     for parent in [current, *current.parents]:
         candidate = parent / ".booley"
         if candidate.is_dir() and (
@@ -177,11 +166,8 @@ def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) 
 
 
 def _resolve_explicit_booley_dir(root: Path) -> Path | None:
-    """Resolve a configured or co-located Booley Directory for one root."""
+    """Resolve the co-located Booley Directory for one root."""
     require_current_layout(root)
-    toml_result = _resolve_from_toml(root)
-    if toml_result is not None:
-        return toml_result
     local = root / BOOLEY_DIR_NAME
     if not local.is_dir():
         return None
@@ -299,7 +285,7 @@ def resolve_common_booley_dir(start: Path | None = None) -> Path:
     """Return the Main Booley Directory (Common Booley State) of the selected Project.
 
     From the main checkout, a linked worktree (Snapshot), or a Paired Checkout this
-    is the main checkout's directory, honoring its ``[project].dir``. Outside Git, or
+    is the main checkout's ``.booley`` directory. Outside Git, or
     when the Git common directory cannot be read, it is the selected directory.
     """
     selected = resolve_booley_dir(start)
@@ -389,112 +375,39 @@ class BooleyDirOutsideCheckoutError(ValueError):
     def __init__(self, directory: Path | str, root: Path | str) -> None:
         super().__init__(
             f"Booley Directory {directory} is outside the checkout {root}; "
-            "worktrees need it inside the checkout: "
-            "set a relative [project].dir in booley.toml"
+            f"worktrees need the Booley Directory at {BOOLEY_DIR_NAME} inside the checkout"
         )
-
-
-def _configured_dir(toml_path: Path) -> str:
-    """Return ``[project].dir`` from one ``booley.toml``, or ``""`` when absent or unreadable."""
-    if not toml_path.is_file():
-        return ""
-    try:
-        with toml_path.open("rb") as f:
-            cfg = tomllib.load(f)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-        logger.warning("Failed to read %s: %s", toml_path, e)
-        return ""
-    value = as_str((as_dict(cfg.get("project")) or {}).get("dir")) or ""
-    return "" if "\x00" in value else value
-
-
-def _own_booley_dir_and_kind(checkout_root: Path) -> tuple[Path, Path, bool]:
-    """Return ``(lexical root, Booley Directory, configured value is absolute)``."""
-    root = Path(os.path.normpath(checkout_root.absolute()))
-    configured = _configured_dir(root / "booley.toml")
-    if not configured:
-        return root, root / BOOLEY_DIR_NAME, False
-    value = Path(configured)
-    directory = Path(os.path.normpath(root / value))
-    validate_selection(directory)
-    return root, directory, value.is_absolute()
 
 
 def own_booley_dir(checkout_root: Path) -> Path:
     """Return one checkout's own Booley Directory, spelled lexically under its root.
 
-    Only ``<root>/booley.toml`` ``[project].dir`` selects it (no walk-up past the
-    root), else ``<root>/.booley``. Unlike :func:`resolve_checkout_booley_dir` this
+    Always ``<root>/.booley``. Unlike :func:`resolve_checkout_booley_dir` this
     never reads ``BOOLEY_DIR`` or the process cache, resolves no symlink, and
     does not require the directory to exist, so a Sandbox mount spelling such as
     ``/booley`` can never leak into a path built from it.
     """
-    return _own_booley_dir_and_kind(checkout_root)[1]
+    return Path(os.path.normpath(checkout_root.absolute())) / BOOLEY_DIR_NAME
 
 
-def own_booley_dir_relative(checkout_root: Path) -> PurePosixPath:
-    """Return :func:`own_booley_dir` relative to the root, for a directory inside it.
-
-    Unlike :func:`checkout_booley_dir_relative_to` (ambient and symlink-resolving),
-    this reads only the checkout itself.
-
-    Raises:
-        BooleyDirOutsideCheckoutError: ``[project].dir`` is absolute, or the
-            result is the root itself or not below it.
-    """
-    root, directory, absolute = _own_booley_dir_and_kind(checkout_root)
-    if absolute or directory == root or not directory.is_relative_to(root):
-        raise BooleyDirOutsideCheckoutError(directory, root)
-    return PurePosixPath(*directory.relative_to(root).parts)
+def own_booley_dir_relative(checkout_root: Path) -> PurePosixPath:  # noqa: ARG001 - signature preserved until #6370
+    """Return :func:`own_booley_dir` relative to the root (always ``.booley``)."""
+    return PurePosixPath(BOOLEY_DIR_NAME)
 
 
-def booley_dir_relative(configured: str) -> PurePosixPath:
-    """Return the in-checkout place a ``[project].dir`` value selects, as a relative path.
-
-    Pure (no filesystem): the same placement rule as :func:`own_booley_dir_relative`,
-    for callers that read ``booley.toml`` from a Git commit instead of a checkout.
-    An empty value selects the default ``.booley``.
-
-    Raises:
-        BooleyDirOutsideCheckoutError: the value is absolute, names the root, or escapes it.
-    """
-    value = configured or BOOLEY_DIR_NAME
-    normal = PurePosixPath(posixpath.normpath(value.replace("\\", "/")))
-    if (
-        PureWindowsPath(value).anchor
-        or normal.is_absolute()
-        or normal.parts in ((), (".",))
-        or normal.parts[0] == ".."
-    ):
-        raise BooleyDirOutsideCheckoutError(value, "root")
-    return normal
+def booley_dir_relative(configured: str = "") -> PurePosixPath:  # noqa: ARG001 - signature preserved until #6370
+    """Return the in-checkout Booley Directory relative path (always ``.booley``)."""
+    return PurePosixPath(BOOLEY_DIR_NAME)
 
 
-def own_booley_dir_repo_path(checkout_root: Path) -> PurePosixPath:
-    """Return the checkout's own Booley Directory as a repository-relative path.
-
-    :func:`own_booley_dir_relative`, except a directory outside the checkout
-    (unsupported for repository paths) keeps the default ``.booley`` spelling,
-    so those layouts behave as before.
-    """
-    try:
-        return own_booley_dir_relative(checkout_root)
-    except BooleyDirOutsideCheckoutError:
-        return PurePosixPath(BOOLEY_DIR_NAME)
+def own_booley_dir_repo_path(checkout_root: Path) -> PurePosixPath:  # noqa: ARG001 - signature preserved until #6370
+    """Return the checkout's own Booley Directory as a repository-relative path."""
+    return PurePosixPath(BOOLEY_DIR_NAME)
 
 
 def in_checkout_booley_dir(checkout_root: Path) -> Path:
-    """Return the checkout's own Booley Directory when it lies inside the checkout.
-
-    ``<root>/<[project].dir>`` for a relative ``[project].dir``, else ``<root>/.booley``,
-    keeping the caller's spelling of *checkout_root*. A directory outside the checkout
-    (absolute ``[project].dir``) also yields ``<root>/.booley``: build trees and checkout
-    core roots stay per checkout. Never reads ``BOOLEY_DIR`` or the process cache.
-    """
-    try:
-        return checkout_root / own_booley_dir_relative(checkout_root)
-    except BooleyDirOutsideCheckoutError:
-        return checkout_root / BOOLEY_DIR_NAME
+    """Return the checkout's own Booley Directory (``<root>/.booley``)."""
+    return checkout_root / BOOLEY_DIR_NAME
 
 
 def reset_cache() -> None:

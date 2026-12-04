@@ -142,9 +142,6 @@ def advisory(evidence: Evidence, case: str) -> dict:
             "point_ref": point,
             "reason": "invalid" if case == "invalid-reason" else reason,
             "evidence": "" if case == "missing-evidence" else "Controlled QA screening input",
-            "proof_reference": "proof/parity.log"
-            if case in {"unreachable-proof", "observed-hit"}
-            else "",
         }
         result["waiver_candidates"] = [candidate] * (2 if case == "duplicate" else 1)
     return result

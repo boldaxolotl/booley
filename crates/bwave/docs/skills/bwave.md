@@ -63,6 +63,13 @@ bwave @dut find hsk 'h1 --virtual "hsk = *valid & *ready" --count
 
 ## Showing the human a waveform
 
-Booley has no waveform viewer for now. When the human needs to see something,
-report what the queries found as text: the signal names, the times and the
-values.
+`bwave gui` prints a Waveform Viewer URL served by the Sandbox's Dashboard.
+Open that URL with T3 Code's `preview_open` when that MCP tool is offered.
+Otherwise, give the engineer the link and say it opens only in
+T3 Code's preview panel, because the server listens on the Sandbox's loopback
+and the host's browser cannot reach it. To change a view,
+repeat the full selection.
+
+```bash
+bwave gui @dut -g "Control=tb.dut.valid" -g "Control=tb.dut.ready" -g "Data=tb.dut.data%h" -t 100:200
+```

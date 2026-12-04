@@ -14,7 +14,6 @@ from booley.runtime.docs_links import SITE_URL
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.harness.test_session_runtime import _linked_project
 from tests.sandbox_venue_fake import place
-from tests.subprocess_budget import run_bounded_child
 
 _NO_PROJECT = "ERROR: not a Booley Project; cd into one or run `booley init`.\n"
 
@@ -317,14 +316,7 @@ def test_session_without_owner_requires_project_root(tmp_path, monkeypatch, caps
 
 @pytest.mark.parametrize("command", ["doctor", "targets"])
 @pytest.mark.parametrize(
-    "placement",
-    [
-        "outside",
-        "outside-unprojected-main",
-        "outside-unreadable-main",
-        "under-root",
-        "under-root-unresolved",
-    ],
+    "placement", ["outside", "outside-unprojected-main", "outside-unreadable-main", "under-root"]
 )
 def test_linked_worktree_names_its_project_root(placement, command, tmp_path, monkeypatch, capsys):
     place(monkeypatch, RuntimeLocation.HOST)
@@ -344,16 +336,6 @@ def test_linked_worktree_names_its_project_root(placement, command, tmp_path, mo
             return exists(path, **kwargs)
 
         monkeypatch.setattr(Path, "exists", denied)
-    elif placement == "under-root-unresolved":
-        # A committed `[project].dir` stops the walk up from the worktree.
-        (root / ".booley").rename(root / "state")
-        linked = root / "sub" / "wt"
-        run_bounded_child(
-            ["git", "-C", str(root), "worktree", "add", "--detach", str(linked)], check=True
-        )
-        for checkout in (root, linked):
-            (checkout / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
-        monkeypatch.chdir(linked)
     reset_cache()
     monkeypatch.setattr(sys, "argv", ["booley", command])
     # Private on purpose: the real commands need a full Project; only the precondition is tested.

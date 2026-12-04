@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
+from booley.evidence.timing import CLOCK_TIMING_FIELDS, ClockTiming
 from booley.flows.implementation_report import (
     ImplementationContext,
     ImplementationReport,
     ImplementationRun,
     MetricPolicy,
     build_implementation_report,
+    validate_implementation_baseline,
 )
+from booley.flows.synth.mode import SynthMode
+from booley.flows.synth.warnings import WarningSummary
 
 if TYPE_CHECKING:
     from .flow import SynthMetrics
+
+_EDA_WARNING_RE = re.compile(
+    r"^\d+ actionable EDA warning occurrence\(s\) across (\d+) unique diagnostic\(s\)$"
+)
 
 _SYNTH_DELTA_METRICS = (
     "area_um2",
@@ -117,4 +127,78 @@ def build_synth_implementation_report(
         _run(current, fatal_timing=fatal_timing),
         _run(baseline, fatal_timing=fatal_timing) if baseline is not None else None,
         policy,
+    )
+
+
+def _opt_float(mapping: Mapping[str, Any], key: str) -> float | None:
+    value = mapping.get(key)
+    return None if value is None else float(value)
+
+
+def _actionable_unique_from_reasons(reasons: Any) -> int | None:
+    for reason in reasons if isinstance(reasons, list) else ():
+        if isinstance(reason, str) and (match := _EDA_WARNING_RE.match(reason)):
+            return int(match.group(1))
+    return None
+
+
+def _per_clock_from_baseline(raw: Mapping[str, Any]) -> dict[str, ClockTiming]:
+    return {
+        name: ClockTiming(clock=name, **{f: _opt_float(row, f) for f in CLOCK_TIMING_FIELDS})
+        for name, row in raw.items()
+    }
+
+
+def synth_baseline_payload(
+    metrics: SynthMetrics, *, fatal_timing: bool = False, invocation_run_id: str = ""
+) -> dict[str, Any]:
+    """Serialize *metrics* into a validated persisted implementation baseline payload."""
+    return _run(metrics, fatal_timing=fatal_timing).baseline_payload(
+        "synth", invocation_run_id=invocation_run_id
+    )
+
+
+def synth_metrics_from_baseline_payload(payload: Mapping[str, Any]) -> SynthMetrics:
+    """Reconstruct :class:`SynthMetrics` from a validated persisted baseline payload."""
+    from .flow import SynthMetrics
+
+    data = validate_implementation_baseline(payload, expected_flow="synth")
+    st, m, c = data["status"], data["metrics"], data["conditions"]
+    comp, recipe, prov = st["completion"], data["recipe"], data["provenance"]
+    warnings = WarningSummary.from_detail(
+        c["warning_summary"],
+        actionable_unique_warnings=_actionable_unique_from_reasons(st["warning_reasons"]),
+    )
+    return SynthMetrics(
+        area_um2=_opt_float(m, "area_um2"),
+        area_source=m.get("area_source", ""),
+        area_kge=float(m["area_kge"]),
+        cells=m.get("cell_count"),
+        cell_count_source=m.get("cell_count_source", ""),
+        wire_count=int(m["wire_count"]),
+        process_count=int(c["process_count"]),
+        wns_ns=_opt_float(m, "wns_ns"),
+        per_clock=_per_clock_from_baseline(m["per_clock"]),
+        synth_mode=SynthMode(m["synth_mode"]) if m["synth_mode"] else None,
+        estimated_fmax_mhz=_opt_float(m, "estimated_fmax_mhz"),
+        reg2reg_slack_ns=_opt_float(m, "reg2reg_slack_ns"),
+        reg2reg_fmax_mhz=_opt_float(m, "reg2reg_fmax_mhz"),
+        elapsed_s=float(st["elapsed_s"]),
+        latches=int(c["latches"]),
+        expected_latches=int(c["expected_latches"]),
+        comb_loops=int(c["comb_loops"]),
+        expected_comb_loops=int(c["expected_comb_loops"]),
+        multi_driven=int(c["multi_driven"]),
+        warning_summary=warnings,
+        returncode=int(st["tool_returncode"]),
+        timed_out=bool(st["timed_out"]),
+        termination=str(st["termination"]),
+        yosys_complete=bool(comp["yosys"]),
+        timing_complete=bool(comp["timing"]),
+        structural_checks_complete=bool(comp["structural_checks"]),
+        ppa_complete=bool(comp["ppa"]),
+        peak_rss_mb=_opt_float(st["resources"], "peak_rss_mb"),
+        recipe_fingerprint=str(recipe["fingerprint"]),
+        recipe_snapshot=dict(recipe["snapshot"]),
+        run_evidence=dict(prov["producer"]) if prov.get("producer") else {},
     )

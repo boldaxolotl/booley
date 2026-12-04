@@ -23,8 +23,6 @@ from booley.flows.sim.coverage_record import (
     decode_coverage_point_id,
 )
 
-#: The Feature Flag of the per-point waiver entry format and its digest listings.
-WAIVER_ENTRIES_FLAG = "coverage-waivers-v2"
 ENTRY_SCHEMA = "booley.coverage-waivers/v2"
 _RECORD_SCHEMA = "booley.coverage-waivers/v1"
 UNCONVERTED_CODE = "COV_WAIVER_FORMAT_UNCONVERTED"

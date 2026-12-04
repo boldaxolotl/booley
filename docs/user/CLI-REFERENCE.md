@@ -21,9 +21,11 @@ in the wrong place stops and prints how to run it in the right one.
 
 `booley flow` and `booley specialist` run and list only in the Sandbox, but
 `booley flow <name> --help` and `booley specialist <name> --help` also work on
-the host inside an initialized Project. `booley targets` lists Targets
+the host inside an initialized Project. `booley auth --status` also runs inside
+the Sandbox to report in-Sandbox sign-in state. `booley targets` lists Targets
 anywhere; showing one Target in full detail needs the Sandbox.
-`booley cheat --metrics` lists a Project's Targets, so it needs an initialized Project.
+`booley cheat --metrics` lists a Project's Targets, so it needs an initialized
+Project.
 
 `booley help`, `booley --help` and bare `booley` print the same command list;
 on the host, bare `booley` adds a getting-started hint.
@@ -39,9 +41,9 @@ booley bootstrap --update         # rerun after every Booley upgrade
 booley bootstrap --check-only     # report pending work; change nothing
 booley bootstrap --egress unproxied  # record the Sandbox egress mode, then bootstrap
 booley init                       # set up the Project in the current directory
-booley auth                       # save a long-lived Claude login so long runs stay signed in
-booley auth --cli codex           # the same for Codex: paste an API key
-booley auth --status              # show which login each agent would use
+booley auth --cli codex           # save an OpenAI API key for Codex
+booley auth --cli codex --clear   # remove the saved Codex API key
+booley auth --status              # show auth status (run in Sandbox for subscription)
 ```
 
 Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);
@@ -68,7 +70,11 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   checkout and Booley UI's worktrees to pick from, or goes to the main checkout
   when it is the only one. The page's **Run** button launches enabled built-in
   Booley Flows and Specialists as Standalone Jobs in that worktree
-  ([The dashboard](USAGE.md#the-dashboard)). For a worktree whose `metrics.toml`
+  ([The dashboard](USAGE.md#the-dashboard)). It also serves scoped waveform
+  views, opened in Booley UI's preview panel, and adds **Waveform** links on
+  finished traced simulation Job cards
+  ([Viewing waveforms](USAGE.md#viewing-waveforms)). For a worktree whose
+  `metrics.toml`
   declares Target Metrics, the header shows its Measurement status and links to
   the rendered Measurement Report when one exists.
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
@@ -125,6 +131,8 @@ booley cheat --all                # the whole cheatsheet
 booley cheat --metrics            # the measuring rules, then each Target's metrics as metrics.toml text (needs a Project)
 booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
 booley coverage uncovered <coverage.json> --metric branch --source rtl/fifo.sv
+booley coverage uncovered <coverage.json> --waiver-entries  # pasteable waiver entries
+booley coverage convert-waivers   # convert v1 approval-record waiver files to v2 entries
 booley doctor                     # check setup and environment health
 booley doctor --concise           # show only problems
 booley doctor --deep              # also run short real simulations, lints, syntheses, and FPGA implementations
@@ -197,10 +205,12 @@ booley session -C ../other status
 ```
 
 Give it once, before or after the command name. Every command that works on a
-Project accepts it; `bootstrap`, `projects`, and `eda` don't, because they work
-on the whole machine. Inside the Sandbox, `booley -C <path>` picks the Project
-the Developer Agent opens in. The directory must exist; only `booley init`
-accepts one that Booley hasn't set up yet.
+Project accepts it except `coverage` (run `coverage convert-waivers` and
+`coverage uncovered --waiver-entries` from inside the Project checkout);
+`bootstrap`, `projects`, and `eda` don't, because they work on the whole
+machine. Inside the Sandbox, `booley -C <path>` picks the Project the Developer
+Agent opens in. The directory must exist; only `booley init` accepts one that
+Booley hasn't set up yet.
 
 If a command misbehaves or this page is wrong, see
 [When Booley itself misbehaves](USAGE.md#when-booley-itself-misbehaves).

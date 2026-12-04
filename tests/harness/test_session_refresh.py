@@ -742,7 +742,6 @@ def test_image_gc_deferral_does_not_block_completed_refresh(
     [
         ("plain", ["/.devcontainer", "/.claude"]),
         ("stealth", ["/.devcontainer", "/.claude", "/.booley"]),
-        ("relocated", ["/.devcontainer", "/.claude", "/.booley", "/tools/booley"]),
     ],
 )
 def test_finalization_reconciles_git_excludes(
@@ -753,14 +752,7 @@ def test_finalization_reconciles_git_excludes(
     project = repository(tmp_path / "project")
     source = project / ".booley"
     stealth = "[stealth]\nenabled = true\n"
-    if layout == "relocated":
-        (project / "booley.toml").write_text('[project]\ndir = "tools/booley"\n', "utf-8")
-        (project / "tools" / "booley").mkdir(parents=True)
-        (project / "tools" / "booley" / "booley.toml").write_text(stealth, "utf-8")
-        source = tmp_path / "authorized"  # a relocated Project authorizes its data by BOOLEY_DIR
-        monkeypatch.setenv("BOOLEY_DIR", str(source))
-    else:
-        monkeypatch.delenv("BOOLEY_DIR")
+    monkeypatch.delenv("BOOLEY_DIR")
     source.mkdir()
     if layout == "stealth":
         (source / "booley.toml").write_text(stealth, "utf-8")

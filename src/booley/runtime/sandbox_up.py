@@ -21,7 +21,13 @@ from booley.core.boundary import BoundaryError
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import image_identity, incontainer_setup, license_relay, project_image
+from booley.runtime import (
+    image_identity,
+    incontainer_setup,
+    license_relay,
+    project_image,
+    session_argv,
+)
 from booley.runtime import session_runtime as sr
 from booley.runtime.project_prepare import find_post_setup_hook
 from booley.runtime.sandbox_apply import Attachment, apply_steps, image_is_managed
@@ -403,7 +409,9 @@ def _run_main_checkout_setup(
     if find_post_setup_hook(workspace) is None:
         return
     try:
-        result = sr.run_argv(sr.hook_argv(request.name, _MAIN_CHECKOUT_SETUP, env), capture=False)
+        result = sr.run_argv(
+            session_argv.hook_argv(request.name, _MAIN_CHECKOUT_SETUP, env), capture=False
+        )
     except BaseException:
         # The next `session up` reuses a running Sandbox without its lifecycle commands.
         if created:
@@ -416,7 +424,7 @@ def _run_main_checkout_setup(
 def _require_resumable(workspace: Path, request: UpRequest) -> None:
     """Refuse to resume an existing Sandbox that does not match the current issuance."""
     # The match skips a gateway variable this shell lacks, so name it first.
-    sr.require_forwarded_gateway(request.spec)
+    session_argv.require_forwarded_gateway(request.spec)
     if not sr.container_matches_issuance(
         request.name, request.issuance, spec=request.spec, workspace=workspace
     ):
@@ -483,7 +491,7 @@ def _create_session_container(
     relay_image_id: str | None,
 ) -> None:
     """Create the issued Session and roll back every owned relay on failure."""
-    result = sr.run_argv(sr.docker_run_argv(spec, workspace, name))
+    result = sr.run_argv(session_argv.docker_run_argv(spec, workspace, name))
     if result.returncode != 0:
         if relay_created:
             license_relay.remove(relay)

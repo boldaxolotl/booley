@@ -1,4 +1,4 @@
-"""Boundary tests for approved coverage-waiver configuration and document shapes."""
+"""Boundary tests for coverage-waiver configuration and path rules."""
 
 from __future__ import annotations
 
@@ -7,43 +7,12 @@ import unicodedata
 import pytest
 
 from booley.config.coverage_waiver_inputs import (
-    approval_record_has_required_strings,
     is_safe_relative_posix,
     is_sha256,
     parse_coverage_waiver_config,
-    proof_references,
 )
 
 _DIGEST = "sha256:" + "a" * 64
-
-
-def _approval_record(reason: str = "unreachable", **fields: object) -> dict[str, object]:
-    record: dict[str, object] = {
-        "id": "counter-unreachable",
-        "target": "acme:lib:counter:1#sim",
-        "point_id": "cp1:point",
-        "reason": reason,
-        "justification": "Reviewed.",
-        "approved_by": "human@example.invalid",
-        "approved_at": "2026-09-25T00:00:00Z",
-        "approval_ref": "review-738",
-    }
-    if reason == "unreachable":
-        record["proof"] = {
-            "kind": "formal",
-            "reference": "proofs/counter.sby#cover_17",
-            "sha256": _DIGEST,
-        }
-    return {**record, **fields}
-
-
-def _approval_document(record: dict[str, object]) -> dict[str, object]:
-    return {
-        "schema": "booley.coverage-waivers/v1",
-        "source": "rtl/counter.sv",
-        "source_sha256": _DIGEST,
-        "approval": [record],
-    }
 
 
 def _waivers(**keys: object) -> dict[str, object]:
@@ -96,24 +65,7 @@ def test_safe_relative_posix_rejects_unsafe_identifiers(value: str) -> None:
     assert is_safe_relative_posix("café/waivers")
 
 
-def test_proof_references_use_the_shared_closed_shape() -> None:
-    record = _approval_record()
-
-    assert proof_references(_approval_document(record)) == ("proofs/counter.sby",)
-    assert approval_record_has_required_strings(record)
+def test_is_sha256_accepts_only_lowercase_hex_digests() -> None:
     assert is_sha256(_DIGEST)
     assert not is_sha256("sha256:not-a-digest")
-
-    assert proof_references(_approval_document(_approval_record("excluded"))) == ()
-    assert proof_references(_approval_document(_approval_record(justification=""))) == ()
-
-
-def _proof_of_kind(kind: str) -> dict[str, object]:
-    proof = {"kind": kind, "reference": "proofs/counter.md", "sha256": _DIGEST}
-    return _approval_document(_approval_record(proof=proof))
-
-
-def test_proof_references_accept_review_proof_and_reject_unknown_kinds() -> None:
-    """`review` proofs are first-class; any other kind stays invalid."""
-    assert proof_references(_proof_of_kind("review")) == ("proofs/counter.md",)
-    assert proof_references(_proof_of_kind("hunch")) == ()
+    assert not is_sha256("sha256:" + "A" * 64)

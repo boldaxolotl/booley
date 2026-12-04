@@ -13,7 +13,7 @@ import pytest
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.runtime import auth_token, host_docker, session_issuance, session_runtime
+from booley.runtime import auth_token, host_docker, session_argv, session_issuance
 
 pytestmark = pytest.mark.docker_cli  # a real Docker integration test
 
@@ -85,7 +85,10 @@ def _issued_transport_spec(root, image, app, policy, monkeypatch):
     data.mkdir(parents=True)
     (data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
     monkeypatch.setenv(auth_token.API_KEY_ENV[app], "SYNTHETIC_API_KEY")
-    auth_token.store_token("SYNTHETIC_STORED", app)
+    if app == "claude":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_OAUTH")
+    else:
+        auth_token.store_token("SYNTHETIC_STORED", app)
     login = auth_token.subscription_creds_path(app)
     login.parent.mkdir(parents=True)
     login.write_text(
@@ -152,7 +155,7 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
     project, issued = _issued_transport_spec(root, image, app, policy, monkeypatch)
     spec = _probe_spec(issued, root)
     name = f"booley-auth-probe-{uuid.uuid4().hex[:12]}"
-    argv = session_runtime.docker_run_argv(spec, project, name)
+    argv = session_argv.docker_run_argv(spec, project, name)
     environment = argv.environment
     if route == "editor-contract":
         # VS Code resolves localEnv against its own process env, with no store fallback.
@@ -178,10 +181,13 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
         )
         assert observed["key"] == (policy != "subscription")
         assert observed["oauth"] == (app == "claude" and policy != "api_key")
-        assert (
-            ".claude-creds-seed.json" in observed["seeds"]
-            or ".codex-auth-seed.json" in observed["seeds"]
-        ) == (policy != "api_key")
+        assert ".claude-creds-seed.json" not in observed["seeds"]
+        assert ".codex-auth-seed.json" not in observed["seeds"]
+        assert ".claude-config-seed.json" not in observed["seeds"]
+        assert ".booley-oauth-token-seed" not in observed["seeds"]
+        assert (".booley-api-key-seed" in observed["seeds"]) == (
+            app == "codex" and policy == "api_key"
+        )
         fragments = spec["postCreateCommand"].split("; ")[:-1]
         if fragments:
             _exec(name, "sh", "-c", "; ".join(fragments))
@@ -205,7 +211,7 @@ def test_editor_missing_api_key_cannot_fall_back(transport_host, monkeypatch):
     project, issued = _issued_transport_spec(root, image, "claude", "api_key", monkeypatch)
     spec = _probe_spec(issued, root)
     name = f"booley-auth-probe-{uuid.uuid4().hex[:12]}"
-    argv = session_runtime.docker_run_argv(spec, project, name)
+    argv = session_argv.docker_run_argv(spec, project, name)
     environment = {**argv.environment, "ANTHROPIC_API_KEY": ""}
     try:
         result = run_bounded_child(argv, env=environment)

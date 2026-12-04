@@ -36,7 +36,7 @@ class AgentBackend(Protocol):
         """
         ...
 
-    def health_check(self, *, sandbox_login: bool = False) -> str | None:
+    def health_check(self) -> str | None:
         """Quick local configuration probe.
 
         Returns None if healthy, or a human-readable warning string.

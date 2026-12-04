@@ -34,7 +34,14 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
-from booley.runtime import auth_token, inspection, project_image, sandbox_apply, session_runtime
+from booley.runtime import (
+    auth_token,
+    inspection,
+    project_image,
+    sandbox_apply,
+    session_argv,
+    session_runtime,
+)
 from booley.runtime import devcontainer as dc
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.runtime_context import RuntimeLocation
@@ -222,7 +229,8 @@ def test_freshly_seeded_spec_with_non_default_credential_policy_has_no_drift(
     project: Path, monkeypatch: pytest.MonkeyPatch, app: str, policy: str
 ) -> None:
     """A policy that deliberately omits the stored token's seed mount is not drift."""
-    auth_token.store_token("SYNTHETIC", app)
+    if app == dc.APP_CODEX:
+        auth_token.store_token("SYNTHETIC", app)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
     _seed(project, app, auth=policy)
 
@@ -250,7 +258,7 @@ def _assert_seeded_swap_limit(
         "--memory-swap",
         expected,
     ]
-    argv = session_runtime.docker_run_argv(seeded, tmp_path, "sandbox")
+    argv = session_argv.docker_run_argv(seeded, tmp_path, "sandbox")
     assert argv[argv.index("--memory-swap") + 1] == expected
     findings = _inspect(project, monkeypatch, expected_spec=_host(project))
     assert [f.severity.value for f in findings] == ["pass"]
@@ -340,7 +348,7 @@ def _remove_state_volume(spec: dict) -> None:
 
 
 def _remove_token_seed(spec: dict) -> None:
-    target = dc._APP_TOKEN_SEED_TARGET[dc.APP_CLAUDE]
+    target = dc._APP_TOKEN_SEED_TARGET[dc.APP_CODEX]
     spec["mounts"] = [m for m in spec["mounts"] if dc._parse_mount(m).get("target") != target]
 
 
@@ -383,9 +391,12 @@ def test_drift_finding_diff_names_the_changed_key(
 def _assert_drift_diff_names_key(
     project: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    # A stored `booley auth` token makes init mount the token seed (one case damages it).
-    auth_token.store_token("SYNTHETIC_STORED_TOKEN", dc.APP_CLAUDE)
-    spec = _seed(project, dc.APP_CLAUDE)
+    # A stored `booley auth --cli codex` API key makes init mount the token seed.
+    if case == "token-seed-mount":
+        auth_token.store_token("SYNTHETIC_STORED_TOKEN", dc.APP_CODEX)
+        spec = _seed(project, dc.APP_CODEX, auth="api_key")
+    else:
+        spec = _seed(project, dc.APP_CLAUDE)
     mutate, key_path = _DRIFT_CASES[case]
     mutate(spec)
     _write(project, spec)
@@ -580,8 +591,11 @@ def test_inside_sandbox_compares_visible_parts(
 def _assert_sandbox_compares_visible_part(
     project: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    auth_token.store_token("SYNTHETIC_STORED_TOKEN", dc.APP_CLAUDE)
-    spec = _seed(project, dc.APP_CLAUDE)
+    if case == "token-seed":
+        auth_token.store_token("SYNTHETIC_STORED_TOKEN", dc.APP_CODEX)
+        spec = _seed(project, dc.APP_CODEX, auth="api_key")
+    else:
+        spec = _seed(project, dc.APP_CLAUDE)
     {
         "previous-release-customizations": _add_previous_editor_key("customizations"),
         "volume": _remove_state_volume,

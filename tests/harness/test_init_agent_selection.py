@@ -64,20 +64,15 @@ def test_seed_retains_ancestor_project_resolution(tmp_path, monkeypatch):
     assert not (child / ".booley").exists()
 
 
-@pytest.mark.parametrize("relocated_parent", [False, True])
 @pytest.mark.parametrize("child_guidance", [False, True])
-def test_nested_child_run_init_isolates_every_project_write(
-    tmp_path, monkeypatch, relocated_parent, child_guidance
-):
-    parent_booley_dir = tmp_path / ("project-data" if relocated_parent else ".booley")
+def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatch, child_guidance):
+    parent_booley_dir = tmp_path / ".booley"
     parent_config = parent_booley_dir / "booley.toml"
     parent_config.parent.mkdir()
     original = '[agent]\nprovider = "claude"\nauth = "auto"\n\n[interactive]\nidle_timeout_seconds = 600\n'
     parent_config.write_text(original, encoding="utf-8")
     parent_guidance = parent_booley_dir / "AGENTS.md"
     parent_guidance.write_bytes(b"# Parent Project\r\n")
-    if relocated_parent:
-        (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "project-data"\n')
     child = tmp_path / "child"
     child.mkdir()
     if child_guidance:
