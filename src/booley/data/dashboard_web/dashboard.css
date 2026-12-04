@@ -134,11 +134,11 @@ details#results-section[open] > summary.results-summary .chev { transform: rotat
 .error { margin: 0; border-color: var(--destructive); background: var(--destructive-surface); color: var(--destructive-foreground); font-size: 0.84rem; overflow-wrap: anywhere; }
 .topbar { position: sticky; top: 0; z-index: 10; background: var(--background); border-bottom: 1px solid var(--border); }
 .topbar-inner { max-width: 56rem; margin: 0 auto; padding: 0.6rem 1rem; }
-.topbar-row { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; }
-.wt-identity { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 0.05rem; }
+.topbar-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem; }
+.wt-identity { min-width: min(12rem, 100%); flex: 1 1 12rem; display: flex; flex-direction: column; gap: 0.05rem; }
 .brand, .wt-branch { font-weight: 600; font-size: 0.95rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wt-path { color: var(--muted-foreground); font-size: 0.78rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.topbar-actions, .run-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; flex-shrink: 0; }
+.topbar-actions, .run-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; flex-shrink: 0; max-width: 100%; }
 .topbar-stats { margin-top: 0.45rem; padding-top: 0.4rem; border-top: 1px solid var(--border); font-size: 0.78rem; display: flex; flex-direction: column; gap: 0.15rem; }
 .stats-admission { overflow-wrap: anywhere; }
 
