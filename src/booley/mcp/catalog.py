@@ -51,9 +51,13 @@ _BWAVE_MCP_TOOLS: list[dict[str, Any]] = [
             "actually occurred. Confirm the mechanism in the trace before editing RTL. "
             "Prefer B-Wave over $display prints; use prints only if B-Wave cannot capture "
             "the evidence, and say why. Diagnose compile errors from compiler output. "
-            "Queries need no GUI; for humans, open a scoped, grouped view and relay "
-            "omitted-signal "
-            'warnings. First call extra_args=["skill"], then '
+            "Queries need no GUI; for humans, compose a scoped, grouped view and relay "
+            "omitted-signal warnings. `bwave gui` prints a Waveform Viewer URL served by "
+            "the Sandbox's Dashboard. Open that URL with T3 Code's `preview_open` when "
+            "that MCP tool is offered. Otherwise, give the engineer the link and say it "
+            "opens only in T3 Code's preview panel, because the server listens on the "
+            "Sandbox's loopback and the host's browser cannot reach it. To change a view, "
+            'repeat the full selection. First call extra_args=["skill"], then '
             'extra_args=["--help"] for syntax.'
         ),
         "schema": {
@@ -523,27 +527,13 @@ def discover_builtin_definitions(
     return definitions, errors
 
 
-def _bwave_tool_def(tool: dict[str, Any], features: frozenset[str]) -> dict[str, Any]:
-    from booley.config.feature_flags import feature_enabled
-
-    if not feature_enabled("waveform-view", features):
-        return tool
-    from booley.bwave.gui_guidance import bwave_mcp_description
-
-    return {**tool, "description": bwave_mcp_description(tool["description"])}
-
-
 def visible_definitions(
     exposure: Exposure, endpoint_definitions: Sequence[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Assemble supplemental tools with already-filtered endpoints, preserving objects."""
     definitions = [
         *endpoint_definitions,
-        *(
-            _bwave_tool_def(tool, exposure.features)
-            for tool in _BWAVE_MCP_TOOLS
-            if tool_visible(tool["name"], exposure)
-        ),
+        *(tool for tool in _BWAVE_MCP_TOOLS if tool_visible(tool["name"], exposure)),
     ]
     for visible, builder in (
         (status_visible(exposure), _status_mcp_tool_def),

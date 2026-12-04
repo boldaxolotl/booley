@@ -329,9 +329,11 @@ A trace is too large for an LLM to read, so B-Wave answers structured
 questions about signals, events, values, and time ranges in an FST store;
 `bwave register --build` converts a VCD into one.
 
-B-Wave doesn't render waveforms, and Booley has no waveform viewer for now (see
-the [ROADMAP](ROADMAP.md)). Query commands are in
-[USAGE.md](../user/USAGE.md#viewing-waveforms).
+For visual inspection, the Booley Dashboard serves a scoped
+[Waveform Viewer](../../crates/bwave/GLOSSARY.md) page in T3 Code's preview
+panel backed by B-Wave's `window` mode
+([ADR 0098](../adr/0098-draw-scoped-waveform-views-from-b-wave-data.md),
+[Viewing waveforms](../user/USAGE.md#viewing-waveforms)).
 
 ### Why FST is the trace contract
 
