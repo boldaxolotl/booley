@@ -5707,7 +5707,7 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
     the FAIL hint is often read from the host (where the same files sit under
     ``<repo>/.booley/``). For that well-known mount, print the
     repo-relative rendering that resolves on both host and runtime; any other Booley Directory
-    (host default, or an explicit ``[project].dir`` override) is printed as-is.
+    (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
     """
     if project.booley_dir.as_posix() not in {
         dc.BOOLEY_DIR_TARGET,

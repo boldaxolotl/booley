@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import tomllib
 from enum import StrEnum
 from pathlib import Path
 
+from booley.core.boundary import as_dict
 from booley.core.checkout_role import is_booley_source_checkout
 from booley.core.private_store import PrivateStore
 from booley.core.user_paths import config_dir
@@ -90,8 +92,37 @@ def _safe_directory(path: Path) -> None:
         raise BooleyLayoutError(f"unsafe Booley Directory (expected a real directory): {path}")
 
 
+def project_dir_refusal_message(toml_path: Path) -> str:
+    """Return the canonical refusal for a ``booley.toml`` setting ``[project].dir``."""
+    return (
+        f"[project].dir in {toml_path} is removed; "
+        f"move the Booley Directory to {BOOLEY_DIR_NAME} at the Project Root and delete the key"
+    )
+
+
+def reject_project_dir_key(toml_path: Path) -> None:
+    """Refuse a ``booley.toml`` that sets the removed ``[project].dir`` key."""
+    try:
+        if not toml_path.is_file():
+            return
+        with toml_path.open("rb") as f:
+            data = tomllib.load(f)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return
+    project = as_dict(data.get("project"))
+    if project is not None and "dir" in project:
+        raise BooleyLayoutError(project_dir_refusal_message(toml_path))
+
+
+def reject_project_dir_config(root: Path) -> None:
+    """Refuse ``[project].dir`` in a Project Root or its Booley Directory."""
+    reject_project_dir_key(root / "booley.toml")
+    reject_project_dir_key(root / BOOLEY_DIR_NAME / "booley.toml")
+
+
 def classify_layout(root: Path) -> Layout:
     """Classify a checkout; collisions and unsupported layouts always refuse."""
+    reject_project_dir_config(root)
     current, retired = root / BOOLEY_DIR_NAME, root / RETIRED_DIR_NAME
     if current.is_symlink():
         raise SymlinkedBooleyDirError(current)
@@ -125,6 +156,7 @@ def validate_selection(path: Path) -> None:
     """Validate explicit and cached selections without adopting an old layout."""
     validate_environment()
     reject_retired_path(path.absolute())
+    reject_project_dir_key(path / "booley.toml")
     if path.name == BOOLEY_DIR_NAME:
         require_current_layout(path.parent)
 

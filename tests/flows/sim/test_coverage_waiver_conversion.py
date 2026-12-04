@@ -28,7 +28,6 @@ from tests.harness.test_coverage_cli import _booley
 from tests.sandbox_venue_fake import place
 
 _CONFIG_TOML = (
-    '[features]\nenable = ["coverage-waivers-v2"]\n\n'
     '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "coverage-waivers"\n'
 )
 _RTL_SHA256 = _sha256(b"".join(line + b"\n" for line in _RTL))
@@ -37,7 +36,7 @@ _PROOF = '[approval.proof]\nkind = "review"\nreference = "proofs/counter.md"\n'
 
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CoverageRepositoryRoots:
-    """A flag-on Project with a waiver directory, run from a host terminal."""
+    """A Project with a waiver directory, run from a host terminal."""
     place(monkeypatch, RuntimeLocation.HOST)
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
@@ -236,7 +235,7 @@ def test_without_a_usable_waiver_table(
     project, monkeypatch, capsys, table: str, code: int, message: str
 ) -> None:
     config = project.project_data_repository / "booley.toml"
-    config.write_bytes(f'[features]\nenable = ["coverage-waivers-v2"]\n{table}'.encode())
+    config.write_bytes(table.encode())
 
     result, out, err = _convert(monkeypatch, capsys)
 
@@ -262,3 +261,70 @@ def test_failed_write_names_the_file_and_exits_2(project, monkeypatch, capsys) -
     assert "deleted a/x.sv.toml: no entry carried" in out.splitlines()
     assert not first.exists()
     assert second.read_bytes() == before
+
+
+def test_convert_waivers_converts_once(project, monkeypatch, capsys) -> None:
+    _write_rtl(project, _RTL)
+    first = _write_approvals(project, _approval("line", _POINT_ID))
+    _write_approvals(
+        project,
+        _approval("missing", _BRANCH_POINT_ID),
+        source="rtl/missing.sv",
+        source_sha256="sha256:" + "6" * 64,
+    )
+    proof = project.project_data_repository / "coverage-waivers/proofs/a.md"
+    proof.parent.mkdir()
+    proof.write_bytes(b"argument\n")
+
+    code, out, err = _convert(monkeypatch, capsys)
+
+    assert (code, err) == (0, ""), err
+    assert out.splitlines() == [
+        "converted rtl/counter.sv.toml: 1 carried, 0 dropped",
+        "dropped rtl/missing.sv.toml approval missing: RTL file is missing",
+        f'  point_id = "{_BRANCH_POINT_ID}"',
+        f'  target = "{_TARGET}"',
+        '  reason = "excluded"',
+        '  justification = "Reviewed missing."',
+        "deleted rtl/missing.sv.toml: no entry carried",
+        "proof file no longer used: proofs/a.md",
+        "1 waiver file rewritten and 1 deleted in coverage-waivers: 1 entry carried, 1 dropped.",
+    ]
+    converted = first.read_bytes()
+    assert _convert(monkeypatch, capsys) == (
+        0,
+        "No approval-record waiver files to convert in coverage-waivers.\n"
+        "proof file no longer used: proofs/a.md\n",
+        "",
+    )
+    assert first.read_bytes() == converted
+
+
+@pytest.mark.parametrize("case", ["toml", "incomplete", "mirror", "directory"])
+def test_convert_waivers_writes_nothing_on_a_bad_input(
+    project, monkeypatch, capsys, case: str
+) -> None:
+    _write_rtl(project, _RTL)
+    first = _write_approvals(project, _approval("line", _POINT_ID))
+    before = first.read_bytes()
+    waivers = project.project_data_repository / "coverage-waivers"
+    named = "rtl/z.sv.toml"
+    if case == "toml":
+        (waivers / named).write_bytes(b"not = [toml")
+    elif case == "incomplete":
+        document = _write_approvals(project, _approval("bad", _POINT_ID), source="rtl/z.sv")
+        document.write_bytes(
+            document.read_bytes().replace(b'justification = "Reviewed bad."\n', b"")
+        )
+    elif case == "mirror":
+        (waivers / named).write_bytes(before)
+    else:
+        config = project.project_data_repository / "booley.toml"
+        config.write_bytes(config.read_bytes().replace(b'"coverage-waivers"', b'"absent"'))
+        named = "waiver directory absent (project_data_repository) is missing"
+
+    code, out, err = _convert(monkeypatch, capsys)
+
+    assert named in err, err
+    assert (code, out) == (2, "")
+    assert first.read_bytes() == before

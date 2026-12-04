@@ -53,7 +53,6 @@ from booley.targets.domain import TargetHandle
 from tests.canned_process_support import canned_command
 from tests.conftest import symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
-from tests.fusesoc_test_support import relocated_project
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
@@ -3327,30 +3326,18 @@ def _author_stealth_core(root: Path, rtl_body: str, booley_dir: str = ".booley")
     rtl.write_text(rtl_body, encoding="utf-8")
 
 
-@pytest.mark.parametrize("case", ["identical", "relocated", "changed", "no-stealth-cores"])
+@pytest.mark.parametrize("case", ["identical", "changed", "no-stealth-cores"])
 def test_baseline_self_compare_warning(synth_cli: SynthCli, tmp_path: Path, case: str) -> None:
     body = "module dut(input logic clk); endmodule\n"
-    if case in ("relocated", "changed"):
+    if case == "changed":
         # The run mirrors the live Booley Directory into its baseline checkout, so both
-        # sides are identical by construction there; trees that differ or sit in a
-        # relocated Booley Directory only meet in the guard itself.
+        # sides are identical by construction there; trees that differ only meet in the
+        # guard itself.
         current, baseline = tmp_path / "cur", tmp_path / "wt"
-        for root in (current, baseline):
-            if case == "relocated":
-                relocated_project(root)
-        directory = "state" if case == "relocated" else ".booley"
-        _author_stealth_core(current, body, directory)
-        _author_stealth_core(
-            baseline, body if case == "relocated" else body.replace("clk", "clk, rst"), directory
-        )
-        # The guard itself sees two trees that differ or sit in a relocated Booley Directory.
+        _author_stealth_core(current, body, ".booley")
+        _author_stealth_core(baseline, body.replace("clk", "clk, rst"), ".booley")
         warning = baseline_self_compare_warning(current, baseline, verb="synthesized")
-        if case == "relocated":
-            assert not (current / ".booley").exists()
-            assert warning is not None
-            assert "self-comparison" in warning
-        else:
-            assert warning is None
+        assert warning is None
         return
     _git_project(synth_cli.project)
     if case == "identical":

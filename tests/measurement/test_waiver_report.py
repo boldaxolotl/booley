@@ -52,8 +52,7 @@ def _records(*approvals: Mapping[str, str]) -> str:
     text = 'schema = "booley.coverage-waivers/v1"\n'
     for approval in approvals:
         fields = {key: value for key, value in approval.items() if key != "source_lines_sha256"}
-        fields |= {"id": "a", "target": _TARGET, "approved_by": "o", "approved_at": "t"}
-        fields["approval_ref"] = "r"
+        fields |= {"id": "a", "target": _TARGET}
         text += "\n[[approval]]\n" + "".join(f'{k} = "{v}"\n' for k, v in fields.items())
     return text
 
@@ -74,9 +73,9 @@ def _stored(repo: Path, head: str) -> tuple[MeasurementStore, StoredRun]:
     return store, store.write(build_run(key_of(repo, head), "r1", ()), [])
 
 
-def _view(repo: Path, head: str, *, flag: bool = True) -> dict[str, Any]:
+def _view(repo: Path, head: str) -> dict[str, Any]:
     store, stored = _stored(repo, head)
-    return run_view(repo, store, stored, head, base=None, waiver_entries=flag)
+    return run_view(repo, store, stored, head, base=None)
 
 
 def _shown(view: dict[str, Any]) -> list[str]:
@@ -91,7 +90,7 @@ def test_added_and_removed_waivers_show_in_both_reports(tmp_path: Path) -> None:
     head = commit_all(repo, "waive")
     store, stored = _stored(repo, head)
 
-    view = run_view(repo, store, stored, head, base=None, waiver_entries=True)
+    view = run_view(repo, store, stored, head, base=None)
 
     expected = [
         "2 added, 1 removed",
@@ -105,12 +104,6 @@ def test_added_and_removed_waivers_show_in_both_reports(tmp_path: Path) -> None:
     assert markdown.splitlines()[2] == "**Amber: needs review (coverage waivers added)**"
     assert "Run r1: coverage waivers added" in markdown
     assert "coverage waivers added" in section(markdown, "Warnings")
-
-    off = run_view(repo, store, stored, head, base=None)
-    assert "waiver_diff" not in off["view"]
-    assert off["view"]["amber"] == []
-    assert section(markdown_report(off), _TITLE) == ""
-    assert _TITLE not in terminal_report(off, width=100)
 
 
 _CHANGED = _entry(_POINT_ID, b"x", justification="Tied off.")
@@ -128,25 +121,26 @@ _CASES = {
     ),
     "justification-changed": (_document(_ONE), _document(_CHANGED), True, _REWORDED),
     "digest-changed": (_document(_ONE), _document(_entry(_POINT_ID, b"z")), True, _BOTH),
-    "converted": (
-        _records(_ONE, _TWO),
-        _document(_entry(_POINT_ID, b"x", target=_TARGET)),
-        False,
-        ["0 added, 1 removed", _line("removed", _BRANCH_POINT_ID, f"Target `{_TARGET}`")],
-    ),
     "unchanged": (_document(_ONE), None, False, []),
 }
 
 
-@pytest.mark.parametrize("case", [*_CASES, "measured-unreadable", "base-unreadable", "nested"])
+@pytest.mark.parametrize(
+    "case", [*_CASES, "measured-unreadable", "base-v1-unreadable", "base-unreadable", "nested"]
+)
 def test_waivers_are_compared_by_entry_identity(tmp_path: Path, case: str) -> None:
     unreadable = {
         "measured-unreadable": (_document(_ONE), "not toml [", "measured commit: "),
         "nested": (_document(_ONE), _NESTED, "measured commit: maximum recursion depth"),
+        "base-v1-unreadable": (
+            _records(_ONE, _TWO),
+            _document(_entry(_POINT_ID, b"x", target=_TARGET)),
+            "base commit: ",
+        ),
         "base-unreadable": (
             _records(_ONE, _INCOMPLETE),
             _document(_entry(_POINT_ID, b"x", target=_TARGET)),
-            "base commit: approval records are incomplete",
+            "base commit: ",
         ),
     }
     base, head_text = (unreadable[case] if case in unreadable else _CASES[case])[:2]
@@ -176,17 +170,13 @@ def test_no_section_without_a_waiver_configuration_or_a_base(tmp_path: Path) -> 
     assert _view(lone, git(lone, "rev-parse", "HEAD"))["view"]["waiver_diff"] is None
 
 
-@pytest.mark.parametrize(
-    "case", ["config", "nested-config", "file-as-directory", "symlink", "booley-dir"]
-)
+@pytest.mark.parametrize("case", ["config", "nested-config", "file-as-directory", "symlink"])
 def test_waiver_inputs_that_cannot_be_read_turn_the_header_amber(
     tmp_path: Path, case: str
 ) -> None:
     invalid = _RTL_CONFIG.replace("rtl_repository", "nowhere")
-    outside = {"booley.toml": '[project]\ndir = "../out"\n'} if case == "booley-dir" else {}
     configs = {"config": invalid, "nested-config": _NESTED}
-    repo = _repository(tmp_path / "repo", configs.get(case, _RTL_CONFIG), outside)
-    (repo / "booley.toml").unlink(missing_ok=True)
+    repo = _repository(tmp_path / "repo", configs.get(case, _RTL_CONFIG), {})
     write(repo / ".booley" / "booley.toml", _RTL_CONFIG)
     if case == "file-as-directory":
         write(repo / "waivers", "not a directory")
@@ -201,7 +191,6 @@ def test_waiver_inputs_that_cannot_be_read_turn_the_header_amber(
         "config": (".booley/booley.toml", "base commit: coverage.waivers anchor is invalid"),
         "file-as-directory": ("waivers", "measured commit: not a directory"),
         "symlink": (_FILE, "measured commit: not a regular file"),
-        "booley-dir": ("booley.toml", "base commit: Booley Directory"),
         "nested-config": (".booley/booley.toml", "base commit: maximum recursion depth"),
     }[case]
     assert view["view"]["waiver_diff"]["unreadable"][0]["file"] == named

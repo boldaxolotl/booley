@@ -19,9 +19,9 @@ from booley.flows.sim.coverage_json import (
     freeze_coverage_mapping,
 )
 from booley.flows.sim.coverage_policy import (
-    ApprovedWaiverSet,
     CoverageCriterion,
     CoverageThreshold,
+    WaiverSet,
     coverage_metrics,
     evaluate_coverage_record,
 )
@@ -175,9 +175,7 @@ def _evaluated_coverage_record(
         coverage_record, collector=replace(coverage_record.collector, capabilities=capabilities)
     )
     criterion = CoverageCriterion(TARGET, (CoverageThreshold("line", minimum),), None)
-    waivers = ApprovedWaiverSet(
-        freeze_coverage_mapping({"status": "disabled"}), "sha256:empty", ()
-    )
+    waivers = WaiverSet(freeze_coverage_mapping({"status": "disabled"}), "sha256:empty")
     return evaluate_coverage_record(coverage_record, criterion, waivers)
 
 

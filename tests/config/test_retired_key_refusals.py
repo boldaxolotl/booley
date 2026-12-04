@@ -25,6 +25,7 @@ from tests.source_checkout_support import source_checkout_files
 
 from booley.audit import agent_schema, flow_schema, project_schema
 from booley.audit.config_common import ConfigTableAudit
+from booley.commit_policy import policy as commit_policy_policy
 from booley.config import agent as agent_config
 from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.host_config import (
@@ -617,6 +618,33 @@ CASES: list[Refusal] = [
         "BOOLEY_PROJECT_DIR",
         "BOOLEY_DIR",
         _env_project_dir,
+    ),
+    Refusal(
+        "layout-project-dir",
+        (f"{_LAYOUT}::project_dir_refusal_message",),
+        "[project].dir",
+        None,
+        lambda env: (
+            (env.tmp / "booley.toml").write_bytes(b'[project]\ndir = "state"\n'),
+            _raised(lambda: booley_layout.require_current_layout(env.tmp)),
+        )[1],
+    ),
+    Refusal(
+        "project-schema-dir",
+        (f"{_PROJECT_SCHEMA}::audit_project_table",),
+        "[project].dir",
+        None,
+        lambda _env: _audit(project_schema.audit_project_table({"project": {"dir": "state"}})),
+    ),
+    Refusal(
+        "commit-policy-project-dir",
+        ("src/booley/commit_policy/policy.py::reject_project_dir_config",),
+        "[project].dir",
+        None,
+        lambda env: (
+            (env.tmp / "booley.toml").write_bytes(b'[project]\ndir = "state"\n'),
+            _raised(lambda: commit_policy_policy.stealth_enabled(env.tmp)),
+        )[1],
     ),
     Refusal(
         "layout-retired-path",

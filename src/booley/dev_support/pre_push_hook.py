@@ -51,7 +51,13 @@ _HOOK_DIR = str(Path(__file__).resolve().parent)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
-from commit_msg_utils import allowed_authors, identity_allowed, stealth_enabled, stealth_policy  # pyright: ignore[reportMissingImports]
+from commit_msg_utils import (  # pyright: ignore[reportMissingImports]
+    RetiredProjectDirError,
+    allowed_authors,
+    identity_allowed,
+    stealth_enabled,
+    stealth_policy,
+)
 
 try:
     from booley.commit_policy.policy import checkout_booley_dir, validate_push_configuration
@@ -909,12 +915,11 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    if not stealth_enabled(repository_root):
-        return 0
-
     try:
+        if not stealth_enabled(repository_root):
+            return 0
         ref_leaks, offenders, unavailable = _inspect_push(repository_root)
-    except (InspectionError, OSError, UnicodeError, ValueError) as exc:
+    except (InspectionError, RetiredProjectDirError, OSError, UnicodeError, ValueError) as exc:
         print(f"ERROR: push blocked: {exc}", file=sys.stderr)
         return 1
 

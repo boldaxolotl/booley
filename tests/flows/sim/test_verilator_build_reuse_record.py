@@ -134,28 +134,23 @@ def _edit_flag(project: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("isolated", "relocated", "edit"),
+    ("isolated", "edit"),
     [
-        (False, False, _edit_rtl),
-        (False, False, _edit_include),
-        (False, False, _edit_flag),
-        (True, False, _edit_rtl),
-        (True, False, _edit_include),
-        (True, True, _edit_rtl),
+        (False, _edit_rtl),
+        (False, _edit_include),
+        (False, _edit_flag),
+        (True, _edit_rtl),
+        (True, _edit_include),
     ],
-    ids=["rtl", "include", "flag", "isolated-rtl", "isolated-include", "isolated-relocated"],
+    ids=["rtl", "include", "flag", "isolated-rtl", "isolated-include"],
 )
 def test_flow_sim_input_edit_misses_then_hits(
-    flow_project: Path,
-    tmp_path: Path,
-    isolated: bool,
-    relocated: bool,
-    edit: Callable[[Path], None],
+    flow_project: Path, tmp_path: Path, isolated: bool, edit: Callable[[Path], None]
 ) -> None:
     """An edit to a source, listed header or flag prevents reuse; an isolated build is reused."""
     reports = tmp_path / "reports"
     if isolated:
-        _isolate_native_cores(flow_project, relocated=relocated)
+        _isolate_native_cores(flow_project)
         _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
         _assert_hit(_flow_sim(flow_project, reports, "first"))
     else:

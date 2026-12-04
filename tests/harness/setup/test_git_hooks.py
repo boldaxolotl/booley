@@ -636,16 +636,6 @@ class TestProjectGitHookMigration:
         below = self._installed_bundle_line(plain)
         assert below == f"BUNDLE={shlex.quote(str(elsewhere / BUNDLE_NAME))}\n"
 
-    def test_adapter_follows_a_symlinked_relocated_entry(self, tmp_path: Path) -> None:
-        root = tmp_path / "project"
-        root.mkdir()
-        (root / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-        symlink_or_skip(root / "state", self._real_directory(tmp_path))
-
-        linked = self._installed_bundle_line(root)
-
-        assert linked == f'BUNDLE="$ROOT/state/.managed/{BUNDLE_NAME}"\n'
-
     @staticmethod
     def _real_directory(tmp_path: Path) -> Path:
         real = tmp_path / "real-booley-dir"

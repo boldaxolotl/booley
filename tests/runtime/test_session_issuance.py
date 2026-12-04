@@ -1601,7 +1601,16 @@ def test_issue_refuses_an_image_id_docker_resolves_elsewhere(
 
 
 @pytest.mark.parametrize(
-    "case", ["root", "broad", "mount-grammar", "symlink", "project-authored", "ordinary-file"]
+    "case",
+    [
+        "root",
+        "broad",
+        "mount-grammar",
+        "symlink",
+        "project-authored-relative",
+        "project-authored-absolute",
+        "ordinary-file",
+    ],
 )
 def test_project_data_source_refusals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -1626,9 +1635,15 @@ def test_project_data_source_refusals(
         symlink_or_skip(tmp_path / "linked-data", actual, target_is_directory=True)
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "linked-data"))
         refused = "symlink"
-    elif case == "project-authored":
-        (project / "booley.toml").write_bytes(b'[project]\ndir = "/home"\n')
-        refused = "cannot authorize"
+    elif case in ("project-authored-relative", "project-authored-absolute"):
+        value = "state" if case == "project-authored-relative" else "/home"
+        toml_path = project / "booley.toml"
+        toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
+        refused = (
+            r"\[project\]\.dir.*"
+            + re.escape(str(toml_path))
+            + r".*is removed.*\.booley.*delete the key"
+        )
     else:
         ordinary = tmp_path / "not-a-directory"
         ordinary.write_bytes(b"keep")
@@ -1637,6 +1652,24 @@ def test_project_data_source_refusals(
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match=refused):
         runtime_spec.authorized_project_data_source(project)
+
+
+def test_authorized_project_data_source_refuses_env_booley_dir_project_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _new_project(tmp_path, monkeypatch)
+    external = tmp_path / "external-data"
+    external.mkdir()
+    toml_path = external / "booley.toml"
+    toml_path.write_bytes(b'[project]\ndir = "state"\n')
+    monkeypatch.setenv("BOOLEY_DIR", str(external.resolve()))
+
+    with pytest.raises(runtime_spec.RuntimeSpecError) as exc_info:
+        runtime_spec.authorized_project_data_source(project)
+    message = str(exc_info.value)
+    assert "[project].dir" in message
+    assert str(toml_path.resolve()) in message
+    assert "delete the key" in message
 
 
 _LAUNCHER = "booley.exe" if os.name == "nt" else "booley"
@@ -1931,6 +1964,8 @@ def test_symlinked_booley_dir_is_refused_with_conversion_steps(
             assert expected in str(raised.value)
 
     # A symlink in the BOOLEY_DIR ancestry still fails with the mount-safety message.
+    entry.unlink()
+    external.rename(entry)
     alias = tmp_path / "alias"
     alias.symlink_to(project, target_is_directory=True)
     monkeypatch.setenv("BOOLEY_DIR", str(alias / ".booley"))

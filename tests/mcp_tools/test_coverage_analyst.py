@@ -355,12 +355,7 @@ def test_unknown_model_short_references_report_all_json_pointers(tmp_path):
                 "hypotheses": [{"point_refs": ["point:404"], "explanation": "Unsupported"}],
                 "recommendations": [],
                 "waiver_candidates": [
-                    {
-                        "point_ref": "point:405",
-                        "reason": "excluded",
-                        "evidence": "Unsupported",
-                        "proof_reference": "",
-                    }
+                    {"point_ref": "point:405", "reason": "excluded", "evidence": "Unsupported"}
                 ],
             }
         )
@@ -630,7 +625,6 @@ def test_verified_candidate_is_ready_only_for_human_review(
                         "point_ref": result["points"][0]["point_ref"],
                         "reason": "excluded",
                         "evidence": "Project scope excludes this hardware",
-                        "proof_reference": "",
                     }
                 ],
             }
@@ -641,7 +635,8 @@ def test_verified_candidate_is_ready_only_for_human_review(
     candidate = analyst.coverage_analyst(path).to_dict()["waiver_candidates"][0]
     assert candidate["screening"] == "ready_for_human_review"
     assert candidate["point_identity"] == point["identity"]
-    assert candidate["approval"] == "not_approved"
+    assert "source_lines_sha256" in candidate
+    assert "approval" not in candidate
 
 
 # The fixture point sits on line 10, "  // line 10".
@@ -649,17 +644,14 @@ TEN_LINE_RTL = b"".join(b"  // line %d\n" % number for number in range(1, 13))
 LINE_10_SHA256 = "sha256:1839c8e0c78b4cb262b995d9076d6086f63510ab1bdf5a887af9a15814c67315"
 
 
-def test_flag_on_candidate_is_advice_with_its_source_line_digest(
+def test_candidate_is_advice_with_its_source_line_digest(
     tmp_path, monkeypatch, fresh_evidence_session
 ):
     from booley.mcp import coverage_evidence
 
     path = source_project(tmp_path, TEN_LINE_RTL)
     (tmp_path / ".booley").mkdir()
-    # Written directly: the feature_flags fixture would hide a missing registration.
-    (tmp_path / ".booley/booley.toml").write_bytes(
-        b'[features]\nenable = ["coverage-waivers-v2"]\n'
-    )
+    (tmp_path / ".booley/booley.toml").write_bytes(b"")
     seen = []
 
     def model(params):
