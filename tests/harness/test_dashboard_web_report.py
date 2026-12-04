@@ -1321,9 +1321,11 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
 
     part_rev = {
         "review_outcome": "corrective",
+        "contract": "bad",
         "CRITICAL": True,
         "issues": True,
         "issue_list": [None, {"severity": "major", "file": "a.sv", "line": True, "summary": "ok"}],
+        "refused_waivers": [None, {"finding_id": "F-1", "ruling": "denied"}],
     }
     part_cov = {
         "closure_recommendation": "coverage_not_ready",
@@ -1338,21 +1340,15 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
         (
             "part-rev-mal",
             "reviewer",
-            {"review_outcome": "corrective", "issues": 1, "issue_list": [None]},
+            {
+                "review_outcome": "corrective",
+                "issues": 1,
+                "issue_list": [None],
+                "refused_waivers": [None],
+            },
             "<h2>Review Summary</h2>",
             True,
             None,
-        ),
-        *(
-            (
-                f"part-rev-c-{i}",
-                "reviewer",
-                {"review_outcome": "advisory", "contract": val},
-                "<h2>Review Summary</h2>",
-                True,
-                None,
-            )
-            for i, val in enumerate((None, [], "bad", True))
         ),
         (
             "unrec-rev-dry",
@@ -1375,7 +1371,7 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
         (
             "unrec-cov-badlist",
             "coverage_analyst",
-            {"recommendations": ["bad"]},
+            {"limitations": [], "recommendations": ["bad"]},
             "<h2>Details</h2>",
             False,
             None,
@@ -1409,7 +1405,12 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
         and "<dd>true</dd>" not in pages["part-rev"].text.lower()
     )
     assert "Omitted 1 malformed findings" in pages["part-rev"].text
+    assert "Omitted 1 malformed refused waivers" in pages["part-rev"].text
     assert "Malformed findings entries omitted; inspect Raw JSON." in pages["part-rev-mal"].text
+    assert (
+        "Malformed refused waivers entries omitted; inspect Raw JSON."
+        in pages["part-rev-mal"].text
+    )
     assert "No findings." not in pages["part-rev-mal"].text
     cov_mal = pages["part-cov-mal"].text
     assert "<dt>Target</dt>" not in cov_mal

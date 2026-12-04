@@ -208,6 +208,17 @@ def _render_reviewer_findings(raw_list: Sequence[object]) -> str:
     )
 
 
+def _render_reviewer_refused_waivers(raw: Sequence[object]) -> str:
+    if not (refused := _dicts(raw)):
+        return _malformed_card("Refused Waivers", "refused waivers")
+    shown = refused[:_MAX_ROWS]
+    rows: list[tuple[str, Sequence[str]]] = [
+        ("row-warn", (_cell(r, "finding_id", mono=True), _cell(r, "ruling"))) for r in shown
+    ]
+    note = _notes(len(shown), len(refused), len(raw), "refused waivers")
+    return _card("Refused Waivers", _table(("Finding ID", "Ruling"), rows) + note)
+
+
 def _render_reviewer(detail: Mapping[str, Any], *, mode: str = "") -> str | None:
     if _s(detail, "mode") == "dry_run" or mode.strip() == "dry_run":
         return None
@@ -220,13 +231,8 @@ def _render_reviewer(detail: Mapping[str, Any], *, mode: str = "") -> str | None
     parts = [_kv_card("Review Summary", summary)] if summary else []
     if isinstance(raw_list, list):
         parts.append(_render_reviewer_findings(raw_list))
-    if refused := _dicts(detail.get("refused_waivers")):
-        shown = refused[:_MAX_ROWS]
-        rows: list[tuple[str, Sequence[str]]] = [
-            ("row-warn", (_cell(r, "finding_id", mono=True), _cell(r, "ruling"))) for r in shown
-        ]
-        note = _notes(len(shown), len(refused), len(refused), "refused waivers")
-        parts.append(_card("Refused Waivers", _table(("Finding ID", "Ruling"), rows) + note))
+    if isinstance(raw_refused := detail.get("refused_waivers"), list) and raw_refused:
+        parts.append(_render_reviewer_refused_waivers(raw_refused))
     return "".join(parts)
 
 
@@ -326,7 +332,7 @@ def _render_coverage_analyst(detail: Mapping[str, Any]) -> str | None:
         summary.append(("Coverage Record", _mono(rec_id)))
     raw_lims, raw_recs = detail.get("limitations"), detail.get("recommendations")
     raw_hyps, raw_waivers = detail.get("hypotheses"), detail.get("waiver_candidates")
-    has_list = (isinstance(raw_lims, list) and (not raw_lims or bool(_strs(raw_lims)))) or any(
+    has_list = (isinstance(raw_lims, list) and bool(_strs(raw_lims))) or any(
         isinstance(x, list) and (not x or bool(_dicts(x)))
         for x in (raw_recs, raw_hyps, raw_waivers)
     )
@@ -343,7 +349,7 @@ def _render_coverage_analyst(detail: Mapping[str, Any]) -> str | None:
             parts.append(_render_cov_point_table(title, noun, hdr, key, raw))
     if isinstance(raw_waivers, list):
         parts.append(_render_cov_waivers(raw_waivers))
-    return "".join(parts)
+    return "".join(parts) or None
 
 
 def render_specialist_sections(
