@@ -358,6 +358,42 @@ def test_simulation_record_result_rows_and_failure_axes():
     res5 = present_report(report_of("sim", {"records": {"top": exact5}}, 1))
     assert all(row.label not in {"  Failures", "  Observations"} for row in res5.result_rows)
 
+    exec_dom = {
+        "grade": "error",
+        "observation_counts": {"execution": {"timeout": 3, "crash": 2}},
+        "observations": [{"test": "t0", "execution": "timeout"}],
+        "observations_truncated": False,
+    }
+    exec_rows = present_report(report_of("sim", {"records": {"top": exec_dom}}, 1)).result_rows
+    assert ResultLine("  Failures", "at least 4 more failures in report", "") in exec_rows
+    assert (
+        ResultLine(
+            "  Observations", "truncated preview; full report has remaining observations", ""
+        )
+        in exec_rows
+    )
+    assert_dom = {
+        "grade": "fail",
+        "observation_counts": {"assertions": {"fail": 2, "dirty": 2}},
+        "observations": [{"test": "t0", "assertions": "dirty"}],
+    }
+    assert_rows = present_report(report_of("sim", {"records": {"top": assert_dom}}, 1)).result_rows
+    assert ResultLine("  Failures", "at least 3 more failures in report", "") in assert_rows
+    trunc_only = {
+        "grade": "fail",
+        "observation_counts": {"functional": {"pass": 1, "fail": 1}},
+        "observations": [{"test": "t0", "functional": "fail"}],
+        "observations_truncated": True,
+    }
+    trunc_rows = present_report(report_of("sim", {"records": {"top": trunc_only}}, 1)).result_rows
+    assert all(r.label != "  Failures" for r in trunc_rows)
+    assert (
+        ResultLine(
+            "  Observations", "truncated preview; full report has remaining observations", ""
+        )
+        in trunc_rows
+    )
+
     multi = present_report(
         report_of(
             "sim", {"records": {"a": simulation_record(1, 1), "b": simulation_record(2, 0)}}, 1
@@ -425,9 +461,14 @@ def test_coverage_result_rows_and_metrics():
                 "simulation": "pass",
                 "collection": "complete",
                 "evaluation": "pass",
-                "error": "merge failed",
+                "error": "\x1b[31mmerge failed",
             },
-            "gamma": {"simulation": "pass", "collection": "complete", "evaluation": "pass"},
+            "gamma": {
+                "simulation": "pass",
+                "collection": "complete",
+                "evaluation": "pass",
+                "error": False,
+            },
             "delta": {"simulation": "pass", "collection": "complete", "evaluation": "blocked"},
         },
         "records": {"alpha": simulation_record(1, 1)},
@@ -550,10 +591,13 @@ def test_elab_only_and_legacy_simulation_result_rows():
         )
     )
     assert legacy.result_rows == (
+        ResultLine("Targets", "1/2 passed", ""),
         ResultLine("Elaboration failed", "yes", ""),
         *[ResultLine("  Failed", f"top · t{i} · FAIL", "fail") for i in range(5)],
         ResultLine("Failures", "1 more in report", ""),
     )
+    legacy_counts = present_report(report_of("sim", {"targets": 2, "targets_passed": 1}, 1))
+    assert legacy_counts.result_rows == (ResultLine("Targets", "1/2 passed", ""),)
 
 
 def test_failure_reason_fallback_and_sanitization_rows():
@@ -576,7 +620,9 @@ def test_failure_reason_fallback_and_sanitization_rows():
             '{"status": "failed"}',
             "{'k': 1}",
             '{ "spaced": true }',
+            '{ "msg": "' + "a" * 120 + '" }',
             '["a", "b"]',
+            '["' + "a" * 130 + '"]',
             "{",
             '  "field": "value",',
             "}",
@@ -600,7 +646,13 @@ def test_failure_reason_fallback_and_sanitization_rows():
         ResultLine("Report", "line three", ""),
     )
 
-    for raw_json in ('{\n  "status": "failed"\n}', '{ "status": "failed" }', '["a", "b"]', ""):
+    for raw_json in (
+        '{\n  "status": "failed"\n}',
+        '{ "status": "failed" }',
+        '["a", "b"]',
+        "[" * 10000 + "0" + "]" * 10000,
+        "",
+    ):
         res = present_report(
             {"mcp_tool": "custom_check", "exit_code": 2, "detail": {}, "report_text": raw_json}
         )
@@ -693,11 +745,13 @@ def test_row_cap_and_failed_target_preservation():
             "simulation": "pass",
             "collection": "complete",
             "evaluation": "fail" if i == 6 else "pass",
+            **({"error": "\x1b[31mmerge failed"} if i == 7 else {}),
         }
-        for i in range(7)
+        for i in range(8)
     }
     cov_res = present_report(report_of("sim", {"coverage": True, "targets": cov_targets}, 1))
     assert any(r.label == "t6" and r.semantic == "fail" for r in cov_res.result_rows)
+    assert any(r.label == "t7" and r.semantic == "fail" for r in cov_res.result_rows)
     assert ResultLine("Targets", "1 more Targets in report", "") in cov_res.result_rows
 
     all_late_fail = present_report(

@@ -302,7 +302,9 @@ def _coverage_metric_rows(row: Mapping[str, object]) -> list[ResultLine]:
 
 
 def _coverage_failed(row: Mapping[str, object]) -> bool:
-    return row.get("evaluation") == "fail" or bool(literal(row.get("error")).strip())
+    error = row.get("error")
+    has_error = bool(error.strip()) if isinstance(error, str) else bool(error)
+    return row.get("evaluation") == "fail" or has_error
 
 
 def _coverage(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
@@ -386,8 +388,12 @@ def _legacy_simulation(detail: Mapping[str, object]) -> tuple[str, list[ResultLi
     total, passed = as_int(detail.get("targets")), as_int(detail.get("targets_passed"))
     if total is None:
         return "", []
-    headline = f"{passed if passed is not None else 'unavailable'}/{total} Targets passed"
-    rows = _fields(detail, {"elab_failed": "Elaboration failed"})
+    passed_text = passed if passed is not None else "unavailable"
+    headline = f"{passed_text}/{total} Targets passed"
+    rows = [
+        _row("Targets", f"{passed_text}/{total} passed"),
+        *_fields(detail, {"elab_failed": "Elaboration failed"}),
+    ]
     failures = [
         row
         for item in _sequence(detail.get("cycle_counts"))
@@ -516,36 +522,37 @@ def _mode(report: Mapping[str, object]) -> str:
     )
 
 
-def _looks_like_json(clean: str) -> bool:
-    if any(marker in clean for marker in _JSON_MARKERS) or clean in _JSON_DELIMITERS:
+def _is_json_container(text: str) -> bool:
+    if not text.startswith(("{", "[")):
+        return False
+    try:
+        parsed: object = json.loads(text)
+    except RecursionError:
         return True
-    if clean.startswith('"') and '":' in clean:
+    except ValueError:
+        return False
+    return isinstance(parsed, (dict, list))
+
+
+def _looks_like_json(text: str) -> bool:
+    if any(marker in text for marker in _JSON_MARKERS) or text in _JSON_DELIMITERS:
         return True
-    if clean.startswith(("{", "[")):
-        try:
-            parsed: object = json.loads(clean)
-        except ValueError:
-            return False
-        return isinstance(parsed, (dict, list))
-    return False
+    if text.startswith('"') and '":' in text:
+        return True
+    return _is_json_container(text)
 
 
 def _fallback(report: Mapping[str, object]) -> list[ResultLine]:
     text = report.get("report_text")
     if isinstance(text, str):
-        stripped = text.strip()
-        if stripped.startswith(("{", "[")):
-            try:
-                parsed: object = json.loads(stripped)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, (dict, list)):
-                return [_row("Result", "Summary unavailable", "unknown")]
+        if _is_json_container(text.strip()):
+            return [_row("Result", "Summary unavailable", "unknown")]
         lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         rows: list[ResultLine] = []
         for line in lines[:20]:
+            raw = line.strip()
             clean = literal(line, limit=120).strip()
-            if not clean or _looks_like_json(clean):
+            if not clean or _looks_like_json(raw) or _looks_like_json(clean):
                 continue
             rows.append(_row("Report", clean))
             if len(rows) == 3:
