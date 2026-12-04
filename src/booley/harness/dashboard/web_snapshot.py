@@ -362,20 +362,15 @@ def _result_links(
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None,
 ) -> list[dict[str, str]]:
     endpoint = job.record.endpoint
-    flow_cls = (
-        flow_classes[endpoint]
-        if flow_classes is not None and endpoint in flow_classes
-        else builtin_flow_class(endpoint)
-    )
+    flow_cls = (flow_classes or {}).get(endpoint) or builtin_flow_class(endpoint)
     if flow_cls is None:
         return []
+    links = flow_cls.result_card_links(worktree, job.report_path, job.report, features=features)
     return [
-        {"label": link.label, "url": link.url}
-        if link.url is not None
-        else {"label": link.label, "note": link.note or ""}
-        for link in flow_cls.result_card_links(
-            worktree, job.report_path, job.report, features=features
-        )
+        {"label": lk.label, "url": lk.url}
+        if lk.url is not None
+        else {"label": lk.label, "note": lk.note or ""}
+        for lk in links
     ]
 
 

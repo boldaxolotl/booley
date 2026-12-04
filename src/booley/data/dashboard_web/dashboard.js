@@ -172,9 +172,7 @@
   }
 
   function isSafeCardUrl(url) {
-    if (typeof url !== 'string' || url.charAt(0) !== '/' || url.indexOf('//') === 0 || /[\x00-\x1f\x7f\\]/.test(url)) {
-      return false;
-    }
+    if (typeof url !== 'string' || url.charAt(0) !== '/' || url.indexOf('//') === 0 || /[\x00-\x1f\x7f\\]/.test(url)) return false;
     if (typeof URL === 'function' && location && location.origin) {
       try { return new URL(url, location.origin).origin === location.origin; } catch (_err) { return false; }
     }

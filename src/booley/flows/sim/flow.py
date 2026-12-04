@@ -243,7 +243,7 @@ class SimulateFlow(
         cls,
         worktree: Path,
         report_path: Path | None,
-        report: Mapping[str, Any] | None,  # noqa: ARG003 — traces live in Target projections
+        report: Mapping[str, Any] | None,  # noqa: ARG003
         *,
         features: frozenset[str] = frozenset(),
     ) -> tuple[ResultCardLink, ...]:

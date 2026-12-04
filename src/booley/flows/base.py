@@ -63,19 +63,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_S = 600
 
 
-def _is_safe_card_url(url: str) -> bool:
-    """Whether *url* is a root-relative path with no scheme, host, backslash, or control chars."""
-    if (
-        not url.startswith("/")
-        or url.startswith(("//", "/\\"))
-        or "\\" in url
-        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url)
-    ):
-        return False
-    parts = urlsplit(url)
-    return parts.scheme == "" and parts.netloc == ""
-
-
 @dataclass(frozen=True)
 class ResultCardLink:
     """One extra link or note a built-in Flow declares for a finished Job's result card."""
@@ -93,6 +80,16 @@ class ResultCardLink:
             raise ValueError(f"ResultCardLink url must be a safe root-relative path: {self.url!r}")
         if self.note is not None and not self.note:
             raise ValueError("ResultCardLink note must not be empty")
+
+
+def _is_safe_card_url(url: str) -> bool:
+    bad = (
+        not url.startswith("/")
+        or url.startswith(("//", "/\\"))
+        or "\\" in url
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url)
+    )
+    return not bad and not urlsplit(url).scheme and not urlsplit(url).netloc
 
 
 @dataclass
@@ -778,11 +775,11 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
     @classmethod
     def result_card_links(
         cls,
-        worktree: Path,  # noqa: ARG003 — overridden by Flows that declare card links
-        report_path: Path | None,  # noqa: ARG003 — overridden by Flows that declare card links
-        report: Mapping[str, Any] | None,  # noqa: ARG003 — overridden by Flows that declare card links
+        worktree: Path,  # noqa: ARG003
+        report_path: Path | None,  # noqa: ARG003
+        report: Mapping[str, Any] | None,  # noqa: ARG003
         *,
-        features: frozenset[str] = frozenset(),  # noqa: ARG003 — overridden by Flows that declare card links
+        features: frozenset[str] = frozenset(),  # noqa: ARG003
     ) -> tuple[ResultCardLink, ...]:
         """Extra result-card links or notes for one finished Job of *worktree*."""
         return ()

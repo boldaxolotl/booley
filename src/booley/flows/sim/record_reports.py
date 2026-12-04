@@ -26,7 +26,6 @@ from booley.runtime.file_lock import nonblocking_file_lock
 from booley.runtime.session_paths import RUNTIME_DIR
 
 _MAX_PROJECTION_BYTES = 2 * 1024 * 1024
-_READ_CHUNK_BYTES = 64 * 1024
 
 
 def target_report_directory(invocation: Path, selector: str) -> Path:
@@ -143,37 +142,36 @@ class ProjectionTrace:
     path: Path
     target: str
     test: str
+    test_run: str = ""
 
 
 def _read_regular_file_bytes(path: Path, *, max_bytes: int = _MAX_PROJECTION_BYTES) -> bytes:
     """Read a regular file without blocking on FIFOs or exceeding *max_bytes*."""
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-    try:
-        info = os.fstat(fd)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
             raise OSError(f"{path} is not a readable regular file within {max_bytes} bytes")
-        chunks: list[bytes] = []
-        total = 0
-        while total <= max_bytes:
-            chunk = os.read(fd, min(_READ_CHUNK_BYTES, max_bytes - total + 1))
-            if not chunk:
-                return b"".join(chunks)
-            total += len(chunk)
-            chunks.append(chunk)
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
         raise OSError(f"{path} exceeds {max_bytes} bytes")
-    finally:
-        os.close(fd)
+    return data
 
 
 def projection_traces(projection: Path) -> tuple[ProjectionTrace, ...]:
     """The ``trace`` entries the ``tests`` rows of one Target's *projection* name, unresolved."""
-    document = require_dict(json.loads(_read_regular_file_bytes(projection).decode("utf-8")))
-    target = as_str(document.get("target")) or unquote(projection.parent.name)
-    rows = (require_dict(raw) for raw in require_list(document.get("tests")))
+    doc = require_dict(json.loads(_read_regular_file_bytes(projection).decode("utf-8")))
+    target = as_str(doc.get("target")) or unquote(projection.parent.name)
+    rows = (require_dict(raw) for raw in require_list(doc.get("tests")))
     return tuple(
-        ProjectionTrace(projection.parent / trace, target, as_str(row.get("name")) or "")
-        for row in rows
-        if isinstance(trace := row.get("trace"), str) and trace
+        ProjectionTrace(
+            projection.parent / t,
+            target,
+            as_str(r.get("name")) or "",
+            as_str(r.get("test_run")) or "",
+        )
+        for r in rows
+        if isinstance(t := r.get("trace"), str) and t
     )
 
 
@@ -183,42 +181,36 @@ def invocation_traces(invocation: Path) -> tuple[ProjectionTrace, ...]:
         directories = sorted((invocation / "targets").iterdir())
     except OSError:
         return ()
-    seen: set[Path] = set()
-    entries: list[ProjectionTrace] = []
+    entries: dict[Path, ProjectionTrace] = {}
     for directory in directories:
         try:
             traces = projection_traces(directory / "simulation.json")
         except (OSError, ValueError):
             continue
-        for entry in traces:
+        for e in traces:
             try:
-                resolved = entry.path.resolve()
+                resolved = e.path.resolve()
             except (OSError, RuntimeError, ValueError):
                 continue
-            if resolved not in seen:
-                seen.add(resolved)
-                entries.append(ProjectionTrace(resolved, entry.target, entry.test))
-    return tuple(entries)
+            entries.setdefault(resolved, ProjectionTrace(resolved, e.target, e.test, e.test_run))
+    return tuple(entries.values())
 
 
 def _waveform_labels(entries: Sequence[ProjectionTrace]) -> tuple[str, ...]:
     if len(entries) == 1:
         return ("Waveform",)
-    targets = {entry.target for entry in entries}
-    tests = [entry.test for entry in entries]
-    if len(targets) == 1 and all(tests) and len(set(tests)) == len(entries):
-        return tuple(f"Waveform ({name})" for name in tests)
-    if all(targets) and len(targets) == len(entries):
-        return tuple(f"Waveform ({entry.target})" for entry in entries)
-    labels = tuple(
-        f"Waveform ({' · '.join(p for p in (e.target, e.test) if p) or e.path.name})"
-        for e in entries
+    one_target = len({e.target for e in entries}) == 1
+    candidates = (
+        *((lambda e: (e.test,),) if one_target else ()),
+        lambda e: (e.target,),
+        lambda e: (e.target, e.test),
+        lambda e: (e.test_run,) if one_target else (e.target, e.test_run),
     )
-    return (
-        labels
-        if len(set(labels)) == len(entries)
-        else tuple(f"Waveform ({e.path.name})" for e in entries)
-    )
+    for parts_fn in candidates:
+        vals = [" · ".join(p for p in parts_fn(e) if p) for e in entries]
+        if all(vals) and len(set(vals)) == len(entries):
+            return tuple(f"Waveform ({v})" for v in vals)
+    return tuple(f"Waveform ({e.path.name})" for e in entries)
 
 
 def sim_result_card_links(
@@ -228,25 +220,29 @@ def sim_result_card_links(
     if not feature_enabled("waveform-view", features) or report_path is None:
         return ()
     skip = (waveform_store.StoreStructure.MISSING, waveform_store.StoreStructure.NOT_REGULAR)
-    classified = [
-        (entry, insp.structurally_usable)
-        for entry in invocation_traces(report_path.parent)
-        if (insp := waveform_store.inspect_store(entry.path, probe_reader=False)).structure
-        not in skip
-    ]
-    if not classified:
-        return ()
-    wt = str(worktree.resolve())
-    labels = _waveform_labels([entry for entry, _ in classified])
-    single = len(classified) == 1
-    return tuple(
-        ResultCardLink(label=label, url=view_url.waveform_open_url(wt, str(entry.path)))
-        if usable
-        else ResultCardLink(
-            label=label,
-            note="Ask the agent to open the waveform"
-            if single
-            else f"{label}: ask the agent to open",
+    items = [
+        (
+            e,
+            e.path
+            if insp.structurally_usable
+            else waveform_store.existing_vcd_store(worktree, e.path),
         )
-        for (entry, usable), label in zip(classified, labels, strict=True)
+        for e in invocation_traces(report_path.parent)
+        if (insp := waveform_store.inspect_store(e.path, probe_reader=False)).structure not in skip
+    ]
+    if not items:
+        return ()
+    wt, labels, single = (
+        str(worktree.resolve()),
+        _waveform_labels([e for e, _ in items]),
+        len(items) == 1,
+    )
+    note = "Ask the Developer Agent to open the waveform"
+    return tuple(
+        ResultCardLink(label=lbl, url=view_url.waveform_open_url(wt, str(store)))
+        if store is not None
+        else ResultCardLink(
+            label=lbl, note=note if single else f"{lbl}: ask the Developer Agent to open"
+        )
+        for (_, store), lbl in zip(items, labels, strict=True)
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -998,15 +999,38 @@ def _write_sim_projection(
     (target / "simulation.json").write_bytes(json.dumps(doc).encode())
 
 
+def _seed_sim_trace(
+    world,
+    run_id: str,
+    checkout: Path,
+    target: str,
+    rows: list[dict[str, object]],
+    files: dict[str, bytes] | None = None,
+    *,
+    target_name: str | None = None,
+) -> Path:
+    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    web_tests._job(world, run_id, checkout, report={})
+    tdir = reports / run_id / "targets" / target
+    _write_sim_projection(tdir, rows, target_name=target_name)
+    for rel, payload in (files or {}).items():
+        dest = tdir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+    return tdir
+
+
 def _seed_sim_card_jobs(world, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
-    web_tests._job(world, "run-single", world.wt, report={})
-    single_dir = reports / "run-single" / "targets" / "uart"
-    single_trace = single_dir / "trace.fst"
-    _write_sim_projection(
-        single_dir, [{"name": "t0", "trace": None}, {"name": "t1", "trace": "trace.fst"}]
+    single_dir = _seed_sim_trace(
+        world,
+        "run-single",
+        world.wt,
+        "uart",
+        [{"name": "t0", "trace": None}, {"name": "t1", "trace": "trace.fst"}],
+        {"trace.fst": MINIMAL_FST_BYTES},
     )
-    single_trace.write_bytes(MINIMAL_FST_BYTES)
+    single_trace = single_dir / "trace.fst"
     extra = tmp_path / "extra.fst"
     extra.write_bytes(MINIMAL_FST_BYTES)
     symlink_or_skip(single_dir / "unrecorded.fst", extra)
@@ -1018,33 +1042,41 @@ def _seed_sim_card_jobs(world, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
         fifo_dir.mkdir(parents=True)
         os.mkfifo(fifo_dir / "simulation.json")
 
-    web_tests._job(world, "run-dedup", world.wt, report={})
-    dedup_dir = reports / "run-dedup" / "targets" / "uart"
-    _write_sim_projection(
-        dedup_dir, [{"name": "a", "trace": "batch.fst"}, {"name": "b", "trace": "batch.fst"}]
+    _seed_sim_trace(
+        world,
+        "run-dedup",
+        world.wt,
+        "uart",
+        [{"name": "a", "trace": "batch.fst"}, {"name": "b", "trace": "batch.fst"}],
+        {"batch.fst": MINIMAL_FST_BYTES},
     )
-    (dedup_dir / "batch.fst").write_bytes(MINIMAL_FST_BYTES)
-
-    web_tests._job(world, "run-multi-test", world.wt, report={})
-    mt_dir = reports / "run-multi-test" / "targets" / "uart"
-    _write_sim_projection(
-        mt_dir,
+    _seed_sim_trace(
+        world,
+        "run-multi-test",
+        world.wt,
+        "uart",
         [{"name": "tx", "trace": "tx.fst"}, {"name": "rx", "trace": "rx.fst"}],
+        {"tx.fst": MINIMAL_FST_BYTES, "rx.fst": MINIMAL_FST_BYTES},
         target_name="uart",
     )
-    for name in ("tx.fst", "rx.fst"):
-        (mt_dir / name).write_bytes(MINIMAL_FST_BYTES)
-
     web_tests._job(world, "run-multi-target", world.wt, report={})
     for tgt in ("spi", "uart"):
         tdir = reports / "run-multi-target" / "targets" / tgt
         _write_sim_projection(tdir, [{"name": "smoke", "trace": "w.fst"}], target_name=tgt)
         (tdir / "w.fst").write_bytes(MINIMAL_FST_BYTES)
-
-    web_tests._job(world, "run-none", world.wt, report={})
-    _write_sim_projection(
-        reports / "run-none" / "targets" / "uart", [{"name": "t0", "trace": None}]
+    _seed_sim_trace(
+        world,
+        "run-multi-seed",
+        world.wt,
+        "uart",
+        [
+            {"name": "smoke", "test_run": "smoke[seed=1]", "trace": "s1/w.fst"},
+            {"name": "smoke", "test_run": "smoke[seed=2]", "trace": "s2/w.fst"},
+        ],
+        {"s1/w.fst": MINIMAL_FST_BYTES, "s2/w.fst": MINIMAL_FST_BYTES},
+        target_name="uart",
     )
+    _seed_sim_trace(world, "run-none", world.wt, "uart", [{"name": "t0", "trace": None}])
 
     web_tests._job(
         world,
@@ -1083,6 +1115,10 @@ def test_sim_job_result_card_maps_recorded_traces_and_omits_missing_or_deleted(
             "Waveform (spi)",
             "Waveform (uart)",
         ]
+        assert [item["label"] for item in rows["run-multi-seed"]["links"]] == [
+            "Waveform (smoke[seed=1])",
+            "Waveform (smoke[seed=2])",
+        ]
         assert "links" not in rows["run-none"]
         st_url = rows["run-standalone"]["links"][0]["url"]
         assert parse_qs(urlsplit(st_url).query)["trace"] == [str(st_first.resolve())]
@@ -1104,46 +1140,64 @@ def test_sim_card_waveform_link_opens_default_view_and_unbuilt_store_shows_note(
 
     checkout = world.main if which == "main" else world.wt
     fake = _engine(tmp_path, monkeypatch)
-    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
-
-    web_tests._job(world, "run-built", checkout, report={})
-    built_dir = reports / "run-built" / "targets" / "uart"
-    built_trace = built_dir / "trace.fst"
-    _write_sim_projection(built_dir, [{"name": "t0", "trace": "trace.fst"}])
-    built_trace.write_bytes(MINIMAL_FST_BYTES)
-
-    web_tests._job(world, "run-vcd", checkout, report={})
-    vcd_dir = reports / "run-vcd" / "targets" / "uart"
-    vcd_trace = vcd_dir / "raw.vcd"
-    _write_sim_projection(vcd_dir, [{"name": "t0", "trace": "raw.vcd"}])
-    vcd_trace.write_bytes(b"$timescale 1ns $end\n$enddefinitions $end\n")
+    built_trace = (
+        _seed_sim_trace(
+            world,
+            "run-built",
+            checkout,
+            "uart",
+            [{"name": "t0", "trace": "trace.fst"}],
+            {"trace.fst": MINIMAL_FST_BYTES},
+        )
+        / "trace.fst"
+    )
+    vcd_trace = (
+        _seed_sim_trace(
+            world,
+            "run-vcd",
+            checkout,
+            "uart",
+            [{"name": "t0", "trace": "raw.vcd"}],
+            {"raw.vcd": b"$timescale 1ns $end\n$enddefinitions $end\n"},
+        )
+        / "raw.vcd"
+    )
 
     with _client(world, feature_flags) as client:
         rows = _snapshot_by_run(client, checkout)
         assert fake.calls() == []  # snapshot never invokes bwave or builds stores
         assert rows["run-vcd"]["links"] == [
-            {"label": "Waveform", "note": "Ask the agent to open the waveform"}
+            {"label": "Waveform", "note": "Ask the Developer Agent to open the waveform"}
         ]
         assert not vcd_trace.with_suffix(".fst").exists()
+
+        # Once bwave gui builds the VCD's converted store, re-polling gains a clickable link.
+        digest = hashlib.sha256(str(vcd_trace.resolve()).encode("utf-8")).hexdigest()[:12]
+        converted = checkout / ".booley" / ".runtime" / "bwave" / "stores" / f"raw-{digest}.fst"
+        converted.parent.mkdir(parents=True, exist_ok=True)
+        converted.write_bytes(MINIMAL_FST_BYTES)
+        rows_after_build = _snapshot_by_run(client, checkout)
+        (vcd_link,) = rows_after_build["run-vcd"]["links"]
+        assert vcd_link["label"] == "Waveform"
+        assert parse_qs(urlsplit(vcd_link["url"]).query)["trace"] == [str(converted.resolve())]
+        assert client.get(vcd_link["url"], follow_redirects=False).status_code == 307
 
         (built_link,) = rows["run-built"]["links"]
         assert built_link["label"] == "Waveform"
         redir = client.get(built_link["url"], follow_redirects=False)
         assert redir.status_code == 307
-        expected_sel = view_url.default_view_selection(
-            str(checkout.resolve()), str(built_trace.resolve()), LISTING["data"]
-        )
-        assert redir.headers["location"] == view_url.view_url(expected_sel)
+        loc = urlsplit(redir.headers["location"])
+        assert loc.path == "/waveform"
+        assert parse_qs(loc.query) == {
+            "worktree": [str(checkout.resolve())],
+            "trace": [str(built_trace.resolve())],
+            "row": ["tb.clk%h"],
+            "ticks": ["0:200"],
+        }
         page = client.get(redir.headers["location"])
         assert page.status_code == 200 and "waveform.js" in page.text
-        row_names = tuple(r.name for r in expected_sel.rows)
-        assert _info(client, checkout, built_trace, rows=row_names).status_code == 200
-        assert (
-            _window(
-                client, checkout, built_trace, rows=tuple(f"{r}%h" for r in row_names)
-            ).status_code
-            == 200
-        )
+        assert _info(client, checkout, built_trace, rows=("tb.clk",)).status_code == 200
+        assert _window(client, checkout, built_trace, rows=("tb.clk%h",)).status_code == 200
 
         # Long default selection spills over to a worktree-scoped view record.
         long_sigs = [
@@ -1197,3 +1251,42 @@ def test_sim_result_cards_are_unchanged_with_flag_off(world, feature_flags, tmp_
     )
     assert 'class="card-link"' in on_probe["renders"][0]
     assert 'class="card-link-note"' in on_probe["renders"][0]
+
+
+def test_waveform_open_returns_json_errors_on_bad_listing_empty_trace_and_write_failure(
+    world, feature_flags, tmp_path, monkeypatch
+):
+    fake = _engine(tmp_path, monkeypatch)
+    reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    web_tests._job(world, "run-err", world.wt, report={})
+    tdir = reports / "run-err" / "targets" / "uart"
+    trace = tdir / "trace.fst"
+    _write_sim_projection(tdir, [{"name": "t0", "trace": "trace.fst"}])
+    trace.write_bytes(MINIMAL_FST_BYTES)
+
+    def _set_list(payload: str) -> None:
+        fake.rules = [rule for rule in fake.rules if rule["words"] != ["list"]]
+        fake.answer("list", stdout=payload)
+
+    with _client(world, feature_flags) as client:
+        _set_list("{not-json")
+        bad = _open(client, world.wt, trace, follow_redirects=False)
+        assert bad.status_code == 500 and "error" in bad.json()
+
+        _set_list(json.dumps({"data": {**LISTING["data"], "signal_count": 0, "signals": []}}))
+        empty = _open(client, world.wt, trace, follow_redirects=False)
+        assert empty.status_code == 409 and "error" in empty.json()
+
+        long_sigs = [
+            {"name": f"very_long_signal_name_{i:02d}_{'x' * 50}", "width": 8} for i in range(45)
+        ]
+        _set_list(
+            json.dumps(
+                {"data": {**LISTING["data"], "signal_count": len(long_sigs), "signals": long_sigs}}
+            )
+        )
+        blocker = world.wt / ".booley" / ".runtime" / "bwave" / "views"
+        blocker.parent.mkdir(parents=True, exist_ok=True)
+        blocker.write_bytes(b"not-a-directory")
+        write_err = _open(client, world.wt, trace, follow_redirects=False)
+        assert write_err.status_code == 500 and "error" in write_err.json()

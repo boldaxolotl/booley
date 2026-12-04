@@ -78,19 +78,18 @@ def _builtin_infos(kind: str) -> list[McpToolInfo]:
 @functools.cache
 def builtin_flow_class(name: str) -> type[BuiltinFlow[Any]] | None:
     """The built-in Flow class named *name*, or ``None`` for Specialists and unknown names."""
-    info = next((entry for entry in _builtin_infos("flow") if entry.name == name), None)
+    info = next((e for e in _builtin_infos("flow") if e.name == name), None)
     if info is None:
         return None
     from booley.flows.base import BuiltinFlow
 
-    module = importlib.import_module(
-        "booley." + Path(info.path).with_suffix("").as_posix().replace("/", ".")
-    )
+    mod_name = "booley." + Path(info.path).with_suffix("").as_posix().replace("/", ".")
+    module = importlib.import_module(mod_name)
     return next(
         (
-            obj
-            for obj in vars(module).values()
-            if isinstance(obj, type) and issubclass(obj, BuiltinFlow) and obj.name == name
+            v
+            for v in vars(module).values()
+            if isinstance(v, type) and issubclass(v, BuiltinFlow) and v.name == name
         ),
         None,
     )
