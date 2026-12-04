@@ -13,7 +13,8 @@
   var results = document.getElementById('results');
   var worktree = new URLSearchParams(location.search).get('worktree') || '';
   var lastHeader = null;
-  var lastResults = null;
+  var lastResultsKey = null;
+  var openCards = Object.create(null);
   var resultsOpen = false;
   try {
     resultsOpen = localStorage.getItem(STORAGE_KEY) === 'true';
@@ -113,18 +114,59 @@
     queued: ['pill-warning', ' is-queued'],
   };
 
+  function hasVal(v) { return v !== null && v !== undefined && v !== ''; }
+  function metaRow(label, value, mono) {
+    if (!hasVal(value)) return '';
+    return '<dt>' + escapeHtml(label) + '</dt><dd' + (mono ? ' class="mono"' : '') + '>' + escapeHtml(value) + '</dd>';
+  }
+  function argsText(args) {
+    if (!args || !args.length) return '';
+    return args.filter(function (a) { return a && a.label && a.value; })
+      .map(function (a) { return a.label + ': ' + a.value; }).join(' · ');
+  }
+  function liveResText(r, full) {
+    if (!r) return '';
+    var parts = [];
+    if (hasVal(r.cpu_percent)) {
+      parts.push(full ? 'CPU ' + r.cpu_percent.toFixed(1) + '% (1 core)' : 'CPU ' + Math.round(r.cpu_percent) + '%');
+    }
+    if (hasVal(r.memory_bytes)) parts.push((full ? 'Memory ' : '') + formatBytes(r.memory_bytes));
+    if (full && hasVal(r.peak_memory_bytes)) parts.push('Peak ' + formatBytes(r.peak_memory_bytes));
+    return parts.join(' · ');
+  }
+  function detailsHtml(runId, rowsHtml) {
+    if (!rowsHtml) return '';
+    var openAttr = runId && openCards[runId] ? ' open' : '';
+    var idAttr = runId ? ' data-run-id="' + escapeHtml(runId) + '"' : '';
+    return '<details class="job-details"' + idAttr + openAttr + '><summary class="job-details-summary">' +
+      '<span class="chev" aria-hidden="true">&#9656;</span>Details</summary><dl class="job-meta-grid">' +
+      rowsHtml + '</dl></details>';
+  }
+
+  function queueHtml(row) {
+    if (row.queue_position === null && !row.queue_detail) return '';
+    var pos = row.queue_position === null ? '' : '<span class="queue-pos">position ' + escapeHtml(row.queue_position) + '</span>';
+    var detail = row.queue_detail ? '<span class="queue-detail">' + escapeHtml(row.queue_detail) + '</span>' : '';
+    return '<div class="card-queue">' + pos + detail + '</div>';
+  }
+
   function nowHtml(rows) {
     return '<h2>Now</h2>' + rows.map(function (row) {
       var style = NOW_STYLE[row.state] || ['pill-neutral', ''];
       var target = row.target ? '<span class="mono target">' + escapeHtml(row.target) + '</span>' : '';
       var elapsed = formatDuration(row.elapsed_s);
       var when = elapsed ? '<span class="card-when mono muted">' + escapeHtml(elapsed) + '</span>' : '';
-      var position = row.queue_position === null ? '' : part('position ' + row.queue_position);
+      var liveRes = row.state === 'running' ? liveResText(row.resources, false) : '';
+      var resHtml = liveRes ? '<span class="live-res mono">' + escapeHtml(liveRes) + '</span>' : '';
+      var meta = metaRow('Run ID', row.run_id, true) + metaRow('EDA tool', row.eda_tool, true) +
+        metaRow('Arguments', argsText(row.args), true) + metaRow('Started', row.started_text, false) +
+        metaRow('Resources', liveResText(row.resources, true), true);
       return '<article class="card job-card' + style[1] + '"><div class="card-hd"><span class="pill ' +
         style[0] + '">' + escapeHtml(row.state) + '</span><strong class="flow-name">' +
         escapeHtml(row.flow) + '</strong><span class="mono handle">' + escapeHtml(row.handle) +
-        '</span>' + target + when + '</div><div class="card-meta muted"><span class="owner">' +
-        escapeHtml(row.owner) + '</span>' + part(row.stage) + position + '</div></article>';
+        '</span>' + target + when + '</div>' + queueHtml(row) +
+        '<div class="card-meta muted"><span class="owner">' + escapeHtml(row.owner) + '</span>' +
+        part(row.stage) + resHtml + '</div>' + detailsHtml(row.run_id, meta) + '</article>';
     }).join('');
   }
 
@@ -138,16 +180,25 @@
     var target = job.target ? '<span class="mono target">' + escapeHtml(job.target) + '</span>' : '';
     var duration = formatDuration(job.duration_s);
     var when = duration ? '<span class="card-when mono muted">' + escapeHtml(duration) + '</span>' : '';
+    var headline = job.headline ? '<div class="card-headline">' + escapeHtml(job.headline) + '</div>' : '';
     var ended = job.ended_text ? '<span class="ended">' + escapeHtml(job.ended_text) + '</span>' : '';
-    var report = job.report_url ?
-      '<a class="report-link" href="' + escapeHtml(job.report_url) + '">Report</a>' : '';
+    var unread = job.unread ? '<span class="pill pill-neutral unread-pill">unread</span>' : '';
+    var report = job.report_url ? '<a class="report-link" href="' + escapeHtml(job.report_url) + '">Report</a>' : '';
+    var r = job.resources;
+    var meta = metaRow('Run ID', job.run_id, true) +
+      metaRow('Exit code', hasVal(job.exit_code) ? String(job.exit_code) : '', true) +
+      metaRow('EDA tool', job.eda_tool, true) + metaRow('Arguments', argsText(job.args), true) +
+      metaRow('Started', job.started_text, false) + metaRow('Ended', job.ended_text, false) +
+      metaRow('Read', job.read_text, false) +
+      metaRow('CPU time', r && hasVal(r.cpu_s) ? formatDuration(r.cpu_s) : '', true) +
+      metaRow('Peak memory', r && hasVal(r.peak_rss_bytes) ? formatBytes(r.peak_rss_bytes) + ' (largest process)' : '', true);
     return '<article class="card job-card' + cls + '">' +
       '<div class="card-hd"><span class="pill ' + pill + ' result">' + escapeHtml(job.result) +
       '</span><strong class="flow-name">' + escapeHtml(job.flow) +
       '</strong><span class="mono handle">' + escapeHtml(job.handle) + '</span>' +
-      target + when + '</div>' +
+      target + when + '</div>' + headline +
       '<div class="card-meta muted"><span class="owner">' + escapeHtml(job.owner) + '</span>' +
-      ended + report + '</div></article>';
+      ended + unread + report + '</div>' + detailsHtml(job.run_id, meta) + '</article>';
   }
 
   function resultsInner(r) {
@@ -160,22 +211,24 @@
       r.jobs.map(resultCardHtml).join('');
   }
 
-  function writeResults(inner) {
-    if (inner === lastResults) {
-      return;
-    }
-    lastResults = inner;
-    results.innerHTML = inner === '' ? '' :
-      '<details id="results-section"' + (resultsOpen ? ' open' : '') + '>' + inner + '</details>';
+  function writeResults(resultsData) {
+    var key = resultsData && resultsData.jobs.length ? JSON.stringify(resultsData) : '';
+    if (key === lastResultsKey) return;
+    lastResultsKey = key;
+    results.innerHTML = key === '' ? '' :
+      '<details id="results-section"' + (resultsOpen ? ' open' : '') + '>' + resultsInner(resultsData) + '</details>';
   }
 
   function showSnapshot(s) {
+    var alive = Object.create(null);
+    s.now.concat(s.results.jobs).forEach(function (j) { if (j.run_id) alive[j.run_id] = true; });
+    Object.keys(openCards).forEach(function (id) { if (!alive[id]) delete openCards[id]; });
     renderHeader(s.header);
     var empty = s.now.length === 0 && s.results.jobs.length === 0;
     live.innerHTML = empty ?
       '<p class="muted empty-state">No Jobs have run in this worktree yet.</p>' :
       (s.now.length ? nowHtml(s.now) : '');
-    writeResults(s.results.jobs.length ? resultsInner(s.results) : '');
+    writeResults(s.results);
   }
 
   function showError(message) {
@@ -185,14 +238,21 @@
     statsEl.innerHTML = '';
     statsEl.hidden = true;
     live.innerHTML = '<div class="error">' + escapeHtml(message) + '</div>';
-    writeResults('');
+    writeResults(null);
   }
 
+  function handleCardToggle(event) {
+    var t = event.target;
+    if (!t || !t.dataset || !t.dataset.runId) return;
+    if (t.open) openCards[t.dataset.runId] = true;
+    else delete openCards[t.dataset.runId];
+  }
+  live.addEventListener('toggle', handleCardToggle, true);
   results.addEventListener('toggle', function (event) {
     var target = event.target;
-    if (!target || target.id !== 'results-section') {
-      return;
-    }
+    if (!target) return;
+    if (target.dataset && target.dataset.runId) { handleCardToggle(event); return; }
+    if (target.id !== 'results-section') return;
     resultsOpen = Boolean(target.open);
     try {
       localStorage.setItem(STORAGE_KEY, resultsOpen ? 'true' : 'false');

@@ -74,7 +74,7 @@ from booley.harness.dashboard.git_worktrees import (
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.dashboard.launch import Launcher
 from booley.harness.dashboard.model import read_occupants
-from booley.harness.dashboard.resources import ResourceSampler
+from booley.harness.dashboard.resources import ProcessSampler, ResourceSampler
 from booley.harness.dashboard.review import Occupants
 from booley.harness.dashboard.specialist_form import SimRun
 from booley.harness.dashboard.targets import TargetsReader
@@ -470,7 +470,8 @@ def create_app(
     """
     slots = job_slots.slots_dir(booley_dir)
     reader = JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
-    sampler, titles, lock = ResourceSampler(cgroup), ThreadTitles(), threading.Lock()
+    sampler, processes = ResourceSampler(cgroup), ProcessSampler(proc_root)
+    titles, lock = ThreadTitles(), threading.Lock()
 
     def snapshot(request: Request) -> Response:
         wt, branch, count = _snapshot_worktree(main, booley_dir, request)
@@ -478,6 +479,7 @@ def create_app(
             body = read_snapshot(
                 reader,
                 sampler,
+                processes=processes,
                 slots=slots,
                 proc_root=proc_root,
                 worktree=wt,

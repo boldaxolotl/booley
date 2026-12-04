@@ -81,6 +81,19 @@ h2 { margin: 0.75rem 0 0.5rem; font-size: 0.82rem; font-weight: 600; text-transf
 .card-when { margin-left: auto; font-size: 0.78rem; white-space: nowrap; }
 .card-meta { gap: 0.2rem 0.75rem; font-size: 0.8rem; }
 .card-meta .owner { min-width: 0; overflow-wrap: anywhere; }
+.card-headline { font-size: 0.84rem; color: var(--foreground); overflow-wrap: anywhere; }
+.card-queue { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.5rem; font-size: 0.8rem; }
+.queue-pos { font-weight: 600; color: var(--warning-foreground); white-space: nowrap; }
+.queue-detail { color: var(--muted-foreground); overflow-wrap: anywhere; }
+.live-res { color: var(--foreground); }
+.job-details { margin-top: 0.1rem; border-top: 1px solid var(--border); padding-top: 0.3rem; }
+.job-details-summary { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.76rem; font-weight: 500; color: var(--muted-foreground); cursor: pointer; list-style: none; user-select: none; }
+.job-details-summary::-webkit-details-marker { display: none; }
+.job-details-summary:hover { color: var(--foreground); }
+.job-details[open] > .job-details-summary .chev { transform: rotate(90deg); }
+.job-meta-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.18rem 0.75rem; margin: 0.35rem 0 0.1rem; font-size: 0.78rem; }
+.job-meta-grid dt { color: var(--muted-foreground); font-weight: 500; white-space: nowrap; }
+.job-meta-grid dd { margin: 0; color: var(--foreground); min-width: 0; overflow-wrap: anywhere; }
 .report-link { margin-left: auto; font-weight: 500; }
 .card.is-running { border-left: 3px solid var(--info); }
 .card.is-queued { border-left: 3px solid var(--warning); }
@@ -160,4 +173,7 @@ input[type="checkbox"] { accent-color: var(--primary); }
   .field .muted { grid-column: 1; }
   .run-command { flex-direction: column; }
   .run-command button { align-self: flex-end; }
+  .job-meta-grid { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; }
+  .job-meta-grid dt { margin-top: 0.25rem; }
+  .job-meta-grid dt:first-child { margin-top: 0; }
 }

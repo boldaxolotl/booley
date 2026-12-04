@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -9,11 +10,14 @@ from pathlib import Path
 from typing import NamedTuple
 
 from booley.core.booley_layout import JOB_LOGS_DIR_NAME
-from booley.core.boundary import as_float
+from booley.core.boundary import as_dict, as_float
 from booley.harness.standalone_job import standalone_jobs_dir
+from booley.runtime import job_records
 from booley.runtime.handles import HandleStore, job_handle_expired
 from booley.runtime.job_observation import JobObservation, JobObserver
 from booley.runtime.timefmt import parse_timestamp
+from booley.targets.catalog import TargetCatalog
+from booley.targets.domain import TARGET_AWARE_FLOWS, FuseSocError
 
 MAX_INTERACTIVE_ROOTS = 64
 TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled"})
@@ -28,6 +32,49 @@ class JobView(JobObservation):
     handle: str = ""
     # The checkout whose Dashboard shows the Job; ``None`` when none does.
     checkout: str | None = None
+    cpu_percent: float | None = None
+    memory: int | None = None
+    peak_memory: int | None = None
+    eda_tool: str = ""
+
+    @property
+    def recorded_resources(self) -> tuple[float, float] | None:
+        """Recorded ``(cpu_seconds, peak_rss_mb)`` from the Flow report, or ``None``."""
+        resources = as_dict((self.report or {}).get("resources"))
+        if not resources:
+            return None
+        try:
+            vals = [as_float(resources.get(k)) for k in ("cpu_user_s", "cpu_sys_s", "peak_rss_mb")]
+        except OverflowError:
+            return None
+        if any(v is None or v < 0 for v in vals):
+            return None
+        user, system, peak = vals[0], vals[1], vals[2]
+        assert user is not None and system is not None and peak is not None
+        return (user + system, peak) if math.isfinite(user + system) else None
+
+    @property
+    def recorded_tools(self) -> str:
+        """EDA tools recorded in the Flow report, or ``""`` when absent or malformed."""
+        report = self.report or {}
+        if tools := as_dict(report.get("eda_tools")):
+            pairs = sorted(
+                (clean_text(k), clean_text(v)) for k, v in tools.items() if clean_text(k)
+            )
+            if any(v for _, v in pairs):
+                return ", ".join(f"{k}: {v or 'not recorded'}" for k, v in pairs)
+        tool = report.get("eda_tool") or report.get("tool")
+        return clean_text(tool) if isinstance(tool, str) else ""
+
+
+def clean_text(value: object, *, limit: int = 180) -> str:
+    """Single-line bounded text without control characters, or ``""``."""
+    if not isinstance(value, str) or any(
+        (ord(c) < 32 and c not in "\n\r\t") or 127 <= ord(c) < 160 for c in value
+    ):
+        return ""
+    text = value.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    return text[:limit] + ("…" if len(text) > limit else "")
 
 
 @dataclass(frozen=True)
@@ -99,14 +146,49 @@ class JobReader:
         handles, diagnostics = HandleStore(self._booley_dir).snapshot()
         when = time.time() if now is None else now
         standalone = standalone_jobs_dir(self._booley_dir)
+        catalogs: dict[str, TargetCatalog | None] = {}
         rows = tuple(
-            _job_view(job, handles, when, standalone, self._main) for job in observed.jobs
+            _job_view(job, handles, when, standalone, self._main, catalogs)
+            for job in observed.jobs
         )
         return JobSnapshot(rows, (*observed.diagnostics, *diagnostics))
 
 
+def _configured_tool(
+    rec: job_records.JobRecord,
+    state: str,
+    checkout: str | None,
+    catalogs: dict[str, TargetCatalog | None],
+) -> str:
+    target, in_flow = job_records.target_arg(rec.argv), rec.endpoint in TARGET_AWARE_FLOWS
+    if state in FINISHED_JOB_STATES or not checkout or (target is None and not in_flow):
+        return ""
+    if checkout not in catalogs:
+        try:
+            catalogs[checkout] = TargetCatalog.build(checkout)
+        except (OSError, ValueError, FuseSocError):
+            catalogs[checkout] = None
+    catalog = catalogs[checkout]
+    if catalog is None:
+        return ""
+    try:
+        if target is not None:
+            handles = catalog.select_many(target, for_flow=rec.endpoint if in_flow else None)
+        else:
+            eligible = catalog.list(for_flow=rec.endpoint)
+            handles = eligible if len(eligible) == 1 else ()
+    except (OSError, ValueError, FuseSocError):
+        return ""
+    return ", ".join(dict.fromkeys(h.eda_tool for h in handles if h.eda_tool))
+
+
 def _job_view(
-    job: JobObservation, handles: dict[str, str], now: float, standalone: Path, main: Path | None
+    job: JobObservation,
+    handles: dict[str, str],
+    now: float,
+    standalone: Path,
+    main: Path | None,
+    catalogs: dict[str, TargetCatalog | None],
 ) -> JobView:
     record = job.record
     state = job.state
@@ -136,6 +218,7 @@ def _job_view(
         queue_position=job.queue_position,
         handle=handle,
         checkout=checkout,
+        eda_tool=_configured_tool(record, state, checkout, catalogs),
     )
 
 
