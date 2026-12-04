@@ -64,7 +64,7 @@
     "cached": false,
     "cache_fingerprint": null,
     "failure_output": "",
-    "log_path": ""
+    "log_path": ".booley/.runtime/edalize/fpga/default-baseline/run.log"
   },
   "baseline_recipe_fingerprint": "",
   "baseline_recipe_snapshot": {},

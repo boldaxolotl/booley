@@ -190,7 +190,7 @@ def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> Non
 
     # private: the public `execute` runs Yosys for both refs; only the baseline step, which
     # owns the worktree, is driven here, with the Yosys run replaced.
-    with patch.object(tool, "_run_single_config", side_effect=fake_single):
+    with patch.object(tool, "_execute_target", side_effect=fake_single):
         handle = TargetCatalog.build(repo).select("synth_default", for_flow="synth")
         plans = target_pair_plans_for_handles((handle,), flow="synth")
         tool._target_pairs = plans

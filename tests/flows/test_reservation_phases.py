@@ -223,13 +223,16 @@ def test_synth_target_end_is_reported_unless_baseline(
         return SynthMetrics(), ""
 
     monkeypatch.setattr(flow, "_synthesize_target", synthesize)
-    publish = lambda _metrics: None  # noqa: E731
+
+    def publish(_metrics: object) -> None:
+        pass
+
     if failure == "raises":
         with pytest.raises(RuntimeError):
             flow._run_target("a", publish)
     elif failure == "lease":
         # The Flow's own lease fails after its budget: its Target still ends.
-        with edam.work_root_lease(flow._synth_work_root("a"), timeout_s=0):
+        with edam.work_root_lease(flow._target_work_root("a"), timeout_s=0):
             flow._run_target("a", publish)
     else:
         flow._run_target("a", publish)
@@ -301,14 +304,46 @@ def test_synth_job_requests_plan_the_tools_the_target_runs(
 
 
 # Private seam: the per-Target step runs only after Vivado configuration.
-@pytest.mark.parametrize(("role", "reported"), [("candidate", True), ("baseline", False)])
+@pytest.mark.parametrize(
+    ("role", "failure", "reported"),
+    [
+        ("candidate", "none", True),
+        ("baseline", "none", False),
+        ("candidate", "raises", True),
+        ("candidate", "lease", True),
+    ],
+)
 def test_fpga_target_end_is_reported_unless_baseline(
-    role: str, reported: bool, recorder: _Recorder, monkeypatch: pytest.MonkeyPatch
+    role: str,
+    failure: str,
+    reported: bool,
+    tmp_path: Path,
+    recorder: _Recorder,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from booley.flows import edam
     from booley.flows.fpga.flow import FpgaImplFlow, FpgaMetrics
 
     flow = FpgaImplFlow()
+    flow.parse_args(["--target", "a", "--work-dir", str(tmp_path), "--timeout-ms", "1000"])
     flow._execution_role = role
-    monkeypatch.setattr(flow, "_implement_target", lambda _target: FpgaMetrics())
-    flow._run_single_target("a")
+
+    def implement(_target: str):
+        if failure == "raises":
+            raise RuntimeError("boom")
+        return FpgaMetrics(), ""
+
+    monkeypatch.setattr(flow, "_implement_target", implement)
+
+    def publish(_metrics: object) -> None:
+        pass
+
+    if failure == "raises":
+        with pytest.raises(RuntimeError):
+            flow._run_target("a", publish)
+    elif failure == "lease":
+        with edam.work_root_lease(flow._target_work_root("a"), timeout_s=0):
+            flow._run_target("a", publish)
+    else:
+        flow._run_target("a", publish)
     assert recorder.ends == ([("a", "fpga_impl", "")] if reported else [])
