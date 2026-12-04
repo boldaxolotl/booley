@@ -96,3 +96,27 @@ targets:
     after = run_evidence.capture_flow_source_evidence(tmp_path, "synth")
     assert after.source_sha256 != before.source_sha256
     assert core.read_bytes() == definition
+
+
+def test_run_evidence_uses_explicit_source_revision_without_git(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_evidence, "git_full_sha", lambda *_args: None)
+    monkeypatch.setattr(
+        run_evidence,
+        "compute_source_fingerprint",
+        lambda *_args, **_kwargs: {
+            "algorithm": "sha256",
+            "rtl": {"digest": "b" * 64},
+            "tb": {"digest": "c" * 64},
+        },
+    )
+
+    evidence = run_evidence.build_flow_run_evidence(
+        flow="synth",
+        target="core",
+        recipe_sha256="d" * 64,
+        work_dir=tmp_path,
+        run_id="run-baseline",
+        source_revision="e" * 40,
+    )
+
+    assert evidence.source_revision == "e" * 40

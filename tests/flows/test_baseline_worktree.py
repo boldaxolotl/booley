@@ -92,18 +92,12 @@ def _worktree_count(repo: Path) -> int:
 
 
 def _commit_index_entry(repo: Path, path: str, content: bytes) -> None:
-    blob = (
-        subprocess.run(
-            ["git", "hash-object", "-w", "--stdin"],
-            cwd=repo,
-            input=content,
-            capture_output=True,
-            check=True,
-            timeout=30,
-        )
-        .stdout.strip()
-        .decode("ascii")
-    )
+    tmp_blob = repo.parent / ".hash-blob"
+    tmp_blob.write_bytes(content)
+    try:
+        blob = _git(repo, "hash-object", "-w", str(tmp_blob))
+    finally:
+        tmp_blob.unlink(missing_ok=True)
     _git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
 
 
@@ -168,7 +162,7 @@ def test_yields_baseline_content_and_leaves_tree_untouched(
 
     assert not wt.exists()
     assert list(temp_root.iterdir()) == []
-    assert not list((tmp_path / ".booley").glob(".baseline-wt-*"))
+    assert not list((repo / ".booley").glob(".baseline-wt-*"))
     assert _worktree_count(repo) == 1
     assert (repo / "f.txt").read_text(encoding="utf-8") == "dirty\n"
 
@@ -193,7 +187,7 @@ def test_worktree_removed_even_when_body_raises(
 
     assert captured and not captured[0].exists()
     assert list(temp_root.iterdir()) == []
-    assert not list((tmp_path / ".booley").glob(".baseline-wt-*"))
+    assert not list((repo / ".booley").glob(".baseline-wt-*"))
     assert _worktree_count(repo) == 1
 
 
@@ -218,7 +212,7 @@ def test_bad_ref_raises_baseline_worktree_error(
     ):
         pass
     assert list(temp_root.iterdir()) == []
-    assert not list((tmp_path / ".booley").glob(".baseline-wt-*"))
+    assert not list((repo / ".booley").glob(".baseline-wt-*"))
 
 
 def test_submodule_sources_are_checked_out_at_baseline_revision(
@@ -276,7 +270,7 @@ def test_submodule_checkout_failure_is_an_infrastructure_error(
     ):
         pass
     assert list(temp_root.iterdir()) == []
-    assert not list((tmp_path / ".booley").glob(".baseline-wt-*"))
+    assert not list((repo / ".booley").glob(".baseline-wt-*"))
 
 
 def test_stealth_cores_copied_into_worktree(tmp_path: Path) -> None:
@@ -1323,3 +1317,59 @@ def test_partially_tracked_booley_dir_preserves_committed_and_adds_snapshot(
     with baseline_worktree(repo, "HEAD~1") as wt:
         assert (wt / ".booley/booley.toml").read_text(encoding="utf-8") == "# v1\n"
         assert (wt / ".booley/cores/ip/top.core").read_text(encoding="utf-8").startswith("CAPI=2:")
+
+
+def test_transient_booley_target_uses_booley_dir_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outer = tmp_path / "outer"
+    project = tmp_path / "project"
+    outer.mkdir()
+    project.mkdir()
+    _init_repo(outer)
+    _init_repo(project)
+    (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
+    symlink_or_skip(outer / ".booley", project, target_is_directory=True)
+    (project / "cores/ip").mkdir(parents=True)
+    symlink_or_skip(
+        project / "cores/ip/cache", Path("../../result-cache/entry"), target_is_directory=True
+    )
+    _commit_all(project, "add result-cache link")
+    (project / "result-cache/entry").mkdir(parents=True)
+    (project / "result-cache/entry/data.txt").write_text("live-cache\n", encoding="utf-8")
+    _isolate_tmpdir(tmp_path, monkeypatch)
+
+    with baseline_worktree(outer, "HEAD") as wt:
+        assert (wt / ".booley/cores/ip/cache/data.txt").read_text(
+            encoding="utf-8"
+        ) == "live-cache\n"
+
+    # Missing authored VERSIONED path matching unanchored 'tmp/' must be refused, not read live.
+    symlink_or_skip(
+        project / "cores/ip/tmp_input", Path("../../tools/tmp/input.v"), target_is_directory=False
+    )
+    _commit_all(project, "add authored tools/tmp link")
+    (project / "tools/tmp").mkdir(parents=True)
+    (project / "tools/tmp/input.v").write_text("live-only\n", encoding="utf-8")
+
+    with (
+        pytest.raises(BaselineWorktreeError, match=r"\.booley/cores/ip/tmp_input"),
+        baseline_worktree(outer, "HEAD"),
+    ):
+        pass
+
+
+def test_main_booley_dir_ignores_other_project_env_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.core.booley_dir import reset_cache, resolve_booley_dir
+    from booley.flows.baseline_worktree import _main_booley_dir
+
+    project_a = tmp_path / "project_a"
+    project_b = tmp_path / "project_b"
+    (project_a / ".booley").mkdir(parents=True)
+    (project_b / ".booley").mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(project_a / ".booley"))
+    reset_cache()
+    assert resolve_booley_dir() == (project_a / ".booley").resolve()
+    assert _main_booley_dir(project_b) == (project_b / ".booley").resolve()

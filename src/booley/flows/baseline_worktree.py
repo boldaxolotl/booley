@@ -35,16 +35,23 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
+from booley.core.booley_dir import main_booley_dir_of
 from booley.core.booley_dir_links import lexical_booley_path
+from booley.core.booley_dir_parts import (
+    BooleyDirClass,
+    UnclassifiedBooleyPathError,
+    booley_dir_class,
+)
 from booley.evidence.acceptance import PairedBaselineMode, PairedProjectBaseline
 from booley.flows import job_resources
 from booley.flows.terminal_progress import announce_unit
-from booley.runtime.booley_dir import (
-    in_checkout_booley_dir,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
+from booley.runtime.booley_dir import in_checkout_booley_dir, resolve_checkout_booley_dir
+from booley.runtime.commit_export import (
+    CommitExportError,
+    export_commit,
+    require_real_placement,
+    versioned_booley_dir,
 )
-from booley.runtime.commit_export import CommitExportError, export_commit, versioned_booley_dir
 from booley.runtime.filesystem_utils import safe_rmtree
 from booley.runtime.project_gitignore import is_project_transient_path
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
@@ -121,7 +128,7 @@ def baseline_worktree(
 
 def _main_booley_dir(project_root: Path) -> Path | None:
     try:
-        return resolve_common_booley_dir(project_root)
+        return main_booley_dir_of(project_root)
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -250,28 +257,15 @@ def _live_checkout_booley_dir(project_root: Path) -> Path | None:
         return None
 
 
-def _require_in_export_booley_dir(checkout: Path, dst: Path) -> None:
-    """Refuse a committed symlink that redirects *dst* outside *checkout*."""
-    current = checkout
-    for part in dst.relative_to(checkout).parts:
-        current = current / part
-        if current.is_symlink():
-            raise BaselineWorktreeError(
-                f"committed symlink {current.relative_to(checkout).as_posix()} redirects "
-                "the Booley Directory placement out of the baseline export"
-            )
-    if dst.exists() and not dst.resolve().is_relative_to(checkout.resolve()):
-        raise BaselineWorktreeError(
-            f"Booley Directory placement {dst} escapes the baseline export"
-        )
-
-
 def _prepare_baseline_booley_dir(
     project_root: Path, checkout: Path, scratch: Path, paired_commit: str | None
 ) -> list[Path]:
     """Populate a non-versioned Snapshot if needed and retarget links in the baseline Booley Dir."""
     dst = in_checkout_booley_dir(checkout)
-    _require_in_export_booley_dir(checkout, dst)
+    try:
+        require_real_placement(checkout, dst)
+    except CommitExportError as exc:
+        raise BaselineWorktreeError(str(exc)) from exc
     if paired_commit is not None:
         src = versioned_booley_dir(project_root)
         assert src is not None
@@ -361,10 +355,11 @@ def _is_transient_booley_target(relative: Path) -> bool:
     """True when *relative* names transient Booley Directory storage rather than authored content."""
     if relative == Path():
         return False
-    posix = relative.as_posix()
-    if posix == ".managed" or posix.startswith(".managed/"):
-        return False
-    return is_project_transient_path(posix) or is_project_transient_path(f"{posix}/_")
+    try:
+        return booley_dir_class(relative) is not BooleyDirClass.VERSIONED
+    except UnclassifiedBooleyPathError:
+        posix = relative.as_posix()
+        return is_project_transient_path(posix) or is_project_transient_path(f"{posix}/_")
 
 
 def _lexical_path(path: Path) -> Path:

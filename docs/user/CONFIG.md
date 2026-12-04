@@ -334,12 +334,12 @@ output is shown and logged to `.booley/worktrees/.logs/main-checkout.log`. If
 the hook fails there, a warning names the hook and its log, and the Sandbox
 still starts.
 
-### Git submodules (`[submodules]`)
+## Git submodules (`[submodules]`)
 
 Baseline comparisons and `booley measure` export the target commit and its
-pinned submodules without registering a Git worktree. Booley reads each
-submodule's objects from your local checkout at the same path without cloning
-anything, so private SSH URLs are fine. Recursive submodules work the same way.
+pinned submodules. Booley reads each submodule's objects from your local
+checkout at the same path without cloning anything, so private SSH URLs are
+fine. Recursive submodules work the same way.
 
 Run this once on the host:
 
@@ -350,13 +350,15 @@ git submodule update --init --recursive
 <details markdown>
 <summary>In stealth mode</summary>
 
-`.booley` is its own Git repository, so initialize its submodules too:
+For baseline comparisons, `.booley` is its own Git repository, so initialize
+its submodules too:
 
 ```bash
 git -C .booley submodule update --init --recursive
 ```
 
-See [Stealth Mode](STEALTH.md).
+`booley measure` does not export `.booley` submodules. See
+[Stealth Mode](STEALTH.md).
 
 </details>
 
@@ -376,13 +378,14 @@ paths = ["deps/bus_pkg", "deps/axi_verif"]
 
 Without `paths`, every top-level submodule is exported; `paths = []` exports
 none. Unlisted submodules are left out of the export.
-Submodules nested inside a listed one are always copied.
+Submodules nested inside a listed one are always exported.
 
 <details markdown>
 <summary>In stealth mode</summary>
 
-The list applies to the RTL repository only: every submodule of the `.booley`
-repository is always copied. See [Stealth Mode](STEALTH.md).
+The list applies to the RTL repository only: baseline comparisons export every
+submodule of the `.booley` repository, while `booley measure` does not export
+`.booley` submodules. See [Stealth Mode](STEALTH.md).
 
 </details>
 

@@ -1988,6 +1988,7 @@ def test_fpga_baseline_commit_export_topologies_and_delta(
     assert report["implementation"]["comparison"]["deltas"]["lut_count"]["delta_pct"] == (
         pytest.approx(25.0)
     )
+    assert report["baseline_run_evidence"]["source_revision"] == revision
     assert (work_root_for(project, "fpga", "default", variant="baseline") / "run.log").is_file()
     assert resource_history.load_records(project / ".booley")
     assert list(temp_root.iterdir()) == []

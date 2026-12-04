@@ -355,7 +355,7 @@ def _populate(
     excluded: frozenset[str] = frozenset()
     drift: list[SubmoduleDrift] = []
     if bd_repository is not None and paired_commit is not None:
-        _require_real_placement(root, place)
+        require_real_placement(root, place)
         bd_rows = _export_repository(bd_repository, paired_commit, place)
         if export_booley_dir_submodules:
             _export_gitlinks(
@@ -373,7 +373,7 @@ def _populate(
     return tuple(drift), paired_commit
 
 
-def _require_real_placement(root: Path, place: Path) -> None:
+def require_real_placement(root: Path, place: Path) -> None:
     """Refuse a Booley Directory placement that a committed symlink redirects elsewhere.
 
     The commit's own rows are written first, so a tracked symlink at (or above) the
