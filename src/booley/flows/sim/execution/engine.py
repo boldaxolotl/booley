@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import logging
 import os
 import re
 import shlex
@@ -72,6 +73,7 @@ from booley.flows.sim.build_session import (
 )
 from booley.flows.sim.config import (
     DEFAULT_SIM_BUILD_TIMEOUT_MS,
+    configured_run_cwd,
     own_run_cwd,
     parse_run_cwd_template,
     resolve_cycle_sentinels,
@@ -145,6 +147,7 @@ from .pre_sim import test_run_environment
 from .telemetry import parse_build_seconds, parse_run_seconds, process_resources
 
 _DEFAULT_CYCLE_SENTINEL = "[SIM_CYCLES]"
+logger = logging.getLogger(__name__)
 _CYCLE_COUNT_RE = re.compile(r"[0-9]+")
 # Fixed seconds added under --trace after the simulation timeout and the
 # conversion budget: FIFO closure, publishing the converted store, and reports.
@@ -1678,11 +1681,24 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
     ``{attempt}`` take the launch's attempt token, which keeps each launch's directory its own.
     """
     root = handle.project_root
+    if selftest_overlay.bad_selftest_requested(os.environ):
+        yield root / attempt.work.run_cwd
+        return
     own = own_run_cwd(root)
+    if own is not None:
+        from booley.flows.sim.record.own_run_directory import (
+            probe_run_view_symlinks,
+            run_view_fallback_warning,
+        )
+
+        reason = probe_run_view_symlinks(root)
+        if reason is not None:
+            shared = configured_run_cwd(root) or "."
+            logger.warning("%s", run_view_fallback_warning(shared, reason))
+            yield root / shared
+            return
     configured = own or resolve_run_cwd(root)
-    if selftest_overlay.bad_selftest_requested(os.environ) or not parse_run_cwd_template(
-        configured
-    ):
+    if not parse_run_cwd_template(configured):
         yield root / attempt.work.run_cwd
         return
     # Imported here: ``booley.flows.sim.record`` imports this module.
