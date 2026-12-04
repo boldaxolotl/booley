@@ -580,6 +580,93 @@ def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
     )
 
 
+def test_report_page_sim_edge_counts_blocked_coverage_and_many_targets(world, monkeypatch):
+    _write_flow(
+        world,
+        "sim-asrt",
+        "sim",
+        {
+            "records": {
+                "uart": {
+                    "grade": "fail",
+                    "observation_counts": {
+                        "functional": {"pass": 1, "fail": 1},
+                        "assertions": {"dirty": 1, "clean": 1},
+                    },
+                    "observations": [
+                        {"test": "t_dirty", "functional": "pass", "assertions": "dirty"},
+                        {"test": "t_fn_fail", "functional": "fail", "assertions": "clean"},
+                    ],
+                }
+            }
+        },
+        exit_code=1,
+    )
+    _write_flow(
+        world,
+        "sim-trunc-axes",
+        "sim",
+        {
+            "records": {
+                "uart": {
+                    "grade": "fail",
+                    "observation_counts": {
+                        "functional": {"pass": 4, "fail": 1},
+                        "assertions": {"dirty": 1},
+                    },
+                    "observation_total": 5,
+                    "observations_truncated": True,
+                    "observations": [{"test": "t_fn", "functional": "fail"}],
+                }
+            }
+        },
+        exit_code=1,
+    )
+    _write_flow(
+        world,
+        "sim-cov-blocked",
+        "sim",
+        {
+            "coverage": True,
+            "targets": {
+                "uart": {
+                    "simulation": "pass",
+                    "collection": "collector_error",
+                    "evaluation": "blocked",
+                    "coverage_metrics": {},
+                }
+            },
+        },
+        exit_code=2,
+    )
+    many_recs = {f"t{i:03d}": {"grade": "pass"} for i in range(100)}
+    many_recs["t_fail_last"] = {
+        "grade": "fail",
+        "observations": [{"test": "t_late", "functional": "fail"}],
+    }
+    _write_flow(world, "sim-many", "sim", {"records": many_recs}, exit_code=1)
+
+    pages = _fetch_reports(world, monkeypatch)
+    asrt = pages["sim-asrt"].text
+    assert (
+        '<td><span class="mono">0</span></td><td><span class="mono">2</span></td><td><span class="mono">2</span></td>'
+        in asrt
+    )
+    trunc_axes = pages["sim-trunc-axes"].text
+    assert "≤4" in trunc_axes and "≥1" in trunc_axes
+
+    blocked = pages["sim-cov-blocked"].text
+    assert (
+        'class="row-fail"' in blocked
+        and '<span class="pill pill-destructive">collector_error</span>' in blocked
+        and '<span class="pill pill-destructive">blocked</span>' in blocked
+    )
+
+    many = pages["sim-many"].text
+    assert "t_fail_last" in many and "Test Runs · t_fail_last" in many
+    assert "Showing 100 of 101 targets." in many
+
+
 def test_report_page_renders_lint_flow(world, monkeypatch):
     f1 = {
         "severity": "warning",
@@ -627,6 +714,35 @@ def test_report_page_renders_lint_flow(world, monkeypatch):
             "metrics": {"uart": {"plain": {"warnings": 10, "errors": 0}}},
         },
     )
+    _write_flow(
+        world,
+        "lint-tool-err",
+        "lint",
+        {
+            "targets": ["uart"],
+            "eda_tools": {"uart": "verilator"},
+            "total_warnings": 1,
+            "findings_total": 2,
+            "findings": [f1, {**f2, "target": "uart"}],
+            "metrics": {"uart": {"unavailable": "tool crashed"}},
+        },
+        exit_code=2,
+    )
+    _write_flow(
+        world,
+        "lint-trunc-err",
+        "lint",
+        {
+            "targets": ["uart"],
+            "eda_tools": {"uart": "verilator"},
+            "total_warnings": 20,
+            "findings_total": 21,
+            "findings_truncated": True,
+            "findings": [f1],
+            "metrics": {"uart": {"plain": {"warnings": 20, "errors": 1}}},
+        },
+        exit_code=1,
+    )
 
     pages = _fetch_reports(world, monkeypatch)
     multi = pages["lint-multi"].text
@@ -647,6 +763,13 @@ def test_report_page_renders_lint_flow(world, monkeypatch):
     scoped = pages["lint-scoped"].text
     assert "<h2>Lint Targets</h2>" in scoped and "No lint findings." in scoped
     assert "<td>1</td>" in scoped and "<td>10</td>" not in scoped
+
+    tool_err = pages["lint-tool-err"].text
+    assert 'class="row-fail"' in tool_err and "<td>1</td><td>1</td>" in tool_err
+    assert "<td>2</td>" not in tool_err
+
+    trunc_err = pages["lint-trunc-err"].text
+    assert 'class="row-fail"' in trunc_err and "<td>20</td><td>1</td>" in trunc_err
 
 
 def test_report_page_renders_synth_and_fpga_flows(world, monkeypatch):
@@ -864,6 +987,20 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
         ("unrec-synth-null", "synth", {"implementation": None}, "<h2>Details</h2>", False),
         ("unrec-synth-bad", "synth", {"implementation": "bad"}, "<h2>Details</h2>", False),
         ("unrec-mut", "mutation", {"note": "skipped"}, "<h2>Details</h2>", False),
+        (
+            "unrec-mut-dry",
+            "mutation",
+            {"mode": "dry_run", "target": "alu", "min_detected": 8, "count": 10, "seed": 42},
+            "<h2>Details</h2>",
+            False,
+        ),
+        (
+            "unrec-mut-nonfail",
+            "mutation",
+            {"failed": False, "phase": "plan", "reason": "ok"},
+            "<h2>Details</h2>",
+            False,
+        ),
     ]
     for run_id, endpoint, detail, _, _ in cases:
         _write_flow(world, run_id, endpoint, detail)

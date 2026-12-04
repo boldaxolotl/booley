@@ -27,12 +27,14 @@ _BAD_EXEC = frozenset(
     }
 )
 _BAD_ASRT = frozenset({"fail", "dirty"})
+_BAD_COL = frozenset({"collector_error", "incomplete", "incompatible"})
 _GRADE_TONE = {
     "pass": "success",
     "warn": "warning",
     "fail": "destructive",
     "error": "destructive",
     "inconclusive": "destructive",
+    "blocked": "destructive",
 }
 _MUT_ORDER = {"not_detected": 0, "inconclusive": 1, "untested": 2, "detected": 3}
 _MUT_TONE = {"not_detected": "destructive", "detected": "success", "inconclusive": "warning"}
@@ -155,33 +157,49 @@ def _obs_failed(o: Mapping[str, Any]) -> bool:
     )
 
 
-def _sim_counts(rec: Mapping[str, Any], obs: Sequence[Mapping[str, Any]]) -> tuple[int, int, int]:
+def _sum_nint(m: Mapping[str, Any], keys: frozenset[str] | None = None) -> int:
+    total = 0
+    for k, v in m.items():
+        if isinstance(k, str) and (keys is None or k in keys):
+            n = _nint(v)
+            if n is not None:
+                total += n
+    return total
+
+
+def _sim_counts(
+    rec: Mapping[str, Any], obs: Sequence[Mapping[str, Any]]
+) -> tuple[str, str, str, int]:
     cnt = as_dict(rec.get("observation_counts")) or {}
     fn = as_dict(cnt.get("functional")) or {}
-    ft = sum(n for k, v in fn.items() if isinstance(k, str) and (n := _nint(v)) is not None)
-    fb = sum(n for k, v in fn.items() if k in _BAD_FUNC and (n := _nint(v)) is not None)
-    eb = sum(
-        n
-        for k, v in (as_dict(cnt.get("execution")) or {}).items()
-        if k in _BAD_EXEC and (n := _nint(v)) is not None
-    )
-    ab = sum(
-        n
-        for k, v in (as_dict(cnt.get("assertions")) or {}).items()
-        if k in _BAD_ASRT and (n := _nint(v)) is not None
-    )
-    if ft > 0 or eb > 0 or ab > 0:
-        failed, total = max(fb, eb, ab), max(ft, fb, eb, ab)
-        p = _nint(fn.get("pass"))
-        return (p if p is not None else max(0, total - failed)), failed, total
-    failed = sum(1 for r in obs if _obs_failed(r))
-    return max(0, len(obs) - failed), failed, len(obs)
+    ft, fb = _sum_nint(fn), _sum_nint(fn, _BAD_FUNC)
+    eb = _sum_nint(as_dict(cnt.get("execution")) or {}, _BAD_EXEC)
+    ab = _sum_nint(as_dict(cnt.get("assertions")) or {}, _BAD_ASRT)
+    obs_f = sum(1 for r in obs if _obs_failed(r))
+    obs_tot = _nint(rec.get("observation_total")) or 0
+    total = max(ft, fb, eb, ab, obs_tot, len(obs))
+    if (rec.get("observations_truncated") is not True and len(obs) == total and obs) or (
+        ft == 0 and eb == 0 and ab == 0
+    ):
+        return str(max(0, len(obs) - obs_f)), str(obs_f), str(len(obs)), obs_f
+    f_lo, f_hi = min(total, max(fb, eb, ab, obs_f)), min(total, fb + eb + ab)
+    p_raw = _nint(fn.get("pass"))
+    p_hi = min(p_raw, max(0, total - f_lo)) if p_raw is not None else max(0, total - f_lo)
+    if f_lo < f_hi:
+        return f"≤{p_hi}", f"≥{f_lo}", str(total), f_lo
+    return str(p_hi), str(f_lo), str(total), f_lo
 
 
 def _render_coverage(targets: Sequence[tuple[str, dict[str, Any]]]) -> str:
-    rows: list[tuple[str, Sequence[str]]] = []
-    for name, d in targets[:_MAX_ROWS]:
-        ev, err, parts, unmet = _s(d, "evaluation"), _s(d, "error"), [], False
+    built: list[tuple[int, str, Sequence[str]]] = []
+    for name, d in targets:
+        ev, col, err, parts, unmet = (
+            _s(d, "evaluation"),
+            _s(d, "collection"),
+            _s(d, "error"),
+            [],
+            False,
+        )
         for mn, mv in (as_dict(d.get("coverage_metrics")) or {}).items():
             if not isinstance(mn, str) or not (m := as_dict(mv)):
                 continue
@@ -195,22 +213,20 @@ def _render_coverage(targets: Sequence[tuple[str, dict[str, Any]]]) -> str:
         if err:
             parts.append(f'<div class="cell-fail">{_esc(_clip(err))}</div>')
         cell = f'<div class="cell-stack">{"".join(parts)}</div>' if parts else _DASH
-        cls = "row-fail" if ev == "fail" or err or unmet else ""
-        sim_c, col_c = _esc(_s(d, "simulation") or "—"), _esc(_s(d, "collection") or "—")
-        rows.append(
-            (
-                cls,
-                (
-                    _mono(name),
-                    sim_c,
-                    col_c,
-                    _pill(ev or "unknown", _GRADE_TONE.get(ev, "neutral")),
-                    cell,
-                ),
-            )
+        bad_col = col in _BAD_COL
+        bad = ev in {"fail", "blocked", "error"} or bad_col or bool(err) or unmet
+        sim_c = _esc(_s(d, "simulation") or "—")
+        col_c = _pill(col, "destructive") if bad_col else _esc(col or "—")
+        ev_p = _pill(ev or "unknown", _GRADE_TONE.get(ev, "neutral"))
+        built.append(
+            (0 if bad else 1, "row-fail" if bad else "", (_mono(name), sim_c, col_c, ev_p, cell))
         )
+    shown = sorted(built, key=lambda x: x[0])[:_MAX_ROWS]
+    rows = [(cls, cells) for _, cls, cells in shown]
     return _card(
-        "Coverage", _table(("Target", "Simulation", "Collection", "Evaluation", "Metrics"), rows)
+        "Coverage",
+        _table(("Target", "Simulation", "Collection", "Evaluation", "Metrics"), rows)
+        + _trunc(len(shown), len(targets), False, "targets"),
     )
 
 
@@ -247,22 +263,30 @@ def _render_obs_card(
 
 
 def _render_sim_records(targets: Sequence[tuple[str, dict[str, Any]]]) -> str:
+    prepared: list[
+        tuple[int, str, dict[str, Any], list[dict[str, Any]], tuple[str, str, str, int], str]
+    ] = []
+    for name, rec in targets:
+        obs = _dicts(rec.get("observations"))
+        counts = _sim_counts(rec, obs)
+        g = _s(rec, "grade")
+        rank = (
+            0
+            if g in {"fail", "error", "inconclusive"} or counts[3] > 0
+            else (1 if g == "warn" else 2)
+        )
+        prepared.append((rank, name, rec, obs, counts, g))
+    shown = sorted(prepared, key=lambda x: x[0])[:_MAX_ROWS]
     t_rows: list[tuple[str, Sequence[str]]] = []
     cards: list[str] = []
-    for name, rec in targets[:_MAX_ROWS]:
-        obs = _dicts(rec.get("observations"))
-        p, f, tot = _sim_counts(rec, obs)
-        g, ws = _s(rec, "grade"), _strs(rec.get("warnings"))
+    for rank, name, rec, obs, (p_s, f_s, tot_s, _), g in shown:
+        ws = _strs(rec.get("warnings"))
         wc = f"{len(ws)}: {_esc(_clip('; '.join(ws[:3])))}" if ws else "0"
         if rec.get("complete") is False:
             wc += " " + _pill("incomplete", "warning")
-        cls = (
-            "row-fail"
-            if g in {"fail", "error", "inconclusive"} or f > 0
-            else ("row-warn" if g == "warn" else "")
-        )
+        cls = "row-fail" if rank == 0 else ("row-warn" if rank == 1 else "")
         gp = _pill(g or "unknown", _GRADE_TONE.get(g, "neutral"))
-        t_rows.append((cls, (_mono(name), gp, _mono(str(p)), _mono(str(f)), _mono(str(tot)), wc)))
+        t_rows.append((cls, (_mono(name), gp, _mono(p_s), _mono(f_s), _mono(tot_s), wc)))
         if obs:
             cards.append(
                 _render_obs_card(
@@ -271,7 +295,8 @@ def _render_sim_records(targets: Sequence[tuple[str, dict[str, Any]]]) -> str:
             )
     return _card(
         "Simulation Targets",
-        _table(("Target", "Grade", "Passed", "Failed", "Total", "Warnings"), t_rows),
+        _table(("Target", "Grade", "Passed", "Failed", "Total", "Warnings"), t_rows)
+        + _trunc(len(shown), len(targets), False, "targets"),
     ) + "".join(cards)
 
 
@@ -360,10 +385,14 @@ def _lint_counts(
     pl = as_dict(tm.get("plain")) or {}
     tw = _nint(detail.get("total_warnings"))
     if n_t == 1 and (tw is not None or isinstance(detail.get("findings"), list)):
-        errs = sum(1 for f in findings if _s(f, "severity") == "error") + (
-            1 if tm.get("unavailable") is not None else 0
+        err_rows = sum(1 for f in findings if _s(f, "severity") == "error")
+        ft = _nint(detail.get("findings_total"))
+        rem = max(0, ft - tw) if ft is not None and tw is not None else 0
+        unavail = 1 if tm.get("unavailable") is not None else 0
+        m_err = _nint(pl.get("errors")) or 0
+        return (tw if tw is not None else _nint(pl.get("warnings"))), max(
+            err_rows, rem, unavail, m_err
         )
-        return (tw if tw is not None else _nint(pl.get("warnings"))), errs
     return _nint(pl.get("warnings")), _nint(pl.get("errors"))
 
 
@@ -406,7 +435,11 @@ def _render_lint_targets(
         c_tool = _esc(as_str(tools.get(n), "") or "—")
         cw, ce = str(w) if w is not None else _DASH, str(e) if e is not None else _DASH
         rows.append((cls, (_mono(n), c_tool, cw, ce)))
-    return _card("Lint Targets", _table(("Target", "Linter", "Warnings", "Errors"), rows))
+    return _card(
+        "Lint Targets",
+        _table(("Target", "Linter", "Warnings", "Errors"), rows)
+        + _trunc(len(rows), len(names), False, "targets"),
+    )
 
 
 def _render_lint(detail: Mapping[str, Any]) -> str | None:
@@ -567,7 +600,9 @@ def _render_implementation(ep: str, detail: Mapping[str, Any]) -> str | None:
         ("ASIC Synthesis Targets", "Area") if ep == "synth" else ("FPGA Targets", "Utilization")
     )
     return _card(
-        title, _table(("Target", "Grade", col, "Timing", "Failure reasons"), rows)
+        title,
+        _table(("Target", "Grade", col, "Timing", "Failure reasons"), rows)
+        + _trunc(len(rows), len(targets), False, "targets"),
     ) + _render_per_clock(targets)
 
 
@@ -621,15 +656,22 @@ def _mutation_summary(detail: Mapping[str, Any]) -> list[tuple[str, str]]:
             items.append((lbl, str(v)))
     if sc is not None and sc != val:
         items.append(("Scored", str(sc)))
-    if ph := _s(detail, "phase"):
-        items.append(("Failure phase", ph))
-    if rsn := _s(detail, "reason"):
-        items.append(("Failure reason", _clip(rsn)))
+    if detail.get("failed") is True:
+        if ph := _s(detail, "phase"):
+            items.append(("Failure phase", ph))
+        if rsn := _s(detail, "reason"):
+            items.append(("Failure reason", _clip(rsn)))
     return items
 
 
 def _render_mutation(detail: Mapping[str, Any]) -> str | None:
-    items = _mutation_summary(detail)
+    if _s(detail, "mode") == "dry_run":
+        return None
+    has_run = any(
+        _nint(detail.get(k)) is not None
+        for k in ("detected", "not_detected", "total_valid", "total_scored", "total_requested")
+    )
+    has_fail = detail.get("failed") is True and bool(_s(detail, "phase") or _s(detail, "reason"))
     classified = _dicts(detail.get("classified"))
     raw_surv = detail.get("survivors")
     survivors = (
@@ -637,8 +679,9 @@ def _render_mutation(detail: Mapping[str, Any]) -> str | None:
         if isinstance(raw_surv, list)
         else []
     )
-    if not items and not classified and not survivors:
+    if not has_run and not has_fail and not classified and not survivors:
         return None
+    items = _mutation_summary(detail)
     kv = (
         '<dl class="overview-grid">'
         + "".join(f"<div><dt>{_esc(k)}</dt><dd>{_esc(v)}</dd></div>" for k, v in items)
