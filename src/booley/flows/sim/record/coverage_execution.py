@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
-from booley.flows.artifact_durability import durable_directory
-from booley.flows.sim import faults
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
 from booley.flows.sim.execution.contract import (
+    PreSimEvidence,
     SimulationInfrastructureFailure,
     SimulationOptions,
     SimulationTargetOutcome,
@@ -23,12 +21,8 @@ from booley.flows.sim.execution.contract import (
     SimulationVerdict,
 )
 from booley.flows.sim.live_progress import attempt_scope
-from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY
-from booley.flows.sim.runtime_inputs import (
-    RuntimeInputBinding,
-    materialize_simulation_record_runtime_inputs,
-)
+from booley.flows.sim.runtime_inputs import RuntimeInputBinding
 from booley.flows.sim.verilator_coverage import (
     AuthenticatedSimulationExecutionPort,
     SimulationBuildRequest,
@@ -43,32 +37,31 @@ from booley.runtime.timefmt import utc_now_rfc3339
 
 from .codec import SimulationRecordIntegrityError
 from .coordinator import SerialWorkExecutor, WorkExecutionRequest, simulation_options_from_policy
-from .model import (
-    BundleBuildAttempt,
-    BundleBuildResult,
-    SimulationResult,
-    SimulatorBundle,
-    frozen_pre_sim_commands,
-)
-from .run_directory import RunDirectory, claimed_run_directory
+from .model import BundleBuildAttempt, SimulationResult, frozen_pre_sim_commands
+from .pre_sim_evidence import publish_pre_sim_firing
+from .run_directory import RunDirectory
 from .serial_execution import (
-    BuildScope,
-    blocked_result,
-    bundle_build_attempt,
-    bundle_verification,
-    capture_private_image,
+    BUILD_FAILED_REASON,
+    PreparedAttempts,
+    VerifiedBundle,
+    capture_bundle_evidence,
+    claimed_attempt_run_directory,
+    link_hook_entries,
     observation_document,
-    publish_failed_build_result,
-    publish_ready_build_result,
+    publish_build_failure,
+    publish_private_build_attempt,
+    publish_ready,
     record_reference,
+    refuse_stopped_pre_sim_scope,
     runtime_input_documents,
     settled_state,
-    simulation_attempt,
     simulation_result,
+    staged_runtime_inputs,
+    verified_before_launch,
 )
 
 
-class _CoverageAggregateError(RuntimeError):
+class CoverageAggregateError(RuntimeError):
     """A nested Coverage Record failed with validated Target facts."""
 
     def __init__(self, message: str, detail: Mapping[str, object]) -> None:
@@ -76,7 +69,7 @@ class _CoverageAggregateError(RuntimeError):
         self.detail = _endpoint_failure_detail(detail)
 
 
-def _endpoint_collection(status: object) -> object:
+def endpoint_collection(status: object) -> object:
     """Name a collector failure with the endpoint's infrastructure vocabulary."""
     return "infrastructure_error" if status == "collector_error" else status
 
@@ -88,49 +81,37 @@ def _endpoint_failure_detail(detail: Mapping[str, object]) -> Mapping[str, objec
         "simulation": "fail"
         if detail.get("simulation") == "elab_error"
         else detail.get("simulation"),
-        "collection": _endpoint_collection(detail.get("collection")),
+        "collection": endpoint_collection(detail.get("collection")),
         "abort_remaining": True,
     }
     validated.pop("coverage_record", None)
     return validated
 
 
-@dataclass(slots=True)
-class _CapturedBuild:
-    directory: Path
-    result: BundleBuildResult
-    bundle: SimulatorBundle
-    pre_launch_sha256: str
+@dataclass(frozen=True, slots=True)
+class _Launch:
+    """The verified bundle the collector runs from, with its staged runtime inputs."""
+
+    checked: VerifiedBundle
+    bindings: tuple[RuntimeInputBinding, ...]
 
 
 class _CapturingExecution:
     """Capture the exact collector-built simulator before its first run."""
 
     def __init__(
-        self,
-        delegate: SimulationExecutionPort,
-        ready: Callable[[float], _CapturedBuild],
-        staged: Callable[[_CapturedBuild], tuple[RuntimeInputBinding, ...]],
-        request: WorkExecutionRequest,
+        self, delegate: AuthenticatedSimulationExecutionPort, ready: Callable[[float], _Launch]
     ):
         self._delegate = delegate
         self._ready = ready
-        self._staged = staged
-        self.captured: _CapturedBuild | None = None
-        self.bindings: tuple[RuntimeInputBinding, ...] = ()
+        self.launch: _Launch | None = None
         self.build_result: SimulationBuildResult | None = None
         self.build_elapsed = 0.0
-        self._hook_ordinal = 0
-        self._request = request
 
     def build(self, request: SimulationBuildRequest) -> SimulationBuildResult:
         # The delegate's build slot lease must outlive the image copy below, or another
-        # attempt could prune the generation being copied. Test fakes may lack the method.
-        retain = cast(
-            "Callable[[], AbstractContextManager[None]] | None",
-            getattr(self._delegate, "retaining_build_lease", None),
-        )
-        with retain() if callable(retain) else nullcontext():
+        # attempt could prune the generation being copied.
+        with self._delegate.retaining_build_lease():
             return self._build_and_capture(request)
 
     def _build_and_capture(self, request: SimulationBuildRequest) -> SimulationBuildResult:
@@ -143,20 +124,13 @@ class _CapturingExecution:
         self.build_result = result
         if result.success:
             try:
-                self.captured = self._ready(self.build_elapsed)
-                self.bindings = self._staged(self.captured)
-            except SimulationRecordIntegrityError as exc:
-                raise _RecordIntegrityCarrierError(str(exc)) from exc
+                self.launch = self._ready(self.build_elapsed)
+            except Exception as exc:
+                raise _LaunchCarrierError(str(exc)) from exc
         return result
 
     def run(self, request: SimulationRunRequest) -> SimulationRunResult:
-        result = self._delegate.run(request)
-        if result.pre_sim is not None and not callable(
-            getattr(self._delegate, "set_pre_sim_evidence_sink", None)
-        ):
-            self._hook_ordinal += 1
-            _publish_hook(self._request, result.pre_sim, self._hook_ordinal)
-        return result
+        return self._delegate.run(request)
 
     def command(self, request: SimulationCommandRequest) -> SimulationCommandResult:
         return self._delegate.command(request)
@@ -171,34 +145,24 @@ def _raise_if_coverage_aborted(
     message = outcome.detail.get("error")
     if message is None and build_result is not None:
         message = build_result.output
-    raise _CoverageAggregateError(
+    raise CoverageAggregateError(
         str(message or "native coverage collection failed"), outcome.detail
     )
 
 
-class _RecordIntegrityCarrierError(Exception):
-    """Carry integrity failure through compatibility collectors without recategorizing it.
+class _LaunchCarrierError(Exception):
+    """Carry a record step's failure through the collector without recategorizing it.
 
-    Collection catches ``ValueError``, which :class:`SimulationRecordIntegrityError` is.
+    Collection catches ``OSError`` and ``ValueError``, which
+    :class:`SimulationRecordIntegrityError` is.
     """
 
 
-def _raise_if_pre_sim_scope_stopped(request: WorkExecutionRequest) -> None:
-    from booley.flows.sim.execution.contract import PreSimScopeStoppedError
-    from booley.runtime.supervised_execution import current_supervised_execution
-
-    scope = current_supervised_execution()
-    if frozen_pre_sim_commands(request.manifest) and scope is not None and scope.cancelled():
-        raise PreSimScopeStoppedError("execution scope stopped before Pre-Sim Commands")
-
-
-def _publish_hook(request, evidence, ordinal) -> None:
-    from .pre_sim_evidence import publish_pre_sim_firing
-
+def _publish_hook(request: WorkExecutionRequest, evidence: PreSimEvidence, ordinal: int) -> None:
     try:
         publish_pre_sim_firing(request, evidence, ordinal=ordinal)
     except SimulationRecordIntegrityError as exc:
-        raise _RecordIntegrityCarrierError(str(exc)) from exc
+        raise _LaunchCarrierError(str(exc)) from exc
 
 
 class CoverageAggregateExecutor(SerialWorkExecutor):
@@ -215,15 +179,11 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
     ) -> None:
         self._plans = dict(plans)
         self._execution_factory = execution_factory
-        self._prepared: dict[Path, RunDirectory] = {}
+        self._attempts = PreparedAttempts()
 
     def prepare_attempt(self, request: WorkExecutionRequest) -> None:
         """Publish the exact coverage attempt before child admission."""
-        attempt, _run_directory = simulation_attempt(request)
-        faults.fault_point("before:simulation_attempt")
-        request.store.publish_attempt(request.attempt_directory, attempt)
-        faults.fault_point("after:simulation_attempt")
-        self._prepared[request.attempt_directory] = _run_directory
+        self._attempts.prepare(request)
 
     def execute(self, request: WorkExecutionRequest) -> SimulationResult:
         """Bind lifecycle observations to this durable work item's attempt."""
@@ -237,69 +197,39 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
 
     def _execute_observed(self, request: WorkExecutionRequest) -> SimulationResult:
         """Collect, merge and commit one nested Coverage Record atomically."""
-        _raise_if_pre_sim_scope_stopped(request)
+        refuse_stopped_pre_sim_scope(request)
         if request.work_item["kind"] != "coverage_aggregate":
             raise SimulationRecordIntegrityError(
                 "coverage aggregate executor received another work-item kind"
             )
-        if request.attempt_directory not in self._prepared:
-            self.prepare_attempt(request)
-        run_directory = self._prepared.pop(request.attempt_directory)
+        run_directory = self._attempts.take(request)
         started = time.monotonic()
-        build_directory = request.attempt_directory / "private-build"
-        durable_directory(build_directory)
-        build_directory.chmod(0o700)
-        build_attempt = bundle_build_attempt(request, BuildScope.private(request))
-        request.store.publish_build_attempt(build_directory, build_attempt)
+        build_directory, build_attempt = publish_private_build_attempt(request)
         execution = self._execution(request)
-        identity = _attempt_identity(request)
-        with (
-            claimed_run_directory(run_directory, identity=identity) as run_cwd,
-            ExitStack() as stack,
-        ):
+        # The run directory claim and runtime inputs last until the collector returns.
+        with ExitStack() as stack:
             capturing = _CapturingExecution(
                 execution,
-                lambda elapsed: self._capture_build(
-                    request, build_directory, build_attempt, execution, elapsed
+                lambda elapsed: _launch_ready(
+                    request,
+                    (build_directory, build_attempt, elapsed),
+                    execution,
+                    run_directory,
+                    stack,
                 ),
-                lambda captured: self._stage_attempt(
-                    request, captured, execution, run_directory, run_cwd, stack
-                ),
-                request,
             )
             outcome = self._collect(request, capturing)
-        failure = self._publish_missing_build(
-            request, build_directory, build_attempt, outcome, capturing
-        )
-        if failure is not None:
-            return failure
-        _raise_if_coverage_aborted(outcome, capturing.build_result)
-        if capturing.captured is None:
-            detail = outcome.detail.get("error") or outcome.detail.get("collection")
-            raise SimulationRecordIntegrityError(
-                "coverage collection has no authenticated simulator build"
-                f" (build={capturing.build_result!r}, detail={detail!r})"
+        if capturing.launch is None:
+            return _publish_coverage_build_failure(
+                request,
+                build_directory,
+                build_attempt,
+                outcome,
+                capturing.build_result,
+                capturing.build_elapsed,
             )
-        return _completed_result(request, capturing.captured, outcome, capturing.bindings, started)
-
-    def _publish_missing_build(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        build_attempt: BundleBuildAttempt,
-        outcome: CoverageTargetOutcome,
-        capturing: _CapturingExecution,
-    ) -> SimulationResult | None:
-        if capturing.captured is not None:
-            return None
-        return _publish_coverage_build_failure(
-            request,
-            build_directory,
-            build_attempt,
-            outcome,
-            capturing.build_result,
-            capturing.build_elapsed,
-        )
+        _raise_if_coverage_aborted(outcome, capturing.build_result)
+        return _completed_result(request, capturing.launch, outcome, started)
 
     def _collect(
         self, request: WorkExecutionRequest, execution: SimulationExecutionPort
@@ -320,9 +250,10 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
                 execution,
                 embedded_root=request.attempt_directory / COVERAGE_RECORD_DIRECTORY,
             )
-        except _RecordIntegrityCarrierError as exc:
-            assert isinstance(exc.__cause__, SimulationRecordIntegrityError)
-            raise exc.__cause__ from None
+        except _LaunchCarrierError as exc:
+            original = exc.__cause__
+            assert original is not None
+            raise original from original.__cause__
 
     def _execution(self, request: WorkExecutionRequest) -> AuthenticatedSimulationExecutionPort:
         target = cast(Mapping[str, str], request.manifest.document["target"])
@@ -340,103 +271,72 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
         commands = frozen_pre_sim_commands(request.manifest)
         access = cast(str, workload["pre_sim_build_access"])
         execution = self._execution_factory(plan, options, commands, access)
-        sink_setter = getattr(execution, "set_pre_sim_evidence_sink", None)
-        if callable(sink_setter):
-            ordinal = 0
+        ordinal = 0
 
-            def publish(evidence):
-                nonlocal ordinal
-                ordinal += 1
-                _publish_hook(request, evidence, ordinal)
+        def publish(evidence: PreSimEvidence) -> None:
+            nonlocal ordinal
+            ordinal += 1
+            _publish_hook(request, evidence, ordinal)
 
-            sink_setter(publish)
+        execution.set_pre_sim_evidence_sink(publish)
         return execution
 
-    def _capture_build(
-        self,
-        request: WorkExecutionRequest,
-        directory: Path,
-        attempt: BundleBuildAttempt,
-        execution: AuthenticatedSimulationExecutionPort,
-        elapsed: float,
-    ) -> _CapturedBuild:
-        source_root, paths = execution.authenticated_image()
-        workload = cast(Mapping[str, object], request.manifest.document["workload"])
-        declarations = cast(tuple[Mapping[str, str], ...], workload["runtime_inputs"])
-        artifacts = capture_private_image(paths, source_root, directory, declarations)
-        result, bundle = publish_ready_build_result(
-            request, directory, attempt, artifacts, None, elapsed
-        )
-        pre_launch = verify_bundle_in_place(bundle, result, directory)
-        return _CapturedBuild(directory, result, bundle, pre_launch)
 
-    def _stage_attempt(
-        self,
-        request: WorkExecutionRequest,
-        captured: _CapturedBuild,
-        execution: AuthenticatedSimulationExecutionPort,
-        run_directory: RunDirectory,
-        run_cwd: Path,
-        stack: ExitStack,
-    ) -> tuple[RuntimeInputBinding, ...]:
-        workload = cast(Mapping[str, object], request.manifest.document["workload"])
-        declarations = cast(tuple[dict[str, str], ...], workload["runtime_inputs"])
-        faults.fault_point("before:runtime_inputs")
-        bindings = stack.enter_context(
-            materialize_simulation_record_runtime_inputs(
-                bundle_root=captured.directory,
-                attempt_root=request.attempt_directory,
-                run_cwd=run_cwd,
-                declarations=declarations,
-                owned_run_directory=run_directory.owned,
-                booley_dir=resolve_checkout_booley_dir(request.project_root),
-            )
-        )
-        evidence_root = request.attempt_directory / "execution-evidence"
-        evidence_root.mkdir(mode=0o700, exist_ok=True)
-        execution.bind_authenticated_attempt(
-            captured.directory, evidence_root, run_cwd, lambda: _verify_or_carry(captured)
-        )
-        faults.fault_point("after:runtime_inputs")
-        return bindings
+def _launch_ready(
+    request: WorkExecutionRequest,
+    build: tuple[Path, BundleBuildAttempt, float],
+    execution: AuthenticatedSimulationExecutionPort,
+    run_directory: RunDirectory,
+    stack: ExitStack,
+) -> _Launch:
+    """Take the built image through the ordinary record steps and bind runs to it."""
+    directory, attempt, elapsed = build
+    source_root, paths = execution.authenticated_image()
+    workload = cast(Mapping[str, object], request.manifest.document["workload"])
+    artifacts = capture_bundle_evidence(paths, source_root, directory, workload)
+    # Native coverage records no compiler process, so the Build Result has no evidence.
+    result, bundle = publish_ready(request, directory, attempt, artifacts, None, elapsed)
+    run_cwd = stack.enter_context(claimed_attempt_run_directory(request, run_directory))
+    bindings = stack.enter_context(
+        staged_runtime_inputs(request, directory, run_cwd, run_directory)
+    )
+    checked = verified_before_launch(directory, result, bundle)
+    evidence_root = request.attempt_directory / "execution-evidence"
+    evidence_root.mkdir(mode=0o700, exist_ok=True)
+
+    def verify_bundle() -> None:
+        _verify_or_carry(checked)
+        link_hook_entries(request, run_directory.path)
+
+    execution.bind_authenticated_attempt(directory, evidence_root, run_cwd, verify_bundle)
+    return _Launch(checked, bindings)
 
 
-def _verify_or_carry(captured: _CapturedBuild) -> None:
-    """Verify the bundle in place, carrying a failure through collection."""
+def _verify_or_carry(checked: VerifiedBundle) -> None:
+    """Verify the bundle in place before a run, carrying a failure through collection."""
     try:
-        verify_bundle_in_place(captured.bundle, captured.result, captured.directory)
+        checked.verify()
     except SimulationRecordIntegrityError as exc:
-        raise _RecordIntegrityCarrierError(str(exc)) from exc
-
-
-def _attempt_identity(request: WorkExecutionRequest) -> dict[str, str]:
-    return {
-        "simulation_record_id": cast(str, request.manifest.document["simulation_record_id"]),
-        "work_item_id": cast(str, request.work_item["work_item_id"]),
-        "attempt_id": request.attempt_id,
-    }
+        raise _LaunchCarrierError(str(exc)) from exc
 
 
 def _completed_result(
-    request: WorkExecutionRequest,
-    captured: _CapturedBuild,
-    outcome: CoverageTargetOutcome,
-    bindings: tuple[RuntimeInputBinding, ...],
-    started: float,
+    request: WorkExecutionRequest, launch: _Launch, outcome: CoverageTargetOutcome, started: float
 ) -> SimulationResult:
-    post_exit = verify_bundle_in_place(captured.bundle, captured.result, captured.directory)
+    checked = launch.checked
+    verification = checked.after_exit()
     observations = [_coverage_observation(item) for item in _coverage_tests(outcome)]
     return simulation_result(
         request,
-        captured.directory,
-        captured.result,
+        checked.directory,
+        checked.result,
         state=settled_state(observations),
-        bundle_id=captured.bundle.document["bundle_id"],
-        verification=bundle_verification(captured.result, captured.pre_launch_sha256, post_exit),
+        bundle_id=checked.bundle.document["bundle_id"],
+        verification=verification,
         observations=observations,
         elapsed=time.monotonic() - started,
         evidence=_coverage_evidence(request, outcome),
-        runtime_inputs=runtime_input_documents(request, bindings),
+        runtime_inputs=runtime_input_documents(request, launch.bindings),
     )
 
 
@@ -447,7 +347,7 @@ def _publish_coverage_build_failure(
     outcome: CoverageTargetOutcome,
     build: SimulationBuildResult | None,
     elapsed: float,
-) -> SimulationResult | None:
+) -> SimulationResult:
     if build is None or build.success:
         detail = outcome.detail.get("error") or outcome.detail.get("collection")
         raise SimulationRecordIntegrityError(
@@ -458,10 +358,14 @@ def _publish_coverage_build_failure(
     workload = cast(Mapping[str, object], request.manifest.document["workload"])
     recipe = cast(Mapping[str, object], workload["build_recipe"])
     infrastructure = build.infrastructure_error
+    # A blocked Test Run without its own error reads the build output, as in a plain run.
     tests = (
         ()
         if infrastructure
-        else tuple(_coverage_test_outcome(item) for item in _coverage_tests(outcome))
+        else tuple(
+            _coverage_test_outcome({"error_tail": build.output, **item})
+            for item in _coverage_tests(outcome)
+        )
     )
     failed = SimulationTargetOutcome(
         target=target["selector"],
@@ -475,24 +379,15 @@ def _publish_coverage_build_failure(
         infrastructure_failure=(
             SimulationInfrastructureFailure(
                 "build_transport",
-                build.reason or build.output or "coverage build failed",
+                build.reason or build.output or BUILD_FAILED_REASON,
                 detail=build.output,
             )
             if infrastructure
             else None
         ),
     )
-    result = publish_failed_build_result(
-        request, directory, attempt, failed, elapsed, infrastructure=infrastructure
-    )
-    return blocked_result(
-        request,
-        directory,
-        result,
-        failed,
-        elapsed,
-        infrastructure=infrastructure,
-        evidence=_coverage_evidence(request, outcome),
+    return publish_build_failure(
+        request, directory, attempt, failed, elapsed, evidence=_coverage_evidence(request, outcome)
     )
 
 
@@ -523,7 +418,7 @@ def _coverage_test_outcome(item: Mapping[str, object]) -> SimulationTestOutcome:
         raise SimulationRecordIntegrityError("Coverage Record test evidence is invalid")
     error_tail = item.get("error_tail")
     if not isinstance(error_tail, str):
-        error_tail = "" if verdict == "pass" else f"coverage simulation {verdict}"
+        error_tail = ""
     # The verdict is checked against the literal set above; the termination, failure kind and
     # Cycle Count are written by this package's collector and are not re-checked on read.
     test = SimulationTestOutcome(
@@ -567,16 +462,4 @@ def _coverage_evidence(
     return references
 
 
-def _failure_test(item: Mapping[str, object]) -> dict[str, object]:
-    return {
-        "name": item["test"],
-        # Absent in a result written before observations named Test Runs.
-        **({"test_run": item["test_run"]} if "test_run" in item else {}),
-        "verdict": item["functional"],
-        "passed": item["functional"] == "pass",
-        "failure_kind": item["failure_class"] or "",
-        "error_tail": cast(Mapping[str, object], item["detail"]).get("reason", ""),
-    }
-
-
-__all__ = ["CoverageAggregateExecutor"]
+__all__ = ["CoverageAggregateError", "CoverageAggregateExecutor", "endpoint_collection"]

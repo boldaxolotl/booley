@@ -55,9 +55,6 @@ from mcp.types import (
 )
 from mcp.types import Tool as McpSdkTool
 
-if TYPE_CHECKING:
-    from booley.flows.invocation import BudgetPlan
-
 from booley import __version__
 from booley.config.feature_flags import FeatureConfigError, enabled_features, readable_features
 from booley.config.retired import RetiredConfigError, refuse_retired_config
@@ -66,6 +63,7 @@ from booley.core.boundary import BoundaryError, require_finite_number
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.mcp import (
     call_context,
+    caller_checkout,
     catalog,
     endpoint_process,
     handle_pruning,
@@ -73,11 +71,9 @@ from booley.mcp import (
     job_ownership,
     job_results,
     measure_tool,
-    peer_checkout,
     review_tool,
-    session_peer,
 )
-from booley.mcp.agent_thread import reads_peer, resolve_agent_thread
+from booley.mcp.agent_thread import resolve_agent_thread
 from booley.mcp.application import (
     McpApplication,
     McpDispatchResult,
@@ -88,6 +84,7 @@ from booley.mcp.application import (
     UnknownMcpToolError,
 )
 from booley.mcp.call_context import CallContext, resolve_call_context, resolve_work_dir
+from booley.mcp.caller_checkout import CallerCheckout
 from booley.mcp.job_lifecycle import JobLifecycle, JobPoll, JobResult, OwnedPoll, _poll_status
 from booley.mcp.job_notice import UnreadNotice, target_label
 from booley.mcp.job_ownership import Caller
@@ -98,9 +95,7 @@ from booley.mcp.live_catalog import (
     project_fingerprint,
     selected_directory,
 )
-from booley.mcp.peer_checkout import CallerCheckout
 from booley.mcp.report_encoding import ReportEncoder
-from booley.mcp.session_peer import PeerBoundary
 from booley.mcp.tool_changes import ChangingToolsServer, ToolChanges
 from booley.measurement import mcp_job
 from booley.runtime import job_records as jobrec
@@ -119,7 +114,9 @@ from booley.runtime.mcp_config import (
     DEFAULT_HTTP_PORT,
     DEVELOPER_AGENT_ENV,
     HTTP_ENDPOINT_PATH,
+    HTTP_IDENTITY_PATH,
     HTTP_PORT_ENV,
+    http_identity,
     http_port,
 )
 from booley.runtime.owned_scratch import sweep_stale_scratch
@@ -502,27 +499,6 @@ def _params_to_argv(
     return argv
 
 
-# Watchdog sampling interval while a child may be queued for memory admission.
-# Queue-state reads are a handful of small file stats/reads per tick; 5s keeps
-# the budget accounting within one tick of the truth without measurable IO.
-
-
-async def _wait_with_queue_credit(
-    proc: asyncio.subprocess.Process,
-    timeout: float,
-    is_queued: Callable[[], bool],
-    on_first_active: Callable[[], None] | None,
-) -> bool:
-    """Compatibility delegate to the queue-aware supervisor."""
-    return await endpoint_process._wait_with_queue_credit(
-        proc,
-        timeout,
-        is_queued,
-        on_first_active,
-        tick_seconds=endpoint_process._WATCHDOG_TICK_SECONDS,
-    )
-
-
 async def _run_subprocess(
     cmd: list[str],
     *,
@@ -645,7 +621,7 @@ def _build_mcp_tool_index(mcp_tools: list[dict[str, Any]]) -> dict[str, dict[str
 def _checkout_lines(checkout: Path | None) -> tuple[str, str]:
     """Branch and checkout lines of *checkout*, with what Git metadata cannot say as unknown."""
     try:
-        metadata = peer_checkout.git_checkout_metadata((checkout or Path.cwd()).resolve())
+        metadata = caller_checkout.git_checkout_metadata((checkout or Path.cwd()).resolve())
     except (OSError, ValueError, UnicodeError):
         metadata = None
     if metadata is None:
@@ -653,7 +629,7 @@ def _checkout_lines(checkout: Path | None) -> tuple[str, str]:
     root, git_dir, common_dir = metadata
     kind = "main checkout" if git_dir == common_dir else "worktree"
     return (
-        f"Branch: {peer_checkout.git_branch(git_dir) or 'unknown'}",
+        f"Branch: {caller_checkout.git_branch(git_dir) or 'unknown'}",
         f"Checkout: {root} ({kind})",
     )
 
@@ -1054,20 +1030,6 @@ class _JobManager(JobLifecycle):
         return _dispatch_result(rendered, is_error=exit_code != 0)
 
 
-# Re-check cadence while long-polling a disk-only (adopted) job. Each check
-# is a couple of small file reads; 5s keeps the answer prompt without churn.
-
-
-async def _poll_from_disk(
-    run_id: str, jobs: _JobManager, wait_seconds: float = 0.0
-) -> McpToolContent:
-    """Compose an adopted Job's SDK-independent poll outcome."""
-    state = await jobs.poll_from_disk(
-        run_id, wait_seconds, disk_tick=job_lifecycle._DISK_POLL_TICK_SECONDS
-    )
-    return _render_job_poll(state, jobs)
-
-
 def _render_job_poll(
     state: JobPoll, jobs: _JobManager, caller: Caller | None = None
 ) -> McpToolContent:
@@ -1293,10 +1255,6 @@ async def _dispatch_async_job(
     return _running_handoff_content(text, state.run_id)
 
 
-def _find_attachable_job(name: str, cmd: list[str]) -> str | None:
-    return job_results._find_attachable_job(name, cmd, roots=job_roots())
-
-
 async def _attach_to_job(name: str, run_id: str, jobs: _JobManager) -> McpToolContent:
     """Compose an attached live Job after the lifecycle's inline wait."""
     state = await jobs.poll(
@@ -1426,9 +1384,7 @@ async def _dispatch_booley_mcp_tool(
     cmd = _endpoint_command(name, arguments, mcp_tool_def, mcp_tool_call_counts)
 
     try:
-        mcp_tool_timeout = _mcp_tool_timeout_seconds(
-            name, arguments, mcp_tool_def, context=context
-        )
+        mcp_tool_timeout = _mcp_tool_timeout_seconds(arguments, mcp_tool_def, context=context)
     except ValueError as exc:
         return _error_result(f"ERROR: invalid Flow timeout: {exc}")
     logger.info("Dispatching %s (timeout=%ds): %s", name, mcp_tool_timeout, " ".join(cmd))
@@ -1466,175 +1422,19 @@ async def _dispatch_booley_mcp_tool(
     return _dispatch_result(rendered, is_error=exit_code != 0)
 
 
-def _sim_mcp_tool_timeout_seconds(
-    arguments: dict[str, Any], default: int, context: CallContext
-) -> int:
-    """Whole-invocation Simulation watchdog with mode-aware stage budgets."""
-    from booley.flows.invocation import requested_timeout_ms, resolve_timeout_ms
-    from booley.flows.sim.config import (
-        resolve_sim_build_timeout_ms,
-        resolve_sim_timeout_ms,
-        resolve_sim_trace_convert_timeout_ms,
-    )
-    from booley.flows.sim.mode import SimulationMode, normalize_simulation_mode
-    from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
-
-    work_dir = context.work_dir
-    requested = requested_timeout_ms(arguments)
-    if requested is None:
-        timeout_ms = resolve_sim_timeout_ms(work_dir)
-    else:
-        timeout_ms = resolve_timeout_ms("sim", None, requested)
-    build_timeout_ms = resolve_sim_build_timeout_ms(work_dir)
-    run_s = max(1, timeout_ms // 1000)
-    build_s = max(1, build_timeout_ms // 1000)
-    convert_s = max(1, resolve_sim_trace_convert_timeout_ms(work_dir) // 1000)
-    raw_target = str(arguments.get("target") or "").strip()
-    target_count = _target_count(arguments)
-    mode = normalize_simulation_mode(str(arguments.get("mode") or SimulationMode.SIMULATE.value))
-    try:
-        work_units = (
-            1
-            if arguments.get("resume_from") is not None
-            else resolve_simulation_record_work_units(
-                work_dir, raw_target, arguments.get("test"), None, mode, seed=arguments.get("seed")
-            )
-        )
-    except Exception:  # noqa: BLE001 — malformed project input is graded by the child
-        work_units = target_count
-    planned_s = _sim_planned_timeout_seconds(
-        arguments,
-        mode=mode,
-        target_count=target_count,
-        work_units=work_units,
-        run_s=run_s,
-        build_s=build_s,
-        convert_s=convert_s,
-    )
-    return max(default, planned_s)
-
-
-def _sim_planned_timeout_seconds(
-    arguments: dict[str, Any],
-    *,
-    mode: Any,
-    target_count: int,
-    work_units: int,
-    run_s: int,
-    build_s: int,
-    convert_s: int,
-) -> int:
-    """Sum child stage limits plus finalization slack for one Simulation call."""
-    from booley.flows.base import DEFAULT_TIMEOUT_S
-    from booley.flows.sim.execution.engine import TRACE_CLEANUP_MARGIN_S
-    from booley.flows.sim.mode import SimulationMode
-
-    if mode.elaborates_only:
-        sweep_s = run_s if mode is SimulationMode.ELAB_ONLY_STANDALONE else 0
-        return target_count * build_s + sweep_s + 30
-    if arguments.get("coverage"):
-        trace_s = convert_s if arguments.get("trace") else 0
-        runs_s = work_units * (run_s + DEFAULT_TIMEOUT_S + TRACE_CLEANUP_MARGIN_S + trace_s)
-        targets_s = target_count * (build_s + 30 + DEFAULT_TIMEOUT_S)
-        return runs_s + targets_s + 30
-    planned_s = target_count * build_s + work_units * (DEFAULT_TIMEOUT_S + run_s)
-    if arguments.get("trace"):
-        planned_s += (convert_s + TRACE_CLEANUP_MARGIN_S) * work_units
-    return planned_s + 30
-
-
-def _target_count(arguments: dict[str, Any]) -> int:
-    """Count comma-separated selectors without resolving project state."""
-    raw_target = str(arguments.get("target") or "").strip()
-    return max(1, len([token for token in raw_target.split(",") if token.strip()]))
-
-
-def _implementation_budget_plan(
-    name: str, arguments: dict[str, Any], default: int, context: CallContext
-) -> BudgetPlan:
-    """Plan the pre-spawn watchdog for synthesis or FPGA implementation."""
-    from booley.flows.invocation import BudgetPlan, requested_timeout_ms, resolve_timeout_ms
-
-    timeout_ms = resolve_timeout_ms(
-        name, context.explicit_work_dir, requested_timeout_ms(arguments)
-    )
-    has_baseline = bool(arguments.get("baseline"))
-    work_units = _target_count(arguments) * (2 if has_baseline else 1)
-    return BudgetPlan(
-        timeout_ms=timeout_ms,
-        work_units=work_units,
-        setup_grace_per_unit_s=60,
-        finalize_grace_s=120,
-        outer_floor_s=default,
-    )
-
-
-def _lint_budget_plan(arguments: dict[str, Any], default: int, context: CallContext) -> BudgetPlan:
-    """Plan one active timeout budget for every selected lint Target."""
-    from booley.flows.invocation import BudgetPlan, requested_timeout_ms, resolve_timeout_ms
-
-    timeout_ms = resolve_timeout_ms(
-        "lint", context.explicit_work_dir, requested_timeout_ms(arguments)
-    )
-    work_units = _target_count(arguments)
-    return BudgetPlan(
-        timeout_ms=timeout_ms,
-        work_units=work_units,
-        setup_grace_per_unit_s=0,
-        finalize_grace_s=30,
-        outer_floor_s=default,
-    )
-
-
-def _mutation_mcp_tool_timeout_seconds(
-    arguments: dict[str, Any], default: int, context: CallContext
-) -> int:
-    """Outer MCP wait for a mutation run: its time budget, never less than *default*.
-
-    The budget also sizes ``--count auto``, so a caller who raises ``timeout_ms``
-    must not be cut off at the default wait.
-    """
-    from booley.flows.invocation import requested_timeout_ms, resolve_timeout_ms
-
-    timeout_ms = resolve_timeout_ms(
-        "mutation", context.explicit_work_dir, requested_timeout_ms(arguments)
-    )
-    return max(default, -(-timeout_ms // 1000))
-
-
 def _mcp_tool_timeout_seconds(
-    name: str,
-    arguments: dict[str, Any],
-    mcp_tool_def: dict[str, Any],
-    *,
-    context: CallContext | None = None,
+    arguments: dict[str, Any], mcp_tool_def: dict[str, Any], *, context: CallContext
 ) -> int:
-    """Outer MCP kill budget for a endpoint subprocess.
+    """Outer kill budget for an endpoint subprocess.
 
-    For simulate, the user-facing ``timeout`` argument is the simulator
-    budget in milliseconds. The Flow still needs time after that to
-    close FIFO trace writers, reap bwave, and write reports, so the MCP
-    watchdog must be larger than the sim budget. Dispatch passes the call's
-    resolved *context*; without one it is resolved from *arguments*.
+    The Flow's Job time budget for this call, never less than the definition's
+    default timeout; an endpoint that declares no budget gets that default.
     """
-    from booley.targets.flow_names import canonical
-
-    if context is None:
-        context = resolve_call_context(arguments)
-    name = canonical(name)
     default = int(mcp_tool_def.get("default_timeout") or 600)
-    if name in {"synth", "fpga"}:
-        return _implementation_budget_plan(name, arguments, default, context).outer_timeout_s
-
-    if name == "lint":
-        return _lint_budget_plan(arguments, default, context).outer_timeout_s
-
-    if name == "mutation":
-        return _mutation_mcp_tool_timeout_seconds(arguments, default, context)
-
-    if name != "sim":
+    budget = mcp_tool_def.get("job_time_budget")
+    if budget is None:
         return default
-    return _sim_mcp_tool_timeout_seconds(arguments, default, context)
+    return max(default, budget(arguments, context.explicit_work_dir))
 
 
 def _dispatch_coverage_evidence(arguments: dict[str, Any]) -> McpToolContent:
@@ -2046,7 +1846,7 @@ async def _caller_checkout(
     name, meta = _client_name_and_meta(context, params)
     try:
         return await asyncio.to_thread(
-            peer_checkout.caller_checkout, context.request, client_name=name, metadata=meta
+            caller_checkout.caller_checkout, context.request, client_name=name, metadata=meta
         )
     except Exception:
         logger.debug("Caller checkout lookup unavailable", exc_info=True)
@@ -2058,27 +1858,15 @@ async def _request_context(
     params: CallToolRequestParams,
     caller: CallerCheckout | None,
 ) -> McpRequestContext:
-    """The request's verified inputs, its routed checkout and the agent behind it.
-
-    The agent is advisory: an unexpected lookup failure cannot prevent dispatch.
-    """
+    """The request's verified inputs, its routed checkout and the agent behind it."""
     request = (
         McpRequestContext() if context is None else _application_request_context(context, params)
     )
     if caller is not None and caller.checkout is not None:
         request = replace(request, checkout=caller.checkout)
-    try:
-        name, meta = _client_name_and_meta(context, params)
-        peer = None if caller is None else caller.peer
-        transport = None if context is None else context.request
-        if peer is None and transport is not None and reads_peer(name, meta):
-            # Also retries a boundary lookup that found no peer.
-            peer = await asyncio.to_thread(session_peer.observed_peer, transport)
-        agent = await resolve_agent_thread(name, meta, peer)
-    except Exception:
-        logger.debug("Caller agent lookup unavailable", exc_info=True)
-        return request
-    return replace(request, agent=agent)
+    name, meta = _client_name_and_meta(context, params)
+    transport = None if context is None else context.request
+    return replace(request, agent=resolve_agent_thread(name, meta, transport))
 
 
 def _application_request_context(
@@ -2320,6 +2108,25 @@ def _run_http(port: int) -> None:
     loopback_http.serve(app, sock)
 
 
+def _identity_route(security: Any) -> Any:
+    """A read-only route naming this server as Booley's, under the host and origin checks of ``/mcp``.
+
+    It never touches the session manager, so it opens no MCP session.
+    """
+    from mcp.server.transport_security import TransportSecurityMiddleware
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, Response
+    from starlette.routing import Route
+
+    middleware = TransportSecurityMiddleware(security)
+
+    async def identity(request: Request) -> Response:
+        refusal = await middleware.validate_request(request, False)
+        return refusal or JSONResponse(http_identity())
+
+    return Route(HTTP_IDENTITY_PATH, identity, methods=["GET"])
+
+
 def _streamable_http_app(server: Server):
     """Build Booley's JSON-response HTTP adapter with loopback-only headers."""
     from mcp.server.transport_security import TransportSecuritySettings
@@ -2328,14 +2135,13 @@ def _streamable_http_app(server: Server):
         allowed_hosts=["127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*"],
         allowed_origins=["http://127.0.0.1:*", "http://localhost:*"],
     )
-    return PeerBoundary(
-        server.streamable_http_app(
-            streamable_http_path=HTTP_ENDPOINT_PATH,
-            json_response=True,
-            max_request_body_size=4 * 1024 * 1024,
-            transport_security=security,
-            host=_HTTP_HOST,
-        )
+    return server.streamable_http_app(
+        streamable_http_path=HTTP_ENDPOINT_PATH,
+        json_response=True,
+        max_request_body_size=4 * 1024 * 1024,
+        transport_security=security,
+        host=_HTTP_HOST,
+        custom_starlette_routes=[_identity_route(security)],
     )
 
 

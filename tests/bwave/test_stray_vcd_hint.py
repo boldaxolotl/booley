@@ -10,7 +10,7 @@ def test_dollar_in_dump_name_is_single_quoted(tmp_path):
     dump.write_bytes(b"")
 
     with pytest.raises(SystemExit) as exc:
-        bwave._resolve_gui_target(str(tmp_path))
+        bwave.resolve_gui_target(str(tmp_path))
 
     message = str(exc.value)
     assert f"  bwave register '{dump}' --as ALIAS --build" in message

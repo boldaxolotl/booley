@@ -52,6 +52,17 @@ def test_pr_topology_requires_one_minute_semantic_budget() -> None:
     assert errors == ("release-semantic must enforce a 60-second duration budget",)
 
 
+def test_pr_topology_rejects_job_timeout_not_exceeding_step_timeout() -> None:
+    workflow = _test_workflow()
+    workflow["jobs"]["release-semantic"]["timeout-minutes"] = 3
+
+    errors = semantic.validate_pr_topology(workflow)
+
+    assert errors == (
+        "release-semantic timeout-minutes (3) must exceed its longest step timeout (3)",
+    )
+
+
 @pytest.mark.parametrize("scope", ["actions", "pull-requests"])
 def test_publication_topology_grants_reusable_workflow_permissions(scope: str) -> None:
     publication = yaml.safe_load(

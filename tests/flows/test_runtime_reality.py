@@ -8,16 +8,19 @@ time; no container is ever started.
 from __future__ import annotations
 
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
+from booley.core.host_shell import quote_arg
 from booley.flows import runtime_reality as owner
 from booley.runtime import sandbox_apply, session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
+from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.runtime.test_sandbox_remedy_workflows import VSCODE_INIT
 from tests.sandbox_venue_fake import place
@@ -28,10 +31,11 @@ _BAKE_FIX_VSCODE = _BAKE + VSCODE_INIT
 
 
 @pytest.fixture
-def vscode_owner(monkeypatch):
-    """The Project's Sandbox is a VS Code container on the host."""
+def vscode_owner(monkeypatch, tmp_path, fake_sandbox_attachment):
+    """The Sandbox of the request's ``sandbox_root`` is a VS Code container on the host."""
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(session_runtime, "sandbox_attachment", lambda _root: Attachment.VSCODE)
+    (tmp_path / "main").mkdir()
+    fake_sandbox_attachment(Attachment.VSCODE, tmp_path / "main")
 
 
 @pytest.fixture
@@ -64,6 +68,7 @@ def _request(
         flow_name=flow_name,
         targets=targets,
         project_root=root,
+        sandbox_root=root / "main",
         runtime_available=available,
         inside_sandbox=inside,
         sandbox_command=command if command is not None else (lambda argv: argv),
@@ -133,6 +138,27 @@ def test_missing_binary_fails(tmp_path, lint_core, monkeypatch, vscode_owner):
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     (finding,) = owner.inspect_flow_runtime_reality(_request(tmp_path, inside=True)).findings
     assert finding.fix == _BAKE + sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS
+
+
+def test_remedies_name_the_main_checkout_from_a_linked_worktree(
+    tmp_path, monkeypatch, fake_sandbox_attachment
+):
+    isolate_git(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    main = main_project(tmp_path)
+    linked = snapshot(main)
+    _write_lint_core(linked, {"lint_style": "verilator"})
+    fake_sandbox_attachment(Attachment.VSCODE, main)
+    named = f"`booley init --project {quote_arg(str(main.resolve()))}`"
+
+    # A missing binary names the bake steps; a refused Sandbox entry names the recreate steps.
+    for error in (None, session_runtime.SessionError("sandbox did not start")):
+        probe = _HostProbe(monkeypatch, returncode=1, error=error)
+        request = replace(
+            _request(linked, command=probe.command), project_root=linked, sandbox_root=main
+        )
+        (finding,) = owner.inspect_flow_runtime_reality(request).findings
+        assert named in finding.fix
 
 
 def test_unavailable_runtime_skips(tmp_path, lint_core, monkeypatch):

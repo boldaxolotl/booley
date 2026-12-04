@@ -12,6 +12,22 @@ from tests.conftest import symlink_or_skip
 from tests.fusesoc_test_support import symlinked_booley_dir
 from tests.sharing_error_support import flaky, hold_opens, hold_replaces, no_retry_delay
 
+
+@pytest.mark.parametrize("refused", [False, True], ids=["written", "filesystem-error"])
+def test_persist_run_log_is_best_effort(tmp_path, refused):
+    path = tmp_path / "logs" / "mutant_1.log"
+    if refused:
+        path.parent.write_bytes(b"a file where the log folder belongs")
+    else:
+        path.parent.mkdir()
+        path.write_bytes(f"{run_log.RUN_LOG_HEADER_PREFIX} stale\n".encode())
+
+    relative = run_log.persist_run_log(path, "output\n", root=tmp_path)
+
+    assert relative == ("" if refused else "logs/mutant_1.log")
+    assert refused or path.read_bytes() == b"output\n"
+
+
 # ---------------------------------------------------------------------------
 # write_run_log
 # ---------------------------------------------------------------------------

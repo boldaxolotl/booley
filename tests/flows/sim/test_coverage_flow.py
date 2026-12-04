@@ -13,11 +13,13 @@ from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.coverage_progress import CoverageProgress
 from booley.flows.sim.coverage_record_store import load_coverage_record
 from booley.flows.sim.coverage_reference import REFERENCE_SCHEMA, resolve_coverage_record_reference
+from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import SimulationRecord, collect_pre_sim_firings
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
+from booley.fusesoc import fusesoc_registry
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.filesystem_utils import safe_rmtree
 from tests.flows.sim.fault_point_support import inject_faults
@@ -338,11 +340,8 @@ def test_coverage_simulation_projection_error_tail_is_text(tmp_path, monkeypatch
         assert result.exit_code == exit_code
         projection = json.loads((root / "reports/sim/1/targets/sim_0/simulation.json").read_text())
         error_tail = projection["tests"][0]["error_tail"]
-        if verdict == "pass":
-            assert error_tail == ""
-        else:
-            assert error_tail == "coverage simulation fail"
-            assert "{" not in error_tail
+        # A failed Test Run with no recorded reason reads as a silent plain run's: empty.
+        assert error_tail == ""
 
 
 def _frozen_hook_execution(tmp_path, data, received):
@@ -359,7 +358,9 @@ def _frozen_hook_execution(tmp_path, data, received):
                 timeout_s=SUBPROCESS_TIMEOUT_S,
                 resource_flags=(),
                 commands=received[-1][1],
+                run_cwd=Path("run"),
             )
+            self.pre_sim_sink(evidence)
             return SimulationRunResult(result.verdict, result.output, evidence)
 
     def execution_factory(_handle, options, commands, access):
@@ -417,7 +418,7 @@ def _publish_real_hook_series(request, handle, commands, count):
             timeout_s=SUBPROCESS_TIMEOUT_S,
             resource_flags=(),
             commands=commands,
-            run_cwd=".",
+            run_cwd=Path(),
         )
         assert evidence is not None
         publish_pre_sim_firing(request, evidence, ordinal=ordinal)
@@ -794,9 +795,11 @@ def test_unmatched_coverage_failure_lists_completed_simulation_records(tmp_path,
     from booley.flows.sim import record_presentation as sim_flow
 
     # `SimulateFlow` reaches the unmatched-failure card only for a failed request that matches no prepared plan; no Flow input does.
-    monkeypatch.setattr(sim_flow, "_simulation_record_structured_details", lambda *_args: {})
+    monkeypatch.setattr(
+        sim_flow, "simulation_record_detail", lambda *_args: {}
+    )  # boundary: no Flow input reaches the unmatched card
     finished = SimpleNamespace(
-        manifest_path=tmp_path / "targets/sim_0/record/manifest.json", coverage_reference=object()
+        manifest_path=tmp_path / "targets/sim_0/record/manifest.json", coverage_reference={}
     )
 
     # `SimulateFlow` reaches the unmatched-failure card only for a failed request that matches no prepared plan; no Flow input does.
@@ -1033,18 +1036,53 @@ def test_shared_build_prerequisite_failure_publishes_durable_terminal_results(
     assert progress["pending_targets"] == []
 
 
+def _pre_change_execution(old: str, infrastructure: bool, stage: str):
+    """An execution that records *old* and its class, as a pre-change build or launch did.
+
+    A launch then had its own adapter result file.
+    """
+    from booley.flows.sim.verilator_coverage import SimulationBuildResult
+
+    class Stored(NativeExecution):
+        def build(self, request):
+            if stage == "run":
+                return super().build(request)
+            return SimulationBuildResult(False, old, infrastructure_error=infrastructure)
+
+        def run(self, request):
+            stale = self.evidence_root / f".booley-coverage-adapter-{'a' * 32}.json"
+            stale.write_text("{}", encoding="utf-8")
+            return SimulationRunResult("inconclusive", old, infrastructure_error=True)
+
+    return Stored()
+
+
+def _pre_change_record(invocation: Path, stage: str):
+    from booley.flows.sim.coverage_analysis_input import read_coverage_record
+    from booley.flows.sim.record.store import SimulationRecordStore
+
+    store = SimulationRecordStore(invocation / "record")
+    # A failed launch leaves its coverage work item to be resumed; a failed build finishes it.
+    assert bool(store.scan().interrupted) is (stage == "run")
+    if stage == "build":
+        return read_coverage_record(invocation / "coverage.json").coverage_record
+    # A launch failure ends the collection before a Target projection is published.
+    (retained,) = (invocation / "record").rglob("coverage-record/coverage.json")
+    return load_coverage_record(retained).coverage_record
+
+
 @pytest.mark.parametrize(
-    ("old", "infrastructure"),
+    ("old", "infrastructure", "stage"),
     [
-        ("%Error: rtl/counter.sv:1:8: syntax error", False),
-        ("Project compile inputs changed during coverage preparation", True),
+        ("%Error: rtl/counter.sv:1:8: syntax error", False, "build"),
+        ("Project compile inputs changed during coverage preparation", True, "build"),
+        ("coverage build slot unavailable: slot lost", True, "run"),
     ],
-    ids=["compile-error", "changed-input"],
+    ids=["compile-error", "changed-input", "launch-slot"],
 )
 def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evaluates(
-    tmp_path, monkeypatch, old: str, infrastructure: bool
+    tmp_path, monkeypatch, old: str, infrastructure: bool, stage: str
 ):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
     from booley.flows.sim.coverage_policy import (
         ApprovedWaiverSet,
         CoverageCriterion,
@@ -1052,33 +1090,28 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         evaluate_coverage_record,
     )
     from booley.flows.sim.coverage_record import DurableTargetIdentity
-    from booley.flows.sim.record.store import SimulationRecordStore
-    from booley.flows.sim.verilator_coverage import SimulationBuildResult
-
-    # *old* and its class are what a coverage build recorded before it used the ordinary group.
-    class Stored(NativeExecution):
-        def build(self, request):
-            return SimulationBuildResult(False, old, infrastructure_error=infrastructure)
 
     data = _coverage_project(tmp_path, monkeypatch)
-    result = _coverage(tmp_path, Stored())
+    result = _coverage(tmp_path, _pre_change_execution(old, infrastructure, stage))
 
-    invocation = data.parent / "reports/sim/1/targets/sim_0"
-    loaded = read_coverage_record(invocation / "coverage.json")
-    store = SimulationRecordStore(invocation / "record")
-    assert store.scan().interrupted == ()
-    record = loaded.coverage_record
+    record = _pre_change_record(data.parent / "reports/sim/1/targets/sim_0", stage)
     assert record.target.selector == "sim_0"
     assert result.exit_code == 2
     code = "COV_INFRASTRUCTURE_ERROR" if infrastructure else "COV_COVERAGE_BUILD_FAILED"
-    assert code in result.outcome.report_text
-    # The report quotes an infrastructure message; a design failure stays in the record.
-    assert (old in result.outcome.report_text) is infrastructure
-    grade = result.outcome.detail["records"]["sim_0"]["grade"]
+    if stage == "build":
+        assert code in result.outcome.report_text
+    else:
+        assert code in {item["code"] for item in record.collection["diagnostics"]}
+    # The report quotes the failure, as a plain run's report does.
+    assert old in result.outcome.report_text
+    if stage == "build":
+        grade = result.outcome.detail["records"]["sim_0"]["grade"]
+    else:
+        (grade,) = [run["grade"] for run in result.outcome.detail["targets"]["sim_0"]["test_runs"]]
     assert grade == ("error" if infrastructure else "fail")
     assert record.evaluation["status"] == "not_requested"
     diagnostics = record.collection["diagnostics"]
-    assert [item["message"].endswith(old) for item in diagnostics] == [True]
+    assert diagnostics and all(item["message"].endswith(old) for item in diagnostics)
     criterion = CoverageCriterion(
         DurableTargetIdentity(record.target.identity),
         (CoverageThreshold("line", Fraction(50)),),
@@ -1414,7 +1447,7 @@ def test_failure_reference_encoding_cannot_mask_original_error(tmp_path, monkeyp
 
     monkeypatch.setattr(
         # No input makes reference encoding fail after the coverage reference checkpoint.
-        "booley.flows.sim.record_presentation._report_artifact_reference",
+        "booley.flows.sim.record_presentation.report_artifact_reference",  # boundary: no input fails reference encoding
         fail_reference,
     )
     _public, result = _crash_coverage_publication(
@@ -1695,15 +1728,17 @@ def test_coverage_hook_publication_integrity_failure_keeps_error_category(tmp_pa
 
     original = SimulationRecordStore.publish_pre_sim_evidence
     # The integrity error and its record carrier render the same text; only the type passed here tells them apart.
-    failure_outcome = flow_module._coverage_failure_outcome
+    failure_outcome = flow_module.coverage_failure_outcome
     categories = []
 
     def preserve_category(*args, **kwargs):
-        categories.append(type(args[3]))
+        categories.append(type(args[1]))
         return failure_outcome(*args, **kwargs)
 
     # The integrity error and its record carrier render the same text; only the type passed here tells them apart.
-    monkeypatch.setattr(flow_module, "_coverage_failure_outcome", preserve_category)
+    monkeypatch.setattr(
+        flow_module, "coverage_failure_outcome", preserve_category
+    )  # boundary: spy on the error type passed
 
     def fail_after_publication(store, directory, ordinal, raw, **kwargs):
         original(store, directory, ordinal, raw, **kwargs)
@@ -1730,11 +1765,11 @@ def test_coverage_hook_publication_integrity_failure_keeps_error_category(tmp_pa
 
 
 def _observe_pre_sim_projection(monkeypatch):
-    from booley.flows.sim import record_presentation as flow_module
+    from booley.flows.sim import pre_sim_presentation as flow_module
 
     reads = {"manifest": 0, "preview": 0}
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
-    artifact = flow_module._report_artifact_reference
+    artifact = flow_module.report_artifact_reference
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
     preview = flow_module._pre_sim_preview_record
 
@@ -1747,7 +1782,9 @@ def _observe_pre_sim_projection(monkeypatch):
         return preview(*args)
 
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
-    monkeypatch.setattr(flow_module, "_report_artifact_reference", reference)
+    monkeypatch.setattr(
+        flow_module, "report_artifact_reference", reference
+    )  # boundary: spy on bounded readers
     # Spies on the bounded preview's readers: the Flow result does not show their read counts.
     monkeypatch.setattr(flow_module, "_pre_sim_preview_record", record)
     return reads
@@ -1971,10 +2008,11 @@ def _tree_snapshot(root: Path) -> dict[str, bytes | None]:
     }
 
 
+@pytest.mark.parametrize(("failing", "dry_run"), ((None, True), ("sim_1", True), ("sim_1", False)))
 def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, failing, dry_run
 ):
-    """AC1-AC3: a coverage dry run previews per Target and changes nothing."""
+    """AC1-AC3: a coverage dry run previews per Target; planning errors precede reservation."""
     data = _coverage_project(
         tmp_path,
         monkeypatch,
@@ -1988,6 +2026,17 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
         factory_calls.append(args)
         return NativeExecution()
 
+    preview = SimulationExecution.preview
+
+    # Private seam: both Targets of the test Project always plan.
+    def preview_or_fail(self, handle, *args):
+        if handle.selector == failing:
+            raise fusesoc_registry.FuseSocError("broken")
+        return preview(self, handle, *args)
+
+    monkeypatch.setattr(  # boundary: the test Project's Targets always plan, so planning cannot fail otherwise
+        SimulationExecution, "preview", preview_or_fail
+    )
     before = _tree_snapshot(tmp_path)
 
     result = SimulateFlow(coverage_execution=execution_factory).execute_cli(
@@ -1999,11 +2048,25 @@ def test_coverage_dry_run_previews_each_target_without_admission_or_mutation(
             "--target",
             "sim_0,sim_1",
             "--coverage",
-            "--dry-run",
+            *(["--dry-run"] if dry_run else []),
         ]
     )
 
+    if not dry_run:
+        assert result.exit_code == 2, result.outcome.report_text
+        assert result.outcome.report_text.splitlines()[0] == "sim planning failed: sim_1: broken"
+        assert factory_calls == []
+        # The refusal publishes its report; no Simulation Record is started.
+        assert [path.name for path in (tmp_path / "reports/sim/1").iterdir()] == ["report.json"]
+        return
     lines = ["sim_0: 1 pending work item(s)", "sim_1: 1 pending work item(s)"]
+    if failing:
+        lines[1] = "Dry-run planning failed: sim_1: broken"
+        assert result.exit_code == 2, result.outcome.report_text
+        assert result.outcome.report_text.splitlines() == lines
+        assert result.outcome.detail["aggregate_errors"] == ["sim_1: broken"]
+        assert _tree_snapshot(tmp_path) == before
+        return
     assert result.exit_code == 0, result.outcome.report_text
     assert result.outcome.report_text.splitlines() == lines
     printed = capsys.readouterr().out

@@ -33,7 +33,7 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
     WorkExecutionRequest,
 )
-from booley.flows.sim.record.coverage_execution import _CoverageAggregateError
+from booley.flows.sim.record.coverage_execution import CoverageAggregateError
 from booley.flows.sim.record.model import SimulationResult, create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.run_directory import (
@@ -49,6 +49,7 @@ from booley.runtime.supervised_execution import (
     SupervisedExecutionScope,
     supervised_execution_scope,
 )
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import symlink_or_skip
 from tests.execution_test_support import run_with_recovery_between_read_and_write
 from tests.flows.sim.simulation_record_test_support import (
@@ -307,21 +308,29 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
     project.mkdir()
     (project / "hook.py").write_text(
         "import json, os\n"
+        "run = os.environ['BOOLEY_RUN_CWD']\n"
+        "existed = os.path.isdir(run)\n"
+        "os.makedirs(run, exist_ok=True)\n"
         "print(json.dumps(dict(cwd=os.getcwd(), root=os.environ['BOOLEY_PROJECT_ROOT'], "
-        "run=os.environ['BOOLEY_RUN_CWD'])))\n",
+        "run=run, existed=existed, link=os.path.islink(os.path.join(run, 'hook.py')))))\n",
         encoding="utf-8",
     )
     command = shlex.quote(sys.executable) + " hook.py"
     config = project / ".booley"
     config.mkdir()
+    own = configured == "own"  # ``sim-run-view`` with no ``run_cwd`` (#6424)
     (config / "booley.toml").write_text(
-        "[flows.sim]\nrun_cwd = "
-        + json.dumps(configured)
+        "[flows.sim]\n"
+        + ("" if own else "run_cwd = " + json.dumps(configured))
         + "\npre_run_commands = "
         + json.dumps([command])
-        + "\n",
+        + ('\n[features]\nenable = ["sim-run-view"]\n' if own else "\n"),
         encoding="utf-8",
     )
+    if own:
+        init_repo(project)
+        commit_all(project)
+        configured = ".booley/.runtime/sim-runs/{record}/{test}/{attempt}"
     templated = "{" in configured
     if not templated:
         (project / configured).mkdir(parents=True)
@@ -329,12 +338,12 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
     def configure(document):
         document["workload"]["run_cwd"] = {
             "configured": configured,
-            "kind": "templated" if templated else "literal",
-            "placeholders": ["test", "attempt"] if templated else [],
+            "kind": "own" if own else "templated" if templated else "literal",
+            "placeholders": [n for n in ("record", "test", "attempt") if "{" + n in configured],
         }
         document["work_items"][0]["run_directory"] = {
             "configured": configured,
-            "kind": "templated" if templated else "literal",
+            "kind": "own" if own else "templated" if templated else "literal",
             "collision_template": "runs/test/attempt" if templated else configured,
         }
 
@@ -344,10 +353,11 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
 
 
 @pytest.mark.parametrize("route", ["shared", "legacy-per-test"])
-@pytest.mark.parametrize("configured", ["runs/literal", "runs/{test}/{attempt}"])
+@pytest.mark.parametrize("configured", ["runs/literal", "runs/{test}/{attempt}", "own"])
 def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, configured: str
 ) -> None:
+    isolate_git(tmp_path, monkeypatch)
     project, plan, disclosures = _project_relative_hook_simulation_record(
         tmp_path, route, configured
     )
@@ -362,19 +372,23 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     assert Path(captured["cwd"]).resolve() == project.resolve()
     assert Path(captured["root"]).resolve() == project.resolve()
     run = Path(captured["run"])
-    if route != "legacy-per-test":
+    assert captured["existed"] is True
+    assert [p for p in project.rglob("*") if "{" in p.name or "}" in p.name] == []
+    own = configured == "own"
+    assert captured["link"] is own  # the hook sees the Project's file through its own directory
+    if route != "legacy-per-test" or "{" in configured or own:
         attempt = json.loads((request.attempt_directory / "attempt.json").read_text())
         assert run.resolve() == Path(attempt["run_directory"]["resolved"]).resolve()
         assert run.resolve() != project.resolve()
-    elif "{" not in configured:
-        assert run.resolve() == (project / configured).resolve()
     else:
-        assert run.is_absolute() and run.resolve().is_relative_to(project.resolve())
+        assert run.resolve() == (project / configured).resolve()
     assert result.document["grade"] == "pass"
     assert counters["launch"] == 1
     if "{" in configured:
         # Booley-created parents of the templated attempt directory are cleaned up.
         assert list((project / "runs").iterdir()) == []
+    if own:
+        assert run.is_dir()  # the coordinator, not this executor, keeps or discards it
     builds = list(store.root.rglob("build-result.json"))
     assert len(builds) == 1
     assert result.document["build_result"]["sharing"] == (
@@ -498,6 +512,7 @@ def _pre_sim_adapter(
             evidence = PreSimEvidence(
                 (command,), (request.test.name,), status, 0.2, detail, returncode=returncode
             )
+            self.pre_sim_sink(evidence)
             return SimulationRunResult(
                 "elab_error", evidence.detail, evidence, infrastructure_error=infrastructure
             )
@@ -540,8 +555,8 @@ def test_coverage_aggregate_preserves_pre_sim_failure_observation(tmp_path: Path
 
 
 def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Path) -> None:
-    # Private: `detail["evaluation"]` is only on this exception type, which no public path re-exports.
-    with pytest.raises(_CoverageAggregateError, match="missing-vector-generator") as raised:
+    # `detail["evaluation"]` is only on this exception type.
+    with pytest.raises(CoverageAggregateError, match="missing-vector-generator") as raised:
         _run_coverage_simulation_record(
             tmp_path,
             _pre_sim_adapter(

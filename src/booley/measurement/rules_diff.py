@@ -115,10 +115,11 @@ class RuleChange:
 
 
 class AmberReason(StrEnum):
-    """The only two things that turn the header amber; the value is the wording."""
+    """What turns the header amber; the value is the wording."""
 
     RULES_LOOSENED = "rules loosened"
     TESTS_CHANGED = "tests changed"
+    WAIVERS_ADDED = "coverage waivers added"
 
 
 @dataclass(frozen=True)

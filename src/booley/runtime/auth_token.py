@@ -260,7 +260,11 @@ def _gateway_credential(app: str) -> EffectiveCredential | None:
 
 
 def effective_credential(
-    app: str = APP_CLAUDE, policy: str = "subscription", *, home: Path | None = None
+    app: str = APP_CLAUDE,
+    policy: str = "subscription",
+    *,
+    home: Path | None = None,
+    sandbox_login: bool = False,
 ) -> EffectiveCredential | None:
     """Resolve which credential *app*'s agents would actually use under *policy*.
 
@@ -269,7 +273,7 @@ def effective_credential(
     """
     if policy == GATEWAY_AUTH:
         return _gateway_credential(app)
-    return _native_credential(app, policy, home=home)
+    return _native_credential(app, policy, home=home, sandbox_login=sandbox_login)
 
 
 def login_credential(
@@ -297,7 +301,7 @@ def cli_logged_in(app: str, policy: str = "subscription", *, home: Path | None =
 
 
 def _native_credential(
-    app: str, policy: str, *, home: Path | None = None
+    app: str, policy: str, *, home: Path | None = None, sandbox_login: bool = False
 ) -> EffectiveCredential | None:
     """Resolve which credential *app*'s agents would actually use, CLI-style.
 
@@ -331,7 +335,8 @@ def _native_credential(
         return None
 
     env_token = (os.environ.get(cred.env_var) or "").strip()
-    stored = None if env_token else read_stored_token(app, home=home)
+    skip_stored = sandbox_login and policy == "subscription"
+    stored = None if env_token or skip_stored else read_stored_token(app, home=home)
     subs_path = subscription_creds_path(app, home=home)
     has_subscription = subscription_available(app, policy, subs_path)
     subscription_desc = f"the subscription login at {subs_path}"
@@ -606,24 +611,12 @@ def _require_workspace_id(value: str) -> None:
         )
 
 
-def credential_plan(
-    app: str = APP_CLAUDE, policy: str = "subscription", *, home: Path | None = None
-) -> CredentialPlan:
-    """Resolve once, keeping secrets out of repr and serialized metadata."""
-    allowed = allowed_credential_keys(app, policy)
-    if app not in CREDENTIALS:
-        return CredentialPlan(app, policy, None, allowed, ())
-    values = {}
-    for key in sorted(allowed - SCRUB_ONLY_ENV_KEYS):
-        if key == WORKSPACE_ID_ENV:
-            _require_workspace_id(os.environ.get(key, ""))
-        value = (os.environ.get(key) or "").strip()
-        if not value and key == CREDENTIALS[app].env_var:
-            value = read_stored_token(app, home=home) or ""
-        if value:
-            if any(character.isspace() for character in value):
-                raise ValueError("credential contains whitespace; cannot forward it safely")
-            values[key] = value
+def _plan_seeds(
+    app: str, policy: str, home: Path | None, *, use_host_login: bool
+) -> tuple[Path | None, Path | None, Path | None]:
+    """Host login, stored-token, and Claude config seed paths for *app* under *policy*."""
+    if not use_host_login:
+        return (None, None, None)
     login = subscription_creds_path(app, home=home)
     subscription = (
         login
@@ -642,10 +635,39 @@ def credential_plan(
     if config is not None:
         inspect_config_seed(config, policy)
         config = config if config.is_file() else None
+    return (subscription, token_seed, config)
+
+
+def credential_plan(
+    app: str = APP_CLAUDE,
+    policy: str = "subscription",
+    *,
+    home: Path | None = None,
+    sandbox_login: bool = False,
+) -> CredentialPlan:
+    """Resolve once, keeping secrets out of repr and serialized metadata."""
+    allowed = allowed_credential_keys(app, policy)
+    if app not in CREDENTIALS:
+        return CredentialPlan(app, policy, None, allowed, ())
+    use_host_login = not (sandbox_login and policy == "subscription")
+    values: dict[str, str] = {}
+    for key in sorted(allowed - SCRUB_ONLY_ENV_KEYS):
+        if key == WORKSPACE_ID_ENV:
+            _require_workspace_id(os.environ.get(key, ""))
+        value = (os.environ.get(key) or "").strip()
+        if not value and use_host_login and key == CREDENTIALS[app].env_var:
+            value = read_stored_token(app, home=home) or ""
+        if value:
+            if any(character.isspace() for character in value):
+                raise ValueError("credential contains whitespace; cannot forward it safely")
+            values[key] = value
+    subscription, token_seed, config = _plan_seeds(
+        app, policy, home, use_host_login=use_host_login
+    )
     return CredentialPlan(
         app,
         policy,
-        effective_credential(app, policy, home=home),
+        effective_credential(app, policy, home=home, sandbox_login=sandbox_login),
         allowed,
         tuple(sorted(values.items())),
         subscription,
@@ -698,8 +720,14 @@ def credential_warnings(plan: CredentialPlan) -> tuple[str, ...]:
     return ()
 
 
-def missing_credential_fix(cli: str, policy: str) -> str:
+def missing_credential_fix(cli: str, policy: str, *, sandbox_login: bool = False) -> str:
     """The sign-in that *policy* accepts for *cli* (see ``allowed_credential_keys``)."""
+    if sandbox_login and policy == "subscription":
+        from booley.runtime.t3code_policy import signin_action_name
+
+        action = signin_action_name(cli)
+        if action is not None:
+            return f"run '{action}' in T3 Code"
     if cli == APP_CLAUDE:
         if policy == "api_key":
             return f"export {API_KEY_ENV[cli]}"

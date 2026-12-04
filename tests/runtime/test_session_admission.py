@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.session_issuance_support import write_leftover_start_claim
 from tests.time_budget import scaled
 
 from booley.config.host_config import host_config_path
@@ -74,7 +75,7 @@ def _headless_inspection(container_id: str, name: str, root: Path) -> dict:
 
 
 def _host_config(text: str) -> Path:
-    """Write the user's host config; the claim store requires private directories."""
+    """Write the user's host config in directories the private stores accept."""
     path = host_config_path()
     for directory in (config_dir().parent, config_dir()):
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -140,31 +141,23 @@ def test_new_sandbox_at_cap_is_refused_with_live_project_and_age(
     assert "existing" in message
 
 
-def test_pending_editor_claim_takes_the_last_slot_and_is_idempotent(tmp_path: Path) -> None:
-    first = tmp_path / "first"
-    second = tmp_path / "second"
-    first.mkdir()
-    second.mkdir()
-    _cap(1)
-
-    assert session_admission.claim_vscode_start(first) is True
-    assert session_admission.claim_vscode_start(first) is False
-    with pytest.raises(session_admission.AdmissionError, match="pending editor start"):
-        session_admission.claim_vscode_start(second)
-    with pytest.raises(session_admission.AdmissionError, match="pending editor start"):
-        session_admission.admit_start(first, target_name="headless")
-    assert session_admission.clear_vscode_claim(first) is True
-    assert session_admission.claim_vscode_start(second) is True
-
-
-def test_headless_start_does_not_consume_own_editor_claim_below_cap(tmp_path: Path) -> None:
+@pytest.mark.parametrize("entry", ["admit", "status", "down"])
+def test_leftover_start_claim_is_ignored(tmp_path: Path, docker: FakeDocker, entry: str) -> None:
+    """A claim file an earlier version left neither holds a slot nor shows in any command."""
     project = tmp_path / "project"
     project.mkdir()
-    _cap(2)
+    _cap(1)
+    write_leftover_start_claim(project)
+    write_leftover_start_claim(tmp_path / "elsewhere")
+    docker.answer("inspect", code=1, stderr="No such object")
 
-    assert session_admission.claim_vscode_start(project)
-    with pytest.raises(session_admission.AdmissionError, match="pending editor start"):
+    if entry == "admit":
         session_admission.admit_start(project, target_name="headless")
+    elif entry == "status":
+        assert session_runtime.status(project) == "absent", "status must ignore the claim"
+    else:
+        result = session_runtime.down(project)
+        assert result == session_runtime.DownResult(), "down must ignore the claim"
 
 
 def test_invalid_host_policy_is_an_admission_error(tmp_path: Path) -> None:
@@ -272,47 +265,9 @@ def test_running_exact_target_is_idempotent_at_cap(tmp_path: Path, docker: FakeD
     session_admission.admit_start(project, target_name="headless")
 
 
-def test_claim_reconciliation_uses_observed_container_state_not_cross_clock(
-    tmp_path: Path, docker: FakeDocker
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    document = _vscode_inspection(project)
-    _serve(docker, {"editor-id": document})
-    _cap(2)
-
-    assert session_admission.claim_vscode_start(
-        project, now=datetime(2026, 9, 27, 8, 0, 0, 900000, tzinfo=UTC)
-    )
-    assert session_admission.has_pending_claim(project)
-
-    document["State"]["StartedAt"] = "2026-09-27T08:00:01.000001Z"
-    _serve(docker, {"editor-id": document})
-    assert not session_admission.has_pending_claim(project)
-
-
-def test_claim_for_moved_project_can_be_reconciled_and_cleared(
-    tmp_path: Path, docker: FakeDocker
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    project_id = dc.canonical_project_id(project)
-    _cap(2)
-    assert session_admission.claim_vscode_start(project)
-    project.rmdir()
-
-    _serve(docker, {"editor-id": _vscode_inspection(project, project_id=project_id)})
-    assert not session_admission.has_pending_claim(project)
-
-    project.mkdir()
-    _serve(docker, {})
-    assert session_admission.claim_vscode_start(project)
-    project.rmdir()
-    assert session_admission.clear_vscode_claim(project)
-
-
-def test_vscode_cleanup_rejects_mismatched_sealed_project_identity(
-    tmp_path: Path, docker: FakeDocker
+@pytest.mark.parametrize("entry", ["cleanup", "admit"])
+def test_mismatched_sealed_project_identity_is_refused(
+    tmp_path: Path, docker: FakeDocker, entry: str
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -326,7 +281,10 @@ def test_vscode_cleanup_rejects_mismatched_sealed_project_identity(
     )
 
     with pytest.raises(session_admission.AdmissionError, match="identity disagrees"):
-        session_admission.vscode_sandboxes(project)
+        if entry == "admit":
+            session_admission.admit_start(project, target_name="headless")
+        else:
+            session_admission.vscode_sandboxes(project)
 
 
 def test_unrelated_stopped_sandbox_is_not_in_admission_boundary(
@@ -343,30 +301,6 @@ def test_unrelated_stopped_sandbox_is_not_in_admission_boundary(
 
     session_admission.admit_start(project, target_name="headless")
     assert not any("-a" in call for call in docker.calls)
-
-
-@pytest.mark.parametrize(
-    ("claim_text", "message"),
-    [
-        ("{}", "does not name a Project Root"),
-        ("[]", "does not name a Project Root"),
-        ("not json", "cannot read"),
-        (None, "cannot inspect"),
-    ],
-)
-def test_unreadable_claim_fails_closed(
-    tmp_path: Path, docker: FakeDocker, claim_text: str | None, message: str
-) -> None:
-    """A corrupt claim, or a claimed editor that vanishes during inspection, refuses."""
-    project, claim = _pending_claim(tmp_path)
-    if claim_text is None:
-        docker.answer("ps", "-a", stdout=f"gone\teditor\t{project}\n")
-        docker.answer("inspect", code=1, stderr="no such container")
-    else:
-        claim.write_text(claim_text, encoding="utf-8")
-
-    with pytest.raises(session_admission.AdmissionError, match=message):
-        session_admission.admit_start(project, target_name="headless")
 
 
 @pytest.mark.parametrize("canonical", [False, True])
@@ -419,91 +353,23 @@ def _issued_labels(project: Path) -> dict[str, str]:
     return dict(label.split("=", 1) for label in session_issuance.labels(issuance))
 
 
-@pytest.mark.parametrize("foreign", [False, True])
-@pytest.mark.parametrize("running", [False, True])
-def test_admission_accepts_real_issuance_labels(tmp_path, docker, foreign, running):
+def test_admission_accepts_real_issuance_labels(tmp_path, docker):
     project = tmp_path / "project"
     project.mkdir()
-    requester = tmp_path / "requester" if foreign else project
-    requester.mkdir(exist_ok=True)
     _cap(4)
-    assert session_admission.claim_vscode_start(project)
-    document = _vscode_inspection(
-        project,
-        running=running,
-        started="2026-09-27T08:00:00Z" if running else "0001-01-01T00:00:00Z",
-    )
+    document = _vscode_inspection(project, running=True, started="2026-09-27T08:00:00Z")
     document["Config"]["Labels"].update(_issued_labels(project))
     _serve(docker, {"editor-id": document})
-    session_admission.admit_start(requester, target_name="headless")
-    assert not session_admission.has_pending_claim(project)
+    session_admission.admit_start(project, target_name="headless")
 
 
-@pytest.mark.parametrize("entry", ["claim", "inventory"])
-def test_editor_boundaries_accept_real_issuance_labels(tmp_path, docker, entry):
+def test_editor_boundaries_accept_real_issuance_labels(tmp_path, docker):
     project = tmp_path / "project"
     project.mkdir()
     document = _vscode_inspection(project, running=True, started="2026-09-27T08:00:00Z")
     document["Config"]["Labels"].update(_issued_labels(project))
     _serve(docker, {"editor-id": document})
-    if entry == "claim":
-        assert not session_admission.claim_vscode_start(project)
-    else:
-        assert session_admission.vscode_sandboxes(project)[0].container_id == "editor-id"
-
-
-@pytest.mark.parametrize("cap", [2, 3])
-@pytest.mark.parametrize("running", [False, True])
-def test_foreign_mismatch_retains_reservation_and_reports_recovery(
-    tmp_path, caplog, docker, cap, running
-):
-    project = tmp_path / "project space"
-    project.mkdir()
-    requester = tmp_path / "requester"
-    requester.mkdir()
-    _cap(cap)
-    assert session_admission.claim_vscode_start(project)
-    mismatched = _vscode_inspection(
-        project,
-        project_id="wrong",
-        running=running,
-        started="2026-09-27T08:00:00Z" if running else "0001-01-01T00:00:00Z",
-    )
-    _serve(docker, {"editor-id": mismatched})
-    if cap == 2 and running:
-        with pytest.raises(session_admission.AdmissionError) as caught:
-            session_admission.admit_start(requester, target_name="headless")
-        assert session_admission.shell_command(["docker", "rm", "editor-id"]) in str(caught.value)
-    else:
-        session_admission.admit_start(requester, target_name="headless")
-    assert session_admission.shell_command(["docker", "stop", "editor-id"]) in caplog.text
-    assert session_admission.shell_command(["docker", "rm", "editor-id"]) in caplog.text
-    assert (
-        session_admission.shell_command(["booley", "session", "down", "--project"]) in caplog.text
-    )
-    assert (session_admission.claim_store().path(str(project))).exists()
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("baseline", [False, True])
-def test_matching_container_cannot_hide_own_mismatch(tmp_path, docker, reverse, baseline):
-    project = tmp_path / "project"
-    project.mkdir()
-    _cap(5)
-    bad = _vscode_inspection(project, project_id="wrong")
-    if baseline:
-        # A historical valid baseline later drifts to another Project identity.
-        bad["Config"]["Labels"].update(_issued_labels(project))
-        _serve(docker, {"bad": bad})
-    assert session_admission.claim_vscode_start(project)
-    bad["Config"]["Labels"]["booley.project-id"] = "wrong"
-    good = _vscode_inspection(project)
-    good["Config"]["Labels"].update(_issued_labels(project))
-    pairs = [("good", good), ("bad", bad)]
-    _serve(docker, dict(reversed(pairs) if reverse else pairs))
-    with pytest.raises(session_admission.AdmissionError, match="identity disagrees"):
-        session_admission.admit_start(project, target_name="headless")
-    assert (session_admission.claim_store().path(str(project))).exists()
+    assert session_admission.vscode_sandboxes(project)[0].container_id == "editor-id"
 
 
 def test_deleted_root_observed_spelling_is_verified_before_label_acceptance(
@@ -563,7 +429,7 @@ def test_capacity_refusal_names_owner_recovery(tmp_path, monkeypatch, docker, vs
         assert f"'--project' '{tmp_path.resolve()}{os.sep}A&B''s $work'" in message
 
 
-def test_project_root_identity_preserves_posix_case_and_symlinks(tmp_path):
+def test_project_root_identity_preserves_posix_case_and_symlinks(tmp_path, docker):
     upper, lower = tmp_path / "Project", tmp_path / "project"
     upper.mkdir()
     lower.mkdir(exist_ok=True)
@@ -572,9 +438,10 @@ def test_project_root_identity_preserves_posix_case_and_symlinks(tmp_path):
     assert not platform_paths.same_host_path(str(upper), str(lower))
     alias = tmp_path / "alias"
     alias.symlink_to(upper, target_is_directory=True)
-    _cap(1)
-    assert session_admission.claim_vscode_start(alias)
-    assert session_admission.claim_store().path(str(upper.resolve())).exists()
+    _serve(docker, {"editor-id": _vscode_inspection(upper)})
+    assert session_admission.vscode_sandboxes(alias)[0].container_id == "editor-id"
+    _serve(docker, {"editor-id": _vscode_inspection(lower)})
+    assert session_admission.vscode_sandboxes(alias) == ()
     assert platform_paths.same_host_path(str(alias), str(upper))
 
 
@@ -615,33 +482,6 @@ def test_project_inventory_still_inspects_possible_sandboxes(
     with pytest.raises(session_admission.AdmissionError):
         session_admission.running_project_sandboxes(project)
     assert _inspected(docker) == ["odd-id"]
-
-
-def _pending_claim(tmp_path: Path) -> tuple[Path, Path]:
-    project = tmp_path / "project"
-    project.mkdir()
-    _cap(1)
-    assert session_admission.claim_vscode_start(project)
-    return project, session_admission.claim_store().path(str(project.resolve()))
-
-
-@pytest.mark.parametrize("held", [1, 99])
-def test_claim_clear_retries_a_sharing_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, held: int
-) -> None:
-    """A transient violation is retried to success; a lasting one raises after retrying."""
-    from tests.sharing_error_support import hold_unlinks
-
-    project, claim = _pending_claim(tmp_path)
-    attempts = hold_unlinks(monkeypatch, {claim: held})
-    if held == 1:
-        assert session_admission.clear_vscode_claim(project) is True
-        assert attempts[claim] == 2
-        assert not claim.exists()
-    else:
-        with pytest.raises(PermissionError):
-            session_admission.clear_vscode_claim(project)
-        assert attempts[claim] > 1
 
 
 def _relay_hinted_row(project: Path) -> str:
@@ -706,24 +546,6 @@ def test_project_inventory_classifies_relay_hinted_row(
     assert _inspected(docker) == ["hinted-id"] * inspections
 
 
-@pytest.mark.parametrize(("listed", "inspections"), [("editor", 1), ("other-name", 2)])
-def test_claim_inspects_each_listed_editor_once(
-    tmp_path: Path, docker: FakeDocker, listed: str, inspections: int
-) -> None:
-    """The admission snapshot reuses an inspection only when ID and name both match."""
-    project = tmp_path / "project"
-    project.mkdir()
-    documents = [_vscode_inspection(project, running=True, started="2026-09-27T08:00:00Z")]
-    if listed != "editor":
-        documents.insert(0, {**documents[0], "Name": f"/{listed}"})
-    docker.answer("ps", stdout=f"editor-id\t{listed}\n")
-    docker.answer("ps", "-a", stdout=f"editor-id\teditor\t{project}\n")
-    docker.answer_in_turn("inspect", answers=[(0, json.dumps(d), "") for d in documents])
-
-    assert session_admission.claim_vscode_start(project) is False
-    assert _inspected(docker) == ["editor-id"] * inspections
-
-
 # ---------------------------------------------------------------------------
 # Bounded commands (real processes, no Docker needed)
 # ---------------------------------------------------------------------------
@@ -743,10 +565,10 @@ def _hung_docker(timeouts: list[float | None], hung: list[str]):
     def run(args: list[str], timeout: int):
         assert args[:1] == ["ps"], args
         timeouts.append(timeout)
-        # Private: the runner the Session runtime injects (`_docker_runner` wraps it).
+        # The runner the Session runtime injects (`docker_runner` wraps it).
         # Production's 30 s bound cannot elapse within a test, so no public entry point
         # shows a hung listing ending.
-        return session_runtime._run(hung, timeout=scaled(1) if timeout else None)
+        return session_runtime.run_argv(hung, timeout=scaled(1) if timeout else None)
 
     return run
 

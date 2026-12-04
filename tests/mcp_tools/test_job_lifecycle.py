@@ -233,7 +233,8 @@ async def test_launch_failure_is_terminal(context):
 
 @pytest.mark.asyncio
 async def test_detached_poll_and_duplicate_attach_across_instances(context):
-    jobs = JobLifecycle()
+    activity = Activity()
+    jobs = JobLifecycle(activity)
     cmd = gated_command(context)
     submission = await jobs.submit_and_wait(
         "lint", cmd, JOB_TIMEOUT, context=context, wait_seconds=0
@@ -242,6 +243,7 @@ async def test_detached_poll_and_duplicate_attach_across_instances(context):
     try:
         await wait_until((context.work_dir / "ready").exists)
         assert (await jobs.poll(run_id, 0)).status == "running"
+        assert (activity.starts, activity.ends) == (1, 0)  # a detached Job keeps the server busy
         restarted = JobLifecycle()
         attached = await restarted.submit_and_wait(
             "lint", cmd, JOB_TIMEOUT, context=context, wait_seconds=0
@@ -254,6 +256,7 @@ async def test_detached_poll_and_duplicate_attach_across_instances(context):
         assert adopted.result.report_fresh is True
         result = await jobs.poll(run_id, WAIT_TIMEOUT)
         assert result.result.stdout.strip() == "completed"
+        assert activity.ends == 1
     finally:
         await stop_jobs(jobs, run_id)
 
@@ -330,37 +333,6 @@ async def test_cancelled_job_staged_inputs_are_removed_on_recovery(context, monk
         assert not (run / "firmware.hex").is_symlink()
         assert list(run.iterdir()) == []
         assert list(records.glob("*.json")) == []
-    finally:
-        await stop_jobs(jobs, run_id)
-
-
-@pytest.mark.asyncio
-async def test_cancelled_job_projection_temporary_is_removed_on_recovery(context):
-    """A cancelled Job's half-published core projection is swept in the Job's checkout."""
-    from tests.test_core_projection import _project, _temporaries
-
-    root, _core = _project(context.work_dir)
-    job_context = dataclasses.replace(context, explicit_work_dir=root)
-    jobs = JobLifecycle()
-    script = f"""
-        from pathlib import Path
-        import time
-        from booley.fusesoc.core_projection import reconcile_projected_cores
-
-        def block(*_args):
-            Path({str(root / "ready")!r}).write_text("ready")
-            time.sleep({2 * hang_guard_s()})
-
-        Path.replace = block
-        reconcile_projected_cores(Path({str(root)!r}))
-    """
-    run_id = jobs.submit("lint", command(script), JOB_TIMEOUT, context=job_context)
-    try:
-        await wait_until((root / "ready").exists)
-        assert len(_temporaries(root)) == 1
-        assert await jobs.cancel(run_id) == "running"
-        await jobs.poll(run_id)
-        assert _temporaries(root) == []
     finally:
         await stop_jobs(jobs, run_id)
 

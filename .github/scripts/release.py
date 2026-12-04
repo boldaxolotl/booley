@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare Booley's release tree, set and check its version, move demo pins, decide readiness.
+"""Prepare and version Booley's release, move demo pins, decide readiness and tags, verify it.
 
 ``prepare --target X.Y.Z --notes-file PATH`` cuts the changelog entry, sets the version,
 writes the entry's release notes to PATH and checks the result; with ``--dry-run`` in
@@ -10,13 +10,29 @@ and the notes. A failure names its step.
 with ``--notes-file``, also validates the changelog against those release notes.
 ``update-demo-pins --commit SHA`` rewrites every Booley pin of the demo commit.
 ``repin-demo --target X.Y.Z`` commits, in a temporary clone of the demo
-repository, a pin of its Sandbox Image to that release by digest; only with
-``--push`` does it push that branch and open a pull request (see
-``release_demo``). No other command needs the network.
+repository, a pin of the Fly demo image's Sandbox Image to that release by
+digest; only with ``--push`` does it push that branch and open a pull request
+(see ``release_demo``).
+``open-release-pr --target X.Y.Z`` pushes the release commit at HEAD to ``release/X.Y.Z``
+and opens its pull request, described by the changelog entry; ``notify`` opens an issue
+for a release stage that failed or skipped for cause, or comments on the open one with
+that title (see ``release_github``).
+``gather-readiness-evidence --event E [--requested-version V]`` prints the evidence
+record of the checkout and the published state, as JSON, and writes nothing (see
+``release_readiness_evidence``).
+``gather-publication-evidence --target X.Y.Z`` prints, as JSON, what release X.Y.Z
+published (see ``release_publication_evidence``).
+``gather-tag-evidence``, ``decide-tag`` and ``check-foreign-commits`` record and decide
+whether a merged release pull request may be tagged (see ``release_tag``); they exit 0 on
+every decided outcome.
+Only ``repin-demo``, the gather commands, ``open-release-pr`` and ``notify`` need the network.
 ``decide-readiness --event E [--requested-version V] --evidence FILE`` selects the
 version from the trigger and prints the outcome the evidence record in FILE decides
-(see ``release_readiness``). Exit status 0 on success, including every decided
-readiness outcome (``fail`` too), 2 on any failure.
+(see ``release_readiness``).
+``verify-publication --target X.Y.Z --evidence FILE`` prints the verdict on the
+publication record in FILE (see ``release_publication``).
+Exit status 0 on success, including every decided readiness outcome (``fail`` too) and
+both publication verdicts, 2 on any failure.
 """
 
 from __future__ import annotations
@@ -46,11 +62,17 @@ sys.dont_write_bytecode = True
 
 import release_changelog
 import release_demo
+import release_github
+import release_publication
+import release_publication_evidence
 import release_readiness
+import release_readiness_evidence
+import release_tag
+import release_tag_evidence
 
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_layout import BooleyLayoutError, reject_retired_path
-from booley.core.boundary import as_str
+from booley.core.boundary import as_str, parse_positive_int_arg
 from booley.runtime.changelog import ChangelogError, parse_stable_version
 
 # POSIX extended and Python syntax alike, so ``git grep`` and the surface share it.
@@ -160,6 +182,21 @@ DEMO_PINS = (
         "QA mission Project pin",
         "qa/missions/picorv32/MISSION.md",
         re.compile(r"booley-prj-picorv32 @\s+`(?P<version>[0-9a-f]{40})`"),
+    ),
+)
+
+# QA's pins of the upstream PicoRV32 commit. Each must equal the demo contract's
+# ``upstream_ref``, which Renovate bumps alone; ``tests/ci/test_release.py`` checks it.
+UPSTREAM_PINS = (
+    Surface(
+        "QA mission upstream RTL pin",
+        "qa/missions/picorv32/MISSION.md",
+        re.compile(r"YosysHQ/picorv32 @\s+`(?P<version>[0-9a-f]{40})`"),
+    ),
+    Surface(
+        "QA runbook upstream RTL checkout",
+        "qa/shared/t3/RUNBOOK.md",
+        re.compile(r"switch -q -c qa/<short> (?P<version>[0-9a-f]{40})$", re.MULTILINE),
     ),
 )
 
@@ -444,22 +481,83 @@ def _parser() -> argparse.ArgumentParser:
     pins.add_argument("--commit", required=True, help="full demo commit SHA")
     _add_repin_parser(commands)
     _add_readiness_parser(commands)
+    _add_tag_parser(commands)
+    _add_publication_parser(commands)
+    _add_github_parsers(commands)
     return parser
+
+
+def _add_publication_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    gatherer = commands.add_parser(
+        "gather-publication-evidence",
+        help="print the evidence record verify-publication reads",
+        description=release_publication_evidence.__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    verifier = commands.add_parser(
+        "verify-publication",
+        help="verify that release --target is published in full",
+        description=release_publication.__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    for command in (gatherer, verifier):
+        command.add_argument("--target", required=True)
+    verifier.add_argument("--evidence", type=Path, required=True, help="evidence record JSON file")
+
+
+def _add_github_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    opener = commands.add_parser("open-release-pr", help="push and open the release pull request")
+    opener.add_argument("--target", required=True)
+    notifier = commands.add_parser("notify", help="report a failed or skipped stage in an issue")
+    notifier.add_argument("--stage", required=True, help="release stage, such as prepare")
+    notifier.add_argument(
+        "--job-result", required=True, choices=["success", "failure", "cancelled", "skipped"]
+    )
+    notifier.add_argument("--outcome", default="", help="readiness outcome of a successful job")
+    notifier.add_argument("--reason", default="", help="reason for that outcome")
+    notifier.add_argument("--version", default="", help="release version, when one was decided")
+    notifier.add_argument("--run-url", required=True)
+    notifier.add_argument("--assignee", required=True, help="maintainer assigned to a new issue")
 
 
 def _add_readiness_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     decider = commands.add_parser("decide-readiness", help="decide whether a release proceeds")
-    decider.add_argument("--event", required=True, choices=["schedule", "workflow_dispatch"])
-    decider.add_argument(
-        "--requested-version", default="", help="dispatched version; empty selects the next patch"
+    gatherer = commands.add_parser(
+        "gather-readiness-evidence",
+        help="print the evidence record decide-readiness reads",
+        description=release_readiness_evidence.__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    for trigger in (decider, gatherer):
+        trigger.add_argument("--event", required=True, choices=["schedule", "workflow_dispatch"])
+        trigger.add_argument(
+            "--requested-version",
+            default="",
+            help="dispatched version; empty selects the next patch",
+        )
     decider.add_argument("--evidence", type=Path, required=True, help="evidence record JSON file")
+
+
+def _add_tag_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    gatherer = commands.add_parser(
+        "gather-tag-evidence",
+        help="print the evidence record decide-tag reads",
+        description=release_tag_evidence.__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    gatherer.add_argument("--pull-request", type=parse_positive_int_arg, required=True)
+    gatherer.add_argument("--version", required=True, help="the release version, X.Y.Z")
+    decider = commands.add_parser("decide-tag", help="decide whether a release may be tagged")
+    decider.add_argument("--maintainer", required=True, help="login whose approval counts")
+    checker = commands.add_parser("check-foreign-commits", help="report non-Mergify commits")
+    for reader in (decider, checker):
+        reader.add_argument("--evidence", type=Path, required=True, help="evidence JSON file")
 
 
 def _add_repin_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     repin = commands.add_parser(
         "repin-demo",
-        help="pin the demo's Sandbox Image to release --target by digest",
+        help="pin the Fly demo image's Sandbox Image to release --target by digest",
         description=release_demo.__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -478,6 +576,19 @@ def _write_command(args: argparse.Namespace) -> list[str]:
     if args.command == "repin-demo":
         identity = release_demo.Identity(args.git_name, args.git_email)
         return release_demo.repin_demo(args.repo, args.target, identity, push=args.push)
+    if args.command == "open-release-pr":
+        return release_github.open_release_pr(args.repo, args.target)
+    if args.command == "notify":
+        return release_github.notify(
+            args.repo,
+            args.stage,
+            args.job_result,
+            args.outcome,
+            args.reason,
+            args.version,
+            args.run_url,
+            args.assignee,
+        )
     if args.command == "update-demo-pins":
         return [f"set {path}" for path in update_demo_pins(args.repo, args.commit)]
     return [f"set {path}" for path in set_version(args.repo, args.target)]
@@ -504,7 +615,8 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def _decide_readiness(evidence: Path, event: str, requested: str) -> int:
+def _read_record(evidence: Path) -> object:
+    """Read an evidence record, refusing a repeated key."""
     text = _read(evidence)
     try:
         record = json.loads(text, object_pairs_hook=_unique_keys)
@@ -512,19 +624,85 @@ def _decide_readiness(evidence: Path, event: str, requested: str) -> int:
         raise ReleaseError(f"{evidence}: {exc}") from exc
     except (ValueError, RecursionError) as exc:
         raise ReleaseError(f"{evidence}: not valid JSON ({exc})") from exc
+    return record
+
+
+def _decide_readiness(evidence: Path, event: str, requested: str) -> int:
+    record = _read_record(evidence)
     decision = release_readiness.decide(record, event, requested, datetime.now(UTC))
     for line in decision.lines():
         print(line)
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _gather_readiness_evidence(
+    args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
+) -> int:
+    record = release_readiness_evidence.gather(
+        args.repo, args.event, args.requested_version, opener
+    )
+    print(json.dumps(record, indent=2))
+    return 0
+
+
+def _tag_command(
+    args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
+) -> int:
+    if args.command == "gather-tag-evidence":
+        record = release_tag_evidence.gather(args.pull_request, args.version, opener)
+        lines = [json.dumps(record, indent=2)]
+    elif args.command == "decide-tag":
+        lines = release_tag.decide(_read_record(args.evidence), args.maintainer).lines()
+    else:
+        lines = release_tag.check_foreign(_read_record(args.evidence))
+    print("\n".join(lines))
+    return 0
+
+
+def _publication_command(
+    args: argparse.Namespace,
+    opener: release_readiness_evidence.Opener | None,
+    run: release_publication_evidence.Runner | None,
+) -> int:
+    if args.command == "verify-publication":
+        verdict = release_publication.verify(_read_record(args.evidence), args.target)
+        print("\n".join(verdict.lines()))
+    else:
+        record = release_publication_evidence.gather(args.target, opener, run)
+        print(json.dumps(record, indent=2))
+    return 0
+
+
+_TAG_COMMANDS = ("gather-tag-evidence", "decide-tag", "check-foreign-commits")
+_RECORD_COMMANDS = (*_TAG_COMMANDS, "gather-publication-evidence", "verify-publication")
+
+
+def _record_command(
+    args: argparse.Namespace,
+    opener: release_readiness_evidence.Opener | None,
+    run: release_publication_evidence.Runner | None,
+) -> int:
+    if args.command in _TAG_COMMANDS:
+        return _tag_command(args, opener)
+    return _publication_command(args, opener, run)
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    opener: release_readiness_evidence.Opener | None = None,
+    run: release_publication_evidence.Runner | None = None,
+) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "check-sync":
             return _check_sync(args.repo, args.target, args.notes_file)
         if args.command == "decide-readiness":
             return _decide_readiness(args.evidence, args.event, args.requested_version)
+        if args.command == "gather-readiness-evidence":
+            return _gather_readiness_evidence(args, opener)
+        if args.command in _RECORD_COMMANDS:
+            return _record_command(args, opener, run)
         if args.command == "prepare":
             _run_prepare(args)
         else:
@@ -534,7 +712,10 @@ def main(argv: list[str] | None = None) -> int:
         ChangelogError,
         ReleaseError,
         release_demo.RepinError,
+        release_github.GitHubWriteError,
+        release_publication.PublicationError,
         release_readiness.ReadinessError,
+        release_readiness_evidence.EvidenceError,
         OSError,
         UnicodeError,
     ) as exc:

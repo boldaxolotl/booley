@@ -44,18 +44,19 @@ worktree.
   review screen with the equivalent CLI command. The header shows the
   worktree, Sandbox resources and Job slots.
 - **Owner is a thread.** A Job records the agent client and thread id that
-  started it: T3's thread id for Claude, read from the caller's environment,
-  and Codex's own thread id for Codex. For Claude the owner shows the T3
-  thread's name when Booley can resolve it, otherwise the client and a short
-  thread id. For Codex it shows the client and the time the Job was submitted:
+  started it: T3's thread id for Claude, sent in the `X-Booley-T3-Thread`
+  request header, and Codex's own thread id for Codex. For Claude the owner
+  shows the T3 thread's name when Booley can resolve it, otherwise the
+  client and a short thread id. For Codex it shows the client and the time
+  the Job was submitted:
   T3 does not show a Codex thread id and offers no supported way to map one to
   its T3 thread. The owner of a Job that a human started from Run says so.
 - **Result links per Flow.** Every result card links its report. Each Flow
-  declares any further links (logs, coverage, netlists) it wants on the card.
-  Waveform opening is out of scope until waveform viewing has a home in T3
-  Code.
+  declares any further links (logs, coverage, netlists, waveform views) it
+  wants on the card; a waveform view is a page of its own
+  ([ADR 0098](0098-draw-scoped-waveform-views-from-b-wave-data.md)).
 - **T3 Code's theme.** The page uses T3 Code's default light and dark colors.
-- **Optional extra.** A B-Tool may also return an MCP App card for its result
+- **Optional extra.** An MCP tool may also return an MCP App card for its result
   in the thread. It is not required for the first version.
 
 ## Considered options
@@ -68,9 +69,9 @@ worktree.
   per thread, and the queue position shown on Run covers the slot question.
 - **Chrome as an opt-in image variant.** Saves 304 MB, but would make the
   only Jobs UI optional.
-- **The agent opens it (`preview_open`).** The agent could pass its worktree,
-  but the page would open only when it chose to. Not chosen; it can be added
-  later.
+- **The agent opens the Dashboard (`preview_open`).** The agent could pass
+  its worktree, but the page would open only when it chose to. Not chosen
+  for the Dashboard; the agent does open waveform views this way (ADR 0098).
 
 ## Consequences
 

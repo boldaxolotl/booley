@@ -987,7 +987,6 @@ _ENTER_HELP = (
 
 def _add_session_subparser(sub) -> None:
     """Add lifecycle controls for the Sandbox."""
-    from booley.flows.cli_arguments import add_project_root_alias
 
     root_opt = _project_root_parent("_cli_project_session_down")
     session_p = sub.add_parser(
@@ -1015,12 +1014,11 @@ def _add_session_subparser(sub) -> None:
         help="Optional command, e.g. `booley session enter -- booley doctor`",
     )
     session_sub.add_parser("down", help="Stop and remove the Sandbox", parents=[root_opt])
-    session_sub.add_parser(
-        "status", help="Print running/stopped/absent, or a pending start/recovery"
-    )
+    session_sub.add_parser("status", help="Print running/stopped/absent, or a pending recovery")
     session_sub.add_parser("validate", help="Validate the host-issued Sandbox specification")
     prepare_p = session_sub.add_parser("prepare")
-    add_project_root_alias(prepare_p, "_cli_project_session_prepare")
+    # An earlier spec's flag: accepted without the alias warning, as prepare only refuses.
+    prepare_p.add_argument("--project-root", help=argparse.SUPPRESS)
     session_sub.add_parser(
         "refresh",
         help="Rebuild the configured image from current Booley sources, recreate the session "
@@ -1460,15 +1458,9 @@ def _session_down(_args: argparse.Namespace, project_root: Path) -> int:
         details = []
         if result.headless:
             details.append(f"removed {sr.session_container_name(project_root)}")
-        if result.claim_cleared:
-            details.append("cleared pending editor start claim")
         if result.t3_relay:
             details.append("stopped the T3 Code relay")
         print("; ".join(details) or "removed Sandbox resources")
-        if result.claim_cleared:
-            print(
-                "Cancel any in-progress VS Code create before clearing its claim.", file=sys.stderr
-            )
     else:
         print("no Sandbox container for this Project")
     return 0
@@ -1498,13 +1490,6 @@ def _session_validate(_args: argparse.Namespace, project_root: Path) -> int:
     return 0
 
 
-def _session_prepare(_args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
-
-    print(sr.prepare(project_root))
-    return 0
-
-
 def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
     """Drive the Sandbox container headlessly (no VS Code, no UI)."""
     from booley.runtime import session_runtime as sr
@@ -1517,7 +1502,6 @@ def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
         "down": _session_down,
         "status": _session_status,
         "validate": _session_validate,
-        "prepare": _session_prepare,
         "refresh": _session_refresh,
     }
     sub = getattr(args, "session_command", None) or "up"
@@ -2235,6 +2219,17 @@ def _require_command_project(command: str, project_root: Path) -> None:
             raise
         present = True
     if not present:
+        from booley.runtime.project_discovery import linked_project_owner
+
+        try:
+            main = linked_project_owner(project_root)
+        except PermissionError:
+            main = None  # An unreadable main checkout is not proven to be a Project.
+        # Under the Project Root, location is not the cause: keep the generic refusal.
+        if main is not None and not project_root.resolve().is_relative_to(main):
+            raise ProjectRequiredError(
+                f"this is a linked worktree of {main}; run from the Project Root {main}."
+            )
         raise ProjectRequiredError(
             f"not a Booley Project; cd into one or run {runtime_context.booley_init_hint(code=True)}."
         )
@@ -2272,6 +2267,16 @@ def _optional_project_root(args: argparse.Namespace) -> Path | None:
         return None
 
 
+def _linked_auth_error(selected: Path | None) -> str | None:
+    """Refuse host credential mutation only for a proven linked Project checkout."""
+    from booley.runtime.project_discovery import linked_project_owner
+
+    # Without a proven owner, auth keeps its Project-independent behavior.
+    if os.environ.get("BOOLEY_CONTAINER") == "1" or linked_project_owner(selected) is None:
+        return None
+    return "Auth mutation from a linked worktree is unsupported; run from the Project Root."
+
+
 def _auth_project_root(args: argparse.Namespace) -> Path | None:
     """Keep optional auth authority within the selected checkout's own state."""
     from booley.runtime.booley_dir import resolve_authoritative_booley_dir
@@ -2287,11 +2292,9 @@ def _auth_project_root(args: argparse.Namespace) -> Path | None:
         if (candidate / ".git").exists():
             break
     if hasattr(args, "_cli_selection") or getattr(args, "project_root", None):
-        from booley.runtime.project_discovery import linked_auth_error
-
         # A linked worktree needs the Project Root, not `booley init`.
         raise ProjectRootDiscoveryError(
-            linked_auth_error(root)
+            _linked_auth_error(root)
             or "not a Booley Project; cd into one or run "
             f"{runtime_context.booley_init_hint(code=True)}."
         )
@@ -2334,13 +2337,12 @@ def _host_session_selection(
     from booley.runtime.project_discovery import (
         ProjectRootDiscoveryError,
         discover_session_context,
-        linked_auth_error,
     )
 
     if (
         command == "auth"
         and not getattr(args, "status", False)
-        and (message := linked_auth_error(selected))
+        and (message := _linked_auth_error(selected))
     ):
         raise ProjectRequiredError(message)
     if command != "session":
@@ -2353,10 +2355,6 @@ def _host_session_selection(
     context = discover_session_context(selected, invocation_cwd=None if explicit else Path.cwd())
     sub = getattr(args, "session_command", None) or "up"
     if context.checkout != context.project_root:
-        if sub == "prepare":
-            raise ProjectRootDiscoveryError(
-                "Cannot prepare a linked worktree folder; run from the Project Root."
-            )
         if sub == "enter" and context.cwd is None:
             raise ProjectRootDiscoveryError(
                 "Linked worktree is outside the issued Sandbox mounts; run from the Project Root."
@@ -2365,10 +2363,22 @@ def _host_session_selection(
     return context.project_root
 
 
+_PREPARE_REFUSAL = (
+    "ERROR: VS Code Dev Containers is not a supported way into the Sandbox; on the host run "
+    "`booley session up` and open the link it prints"
+)
+
+
 def _dispatch_main() -> int:
     """Parse CLI, handle early exits, and dispatch the selected command."""
     args = _parse_cli()
     command: str = args.command  # CLI normalization always supplies one
+
+    # An issued spec runs this as its host hook. Refused before any Project selection or
+    # gate, so nothing on the host changes and the message is the same in any folder.
+    if command == "session" and args.session_command == "prepare":
+        print(_PREPARE_REFUSAL, file=sys.stderr)
+        return 2
 
     if deleted_root := _deleted_session_down_root(command, args):
         # A deleted Project has no checkout to discover or guard; INDEPENDENT skips

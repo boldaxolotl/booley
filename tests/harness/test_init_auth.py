@@ -8,7 +8,7 @@ import pytest
 
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
-from booley.runtime import auth_token
+from booley.runtime import auth_token, session_issuance
 from tests.harness.init_agent_support import (
     api_key,
     credential_reads,
@@ -221,13 +221,7 @@ def test_issued_policy_uses_authorized_source_not_ambient_auth_handoff(
         (selected / "booley.toml").write_text((data / "booley.toml").read_text())
         (data / "booley.toml").write_text('[agent]\nprovider="claude"\nauth="subscription"\n')
         monkeypatch.setenv("BOOLEY_DIR", str(selected))
-    # private: the public `current_interactive_spec` previews the spec through Docker.
-    sources = init_cmd._sandbox_spec_sources(
-        InitContext(project_root=data.parent),
-        init_cmd._NANGATE_PDK_NOT_REQUESTED,  # private: same reason as the call above
-        "claude",
-        None,
-    )
+    sources = session_issuance.current_sandbox_spec_sources(data.parent, None, agent_app="claude")
     assert sources.project_data_source == selected
     (plan,) = sources.credential_plans
     assert plan.policy == "api_key"

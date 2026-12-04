@@ -1,7 +1,6 @@
 (function () {
   'use strict';
 
-  var topbar = document.getElementById('topbar');
   var button = document.getElementById('run-button');
   var panel = document.getElementById('run');
   var entrySelect = document.getElementById('run-entry');
@@ -75,16 +74,6 @@
     };
   }
 
-  // Only Starlette's unknown-route answer (404, not JSON) says the flag is off.
-  fetch(url('/api/run/entries'), { cache: 'no-store' }).then(answer).catch(function () {
-    return null;
-  }).then(function (r) {
-    if (!(r && r.status === 404 && r.body === null)) {
-      topbar.hidden = false;
-      button.hidden = false;
-    }
-  });
-
   function option(value, label, selected, attrs) {
     return '<option value="' + escapeHtml(value) + '"' + (selected ? ' selected' : '') + (attrs || '') +
       '>' + escapeHtml(label) + '</option>';
@@ -152,10 +141,11 @@
   }
 
   function testsHtml() {
-    return runs.length ? runs.map(function (run) {
-      return '<label><input type="checkbox" data-dest="test" value="' + escapeHtml(run) + '"' +
-        ((values.test || []).indexOf(run) === -1 ? '' : ' checked') + '> ' + escapeHtml(run) + '</label>';
-    }).join(' ') : '<span class="muted">' +
+    return runs.length ? '<span class="test-checks">' + runs.map(function (run) {
+      return '<label class="check-chip"><input type="checkbox" data-dest="test" value="' +
+        escapeHtml(run) + '"' + ((values.test || []).indexOf(run) === -1 ? '' : ' checked') +
+        '> ' + escapeHtml(run) + '</label>';
+    }).join('') + '</span>' : '<span class="muted">' +
       (values.target ? 'No Tests listed' : 'Choose a Target first; or type Test Runs in the extra arguments.') + '</span>';
   }
 
@@ -190,8 +180,9 @@
 
   function rowHtml(field, hint) {
     var tag = field.kind === 'tests' ? 'div' : 'label';
-    return '<' + tag + ' class="field"><span>' + escapeHtml(field.label) + '</span><span>' +
-      control(field) + '</span><span class="muted">' + escapeHtml(hint) + '</span></' + tag + '>';
+    return '<' + tag + ' class="field"><span class="field-label">' + escapeHtml(field.label) +
+      '</span><span class="field-control">' + control(field) +
+      '</span><span class="muted">' + escapeHtml(hint) + '</span></' + tag + '>';
   }
 
   // A rebuilt form keeps the focus and caret of the field being edited.
@@ -289,7 +280,8 @@
       }
       showCommand(r.body.command, '');
       reviewEl.innerHTML = r.body.lines.map(function (line) {
-        return '<li>' + escapeHtml(line) + '</li>';
+        var cls = line.indexOf('Warning:') === 0 ? ' class="review-warn"' : '';
+        return '<li' + cls + '>' + escapeHtml(line) + '</li>';
       }).join('');
       reviewEl.hidden = false;
       refusal = r.body.refusal;

@@ -13,16 +13,17 @@ reports a failing test is healthy machinery; the Flows judge the design.
 Doctor checks what it can see from where it runs, so it gives a different view
 from each side:
 
-- **Host terminal:** the Booley install, Docker, the Sandbox Image, T3 Code,
+- **Host terminal:** the Booley install, Docker, the Sandbox Image, Booley UI,
   the relay that connects your browser to it, the
-  [Dashboard](USAGE.md#the-dashboard) that the Sandbox serves with T3 Code,
+  [Dashboard](USAGE.md#the-dashboard) that the Sandbox serves with Booley UI,
   and the Project configuration. Doctor starts the Sandbox for its Flow
   dry-runs. It never completes pending Sandbox recovery: it warns and skips
   the checks that need the Sandbox until `booley session up` completes it.
-- **[Container terminal](USAGE.md#read-this-first)** (a T3 Code thread's
+- **[Container terminal](USAGE.md#read-this-first)** (a Booley UI thread's
   terminal, or `booley session enter` on the host): the same configuration plus
-  the tools, MCP server, T3 Code, the Dashboard, and agent setup inside the
-  Sandbox.
+  the tools, the MCP server (Booley's own server must answer on its port;
+  another process holding the port fails the check), Booley UI, the Dashboard,
+  and agent setup inside the Sandbox.
 
 Run plain `booley doctor` for everyday checks. It checks configuration and
 prepares each Flow without running a simulation, lint, or synthesis.
@@ -34,7 +35,7 @@ Flow, an FPGA implementation. It can take minutes or tens of minutes, and longer
 with an FPGA implementation.
 
 Only a run in the Project's main checkout (your Project folder) updates the
-saved health records. A run in a linked worktree, such as a T3 Code thread's,
+saved health records. A run in a linked worktree, such as a Booley UI thread's,
 prints its findings but doesn't update them.
 
 | Option | Effect |
@@ -83,15 +84,12 @@ To fix a problem yourself, follow the `→` hint under it.
 | `config.retired-goals` | `✗` | `booley.toml` has a `[goals]` section. Delete its tables, or ask the Developer Agent to run `/booley-heal`. |
 | `goals.leftover` | `!` | A `goals/` or `goalsets/` directory is still there. Booley does not read or delete it; delete it once you do not need its records. |
 
-### Stealth Mode core copies
+### Stealth Mode core files
 
 | Check ID | Level | Meaning and fix |
 |---|---|---|
-| `stealth.projections-not-current` | `!` | A root copy of a core in `.booley/cores/` is missing or out of date: any Flow run refreshes it; so does `booley init`, where its hint says to run it. Or a root copy outlived its deleted core: delete the file the hint names. |
-| none | `✗` | A foreign file sits where Booley writes a copy: move or delete it. Or a core in `.booley/cores/` cannot be read or lacks its leading `CAPI=2:` line: fix the core, then run any Flow. Or the copies are not excluded from Git status: run `booley init` on the host. |
-
-While a copy is missing, out of date, blocked or left over from a deleted
-core, Doctor skips the Flow dry-runs, the `.core` audit and the deep checks.
+| none | `✗` | A core in `.booley/cores/` names a file path that exists both beside that core and at the Project Root, so different runs would read different files: remove or rename the file beside the core. |
+| none | `✗` | A core in `.booley/cores/` cannot be read: fix or replace the file. |
 
 ## Automatic checks
 

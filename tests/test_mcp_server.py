@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import tests.mcp_runner_fake as fake
+from booley.flows.lint.flow import LintFlow
 from booley.mcp import catalog, endpoint_process, job_results, report_encoding, server
 from booley.mcp.application import McpRequestContext
 from booley.mcp.report_encoding import ReportEncoder
@@ -545,21 +546,9 @@ def test_legacy_timeout_is_rejected_for_mcp(monkeypatch, tmp_path):
     assert payload.is_error
     assert "timeout" in payload.content[0].text
     assert calls == []
-    # Private seam: the advertised schema rejects `timeout` before dispatch, so only a direct
-    # call reaches the budget planner's own refusal.
+    # The advertised schema rejects `timeout` before dispatch; the Flow's budget refuses it too.
     with pytest.raises(ValueError, match="removed; use timeout_ms"):
-        server._mcp_tool_timeout_seconds(
-            "lint", {"target": "core", "timeout": 2000}, {"default_timeout": 600}
-        )
-
-
-def test_mutation_watchdog_follows_resolved_timeout(tmp_path):
-    # Private seam: dispatch always passes a resolved call context; this keeps the
-    # context-free path `tests/mcp_tools/test_call_context.py` uses.
-    # The resolved-budget cases are the `mutation-*` cases of the timeout parametrization above.
-    watchdog = server._mcp_tool_timeout_seconds
-    project = {"work_dir": str(tmp_path), "timeout_ms": 3_600_000}
-    assert watchdog("mutation", project, {"default_timeout": 1800}) == 3600
+        LintFlow.job_time_budget_s({"target": "core", "timeout": 2000}, None)
 
 
 # ---------------------------------------------------------------------------
@@ -577,6 +566,16 @@ _INLINE_LINT = {
         "properties": {"dry_run": {"type": "boolean"}, "target": {"type": "string"}},
     },
 }
+
+
+def test_endpoint_without_a_budget_gets_its_default_timeout(monkeypatch, tmp_path):
+    """A Flow's name never sizes the kill timer: an undeclared budget is the default."""
+    calls = fake.install(monkeypatch)
+    app = fake.application(monkeypatch, tmp_path, definitions=[_INLINE_LINT])
+
+    fake.call(app, "lint", {"target": "a,b,c,d,e", "timeout_ms": 900_000})
+
+    assert calls[-1].kwargs["timeout"] == 600
 
 
 _PASS = '{"status": "pass", "summary": "ok"}'
@@ -736,6 +735,8 @@ class TestCoverageEvidenceTool:
 
 
 def test_bwave_definition_states_the_investigation_contract():
+    from dataclasses import replace
+
     definitions = catalog.visible_definitions(catalog.Exposure.from_mapping(_DEV), [])
     description = next(tool for tool in definitions if tool["name"] == "bwave")["description"]
 
@@ -750,6 +751,22 @@ def test_bwave_definition_states_the_investigation_contract():
     # Detailed syntax and presentation guidance are discovered through these entry points.
     assert 'extra_args=["skill"]' in description
     assert 'extra_args=["--help"]' in description
+    assert "preview_open" not in description
+
+    flag_on = catalog.visible_definitions(
+        replace(catalog.Exposure.from_mapping(_DEV), features=frozenset({"waveform-view"})), []
+    )
+    flag_on_desc = next(tool for tool in flag_on if tool["name"] == "bwave")["description"]
+    assert "before editing RTL" in flag_on_desc
+    assert 'extra_args=["skill"]' in flag_on_desc
+    for phrase in (
+        "preview_open",
+        "T3 Code's preview panel",
+        "loopback",
+        "host's browser cannot reach",
+        "repeat the full selection",
+    ):
+        assert phrase in flag_on_desc
 
 
 # ---------------------------------------------------------------------------
@@ -1356,7 +1373,10 @@ def test_cycle_card_fits_exact_stream_boundary_until_completion_append(
     from booley.flows.sim.record_presentation import _simulation_record_report_lines
     from booley.flows.test_runs import build_test_run
     from booley.runtime.endpoint_execution import EndpointOutcome, normalize_completion_error
-    from tests.flows.sim.simulation_record_test_support import _recorded_simulation_record
+    from tests.flows.sim.simulation_record_test_support import (
+        _recorded_simulation_record,
+        outcome_stub,
+    )
 
     manifest = Path("/manifest.json")
     pointer_bytes = len(f"  manifest: {manifest.resolve()}\n".encode())
@@ -1367,11 +1387,8 @@ def test_cycle_card_fits_exact_stream_boundary_until_completion_append(
     observation = _recorded_simulation_record(tmp_path, (smoke,)).fact(
         smoke, test="smoke", cycle_count=7, detail={"reason": "x" * 3870}
     )
-    outcome = SimpleNamespace(
-        target={"selector": "sim"},
-        manifest_path=manifest,
-        aggregate_grade="fail",
-        observations=[observation],
+    outcome = outcome_stub(
+        "sim", manifest_path=manifest, aggregate_grade="fail", observations=[observation]
     )
     card = "\n".join(_simulation_record_report_lines([outcome]))
     assert len(card.encode()) + 2 <= budget

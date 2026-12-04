@@ -17,9 +17,11 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
+from urllib.parse import urlsplit
 
 from booley.core.boundary import BoundaryError
 from booley.evidence.acceptance import PairedProjectBaseline
@@ -29,7 +31,7 @@ from booley.flows.cli_help import SurfaceHelp
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.endpoint_context import EndpointContext
 from booley.flows.endpoint_state import EndpointState
-from booley.flows.invocation import resolve_timeout_ms
+from booley.flows.invocation import requested_timeout_ms, resolve_timeout_ms
 from booley.flows.job_estimates import JobRequest
 from booley.flows.job_resources import JobResourceMonitor
 from booley.flows.prepared_invocation import (
@@ -38,6 +40,7 @@ from booley.flows.prepared_invocation import (
     TargetSelectionInvocation,
 )
 from booley.flows.request import FlowRequest
+from booley.fusesoc.stealth_cores import sweep_leftovers
 from booley.runtime import runtime_context
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.endpoint_execution import (
@@ -58,6 +61,35 @@ logger = logging.getLogger(__name__)
 
 # Default timeout for subprocess commands (10 minutes)
 DEFAULT_TIMEOUT_S = 600
+
+
+@dataclass(frozen=True)
+class ResultCardLink:
+    """One extra link or note a built-in Flow declares for a finished Job's result card."""
+
+    label: str
+    url: str | None = None
+    note: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.label:
+            raise ValueError("ResultCardLink label must not be empty")
+        if (self.url is None) == (self.note is None):
+            raise ValueError("ResultCardLink requires exactly one of url or note")
+        if self.url is not None and not _is_safe_card_url(self.url):
+            raise ValueError(f"ResultCardLink url must be a safe root-relative path: {self.url!r}")
+        if self.note is not None and not self.note:
+            raise ValueError("ResultCardLink note must not be empty")
+
+
+def _is_safe_card_url(url: str) -> bool:
+    bad = (
+        not url.startswith("/")
+        or url.startswith(("//", "/\\"))
+        or "\\" in url
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url)
+    )
+    return not bad and not urlsplit(url).scheme and not urlsplit(url).netloc
 
 
 @dataclass
@@ -226,8 +258,7 @@ def _observe_local_process(proc, observer, scope, started, timeout):
 class FlowMechanics:
     """Base for deterministic Booley Flows that run subprocesses.
 
-    Subclasses implement ``_build_command`` and ``_interpret_result``.
-    The base handles subprocess execution, timeout, and output capture.
+    Supplies subprocess execution, timeout, and output capture.
 
     Every Flow maps its grades onto one exit convention
     (``booley.core.exit_codes``): 0 clean pass, 1 findings or a design failure,
@@ -263,27 +294,6 @@ class FlowMechanics:
         except execution.FlowConfigError as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=str(exc))
         return None
-
-    def _run(self) -> EndpointOutcome:
-        """Execute subprocess and interpret results."""
-        cmd = self._build_command()
-        if not cmd:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR, report_text="No command to execute", refused=True
-            )
-        proc_result = self._execute(cmd)
-        return self._interpret_result(proc_result)
-
-    def _build_command(self) -> list[str]:
-        """Build a subprocess command for command-backed Flows.
-
-        A direct Custom Flow may instead override :meth:`_run`.
-        """
-        raise NotImplementedError
-
-    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:
-        """Interpret output for command-backed Flows."""
-        raise NotImplementedError
 
     def _get_timeout(self) -> int:
         """Return timeout in seconds. Override for Flow-specific timeouts."""
@@ -479,7 +489,11 @@ class FlowMechanics:
 
 
 class BooleyFlow(FlowMechanics, EndpointContext):
-    """Source-compatible Custom Flow extension with its historical CLI hooks."""
+    """Source-compatible Custom Flow extension with its historical CLI hooks.
+
+    A Custom Flow implements ``_build_command`` and ``_interpret_result``, or
+    overrides ``_run``.
+    """
 
     def _memory_admitted(self) -> bool:
         """A Custom Flow runs commands in the Sandbox, so memory admission covers it (ADR 0087)."""
@@ -492,6 +506,27 @@ class BooleyFlow(FlowMechanics, EndpointContext):
         empty Target when none was given: the key ``_execute_local`` records.
         """
         return OrdinaryRunInvocation(self._run, (JobRequest(self.name, self._selected_target),))
+
+    def _run(self) -> EndpointOutcome:
+        """Execute subprocess and interpret results."""
+        cmd = self._build_command()
+        if not cmd:
+            return EndpointOutcome(
+                exit_code=EXIT_ERROR, report_text="No command to execute", refused=True
+            )
+        proc_result = self._execute(cmd)
+        return self._interpret_result(proc_result)
+
+    def _build_command(self) -> list[str]:
+        """Build a subprocess command for command-backed Flows.
+
+        A direct Custom Flow may instead override :meth:`_run`.
+        """
+        raise NotImplementedError
+
+    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:
+        """Interpret output for command-backed Flows."""
+        raise NotImplementedError
 
 
 RequestT = TypeVar("RequestT", bound=FlowRequest)
@@ -610,6 +645,57 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         """Return the immutable selection prepared for this invocation."""
         return self._selected_target_selection().handles
 
+    # The fixed order of a run: select Targets, refuse an empty selection, refuse
+    # a disabled Flow, validate the request, plan, answer a dry run, refuse
+    # planning errors, reserve the invocation directory. A Flow calls these two
+    # methods with its planning between them.
+
+    def _refuse_before_planning(self) -> tuple[TargetHandle, ...] | EndpointOutcome:
+        """The selected Targets, or the first refusal before planning."""
+        handles = self._selected_target_handles()
+        if not handles:
+            return EndpointOutcome(exit_code=EXIT_ERROR, report_text=self._no_target_text())
+        if not self._flow_enabled():
+            return EndpointOutcome(
+                exit_code=EXIT_ERROR,
+                report_text=f"{self.name} is disabled ([flows.{self.name}].enabled = false).",
+                refused=True,
+            )
+        return self._refuse_request(handles) or handles
+
+    def _no_target_text(self) -> str:
+        """The refusal of an empty Target selection."""
+        return (
+            f"{self.name}: no Target selected. Pass --target <name> "
+            "(bare name if unambiguous, else vlnv#name)."
+        )
+
+    def _refuse_request(
+        self,
+        handles: tuple[TargetHandle, ...],  # noqa: ARG002 — hook; Flows with checks read it
+    ) -> EndpointOutcome | None:
+        """The Flow's request validation and run-policy refusals for *handles*."""
+        return None
+
+    def _finish_planning(
+        self, errors: Sequence[str], dry_run: Callable[[], EndpointOutcome], detail: dict[str, Any]
+    ) -> EndpointOutcome | None:
+        """Answer a dry run or refuse planning errors; else reserve the invocation directory."""
+        if self.args.dry_run:
+            return dry_run()
+        if errors:
+            return self._planning_failure(errors, detail)
+        self.reserve_invocation_dir()
+        return None
+
+    def _planning_failure(self, errors: Sequence[str], detail: dict[str, Any]) -> EndpointOutcome:
+        """The one refusal of a run whose planning reported *errors*."""
+        return EndpointOutcome(
+            exit_code=EXIT_ERROR,
+            report_text=f"{self.name} planning failed: " + "; ".join(errors),
+            detail=detail,
+        )
+
     def memory_job_requests(
         self, handles: tuple[TargetHandle, ...]
     ) -> tuple[JobRequest, ...] | None:
@@ -670,6 +756,45 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
     timeout_covers_whole_run: ClassVar[bool] = False
     non_persisting_dry_run = True
 
+    @classmethod
+    def job_time_budget_s(
+        cls,
+        arguments: Mapping[str, Any],  # noqa: ARG003 — overridden by the shipped Flows
+        work_dir: Path | None,  # noqa: ARG003 — overridden by the shipped Flows
+    ) -> int:
+        """One call's Job time budget in seconds, before the ``default_timeout`` floor.
+
+        The outer watchdog never waits less than ``default_timeout``.
+
+        *arguments* are the call's tool arguments; *work_dir* is its explicit
+        ``work_dir`` (``None`` means the current directory). A Flow whose budget
+        does not depend on the call needs only its default timeout.
+        """
+        return cls.default_timeout
+
+    @classmethod
+    def result_card_links(
+        cls,
+        worktree: Path,  # noqa: ARG003
+        report_path: Path | None,  # noqa: ARG003
+        report: Mapping[str, Any] | None,  # noqa: ARG003
+        *,
+        features: frozenset[str] = frozenset(),  # noqa: ARG003
+    ) -> tuple[ResultCardLink, ...]:
+        """Extra result-card links or notes for one finished Job of *worktree*."""
+        return ()
+
+    @classmethod
+    def _call_timeout_ms(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:
+        """The call's work-unit budget: ``timeout_ms`` > configured > default."""
+        return resolve_timeout_ms(cls.name, work_dir, requested_timeout_ms(arguments))
+
+    @staticmethod
+    def _requested_target_count(arguments: Mapping[str, Any]) -> int:
+        """Count comma-separated Target selectors without resolving Project state."""
+        raw_target = str(arguments.get("target") or "").strip()
+        return max(1, len([token for token in raw_target.split(",") if token.strip()]))
+
     def _dry_run_result(self, plan: object) -> EndpointOutcome:
         """Render and persist one normalized built-in Flow plan."""
         from booley.flows.plan import FlowPlan
@@ -719,7 +844,16 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
             self._timeout_ms()
         except BoundaryError as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=f"ERROR: {exc}")
+        if not self.args.dry_run:  # a dry run persists nothing; Doctor's plain checks are dry runs
+            self._sweep_leftovers()
         return None
+
+    def _sweep_leftovers(self) -> None:
+        """Delete what older Booley versions left in the Project; a failure only warns."""
+        try:
+            sweep_leftovers(Path(self.args.work_dir))
+        except OSError as exc:
+            logger.warning("Could not remove files older Booley versions left: %s", exc)
 
     def _get_timeout(self) -> int:
         """Return the active work-unit budget in whole seconds."""

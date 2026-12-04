@@ -16,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from tests import eda_grant_support
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
@@ -28,6 +29,9 @@ from tests.session_issuance_support import (
 from booley.audit.diagnostic_results import DiagnosticFinding, Findings
 from booley.config.agent import RetiredAuthError
 from booley.config.host_config import host_config_path
+from booley.core.user_paths import config_dir
+from booley.eda.provisioning import authority
+from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
 from booley.runtime import auth_token, inspection, project_image, sandbox_apply, session_runtime
@@ -73,7 +77,8 @@ def project(
         tmp_path / "docker-bin",
         monkeypatch,
         {"run --rm --entrypoint=python3": (0, "directory")},
-        images={image: sandbox_image(image) for image in (_IMAGE_A, _IMAGE_B)},
+        images={image: sandbox_image(image) for image in (_IMAGE_A, _IMAGE_B)}
+        | {flexnet_docker.RELAY_IMAGE: "sha256:" + "d" * 64},
     )
     monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
     place(monkeypatch, RuntimeLocation.HOST)
@@ -114,17 +119,20 @@ def _seed(
     nangate: Path | None = None,
     auth: str | None = None,
     memory: str = "",
+    extra_toml: str = "",
+    force: bool = True,
 ) -> dict:
     """Seed the spec the way full init and ``--seed`` do; return it as written."""
     auth_line = "" if auth is None else f'auth = "{auth}"\n'
     toml = "" if app == dc.APP_NONE else f'[agent]\nprovider = "{app}"\n{auth_line}'
     if memory:
         toml += f'[sandbox]\nmemory = "{memory}"\n'
+    toml += extra_toml
     (root / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
     _set_host_egress(egress)
     init_cmd._step_sandbox(
-        InitContext(project_root=root, force=True, verbose=False),
-        nangate_pdk_root=nangate if nangate is not None else init_cmd._NANGATE_PDK_NOT_REQUESTED,
+        InitContext(project_root=root, force=force, verbose=False),
+        nangate_pdk_root=nangate if nangate is not None else init_cmd.NANGATE_PDK_NOT_REQUESTED,
         agent_app=app,
         runtime_image_id=image_id,
     )
@@ -261,7 +269,7 @@ def test_spec_issued_without_swap_limit_is_drift(
     """A spec written by a Booley that set no swap limit still validates, and is drift."""
     fake_docker_host(monkeypatch)
     with monkeypatch.context() as old_booley:
-        old_booley.setattr(init_cmd, "memory_swap_limit", lambda *_args: "")
+        old_booley.setattr(runtime_spec, "memory_swap_limit", lambda *_args: "")
         issued = _seed(project, dc.APP_NONE, memory="12g")
     assert "--memory-swap" not in issued["runArgs"]
     assert runtime_spec.validate(project, issued, dc.devcontainer_path(project))
@@ -404,7 +412,7 @@ def test_missing_nangate_cache_mount_is_drift(
 
     finding = _drift(_inspect(project, monkeypatch, expected_spec=_host(project)))
 
-    assert f"target={init_cmd.nangate_pdk.CONTAINER_ROOT}" in finding.message
+    assert f"target={runtime_spec.NANGATE_PDK_TARGET}" in finding.message
     assert "+mounts[]" in finding.message
 
 
@@ -638,16 +646,26 @@ def test_current_interactive_spec_reports_build_failures_as_spec_errors(
     def refuse(*_args: object, **_kwargs: object) -> object:
         raise OSError("unreadable")
 
-    monkeypatch.setattr(init_cmd, "_current_sandbox_spec_sources", refuse)
+    # No public input raises these errors from the sources, so the shared operation refuses.
+    monkeypatch.setattr(runtime_spec, "current_sandbox_spec_sources", refuse)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="unreadable"):
         init_cmd.current_interactive_spec(project, _IMAGE_A)
 
     def refuse_spec(*_args: object, **_kwargs: object) -> object:
         raise runtime_spec.RuntimeSpecError("no trusted launcher")
 
-    monkeypatch.setattr(init_cmd, "_current_sandbox_spec_sources", refuse_spec)
+    monkeypatch.setattr(runtime_spec, "current_sandbox_spec_sources", refuse_spec)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="no trusted launcher"):
         init_cmd.current_interactive_spec(project, _IMAGE_A)
+    # Project Initialization's Sandbox step obtains its sources from the same operation.
+    ctx = InitContext(project_root=project, force=True, verbose=False)
+    init_cmd._step_sandbox(ctx, agent_app=dc.APP_CLAUDE, runtime_image_id=_IMAGE_A)
+    result = ctx.results[-1]
+    assert (result.name, result.status, result.detail) == (
+        "interactive",
+        "err",
+        "no trusted launcher",
+    )
 
 
 def test_spec_differences_ignores_dict_order_and_keeps_list_order() -> None:
@@ -683,3 +701,31 @@ def test_without_issuance_labels_removes_only_issuance_pairs() -> None:
     assert len(spec["runArgs"]) == 6
     with pytest.raises(runtime_spec.RuntimeSpecError, match="runArgs"):
         runtime_spec.without_issuance_labels({})
+
+
+_VIVADO = '[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "image"\n'
+
+
+def _tree(*roots: Path) -> dict[Path, bytes | None]:
+    return {
+        path: path.read_bytes() if path.is_file() else None
+        for root in roots
+        for path in sorted(root.rglob("*"))
+    }
+
+
+@pytest.mark.parametrize("licensed", [False, True], ids=["unlicensed", "licensed"])
+def test_doctor_and_init_check_write_nothing(project: Path, licensed: bool) -> None:
+    if licensed:
+        eda_grant_support.register_license("site")
+        eda_grant_support.add_grant(project, "vivado", license_profile="site")
+    _seed(project, dc.APP_CLAUDE, extra_toml=_VIVADO if licensed else "", force=False)
+    (authority.state_dir() / "authority.lock").unlink(missing_ok=True)
+    before = _tree(project, config_dir())
+    ctx = InitContext(project_root=project, check_only=True, verbose=False)
+
+    _host(project)(_IMAGE_A)
+    init_cmd._step_sandbox(ctx, agent_app=dc.APP_CLAUDE, runtime_image_id=_IMAGE_A)
+
+    assert _tree(project, config_dir()) == before
+    assert ctx.results[-1] == init_cmd.StepResult("interactive", "current", "current")

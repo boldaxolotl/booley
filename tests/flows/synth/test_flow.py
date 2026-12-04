@@ -29,16 +29,12 @@ from booley.flows import artifacts
 from booley.flows.base import SubprocessResult
 from booley.flows.baseline_worktree import baseline_worktree_path
 from booley.flows.edam import work_root_lease
+from booley.flows.implementation_flow import baseline_self_compare_warning
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import configure
 from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys.parsing import parse_stat
-from booley.flows.synth.flow import (
-    AsicSynthesizeFlow,
-    SynthMetrics,
-    _baseline_self_compare_warning,  # private: see test_baseline_self_compare_warning
-    synth_target_report_slug,
-)
+from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics, synth_target_report_slug
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.recipe import (
     default_recipe_args,
@@ -49,6 +45,7 @@ from booley.flows.synth.recipe import (
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import StaTimingConfig
 from booley.fusesoc import fusesoc_registry
+from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.targets.catalog import TargetCatalog
@@ -332,8 +329,10 @@ def _fusesoc_cmd() -> list[str]:
 
 
 def _real_resolve_handle(handle, **kwargs):
-    """Run the genuine Target-handle resolver, honoring the build's library plan."""
-    return _REAL_RESOLVE_HANDLE(handle, **{**kwargs, "fusesoc_cmd": _fusesoc_cmd()})
+    """Run the genuine Target-handle resolver; a Stealth Project runs through the launcher."""
+    if not stealth_cores_enabled(handle.project_root):
+        kwargs["fusesoc_cmd"] = _fusesoc_cmd()
+    return _REAL_RESOLVE_HANDLE(handle, **kwargs)
 
 
 @dataclasses.dataclass
@@ -610,7 +609,7 @@ def test_dry_run_records_evidence_for_projected_stealth_core(
     (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
     (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
     synth_cli.project = work_dir
-    synth_cli.resolution.resolve = _real_resolve_handle
+    synth_cli.resolution.resolve = _REAL_RESOLVE_HANDLE
 
     dry = synth_cli.plan(target="syn")
     synth_cli.run(target="syn")
@@ -630,8 +629,8 @@ def test_synth_plan_identity_matches_in_booley_worktree(
 ) -> None:
     """The same Target and inputs plan identically in the main and a worktree checkout.
 
-    Isolated Projects name sources by Project-relative path, hiding the
-    private source mirror; without isolation the FuseSoC export names stay.
+    Both Stealth variants name sources by FuseSoC's export name, so the
+    identity does not depend on the checkout.
     """
     import argparse
 
@@ -688,7 +687,7 @@ def test_synth_plan_identity_matches_in_booley_worktree(
     assert main_real.semantic_plan_fingerprint == wt_real.semantic_plan_fingerprint
     unit = main_dry["work_units"][0]
     configure = unit["commands"][0]["argv"]
-    prefix = "" if isolation == "isolated" else "src/syn_demo_0/"
+    prefix = "src/syn_demo_0/"
     assert unit["sources"] == [
         prefix + name
         for name in ("rtl/include/defs.svh", "rtl/pkg.sv", "rtl/dut.sv", "tb/tb_dut.sv")
@@ -1193,7 +1192,7 @@ def test_resolution_failure_is_an_infrastructure_error(synth_cli: SynthCli) -> N
     outcome = synth_cli.run()
 
     assert outcome.exit_code == EXIT_ERROR
-    assert "infrastructure error" in outcome.report_text
+    assert "synth planning failed" in outcome.report_text
     assert "no such target" in outcome.report_text
 
 
@@ -1580,14 +1579,14 @@ def test_config_error_surfaces_as_infra_error(synth_cli: SynthCli) -> None:
 
     A CLI run rejects a bad recipe while planning, so only a Target resolved at
     run time without a plan reaches the ``BoundaryError`` branch of
-    ``AsicSynthesizeFlow._synthesize_target``, which only ``_run_single_config``
+    ``AsicSynthesizeFlow._synthesize_target``, which only ``_execute_target``
     drives without one.
     """
     synth_cli.config("synth_mode = true\n")
     flow = AsicSynthesizeFlow()
     flow.parse_args(["--target", "lite", "--work-dir", str(synth_cli.project)])
 
-    metrics, output = flow._run_single_config("lite")
+    metrics, output = flow._execute_target("lite")
 
     assert metrics.returncode == 2
     assert "synth_mode" in (metrics.infra_error or "")
@@ -3126,7 +3125,7 @@ class TestBaselineFlow:
         outcome = synth_cli.run("--baseline", "no-such-ref")
 
         assert outcome.exit_code == EXIT_ERROR
-        assert "synth:" in outcome.report_text
+        assert "synth planning failed" in outcome.report_text
         assert "no-such-ref" in outcome.report_text
         assert synth_cli.commands == []
 
@@ -3382,9 +3381,8 @@ def test_baseline_self_compare_warning(synth_cli: SynthCli, tmp_path: Path, case
         _author_stealth_core(
             baseline, body if case == "relocated" else body.replace("clk", "clk, rst"), directory
         )
-        # Private: a real run mirrors the Booley Directory into its baseline checkout, so
-        # only the guard itself can see two trees that differ or sit in a relocated one.
-        warning = _baseline_self_compare_warning(current, baseline)
+        # The guard itself sees two trees that differ or sit in a relocated Booley Directory.
+        warning = baseline_self_compare_warning(current, baseline, verb="synthesized")
         if case == "relocated":
             assert not (current / ".booley").exists()
             assert warning is not None
@@ -4821,7 +4819,7 @@ def test_synth_output_matches_golden(
         patch("booley.flows.implementation_flow.git_short_sha", return_value="abc1234"),
         patch("booley.flows.synth.flow.git_full_sha", return_value="a" * 40),
         patch("booley.flows.implementation_flow.git_full_sha", return_value="a" * 40),
-        patch.object(flow, "_run_single_config", side_effect=run_one),
+        patch.object(flow, "_execute_target", side_effect=run_one),
     ):
         outcome = flow._run()
 

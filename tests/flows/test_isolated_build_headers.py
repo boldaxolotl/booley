@@ -1,10 +1,11 @@
-"""#2893: isolated Vivado, synthesis and lint builds read only listed headers.
+"""#2893: ``ignore_native_cores`` Vivado, synthesis and lint builds read only listed headers.
 
-In an ``ignore_native_cores`` Project the shared registry names every source by
-absolute path, so FuseSoC exports nothing and each include directory is the
-user's real folder. These tests use real FuseSoC and fake only Edalize's Tcl
-generation and the EDA tools, so they pin the resolved include directories, the
-Vivado cache key and the non-isolated Projects' unchanged behavior.
+An ``ignore_native_cores`` Project resolves its Stealth cores in place, like any
+Stealth Project, while a deliberately broken native core at the Project Root is
+never loaded. FuseSoC exports the listed files into the build, so each include
+directory holds only them. These tests use real FuseSoC and fake only Edalize's
+Tcl generation and the EDA tools, so they pin the resolved include directories,
+the Vivado cache key and the plain Project's unchanged behavior.
 """
 
 from __future__ import annotations
@@ -27,8 +28,9 @@ from booley.flows.implementation_comparison import TargetExecutionRef, resolve_t
 from booley.flows.lint.flow import LintFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import fusesoc_registry
+from booley.fusesoc.stealth_cores import stealth_core_root, stealth_cores_enabled
 from booley.targets.catalog import TargetCatalog
-from tests.fusesoc_test_support import symlinked_booley_dir
+from tests.fusesoc_test_support import relocated_project, symlinked_booley_dir
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -91,9 +93,18 @@ def _core(
 
 
 def _write_project(
-    root: Path, variant: str, *, symlinked_booley: Path | None = None, **core_kwargs
+    root: Path,
+    variant: str,
+    *,
+    symlinked_booley: Path | None = None,
+    relocated: bool = False,
+    **core_kwargs,
 ) -> Path:
-    """Create a Project: ``isolated``, ``projected`` (stealth, native core) or ``plain``."""
+    """Create a Project: ``isolated``, ``projected`` (stealth, native core) or ``plain``.
+
+    An ``isolated`` Project also holds a native core that FuseSoC rejects, so
+    every test that resolves it shows the core is never loaded.
+    """
     root.mkdir(parents=True, exist_ok=True)
     if symlinked_booley is not None:
         symlinked_booley_dir(root, symlinked_booley)
@@ -103,8 +114,10 @@ def _write_project(
     for name in ("listed", "keep", "unlisted"):
         (root / "rtl" / "inc" / f"{name}.vh").write_text(f"// {name} v1\n", encoding="utf-8")
     (root / "constraints" / "timing.xdc").write_text("create_clock\n", encoding="utf-8")
-    booley = root / ".booley"
+    booley = relocated_project(root) if relocated else root / ".booley"
     booley.mkdir(exist_ok=True)
+    if variant == "isolated":
+        (root / "broken.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
     stealth = {
         "isolated": "[stealth]\nenabled = true\nignore_native_cores = true\n",
         "projected": "[stealth]\nenabled = true\n",
@@ -118,8 +131,8 @@ def _write_project(
 def _core_path(root: Path, variant: str) -> Path:
     if variant in {"plain", "projected"}:
         return root / "design.core"
-    (root / ".booley" / "cores").mkdir(parents=True, exist_ok=True)
-    return root / ".booley" / "cores" / "design.core"
+    stealth_core_root(root).mkdir(parents=True, exist_ok=True)
+    return stealth_core_root(root) / "design.core"
 
 
 def _write_core(root: Path, variant: str, **core_kwargs) -> None:
@@ -142,8 +155,11 @@ def _real_fusesoc(monkeypatch: pytest.MonkeyPatch, scratch: Path) -> None:
     for kind in ("CONFIG", "CACHE", "DATA"):
         env[f"XDG_{kind}_HOME"] = str(scratch / f"isolated-{kind.lower()}")
 
-    def resolve(*args, **kwargs):
-        return _REAL_RESOLVE_TARGET_HANDLE(*args, **{**kwargs, "fusesoc_cmd": command, "env": env})
+    def resolve(handle, **kwargs):
+        # A Stealth Project runs through Booley's launcher; a plain FuseSoC rejects its options.
+        if not stealth_cores_enabled(handle.project_root):
+            kwargs["fusesoc_cmd"] = command
+        return _REAL_RESOLVE_TARGET_HANDLE(handle, **{**kwargs, "env": env})
 
     monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve)
 
@@ -212,14 +228,17 @@ def _lint_incdirs(root: Path) -> tuple[Path, list[Path], str]:
 
 
 # ---------------------------------------------------------------------------
-# Red set: isolated builds read only listed headers
+# Isolated builds read only listed headers
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.usefixtures("real_fusesoc")
+@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
 @pytest.mark.parametrize("flow_name", ["fpga", "lint"])
-def test_isolated_include_dirs_hold_only_listed_headers(tmp_path: Path, flow_name: str) -> None:
-    root = _write_project(tmp_path / "proj", "isolated")
+def test_isolated_include_dirs_hold_only_listed_headers(
+    tmp_path: Path, flow_name: str, relocated: bool
+) -> None:
+    root = _write_project(tmp_path / "proj", "isolated", relocated=relocated)
     if flow_name == "fpga":
         folders, export = _fpga_dirs(_fpga_flow(root)), _fpga_fusesoc_root(root).resolve()
     else:
@@ -235,10 +254,11 @@ def test_isolated_include_dirs_hold_only_listed_headers(tmp_path: Path, flow_nam
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
+@pytest.mark.parametrize("variant", ["isolated", "projected"])
 @pytest.mark.parametrize("layout", ["plain-dir", "symlinked-booley-dir"])
 @pytest.mark.parametrize("folder", ["rtl/inc", "tb"])
-def test_isolated_tb_file_in_exported_sources_is_in_vivado_key(
-    tmp_path: Path, layout: str, folder: str
+def test_stealth_tb_file_in_exported_sources_is_in_vivado_key(
+    tmp_path: Path, variant: str, layout: str, folder: str
 ) -> None:
     """A test-only header Vivado can read moves the key: via an include dir or a ``../``."""
     sim_only = {
@@ -253,19 +273,17 @@ def test_isolated_tb_file_in_exported_sources_is_in_vivado_key(
         "tags": ["tb"],
     }
     external = tmp_path / "external-booley" if layout == "symlinked-booley-dir" else None
-    root = _write_project(tmp_path / "proj", "isolated", symlinked_booley=external)
+    root = _write_project(tmp_path / "proj", variant, symlinked_booley=external)
     header = root / folder / "sim_only.vh"
     header.parent.mkdir(parents=True, exist_ok=True)
     header.write_text("// sim v1\n", encoding="utf-8")
-    _write_core(
-        root, "isolated", extra_fileset={"simfs": sim_only}, extra_target_filesets=["simfs"]
-    )
+    _write_core(root, variant, extra_fileset={"simfs": sim_only}, extra_target_filesets=["simfs"])
     flow = _fpga_flow(root)
     recipe = flow._resolve_fpga_recipe("fpga")
     # Test-only, so it can enter the key only through reachable_dirs.
     assert all(Path(item.name).name != "sim_only.vh" for item in recipe.resolved.rtl_files)
     before = _fpga_fingerprint(flow)
-    assert _fpga_fingerprint(flow) == before  # an unchanged mirror rebuild keeps the key
+    assert _fpga_fingerprint(flow) == before  # an unchanged rebuild keeps the key
     header.write_text("// sim v2\n", encoding="utf-8")
     assert _fpga_fingerprint(flow) != before
 
@@ -286,9 +304,12 @@ def test_isolated_absolute_in_checkout_include_folder_is_in_vivado_key(tmp_path:
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
-def test_isolated_synth_include_dirs_hold_only_listed_headers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
+def test_isolated_synth_include_dirs_hold_only_listed_headers(
+    tmp_path: Path, relocated: bool
+) -> None:
     """AC1: synthesis ``--inc-dir`` and ``--extra-rtl`` stay inside the synth work root."""
-    root = _write_project(tmp_path / "proj", "isolated")
+    root = _write_project(tmp_path / "proj", "isolated", relocated=relocated)
     flow = AsicSynthesizeFlow()
     flow.parse_args(["--target", "synth", "--work-dir", str(root)])
     resolved = flow._resolve_synth_target("synth")
@@ -327,7 +348,7 @@ def test_isolated_dropped_header_is_not_reachable(tmp_path: Path, flow_name: str
 
 @pytest.mark.usefixtures("real_fusesoc")
 @pytest.mark.parametrize("which", ["candidate", "baseline"])
-def test_execution_ref_resolves_through_mirror(tmp_path: Path, which: str) -> None:
+def test_execution_ref_resolves_in_place(tmp_path: Path, which: str) -> None:
     root = _write_project(tmp_path / "proj", "isolated")
     checkout = root
     if which == "baseline":
@@ -337,7 +358,6 @@ def test_execution_ref_resolves_through_mirror(tmp_path: Path, which: str) -> No
     ref = TargetExecutionRef(handle.identity, handle.selector, handle.vlnv)
     build_root = tmp_path / f"{which}-build"
     resolved = resolve_target_execution_ref(handle, ref, build_root=build_root)
-    assert (build_root / "core-mirror").is_dir()
     folders = list(resolved.rtl_include_dirs)
     assert folders
     assert all(folder.resolve().is_relative_to(build_root.resolve()) for folder in folders)
@@ -358,24 +378,28 @@ def test_lint_tool_error_names_unlisted_header(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Guards: pass before and after the fix
+# Guards: pass before and after the change
 # ---------------------------------------------------------------------------
 
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
-def test_isolated_outside_checkout_fpga_name_fails_loudly(tmp_path: Path) -> None:
-    root = _write_project(tmp_path / "proj", "isolated")
+@pytest.mark.parametrize("variant", ["isolated", "projected"])
+def test_outside_checkout_fpga_name_resolves_as_in_plain_stealth(
+    tmp_path: Path, variant: str
+) -> None:
+    root = _write_project(tmp_path / "proj", variant)
     outside = tmp_path / "shared" / "inc"
     outside.mkdir(parents=True)
     (outside / "ext.vh").write_text("// ext\n", encoding="utf-8")
-    _write_core(root, "isolated", outside_include="../shared/inc/ext.vh")
+    _write_core(root, variant, outside_include="../shared/inc/ext.vh")
     flow = _fpga_flow(root)
-    with (
-        patch.object(edam_layer, "configure", side_effect=_fake_vivado_tcl),
-        pytest.raises(edam_layer.EdamSecurityError),
-    ):
+    with patch.object(edam_layer, "configure", side_effect=_fake_vivado_tcl):
         flow._prepare_fpga_command("fpga")
+    exported = (
+        _fpga_fusesoc_root(root) / "design_0" / "fpga" / "src" / "shared" / "inc"
+    ).resolve()
+    assert exported in {folder.resolve() for folder in _fpga_dirs(flow)}
 
 
 def _export_inc(work_root: Path, target: str) -> Path:
@@ -385,10 +409,9 @@ def _export_inc(work_root: Path, target: str) -> Path:
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("variant", ["projected", "plain"])
-def test_non_isolated_builds_are_unchanged(tmp_path: Path, variant: str) -> None:
-    """AC4: no mirror, build roots untouched, literal include dirs, key as before."""
-    root = _write_project(tmp_path / "proj", variant)
+def test_non_isolated_builds_are_unchanged(tmp_path: Path) -> None:
+    """AC4: build roots untouched, literal include dirs, key as before."""
+    root = _write_project(tmp_path / "proj", "plain")
     fpga_root = _fpga_fusesoc_root(root)
     lint_root = work_root_for(root, "lint", "lint")
     for sentinel_root in (fpga_root, lint_root):
@@ -415,6 +438,61 @@ def test_non_isolated_builds_are_unchanged(tmp_path: Path, variant: str) -> None
     assert [d.resolve() for d in resolved.rtl_include_dirs] == [
         _export_inc(work_root_for(root, "synth", "synth"), "synth")
     ]
-    assert not list(tmp_path.rglob("core-mirror"))
     assert (fpga_root / "sentinel").is_dir()
     assert (lint_root / "sentinel").is_dir()
+
+
+@pytest.mark.usefixtures("real_fusesoc")
+@pytest.mark.parametrize("mode", ["native", "stealth", "ignore_native_cores"])
+@pytest.mark.parametrize("flow_case", ["lint", "fpga", "comparison"])
+def test_reused_flow_work_root_switches_layout(tmp_path: Path, mode: str, flow_case: str) -> None:
+    variant = {"native": "plain", "stealth": "projected", "ignore_native_cores": "isolated"}[mode]
+    root = _write_project(tmp_path / "proj", variant)
+    if mode == "stealth":
+        (root / "design.core").unlink()
+        stealth_core_root(root).mkdir(parents=True, exist_ok=True)
+    for i in (1, 2, 3):
+        (root / "rtl" / f"top_v{i}.v").write_text(
+            f"module top_v{i}; endmodule\n", encoding="utf-8"
+        )
+    core = root / "design.core" if mode == "native" else stealth_core_root(root) / "design.core"
+    is_lint = flow_case == "lint"
+    target, wd_tool = ("lint", "lint-verilator") if is_lint else ("fpga", "fpga-vivado")
+    fcfg = (
+        "flow: lint\n    flow_options: {tool: verilator}"
+        if is_lint
+        else "flow: generic\n    flow_options: {tool: vivado, part: xc7a35tcpg236-1}"
+    )
+    tcfg = (
+        "default_tool: verilator"
+        if is_lint
+        else "default_tool: vivado\n    flow_options: {part: xc7a35tcpg236-1}"
+    )
+    cmp_root = tmp_path / "compare-build"
+    for cfg, top, wd in [
+        (fcfg, "top_v1", target),
+        (tcfg, "top_v2", wd_tool),
+        (fcfg, "top_v3", target),
+    ]:
+        fsets = "[rtl]" if is_lint else "[rtl, xdc]"
+        core.write_text(
+            f"CAPI=2:\nname: ::design:0\nfilesets:\n"
+            f"  rtl: {{files: [rtl/{top}.v], file_type: verilogSource}}\n"
+            f"  xdc: {{files: [constraints/timing.xdc], file_type: xdc}}\n"
+            f"targets:\n  {target}:\n    {cfg}\n    filesets: {fsets}\n    toplevel: {top}\n",
+            encoding="utf-8",
+        )
+        if is_lint:
+            f = LintFlow()
+            f.parse_args(["--work-dir", str(root), "--target", "lint"])
+            r = f._prepare_lint_command(
+                TargetCatalog.build(root).select("lint", for_flow="lint")
+            ).resolved
+        elif flow_case == "fpga":
+            r = _fpga_flow(root)._resolve_fpga_recipe("fpga").resolved
+        else:
+            h = TargetCatalog.build(root).select("fpga", for_flow="fpga")
+            r = resolve_target_execution_ref(
+                h, TargetExecutionRef(h.identity, h.selector, h.vlnv), build_root=cmp_root
+            )
+        assert (r.edam_path.parent.name, r.toplevel) == (wd, top)

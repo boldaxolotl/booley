@@ -23,7 +23,8 @@ select = "+test_id={index}"  # exactly one plusarg; {index} (0-based) or {name}
 # Every Test Run has an explicit seed where the Target can apply one. A run
 # that names no seed uses the Default Seed, 1. Booley passes the seed itself:
 #   Verilator      -> +verilator+seed+<seed>
-#   Cocotb Target  -> cocotb's seed variable (do NOT declare `seed` there)
+#   Cocotb Target  -> cocotb's seed variable, plus +verilator+seed+<seed> on
+#                     Verilator (do NOT declare `seed` there)
 #   Icarus         -> only through the `seed` template below; without it the
 #                     Target's Test Runs are unseeded and refuse any seed
 # Declare `seed` when the testbench reads its own seed argument. On Verilator
@@ -39,14 +40,27 @@ select = "+test_id={index}"  # exactly one plusarg; {index} (0-based) or {name}
 # Variant and Test names cannot contain `+` or `@`, and `default` is reserved.
 # A Variant cannot repeat the `select` or seed option, cannot override a
 # plusarg the .core Target declares, and cannot set BOOLEY_*, COCOTB_* or the
-# other variables Booley and the simulator integration own. On a Cocotb
-# Target a Variant carries `env` only.
+# other variables Booley and the simulator integration own. On a Verilator
+# Cocotb Target a Variant may pass runtime plusargs (`+...`) and `env`
+# (`-`-prefixed switches are refused); on other Cocotb simulators (such as
+# Icarus) a Variant carries `env` only.
 #
 # [sim_dut.variants.stress]
 # default = "short"
 # short = ["+iters=1000"]
 # soak  = ["+iters=100000"]
 # fault = { args = ["+err_rate=5"], env = { FAULT_MODE = "1" } }
+# xinit = ["+verilator+rand+reset+2"]
+#
+# `xinit` starts unreset state at random values (reset and X checking). Add it
+# on every Verilator Target (HDL or Cocotb), and not on Icarus. A Test that
+# has Variants keeps its default and gains `xinit`, as above; a Test without
+# Variants gets this table:
+#
+#   [sim_dut.variants.reset]
+#   default = "plain"
+#   plain = []
+#   xinit = ["+verilator+rand+reset+2"]
 
 [sim_fast]
 test_list = "smoke"          # reference a shared list instead of inlining
@@ -62,3 +76,9 @@ test_list = "smoke"          # reference a shared list instead of inlining
 # [sim_cocotb]
 # tests = ["test_reset", "test_count", "test_overflow"]
 # skip = ["test_known_hang"]
+#
+# On a Verilator Cocotb Target, add the `xinit` Variant as for an HDL Target:
+# [sim_cocotb.variants.test_reset]
+# default = "plain"
+# plain = []
+# xinit = ["+verilator+rand+reset+2"]

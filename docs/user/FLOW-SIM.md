@@ -102,8 +102,78 @@ with a `--test` that already names a seed, with an elaboration check, or with
 `--resume-from`.
 
 Tests run in the order you name them; with `--coverage`, in order of Test name.
-They run in parallel while their memory reservations fit the Memory Budget
-(see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)).
+By default they run one at a time, because they all run in the Project Root.
+With the `{attempt}` placeholder in
+[`run_cwd`](#sim-working-directory-flowssimrun_cwd), each attempt gets its own
+directory, and they run in parallel, up to one per CPU core, while their memory
+reservations fit the Memory Budget (see
+[Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)). A `--coverage` run
+always runs its Tests one at a time.
+
+<details markdown>
+<summary>With a cocotb testbench</summary>
+
+On a [Cocotb Target](#cocotb-targets-python-testbenches), Tests with the same
+seed, Variant arguments, and environment run as one batch in one simulator
+process, one after another. Separate batches follow the same run-directory
+rule.
+
+</details>
+
+## Reset and X checking
+
+<details markdown>
+<summary>With Verilator</summary>
+
+A reset and X check can find state that the design reads before it writes it,
+typically a flop missing from the reset. A normal Verilator run starts every
+variable at zero, so the bug stays hidden when zero is also the reset value. A
+run with the `xinit` [Test Variant](TESTS.md#test-variants-variants) starts
+unreset state at random values instead.
+
+It works on Verilator Targets with either an HDL or a cocotb testbench. On
+such a Target, a new scaffold gives each Test an `xinit` Variant, and Project
+Setup gives one to the reset and smoke Tests (or to the first Test, when it
+can't identify either). Both also add `--x-assign unique` and
+`--x-initial unique` to the Target's Verilator options.
+
+1. Ask the agent, for example:
+
+    > *"Run the `reset` test with `xinit` at 8 seeds on the `sim_soc` Target."*
+
+2. Each seed is recorded. When a Test Run fails, rerun its name, such as
+   `reset+xinit@42`, and Booley repeats it exactly.
+
+Inside the Sandbox:
+
+```bash
+booley flow sim --target sim_soc --test reset+xinit@x8   # 8 random seeds
+```
+
+To check another Test, ask the agent to add `xinit` to it.
+
+Limits:
+
+- The check is probabilistic: at one seed, missing reset state can happen to
+  start at a value that passes. Run several seeds.
+- It is not X-propagation, and it does not model X-optimism in `if` and `case`.
+- HDL testbench variables and memories start at random values too, so an HDL
+  testbench that relies on them starting at zero must initialize them.
+- A custom C++ `main()` must pass the command-line arguments to Verilator
+  (`commandArgs`) before it builds the model.
+- With `--x-assign unique`, an explicit `X` in the design or testbench takes a
+  value picked from the run's seed in every run, plain runs included.
+
+A Project may also add an all-ones Variant, which passes
+`+verilator+rand+reset+1`. The Verilator guide reports that all-ones
+initialization finds the most problems.
+
+The Sandbox Image's
+[Verilator 5.054](SUPPORTED-EDA-TOOLS.md#versions-in-the-sandbox-image)
+defaults to `--x-assign fast`,
+`--x-initial unique` and `+verilator+rand+reset+0` (all zeros).
+
+</details>
 
 ## Cocotb Targets (Python testbenches)
 
@@ -154,8 +224,12 @@ How it differs from an SV Target:
   ahead of time; a wrong one comes back inconclusive when the test runs, with a
   reason that names this rule.
 - **No `select` or `seed` template in `tests.toml`.** Booley picks tests and
-  seeds through cocotb's own environment variables; a `select` is a setup
-  error. Test Variants carry `env` only. See [Seeds](TESTS.md#seeds-seed-default_seed).
+  seeds through cocotb's own environment variables (and also passes
+  `+verilator+seed+<seed>` on Verilator); a `select` is a setup error. On
+  Verilator, Test Variants (such as `xinit`) may pass runtime plusargs (`+...`)
+  and environment variables; on Icarus, they carry environment variables only.
+  See [Test Variants](TESTS.md#test-variants-variants) and
+  [Seeds](TESTS.md#seeds-seed-default_seed).
 - **Pass/fail comes from cocotb's `results.xml`**, not from
   [sentinels](#passfail-sentinels-and-cycle-counts). A missing
   or truncated `results.xml` is *inconclusive*, never a pass. RTL assertion
@@ -502,6 +576,8 @@ booley flow sim --resume-from <manifest.json>
   run. For uncommitted changes the refusal names what changed and, like the
   coverage refusal above, prints the command. A moved checkout or a changed
   simulator refuses too.
+- If you remove `run_cwd` from `booley.toml`, a resume still runs in the run
+  directory the original run used.
 - Don't edit Simulation Record files by hand: resume checks that they are
   intact.
 
@@ -583,7 +659,8 @@ By default the commands can't change the simulator build: they run after it is
 built and see only run-time inputs, so the build can be reused across tests.
 If a command must write into the build tree, set
 `pre_sim_build_access = "legacy-per-test"`. Each test then gets its own build,
-exposed as `BOOLEY_BUILD_ROOT`, which is slower.
+exposed as `BOOLEY_BUILD_ROOT`, which is slower. A `--coverage` run refuses this
+setting before anything builds.
 
 For a setup step that runs per checkout rather than before every test, use
 the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyhooks) instead.
@@ -604,12 +681,19 @@ run_cwd = "tests/work"   # relative to the Project Root
 running. Paths the testbench opens from there, such as `../fw/…`, are fine.
 
 The directory must already exist in every checkout: Booley doesn't create it.
-Commit a placeholder file such as `.gitkeep` so it does. Tests that share it run
-one at a time. If the directory only receives per-run output, add the
-`{attempt}` placeholder instead (`run_cwd = "runs/{attempt}"`): Booley then
-creates a private directory for each attempt and removes it afterwards, and
-tests can run in parallel. `{target}`, `{test}` and `{record}` are also
-available.
+Commit a placeholder file such as `.gitkeep` so it does.
+
+Tests that share a run directory run one at a time, so they don't overwrite
+each other's files. The default, the Project Root, is shared too, so by default
+a run's Tests run one after another. To run them in parallel (never with
+`--coverage`), add the `{attempt}` placeholder
+(`run_cwd = "runs/{attempt}"`): Booley then creates a fresh directory for each
+attempt and removes it afterwards. Of the Project's files, Booley copies only
+the Target's
+[`copyto` files](TARGETS.md#design-description-core) into it. That suits a
+testbench that writes its per-run output there; one that reads other files by
+paths relative to the Project Root or another fixed directory can't use
+`{attempt}` as is. `{target}`, `{test}` and `{record}` are also available.
 
 ## Build reuse
 

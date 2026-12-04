@@ -59,7 +59,10 @@ targets:
       # normal case) fails Verilator 5 elaboration with %Error-NEEDTIMINGOPT
       # without --timing; --main/--exe generate + build the C++ main wrapper.
       # Drop this line for icarus.
-      verilator_options: [--timing, --main, --exe]
+      # --x-assign/--x-initial unique serve the `xinit` Test Variant (reset and
+      # X checking). Drop them only for a custom C++ main that does not pass
+      # its arguments to Verilator before building the model.
+      verilator_options: [--timing, --main, --exe, --x-assign, unique, --x-initial, unique]
     filesets: [rtl, tb]
     toplevel: tb_dut         # a sim target's toplevel is its TB top
     parameters: [WIDTH]
@@ -78,6 +81,8 @@ targets:
   #     booley: {doctor: [sim]}
   #     cocotb_module: test_dut   # the Python module — makes this a Cocotb Target
   #     iverilog_options: [-g2012]  # SV sources need -g2012; drop for verilator
+  #     # For verilator, replace iverilog_options with:
+  #     # verilator_options: [--timing, --x-assign, unique, --x-initial, unique]
   #     timescale: 1ns/1ps
   #   filesets: [rtl, tb_py]
   #   toplevel: dut          # what the PYTHON TB attaches to. Usually the DUT

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from booley.flows.metric_declarations import FlowMetricValues
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.standalone_job import (
     STANDALONE_TIMEOUT_S,
@@ -63,8 +64,8 @@ FLOW = "checkout_stub"
 # report, ``wait`` (or any target starting with ``wait``) waits (bounded) for the ``release``
 # marker, ``linger`` is a ``wait`` that takes 7 s to stop once interrupted, and ``env`` records
 # what it saw. Every run appends its target to ``order`` when it
-# starts, and a target starting with ``metrics`` returns a typed detail. Its control
-# directory is written into the source.
+# starts, a target starting with ``metrics`` returns a typed detail, and ``shared`` a
+# coverage run's ``sim`` table entries. Its control directory is written into the source.
 STUB_FLOW = """
 import json, os, signal, time
 from pathlib import Path
@@ -113,6 +114,10 @@ class CheckoutStub(BooleyFlow):
             os._exit(3)  # dies without writing a report or a terminal record
         if target.startswith("metrics"):
             return EndpointOutcome(detail={{"marker": 7}})
+        if target == "shared":
+            top = {{"sim_metrics": {{"plain": {{"tests_failed": 0}}}}}}
+            gone = {{"sim_metrics": {{"unavailable": "no verdict"}}}}
+            return EndpointOutcome(detail={{"records": {{"top": top, "gone": gone}}}})
         if target == "presim":
             # Pre-Sim Commands of core Target ``probe``, then the run evidence's Git lookup.
             from booley.flows.baseline_worktree import git_full_sha
@@ -122,7 +127,7 @@ class CheckoutStub(BooleyFlow):
             work = Path(self.args.work_dir)
             handle = TargetCatalog.build(work).select("probe")
             evidence = run_pre_sim_commands(
-                handle, test_names=("t",), build_root=work / "b", eda_tool="icarus", timeout_s={hang_s}, resource_flags=()
+                handle, test_names=("t",), build_root=work / "b", eda_tool="icarus", timeout_s={hang_s}, resource_flags=(), run_cwd=Path(".")
             )
             (CTL / "presim.json").write_text(
                 json.dumps(
@@ -349,6 +354,16 @@ def test_checkout_flow_returns_outcome_and_reports(
     assert record.report_root == str(world.report_dir.resolve())
     assert len(records_in(world.main)) == 1  # the CLI wrote no second record
     assert result.elapsed_s is not None and result.elapsed_s == document["elapsed_s"]
+
+
+@linux_only
+def test_a_coverage_run_returns_its_sim_table_values(world: World) -> None:
+    from booley.harness.checkout_flow import run_checkout_flow
+
+    result = run_checkout_flow(world.request("shared", coverage=True))
+
+    assert result.sim_metrics == {"top": FlowMetricValues(plain={"tests_failed": 0}, per_clock={})}
+    assert result.sim_unavailable == {"gone": "no verdict"}
 
 
 @linux_only
@@ -1312,6 +1327,7 @@ def test_preflight_resolution_runs_in_the_measurement_environment(
     )
     # After ``make_world``, which clears the caller variables it knows of.
     monkeypatch.setenv("CALLER_ONLY_VARIABLE", "x")
+    monkeypatch.setenv("BOOLEY_IMAGE_BUILT_AT", "2026-01-01T00:00:00Z")
 
     # The stub Flow resolves nothing, so the generator's record comes from the preflight.
     result = run_checkout_flow(world.request("probe"))
@@ -1319,6 +1335,7 @@ def test_preflight_resolution_runs_in_the_measurement_environment(
     assert result.status is CheckoutFlowStatus.PASSED
     seen = json.loads((world.ctl / "generator.json").read_text(encoding="utf-8"))
     assert "CALLER_ONLY_VARIABLE" not in seen["env"]
+    assert "BOOLEY_IMAGE_BUILT_AT" not in seen["env"]
     flow_env = world.seen()["env"]
     assert isinstance(flow_env, dict)
     assert "PRJ_LIB_DIR" not in flow_env

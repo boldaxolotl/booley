@@ -103,8 +103,9 @@ const context = {
     clipboard.push(text);
     return Promise.resolve();
   } } },
-  location: { search: scenario.search },
+  location: { origin: 'http://127.0.0.1:8090', search: scenario.search },
   localStorage,
+  URL,
   URLSearchParams,
   fetch: fetchStandIn,
   setTimeout: (fn, ms) => { delays.push(ms); timers.push(fn); },
@@ -159,7 +160,10 @@ async function step(one) {
   }
   for (let i = 0; !scenario.steps && i < scenario.responses.length; i += 1) {
     await settle();
-    renders.push(elements.live.html + elements.results.html);
+    const headerHtml = (elements['worktree-header'] ? elements['worktree-header'].html : '') +
+      (elements['worktree-status'] ? elements['worktree-status'].html : '') +
+      (elements['worktree-stats'] ? elements['worktree-stats'].html : '');
+    renders.push(headerHtml + elements.live.html + elements.results.html);
     if (scenario.toggle_after === i) {
       const details = { id: 'results-section', open: true };
       for (const l of elements.results.listeners) {

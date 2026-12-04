@@ -2,8 +2,8 @@
 
 Takes a typed request and returns a :class:`DiagnosticReport`; the caller
 (Doctor) only renders it. The owner knows nothing of Doctor, CLI orchestration
-or rendering. The audit also notes a Verilator HDL sim Target that is not set up for
-randomized-initialization Test Runs.
+or rendering. The audit also notes a Verilator sim Target (HDL or Cocotb) that
+is not set up for randomized-initialization Test Runs.
 
 Permitted effects: reads ``<booley_dir>/tests.toml`` and the Project's
 ``.core`` files through :class:`TargetCatalog`; no subprocess, writes nothing.
@@ -120,8 +120,8 @@ def _audit_test_run_plans(
     """Check each sim Target can apply what tests.toml declares for it (ADR 0072).
 
     These are the checks the loader cannot make without the resolved ``.core``
-    Target: a Test Variant that overrides a Target plusarg, arguments or a
-    ``seed`` template on a Cocotb Target, ``default_seed`` on a Target that
+    Target: a Test Variant that overrides a Target plusarg, disallowed
+    arguments or a ``seed`` template on a Cocotb Target, ``default_seed`` on a Target that
     cannot be seeded. A Target that passes gets one line naming how its Test
     Runs are seeded; "unseeded" is a fact about the Target, not a problem. A NOTE
     may follow it (:func:`_note_random_initialization`).
@@ -146,6 +146,7 @@ def _audit_test_run_plans(
                 section,
                 adapter=_simulation_adapter(inspection),
                 target_plusargs=plusarg_parameter_names(inspection.parameters),
+                eda_tool=inspection.eda_tool,
             )
         except ValueError as exc:
             findings.fail(
@@ -222,12 +223,12 @@ def _x_init_settings(inspection: TargetInspection) -> dict[str, str]:
 def _note_random_initialization(
     selector: str, inspection: TargetInspection, plan: TargetTestPlan, findings: Findings
 ) -> None:
-    """NOTE a Verilator HDL Target not set up for randomized-initialization Test Runs.
+    """NOTE a Verilator sim Target (HDL or Cocotb) missing xinit Test Run setup.
 
     That takes both x-init build options at ``unique`` and a Test Variant that
-    passes a random-reset argument. Cocotb Targets have the ``cocotb`` adapter.
+    passes a random-reset argument.
     """
-    if plan.adapter != "verilator":
+    if plan.eda_tool != "verilator":
         return
     settings = _x_init_settings(inspection)
     unset: list[str] = []

@@ -31,8 +31,8 @@ included) per run and is bounded by ``max(timeout, 60)`` seconds (the standalone
 timeout without one), so the caller's bound caps the call at ``max(t, 60) + t``.
 Outside ``ignore_native_cores`` Projects it prepares the Project's shared core view,
 which projects stealth cores into the checkout exactly as the Flow's own resolution
-does. It resolves the Target's own core: a Booley-generated overlay of a Flow is
-derived from the same base core and names the same files.
+does. It resolves the Target's own core, as the Flow does; a Flow's launcher patch
+adds only options and Booley's packaged files.
 
 The caller's ``PRJ_LIB_DIR`` is passed on resolved and refused inside a live root,
 also before the Job record and admission.
@@ -80,6 +80,7 @@ from booley.core import sandbox_layout
 from booley.core.booley_layout import validate_environment
 from booley.core.boundary import as_dict, as_float
 from booley.flows.metric_declarations import FlowMetricValues, MetricsUnavailable
+from booley.flows.sim.metrics import coverage_run_sim_metric_values
 from booley.harness.standalone_job import (
     RUN_ID_ENV,
     STANDALONE_TIMEOUT_S,
@@ -177,11 +178,17 @@ class CheckoutFlowResult:
     log: Path  # the Job's ``job.log`` in the Main Booley Directory
     # Target -> why the run produced no values for it.
     unavailable: Mapping[str, str] = field(default_factory=dict[str, str])
+    # Per Target, a coverage run's ``sim`` table values from its Test Run verdicts, or why it
+    # has none; both empty unless the request had ``coverage``.
+    sim_metrics: Mapping[str, FlowMetricValues] = field(
+        default_factory=dict[str, FlowMetricValues]
+    )
+    sim_unavailable: Mapping[str, str] = field(default_factory=dict[str, str])
     # Why the run failed or measured nothing: the Flow's own failure text, bounded; ``None``
     # when the run passed with values for every Target.
     excerpt: str | None = None
-    # The last report's ``elapsed_s``: the Flow's own time after admission; ``None`` when
-    # the run left no readable report.
+    # The last report's ``elapsed_s``: the Flow's whole invocation, its wait for admission
+    # included; ``None`` when the run left no readable report.
     elapsed_s: float | None = None
 
 
@@ -567,10 +574,7 @@ def preflight_main(argv: list[str] | None = None) -> int:
     else:
         try:
             resolved = fusesoc_registry.resolve_target_handle(
-                handle,
-                build_root=build_dir,
-                library_plan=fusesoc_registry.build_library_plan(root, build_dir),
-                export=False,
+                handle, build_root=build_dir, export=False
             )
         except fusesoc_registry.FuseSocError as exc:
             return _report_resolution_failure(exc)
@@ -650,6 +654,17 @@ def _settle_record(
     return final
 
 
+def _flow_status(final: job_records.JobRecord, *, timed_out: bool) -> CheckoutFlowStatus:
+    if timed_out and final.status != job_records.STATUS_DONE:
+        return CheckoutFlowStatus.TIMED_OUT
+    if final.status == job_records.STATUS_CANCELLED:
+        return CheckoutFlowStatus.CANCELLED
+    # The record decides: a child that exited 0 but left no ``done`` record failed.
+    if final.status == job_records.STATUS_DONE:
+        return CheckoutFlowStatus.PASSED
+    return CheckoutFlowStatus.FAILED
+
+
 def _result_from(
     request: CheckoutFlowRequest,
     run_id: str,
@@ -661,21 +676,15 @@ def _result_from(
 ) -> CheckoutFlowResult:
     """The caller's view of a settled run: outcome, this run's reports and their typed metrics."""
     reports = _read_reports(report_dir, request.flow, run_id)
-    if timed_out and final.status != job_records.STATUS_DONE:
-        status = CheckoutFlowStatus.TIMED_OUT
-    elif final.status == job_records.STATUS_CANCELLED:
-        status = CheckoutFlowStatus.CANCELLED
-    else:
-        # The record decides: a child that exited 0 but left no ``done`` record failed.
-        status = (
-            CheckoutFlowStatus.PASSED
-            if final.status == job_records.STATUS_DONE
-            else CheckoutFlowStatus.FAILED
-        )
+    status = _flow_status(final, timed_out=timed_out)
     last = reports[-1][1] if reports else {}
     detail = as_dict(last.get("detail"))
     read = {} if detail is None else report_metric_values(request.flow, detail)
     metrics, unavailable = _split_unavailable(read)
+    sim_read = (
+        coverage_run_sim_metric_values(detail) if request.coverage and detail is not None else {}
+    )
+    sim_metrics, sim_unavailable = _split_unavailable(sim_read)
     excerpt = None
     if status is not CheckoutFlowStatus.PASSED or unavailable or not metrics:
         report_text = last.get("report_text")
@@ -693,6 +702,8 @@ def _result_from(
         metrics=metrics,
         log=log_path,
         unavailable=unavailable,
+        sim_metrics=sim_metrics,
+        sim_unavailable=sim_unavailable,
         excerpt=excerpt,
         elapsed_s=as_float(last.get("elapsed_s")),
     )

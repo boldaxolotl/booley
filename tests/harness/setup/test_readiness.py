@@ -7,16 +7,20 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.fusesoc import core_projection
+from booley.core.host_shell import quote_arg
 from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.harness.setup.project_origin import record_scaffold_origin
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 from booley.runtime.booley_dir import reset_cache, resolve_booley_dir
 from booley.runtime.paths import skills_dir
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
+from tests.fusesoc_test_support import shadowed_stealth_project
 from tests.git_command_fake import GitCommandFake
 from tests.harness.doctor_run_support import write_project
+from tests.project_runtime_git_support import git
+from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -119,7 +123,6 @@ def test_stealth_cores_live_only_in_booley_cores(
         (root / rel).write_text(_core(name), encoding="utf-8")
     if stealth:
         (root / ".booley/booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-        core_projection.reconcile_projected_cores(root)
     audit = readiness.ProjectAudit(root, root / ".booley", {"stealth": {"enabled": stealth}}, "")
 
     report = readiness.check_stealth_cores(audit)
@@ -129,6 +132,41 @@ def test_stealth_cores_live_only_in_booley_cores(
     else:
         failures = [f.message for f in report.findings if f.severity is Severity.FAIL]
         assert any(failure in message for message in failures), report.findings
+
+
+@pytest.mark.parametrize("beside", [True, False], ids=["both", "beside-only"])
+def test_stealth_path_beside_core_and_at_root_fails(tmp_path: Path, beside: bool):
+    cores = shadowed_stealth_project(tmp_path, "own-core", beside=True, rooted=beside)
+    audit = readiness.ProjectAudit(
+        tmp_path, tmp_path / ".booley", {"stealth": {"enabled": True}}, ""
+    )
+
+    findings = readiness.check_stealth_cores(audit).findings
+
+    fails = [f for f in findings if f.severity is Severity.FAIL]
+    if not beside:
+        assert fails == []
+        return
+    (fail,) = fails
+    assert str(cores / "rtl" / "x.sv") in fail.message
+    assert str(tmp_path / "rtl" / "x.sv") in fail.message
+    assert fail.fix == f"remove or rename {cores / 'rtl' / 'x.sv'}"
+
+
+def test_stealth_malformed_files_do_not_crash_the_shadow_check(tmp_path: Path):
+    cores = shadowed_stealth_project(tmp_path, "own-core", beside=False, rooted=False)
+    core = cores / "stealth.core"
+    core.write_text(
+        core.read_text(encoding="utf-8").replace("files: ['rtl/x.sv']", "files: 42"),
+        encoding="utf-8",
+    )
+    audit = readiness.ProjectAudit(
+        tmp_path, tmp_path / ".booley", {"stealth": {"enabled": True}}, ""
+    )
+
+    findings = readiness.check_stealth_cores(audit).findings
+
+    assert [f for f in findings if f.severity is Severity.FAIL] == []
 
 
 _SCAFFOLD_CHECK = "stealth.scaffold-core-tracked"
@@ -291,34 +329,79 @@ def test_guidance_must_scope_booley_tools_to_the_sandbox(
     assert all("booley init" in f.fix for f in unhealthy)
 
 
-@pytest.mark.parametrize(
-    ("check", "check_id", "remedy"),
-    [
-        ("guidance", "guidance.links-unhealthy", "`booley worktree prepare`"),
-        ("projections", "stealth.projections-not-current", "run any Booley Flow"),
-    ],
-    ids=["guidance", "projections"],
-)
-def test_linked_worktree_remedies_do_not_name_booley_init(
-    tmp_path: Path, monkeypatch, check: str, check_id: str, remedy: str
-):
+def test_linked_worktree_remedies_do_not_name_booley_init(tmp_path: Path, monkeypatch):
     isolate_git(tmp_path, monkeypatch)
-    worktree = snapshot(main_project(tmp_path))
+    place(monkeypatch, RuntimeLocation.HOST)
+    main = main_project(tmp_path)
+    worktree = snapshot(main)
     booley_dir = worktree / ".booley"
-    if check == "guidance":
-        (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
-    else:
-        (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-        (booley_dir / "cores").mkdir()
-        (booley_dir / "cores" / "top.core").write_text(_core("::top:0"), encoding="utf-8")
+    (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
     reset_cache()
     audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
-    run = readiness.check_guidance if check == "guidance" else readiness.check_stealth_cores
+    [finding] = [
+        f
+        for f in readiness.check_guidance(audit).findings
+        if f.check_id == "guidance.links-unhealthy"
+    ]
 
-    [finding] = [f for f in run(audit).findings if f.check_id == check_id]
-
-    assert remedy in finding.fix
+    assert "`booley worktree prepare`" in finding.fix
     assert "booley init" not in finding.fix
+
+
+def test_linked_worktree_remedies_name_the_checkout_that_owns_them(tmp_path: Path, monkeypatch):
+    isolate_git(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    main = main_project(tmp_path)
+    worktree = snapshot(main)
+    init = f"booley init --project {quote_arg(str(main.resolve()))}"
+    booley_dir = worktree / ".booley"
+    reset_cache()
+    audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
+
+    # The repository config belongs to the main checkout.
+    request = readiness.WorktreePortabilityRequest(
+        project=audit, docker_exe=None, sandbox_image="booley-sandbox", inside_runtime=False
+    )
+    policy = [
+        f.fix
+        for f in readiness.inspect_worktree_portability(request).findings
+        if "worktree.useRelativePaths is unset" in f.message
+    ]
+    assert policy and set(policy) == {f"run `{init}`"}
+
+
+@pytest.mark.parametrize("own", [False, True], ids=["inherits-main", "own-directory"])
+@pytest.mark.parametrize(
+    ("toml", "message"),
+    [(None, "booley.toml missing"), ('[agent]\nclis = ["nope"]\n', "nope")],
+    ids=["missing", "invalid-agent"],
+)
+def test_booley_toml_remedies_name_main_only_when_the_worktree_reads_mains_directory(
+    tmp_path: Path, monkeypatch, own: bool, toml: str | None, message: str
+):
+    isolate_git(tmp_path, monkeypatch)
+    place(monkeypatch, RuntimeLocation.HOST)
+    main = main_project(tmp_path)
+    if own:
+        worktree = snapshot(main)
+    else:
+        worktree = main / ".booley" / "t3-worktrees" / "t1"
+        git(main, "worktree", "add", "-q", "--detach", str(worktree))
+    config = (worktree if own else main) / ".booley" / "booley.toml"
+    if toml is None:
+        config.unlink()
+    else:
+        config.write_text(toml, encoding="utf-8")
+    reset_cache()
+
+    [finding] = [
+        f
+        for f in readiness.load_project(worktree).report.findings
+        if message in f.message and f.fix
+    ]
+
+    scope = "" if own else f" --project {quote_arg(str(main.resolve()))}"
+    assert finding.fix.endswith(f"booley init{scope}")
 
 
 def test_project_audit_reports_a_missing_booley_directory(tmp_path, monkeypatch):

@@ -18,9 +18,8 @@ import logging
 import os
 import re
 import shutil
-import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
@@ -82,6 +81,7 @@ from booley.flows.plan import (
 )
 from booley.flows.reservation_phases import report_phase_end
 from booley.flows.result_table import MISSING, TARGET_WIDTH, note_line, status_cell
+from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth import openroad_reuse
 from booley.flows.synth.backends.pipeline import (
@@ -114,7 +114,6 @@ from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import fusesoc_registry
 from booley.presentation.terminal_table import render_table
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.platform_paths import posix_relpath
 from booley.runtime.timefmt import (
     format_clock,
@@ -144,7 +143,6 @@ from ..implementation_report import (
 )
 from ..invocation import resolve_timeout_ms
 from ..run_evidence import build_flow_run_evidence
-from ..source_fingerprint import compute_source_fingerprint
 from ..target_parameters import vlogdefine_args as _vlogdefine_args
 from ..target_parameters import vlogparam_specs
 from .implementation_report import build_synth_implementation_report
@@ -844,7 +842,7 @@ def _infra_metrics(message: str) -> SynthMetrics:
 
 def _result_line(
     failed: list[str],
-    selfcompare_msg: str | None,
+    selfcompare_headline: str | None,
     violated: list[str],
     eda_warnings: list[str] | None = None,
     exit_code: int | None = None,
@@ -866,13 +864,10 @@ def _result_line(
             if exit_code == EXIT_ERROR
             else f"RESULT: FAIL ({'; '.join(reasons)})"
         )
-    if selfcompare_msg:
+    if selfcompare_headline:
         # Structurally clean, but the baseline delta measured identical
         # sources -- the one thing --baseline exists to catch.
-        return (
-            "RESULT: WARN -- baseline delta not meaningful "
-            "(baseline and current synthesized identical sources)"
-        )
+        return selfcompare_headline
     if violated:
         # Structurally clean but timing is VIOLATED. Exit stays 0 by default
         # (timing does not gate synthesis), yet the user must clearly see it.
@@ -1149,46 +1144,6 @@ def _build_report_dict(
     return report
 
 
-def _baseline_self_compare_warning(project_root: Path, wt: Path) -> str | None:
-    """Detect a no-op ``--baseline`` self-comparison and return an actionable warning.
-
-    A Project without a Paired Checkout may mirror live ``.booley/cores/`` (ADR 0036)
-    into the baseline worktree because the outer Git ref does not contain those
-    files. A project whose RTL lives as real files below those cores can therefore
-    synthesize byte-identical sources on both sides. Paired Checkouts
-    instead materialize their pinned or fork-point revision, but can still compare identical RTL.
-
-    Compare the canonical source fingerprint (:func:`compute_source_fingerprint`) of the
-    two trees. Only flag when the project HAS stealth cores *and* both sides hash
-    identical, so a plain project whose git-tracked RTL genuinely didn't change
-    between the ref and HEAD isn't nagged about a legitimately-zero delta.
-    Returns ``None`` when there is nothing to warn about (or the fingerprint
-    can't be computed — never let the guard itself break a run).
-
-    The caller later suppresses this warning when the two normalized Target
-    recipes differ, because that is a meaningful comparison even with identical
-    RTL sources.
-    """
-    from booley.fusesoc.core_projection import stealth_core_root
-
-    if not stealth_core_root(project_root).is_dir():
-        return None
-    try:
-        cur = compute_source_fingerprint(project_root)["rtl"]["digest"]
-        base = compute_source_fingerprint(wt)["rtl"]["digest"]
-    except Exception:  # a guard must never fail the synthesis run
-        logger.debug("baseline self-compare fingerprint check failed", exc_info=True)
-        return None
-    if cur != base:
-        return None
-    return (
-        "baseline and current synthesized byte-identical RTL with an unchanged "
-        "Target recipe -- the reported delta is a no-op self-comparison, not a "
-        "real regression check. Compare against a ref whose RTL or Target recipe "
-        "differs before trusting a +0.0% delta."
-    )
-
-
 # ---------------------------------------------------------------------------
 # Flow implementation
 # ---------------------------------------------------------------------------
@@ -1210,17 +1165,6 @@ def _work_path(path: Path, work_dir: Path) -> Path:
 def _work_relpath(path: Path, work_dir: Path) -> str:
     """The POSIX path of *path* relative to the physical *work_dir* (see :func:`_work_path`)."""
     return posix_relpath(_work_path(path, work_dir), work_dir.resolve())
-
-
-def _plan_source_name(project_root: Path, item: fusesoc_registry.ResolvedFile) -> str:
-    """The POSIX name a plan records for a resolved source file.
-
-    Isolated Projects resolve through a private source mirror that exports
-    ``src/<core>/<Project-relative path>``; like simulation reports, the plan
-    hides the mirror and names the file by its Project-relative path, so the
-    identity is the same in every checkout. Other Projects keep FuseSoC's name.
-    """
-    return fusesoc_registry.mirrored_source_path(project_root, item) or Path(item.name).as_posix()
 
 
 def _tool_source_paths(planned: _PlannedSynthRecipe, build_dir: Path) -> ProjectSourcePaths:
@@ -1319,15 +1263,12 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         example="booley flow synth --target synth_soc --baseline main",
     )
     code_modifying: bool = False
+    _self_compare_verb: ClassVar[str] = "synthesized"
     # ``[flows.synth].timing_report_paths``, latched by ``_run_policy_error``.
     _report_path_count: int | None = None
-    # Set when a stealth-cores self-compare is detected in the baseline checkout;
-    # reset per run by ``_begin_run``.
-    _baseline_selfcompare_msg: str | None = None
     # Candidate selector -> published baseline timing dir (None: publishing failed).
     _baseline_timing: dict[str, str | None]
-    # Minimum outer MCP kill budget (seconds). mcp_server scales this floor by
-    # per-target timeout, matrix width, and baseline/current pass count.
+    # Minimum outer MCP kill budget (seconds).
     default_timeout: ClassVar[int] = 7200
 
     # The built-in flow is make-driven: run_yosys_syn renders the build tree,
@@ -1417,7 +1358,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         self, target: str, *, build_root: Path | None = None
     ) -> fusesoc_registry.ResolvedTarget:
         """Clean and resolve one FuseSoC Target into its isolated build root."""
-        selected_root = build_root or self._synth_work_root(target)
+        selected_root = build_root or self._target_work_root(target)
         shutil.rmtree(selected_root, ignore_errors=True)
         handle = self._target_handle(target)
         runner = setup_runner(self.name, target, "synth_prepare")
@@ -1427,10 +1368,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 handle, ref, build_root=selected_root, runner=runner
             )
         return fusesoc_registry.resolve_target_handle(
-            handle,
-            build_root=selected_root,
-            library_plan=fusesoc_registry.build_library_plan(handle.project_root, selected_root),
-            runner=runner,
+            handle, build_root=selected_root, runner=runner
         )
 
     def _record_recipe_evidence(self, target: str, resolved: Any) -> None:
@@ -1481,10 +1419,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """Return the mutable compatibility argv for one resolved recipe."""
         return list(self._resolve_synth_recipe(target).command)
 
-    def _synth_work_root(self, target: str) -> Path:
-        """Return the shared mutable work root for one synthesis Target."""
-        return work_root_for(self.args.work_dir, self.name, target)
-
     def _synth_build_dir(self, target: str) -> Path:
         """The make-driven synth build dir for *target* (under its work root).
 
@@ -1493,14 +1427,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         shares the root. Wiped together with the root by ``_build_synth_cmd``'s
         pre-resolution cleanup.
         """
-        return self._synth_work_root(target) / "synth"
-
-    def _report_workspace_wait(self, target: str) -> None:
-        """Surface same-Target serialization in logs, stderr, and live progress."""
-        line = f"waiting for synth target workspace [{target}]"
-        logger.info("Synth %s: waiting for target workspace", target)
-        print(f"[synth] {line}", file=sys.stderr, flush=True)
-        self.emit_progress(line)
+        return self._target_work_root(target) / "synth"
 
     def _configure_synth(self, target: str, cmd: list[str]) -> Any:
         """Render *target*'s make-driven build dir from the spec argv (ADR 0037 §8).
@@ -1515,7 +1442,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         share the Sandbox filesystem.
 
         Raises ``SystemExit`` (run_yosys_syn's validation guards) or ``OSError``
-        (render failure); ``_run_single_config`` maps both to infra errors.
+        (render failure); ``_execute_target`` maps both to infra errors.
         """
         from booley.flows.synth.backends import configure as run_yosys_syn
         from booley.flows.synth.backends import pipeline as syn_make
@@ -1542,9 +1469,19 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     # -- Single-target run ----------------------------------------------------
 
-    def _run_single_config(self, target: str) -> tuple[SynthMetrics, str]:
+    def _execute_target(self, target: str, /) -> tuple[SynthMetrics, str]:
         """Run synthesis for one target."""
         return self._synthesize_target(target)
+
+    def _infra_error_metrics(self, message: str, /) -> SynthMetrics:
+        return _infra_metrics(message)
+
+    def _after_leased_baseline(self, metrics: SynthMetrics, target: str, /) -> None:
+        self._publish_baseline_timing(metrics, target, self._target_pairs, self._project_root)
+
+    def _finish_target_phases(self, target: str, /) -> None:
+        # Whatever ran, a phase the Target never reached must not hold its estimate.
+        self._end_phases(target, "sv2v", "yosys", "openroad", "synth")
 
     def _end_phases(self, target: str, *phases: str) -> None:
         """Report *phases* of *target* ended, unless this is a baseline run.
@@ -1660,10 +1597,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         make_cmd = self._synth_boundary_cmd(plan)
         logger.info("Synth %s: running %s (timeout=%.0fs)", target, " ".join(make_cmd), timeout_s)
 
-        # F-26: _persist_synth_log only lands at the END of a multi-minute
+        # F-26: the full log only lands at the END of a multi-minute
         # synth, so claim the log now — a tail during the wait must not see
         # the previous run's area/timing tail as this run's progress.
-        self._open_run_log(target, self._synth_work_root(target))
+        self._open_run_log(target, self._target_work_root(target))
         announce_unit(f"{role}: synthesis", target=target)
         observe_logs(
             [plan.build_dir / name for name in ("sv2v.log", "yosys.log", "openroad.log")],
@@ -1979,7 +1916,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         project_paths: ProjectSourcePaths,
     ) -> None:
         """Persist output and surface terminal diagnostics without duplicating it."""
-        self._persist_synth_log(target, output)
+        log_path = self._target_work_root(target) / RUN_LOG_NAME
+        persist_run_log(log_path, output, root=self.args.work_dir)
         metrics.log_path = ""
         if getattr(self, "_execution_role", "candidate") == "candidate":
             invocation_dir = self.reserve_invocation_dir()
@@ -2102,60 +2040,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if synth_mode is not None and synth_mode.runs_openroad:
             dirs["timing"] = build_dir / "reports" / "timing"
         return artifacts.artifacts_block(self.args.work_dir, dirs=dirs).get("dirs", {})  # type: ignore[return-value]
-
-    def _persist_synth_log(self, target: str, output: str) -> str:
-        """Write *target*'s full synth output to its Edalize work dir.
-
-        Lands as ``run.log`` in ``.booley/.runtime/edalize/
-        asic_synthesize/<target>/`` — the per-target dir the FuseSoC resolution
-        already uses. Reuses the Flow-neutral :func:`write_run_log` for its
-        tail-cap + atomic-write semantics (flows/ already depends on sim/ — see
-        simulate.py).
-
-        Returns the project-relative path, or ``""`` when the write failed —
-        a log-write problem must never fail an otherwise-finished synth run.
-        """
-        from booley.flows.run_log import write_run_log
-
-        log_dir = self._synth_work_root(target)
-        try:
-            make_directories(log_dir)
-            log_path = write_run_log(log_dir, output)
-        except OSError:
-            logger.debug(
-                "Synth %s: failed to persist run.log in %s", target, log_dir, exc_info=True
-            )
-            return ""
-        return posix_relpath(log_path, self.args.work_dir)
-
-    def _persist_baseline_log(self, target: str, output: str, project_root: Path) -> str:
-        """Persist a baseline run's output to the *real* project runtime.
-
-        The baseline run executes inside a throwaway worktree that is destroyed
-        on context exit, so its ``run.log`` (written under that worktree by
-        :meth:`_persist_synth_log`) would vanish. Re-write the captured output to
-        the real project's runtime under a ``-baseline`` variant dir — distinct
-        from the current run's ``run.log`` — and return that durable, project-
-        relative path. Best-effort: a write failure yields ``""``.
-        """
-        from booley.flows.run_log import write_run_log
-
-        log_dir = work_root_for(project_root, self.name, target, variant="baseline")
-        try:
-            make_directories(log_dir)
-            log_path = write_run_log(log_dir, output)
-        except OSError:
-            logger.debug(
-                "Synth %s: failed to persist baseline run.log in %s",
-                target,
-                log_dir,
-                exc_info=True,
-            )
-            return ""
-        # posix_relpath, not os.path.relpath: every other pointer Booley emits
-        # is POSIX-separated because it is read inside the Linux Session
-        # Runtime, where a Windows host's backslashes are meaningless.
-        return posix_relpath(log_path, project_root)
 
     # -- Formatting helpers ---------------------------------------------------
 
@@ -2295,43 +2179,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     def _begin_run(self, targets: list[str], /) -> None:  # noqa: ARG002 — overrides ImplementationFlow._begin_run
         """Reset the per-run baseline state so a reused instance never leaks a stale value."""
-        self._baseline_selfcompare_msg = None
         self._baseline_timing = {}
-
-    def _enter_baseline_worktree(
-        self, pairs: Sequence[TargetPairPlan], project_root: Path, worktree: Path, /
-    ) -> None:
-        """Warn when every pair compares a Target against its own identity."""
-        if all(plan.baseline.identity == plan.candidate.identity for plan in pairs):
-            self._baseline_selfcompare_msg = _baseline_self_compare_warning(project_root, worktree)
-
-    def _run_target(self, target: str, publish: Callable[[SynthMetrics], None], /) -> SynthMetrics:
-        """Synthesize one Target under its work-root lease, publishing inside the lease."""
-        baseline = getattr(self, "_execution_role", "candidate") == "baseline"
-        output = ""
-        try:
-            with edam.work_root_lease(
-                self._synth_work_root(target),
-                timeout_s=self._get_timeout(),
-                on_wait=lambda: self._report_workspace_wait(target),
-            ):
-                metrics, output = self._run_single_config(target)
-                if baseline:
-                    self._publish_baseline_timing(
-                        metrics, target, self._target_pairs, self._project_root
-                    )
-                publish(metrics)
-        except edam.WorkRootLeaseError as exc:
-            logger.error("Synth %s%s: %s", "baseline " if baseline else "", target, exc)
-            output = str(exc)
-            metrics = _infra_metrics(output)
-            publish(metrics)
-        finally:
-            # Whatever ran, a phase the Target never reached must not hold its estimate.
-            self._end_phases(target, "sv2v", "yosys", "openroad", "synth")
-        if baseline:
-            metrics.log_path = self._persist_baseline_log(target, output, self._project_root)
-        return metrics
 
     def _result_text(
         self,
@@ -2343,13 +2191,14 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         /,
     ) -> tuple[list[str], list[str], str]:
         """Build the synthesis table, notes and ``RESULT:`` headline from policy-resolved evidence."""
-        self._discard_stale_selfcompare(targets, current, baseline)
-        notes, failed_targets, selfcompare_msg = self._aggregate_prefix(baseline, reports)
+        notes, failed_targets, selfcompare_msg = self._baseline_run_notes(
+            targets, current, baseline, reports
+        )
         violated = self._append_target_blocks(notes, failed_targets, targets, current)
         self._append_fatal_timing_failure(failed_targets, violated)
         headline = _result_line(
             failed_targets,
-            selfcompare_msg,
+            self._self_compare_headline() if selfcompare_msg else None,
             violated,
             self._eda_warning_headlines(targets, current),
             aggregate.exit_code,
@@ -2386,11 +2235,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         resolved = planned.resolved
         root = Path(self.args.work_dir)
         sources = tuple(
-            _plan_source_name(root, item)
+            Path(item.name).as_posix()
             for item in resolved.files
             if item.file_type.lower() != "sdc"
         )
-        constraints = tuple(_plan_source_name(root, item) for item in resolved.sdc_files)
+        constraints = tuple(Path(item.name).as_posix() for item in resolved.sdc_files)
         snapshot = synthesis_recipe_snapshot(resolved, self.args, target=target)
         plan_recipe = dict(snapshot)
         recipe_args = snapshot.get("recipe_args", [])
@@ -2427,7 +2276,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 *(CommandPlan(command, cwd=".", template=True) for command in make_commands),
             ),
             expected_artifacts=(
-                normalize_plan_path(self._synth_work_root(target) / "run.log", root),
+                normalize_plan_path(self._target_work_root(target) / "run.log", root),
             ),
         )
 
@@ -2437,15 +2286,15 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     ) -> tuple[str, ...]:
         """Replace disposable staged paths with their Target-owned names."""
         replacements = {
-            _work_relpath(item.absolute(planned.resolved.build_root), root): _plan_source_name(
-                root, item
-            )
+            _work_relpath(item.absolute(planned.resolved.build_root), root): Path(
+                item.name
+            ).as_posix()
             for item in planned.resolved.files
         }
         replacements.update(
             {
                 _work_relpath(item.absolute(planned.resolved.build_root).parent, root): (
-                    PurePosixPath(_plan_source_name(root, item)).parent.as_posix()
+                    PurePosixPath(Path(item.name).as_posix()).parent.as_posix()
                 )
                 for item in planned.resolved.files
                 if item.is_include
@@ -2460,19 +2309,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         self, target: str, revision: str | None, recipes: dict[str, _PlannedSynthRecipe]
     ) -> WorkUnitPlan:
         """Plan one candidate Target: in scratch for a dry run, else under its lease."""
-        if self.args.dry_run:
-            with self._dry_run_build_root(target) as build_root:
-                planned = self._resolve_synth_recipe(target, build_root=build_root)
-                return self._synth_work_unit(target, planned, role="candidate", revision=revision)
-        lease = edam.work_root_lease(
-            self._synth_work_root(target),
-            timeout_s=self._get_timeout(),
-            on_wait=lambda selected=target: self._report_workspace_wait(selected),
-        )
-        with lease:
-            planned = self._resolve_synth_recipe(target)
-        recipes[target] = planned
-        return self._synth_work_unit(target, planned, role="candidate", revision=revision)
+        with self._candidate_plan_workspace(target) as build_root:
+            planned = self._resolve_synth_recipe(target, build_root=build_root)
+            if build_root is None:
+                recipes[target] = planned
+            return self._synth_work_unit(target, planned, role="candidate", revision=revision)
 
     def _plan_implementation(self, targets: list[str]) -> FlowPlan:
         """Resolve candidate and baseline recipes before either revision runs."""
@@ -2556,20 +2397,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             self._target_execution_refs = candidate_refs
             self._recipe_evidence = candidate_evidence
         return units, errors
-
-    def _discard_stale_selfcompare(
-        self,
-        targets: list[str],
-        current_results: dict[str, SynthMetrics],
-        baseline_results: dict[str, SynthMetrics],
-    ) -> None:
-        if self._baseline_selfcompare_msg and any(
-            baseline_results.get(target) is not None
-            and baseline_results[target].recipe_fingerprint
-            != current_results[target].recipe_fingerprint
-            for target in targets
-        ):
-            self._baseline_selfcompare_msg = None
 
     def _publish_baseline_timing(
         self,
@@ -2695,16 +2522,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             for target in targets
             if current_results[target].warning_summary.actionable_warnings
         ]
-
-    def _aggregate_prefix(
-        self, baseline_results: dict[str, SynthMetrics], reports: dict[str, ImplementationReport]
-    ) -> tuple[list[str], list[str], str | None]:
-        """Return the run-level notes, failures and self-compare message."""
-        lines, failures = self._baseline_error_notes(baseline_results, reports)
-        selfcompare_msg = getattr(self, "_baseline_selfcompare_msg", None)
-        if selfcompare_msg:
-            lines.append(note_line("", "WARNING", selfcompare_msg))
-        return lines, failures, selfcompare_msg
 
     def _append_target_blocks(
         self,

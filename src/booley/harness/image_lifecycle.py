@@ -1,44 +1,63 @@
-"""Project Initialization adapters for Sandbox Image reconciliation."""
+"""Project Initialization and Host Bootstrap adapters, and the Docker build steps behind the
+image lifecycle's build ports."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import NoReturn
 from uuid import uuid4
 
+from booley.harness.setup.common import err, hint, info, warn
+from booley.harness.setup.docker_image import (
+    DOCKER_IMAGE,
+    remote_tag,
+    wheel_build_environment_error,
+)
 from booley.runtime import image_lifecycle as runtime_lifecycle
 from booley.runtime import project_image
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.build_stamp import (
     embedded_official_release,
+    embedded_payload_fingerprint,
     extracted_development_context,
+    resolve_build_commit,
+    resolve_payload_fingerprint,
+    resolve_source_updated_at,
+    runtime_image_build_stamp,
+    stamp_constants,
+    wheel_embedded_commit,
     wheel_embedded_source_fingerprint,
 )
+from booley.runtime.docker_build import SANDBOX_IMAGE_BUILD, DockerBuildResult, run_docker_build
 from booley.runtime.docker_capacity import (
     BuildEstimateClass,
     DockerBuildPlan,
     DockerBuildRequest,
     DockerCacheEvidence,
+    DockerCapacityError,
     ensure_docker_build_capacity,
 )
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
+from booley.runtime.host_base_acquisition import RuntimeBaseBuildError, acquire, build_timeout
 from booley.runtime.image_build_contracts import source_image_build_contracts
 from booley.runtime.image_lifecycle import (
     BASE_IMAGE,
     FLAVOR_RECIPES,
     ArtifactPolicy,
-    ArtifactSource,
-    BuildPort,
     DockerPort,
+    HostImageScope,
     ImageLifecycleError,
     ImageNode,
     ImageRole,
@@ -50,103 +69,342 @@ from booley.runtime.image_lifecycle import (
     ProjectImageScope,
     Status,
 )
+from booley.runtime.image_provenance import (
+    LABEL_PARENT_ARTIFACT,
+    LABEL_PARENT_ARTIFACT_KIND,
+    PARENT_ARTIFACT_LOCAL_IMAGE_ID,
+)
 from booley.runtime.paths import docker_data_dir
+from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_resources import own_tag_snapshot, record_superseded_images
+from booley.runtime.timefmt import format_duration
 from booley.runtime.version_attribution import VersionOrigin
-
-if TYPE_CHECKING:
-    from booley.harness.setup.common import InitContext
 
 logger = logging.getLogger(__name__)
 
 
-class _LegacyBuildAdapter:
-    def __init__(
-        self,
-        project_root: Path,
-        docker: DockerPort | None = None,
-        *,
-        verbose: bool,
-        refresh_runtime_base: bool = False,
-        capacity_plan: DockerBuildPlan | None = None,
-    ) -> None:
-        self.project_root = project_root
-        self.docker = docker
-        self.verbose = verbose
-        self.refresh_runtime_base = refresh_runtime_base
-        self.capacity_plan = capacity_plan
+DEFAULT_IMAGE_PULL_TIMEOUT_S = 7200
+_WHEEL_GLOB = "booley_rtl-*.whl"
 
-    def build(self, node: ImageNode, *, force: bool, source: ArtifactSource) -> str | None:
-        if node.reference != BASE_IMAGE:
-            raise ImageLifecycleError("legacy builder is restricted to Host Bootstrap")
-        if source is ArtifactSource.VERIFIED_RELEASE_PULL:
-            return self._pull_release(node)
-        self._build_local(node, force=force)
-        return None
 
-    def _pull_release(self, node: ImageNode) -> str:
-        from booley.harness.setup.docker_image import _try_pull_image, remote_tag
+def _expected_version(booley_root: Path) -> str:
+    """Version the image built from *booley_root* must advertise."""
+    try:
+        value = (booley_root / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        value = ""
+    if value:
+        return value
+    import booley
 
-        if not _try_pull_image(node.payload.version, node.reference, adopt=False):
-            raise ImageLifecycleError(
-                f"could not pull current packaged Sandbox Image {node.reference}"
-            )
-        return remote_tag(node.reference, node.payload.version)
+    return booley.__version__
 
-    def _build_local(self, node: ImageNode, *, force: bool) -> None:
-        from booley.harness.setup.common import InitContext
 
-        context = InitContext(
-            project_root=self.project_root,
-            force=force,
-            verbose=self.verbose,
-            show_step_banners=False,
+def _image_build_metadata_args(booley_root: Path) -> list[str]:
+    """Docker build args that make image provenance visible in-container."""
+    is_checkout = (booley_root / ".git").exists()
+    values = {
+        "BOOLEY_PAYLOAD_FINGERPRINT": (
+            resolve_payload_fingerprint(booley_root) or embedded_payload_fingerprint() or "unknown"
+        ),
+        "BOOLEY_SOURCE_REVISION": (
+            resolve_build_commit(booley_root) if is_checkout else "unknown"
+        ),
+        "BOOLEY_SOURCE_UPDATED_AT": (
+            resolve_source_updated_at(booley_root) if is_checkout else "unknown"
+        ),
+        "BOOLEY_VERSION": _expected_version(booley_root),
+    }
+    return [
+        item
+        for name, value in values.items()
+        for item in ("--build-arg", f"{name}={value or 'unknown'}")
+    ]
+
+
+@dataclass(frozen=True)
+class _DockerBuildSpec:
+    """Inputs that vary between sandbox, runtime-base, and image-lifecycle builds."""
+
+    dockerfile: Path
+    context: Path
+    exists: bool
+    image: str = DOCKER_IMAGE
+    build_note: str = "this can take 20-30 minutes on first build"
+    build_contexts: tuple[tuple[str, str], ...] = ()
+    build_args: tuple[str, ...] = ()
+    parent_artifact: str | None = None
+    labels: tuple[tuple[str, str], ...] = ()
+    capacity_request: DockerBuildRequest | None = None
+    capacity_plan: DockerBuildPlan | None = None
+    network: str | None = None
+
+
+def _image_pull_timeout_seconds() -> int:
+    """Return the bounded registry-pull deadline, accepting a host override."""
+    raw = os.environ.get("BOOLEY_IMAGE_PULL_TIMEOUT", str(DEFAULT_IMAGE_PULL_TIMEOUT_S))
+    try:
+        timeout = int(raw)
+    except ValueError:
+        warn(
+            f"invalid BOOLEY_IMAGE_PULL_TIMEOUT={raw!r}; "
+            f"using {DEFAULT_IMAGE_PULL_TIMEOUT_S} seconds"
         )
-        self._build_base(node, context)
-        failures = [result.detail for result in context.results if result.status == "err"]
-        if failures:
-            raise ImageLifecycleError("; ".join(failures))
-
-    def _build_base(self, node: ImageNode, context: InitContext) -> None:
-        import booley
-        from booley.harness.setup.docker_image import (
-            _docker_image_exists,
-            _docker_local_build,
-            _step_docker_image,
+        return DEFAULT_IMAGE_PULL_TIMEOUT_S
+    if timeout <= 0:
+        warn(
+            f"invalid BOOLEY_IMAGE_PULL_TIMEOUT={raw!r}; "
+            f"using {DEFAULT_IMAGE_PULL_TIMEOUT_S} seconds"
         )
+        return DEFAULT_IMAGE_PULL_TIMEOUT_S
+    return timeout
 
-        if booley.version_attribution.origin is VersionOrigin.SOURCE:
-            _step_docker_image(
-                context,
-                allow_pull=False,
-                rebuild_runtime_base=self.refresh_runtime_base,
-                capacity_plan=self.capacity_plan,
-            )
-            return
-        try:
-            with extracted_development_context() as root:
-                docker_dir = root / "src" / "booley" / "data" / "docker"
-                _docker_local_build(
-                    context,
-                    docker_dir,
-                    (
-                        self.docker.image_id(BASE_IMAGE) is not None
-                        if self.docker is not None
-                        else _docker_image_exists(BASE_IMAGE)
-                    ),
-                    node.payload.fingerprint,
-                    preserve_build_stamp=True,
-                    rebuild_runtime_base=self.refresh_runtime_base,
-                    capacity_plan=self.capacity_plan,
+
+def _try_pull_image(version: str, image: str = DOCKER_IMAGE) -> bool:
+    """Pull the published *image* at *version*; the lifecycle adopts it after verification."""
+    tag = remote_tag(image, version)
+    info(f"trying to pull pre-built image: {tag}")
+    timeout = _image_pull_timeout_seconds()
+    try:
+        result = subprocess.run(["docker", "pull", tag], text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        warn(
+            f"pre-built image pull timed out after {timeout} seconds; "
+            "override with BOOLEY_IMAGE_PULL_TIMEOUT (seconds)"
+        )
+        return False
+    except (subprocess.SubprocessError, FileNotFoundError) as exc:
+        warn(f"pre-built image pull failed for {tag}: {exc}")
+        return False
+    if result.returncode != 0:
+        warn(f"pre-built image pull failed for {tag} (docker exited {result.returncode})")
+        return False
+    return True
+
+
+def _report_runtime_base_build_failure(failure: RuntimeBaseBuildError) -> NoReturn:
+    """Report a failed runtime-base build the way every Docker image build reports it."""
+    result = failure.result
+    if result is None:
+        cause = failure.__cause__
+        err(f"docker build failed: {cause}")
+        raise ImageLifecycleError(str(cause)) from failure
+    _render_build_diagnostics(result)
+    if result.timed_out:
+        err(
+            f"docker build timed out after {format_duration(build_timeout())} "
+            "(override with BOOLEY_IMAGE_BUILD_TIMEOUT)"
+        )
+        raise ImageLifecycleError("build timed out") from failure
+    err("stable runtime-base build failed — re-run with -v for full output")
+    raise ImageLifecycleError("runtime-base build failed") from failure
+
+
+def _size_to_gb(size: str) -> float:
+    """Parse a docker size string ("29.3GB", "512MB", "1.2kB") into GB (base-10)."""
+    m = re.match(r"\s*([0-9.]+)\s*([kKmMgGtT]?)i?B", size)
+    if not m:
+        return 0.0
+    to_gb = {"": 1e-9, "k": 1e-6, "m": 1e-3, "g": 1.0, "t": 1e3}
+    return float(m.group(1)) * to_gb.get(m.group(2).lower(), 0.0)
+
+
+def _report_build_cache(prune_hint_gb: float = 10.0) -> None:
+    """Report the docker build-cache size after a build so it can't balloon silently.
+
+    A first sandbox build leaves a large builder cache — Ibex onboarding saw
+    ~29 GB, which filled the disk and killed a running synth (SETUP-24). init
+    does not prune automatically (the cache may be shared with other projects/
+    images), but it surfaces the size and hints at ``docker builder prune`` once
+    it grows past a threshold so the growth is visible rather than a surprise.
+    """
+    try:
+        result = run_captured_bounded(
+            ["docker", "system", "df", "--format", "{{.Type}}\t{{.Size}}\t{{.Reclaimable}}"],
+            timeout=15,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return
+    if result.returncode != 0:
+        return
+    for line in result.stdout.splitlines():
+        parts = [p.strip() for p in line.split("\t")]
+        if len(parts) >= 2 and parts[0].lower() == "build cache":
+            reclaimable = f" ({parts[2]} reclaimable)" if len(parts) >= 3 and parts[2] else ""
+            info(f"docker build cache: {parts[1]}{reclaimable}")
+            if _size_to_gb(parts[1]) >= prune_hint_gb:
+                info(
+                    "  large — docker builder prune can reclaim unused cache, but may "
+                    "evict layers a retry would otherwise reuse"
                 )
-        except (OSError, ValueError) as error:
-            raise ImageLifecycleError(
-                f"cannot verify the development Sandbox Image build context: {error}"
-            ) from error
+            return
+
+
+def _wheel_build_stamp(booley_root: Path, *, preserve_stamp: bool):
+    if not preserve_stamp:
+        return runtime_image_build_stamp(booley_root)
+    stamp_file = booley_root / "src" / "booley" / "_build_commit.py"
+    if not stamp_file.is_file():
+        raise OSError("verified development build stamp is missing")
+    try:
+        constants = stamp_constants(stamp_file.read_text(encoding="utf-8"), {"COMMIT"})
+    except ValueError as exc:
+        raise OSError("verified development build stamp is invalid") from exc
+    commit = constants.get("COMMIT", "")
+    if not isinstance(commit, str) or not commit:
+        raise OSError("verified development build commit is missing")
+    return contextlib.nullcontext(commit)
+
+
+def _docker_build_wheel(booley_root: Path, *, verbose: bool, preserve_stamp: bool) -> None:
+    """Build the provenance-stamped Booley wheel into ``dist/``."""
+    dist_dir = booley_root / "dist"
+    build_dir = booley_root / "build"
+    info("building booley wheel...")
+    try:
+        with _wheel_build_stamp(booley_root, preserve_stamp=preserve_stamp) as commit:
+            info(f"  build commit: {commit or '<unknown — not a git checkout>'}")
+            # setuptools incrementally reuses build/lib. Package moves otherwise
+            # leave deleted modules in the next wheel after a package move.
+            shutil.rmtree(build_dir, ignore_errors=True)
+            # Docker COPY and pip both expand this glob. A wheel from an older
+            # Booley version would therefore make pip resolve two explicit
+            # versions of the same package and fail with ResolutionImpossible.
+            for wheel in dist_dir.glob(_WHEEL_GLOB):
+                wheel.unlink()
+            # -P keeps the repo-root ``build/`` setuptools artifact dir from
+            # shadowing the pypa ``build`` module (cwd is prepended to sys.path
+            # for ``-m`` otherwise, and the failure mode is a stale wheel being
+            # silently reused by the docker COPY layer on the next image build).
+            subprocess.run(
+                [sys.executable, "-P", "-m", "build", "--wheel", "--outdir", str(dist_dir)],
+                cwd=str(booley_root),
+                check=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=not verbose,
+                timeout=120,
+            )
+        wheels = sorted(dist_dir.glob(_WHEEL_GLOB))
+        if len(wheels) != 1:
+            names = ", ".join(wheel.name for wheel in wheels) or "none"
+            _report_wheel_failure(
+                RuntimeError(
+                    f"wheel build produced {len(wheels)} matching wheels ({names}); "
+                    "expected exactly one"
+                )
+            )
+        if commit and wheel_embedded_commit(wheels[0]) != commit:
+            _report_wheel_failure(
+                RuntimeError("built wheel commit differs from the expected nonempty build stamp")
+            )
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
+        _report_wheel_failure(e)
+
+
+def _report_wheel_failure(exc: Exception) -> NoReturn:
+    """Explain a failed wheel build, then raise the lifecycle's error."""
+    err(f"wheel build failed: {exc}")
+    # A bare exit status is undebuggable (F-4) — surface the EDA tool's own
+    # words. BOTH streams: pypa ``build`` writes its progress log *and* the
+    # actual diagnosis to STDOUT and leaves stderr empty, so a stderr-only
+    # report showed one useless "Creating isolated environment" line and hid
+    # the real cause (fpu F-1). The common failures get their exact fix named.
+    stdout = (getattr(exc, "stdout", "") or "").strip()
+    stderr = (getattr(exc, "stderr", "") or "").strip()
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    for line in combined.splitlines()[-12:]:
+        info(f"  {line}")
+    if "No module named build" in combined or isinstance(exc, FileNotFoundError):
+        hint("pip install build   (or: pip install -e '.[dev]')")
+    elif "ensurepip is not available" in combined:
+        # Debian/Ubuntu split venv out of the interpreter package; ``build``
+        # needs it to make its isolated environment. The version must match the
+        # interpreter running init, not the distro default.
+        pyver = f"{sys.version_info.major}.{sys.version_info.minor}"
+        hint(f"sudo apt install python{pyver}-venv   (matches this interpreter)")
+        hint("or: pip install build && python -m build --wheel --no-isolation")
+    raise ImageLifecycleError("wheel build failed") from exc
+
+
+def _local_parent_label_args(parent_artifact: str) -> list[str]:
+    """Return Docker label arguments for exact local-image ancestry."""
+    return [
+        "--label",
+        f"{LABEL_PARENT_ARTIFACT_KIND}={PARENT_ARTIFACT_LOCAL_IMAGE_ID}",
+        "--label",
+        f"{LABEL_PARENT_ARTIFACT}={parent_artifact}",
+    ]
+
+
+def _docker_build_command(spec: _DockerBuildSpec) -> list[str]:
+    """Translate a build specification into the Docker CLI command."""
+    build_cmd = [*SANDBOX_IMAGE_BUILD]
+    if spec.network is not None:
+        if spec.network != "none":
+            raise ValueError("unsupported layout build network")
+        build_cmd += ["--network", "none", "--pull=false"]
+    # A refresh must not discard Docker's layer cache.  The current wheel COPY
+    # invalidates Booley's own layers, while changed Dockerfile inputs invalidate
+    # their normal descendants.  Keeping earlier EDA-tool layers is what makes an
+    # explicit refresh practical instead of another cold 20-60 minute build.
+    if spec.parent_artifact:
+        build_cmd += _local_parent_label_args(spec.parent_artifact)
+    for name, value in spec.labels:
+        build_cmd += ["--label", f"{name}={value}"]
+    build_cmd += spec.build_args
+    for name, source in sorted(spec.build_contexts):
+        build_cmd += ["--build-context", f"{name}={source}"]
+    build_cmd += ["-t", spec.image, "-f", str(spec.dockerfile), str(spec.context)]
+    return build_cmd
+
+
+def _render_build_diagnostics(result: DockerBuildResult) -> None:
+    if not result.diagnostics:
+        return
+    info("recent Docker output:")
+    for line in result.diagnostics:
+        info(f"  {line}")
+
+
+def _docker_build_image(spec: _DockerBuildSpec, *, verbose: bool) -> int:
+    """Run one specified image build and return Docker's exit status."""
+    action = "Rebuilding" if spec.exists else "Building"
+    info(f"{action} {spec.image} image — {spec.build_note}.")
+    timeout_seconds = build_timeout()
+    try:
+        result = run_docker_build(
+            _docker_build_command(spec),
+            image=spec.image,
+            verbose=verbose,
+            timeout=timeout_seconds,
+            current_request=spec.capacity_request,
+            remaining_plan=spec.capacity_plan,
+        )
+        _render_build_diagnostics(result)
+        if result.timed_out or result.returncode is None:
+            _report_build_timeout(timeout_seconds)
+        return result.returncode
+    except DockerCapacityError:
+        raise
+    except subprocess.TimeoutExpired:
+        _report_build_timeout(timeout_seconds)
+    except (FileNotFoundError, OSError) as e:
+        err(f"docker build failed: {e}")
+        raise ImageLifecycleError(str(e)) from e
+
+
+def _report_build_timeout(timeout_seconds: int) -> NoReturn:
+    err(
+        f"docker build timed out after {format_duration(timeout_seconds)} "
+        "(override with BOOLEY_IMAGE_BUILD_TIMEOUT)"
+    )
+    raise ImageLifecycleError("build timed out")
 
 
 def _built_role(node: ImageNode) -> ImageRole:
-    """A built image node always has a role; only legacy-built host nodes lack one."""
+    """A built image node always has a role."""
     assert node.role is not None, "a built image node has a role"
     return node.role
 
@@ -193,7 +451,7 @@ class _IncrementalBuildAdapter:
 
     def __init__(
         self,
-        project_root: Path,
+        project_root: Path | None,
         docker: DockerPort,
         *,
         verbose: bool,
@@ -204,6 +462,7 @@ class _IncrementalBuildAdapter:
         self.verbose = verbose
         self._wheel_sha256: str | None = None
         self.preserve_stamp = False
+        self.rebuild_runtime_base = False
         self._requests = requests
         self._next_request_index = 0
         import booley
@@ -214,37 +473,48 @@ class _IncrementalBuildAdapter:
         self, node: ImageNode, *, candidate_reference: str, parent_reference: str | None
     ) -> str:
         if node.role is ImageRole.RUNTIME_BASE:
-            raise ImageLifecycleError(
-                "Project builders cannot acquire the runtime base; run booley bootstrap"
-            )
+            return self._acquire_runtime_base(node)
         if node.acquisition_policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
             return self._pull_complete_release(node)
-        from booley.harness.setup.common import InitContext
-
-        context = InitContext(
-            project_root=self.project_root,
-            force=True,
-            verbose=self.verbose,
-            show_step_banners=False,
-        )
         parent_id = self.docker.image_id(parent_reference) if parent_reference else None
         if parent_reference is not None and parent_id is None:
             raise ImageLifecycleError(
                 f"could not resolve prepared parent {parent_reference!r} for {node.reference}"
             )
         if node.role is ImageRole.PROJECT_DATA_LAYOUT:
-            self._build_layout(context, node, candidate_reference, parent_id)
+            self._build_layout(node, candidate_reference, parent_id)
         else:
             self._materialize_managed_project_recipe(node)
-            self._build_role(context, node, candidate_reference, parent_reference, parent_id)
-        failures = [result.detail for result in context.results if result.status == "err"]
-        if failures:
-            raise ImageLifecycleError("; ".join(failures))
+            self._build_role(node, candidate_reference, parent_reference, parent_id)
         if self.docker.image_id(candidate_reference) is None:
             raise ImageLifecycleError(f"candidate build produced no image {candidate_reference!r}")
         if node.manual_parent is not None:
             self._verify_manual_ancestry(candidate_reference, parent_id)
         return candidate_reference
+
+    def _acquire_runtime_base(self, node: ImageNode) -> str:
+        """Host Bootstrap builds, or relabels a contract-compatible, runtime base."""
+        if self.project_root is not None:
+            raise ImageLifecycleError(
+                "Project builders cannot acquire the runtime base; run booley bootstrap"
+            )
+        if self.source_root is None:
+            raise ImageLifecycleError("runtime-base acquisition has no verified source context")
+        remaining = self._requests[self._next_request_index + 1 :]
+        try:
+            acquire(
+                self.source_root,
+                rebuild=self.rebuild_runtime_base,
+                capacity_plan=DockerBuildPlan((_capacity_request(node), *remaining)),
+                verbose=self.verbose,
+            )
+        except RuntimeBaseBuildError as exc:
+            _report_runtime_base_build_failure(exc)
+        except (OSError, ValueError, RuntimeError) as exc:
+            err(f"runtime-base acquisition failed: {exc}")
+            raise ImageLifecycleError(str(exc)) from exc
+        self._next_request_index += 1
+        return node.reference
 
     def _verify_manual_ancestry(self, candidate: str, parent_id: str | None) -> None:
         parent = self.docker.inspect(parent_id) if parent_id else None
@@ -253,11 +523,7 @@ class _IncrementalBuildAdapter:
                 "manual Project recipe final image does not descend from the verified selected parent"
             )
 
-    def _build_layout(
-        self, context, node: ImageNode, candidate: str, parent_id: str | None
-    ) -> None:
-        from booley.harness.setup import docker_image
-
+    def _build_layout(self, node: ImageNode, candidate: str, parent_id: str | None) -> None:
         if parent_id is None:
             raise ImageLifecycleError(
                 "Booley Directory layout parent is unavailable; run init or refresh"
@@ -274,7 +540,10 @@ class _IncrementalBuildAdapter:
                 spec, matching = self._layout_build_spec(
                     node, candidate, parent_id, user, tag, directory
                 )
-                result = docker_image._docker_build_image(context, spec)
+                try:
+                    result = _docker_build_image(spec, verbose=self.verbose)
+                except ImageLifecycleError:
+                    result = None  # the build step already printed why
                 if result != 0 or self.docker.image_id(tag) != parent_id:
                     raise ImageLifecycleError(
                         "local-only Booley Directory layout build failed or parent was substituted"
@@ -290,14 +559,14 @@ class _IncrementalBuildAdapter:
         except RuntimeError as exc:
             raise ImageLifecycleError(str(exc)) from exc
         finally:
-            self._remove_layout_parent_tag(context, tag, parent_id)
+            self._remove_layout_parent_tag(tag, parent_id)
 
-    def _remove_layout_parent_tag(self, context, tag: str, parent_id: str) -> None:
+    def _remove_layout_parent_tag(self, tag: str, parent_id: str) -> None:
         try:
             if self.docker.image_id(tag) == parent_id:
                 self.docker.remove_tag(tag)
         except (ImageLifecycleError, OSError) as exc:
-            context.record("layout_parent_cleanup", "warn", str(exc))
+            logger.warning("layout parent tag cleanup failed: %s", exc)
 
     def _validated_layout_user(self, node: ImageNode, parent_id: str) -> str:
         try:
@@ -321,15 +590,13 @@ class _IncrementalBuildAdapter:
         return user
 
     def _layout_build_spec(self, node, candidate, parent_id, user, tag, directory):
-        from booley.harness.setup import docker_image
-
         current = _capacity_request(node, output_tag=candidate)
         index = self._next_request_index
         matching = (
             index < len(self._requests) and self._requests[index].managed_image == node.reference
         )
         tail = self._requests[index + int(matching) :]
-        spec = docker_image._DockerBuildSpec(
+        spec = _DockerBuildSpec(
             dockerfile=node.recipe,
             context=Path(directory),
             exists=False,
@@ -346,8 +613,6 @@ class _IncrementalBuildAdapter:
         return spec, matching
 
     def _pull_complete_release(self, node: ImageNode) -> str:
-        from booley.harness.setup.docker_image import _try_pull_image, remote_tag
-
         published = node.published_reference or node.reference
         if node.role is not ImageRole.WHEEL_OVERLAY or published not in {
             BASE_IMAGE,
@@ -356,19 +621,22 @@ class _IncrementalBuildAdapter:
             raise ImageLifecycleError(
                 f"no complete published Sandbox Image exists for {node.reference}"
             )
-        if not _try_pull_image(node.payload.version, published, adopt=False):
+        if not _try_pull_image(node.payload.version, published):
             raise ImageLifecycleError(
                 f"could not pull current packaged Sandbox Image {node.reference}"
             )
         return remote_tag(published, node.payload.version)
+
+    def _project_docker_dir(self) -> Path:
+        assert self.project_root is not None, "only a Project build reads its Docker directory"
+        return resolve_checkout_booley_dir(self.project_root) / "docker"
 
     def _materialize_managed_project_recipe(self, node: ImageNode) -> None:
         if node.role not in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:
             return
         if node.manual_parent is not None:
             return
-        root = resolve_checkout_booley_dir(self.project_root)
-        docker_dir = root / "docker"
+        docker_dir = self._project_docker_dir()
         docker_dir.mkdir(parents=True, exist_ok=True)
         for name, body in node.generated_files:
             target = docker_dir / name
@@ -379,20 +647,10 @@ class _IncrementalBuildAdapter:
                     raise ImageLifecycleError(str(exc)) from exc
 
     def _build_role(
-        self,
-        context,
-        node: ImageNode,
-        candidate: str,
-        parent_reference: str | None,
-        parent_id: str | None,
+        self, node: ImageNode, candidate: str, parent_reference: str | None, parent_id: str | None
     ) -> None:
-        from booley.harness.setup import docker_image
-
         root = self.source_root
-        inputs = self._role_build_inputs(context, node, root, parent_reference)
-        if inputs is None:
-            return
-        build_context, contexts, build_args = inputs
+        build_context, contexts, build_args = self._role_build_inputs(node, root, parent_reference)
         planned_index = self._next_request_index if self._requests else None
         if (
             planned_index is not None
@@ -406,7 +664,7 @@ class _IncrementalBuildAdapter:
         remaining = () if planned_index is None else self._requests[planned_index + 1 :]
         tail = DockerBuildPlan((current, *remaining))
         with self._role_context(node, build_context) as (recipe, prepared_context):
-            spec = docker_image._DockerBuildSpec(
+            spec = _DockerBuildSpec(
                 dockerfile=recipe,
                 context=prepared_context,
                 exists=False,
@@ -419,12 +677,9 @@ class _IncrementalBuildAdapter:
                 capacity_request=current,
                 capacity_plan=tail,
             )
-            result = docker_image._docker_build_image(context, spec)
-        if result is None:
-            return
+            result = _docker_build_image(spec, verbose=self.verbose)
         if result != 0:
-            context.record("docker_image", "err", f"{_built_role(node).value} build failed")
-            return
+            raise ImageLifecycleError(f"{_built_role(node).value} build failed")
         if planned_index is not None:
             self._next_request_index += 1
 
@@ -502,10 +757,8 @@ class _IncrementalBuildAdapter:
         return labels
 
     def _role_build_inputs(
-        self, context, node: ImageNode, root: Path | None, parent_reference: str | None
-    ) -> tuple[Path, tuple[tuple[str, str], ...], tuple[str, ...]] | None:
-        from booley.harness.setup import docker_image
-
+        self, node: ImageNode, root: Path | None, parent_reference: str | None
+    ) -> tuple[Path, tuple[tuple[str, str], ...], tuple[str, ...]]:
         parent = f"docker-image://{parent_reference}"
         source_inputs = self._source_role_build_inputs(node, root, parent)
         if source_inputs is not None:
@@ -514,7 +767,7 @@ class _IncrementalBuildAdapter:
             return docker_data_dir(), (("booley-standard-substrate", parent),), ()
         if node.role in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:
             return (
-                resolve_checkout_booley_dir(self.project_root) / "docker",
+                self._project_docker_dir(),
                 ((node.manual_parent or project_image.MANAGED_PROJECT_PARENT, parent),),
                 (),
             )
@@ -522,9 +775,8 @@ class _IncrementalBuildAdapter:
             raise ImageLifecycleError(f"unsupported image role {node.role!r}")
         if root is None:
             raise ImageLifecycleError("wheel build has no verified source context")
-        if not docker_image._docker_build_wheel(context, root, preserve_stamp=self.preserve_stamp):
-            return None
-        wheels = sorted((root / "dist").glob("booley_rtl-*.whl"))
+        _docker_build_wheel(root, verbose=self.verbose, preserve_stamp=self.preserve_stamp)
+        wheels = sorted((root / "dist").glob(_WHEEL_GLOB))
         if len(wheels) != 1:
             raise ImageLifecycleError("wheel preparation did not produce exactly one wheel")
         if wheel_embedded_source_fingerprint(wheels[0]) != node.wheel_source_fingerprint:
@@ -536,7 +788,7 @@ class _IncrementalBuildAdapter:
             root,
             (("booley-substrate", parent),),
             (
-                *docker_image._image_build_metadata_args(root),
+                *_image_build_metadata_args(root),
                 "--build-arg",
                 f"BOOLEY_WHEEL_SHA256={self._wheel_sha256}",
             ),
@@ -567,25 +819,8 @@ def _docker_adapter() -> DockerPort:
     return runtime_lifecycle._docker_adapter()
 
 
-def _build_adapter(
-    project_root: Path,
-    docker: DockerPort,
-    *,
-    verbose: bool,
-    refresh_runtime_base: bool = False,
-    capacity_plan: DockerBuildPlan | None = None,
-) -> BuildPort:
-    return _LegacyBuildAdapter(
-        project_root,
-        docker,
-        verbose=verbose,
-        refresh_runtime_base=refresh_runtime_base,
-        capacity_plan=capacity_plan,
-    )
-
-
 def _transaction_build_adapter(
-    project_root: Path,
+    project_root: Path | None,
     docker: DockerPort,
     *,
     verbose: bool,
@@ -627,30 +862,36 @@ def _uses_managed_project_overlay(project_root: Path) -> bool:
 def reconcile(
     intent: Intent, *, verbose: bool = False, capacity_plan: DockerBuildPlan | None = None
 ) -> LifecycleResult:
-    """Reconcile the host base image with Project Initialization build adapters.
+    """Plan, prepare, and commit the host chain under the installation's artifact policy.
 
-    Project images converge through ``reconcile_planned``.
+    The host plan pulls and verifies the published image on an official release and
+    builds the local chain otherwise. Project images converge through
+    ``reconcile_planned``.
     """
     docker = _docker_adapter()
-    import booley
-
-    if booley.version_attribution.origin is VersionOrigin.DISTRIBUTION:
-        runtime_lifecycle._expected_image_build_contracts()
-    root = booley.version_attribution.source_root or Path.cwd().resolve()
-    builder = (
-        None
-        if intent is Intent.CHECK
-        else _build_adapter(
-            root,
-            docker,
-            verbose=verbose,
-            refresh_runtime_base=intent is Intent.REFRESH,
-            capacity_plan=capacity_plan,
-        )
+    observed = runtime_lifecycle.plan(
+        HostImageScope(), docker=docker, artifact_policy=_artifact_policy(), intent=intent
     )
-    return runtime_lifecycle.reconcile(
-        intent, verbose=verbose, docker=docker, builder=builder, artifact_policy=_artifact_policy()
+    if intent is Intent.CHECK:
+        return runtime_lifecycle.planned_result(observed, docker)
+    host_nodes = {node.reference for node in observed.nodes}
+    future = tuple(
+        request
+        for request in (capacity_plan.requests if capacity_plan is not None else ())
+        if request.output_tag not in host_nodes
     )
+    builds = any(step.action is PlanAction.BUILD for step in observed.steps)
+    if not builds:
+        future = ()
+    prepared = prepare(observed, verbose=verbose, future_requests=future)
+    try:
+        result = commit(prepared)
+    except BaseException:
+        abort(prepared)
+        raise
+    if result.status is Status.CHANGED and builds:
+        _report_build_cache()
+    return result
 
 
 def plan(scope: ProjectImageScope, *, intent: Intent = Intent.ENSURE) -> LifecyclePlan:
@@ -662,32 +903,15 @@ def plan(scope: ProjectImageScope, *, intent: Intent = Intent.ENSURE) -> Lifecyc
 
 
 def host_capacity_requests(intent: Intent) -> tuple[DockerBuildRequest, ...]:
-    """Return the exact local Host Bootstrap build sequence without mutation."""
-    docker = _docker_adapter()
-    policy = _artifact_policy()
-    if policy is ArtifactPolicy.VERIFIED_RELEASE_ONLY:
-        return ()
-    checked = runtime_lifecycle.reconcile(Intent.CHECK, docker=docker, artifact_policy=policy)
-    if intent is not Intent.REFRESH and checked.status is Status.CURRENT:
-        return ()
-    import booley
-    from booley.harness.setup import docker_image
-
-    root = booley.version_attribution.source_root
-    if root is None:
-        return (
-            DockerBuildRequest("runtime base", docker_image.LOCAL_RUNTIME_BASE_IMAGE),
-            DockerBuildRequest("Sandbox Image", docker_image.DOCKER_IMAGE),
-        )
-    docker_dir = docker_data_dir()
-    fingerprint = docker_image._image_build_fingerprint(root)
-    return docker_image._local_build_capacity_requests(
-        docker_dir / "Dockerfile.base",
-        docker_dir / "Dockerfile",
-        root,
-        fingerprint,
-        rebuild_runtime_base=intent is Intent.REFRESH,
+    """Return the local Host Bootstrap build sequence the host plan makes, without mutation."""
+    observed = runtime_lifecycle.plan(
+        HostImageScope(),
+        docker=_docker_adapter(),
+        artifact_policy=_artifact_policy(),
+        intent=intent,
     )
+    planned = capacity_plan(observed)
+    return planned.requests if planned is not None else ()
 
 
 @contextmanager
@@ -709,12 +933,10 @@ def _verified_source_context(needs_source: bool) -> Iterator[Path | None]:
 
 def _refuse_unbuildable_wheel(lifecycle_plan: LifecyclePlan) -> None:
     """Stop before any image build when the planned wheel build cannot start."""
-    from booley.harness.setup import docker_image
-
     if any(
         step.role is ImageRole.WHEEL_OVERLAY and step.action is PlanAction.BUILD
         for step in lifecycle_plan.steps
-    ) and (error := docker_image.wheel_build_environment_error()):
+    ) and (error := wheel_build_environment_error()):
         raise ImageLifecycleError(error)
 
 
@@ -756,6 +978,10 @@ def prepare(
             requests=build_plan.requests if build_plan is not None else (),
         )
         builder.source_root = source_root
+        builder.rebuild_runtime_base = any(
+            step.role is ImageRole.RUNTIME_BASE and step.reason.code == "refresh"
+            for step in lifecycle_plan.steps
+        )
         builder.preserve_stamp = (
             needs_source and booley.version_attribution.origin is VersionOrigin.DISTRIBUTION
         )

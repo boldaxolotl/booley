@@ -17,6 +17,7 @@ from fusesoc.utils import merge_dict
 from fusesoc.vlnv import Vlnv
 
 from booley.fusesoc import fusesoc_registry
+from booley.fusesoc.launcher import StealthCoreDB
 from booley.targets.domain import (
     MissingTargetToplevelError,
     TargetHandle,
@@ -178,6 +179,11 @@ class _TargetSourceInspector:
             plan = fusesoc_registry.prepare_core_library_plan(self.root)
             manager = CoreManager(_InspectionConfig(), library_manager=LibraryManager())
             manager.core2parser = fusesoc_registry.fusesoc_core_parser()
+            if plan.launcher_roots is not None:
+                stealth_root, project_root = plan.launcher_roots
+                manager.db = StealthCoreDB(
+                    stealth_core_root=stealth_root, project_root=project_root
+                )
             for index, (library_root, ignored_dirs) in enumerate(
                 zip(plan.roots, plan.ignored_dirs, strict=True)
             ):
@@ -222,15 +228,13 @@ class _TargetSourceInspector:
     def _cores(
         self, *, identity: str, vlnv: str, core_file: Path, flags: dict[str, Any]
     ) -> list[Any]:
-        plan, manager = self._prepare()
+        _plan, manager = self._prepare()
         try:
-            selected_core = plan.operational_core(core_file)
-            top = self._get_core(manager, vlnv, identity, core_file, selected_core)
+            top = self._get_core(manager, vlnv, identity, core_file, core_file)
             actual_core = Path(top.core_file).resolve()
-            if actual_core != selected_core.resolve():
+            if actual_core != core_file.resolve():
                 raise fusesoc_registry.FuseSocError(
-                    f"FuseSoC selected {actual_core} for {vlnv}; "
-                    f"Booley authored {core_file} and expected operational view {selected_core}"
+                    f"FuseSoC selected {actual_core} for {vlnv}; Booley authored {core_file}"
                 )
             flags.update({**top.get_flags(str(flags["target"])), **flags})
             return manager.get_depends(top.name, dict(flags))
@@ -324,11 +328,3 @@ class _TargetSourceInspector:
             cached = replace(template, handle=handle)
             self._inspections[handle] = cached
         return cached
-
-    def operational_cores(self, authored_cores: Collection[Path]) -> tuple[tuple[Path, Path], ...]:
-        """Return the prepared operational path for each selected authored core."""
-        plan, _manager = self._prepare()
-        return tuple(
-            (authored.resolve(), plan.operational_core(authored).resolve())
-            for authored in sorted(authored_cores)
-        )

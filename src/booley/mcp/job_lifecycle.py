@@ -19,10 +19,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from booley.core.booley_dir import in_checkout_booley_dir
 from booley.flows.progress_lifecycle import repair_progress_after_reap
 from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
-from booley.fusesoc.core_projection import sweep_cancelled_publication
 from booley.mcp.call_context import CallContext
 from booley.mcp.endpoint_process import (
     _cancel_adopted_process_group,
@@ -222,9 +220,6 @@ class JobLifecycle:
         )
         if (booley_dir := self._repository.report_booley_dir()) is not None:
             sweep_cancelled_run_inputs(booley_dir)
-        checkout_dir = in_checkout_booley_dir(Path(rec.work_dir)) if rec.work_dir else booley_dir
-        if checkout_dir is not None:
-            sweep_cancelled_publication(checkout_dir)
 
     def _record_terminal(self, rec: jobrec.JobRecord, exit_code: int, *, timed_out: bool) -> None:
         self._repair_progress(rec)
@@ -539,15 +534,6 @@ class JobLifecycle:
         """Wait without cancelling live work; adopted Jobs use the same bounded budget."""
         state = await _poll_status(
             run_id, wait_seconds, self.wait, self._repository, self._is_alive, disk_tick=disk_tick
-        )
-        return self._complete_poll(state)
-
-    async def poll_from_disk(
-        self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float = _DISK_POLL_TICK_SECONDS
-    ) -> JobPoll:
-        """Resolve a bounded long poll from durable records after a restart."""
-        state = await _poll_disk_status(
-            run_id, wait_seconds, self._repository, self._is_alive, disk_tick=disk_tick
         )
         return self._complete_poll(state)
 

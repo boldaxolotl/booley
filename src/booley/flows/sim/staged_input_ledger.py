@@ -1,7 +1,6 @@
 """Durable ownership record for runtime inputs a run stages into a run directory.
 
-The record also covers the overlay files a run writes beside a Target's core
-and the named pipes of declared traces.
+The record also covers the named pipes of declared traces.
 
 A run that is killed or interrupted cannot unwind its ``finally`` blocks, so the
 inputs it staged would stay behind and break the next run.  Each staging
@@ -18,7 +17,6 @@ cancelled Booley run left it there.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -43,7 +41,7 @@ RECORD_KIND = "booley-staged-runtime-inputs"
 RECORD_VERSION = 2
 _LOCKLESS_VERSION = 1
 _MAX_RECORD_BYTES = 1024 * 1024
-_ENTRY_KINDS = frozenset({"file", "link", "directory", "new-file", "pipe"})
+_ENTRY_KINDS = frozenset({"file", "link", "directory", "pipe"})
 
 
 def _record_root(booley_dir: Path) -> Path:
@@ -174,55 +172,6 @@ class StagedInputLedger:
         if self._lock_release is not None:
             self._lock_release()
             self._lock_release = None
-
-    def create_file(self, relative: Path, content: bytes) -> None:
-        """Create *relative* holding *content*; ``FileExistsError`` when the path is taken."""
-        destination = self._run_dir / relative
-        digest = "sha256:" + hashlib.sha256(content).hexdigest()
-        self.will_create(relative, kind="new-file", identity=digest)
-        # Mode "x" never replaces a file this call did not create.
-        with destination.open("xb", buffering=0) as stream:
-            made = os.fstat(stream.fileno())
-            try:
-                # Confirmed before the content: a kill from here on leaves an
-                # empty or complete file, which the sweep removes.
-                self.created(relative, made)
-                if stream.write(content) != len(content):
-                    raise OSError(f"short write to {destination}")
-            except BaseException:
-                stream.close()
-                # Only the file this call created: a replacement at the path is not ours.
-                with contextlib.suppress(FileNotFoundError):
-                    now = os.lstat(destination)
-                    if (now.st_dev, now.st_ino) == (made.st_dev, made.st_ino):
-                        destination.unlink()
-                raise
-
-    def remove_created(self) -> None:
-        """Remove each file this ledger created that is still that object, then the record."""
-        failed = False
-        for entry in self._entries:
-            if entry.created is None:
-                continue
-            destination = self._run_dir / entry.path
-            try:
-                status = os.lstat(destination)
-                if (status.st_dev, status.st_ino) == entry.created:
-                    destination.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                logger.warning("Could not remove %s: %s", destination, exc)
-                failed = True
-                continue
-            # A repeated call must not remove a successor that reuses the inode number.
-            entry.created = None
-        if failed:
-            self._entries = [entry for entry in self._entries if entry.created is not None]
-            self._publish_entries()
-            self._release_lock()
-        else:
-            self.discard()
 
     def is_leftover(self, relative: Path) -> bool:
         """Whether *relative* holds a retained leftover of a cancelled run."""
@@ -422,11 +371,6 @@ def _still_created(entry: _Entry, destination: Path, status: os.stat_result) -> 
     if entry.kind == "file":
         return (
             stat.S_ISREG(status.st_mode) and "sha256:" + file_sha256(destination) == entry.identity
-        )
-    if entry.kind == "new-file":
-        # Empty is what a kill between creation and content leaves.
-        return stat.S_ISREG(status.st_mode) and (
-            status.st_size == 0 or "sha256:" + file_sha256(destination) == entry.identity
         )
     if entry.kind == "pipe":
         return stat.S_ISFIFO(status.st_mode)

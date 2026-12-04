@@ -188,7 +188,7 @@ _SORRY = ("{core}:4: sorry: Constant user functions are not supported.",)
 @pytest.mark.parametrize(
     ("trace", "lines"),
     [(False, _DESIGN), (True, _DESIGN), (False, _SORRY)],
-    ids=["design", "trace-overlay", "infrastructure"],
+    ids=["design", "traced", "infrastructure"],
 )
 def test_build_failure_names_project_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trace: bool, lines: tuple[str, ...]
@@ -198,7 +198,7 @@ def test_build_failure_names_project_paths(
     project = tmp_path / "project"
     state = _write_runtime_input_project(project)
     (state / "tests.toml").write_text('[sim]\ntests = ["t"]\n', encoding="utf-8")
-    core = f"src/acme_lib_runtime_input{'-booleytrace' if trace else ''}_1/tb.sv"
+    core = "src/acme_lib_runtime_input_1/tb.sv"
     printed = [line.format(core=core) for line in lines]
     put_failing_iverilog_on_path(tmp_path, monkeypatch, printed)
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
@@ -417,12 +417,10 @@ def _failed_coverage_build(
 def test_coverage_build_failure_names_project_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    prefix = "src/acme_demo_counter-booleycoverage_1"
+    prefix = "src/acme_demo_counter_1"
     files = (
         ResolvedFile(
-            f"{prefix}/rtl/counter.sv",
-            "systemVerilogSource",
-            core="acme:demo:counter-booleycoverage:1",
+            f"{prefix}/rtl/counter.sv", "systemVerilogSource", core="acme:demo:counter:1"
         ),
     )
 
@@ -451,8 +449,8 @@ def test_coverage_build_failure_names_project_paths(
 def test_coverage_relay_and_run_output_name_project_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    raw = "src/acme_demo_counter-booleycoverage_1/rtl/counter.sv"
-    files = (ResolvedFile(raw, "systemVerilogSource", core="acme:demo:counter-booleycoverage:1"),)
+    raw = "src/acme_demo_counter_1/rtl/counter.sv"
+    files = (ResolvedFile(raw, "systemVerilogSource", core="acme:demo:counter:1"),)
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch, files=files)
     detail = f"{raw}:1:8: mismatch"
     captured["result"] = AdapterResult(
@@ -499,8 +497,9 @@ def test_coverage_relay_and_run_output_name_project_paths(
     [
         (TIMEOUT_REASON, f"{TIMEOUT_REASON}\n--- output tail ---\n{LAST_LINE}", TIMEOUT_REASON),
         (None, "coverage Verilator identity mismatch", "coverage Verilator identity mismatch"),
+        (None, "", "build failed"),
     ],
-    ids=["reason", "reasonless"],
+    ids=["reason", "reasonless", "silent"],
 )
 def test_coverage_simulation_record_build_failure_message_is_reason(
     tmp_path: Path, reason: str | None, output: str, message: str
@@ -516,7 +515,7 @@ def test_coverage_simulation_record_build_failure_message_is_reason(
     store = SimulationRecordStore(tmp_path / "reports/1/targets/sim_0/record")
     observation = _first_build_result(store)["observation"]
     assert observation["message"] == message
-    assert output.splitlines()[-1] in observation["detail"]["text"]
+    assert (output.splitlines() or [message])[-1] in observation["detail"]["text"]
     assert store.scan().interrupted == ()
 
 

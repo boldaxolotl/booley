@@ -17,7 +17,7 @@ from booley.flows.job_resources import (
     ResourceLabel,
     record_command,
 )
-from booley.flows.sim.config import resolve_pre_sim_commands, resolve_run_cwd
+from booley.flows.sim.config import resolve_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
 from booley.flows.test_runs import TestRun
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
@@ -30,6 +30,7 @@ from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.domain import TargetHandle
 
 from .contract import PreSimEvidence, PreSimScopeStoppedError
+from .pre_sim_turn import pre_sim_turn
 
 TAIL_MAX_BYTES = 8192
 _KILL_DRAIN_TIMEOUT_S = 5  # how long a killed hook's pipes may stay open
@@ -51,7 +52,7 @@ def run_pre_sim_commands(
     resource_flags: tuple[str, ...],
     simulator_environment: Mapping[str, str] | None = None,
     commands: tuple[str, ...] | None = None,
-    run_cwd: str | None = None,
+    run_cwd: Path,
     working_directory: Path | None = None,
     expose_build_root: bool = True,
     test_runs: tuple[TestRun, ...] = (),
@@ -81,14 +82,17 @@ def run_pre_sim_commands(
         expose_build_root=expose_build_root,
         test_runs=test_runs,
     )
-    return _invoke_pre_sim(
-        resolved_commands,
-        test_names,
-        working_directory or root,
-        environment,
-        timeout_s,
-        (ResourceLabel(handle.selector, "sim_pre_run"), resource_flags),
-    )
+    # The hook's time limit starts after the turn, so waiting does not count against it.
+    with pre_sim_turn(handle, test_names) as turn_fds:
+        return _invoke_pre_sim(
+            resolved_commands,
+            test_names,
+            working_directory or root,
+            environment,
+            timeout_s,
+            (ResourceLabel(handle.selector, "sim_pre_run"), resource_flags),
+            turn_fds,
+        )
 
 
 def run_immutable_pre_sim(
@@ -120,13 +124,13 @@ def _pre_sim_environment(
     build_root: Path,
     eda_tool: str,
     simulator_environment: Mapping[str, str] | None,
-    run_cwd: str | None,
+    run_cwd: Path,
     expose_build_root: bool,
     test_runs: tuple[TestRun, ...] = (),
 ) -> dict[str, str]:
     """Build the Project-scoped environment for one hook firing."""
     root = handle.project_root
-    resolved_run_cwd = (root / (run_cwd or resolve_run_cwd(root))).resolve()
+    resolved_run_cwd = (root / run_cwd).resolve()
     environment = os.environ.copy()
     environment.update(simulator_environment or {})
     environment.update(
@@ -202,6 +206,7 @@ def _invoke_pre_sim(
     environment: Mapping[str, str],
     timeout_s: int,
     resource: tuple[ResourceLabel, tuple[str, ...]],
+    turn_fds: tuple[int, ...] = (),
 ) -> PreSimEvidence:
     """Execute one prepared hook and normalize its result."""
     if job_stopped_after_oom():
@@ -210,9 +215,9 @@ def _invoke_pre_sim(
     started = time.monotonic()
     try:
         lease_fd = active_child_lease_fd()
-        child_kwargs = (
-            {"pass_fds": (lease_fd,)} if os.name != "nt" and lease_fd is not None else {}
-        )
+        # The hook inherits its turn, so a killed Booley process keeps it while the hook runs.
+        inherited = turn_fds if lease_fd is None else (lease_fd, *turn_fds)
+        child_kwargs = {"pass_fds": inherited} if os.name != "nt" and inherited else {}
         command = [bash_bin(), "-c", "\n".join(("set -e", *commands))]
         result = _run_pre_sim_process(
             command,

@@ -358,12 +358,13 @@ wants you to break these; it doesn't.
   exists, and create a tracked core only when none exists. For a **hidden**
   stealth footprint, never edit native tracked cores; its core belongs under
   `.booley/cores/` and uses repository-root-relative filesets. Booley
-  projects ignored root-level copies; do not create source symlinks. (The
+  uses the core in place; do not create source symlinks. (The
   `booley_vcd_dump.sv` trace
-  module is **not** one of them: the trace overlay supplies it from Booley's
-  `refs/` at run time.) Notes for the next Developer Agent or the user go in
-  `.booley/handoffs/`, not the repo. Whether `.booley/` **itself** is
-  tracked is the plan's row-16 call: **hidden** (default) keeps it out via the
+  module is **not** one of them: Booley adds it from its
+  `refs/` when it builds a traced Icarus Target.) Notes for the next Developer
+  Agent or the user go in `.booley/handoffs/`, not the repo. Whether
+  `.booley/` **itself** is tracked is the plan's row-16 call: **hidden**
+  (default) keeps it out via the
   parent repo's `.git/info/exclude` — never `.gitignore`, which is tracked and
   would advertise Booley — and versions it in its own inner git repo; **open**
   commits it to the RTL repo. (Row 16 selects the footprint; row 20 records

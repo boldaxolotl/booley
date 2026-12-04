@@ -33,6 +33,12 @@ import pytest
         ("runtime/.doctor_stamp.json.1234.tmp", "common"),
         (".booley.toml.ab12cd.tmp", "versioned"),
         (".gitignore.ab12cd.tmp", "versioned"),
+        # Paths Booley writes in normal use (#5625).
+        (".runtime/dashboard.log", "source-tied"),
+        (".runtime/t3-serve.log", "source-tied"),
+        (".runtime/staged-runtime-inputs/0a1b.json", "source-tied"),
+        ("reviews/0123abc/run-1.json", "common"),
+        ("reviews.toml", "versioned"),
         # Retired leftovers keep the class an earlier version gave them.
         ("criteria.toml", "versioned"),
         ("tickets/board/t.md", "common"),
@@ -74,6 +80,8 @@ def test_retired_paths_are_leftovers_outside_the_live_table():
         "tickets/",
         "tickets/history/",
         ".runtime/mutation_tester/",
+        "tmp/fusesoc-isolated-cores/",
+        "tmp/core-projection-publication/",
     }
     assert retired.isdisjoint(LIVE_BOOLEY_DIR_PATHS)
     # The names the remaining readers use are on the leftover list.
@@ -176,6 +184,28 @@ def test_copy_snapshot_names_every_unclassified_path_without_git(
     assert copy_snapshot(source, tmp_path / "copy") == ["eval_tmp"]
     assert {name for name in leftovers if (tmp_path / "copy" / name).is_file()} == copied_leftovers
     assert all((source / name).is_file() for name in leftovers)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("git", ["missing", "failing"])
+def test_unclassified_paths_names_every_path_when_git_cannot_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git: str
+) -> None:
+    from booley.runtime import worktree_snapshot
+
+    for relative in ("README.md", "sim/main.cc", "cores/ip.core"):
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text("x\n", encoding="utf-8")
+    if git == "missing":
+        no_tools = tmp_path.parent / f"{tmp_path.name}-no-tools"
+        no_tools.mkdir()
+        monkeypatch.setenv("PATH", str(no_tools))
+    else:
+        # A Paired Checkout whose main repository is out of reach: Git exits 128.
+        (tmp_path / ".git").write_text(f"gitdir: {tmp_path / 'gone'}\n", encoding="utf-8")
+
+    # Untracked as far as Doctor can tell, so each one still warns.
+    assert worktree_snapshot.unclassified_paths(tmp_path) == ["README.md", "sim"]
 
 
 def test_a_configured_directory_never_reclassifies_booley_state(tmp_path: Path) -> None:

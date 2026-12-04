@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
 from tests.mcp_server_launch_fake import McpServerLaunchFake
 from tests.t3code_fake import serve_t3_code, t3_listener, write_t3_runtime
+from tests.time_budget import scaled
 
 _GATEWAY_KEYS = (
     "BOOLEY_GATEWAY_URL",
@@ -550,6 +552,7 @@ def test_the_start_step_starts_the_dashboard_once_unless_no_ui(
     first_run, tmp_path, monkeypatch, capsys, no_ui
 ):
     t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")
+    first_run.server.serve()
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     if no_ui:
         monkeypatch.setenv("BOOLEY_NO_UI", "1")
@@ -624,7 +627,13 @@ def test_claude_entry_is_upserted_once_keeping_other_servers(tmp_path, servers):
     assert reg.upsert_claude(path) is False
 
     written = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
-    assert written["booley"] == {"type": "http", "url": reg.http_url(), "timeout": 7200000}
+    assert written["booley"] == {
+        "type": "http",
+        "url": reg.http_url(),
+        "timeout": 7200000,
+        # The header contract Claude Code expands; deliberately not built from the constants.
+        "headers": {"X-Booley-Checkout": "${PWD}", "X-Booley-T3-Thread": "${T3CODE_THREAD_ID:-}"},
+    }
     assert written.get("other") == (servers or {}).get("other")
 
 
@@ -633,11 +642,32 @@ def test_claude_entry_is_upserted_once_keeping_other_servers(tmp_path, servers):
 # ===========================================================================
 
 
-def test_a_serving_server_is_not_started_again(first_run):
-    first_run.server.serve()
+@pytest.mark.parametrize(
+    ("holder", "status"),
+    [("booley", "running"), ("http", "port-taken"), ("silent", "port-taken")],
+    ids=["booley", "http", "silent"],
+)
+def test_only_booley_on_the_port_counts_as_running(first_run, monkeypatch, capsys, holder, status):
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    if holder == "booley":
+        first_run.server.serve()
+    else:
+        first_run.server.occupy(holder)
 
-    assert reg.ensure_http_server() == "running"
+    start = time.monotonic()
+    code, err = _main(capsys)
+
+    assert time.monotonic() - start < scaled(5)
+    assert code == 0
+    assert f"server:{status}" in err
+    assert " claude:written" in err
     assert first_run.server.launches == []
+    # One identity request; a silent listener never records it.
+    assert first_run.server.requests == ([] if holder == "silent" else ["/.well-known/booley/mcp"])
+    if status == "port-taken":
+        assert (
+            f"127.0.0.1:{first_run.server.port.getsockname()[1]} is held by another process" in err
+        )
 
 
 def test_started_server_is_the_developer_agents_detached_surface(first_run, tmp_path, monkeypatch):
@@ -648,6 +678,7 @@ def test_started_server_is_the_developer_agents_detached_surface(first_run, tmp_
     assert reg.ensure_http_server(log_path=str(tmp_path / "server.log")) == "started"
 
     [(argv, options)] = first_run.server.launches
+    assert "/.well-known/booley/mcp" in first_run.server.requests  # ready once it answered
     assert argv[-2:] == ["--transport", "http"]
     # Detached: it must outlive the postStartCommand shell.
     assert options["start_new_session"] is True
@@ -660,14 +691,21 @@ def test_started_server_is_the_developer_agents_detached_surface(first_run, tmp_
 
 
 @pytest.mark.parametrize(
-    ("outcome", "reason"), [("exits", "exited with 3"), ("unlaunchable", "spawn failed: no exec")]
+    ("outcome", "reason"),
+    [
+        ("exits", "exited with 3"),
+        ("unlaunchable", "spawn failed: no exec"),
+        ("accepts", "not ready after"),
+    ],
+    ids=["exits", "unlaunchable", "accepts"],
 )
 def test_a_server_that_cannot_start_is_failed_not_raised(
     first_run, tmp_path, capsys, outcome, reason
 ):
     first_run.server.outcome = outcome
 
-    assert reg.ensure_http_server(log_path=str(tmp_path / "server.log")) == "failed"
+    result = reg.ensure_http_server(log_path=str(tmp_path / "server.log"), timeout_seconds=0.5)
+    assert result == "failed"
     assert reason in capsys.readouterr().err
 
 
@@ -1810,3 +1848,146 @@ def test_subscription_refuses_a_claude_bearer_kept_in_settings(
     assert code == 1
     assert expected in err and "settings.json" in err
     assert "recreate the Sandbox" not in err
+
+
+def _host_login_body(app: str) -> str:
+    return (
+        '{"claudeAiOauth":{"accessToken":"HOST"}}'
+        if app == "claude"
+        else '{"tokens":{"access_token":"HOST"},"OPENAI_API_KEY":null}'
+    )
+
+
+@pytest.mark.parametrize("app", ["claude", "codex"])
+def test_sandbox_login_cleans_copied_login_once_and_keeps_in_sandbox_login(
+    app: str, first_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
+    booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    _multi_cli_start(
+        monkeypatch, app=app, record=f"{app}=subscription", primary_auth="subscription"
+    )
+    login = auth_token.subscription_creds_path(app, home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    host_body = _host_login_body(app)
+    in_sandbox_body = host_body.replace("HOST", "SANDBOX")
+    login.write_bytes(host_body.encode())
+    if app == "claude":
+        (home / ".booley-oauth-token-seed").write_bytes(b"STORED_SEED")
+        reg.claude_settings_path(home).write_bytes(
+            json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": "STORED"}, "keep": 1}).encode()
+        )
+
+    reg.register(app, home=home)
+    assert not login.exists() and (login.parent / ".booley-sandbox-login").is_file()
+    if app == "claude":
+        assert _claude_settings(home)["keep"] == 1 and "env" not in _claude_settings(home)
+        assert "hasCompletedOnboarding" not in _claude_config(home)
+
+    login.write_bytes(in_sandbox_body.encode())
+    if app == "claude":
+        reg.claude_config_path(home).unlink()
+    reg.register(app, home=home)
+    assert login.read_text(encoding="utf-8") == in_sandbox_body
+    if app == "claude":
+        assert _claude_config(home)["hasCompletedOnboarding"] is True
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "EXPORTED")
+        reg.register(app, home=home)
+        assert _claude_settings(home)["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "EXPORTED"
+        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+        reg.register(app, home=home)
+        assert "env" not in _claude_settings(home)
+
+
+@pytest.mark.parametrize("app", ["claude", "codex"])
+def test_sandbox_login_flag_off_seed_invalidates_marker_even_on_early_hook_failure(
+    app: str, first_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime import incontainer_git_identity_cleanup as git_cleanup
+
+    home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
+    booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    _multi_cli_start(
+        monkeypatch, app=app, record=f"{app}=subscription", primary_auth="subscription"
+    )
+    login = auth_token.subscription_creds_path(app, home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    host_body = _host_login_body(app)
+    reg.register(app, home=home)
+    assert (login.parent / ".booley-sandbox-login").is_file()
+
+    booley_toml.write_bytes(b"")
+    seed = home / (".claude-creds-seed.json" if app == "claude" else ".codex-auth-seed.json")
+    seed.write_bytes(host_body.encode())
+    login.write_bytes(host_body.encode())
+    worktree = first_run.home / "repo"
+    subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+    (worktree / ".git" / "config.worktree").write_bytes(b"[user]\n\tname = Dev\n")
+    (worktree / ".git" / "config.worktree.lock").write_bytes(b"locked")
+    monkeypatch.setenv("BOOLEY_GIT_CHECKOUT", str(worktree))
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(home))
+    with pytest.raises(git_cleanup.GitIdentityError, match="lock"):
+        git_cleanup.main()
+    assert not (login.parent / ".booley-sandbox-login").exists()
+
+    seed.unlink()
+    booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    reg.register(app, home=home)
+    assert not login.exists() and (login.parent / ".booley-sandbox-login").is_file()
+
+
+@pytest.mark.parametrize("app", ["claude", "codex"])
+def test_sandbox_login_leaves_visitor_policy_untouched(
+    app: str, first_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
+    booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    login = auth_token.subscription_creds_path(app, home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    body = _host_login_body(app).replace("HOST", "SANDBOX")
+    login.write_bytes(body.encode())
+    _multi_cli_start(monkeypatch, app=app, record=f"{app}=auto", primary_auth="auto")
+
+    reg.apply_stored_credential(app, home=home)
+    assert login.read_text(encoding="utf-8") == body
+    assert not (login.parent / ".booley-sandbox-login").exists()
+
+
+def test_post_signin_applies_claude_first_run_settings_without_overwriting_existing(
+    first_run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = first_run.home
+    (first_run.booley_dir / "booley.toml").write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    _multi_cli_start(
+        monkeypatch, app="claude", record="claude=subscription", primary_auth="subscription"
+    )
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert not reg.claude_config_path(home).exists()
+    assert not reg.claude_settings_path(home).exists()
+
+    login = auth_token.subscription_creds_path("claude", home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    login.write_bytes(_host_login_body("claude").replace("HOST", "SANDBOX").encode())
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is True
+    assert _claude_settings(home)["theme"] == "dark"
+
+    _write_claude_config(home, {"hasCompletedOnboarding": False, "keep": 1})
+    reg.claude_settings_path(home).write_bytes(json.dumps({"theme": "light"}).encode())
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is False
+    assert _claude_config(home)["keep"] == 1
+    assert _claude_settings(home)["theme"] == "light"
+
+    _write_claude_config(home, {"theme": "light-daltonized"})
+    reg.claude_settings_path(home).unlink()
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is True
+    assert _claude_config(home)["theme"] == "light-daltonized"
+    assert not reg.claude_settings_path(home).exists()
+
+    reg.claude_config_path(home).write_bytes(b"{not json")
+    assert incontainer_t3.main(["post-signin"]) == 1
+    assert "error:" in capsys.readouterr().err
+    assert reg.claude_config_path(home).read_bytes() == b"{not json"

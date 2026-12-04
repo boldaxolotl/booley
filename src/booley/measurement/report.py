@@ -275,6 +275,8 @@ def _times(document: Mapping[str, Any], names: _Names) -> Section:
     for table in document["tables"]:
         seconds = table["wall_time_s"]
         shown = "not started" if seconds is None else format_duration(seconds)
+        if source := table.get("evaluated_from"):
+            shown += f" (evaluated from the {source} run)"
         lines.append(Text(f"{names.label(table['identity'], table['flow'])}: {shown}"))
     return ("Wall time", [*lines, Text(f"total: {format_duration(document['wall_time_s'])}")])
 
@@ -302,6 +304,28 @@ def _rules_diff(view: Mapping[str, Any]) -> Section:
     if diff["tests_diff"]:
         blocks.extend([Text("tests changed", "warn"), Code(diff["tests_diff"])])
     return ("Rules changes", blocks or [Text("no rules changes")])
+
+
+def _waiver_line(verb: str, change: Mapping[str, Any], tone: Tone) -> Text:
+    scope = "all Targets" if change["target"] is None else f"Target `{change['target']}`"
+    where = f"{verb} `{change['file']}` {change['point_id']} ({scope})"
+    return Text(f"{where}: {change['reason']} — {change['justification']}", tone)
+
+
+def _waiver_diff(view: Mapping[str, Any]) -> Section:
+    diff = view.get("waiver_diff")  # absent while ``coverage-waivers-v2`` is off
+    blocks: list[Block] = []
+    if diff is not None:
+        added = len(diff["added"]) + len(diff["unreadable"])
+        counts = f"{added} added, {len(diff['removed'])} removed"
+        blocks.append(Text(counts, "warn" if added else None))
+        blocks.extend(
+            Text(f"added `{item['file']}`: unknown content, {item['problem']}", "warn")
+            for item in diff["unreadable"]
+        )
+        blocks.extend(_waiver_line("added", change, "warn") for change in diff["added"])
+        blocks.extend(_waiver_line("removed", change, None) for change in diff["removed"])
+    return ("Coverage waivers vs Base", blocks)
 
 
 def _warnings(document: Mapping[str, Any], names: _Names) -> Section:
@@ -473,6 +497,7 @@ def _sections(document: Mapping[str, Any]) -> list[Section]:
         _metrics(document, names),
         _times(document, names),
         _rules_diff(view),
+        _waiver_diff(view),
         _warnings(document, names),
         ("Targets", targets),
         _changed(view),

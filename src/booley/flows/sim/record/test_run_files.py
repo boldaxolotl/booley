@@ -25,6 +25,7 @@ from .codec import (
     decode_simulation_result,
     validate_relative_path,
 )
+from .run_directory import stored_run_path
 
 __all__ = ["TestRunFiles", "simulation_record_test_run_files"]
 
@@ -50,6 +51,8 @@ class TestRunFiles:
     log: Path | None
     trace: Path | None
     trace_warnings: tuple[str, ...] = ()
+    # The attempt's own run directory, when the run kept it (#6425) and it still exists.
+    run_directory: Path | None = None
 
     def relative_to(self, base: Path) -> dict[str, str | None]:
         """The ``log`` and ``trace`` keys of a report row: POSIX paths from *base*, or ``None``."""
@@ -126,6 +129,7 @@ def _work_item_files(invocation: Path, relative: object) -> TestRunFiles:
                 for item in cast(Sequence[Mapping[str, object]], result["diagnostics"])
                 if item["code"] == TRACE_WARNING_CODE
             ),
+            _kept_run_directory(result),
         )
     except (
         OSError,
@@ -138,6 +142,15 @@ def _work_item_files(invocation: Path, relative: object) -> TestRunFiles:
         # Includes a result whose fields have the wrong shape: ``SimulationResult``
         # checks canonical JSON, not the types of its members.
         return _NO_FILES
+
+
+def _kept_run_directory(result: Mapping[str, object]) -> Path | None:
+    """The run directory *result* names, unless it was removed since."""
+    kept = result.get("kept_run_directory")
+    if not isinstance(kept, str):
+        return None
+    path = stored_run_path({"resolved": kept})
+    return path if path.is_dir() else None
 
 
 def _evidence_file(

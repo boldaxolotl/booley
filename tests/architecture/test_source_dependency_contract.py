@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import re
 from pathlib import Path
 
 import pytest
 
+from booley.flows.sim import record
+from tests.architecture import booley_contract, import_graph
+from tests.architecture import contract as contract_module
 from tests.architecture.booley_contract import BOOLEY_SOURCE_DEPENDENCY_CONTRACT
 from tests.architecture.contract import evaluate_contract, format_problems
 from tests.architecture.import_graph import (
+    Dependency,
     SourceModule,
     SourceTreeAnalysis,
     analyze_imports,
@@ -17,6 +22,8 @@ from tests.architecture.import_graph import (
 )
 
 _SOURCE_ROOT = Path(__file__).parents[2] / "src" / "booley"
+_TESTS_ROOT = Path(__file__).parents[1]
+_SEED = Path("seed.py")
 
 _SIMULATION_RECORD_STORAGE_TYPES = frozenset(
     {
@@ -31,11 +38,14 @@ _SIMULATION_RECORD_STORAGE_OWNERS = frozenset(
         "booley.flows.sim.record.store",
         "booley.flows.sim.record.coordinator",
         "booley.flows.sim.record.inspection",
+        "booley.flows.sim.record.run_directory_sweep",
     }
 )
 _SIMULATION_RECORD_PREFIX = "booley.flows.sim.record"
 _SIMULATION_RECORD_SCAN = "simulation-record-storage-types"
 _TARGET_SCAN = "target-mechanics"
+_RECORD_PACKAGE_IMPORT_SCAN = "simulation-record-package-imports"
+_FUNCTION_SCAN = "defined-functions"
 
 
 @pytest.fixture(scope="module")
@@ -46,6 +56,8 @@ def production_source() -> SourceTreeAnalysis:
         {
             _SIMULATION_RECORD_SCAN: _simulation_record_storage_scan,
             _TARGET_SCAN: _target_mechanics_scan,
+            _RECORD_PACKAGE_IMPORT_SCAN: _simulation_record_package_imports,
+            _FUNCTION_SCAN: _defined_functions,
         },
     )
 
@@ -54,6 +66,14 @@ def test_production_source_dependencies_obey_approved_contract(
     production_source: SourceTreeAnalysis,
 ) -> None:
     dependencies = production_source.dependencies
+    mutation_import = Dependency(
+        "booley.flows.mutation.flow", "booley.flows.sim.build", _SEED, 1, 0
+    )
+    # The contract holds the Mutation Flow to the Simulation execution interface.
+    assert "D42" in {
+        problem.rule
+        for problem in evaluate_contract((mutation_import,), BOOLEY_SOURCE_DEPENDENCY_CONTRACT)
+    }
 
     problems = evaluate_contract(dependencies, BOOLEY_SOURCE_DEPENDENCY_CONTRACT)
 
@@ -74,6 +94,58 @@ def test_production_source_dependencies_obey_approved_contract(
         if dependency.source.startswith("booley.flows")
         and dependency.target.startswith("booley.harness")
     ]
+    _assert_callers_issue_through_requests()
+
+
+def _assert_callers_issue_through_requests() -> None:
+    """Only Sandbox Issuance uses the prepared steps, and it prints nothing itself."""
+    steps = re.compile(
+        r"inspect_prepared|issue_prepared|SpecBuilder|PreparedSessionSpec|SessionSpecInputs"
+        r"|current_sandbox_spec_sources|(?:session_issuance|issuance|runtime_spec)\.preview\("
+    )
+    issuance = _SOURCE_ROOT / "runtime" / "session_issuance.py"
+    source = issuance.read_text(encoding="utf-8")
+    users = [
+        path.relative_to(_SOURCE_ROOT).as_posix()
+        for path in _SOURCE_ROOT.rglob("*.py")
+        if path != issuance and steps.search(path.read_text(encoding="utf-8"))
+    ]
+    assert users == [], "prepared steps used outside Sandbox Issuance"
+    retired = re.compile(
+        r"\b(inspect_prepared|issue_prepared|SpecBuilder|_?PreparedSessionSpec|_?SessionSpecInputs)\b"
+        r"|\._build\(|(?:session_issuance|runtime_spec)\.preview\("
+    )
+    test_users = [
+        path.relative_to(_TESTS_ROOT).as_posix()
+        for path in _TESTS_ROOT.rglob("*.py")
+        if path != Path(__file__) and retired.search(path.read_text(encoding="utf-8"))
+    ]
+    assert test_users == [], "Sandbox Issuance's prepared steps used outside it"
+    printed = [
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"print", "err", "warn"}
+    ]
+    assert printed == [], "Sandbox Issuance prints"
+
+
+def test_production_source_interface_widths_match_their_ceilings(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    widths = import_graph.interface_widths(production_source)
+
+    problems = contract_module.evaluate_interface_widths(
+        widths, booley_contract.INTERFACE_CEILINGS
+    )
+
+    assert not problems, (
+        "Interface width failures:\n"
+        + format_problems(problems)
+        + "\nSee 'Interface widths' in the module docstring of"
+        " tests/architecture/booley_contract.py."
+    )
 
 
 def test_job_and_report_owners_have_no_dependency_path_to_mcp_adapter(
@@ -401,12 +473,21 @@ def test_health_consumers_reach_shared_health_without_the_doctor_worker(
     assert (_SOURCE_ROOT / "harness" / "auto_doctor.py").is_file()
 
 
-def test_mutation_flow_may_compose_the_simulation_flow(tmp_path: Path) -> None:
-    """The one-way dependency the Mutation Flow is built on stays allowed."""
+@pytest.mark.parametrize(
+    ("seeded", "imported", "forbidden"),
+    (
+        ("flows/sim/execution/__init__.py", "booley.flows.sim.execution", False),
+        ("flows/sim/build.py", "booley.flows.sim.build", True),
+    ),
+)
+def test_mutation_flow_may_compose_the_simulation_flow(
+    tmp_path: Path, seeded: str, imported: str, forbidden: bool
+) -> None:
+    """The Mutation Flow imports only the Simulation execution interface."""
     root = tmp_path / "booley"
     for relative, text in (
-        ("flows/sim/build.py", "def prepare(): ...\n"),
-        ("flows/mutation/flow.py", "from booley.flows.sim.build import prepare\n"),
+        (seeded, "def prepare(): ...\n"),
+        ("flows/mutation/flow.py", f"from {imported} import prepare\n"),
     ):
         path = root / relative
         for package in (root, *(root / parent for parent in Path(relative).parents[:-1])):
@@ -414,11 +495,14 @@ def test_mutation_flow_may_compose_the_simulation_flow(tmp_path: Path) -> None:
             (package / "__init__.py").touch()
         path.write_text(text, encoding="utf-8")
 
-    report = format_problems(
-        evaluate_contract(analyze_imports(root), BOOLEY_SOURCE_DEPENDENCY_CONTRACT)
-    )
+    dependencies = analyze_imports(root)
+    report = format_problems(evaluate_contract(dependencies, BOOLEY_SOURCE_DEPENDENCY_CONTRACT))
 
-    assert "D42" not in report
+    assert any(
+        edge.source == "booley.flows.mutation.flow" and edge.target == imported
+        for edge in dependencies
+    )
+    assert ("D42" in report) is forbidden
     assert "D8" not in report
 
 
@@ -438,3 +522,48 @@ def test_every_d26_diagnostic_owner_names_an_importable_module() -> None:
         if selector.kind == "exact" and importlib.util.find_spec(selector.module) is None
     ]
     assert not missing, f"D26 names modules that no longer exist: {missing}"
+
+
+def _simulation_record_package_imports(module: SourceModule, tree: ast.Module) -> list[str]:
+    return [
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and _resolved_import_from(module.name, module.is_package, node)
+        == _SIMULATION_RECORD_PREFIX
+        for alias in node.names
+    ]
+
+
+def _defined_functions(_module: SourceModule, tree: ast.Module) -> list[str]:
+    return [
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+
+def test_simulation_record_package_exports_only_names_something_imports(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """D31 makes the package the public interface: an export no importer uses only widens it."""
+    tests = analyze_source_tree(
+        _SOURCE_ROOT.parents[1] / "tests",
+        {_RECORD_PACKAGE_IMPORT_SCAN: _simulation_record_package_imports},
+    )
+    imported = {
+        *production_source.findings(_RECORD_PACKAGE_IMPORT_SCAN),
+        *tests.findings(_RECORD_PACKAGE_IMPORT_SCAN),
+    }
+
+    assert sorted(set(record.__all__) - imported) == []
+
+
+def test_contract_docstring_names_only_existing_functions(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """A function the contract tells callers to use must exist."""
+    named = set(re.findall(r"`(\w+)\(\)`", booley_contract.__doc__ or ""))
+
+    assert named
+    assert sorted(named - set(production_source.findings(_FUNCTION_SCAN))) == []

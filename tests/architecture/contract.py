@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from tests.architecture.import_graph import Dependency, top_level_package, top_level_package_sccs
+from tests.architecture.import_graph import (
+    Dependency,
+    InterfaceWidth,
+    top_level_package,
+    top_level_package_sccs,
+)
 
 _MODULE_PATTERN = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
 _ISSUE_PATTERN = re.compile(r"(?:#\d+|https://github\.com/[^/]+/[^/]+/issues/\d+)")
@@ -53,11 +59,15 @@ class DirectionRule:
     sources: tuple[ModuleSelector, ...]
     targets: tuple[ModuleSelector, ...]
     reason: str
+    #: Targets the rule leaves allowed although a selector of ``targets`` matches them.
+    allowed_targets: tuple[ModuleSelector, ...] = ()
 
     def matches(self, dependency: Dependency) -> bool:
-        return any(
-            item.matches(dependency.source, dependency.path) for item in self.sources
-        ) and any(item.matches(dependency.target) for item in self.targets)
+        return (
+            any(item.matches(dependency.source, dependency.path) for item in self.sources)
+            and any(item.matches(dependency.target) for item in self.targets)
+            and not any(item.matches(dependency.target) for item in self.allowed_targets)
+        )
 
 
 @dataclass(frozen=True)
@@ -94,10 +104,18 @@ class ArchitectureContract:
 
 
 @dataclass(frozen=True)
+class InterfaceCeiling:
+    """The widest interface one unit may have."""
+
+    names: int
+    modules: int
+
+
+@dataclass(frozen=True)
 class ContractProblem:
     """One deterministic contract failure."""
 
-    kind: Literal["metadata", "direction", "stale-waiver", "scc"]
+    kind: Literal["metadata", "direction", "stale-waiver", "scc", "interface-width"]
     message: str
     rule: str | None = None
     dependency: Dependency | None = None
@@ -116,6 +134,33 @@ def evaluate_contract(
     return tuple(sorted(problems, key=_problem_key))
 
 
+def evaluate_interface_widths(
+    widths: tuple[InterfaceWidth, ...], ceilings: Mapping[str, InterfaceCeiling]
+) -> tuple[ContractProblem, ...]:
+    """Return every exceeded, loose, missing, and stale interface ceiling."""
+    problems: list[ContractProblem] = []
+    for width in widths:
+        ceiling = ceilings.get(width.unit)
+        if ceiling is None:
+            problems.append(
+                _interface(
+                    f"{width.unit} has no interface ceiling: record names={width.names}, "
+                    f"modules={width.modules}",
+                    width.unit,
+                )
+            )
+            continue
+        problems.extend(_ceiling_problems(width.unit, "names", width.names, ceiling.names))
+        problems.extend(_ceiling_problems(width.unit, "modules", width.modules, ceiling.modules))
+    problems.extend(
+        _interface(
+            f"interface ceiling for {unit} names no unit of the source tree: remove it", unit
+        )
+        for unit in ceilings.keys() - {width.unit for width in widths}
+    )
+    return tuple(sorted(problems, key=_problem_key))
+
+
 def format_problems(problems: tuple[ContractProblem, ...]) -> str:
     """Render failures with locations and normalized policy identities."""
     lines = []
@@ -127,6 +172,29 @@ def format_problems(problems: tuple[ContractProblem, ...]) -> str:
         location = f"{dependency.path}:{dependency.line}:{dependency.column + 1}"
         lines.append(f"{location}: [{problem.kind}] {problem.message}")
     return "\n".join(lines)
+
+
+def _ceiling_problems(
+    unit: str, width: str, measured: int, ceiling: int
+) -> tuple[ContractProblem, ...]:
+    slack = (measured + 9) // 10  # one tenth, rounded up
+    if measured > ceiling:
+        message = (
+            f"{unit} {width} width {measured} exceeds its ceiling {ceiling}: reuse a name {unit} "
+            "already exposes, or put the need behind one, before raising the ceiling"
+        )
+    elif ceiling - measured > slack:
+        message = (
+            f"{unit} {width} ceiling {ceiling} is more than {slack} above its width {measured}: "
+            f"record {measured}"
+        )
+    else:
+        return ()
+    return (_interface(message, unit),)
+
+
+def _interface(message: str, unit: str) -> ContractProblem:
+    return ContractProblem("interface-width", message, unit)
 
 
 def _metadata_problems(contract: ArchitectureContract) -> tuple[ContractProblem, ...]:

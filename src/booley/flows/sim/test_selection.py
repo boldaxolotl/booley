@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 
 from booley.config.project_config import load_test_configuration_field, lookup_target_section
 from booley.flows.target_test_plan import TargetTestPlan
+from booley.flows.target_test_plan_loading import simulation_adapter_kind
 from booley.flows.target_test_suite import (
     NoRunnableTestsError,
     require_runnable_target_test_suite,
@@ -20,7 +21,7 @@ from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.targets.catalog import TargetCatalog
 
 from .execution import DefaultSelection, NamedTests, SelectedTestRuns
-from .execution.engine import simulation_adapter_kind, target_test_plan
+from .execution.engine import target_test_plan
 
 if TYPE_CHECKING:
     from booley.flows.sim.request import SimRequest
@@ -169,7 +170,9 @@ class SimulationTestSelectionMixin:
         handle = self._target_handle(target)
         inspection = TargetCatalog.build(handle.project_root).inspect(handle)
         adapter = simulation_adapter_kind(inspection.eda_tool, inspection.flow_options)
-        return target_test_plan(handle, adapter, inspection.parameters)
+        return target_test_plan(
+            handle, adapter, inspection.parameters, eda_tool=inspection.eda_tool
+        )
 
     def _validate_test_plans(
         self, targets: list[str], test_names_map: Mapping[str, list[str]] | None = None

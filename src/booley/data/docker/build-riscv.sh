@@ -95,7 +95,6 @@ run_docker_build booley-sandbox-riscv docker build "$@" \
   --build-arg "BOOLEY_VERSION=$(cat "$BOOLEY_ROOT/VERSION")" \
   --build-arg "BOOLEY_SOURCE_REVISION=$(git -C "$BOOLEY_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
   --build-arg "BOOLEY_SOURCE_UPDATED_AT=$(git -C "$BOOLEY_ROOT" log -1 --format=%cI HEAD 2>/dev/null || echo unknown)" \
-  --build-arg "BOOLEY_IMAGE_BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --build-arg "BOOLEY_PAYLOAD_FINGERPRINT=$WHEEL_SOURCE_FINGERPRINT" \
   --build-arg "BOOLEY_WHEEL_SHA256=$WHEEL_SHA256" \
   --label "io.booley.provenance.schema=3" \

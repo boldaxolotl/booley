@@ -20,6 +20,7 @@ from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
 from booley.runtime.booley_dir import contains
+from booley.runtime.runtime_context import located_worktree_owner
 
 
 class ProjectRootDiscoveryError(RuntimeError):
@@ -216,18 +217,9 @@ def _session_owner(checkout: Path) -> Path:
     """
     from booley.runtime.project_repositories import GitDirectoryInspectionError, git_directories
 
-    for candidate in checkout.parents:
-        # Worktrees made before ``[project].dir`` was honored live under ``.booley``.
-        try:
-            configured = own_booley_dir(candidate)
-        except BooleyLayoutError:
-            configured = candidate / BOOLEY_DIR_NAME  # Unusable configuration: legacy name only.
-        namespaces = (configured / "worktrees", candidate / BOOLEY_DIR_NAME / "worktrees")
-        if (
-            any(checkout.parent == namespace.resolve() for namespace in namespaces)
-            and resolve_authoritative_booley_dir(candidate).is_dir()
-        ):
-            return candidate
+    owner = located_worktree_owner(checkout, ("worktrees",))
+    if owner is not None:
+        return owner
     try:
         common = git_directories(checkout).common_dir
     except GitDirectoryInspectionError:
@@ -301,26 +293,27 @@ def discover_session_context(
         location = checkout
         if invocation_cwd is not None and invocation_cwd.resolve().is_relative_to(checkout):
             location = invocation_cwd.resolve()
-        for source, target in ((owner, WORK_DIR), (data.resolve(), BOOLEY_DIR_TARGET)):
-            if location.is_relative_to(source):
-                # Container paths are POSIX even when the host is Windows.
-                cwd = PurePosixPath(target, *location.relative_to(source).parts).as_posix()
-                break
+        cwd = sandbox_mount_path(owner, data, location)
     return SessionContext(owner, checkout, data, cwd)
 
 
-def linked_auth_error(selected: Path | None) -> str | None:
-    """Refuse host credential mutation only for a proven linked Project checkout."""
-    if os.environ.get("BOOLEY_CONTAINER") == "1":
-        return None
+def sandbox_mount_path(project_root: Path, booley_dir: Path, location: Path) -> str | None:
+    """Map resolved host *location* into the Project's Sandbox mounts, or ``None`` outside them."""
+    mounts = ((project_root, WORK_DIR), (booley_dir.resolve(), BOOLEY_DIR_TARGET))
+    for source, target in mounts:
+        if location.is_relative_to(source):
+            # Container paths are POSIX even when the host is Windows.
+            return PurePosixPath(target, *location.relative_to(source).parts).as_posix()
+    return None
+
+
+def linked_project_owner(selected: Path | None) -> Path | None:
+    """Return the Project Root owning a linked worktree, or ``None`` if none is proven."""
     _current, checkouts = _checkout_candidates(selected)
     if not checkouts or not (checkouts[0] / ".git").is_file():
         return None
     try:
         context = discover_session_context(selected)
     except (ProjectRootDiscoveryError, SourceCheckoutProjectError):
-        # Not a Booley Project worktree: auth keeps its Project-independent behavior.
         return None
-    if context.project_root != context.checkout:
-        return "Auth mutation from a linked worktree is unsupported; run from the Project Root."
-    return None
+    return context.project_root if context.project_root != context.checkout else None

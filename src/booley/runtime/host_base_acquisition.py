@@ -11,8 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from booley.core import docker_cli
-from booley.runtime.build_stamp import resolve_build_commit
-from booley.runtime.docker_build import DockerBuildResult, run_docker_build
+from booley.runtime.docker_build import SANDBOX_IMAGE_BUILD, DockerBuildResult, run_docker_build
 from booley.runtime.docker_capacity import (
     BuildEstimateClass,
     DockerBuildPlan,
@@ -27,7 +26,6 @@ from booley.runtime.image_lifecycle import _prepared_provenance, _source_graph_b
 from booley.runtime.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.timefmt import utc_now_rfc3339
 
 REFERENCE = "booley-runtime-base:local"
 
@@ -56,35 +54,16 @@ def build_timeout() -> int:
     return int(os.environ.get("BOOLEY_IMAGE_BUILD_TIMEOUT", "7200"))
 
 
-def _metadata_args(root: Path) -> tuple[str, ...]:
-    """Build args that ``Dockerfile.base`` turns into revision and created labels."""
-    revision = resolve_build_commit(root) if (root / ".git").exists() else "unknown"
-    values = {
-        "BOOLEY_BASE_SOURCE_REVISION": revision or "unknown",
-        "BOOLEY_BASE_BUILT_AT": utc_now_rfc3339(),
-    }
-    return tuple(
-        item for name, value in values.items() for item in ("--build-arg", f"{name}={value}")
-    )
-
-
 def _build(
-    root: Path,
-    recipe: Path,
-    output: str,
-    plan: DockerBuildPlan | None,
-    *,
-    verbose: bool = True,
-    extra_args: tuple[str, ...] = (),
+    root: Path, recipe: Path, output: str, plan: DockerBuildPlan | None, *, verbose: bool = True
 ) -> DockerBuildResult:
     labels = _labels(root)
-    command = ["docker", "build"]
+    command = [*SANDBOX_IMAGE_BUILD]
     for key, value in labels.items():
         command += ["--label", f"{key}={value}"]
     command += [
         "--build-arg",
         f"BOOLEY_BASE_CONTRACT={labels[LABEL_RUNTIME_BASE_CONTRACT]}",
-        *extra_args,
         "-t",
         output,
         "-f",
@@ -206,7 +185,6 @@ def acquire(
             REFERENCE,
             capacity_plan,
             verbose=verbose,
-            extra_args=_metadata_args(root),
         )
     except DockerCapacityError:
         raise  # a subclass of OSError: keep it distinct from CLI failures below

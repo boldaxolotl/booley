@@ -7,10 +7,10 @@ A coverage Simulation Record never resumes.
 from __future__ import annotations
 
 import shlex
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_session import default_report_root
@@ -33,13 +33,13 @@ from .record.planning import (
     WorkloadDiagnostic,
     workload_diagnostic,
 )
-from .record_presentation import _simulation_record_recovery_detail
 from .record_scaffold import _SimulationRecordRun, _SimulationRecordSteps
 from .test_selection import _get_test_names
 
 if TYPE_CHECKING:
     from contextlib import ExitStack
 
+    from booley.flows.sim.mode import SimulationMode
     from booley.flows.sim.request import SimRequest
     from booley.flows.target_test_plan import TargetTestPlan
     from booley.targets.domain import TargetHandle
@@ -52,6 +52,18 @@ if TYPE_CHECKING:
 def _manifest_run_groups(manifest: SimulationRecordManifest) -> tuple[tuple[TestRun, ...], ...]:
     """The Test Runs of each work item, exactly as the manifest froze them."""
     return SimulationRecordManifestView(manifest).test_run_groups
+
+
+def _simulation_record_recovery_detail(
+    status: SimulationRecordRecoveryStatus,
+) -> dict[str, object]:
+    """Translate record-owned recovery state into the endpoint's flat shape."""
+    return {
+        "manifest_sha256": status.manifest_sha256,
+        "completed": list(status.completed),
+        "interrupted": list(status.interrupted),
+        "pending": list(status.pending),
+    }
 
 
 def _fresh_simulation_record_recovery_detail(
@@ -77,14 +89,20 @@ class SimulationRecordResumeMixin:
         endpoint_kind: str
         _args: SimRequest
         _target_handles: dict[str, TargetHandle]
+        _resumed_run_cwd: Mapping[str, object] | None
         _test_runs: TestRunInvocation
 
         @property
         def args(self) -> SimRequest: ...
+        @property
+        def _mode(self) -> SimulationMode: ...
         def _target_test_plan(self, target: str) -> TargetTestPlan: ...
         def _plan_ordinary_simulation_records(
             self, targets: list[str], test_names_map: dict[str, list[str]]
-        ) -> OrdinarySimulationRecordPlanning | EndpointOutcome: ...
+        ) -> OrdinarySimulationRecordPlanning: ...
+        def _planning_failure(
+            self, errors: Sequence[str], detail: dict[str, Any]
+        ) -> EndpointOutcome: ...
         def _ordinary_simulation_record_plan(
             self,
             planned: PlannedTarget,
@@ -268,6 +286,7 @@ class SimulationRecordResumeMixin:
         # frozen Test is a changed workload, not a selection error.
         self._test_runs.resolved[(str(Path(request.work_dir)), selector)] = runs
         self._target_handles = {selector: validated.target_handles[0]}
+        self._resumed_run_cwd = view.run_cwd
         return (selector,), _get_test_names(request.work_dir)
 
     def _resume_simulation_record(
@@ -285,8 +304,8 @@ class SimulationRecordResumeMixin:
         planning = self._plan_ordinary_simulation_records(
             list(prepared.selected_targets), prepared.test_names_map
         )
-        if isinstance(planning, EndpointOutcome):
-            return planning
+        if planning.aggregate_errors:
+            return self._planning_failure(planning.aggregate_errors, {"mode": self._mode.value})
         if self.args.dry_run:
             return self._preview_simulation_record_resume(validated, observed, planning)
         return self._resume_simulation_record_run(validated, observed, planning)

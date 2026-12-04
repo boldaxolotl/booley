@@ -10,7 +10,7 @@ from typing import cast
 
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.record_files import read_bounded
-from booley.flows.sim.record_reports import is_report_link
+from booley.flows.sim.record_reports import invocation_booley_dir, is_report_link
 
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -162,11 +162,44 @@ def _nonempty(value: object, field: str) -> str:
     return value
 
 
+def report_artifact_reference(
+    path: Path,
+    *,
+    report_invocation: Path | None,
+    external_origin_target: Path,
+    kind: str,
+    owner: str,
+    maximum: int,
+) -> dict[str, object] | None:
+    if report_invocation is None or not path.is_file():
+        return None
+    reports_root = report_invocation.parent.parent
+    if path.is_relative_to(report_invocation):
+        base_name, base = "report_invocation", report_invocation
+    elif path.is_relative_to(reports_root):
+        base_name, base = "reports_root", reports_root
+    elif path.is_relative_to(external_origin_target):
+        base_name, base = "external_origin_target", external_origin_target
+    else:
+        return None
+    reference = build_artifact_reference(
+        path,
+        base_name=base_name,
+        base=base,
+        kind=kind,
+        owner=owner,
+        maximum=maximum,
+        booley_dir=invocation_booley_dir(report_invocation),
+    )
+    return encode_artifact_reference(reference)
+
+
 __all__ = [
     "ArtifactReference",
     "ArtifactReferenceError",
     "ResolvedArtifact",
     "build_artifact_reference",
     "encode_artifact_reference",
+    "report_artifact_reference",
     "resolve_artifact_reference",
 ]

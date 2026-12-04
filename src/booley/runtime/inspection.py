@@ -30,12 +30,7 @@ from booley.config.eda import EdaConfig
 from booley.core import docker_cli, sandbox_layout
 from booley.core.boundary import require_dict
 from booley.core.host_shell import quote_arg
-from booley.eda.provisioning.licensing.flexnet_docker import (
-    RelayDockerError,
-    RelayProfile,
-    resources_for_session,
-    validate_relay,
-)
+from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.eda.provisioning.policies.vivado import (
     CONTAINER_TARGET,
     SUPPORTED_VERSION,
@@ -44,6 +39,7 @@ from booley.eda.provisioning.policies.vivado import (
 from booley.runtime import (
     auth_token,
     image_identity,
+    license_relay,
     platform_paths,
     runtime_context,
     session_runtime,
@@ -82,6 +78,8 @@ class RuntimeInspectionRequest:
     # The spec init would issue now, pinned to the given image ID. Runtime cannot import
     # the harness, so host Doctor injects it; None means Doctor runs inside the Sandbox.
     expected_spec: Callable[[str | None], dict] | None = None
+    # Where host Doctor runs; from a linked worktree, `booley init` remedies name its main checkout.
+    checkout: Path | None = None
 
     @functools.cached_property
     def remedy(self) -> str:
@@ -89,7 +87,7 @@ class RuntimeInspectionRequest:
 
         One request is one inspection: callers build a fresh request per run.
         """
-        return session_runtime.sandbox_remedy(self.project_root)
+        return session_runtime.sandbox_remedy(self.project_root, checkout=self.checkout)
 
 
 @dataclass(frozen=True)
@@ -137,19 +135,6 @@ def inspect_retained_resources(project_root: Path, docker_exe: str | None) -> Di
     return report.report()
 
 
-def _devcontainer_tracked(project_root: Path) -> bool:
-    try:
-        result = platform_paths.run_captured_bounded(
-            ["git", "ls-files", "--", ".devcontainer"],
-            timeout=10,
-            cwd=project_root,
-            errors="strict",
-        )
-    except (FileNotFoundError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0 and bool(result.stdout.strip())
-
-
 _NO_SPEC_BASELINE_NOTES = {
     True: "devcontainer.json is hand-written (BOOLEY_AGENT_APP 'auto'): drift against "
     "`booley init` is not checked",
@@ -167,7 +152,7 @@ def _check_devcontainer_spec(request: RuntimeInspectionRequest, report: Findings
     spec's recorded Agent CLI set must match them. Beyond those preconditions the spec
     is compared against a rebuild of what ``booley init`` would write now.
     """
-    if _devcontainer_tracked(request.project_root):
+    if runtime_spec.devcontainer_tracked(request.project_root):
         report.fail(
             ".devcontainer/ is tracked by git - Sandbox unavailable",
             "remove it from git history; Booley keeps the spec untracked",
@@ -181,8 +166,9 @@ def _check_devcontainer_spec(request: RuntimeInspectionRequest, report: Findings
                 "`booley init` is not checked in a Sandbox Booley did not create"
             )
             return
+        init = runtime_context.booley_init_command(request.checkout, code=True)
         _spec_warning(
-            request, report, "no .devcontainer/devcontainer.json - run `booley init` (or `--seed`)"
+            request, report, f"no .devcontainer/devcontainer.json - run {init} (or `--seed`)"
         )
         return
     try:
@@ -194,7 +180,7 @@ def _check_devcontainer_spec(request: RuntimeInspectionRequest, report: Findings
             f"{path} does not parse: {exc}",
             "repair this Sandbox's devcontainer.json, then rebuild the Sandbox from it"
             if runtime_context.in_hand_written_sandbox()
-            else "re-run booley init",
+            else f"re-run {runtime_context.booley_init_command(request.checkout)}",
         )
         return
     spec_app = dc.spec_agent_app(spec)
@@ -310,6 +296,12 @@ def _credential_policy_inspectable(
     honestly, so no comparison (and no PASS) follows.
     """
     from booley.config.agent import BackendConfigError, project_credential_policies
+    from booley.config.feature_flags import (
+        SANDBOX_LOGIN_FLAG,
+        directory_features,
+        enabled_features,
+        feature_enabled,
+    )
     from booley.core.booley_layout import BooleyLayoutError
     from booley.core.checkout_role import SourceCheckoutProjectError
 
@@ -317,10 +309,20 @@ def _credential_policy_inspectable(
         found = project_credential_policies(
             request.project_root, booley_dir=request.booley_dir, selected=app
         )
+        features = (
+            directory_features(request.booley_dir)
+            if request.booley_dir is not None
+            else enabled_features(request.project_root)
+        )
+        sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, features)
         # Called only for its errors: a policy that cannot be planned cannot be seeded.
         # Every listed CLI is planned, as init plans them.
         for cli in found.clis if app in found.clis else (app,):
-            auth_token.credential_plan(cli, found.policies.get(cli, found.policies[found.default]))
+            auth_token.credential_plan(
+                cli,
+                found.policies.get(cli, found.policies[found.default]),
+                sandbox_login=sandbox_login,
+            )
     except (
         BackendConfigError,
         BooleyLayoutError,
@@ -537,7 +539,9 @@ def _inspect_live_runtime(
     elif drifted:
         report.fail(
             "live Sandbox state differs from current host issuance",
-            session_runtime.issued_runtime_drift_fix(request.project_root, issuance, drifted),
+            session_runtime.issued_runtime_drift_fix(
+                request.project_root, issuance, drifted, checkout=request.checkout
+            ),
         )
     elif containers:
         report.pass_("live Sandbox state matches the current host issuance")
@@ -695,8 +699,7 @@ def _relay_repair(project_root: Path, containers: list[str]) -> str:
     """Name the repair that rebuilds the licensed relay topology for the Sandbox's owner.
 
     ``booley session down`` removes the relay topology, but refuses a running
-    VS Code Sandbox, and VS Code's ``booley session prepare`` provisions only a
-    missing relay. A VS Code owner therefore removes its container first, runs
+    VS Code Sandbox. A VS Code owner therefore removes its container first, runs
     ``session down`` for the relay, and reopens the folder. A headless owner
     follows ``session down`` with ``session up --rebuild``.
     """
@@ -741,23 +744,20 @@ def _check_issued_license_relay(
     if not isinstance(image_id, str):
         report.fail("issued License Profile lacks an immutable relay image", request.remedy)
         return
-    relay = resources_for_session(str(project_root.resolve()))
-    if not session_runtime._relay_objects_exist(relay):
+    relay = license_relay.resources(project_root)
+    if not license_relay.exists(relay):
         if containers:
             report.fail(
                 "licensed Sandbox has no relay topology", _relay_repair(project_root, containers)
             )
         return
     try:
-        validate_relay(
+        license_relay.validate(
             relay,
             containers[0] if len(containers) == 1 else None,
-            RelayProfile(
-                profile.server_ipv4, profile.server_hostid, profile.lmgrd_port, profile.vendor_port
-            ),
-            issuance_labels=runtime_spec.labels(issuance),
-            image=image_id,
-            runner=idk.relay_docker,
+            profile,
+            runtime_spec.labels(issuance),
+            image_id,
         )
     except RelayDockerError as exc:
         report.fail(

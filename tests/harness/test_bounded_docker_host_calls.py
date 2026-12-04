@@ -36,9 +36,10 @@ from booley.eda.provisioning.licensing.flexnet_docker import resources_for_sessi
 from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
-from booley.harness.setup import docker_image, readiness
+from booley.harness import image_lifecycle as harness_lifecycle
+from booley.harness.setup import readiness
 from booley.mcp import server_inspection
-from booley.runtime import host_docker, session_runtime
+from booley.runtime import host_docker, license_relay
 from booley.runtime.session_admission import Sandbox
 from tests.pipe_holding_tree import (
     heartbeat_tree,
@@ -127,8 +128,8 @@ def _sandbox_probe_returncode() -> int:
 
 def _build_cache_messages() -> list[str]:
     messages: list[str] = []
-    with mock.patch.object(docker_image, "info", messages.append):
-        docker_image._report_build_cache()
+    with mock.patch.object(harness_lifecycle, "info", messages.append):
+        harness_lifecycle._report_build_cache()
     return messages
 
 
@@ -158,6 +159,7 @@ def _runtime_request(root: Path, flow: str) -> runtime_reality.FlowRuntimeInspec
         flow_name=flow,
         targets=(),
         project_root=root,
+        sandbox_root=root,
         runtime_available=True,
         inside_sandbox=False,
         sandbox_command=lambda inner: ["docker", "exec", "c", *inner],
@@ -187,7 +189,7 @@ def _container_uid_events(root: Path) -> list[tuple[str, str]]:
 def _runtime_marker_events() -> list[tuple[str, str]]:
     events = _Events()
     doctor._check_image_bakes_runtime_marker(
-        "docker", "img", events.pass_, events.warn, events.skip
+        "docker", "img", events.pass_, events.warn, events.skip, checkout=None
     )
     return events.log
 
@@ -305,27 +307,8 @@ def _sites() -> list[_Site]:
             kwargs={"stdin": subprocess.DEVNULL},
         ),
         _Site(
-            "docker_image image label",
-            docker_image,
-            ["docker", "image", "inspect", "img"],
-            15,
-            lambda _root: docker_image._image_label("img", "label"),
-            '"v1"',
-            {"ok": "returned:'v1'"} | _same("returned:None"),
-        ),
-        _Site(
-            "docker_image tag pulled image",
-            docker_image,
-            ["docker", "tag"],
-            30,
-            lambda _root: docker_image._tag_pulled_image("src", "dst"),
-            "",
-            {"ok": "returned:True"} | _same("returned:False"),
-            kwargs={"text": False},
-        ),
-        _Site(
             "docker_image build cache",
-            docker_image,
+            harness_lifecycle,
             ["docker", "system", "df"],
             15,
             lambda _root: _build_cache_messages(),
@@ -536,9 +519,9 @@ def _sites() -> list[_Site]:
             host_docker,
             ["docker", "container", "rm"],
             30,
-            lambda _root: _remove_relay_for_site(relay),
+            lambda _root: license_relay.remove(relay),
             "",
-            {"ok": "returned:None"} | _same("SessionError"),
+            {"ok": "returned:True"} | _same("SessionError"),
         ),
     ]
     return sites
@@ -548,11 +531,6 @@ def _readiness_docker_observation() -> tuple[str, str]:
     # private: same reason as the drivers above; the public readiness report issues other calls.
     check = agent_readiness._docker_check(True)
     return check.id, check.status.value
-
-
-def _remove_relay_for_site(relay: Any) -> None:
-    # private: same reason as the drivers above; the public Session teardown issues other calls.
-    session_runtime._remove_license_relay(relay)
 
 
 def _check_site(

@@ -1,7 +1,8 @@
 """A Booley-issued Sandbox can put Codex alone on the gateway (#2897).
 
-Specs are built through the real init path (``_sandbox_spec_sources``) against a
-disposable host home holding a login for both Agent CLIs, as in ``test_multi_cli_sandbox``.
+Specs are built through the real sources (``session_issuance.current_sandbox_spec_sources``) against a
+disposable host home holding a login for both Agent CLIs, as in the multi-CLI section of
+``test_session_issuance``.
 """
 
 from __future__ import annotations
@@ -13,16 +14,20 @@ from pathlib import Path
 import anyio
 import pytest
 from tests.claude_cli_fake import record_sdk_options
+from tests.runtime import test_session_issuance as issuance_fixtures
 from tests.sandbox_venue_fake import place
 
 from booley.config import agent as agent_config
 from booley.core.models import AgentCallParams
-from booley.harness import init_cmd
-from booley.harness.setup.common import InitContext
 from booley.runtime import auth_token, session_issuance
 from booley.runtime import devcontainer as dc
 from booley.runtime._claude_backend import ClaudeSDKBackend
 from booley.runtime.runtime_context import RuntimeLocation
+
+# The sealed preview pins an image and a trusted launcher on the Docker fake.
+docker = issuance_fixtures.docker
+trusted_validator = issuance_fixtures.trusted_validator
+pytestmark = pytest.mark.usefixtures("trusted_validator")
 
 _CLAUDE_CREDS_SEED = f"{dc.AGENT_HOME}/.claude-creds-seed.json"
 _GATEWAY_URL = "https://gw.example/v1"
@@ -71,17 +76,9 @@ def _host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex: str = "gateway
 
 
 def _issue(project: Path) -> dict:
-    """The spec ``booley init`` would write for Claude (built, not sealed).
-
-    ``init_cmd._sandbox_spec_sources`` and ``_NANGATE_PDK_NOT_REQUESTED`` stay: the public
-    ``current_interactive_spec`` seals the spec and probes the image through Docker, while
-    these tests read the unsealed build.
-    """
-    sources = init_cmd._sandbox_spec_sources(
-        InitContext(project_root=project), init_cmd._NANGATE_PDK_NOT_REQUESTED, "claude", None
-    )
-    inputs = session_issuance.SessionSpecInputs(sources.project_data_source, (), (), None, None)
-    return sources.build(inputs)
+    """The sealed spec ``booley init`` would write for Claude."""
+    ask = session_issuance.IssuanceRequest(project, None, agent_app="claude")
+    return session_issuance.preview_issuance(ask).spec
 
 
 def _targets(spec: dict) -> list[str]:

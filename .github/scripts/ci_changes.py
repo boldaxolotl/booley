@@ -12,11 +12,12 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from ci_flake_stress import (
+    StressLegs,
     StressPlan,
     changed_test_modules,
     module_costs,
     os_specific_modules,
-    plan_stress,
+    plan_stress_legs,
     stress_enabled,
 )
 from docker_base_contract import PROJECT_METADATA, contract_contents, stable_base_inputs
@@ -115,12 +116,13 @@ WINDOWS_MARK_EXPRESSION = f"os_specific and {SUITE_MARK_EXPRESSION}"
 # the RISC-V image even when the dispatched commit does not touch its inputs.
 RISCV_MEASUREMENT_ARMS = ("automatic", "cold")
 DEFAULT_WINDOWS_SHARD_COUNT = 4
-# Ubuntu Python 3.11 legs: two duration-balanced shards, adopted from the
-# controlled comparison in issue #1792 (see .github/ci/README.md, "Shard counts
-# and benchmarks"). A manual run may still pick 1 (one complete-suite job) or 3. Ubuntu Python 3.14 runs the suite
-# under coverage in the fixed six-shard `coverage-shards` job instead.
+# Ubuntu Python 3.11 legs: three duration-balanced shards keep each shard inside
+# the 15-minute step limit (see .github/ci/README.md, "Shard counts and
+# benchmarks"). A manual run may still pick 1 (one complete-suite job) or 2.
+# Ubuntu Python 3.14 runs the suite under coverage in the fixed six-shard
+# `coverage-shards` job instead.
 LINUX_SHARD_COUNTS = (1, 2, 3)
-DEFAULT_LINUX_SHARD_COUNT = 2
+DEFAULT_LINUX_SHARD_COUNT = 3
 LINUX_SCHEDULERS = ("loadscope", "worksteal")
 DEFAULT_LINUX_SCHEDULER = "loadscope"
 _LINUX_PYTHONS = ("3.11",)
@@ -505,21 +507,20 @@ def build_test_matrix(
     return {"include": include}
 
 
-def build_stress_matrix(
-    plan: StressPlan, windows_modules: tuple[str, ...]
-) -> dict[str, list[dict[str, object]]]:
+def build_stress_matrix(plans: StressLegs) -> dict[str, list[dict[str, object]]]:
     """Build one flake-stress leg per OS that has modules to repeat."""
-    legs = (("ubuntu", plan.modules), ("windows", windows_modules))
+    legs = (("ubuntu", plans.linux), ("windows", plans.windows))
     return {
         "include": [
             {
                 "name": f"{system}-3.14",
                 "os": f"{system}-latest",
                 "python": "3.14",
-                "modules": list(modules),
+                "modules": list(plan.modules),
+                "count": plan.count,
             }
-            for system, modules in legs
-            if modules
+            for system, plan in legs
+            if plan.modules
         ]
     }
 
@@ -611,7 +612,6 @@ def _diff_base(repo: Path, base: str, head: str, event_name: str) -> str:
 def _write_outputs(
     destination: Path,
     categories: set[str],
-    stress: StressPlan,
     stress_matrix: dict[str, list[dict[str, object]]],
     base: str,
     windows_shard_count: int,
@@ -619,7 +619,7 @@ def _write_outputs(
     linux_scheduler: str,
     main_push: bool,
 ) -> None:
-    jobs = required_jobs(categories, stress=bool(stress.modules), main_push=main_push)
+    jobs = required_jobs(categories, stress=bool(stress_matrix["include"]), main_push=main_push)
     with destination.open("a", encoding="utf-8") as stream:
         for category in CATEGORIES:
             print(f"{category}={'true' if category in categories else 'false'}", file=stream)
@@ -637,7 +637,6 @@ def _write_outputs(
         print(f"required_jobs={','.join(job for job in ALL_JOBS if job in jobs)}", file=stream)
         print(f"diff_base={base}", file=stream)
         print(f"stress_matrix={json.dumps(stress_matrix, separators=(',', ':'))}", file=stream)
-        print(f"stress_count={stress.count}", file=stream)
 
 
 def _validate_dispatch_options(args: argparse.Namespace) -> None:
@@ -699,22 +698,26 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _stress_plan(
+def _stress_plans(
     repo: Path, entries: list[tuple[str, tuple[str, ...]]], event_name: str, head_ref: str
-) -> StressPlan:
-    """Plan flake-stress for ordinary pull requests and announce capped modules."""
+) -> StressLegs:
+    """Plan flake-stress per OS for ordinary pull requests and announce capped modules."""
+    empty = StressLegs(StressPlan((), 0, ()), StressPlan((), 0, ()))
     if not stress_enabled(event_name, head_ref):
-        return StressPlan((), 0, ())
+        return empty
     modules = changed_test_modules(entries, repo)
     if not modules:
-        return StressPlan((), 0, ())
-    plan = plan_stress(modules, module_costs(modules, repo))
-    if plan.unstressed:
-        print(
-            "::notice title=flake-stress cap::not repeating "
-            f"{len(plan.unstressed)} changed test module(s): {', '.join(plan.unstressed)}"
-        )
-    return plan
+        return empty
+    plans = plan_stress_legs(
+        modules, module_costs(modules, repo), os_specific_modules(tuple(modules), repo)
+    )
+    for label, plan in (("ubuntu", plans.linux), ("windows", plans.windows)):
+        if plan.unstressed:
+            print(
+                f"::notice title=flake-stress cap ({label})::not repeating "
+                f"{len(plan.unstressed)} changed test module(s): {', '.join(plan.unstressed)}"
+            )
+    return plans
 
 
 def main() -> int:
@@ -724,8 +727,7 @@ def main() -> int:
         base = _diff_base(args.repo, args.base, args.head, args.event_name)
         entries = _diff_entries(_git_diff(args.repo, base, args.head))
         paths = [path for _status, entry_paths in entries for path in entry_paths]
-        stress = _stress_plan(args.repo, entries, args.event_name, args.head_ref)
-        windows_modules = os_specific_modules(stress.modules, args.repo)
+        stress = _stress_plans(args.repo, entries, args.event_name, args.head_ref)
         main_push = is_main_push(args.event_name, args.ref)
         if args.windows_shard_benchmark or args.linux_shard_benchmark:
             categories = {"python_source"}
@@ -739,8 +741,7 @@ def main() -> int:
         _write_outputs(
             args.github_output,
             categories,
-            stress,
-            build_stress_matrix(stress, windows_modules),
+            build_stress_matrix(stress),
             base,
             args.windows_shard_count,
             args.linux_shard_count,
@@ -753,7 +754,12 @@ def main() -> int:
     print(f"CI categories: {','.join(sorted(categories))}")
     if main_push:
         print(f"main push: running only {','.join(MAIN_PUSH_JOBS)}")
-    print(f"flake-stress: {stress.count}x {' '.join(stress.modules) or '(none)'}")
+    stress_summary = "; ".join(
+        f"{label} {plan.count}x {' '.join(plan.modules)}"
+        for label, plan in (("ubuntu", stress.linux), ("windows", stress.windows))
+        if plan.modules
+    )
+    print(f"flake-stress: {stress_summary or '(none)'}")
     return 0
 
 

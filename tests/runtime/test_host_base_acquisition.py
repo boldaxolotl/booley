@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.subprocess_budget import run_bounded_child
 
 from booley.runtime import host_base_acquisition as owner
+from booley.runtime import timefmt
 from booley.runtime.docker_capacity import (
     BuildEstimateClass,
     DockerBuildPlan,
@@ -103,11 +105,8 @@ def test_acquire_builds_missing_stale_or_refreshed_base(fake, current, case) -> 
     assert labels[ROLE] == "runtime-base"
     assert labels[LABEL_SCHEMA] == "3"  # the persisted label format
     build_args = _flags(build, "--build-arg")
-    assert set(build_args) == {
-        "BOOLEY_BASE_SOURCE_REVISION",
-        "BOOLEY_BASE_CONTRACT",
-        "BOOLEY_BASE_BUILT_AT",
-    }
+    assert set(build_args) == {"BOOLEY_BASE_CONTRACT"}
+    assert "--provenance=false" in build
     assert build_args["BOOLEY_BASE_CONTRACT"] == contract
     assert image_id == docker.images[owner.REFERENCE]["Id"]
     assert (image_id != current["Id"]) is (case != "missing")  # the empty store restarts its IDs
@@ -140,6 +139,7 @@ def test_acquire_upgrades_metadata_on_pinned_parent(fake, current, plan) -> None
     assert record["Parent"].endswith(":parent")  # built on the pinned alias, not the moving tag
     (build,) = _builds(docker)
     assert build[build.index("-f") + 1] != str(RECIPE)  # a thin overlay, never a cold build
+    assert "--provenance=false" in build
     assert list(docker.images) == [owner.REFERENCE]  # both transaction tags are gone
 
 
@@ -316,20 +316,24 @@ def test_acquire_passes_capacity_plan_to_preflight(
         owner.acquire(ROOT, capacity_plan=plan)
 
 
-def test_bootstrap_and_maintenance_paths_build_the_same_base(fake, tmp_path, monkeypatch) -> None:
-    from booley.harness.setup import docker_image
-    from booley.harness.setup.common import InitContext
-
+def test_bootstrap_and_maintenance_paths_build_the_same_base(fake, monkeypatch) -> None:
     docker = fake()
-    # Public Project Initialization reaches this step only after its whole sandbox build
-    # pipeline, which no test of the host base can run.
-    docker_image._acquire_runtime_base(InitContext(project_root=tmp_path), ROOT, rebuild=True)
+
+    class Clock(datetime):  # boundary: the wall clock
+        moment = datetime(2026, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.moment
+
+    monkeypatch.setattr(timefmt, "datetime", Clock)
+    owner.acquire(ROOT, rebuild=True)  # the call Host Bootstrap makes
+    Clock.moment = datetime(2027, 6, 7, 8, 9, 10, tzinfo=UTC)
     monkeypatch.setattr(sys, "argv", ["owner", "--repo", str(ROOT), "--refresh"])
     assert owner.main() == 0
 
     bootstrap, maintenance = _builds(docker)
-    assert _flags(bootstrap, "--label") == _flags(maintenance, "--label")
-    assert set(_flags(bootstrap, "--build-arg")) == set(_flags(maintenance, "--build-arg"))
+    assert bootstrap == maintenance
 
 
 def test_build_timeout_reads_environment(monkeypatch: pytest.MonkeyPatch) -> None:

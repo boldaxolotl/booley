@@ -134,10 +134,7 @@ class _CrashGroup:
         self.launches = launches
         self.artifact_paths = (build_root / "simv",)
         self.compile_surface = SimpleNamespace(
-            project_root=build_root.parent.resolve(),
-            authored_paths=(),
-            operational_paths=(),
-            optional_paths=(),
+            project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
         )
 
     def compile(self):
@@ -303,7 +300,13 @@ def test_serial_publication_boundary_resume_matrix(
     "crash_point",
     [
         f"{side}:{boundary}"
-        for boundary in ("simulation_attempt", "runtime_inputs")
+        for boundary in (
+            "simulation_attempt",
+            "build_attempt",
+            "bundle_evidence",
+            "build_result",
+            "runtime_inputs",
+        )
         for side in ("before", "after")
     ],
 )

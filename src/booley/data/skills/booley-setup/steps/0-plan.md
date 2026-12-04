@@ -455,8 +455,10 @@ script lines) as you go.
   how explicit Booley Flow calls name a Target); raw fusesoc
   rejects it with `Illegal character in core name`. `--cores-root` is a
   *global* flag and must come **before** `run` — after it, fusesoc 2.4.6 exits
-  with `unrecognized arguments: --cores-root`. For a stealth authored core the
-  dir is `.booley/cores`; for an in-tree `.core` it is the Project Root.
+  with `unrecognized arguments: --cores-root`. This raw check is for an in-tree
+  `.core` (`<dir>` is the Project Root). Raw fusesoc is not supported for a
+  stealth authored core under `.booley/cores`: check it with
+  `booley targets <name>` or `booley flow <flow> --dry-run`.
 - **Git submodules.** Run `git submodule status` in the outer repository and,
   when `.booley` is a standalone Git repository, run
   `git -C .booley submodule status` too. If either has any, add a
@@ -552,7 +554,7 @@ separate columns (see "How a row resolves"). The standard checklist:
      core at the Project Root or beside its RTL.
    - **Stealth footprint:** never edit the repo's tracked native cores. Author a
      distinct-VLNV core under `.booley/cores/` with repository-root-relative
-     fileset paths. Booley projects ignored root-level copies for FuseSoC; do
+     fileset paths. Booley uses the core in place; do
      not create source-resolution symlinks. Native-core modernization findings
      outside the Doctor-selected Target surface are notes, not setup work.
    - **Hybrid integration footprint:** use only when the user or an enclosing
@@ -771,8 +773,8 @@ separate columns (see "How a row resolves"). The standard checklist:
     - **Yes (hidden):** `.booley/` stays **untracked** in the RTL repo,
       excluded through the parent repo's `.git/info/exclude` (never tracked
       `.gitignore`), **and stealth mode turns on**: the commit-message scrub
-      rejects new commit messages that name protected AI/tools, and hidden-core
-      projection makes ignored root copies when Booley authors cores.
+      rejects new commit messages that name protected AI/tools; Booley authors
+      its hidden cores under `.booley/cores/` and uses them in place.
       Row 16 = `hidden`, row 20 = `enabled = true`; both are `user-confirmed`
       from this one answer, including for hidden config-only projects.
     - **No (open):** `.booley/` is **committed** to the RTL repo like
@@ -786,7 +788,7 @@ separate columns (see "How a row resolves"). The standard checklist:
     that preference; never offer it unprompted. It is valid only for a
     config-only project: resolve row 20 `enabled = false`, flag that the hidden
     Booley Directory is versioned nowhere, and author no hidden cores. Hidden
-    authored cores require stealth's projection and scrub together.
+    authored cores require stealth and its scrub together.
     **Hybrid** is reserved for an explicitly requested port/integration policy:
     keep `.booley/` hidden and stealth enabled, but track only the named
     native cores, constraints, wrappers, durable root `AGENTS.md`, and report
@@ -838,7 +840,7 @@ separate columns (see "How a row resolves"). The standard checklist:
     banned word (`claude`, `anthropic`, `codex`, `booley`, …); it can also cap
     the body (`max_body_lines`) or allowlist author identities
     (`allowed_authors`). Authored hidden cores remain self-contained under
-    `.booley/cores/` and are projected into ignored RTL-root copies.
+    `.booley/cores/` and are used in place.
     **Unattended: write `enabled = false`**, matching row 16's unattended
     `open`; star the choice `review` unless pre-set. Nobody consented to
     commit-message rejection, so unattended setup never enables the scrub.

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.flows.sim.simulation_record_test_support import outcome_stub
 
 from booley.flows.builtin_cli import build_parser
 from booley.flows.fpga.flow import FpgaImplFlow
@@ -203,11 +204,11 @@ def test_coverage_card_example_matches_rendered_card(tmp_path: Path) -> None:
         source_closure={},
         findings=(),
     )
-    outcome = SimpleNamespace(
-        target={"selector": "sim_soc"},
+    outcome = outcome_stub(
+        "sim_soc",
         manifest_path=root / "sim/12/targets/sim_soc/record/manifest.json",
         aggregate_grade="pass",
-        coverage_reference=object(),
+        coverage_reference={},
         observations=(),
         acceptance_facts=SimpleNamespace(document={"campaign_id": "…"}),
     )

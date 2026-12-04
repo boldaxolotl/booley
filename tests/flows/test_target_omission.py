@@ -17,9 +17,11 @@ from booley.flows.cli_selection import CliInvocation
 from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.lint.flow import LintConfigResult, LintFlow
 from booley.flows.plan import FlowPlan
+from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
 from booley.flows.synth.flow import AsicSynthesizeFlow
+from booley.fusesoc.fusesoc_registry import FuseSocError
 from booley.mcp import server
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.endpoint_execution import EndpointOutcome
@@ -269,7 +271,11 @@ def test_omitted_target_with_resume_is_accepted(entry, project, monkeypatch):
     handle = TargetCatalog.build(project).select("chosen", for_flow="sim")
     target = dict.fromkeys(("vlnv", "name", "role", "revision"), "") | {"selector": "chosen"}
     manifest = SimpleNamespace(
-        document={"target": target, "workload": {"trace": False}, "work_items": ()}
+        document={
+            "target": target,
+            "workload": {"trace": False, "run_cwd": {"configured": "."}},
+            "work_items": (),
+        }
         | {"required_suite": {"names": [], "default_invocation": True}}
     )
     validated = SimpleNamespace(
@@ -505,3 +511,102 @@ def test_sole_eligible_qualified_selector_is_installed(project, executed):
     code, text = invoke("cli", "lint", project)
     assert code == 0 and executed == [handle.identity]
     assert f"selected Target {handle.selector}." in text
+
+
+# Request shape -> (Flow, request parameters).
+SHAPES = {
+    "lint": ("lint", {}),
+    "synth": ("synth", {}),
+    "fpga": ("fpga", {}),
+    "elab": ("sim", {"mode": "elab_only"}),
+    "simulate": ("sim", {"mode": "simulate"}),
+    "coverage": ("sim", {"mode": "simulate", "coverage": True}),
+}
+# Each shape's own request-validation refusal: (booley.toml key, parameters, text).
+NO_CATALOG = ("", {"test": ["smoke"]}, "to have a registered test catalog")
+INVALID = {
+    "synth": ('fail_on_timing_violation = "maybe"\n', {}, "fail_on_timing_violation"),
+    "elab": ("", {"test": ["smoke"]}, "--test conflicts with --mode"),
+    "simulate": NO_CATALOG,
+    "coverage": NO_CATALOG,
+}
+PREAMBLE_CASES = (
+    "no-target+disabled",
+    "disabled+invalid",
+    "invalid+planning",
+    "planning",
+    "dry-run+planning",
+    "disabled",
+)
+
+
+def _fail_planning(monkeypatch):
+    """Make every planner report one error for ``chosen1``."""
+    errors = ("chosen1: broken",)
+
+    # Private seam: the test Project's Targets always plan, so no request fails planning.
+    def plan(self, targets):
+        mode = "elab-only" if self.name == "sim" else "implementation"
+        return FlowPlan(self.name, mode, (), aggregate_errors=errors)
+
+    monkeypatch.setattr(SimulateFlow, "_plan_elaboration", plan)  # boundary: planner failure seam
+    monkeypatch.setattr(LintFlow, "_plan_lint", plan)  # boundary: planner failure seam
+    for cls in (AsicSynthesizeFlow, FpgaImplFlow):
+        monkeypatch.setattr(cls, "_plan_implementation", plan)  # boundary: planner failure seam
+    # A simulate run plans by previewing; fail one Target so the other still shows.
+    preview = SimulationExecution.preview
+
+    def fail_chosen1(self, handle, *args):
+        if handle.selector == "chosen1":
+            raise FuseSocError("broken")
+        return preview(self, handle, *args)
+
+    monkeypatch.setattr(
+        SimulationExecution, "preview", fail_chosen1
+    )  # boundary: planner failure seam
+
+
+@pytest.mark.parametrize(
+    ("shape", "case"),
+    [
+        pytest.param(shape, case, id=f"{shape}-{case}")
+        for shape in SHAPES
+        for case in PREAMBLE_CASES
+        # Lint and FPGA have no request refusal; the test Project has no suite, so
+        # coverage preflight refuses before planning (test_coverage_flow covers it).
+        if ("invalid" not in case or shape in INVALID)
+        and not (shape == "coverage" and case.endswith("planning"))
+    ],
+)
+def test_the_run_preamble_refuses_in_one_order(shape, case, project, executed, monkeypatch):
+    flow, params = SHAPES[shape]
+    write_targets(project, flow, 2)
+    key, invalid, invalid_text = INVALID[shape] if "invalid" in case else ("", {}, "")
+    if "disabled" in case:
+        key += "enabled = false\n"
+    (project / ".booley/booley.toml").write_text(f"[flows.{flow}]\n{key}", encoding="utf-8")
+    if case.endswith("planning"):
+        _fail_planning(monkeypatch)
+    target = "," if case.startswith("no-target") else "chosen0,chosen1"
+    params = {"work_dir": str(project), "target": target, **params, **invalid}
+    if case.startswith("dry-run"):
+        params["dry_run"] = True
+
+    outcome = execute_cli(FLOWS[flow](), server._params_to_argv(params)).outcome
+
+    text = outcome.report_text
+    assert (outcome.exit_code, executed) == (2, []), text
+    disabled = f"{flow} is disabled ([flows.{flow}].enabled = false)."
+    if case == "no-target+disabled":
+        no_target = "--target is required" if flow == "sim" else "no Target selected"
+        assert text.startswith(f"{flow}: {no_target}") and "is disabled" not in text, text
+    elif case.startswith("disabled"):
+        assert (text.splitlines()[0], outcome.refused) == (disabled, True), text
+    elif case == "invalid+planning":
+        assert invalid_text in text and "planning failed" not in text, text
+    elif case == "planning":
+        assert text.splitlines()[0] == f"{flow} planning failed: chosen1: broken", text
+    else:
+        assert "Dry-run planning failed: chosen1: broken" in text, text
+        assert outcome.detail["aggregate_errors"] == ["chosen1: broken"]
+        assert shape != "simulate" or "chosen0: 1 pending work item(s)" in text, text

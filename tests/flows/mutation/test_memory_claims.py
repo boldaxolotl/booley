@@ -32,10 +32,12 @@ from booley.runtime.timefmt import utc_now_rfc3339
 from tests.flows.mutation.test_flow import (
     _SCOPE,
     _fake_proc,
+    _is_build_script,
     _make_endpoint,
     _patch_fake_simulation,
     _patch_resolve_target,
     _prepare_scope_files,
+    answer_build,
 )
 from tests.memory_budget_support import pin_budget
 from tests.oom_priority_support import FakeProc, inert_oom_proc  # noqa: F401  (fixture)
@@ -134,11 +136,16 @@ class _Observed:
     oom_adj: int | None
 
 
+def _answered(cmd: list[str], proc: Any) -> Any:
+    """*proc*, with the build record when *cmd* is a build."""
+    return answer_build(cmd, proc) if _is_build_script(cmd) else proc
+
+
 def _watch(monkeypatch: pytest.MonkeyPatch, managed: _Managed, proc: FakeProc) -> list[_Observed]:
     """Replace the tools' ``subprocess.run`` with one that records the memory class."""
     seen: list[_Observed] = []
 
-    def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         holders, waiters = managed.store.snapshot(job_slots.CLASS_MEMORY)
         seen.append(
             _Observed(
@@ -147,7 +154,7 @@ def _watch(monkeypatch: pytest.MonkeyPatch, managed: _Managed, proc: FakeProc) -
                 proc.values.get(os.getpid()),
             )
         )
-        return _fake_proc(rc=0, stdout="ok")
+        return _answered(cmd, _fake_proc(rc=0, stdout="ok"))
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", run)
     return seen
@@ -231,7 +238,7 @@ def test_a_job_queued_behind_a_build_or_simulation_names_the_mutation_job(
     managed.record_history()
     said: list[str] = []
 
-    def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         claim = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=900.0)
         waiter = managed.store.submit(job_slots.CLASS_MEMORY, pid=os.getpid(), memory=claim)
         try:
@@ -240,7 +247,7 @@ def test_a_job_queued_behind_a_build_or_simulation_names_the_mutation_job(
             said.append(wait.describe())
         finally:
             managed.store.release(waiter)
-        return _fake_proc(rc=0, stdout="ok")
+        return _answered(cmd, _fake_proc(rc=0, stdout="ok"))
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", run)
     job = job_slots.JobLabel("run-7", "mutation", _TARGET)
@@ -378,9 +385,7 @@ def test_an_item_that_ran_alone_over_budget_warns_in_the_campaign_result(
     )
     invocation = endpoint.prepare_endpoint_invocation()
 
-    outcome = endpoint.invoke_endpoint(
-        PreparedExecution(False, invocation), admission=context, started=0.0
-    )
+    outcome = endpoint.invoke_endpoint(PreparedExecution(False, invocation), admission=context)
 
     assert "exceeds the Memory Budget of 1000 MiB; this Job ran alone." in outcome.report_text
     assert "memory_admission_warning" in outcome.detail
@@ -393,11 +398,11 @@ def _kill_runs(
     seen: list[_Observed] = []
     pending = list(kills)  # a copy: the parametrized list is shared by repeated runs
 
-    def run(*_args: object, **_kwargs: object) -> ToolRun:
+    def run(cmd: list[str], **_kwargs: object) -> ToolRun:
         holders, waiters = managed.store.snapshot(job_slots.CLASS_MEMORY)
         seen.append(_Observed([(h.pid, h.memory) for h in holders], len(waiters), None))
         kill = pending.pop(0) if len(seen) >= first_killed and pending else None
-        return ToolRun([], -9 if kill else 0, "ok", "", kill)
+        return _answered(cmd, ToolRun([], -9 if kill else 0, "ok", "", kill))
 
     monkeypatch.setattr("booley.flows.mutation.flow.run_tool", run)
     return seen
@@ -473,3 +478,29 @@ def test_a_killed_baseline_blames_the_kill_not_the_source(
     assert len(seen) == killed_run  # a host kill is not retried, and nothing runs after it
     assert outcome.exit_code == EXIT_ERROR
     assert result in outcome.report_text
+
+
+@pytest.mark.parametrize("alone", [False, True], ids=["queued", "requeued-after-oom"])
+def test_a_queued_run_is_planned_again_unless_it_runs_alone_after_oom(
+    tmp_path: Path, managed: _Managed, alone: bool
+) -> None:
+    """A run waiting with no estimate is sized by the history the wait produced; a requeued one is not."""
+    context = managed.context()
+    budget_holder = managed.hold_budget()
+
+    def finish_first_run(_seconds: float) -> None:
+        managed.record_history()
+        managed.store.release(budget_holder)
+
+    store = job_slots.SlotStore(tmp_path / "slots", sleep=finish_first_run)
+    claims = CampaignClaims(replace(context, slot_store=store))
+
+    with claims.hold(
+        lambda: JobRequest("sim", _TARGET, test_runs=()), build=False, target=_TARGET, alone=alone
+    ):
+        holders = store.observe(job_slots.CLASS_MEMORY)[0]
+        (holder,) = [token for token in holders if not token.memory.companion]
+        assert holder.memory.run_alone is alone
+        assert holder.memory.reservation_mb == (None if alone else 125.0)
+        if alone:
+            assert holder.queue_reason == "requeued after out-of-memory"

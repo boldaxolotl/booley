@@ -7,8 +7,9 @@ import json
 import os
 import threading
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
@@ -16,8 +17,7 @@ from tests.lifecycle_lock_support import observe_lifecycle_contention
 from tests.session_issuance_support import (
     SANDBOX_IMAGE_ID,
     install_trusted_validator,
-    issue_built,
-    plain_builder,
+    issue_project,
     sandbox_image,
 )
 from tests.time_budget import hang_guard_s
@@ -253,7 +253,7 @@ def test_leftover_refresh_journal_blocks_no_command(
     # clock, which only patches of Booley names could replace.
     host_diagnostics._inspect_session_stores(project, report)
     assert not [f for f in report.report().findings if f.severity is Severity.FAIL]
-    _, _, issuance = issue_built(project, plain_builder(project, image=SANDBOX_IMAGE_ID))
+    _, _, issuance = issue_project(project, sandbox_image_id=SANDBOX_IMAGE_ID)
 
     assert session_runtime.status(project) == "absent"
     assert session_runtime.validate(project) == issuance.spec_sha256
@@ -275,31 +275,24 @@ def _waiting_runtime_command(
             return session_runtime.up(project)
 
         return run
-    image = session_refresh.RefreshImage("sha256:image", None, None, False)
 
-    class Images:
-        def inspect(self, _project: Path) -> None:
-            events.append("refresh")
+    class _RefreshReachedError(Exception):
+        pass
 
-        def converge(self, _project: Path, *, verbose: bool) -> session_refresh.RefreshImage:
-            return image
+    def reached(_project: Path) -> None:
+        events.append("refresh")
+        raise _RefreshReachedError  # the lock is held here; nothing later is under test
 
-        def prepare_spec(self, _project: Path, _image: session_refresh.RefreshImage) -> None:
-            pass
+    images = Mock(spec=session_refresh.RuntimeImageOperations)
+    images.inspect.side_effect = reached
 
-        def spec_is_current(self, _project: Path) -> bool:
-            return True
-
-        def finalize(self, _project: Path) -> None:
-            pass
-
-    # Both need a real issued Sandbox to answer, and no public input provides one: refresh
-    # sees no VS Code Sandbox and a current headless one, so it ends after taking the lock.
+    # Needs a real issued Sandbox to answer, and no public input provides one: refresh
+    # sees no VS Code Sandbox and ends at the first image step, after taking the lock.
     monkeypatch.setattr(session_runtime, "vscode_session_container", lambda _root: None)
-    monkeypatch.setattr(session_runtime, "verified_headless_container", lambda *_args: "id")
 
     def run() -> object:
-        return session_refresh.refresh(project, Images())
+        with suppress(_RefreshReachedError):
+            session_refresh.refresh(project, images)
 
     return run
 

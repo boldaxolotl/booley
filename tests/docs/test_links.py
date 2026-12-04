@@ -93,7 +93,7 @@ def _repository_target(target: Path, destination: str) -> Path:
 def _site_doc_path(site_path: str) -> Path | None:
     """Map a project-site URL path under ``docs/`` to its source in the repository."""
     if not site_path.startswith(SITE_DOCS_PREFIX):
-        return None  # home page, videos, and other site-only pages
+        return None  # home page, blog, and other site-only pages
     page = unquote(site_path.removeprefix(SITE_DOCS_PREFIX))
     if page.startswith("assets/"):
         return REPO_ROOT / "docs/user" / page
@@ -211,7 +211,7 @@ def test_repository_paths_cannot_escape(destination: str) -> None:
         (f"{SITE_URL}docs/setup/#the-booley-setup-skill", "docs/user/SETUP.md"),
         (f"{SITE_URL}docs/assets/booley-screenshot.png", "docs/user/assets/booley-screenshot.png"),
         (f"{SITE_URL}docs/architecture/", "docs/internals/ARCHITECTURE.md"),
-        (f"{SITE_URL}videos/", None),
+        (f"{SITE_URL}blog/", None),
     ],
 )
 def test_site_urls_resolve_to_user_doc_sources(destination: str, target: str | None) -> None:

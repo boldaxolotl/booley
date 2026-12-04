@@ -181,6 +181,14 @@ class TestRun:
             text += f"{SEED_SEPARATOR}{self.seed}"
         return text
 
+    @staticmethod
+    def seed_in_name(name: str) -> int | None:
+        """The seed a resolved :attr:`name` carries; ``None`` when it has none."""
+        _, separator, seed = name.rpartition(SEED_SEPARATOR)
+        if not separator:
+            return None
+        return _parse_bounded_number(seed, what="seed", selector=name)
+
 
 def _parse_bounded_number(text: str, *, what: str, selector: str) -> int:
     """Parse a canonical positive decimal: digits only, no sign, no leading zero."""

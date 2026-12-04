@@ -148,6 +148,7 @@ def _import_and_extract(
     module_name: str, *, import_prefix: str = "booley.mcp"
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Return an endpoint definition or its import/extraction error."""
+    from booley.flows.base import BuiltinFlow
     from booley.mcp.flow_adapter import flow_negative_flags
 
     fqn = f"{import_prefix}.{module_name}"
@@ -161,7 +162,7 @@ def _import_and_extract(
         logger.warning(msg)
         return None, msg
 
-    _, instance, schema = found
+    cls, instance, schema = found
     is_custom = not import_prefix.startswith("booley.")
     return (
         _mcp_tool_def_from_endpoint(
@@ -171,6 +172,7 @@ def _import_and_extract(
             negative_flags=flow_negative_flags(instance),
             is_custom=is_custom,
             module_path=f"{import_prefix}.{module_name}",
+            job_time_budget=cls.job_time_budget_s if issubclass(cls, BuiltinFlow) else None,
         ),
         None,
     )
@@ -521,13 +523,27 @@ def discover_builtin_definitions(
     return definitions, errors
 
 
+def _bwave_tool_def(tool: dict[str, Any], features: frozenset[str]) -> dict[str, Any]:
+    from booley.config.feature_flags import feature_enabled
+
+    if not feature_enabled("waveform-view", features):
+        return tool
+    from booley.bwave.gui_guidance import bwave_mcp_description
+
+    return {**tool, "description": bwave_mcp_description(tool["description"])}
+
+
 def visible_definitions(
     exposure: Exposure, endpoint_definitions: Sequence[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Assemble supplemental tools with already-filtered endpoints, preserving objects."""
     definitions = [
         *endpoint_definitions,
-        *(tool for tool in _BWAVE_MCP_TOOLS if tool_visible(tool["name"], exposure)),
+        *(
+            _bwave_tool_def(tool, exposure.features)
+            for tool in _BWAVE_MCP_TOOLS
+            if tool_visible(tool["name"], exposure)
+        ),
     ]
     for visible, builder in (
         (status_visible(exposure), _status_mcp_tool_def),

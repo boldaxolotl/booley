@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+from booley.core.build_paths import work_root_for
+from booley.flows import edam
 from booley.flows.fpga.cli import FpgaArguments
 from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.fpga.request import FpgaRequest
@@ -26,11 +28,14 @@ from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from tests.flows.test_implementation_report import _pair_plan
+from tests.time_budget import hang_guard_s
 
 
 @dataclass
 class _ProbeMetrics:
     infra_error: str = ""
+    log_path: str = ""
+    recipe_fingerprint: str = ""
     area: float = 1.0
 
 
@@ -205,8 +210,6 @@ def test_report_context_carries_refs_and_pair_identity(monkeypatch: pytest.Monke
 
 def test_implementation_flows_are_memory_jobs() -> None:
     assert _probe()._resolve_job_class() == job_slots.CLASS_MEMORY
-    assert _probe()._build_command() == []
-    assert _probe()._interpret_result(None).exit_code == 0
 
 
 def test_flow_hooks_must_be_overridden() -> None:
@@ -325,3 +328,39 @@ def test_baseline_failure_restores_selected_checkout(
     assert flow._target_handles is handles
     assert flow._target_execution_refs is refs
     assert flow._execution_role == "candidate"
+
+
+def test_base_run_target_leases_and_persists_baseline_log(tmp_path: Path) -> None:
+    assert "_run_target" not in AsicSynthesizeFlow.__dict__
+    assert "_run_target" not in FpgaImplFlow.__dict__
+
+    flow = _probe(tmp_path)
+    flow._project_root = tmp_path
+    ended: list[str] = []
+    published: list[_ProbeMetrics] = []
+    flow._execute_target = lambda _target: (_ProbeMetrics(), "tool output\n")
+    flow._infra_error_metrics = lambda msg: _ProbeMetrics(infra_error=msg)
+    flow._finish_target_phases = ended.append
+
+    flow._execution_role = "candidate"
+    cand = flow._run_target("new", published.append)
+    assert cand.log_path == ""
+    assert not (work_root_for(tmp_path, "fpga", "new", variant="baseline") / "run.log").exists()
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    flow.args.work_dir = worktree
+    flow._execution_role = "baseline"
+    base_ok = flow._run_target("new", published.append)
+    expected_rel = ".booley/.runtime/edalize/fpga/new-baseline/run.log"
+    assert base_ok.log_path == expected_rel
+    assert (tmp_path / expected_rel).read_text(encoding="utf-8") == "tool output\n"
+
+    flow._get_timeout = lambda: 0
+    with edam.work_root_lease(work_root_for(worktree, "fpga", "new"), timeout_s=hang_guard_s()):
+        base_err = flow._run_target("new", published.append)
+    assert "cannot lease" in base_err.infra_error
+    assert base_err.log_path == expected_rel
+    assert "cannot lease" in (tmp_path / expected_rel).read_text(encoding="utf-8")
+    assert ended == ["new", "new", "new"]
+    assert len(published) == 3

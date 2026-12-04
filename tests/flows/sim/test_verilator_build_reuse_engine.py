@@ -21,8 +21,10 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from booley.flows.base import SubprocessResult
+from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.sim import build_reuse
 from booley.flows.sim.build_session import simulation_build_slot
 from booley.flows.sim.execution import (
@@ -34,6 +36,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.prepared_group import run_prepared_group
+from tests.fusesoc_test_support import relocated_project
 from tests.time_budget import hang_guard_s
 
 pytestmark = pytest.mark.skipif(
@@ -220,7 +223,7 @@ def _write_project(root: Path, *, options: str = "--timing") -> Path:
     return project
 
 
-def _write_core(project: Path, *, options: str) -> None:
+def _write_core(project: Path, *, options: str, make_options: str = "") -> None:
     """Declare the Target through the Edalize flow API, as Booley setup does."""
     (project / "demo.core").write_text(
         "CAPI=2:\n"
@@ -237,15 +240,30 @@ def _write_core(project: Path, *, options: str) -> None:
         "    flow_options:\n"
         "      tool: verilator\n"
         f"      verilator_options: [{options}]\n"
-        "    filesets: [tb]\n"
+        + (f"      make_options: [{make_options}]\n" if make_options else "")
+        + "    filesets: [tb]\n"
         "    toplevel: tb\n",
         encoding="utf-8",
     )
 
 
-def _isolate_native_cores(project: Path, core: str = "demo.core") -> None:
-    """Move the Project's *core* into ``.booley/cores/`` and isolate native cores (plain layout)."""
+def _isolate_native_cores(
+    project: Path, core: str = "demo.core", *, relocated: bool = False
+) -> None:
+    """Move the Project's *core* into the Stealth core root and isolate native cores.
+
+    A native core FuseSoC rejects stays at the Project Root, so every test
+    that builds the Project shows the core is never loaded. With *relocated*
+    the Booley Directory is ``state`` and takes over the ``.booley`` content.
+    """
     booley = project / ".booley"
+    if relocated:
+        state = relocated_project(project)
+        for entry in booley.iterdir():
+            entry.rename(state / entry.name)
+        booley.rmdir()
+        booley = state
+    (project / "broken.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
     (booley / "booley.toml").write_text(
         "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"
     )
@@ -345,13 +363,40 @@ def _current_manifest(project: Path) -> dict[str, object]:
     return json.loads((build_root / ".booley-build-manifest.json").read_text(encoding="utf-8"))
 
 
+def _slot_build_root(project: Path, variant: str = "") -> Path:
+    slot = simulation_build_slot(_select(project), variant)
+    pointer = json.loads((slot / "current.json").read_text(encoding="utf-8"))
+    return slot / "g" / pointer["generation"] / pointer["build_root"]
+
+
+def _edam_core_file(project: Path, variant: str = "") -> Path:
+    """Where the *variant* slot's EDAM places ``acme:lib:demo:1``'s core file."""
+    (edam,) = _slot_build_root(project, variant).rglob("*.eda.yml")
+    core = yaml.safe_load(edam.read_bytes())["cores"]["acme:lib:demo:1"]["core_file"]
+    return (edam.parent / core).resolve()
+
+
 def _flags_line(stdout: str) -> str:
     return next(line for line in stdout.splitlines() if "FLAGS=" in line)
 
 
-def test_unchanged_verilator_target_reuses_verified_image(verilator_env: Path) -> None:
+@pytest.mark.parametrize("layout", ["native", "stealth"])
+@pytest.mark.parametrize("authored", ["", "-j2"], ids=["booley-jobs", "authored-jobs"])
+def test_unchanged_verilator_target_reuses_verified_image(
+    verilator_env: Path, monkeypatch: pytest.MonkeyPatch, authored: str, layout: str
+) -> None:
+    _write_core(verilator_env, options="--timing", make_options=authored)
+    if layout == "stealth":
+        (verilator_env / ".booley" / "booley.toml").write_text(
+            "[stealth]\nenabled = true\n", encoding="utf-8"
+        )
+        (verilator_env / ".booley" / "cores").mkdir()
+        (verilator_env / "demo.core").rename(verilator_env / ".booley" / "cores" / "demo.core")
     recorder = _Recorder(verilator_env)
+    # The Job's core share differs between runs; it must not change the reuse key.
+    monkeypatch.setenv(JOB_THREADS_ENV, "24")
     first = _run(verilator_env, recorder, test="first")
+    monkeypatch.setenv(JOB_THREADS_ENV, "8")
     second = _run(verilator_env, recorder, test="second")
     _assert_passed(first)
     _assert_passed(second)
@@ -367,6 +412,11 @@ def test_unchanged_verilator_target_reuses_verified_image(verilator_env: Path) -
     assert any(key.endswith("rtl/tb.sv") for key in closure)
     assert any(key.endswith("inc/defs.svh") for key in closure)
     assert any(key.endswith("dpi/helper.cpp") for key in closure)
+    if layout == "stealth":
+        assert (
+            _edam_core_file(verilator_env)
+            == (verilator_env / ".booley" / "cores" / "demo.core").resolve()
+        )
 
 
 def test_failed_rebuild_after_edit_never_launches_prior_image(verilator_env: Path) -> None:
@@ -485,7 +535,7 @@ def test_object_without_dependency_record_is_never_reused(
 
 
 def test_trace_and_plain_each_reuse_their_own_generation(verilator_env: Path) -> None:
-    """The trace overlay is its own slot; neither variant evicts the other.
+    """The traced build is its own slot; neither variant evicts the other.
 
     No native B-Wave binary is needed to prove reuse: the traced runs launch
     their image (and then report the missing waveform), which is enough to see
@@ -510,7 +560,10 @@ def test_trace_and_plain_each_reuse_their_own_generation(verilator_env: Path) ->
         assert outcome.builds[0].cache_decision.startswith("hit;")
     assert len(recorder.launches) == 4
     plain_launches, trace_launches = recorder.launches[0::2], recorder.launches[1::2]
-    # Launches run a snapshot copy, so the generation path (booleytrace) is not visible.
+    # The traced build resolves the authored core and carries the options in its build files.
+    assert _edam_core_file(verilator_env, "trace") == (verilator_env / "demo.core").resolve()
+    (vc,) = _slot_build_root(verilator_env, "trace").rglob("*.vc")
+    assert {"--trace", "--trace-depth", "99"} <= set(vc.read_text(encoding="utf-8").split())
     assert all("+trace" not in stdout for stdout in plain_launches)
     assert all("+trace" in stdout for stdout in trace_launches)
     assert _flags_line(plain_launches[0]) == _flags_line(plain_launches[1])

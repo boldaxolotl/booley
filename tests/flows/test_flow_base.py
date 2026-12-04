@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import logging
 import math
 import os
@@ -11,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -131,6 +133,26 @@ class TestBooleyFlowExecution:
         assert ("memory_admission_warning" in result.outcome.detail) == bool(command)
         if command == ["nonexistent_binary_12345"]:
             assert seen[0].returncode != 0
+
+    def test_reused_flow_reports_only_its_own_invocation(
+        self,
+        session_runtime: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        report_clock: Callable[[float], None],
+    ) -> None:
+        fail_budget(monkeypatch)
+        monkeypatch.setenv("BOOLEY_DIR", str(session_runtime))
+        flow = CommandFlow()
+        flow.command = ["true"]
+        args = ["--work-dir", str(session_runtime), "--target", "t"]
+        args += ["--report-dir", str(session_runtime / "reports")]
+
+        flow.execute_cli(args)
+        report_clock(1000.0)
+        flow.execute_cli(args)
+
+        report = json.loads((session_runtime / "reports" / "command_tool.json").read_text())
+        assert report["elapsed_s"] == 0.0
 
 
 class TestResourceEvidence:

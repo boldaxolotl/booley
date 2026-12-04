@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import logging
 import os
+import sys
 import tempfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Generic, Protocol, TypeVar, cast
+from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
 from booley.core.build_paths import work_root_for
 from booley.runtime import job_slots
@@ -23,7 +25,8 @@ from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.runtime.filesystem_utils import make_directories
 from booley.targets.domain import TargetHandle
 
-from .base import BuiltinFlow, RequestT, SubprocessResult
+from . import edam
+from .base import BuiltinFlow, RequestT
 from .baseline_worktree import (
     BaselineWorktreeError,
     baseline_worktree,
@@ -52,15 +55,22 @@ from .implementation_report import (
     build_implementation_aggregate,
     implementation_context,
 )
+from .invocation import BudgetPlan
 from .plan import FlowPlan
 from .progress_lifecycle import ProgressPublicationError
 from .result_table import compose_result, note_line, tty_text
+from .run_log import RUN_LOG_NAME, persist_run_log
+from .source_fingerprint import compute_source_fingerprint
+
+logger = logging.getLogger(__name__)
 
 
 class _TargetMetrics(Protocol):
     """The part of a Flow's per-Target metrics the base reads."""
 
     infra_error: str
+    log_path: str
+    recipe_fingerprint: str
 
 
 class _BaselineRequest(Protocol):
@@ -72,6 +82,48 @@ class _BaselineRequest(Protocol):
 MetricsT = TypeVar("MetricsT", bound=_TargetMetrics)
 
 
+def baseline_self_compare_warning(
+    project_root: Path, wt: Path, *, verb: str = "implemented"
+) -> str | None:
+    """Detect a no-op ``--baseline`` self-comparison and return an actionable warning.
+
+    A Project without a Paired Checkout may mirror live ``.booley/cores/`` (ADR 0036)
+    into the baseline worktree because the outer Git ref does not contain those
+    files. A project whose RTL lives as real files below those cores can therefore
+    build byte-identical sources on both sides. Paired Checkouts instead materialize
+    their pinned or fork-point revision, but can still compare identical RTL.
+
+    Compare the canonical source fingerprint (:func:`compute_source_fingerprint`) of the
+    two trees. Only flag when the project HAS stealth cores *and* both sides hash
+    identical, so a plain project whose git-tracked RTL genuinely didn't change
+    between the ref and HEAD isn't nagged about a legitimately-zero delta.
+    Returns ``None`` when there is nothing to warn about (or the fingerprint
+    can't be computed — never let the guard itself break a run).
+
+    The caller later suppresses this warning when the two normalized Target
+    recipes differ, because that is a meaningful comparison even with identical
+    RTL sources.
+    """
+    from booley.fusesoc.stealth_cores import stealth_core_root
+
+    if not stealth_core_root(project_root).is_dir():
+        return None
+    try:
+        cur = compute_source_fingerprint(project_root)["rtl"]["digest"]
+        base = compute_source_fingerprint(wt)["rtl"]["digest"]
+    except Exception:  # a guard must never fail the implementation run
+        logger.debug("baseline self-compare fingerprint check failed", exc_info=True)
+        return None
+    if cur != base:
+        return None
+    return (
+        f"baseline and current {verb} byte-identical RTL with an unchanged "
+        "Target recipe -- the reported delta is a no-op self-comparison, not a "
+        "real regression check. Compare against a ref whose RTL or Target recipe "
+        "differs before trusting a +0.0% delta."
+    )
+
+
 def _ignore_publish(metrics: object) -> None:
     """Publish nothing: a baseline result is fanned out after its Target ran."""
 
@@ -79,6 +131,8 @@ def _ignore_publish(metrics: object) -> None:
 class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     """Target lookup, report publication and checkpoints for an implementation Flow."""
 
+    _self_compare_verb: ClassVar[str] = "implemented"
+    _baseline_selfcompare_msg: str | None = None
     _implementation_reports: dict[str, ImplementationReport]
     _baseline_full_sha: str | None
     _execution_role: str
@@ -86,19 +140,51 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     # temporary baseline ones while ``args.work_dir`` points at a baseline worktree.
     _project_root: Path
 
-    # -- BooleyFlow abstract methods (unused: _run handles Targets directly) ----
+    @classmethod
+    def job_time_budget_s(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:
+        """Every Target run, doubled by ``--baseline``, plus setup and finalize grace."""
+        revisions = 2 if arguments.get("baseline") else 1
+        return BudgetPlan(
+            timeout_ms=cls._call_timeout_ms(arguments, work_dir),
+            work_units=cls._requested_target_count(arguments) * revisions,
+            setup_grace_per_unit_s=60,
+            finalize_grace_s=120,
+        ).outer_timeout_s
 
     def _resolve_job_class(self) -> str:
         """Implementation runs are memory-admitted Sandbox workloads."""
         return job_slots.CLASS_MEMORY
 
-    def _build_command(self) -> list[str]:
-        """Not used: _run drives the Targets."""
-        return []
+    def _target_work_root(self, target: str) -> Path:
+        """Return the shared mutable work root for one Target."""
+        return work_root_for(self.args.work_dir, self.name, target)
 
-    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:  # noqa: ARG002 — overrides Flow._interpret_result
-        """Not used: _run interprets each Target."""
-        return EndpointOutcome()
+    def _report_workspace_wait(self, target: str) -> None:
+        """Surface same-Target serialization in logs, stderr, and live progress."""
+        line = f"waiting for {self.name} target workspace [{target}]"
+        logger.info("%s %s: waiting for target workspace", self.name.capitalize(), target)
+        print(f"[{self.name}] {line}", file=sys.stderr, flush=True)
+        self.emit_progress(line)
+
+    @contextlib.contextmanager
+    def _target_workspace_lease(self, target: str) -> Iterator[Path]:
+        """Hold the per-Target workspace lease for planning or execution."""
+        with edam.work_root_lease(
+            self._target_work_root(target),
+            timeout_s=self._get_timeout(),
+            on_wait=lambda: self._report_workspace_wait(target),
+        ) as lease_path:
+            yield lease_path
+
+    @contextlib.contextmanager
+    def _candidate_plan_workspace(self, target: str) -> Iterator[Path | None]:
+        """Provide disposable scratch for a dry run, else hold the Target workspace lease."""
+        if self.args.dry_run:
+            with self._dry_run_build_root(target) as build_root:
+                yield build_root
+            return
+        with self._target_workspace_lease(target):
+            yield None
 
     @contextlib.contextmanager
     def _dry_run_build_root(self, target: str) -> Iterator[Path]:
@@ -107,7 +193,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         A killed dry run cannot remove it, so it lives in the Booley Directory's
         ignored build tree and never in the Project Root itself.
         """
-        parent = work_root_for(self.args.work_dir, self.name, target).parent
+        parent = self._target_work_root(target).parent
         make_directories(parent)
         with tempfile.TemporaryDirectory(prefix=".plan-", dir=parent) as scratch:
             yield Path(scratch) / target
@@ -118,9 +204,19 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         """Resolve candidate and baseline recipes before either revision runs."""
         raise NotImplementedError
 
-    def _run_target(self, target: str, publish: Callable[[MetricsT], None], /) -> MetricsT:
-        """Run one Target; call *publish* while its workspace is still owned."""
+    def _execute_target(self, target: str, /) -> tuple[MetricsT, str]:
+        """Run one Target under its workspace lease and return ``(metrics, raw_output)``."""
         raise NotImplementedError
+
+    def _infra_error_metrics(self, message: str, /) -> MetricsT:
+        """Construct a Flow's infrastructure-error metrics record for *message*."""
+        raise NotImplementedError
+
+    def _after_leased_baseline(self, metrics: MetricsT, target: str, /) -> None:
+        """Publish extra baseline artifacts while the worktree and lease are still owned."""
+
+    def _finish_target_phases(self, target: str, /) -> None:
+        """Release any unreached Memory Reservation phases after a Target finishes."""
 
     def _format_config_line(
         self, target: str, current: MetricsT, baseline: MetricsT | None, /, *, human: bool
@@ -164,11 +260,6 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     def _begin_run(self, targets: list[str], /) -> None:
         """Reset per-run Flow state once planning has succeeded."""
 
-    def _enter_baseline_worktree(
-        self, pairs: Sequence[TargetPairPlan], project_root: Path, worktree: Path, /
-    ) -> None:
-        """Inspect the baseline checkout before its Targets run."""
-
     def _build_implementation_report(
         self, context: ImplementationContext, current: MetricsT, baseline: MetricsT | None
     ) -> ImplementationReport:
@@ -191,55 +282,41 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     def _run(self) -> EndpointOutcome:
         """Plan, run the optional baseline pass, run each Target and aggregate."""
         self._baseline_full_sha = None
+        self._baseline_selfcompare_msg = None
         self._implementation_reports = {}
         self._execution_role = "candidate"
         self._project_root = Path(self.args.work_dir)
-        handles = self._selected_target_handles()
+        handles = self._refuse_before_planning()
+        if isinstance(handles, EndpointOutcome):
+            return handles
         self._target_handles = {handle.selector: handle for handle in handles}
         targets = [handle.selector for handle in handles]
-        if not targets:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    f"{self.name}: no Target selected. Pass --target <name> "
-                    "(bare name if unambiguous, else vlnv#name)."
-                ),
-            )
-        refusal = self._prepare_target_pairs(handles)
-        if refusal is None:
-            refusal = self._run_refusal()
-        if refusal is not None:
-            return refusal
         plan = self._plan_implementation(targets)
         self._flow_plan = plan
-        if self.args.dry_run:
-            return self._dry_run_result(plan)
-        if plan.aggregate_errors:
-            return self._planning_error(targets, plan)
+        outcome = self._finish_planning(
+            plan.aggregate_errors,
+            lambda: self._dry_run_result(plan),
+            self._planning_failure_detail(targets, plan) if plan.aggregate_errors else {},
+        )
+        if outcome is not None:
+            return outcome
         self._begin_run(targets)
         return self._run_planned(targets)
 
-    def _prepare_target_pairs(self, handles: Sequence[TargetHandle]) -> EndpointOutcome | None:
-        """Plan each candidate's baseline pair, or refuse the run."""
+    def _refuse_request(self, handles: tuple[TargetHandle, ...]) -> EndpointOutcome | None:
+        """Plan each candidate's baseline pair, then apply the Flow's run policy."""
         try:
             self._target_pairs = target_pair_plans_for_handles(handles, flow=self.name)
             self._target_execution_refs = candidate_execution_refs(handles, self._target_pairs)
         except ImplementationComparisonError as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=f"{self.name}: {exc}")
-        return None
-
-    def _run_refusal(self) -> EndpointOutcome | None:
-        """Refuse a disabled Flow, then whatever the Flow's run policy blocks."""
-        if not self._flow_enabled():
-            message: str | None = f"{self.name} is disabled ([flows.{self.name}].enabled = false)."
-        else:
-            message = self._run_policy_error()
+        message = self._run_policy_error()
         if message is None:
             return None
         return EndpointOutcome(exit_code=EXIT_ERROR, report_text=message, refused=True)
 
-    def _planning_error(self, targets: list[str], plan: FlowPlan) -> EndpointOutcome:
-        """Refuse the run, listing each failing candidate Target's error."""
+    def _planning_failure_detail(self, targets: list[str], plan: FlowPlan) -> dict[str, Any]:
+        """The plan, plus each failing candidate Target's error."""
         detail: dict[str, Any] = {"plan": plan.as_dict()}
         for target in targets:
             prefix = f"candidate {target}: "
@@ -253,14 +330,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             )
             if message is not None:
                 detail[target] = {"infra_error": message}
-        return EndpointOutcome(
-            exit_code=EXIT_ERROR,
-            report_text=(
-                f"{self.name}: infrastructure error during planning: "
-                + "; ".join(plan.aggregate_errors)
-            ),
-            detail=detail,
-        )
+        return detail
 
     def _run_planned(self, targets: list[str]) -> EndpointOutcome:
         """Run the baseline and current passes of a planned run under progress."""
@@ -325,7 +395,12 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
                         pairs, worktree
                     )
                     self._execution_role = "baseline"
-                    self._enter_baseline_worktree(pairs, project_root, worktree)
+                    if pairs and all(
+                        plan.baseline.identity == plan.candidate.identity for plan in pairs
+                    ):
+                        self._baseline_selfcompare_msg = baseline_self_compare_warning(
+                            project_root, worktree, verb=self._self_compare_verb
+                        )
                     results = self._execute_baseline_pairs(pairs, short_sha, baseline_results)
                 finally:
                     self._target_handles = handles
@@ -335,6 +410,35 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         except (BaselineWorktreeError, ImplementationComparisonError) as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=f"{self.name}: {exc}"), None
         return results, short_sha
+
+    def _persist_baseline_log(self, target: str, output: str) -> str:
+        """Keep a baseline run's log in the real Project before its worktree is deleted."""
+        root = getattr(self, "_project_root", Path(self.args.work_dir))
+        log_dir = work_root_for(root, self.name, target, variant="baseline")
+        return persist_run_log(log_dir / RUN_LOG_NAME, output, root=root)
+
+    def _run_target(self, target: str, publish: Callable[[MetricsT], None], /) -> MetricsT:
+        """Run one Target under its work-root lease, publishing inside the lease."""
+        baseline = getattr(self, "_execution_role", "candidate") == "baseline"
+        output = ""
+        try:
+            with self._target_workspace_lease(target):
+                metrics, output = self._execute_target(target)
+                if baseline:
+                    self._after_leased_baseline(metrics, target)
+                publish(metrics)
+        except edam.WorkRootLeaseError as exc:
+            logger.error(
+                "%s %s%s: %s", self.name.capitalize(), "baseline " if baseline else "", target, exc
+            )
+            output = str(exc)
+            metrics = self._infra_error_metrics(output)
+            publish(metrics)
+        finally:
+            self._finish_target_phases(target)
+        if baseline:
+            metrics.log_path = self._persist_baseline_log(target, output)
+        return metrics
 
     def _execute_baseline_pairs(
         self,
@@ -517,6 +621,42 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         self._implementation_reports[target] = implementation
 
     # -- Run-level notes ------------------------------------------------------
+
+    def _discard_stale_selfcompare(
+        self,
+        targets: list[str],
+        current_results: dict[str, MetricsT],
+        baseline_results: dict[str, MetricsT],
+    ) -> None:
+        if self._baseline_selfcompare_msg and any(
+            baseline_results.get(target) is not None
+            and baseline_results[target].recipe_fingerprint
+            != current_results[target].recipe_fingerprint
+            for target in targets
+        ):
+            self._baseline_selfcompare_msg = None
+
+    def _baseline_run_notes(
+        self,
+        targets: list[str],
+        current_results: dict[str, MetricsT],
+        baseline_results: dict[str, MetricsT],
+        reports: dict[str, ImplementationReport],
+    ) -> tuple[list[str], list[str], str | None]:
+        """Return run-level baseline/comparison notes, failure reasons, and self-compare warning."""
+        self._discard_stale_selfcompare(targets, current_results, baseline_results)
+        lines, failures = self._baseline_error_notes(baseline_results, reports)
+        selfcompare_msg = getattr(self, "_baseline_selfcompare_msg", None)
+        if selfcompare_msg:
+            lines.append(note_line("", "WARNING", selfcompare_msg))
+        return lines, failures, selfcompare_msg
+
+    def _self_compare_headline(self) -> str:
+        """The ``RESULT: WARN`` headline when baseline and current built identical sources."""
+        return (
+            "RESULT: WARN -- baseline delta not meaningful "
+            f"(baseline and current {self._self_compare_verb} identical sources)"
+        )
 
     @staticmethod
     def _baseline_error_notes(

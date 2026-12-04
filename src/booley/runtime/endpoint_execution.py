@@ -152,7 +152,7 @@ class ExecutableEndpoint(Protocol[Prepared_contra]):
         ...
 
     def invoke_endpoint(
-        self, prepared: Prepared_contra, *, admission: object | None, started: float
+        self, prepared: Prepared_contra, *, admission: object | None
     ) -> EndpointOutcome:
         """Run the endpoint implementation and finalize its raw outcome."""
         ...
@@ -375,11 +375,10 @@ def _attempt_endpoint(
             _name_requeue(exc.outcome, started_again=False)
         return endpoint.finish_execution(request, exc.outcome)
     with admission:
-        started = time.monotonic()
         # The requeued attempt is the last one: it is never armed.
         armed = not requeued and endpoint.may_requeue_after_oom(request, borrowed)
         with job_attempt(stop_on_oom=armed) as attempt:
-            outcome = endpoint.invoke_endpoint(request, admission=borrowed, started=started)
+            outcome = endpoint.invoke_endpoint(request, admission=borrowed)
         outcome.oom_killed = attempt.oom_killed.is_set() or attempt.host_oom_killed.is_set()
         if armed and _killed_for_oom(outcome, attempt):
             endpoint.begin_requeued_attempt()

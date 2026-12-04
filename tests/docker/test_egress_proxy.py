@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import socket
+import warnings
 
 import pytest
 from tests.time_budget import hang_guard_s
@@ -140,6 +142,7 @@ async def test_idle_request_direction_does_not_kill_response_stream(serve):
             await writer.drain()
             await asyncio.sleep(0.05)
         writer.close()
+        await writer.wait_closed()
 
     upstream = await asyncio.start_server(upstream_handler, "127.0.0.1", 0)
     upstream_port = upstream.sockets[0].getsockname()[1]
@@ -172,3 +175,31 @@ async def test_idle_request_direction_does_not_kill_response_stream(serve):
         assert b"chunk2" in received  # full stream delivered, not truncated
         assert proxy.stats.allowed == 1
         writer.close()
+        await writer.wait_closed()
+
+
+def test_stop_closes_active_tunnel_without_leaking_sockets():
+    """Stopping while a CONNECT tunnel is open must close transports before closing the loop."""
+    with socket.socket() as upstream:
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen()
+        target = f"127.0.0.1:{upstream.getsockname()[1]}"
+        proxy = EgressProxy(host="127.0.0.1", allowlist=["127.0.0.1"])
+        proxy.start()
+        try:
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=hang_guard_s()) as c:
+                c.sendall(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+                with c.makefile("rb") as response:
+                    assert response.readline().split(b" ")[1] == b"200"
+                # Stop while both client and upstream sockets are still open.
+                proxy.stop()
+                assert proxy._thread is not None
+                assert not proxy._thread.is_alive()
+                # A second stop() on an already-closed loop is a safe no-op.
+                proxy.stop()
+        finally:
+            proxy.stop()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        gc.collect()

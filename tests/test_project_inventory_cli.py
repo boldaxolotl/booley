@@ -42,10 +42,9 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import Attachment
 from booley.runtime.session_issuance import keeper_image
 from tests import eda_grant_support
-from tests.devcontainer_spec_support import build_spec
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import fixed, install_trusted_validator
+from tests.session_issuance_support import install_trusted_validator
 from tests.time_budget import hang_guard_s
 
 _A, _B, _C = ("sha256:" + digit * 64 for digit in "abc")
@@ -99,17 +98,13 @@ def _prune(capsys: pytest.CaptureFixture[str], confirm: str | None = None) -> tu
 
 
 def _write_session_files(project_root: str) -> None:
-    """Give a Project root both a Sandbox issuance stamp and an admission claim."""
+    """Give a Project root a Sandbox issuance stamp."""
     document = json.dumps({"project_root": project_root})
     session_issuance.stamp_store().write(project_root, document)
-    session_admission.claim_store().write(project_root, document)
 
 
 def _session_files_remain(project_root: str) -> bool:
-    return (
-        session_issuance.stamp_store().locate(project_root) is not None
-        or session_admission.claim_store().locate(project_root) is not None
-    )
+    return session_issuance.stamp_store().locate(project_root) is not None
 
 
 def test_discover_and_list_need_no_keeper_operations(
@@ -355,7 +350,7 @@ def test_purge_accepts_a_forgotten_root_unless_a_grant_holds_it(
         assert json.loads(capsys.readouterr().out)["purge"]["removed"] == [own]
     assert f"{project_image_name(other)}:latest" in docker.images
     assert str(other) in [entry.project_root for entry in project_inventory.project_inventory()]
-    # A refused purge withdraws nothing; an accepted one clears the stamp and claim.
+    # A refused purge withdraws nothing; an accepted one clears the stamp.
     assert _session_files_remain(str(deleted)) is grant
 
 
@@ -626,7 +621,7 @@ def test_apply_rechecks_before_deletion(
     assert tag in docker.images and docker.removals() == []
 
 
-def test_forget_withdraws_issuance_stamp_and_admission_claim(
+def test_forget_withdraws_issuance_stamp(
     tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
 ) -> None:
     kept = _remember(tmp_path / "kept")
@@ -659,17 +654,13 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     validator = install_trusted_validator(tmp_path, monkeypatch)
     monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
     project = _remember(tmp_path)
-    spec = build_spec(
-        devcontainer.APP_NONE,
-        mcp_start_command=devcontainer.mcp_post_start_command(),
-        protected_devcontainer_source=str(project / ".devcontainer"),
-    )
-    docker.images[spec["image"]] = _A
+    docker.images[project_image_name(project)] = _A
     docker.answer("run", stdout="directory\n")  # the Booley Directory layout probe
     project_image.project_data_alias_capable.cache_clear()
-    prepared = session_issuance.preview(project, fixed(spec))
+    ask = session_issuance.IssuanceRequest(project, None)
+    session_issuance.issue(ask)
     path = devcontainer.devcontainer_path(project)
-    session_issuance.issue_prepared(project, prepared)
+    spec = json.loads(path.read_text(encoding="utf-8"))
     docker.containers[_CONTAINER] = _A
 
     assert _cli("projects", "forget", str(project), "--json") == 0
@@ -677,7 +668,7 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     assert json.loads(capsys.readouterr().out)["keeper"]["status"] == "retained-in-use"
     assert session_issuance.stamp_is_absent(project)
     with pytest.raises(session_issuance.RuntimeSpecError, match="Sandbox issuance was withdrawn"):
-        session_issuance.validate(project, prepared.spec, path)
+        session_issuance.validate(project, spec, path)
     # The Session takes the withdrawn-stamp path: an editor-owned Sandbox is told to rebuild
     # from VS Code, which reissues the stamp that no longer exists.
     # The attachment kind comes from `docker ps` labels, which the shared fake does not model,
@@ -687,8 +678,8 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     assert session_runtime.sandbox_remedy(project) == (
         "on the host run `booley init`, then use Dev Containers: Rebuild Container"
     )
-    session_issuance.issue_prepared(project, prepared)
-    assert session_issuance.validate(project, prepared.spec, path).image_id == _A
+    session_issuance.issue(ask)
+    assert session_issuance.validate(project, spec, path).image_id == _A
 
 
 def test_main_wires_the_keeper_service_into_forget_and_prune(
@@ -775,7 +766,7 @@ def test_forget_incomplete_observation_preserves_inventory(
 def test_prune_stamps_withdraws_only_orphan_session_files(
     tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Only a deleted, unremembered root loses its stamp and claim; no Docker command runs."""
+    """Only a deleted, unremembered root loses its stamp; no Docker command runs."""
     orphan = str(tmp_path / "orphan")
     remembered_gone = _remember(tmp_path, "remembered-gone")
     existing = tmp_path / "existing"

@@ -51,7 +51,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +59,7 @@ from typing import IO, cast
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.project_config import configured_project_name
+from booley.core import atomic_files
 from booley.core.boundary import require_dict, require_int, require_str
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
@@ -72,9 +73,13 @@ from booley.core.sandbox_layout import (
 from booley.runtime import auth_token
 from booley.runtime.booley_dir import resolve_booley_dir, runtime_dir
 from booley.runtime.mcp_config import (
+    CLAUDE_CALLER_HEADERS,
     DEVELOPER_AGENT_ENV,
     GATEWAY_PROVIDER_ID,
     HTTP_ENDPOINT_PATH,
+    HTTP_IDENTITY_PATH,
+    HTTP_IDENTITY_SERVER,
+    HTTP_PORT_ENV,
     _codex_editor,
     gateway_provider_toml,
     http_port,
@@ -97,8 +102,8 @@ _T3_START_TIMEOUT_SECONDS = 30.0
 PAIRING_TTL = "5m"
 NO_UI_ENV = "BOOLEY_NO_UI"  # "1" in a hook's environment: start no T3 Code or Dashboard
 _T3_SERVER_NOT_READY = 78  # `t3 project add` before the server published its runtime record
-_T3_IDENTITY_TIMEOUT_SECONDS = 1.0  # the whole descriptor exchange
-_T3_DESCRIPTOR_LIMIT = 1 << 20  # reply bytes
+_IDENTITY_TIMEOUT_SECONDS = 1.0  # the whole identity exchange
+_IDENTITY_REPLY_LIMIT = 1 << 20  # reply bytes
 T3_LOG_CAP_BYTES = 200_000_000  # decimal MB, so the cap also holds read as MiB
 _T3_LOG_NAME = re.compile(r"\.(?:log|ndjson)(?:\.\d+)?$")  # T3 Code's logs and rotations
 _T3_BROWSER_PLATFORM = "linux64"  # the image ships only linux-x64 T3 Code and Chrome
@@ -107,6 +112,16 @@ T3_PORT_TAKEN_MESSAGE = (
     f"127.0.0.1:{T3_PORT} in the Sandbox is held by another process; "
     "stop it, then run `booley session up`"
 )
+
+
+_MCP_PORT_TAKEN_FIX = (
+    f"stop that process, or set {HTTP_PORT_ENV} to a free port and run "
+    "`python -m booley.harness.incontainer_register` again"
+)
+
+
+def _mcp_port_taken(port: int) -> str:
+    return f"127.0.0.1:{port} is held by another process, not Booley's MCP server"
 
 
 def http_url() -> str:
@@ -124,12 +139,25 @@ def _agent_home() -> Path:
 
 
 def _port_is_serving(port: int, *, timeout: float = 0.5) -> bool:
-    """True if something accepts TCP connections on loopback *port*."""
+    """True if something accepts TCP connections on loopback *port* (the Dashboard and T3 Code check)."""
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout):
             return True
     except OSError:
         return False
+
+
+def _http_server_state(port: int) -> str:
+    """``"off"`` (nothing accepts), ``"running"`` (Booley's identity answers) or ``"port-taken"``."""
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=_IDENTITY_TIMEOUT_SECONDS)
+    except OSError:
+        return "off"
+    with sock:
+        reply = _loopback_json(sock, port, HTTP_IDENTITY_PATH)
+    if isinstance(reply, dict) and reply.get("server") == HTTP_IDENTITY_SERVER:
+        return "running"
+    return "port-taken"
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,11 +179,11 @@ def _not_serving_fix() -> str:
 
 
 def inspect_http_server(request: HttpServerInspectionRequest) -> DiagnosticReport:
-    """Report whether this Sandbox's HTTP MCP server accepts connections.
+    """Report whether Booley's HTTP MCP server answers on this Sandbox's port.
 
-    Proves a TCP accept on the loopback port the start hook probes, not MCP
-    protocol health. Skips when no Agent CLI is allowed: the start hook then
-    never starts the server.
+    Proves that Booley's identity route answers on the loopback port the start
+    hook probes, not MCP protocol health. Skips when no Agent CLI is allowed:
+    the start hook then never starts the server.
     """
     findings = Findings()
     if not request.agent_clis:
@@ -165,11 +193,17 @@ def inspect_http_server(request: HttpServerInspectionRequest) -> DiagnosticRepor
         )
         return findings.report()
     port = http_port()
-    if _port_is_serving(port):
+    state = _http_server_state(port)
+    if state == "running":
         findings.pass_(
-            f"Sandbox MCP server accepts connections on 127.0.0.1:{port}; if your Agent CLI "
+            f"Sandbox MCP server answers on 127.0.0.1:{port}; if your Agent CLI "
             "does not list `booley`, exit the CLI and start it again so it rereads its "
             "MCP configuration"
+        )
+        return findings.report()
+    if state == "port-taken":
+        findings.fail(
+            f"Sandbox MCP server cannot serve: {_mcp_port_taken(port)}", _MCP_PORT_TAKEN_FIX
         )
         return findings.report()
     findings.fail(f"Sandbox MCP server not serving on 127.0.0.1:{port}", _not_serving_fix())
@@ -203,13 +237,21 @@ def ensure_http_server(
 
     The server is detached (own session, no stdio inheritance) so it outlives
     this registrar and the ``postStartCommand`` shell; it then runs for the
-    container's lifetime. Returns ``"running"`` (already up), ``"started"``,
-    or ``"failed"`` — a failure is reported but never raises, so registration
+    container's lifetime. Returns ``"running"`` (Booley's server already answers),
+    ``"port-taken"`` (another process holds the port: nothing is started),
+    ``"started"``, or ``"failed"`` — a failure is reported but never raises, so registration
     still proceeds (the client will surface the connection error).
     """
     port = http_port()
-    if _port_is_serving(port):
+    state = _http_server_state(port)
+    if state == "running":
         return "running"
+    if state == "port-taken":
+        reason = _mcp_port_taken(port)
+        print(
+            f"booley mcp http server not started: {reason}; {_MCP_PORT_TAKEN_FIX}", file=sys.stderr
+        )
+        return "port-taken"
     child_env = os.environ.copy()
     child_env[DEVELOPER_AGENT_ENV] = "1"
     for variable in ("BOOLEY_NESTED_AGENT", "BOOLEY_NESTED_MCP_TOOLS", "BOOLEY_MCP_TOOLS"):
@@ -219,7 +261,7 @@ def ensure_http_server(
             return _start_detached(
                 _SERVER_CMD,
                 label="booley mcp http server",
-                port=port,
+                ready=lambda: _http_server_state(port) == "running",
                 log_path=log_path,
                 stdout=log,
                 stderr=log,
@@ -245,7 +287,7 @@ def ensure_dashboard_server(project_root: Path) -> str:
             return _start_detached(
                 [sys.executable, "-m", "booley.harness.booley", "dashboard"],
                 label="Booley Dashboard",
-                port=DASHBOARD_PORT,
+                ready=lambda: _port_is_serving(DASHBOARD_PORT),
                 log_path=str(log_path),
                 stdout=log,
                 stderr=log,
@@ -266,7 +308,7 @@ def _start_detached(
     cmd: Sequence[str],
     *,
     label: str,
-    port: int,
+    ready: Callable[[], bool],
     log_path: str,
     stdout: int | IO[bytes],
     stderr: int | IO[bytes],
@@ -274,7 +316,7 @@ def _start_detached(
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
 ) -> str:
-    """Spawn *cmd* detached and wait until *port* serves: ``"started"`` or ``"failed"``.
+    """Spawn *cmd* detached and wait until *ready* holds: ``"started"`` or ``"failed"``.
 
     The child gets its own session and no stdin, so it outlives this process.
     A spawn failure raises ``OSError`` to the caller, which owns the log file.
@@ -290,13 +332,13 @@ def _start_detached(
     )
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
-        if _port_is_serving(port):
+        if ready():
             return "started"
         if proc.poll() is not None:  # died during startup; see the log
             print(f"{label} exited with {proc.returncode} (see {log_path})", file=sys.stderr)
             return "failed"
         time.sleep(0.2)
-    print(f"{label} not serving after {timeout_seconds:.0f}s", file=sys.stderr)
+    print(f"{label} not ready after {timeout_seconds:.0f}s", file=sys.stderr)
     return "failed"
 
 
@@ -349,40 +391,50 @@ def _t3_identity_proven(base: Path) -> bool:
 def _t3_environment_id() -> str | None:
     """The environment ID the listener on T3 Code's port describes, or ``None``."""
     try:
-        reply = _t3_descriptor_reply()
+        sock = socket.create_connection(("127.0.0.1", T3_PORT), timeout=_IDENTITY_TIMEOUT_SECONDS)
+    except OSError:
+        return None
+    with sock:
+        reply = _loopback_json(sock, T3_PORT, "/.well-known/t3/environment")
+    try:
+        return require_str(require_dict(reply), "environmentId")
+    except ValueError:
+        return None
+
+
+def _loopback_json(sock: socket.socket, port: int, path: str) -> object | None:
+    """The JSON of a 200 reply to ``GET path`` over *sock*, or ``None``, within one deadline.
+
+    A raw loopback socket never consults the Sandbox's ``HTTP_PROXY``. A reply that
+    is slow, too large, malformed or not 200 gives ``None``.
+    """
+    try:
+        reply = _raw_reply(sock, port, path)
         received = SimpleNamespace(makefile=lambda _mode: io.BytesIO(reply))
         response = http.client.HTTPResponse(cast("socket.socket", received))
         response.begin()
         if response.status != 200:
             return None
-        return require_str(require_dict(json.loads(response.read())), "environmentId")
-    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return json.loads(response.read())
+    except (OSError, http.client.HTTPException, ValueError, OverflowError, RecursionError):
         return None
 
 
-def _t3_descriptor_reply() -> bytes:
-    """The raw reply to T3 Code's descriptor request, within one deadline for all of it.
-
-    A raw loopback socket never consults the Sandbox's ``HTTP_PROXY``.
-    """
-    deadline = time.monotonic() + _T3_IDENTITY_TIMEOUT_SECONDS
-    request = (
-        "GET /.well-known/t3/environment HTTP/1.1\r\n"
-        f"Host: 127.0.0.1:{T3_PORT}\r\nConnection: close\r\n\r\n"
-    )
+def _raw_reply(sock: socket.socket, port: int, path: str) -> bytes:
+    """The raw reply to ``GET path`` over *sock*, within one deadline for all of it."""
+    deadline = time.monotonic() + _IDENTITY_TIMEOUT_SECONDS
+    request = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     reply = bytearray()
-    address = ("127.0.0.1", T3_PORT)
-    with socket.create_connection(address, timeout=_T3_IDENTITY_TIMEOUT_SECONDS) as sock:
-        sock.sendall(request.encode("ascii"))
-        while (left := deadline - time.monotonic()) > 0:
-            sock.settimeout(left)
-            chunk = sock.recv(65536)
-            if not chunk:
-                return bytes(reply)
-            reply += chunk
-            if len(reply) > _T3_DESCRIPTOR_LIMIT:
-                raise ValueError("T3 Code descriptor reply is too large")
-    raise TimeoutError("T3 Code descriptor reply took too long")
+    sock.sendall(request.encode("ascii"))
+    while (left := deadline - time.monotonic()) > 0:
+        sock.settimeout(left)
+        chunk = sock.recv(65536)
+        if not chunk:
+            return bytes(reply)
+        reply += chunk
+        if len(reply) > _IDENTITY_REPLY_LIMIT:
+            raise ValueError("identity reply is too large")
+    raise TimeoutError("identity reply took too long")
 
 
 def create_t3_pairing(base_url: str) -> subprocess.CompletedProcess[str]:
@@ -514,7 +566,7 @@ def _serve_t3(project_root: Path, base: str) -> str:
                     str(project_root),
                 ],
                 label="T3 Code server",
-                port=T3_PORT,
+                ready=lambda: _port_is_serving(T3_PORT),
                 log_path=str(runtime / "t3-serve.log"),
                 stdout=subprocess.DEVNULL,
                 stderr=log,
@@ -624,7 +676,12 @@ def desired_claude_entry() -> dict:
     # no-progress idle timeout for HTTP servers. It cannot stop Claude Code
     # from auto-backgrounding a long call (120s by default); the image ENV
     # CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS does that.
-    return {"type": "http", "url": http_url(), "timeout": _TOOL_TIMEOUT_SEC * 1000}
+    return {
+        "type": "http",
+        "url": http_url(),
+        "timeout": _TOOL_TIMEOUT_SEC * 1000,
+        "headers": dict(CLAUDE_CALLER_HEADERS),
+    }
 
 
 def _read_json_object(path: Path, label: str) -> dict:
@@ -1252,6 +1309,59 @@ def _validate_codex_persisted_policy(policy: str, home: Path | None) -> None:
             )
 
 
+_CREDS_SEED_BASENAME = {
+    auth_token.APP_CLAUDE: ".claude-creds-seed.json",
+    auth_token.APP_CODEX: ".codex-auth-seed.json",
+}
+_SANDBOX_LOGIN_MARKER = ".booley-sandbox-login"
+
+
+def _sandbox_login_enabled() -> bool:
+    """Whether the Project enables ``sandbox-login``."""
+    from booley.config.feature_flags import SANDBOX_LOGIN_FLAG, feature_enabled
+
+    return feature_enabled(SANDBOX_LOGIN_FLAG, _project_features())
+
+
+def _invalidate_seeded_sandbox_login_marker(app: str, home: Path | None) -> None:
+    """Drop the in-Sandbox-owned marker when a flag-off start mounts a host login seed."""
+    from booley.config.agent import sandbox_cli_policy, unrecorded_cli_policy
+
+    seed_name = _CREDS_SEED_BASENAME.get(app)
+    if seed_name is None or _sandbox_login_enabled():
+        return
+    policy = sandbox_cli_policy(app) or unrecorded_cli_policy(app, Path.cwd())
+    if policy != "subscription":
+        return
+    base = home or _agent_home()
+    if (base / seed_name).exists():
+        marker = auth_token.subscription_creds_path(app, home=base).parent / _SANDBOX_LOGIN_MARKER
+        atomic_files.durable_unlink(marker)
+
+
+def invalidate_seeded_sandbox_login_markers(home: Path | None = None) -> None:
+    """Drop in-Sandbox markers for every CLI whose flag-off host login seed is mounted."""
+    for app in _CREDS_SEED_BASENAME:
+        _invalidate_seeded_sandbox_login_marker(app, home)
+
+
+def _reconcile_subscription_login(
+    app: str, policy: str, home: Path, *, sandbox_login: bool
+) -> None:
+    """Clean a pre-flag copied login once on first start under ``sandbox-login``."""
+    if app not in _CREDS_SEED_BASENAME or policy != "subscription":
+        return
+    if not sandbox_login:
+        _invalidate_seeded_sandbox_login_marker(app, home)
+        return
+    login = auth_token.subscription_creds_path(app, home=home)
+    marker = login.parent / _SANDBOX_LOGIN_MARKER
+    if marker.is_file():
+        return
+    atomic_files.durable_unlink(login)
+    atomic_files.atomic_write_json(marker, {"schema_version": 1})
+
+
 def apply_stored_credential(app: str, home: Path | None = None) -> str:
     """Apply the ``booley auth`` credential for *app*. Returns a short status.
 
@@ -1267,7 +1377,10 @@ def apply_stored_credential(app: str, home: Path | None = None) -> str:
         # there is no auth.json. Leave any Booley-managed credential copies
         # untouched and validate nothing.
         return "none"
-    plan = auth_token.credential_plan(app, policy, home=home or _agent_home())
+    base = home or _agent_home()
+    sandbox_login = _sandbox_login_enabled()
+    _reconcile_subscription_login(app, policy, base, sandbox_login=sandbox_login)
+    plan = auth_token.credential_plan(app, policy, home=base, sandbox_login=sandbox_login)
     credential = auth_token.credential_for_app(app)
     token = dict(plan.values).get(credential.env_var) if credential else None
     if not auth_token.defers_to_cli(policy):
@@ -1321,7 +1434,10 @@ def _claude_credential_present(home: Path | None) -> bool:
         auth_token.APP_CLAUDE, Path.cwd()
     )
     credential = auth_token.effective_credential(
-        auth_token.APP_CLAUDE, policy, home=home or _agent_home()
+        auth_token.APP_CLAUDE,
+        policy,
+        home=home or _agent_home(),
+        sandbox_login=_sandbox_login_enabled(),
     )
     return credential is not None
 
@@ -1384,6 +1500,18 @@ def _apply_claude_first_run(home: Path | None, trust: Sequence[str], *, onboard:
         _write_private_json(settings_path, settings)
         status = "written"
     return status
+
+
+def apply_claude_post_signin(home: Path | None = None) -> str:
+    """Apply Claude's credential-gated first-run settings after an in-Sandbox sign-in.
+
+    Returns ``"written"``, ``"current"``, or ``"none"`` when no Claude credential is
+    present. Existing values win; invalid config or settings files raise ``ValueError``
+    untouched.
+    """
+    if not _claude_credential_present(home):
+        return "none"
+    return _apply_claude_first_run(home, (), onboard=True)
 
 
 def _trust_codex_project(document, key: str) -> None:
@@ -1643,6 +1771,7 @@ def register(app: str, *, home: Path | None = None, trust_paths: Sequence[str] =
     *trust_paths* are the config keys (see :func:`trust_keys`) the app should
     trust without asking.
     """
+    _invalidate_seeded_sandbox_login_marker(app, home)
     if app == "claude":
         _preflight_claude(home, trust_paths)
         changed = upsert_claude(claude_config_path(home))

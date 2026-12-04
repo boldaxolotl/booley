@@ -13,9 +13,7 @@ import pytest
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.harness import init_cmd
-from booley.harness.setup.common import InitContext
-from booley.runtime import auth_token, session_issuance, session_runtime
+from booley.runtime import auth_token, host_docker, session_issuance, session_runtime
 
 pytestmark = pytest.mark.docker_cli  # a real Docker integration test
 
@@ -99,15 +97,13 @@ def _issued_transport_spec(root, image, app, policy, monkeypatch):
     )
     if app == "claude":
         (Path.home() / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True}))
-    # private: `booley init` builds the spec sources only while it also writes the project
-    # and pulls the image; no public seam returns the sources for this fixture's project.
-    sources = init_cmd._sandbox_spec_sources(
-        InitContext(project_root=project), init_cmd._NANGATE_PDK_NOT_REQUESTED, app, image
-    )
-    prepared = session_issuance.preview(project, sources.build)
-    session_issuance.issue_prepared(project, prepared)
-    session_issuance.inspect_prepared(project, prepared)
-    return project, prepared.spec
+    image_id = host_docker.image_id(image)
+    assert image_id is not None
+    ask = session_issuance.IssuanceRequest(project, image_id, agent_app=app)
+    outcome = session_issuance.issue(ask)
+    assert session_issuance.preview_issuance(ask).issued == outcome.issuance
+    document = session_issuance.devcontainer_path(project)
+    return project, json.loads(document.read_text(encoding="utf-8"))
 
 
 def _probe_spec(spec, root):

@@ -37,7 +37,6 @@ import functools
 import hashlib
 import logging
 import os
-import shutil
 import subprocess
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -51,6 +50,7 @@ from fusesoc.core import Core as FuseSocCore
 from fusesoc.utils import yaml_read as fusesoc_yaml_read
 from fusesoc.vlnv import Vlnv
 
+from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     in_checkout_booley_dir,
@@ -59,21 +59,13 @@ from booley.core.booley_dir import (
 from booley.core.booley_dir_links import resolve_through_entry
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.host_shell import quote_arg
-from booley.fusesoc.constants import TRACE_OVERLAY_MARKER
-from booley.fusesoc.core_projection import (
+from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
+from booley.fusesoc.stealth_cores import (
     PROJECTED_CORE_PREFIX,
-    CoreProjectionError,
-    describe_private_mirror,
-    isolated_core_path,
-    isolated_registry_root,
     native_cores_ignored,
-    projected_core_path,
-    projection_enabled,
-    reconcile_isolated_registry,
-    reconcile_projected_cores,
-    render_private_mirror,
     stealth_core_relative,
     stealth_core_root,
+    stealth_cores_enabled,
 )
 from booley.targets.domain import (
     CoreCollisionError,
@@ -130,13 +122,6 @@ _STATE_DIR_NAME = ".booley"
 # this subtree (verified against the pinned fusesoc 2.4.6 ``find_cores``).
 
 
-# Filename infix Booley stamps onto a generated ``--trace`` overlay ``.core`` (see
-# :func:`write_trace_overlay`). It is co-located with its base ``.core`` so its
-# relative fileset paths resolve, so it *would* be discovered by the ``*.core``
-# glob — but it is a transient build artifact, never an authored Target. Both
-# :func:`discover_cores` (Booley's enumeration) skip it so a stray overlay (left
-# behind by a crashed run) can never pollute ``--target`` validation or criteria
-# expansion; FuseSoC itself still sees it during the single resolve that needs it.
 @dataclass(frozen=True)
 class CoreSetupHazard:
     """A statically detectable condition that makes FuseSoC setup unsafe."""
@@ -255,13 +240,13 @@ def discover_cores(project_root: Path | str) -> list[Path]:
 
 
 def target_snapshot_id(project_root: Path | str) -> str:
-    """Content identity for one Project's authored Target and projection inputs."""
+    """Content identity for one Project's authored Target and Stealth configuration inputs."""
     root = Path(project_root).resolve()
     digest = hashlib.sha256(str(root).encode())
     paths = list(discover_cores(root))
-    projection_config = in_checkout_booley_dir(root) / "booley.toml"
-    if projection_config.is_file():
-        paths.append(projection_config)
+    config = in_checkout_booley_dir(root) / "booley.toml"
+    if config.is_file():
+        paths.append(config)
     for path in sorted(set(paths)):
         try:
             relative = path.relative_to(root).as_posix()
@@ -277,19 +262,13 @@ def target_snapshot_id(project_root: Path | str) -> str:
 
 @dataclass(frozen=True)
 class CoreLibraryPlan:
-    """Prepared FuseSoC library roots and canonical-to-operational core paths."""
+    """Prepared FuseSoC library roots."""
 
     roots: tuple[Path, ...]
     ignored_dirs: tuple[frozenset[str], ...]
-    _operational_cores: tuple[tuple[Path, Path], ...]
-
-    def operational_core(self, authored_core: Path | str) -> Path:
-        """Return the prepared operational view of one canonical authored core."""
-        authored = Path(authored_core).resolve()
-        for canonical, operational in self._operational_cores:
-            if canonical == authored:
-                return operational
-        raise FuseSocError(f"core is outside the prepared FuseSoC library plan: {authored}")
+    # (resolved Stealth core root, resolved Project Root) when FuseSoC runs through the
+    # launcher that roots Stealth cores' filesets at the Project Root; else None.
+    launcher_roots: tuple[Path, Path] | None = None
 
 
 def _core_library_ignored_dirs(root: Path) -> frozenset[str]:
@@ -318,119 +297,68 @@ def _core_library_ignored_dirs(root: Path) -> frozenset[str]:
     return frozenset(str(path) for path in ignored)
 
 
+class StealthCoreLinkError(RuntimeError):
+    """A ``.core`` file under the Stealth core root really lives outside it."""
+
+
+def _refuse_outward_core_links(stealth_root: Path) -> None:
+    """Refuse a ``.core`` file under *stealth_root* whose real path leaves it.
+
+    A link to a ``.core`` file, or a directory link to a folder holding a core,
+    ends here; a directory link to a folder with no core stays accepted. The
+    library scan follows a directory link and loads the cores behind it, and the
+    launcher treats a core whose real path is outside the Stealth core root as an
+    ordinary core, so ``ignore_native_cores`` would load a core of the
+    repository. The walk repeats the scan: it follows links and prunes ``.git``,
+    a directory holding ``FUSESOC_IGNORE`` and a directory it already visited, so
+    a link inside the root to a pruned folder is walked too.
+    """
+    real_root = Path(os.path.realpath(stealth_root))
+    visited: set[tuple[int, int]] = set()
+    for current, dirnames, filenames in os.walk(stealth_root, followlinks=True):
+        directory = Path(current)
+        if "FUSESOC_IGNORE" in filenames:
+            dirnames.clear()
+            continue
+        kept: list[str] = []
+        for name in dirnames:
+            if name == ".git":
+                continue
+            stat = (directory / name).stat()
+            if (stat.st_dev, stat.st_ino) not in visited:
+                visited.add((stat.st_dev, stat.st_ino))
+                kept.append(name)
+        dirnames[:] = kept
+        for name in filenames:
+            if not name.endswith(".core"):
+                continue
+            entry = directory / name
+            target = Path(os.path.realpath(entry))
+            if not target.is_relative_to(real_root):
+                raise StealthCoreLinkError(
+                    f"{entry} points outside the stealth core root to {target}; "
+                    "ignore_native_cores loads only cores inside it"
+                )
+
+
 def prepare_core_library_plan(project_root: Path | str) -> CoreLibraryPlan:
-    """Reconcile and describe the FuseSoC library view for one Project."""
+    """Describe the FuseSoC library view for one Project."""
     root = Path(project_root).resolve()
-    cores = tuple(path.resolve() for path in discover_cores(root))
     stealth_root = stealth_core_root(root).resolve()
-    if projection_enabled(root):
-        reconcile_projected_cores(root)
     if native_cores_ignored(root):
-        reconcile_isolated_registry(root)
-        library_roots = (isolated_registry_root(root).resolve(),)
-        operational = tuple((core, isolated_core_path(root, core).resolve()) for core in cores)
-    elif projection_enabled(root):
-        library_roots = (root,)
-        operational = tuple(
-            (
-                core,
-                projected_core_path(root, core).resolve()
-                if core.is_relative_to(stealth_root)
-                else core,
-            )
-            for core in cores
-        )
+        if stealth_root.is_dir():
+            _refuse_outward_core_links(stealth_root)
+        library_roots = (stealth_root,) if stealth_root.is_dir() else ()
     else:
         library_roots = (root, stealth_root) if stealth_root.is_dir() else (root,)
-        operational = tuple((core, core) for core in cores)
     ignored = tuple(
         _core_library_ignored_dirs(root) if library_root == root else frozenset()
         for library_root in library_roots
     )
-    return CoreLibraryPlan(library_roots, ignored, operational)
-
-
-def prepare_private_mirror_plan(project_root: Path | str, mirror_root: Path) -> CoreLibraryPlan:
-    """Describe a private per-build registry that names in-checkout files relatively.
-
-    Used by builds that edit their own exported sources (Mutation Flow) in a
-    Project whose shared isolated registry names every source by absolute path.
-    """
-    try:
-        mirrored = render_private_mirror(project_root, mirror_root)
-    except (CoreProjectionError, OSError) as exc:
-        raise TargetResolutionError(f"could not mirror stealth cores: {exc}") from exc
-    return CoreLibraryPlan((mirror_root.resolve(),), (frozenset(),), tuple(mirrored.items()))
-
-
-def build_library_plan(project_root: Path | str, build_root: Path | str) -> CoreLibraryPlan | None:
-    """Return the library view one build under *build_root* resolves through.
-
-    ignore_native_cores: remove every directory directly under *build_root*
-    (earlier FuseSoC work trees, possibly for an older core version or tool,
-    and the previous mirror), then render a fresh private source mirror at
-    ``build_root/core-mirror``. Top-level files (the lint ``run.log``) stay.
-    Otherwise ``None``: the Project's shared prepared view, nothing touched.
-    """
-    if not native_cores_ignored(project_root):
-        return None
-    build = Path(build_root)
-    try:
-        if build.is_dir():
-            for child in build.iterdir():
-                # is_dir() follows symlinks; rmtree then refuses the link and
-                # the build fails loudly instead of deleting through it.
-                if child.is_dir():
-                    shutil.rmtree(child)
-    except OSError as exc:
-        raise TargetResolutionError(f"could not mirror stealth cores: {exc}") from exc
-    return prepare_private_mirror_plan(project_root, build / "core-mirror")
-
-
-def describe_build_library_plan(
-    project_root: Path | str, build_root: Path | str
-) -> CoreLibraryPlan | None:
-    """Return the plan :func:`build_library_plan` would make, touching nothing.
-
-    For previews: the same ``None`` outside isolated Projects, and the same
-    refusal of a core that cannot be mirrored.
-    """
-    if not native_cores_ignored(project_root):
-        return None
-    mirror_root = Path(build_root) / "core-mirror"
-    try:
-        mirrored = describe_private_mirror(project_root, mirror_root)
-    except (CoreProjectionError, OSError) as exc:
-        raise TargetResolutionError(f"could not mirror stealth cores: {exc}") from exc
-    return CoreLibraryPlan((mirror_root.resolve(),), (frozenset(),), tuple(mirrored.items()))
-
-
-def mirrored_export_name(core: str, project_relative: str) -> str:
-    """Name FuseSoC gives the export of a private-mirror file of *core*.
-
-    The mirror names every in-checkout fileset file Project-relatively, so the
-    export is ``src/<core>/<Project-relative path>``.
-    """
-    return (PurePosixPath("src") / Vlnv(core).sanitized_name / project_relative).as_posix()
-
-
-def mirrored_source_path(project_root: Path | str, file: ResolvedFile) -> str | None:
-    """Return the Project-relative path of a file resolved through a private mirror.
-
-    ``None`` for any other file and for every Project that does not isolate
-    native cores, whose names are then used exactly as FuseSoC wrote them.
-    Reports name sources by this path so the mirror stays invisible.
-    """
-    if file.core is None or not native_cores_ignored(project_root):
-        return None
-    # FuseSoC joins export names with the host separator, so Windows spells
-    # them ``src\\<core>\\<path>``; the host flavour reads either spelling.
-    name = PurePath(file.name)
-    prefix = PurePath("src") / Vlnv(file.core).sanitized_name
-    if name.is_absolute() or not name.is_relative_to(prefix):
-        return None
-    rest = name.relative_to(prefix)
-    return rest.as_posix() if rest.parts else None
+    launcher_roots = (
+        (stealth_root, root) if stealth_cores_enabled(root) and stealth_root.is_dir() else None
+    )
+    return CoreLibraryPlan(library_roots, ignored, launcher_roots)
 
 
 def core_setup_hazards(project_root: Path | str) -> list[CoreSetupHazard]:
@@ -545,8 +473,6 @@ def _scan_core_root(root: Path, skip: Path | None = None) -> list[Path]:
                 continue
             if name.startswith(PROJECTED_CORE_PREFIX):
                 continue  # generated view; authoritative copy is scanned separately
-            if TRACE_OVERLAY_MARKER in name:  # transient trace overlay, not a source
-                continue
             cores.append(directory / name)
     return cores
 
@@ -1607,7 +1533,7 @@ def target_source_files_for_ref(
 def target_fileset_names(target_def: Mapping[str, Any] | None) -> list[str]:
     """Fileset names a Target pulls in — ``filesets`` unioned with ``filesets_append``.
 
-    Public interface: Simulation trace-overlay orchestration and Doctor depend on this
+    Public interface: Simulation trace patching and Doctor depend on this
     name rather than reaching for a private helper (principle 9). Both keys it
     consumes are schema-audited as arrays (:data:`_CAPI2_TARGET_ARRAY_FIELDS`),
     so the splat below cannot silently explode a stray scalar into
@@ -1618,7 +1544,7 @@ def target_fileset_names(target_def: Mapping[str, Any] | None) -> list[str]:
     since a plain ``filesets:`` override REPLACES the anchor's list. Every
     pre-resolve reader that walks a Target's filesets must union both keys or
     appended filesets silently vanish (the source-existence preflight, the
-    tagged-TB / simulation-tag audits, and the trace-overlay dump-module check
+    tagged-TB / simulation-tag audits, and the trace dump-module check
     all shared this blind spot). Order is base filesets then appended, matching
     CAPI2 append semantics.
     """
@@ -1820,6 +1746,10 @@ def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -
     with an actionable message instead of FuseSoC's first-file-only
     ``Cannot find <file> in .`` — or worse, a confusing downstream EDA-tool error.
 
+    In a Stealth Project it also raises :class:`TargetResolutionError` when a fileset
+    path of a Stealth core in the Target's closure names different files beside the
+    core and at the Project Root (:func:`shadowed_core_sources`).
+
     Raises :class:`MissingSourceError` listing **all** missing literal paths;
     paths under a ``worktrees/`` directory get a ``git worktree add`` fix-hint
     (the motivating incident: a baseline Target pointing at a worktree checkout
@@ -1828,6 +1758,87 @@ def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -
     missing = missing_target_sources_for_ref(project_root, ref)
     if missing:
         _raise_missing_target_sources(ref.name, ref, missing)
+    root = Path(project_root)
+    if _stealth_cores_rooted_at_project(root):
+        closure, unprovided = _walk_core_closure(root, [ref])
+        # An unprovided ``depend:`` is met by a ``virtual:`` provider the name-keyed
+        # walk cannot see (or FuseSoC fails anyway), so check every Project core.
+        cores = discover_cores(root) if unprovided else sorted(closure)
+        pairs = [pair for core in cores for pair in shadowed_core_sources(root, core)]
+        if pairs:
+            _raise_shadowed_target_sources(ref.name, pairs)
+
+
+def _stealth_cores_rooted_at_project(root: Path) -> bool:
+    """Whether the shadowed-source refusal applies to this Project's Stealth cores.
+
+    ``ignore_native_cores`` is exempt although the launcher roots its Stealth cores
+    at the Project Root too: the refusal has not been extended to it.
+    """
+    return stealth_cores_enabled(root) and not native_cores_ignored(root)
+
+
+def shadowed_core_sources(project_root: Path, core_file: Path) -> list[tuple[Path, Path]]:
+    """Pairs ``(beside the core, at the Project Root)`` of one Stealth core's fileset paths.
+
+    FuseSoC exports a local core's file from beside the ``.core`` first, but a
+    run without export reads the files root, which is the Project Root. A
+    relative path that is a different file in both places reads different bytes
+    in different runs. A core that is not Stealth, or unreadable, has none.
+    """
+    if not _stealth_cores_rooted_at_project(project_root) or not is_stealth_core(
+        project_root, core_file
+    ):
+        return []
+    try:
+        doc = read_core(core_file)
+    except FuseSocError:
+        return []  # the core audit reports it
+    filesets = doc.get("filesets") if doc else None
+    pairs: list[tuple[Path, Path]] = []
+    for fileset in filesets.values() if isinstance(filesets, Mapping) else ():
+        if not isinstance(fileset, Mapping):
+            continue
+        for key in ("files", "files_append"):
+            entries = fileset.get(key)  # a malformed shape is left to the core audit
+            for declared, _attrs in _fileset_file_attrs(
+                {"files": entries if isinstance(entries, list) else []}
+            ):
+                for path in _possible_expression_values(declared):
+                    pair = _shadowed_pair(project_root, core_file, path)
+                    if pair is not None and pair not in pairs:
+                        pairs.append(pair)
+    return pairs
+
+
+def _shadowed_pair(project_root: Path, core_file: Path, path: str) -> tuple[Path, Path] | None:
+    if "$" in path:
+        return None
+    if PurePosixPath(path).is_absolute() or PurePath(path).is_absolute():
+        return None
+    beside, rooted = core_file.parent / path, project_root / path
+    try:
+        if beside.is_file() and rooted.is_file() and not beside.samefile(rooted):
+            return beside, rooted
+    except OSError:
+        return None  # an unreadable path cannot be compared; FuseSoC reports it itself
+    return None
+
+
+def shadowed_source_problem(beside: Path, rooted: Path) -> str:
+    """One sentence naming both files, shared by the refusal and Doctor."""
+    return (
+        f"{beside} beside its .core and {rooted} at the Project Root share one fileset path; "
+        "FuseSoC exports the first but resolves the second without export"
+    )
+
+
+def _raise_shadowed_target_sources(target: str, pairs: list[tuple[Path, Path]]) -> None:
+    lines = [f"cannot resolve Target '{target}':"]
+    for beside, rooted in pairs:
+        lines.append(f"  - {shadowed_source_problem(beside, rooted)}")
+        lines.append(f"    fix: remove or rename {beside}")
+    raise TargetResolutionError("\n".join(lines))
 
 
 def _raise_missing_target_sources(target: str, ref: TargetRef, missing: list[str]) -> None:
@@ -1873,12 +1884,12 @@ def core_files_root(core_file: Path, project_root: Path) -> Path:
 def _core_files_root(core_file: Path, project_root: Path) -> Path:
     """Effective fileset root for an authoritative core.
 
-    Explicit stealth mode projects cores from ``.booley/cores`` into
-    the repository root before FuseSoC resolution.  Cheap YAML readers keep
+    Explicit stealth mode roots a core's filesets in ``.booley/cores`` at the
+    repository root: the FuseSoC launcher does it.  Cheap YAML readers keep
     reading the authoritative file, so they must apply the same root semantics.
     Legacy hidden cores retain core-directory-relative behavior.
     """
-    if projection_enabled(project_root) and is_stealth_core(project_root, core_file):
+    if stealth_cores_enabled(project_root) and is_stealth_core(project_root, core_file):
         return project_root
     return core_file.parent
 
@@ -2316,21 +2327,101 @@ def _restore_tb_tags(
     return replace(resolved, files=files)
 
 
-def _find_edam(build_root: Path, target: str, vlnv: str) -> Path:
-    """Locate the ``.eda.yml`` that FuseSoC wrote for *vlnv*'s *target* under *build_root*.
+def _target_work_dir_name(core_file: Path, target: str) -> str:
+    """Return FuseSoC's work directory name for *target* in *core_file*."""
+    try:
+        core = FuseSocCore(parser=fusesoc_core_parser(), core_file=str(core_file))
+        flags = core.get_flags(target)
+        flow = core.get_flow({"target": target, **flags})
+    except (SyntaxError, ImportError, ValueError, RuntimeError, OSError, yaml.YAMLError):
+        return target
+    if flow:
+        return target
+    eda_tool = flags.get("tool")
+    return f"{target}-{eda_tool}" if isinstance(eda_tool, str) and eda_tool else target
 
-    FuseSoC lays a run out as ``<build_root>/<core>/<target>/<core>.eda.yml``
-    (Flow API) or ``<build_root>/<core>/<target>-<tool>/<core>.eda.yml``
-    (tool API), where ``<core>`` is the sanitized VLNV. Only that path is
-    accepted, so a build root shared by several cores never yields another
-    core's EDAM; when it is missing the lookup raises instead.
-    """
+
+def _expected_edam_path(build_root: Path, target: str, vlnv: str, core_file: Path) -> Path:
+    """Return the exact ``.eda.yml`` path FuseSoC writes for *vlnv*'s *target*."""
     core = Vlnv(vlnv).sanitized_name
-    matches = sorted(build_root.glob(f"{core}/{target}/{core}.eda.yml"))
-    if not matches:
-        matches = sorted(build_root.glob(f"{core}/{target}-*/{core}.eda.yml"))
-    if matches:
-        return matches[0]
+    work_dir = _target_work_dir_name(core_file, target)
+    return build_root / core / work_dir / f"{core}.eda.yml"
+
+
+def _edam_owner_path(expected_edam: Path) -> Path:
+    """Return the Target-ownership marker stored beside *expected_edam*'s work directory."""
+    return expected_edam.parent.parent / f".booley-target-{expected_edam.parent.name}"
+
+
+def _read_edam_owner(expected_edam: Path) -> tuple[str, str] | None:
+    """Read ``(canonical_vlnv, target)`` from *expected_edam*'s ownership marker, if present."""
+    try:
+        lines = _edam_owner_path(expected_edam).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    return (lines[0], lines[1]) if len(lines) >= 2 and lines[0] and lines[1] else None
+
+
+def _other_target_at_work_dir(core_file: Path, target: str, work_dir: str) -> str | None:
+    """Return another Target in *core_file* that maps to *work_dir*, if any."""
+    try:
+        targets = as_dict(read_core(core_file).get("targets"))
+    except FuseSocError:
+        return None
+    if targets is None:
+        return None
+    for other in sorted(targets):
+        if other != target and _target_work_dir_name(core_file, other) == work_dir:
+            return other
+    return None
+
+
+def _guard_edam_ownership(
+    expected_edam: Path, *, build_root: Path, target: str, vlnv: str, core_file: Path
+) -> None:
+    """Reject another core or Target reusing *expected_edam*'s FuseSoC work directory."""
+    if not expected_edam.is_file():
+        return
+    canonical_vlnv = str(Vlnv(vlnv))
+    owner = _read_edam_owner(expected_edam)
+    if owner is not None:
+        if owner != (canonical_vlnv, target):
+            owner_vlnv, owner_target = owner
+            raise TargetResolutionError(
+                f"Target {target!r} ({canonical_vlnv}) collides with Target {owner_target!r} "
+                f"({owner_vlnv}) at {expected_edam.parent} under {build_root}; "
+                "use separate build roots for colliding Targets"
+            )
+        return
+    other = _other_target_at_work_dir(core_file, target, expected_edam.parent.name)
+    if other is not None:
+        raise TargetResolutionError(
+            f"Target {target!r} ({canonical_vlnv}) collides with unmarked EDAM that may belong "
+            f"to Target {other!r} at {expected_edam.parent} under {build_root}; "
+            "use separate build roots for colliding Targets"
+        )
+
+
+def _prepare_expected_edam(build_root: Path, *, target: str, vlnv: str, core_file: Path) -> Path:
+    """Guard ownership, reserve the marker, and clear *target*'s stale EDAM before setup."""
+    expected_edam = _expected_edam_path(build_root, target, vlnv, core_file)
+    _guard_edam_ownership(
+        expected_edam, build_root=build_root, target=target, vlnv=vlnv, core_file=core_file
+    )
+    atomic_write_text(
+        _edam_owner_path(expected_edam),
+        f"{Vlnv(vlnv)}\n{target}\n",
+        mode=None,
+        durability=Durability.NONE,
+    )
+    expected_edam.unlink(missing_ok=True)
+    return expected_edam
+
+
+def _find_edam(expected_edam: Path, *, build_root: Path, target: str, vlnv: str) -> Path:
+    """Verify that FuseSoC wrote *expected_edam* for *vlnv*'s *target* under *build_root*."""
+    if expected_edam.is_file():
+        return expected_edam
     others = len(list(build_root.rglob("*.eda.yml")))
     detail = f"; {others} EDAMs of other resolutions are present" if others else ""
     raise TargetResolutionError(
@@ -2342,35 +2433,33 @@ def setup_command_for_handle(
     handle: TargetHandle,
     *,
     build_root: Path | str,
-    resolution_vlnv: str | None = None,
-    fusesoc_cmd: Sequence[str] = DEFAULT_FUSESOC_CMD,
+    fusesoc_cmd: Sequence[str] | None = None,
     backend_arguments: Sequence[str] = (),
-    library_plan: CoreLibraryPlan | None = None,
     export: bool = True,
+    option_patch: OptionPatch | None = None,
 ) -> list[str]:
     """Build FuseSoC setup argv from catalog-authorized Target facts.
 
-    *library_plan* replaces the Project's own prepared library view, e.g. with
-    a per-build private mirror. ``export=False`` adds ``--no-export``: the EDAM then
+    ``export=False`` adds ``--no-export``: the EDAM then
     names each file at its original place instead of a copy under the work root.
+    An *option_patch* runs FuseSoC through the launcher, which applies it.
     """
     root = require_current_target_handle(handle)
     try:
-        if library_plan is None:
-            library_plan = prepare_core_library_plan(root)
-        library_plan.operational_core(handle.core_file)
-    except (CoreProjectionError, OSError) as exc:
-        raise TargetResolutionError(f"could not project stealth cores: {exc}") from exc
+        library_plan = prepare_core_library_plan(root)
+    except (StealthCoreLinkError, OSError) as exc:
+        raise TargetResolutionError(f"could not read the stealth core library: {exc}") from exc
     return _setup_argv(
         library_plan,
         target_name=handle.name,
-        vlnv=resolution_vlnv or handle.vlnv,
+        vlnv=handle.vlnv,
         flow=handle.flow,
         eda_tool=handle.eda_tool,
         build_root=Path(build_root),
         fusesoc_cmd=fusesoc_cmd,
         backend_arguments=backend_arguments,
         export=export,
+        option_patch=option_patch,
     )
 
 
@@ -2391,6 +2480,25 @@ def require_current_target_handle(
     return root
 
 
+def _fusesoc_prefix(
+    roots: tuple[Path, Path] | None,
+    fusesoc_cmd: Sequence[str] | None,
+    option_patch: OptionPatch | None,
+) -> list[str]:
+    """The command that starts FuseSoC: plain, or through the launcher when it has options."""
+    stealth_root, project_root = roots or (None, None)
+    options = launcher_options(
+        stealth_core_root=stealth_root, project_root=project_root, option_patch=option_patch
+    )
+    if not options:
+        return list(fusesoc_cmd or DEFAULT_FUSESOC_CMD)
+    if fusesoc_cmd is None:
+        return launcher_command(
+            stealth_core_root=stealth_root, project_root=project_root, option_patch=option_patch
+        )
+    return [*fusesoc_cmd, *options]
+
+
 def _setup_argv(
     library_plan: CoreLibraryPlan,
     *,
@@ -2399,10 +2507,12 @@ def _setup_argv(
     flow: str | None,
     eda_tool: str | None,
     build_root: Path,
-    fusesoc_cmd: Sequence[str],
+    fusesoc_cmd: Sequence[str] | None,
     backend_arguments: Sequence[str] = (),
     export: bool = True,
+    option_patch: OptionPatch | None = None,
 ) -> list[str]:
+    prefix = _fusesoc_prefix(library_plan.launcher_roots, fusesoc_cmd, option_patch)
     flag_args = ["--flag", f"tool_{eda_tool}"] if flow and eda_tool else []
     library_args = [
         argument
@@ -2411,7 +2521,7 @@ def _setup_argv(
     ]
     backend_args = [f"--make_options={' '.join(backend_arguments)}"] if backend_arguments else []
     return [
-        *fusesoc_cmd,
+        *prefix,
         *library_args,
         "run",
         "--build-root",
@@ -2434,11 +2544,14 @@ def _run_setup_command(
     target: str,
     vlnv: str,
     source_ref: TargetRef,
-    fusesoc_cmd: Sequence[str],
     env: Mapping[str, str] | None,
     runner: Callable[..., subprocess.CompletedProcess[str]],
+    option_patch: OptionPatch | None = None,
 ) -> ResolvedTarget:
     logger.debug("resolving target via: %s", " ".join(cmd))
+    expected_edam = _prepare_expected_edam(
+        build_root, target=target, vlnv=vlnv, core_file=source_ref.core_file
+    )
     child_env = dict(env) if env is not None else {**os.environ}
     if env is None:
         # Generators and core hooks read this checkout's inputs (ADR 0082); a failed
@@ -2450,9 +2563,7 @@ def _run_setup_command(
     except OSError as exc:
         diagnostic = str(exc).strip()
         detail = f": {diagnostic}" if diagnostic else " with no diagnostic output"
-        raise TargetResolutionError(
-            f"could not invoke fusesoc ({fusesoc_cmd[0]}){detail}"
-        ) from exc
+        raise TargetResolutionError(f"could not invoke fusesoc ({cmd[0]}){detail}") from exc
     if proc.returncode != 0:
         diagnostic = proc.stderr.strip() or proc.stdout.strip()
         detail = f":\n{diagnostic}" if diagnostic else " with no diagnostic output"
@@ -2462,38 +2573,50 @@ def _run_setup_command(
             f"(exit {proc.returncode}){detail}{hint}"
         )
 
-    edam_path = _find_edam(build_root, target, vlnv)
+    edam_path = _find_edam(expected_edam, build_root=build_root, target=target, vlnv=vlnv)
     resolved = parse_edam(edam_path, target=target, vlnv=vlnv)
+    if option_patch is not None:
+        _confirm_option_patch(option_patch, edam_path, target)
     return _restore_tb_tags(resolved, project_root=project_root, source_ref=source_ref)
+
+
+def _confirm_option_patch(option_patch: OptionPatch, edam_path: Path, target: str) -> None:
+    """Fail unless the parsed build description carries *option_patch*."""
+    edam = as_dict(yaml.safe_load(edam_path.read_text(encoding="utf-8"))) or {}
+    problems = option_patch.unconfirmed(edam)
+    if problems:
+        raise TargetResolutionError(
+            f"Target {target!r}: the option patch is not in the resolved build description "
+            f"{edam_path}: {'; '.join(problems)}"
+        )
 
 
 def resolve_target_handle(
     handle: TargetHandle,
     *,
     build_root: Path | str,
-    resolution_vlnv: str | None = None,
-    fusesoc_cmd: Sequence[str] = DEFAULT_FUSESOC_CMD,
+    fusesoc_cmd: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     backend_arguments: Sequence[str] = (),
-    library_plan: CoreLibraryPlan | None = None,
     export: bool = True,
+    option_patch: OptionPatch | None = None,
 ) -> ResolvedTarget:
     """Resolve a catalog-authorized handle without selecting its token again.
 
     ``export=False`` resolves without FuseSoC's copy of the sources (``--no-export``).
+    An *option_patch* is applied by the launcher and confirmed in the parsed build description.
     """
     root = require_current_target_handle(handle)
     build = Path(build_root)
-    vlnv = resolution_vlnv or handle.vlnv
+    vlnv = handle.vlnv
     cmd = setup_command_for_handle(
         handle,
         build_root=build_root,
-        resolution_vlnv=resolution_vlnv,
         fusesoc_cmd=fusesoc_cmd,
         backend_arguments=backend_arguments,
-        library_plan=library_plan,
         export=export,
+        option_patch=option_patch,
     )
     source_ref = TargetRef(
         name=handle.name,
@@ -2514,7 +2637,7 @@ def resolve_target_handle(
         target=handle.name,
         vlnv=vlnv,
         source_ref=source_ref,
-        fusesoc_cmd=fusesoc_cmd,
         env=env,
         runner=runner,
+        option_patch=option_patch,
     )

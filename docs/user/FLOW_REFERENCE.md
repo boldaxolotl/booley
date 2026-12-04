@@ -41,8 +41,8 @@ for the whole suite:
 The agent replies with the verdict and the paths to the report and logs.
 
 To run a Flow yourself, type these in a
-[container terminal](USAGE.md#read-this-first): a T3 Code thread's terminal, or
-`booley session enter` on the host.
+[container terminal](USAGE.md#read-this-first): a Booley UI thread's terminal,
+or `booley session enter` on the host.
 
 ```bash
 booley flow                                   # list the Flows
@@ -61,7 +61,7 @@ it keeps running as a background Job and the call returns a `run_id`. With
 several Jobs running, call `booley_poll` with no `run_id`: it returns the
 result of whichever Job you started finishes first and says which others are
 still running, or that there is nothing to wait for. Pass a `run_id` to wait for
-one specific Job. Jobs started by another T3 Code thread, another Codex
+one specific Job. Jobs started by another Booley UI thread, another Codex
 conversation, or a nested Specialist are not included. Every Booley MCP tool
 response ends with one line for each finished Job you started but have not
 polled yet (up to ten, then a count of the rest; input prompts carry none).
@@ -149,9 +149,12 @@ from the agent's shell, Booley prints plain timestamped `[booley-progress]`
 lines instead: one per new step, plus one every five seconds with any new
 output.
 
-When Simulation runs several tests in parallel (their memory reservations fit
-the Memory Budget; see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)), each running test
-gets its own progress row and output lines, labelled `lane=<test>/<attempt>`.
+Simulation runs tests one at a time by default. When it runs several in
+parallel (each Test Run has its own
+[run directory](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) and their
+memory reservations fit the
+[Memory Budget](CONFIG.md#jobs--concurrency-jobs)), each running test gets its
+own progress row and output lines, labelled `lane=<test>/<attempt>`.
 
 On a terminal, Booley prints the log paths once, on one line, after the verdict.
 In redirected output it prints them before the run starts and again after the
@@ -161,7 +164,7 @@ verdict:
 - `run.log`: a capped snapshot of the latest output.
 
 The paths are inside the Sandbox. To follow a run from a second container
-terminal, such as another terminal in the T3 Code thread:
+terminal, such as another terminal in the Booley UI thread:
 
 ```bash
 tail -f <printed tool-output.log path>
@@ -203,9 +206,8 @@ Flow's page says which files in it to open.
 **Dry runs.** `--dry-run` prints a JSON plan of each unit of work: Target,
 sources, constraints, parameters, and the exact commands. It exits `0` when
 everything can be planned and `2` otherwise, still showing the parts that
-could be planned. An ordinary or coverage `sim` dry run lists each Target's
-pending Simulation Record work items instead, and an ordinary or coverage
-`sim` planning failure names every error without a partial plan.
+could be planned. An ordinary or coverage `sim` dry run instead prints how
+many work items each Target has pending.
 
 When a Flow fails for a reason you can't explain, run `booley doctor` (see
 [Doctor](DOCTOR.md)). If Booley itself seems wrong, report it

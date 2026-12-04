@@ -184,7 +184,7 @@ def lint_pair(tmp_path, monkeypatch):
         )
     )
 
-    def resolve(target, *, build_root, library_plan=None, **_kwargs):
+    def resolve(target, *, build_root, **_kwargs):
         return fusesoc_registry.ResolvedTarget(
             name=target.selector,
             vlnv=target.vlnv,
@@ -569,6 +569,7 @@ def test_pre_sim_observed_without_changing_evidence(tmp_path):
             timeout_s=SUBPROCESS_TIMEOUT_S,
             resource_flags=(),
             commands=("printf 'hook out\\n'; printf 'hook err\\n' >&2",),
+            run_cwd=Path("run"),
         )
         assert evidence is not None
         return (evidence.status, evidence.returncode, evidence.stdout_tail, evidence.stderr_tail)
@@ -631,7 +632,7 @@ def prepare_synth_unit(flow, tmp_path, monkeypatch):
     monkeypatch.setattr(
         flow, "_interpret_boundary_run", lambda *args, **_: (SimpleNamespace(), args[2].stdout)
     )
-    return flow._run_single_config, build / "yosys.log", "src/c/top.v:3: real file-only line"
+    return flow._execute_target, build / "yosys.log", "src/c/top.v:3: real file-only line"
 
 
 def prepare_fpga_unit(flow, tmp_path, monkeypatch):
@@ -654,7 +655,7 @@ def prepare_fpga_unit(flow, tmp_path, monkeypatch):
         project_paths=ProjectSourcePaths(BUILD_NAMES),
     )
     monkeypatch.setattr(flow, "_prepare_fpga_command", lambda _: prepared)
-    return flow._run_single_target, log, "src/c/top.v:3: fresh implementation line"
+    return flow._execute_target, log, "src/c/top.v:3: fresh implementation line"
 
 
 @pytest.mark.parametrize(

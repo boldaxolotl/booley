@@ -4,7 +4,7 @@ Holds the console output helpers, the per-step result record, the mutable
 :class:`InitContext` threaded through every init step, and the single
 clobber-guarded file writer (:func:`guarded_write`) every scaffolding step
 uses. Extracted from ``init_cmd.py`` so the sibling step modules
-(``init_docker_image``, ``init_git_hooks``, ``init_skills``) can build on this
+(``init_git_hooks``, ``init_skills``) can build on this
 foundation without importing back from the coordinator, which would be a
 circular import.
 
@@ -124,7 +124,7 @@ class InitContext:
     show_step_banners: bool = True
     #: Never rewrite an existing tracked file: steps that would only inspect and
     #: report (``warn``) what ``booley init`` applies. Creating missing files, Git
-    #: configuration, ``.git/`` content and untracked projections stay applied.
+    #: configuration and ``.git/`` content stay applied.
     preserve_tracked_content: bool = False
     #: Display number of the last step banner printed by :meth:`step_banner`.
     #: A step's *identity* is its ``record`` key, never this number.

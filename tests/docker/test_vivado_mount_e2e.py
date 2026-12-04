@@ -20,7 +20,6 @@ from pathlib import Path
 
 import pytest
 from tests import eda_grant_support
-from tests.devcontainer_spec_support import build_spec
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
@@ -28,9 +27,8 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET, wrapper_sha256
 from booley.harness import host_sidecars
 from booley.runtime import devcontainer as dc
+from booley.runtime import host_docker, session_runtime
 from booley.runtime import session_issuance as runtime_spec
-from booley.runtime import session_runtime
-from booley.runtime.platform_paths import docker_mount_path
 
 _IMAGE = os.environ.get("BOOLEY_VIVADO_E2E_IMAGE", "booley-sandbox")
 _VIVADO_ENV = "BOOLEY_VIVADO_ROOT"
@@ -56,17 +54,17 @@ def _require_prerequisites() -> tuple[str, Path]:
         probe = run_bounded_child([docker, kind, "inspect", name], timeout=2 * hang_guard_s())
         if probe.returncode != 0:
             pytest.skip(f"Docker {kind} {name!r} is absent; run `booley init --force`")
-    fix_hint = (
-        f"Docker network {dc.EGRESS_NETWORK!r} is not host-isolated; "
-        "stop Sessions, remove the stale network and booley-proxy, then run "
-        "`booley init --force`"
+    network = next(
+        finding
+        for finding in host_sidecars.inspect_sidecars(None).findings
+        if finding.resource == "network"
     )
-    try:
-        host_isolated = host_sidecars._inspect_network(host_sidecars._DockerCli()).current
-    except host_sidecars.SidecarError as exc:
-        pytest.fail(f"{fix_hint} ({exc})")
-    if not host_isolated:
-        pytest.fail(fix_hint)
+    if network.state is not host_sidecars.SidecarState.CURRENT:
+        pytest.fail(
+            f"Docker network {dc.EGRESS_NETWORK!r} is not host-isolated; "
+            "stop Sessions, remove the stale network and booley-proxy, then run "
+            f"`booley init --force` ({network.detail})"
+        )
     return docker, root
 
 
@@ -80,20 +78,10 @@ def _issue_runtime(workspace: Path, vivado_root: Path) -> None:
     authority.register_installation("vivado_2025_2", "vivado", vivado_root)
     eda_grant_support.add_grant(workspace, "vivado", installation="vivado_2025_2")
 
-    def build(inputs: runtime_spec.SessionSpecInputs) -> dict:
-        return build_spec(
-            dc.APP_NONE,
-            image=_IMAGE,
-            booley_dir_source=docker_mount_path(inputs.project_data_source),
-            mcp_start_command=dc.mcp_post_start_command(),
-            trusted_eda_mounts=inputs.trusted_eda_mounts,
-            protected_devcontainer_source=str((workspace / ".devcontainer").resolve()),
-            fixed_container_env=dict(inputs.fixed_container_environment),
-        )
-
-    # The fixture enables the fpga Flow, so preview requests the registered Vivado.
-    prepared = runtime_spec.preview(workspace, build)
-    runtime_spec.issue_prepared(workspace, prepared)
+    # The fixture enables the fpga Flow, so issuance requests the registered Vivado.
+    image_id = host_docker.image_id(_IMAGE)
+    assert image_id is not None
+    runtime_spec.issue(runtime_spec.IssuanceRequest(workspace, image_id, agent_app=dc.APP_NONE))
 
 
 def _assert_runtime_boundary(docker: str, container: str) -> None:

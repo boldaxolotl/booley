@@ -34,9 +34,9 @@ _Avoid_: Project bootstrap, machine setup, installation
 
 **Project Initialization**:
 Idempotent, location-neutral reconciliation of one codebase's Project files
-(Booley Directory, Git integration, guidance links, core projections), making it
-a **Project** without interpreting its design and without Docker, host
-credentials or **Sandbox Issuance** ([ADR
+(Booley Directory, Git integration, guidance links), making it a **Project**
+without interpreting its design and without Docker, host credentials or
+**Sandbox Issuance** ([ADR
 0085](adr/0085-run-project-initialization-anywhere.md)).
 _Avoid_: Project bootstrap, Project enrollment, Project Setup
 
@@ -73,7 +73,8 @@ The isolated environment, one per opened project folder, where all Booley work
 executes: file access, shell, git, EDA subprocesses, MCP servers, logs, and
 secrets. Its **Sandbox Policy** is the shared isolation rule set for mounts,
 credentials, memory, process limits, capabilities, and egress. Docker by
-default.
+default. Egress goes through the egress proxy, and the Sandbox's enforcement
+layer blocks direct egress unless it is an **Unproxied Sandbox**.
 _Avoid_: Session Runtime, Session Container, Docker Session, MCP sandbox; per-Flow network policy (for Sandbox Policy)
 
 **Sandbox Image**:
@@ -94,7 +95,7 @@ A Measurement reports edits to them as protected-set changes.
 _Avoid_: frozen file, locked config, Scope
 
 **Session**:
-One agent client thread working in one checkout: a T3 Code thread, or a
+One agent client thread working in one checkout: a **Booley UI** thread, or a
 Claude or Codex conversation. A Job records the Session that started it.
 _Avoid_: connection, tab, MCP session, Sandbox session
 
@@ -114,7 +115,10 @@ _Avoid_: design verification, Ticket Preflight, acceptance gate
 A **Sandbox** that explicitly opts out of Booley's egress proxy, so agents and
 tools reach the network the platform provides, such as a Codespace. It is never
 inferred; Doctor keeps it visible as the waivable WARN `sandbox.unproxied` ([ADR
-0077](adr/0077-declare-unproxied-sandboxes-explicitly.md)).
+0077](adr/0077-declare-unproxied-sandboxes-explicitly.md)). It is the declared
+way out when direct egress is open: with the `egress-probes` Feature Flag on, a
+`proxy` Sandbox with open direct egress FAILs instead. The declaration is not a
+boundary, and a process can set it for itself.
 _Avoid_: no proxy, open egress, direct egress
 
 **EDA Provisioning**:
@@ -340,6 +344,13 @@ none is found after a clean run, the result is inconclusive.
 _Avoid_: regex, marker, exit-code-only verdict
 
 ### Presentation
+
+**Booley UI**:
+The web user interface the Sandbox serves to your browser, built on open-source
+[T3 Code](https://github.com/pingdotgg/t3code). It hosts Developer Agent
+threads, their terminals, their worktrees, and the **Booley Dashboard** panel.
+_Avoid_: T3 Code (in user docs, except when crediting the project), T3, web
+app, frontend
 
 **Booley Dashboard**:
 The web page, one per worktree and served from inside the Sandbox, of that

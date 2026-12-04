@@ -39,6 +39,7 @@ def test_each_target_handle_resolves_its_own_project_configuration(tmp_path: Pat
             eda_tool="icarus",
             timeout_s=hang_guard_s(),
             resource_flags=(),
+            run_cwd=Path("run"),
         )
         assert outcome is not None
         assert outcome.status == "passed"
@@ -64,6 +65,7 @@ def test_pre_sim_commands_record_their_peak_per_target(
             eda_tool="icarus",
             timeout_s=hang_guard_s(),
             resource_flags=("trace",),
+            run_cwd=Path("run"),
         )
         assert outcome is not None and outcome.status == "passed"
 
@@ -103,6 +105,7 @@ def test_an_oom_killed_pre_sim_command_is_its_work_items_kill(
             eda_tool="icarus",
             timeout_s=hang_guard_s(),
             resource_flags=(),
+            run_cwd=Path("run"),
         )
         assert evidence is not None and evidence.status == "failed"
         assert work_item_attempt_requeues(passed=False) is limit_reached

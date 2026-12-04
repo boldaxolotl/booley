@@ -50,7 +50,7 @@ from booley.bwave.waveform_store import ExistingStorePolicy, convert_vcd, inspec
 from booley.core.booley_dir import resolve_authoritative_booley_dir
 from booley.core.booley_dir_pin import BooleyDirPinError
 from booley.core.booley_layout import BooleyLayoutError
-from booley.core.boundary import BoundaryError
+from booley.core.boundary import BoundaryError, as_dict
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.core.host_shell import quote_arg
@@ -88,6 +88,29 @@ class SessionStore:
         if path.is_absolute() or self.checkout is None:
             return path
         return self.checkout / path
+
+    def named_traces(self) -> frozenset[Path]:
+        """The traces this store's sessions name, symlinks resolved.
+
+        Empty for the temporary-directory store: it is shared by every checkout outside a
+        Project, so it grants nothing.
+        """
+        if self.checkout is None:
+            return frozenset()
+        entries: object = _load_sessions(self)  # a hand-edited file may hold any JSON
+        sessions = as_dict(entries)
+        if sessions is None:
+            return frozenset()
+        named: set[Path] = set()
+        for entry in sessions.values():
+            trace = (as_dict(entry) or {}).get("trace")
+            if not isinstance(trace, str) or not trace:
+                continue
+            try:
+                named.add(self.trace_path(trace).resolve())
+            except (OSError, RuntimeError):  # one unresolvable alias must not refuse the others
+                continue
+        return frozenset(named)
 
 
 def _temporary_store() -> SessionStore:
@@ -529,6 +552,11 @@ class MarkerLookup:
                 )
             return None
         return self._markers[token]
+
+
+def alias_markers(alias: str) -> dict[str, int]:
+    """Return the stored Markers for *alias* in the current session store."""
+    return _get_markers(_load_sessions(), alias)
 
 
 def _marker_set(sessions: dict, alias: str, extra: list[str], store: SessionStore) -> None:

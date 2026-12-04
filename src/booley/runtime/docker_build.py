@@ -234,6 +234,11 @@ def _run_captured(
     return DockerBuildResult(None if timed_out else process.returncode, timed_out, diagnostics)
 
 
+#: Every Sandbox Image build. BuildKit's default provenance attestation differs on
+#: every build, and on the containerd image store the image ID covers it.
+SANDBOX_IMAGE_BUILD = ("docker", "build", "--provenance=false")
+
+
 def run_docker_build(
     command: Sequence[str],
     *,

@@ -38,7 +38,7 @@ def main_project(tmp_path: Path, *, relative: str = ".booley", toml: str = "") -
     init_repo(main)
     (main / relative).mkdir(parents=True)
     (main / relative / "booley.toml").write_text("", encoding="utf-8")
-    (main / "README.md").write_text("fixture\n", encoding="utf-8")
+    (main / "fixture.txt").write_text("fixture\n", encoding="utf-8")
     if toml:
         (main / "booley.toml").write_text(toml, encoding="utf-8")
     if relative == ".booley":
@@ -129,3 +129,21 @@ def enter_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     monkeypatch.chdir(worktree)
     reset_cache()
     return main / ".booley", worktree
+
+
+def committed_linked_worktree(
+    root: Path, location: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> Path:
+    """Commit *root* as a Git checkout and add a detached linked worktree at *location*.
+
+    *path* is the search path with Git, for tests whose Docker fake replaced it.
+    """
+    from tests.project_runtime_git_support import git
+
+    with monkeypatch.context() as patch:
+        patch.setenv("PATH", path)
+        init_repo(root)
+        (root / "fixture.txt").write_bytes(b"fixture\n")
+        commit_all(root)
+        git(root, "worktree", "add", "-q", "--detach", str(location))
+    return location

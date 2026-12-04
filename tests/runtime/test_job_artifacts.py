@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
+from tests.conftest import symlink_or_skip
 from tests.sharing_error_support import hold_opens
 
 from booley.flows.progress_lifecycle import progress_document
@@ -175,6 +176,24 @@ def test_scan_bounds(tmp_path, monkeypatch, file_limit, byte_limit):
     assert cache.diagnostics == [f"Job artifact history exceeds scan bound: {root}/sim"]
 
 
+@pytest.mark.parametrize("file_limit,byte_limit", [(2, 100000), (100, 30)])
+def test_job_directory_report_scan_bounds(tmp_path, monkeypatch, file_limit, byte_limit):
+    bound(monkeypatch, file_limit, byte_limit)
+    root = tmp_path / "jobs"
+    paths = [root / f"job-{n}" / "report.json" for n in range(3)]
+    for n, path in enumerate(paths):
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"number": n}))
+        os.utime(path, (100 + n, 100 + n))
+    reads = artifact_reads(monkeypatch)
+    cache = JobArtifactCache(tmp_path)
+    cache.begin()
+    found = [cache.find_job_report(root, f"job-{n}") for n in range(3)]
+    assert found == [None, ({"number": 1}, paths[1]), ({"number": 2}, paths[2])]
+    assert sorted(reads) == paths[1:]
+    assert cache.diagnostics == [f"Job artifact history exceeds scan bound: {root}"]
+
+
 @pytest.mark.parametrize("bad", ["invalid", "[]", '{"run_id": 1}'])
 def test_invalid_documents_reused_until_metadata_changes(tmp_path, monkeypatch, bad):
     root = tmp_path / "jobs"
@@ -313,3 +332,64 @@ def test_artifact_read_sharing_error(tmp_path, monkeypatch, held, found):
         assert result is None
         assert len(cache.diagnostics) == 1
         assert cache.diagnostics[0].startswith(f"Job artifact unavailable: {path}: ")
+
+
+def test_malformed_job_owned_reports_retain_path_without_metadata(tmp_path, monkeypatch):
+    root = tmp_path / "jobs"
+    cases = {
+        "bad-json": b"{not json",
+        "bad-utf8": b"\xff\xfe\x80",
+        "utf16-bom": json.dumps({"run_id": "utf16-bom", "passed": True}).encode("utf-16"),
+        "non-object": b"[1, 2, 3]",
+        "deep-json": b"[" * 2000 + b"]" * 2000,
+    }
+    job_paths = {k: root / k / "report.json" for k in cases}
+    flow_paths = {
+        k: tmp_path / "flow-reports" / "sim" / f"flow-{k}" / "report.json" for k in cases
+    }
+    for key, payload in cases.items():
+        for path in (job_paths[key], flow_paths[key]):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(payload)
+    for path, payload in (
+        (tmp_path / "flow-reports" / "sim" / "1" / "report.json", b"{not json"),
+        (root / "too-big" / "report.json", b"{" + b" " * (2 * 1024 * 1024)),
+    ):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(payload)
+
+    reads, cache = artifact_reads(monkeypatch), JobArtifactCache(tmp_path)
+    for refresh in range(2):
+        cache.begin()
+        assert all(cache.find_job_report(root, k) == (None, p) for k, p in job_paths.items())
+        assert all(
+            cache.find(root, "sim", f"flow-{k}", "report") == (None, p)
+            for k, p in flow_paths.items()
+        )
+        assert cache.find(root, "sim", "1", "report") is None
+        assert cache.find_job_report(root, "too-big") is None
+        cache.complete()
+        if refresh == 1:
+            assert reads == []
+        reads.clear()
+
+    bound(monkeypatch, 1)
+    cache.begin()
+    assert sum(cache.find_job_report(root, k) is not None for k in job_paths) == 1
+    assert any("scan bound" in d for d in cache.diagnostics)
+
+
+def test_malformed_symlinked_job_report_is_rejected(tmp_path):
+    root = tmp_path / "jobs"
+    real = root / "bad-json" / "report.json"
+    real.parent.mkdir(parents=True)
+    real.write_bytes(b"{not json")
+    linked = root / "symlinked" / "report.json"
+    linked.parent.mkdir(parents=True)
+    symlink_or_skip(linked, real)
+
+    cache = JobArtifactCache(tmp_path)
+    cache.begin()
+    assert cache.find_job_report(root, "bad-json") == (None, real)
+    assert cache.find_job_report(root, "symlinked") is None
+    cache.complete()

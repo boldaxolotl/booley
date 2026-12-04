@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
-import os
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,10 +10,11 @@ import pytest
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolRequestParams
 
-from booley.mcp import agent_thread, server, session_peer
+from booley.mcp import agent_thread, server
 from booley.mcp.application import McpApplication, McpDispatchResult, McpInputRequired
 from booley.runtime import job_records
-from tests.time_budget import hang_guard_s
+
+T3_THREAD_HEADER = "X-Booley-T3-Thread"  # The header contract, not the constant under test.
 
 
 def context():
@@ -61,6 +58,8 @@ async def test_all_application_dispatch_paths_get_same_explicit_identity(monkeyp
     )
     assert [request.agent.thread for _arguments, request in observed] == ["one", "two"]
     assert all(arguments == {"work_dir": "/fixture"} for arguments, _request in observed)
+    resolved = agent_thread.resolve_agent_thread("codex-mcp-client", {"threadId": "one"}, None)
+    assert resolved == agent_thread.AgentThread("codex", "one")
 
 
 @pytest.mark.asyncio
@@ -98,50 +97,23 @@ def test_job_record_is_stamped_with_the_submitting_call(tmp_path, monkeypatch, e
     assert Path(rec.work_dir).resolve() == (explicit or tmp_path).resolve()
 
 
-_NEEDS_PROC = pytest.mark.skipif(
-    sys.platform != "linux", reason="reads the caller's environment from /proc"
-)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("client_name", "thread_meta", "peer", "t3_thread", "expected", "owner"),
+    ("client_name", "thread_meta", "thread_header", "expected", "owner"),
     [
         pytest.param(
-            "claude-code",
-            None,
-            "child",
-            "t3-1",
-            ("claude", "t3-1"),
-            "mcp-test|claude:t3-1",
-            id="claude-t3",
-            marks=_NEEDS_PROC,
+            "claude-code", None, "t3-1", ("claude", "t3-1"), "mcp-test|claude:t3-1", id="claude-t3"
         ),
+        pytest.param("claude-code", None, None, ("claude", None), None, id="neither"),
+        pytest.param("claude-code", None, "", ("claude", None), None, id="claude-empty"),
         pytest.param(
-            "claude-code",
-            None,
-            "child",
-            None,
-            ("claude", None),
-            None,
-            id="neither",
-            marks=_NEEDS_PROC,
+            "claude-code", None, "${T3CODE_THREAD_ID:-}", ("claude", None), None, id="raw"
         ),
-        pytest.param(
-            "cursor",
-            None,
-            "child",
-            "t3-1",
-            (None, None),
-            None,
-            id="other-client",
-            marks=_NEEDS_PROC,
-        ),
+        pytest.param("cursor", None, "t3-1", (None, None), None, id="other-client"),
         pytest.param(
             "codex-mcp-client",
             "cx-1",
-            None,
-            None,
+            "t3-1",
             ("codex", "cx-1"),
             "mcp-test|codex:cx-1",
             id="codex",
@@ -149,70 +121,18 @@ _NEEDS_PROC = pytest.mark.skipif(
     ],
 )
 async def test_job_records_the_agent_client_and_thread(
-    tmp_path, monkeypatch, client_name, thread_meta, peer, t3_thread, expected, owner
+    tmp_path, monkeypatch, client_name, thread_meta, thread_header, expected, owner
 ):
-    from booley.runtime.pid import capture_process_identity
     from booley.runtime.session_paths import session_jobs_dir
 
-    # A peer is a real process with, or without, the thread variable of T3 Code in its
-    # environment.
-    environment = {k: v for k, v in os.environ.items() if k != "T3CODE_THREAD_ID"}
-    environment.update({} if t3_thread is None else {"T3CODE_THREAD_ID": t3_thread})
-    child = (
-        subprocess.Popen(
-            [sys.executable, "-c", f"import time; time.sleep({hang_guard_s()})"], env=environment
-        )
-        if peer == "child"
-        else None
-    )
-    try:
-        identity = {
-            None: None,
-            "child": None if child is None else capture_process_identity(child.pid),
-        }[peer]
-        monkeypatch.setattr(session_peer, "observed_peer", lambda _request: identity)
-        await _start_job(tmp_path, monkeypatch, client_name, thread_meta)
-    finally:
-        if child is not None:
-            child.kill()
-            child.wait()
+    await _start_job(tmp_path, monkeypatch, client_name, thread_meta, thread_header)
     (rec,) = job_records.list_records(session_jobs_dir())
     assert (rec.client, rec.thread) == expected
     assert rec.owner == (owner or "mcp-test")
     assert rec.work_dir is not None and Path(rec.work_dir).resolve() == tmp_path.resolve()
 
 
-@_NEEDS_PROC
-@pytest.mark.asyncio
-@pytest.mark.parametrize("exited", [True, False])
-async def test_a_claude_caller_that_cannot_be_read_records_no_thread(exited):
-    from dataclasses import replace
-
-    from booley.mcp.agent_thread import resolve_agent_thread
-    from booley.runtime.pid import capture_process_identity
-
-    # Either the process is gone (no environment to read) or its PID now names another process.
-    environment = {**os.environ, "T3CODE_THREAD_ID": "t3-1"}
-    child = subprocess.Popen(
-        [sys.executable, "-c", f"import time; time.sleep({hang_guard_s()})"], env=environment
-    )
-    try:
-        identity = capture_process_identity(child.pid)
-        assert identity is not None
-        if exited:
-            child.kill()
-            child.wait()
-        else:
-            identity = replace(identity, start_token=identity.start_token + 1)
-        agent = await resolve_agent_thread("claude-code", {}, identity)
-    finally:
-        child.kill()
-        child.wait()
-    assert agent is not None
-    assert (agent.client, agent.thread) == ("claude", None)
-
-
-async def _start_job(tmp_path, monkeypatch, client_name, thread_meta):
+async def _start_job(tmp_path, monkeypatch, client_name, thread_meta, thread_header=None):
     """Call a background Flow through the application as *client_name*."""
     from booley.mcp import job_ownership
     from tests.mcp_tools.test_mcp_dispatch import _FakeLifetime
@@ -246,8 +166,8 @@ async def _start_job(tmp_path, monkeypatch, client_name, thread_meta):
     )
     ctx = context()
     ctx.session.client_params.client_info.name = client_name
-    # A transport request with no peer to route by; the thread's peer is the one named above.
-    ctx.request = SimpleNamespace(headers={}, scope={})
+    headers = {} if thread_header is None else {T3_THREAD_HEADER: thread_header}
+    ctx.request = SimpleNamespace(headers=headers, scope={})
     meta = None if thread_meta is None else {"threadId": thread_meta}
     # Codex names no workspace here, so only its call passes ``work_dir``; the others omit it
     # and run in the server cwd.
@@ -268,60 +188,18 @@ def test_non_linux_pid_stamping_does_not_run_blocking_ps(tmp_path, monkeypatch):
     assert record.pid == 99 and record.process_identity is None
 
 
-@_NEEDS_PROC
-@pytest.mark.asyncio
-async def test_a_boundary_lookup_without_a_peer_is_retried(monkeypatch, tmp_path):
-    """A transient peer miss at the SDK boundary must not lose the Claude thread."""
-    from booley.mcp.peer_checkout import CallerCheckout
-    from tests.mcp_tools.test_peer_checkout import IDENTITY, fake_proc
-
-    proc = fake_proc(tmp_path / "proc", {50001: (IDENTITY.pid, None)})
-    (proc / str(IDENTITY.pid) / "environ").write_bytes(b"T3CODE_THREAD_ID=t3-1\0")
-    resolve = functools.partial(agent_thread.resolve_agent_thread, proc_root=proc)
-    # The server names no /proc of its own, so the thread read is pointed at the fake one.
-    monkeypatch.setattr(server, "resolve_agent_thread", resolve)
-    monkeypatch.setattr(session_peer, "observed_peer", lambda _request: IDENTITY)
+def test_a_codex_call_names_its_thread_without_a_peer_lookup():
     ctx = context()
-    ctx.session.client_params.client_info.name = "claude-code"
-    ctx.request = object()
-    request = await server._request_context(
-        ctx, CallToolRequestParams(name="ordinary"), CallerCheckout(None, tmp_path)
-    )
-    assert request.agent is not None and request.agent.thread == "t3-1"
-
-
-@pytest.mark.asyncio
-async def test_routed_checkout_survives_a_failing_peer_lookup(monkeypatch, tmp_path):
-    """Routing never depends on attribution: a failed lookup keeps the caller's checkout."""
-    from booley.mcp.peer_checkout import CallerCheckout
-
-    def broken(_request):
-        raise RuntimeError("lookup exploded")
-
-    monkeypatch.setattr(session_peer, "observed_peer", broken)
-    ctx = context()
-    ctx.session.client_params.client_info.name = "claude-code"
-    ctx.request = object()
-    request = await server._request_context(
-        ctx, CallToolRequestParams(name="ordinary"), CallerCheckout(None, tmp_path)
-    )
-    assert request.checkout == tmp_path and request.agent is None
-
-
-@pytest.mark.asyncio
-async def test_a_codex_call_names_its_thread_without_a_peer_lookup(monkeypatch):
-    looked_up = []
-    monkeypatch.setattr(session_peer, "observed_peer", looked_up.append)
-    ctx = context()
-    ctx.request = object()
+    ctx.request = SimpleNamespace(headers={T3_THREAD_HEADER: "t3-1"}, scope={})
     params = CallToolRequestParams(name="ordinary", _meta={"threadId": "cx-1"})
-    request = await server._request_context(ctx, params, None)
+    request = asyncio.run(server._request_context(ctx, params, None))
     assert request.agent == agent_thread.AgentThread("codex", "cx-1")
-    assert looked_up == []
+    # The thread is resolved from the call alone: nothing is awaited or looked up.
+    named = agent_thread.resolve_agent_thread("codex", {"threadId": "cx-1"}, ctx.request)
+    assert named == agent_thread.AgentThread("codex", "cx-1")
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("thread", ["", "t" * 1025, "a\nb", 7])
-async def test_an_invalid_thread_id_is_not_recorded(thread):
-    agent = await agent_thread.resolve_agent_thread("codex", {"threadId": thread}, None)
+def test_an_invalid_thread_id_is_not_recorded(thread):
+    agent = agent_thread.resolve_agent_thread("codex", {"threadId": thread}, None)
     assert agent == agent_thread.AgentThread("codex", None)

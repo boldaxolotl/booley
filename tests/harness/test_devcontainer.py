@@ -11,6 +11,7 @@ from booley.core import sandbox_layout
 from booley.runtime import devcontainer as dc
 from booley.runtime.incontainer_git_identity import GitIdentity, git_identity_environment
 from tests.devcontainer_spec_support import build_spec
+from tests.harness.session_support import isolate_session_cli, run_cli
 
 # ===========================================================================
 # build_devcontainer_spec
@@ -75,7 +76,7 @@ class TestBuildSpec:
         assert env["BOOLEY_MCP_DEVELOPER_AGENT"] == "1"
         assert env["BOOLEY_DIR"] == dc.BOOLEY_DIR_TARGET
 
-    def test_initialize_command_is_fixed_host_validator(self):
+    def test_initialize_command_is_fixed_host_validator(self, tmp_path, monkeypatch, capsys):
         for app in dc.SUPPORTED_APPS:
             assert build_spec(app)["initializeCommand"] == [
                 "booley",
@@ -84,6 +85,15 @@ class TestBuildSpec:
                 "--project",
                 "${localWorkspaceFolder}",
             ]
+        # Running the issued hook is the refusal that stops Reopen in Container.
+        isolate_session_cli(monkeypatch, tmp_path)
+        monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
+        monkeypatch.chdir(tmp_path)
+        hook = build_spec(dc.APP_NONE)["initializeCommand"]
+        argv = [arg.replace("${localWorkspaceFolder}", str(tmp_path)) for arg in hook[1:]]
+        result = run_cli(monkeypatch, argv)
+        error = capsys.readouterr().err
+        assert result == 2 and "booley session up" in error, "the issued hook must refuse"
 
     @pytest.mark.parametrize(
         ("options", "source"),

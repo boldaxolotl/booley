@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Protocol
@@ -105,6 +107,7 @@ class CoverageSource:
     native_path: str
     path: str
     kind: CoverageSourceKind
+    export_qualified: bool = False
 
 
 @dataclass(frozen=True)
@@ -117,12 +120,6 @@ class CoverageTarget:
     harness: CoverageHarness
     sources: tuple[CoverageSource, ...]
     custom_main_hooks: tuple[str, ...] = ()
-    foreign_paths: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
-    """Private-mirror export name -> Project-relative path, for isolated Projects.
-
-    Names a non-source file (a header) that a native record points at by the
-    path the build read it under, so reports never show the mirror.
-    """
 
 
 @dataclass(frozen=True)
@@ -263,6 +260,14 @@ class SimulationExecutionPort(Protocol):
 
 class AuthenticatedSimulationExecutionPort(SimulationExecutionPort, Protocol):
     """A Simulation execution seam that also binds one authenticated build image."""
+
+    def retaining_build_lease(self) -> AbstractContextManager[None]:
+        """Keep a build's slot lease until the context ends, so its image can be copied."""
+        ...
+
+    def set_pre_sim_evidence_sink(self, sink: Callable[[PreSimEvidence], None]) -> None:
+        """Publish the evidence of every Pre-Sim Commands firing through *sink*."""
+        ...
 
     def authenticated_image(self) -> tuple[Path, tuple[Path, ...]]:
         """Return the exact authorized simulator image used by subsequent runs."""
@@ -951,7 +956,11 @@ def _subject(metric: str, attributes: Mapping[str, str]) -> Mapping[str, str]:
 
 
 def _point_for_record(
-    record: _NativeEntry, source: CoverageSource, hits_by_run: Mapping[str, int]
+    record: _NativeEntry,
+    source: CoverageSource,
+    hits_by_run: Mapping[str, int],
+    *,
+    native_key: str,
 ) -> CoveragePoint:
     record_type = record.attributes.get("t", "")
     metric = _RECORD_METRICS[record_type]
@@ -963,7 +972,7 @@ def _point_for_record(
         "end": {"line": line, "column": column},
     }
     subject = dict(_subject(metric, record.attributes))
-    collector = {"record_type": record_type, "native_key": record.identity}
+    collector = {"record_type": record_type, "native_key": native_key}
     identity_document: dict[str, object] = {
         "metric": metric,
         "location": location,
@@ -993,53 +1002,103 @@ def _point_for_record(
     )
 
 
+def _canonical_native_key(identity: str, source: CoverageSource) -> str:
+    """Replace the file attribute with the Project path for export-qualified headers."""
+    if not source.export_qualified:
+        return identity
+    return "\x01".join(
+        f"f\x02{source.path}" if part.startswith("f\x02") else part
+        for part in identity.split("\x01")
+    )
+
+
 def _normalize_points(
     request: CoverageCollectionRequest, collected: tuple[_CollectedRun, ...]
 ) -> tuple[CoveragePoint, ...]:
-    sources = {source.native_path: source for source in request.target.sources}
+    matcher = _SourceMatcher(request.target.sources)
     incidence: dict[str, dict[str, int]] = {}
-    records: dict[str, _NativeEntry] = {}
+    entries: dict[str, tuple[_NativeEntry, CoverageSource]] = {}
     for item in collected:
         for record in item.records:
-            records[record.identity] = record
+            if record.attributes.get("t") not in _RECORD_METRICS:
+                continue
+            source = matcher.match(record.attributes.get("f", ""))
+            key = _canonical_native_key(record.identity, source)
+            entries[key] = (record, source)
             if record.hits > 0:
-                incidence.setdefault(record.identity, {})[item.run.id] = record.hits
-    points = []
-    for identity, record in records.items():
-        if record.attributes.get("t") not in _RECORD_METRICS:
-            continue
-        native_path = record.attributes.get("f", "")
-        source = _match_source(sources, native_path, request.target.foreign_paths)
-        points.append(_point_for_record(record, source, incidence.get(identity, {})))
+                run_hits = incidence.setdefault(key, {})
+                run_hits[item.run.id] = run_hits.get(item.run.id, 0) + record.hits
+    points = [
+        _point_for_record(record, source, incidence.get(key, {}), native_key=key)
+        for key, (record, source) in entries.items()
+    ]
     return tuple(sorted(points, key=lambda point: (point.identity.metric, point.id)))
 
 
-def _match_source(
-    sources: Mapping[str, CoverageSource], native_path: str, foreign_paths: Mapping[str, str]
-) -> CoverageSource:
-    """Match Verilator's staged/absolute filename to one resolved Target input."""
-    if native_path in sources:
-        return sources[native_path]
-    normalized = native_path.replace("\\", "/")
-    # An export name is unique per input, so it settles a name the suffix rule
-    # below would call ambiguous (`tb.sv` beside `rtl/tb.sv`), or match a root
-    # source by file name alone.
-    named = {
-        path
-        for export, path in foreign_paths.items()
-        if normalized == export or normalized.endswith(f"/{export}")
-    }
-    if len(named) == 1:
-        (path,) = named
-        return sources.get(path) or CoverageSource(native_path, path, "foreign")
-    matches = []
-    for declared, source in sources.items():
-        suffix = declared.replace("\\", "/").lstrip("/")
-        if normalized.endswith(f"/{suffix}"):
-            matches.append(source)
-    if len(matches) == 1:
-        return matches[0]
-    return CoverageSource(native_path=native_path, path=native_path, kind="foreign")
+def _normalize_native_path(path: str) -> str:
+    """Normalize a Verilator or declared source path to a comparable POSIX spelling."""
+    return posixpath.normpath(path.replace("\\", "/")) if path else ""
+
+
+def _unique_source(candidates: list[CoverageSource]) -> CoverageSource | None:
+    keys = {(s.path, s.kind, s.export_qualified) for s in candidates}
+    return candidates[0] if len(keys) == 1 else None
+
+
+def _resolve_tier(
+    normalized: str,
+    exact: Mapping[str, list[CoverageSource]],
+    suffixes: tuple[tuple[str, CoverageSource], ...],
+) -> tuple[bool, CoverageSource | None]:
+    if normalized in exact:
+        return True, _unique_source(exact[normalized])
+    matches = [source for suffix, source in suffixes if normalized.endswith(suffix)]
+    if not matches:
+        return False, None
+    return True, _unique_source(matches)
+
+
+def _index_sources(
+    sources: tuple[CoverageSource, ...], *, export_qualified: bool
+) -> tuple[dict[str, list[CoverageSource]], tuple[tuple[str, CoverageSource], ...]]:
+    exact: dict[str, list[CoverageSource]] = {}
+    suffixes: list[tuple[str, CoverageSource]] = []
+    for source in sources:
+        if source.export_qualified is not export_qualified:
+            continue
+        normalized = _normalize_native_path(source.native_path)
+        if not normalized:
+            continue
+        exact.setdefault(normalized, []).append(source)
+        suffixes.append((f"/{normalized.lstrip('/')}", source))
+    return exact, tuple(suffixes)
+
+
+class _SourceMatcher:
+    """Two-tier, ambiguity-safe matcher from Verilator filenames to resolved Target inputs."""
+
+    def __init__(self, sources: tuple[CoverageSource, ...]) -> None:
+        self._export_exact, self._export_suffixes = _index_sources(sources, export_qualified=True)
+        self._bare_exact, self._bare_suffixes = _index_sources(sources, export_qualified=False)
+        self._cache: dict[str, CoverageSource] = {}
+
+    def match(self, native_path: str) -> CoverageSource:
+        cached = self._cache.get(native_path)
+        if cached is not None:
+            return cached
+        normalized = _normalize_native_path(native_path)
+        matched: CoverageSource | None = None
+        if normalized:
+            handled, matched = _resolve_tier(normalized, self._export_exact, self._export_suffixes)
+            if not handled:
+                _, matched = _resolve_tier(normalized, self._bare_exact, self._bare_suffixes)
+        result = (
+            matched
+            if matched is not None
+            else CoverageSource(native_path=native_path, path=native_path, kind="foreign")
+        )
+        self._cache[native_path] = result
+        return result
 
 
 def _capabilities_and_findings(
@@ -1312,13 +1371,11 @@ def _native_source_presence(
     request: CoverageCollectionRequest, collected: tuple[_CollectedRun, ...]
 ) -> tuple[str, ...]:
     """Source paths named by any native record, before metric filtering."""
-    sources = {source.native_path: source for source in request.target.sources}
+    matcher = _SourceMatcher(request.target.sources)
     return tuple(
         sorted(
             {
-                _match_source(
-                    sources, record.attributes.get("f", ""), request.target.foreign_paths
-                ).path
+                matcher.match(record.attributes.get("f", "")).path
                 for item in collected
                 for record in item.records
             }

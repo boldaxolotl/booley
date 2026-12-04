@@ -24,6 +24,7 @@ from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from tests.devcontainer_spec_support import build_spec
+from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 
@@ -919,12 +920,13 @@ class TestAuthStorePreflight:
         assert "owned" in capsys.readouterr().out
 
 
-# The reseed reaches Docker and the image store through these Booley internals; no shared
-# fake covers that boundary yet, so the private ones below stand in for it.
-def _auth_sandbox_ports(monkeypatch):
+# The shared Docker fake serves the License Relay check. Runtime reconciliation and the Git
+# excludes are outside what these tests prove, so stand-ins replace them.
+def _auth_sandbox_ports(project, monkeypatch):
     from booley.harness.setup import interactive
 
-    monkeypatch.setattr(interactive, "_unlicensed_relay_pending", lambda _: False)
+    # An empty Docker: the reseed finds no orphaned License Relay.
+    install_fake_docker(project.parent / "docker-bin", monkeypatch, {}, images={})
     monkeypatch.setattr(
         session_runtime,
         "plan_stopped_headless_runtime_reconciliation",
@@ -970,20 +972,18 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     monkeypatch.setattr(session_issuance, "_seal_with_requirements", lambda *a: "synthetic-digest")
     issued = SimpleNamespace(license_profile=None, project_data_layout="legacy")
     monkeypatch.setattr(session_issuance, "_issuance", lambda *a, **k: issued)
-    monkeypatch.setattr(
-        session_issuance,
-        "inspect_prepared",
-        Mock(side_effect=session_issuance.RuntimeSpecError("not issued")),
-    )
 
+    # Capture the fresh prepared spec the reseed would persist.
     def issue(_root, prepared, **kwargs):
         if issue_error:
             raise session_issuance.RuntimeSpecError(issue_error)
         captured.append(prepared)
         return issued
 
-    monkeypatch.setattr(session_issuance, "issue_prepared", issue)
-    _auth_sandbox_ports(monkeypatch)
+    monkeypatch.setattr(  # boundary: the real persist needs Docker and a signed stamp
+        session_issuance, "_persist_prepared", issue
+    )
+    _auth_sandbox_ports(project, monkeypatch)
     return bootstrap_calls, captured
 
 

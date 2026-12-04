@@ -408,8 +408,13 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
     outcome: str, versioned_project: Path, capsys
 ) -> None:
     root = versioned_project
+    generate = (
+        "pathlib.Path(os.environ['BOOLEY_DIR'], 'cores', 'gen.core')"
+        ".write_bytes(b'CAPI=2:\\nname: ::gen:0\\n')\n"
+    )
     _commit_hook(
-        root / ".booley", _HOOK_MARKER if outcome == "ok" else "import sys\nsys.exit(3)\n"
+        root / ".booley",
+        _HOOK_MARKER + generate if outcome == "ok" else "import sys\nsys.exit(3)\n",
     )
     worktree = _git_worktree(root, "t3-hook")
     nested = worktree / ".booley"
@@ -426,6 +431,70 @@ def test_prepare_runs_the_hook_and_rolls_back_its_failure(
     assert not nested.exists()
     assert "booley-worktree/t3-hook" not in _git(root / ".booley", "branch", "--list").stdout
     assert worktree.as_posix() in _listed(root)
+
+
+@pytest.mark.parametrize("layout", ["snapshot", "versioned", "ignore-native", "stealth-off"])
+def test_prepared_worktree_resolves_an_added_core(layout: str, request) -> None:
+    from booley.fusesoc.fusesoc_registry import setup_command_for_handle
+    from booley.targets.catalog import TargetCatalog
+    from tests.git_support import git
+
+    versioned = layout in ("versioned", "ignore-native")
+    root = request.getfixturevalue("versioned_project" if versioned else "project")
+    config = root / ".booley/booley.toml"
+    if layout == "snapshot":
+        _write(config, "[stealth]\nenabled=true\n")
+    if layout == "ignore-native":
+        text = config.read_text(encoding="utf-8")
+        _write(config, text.replace("enabled=true", "enabled=true\nignore_native_cores=true"))
+        git(root / ".booley", "commit", "-qam", "ignore native")
+    worktree = _git_worktree(root, "t3-cores")
+
+    assert _prepare(worktree) == 0
+
+    _write(
+        worktree / ".booley/cores/added.core",
+        "CAPI=2:\nname: ::added:0\ntargets:\n  added: {toplevel: added, default_tool: verilator}\n",
+    )
+    handle = TargetCatalog.build(worktree).select("added")
+    setup_command_for_handle(handle, build_root=worktree / "build")
+
+
+def test_prepared_worktree_runs_every_flow_dry_run(
+    versioned_project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tests.git_support import git
+    from tests.harness.doctor_environment_support import patch_doctor_environment
+    from tests.harness.doctor_run_support import run_doctor
+
+    _write(
+        versioned_project / "lint.core",
+        "CAPI=2:\nname: ::lintme:0\nfilesets:\n  rtl: {files: [rtl.v], file_type: verilogSource}\n"
+        "targets:\n  lint_fast:\n    flow: lint\n"
+        "    flow_options: {tool: verilator, booley: {doctor: [lint]}}\n"
+        "    filesets: [rtl]\n    toplevel: top\n",
+    )
+    git(versioned_project, "add", "lint.core")
+    git(versioned_project, "commit", "-qm", "Lint core")
+    # Doctor serves a linked worktree only inside the Sandbox mounts.
+    worktree = versioned_project / ".booley" / "t3-worktrees" / "thread"
+    assert (
+        _git(versioned_project, "worktree", "add", "-b", "t3/doc", str(worktree)).returncode == 0
+    )
+    _write(
+        worktree / ".booley-projected-old.core",
+        "CAPI=2:\n# Booley stealth core projection: x\nname: ::old:0\n",
+    )
+
+    assert _prepare(worktree) == 0
+
+    assert "WARNING:" not in capsys.readouterr().err
+    patch_doctor_environment(monkeypatch, worktree, worktree / ".booley")
+    messages = [finding.message for finding in run_doctor(worktree).findings]
+    assert "lint dry-run [lint_fast] passed" in messages
+    assert not [
+        m for m in messages if "projection" in m.lower() or ("skipped - " in m and "dry" in m)
+    ]
 
 
 @pytest.mark.parametrize("outcome", ["ok", "external", "fails"])

@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.invocation import resolve_timeout_ms
 from booley.flows.lint.flow import LintFlow
 from booley.flows.lint.request import LintRequest
+from booley.flows.mutation.flow import MutationFlow
 from booley.flows.plan import FlowPlan, WorkUnitPlan
 from booley.flows.request import FlowRequest
 from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulateFlow
@@ -107,9 +109,11 @@ def test_duplicate_target_fails_before_admission(
     extra_args: tuple[str, ...],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    report_clock: Callable[[float], None],
 ) -> None:
     class DuplicateCatalog:
         def select_many(self, target: str, *, for_flow: str):
+            report_clock(0.5)
             raise DuplicateTargetError(
                 "Target selector 'a' resolves to 'acme:ip:dut:1#a', "
                 "which was already selected by 'a'"
@@ -147,6 +151,7 @@ def test_duplicate_target_fails_before_admission(
     report = json.loads((tmp_path / "reports" / f"{flow.name}.json").read_text())
     assert report["exit_code"] == 2
     assert "already selected" in report["report_text"]
+    assert report["elapsed_s"] == 0.5
 
 
 @pytest.mark.parametrize("flow_type", FLOW_TYPES)
@@ -299,6 +304,11 @@ def test_report_dir_that_cannot_be_inspected_is_refused(tmp_path: Path) -> None:
             endpoint_cli.require_usable_report_dir(report_dir)
     finally:
         locked.chmod(0o700)
+
+
+@pytest.mark.parametrize("flow_type", [*FLOW_TYPES, MutationFlow])
+def test_builtin_flows_have_no_command_hooks(flow_type) -> None:
+    assert not {"_build_command", "_interpret_result"} & set(dir(flow_type))
 
 
 def test_custom_flow_keeps_its_own_timeout_and_dry_run_surface() -> None:
@@ -584,3 +594,44 @@ def test_sim_verbose_cli_and_typed_request_construct_identical_output_request(tm
     cli = parse_request(SimulateFlow(), ["--resume-from", str(manifest), "--verbose", "--dry-run"])
     typed = SimRequest(resume_from=manifest, verbose=True, dry_run=True)
     assert cli == typed
+
+
+def test_flow_start_sweeps_what_older_versions_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    _write_config(tmp_path, "[stealth]\nenabled = true\n")
+    owned = tmp_path / ".booley-projected-old.core"
+    owned.write_bytes(b"CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n")
+    foreign = tmp_path / ".booley-projected-x.core"
+    foreign.write_bytes(b"CAPI=2:\nname: ::x:0\n")
+    registry = tmp_path / ".booley" / "tmp" / "fusesoc-isolated-cores" / "booley-isolated-a.core"
+    mirror = tmp_path / ".booley" / ".runtime" / "edalize" / "lint" / "demo" / "core-mirror"
+    for leftover in (registry, mirror / "a.sv"):
+        leftover.parent.mkdir(parents=True, exist_ok=True)
+        leftover.write_bytes(b"x\n")
+
+    # The unknown Target fails after the gate, so only the gate's sweep can remove these.
+    LintFlow().execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
+
+    assert not owned.exists()
+    assert not registry.parent.exists()
+    assert not mirror.exists()
+    assert foreign.read_bytes() == b"CAPI=2:\nname: ::x:0\n"
+
+
+def test_flow_start_survives_a_sweep_that_cannot_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    _write_config(tmp_path, "[stealth]\nenabled = true\n")
+
+    def refuse(_root: Path) -> tuple[Path, ...]:
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr("booley.flows.base.sweep_leftovers", refuse)  # boundary: file lock
+
+    with caplog.at_level("WARNING"):
+        LintFlow().execute_cli(["--target", "demo", "--work-dir", str(tmp_path)])
+
+    assert "Could not remove files older Booley versions left" in caplog.text

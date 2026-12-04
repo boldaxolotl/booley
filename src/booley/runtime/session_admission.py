@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,25 +25,18 @@ from booley.core.boundary import (
     require_dict,
     require_list,
     require_str,
-    require_str_value,
 )
 from booley.core.egress_modes import declared_egress
 from booley.core.host_shell import quote_arg
-from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.project_identity import matches_project_label
-from booley.core.user_paths import config_dir
 from booley.runtime import devcontainer as dc
-from booley.runtime.filesystem_utils import unlink_file
 from booley.runtime.host_docker import relay_docker
 from booley.runtime.platform_paths import host_path_from_docker_mount, same_host_path
-from booley.runtime.private_store import session_store_repair
 from booley.runtime.sandbox_apply import Attachment, apply_steps, image_is_managed, shell_command
-from booley.runtime.timefmt import format_age, parse_timestamp, rfc3339_from_datetime
+from booley.runtime.timefmt import format_age, parse_timestamp
 
-_SCHEMA_VERSION = 2
-_FOLDER_LABEL = "devcontainer.local_folder"
 _PROJECT_LISTING_FORMAT = (
-    '{{.ID}}\t{{.Names}}\t{{.Label "devcontainer.local_folder"}}'
+    f'{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}'
     f'\t{{{{.Label "{docker_cli.PROJECT_ID_LABEL}"}}}}\t{{{{.Label "{docker_cli.ROLE_LABEL}"}}}}'
 )
 # Roles a Project Sandbox (or its licensed relay) can carry. Any other role
@@ -55,16 +47,6 @@ logger = logging.getLogger(__name__)
 
 class AdmissionError(RuntimeError):
     """Sandbox capacity cannot be determined or no slot is available."""
-
-
-@dataclass(frozen=True, slots=True)
-class PendingStartClaim:
-    """One VS Code Sandbox start admitted before Docker creates it."""
-
-    schema_version: int
-    project_root: str
-    claimed_at: str
-    baseline: dict[str, str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,74 +79,14 @@ def admit_start(
 ) -> None:
     """Admit a slot-consuming start or raise an actionable refusal."""
     root = _canonical_root(project_root)
-    live, claims, _candidates, diagnostics = _admission_snapshot(run, requesting_root=root)
+    live = _inventory(run)
+    # This Project's live VS Code Sandboxes must carry its identity.
+    _project_vscode_sandboxes(root, live)
     if any(item.name == target_name for item in live):
         return
     policy = _policy()
-    if len(live) + len(claims) >= policy.max_sessions:
-        raise AdmissionError(_refusal(policy, live, claims, now or datetime.now(UTC), diagnostics))
-    # A headless start must not consume its Project's editor reservation.
-    if any(same_host_path(claim.project_root, root) for claim in claims):
-        raise AdmissionError(_refusal(policy, live, claims, now or datetime.now(UTC), diagnostics))
-
-
-def claim_vscode_start(
-    project_root: Path, *, run: docker_cli.Runner = relay_docker, now: datetime | None = None
-) -> bool:
-    """Atomically reserve capacity for a later VS Code Docker start."""
-    root = _canonical_root(project_root)
-    live, claims, candidates, diagnostics = _admission_snapshot(
-        run, requesting_root=root, candidate_roots={root}
-    )
-    project_sandboxes = _project_vscode_sandboxes(root, candidates)
-    if any(item.running for item in project_sandboxes):
-        return False
-    if any(same_host_path(claim.project_root, root) for claim in claims):
-        return False
-    policy = _policy()
-    instant = now or datetime.now(UTC)
-    if len(live) + len(claims) >= policy.max_sessions:
-        raise AdmissionError(_refusal(policy, live, claims, instant, diagnostics))
-    baseline = {item.container_id: _started_token(item) for item in project_sandboxes}
-    claim = PendingStartClaim(
-        _SCHEMA_VERSION, root, rfc3339_from_datetime(instant, microseconds=True), baseline
-    )
-    claim_store().write(root, json.dumps(asdict(claim), sort_keys=True))
-    return True
-
-
-def clear_vscode_claim(project_root: Path) -> bool:
-    """Remove this Project's unconsumed VS Code capacity claim."""
-    root = _canonical_root(project_root)
-    store = claim_store()
-    raw = store.read(root)
-    if raw is None:
-        return False
-    _decode_claim(raw, store.path(root))
-    unlink_file(store.path(root))
-    return True
-
-
-def withdraw_claims(project_root: str) -> None:
-    """Remove an already-canonical Project identity's admission claim, valid or not.
-
-    A forgotten Project's claim is dead whatever it holds, and its directory may
-    be gone, so the stored identity is used as is and the claim is not decoded.
-    """
-    for path in claim_store().paths(project_root):
-        unlink_file(path, missing_ok=True)
-
-
-def has_pending_claim(project_root: Path, *, run: docker_cli.Runner = relay_docker) -> bool:
-    """Return whether this Project has a validated pending editor start."""
-    root = _canonical_root(project_root)
-    claims = tuple(claim for claim in _claims() if same_host_path(claim.project_root, root))
-    if not claims:
-        return False
-    candidates = _vscode_inventory({root}, run)
-    _project_vscode_sandboxes(root, candidates)
-    remaining, _diagnostics = _reconcile_claims(claims, candidates, root)
-    return bool(remaining)
+    if len(live) >= policy.max_sessions:
+        raise AdmissionError(_refusal(policy, live, now or datetime.now(UTC)))
 
 
 def vscode_sandboxes(
@@ -178,7 +100,7 @@ def vscode_sandboxes(
 def running_project_sandboxes(
     project_root: Path, *, run: docker_cli.Runner = relay_docker
 ) -> tuple[Sandbox, ...]:
-    """Read one Project's running inventory without touching admission claims.
+    """Read one Project's running inventory.
 
     Listing hints exclude only positively identified foreign Projects. Every
     possibly relevant object is inspected, so uncertainty never means absence.
@@ -271,7 +193,7 @@ def _relay_without_workspace(document: dict[str, Any], container_id: str, name: 
             require_str(document, "Id") == container_id
             and require_str(document, "Name").removeprefix("/") == name
             and labels.get(docker_cli.ROLE_LABEL) == "license-relay"
-            and _FOLDER_LABEL not in labels
+            and docker_cli.DEVCONTAINER_FOLDER_LABEL not in labels
             and not any(
                 require_dict(mount, field="Mount").get("Destination") == "/work"
                 for mount in mounts
@@ -374,17 +296,8 @@ def _inventory(run: docker_cli.Runner) -> tuple[Sandbox, ...]:
     return tuple(items)
 
 
-def _vscode_inventory(
-    project_roots: set[str], run: docker_cli.Runner, known: tuple[Sandbox, ...] = ()
-) -> tuple[Sandbox, ...]:
-    """Inspect only stopped/running editor Sandboxes relevant to claims or cleanup.
-
-    A listed container whose ID and name match a ``known`` Sandbox the caller already
-    inspected is reused, so one admission inspects each candidate once.
-    """
-    inspected = {(item.container_id, item.name): item for item in known}
-    if not project_roots:
-        return ()
+def _vscode_inventory(project_roots: set[str], run: docker_cli.Runner) -> tuple[Sandbox, ...]:
+    """Inspect this Project's stopped or running editor Sandboxes."""
     result = run(
         [
             "ps",
@@ -392,9 +305,9 @@ def _vscode_inventory(
             "--filter",
             f"label={dc.INTERACTIVE_ROLE_LABEL}",
             "--filter",
-            f"label={_FOLDER_LABEL}",
+            f"label={docker_cli.DEVCONTAINER_FOLDER_LABEL}",
             "--format",
-            '{{.ID}}\t{{.Names}}\t{{.Label "devcontainer.local_folder"}}',
+            f'{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}',
         ],
         _DOCKER_TIMEOUT_S,
     )
@@ -415,10 +328,7 @@ def _vscode_inventory(
                 raise
             continue
         if any(same_host_path(root, expected) for expected in project_roots):
-            items.append(
-                inspected.get((container_id, listed_name))
-                or _inspect(container_id, listed_name, run)
-            )
+            items.append(_inspect(container_id, listed_name, run))
     return tuple(items)
 
 
@@ -479,8 +389,8 @@ def _sandbox(
         created,
         started,
         running,
-        _FOLDER_LABEL in labels,
-        labels.get(_FOLDER_LABEL),
+        docker_cli.DEVCONTAINER_FOLDER_LABEL in labels,
+        labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL),
         _container_egress(config.get("Env")),
     )
 
@@ -501,7 +411,7 @@ def _container_egress(raw_env: object) -> str:
 
 
 def _project_root(document: dict[str, Any], labels: dict[str, str], name: str) -> str:
-    if folder := labels.get(_FOLDER_LABEL):
+    if folder := labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL):
         return _canonical_text(folder)
     return _workspace_mount_root(document, name)
 
@@ -533,59 +443,6 @@ def _docker_time(value: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def _admission_snapshot(
-    run: docker_cli.Runner, *, requesting_root: str, candidate_roots: set[str] | None = None
-) -> tuple[
-    tuple[Sandbox, ...], tuple[PendingStartClaim, ...], tuple[Sandbox, ...], tuple[str, ...]
-]:
-    """Inspect and conservatively reconcile host claims for the requesting Project."""
-    live = _inventory(run)
-    claims = _claims()
-    roots = {claim.project_root for claim in claims}
-    roots.update(candidate_roots or ())
-    candidates = _merge_sandboxes(live, _vscode_inventory(roots, run, live))
-    _project_vscode_sandboxes(requesting_root, candidates)
-    remaining, diagnostics = _reconcile_claims(claims, candidates, requesting_root)
-    return live, remaining, candidates, diagnostics
-
-
-def _merge_sandboxes(*groups: tuple[Sandbox, ...]) -> tuple[Sandbox, ...]:
-    merged: dict[str, Sandbox] = {}
-    for group in groups:
-        merged.update((item.container_id, item) for item in group)
-    return tuple(merged.values())
-
-
-def _reconcile_claims(
-    claims: tuple[PendingStartClaim, ...], sandboxes: tuple[Sandbox, ...], requesting_root: str
-) -> tuple[tuple[PendingStartClaim, ...], tuple[str, ...]]:
-    remaining = []
-    diagnostics = []
-    consumed = []
-    for claim in claims:
-        applicable = tuple(
-            item
-            for item in sandboxes
-            if item.vscode and same_host_path(item.project_root, claim.project_root)
-        )
-        mismatches = tuple(
-            item for item in applicable if not _valid_identity(item, claim.project_root)
-        )
-        for item in mismatches:
-            message = _identity_recovery(item, claim.project_root)
-            if same_host_path(claim.project_root, requesting_root):
-                raise AdmissionError(message)
-            logger.warning("%s", message)
-            diagnostics.append(message)
-        if not mismatches and any(_consumed(claim, item) for item in applicable):
-            consumed.append(claim)
-        else:
-            remaining.append(claim)
-    for claim in consumed:
-        unlink_file(claim_store().path(claim.project_root))
-    return tuple(remaining), tuple(diagnostics)
-
-
 def _valid_identity(item: Sandbox, root: str) -> bool:
     roots = [root, item.project_root]
     if item.observed_root and same_host_path(item.observed_root, root):
@@ -596,19 +453,12 @@ def _valid_identity(item: Sandbox, root: str) -> bool:
 def _identity_recovery(item: Sandbox, root: str) -> str:
     stop = shell_command(["docker", "stop", item.container_id])
     remove = shell_command(["docker", "rm", item.container_id])
-    down = shell_command(["booley", "session", "down", "--project", root])
     return (
         f"Sandbox {item.name} ({item.container_id}) Project identity disagrees with {root}. "
-        f"{'In PowerShell, s' if os.name == 'nt' else 'S'}top it with `{stop}`, "
-        f"remove it with `{remove}`, then run `{down}` to release "
-        "its pending claim. Recreate its VS Code container from the issued configuration and retry."
+        f"{'In PowerShell, s' if os.name == 'nt' else 'S'}top it with `{stop}` and "
+        f"remove it with `{remove}`. "
+        "Recreate its VS Code container from the issued configuration and retry."
     )
-
-
-def _consumed(claim: PendingStartClaim, item: Sandbox) -> bool:
-    missing = object()
-    previous = claim.baseline.get(item.container_id, missing)
-    return previous is missing or previous != _started_token(item)
 
 
 def _project_vscode_sandboxes(
@@ -623,50 +473,6 @@ def _project_vscode_sandboxes(
         if not _valid_identity(item, project_root):
             raise AdmissionError(_identity_recovery(item, project_root))
     return matched
-
-
-def _started_token(item: Sandbox) -> str | None:
-    return item.started_at.isoformat() if item.started_at is not None else None
-
-
-def _claims() -> tuple[PendingStartClaim, ...]:
-    return tuple(_decode_claim(entry.document, entry.path) for entry in claim_store().scan())
-
-
-def _decode_claim(raw: object, path: Path) -> PendingStartClaim:
-    try:
-        values = require_dict(raw, field="Sandbox admission claim")
-        if set(values) != {"schema_version", "project_root", "claimed_at", "baseline"}:
-            raise AdmissionError("Sandbox admission claim has an invalid shape")
-        version = values.get("schema_version")
-        project_root = require_str(values, "project_root")
-        claimed_at = require_str(values, "claimed_at")
-        parse_timestamp(claimed_at)
-        raw_baseline = require_dict(values.get("baseline"), field="baseline")
-        baseline = {}
-        for container_id, raw_started_at in raw_baseline.items():
-            key = require_str_value(container_id, field="baseline container ID")
-            started_at = None
-            if raw_started_at is not None:
-                started_at = require_str_value(raw_started_at, field=f"baseline[{key}]")
-                parse_timestamp(started_at)
-            baseline[key] = started_at
-    except (BoundaryError, ValueError) as exc:
-        raise AdmissionError(f"cannot read Sandbox admission claim {path}: {exc}") from exc
-    if version != _SCHEMA_VERSION or project_root != _canonical_text(project_root):
-        raise AdmissionError(f"Sandbox admission claim is invalid: {path}")
-    return PendingStartClaim(_SCHEMA_VERSION, project_root, claimed_at, baseline)
-
-
-def claim_store() -> ProjectStore:
-    """The per-Project pending-start claims; Doctor scans it read-only."""
-    private = PrivateStore(
-        config_dir() / "runtime" / "session-start-claims",
-        config_dir().parent,
-        "Sandbox admission claim",
-        AdmissionError,
-    )
-    return ProjectStore(private, session_store_repair)
 
 
 def _canonical_root(project_root: Path) -> str:
@@ -685,22 +491,14 @@ def _canonical_text(value: str) -> str:
     return _canonical_root(path)
 
 
-def _refusal(
-    policy: SandboxHostPolicy,
-    live: tuple[Sandbox, ...],
-    claims: tuple[PendingStartClaim, ...],
-    now: datetime,
-    diagnostics: tuple[str, ...] = (),
-) -> str:
+def _refusal(policy: SandboxHostPolicy, live: tuple[Sandbox, ...], now: datetime) -> str:
     lines = [f"Sandbox start refused: host is at sandbox.max_sessions={policy.max_sessions}."]
     for item in sorted(live, key=lambda value: (value.project_root, value.name)):
         started = item.started_at or item.created_at
         lines.append(
             f"- {item.name}: Project {item.project_root} (started {format_age(started, now=now)})"
         )
-    for claim in sorted(claims, key=lambda value: value.project_root):
-        lines.append(f"- pending editor start: Project {claim.project_root}")
-    roots = sorted({item.project_root for item in live} | {claim.project_root for claim in claims})
+    roots = sorted({item.project_root for item in live})
     for root in roots:
         if any(item.vscode and same_host_path(item.project_root, root) for item in live):
             lines.append(
@@ -711,7 +509,6 @@ def _refusal(
         command = shell_command(argv)
         shell = " in PowerShell" if os.name == "nt" else ""
         lines.append(f"Free capacity{shell} with `{command}`.")
-    lines.extend(diagnostics)
     lines.append(f"Or raise [sandbox].max_sessions in {host_config_path()}.")
     lines.append(HOST_POLICY_MIGRATION_GUIDANCE)
     return "\n".join(lines)

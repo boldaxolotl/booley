@@ -16,10 +16,7 @@ from booley.flows.sim.record import collect_pre_sim_firings
 
 # Private seam: the card text and the MCP detail are built only by these functions, and the
 # public path (a full run) would need one run per hand-built observation set.
-from booley.flows.sim.record_presentation import (
-    _simulation_record_report_lines,
-    _simulation_record_structured_details,
-)
+from booley.flows.sim.record_presentation import _simulation_record_report_lines
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
 from booley.flows.test_runs import build_test_run
@@ -30,7 +27,10 @@ from booley.mcp.job_results import _read_report_json
 from booley.runtime.file_lock import LockContentionError
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
-from tests.flows.sim.simulation_record_test_support import _recorded_simulation_record
+from tests.flows.sim.simulation_record_test_support import (
+    _recorded_simulation_record,
+    outcome_stub,
+)
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project
 from tests.fusesoc_test_support import symlinked_booley_dir
 from tests.runtime.test_sandbox_layout import project_alias
@@ -115,8 +115,8 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
     run = build_test_run("é" * 256)
     recorded = _recorded_simulation_record(tmp_path, (run,))
     outcomes = [
-        SimpleNamespace(
-            target={"selector": str(index)},
+        outcome_stub(
+            str(index),
             manifest_path=Path("/manifest.json"),
             aggregate_grade="fail",
             observations=[
@@ -127,8 +127,8 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
         for index in range(2)
     ]
     base = [
-        SimpleNamespace(
-            target=item.target,
+        outcome_stub(
+            item.target["selector"],
             manifest_path=item.manifest_path,
             aggregate_grade=item.aggregate_grade,
             observations=[],
@@ -153,8 +153,8 @@ def test_simulation_record_card_renders_each_target_once(tmp_path, monkeypatch):
     smoke = build_test_run("smoke")
     recorded = _recorded_simulation_record(tmp_path, (smoke,))
     outcomes = [
-        SimpleNamespace(
-            target={"selector": name},
+        outcome_stub(
+            name,
             manifest_path=Path("/manifest.json"),
             aggregate_grade="pass",
             observations=[recorded.fact(smoke, test="smoke", cycle_count=0, detail={})],
@@ -169,11 +169,11 @@ def test_simulation_record_card_renders_each_target_once(tmp_path, monkeypatch):
 def test_cycle_card_preserves_complete_reason_strings(reason, tmp_path):
     one, two = build_test_run("one"), build_test_run("two")
     recorded = _recorded_simulation_record(tmp_path, (one, two))
-    outcome = SimpleNamespace(
-        target={"selector": "sim"},
+    outcome = outcome_stub(
+        "sim",
         manifest_path=Path("/target/record/manifest.json"),
         aggregate_grade="fail",
-        coverage_reference=object(),
+        coverage_reference={},
         observations=[
             recorded.fact(one, test="one", cycle_count=7, detail={"reason": reason}),
             recorded.fact(two, test="two", cycle_count=None, detail={"reason": "y"}),
@@ -204,7 +204,11 @@ def test_large_persisted_count_mapping_survives_actual_readers(tmp_path, monkeyp
         for i in range(2000)
     )
     outcomes = [
-        replace(simulation_record, target={"selector": name}, observations=observations)
+        replace(
+            simulation_record,
+            target=dict(simulation_record.target, selector=name),
+            observations=observations,
+        )
         for name in ("one", "two")
     ]
     flow = SimulateFlow()
@@ -264,8 +268,9 @@ def _resume_hook_simulation_record(tmp_path, monkeypatch, interrupted, *, extern
 def test_resume_separates_historical_hooks_from_real_new_firings(
     tmp_path, monkeypatch, interrupted, external
 ):
-    # Private seam: the endpoint outcome is built inside `SimulateFlow.run_prepared_simulation`;
+    # The endpoint outcome is built inside `SimulateFlow.run_prepared_simulation`;
     # this regression needs the hook counts of a record resumed directly from the coordinator.
+    from booley.flows.sim.record_presentation import simulation_record_report
 
     original, resumed, counters, invocation = _resume_hook_simulation_record(
         tmp_path, monkeypatch, interrupted, external=external
@@ -278,10 +283,7 @@ def test_resume_separates_historical_hooks_from_real_new_firings(
     if not external:  # an external invocation reuses the durable build instead
         assert counters == {"compile": expected_runs, "durable_reuse": 0, "launch": expected_runs}
     assert len(resumed.pre_sim_firings) == 1 + expected_runs
-    flow = SimulateFlow()
-    flow._reserved_invocation_dir = invocation
-    flow._args = SimpleNamespace(target=["sim"])
-    result = flow._simulation_record_endpoint_outcome([resumed])
+    result = simulation_record_report([resumed], invocation=invocation)
     assert len(result.detail["pre_sim_lines"]) == expected_runs
     assert result.report_text.count("pre_run_commands") == expected_runs
     assert result.detail["pre_sim_current"] == expected_runs
@@ -295,15 +297,13 @@ def test_hook_reference_resolves_from_numbered_report_and_requires_external_cont
     # Private seam: the hook reference is built at publication for a destination directory the
     # public run cannot choose, so the test builds it for a numbered and an external
     # destination.
+    from booley.flows.sim.pre_sim_presentation import pre_sim_projection
     from booley.flows.sim.record import ArtifactReferenceError, resolve_artifact_reference
-    from booley.flows.sim.record_presentation import (
-        _pre_sim_projection,
-        _simulation_record_hook_inputs,
-    )
+    from booley.flows.sim.record_presentation import _simulation_record_hook_inputs
     from tests.flows.sim.test_endpoint_record_lifecycle import _successful_pre_sim_record
 
     invocation, outcome = _successful_pre_sim_record(tmp_path, monkeypatch, "immutable")
-    detail = _pre_sim_projection(
+    detail = pre_sim_projection(
         *_simulation_record_hook_inputs([outcome], invocation), invocation
     )[0]
     reference = detail["pre_sim_runs"][0]["reference"]
@@ -317,7 +317,7 @@ def test_hook_reference_resolves_from_numbered_report_and_requires_external_cont
     resolved = resolve_artifact_reference(reference, bases=bases, **options)
     assert resolved.path == outcome.pre_sim_firings[0].path
     destination = tmp_path / "external/reports/2"
-    external = _pre_sim_projection(
+    external = pre_sim_projection(
         *_simulation_record_hook_inputs([outcome], destination), destination
     )[0]["pre_sim_runs"][0]["reference"]
     assert external["path_base"] == "external_origin_target"
@@ -413,15 +413,15 @@ def test_production_resume_corruption_uses_simulation_record_integrity_outcome(
 
 def _serialize_resume_waiter(monkeypatch, flow, waiting, completed):
     # Private seam: the concurrency test must block the waiter before store admission, and
-    # `_publish_and_run_simulation_record_requests` is the only point before it.
-    run = flow._publish_and_run_simulation_record_requests
+    # `_run_ordinary_simulation_record_batch` is the only point before it.
+    run = flow._run_ordinary_simulation_record_batch
 
     def wait_for_owner(*args, **kwargs):
         waiting.set()
         assert completed.wait(hang_guard_s())
         return run(*args, **kwargs)
 
-    monkeypatch.setattr(flow, "_publish_and_run_simulation_record_requests", wait_for_owner)
+    monkeypatch.setattr(flow, "_run_ordinary_simulation_record_batch", wait_for_owner)
 
 
 def test_concurrent_production_resume_waiter_does_not_claim_owner_firing(tmp_path, monkeypatch):
@@ -520,7 +520,7 @@ def _observed_hook_request(tmp_path, observer):
         timeout_s=hang_guard_s(),
         resource_flags=(),
         commands=commands,
-        run_cwd=".",
+        run_cwd=Path(),
     )
     return request, evidence
 
@@ -651,6 +651,7 @@ def _published_hook_budget_boundary(flow, candidate, roomy):
     # `_cycle_display_line`, `_attach_published_pre_sim` and
     # `_simulation_record_endpoint_outcome`, which a public run calls in one step.
     from booley.flows.sim import record_presentation
+    from booley.flows.sim.record import OutcomeObservation
     from booley.runtime.endpoint_execution import EndpointOutcome
 
     baseline = EndpointOutcome(
@@ -659,7 +660,9 @@ def _published_hook_budget_boundary(flow, candidate, roomy):
         )
     )
     baseline = flow._attach_published_pre_sim(baseline)
-    line = record_presentation._cycle_display_line(candidate.observations[0], 10000)
+    line = record_presentation._cycle_display_line(
+        OutcomeObservation(candidate.observations[0]), 10000
+    )
     allowance = len(line.encode()) + 1 + len(b"  1 cycle counts omitted") + 1
     budget = len(baseline.report_text.encode()) + 2 + (allowance if roomy else 0)
     assert len(baseline.report_text.encode()) + 2 <= budget
@@ -793,7 +796,7 @@ def test_resume_count_budget_uses_only_actual_current_hook_keys(
 ):
     # Private seam: `_simulation_record_report_lines` is wrapped to read the budget it is given
     # mid-run; the public report only shows the final text.
-    from booley.flows.sim import flow as module
+    from booley.flows.sim import record_presentation as module
     from tests.flows.sim.simulation_record_test_support import _admission
     from tests.flows.sim.test_simulation_record_dependency import _add_observed_cycles
 
@@ -1107,8 +1110,8 @@ def test_mcp_simulation_record_details_bound_observations_without_collapsing_axe
         recorded.fact(run, **{"test": f"test_{index:02d}", **fields(index)})
         for index, run in enumerate(runs)
     )
-    outcome = SimpleNamespace(
-        target={"selector": "sim"},
+    outcome = outcome_stub(
+        "sim",
         manifest_path=tmp_path / "targets/sim/record/manifest.json",
         summary_path=tmp_path / "targets/sim/record/summary.json",
         coverage_reference=None,
@@ -1117,9 +1120,11 @@ def test_mcp_simulation_record_details_bound_observations_without_collapsing_axe
         observations=observations,
     )
 
-    # Private seam: the 32-observation preview is the MCP detail of a record; only a full
+    # The 32-observation preview is the MCP detail of a record; only a full
     # run's report.json reaches it, and each case needs 33 to 40 hand-built observations.
-    details = _simulation_record_structured_details((outcome,))["sim"]
+    from booley.flows.sim.record_presentation import simulation_record_detail
+
+    details = simulation_record_detail((outcome,))["sim"]
 
     assert details["observation_total"] == count
     assert details["observations_truncated"] is True
@@ -1129,8 +1134,8 @@ def test_mcp_simulation_record_details_bound_observations_without_collapsing_axe
 def test_simulation_record_report_preserves_the_failed_simulator_reason(tmp_path: Path) -> None:
     unnamed = build_test_run(None)
     recorded = _recorded_simulation_record(tmp_path, (unnamed,), ())
-    outcome = SimpleNamespace(
-        target={"selector": "sim_fail"},
+    outcome = outcome_stub(
+        "sim_fail",
         manifest_path=tmp_path / "record/manifest.json",
         aggregate_grade="fail",
         observations=(
@@ -1139,7 +1144,7 @@ def test_simulation_record_report_preserves_the_failed_simulator_reason(tmp_path
     )
 
     assert _simulation_record_report_lines((outcome,), report_path=tmp_path / "sim.json")[0] == (
-        "sim_fail: FAIL (Simulation Record unavailable)\n"
+        "sim_fail: FAIL (Simulation Record f47ac10b-58cc-4372-a567-0e02b2c3d479)\n"
         f"  manifest: {(tmp_path / 'record/manifest.json').resolve()}\n"
         f"  report: {(tmp_path / 'sim.json').resolve()}\n"
         "  intentional simulator failure"
@@ -1276,11 +1281,11 @@ def _coverage_record(
 
 def _coverage_card(tmp_path: Path, coverage_record: SimpleNamespace) -> list[str]:
     """Render one coverage Target's card block from *coverage_record*."""
-    outcome = SimpleNamespace(
-        target={"selector": "sim_soc"},
+    outcome = outcome_stub(
+        "sim_soc",
         manifest_path=tmp_path / "targets/sim_soc/record/manifest.json",
         aggregate_grade="pass",
-        coverage_reference=object(),
+        coverage_reference={},
         observations=(),
     )
     return _simulation_record_report_lines(
