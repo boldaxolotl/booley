@@ -395,7 +395,10 @@ class SimulationRecord:
     ) -> SimulationRecordOutcome:
         self._raise_if_cancelled(request)
         recovery = store.scan(manifest)
-        warnings = self._run_pending(store, manifest, recovery, request)
+        warnings = (
+            *request.plan.diagnostics,
+            *self._run_pending(store, manifest, recovery, request),
+        )
         self._raise_if_cancelled(request)
         target = cast(Mapping[str, str], manifest.document["target"])
         coverage = cast(Mapping[str, object], manifest.document["workload"])["coverage"] is True
@@ -914,6 +917,7 @@ def _new_preview(request: NewSimulationRecordPreviewRequest) -> NewSimulationRec
         cast(tuple[object, ...], document["work_items"]),
         cast(Mapping[str, object], document["fingerprints"]),
         request.policy,
+        diagnostics=request.plan.diagnostics,
     )
 
 
