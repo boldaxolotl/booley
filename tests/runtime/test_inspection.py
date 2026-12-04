@@ -137,7 +137,7 @@ def test_host_doctor_rejects_full_live_runtime_state_drift(live_sandbox, drift, 
     assert "live Sandbox state differs from current host issuance" in failures, drift
 
 
-def test_host_doctor_names_rebuild_repair_for_running_old_vscode(live_sandbox) -> None:
+def test_host_doctor_ignores_a_devcontainers_container_in_drift(live_sandbox) -> None:
     state, root = live_sandbox.state, live_sandbox.root
     state["Image"] = "sha256:" + "d" * 64
     labels = live_sandbox.labels
@@ -148,42 +148,11 @@ def test_host_doctor_names_rebuild_repair_for_running_old_vscode(live_sandbox) -
         }
     )
     state["Config"]["Labels"] = labels
-    # Current, pinned Booley Directory mounts: the editor is stale, not outdated.
-    state["Mounts"] += [
-        {"Destination": target, "Source": str(root / ".booley"), "Type": "bind", "RW": True}
-        for target in ("/booley", "/work/.booley")
-    ]
-    fixes = [item.fix for item in _live_issuance(live_sandbox).findings if item.severity == "fail"]
-    assert any(
-        fix.startswith("for VS Code Sandbox(s) 'runtime-1', on the host run `booley init`, then ")
-        and "Dev Containers: Rebuild Container" in fix
-        and "stop" not in fix
-        for fix in fixes
-    )
-    inventory = next(argv for argv in live_sandbox.docker.calls if argv[:2] == ["ps", "-aq"])
-    assert inventory[-2:] == ["--format", "{{.Names}}"]
-
-
-def test_host_doctor_accepts_vscode_managed_runtime_state(live_sandbox) -> None:
-    state, spec = live_sandbox.state, live_sandbox.spec
-    spec["remoteEnv"] = {"BOOLEY_DIR": "/booley"}
-    _write_spec(live_sandbox.root, spec)
-    live_sandbox.labels["devcontainer.local_folder"] = str(live_sandbox.root)
-    state["Config"]["Labels"] = live_sandbox.labels
-    state["Mounts"].extend(
-        [
-            {"Destination": "/vscode", "Name": "vscode", "Type": "volume", "RW": True},
-            {
-                "Destination": "/tmp/vscode-wayland-1234-abcd.sock",
-                "Source": "/run/user/1000/wayland-0",
-                "Type": "bind",
-                "RW": True,
-            },
-        ]
-    )
     report = _live_issuance(live_sandbox)
     assert not _messages(report, "fail")
-    assert any("state matches" in message for message in _messages(report, "pass"))
+    assert "no stale live Sandbox resources for this Project" in _messages(report, "pass")
+    inventory = next(argv for argv in live_sandbox.docker.calls if argv[:2] == ["ps", "-aq"])
+    assert inventory[-2:] == ["--format", '{{.Names}}\t{{.Label "devcontainer.local_folder"}}']
 
 
 def test_in_runtime_doctor_does_not_require_vivado_for_disabled_fpga(

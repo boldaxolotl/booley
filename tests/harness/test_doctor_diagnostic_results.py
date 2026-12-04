@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,7 +47,7 @@ _INVENTORY_ARGV = [
     "--filter",
     "label=booley.role=interactive",
     "--format",
-    "{{.ID}}\t{{.Names}}",
+    '{{.ID}}\t{{.Names}}\t{{.Label "devcontainer.local_folder"}}',
 ]
 
 
@@ -87,11 +89,9 @@ def _use_real_host_checks(monkeypatch, root, booley_dir, bootstrap_result):
     return calls
 
 
-def _sandbox_document(name: str, project_root: Path, *, editor: bool, egress: str | None) -> dict:
+def _sandbox_document(name: str, project_root: Path, *, egress: str | None) -> dict:
     """A running Booley Sandbox as `docker container inspect` reports it."""
     labels = {"booley.role": "interactive", "booley.project-id": f"id-{name}"}
-    if editor:
-        labels["devcontainer.local_folder"] = str(project_root)
     env = ["PATH=/usr/bin", "BOOLEY_CONTAINER=1"]
     if egress is not None:
         env.append(f"BOOLEY_EGRESS={egress}")
@@ -106,10 +106,17 @@ def _sandbox_document(name: str, project_root: Path, *, editor: bool, egress: st
 
 
 def _run_host_doctor(
-    monkeypatch, root, *, egress: str, sandboxes: dict[str, dict], listing_fails: bool = False
+    monkeypatch,
+    root,
+    *,
+    egress: str,
+    sandboxes: dict[str, dict],
+    listing_fails: bool = False,
+    devcontainers: dict[str, str] | None = None,
+    setup_project: bool = True,
 ):
     """Run the real Doctor reporter on the host with a fixture Sandbox inventory."""
-    booley_dir = write_project(root)
+    booley_dir = write_project(root) if setup_project else root / ".booley"
     bootstrap = host_diagnostics.bootstrap
     result = bootstrap.BootstrapResult(
         host_diagnostics.Intent.CHECK,
@@ -119,14 +126,36 @@ def _run_host_doctor(
     _use_real_host_checks(monkeypatch, root, booley_dir, result)
     fixture_run = subprocess.run
     inventory_calls = []
+    devc_argv = [
+        "docker",
+        "ps",
+        "-a",
+        "--filter",
+        "label=booley.role=interactive",
+        "--filter",
+        "label=devcontainer.local_folder",
+        "--format",
+        '{{.Names}}\t{{.Label "devcontainer.local_folder"}}',
+    ]
 
     def run(cmd, **kwargs):
         argv = [str(part) for part in cmd]
-        if argv == _INVENTORY_ARGV:
+        if argv == devc_argv:
+            if listing_fails:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="daemon unavailable")
+            rows = "".join(f"{name}\t{folder}\n" for name, folder in (devcontainers or {}).items())
+            return subprocess.CompletedProcess(cmd, 0, stdout=rows, stderr="")
+        if argv[:4] == ["docker", "ps", "--filter", "label=booley.role=interactive"] and argv[
+            4:5
+        ] == ["--format"]:
             inventory_calls.append(argv)
             if listing_fails:
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="daemon unavailable")
-            listing = "".join(f"id-{name}\t{name}\n" for name in sandboxes)
+            with_folder = "devcontainer.local_folder" in argv[5]
+            listing = "".join(
+                f"id-{name}\t{name}\t\n" if with_folder else f"id-{name}\t{name}\n"
+                for name in sandboxes
+            )
             return subprocess.CompletedProcess(cmd, 0, stdout=listing, stderr="")
         if argv[:3] == ["docker", "container", "inspect"] and argv[3].startswith("id-"):
             document = sandboxes[argv[3].removeprefix("id-")]
@@ -136,6 +165,50 @@ def _run_host_doctor(
     monkeypatch.setattr(subprocess, "run", run)
     route_bounded_captures_through_subprocess_run(monkeypatch)
     return run_doctor(root, record_clean=True), inventory_calls
+
+
+@pytest.mark.parametrize("case", ["this-folder", "other-folder", "linked-worktree"])
+def test_host_doctor_fails_once_for_a_devcontainers_container(tmp_path, monkeypatch, case):
+    from tests.git_support import git, repository
+
+    if case == "linked-worktree":
+        main = repository(tmp_path / "main")
+        write_project(main)
+        git(main, "add", "-A")
+        git(main, "commit", "-q", "-m", "init")
+        target = tmp_path / "wt"
+        git(main, "worktree", "add", "-q", str(target), "-b", "wt-branch")
+        if not (target / ".booley").exists():
+            shutil.copytree(main / ".booley", target / ".booley")
+        devcontainers, setup_project = {"editor": str(main)}, False
+    else:
+        target = tmp_path / "project"
+        target.mkdir()
+        folder = target if case == "this-folder" else tmp_path / "other"
+        folder.mkdir(exist_ok=True)
+        devcontainers, setup_project = {"editor": str(folder)}, True
+
+    result, _ = _run_host_doctor(
+        monkeypatch,
+        target,
+        egress="proxy",
+        sandboxes={},
+        devcontainers=devcontainers,
+        setup_project=setup_project,
+    )
+    stop_cmd = "& 'docker' 'stop' 'editor'" if os.name == "nt" else "docker stop editor"
+    rm_cmd = "& 'docker' 'rm' 'editor'" if os.name == "nt" else "docker rm editor"
+    expected_fix = f"on the host run `{stop_cmd}` and `{rm_cmd}`, then run `booley session up`"
+    if case == "other-folder":
+        assert not [f for f in result.findings if "editor" in f.message]
+        passed = [f.message for f in result.findings if f.severity == Severity.PASS]
+        assert "no container that Dev Containers created for this Project" in passed
+    else:
+        failures = [f for f in result.findings if f.severity == Severity.FAIL]
+        editor_fails = [f for f in failures if "editor" in f.message]
+        assert len(editor_fails) == 1, result.findings
+        assert editor_fails[0].fix == expected_fix
+        assert len(failures) == 1, failures
 
 
 @pytest.mark.parametrize("egress", ["proxy", "unproxied"])
@@ -149,9 +222,9 @@ def test_host_doctor_reports_host_egress_mode(egress, tmp_path, monkeypatch):
 
 
 _MISMATCH_CASES = [
-    # (host egress, editor Sandbox, stale Sandbox egress, recreate commands)
-    ("unproxied", False, None, (["booley", "session", "refresh", "--project"],)),
-    ("proxy", True, "unproxied", (["booley", "init", "--project"],)),
+    # (host egress, stale Sandbox egress, recreate commands)
+    ("unproxied", None, (["booley", "session", "refresh", "--project"],)),
+    ("proxy", "unproxied", (["booley", "session", "refresh", "--project"],)),
 ]
 
 
@@ -160,7 +233,7 @@ def test_host_doctor_reports_each_mismatched_running_sandbox(tmp_path, monkeypat
     for number, (owner, case) in enumerate(
         (owner, case) for owner in ("other", "this") for case in _MISMATCH_CASES
     ):
-        host, editor, stale, fix_commands = case
+        host, stale, fix_commands = case
         doctor_root = tmp_path / f"doctor-{number}"
         doctor_root.mkdir()
         stale_root = doctor_root if owner == "this" else tmp_path / f"stale-{number}"
@@ -168,11 +241,9 @@ def test_host_doctor_reports_each_mismatched_running_sandbox(tmp_path, monkeypat
         current_root = tmp_path / f"current-{number}"
         current_egress = "unproxied" if host == "unproxied" else None
         sandboxes = {
-            "stale-sandbox": _sandbox_document(
-                "stale-sandbox", stale_root, editor=editor, egress=stale
-            ),
+            "stale-sandbox": _sandbox_document("stale-sandbox", stale_root, egress=stale),
             "current-sandbox": _sandbox_document(
-                "current-sandbox", current_root, editor=not editor, egress=current_egress
+                "current-sandbox", current_root, egress=current_egress
             ),
         }
         with monkeypatch.context() as case_patch:
@@ -199,7 +270,7 @@ def test_host_doctor_reports_each_mismatched_running_sandbox(tmp_path, monkeypat
         for command in fix_commands:
             words = " ".join(command)
             assert f"`{words} {quote_arg(str(stale_root.resolve()))}`" in finding.fix
-        assert ("Rebuild Container" in finding.fix) is editor
+        assert "Rebuild Container" not in finding.fix
         assert "--seed" not in finding.fix
         assert inventory_calls == [_INVENTORY_ARGV]
 
@@ -258,6 +329,10 @@ def test_host_doctor_fails_when_sandbox_inventory_is_unreadable(tmp_path, monkey
     ]
     assert len(failures) == 1, result.findings
     assert "daemon unavailable" in failures[0].message
+    assert any(
+        f.severity == "fail" and "cannot list containers that Dev Containers created" in f.message
+        for f in result.findings
+    )
     assert result.exit_code != 0
     assert inventory_calls == [_INVENTORY_ARGV]
 

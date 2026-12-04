@@ -87,24 +87,17 @@ def _misname_stamp(monkeypatch: pytest.MonkeyPatch, root: Path) -> Path:
 
 
 _LINKED_ROWS = [
-    ("vscode", False, VSCODE_INIT),
-    ("vscode", True, EXTERNAL + VSCODE_SEED),
     ("headless", True, EXTERNAL + HEADLESS_RESEED),
     (None, True, EXTERNAL + UNKNOWN_EXTERNAL),
 ]
 
 _ROWS = [
-    ("vscode", "running", False, VSCODE_INIT),
-    ("vscode", "stopped", False, VSCODE_INIT),
-    ("vscode", "running", True, EXTERNAL + VSCODE_SEED),
-    ("vscode", "stopped", True, EXTERNAL + VSCODE_SEED),
     ("headless", "running", False, HEADLESS_REFRESH),
     ("headless", "stopped", False, HEADLESS_REFRESH),
     ("headless", "running", True, EXTERNAL + HEADLESS_RESEED),
     ("headless", "stopped", True, EXTERNAL + HEADLESS_RESEED),
     (None, "absent", False, UNKNOWN_MANAGED.rsplit("; with", 1)[0]),
     (None, "absent", True, EXTERNAL + UNKNOWN_EXTERNAL),
-    ("both", "stopped", False, UNKNOWN_MANAGED.rsplit("; with", 1)[0]),
 ]
 
 
@@ -160,20 +153,17 @@ def test_sandbox_remedy_names_owner_workflow(
 
 
 @pytest.mark.parametrize("stamp", ["corrupt", "misnamed"])
-@pytest.mark.parametrize(
-    ("owner", "steps"), [("vscode", VSCODE_INIT), ("headless", HEADLESS_RESEED)]
-)
 def test_an_unusable_stamp_needs_the_reseed_steps(
-    host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, stamp: str, owner: str, steps: str
+    host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, stamp: str
 ) -> None:
-    _place(host, owner, "running")
+    _place(host, "headless", "running")
     prefix = ""
     if stamp == "misnamed":
         prefix = f"remove {_misname_stamp(monkeypatch, host.root)}, then "
     else:
         session_issuance.stamp_store().write(str(host.root.resolve()), "not json")
 
-    assert session_runtime.sandbox_remedy(host.root) == prefix + steps
+    assert session_runtime.sandbox_remedy(host.root) == prefix + HEADLESS_RESEED
 
 
 def test_own_image_named_like_the_generated_one_is_external(host: SimpleNamespace) -> None:
@@ -251,77 +241,50 @@ def test_an_unreadable_image_setting_counts_as_managed(
         (elsewhere / "booley.toml").write_bytes(f'[sandbox]\nimage = "{_OWN_IMAGE}"\n'.encode())
         # Not symlink_or_skip: it would pin the link, and the unpinned link is the case.
         (host.root / ".booley").symlink_to(elsewhere, target_is_directory=True)
-    _place(host, "vscode", "running")
+    _place(host, "headless", "running")
 
-    assert session_runtime.sandbox_remedy(host.root) == VSCODE_INIT
+    assert session_runtime.sandbox_remedy(host.root) == HEADLESS_REFRESH
 
 
-def _listed(root: Path, *, vscode: bool) -> session_admission.Sandbox:
+def _listed(root: Path) -> session_admission.Sandbox:
     now = datetime(2026, 1, 1, tzinfo=UTC)
-    return session_admission.Sandbox(
-        "id", "box", str(root), None, now, now, True, vscode, egress="proxy"
-    )
+    return session_admission.Sandbox("id", "box", str(root), None, now, now, True, egress="proxy")
 
 
 @pytest.mark.parametrize(
-    ("vscode", "image", "project", "expected"),
+    ("image", "project", "expected"),
     [
+        (None, ".", "recreate it: run `booley session refresh --project {root}` on the host"),
         (
-            True,
-            None,
-            ".",
-            "recreate it: on the host run `booley init --project {root}`, then {rebuild} in its VS Code window",
-        ),
-        (
-            True,
-            "own:1",
-            ".",
-            "recreate it: on the host run `booley init --seed --project {root}`, then {rebuild} in its VS Code window",
-        ),
-        (
-            False,
-            None,
-            ".",
-            "recreate it: run `booley session refresh --project {root}` on the host",
-        ),
-        (
-            False,
             "own:1",
             ".",
             "recreate it: run `booley session down --project {root}`, "
             "`booley init --seed --project {root}`, and "
             "`booley session up --project {root}` on the host",
         ),
-        (False, None, "gone", "stop it: run `booley session down --project {root}`"),
+        (None, "gone", "stop it: run `booley session down --project {root}`"),
     ],
 )
 def test_egress_recreate_remedy_names_owner_workflow(
-    tmp_path: Path, vscode: bool, image: str | None, project: str, expected: str
+    tmp_path: Path, image: str | None, project: str, expected: str
 ) -> None:
     directory = tmp_path / project
     if directory.exists():
         _write_image(directory, image)
     root = host_shell.quote_arg(str(directory))
 
-    remedy = session_admission.recreate_remedy(_listed(directory, vscode=vscode))
+    remedy = session_admission.recreate_remedy(_listed(directory))
 
-    assert remedy == expected.format(root=root, rebuild=sandbox_apply.REBUILD_CONTAINER)
+    assert remedy == expected.format(root=root)
 
 
-def test_stale_image_advice_for_headless_and_vscode_containers(tmp_path: Path) -> None:
-    canonical = session_runtime.session_container_name(tmp_path)
-
+def test_stale_image_advice_for_headless_containers(tmp_path: Path) -> None:
     assert (
-        session_runtime.stale_image_advice(tmp_path, canonical)
-        == "run `booley session refresh` on the host"
-    )
-    assert (
-        session_runtime.stale_image_advice(tmp_path, "vsc-editor")
-        == "use Dev Containers: Rebuild Container"
+        session_runtime.stale_image_advice(tmp_path) == "run `booley session refresh` on the host"
     )
 
 
-_THEN_RETRY = VSCODE_INIT + ", then retry"
+_THEN_RETRY = HEADLESS_REFRESH + ", then retry"
 
 
 @pytest.mark.parametrize(
@@ -348,7 +311,7 @@ _THEN_RETRY = VSCODE_INIT + ", then retry"
 def test_sandbox_entry_remedy(
     host: SimpleNamespace, error: Exception, docker_cli: bool, expected: str
 ) -> None:
-    _place(host, "vscode", "running")
+    _place(host, "headless", "running")
 
     with contextlib.nullcontext() if docker_cli else host.docker.absent():
         assert session_runtime.sandbox_entry_remedy(host.root, error) == expected

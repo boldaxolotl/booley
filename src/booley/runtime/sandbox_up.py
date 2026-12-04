@@ -133,7 +133,7 @@ def _warn_on_stale_session_containers(spec: dict, workspace: Path) -> None:
             "'%s'; to pick up the new image, %s.",
             name,
             image,
-            sr.stale_image_advice(workspace, name),
+            sr.stale_image_advice(workspace),
         )
 
 
@@ -166,7 +166,7 @@ class HeadlessContainer:
             raise SessionError("Sandbox inspection contains invalid labels") from exc
 
     def is_project_sandbox(self, project_id: str) -> bool:
-        """True when the labels name this Project's Sandbox, whichever app owns it."""
+        """True when the labels name this Project's Sandbox."""
         labels = self.labels
         return (
             labels.get(docker_cli.ROLE_LABEL) == "interactive"

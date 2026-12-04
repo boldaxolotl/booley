@@ -44,12 +44,15 @@ from booley.runtime import (
     sandbox_up,
     session_refresh,
 )
+from booley.runtime import session_admission as _session_admission_mod
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session_admission import (
     running_project_sandboxes as real_running_project_sandboxes,
 )
+
+_REAL_DEVCONTAINERS_CONTAINERS = getattr(_session_admission_mod, "devcontainers_containers", None)
 from booley.runtime.session_refresh import RefreshImage
 from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.devcontainer_spec_support import build_spec
@@ -81,7 +84,10 @@ def _isolate_session_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(session_admission, "admit_start", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(session_admission, "vscode_sandboxes", lambda *_args, **_kwargs: ())
+    if hasattr(session_admission, "devcontainers_containers"):
+        monkeypatch.setattr(
+            session_admission, "devcontainers_containers", lambda *_args, **_kwargs: ()
+        )
     monkeypatch.setattr(
         session_admission, "running_project_sandboxes", lambda *_args, **_kwargs: ()
     )
@@ -1101,70 +1107,6 @@ class TestUp:
 
         assert _changes(started) == []
 
-    @pytest.mark.parametrize(
-        ("running", "spec_digest", "bind", "run_fails", "rm_fails", "removed"),
-        [
-            pytest.param(False, "old", None, False, False, True, id="stopped-old-issuance"),
-            pytest.param(False, "old", None, True, False, False, id="removal-waits-for-create"),
-            pytest.param(
-                False,
-                "current-spec",
-                "missing-wayland-socket",
-                False,
-                False,
-                False,
-                id="unavailable-bind",
-            ),
-            pytest.param(True, "old", None, False, False, False, id="running-old-issuance"),
-            # Removal was attempted, but the container may have become active.
-            pytest.param(False, "old", None, False, True, True, id="started"),
-        ],
-    )
-    def test_vscode_containers_reconciled_around_create(
-        self,
-        workspace: Path,
-        started: FakeDocker,
-        running: bool,
-        spec_digest: str,
-        bind: str | None,
-        run_fails: bool,
-        rm_fails: bool,
-        removed: bool,
-    ) -> None:
-        state = _vscode_container(workspace, running=running, spec_digest=spec_digest)
-        if bind is not None:
-            state["Mounts"] = [
-                {
-                    "Type": "bind",
-                    "Source": str(workspace / bind),
-                    "Destination": "/tmp/vscode-wayland.sock",
-                }
-            ]
-        _place(started, "editor", state)
-        if run_fails:
-            started.answer("run -d --name", code=1, stderr="container is running")
-        if rm_fails:
-            started.answer("rm editor", code=1, stderr="container is running")
-
-        refusal = r"older host issuance|docker run failed|not force-remove.*may have become active"
-        if running or run_fails or rm_fails:
-            with pytest.raises(sr.SessionError, match=refusal):
-                sr.up(workspace)
-        else:
-            sr.up(workspace)
-
-        calls = started.calls
-        assert (["rm", "editor"] in calls) is removed
-        if removed:  # only after the replacement exists
-            assert calls.index(["rm", "editor"]) > next(
-                i for i, call in enumerate(calls) if call[0] == "run"
-            )
-        if running:
-            assert not any(call[0] == "run" for call in calls)
-        if rm_fails:
-            assert "editor" in started.containers
-            assert ["rm", "-f", "editor"] not in calls
-
     @pytest.mark.parametrize("running", [True, False], ids=["running", "stopped-container"])
     def test_rebuild_parks_old_container_until_replacement_succeeds(
         self, workspace: Path, started: FakeDocker, monkeypatch: pytest.MonkeyPatch, running: bool
@@ -1214,16 +1156,12 @@ class TestUp:
         started.after_run = _record(replacement)
         if parked:
             _place(started, name, _sandbox_state(workspace, running=False))
-            # Cleanup of stale VS Code containers must wait until the replacement verified.
-            stale = _vscode_container(workspace, running=False, spec_digest="old")
-            _place(started, "stale-vscode", stale)
 
         with pytest.raises(sr.SessionError, match=message):
             sr.up(workspace, rebuild=True, expected_image_id="sha256:fresh")
 
         calls = started.calls
         assert ["rm", "-f", name] in calls
-        assert ["rm", "stale-vscode"] not in calls
         assert ["rm", "-f", backup] not in calls
         assert (["rename", backup, name] in calls) is parked
         assert not any("-I" in call for call in calls)  # no wheel probe of an unverified container
@@ -1420,47 +1358,29 @@ def _issued_spec(workspace: Path, **options: object) -> dict:
 
 
 _VSCODE_VOLUME = {"Destination": "/vscode", "Name": "vscode", "Type": "volume", "RW": True}
-_WAYLAND_SOCKET = {
-    "Destination": "/tmp/vscode-wayland-1234-abcd.sock",
-    "Source": "/run/user/1000/wayland-0",
-    "Type": "bind",
-    "RW": True,
-}
 _HOST_SECRET = {"Destination": "/host-secret", "Source": "/etc", "Type": "bind", "RW": False}
 
 
 class TestContainerResumeChecks:
     @pytest.mark.parametrize(
-        ("vscode", "edit", "matches"),
+        ("edit", "matches"),
         [
-            pytest.param(False, lambda mounts: None, True, id="issued"),
+            pytest.param(lambda mounts: None, True, id="issued"),
+            pytest.param(lambda m: m.append(_VSCODE_VOLUME), False, id="headless-vscode-volume"),
+            pytest.param(lambda m: m.append(_HOST_SECRET), False, id="headless-extra"),
+            pytest.param(lambda m: m[0].update(Source=None), False, id="unreadable-source"),
             pytest.param(
-                True,
-                lambda m: m.extend([_VSCODE_VOLUME, _WAYLAND_SOCKET]),
-                True,
-                id="vscode-managed",
+                lambda m: m[1].update(Destination="/former-mount"), False, id="former-booley-dir"
             ),
-            pytest.param(
-                False, lambda m: m.append(_VSCODE_VOLUME), False, id="headless-vscode-volume"
-            ),
-            pytest.param(False, lambda m: m.append(_HOST_SECRET), False, id="headless-extra"),
-            pytest.param(True, lambda m: m.append(_HOST_SECRET), False, id="vscode-extra"),
-            pytest.param(False, lambda m: m[0].update(Source=None), False, id="unreadable-source"),
-            pytest.param(
-                False,
-                lambda m: m[1].update(Destination="/former-mount"),
-                False,
-                id="former-booley-dir",
-            ),
-            pytest.param(False, lambda m: m[2].update(Name="other"), False, id="other-volume"),
-            pytest.param(False, lambda m: m.pop(1), False, id="missing-booley-dir"),
+            pytest.param(lambda m: m[2].update(Name="other"), False, id="other-volume"),
+            pytest.param(lambda m: m.pop(1), False, id="missing-booley-dir"),
         ],
     )
-    def test_resume_accepts_only_issued_and_vscode_managed_mounts(
-        self, workspace: Path, pinnable: FakeDocker, vscode: bool, edit, matches: bool
+    def test_resume_accepts_only_issued_mounts(
+        self, workspace: Path, pinnable: FakeDocker, edit, matches: bool
     ) -> None:
         spec = _issued_spec(workspace)
-        state = _issued_container(spec, workspace, vscode=vscode)
+        state = _issued_container(spec, workspace)
         edit(state["Mounts"])
 
         assert _resumes(pinnable, spec, workspace, state) is matches
@@ -1480,7 +1400,6 @@ class TestContainerResumeChecks:
 
         assert sr._mounts_match_spec(state["Mounts"], spec, workspace)
 
-    @pytest.mark.parametrize("vscode", [False, True])
     @pytest.mark.parametrize(
         "drift",
         [
@@ -1492,10 +1411,10 @@ class TestContainerResumeChecks:
         ids=["issued", "missing", "changed", "pre-image-identity"],
     )
     def test_resume_requires_issued_git_environment(
-        self, workspace: Path, pinnable: FakeDocker, vscode: bool, drift
+        self, workspace: Path, pinnable: FakeDocker, drift
     ) -> None:
         spec = _issued_spec(workspace)
-        state = _issued_container(spec, workspace, vscode=vscode)
+        state = _issued_container(spec, workspace)
         if drift is not None:
             key, value = drift
             env = [item for item in state["Config"]["Env"] if not item.startswith(f"{key}=")]
@@ -2371,6 +2290,51 @@ class TestT3CodeRelay:
         assert dead.endswith(f"{ui}not answering on 127.0.0.1:8090\n")
 
     @linux_only
+    @pytest.mark.parametrize("running", [True, False], ids=["running", "stopped"])
+    def test_session_up_refuses_a_devcontainers_container_until_removed(
+        self,
+        workspace: Path,
+        started: FakeDocker,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        running: bool,
+    ) -> None:
+        from booley.runtime import session_admission
+
+        monkeypatch.setattr(
+            session_admission, "running_project_sandboxes", real_running_project_sandboxes
+        )
+        if _REAL_DEVCONTAINERS_CONTAINERS is not None:
+            monkeypatch.setattr(
+                session_admission, "devcontainers_containers", _REAL_DEVCONTAINERS_CONTAINERS
+            )
+        started.containers["editor"] = _record(
+            _sandbox_state(workspace, vscode=True, name="editor", running=running)
+        )
+        started.after_run = _record(_sandbox_state(workspace))
+
+        relay = self.relay_module(monkeypatch, relay_ports)
+        try:
+            assert run_cli(monkeypatch, ["-C", str(workspace), "session", "up"]) == 2
+        finally:
+            relay.stop(workspace)
+        err = capsys.readouterr().err
+        assert "'editor'" in err
+        assert "`docker stop editor`" in err
+        assert "`docker rm editor`" in err
+        assert "booley session up" in err
+        assert "VS Code" not in err
+        assert _changes(started) == []
+        assert "editor" in started.containers
+
+        started.containers.pop("editor")
+        out, _ = relay_cli.run(["up"], workspace)
+        assert "T3 Code relay: 127.0.0.1:" in out
+        assert "T3 Code thread" in out
+
+    @linux_only
     def test_a_foreign_listener_on_the_t3_code_port_gets_no_pairing_link(
         self,
         workspace: Path,
@@ -2471,17 +2435,14 @@ def test_the_in_sandbox_t3_entry_refuses_a_bad_verb_or_port(argv: list[str]) -> 
 
 
 @pytest.mark.parametrize(
-    ("sandbox", "problem"),
-    [(None, "no running Sandbox"), ("editor", "VS Code owns"), ("headless", "the UI is off")],
+    ("sandbox", "problem"), [(None, "no running Sandbox"), ("headless", "the UI is off")]
 )
 def test_pair_is_refused_without_a_headless_sandbox_and_relay(
     workspace: Path, attached: SimpleNamespace, sandbox: str | None, problem: str
 ) -> None:
     if sandbox is not None:
-        name = sandbox if sandbox == "editor" else sr.session_container_name(workspace)
-        _place(
-            attached.docker, name, _sandbox_state(workspace, vscode=sandbox == "editor", name=name)
-        )
+        name = sr.session_container_name(workspace)
+        _place(attached.docker, name, _sandbox_state(workspace, name=name))
 
     with pytest.raises(sr.SessionError, match=problem):
         sr.pairing_link(workspace)
@@ -2561,19 +2522,14 @@ def _dashboard_not_applicable(reason: str) -> tuple[str, str, str]:
 _NO_UI = "the UI is off (booley session up --no-ui)"
 _UI_OFF = [*_t3_not_applicable(_NO_UI), _dashboard_not_applicable(_NO_UI)]
 _STOPPED = "the Sandbox is not running"
-_VSCODE = "VS Code owns the Sandbox, which has no T3 Code relay"
 _DASH_OK = ("pass", "Dashboard answers on 127.0.0.1:8090 in the Sandbox", "")
 _DASH_DOWN = ("fail", "Dashboard does not answer on 127.0.0.1:8090 in the Sandbox")
 _DASH_OFF = (*_DASH_DOWN, "run `booley session up`, which starts the Dashboard")
-_REBUILD_IN_VSCODE = "run `Dev Containers: Rebuild Container` in VS Code"
-_DASH_OFF_VSCODE = (*_DASH_DOWN, f"{_REBUILD_IN_VSCODE}, which starts the Dashboard")
-_NO_AGENT_CLI = "the Sandbox allows no Agent CLI"
 _DASH_UNKNOWN = (
     "fail",
     "Doctor cannot tell whether the Dashboard answers in the Sandbox",
     "run `booley session up`, then rerun `booley doctor`",
 )
-_DASH_UNKNOWN_VSCODE = (*_DASH_UNKNOWN[:2], f"{_REBUILD_IN_VSCODE}, then rerun `booley doctor`")
 
 
 @pytest.mark.parametrize(
@@ -2654,27 +2610,6 @@ _DASH_UNKNOWN_VSCODE = (*_DASH_UNKNOWN[:2], f"{_REBUILD_IN_VSCODE}, then rerun `
             [*_t3_not_applicable(_NO_UI), _DASH_OK],
             id="no-ui-hand-started",
         ),
-        pytest.param(
-            "editor",
-            "off off",
-            None,
-            [*_t3_not_applicable(_VSCODE), _DASH_OFF_VSCODE],
-            id="vscode",
-        ),
-        pytest.param(
-            "editor",
-            "off skipped",
-            None,
-            [*_t3_not_applicable(_VSCODE), _dashboard_not_applicable(_NO_AGENT_CLI)],
-            id="vscode-no-agent-cli",
-        ),
-        pytest.param(
-            "editor",
-            "",
-            None,
-            [*_t3_not_applicable(_VSCODE), _DASH_UNKNOWN_VSCODE],
-            id="vscode-unknown",
-        ),
     ],
 )
 def test_t3_code_ui_inspection(
@@ -2686,9 +2621,9 @@ def test_t3_code_ui_inspection(
     relay: str | None,
     expected: list[tuple[str, str, str]],
 ) -> None:
-    name = "editor" if sandbox == "editor" else sr.session_container_name(workspace)
+    name = sr.session_container_name(workspace)
     running = sandbox != "stopped"
-    state = _sandbox_state(workspace, vscode=sandbox == "editor", running=running, name=name)
+    state = _sandbox_state(workspace, running=running, name=name)
     _place(attached.docker, name, state)
     attached.docker.answer(
         "booley.harness.incontainer_t3 state", code=0 if reply else 1, stdout=f"{reply}\n"
@@ -2735,7 +2670,7 @@ def test_status_shows_off_where_no_agent_cli_starts_the_dashboard(
     workspace: Path, attached: SimpleNamespace
 ) -> None:
     name = sr.session_container_name(workspace)
-    _place(attached.docker, name, _sandbox_state(workspace, vscode=True, name=name))
+    _place(attached.docker, name, _sandbox_state(workspace, name=name))
     attached.docker.answer("booley.harness.incontainer_t3 state", stdout="off skipped\n")
 
     assert sr.ui_status(workspace) == "UI: off\nDashboard: off"
@@ -2810,23 +2745,19 @@ class TestDownAndStatus:
         assert not any(call[0] in {"stop", "rm"} for call in fake_docker.calls)
         hook.assert_not_called()
 
-    @pytest.mark.parametrize("owner", ["unproven", "vscode"])
     def test_down_refuses_before_any_mutation(
-        self, workspace: Path, fake_docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, owner: str
+        self, workspace: Path, fake_docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from booley.runtime import session_admission
 
         def found(*_args: object, **_kwargs: object) -> tuple[SimpleNamespace, ...]:
-            if owner == "unproven":
-                raise session_admission.AdmissionError("identity disagrees")
-            return (SimpleNamespace(container_id="id", name="ed", running=True, vscode=True),)
+            raise session_admission.AdmissionError("identity disagrees")
 
         monkeypatch.setattr(session_admission, "running_project_sandboxes", found)
         _place(fake_docker, sr.session_container_name(workspace), _headless_state(workspace))
         hook = Mock()
 
-        message = "identity disagrees" if owner == "unproven" else "VS Code owns"
-        with pytest.raises(sr.SessionError, match=message):
+        with pytest.raises(sr.SessionError, match="identity disagrees"):
             sr.down(workspace, before_stop=hook)
 
         assert fake_docker.calls == []
@@ -2919,56 +2850,19 @@ class TestSessionsOnStaleImage:
         return {"Image": image, "State": {"Running": True}, "Config": {"Labels": labels}}
 
     @pytest.mark.parametrize(
-        ("container", "image", "folder", "stale"),
+        ("container", "image", "stale"),
         [
-            pytest.param("ours", OLD_ID, None, True, id="ours-on-old-image"),
-            pytest.param("editor", OLD_ID, "workspace", True, id="vscode-for-this-folder"),
+            pytest.param("ours", OLD_ID, True, id="ours-on-old-image"),
             # The rebuild was a no-op (all layers cached): nothing to restart for.
-            pytest.param("ours", NEW_ID, None, False, id="same-image-id"),
-            pytest.param("editor", OLD_ID, "elsewhere", False, id="another-workspace"),
-            pytest.param(
-                "editor",
-                OLD_ID,
-                "case-variant",
-                False,
-                id="case-variant-folder",
-                marks=pytest.mark.skipif(
-                    sys.platform != "linux", reason="needs a case-sensitive filesystem"
-                ),
-            ),
-            pytest.param(
-                "editor",
-                OLD_ID,
-                "symlink",
-                True,
-                id="symlinked-folder",
-                marks=pytest.mark.skipif(
-                    sys.platform == "win32", reason="symlinks need privileges on Windows"
-                ),
-            ),
+            pytest.param("ours", NEW_ID, False, id="same-image-id"),
+            pytest.param("other", OLD_ID, False, id="another-container"),
         ],
     )
     def test_reports_only_containers_on_a_superseded_image(
-        self,
-        workspace: Path,
-        docker: FakeDocker,
-        container: str,
-        image: str,
-        folder: str | None,
-        stale: bool,
+        self, workspace: Path, docker: FakeDocker, container: str, image: str, stale: bool
     ) -> None:
-        if folder == "symlink":
-            (workspace.parent / "alias").symlink_to(workspace, target_is_directory=True)
-        folders = {
-            "workspace": workspace,
-            "elsewhere": workspace.parent / "elsewhere",
-            # `<tmp>/I2C` differs from `<tmp>/i2c` only in case: another directory on Linux.
-            "case-variant": workspace.parent / "I2C",
-            "symlink": workspace.parent / "alias",
-            None: None,
-        }
         name = sr.session_container_name(workspace) if container == "ours" else "goofy_ellis"
-        _place(docker, name, self._running(image, folders[folder]))
+        _place(docker, name, self._running(image))
 
         assert sr.sessions_on_stale_image(workspace, self.IMAGE) == ([name] if stale else [])
 
@@ -2996,19 +2890,8 @@ class TestSessionsOnStaleImage:
         assert "cannot check running Sandboxes" in warnings[0]
         assert "docker" in warnings[0]
 
-    def test_up_names_a_stale_vscode_container_and_its_remedy(
-        self, workspace: Path, started: FakeDocker, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        _place(started, "editor", _vscode_container(workspace))  # on `_NEW_IMAGE`
-
-        sr.up(workspace)
-
-        assert "'editor' is running an image superseded by a rebuild" in caplog.text
-        assert "use Dev Containers: Rebuild Container." in caplog.text
-        assert "session down" not in caplog.text
-
     def test_stale_headless_session_is_told_to_refresh(self, workspace: Path) -> None:
-        advice = sr.stale_image_advice(workspace, sr.session_container_name(workspace))
+        advice = sr.stale_image_advice(workspace)
 
         assert "booley session refresh" in advice
         assert "session down" not in advice
@@ -3026,21 +2909,6 @@ class TestRunProjectCommand:
         return [
             (container, command, kwargs) for _, container, command, kwargs in attached.commands
         ]
-
-    def test_reuses_valid_running_vscode_runtime(
-        self, workspace: Path, attached: SimpleNamespace
-    ) -> None:
-        _place(attached.docker, "editor", _sandbox_state(workspace, vscode=True, name="editor"))
-
-        assert sr.run_project_command(workspace, self.COMMAND, tty=True) == 0
-
-        ((container, command, kwargs),) = self._attachments(attached)
-        assert (container, command) == ("id-editor", self.COMMAND)
-        assert (kwargs["tty"], kwargs["cwd"]) == (True, None)
-        # The container already holds the credential; the spec only carries a placeholder.
-        assert "CLAUDE_CODE_OAUTH_TOKEN" not in kwargs["env"]
-        assert kwargs["env"]["HTTP_PROXY"] == dc.PROXY_URL
-        assert _changes(attached.docker) == []
 
     def test_starts_headless_runtime_when_none_is_running(
         self, workspace: Path, attached: SimpleNamespace
@@ -3119,7 +2987,7 @@ class TestRunProjectCommand:
         self, workspace: Path, attached: SimpleNamespace
     ) -> None:
         _running_headless(attached.docker, workspace)
-        _place(attached.docker, "editor", _sandbox_state(workspace, vscode=True, name="editor"))
+        _place(attached.docker, "other", _sandbox_state(workspace, name="other"))
 
         with pytest.raises(sr.SessionError, match="multiple running Sandboxes"):
             sr.run_project_command(workspace, self.COMMAND)
@@ -3333,7 +3201,7 @@ class TestSessionRefresh:
         capsys.readouterr()
 
         monkeypatch.setattr(
-            sr, "ensure", lambda *_args, **_kwargs: sr.EnsureResult("session", False, True)
+            sr, "ensure", lambda *_args, **_kwargs: sr.EnsureResult("session", True)
         )
         monkeypatch.setattr(health, "due_reason", lambda _root: "Doctor inputs changed")
         monkeypatch.setattr(
@@ -3481,13 +3349,20 @@ def _project_resolution_data(workspace, issuance):
         "workspaceMount": "source=${localWorkspaceFolder},target=/work,type=bind",
         "mounts": [],
         "containerEnv": {"CONTAINER": "yes"},
-        "remoteEnv": {"BOOLEY_DIR": "/booley", "CLAUDE_CODE_OAUTH_TOKEN": "secret"},
+        "remoteEnv": {
+            "BOOLEY_DIR": "/booley",
+            _CREDENTIAL_KEY: "${localEnv:" + _CREDENTIAL_KEY + "}",
+        },
         "runArgs": ["--network", "sandbox-network"],
     }
-    labels = _vscode_labels(workspace, issuance)
+    labels = {
+        "booley.role": "interactive",
+        "booley.project-id": project_label_id(str(workspace.resolve())),
+        **dict(label.split("=", 1) for label in runtime_spec.labels(issuance)),
+    }
     state = {
         "Id": "a" * 64,
-        "Name": "/editor",
+        "Name": "/" + sr.session_container_name(workspace),
         "Image": issuance.image_id,
         "Created": "2026-01-01T00:00:00Z",
         "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
@@ -3496,7 +3371,11 @@ def _project_resolution_data(workspace, issuance):
             "Image": spec["image"],
             "User": "agent",
             "WorkingDir": "/work",
-            "Env": ["CONTAINER=yes"],
+            "Env": [
+                "CONTAINER=yes",
+                "BOOLEY_DIR=/booley",
+                f"{_CREDENTIAL_KEY}=container-held-secret",
+            ],
         },
         "HostConfig": {
             "CapDrop": ["ALL"],
@@ -3569,39 +3448,48 @@ def _inspections(fake: FakeDocker) -> list[list[str]]:
     return [call for call in fake.calls if call[:2] == ["container", "inspect"]]
 
 
-def test_project_sandbox_resolution_reuses_editor_for_up_and_both_enters(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    fixture = project_sandbox_resolution
-    attached = attach_commands(monkeypatch)
-    assert sr.up(workspace) == "editor"
-    assert sr.enter(workspace, ["hostname"], tty=False) == 0
-    assert sr.enter(workspace, tty=True) == 0
-    assert [container for _, container, _, _ in attached] == ["a" * 64] * 2
-    _, _, command, kwargs = attached[-1]
-    assert command == ["/bin/bash", "-l"]
-    assert kwargs == {
-        "tty": True,
-        "env": {"BOOLEY_DIR": "/booley"},
-        "cwd": None,
-        "sandbox_name": "editor",
-    }
-    assert sr.validate(workspace) == fixture.issuance.spec_sha256
-    assert _changes(fixture.fake) == []
+@pytest.mark.parametrize("action", ["up", "enter", "down", "status", "pair"])
+def test_devcontainers_container_is_never_the_sandbox(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from booley.runtime import session_admission
 
+    if _REAL_DEVCONTAINERS_CONTAINERS is not None:
+        monkeypatch.setattr(
+            session_admission, "devcontainers_containers", _REAL_DEVCONTAINERS_CONTAINERS
+        )
+    if action in ("up", "enter"):
+        image = project_image.project_image_name(workspace)
+        _write_spec(workspace, _spec(egress="unproxied", image=image))
+        attached.docker.networks = {}
+    attached.docker.containers["editor"] = _record(
+        _sandbox_state(workspace, vscode=True, name="editor", running=True)
+    )
+    stop_cmd = "& 'docker' 'stop' 'editor'" if os.name == "nt" else "docker stop editor"
+    rm_cmd = "& 'docker' 'rm' 'editor'" if os.name == "nt" else "docker rm editor"
 
-@pytest.mark.parametrize("action", ["down", "rebuild"])
-@pytest.mark.parametrize("stale", [False, True])
-def test_project_sandbox_resolution_editor_refuses_cli_mutation(
-    workspace, project_sandbox_resolution, action, stale
-):
-    fixture = project_sandbox_resolution
-    if stale:
-        fixture.state["Config"]["Labels"]["booley.spec-digest"] = "old"
-        fixture.place()
-    with pytest.raises(sr.SessionError, match="VS Code owns"):
-        sr.down(workspace) if action == "down" else sr.up(workspace, rebuild=True)
-    assert _changes(fixture.fake) == []
+    if action in ("up", "enter"):
+        with pytest.raises(sr.SandboxEntrySkippedError) as caught:
+            sr.up(workspace) if action == "up" else sr.enter(workspace, ["hostname"], tty=False)
+        assert type(caught.value).__name__ == "DevContainersContainerError"
+        message = str(caught.value)
+        assert "'editor'" in message
+        assert f"`{stop_cmd}`" in message
+        assert f"`{rm_cmd}`" in message
+        assert "booley session up" in message
+        assert "VS Code" not in message
+    elif action == "down":
+        assert not sr.down(workspace)
+    elif action == "status":
+        assert sr.status(workspace) == "absent"
+    else:
+        with pytest.raises(sr.SessionError) as caught:
+            sr.pairing_link(workspace)
+        assert str(caught.value) == "no running Sandbox; run `booley session up`"
+        assert "VS Code" not in str(caught.value)
+
+    assert _changes(attached.docker) == []
+    assert "editor" in attached.docker.containers
 
 
 @pytest.mark.parametrize("change", ["stale", "user", "workdir", "id", "stopped"])
@@ -3644,7 +3532,6 @@ def test_project_sandbox_resolution_refuses_drift_before_attachment(
     [
         "duplicate",
         "project-label",
-        "root",
         "owner",
         "owner-missing",
         "canonical-owner-missing",
@@ -3662,11 +3549,13 @@ def test_project_sandbox_resolution_fail_closed(
     state = fixture.state
     extras = {}
     if problem == "duplicate":
-        extras["editor-two"] = {**copy.deepcopy(state), "Id": "b" * 64, "Name": "/editor-two"}
+        extras["other-sandbox"] = {
+            **copy.deepcopy(state),
+            "Id": "b" * 64,
+            "Name": "/other-sandbox",
+        }
     elif problem == "project-label":
         state["Config"]["Labels"].pop("booley.project-id")
-    elif problem == "root":
-        state["Config"]["Labels"]["devcontainer.local_folder"] = str(workspace.parent)
     elif problem == "owner":
         state["Config"]["Labels"]["booley.role"] = "other"
     elif problem == "owner-missing":
@@ -3676,11 +3565,10 @@ def test_project_sandbox_resolution_fail_closed(
         state["Config"]["Labels"].clear()
     elif problem == "canonical-relay":
         state["Name"] = "/" + sr.session_container_name(workspace)
-        state["Config"]["Labels"].pop("devcontainer.local_folder")
         state["Config"]["Labels"]["booley.role"] = "license-relay"
         state["Mounts"] = []
     elif problem == "relay-owner":
-        state["Config"]["Labels"].pop("devcontainer.local_folder")
+        state["Name"] = "/other-relay"
         state["Config"]["Labels"]["booley.role"] = "license-relay"
     elif problem == "running":
         state["State"].pop("Running")
@@ -3712,29 +3600,6 @@ def test_project_sandbox_resolution_inventory_errors(
         sr.up(workspace)
 
 
-def test_project_sandbox_resolution_cli_editor_reuse_reports_due(
-    workspace, project_sandbox_resolution, monkeypatch, capsys
-):
-    from booley.harness import doctor
-    from booley.runtime import health
-
-    isolate_session_cli(monkeypatch, workspace.parent)
-    (workspace / ".booley").mkdir()
-    # Doctor's health store and deep probe run Sandbox commands.
-    monkeypatch.setattr(health, "due_reason", lambda _: "expired")
-    monkeypatch.setattr(
-        doctor,
-        "observe_deep_status",
-        lambda *_a, **_kw: SimpleNamespace(render=lambda: "deep status"),
-    )
-    assert run_cli(monkeypatch, ["-C", str(workspace), "session", "up"]) == 0
-    captured = capsys.readouterr()
-    assert "Reusing Sandbox owned by VS Code: editor" in captured.out
-    assert "T3 Code relay" not in captured.out
-    assert "Automatic Doctor is due" in captured.err
-    assert "Automatic Doctor is running" not in captured.err
-
-
 def test_project_sandbox_resolution_stale_headless_rebuild_keeps_transaction(workspace, attached):
     name = sr.session_container_name(workspace)
     state = _sandbox_state(workspace)
@@ -3749,12 +3614,6 @@ def test_project_sandbox_resolution_current_headless_reuses_immutable_id(
     workspace, project_sandbox_resolution, monkeypatch
 ):
     fixture = project_sandbox_resolution
-    fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-    fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-    fixture.state["Config"]["Env"] += [
-        f"{key}={value}" for key, value in fixture.spec["remoteEnv"].items()
-    ]
-    fixture.place()
     attached = attach_commands(monkeypatch)
     assert sr.status(workspace) == "running"
     assert sr.up(workspace) == sr.session_container_name(workspace)
@@ -3769,8 +3628,6 @@ def test_project_sandbox_resolution_no_live_runtime(
     fixture = project_sandbox_resolution
     if stopped:
         fixture.state["State"]["Running"] = False
-        fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-        fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
         fixture.place()
     else:
         fixture.fake.containers = {}
@@ -3799,7 +3656,7 @@ def test_project_sandbox_resolution_ignores_uninspectable_foreign(
         "container inspect", foreign["Id"], code=1, stderr="foreign inspection denied"
     )
     assert sr.resolve_running_sandbox(workspace).container_id == fixture.state["Id"]
-    assert sr.status(workspace) == "running (owner: VS Code, name: editor)"
+    assert sr.status(workspace) == "running"
 
 
 @pytest.mark.parametrize("kind", ["ordinary-service", "license-relay"])
@@ -3810,7 +3667,6 @@ def test_project_sandbox_resolution_ignores_noninteractive_resources(
     resource = copy.deepcopy(fixture.state)
     resource["Id"], resource["Name"] = "d" * 64, "/" + kind
     labels = resource["Config"]["Labels"]
-    labels.pop("devcontainer.local_folder")
     if kind == "ordinary-service":
         labels.clear()
     else:
@@ -3863,10 +3719,9 @@ def test_project_sandbox_resolution_revalidation_fails_closed(
     assert _changes(fixture.fake) == []
 
 
-@pytest.mark.parametrize("owner", ["editor", "headless"])
 @pytest.mark.parametrize("command", [None, ["hostname"]])
 def test_enter_preserves_container_credentials_without_literal_placeholder_overrides(
-    workspace, tmp_path, request, project_sandbox_resolution, monkeypatch, owner, command
+    workspace, tmp_path, request, project_sandbox_resolution, monkeypatch, command
 ):
     from booley.config.gateway import GATEWAY_FORWARDED_ENV
     from booley.runtime import auth_token
@@ -3879,14 +3734,11 @@ def test_enter_preserves_container_credentials_without_literal_placeholder_overr
     fixture.spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = _GATEWAY_RECORD
     fixture.spec["remoteEnv"].update(_GATEWAY_REFS)
     _export_gateway(monkeypatch)
-    if owner == "headless":
-        fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-        fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-        fixture.state["Config"]["Env"] += [
-            f"{key}={sr.substitute(value, workspace)}"
-            for key, value in fixture.spec["remoteEnv"].items()
-        ]
-        fixture.place()
+    fixture.state["Config"]["Env"] += [
+        f"{key}={sr.substitute(value, workspace)}"
+        for key, value in fixture.spec["remoteEnv"].items()
+    ]
+    fixture.place()
     runs = capture_sandbox_executions(monkeypatch)
     assert sr.enter(workspace, command, tty=False) == 0
     argv = runs[0].argv
@@ -4412,8 +4264,6 @@ def test_enter_running_headless_gateway_sandbox_without_exports_names_variable(
     fixture = project_sandbox_resolution
     fixture.spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = _GATEWAY_RECORD
     fixture.spec["remoteEnv"].update(_GATEWAY_REFS)
-    fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-    fixture.state["Name"] = "/" + sr.session_container_name(workspace)
     fixture.place()
     _export_gateway(monkeypatch, BOOLEY_GATEWAY_URL=None)
 
@@ -4435,25 +4285,6 @@ def _refresh_image() -> RefreshImage:
     return RefreshImage(_REFRESH_IMAGE_ID, None, None, False)
 
 
-def _as_headless_sandbox(workspace: Path, fixture: SimpleNamespace) -> None:
-    """Turn the resolution fixture's VS Code container into the canonical headless Sandbox.
-
-    The container's environment holds its own credential value for a spec key that
-    the spec fills from the caller's shell (``${localEnv:KEY}``).
-    """
-    labels = fixture.state["Config"]["Labels"]
-    labels.pop("devcontainer.local_folder")
-    labels.pop("devcontainer.config_file")
-    fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-    fixture.spec["remoteEnv"][_CREDENTIAL_KEY] = "${localEnv:" + _CREDENTIAL_KEY + "}"
-    fixture.state["Config"]["Env"] = [
-        "CONTAINER=yes",
-        "BOOLEY_DIR=/booley",
-        f"{_CREDENTIAL_KEY}=container-held-secret",
-    ]
-    fixture.place()
-
-
 def _kept_container(workspace: Path, image: RefreshImage | None = None) -> str | None:
     """The ID refresh keeps for the running Sandbox, or None when it went on to reissue."""
     images = Mock(spec=session_refresh.RuntimeImageOperations)
@@ -4471,7 +4302,6 @@ def test_refresh_keeps_sandbox_ignoring_calling_shell_env(
     workspace, project_sandbox_resolution, monkeypatch
 ):
     fixture = project_sandbox_resolution
-    _as_headless_sandbox(workspace, fixture)
     container_id = fixture.state["Id"]
 
     # A key the calling shell does not export is skipped: the container holds its own.
@@ -4499,7 +4329,6 @@ def test_refresh_keeps_licensed_sandbox_only_with_running_relay(
     workspace, project_sandbox_resolution, monkeypatch
 ):
     fixture = project_sandbox_resolution
-    _as_headless_sandbox(workspace, fixture)
     fixture.issuance.license_profile = "site"
     # The running Sandbox carries the licensed issuance's labels.
     fixture.state["Config"]["Labels"].update(
@@ -4574,24 +4403,6 @@ def test_refresh_transaction_provisions_relay_for_new_issuance(workspace, starte
     assert {request.issuance.relay_image_id, *request.labels} <= set(calls[provisioned])
 
 
-def test_refresh_transaction_skips_stopped_vscode_cleanup(workspace, started, monkeypatch):
-    request = _refresh_request(started, workspace, licensed=False)
-    # The host issuance store and its stamp lie outside this entry point.
-    monkeypatch.setattr(runtime_spec, "validate", lambda *_a, **_k: request.issuance)
-    state = _vscode_container(workspace, running=False, spec_digest="older-spec")
-    _place(started, "vscode-stale", state)
-
-    sandbox_up.run_up_transaction(
-        workspace, request, rebuild=False, expected_image_id=_REFRESH_IMAGE_ID
-    )
-
-    assert sr.refresh_container_id(workspace) == "new-id"
-
-    assert not _relay_started(started)
-    assert [call[0] for call in started.calls if call[0] == "run"] == ["run"]
-    assert not any("vscode-stale" in call for call in _changes(started))
-
-
 # ---------------------------------------------------------------------------
 # _run timeout contract (real processes, no Docker needed)
 # ---------------------------------------------------------------------------
@@ -4664,11 +4475,16 @@ def test_session_up_warns_when_an_exported_api_key_is_not_forwarded(
 ):
     remote = project_sandbox_resolution.spec["remoteEnv"]
     remote[dc.AGENT_CLIS_ENV] = f"claude={policy}"
+    project_sandbox_resolution.state["Config"]["Env"].append(
+        f"{dc.AGENT_CLIS_ENV}=claude={policy}"
+    )
     if forwarded:
         remote["ANTHROPIC_API_KEY"] = "${localEnv:ANTHROPIC_API_KEY}"
+        project_sandbox_resolution.state["Config"]["Env"].append("ANTHROPIC_API_KEY=SYNTHETIC_KEY")
+    project_sandbox_resolution.place()
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
     with caplog.at_level("WARNING", logger=sr.logger.name):
-        assert sr.ensure(workspace, ui=False).vscode
+        assert not sr.ensure(workspace, ui=False).started
     warned = [r.getMessage() for r in caplog.records if "ANTHROPIC_API_KEY" in r.getMessage()]
     assert [("`booley init`" in message) for message in warned] == [True] * warns
 

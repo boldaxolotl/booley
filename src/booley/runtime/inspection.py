@@ -526,7 +526,11 @@ def _inspect_live_runtime(
     except (OSError, subprocess.SubprocessError) as exc:
         report.fail(f"could not inspect issued Sandbox resources: {exc}", "start Docker")
         return
-    containers = [name for name in result.stdout.splitlines() if name]
+    containers = [
+        fields[0]
+        for line in result.stdout.splitlines()
+        if (fields := line.split("\t")) and fields[0] and (len(fields) < 2 or not fields[1])
+    ]
     drifted = [
         name
         for name in containers
@@ -568,7 +572,7 @@ def _list_issued_containers(
             "--filter",
             f"label={dc.INTERACTIVE_ROLE_LABEL}",
             "--format",
-            "{{.Names}}",
+            f'{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}',
         ],
         timeout=15,
     )
