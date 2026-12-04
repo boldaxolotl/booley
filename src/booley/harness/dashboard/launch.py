@@ -8,6 +8,7 @@ the chosen worktree.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import json
 import shlex
@@ -71,6 +72,26 @@ def _builtin_infos(kind: str) -> list[McpToolInfo]:
     return sorted(
         (info for info in discover_mcp_inventory() if info.kind == kind),
         key=lambda info: info.name,
+    )
+
+
+@functools.cache
+def builtin_flow_class(name: str) -> type[BuiltinFlow[Any]] | None:
+    """The built-in Flow class named *name*, or ``None`` for Specialists and unknown names."""
+    info = next((e for e in _builtin_infos("flow") if e.name == name), None)
+    if info is None:
+        return None
+    from booley.flows.base import BuiltinFlow
+
+    mod_name = "booley." + Path(info.path).with_suffix("").as_posix().replace("/", ".")
+    module = importlib.import_module(mod_name)
+    return next(
+        (
+            v
+            for v in vars(module).values()
+            if isinstance(v, type) and issubclass(v, BuiltinFlow) and v.name == name
+        ),
+        None,
     )
 
 
