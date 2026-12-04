@@ -1,7 +1,9 @@
 """``booley dashboard``: each worktree's Jobs as a page and JSON on the loopback interface.
 
 ``GET /api/snapshot?worktree=<absolute path>`` answers for the main checkout or one
-registered linked worktree; ``GET /api/report?...`` serves a report the snapshot links to.
+registered linked worktree; ``GET /api/report?...`` serves a Job report the snapshot links to,
+and ``GET /report?worktree=&kind=&report=`` renders the worktree's Markdown Measurement or
+Review report as an HTML page (with ``Content-Security-Policy: default-src 'self'``).
 Every error is ``{"error": "<sentence>"}`` and carries no Jobs. ``GET /?worktree=<path>``
 serves the page that polls the snapshot, and its assets come from ``/assets/``. Without a
 worktree, ``GET /`` asks which one: the main checkout or one of T3 Code's worktrees; when
@@ -65,7 +67,7 @@ from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_check
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
 from booley.core.resources import package_data_dir
-from booley.harness.dashboard import web_run, web_waveform
+from booley.harness.dashboard import web_report, web_run, web_waveform
 from booley.harness.dashboard.git_worktrees import (
     Registration,
     WorktreeGitError,
@@ -454,6 +456,25 @@ def _report_response(
     return Response(data, media_type="application/json")
 
 
+def _markdown_report_response(main: Path, booley_dir: Path, request: Request) -> Response:
+    worktree, branch = _accepted_worktree(main, request.query_params.get("worktree"))
+    kind = _required(request.query_params, "kind", "measurement or review")
+    if kind not in web_report.REPORT_KINDS:
+        raise _RefusalError(400, "kind must be 'measurement' or 'review'")
+    wanted = _required(request.query_params, "report", "use a report link from the Dashboard")
+    path = web_report.resolve_markdown_report(worktree, kind, wanted, main_booley_dir=booley_dir)
+    try:
+        data = None if path is None else path.read_bytes()
+    except OSError:
+        data = None
+    if data is None:
+        raise _RefusalError(404, "no such report in this worktree")
+    page = web_report.render_report_page(
+        worktree, branch, kind, data.decode("utf-8", errors="replace")
+    )
+    return HTMLResponse(page, headers=_PAGE_HEADERS)
+
+
 def create_app(
     main: Path,
     booley_dir: Path,
@@ -484,15 +505,20 @@ def create_app(
                 branch=branch,
                 titles=titles,
                 worktree_count=count,
+                booley_dir=booley_dir,
             )
         return JSONResponse(body)
 
     def report(request: Request) -> Response:
         return _report_response(main, reader, lock, request)
 
+    def markdown_report(request: Request) -> Response:
+        return _markdown_report_response(main, booley_dir, request)
+
     return Starlette(
         routes=[
             *_page_routes(main, booley_dir),
+            Route("/report", markdown_report),
             Route("/api/snapshot", snapshot),
             Route("/api/report", report),
             *_run_routes(main, booley_dir, reader, lock),

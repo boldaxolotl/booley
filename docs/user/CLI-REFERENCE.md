@@ -72,12 +72,15 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
   a linked worktree with that worktree's Jobs only: the unfinished Jobs, the
   newest 50 finished Jobs with a `report_url` for each report, and the
-  Sandbox's CPU, memory, disk and Job admission figures. A Job started from an
-  agent's thread has an `owner`. For Claude it is the thread's Booley UI title,
-  else the agent and a short thread id. For Codex it is the agent and the time
-  the Job was submitted. A Standalone Job's `owner` is `you`. A missing,
-  relative or unknown `worktree` gets a JSON error (status 400 or 404) and no
-  Jobs.
+  Sandbox's CPU, memory, disk and Job admission figures. For a worktree whose
+  `metrics.toml` declares Target Metrics, `header.measurement` adds the
+  worktree's Measurement status and a `/report` viewer URL (`GET /report`
+  renders that Markdown Measurement Report as an HTML page). A Job started from
+  an agent's thread has an `owner`. For Claude it is the thread's Booley UI
+  title, else the agent and a short thread id. For Codex it is the agent and
+  the time the Job was submitted. A Standalone Job's `owner` is `you`. A
+  missing, relative or unknown `worktree` gets a JSON error (status 400 or 404)
+  and no Jobs.
 
 Sessions and parallel work are explained in
 [Several agents at once](USAGE.md#several-agents-at-once), and measuring in

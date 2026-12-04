@@ -21,9 +21,12 @@ from booley.harness.dashboard.jobs import (
     JobView,
     job_elapsed_seconds,
 )
+from booley.harness.dashboard.measurement import MeasurementStatus, read_measurement_status
 from booley.harness.dashboard.resources import Resources, ResourceSampler
+from booley.harness.dashboard.reviewed_commit import ReviewStatus, read_review_status
 from booley.harness.dashboard.specialist_form import SimRun, sim_runs
 from booley.harness.dashboard.thread_titles import ThreadTitles
+from booley.harness.dashboard.web_report import report_viewer_url
 from booley.presentation.report_results import present_job_report
 from booley.runtime import job_records, job_slots
 from booley.runtime.booley_dir import resolve_checkout_booley_dir
@@ -53,6 +56,7 @@ def read_snapshot(
     branch: str | None,
     titles: ThreadTitles,
     worktree_count: int = 1,
+    booley_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
     now = wall_clock()
@@ -60,6 +64,8 @@ def read_snapshot(
     resources = sampler.sample(worktree, now=monotonic())
     admission = _admission(jobs, slots, proc_root)
     mine = _worktree_jobs(worktree, jobs)
+    measurement = read_measurement_status(worktree, mine, now, main_booley_dir=booley_dir)
+    review = read_review_status(worktree, main_booley_dir=booley_dir)
     unfinished, finished = _listed(mine)
     names = titles.resolve(
         job.record.thread
@@ -67,7 +73,9 @@ def read_snapshot(
         if job.record.client == "claude" and job.record.thread
     )
     return {
-        "header": _header(worktree, branch, resources, admission, worktree_count),
+        "header": _header(
+            worktree, branch, resources, admission, worktree_count, measurement, review
+        ),
         "now": _now_rows(unfinished, now, names),
         "results": _results(finished, worktree, now, names),
     }
@@ -124,8 +132,10 @@ def _header(
     resources: Resources,
     admission: dict[str, Any],
     worktree_count: int,
+    measurement: MeasurementStatus | None = None,
+    review: ReviewStatus | None = None,
 ) -> dict[str, Any]:
-    return {
+    header: dict[str, Any] = {
         "worktree": str(worktree),
         "branch": branch,
         "worktree_count": worktree_count,
@@ -137,6 +147,19 @@ def _header(
         },
         "admission": admission,
     }
+    if measurement is not None:
+        header["measurement"] = {
+            "text": measurement.text,
+            "state": measurement.state,
+            "report_url": report_viewer_url(worktree, "measurement", measurement.report),
+        }
+    if review is not None:
+        header["review"] = {
+            "text": review.text,
+            "state": "reviewed",
+            "report_url": report_viewer_url(worktree, "review", review.report),
+        }
+    return header
 
 
 def _admission(jobs: Sequence[JobView], slots: Path | None, proc_root: Path) -> dict[str, Any]:
