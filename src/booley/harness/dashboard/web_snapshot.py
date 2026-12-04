@@ -390,8 +390,62 @@ def _result_links(
     ]
 
 
+def _job_card_links(
+    job: JobView,
+    worktree: Path,
+    booley_dir: Path,
+    registrations: tuple[Registration, ...],
+    features: frozenset[str],
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None,
+    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None,
+) -> list[dict[str, str]]:
+    ctx = CardLinkContext(job, worktree, booley_dir, registrations, features)
+    links = build_job_card_links(ctx, contributors=link_contributors)
+    seen = {item["url"] for item in links if "url" in item}
+    for extra in _result_links(job, worktree, features, flow_classes):
+        url = extra.get("url")
+        if url is None or url not in seen:
+            if url is not None:
+                seen.add(url)
+            links.append(extra)
+    return links
+
+
 def _line_items(rows: Sequence[Any]) -> list[dict[str, str]]:
     return [{"label": r.label, "value": r.value, "semantic": r.semantic} for r in rows]
+
+
+def _result_row(
+    job: JobView,
+    presentation: Any,
+    worktree: Path,
+    now: float,
+    titles: Mapping[str, str],
+    links: list[dict[str, str]],
+) -> dict[str, Any]:
+    has_report = job.report is not None
+    return {
+        "handle": job_label(job.handle, job.record.endpoint),
+        "flow": job.record.endpoint,
+        "target": job_records.target_arg(job.record.argv),
+        "owner": _owner(job, titles),
+        "result": presentation.flow_word.value,
+        "headline": presentation.headline or None,
+        "exit_code": job.record.exit_code,
+        "ended_at": job.record.ended_at,
+        "ended_text": format_human_datetime(job.record.ended_at) if job.record.ended_at else None,
+        "duration_s": job_elapsed_seconds(job, now),
+        "read_at": job.record.read_at,
+        "read_text": _read_text(job),
+        "unread": bool(job.record.owner is not None and not job.record.read_at),
+        "eda_tool": bounded_text(job.recorded_eda_tools) or None,
+        "resources": _recorded_resources(job),
+        "report_url": report_url(worktree, job),
+        "links": links,
+        "facts": _line_items(presentation.result_rows) if has_report else [],
+        "metrics": _line_items(presentation.metrics) if has_report else [],
+        **_extra_meta(job, presentation.args),
+    }
 
 
 def _results(
@@ -419,42 +473,10 @@ def _results(
         semantic = presentation.flow_word.semantic
         passed += semantic in _PASSED
         failed += semantic in _FAILED
-        link_ctx = CardLinkContext(job, worktree, booley_dir, registrations, features)
-        card_links = build_job_card_links(link_ctx, contributors=link_contributors)
-        seen_urls = {item["url"] for item in card_links if "url" in item}
-        for extra in _result_links(job, worktree, features, flow_classes):
-            extra_url = extra.get("url")
-            if extra_url is not None and extra_url in seen_urls:
-                continue
-            if extra_url is not None:
-                seen_urls.add(extra_url)
-            card_links.append(extra)
-        has_report = job.report is not None
-        row: dict[str, Any] = {
-            "handle": job_label(job.handle, job.record.endpoint),
-            "flow": job.record.endpoint,
-            "target": job_records.target_arg(job.record.argv),
-            "owner": _owner(job, titles),
-            "result": presentation.flow_word.value,
-            "headline": presentation.headline or None,
-            "exit_code": job.record.exit_code,
-            "ended_at": job.record.ended_at,
-            "ended_text": format_human_datetime(job.record.ended_at)
-            if job.record.ended_at
-            else None,
-            "duration_s": job_elapsed_seconds(job, now),
-            "read_at": job.record.read_at,
-            "read_text": _read_text(job),
-            "unread": bool(job.record.owner is not None and not job.record.read_at),
-            "eda_tool": bounded_text(job.recorded_eda_tools) or None,
-            "resources": _recorded_resources(job),
-            "report_url": report_url(worktree, job),
-            "links": card_links,
-            "facts": _line_items(presentation.result_rows) if has_report else [],
-            "metrics": _line_items(presentation.metrics) if has_report else [],
-            **_extra_meta(job, presentation.args),
-        }
-        rows.append(row)
+        links = _job_card_links(
+            job, worktree, booley_dir, registrations, features, flow_classes, link_contributors
+        )
+        rows.append(_result_row(job, presentation, worktree, now, titles, links))
     return {"jobs": rows, "passed": passed, "failed": failed}
 
 
