@@ -318,6 +318,7 @@ def test_pass_line_names_each_targets_seed_mechanism(tmp_path, monkeypatch):
             "(COCOTB_RANDOM_SEED on 2.x, RANDOM_SEED on 1.x) (Default Seed 1)",
             "",
         ),
+        _note("cc_vl", _NEEDS_X_ASSIGN, _ADD_X_ASSIGN),
     ]
 
 
@@ -415,6 +416,45 @@ def test_random_initialization_note(tmp_path, monkeypatch, options, legacy, vari
     ]
     assert (report.health.fail_count, report.health.warn_count) == (0, 0)
     assert report.health.exit_code == 0
+
+
+_COCOTB_LINE = (
+    "Target '{name}' Test Runs are seeded through cocotb seed variable "
+    "(COCOTB_RANDOM_SEED on 2.x, RANDOM_SEED on 1.x) (Default Seed 1)"
+)
+
+
+@pytest.mark.parametrize(
+    ("tool", "options", "variant_arg", "expected"),
+    [
+        pytest.param(
+            "verilator",
+            None,
+            None,
+            (f"{_NEEDS_X_ASSIGN}; {_NEEDS_VARIANT}", f"{_ADD_X_ASSIGN}; {_ADD_VARIANT}"),
+            id="verilator-neither",
+        ),
+        pytest.param("verilator", _BOTH, None, _VARIANT_ONLY, id="verilator-options-only"),
+        pytest.param("verilator", None, _RANDOM, _ASSIGN_ONLY, id="verilator-variant-only"),
+        pytest.param("verilator", _BOTH, _RANDOM, None, id="verilator-complete"),
+        pytest.param("icarus", None, None, None, id="icarus-silent"),
+    ],
+)
+def test_cocotb_random_initialization_note(
+    tmp_path, monkeypatch, tool, options, variant_arg, expected
+):
+    text = '[sim]\ntests = ["a"]\n'
+    if variant_arg is not None:
+        text += f'[sim.variants.a]\ndefault = "v"\nv = ["{variant_arg}"]\n'
+    _use_catalog(
+        monkeypatch, [_handle("sim")], {"sim": _target(tool, cocotb=True, options=options)}
+    )
+    report = _inspect(tmp_path, text)
+    assert _triples(report) == [
+        ("pass", _TESTS_TOML_VALID, ""),
+        ("pass", _COCOTB_LINE.format(name="sim"), ""),
+        *([] if expected is None else [_note("sim", *expected)]),
+    ]
 
 
 @pytest.mark.parametrize(
