@@ -79,6 +79,33 @@ def _strings(value: object) -> tuple[str, ...]:
     return ()
 
 
+def _numeric_timeout(mapping: dict[str, Any]) -> int | float | None:
+    raw = mapping.get("timeout-minutes")
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return None
+    return raw
+
+
+def _job_timeout_errors(jobs: dict[str, Any]) -> list[str]:
+    """Reject any job whose timeout-minutes is not longer than every step's."""
+    errors: list[str] = []
+    for name, raw_job in jobs.items():
+        if not isinstance(raw_job, dict):
+            continue
+        job_timeout = _numeric_timeout(raw_job)
+        if job_timeout is None:
+            continue
+        step_timeouts = [
+            timeout for step in _steps(raw_job) if (timeout := _numeric_timeout(step)) is not None
+        ]
+        if step_timeouts and job_timeout <= max(step_timeouts):
+            errors.append(
+                f"{name} timeout-minutes ({job_timeout}) must exceed its longest step timeout"
+                f" ({max(step_timeouts)})"
+            )
+    return errors
+
+
 def validate_pr_topology(workflow: dict[str, Any]) -> tuple[str, ...]:
     jobs = _mapping(workflow.get("jobs"), "test workflow jobs")
     semantic = _mapping(jobs.get("release-semantic"), "release-semantic job")
@@ -90,6 +117,7 @@ def validate_pr_topology(workflow: dict[str, Any]) -> tuple[str, ...]:
         errors.append("ci-required must depend on release-semantic")
     if not any("--budget-seconds 60" in command for command in _commands(semantic)):
         errors.append("release-semantic must enforce a 60-second duration budget")
+    errors.extend(_job_timeout_errors(jobs))
     return tuple(errors)
 
 
