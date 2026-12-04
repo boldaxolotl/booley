@@ -82,6 +82,18 @@ h2 { margin: 0.75rem 0 0.5rem; font-size: 0.82rem; font-weight: 600; text-transf
 .card-meta { gap: 0.2rem 0.75rem; font-size: 0.8rem; }
 .card-meta .owner { min-width: 0; overflow-wrap: anywhere; }
 .card-headline { font-size: 0.84rem; color: var(--foreground); overflow-wrap: anywhere; }
+.card-metrics { display: flex; flex-wrap: wrap; gap: 0.3rem 0.4rem; margin: 0.05rem 0; }
+.metric-chip { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0.28rem; max-width: 100%; overflow-wrap: anywhere; padding: 0.12rem 0.45rem; border: 1px solid var(--border); border-radius: calc(var(--radius) - 0.2rem); background: var(--muted); font-size: 0.76rem; line-height: 1.35; }
+.metric-label { color: var(--muted-foreground); }
+.metric-value { color: var(--foreground); font-weight: 500; }
+.metric-chip.sem-fail { background: var(--destructive-surface); border-color: var(--destructive); }
+.metric-chip.sem-fail .metric-label, .metric-chip.sem-fail .metric-value { color: var(--destructive-foreground); }
+.metric-chip.sem-warn { background: var(--warning-surface); border-color: var(--warning); }
+.metric-chip.sem-warn .metric-label, .metric-chip.sem-warn .metric-value { color: var(--warning-foreground); }
+.metric-chip.sem-pass { background: var(--success-surface); border-color: var(--success); }
+.metric-chip.sem-pass .metric-label, .metric-chip.sem-pass .metric-value { color: var(--success-foreground); }
+.metric-chip.sem-muted { background: var(--muted); }
+.metric-chip.sem-muted .metric-label, .metric-chip.sem-muted .metric-value { color: var(--muted-foreground); }
 .card-queue { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.5rem; font-size: 0.8rem; }
 .queue-pos { font-weight: 600; color: var(--warning-foreground); white-space: nowrap; }
 .queue-detail { color: var(--muted-foreground); overflow-wrap: anywhere; }
@@ -91,12 +103,22 @@ h2 { margin: 0.75rem 0 0.5rem; font-size: 0.82rem; font-weight: 600; text-transf
 .job-details-summary::-webkit-details-marker { display: none; }
 .job-details-summary:hover { color: var(--foreground); }
 .job-details[open] > .job-details-summary .chev { transform: rotate(90deg); }
-.job-meta-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.18rem 0.75rem; margin: 0.35rem 0 0.1rem; font-size: 0.78rem; }
-.job-meta-grid dt { color: var(--muted-foreground); font-weight: 500; white-space: nowrap; }
-.job-meta-grid dd { margin: 0; color: var(--foreground); min-width: 0; overflow-wrap: anywhere; }
+.job-facts-grid, .job-meta-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.18rem 0.75rem; margin: 0.35rem 0 0.1rem; font-size: 0.78rem; }
+.job-facts-grid { grid-template-columns: fit-content(45%) minmax(0, 1fr); }
+.job-facts-grid dt, .job-meta-grid dt { color: var(--muted-foreground); font-weight: 500; }
+.job-meta-grid dt { white-space: nowrap; }
+.job-facts-grid dt { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.job-facts-grid dd, .job-meta-grid dd { margin: 0; color: var(--foreground); min-width: 0; overflow-wrap: anywhere; }
+.job-facts-grid dt.fact-indent { padding-left: 0.75rem; }
+.job-facts-grid + .job-meta-grid { border-top: 1px solid var(--border); padding-top: 0.35rem; margin-top: 0.35rem; }
+.job-facts-grid .sem-fail { color: var(--destructive-foreground); }
+.job-facts-grid .sem-warn { color: var(--warning-foreground); }
+.job-facts-grid .sem-pass { color: var(--success-foreground); }
+.job-facts-grid .sem-muted { color: var(--muted-foreground); }
 .card-links { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.4rem; margin-top: 0.1rem; min-width: 0; }
 .card-link { display: inline-flex; align-items: center; padding: 0.12rem 0.48rem; border: 1px solid var(--border); border-radius: calc(var(--radius) - 0.18rem); background: var(--accent-surface); color: var(--info-foreground); font-size: 0.76rem; font-weight: 500; line-height: 1.35; max-width: 100%; overflow-wrap: anywhere; }
 .card-link:hover { border-color: var(--input); text-decoration: none; filter: brightness(0.97); }
+.card-link-note { font-size: 0.76rem; color: var(--muted-foreground); font-style: italic; overflow-wrap: anywhere; }
 .card.failed .card-link { background: var(--card); border-color: var(--input); }
 .card.is-running { border-left: 3px solid var(--info); }
 .card.is-queued { border-left: 3px solid var(--warning); }
@@ -109,6 +131,10 @@ h2 { margin: 0.75rem 0 0.5rem; font-size: 0.82rem; font-weight: 600; text-transf
 .card.failed .pill-destructive {
   background: var(--card);
   border: 1px solid var(--destructive);
+}
+.card.failed .metric-chip,
+.card.failed .metric-chip.sem-fail {
+  background: var(--card);
 }
 
 .pill { display: inline-flex; align-items: center; padding: 0.1rem 0.45rem; border-radius: 999px; font-size: 0.72rem; font-weight: 600; line-height: 1.4; white-space: nowrap; }
@@ -205,7 +231,8 @@ input[type="checkbox"] { accent-color: var(--primary); }
   .field .muted { grid-column: 1; }
   .run-command { flex-direction: column; }
   .run-command button { align-self: flex-end; }
-  .job-meta-grid { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; }
-  .job-meta-grid dt { margin-top: 0.25rem; }
-  .job-meta-grid dt:first-child { margin-top: 0; }
+  .job-facts-grid, .job-meta-grid { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; }
+  .job-facts-grid dt, .job-meta-grid dt { margin-top: 0.25rem; }
+  .job-facts-grid dt:first-child, .job-meta-grid dt:first-child { margin-top: 0; }
+  .job-facts-grid dt.fact-indent { padding-left: 0.5rem; }
 }

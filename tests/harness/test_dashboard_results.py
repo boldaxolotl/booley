@@ -768,3 +768,585 @@ def test_row_cap_and_failed_target_preservation():
     )
     assert len(all_late_fail.result_rows) == 7
     assert all(r.label != "Targets" for r in all_late_fail.result_rows)
+
+    _assert_flow_row_caps()
+
+
+def _assert_flow_row_caps():
+    synth_t = {
+        f"t{i}": {
+            "status": {
+                "grade": "fail" if i == 6 else "pass",
+                "failure_reasons": ["timing"] if i == 6 else [],
+            },
+            "metrics": {"area_kge": i, "cell_count": 1, "wire_count": 2, "wns_ns": 0, "whs_ns": 0},
+        }
+        for i in range(7)
+    }
+    synth_cap = present_report(
+        {
+            "flow": "synth",
+            "exit_code": 1,
+            "detail": {"implementation": {"results": synth_t}},
+            "failure_reason": "synth failed",
+        }
+    )
+    assert len(synth_cap.result_rows) == 24 and synth_cap.result_rows[-1].label == "More"
+    assert [r.label for r in synth_cap.result_rows if r.semantic == "fail"] == [
+        "t6",
+        "  t6 · Failure reason",
+        "Failure reason",
+    ]
+    assert ResultLine("Targets", "1 more Targets in report", "") in synth_cap.result_rows
+
+    fpga_t = {
+        f"f{i}": {
+            "status": {
+                "grade": "error" if i == 0 else "fail" if i == 1 else "pass",
+                "infra_error": "vivado crashed" if i == 0 else "",
+                "failure_reasons": [f"r{k}" for k in range(6)] if i == 1 else [],
+            },
+            "metrics": {
+                "lut_count": i,
+                "ff_count": 2,
+                "bram_count": 1,
+                "dsp_count": 2,
+                "wns_ns": 0,
+            },
+        }
+        for i in range(5)
+    }
+    fpga_cap = present_report(
+        {
+            "flow": "fpga",
+            "exit_code": 2,
+            "detail": {"implementation": {"results": fpga_t}},
+            "failure_reason": "fpga failed",
+        }
+    )
+    assert len(fpga_cap.result_rows) == 24 and fpga_cap.result_rows[-1].label == "More"
+    assert [r.label for r in fpga_cap.result_rows if r.semantic == "fail"] == [
+        "f0",
+        "f1",
+        "  f0 · Infra error",
+        *(["  f1 · Failure reason"] * 5),
+        "  f1 · Failure reasons",
+        "Failure reason",
+    ]
+
+    lint_cap = present_report(
+        {
+            "flow": "lint",
+            "exit_code": 1,
+            "detail": {
+                "eda_tools": {f"ok{i}": "verilator" for i in range(2)}
+                | {f"b{i}": "verible" for i in range(14)},
+                "metrics": {f"b{i}": {"unavailable": f"e{i}"} for i in range(14)},
+                "total_warnings": 0,
+            },
+            "failure_reason": "lint failed",
+        }
+    )
+    assert sum(r.semantic == "fail" for r in lint_cap.result_rows) == 29
+    assert lint_cap.result_rows[-1] == ResultLine("More", "3 facts in report", "")
+
+
+def test_lint_result_rows_errors_and_overflow():
+    detail = {
+        "eda_tools": {f"t{i}": "verilator" if i % 2 == 0 else "verible" for i in range(7)},
+        "metrics": {
+            "t1": {"unavailable": "tool missing"},
+            "t2": {"counted_items": {"errors": ["syntax error"]}},
+            "t4": {"unavailable": "\x1b[31mbad", "plain": {"errors": 1}},
+        },
+        "findings": [
+            {"severity": "warning", "target": "t3", "message": "unused wire"},
+            {"severity": "error", "target": "t3", "message": "undriven net"},
+        ],
+        "findings_by_target": {"t6": {"errors": 2}},
+        "total_warnings": 3,
+    }
+    res = present_report(report_of("lint", detail, 1))
+    assert res.result_rows == (
+        ResultLine("t0", "verilator", ""),
+        ResultLine("t1", "verible", "fail"),
+        ResultLine("t2", "verilator", "fail"),
+        ResultLine("t3", "verible", "fail"),
+        ResultLine("t4", "verilator", "fail"),
+        ResultLine("t6", "verilator", "fail"),
+        ResultLine("Targets", "1 more Targets in report", ""),
+        ResultLine("  t1 · Error", "tool missing", "fail"),
+        ResultLine("  t2 · Error", "syntax error", "fail"),
+        ResultLine("  t3 · Error", "undriven net", "fail"),
+        ResultLine("  t4 · Error", "error message not in report", "fail"),
+        ResultLine("  t6 · Error", "error message not in report", "fail"),
+        ResultLine("Warnings", "3", ""),
+    )
+
+    prep = present_report(
+        report_of("lint", {"plan": {}, "metrics": {"prep_t": {"unavailable": "setup failed"}}}, 2)
+    )
+    assert prep.headline == ""
+    assert prep.result_rows == (
+        ResultLine("prep_t", "unavailable", "fail"),
+        ResultLine("  Error", "setup failed", "fail"),
+    )
+
+    long_t = "t" * 190
+    long_d = {"eda_tools": {long_t: "verilator"}, "metrics": {long_t: {"unavailable": "long err"}}}
+    assert present_report(report_of("lint", long_d, 1)).result_rows == (
+        ResultLine("t" * 180 + "…", "verilator", "fail"),
+        ResultLine("  Error", "long err", "fail"),
+    )
+
+    fb = present_report(
+        report_of("lint", {"targets": [f"ft{i}" for i in range(7)], "total_warnings": 1}, 0)
+    )
+    assert len(fb.result_rows) < 24 and fb.result_rows == (
+        ResultLine("Warnings", "1", ""),
+        *[ResultLine("Target", f"ft{i}", "") for i in range(5)],
+        ResultLine("Targets", "2 more Targets in report", ""),
+    )
+
+
+def test_implementation_result_rows_and_overflow():
+    metrics = {
+        "area_kge": 12.5,
+        "area_um2": 1000,
+        "cell_count": 50,
+        "cells": 49,
+        "wire_count": 60,
+        "lut_count": 10,
+        "ff_count": 20,
+        "bram_count": 2,
+        "dsp_count": 3,
+        "wns_ns": -0.2,
+        "whs_ns": 0.1,
+        "reg2reg_slack_ns": 0.3,
+        "reg2reg_fmax_mhz": 250,
+        "estimated_fmax_mhz": 240,
+        "fmax_mhz": 200,
+        "critical_path_ps": 4000,
+        "per_clock": {"clk": {"period_ns": 5, "wns_ns": -0.2}},
+    }
+    synth_rep = {
+        "flow": "synth",
+        "exit_code": 2,
+        "warnings": 4,
+        "detail": {
+            "implementation": {
+                "grade": "error",
+                "results": {
+                    "top": {
+                        "status": {"grade": "error", "infra_error": "license timeout"},
+                        "metrics": metrics,
+                    }
+                },
+            }
+        },
+    }
+    synth = present_report(synth_rep)
+    assert len(synth.result_rows) == 20
+    for expected in (
+        ResultLine("top", "error", "fail"),
+        ResultLine("Area", "12.5", ""),
+        ResultLine("Area µm²", "1000", ""),
+        ResultLine("Cells", "49", ""),
+        ResultLine("  Clock clk", "WNS: -0.2 · Period: 5", ""),
+        ResultLine("  Infra error", "license timeout", "fail"),
+        ResultLine("Warnings", "4", ""),
+    ):
+        assert expected in synth.result_rows
+    assert (
+        present_job_report(synth_rep, endpoint="synth", exit_code=2, argv=[]).result_rows
+        == synth.result_rows
+    )
+
+    ov_detail = {
+        "implementation": {
+            "grade": "fail",
+            "results": {
+                "top": {
+                    "status": {
+                        "grade": "fail",
+                        "infra_error": "\x1b[31minfra",
+                        "failure_reasons": [f"f{i}" for i in range(6)],
+                        "warning_reasons": [f"w{i}" for i in range(6)],
+                    },
+                    "metrics": {
+                        "per_clock": {
+                            "empty": {},
+                            **{f"c{i}": {"period_ns": 10 + i} for i in range(6)},
+                        }
+                    },
+                }
+            },
+        }
+    }
+    ov = present_report(report_of("fpga", ov_detail, 1))
+    assert len(ov.result_rows) < 24
+    for expected in (
+        ResultLine("  Clock c0", "Period: 10", ""),
+        ResultLine("  Clocks", "1 more clocks in report", ""),
+        ResultLine("  Infra error", "unavailable", "fail"),
+        ResultLine("  Failure reasons", "1 more failure reasons in report", "fail"),
+        ResultLine("  Warnings", "1 more warnings in report", ""),
+    ):
+        assert expected in ov.result_rows
+
+    multi_detail = {
+        "implementation": {
+            "grade": "fail",
+            "results": {
+                "a": {
+                    "status": {
+                        "grade": "fail",
+                        "infra_error": "place failed",
+                        "failure_reasons": ["timing"],
+                        "warning_reasons": ["high fanout"],
+                    },
+                    "metrics": {"lut_count": 100, "per_clock": {"clk": {"fmax_mhz": 150}}},
+                    "conditions": {
+                        "latches": 1,
+                        "unexpected_latches": 0,
+                        "comb_loops": 0,
+                        "unexpected_comb_loops": 0,
+                        "multi_driven": 0,
+                        "has_critical": True,
+                    },
+                },
+                "b": {"status": {"grade": "pass"}, "metrics": {"dsp_count": 4}},
+            },
+        }
+    }
+    multi = present_report(report_of("fpga", multi_detail, 1))
+    for expected in (
+        ResultLine("a", "fail", "fail"),
+        ResultLine("b", "pass", ""),
+        ResultLine("  a · LUTs", "100", ""),
+        ResultLine("  a · Critical", "yes", ""),
+        ResultLine("  a · Clock clk", "Fmax: 150", ""),
+        ResultLine("  a · Infra error", "place failed", "fail"),
+        ResultLine("  a · Failure reason", "timing", "fail"),
+        ResultLine("  a · Warning", "high fanout", ""),
+        ResultLine("  b · DSPs", "4", ""),
+    ):
+        assert expected in multi.result_rows
+
+    custom = present_report(
+        {"mcp_tool": "custom", "exit_code": 0, "detail": {}, "warnings": 2, "report_text": "ok"}
+    )
+    assert custom.result_rows == (ResultLine("Report", "ok", ""),)
+
+
+def test_mutation_and_specialist_result_rows():
+    mc = present_report(
+        report_of(
+            "mutation",
+            {
+                "detected": 3,
+                "not_detected": 6,
+                "total_valid": 9,
+                "min_detected": 5,
+                "invalid": 2,
+                "classified": [
+                    {"status": "detected", "category": "arith", "file": "a.sv", "line": 1},
+                    *[
+                        {"status": "not_detected", "category": "logic", "file": "u.sv", "line": i}
+                        for i in range(6)
+                    ],
+                ],
+            },
+            1,
+        )
+    )
+    assert mc.headline == "Mutation: 3/9 detected (min 5)"
+    assert all("invalid" not in r.label.lower() for r in mc.result_rows)
+    assert mc.result_rows == (
+        ResultLine("Not detected", "6", ""),
+        ResultLine("Minimum detected", "5", ""),
+        *[ResultLine("Survivor", f"logic · u.sv:{i}", "") for i in range(5)],
+        ResultLine("Survivors", "1 more in report", ""),
+    )
+
+    ms = present_report(
+        report_of(
+            "mutation",
+            {"detected": 1, "total_valid": 7, "survivors": [f"m{i}" for i in range(6)]},
+            1,
+        )
+    )
+    assert ms.result_rows == (
+        *[ResultLine("Survivor", f"m{i}", "") for i in range(5)],
+        ResultLine("Survivors", "1 more in report", ""),
+    )
+
+    mb_detail = {
+        "classified": [
+            {"status": "not_detected", "category": "c", "file": "f.sv", "line": i}
+            for i in range(3)
+        ],
+        "survivors": [f"s{i}" for i in range(4)],
+    }
+    assert present_report(report_of("mutation", mb_detail, 1)).result_rows[-1] == ResultLine(
+        "Survivors", "2 more in report", ""
+    )
+
+    rev_d = {
+        "mode": "done",
+        "review_outcome": "advisory",
+        "CRITICAL": 0,
+        "MAJOR": 1,
+        "MINOR": 2,
+        "observation_count": 3,
+        "gate_passed": True,
+    }
+    assert present_report(report_of("reviewer", rev_d, 0)).result_rows == (
+        ResultLine("Critical", "0", ""),
+        ResultLine("Major", "1", ""),
+        ResultLine("Minor", "2", ""),
+        ResultLine("Observations", "3", ""),
+        ResultLine("Gate", "passed", "pass"),
+    )
+    assert present_report(report_of("reviewer", {"gate_passed": False}, 1)).result_rows == (
+        ResultLine("Gate", "failed", "fail"),
+    )
+    assert (
+        present_report(report_of("reviewer", {"issues": 1, "gate_passed": "yes"}, 0)).result_rows
+        == ()
+    )
+
+    cov_d = {
+        "closure_recommendation": "coverage_not_ready",
+        "eligibility": "eligible",
+        "recommendations": ["r1"],
+        "waiver_candidates": [],
+        "hypotheses": ["h1", "h2"],
+    }
+    cov = present_report(report_of("coverage_analyst", cov_d, 0))
+    assert cov.result_rows == (
+        ResultLine("Eligibility", "eligible", ""),
+        ResultLine("Recommendations", "1", ""),
+        ResultLine("Waiver candidates", "0", ""),
+        ResultLine("Hypotheses", "2", ""),
+    )
+    assert present_report(
+        report_of("coverage_analyst", {"eligibility": "eligible", "hypotheses": "not_a_list"}, 0)
+    ).result_rows == (ResultLine("Eligibility", "eligible", ""),)
+    assert (
+        present_job_report(
+            {"detail": cov_d}, endpoint="coverage_analyst", exit_code=0, argv=[]
+        ).result_rows
+        == cov.result_rows
+    )
+
+
+def test_report_presentation_metrics_highlights():
+    assert present_report(
+        report_of("sim", {"records": {"top": simulation_record(2, 0)}}, 0)
+    ).metrics == (ResultLine("Tests", "2/2 passed", "pass"),)
+    assert present_report(
+        report_of("sim", {"records": {"top": simulation_record(1, 1)}}, 1)
+    ).metrics == (
+        ResultLine("Tests", "1/2 passed", "fail"),
+        ResultLine("Cycles", "23", ""),
+        ResultLine("Failed", "test_bad · assertion", "fail"),
+    )
+    exec_only = {
+        "grade": "fail",
+        "observation_counts": {"execution": {"timeout": 1}},
+        "observations": [{"test": "t0", "execution": "timeout", "failure_kind": "timeout"}],
+    }
+    assert present_report(report_of("sim", {"records": {"top": exec_only}}, 1)).metrics == (
+        ResultLine("Failed", "t0 · timeout", "fail"),
+    )
+    cov_detail = {
+        "coverage": True,
+        "targets": {
+            "top": {
+                "simulation": "pass",
+                "collection": "complete",
+                "evaluation": "fail",
+                "coverage_metrics": {
+                    "line": {"percent": 82.5, "threshold": 90.0, "met": False},
+                    "toggle": {"percent": 95.0, "threshold": 80.0, "met": True},
+                },
+            }
+        },
+        "records": {"top": simulation_record(3, 0)},
+    }
+    assert present_report(report_of("sim", cov_detail, 1)).metrics == (
+        ResultLine("Coverage toggle", "95% (min 80%, met)", "pass"),
+        ResultLine("Tests", "3/3 passed", "pass"),
+        ResultLine("Coverage line", "82.5% (min 90%, missed)", "fail"),
+    )
+    assert present_report(
+        report_of("sim", {"mode": "elab-only", "targets": [{"target": "top", "passed": True}]}, 0)
+    ).metrics == (ResultLine("Elaborated", "1/1 Targets", "pass"),)
+    assert present_report(
+        report_of("lint", {"targets": ["top"], "total_warnings": 3, "eda_tools": {"top": "v"}}, 0)
+    ).metrics == (ResultLine("Warnings", "3", "warn"),)
+    lint_err = {
+        "total_warnings": 1,
+        "eda_tools": {"top": "verilator"},
+        "metrics": {"top": {"unavailable": "tool crashed"}},
+    }
+    assert present_report(report_of("lint", lint_err, 2)).metrics == (
+        ResultLine("Warnings", "1", "warn"),
+        ResultLine("Error", "tool crashed", "fail"),
+    )
+    synth_detail = {
+        "implementation": {
+            "grade": "error",
+            "results": {
+                "top": {
+                    "status": {
+                        "grade": "error",
+                        "infra_error": "yosys OOM",
+                        "failure_reasons": [],
+                    },
+                    "metrics": {
+                        "area_kge": 12,
+                        "wns_ns": -0.2,
+                        "fmax_mhz": 190,
+                        "cell_count": 400,
+                        "cells": 400,
+                    },
+                }
+            },
+        }
+    }
+    synth = present_report(report_of("synth", synth_detail, 2))
+    assert len(synth.metrics) == 4 and synth.metrics[-1] == ResultLine(
+        "Infra error", "yosys OOM", "fail"
+    )
+    assert [m.label for m in synth.metrics[:3]] == ["Area", "WNS", "Fmax"]
+    fpga_detail = {
+        "implementation": {
+            "grade": "fail",
+            "results": {
+                "top": {
+                    "status": {"grade": "fail", "failure_reasons": ["timing missed"]},
+                    "metrics": {
+                        "lut_count": 100,
+                        "ff_count": 200,
+                        "per_clock": {"clk": {"wns_ns": -1.0, "fmax_mhz": 90}},
+                    },
+                }
+            },
+        }
+    }
+    assert present_report(report_of("fpga", fpga_detail, 1)).metrics == (
+        ResultLine("LUTs", "100", ""),
+        ResultLine("FFs", "200", ""),
+        ResultLine("Clock clk", "WNS: -1.0 · Fmax: 90", ""),
+        ResultLine("Failure reason", "timing missed", "fail"),
+    )
+    assert present_report(
+        report_of(
+            "mutation", {"detected": 3, "not_detected": 1, "total_valid": 4, "min_detected": 3}, 0
+        )
+    ).metrics == (
+        ResultLine("Detected", "3/4 (min 3)", "pass"),
+        ResultLine("Not detected", "1", "warn"),
+    )
+    rev_d = {
+        "mode": "done",
+        "review_outcome": "corrective",
+        "gate_passed": False,
+        "CRITICAL": 1,
+        "MAJOR": 2,
+    }
+    assert present_job_report(
+        {"detail": rev_d}, endpoint="reviewer", exit_code=1, argv=[]
+    ).metrics == (
+        ResultLine("Verdict", "corrective", "fail"),
+        ResultLine("Critical", "1", "fail"),
+        ResultLine("Major", "2", "warn"),
+        ResultLine("Gate", "failed", "fail"),
+    )
+    ca_d = {
+        "closure_recommendation": "coverage_not_ready",
+        "eligibility": "eligible",
+        "recommendations": ["r1"],
+    }
+    assert present_job_report(
+        {"detail": ca_d}, endpoint="coverage_analyst", exit_code=0, argv=[]
+    ).metrics == (
+        ResultLine("Verdict", "coverage_not_ready", ""),
+        ResultLine("Eligibility", "eligible", ""),
+        ResultLine("Recommendations", "1", ""),
+    )
+    assert present_report(
+        {"flow": "sim", "exit_code": 2, "failure_reason": "docker lost"}
+    ).metrics == (ResultLine("Failure reason", "docker lost", "fail"),)
+    assert present_report({"flow": "sim", "exit_code": 0}).metrics == ()
+    assert present_report(report_of("sim", {"campaigns": {"c": {}}}, 2)).metrics == (
+        ResultLine(
+            "Result",
+            "delete its Simulation invocation directory and start a fresh run",
+            "attention",
+        ),
+    )
+    assert present_report(report_of("sim", {"targets": 2, "targets_passed": 1}, 1)).metrics == (
+        ResultLine("Targets", "1/2 passed", "fail"),
+    )
+    assert present_report(
+        report_of("sim", {"coverage": True, "targets": {"top": {"evaluation": "fail"}}}, 1)
+    ).metrics == (
+        ResultLine("Coverage", "0/1 Targets met", "fail"),
+        ResultLine(
+            "top", "simulation unavailable · collection unavailable · evaluation fail", "fail"
+        ),
+    )
+    synth_warn = {
+        "implementation": {
+            "grade": "warn",
+            "results": {
+                "top": {
+                    "status": {"grade": "warn", "warning_reasons": [f"warn_{i}" for i in range(6)]}
+                }
+            },
+        }
+    }
+    assert present_report(report_of("synth", synth_warn, 0)).metrics == (
+        ResultLine("Warning", "warn_0", "warn"),
+    )
+    synth_warn_count = {
+        "implementation": {
+            "grade": "warn",
+            "results": {
+                "top": {
+                    "status": {"grade": "warn", "warning_reasons": ["high fanout"]},
+                    "metrics": {"warnings": 4},
+                }
+            },
+        }
+    }
+    assert present_report(report_of("synth", synth_warn_count, 0)).metrics == (
+        ResultLine("Warnings", "4", "warn"),
+    )
+    mixed_fail = {
+        "implementation": {
+            "grade": "error",
+            "results": {
+                "a": {
+                    "status": {"grade": "fail", "failure_reasons": ["timing missed", "drc err"]}
+                },
+                "b": {
+                    "status": {
+                        "grade": "error",
+                        "infra_error": "yosys crash",
+                        "failure_reasons": ["late fail"],
+                    }
+                },
+            },
+        }
+    }
+    assert present_report(report_of("synth", mixed_fail, 2)).metrics == (
+        ResultLine("b · Infra error", "yosys crash", "fail"),
+        ResultLine("a · Failure reason", "timing missed", "fail"),
+    )
+    assert present_job_report(
+        {"detail": {"mode": "clean", "issues": 2}}, endpoint="reviewer", exit_code=0, argv=[]
+    ).metrics == (ResultLine("Pending", "2", "warn"),)

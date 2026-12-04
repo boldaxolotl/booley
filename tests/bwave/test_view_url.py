@@ -206,3 +206,12 @@ def test_default_view_selection_with_and_without_clock() -> None:
         vu.default_view_selection("/w", "/w/t.fst", listing, cap=0)
     with pytest.raises(vu.ViewUrlError, match="signal"):
         vu.default_view_selection("/w", "/w/t.fst", {**listing, "signal_count": 0, "signals": []})
+
+    assert (
+        vu.waveform_open_url("/w/my repo", "/w/t #1.fst")
+        == "/waveform/open?worktree=/w/my%20repo&trace=/w/t%20%231.fst"
+    )
+    with pytest.raises(vu.ViewUrlError, match="worktree"):
+        vu.waveform_open_url("", "/w/t.fst")
+    with pytest.raises(vu.ViewUrlError, match="trace"):
+        vu.waveform_open_url("/w", "")

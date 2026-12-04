@@ -26,6 +26,8 @@ and 500 (the argument check itself failed, or the Job record cannot be written).
 
 While the ``waveform-view`` Feature Flag is on, ``GET /waveform`` serves the scoped Waveform
 Viewer page (with ``Content-Security-Policy: default-src 'self'``),
+``GET /waveform/open?worktree=&trace=`` redirects to ``/waveform`` with the trace's default view
+selection (spilling over to a view record when needed),
 ``GET /api/waveform/record?worktree=&record=<id>`` resolves a stored view record of the worktree
 (returning ``{"record", "selection", "trace_changed"}``),
 ``GET /api/waveform/info?worktree=&trace=&row=...`` (or ``?worktree=&record=<id>``)
@@ -50,7 +52,7 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from starlette.applications import Starlette
@@ -67,6 +69,7 @@ from starlette.responses import (
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from booley.bwave import view_url
 from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_checkout_root
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
@@ -93,6 +96,9 @@ from booley.harness.dashboard.web_snapshot import (
     worktree_jobs,
 )
 from booley.runtime import job_slots, loopback_http
+
+if TYPE_CHECKING:
+    from booley.flows.base import BuiltinFlow
 
 HOST = "127.0.0.1"
 # T3 Code's preview panel names this server ``localhost``; any other name may be rebound.
@@ -401,10 +407,27 @@ def _run_routes(
     ]
 
 
+def _waveform_open_route(
+    main: Path, queries: web_waveform.EngineQueries, recorded: web_waveform.RecordedTraces
+) -> Callable[[Request], Response]:
+    def route(request: Request) -> Response:
+        host = _require_own_host(request, "a waveform request must name this Dashboard's own host")
+        worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+        try:
+            target = web_waveform.default_view_target(
+                queries, recorded, worktree, request.query_params, origin=f"http://{host}"
+            )
+        except web_waveform.WaveformRefusedError as exc:
+            raise _RefusalError(exc.status, str(exc)) from exc
+        return RedirectResponse(target, status_code=307)
+
+    return route
+
+
 def _waveform_routes(
     main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
 ) -> list[Route]:
-    """``GET /waveform`` and ``/api/waveform/{record,info,window,point}`` while flag is on."""
+    """``GET /waveform``, ``/waveform/open``, and ``/api/waveform/*`` while flag is on."""
     if not feature_enabled("waveform-view", features):
         return []
     assets = package_data_dir() / "dashboard_web"
@@ -429,6 +452,7 @@ def _waveform_routes(
 
     return [
         Route("/waveform", waveform_page),
+        Route(view_url.VIEW_OPEN_PATH, _waveform_open_route(main, queries, recorded)),
         Route(
             "/api/waveform/record",
             served(lambda wt, q: JSONResponse(web_waveform.view_record(wt, q))),
@@ -610,6 +634,7 @@ def create_app(
     proc_root: Path = Path("/proc"),
     cgroup: Path = Path("/sys/fs/cgroup"),
     features: frozenset[str] = frozenset(),
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
 ) -> Starlette:
     """The page and JSON application of the Project whose main checkout is *main*.
 
@@ -637,6 +662,7 @@ def create_app(
                 worktree_count=count,
                 registrations=regs,
                 features=features,
+                flow_classes=flow_classes,
             )
         return JSONResponse(body)
 

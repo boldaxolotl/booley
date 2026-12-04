@@ -15,6 +15,8 @@ from booley.core.exit_codes import EXIT_CANCELLED, EXIT_ERROR, EXIT_FAILURE, EXI
 
 _ITEM_LIMIT = 5
 _ROW_LIMIT = 24
+_METRIC_LIMIT = 4
+_FAILURE_HIGHLIGHT_LIMIT = 2
 _TEXT_LIMIT = 180
 _FAILED_GRADES = frozenset({"inconclusive", "fail", "error"})
 _BAD_FUNCTIONAL = frozenset({"fail", "inconclusive", "not_observed"})
@@ -38,6 +40,33 @@ _Targets = list[tuple[str, Mapping[str, object]]]
 _OLDER_SIMULATION_REPORT = "written by an older Booley; no longer supported"
 # Endpoints whose reports are Flow reports; any other endpoint is an MCP tool.
 _FLOW_ENDPOINTS = frozenset({"sim", "lint", "synth", "fpga", "mutation"})
+_NO_LINT_MESSAGE = "error message not in report"
+_METRICS: dict[str, str] = {
+    "area_kge": "Area",
+    "area_um2": "Area µm²",
+    "cell_count": "Cells",
+    "cells": "Cells",  # Legacy v0.4.0 synth report field.
+    "wire_count": "Wires",
+    "lut_count": "LUTs",
+    "ff_count": "FFs",
+    "bram_count": "BRAMs",
+    "dsp_count": "DSPs",
+    "wns_ns": "WNS",
+    "whs_ns": "Hold slack",
+    "reg2reg_slack_ns": "Register slack",
+    "reg2reg_fmax_mhz": "Register Fmax",
+    "estimated_fmax_mhz": "Estimated Fmax",
+    "fmax_mhz": "Fmax",
+    "critical_path_ps": "Critical path",
+    "latches": "Latches",
+    "unexpected_latches": "Unexpected latches",
+    "comb_loops": "Combinational loops",
+    "unexpected_comb_loops": "Unexpected combinational loops",
+    "multi_driven": "Multiple drivers",
+    "has_critical": "Critical",
+    "warnings": "Warnings",
+}
+_CLOCK_METRICS: dict[str, str] = {**_METRICS, "period_ns": "Period"}
 
 
 @dataclass(frozen=True)
@@ -58,6 +87,7 @@ class ReportPresentation:
     headline: str = ""
     args: tuple[ResultLine, ...] = ()
     result_rows: tuple[ResultLine, ...] = ()
+    metrics: tuple[ResultLine, ...] = ()
 
 
 def _mapping(value: object) -> Mapping[str, object]:
@@ -219,15 +249,17 @@ def _grade_failed(row: Mapping[str, object]) -> bool:
     return literal(row.get("grade")) in _FAILED_GRADES
 
 
-def _simulation_records(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    targets = _targets(detail.get("records"))
+def _simulation_total(targets: _Targets) -> tuple[int, int] | None:
     counts = [_counts(_functional(row)) for _, row in targets]
     known = [count for count in counts if count is not None]
-    total = (
-        (sum(count[0] for count in known), sum(count[1] for count in known))
-        if len(known) == len(targets) and targets
-        else None
-    )
+    if len(known) == len(targets) and targets:
+        return sum(count[0] for count in known), sum(count[1] for count in known)
+    return None
+
+
+def _simulation_records(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
+    targets = _targets(detail.get("records"))
+    total = _simulation_total(targets)
     grades = [literal(row.get("grade")) for _, row in targets]
     severity = {"pass": 0, "warn": 1, "inconclusive": 2, "fail": 3, "error": 4}
     grade = (
@@ -301,10 +333,12 @@ def _coverage_metric_rows(row: Mapping[str, object]) -> list[ResultLine]:
     return kept
 
 
+def _non_empty_error(value: object) -> bool:
+    return bool(value.strip()) if isinstance(value, str) else bool(value)
+
+
 def _coverage_failed(row: Mapping[str, object]) -> bool:
-    error = row.get("error")
-    has_error = bool(error.strip()) if isinstance(error, str) else bool(error)
-    return row.get("evaluation") == "fail" or has_error
+    return row.get("evaluation") == "fail" or _non_empty_error(row.get("error"))
 
 
 def _coverage(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
@@ -412,10 +446,62 @@ def _legacy_simulation(detail: Mapping[str, object]) -> tuple[str, list[ResultLi
     return headline, rows
 
 
-def _implementation(endpoint: str, detail: Mapping[str, object]) -> str:
+def _implementation_failed(data: Mapping[str, object]) -> bool:
+    status = _mapping(data.get("status"))
+    return literal(status.get("grade")) in _FAILED_GRADES or _non_empty_error(
+        status.get("infra_error")
+    )
+
+
+def _reason_rows(
+    status: Mapping[str, object],
+    key: str,
+    label: str,
+    overflow_label: str,
+    noun: str,
+    semantic: str = "",
+) -> list[ResultLine]:
+    reasons = [text for item in _sequence(status.get(key)) if (text := literal(item).strip())]
+    rows = [_row(label, text, semantic) for text in reasons[:_ITEM_LIMIT]]
+    if len(reasons) > _ITEM_LIMIT:
+        rows.append(
+            _row(overflow_label, f"{len(reasons) - _ITEM_LIMIT} more {noun} in report", semantic)
+        )
+    return rows
+
+
+def _implementation_target(data: Mapping[str, object]) -> list[ResultLine]:
+    status = _mapping(data.get("status"))
+    metrics = _mapping(data.get("metrics"))
+    rows = [*_fields(metrics, _METRICS), *_fields(_mapping(data.get("conditions")), _METRICS)]
+    clock_rows = [
+        _row(f"  Clock {clock}", " · ".join(f"{r.label}: {r.value}" for r in facts))
+        for clock, timing in _targets(metrics.get("per_clock"))
+        if (facts := _fields(timing, _CLOCK_METRICS))
+    ]
+    rows.extend(clock_rows[:_ITEM_LIMIT])
+    if len(clock_rows) > _ITEM_LIMIT:
+        rows.append(_row("  Clocks", f"{len(clock_rows) - _ITEM_LIMIT} more clocks in report"))
+    if _non_empty_error(status.get("infra_error")):
+        rows.append(_row("  Infra error", status.get("infra_error"), "fail"))
+    rows.extend(
+        _reason_rows(
+            status,
+            "failure_reasons",
+            "  Failure reason",
+            "  Failure reasons",
+            "failure reasons",
+            "fail",
+        )
+    )
+    rows.extend(_reason_rows(status, "warning_reasons", "  Warning", "  Warnings", "warnings"))
+    return rows
+
+
+def _implementation(endpoint: str, detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     targets = _targets(_mapping(detail.get("implementation")).get("results"))
     if not targets:
-        return ""
+        return "", []
     grades = [literal(_mapping(data.get("status")).get("grade")) for _, data in targets]
     summary = f"grade {grades[0]}"
     if len(targets) > 1:
@@ -425,76 +511,173 @@ def _implementation(endpoint: str, detail: Mapping[str, object]) -> str:
             if all(grade in {"pass", "warn", "fail", "error"} for grade in grades)
             else "Target results unavailable"
         )
-    return (
+    headline = (
         f"{'Synthesis' if endpoint == 'synth' else 'FPGA'}: {len(targets)} Target{'s' if len(targets) != 1 else ''}"
         + (f" · {summary}" if summary else "")
     )
+    listed = _listed(targets, _implementation_failed)
+    rows: list[ResultLine] = [
+        _row(
+            name,
+            _mapping(data.get("status")).get("grade"),
+            "fail" if _implementation_failed(data) else "",
+        )
+        for name, data in listed
+    ]
+    rows.extend(_more_targets(targets, listed))
+    multi = len(targets) > 1
+    for name, data in listed:
+        for fact in _implementation_target(data):
+            label = f"  {name} · {fact.label.strip()}" if multi else fact.label
+            rows.append(ResultLine(label, fact.value, fact.semantic))
+    return headline, rows
 
 
-def _lint(detail: Mapping[str, object]) -> str:
+def _lint_error(detail: Mapping[str, object], target: str) -> str | None:
+    metrics = _mapping(_mapping(detail.get("metrics")).get(target))
+    errors = [
+        row
+        for item in _sequence(detail.get("findings"))
+        if (row := _mapping(item)).get("severity") == "error" and row.get("target") == target
+    ]
+    counted_errors = _sequence(_mapping(metrics.get("counted_items")).get("errors"))
+    messages = [
+        metrics.get("unavailable"),
+        *counted_errors,
+        *(row.get("message") for row in errors),
+    ]
+    message = next((text for item in messages if (text := literal(item).strip())), "")
+    counts = (
+        _mapping(metrics.get("plain")).get("errors"),
+        _mapping(_mapping(detail.get("findings_by_target")).get(target)).get("errors"),
+    )
+    has_unavailable = "unavailable" in metrics and metrics["unavailable"] is not None
+    any_positive_count = any((as_int(n) or 0) > 0 for n in counts)
+    if message or errors or counted_errors or has_unavailable or any_positive_count:
+        return message or _NO_LINT_MESSAGE
+    return None
+
+
+def _lint_targets(
+    detail: Mapping[str, object], eda_tools: Mapping[str, object]
+) -> list[ResultLine]:
+    targets: _Targets = []
+    for raw_name, eda_tool in eda_tools.items():
+        error = _lint_error(detail, raw_name)
+        row_data: dict[str, object] = {"eda_tool": eda_tool}
+        if error is not None:
+            row_data["error"] = error
+        targets.append((_value(raw_name), row_data))
+    listed = _listed(targets, lambda row: "error" in row)
+    rows: list[ResultLine] = [
+        _row(name, row["eda_tool"], "fail" if "error" in row else "")
+        for name, row in listed
+        if literal(row["eda_tool"]) or "error" in row
+    ]
+    rows.extend(_more_targets(targets, listed))
+    multi = len(targets) > 1
+    for name, row in listed:
+        if "error" in row:
+            rows.append(_row(f"  {name} · Error" if multi else "  Error", row["error"], "fail"))
+    return rows
+
+
+def _lint(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     if "plan" in detail:  # preparation failed: no EDA tool ran
-        return ""
+        return "", _lint_targets(
+            detail, dict.fromkeys(_mapping(detail.get("metrics")), "unavailable")
+        )
     warnings = as_int(detail.get("total_warnings"))
-    tools = _mapping(detail.get("eda_tools"))
+    eda_tools = _mapping(detail.get("eda_tools"))
     if warnings is None and not (
-        tools
+        eda_tools
         or literal(detail.get("total_warnings"))
         or any(literal(target) for target in _sequence(detail.get("targets")))
     ):
-        return ""
+        return "", []
+    rows = _lint_targets(detail, eda_tools)
+    rows.extend(_fields(detail, {"total_warnings": "Warnings"}))
+    if not eda_tools:
+        fallback_targets = [
+            target for target in _sequence(detail.get("targets")) if literal(target)
+        ]
+        rows.extend(_row("Target", target) for target in fallback_targets[:_ITEM_LIMIT])
+        if len(fallback_targets) > _ITEM_LIMIT:
+            rows.append(
+                _row("Targets", f"{len(fallback_targets) - _ITEM_LIMIT} more Targets in report")
+            )
     headline = (
         f"Lint: {warnings} warnings" if warnings is not None else "Lint: warning count unavailable"
     )
-    names = list(dict.fromkeys(literal(tool) for tool in tools.values() if literal(tool)))
-    return headline + (" · " + ", ".join(names[:_ITEM_LIMIT]) if names else "")
+    names = list(
+        dict.fromkeys(literal(eda_tool) for eda_tool in eda_tools.values() if literal(eda_tool))
+    )
+    return headline + (" · " + ", ".join(names[:_ITEM_LIMIT]) if names else ""), rows
 
 
-def _review(detail: Mapping[str, object], mode: str) -> str:
+def _review(detail: Mapping[str, object], mode: str) -> tuple[str, list[ResultLine]]:
     outcome = literal(detail.get("review_outcome")) if mode == "done" else ""
     issues = as_int(detail.get("issues"))
-    counted = ("CRITICAL", "MAJOR", "MINOR", "observation_count")
-    if not (
-        outcome
-        or issues is not None
-        or any(literal(detail.get(key)) for key in counted)
-        or isinstance(detail.get("gate_passed"), bool)
-    ):
-        return ""
-    return (
+    rows = _fields(
+        detail,
+        {
+            "CRITICAL": "Critical",
+            "MAJOR": "Major",
+            "MINOR": "Minor",
+            "observation_count": "Observations",
+        },
+    )
+    gate_passed = detail.get("gate_passed")
+    if isinstance(gate_passed, bool):
+        rows.append(
+            _row("Gate", "passed" if gate_passed else "failed", "pass" if gate_passed else "fail")
+        )
+    if not (outcome or issues is not None or rows):
+        return "", []
+    headline = (
         f"Review: {outcome}"
         if outcome
         else f"Review: {issues if issues is not None else 'unavailable'} pending"
     )
+    return headline, rows
 
 
-def _mutation(detail: Mapping[str, object]) -> str:
-    if not (
-        any(as_int(detail.get(key)) is not None for key in ("detected", "total_valid"))
-        or any(literal(detail.get(key)) for key in ("not_detected", "min_detected"))
-        or any(literal(item) for item in _sequence(detail.get("survivors")))
-        or any(
-            _mapping(item).get("status") == "not_detected"
-            for item in _sequence(detail.get("classified"))
-        )
-    ):
-        return ""
+def _mutation(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
+    rows = _fields(detail, {"not_detected": "Not detected", "min_detected": "Minimum detected"})
+    classified_survivors = [
+        f"{_value(row.get('category'))} · {_value(row.get('file'))}:{_value(row.get('line'))}"
+        for item in _sequence(detail.get("classified"))
+        if (row := _mapping(item)).get("status") == "not_detected"
+    ]
+    plain_survivors = [
+        text for item in _sequence(detail.get("survivors")) if (text := literal(item).strip())
+    ]
+    all_survivors = [*classified_survivors, *plain_survivors]
+    rows.extend(_row("Survivor", entry) for entry in all_survivors[:_ITEM_LIMIT])
+    if len(all_survivors) > _ITEM_LIMIT:
+        rows.append(_row("Survivors", f"{len(all_survivors) - _ITEM_LIMIT} more in report"))
+    if not rows and all(as_int(detail.get(key)) is None for key in ("detected", "total_valid")):
+        return "", []
     headline = (
         f"Mutation: {_value(detail.get('detected'))}/{_value(detail.get('total_valid'))} detected"
     )
     minimum = literal(detail.get("min_detected"))
-    return headline + (f" (min {minimum})" if minimum else "")
+    return headline + (f" (min {minimum})" if minimum else ""), rows
 
 
-def _analysis(detail: Mapping[str, object]) -> str:
-    outcome = literal(detail.get("closure_recommendation"))
-    listed = ("recommendations", "waiver_candidates", "hypotheses")
-    if not (
-        outcome
-        or literal(detail.get("eligibility"))
-        or any(isinstance(detail.get(key), (list, tuple)) for key in listed)
+def _analysis(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
+    rows = _fields(detail, {"eligibility": "Eligibility"})
+    for key, label in (
+        ("recommendations", "Recommendations"),
+        ("waiver_candidates", "Waiver candidates"),
+        ("hypotheses", "Hypotheses"),
     ):
-        return ""
-    return f"Coverage analysis: {outcome or 'unavailable'}"
+        if isinstance(detail.get(key), (list, tuple)):
+            rows.append(_row(label, len(_sequence(detail[key]))))
+    outcome = literal(detail.get("closure_recommendation"))
+    if not (outcome or rows):
+        return "", []
+    return f"Coverage analysis: {outcome or 'unavailable'}", rows
 
 
 def configuration(argv: object) -> tuple[ResultLine, ...]:
@@ -571,13 +754,13 @@ def _report_rows(report: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     if endpoint == "sim":
         return _simulation(detail)
     if endpoint in {"synth", "fpga"}:
-        return _implementation(str(endpoint), detail), []
+        return _implementation(str(endpoint), detail)
     if endpoint == "lint":
-        return _lint(detail), []
+        return _lint(detail)
     if endpoint == "reviewer":
-        return _review(detail, mode), []
+        return _review(detail, mode)
     renderer = {"mutation": _mutation, "coverage_analyst": _analysis}.get(str(endpoint))
-    return (renderer(detail), []) if renderer is not None else ("", [])
+    return renderer(detail) if renderer is not None else ("", [])
 
 
 def _warning(report: Mapping[str, object]) -> bool:
@@ -622,6 +805,284 @@ def present_job_report(
     return present_report(stamped)
 
 
+_FAILURE_LEAF_PRIORITY: dict[str, int] = {
+    "Infra error": 0,
+    "Failure reason": 1,
+    "Error": 2,
+    "Failed": 3,
+}
+_IMPL_HIGHLIGHT_ORDER: dict[str, tuple[str, ...]] = {
+    "synth": (
+        "Area",
+        "WNS",
+        "Fmax",
+        "Estimated Fmax",
+        "Register Fmax",
+        "Cells",
+        "Area µm²",
+        "Critical path",
+        "Clock",
+        "Warnings",
+    ),
+    "fpga": ("LUTs", "FFs", "WNS", "Fmax", "Register Fmax", "Clock", "BRAMs", "DSPs", "Warnings"),
+}
+
+
+def _leaf(label: str) -> str:
+    return label.strip().rpartition(" · ")[2]
+
+
+def _pass_fail(ok: bool, bad: bool) -> str:
+    return "pass" if ok else "fail" if bad else ""
+
+
+def _failure_priority(row: ResultLine) -> int | None:
+    if row.semantic != "fail":
+        return None
+    clean = row.label.strip()
+    leaf = _leaf(clean)
+    if leaf in _FAILURE_LEAF_PRIORITY:
+        return _FAILURE_LEAF_PRIORITY[leaf]
+    if leaf.startswith("Coverage ") and leaf != "Coverage metrics":
+        return 4
+    return 5 if clean == "Gate" else None
+
+
+def _primary_failures(rows: Sequence[ResultLine]) -> list[ResultLine]:
+    ranked = sorted(
+        (
+            (prio, idx, ResultLine(row.label.strip(), row.value, row.semantic))
+            for idx, row in enumerate(rows)
+            if (prio := _failure_priority(row)) is not None
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    out: list[ResultLine] = []
+    seen: set[tuple[str, str]] = set()
+    for _, _, item in ranked:
+        if (item.label, item.value) not in seen:
+            seen.add((item.label, item.value))
+            out.append(item)
+            if len(out) == _FAILURE_HIGHLIGHT_LIMIT:
+                return out
+    if out:
+        return out
+    for wanted in ("fail", "attention"):
+        if match := next((row for row in rows if row.semantic == wanted), None):
+            return [ResultLine(match.label.strip(), match.value, match.semantic)]
+    return []
+
+
+def _tests_highlight(total: tuple[int, int], flow_word: ResultLine) -> ResultLine:
+    passed, count = total
+    sem = _pass_fail(
+        passed == count and flow_word.semantic == "pass",
+        passed < count or flow_word.semantic in {"fail", "attention"},
+    )
+    return ResultLine("Tests", f"{passed}/{count} passed", sem)
+
+
+def _coverage_highlights(
+    detail: Mapping[str, object], targets: _Targets, rows: Sequence[ResultLine]
+) -> list[ResultLine]:
+    out = [
+        ResultLine(row.label.strip(), row.value, row.semantic)
+        for row in rows
+        if (leaf := _leaf(row.label)).startswith("Coverage ") and leaf != "Coverage metrics"
+    ]
+    if not out and any(literal(row.get("evaluation")) for _, row in targets):
+        met = sum(row.get("evaluation") == "pass" for _, row in targets)
+        out.append(
+            ResultLine(
+                "Coverage",
+                f"{met}/{len(targets)} Targets met",
+                _pass_fail(met == len(targets), True),
+            )
+        )
+    if _mapping(detail.get("records")):
+        rec_targets = _targets(detail["records"])
+        if (total := _simulation_total(rec_targets)) is not None:
+            passed, count = total
+            rec_ok = passed == count and all(
+                literal(row.get("grade")) == "pass" for _, row in rec_targets
+            )
+            rec_bad = passed < count or any(_grade_failed(row) for _, row in rec_targets)
+            out.append(
+                ResultLine("Tests", f"{passed}/{count} passed", _pass_fail(rec_ok, rec_bad))
+            )
+    return out
+
+
+def _sim_highlights(
+    detail: Mapping[str, object], rows: Sequence[ResultLine], flow_word: ResultLine
+) -> list[ResultLine]:
+    if not _mapping(detail.get("records")) and _mapping(detail.get("campaigns")):
+        return []
+    if detail.get("coverage") is True and (targets := _targets(detail.get("targets"))):
+        return _coverage_highlights(detail, targets, rows)
+    if _mapping(detail.get("records")):
+        targets = _targets(detail.get("records"))
+        total = _simulation_total(targets)
+        out = [_tests_highlight(total, flow_word)] if total is not None else []
+        if len(targets) == 1 and (cyc := next((r for r in rows if r.label == "  Cycles"), None)):
+            out.append(ResultLine("Cycles", cyc.value, ""))
+        return out
+    if literal(detail.get("mode")).replace("_", "-").startswith("elab-only"):
+        targets = _targets(detail.get("targets"))
+        passed = sum(row.get("passed") is True for _, row in targets)
+        sem = _pass_fail(passed == len(targets) and bool(targets), passed < len(targets))
+        return [ResultLine("Elaborated", f"{passed}/{len(targets)} Targets", sem)]
+    if (total_t := as_int(detail.get("targets"))) is not None:
+        passed = as_int(detail.get("targets_passed"))
+        sem = _pass_fail(
+            passed == total_t and total_t > 0, passed is not None and passed < total_t
+        )
+        return [ResultLine("Targets", f"{_value(passed)}/{total_t} passed", sem)]
+    return []
+
+
+def _impl_highlights(
+    endpoint: str, rows: Sequence[ResultLine], flow_word: ResultLine
+) -> list[ResultLine]:
+    out: list[ResultLine] = []
+    picked_warnings = False
+    for kind in _IMPL_HIGHLIGHT_ORDER.get(endpoint, ()):
+        match = next(
+            (
+                r
+                for r in rows
+                if (leaf := _leaf(r.label))
+                and (
+                    leaf.startswith("Clock ")
+                    if kind == "Clock"
+                    else (leaf == kind and (kind != "Warnings" or as_int(r.value) is not None))
+                )
+            ),
+            None,
+        )
+        if match is None:
+            continue
+        is_warn = (
+            kind == "Warnings" and (as_int(match.value) or 0) > 0 and flow_word.semantic == "warn"
+        )
+        out.append(
+            ResultLine(match.label.strip(), match.value, "warn" if is_warn else match.semantic)
+        )
+        picked_warnings = picked_warnings or kind == "Warnings"
+    if (
+        flow_word.semantic == "warn"
+        and not picked_warnings
+        and (warn_row := next((r for r in rows if _leaf(r.label) == "Warning"), None))
+    ):
+        out.append(ResultLine(warn_row.label.strip(), warn_row.value, "warn"))
+    return out
+
+
+def _reviewer_highlights(
+    detail: Mapping[str, object], mode: str, flow_word: ResultLine
+) -> list[ResultLine]:
+    out: list[ResultLine] = []
+    outcome = literal(detail.get("review_outcome")) if mode == "done" else ""
+    gate_passed = detail.get("gate_passed")
+    if outcome:
+        out.append(
+            ResultLine("Verdict", outcome, _pass_fail(gate_passed is True, gate_passed is False))
+        )
+    elif (issues := as_int(detail.get("issues"))) is not None:
+        sem = "warn" if issues > 0 else "pass" if flow_word.semantic == "pass" else ""
+        out.append(ResultLine("Pending", str(issues), sem))
+    if isinstance(gate_passed, bool):
+        out.append(
+            ResultLine(
+                "Gate", "passed" if gate_passed else "failed", _pass_fail(gate_passed, True)
+            )
+        )
+    for key, label, sem in (
+        ("CRITICAL", "Critical", "fail"),
+        ("MAJOR", "Major", "warn"),
+        ("MINOR", "Minor", ""),
+    ):
+        if (count := as_int(detail.get(key))) is not None and count > 0:
+            out.append(ResultLine(label, str(count), sem))
+    return out
+
+
+def _mutation_highlights(detail: Mapping[str, object], flow_word: ResultLine) -> list[ResultLine]:
+    detected, total = as_int(detail.get("detected")), as_int(detail.get("total_valid"))
+    out: list[ResultLine] = []
+    if detected is not None or total is not None:
+        minimum = literal(detail.get("min_detected"))
+        val = f"{_value(detected)}/{_value(total)}" + (f" (min {minimum})" if minimum else "")
+        sem = _pass_fail(flow_word.semantic == "pass", flow_word.semantic in {"fail", "attention"})
+        out.append(ResultLine("Detected", val, sem))
+    if (not_det := as_int(detail.get("not_detected"))) is not None and not_det > 0:
+        out.append(
+            ResultLine(
+                "Not detected", str(not_det), "warn" if flow_word.semantic == "pass" else ""
+            )
+        )
+    return out
+
+
+def _other_highlights(
+    endpoint: str, report: Mapping[str, object], flow_word: ResultLine
+) -> list[ResultLine]:
+    detail = _mapping(report.get("detail"))
+    if not detail:
+        return []
+    if (
+        endpoint == "lint"
+        and "plan" not in detail
+        and (w := as_int(detail.get("total_warnings"))) is not None
+    ):
+        return [
+            ResultLine(
+                "Warnings",
+                str(w),
+                "warn" if w > 0 else "pass" if flow_word.semantic == "pass" else "",
+            )
+        ]
+    if endpoint == "mutation":
+        return _mutation_highlights(detail, flow_word)
+    if endpoint == "reviewer":
+        return _reviewer_highlights(detail, _mode(report), flow_word)
+    if endpoint == "coverage_analyst":
+        out = [
+            ResultLine(lbl, val, "")
+            for key, lbl in (("closure_recommendation", "Verdict"), ("eligibility", "Eligibility"))
+            if (val := literal(detail.get(key)))
+        ]
+        recs = detail.get("recommendations")
+        if isinstance(recs, (list, tuple)):
+            out.append(ResultLine("Recommendations", str(len(recs)), ""))
+        return out
+    return []
+
+
+def _highlights(
+    report: Mapping[str, object], rows: Sequence[ResultLine], flow_word: ResultLine
+) -> tuple[ResultLine, ...]:
+    endpoint = literal(report.get("flow")) or literal(report.get("mcp_tool"))
+    detail = _mapping(report.get("detail"))
+    if endpoint == "sim" and detail:
+        candidates = _sim_highlights(detail, rows, flow_word)
+    elif endpoint in {"synth", "fpga"}:
+        candidates = _impl_highlights(endpoint, rows, flow_word)
+    else:
+        candidates = _other_highlights(endpoint, report, flow_word)
+    failures = _primary_failures(rows)
+    seen = {(row.label, row.value) for row in failures}
+    room = max(_METRIC_LIMIT - len(failures), 0)
+    kept: list[ResultLine] = []
+    for row in candidates:
+        if len(kept) >= room:
+            break
+        if (row.label, row.value) not in seen:
+            seen.add((row.label, row.value))
+            kept.append(row)
+    return (*kept, *failures)
+
+
 def present_report(report: Mapping[str, object]) -> ReportPresentation:
     """Project producer-owned report fields without IO, UI objects, or inference."""
     headline, rows = _report_rows(report)
@@ -639,15 +1100,21 @@ def present_report(report: Mapping[str, object]) -> ReportPresentation:
     )
     if code == EXIT_SUCCESS:
         word, semantic = _success_result(report)
+    flow_word = _row("Flow result", word, semantic)
     flow_result = _row("Flow result", word + (f" · {headline}" if headline else ""), semantic)
+    endpoint = literal(report.get("flow")) or literal(report.get("mcp_tool"))
+    if endpoint in {"synth", "fpga"}:
+        rows.extend(_fields(report, _METRICS))
     if literal(report.get("failure_reason")).strip():
         rows.append(_row("Failure reason", report["failure_reason"], "fail"))
     if not headline and not rows:
         rows = _fallback(report)
+    capped = _cap(rows)
     return ReportPresentation(
         flow_result,
-        _row("Flow result", word, semantic),
+        flow_word,
         headline,
         configuration(report.get("argv")),
-        _cap(rows),
+        capped,
+        _highlights(report, capped, flow_word),
     )

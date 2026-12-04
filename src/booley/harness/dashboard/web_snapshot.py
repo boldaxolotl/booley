@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import monotonic
 from time import time as wall_clock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from booley.harness.dashboard.card_links import (
@@ -30,6 +30,7 @@ from booley.harness.dashboard.jobs import (
     bounded_text,
     job_elapsed_seconds,
 )
+from booley.harness.dashboard.launch import builtin_flow_class
 from booley.harness.dashboard.resources import ProcessSampler, Resources, ResourceSampler
 from booley.harness.dashboard.specialist_form import SimRun, sim_runs
 from booley.harness.dashboard.thread_titles import ThreadTitles
@@ -46,6 +47,9 @@ from booley.runtime.timefmt import (
     format_human_datetime_safe,
     parse_timestamp,
 )
+
+if TYPE_CHECKING:
+    from booley.flows.base import BuiltinFlow
 
 # The newest finished Jobs listed under Results.
 MAX_RESULTS = 50
@@ -68,6 +72,7 @@ def read_snapshot(
     worktree_count: int = 1,
     registrations: Sequence[Registration] = (),
     features: frozenset[str] = frozenset(),
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
     link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
@@ -95,6 +100,7 @@ def read_snapshot(
             booley_dir=reader.booley_dir,
             registrations=tuple(registrations),
             features=features,
+            flow_classes=flow_classes,
             link_contributors=link_contributors,
         ),
     }
@@ -365,6 +371,29 @@ def _now_rows(
     ]
 
 
+def _result_links(
+    job: JobView,
+    worktree: Path,
+    features: frozenset[str],
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None,
+) -> list[dict[str, str]]:
+    endpoint = job.record.endpoint
+    flow_cls = (flow_classes or {}).get(endpoint) or builtin_flow_class(endpoint)
+    if flow_cls is None:
+        return []
+    links = flow_cls.result_card_links(worktree, job.report_path, job.report, features=features)
+    return [
+        {"label": lk.label, "url": lk.url}
+        if lk.url is not None
+        else {"label": lk.label, "note": lk.note or ""}
+        for lk in links
+    ]
+
+
+def _line_items(rows: Sequence[Any]) -> list[dict[str, str]]:
+    return [{"label": r.label, "value": r.value, "semantic": r.semantic} for r in rows]
+
+
 def _results(
     finished: Sequence[JobView],
     worktree: Path,
@@ -373,8 +402,9 @@ def _results(
     *,
     booley_dir: Path,
     registrations: tuple[Registration, ...],
-    features: frozenset[str],
-    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None,
+    features: frozenset[str] = frozenset(),
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
+    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
     """The listed finished Jobs, with pass and fail counts over them."""
     rows: list[dict[str, Any]] = []
@@ -390,7 +420,17 @@ def _results(
         passed += semantic in _PASSED
         failed += semantic in _FAILED
         link_ctx = CardLinkContext(job, worktree, booley_dir, registrations, features)
-        row = {
+        card_links = build_job_card_links(link_ctx, contributors=link_contributors)
+        seen_urls = {item["url"] for item in card_links if "url" in item}
+        for extra in _result_links(job, worktree, features, flow_classes):
+            extra_url = extra.get("url")
+            if extra_url is not None and extra_url in seen_urls:
+                continue
+            if extra_url is not None:
+                seen_urls.add(extra_url)
+            card_links.append(extra)
+        has_report = job.report is not None
+        row: dict[str, Any] = {
             "handle": job_label(job.handle, job.record.endpoint),
             "flow": job.record.endpoint,
             "target": job_records.target_arg(job.record.argv),
@@ -399,9 +439,9 @@ def _results(
             "headline": presentation.headline or None,
             "exit_code": job.record.exit_code,
             "ended_at": job.record.ended_at,
-            "ended_text": (
-                format_human_datetime(job.record.ended_at) if job.record.ended_at else None
-            ),
+            "ended_text": format_human_datetime(job.record.ended_at)
+            if job.record.ended_at
+            else None,
             "duration_s": job_elapsed_seconds(job, now),
             "read_at": job.record.read_at,
             "read_text": _read_text(job),
@@ -409,7 +449,9 @@ def _results(
             "eda_tool": bounded_text(job.recorded_eda_tools) or None,
             "resources": _recorded_resources(job),
             "report_url": report_url(worktree, job),
-            "links": build_job_card_links(link_ctx, contributors=link_contributors),
+            "links": card_links,
+            "facts": _line_items(presentation.result_rows) if has_report else [],
+            "metrics": _line_items(presentation.metrics) if has_report else [],
             **_extra_meta(job, presentation.args),
         }
         rows.append(row)

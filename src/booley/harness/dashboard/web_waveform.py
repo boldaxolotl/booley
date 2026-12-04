@@ -1,6 +1,6 @@
-"""The Dashboard's waveform routes: view record, trace info, window, and point queries.
+"""The Dashboard's waveform routes: view record, default open, trace info, window, and point queries.
 
-All four answer only for a trace one of the worktree's own B-Wave sessions, view records, or
+These routes answer only for a trace one of the worktree's own B-Wave sessions, view records, or
 finished Simulation Jobs names (a Job names the waveforms its Test Runs recorded), from a store
 that is already built; nothing is built and no other trace is read. Their engine processes run
 through one ``EngineQueries``, which bounds how many run, for how long, and (for window and point
@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -23,10 +24,11 @@ from typing import IO, Any
 
 from starlette.datastructures import QueryParams
 
-from booley.bwave import view_records, waveform_store
+from booley.bwave import view_records, view_url, waveform_store
 from booley.bwave.sessions import session_store
 from booley.bwave.waveform_store import inspect_store
 from booley.core.boundary import require_dict, require_int, require_list, require_str_value
+from booley.flows.sim.record_reports import projection_traces
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.dashboard.web_snapshot import finished_sim_runs
 
@@ -77,7 +79,7 @@ class RecordedTraces:
         with self._lock:
             seen = _read_projections(self._reader, worktree, self._projections.get(worktree, {}))
             self._projections[worktree] = seen
-        return _resolved(trace for _key, traces in seen.values() for trace in traces)
+        return _resolved(worktree, (trace for _key, traces in seen.values() for trace in traces))
 
 
 def _read_projections(reader: JobReader, worktree: Path, known: _Projections) -> _Projections:
@@ -92,6 +94,8 @@ def _read_projections(reader: JobReader, worktree: Path, known: _Projections) ->
             projection = directory / "simulation.json"
             try:
                 status = projection.stat()
+                if not stat.S_ISREG(status.st_mode):
+                    continue
                 key = (status.st_mtime_ns, status.st_size)
                 entry = known.get(projection)
                 if entry is None or entry[0] != key:
@@ -104,20 +108,20 @@ def _read_projections(reader: JobReader, worktree: Path, known: _Projections) ->
 
 def _projection_traces(projection: Path) -> tuple[Path, ...]:
     """The ``trace`` files the ``tests`` rows of one Target's *projection* name, unresolved."""
-    document = require_dict(json.loads(projection.read_text(encoding="utf-8")))
-    rows = (require_dict(row) for row in require_list(document.get("tests")))
-    traces = (row.get("trace") for row in rows)
-    return tuple(projection.parent / trace for trace in traces if isinstance(trace, str) and trace)
+    return tuple(entry.path for entry in projection_traces(projection))
 
 
-def _resolved(traces: Iterable[Path]) -> frozenset[Path]:
-    """*traces* with their symlinks resolved as they point now."""
+def _resolved(worktree: Path, traces: Iterable[Path]) -> frozenset[Path]:
+    """*traces* with their symlinks resolved as they point now, plus any built VCD stores."""
     resolved: set[Path] = set()
     for trace in traces:
         try:
-            resolved.add(trace.resolve())
+            real = trace.resolve()
         except (OSError, RuntimeError, ValueError):  # one bad trace must not refuse the others
             continue
+        resolved.add(real)
+        if (converted := waveform_store.existing_vcd_store(worktree, real)) is not None:
+            resolved.add(converted)
     return frozenset(resolved)
 
 
@@ -477,6 +481,38 @@ def _listing(queries: EngineQueries, binary: str, store: Path, *, limit: int = _
     if done.returncode != 0:
         raise WaveformRefusedError(500, f"B-Wave could not list the trace: {_engine_error(done)}")
     return done.stdout.decode()
+
+
+def default_view_target(
+    queries: EngineQueries,
+    recorded: RecordedTraces,
+    worktree: Path,
+    params: QueryParams,
+    *,
+    origin: str,
+) -> str:
+    """Return the ``/waveform?...`` URL for *trace*'s default selection (or a view record if long)."""
+    store = _named_store(worktree, params.get("trace"), recorded)
+    binary = _native_binary()
+    try:
+        raw = _listing(queries, binary, store)
+        metadata = waveform_store.decode_list_metadata(raw)
+        if metadata.signal_count > _LIST_LIMIT:
+            raw = _listing(queries, binary, store, limit=metadata.signal_count)
+        data = require_dict(require_dict(json.loads(raw)).get("data"))
+    except ValueError as exc:
+        raise WaveformRefusedError(500, f"B-Wave could not list the trace: {exc}") from exc
+    try:
+        selection = view_url.default_view_selection(str(worktree), str(store), data)
+    except view_url.ViewUrlError as exc:
+        raise WaveformRefusedError(409, f"cannot open default waveform view: {exc}") from exc
+    target = view_url.view_url(selection)
+    if len(origin + target) <= view_url.MAX_INLINE_URL_LENGTH:
+        return target
+    try:
+        return view_records.write_view_record(worktree, selection).url
+    except (view_records.ViewRecordError, OSError) as exc:
+        raise WaveformRefusedError(500, f"cannot store waveform view record: {exc}") from exc
 
 
 def trace_info(
