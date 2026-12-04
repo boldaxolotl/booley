@@ -12,10 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.config.coverage_waiver_inputs import (
-    APPROVAL_RECORD_FIELDS,
-    REQUIRED_APPROVAL_RECORD_FIELDS,
     CoverageWaiverConfig,
-    approval_records,
+    is_safe_relative_posix,
+    is_sha256,
 )
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_str
@@ -83,11 +82,44 @@ class _ApprovalFile:
     records: tuple[Mapping[str, object], ...]
 
 
+_APPROVAL_DOCUMENT_FIELDS = frozenset({"schema", "source", "source_sha256", "approval"})
+_APPROVAL_RECORD_FIELDS = frozenset(
+    {
+        "id",
+        "target",
+        "point_id",
+        "reason",
+        "justification",
+        "approved_by",
+        "approved_at",
+        "approval_ref",
+        "proof",
+    }
+)
+_REQUIRED_APPROVAL_RECORD_FIELDS = _APPROVAL_RECORD_FIELDS - {"proof"}
+
+
+def _approval_records(document: Mapping[str, object]) -> list[object] | None:
+    """The approvals of a well-shaped approval-record document, or None."""
+    if document.get("schema") != "booley.coverage-waivers/v1":
+        return None
+    if set(document) != _APPROVAL_DOCUMENT_FIELDS:
+        return None
+    if not is_safe_relative_posix(document.get("source")):
+        return None
+    if not is_sha256(document.get("source_sha256")):
+        return None
+    approvals = document.get("approval")
+    if not isinstance(approvals, list) or not approvals:
+        return None
+    return approvals
+
+
 def _record_problem(record: Mapping[str, object]) -> str | None:
-    unknown = sorted(set(record) - APPROVAL_RECORD_FIELDS)
+    unknown = sorted(set(record) - _APPROVAL_RECORD_FIELDS)
     if unknown:
         return f"has unknown fields: {', '.join(unknown)}"
-    incomplete = sorted(f for f in REQUIRED_APPROVAL_RECORD_FIELDS if not as_str(record.get(f)))
+    incomplete = sorted(f for f in _REQUIRED_APPROVAL_RECORD_FIELDS if not as_str(record.get(f)))
     if incomplete:
         return f"needs a non-empty string for: {', '.join(incomplete)}"
     if record["reason"] not in ("excluded", "unreachable"):
@@ -128,7 +160,7 @@ def _read_approval_file(file: SecureFile) -> tuple[_ApprovalFile | None, list[st
         return None, [f"{path}: not valid TOML: {exc}"]
     if as_str(document.get("schema")) == ENTRY_SCHEMA:
         return None, []
-    approvals = approval_records(document)
+    approvals = _approval_records(document)
     if approvals is None:
         return None, [f"{path}: not a v2 or well-shaped approval-record waiver file"]
     source = require_str(document, "source")
