@@ -3151,16 +3151,25 @@ def _mcp_server_inspection_request(
 
 def _sandbox_login_enabled(project: ProjectAudit) -> bool:
     """Whether ``[features]`` enables ``sandbox-login`` in *project*'s authoritative Booley Directory."""
-    project_root: Path | None = getattr(project, "project_root", None)
-    if os.environ.get("BOOLEY_DIR") and project_root is not None:
-        from booley.runtime import session_issuance
+    source: Path | None = None
+    env = os.environ.get("BOOLEY_DIR")
+    if env:
+        if runtime_context.inside_session_runtime():
+            candidate = Path(env)
+            if candidate.is_dir():
+                source = candidate
+        else:
+            from booley.runtime import session_issuance
 
+            try:
+                source = session_issuance.authorized_project_data_source(project.project_root)
+            except (OSError, session_issuance.RuntimeSpecError):
+                source = None
+    if source is not None and source != project.booley_dir:
         try:
-            source = session_issuance.authorized_project_data_source(project_root)
-            if source != project.booley_dir:
-                return feature_enabled(SANDBOX_LOGIN_FLAG, directory_features(source))
-        except (OSError, ValueError, session_issuance.RuntimeSpecError):
-            pass
+            return feature_enabled(SANDBOX_LOGIN_FLAG, directory_features(source))
+        except (OSError, FeatureConfigError, tomllib.TOMLDecodeError):
+            return False
     try:
         enabled = parse_enabled_features(project.booley_toml)
     except FeatureConfigError:
@@ -4411,21 +4420,21 @@ def _check_agent_backend_health(
             (_note or _pass)("worker backend health check skipped - set [agent] auth first")
             return
         cfg = get_backend_config()
-        sandbox_login = authority is not None and _sandbox_login_enabled(authority)
-        sandbox_sub = _is_sandbox_subscription(
-            authority,
-            cfg.settings.default_cli,
-            cfg.settings.auth_for(cfg.settings.default_cli),
-            sandbox_login=sandbox_login,
-        )
-        if sandbox_sub and not runtime_context.inside_session_runtime():
-            if not deep:
-                (_note or _pass)(
-                    f"worker backend ({cfg.active_backend.name}): "
-                    "subscription sign-in is checked inside the Sandbox"
-                )
-            return
-        warning = cfg.active_backend.health_check(sandbox_login=sandbox_sub)
+        if authority is not None and _sandbox_login_enabled(authority):
+            default_cli = cfg.settings.default_cli
+            sandbox_sub = _is_sandbox_subscription(
+                authority, default_cli, cfg.settings.auth_for(default_cli), sandbox_login=True
+            )
+            if sandbox_sub and not runtime_context.inside_session_runtime():
+                if not deep:
+                    (_note or _pass)(
+                        f"worker backend ({cfg.active_backend.name}): "
+                        "subscription sign-in is checked inside the Sandbox"
+                    )
+                return
+            warning = cfg.active_backend.health_check(sandbox_login=sandbox_sub)
+        else:
+            warning = cfg.active_backend.health_check()
     except (ImportError, AttributeError, RuntimeError, OSError, ValueError) as exc:
         _warn(f"worker backend health check failed: {exc}")
         return

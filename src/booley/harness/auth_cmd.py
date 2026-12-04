@@ -128,14 +128,21 @@ def _host_policy(policy: str, *, handoff: bool) -> str:
 def _status_booley_dir(project_root: Path) -> Path:
     """The Booley Directory ``booley auth --status`` reads for *project_root*."""
     from booley.core.booley_dir import resolve_authoritative_booley_dir
+    from booley.runtime import runtime_context
 
-    if os.environ.get("BOOLEY_DIR"):
-        from booley.runtime import session_issuance
+    env = os.environ.get("BOOLEY_DIR")
+    if env:
+        if runtime_context.inside_session_runtime():
+            candidate = Path(env)
+            if candidate.is_dir():
+                return candidate
+        else:
+            from booley.runtime import session_issuance
 
-        try:
-            return session_issuance.authorized_project_data_source(project_root)
-        except (OSError, session_issuance.RuntimeSpecError):
-            pass
+            try:
+                return session_issuance.authorized_project_data_source(project_root)
+            except (OSError, session_issuance.RuntimeSpecError):
+                pass
     return resolve_authoritative_booley_dir(project_root)
 
 
@@ -150,6 +157,7 @@ def _report_status(app: str | None = None, project_root: Path | None = None) -> 
     from booley.config.agent import (
         DEFAULT_AUTH,
         VALID_AUTH_MODES,
+        BackendConfigError,
         env_auth_handoff,
         project_cli_policies,
     )
@@ -166,7 +174,10 @@ def _report_status(app: str | None = None, project_root: Path | None = None) -> 
             handoff if handoff in (*VALID_AUTH_MODES, auth_token.VISITOR_AUTH) else DEFAULT_AUTH
         )
         return 0 if _report_policy(apps, fallback, label=None) else 1
-    sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, directory_features(booley_dir))
+    try:
+        sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, directory_features(booley_dir))
+    except OSError as exc:
+        raise BackendConfigError("cannot read Project feature flags; repair booley.toml") from exc
     usable = 0
     # Only --cli filters; the auto choice only names an undeclared set.
     for cli, policy in project_cli_policies(

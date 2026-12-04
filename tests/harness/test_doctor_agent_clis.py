@@ -616,3 +616,32 @@ def test_sandbox_login_on_host_defers_subscription_without_host_login_or_rotatio
             m.startswith("Codex: no rotation-free credential") and m.endswith(_FALLBACK)
             for m in notes
         )
+
+
+def test_sandbox_login_in_sandbox_mounted_booley_dir_and_invalid_external_features(
+    home, tmp_path, monkeypatch
+):
+    """F2/F3: in-Sandbox BOOLEY_DIR bypasses host mount checks; invalid external features never fall back."""
+    pin_venue(monkeypatch, inside=True)
+    mounted = tmp_path / "mounted-booley"
+    mounted.mkdir()
+    (mounted / "booley.toml").write_bytes(
+        b'[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude"]\ndefault = "claude"\nauth = "subscription"\n'
+    )
+    monkeypatch.setenv("BOOLEY_DIR", str(mounted))
+    findings = _findings(
+        tmp_path, features=None, clis=["claude"], default="claude", auth="subscription"
+    )
+    (missing,) = _with_id(findings, "agent.credential-missing", "claude")
+    assert missing.severity is Severity.FAIL
+    assert "Sign in to Claude" in missing.message
+
+    pin_venue(monkeypatch, inside=False)
+    ext = tmp_path.parent / f"{tmp_path.name}-bad-ext-booley"
+    ext.mkdir(exist_ok=True)
+    (ext / "booley.toml").write_bytes(b'[features]\nenable = ["stale-flag"]\n')
+    monkeypatch.setenv("BOOLEY_DIR", str(ext))
+    host_findings = _findings(
+        tmp_path, features=_SANDBOX_LOGIN, clis=["claude"], default="claude", auth="subscription"
+    )
+    assert _with_id(host_findings, "agent.credential-missing", "claude")

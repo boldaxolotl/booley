@@ -873,3 +873,45 @@ def test_auth_status_sandbox_login(
         assert text in output
     for text in forbidden:
         assert text not in output
+
+
+def test_auth_status_in_sandbox_mounted_booley_dir_and_unreadable_toml(
+    clean_env, monkeypatch, capsys
+):
+    """F2/F4: in-Sandbox BOOLEY_DIR bypasses host mount checks; unreadable booley.toml is handled."""
+    import argparse
+
+    from booley.harness import auth_cmd
+
+    pin_venue(monkeypatch, inside=True)
+    root = clean_env / "project"
+    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "booley.toml").write_bytes(
+        b'[agent]\nclis = ["claude"]\nauth = "subscription"\n'
+    )
+    mounted = root / "mounted-booley"
+    mounted.mkdir()
+    (mounted / "booley.toml").write_bytes(
+        b'[features]\nenable = ["sandbox-login"]\n[agent]\nclis = ["claude"]\nauth = "subscription"\n'
+    )
+    monkeypatch.setenv("BOOLEY_DIR", str(mounted))
+    code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
+    output = capsys.readouterr().out
+    assert code == 1
+    assert "Sign in to Claude" in output
+    assert "revoke" not in output
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    toml_path = root / ".booley" / "booley.toml"
+    original_open = Path.open
+
+    def unreadable(self, *args, **kwargs):
+        if self == toml_path:
+            raise PermissionError("synthetic permission refusal")
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", unreadable)
+    err_code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
+    err_out = capsys.readouterr().out
+    assert err_code == 1
+    assert "cannot read Project feature flags" in err_out

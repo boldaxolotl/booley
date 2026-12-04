@@ -142,7 +142,11 @@ def _record_auth(sandbox, monkeypatch, toml: bytes = b'[agent]\nauth = "visitor"
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
 
 
-_VISITOR_PROJECT = SimpleNamespace(booley_toml={"agent": {"auth": "visitor"}})
+_VISITOR_PROJECT = SimpleNamespace(
+    project_root=Path("/work"),
+    booley_dir=Path("/work/.booley"),
+    booley_toml={"agent": {"auth": "visitor"}},
+)
 
 
 def _doctor_findings(project) -> list:
@@ -395,7 +399,13 @@ def test_doctor_reports_the_auto_choice_and_accepts_an_unpinned_auto_spec(
     _start(capsys)
     app, _policy, _clis = _CASES[kind]
 
-    findings = _doctor_findings(SimpleNamespace(booley_toml={"agent": {}}))
+    findings = _doctor_findings(
+        SimpleNamespace(
+            project_root=sandbox.project,
+            booley_dir=sandbox.project / ".booley",
+            booley_toml={"agent": {}},
+        )
+    )
 
     chosen = [f.message for f in findings if "BOOLEY_AGENT_APP=auto" in f.message]
     assert len(chosen) == 1
@@ -415,7 +425,13 @@ def test_doctor_fails_only_the_default_cli_without_a_recorded_auth(sandbox, monk
     _start(capsys)
 
     for booley_toml in ({}, {"agent": {"auth": "auto"}}):  # missing; a retired value
-        findings = _doctor_findings(SimpleNamespace(booley_toml=booley_toml))
+        findings = _doctor_findings(
+            SimpleNamespace(
+                project_root=sandbox.project,
+                booley_dir=sandbox.project / ".booley",
+                booley_toml=booley_toml,
+            )
+        )
         assert [f.subject for f in findings if f.check_id == "agent.credential-policy"] == [
             "claude"
         ]
