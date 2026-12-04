@@ -27,7 +27,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from booley.harness.checkout_flow import (
     STOP_GRACE_S,
@@ -177,6 +177,7 @@ def _measured(
     excerpt: str | None,
     wall_s: float,
     evaluated_from: str | None = None,
+    implementation_baseline: Mapping[str, Any] | None = None,
 ) -> TableRun:
     """A table's run from its ended child: values, or the reason it has none."""
     values: FlowMetricValues | None = None
@@ -187,7 +188,12 @@ def _measured(
     else:
         outcome = FlowFailed(excerpt or f"{rules.flow} returned no values")
     results = evaluate_table(rules, outcome)
-    return TableRun(rules.identity, rules.flow, wall_s, values, results, evaluated_from)
+    baseline = (
+        implementation_baseline
+        if values is not None and not any(result.verdict is Verdict.ERROR for result in results)
+        else None
+    )
+    return TableRun(rules.identity, rules.flow, wall_s, values, results, evaluated_from, baseline)
 
 
 class ChildScheduler:
@@ -280,7 +286,21 @@ class ChildScheduler:
         assert result is not None
         plan = entry.plan
         wall = result.elapsed_s if result.elapsed_s is not None else self._ran_for(entry)
-        runs = [_measured(plan.rules, result.metrics, result.unavailable, result.excerpt, wall)]
+        baseline = (
+            result.implementation_baselines.get(next(iter(result.metrics)))
+            if len(result.metrics) == 1 and not result.unavailable
+            else None
+        )
+        runs = [
+            _measured(
+                plan.rules,
+                result.metrics,
+                result.unavailable,
+                result.excerpt,
+                wall,
+                implementation_baseline=baseline,
+            )
+        ]
         if plan.sim is not None:
             sim = _measured(
                 plan.sim,

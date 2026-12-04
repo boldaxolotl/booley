@@ -824,22 +824,21 @@ def _credential_file(home, app):
     return reg.claude_settings_path(home) if app == "claude" else reg.codex_auth_path(home)
 
 
-@pytest.mark.parametrize("app", ["claude", "codex"])
 @pytest.mark.parametrize("exported", [None, "", "SYNTHETIC_EXPORTED"], ids=["no", "empty", "set"])
-def test_stored_credential_is_applied_unless_one_is_exported(tmp_path, monkeypatch, app, exported):
+def test_stored_credential_is_applied_unless_one_is_exported(tmp_path, monkeypatch, exported):
     # VS Code resolves an absent ${localEnv:...} to "": that falls through to the store.
-    # A real export wins, whichever way Claude layers settings env over the process env.
+    # A real export wins over the stored Codex API key.
     if exported is not None:
-        monkeypatch.setenv(_CREDENTIAL_VARS[app], exported)
-    _store_credential(tmp_path, app)
+        monkeypatch.setenv(_CREDENTIAL_VARS["codex"], exported)
+    _store_credential(tmp_path, "codex")
 
-    assert reg.apply_stored_credential(app, tmp_path) == "written"
-    assert reg.apply_stored_credential(app, tmp_path) == "current"
+    assert reg.apply_stored_credential("codex", tmp_path) == "written"
+    assert reg.apply_stored_credential("codex", tmp_path) == "current"
 
-    path = _credential_file(tmp_path, app)
+    path = _credential_file(tmp_path, "codex")
     written = json.loads(path.read_text(encoding="utf-8"))
-    expected = {_CREDENTIAL_VARS[app]: exported or "SYNTHETIC_STORED"}
-    assert (written["env"] if app == "claude" else written) == expected
+    expected = {_CREDENTIAL_VARS["codex"]: exported or "SYNTHETIC_STORED"}
+    assert written == expected
     # The file holds a secret: owner-only, like the host store.
     assert path.stat().st_mode & 0o077 == 0
 
@@ -852,18 +851,22 @@ def test_stored_credential_is_applied_unless_one_is_exported(tmp_path, monkeypat
             {"model": "opus", "env": {"FOO": "bar"}},
             {
                 "model": "opus",
-                "env": {"FOO": "bar", "CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_STORED"},
+                "env": {"FOO": "bar", "CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_EXPORTED"},
             },
         ),
-        # After the postStart creds-seed copy: a stored key deliberately replaces the login.
         ("codex", {"tokens": {"access_token": "x"}}, {"OPENAI_API_KEY": "SYNTHETIC_STORED"}),
     ],
 )
-def test_stored_credential_lands_in_the_existing_file(tmp_path, app, existing, expected):
+def test_stored_credential_lands_in_the_existing_file(
+    tmp_path, monkeypatch, app, existing, expected
+):
     path = _credential_file(tmp_path, app)
     path.parent.mkdir()
     path.write_text(json.dumps(existing), encoding="utf-8")
-    _store_credential(tmp_path, app)
+    if app == "claude":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED")
+    else:
+        _store_credential(tmp_path, app)
 
     reg.apply_stored_credential(app, tmp_path)
 
@@ -908,8 +911,11 @@ def test_without_a_credential_only_booleys_entry_is_removed(tmp_path, app, exist
 @pytest.mark.parametrize("app", ["claude", "codex"])
 def test_policy_switch_clears_only_managed_credential_entries(tmp_path, monkeypatch, app):
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "auto")
-    sidecar = tmp_path / auth_token.TOKEN_SEED_BASENAME[app]
-    sidecar.write_text("SYNTHETIC", encoding="utf-8")
+    if app == "claude":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC")
+    else:
+        sidecar = tmp_path / auth_token.TOKEN_SEED_BASENAME[app]
+        sidecar.write_text("SYNTHETIC", encoding="utf-8")
     assert reg.apply_stored_credential(app, tmp_path) == "written"
     policy = "api_key" if app == "claude" else "subscription"
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", policy)
@@ -987,10 +993,12 @@ def test_malformed_workspace_id_refuses_claude_registration(tmp_path, monkeypatc
         {"model": "opus", "permissions": {"deny": ["Bash(rm -rf /)"]}},
     ],
 )
-def test_claude_sessions_launch_in_bypass_mode_beside_the_credential(tmp_path, settings):
+def test_claude_sessions_launch_in_bypass_mode_beside_the_credential(
+    tmp_path, monkeypatch, settings
+):
     """The container IS the sandbox; Claude Code offers bypassPermissions only to a session
     launched in it, so settings.json is the one lever that reaches every door."""
-    _store_credential(tmp_path, "claude")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED")
     path = reg.claude_settings_path(tmp_path)
     if settings is not None:
         path.parent.mkdir()
@@ -1001,7 +1009,7 @@ def test_claude_sessions_launch_in_bypass_mode_beside_the_credential(tmp_path, s
 
     written = json.loads(path.read_text(encoding="utf-8"))
     # Both writers rewrite settings.json wholesale: neither may drop the other's keys.
-    assert written["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_STORED"
+    assert written["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_EXPORTED"
     assert written["permissions"]["defaultMode"] == "bypassPermissions"
     user_denied = (settings or {}).get("permissions", {}).get("deny", [])
     assert written["permissions"]["deny"] == [*user_denied, "WebFetch", "WebSearch"]
@@ -1723,6 +1731,7 @@ def test_each_listed_cli_applies_its_own_recorded_policy(first_run, monkeypatch,
         )
         login = first_run.home / ".claude" / ".credentials.json"
         login.parent.mkdir()
+        (login.parent / ".booley-sandbox-login").write_bytes(b'{"schema_version": 1}\n')
         login.write_text(
             json.dumps({"claudeAiOauth": {"accessToken": "SYNTHETIC_ACCESS"}}), encoding="utf-8"
         )
@@ -1806,6 +1815,7 @@ def test_subscription_refusal_on_shared_volume_names_the_file(first_run, monkeyp
     )
     auth_path = reg.codex_auth_path(first_run.home)
     auth_path.parent.mkdir(parents=True, exist_ok=True)
+    (auth_path.parent / ".booley-sandbox-login").write_bytes(b'{"schema_version": 1}\n')
     auth_path.write_text(
         json.dumps({"OPENAI_API_KEY": "SYNTHETIC_KEY", "tokens": {"access_token": "SYNTHETIC"}}),
         encoding="utf-8",
@@ -1863,7 +1873,7 @@ def test_sandbox_login_cleans_copied_login_once_and_keeps_in_sandbox_login(
     app: str, first_run, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
-    booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    booley_toml.write_bytes(b"")
     _multi_cli_start(
         monkeypatch, app=app, record=f"{app}=subscription", primary_auth="subscription"
     )
@@ -1900,49 +1910,11 @@ def test_sandbox_login_cleans_copied_login_once_and_keeps_in_sandbox_login(
 
 
 @pytest.mark.parametrize("app", ["claude", "codex"])
-def test_sandbox_login_flag_off_seed_invalidates_marker_even_on_early_hook_failure(
-    app: str, first_run, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.runtime import incontainer_git_identity_cleanup as git_cleanup
-
-    home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
-    booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
-    _multi_cli_start(
-        monkeypatch, app=app, record=f"{app}=subscription", primary_auth="subscription"
-    )
-    login = auth_token.subscription_creds_path(app, home=home)
-    login.parent.mkdir(parents=True, exist_ok=True)
-    host_body = _host_login_body(app)
-    reg.register(app, home=home)
-    assert (login.parent / ".booley-sandbox-login").is_file()
-
-    booley_toml.write_bytes(b"")
-    seed = home / (".claude-creds-seed.json" if app == "claude" else ".codex-auth-seed.json")
-    seed.write_bytes(host_body.encode())
-    login.write_bytes(host_body.encode())
-    worktree = first_run.home / "repo"
-    subprocess.run(["git", "init", "-q", str(worktree)], check=True)
-    (worktree / ".git" / "config.worktree").write_bytes(b"[user]\n\tname = Dev\n")
-    (worktree / ".git" / "config.worktree.lock").write_bytes(b"locked")
-    monkeypatch.setenv("BOOLEY_GIT_CHECKOUT", str(worktree))
-    for name in ("HOME", "USERPROFILE"):
-        monkeypatch.setenv(name, str(home))
-    with pytest.raises(git_cleanup.GitIdentityError, match="lock"):
-        git_cleanup.main()
-    assert not (login.parent / ".booley-sandbox-login").exists()
-
-    seed.unlink()
-    booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
-    reg.register(app, home=home)
-    assert not login.exists() and (login.parent / ".booley-sandbox-login").is_file()
-
-
-@pytest.mark.parametrize("app", ["claude", "codex"])
 def test_sandbox_login_leaves_visitor_policy_untouched(
     app: str, first_run, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
-    booley_toml.write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    booley_toml.write_bytes(b"")
     login = auth_token.subscription_creds_path(app, home=home)
     login.parent.mkdir(parents=True, exist_ok=True)
     body = _host_login_body(app).replace("HOST", "SANDBOX")
@@ -1958,7 +1930,7 @@ def test_post_signin_applies_claude_first_run_settings_without_overwriting_exist
     first_run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     home = first_run.home
-    (first_run.booley_dir / "booley.toml").write_bytes(b'[features]\nenable = ["sandbox-login"]\n')
+    (first_run.booley_dir / "booley.toml").write_bytes(b"")
     _multi_cli_start(
         monkeypatch, app="claude", record="claude=subscription", primary_auth="subscription"
     )

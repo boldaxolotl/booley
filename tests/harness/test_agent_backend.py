@@ -144,14 +144,12 @@ async def test_sdk_options_map_call_params(monkeypatch, tmp_path, params, expect
 async def test_backend_swaps_keep_options_independent_and_parent_env_unchanged(
     monkeypatch, tmp_path
 ):
-    from booley.runtime import auth_token
-
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
     monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_SYNTHETIC")
-    auth_token.store_token("SYNTHETIC_OAUTH", "claude")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_OAUTH")
     monkeypatch.delenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", raising=False)
     captured_options = record_sdk_options(monkeypatch)

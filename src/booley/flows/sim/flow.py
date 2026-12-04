@@ -158,12 +158,15 @@ def _coverage_preflight_findings_outcome(findings: Sequence[Any]) -> EndpointOut
 
 def _simulation_record_preview_entry(preview: NewSimulationRecordPreview) -> dict[str, object]:
     """Summarize one new-record preview for the dry-run report and detail."""
-    return {
+    entry: dict[str, object] = {
         "target": dict(preview.target),
         "work_items": len(preview.work_items),
         "build_variants": len(preview.build_variants),
         "prerequisites": len(preview.prerequisites),
     }
+    if preview.diagnostics:
+        entry["warnings"] = list(preview.diagnostics)
+    return entry
 
 
 def _simulation_record_preview_outcome(
@@ -171,11 +174,14 @@ def _simulation_record_preview_outcome(
 ) -> EndpointOutcome:
     """Build the non-mutating dry-run outcome for *previews* and any planning errors."""
     detail: dict[str, Any] = {"record_preview": list(previews), "mutated": False}
-    lines = [
-        f"{cast(Mapping[str, object], item['target'])['selector']}: "
-        f"{item['work_items']} pending work item(s)"
-        for item in previews
-    ]
+    lines: list[str] = []
+    for item in previews:
+        lines.append(
+            f"{cast(Mapping[str, object], item['target'])['selector']}: "
+            f"{item['work_items']} pending work item(s)"
+        )
+        for warning in cast(Sequence[str], item.get("warnings") or ()):
+            lines.append(f"  warning: {warning}")
     if planning_errors:
         detail["aggregate_errors"] = list(planning_errors)
         lines.append("Dry-run planning failed: " + "; ".join(planning_errors))

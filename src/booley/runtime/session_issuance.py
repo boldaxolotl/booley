@@ -23,12 +23,6 @@ from typing import Any
 from booley.audit.resource_policy import memory_swap_limit, parse_memory_limit
 from booley.config.agent import AGENT_CLIS, SandboxConfig, parse_agent_section
 from booley.config.eda import toml_error_line
-from booley.config.feature_flags import (
-    SANDBOX_LOGIN_FLAG,
-    FeatureConfigError,
-    directory_features,
-    feature_enabled,
-)
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.config.gateway import (
     GATEWAY_AUTH,
@@ -116,9 +110,7 @@ _ALLOWED_TOP_LEVEL_KEYS = frozenset(
         "updateRemoteUserUID",
         "postCreateCommand",
         "postStartCommand",
-        "postAttachCommand",
         "initializeCommand",
-        "customizations",
     }
 )
 _ESCAPE_KEYS = frozenset({"dockerComposeFile", "service", "runServices", "workspaceFolder"})
@@ -126,17 +118,6 @@ _FIXED_REGISTRAR = "python -m booley.harness.incontainer_register"
 _FIXED_GIT_IDENTITY = "python -m booley.runtime.incontainer_git_identity_cleanup"
 _ACCEPTED_FIXED_START_TAILS = frozenset(
     {_FIXED_GIT_IDENTITY, f"{_FIXED_GIT_IDENTITY} && {_FIXED_REGISTRAR}"}
-)
-_FIXED_ATTACH = "python -m booley.runtime.incontainer_live_preview"
-_FIXED_SEED_FRAGMENTS = frozenset(
-    {
-        "cp -n /home/agent/.claude-config-seed.json /home/agent/.claude.json 2>/dev/null || true",
-        "(cp /home/agent/.claude-creds-seed.json "
-        "/home/agent/.claude/.credentials.json && chmod 600 "
-        "/home/agent/.claude/.credentials.json) 2>/dev/null || true",
-        "(cp /home/agent/.codex-auth-seed.json /home/agent/.codex/auth.json && "
-        "chmod 600 /home/agent/.codex/auth.json) 2>/dev/null || true",
-    }
 )
 _SPEC_DIGEST_LABEL = "booley.spec-digest"
 _EDA_POLICY_LABEL = "booley.eda-policy"
@@ -611,7 +592,7 @@ def _prepare_spec(
     _pin_project_data_mount(spec, docker_mount_path(project_data_path), project, project_data_path)
     _pin_devcontainer_mount(spec, project)
     _mount_t3_policy(spec, project)
-    t3_policy, t3_policy_sha256 = _sandbox_login_t3_policy(spec, project_data_path)
+    t3_policy, t3_policy_sha256 = _issued_t3_policy(spec)
     digest = _seal_with_requirements(
         project, spec, project_data_path, requirements, inputs.egress, t3_policy_sha256
     )
@@ -684,8 +665,6 @@ class SandboxMounts:
     """What a sealed spec mounts, for the Harness to report."""
 
     agent_app: str
-    login_seeds: tuple[str, ...]
-    config_seed: bool
     host_skills: tuple[str, ...]
     mask_paths: tuple[str, ...]
     mask_paths_warning: str
@@ -719,11 +698,8 @@ def _request_sources(request: IssuanceRequest) -> SandboxSpecSources:
 
 
 def _mounts(sources: SandboxSpecSources) -> SandboxMounts:
-    plans = sources.credential_plans
     return SandboxMounts(
         agent_app=sources.app,
-        login_seeds=tuple(plan.app for plan in plans if plan.subscription_seed),
-        config_seed=any(plan.config_seed for plan in plans),
         host_skills=tuple(name for name, _ in sources.host_skills),
         mask_paths=sources.mask_paths,
         mask_paths_warning=sources.mask_paths_warning,
@@ -878,29 +854,23 @@ def _issued_file_snapshots(project: Path, path: Path) -> dict[Path, tuple[bytes 
     }
 
 
-def _narrowed_t3_policy(
-    spec: dict[str, Any], *, sandbox_login: bool = False
-) -> tuple[bytes | None, bool]:
+def _narrowed_t3_policy(spec: dict[str, Any]) -> tuple[bytes | None, bool]:
     """The policy the spec mounts: the pinned image's, narrowed to its Agent CLIs."""
     record = _spec_cli_record(spec)
     if not record:
         return None, False
     base = _image_t3_policy(spec["image"])
     try:
-        return narrowed_policy_with_status(base, record, sandbox_login=sandbox_login)
+        return narrowed_policy_with_status(base, record)
     except ValueError as exc:
         raise RuntimeSpecError(
             f"Sandbox Image T3 Code policy {T3_POLICY_TARGET} is unusable: {exc}"
         ) from exc
 
 
-def _sandbox_login_t3_policy(
-    spec: dict[str, Any], project_data: Path
-) -> tuple[bytes | None, str | None]:
-    """Return ``(policy_bytes, sha256)`` under ``sandbox-login`` (digest only if policy changed)."""
-    if not feature_enabled(SANDBOX_LOGIN_FLAG, _project_features(project_data)):
-        return None, None
-    t3_policy, policy_changed = _narrowed_t3_policy(spec, sandbox_login=True)
+def _issued_t3_policy(spec: dict[str, Any]) -> tuple[bytes | None, str | None]:
+    """Return ``(policy_bytes, sha256)`` for *spec* (digest when policy changed)."""
+    t3_policy, policy_changed = _narrowed_t3_policy(spec)
     if t3_policy is None or not policy_changed:
         return t3_policy, None
     return t3_policy, hashlib.sha256(t3_policy).hexdigest()
@@ -1114,14 +1084,10 @@ def _validate_t3_policy_file(
     """Require the mounted T3 Code policy to hold exactly what issuance writes.
 
     The expected bytes are derived again from the pinned image and Project
-    Feature Flags, not read from the stamp, so a Sandbox issued before this
-    check needs no reissue.
+    auth policies, not read from the stamp.
     """
     if expected is None:
-        sandbox_login = feature_enabled(
-            SANDBOX_LOGIN_FLAG, _project_features(authorized_project_data_source(project))
-        )
-        expected, _ = _narrowed_t3_policy(spec, sandbox_login=sandbox_login)
+        expected, _ = _narrowed_t3_policy(spec)
     if expected is None:
         return
     path = t3_policy_path(project)
@@ -1335,7 +1301,10 @@ def _validate_generated_spec(
 ) -> bytes | None:
     unknown = set(spec) - _ALLOWED_TOP_LEVEL_KEYS
     if unknown or any(key in spec for key in _ESCAPE_KEYS - {"workspaceFolder"}):
-        raise RuntimeSpecError("devcontainer.json contains an unsupported escape surface")
+        raise RuntimeSpecError(
+            "devcontainer.json contains an unsupported escape surface: "
+            + ", ".join(sorted(unknown))
+        )
     _validate_egress_mode(spec, egress)
     app = _validate_spec_identity(spec)
     expected_workspace = "source=${localWorkspaceFolder},target=/work,type=bind"
@@ -1353,7 +1322,7 @@ def _validate_generated_spec(
     _validate_git_identity_environment(spec, project_data)
     _validate_environment(spec, requirements.license_environment, egress, project)
     if isinstance(t3_policy_sha256, _Unset):
-        t3_policy, expected_t3_policy_sha256 = _sandbox_login_t3_policy(spec, project_data)
+        t3_policy, expected_t3_policy_sha256 = _issued_t3_policy(spec)
     else:
         t3_policy, expected_t3_policy_sha256 = None, t3_policy_sha256
     _validate_run_args(
@@ -1592,15 +1561,6 @@ def _format_cli_record(record: Mapping[str, str]) -> str:
     return ", ".join(f"{cli}={policy}" for cli, policy in record.items()) or "none"
 
 
-def _project_features(project_data: Path) -> frozenset[str]:
-    """The Feature Flags enabled in *project_data*, surfacing config errors as ``ProjectConfigError``."""
-    try:
-        return directory_features(project_data)
-    except (FeatureConfigError, tomllib.TOMLDecodeError) as exc:
-        line = toml_error_line(exc) if isinstance(exc, tomllib.TOMLDecodeError) else None
-        raise ProjectConfigError(str(exc), resolve_toml(project_data), line) from exc
-
-
 def _validate_credential_policy(
     spec: dict[str, Any], project: Path, project_data: Path, app: str, record: dict[str, str]
 ) -> None:
@@ -1636,66 +1596,34 @@ def _validate_credential_policy(
         or remote.get("BOOLEY_CREDENTIAL_SCHEMA") != auth_token.CREDENTIAL_SCHEMA
     ):
         raise RuntimeSpecError("Sandbox credential policy/schema has drifted")
-    sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, _project_features(project_data))
-    _validate_seed_targets(spec, record, sandbox_login=sandbox_login)
-    _validate_credential_seed_sources(spec, record)
+    _validate_seed_targets(spec, record)
 
 
-def _validate_seed_targets(
-    spec: dict[str, Any], record: dict[str, str], *, sandbox_login: bool = False
-) -> None:
-    """Refuse seeds for CLIs outside the set and seeds a listed CLI's policy forbids."""
+def _validate_seed_targets(spec: dict[str, Any], record: dict[str, str]) -> None:
+    """Refuse any bind mount under ``AGENT_HOME`` except host skills and Codex's API-key seed."""
     from booley.runtime import auth_token
     from booley.runtime import devcontainer as dc
 
-    forbidden: set[str] = set()
-    for cli in auth_token.CREDENTIALS:
-        if cli not in record:
-            forbidden |= {dc._APP_CREDS_SEED_TARGET[cli], dc._APP_TOKEN_SEED_TARGET[cli]}
-            forbidden.add(dc._APP_AUTH_TARGET[cli])
-    if "claude" not in record:
-        # The config file can hold a primary API key, whether seeded or bound directly.
-        forbidden.add(dc._CLAUDE_CONFIG_TARGET)
-    if "claude" not in record or (sandbox_login and record.get("claude") == "subscription"):
-        forbidden.add(dc._CLAUDE_CONFIG_SEED_TARGET)
-    for cli, policy in record.items():
-        no_host_login = sandbox_login and policy == "subscription"
-        if policy in ("api_key", GATEWAY_AUTH) or no_host_login:  # neither copies a host login
-            forbidden.add(dc._APP_CREDS_SEED_TARGET[cli])
-        if (
-            auth_token.CREDENTIALS[cli].env_var
-            not in auth_token.allowed_credential_keys(cli, policy)
-            or no_host_login
-        ):
-            forbidden.add(dc._APP_TOKEN_SEED_TARGET[cli])
-    hooks = " ".join(str(spec.get(key, "")) for key in ("postCreateCommand", "postStartCommand"))
-    for target in forbidden:
-        if target in hooks or any(_mount_target(raw) == target for raw in spec.get("mounts", [])):
-            raise RuntimeSpecError(
-                "Sandbox credential seed violates Project auth policy; refresh the Sandbox"
-            )
-
-
-def _validate_credential_seed_sources(spec: dict[str, Any], record: dict[str, str]) -> None:
-    """Check each login seed under its own CLI's policy and the Claude config seed under Claude's."""
-    from booley.runtime import auth_token
-    from booley.runtime import devcontainer as dc
-
-    login_targets = {dc._APP_CREDS_SEED_TARGET[cli]: cli for cli in record}
+    codex_token_allowed = auth_token.APP_CODEX in record and auth_token.uses_stored_credential(
+        auth_token.APP_CODEX, record[auth_token.APP_CODEX]
+    )
+    codex_token_target = dc._APP_TOKEN_SEED_TARGET[auth_token.APP_CODEX]
+    skills_prefix = f"{dc.HOST_SKILLS_SIDECAR}/"
+    home_prefix = f"{dc.AGENT_HOME}/"
     for raw in spec.get("mounts", []):
         fields = _mount_fields(raw)
-        # Spec sources use Docker's bind format (``/c/...`` on Windows): map back to a host path.
-        source = host_path_from_docker_mount(fields.get("source", "")) or Path()
-        cli = login_targets.get(fields.get("target", ""))
-        if cli and not auth_token.subscription_available(cli, record[cli], source):
-            raise RuntimeSpecError(
-                "Sandbox login seed is not a recognized subscription credential"
-            )
-        if fields.get("target") == dc._CLAUDE_CONFIG_SEED_TARGET and "claude" in record:
-            try:
-                auth_token.inspect_config_seed(source, record["claude"])
-            except ValueError as exc:
-                raise RuntimeSpecError(str(exc)) from exc
+        if fields.get("type") != "bind":
+            continue
+        target = fields.get("target", "")
+        if target != dc.AGENT_HOME and not target.startswith(home_prefix):
+            continue
+        if target.startswith(skills_prefix):
+            continue
+        if target == codex_token_target and codex_token_allowed:
+            continue
+        raise RuntimeSpecError(
+            "Sandbox credential seed violates Project auth policy; refresh the Sandbox"
+        )
 
 
 def _validate_t3_base_dir(container: dict[str, Any], project: Path) -> None:
@@ -1752,20 +1680,8 @@ def _validate_environment(
 
 
 def _validate_lifecycle(spec: dict[str, Any]) -> None:
-    if spec.get("postAttachCommand") != _FIXED_ATTACH:
-        raise RuntimeSpecError(
-            "devcontainer.json postAttachCommand differs from fixed Booley policy"
-        )
     for key in ("postCreateCommand", "postStartCommand"):
-        raw = spec.get(key)
-        if not isinstance(raw, str):
-            raise RuntimeSpecError(f"devcontainer.json {key} differs from fixed Booley policy")
-        fragments = raw.split("; ")
-        if not fragments or fragments[-1] not in _ACCEPTED_FIXED_START_TAILS:
-            raise RuntimeSpecError(f"devcontainer.json {key} differs from fixed Booley policy")
-        if len(fragments) != len(set(fragments)) or any(
-            fragment not in _FIXED_SEED_FRAGMENTS for fragment in fragments[:-1]
-        ):
+        if spec.get(key) not in _ACCEPTED_FIXED_START_TAILS:
             raise RuntimeSpecError(f"devcontainer.json {key} differs from fixed Booley policy")
 
 
@@ -2044,15 +1960,9 @@ def _legacy_subscription_clis(project_root: Path) -> frozenset[str]:
 
 def _cli_seeds(plan: auth_token.CredentialPlan) -> dc.CliSeeds:
     """The docker-path sources behind one Agent CLI's credential plan."""
-
-    def source(path: Path | None) -> str | None:
-        return docker_mount_path(path) if path else None
-
     return dc.CliSeeds(
         plan,
-        login_source=source(plan.subscription_seed),
-        token_source=source(plan.token_seed),
-        config_source=source(plan.config_seed),
+        token_source=docker_mount_path(plan.token_seed) if plan.token_seed else None,
         gateway_env=_gateway_env_keys(plan),
     )
 
@@ -2076,7 +1986,7 @@ def _credential_plans(
 
     ``none`` gets its single plan under the default policy, which only carries that
     policy into the spec. A CLI whose host credentials conflict with its policy
-    (for example an ambiguous ``~/.claude.json``) fails the whole issuance, naming it.
+    fails the whole issuance, naming it.
     """
     from booley.config.agent import project_credential_policies
 
@@ -2087,12 +1997,11 @@ def _credential_plans(
         )
     # ``none`` seeds nothing, so its single plan only carries the default policy.
     clis = found.clis if app in found.clis else (app,)
-    sandbox_login = feature_enabled(SANDBOX_LOGIN_FLAG, _project_features(source))
     plans = []
     for cli in clis:
         policy = found.policies.get(cli, found.policies[found.default])
         try:
-            plans.append(auth_token.credential_plan(cli, policy, sandbox_login=sandbox_login))
+            plans.append(auth_token.credential_plan(cli, policy, include_login_file=False))
         except ValueError as exc:
             raise RuntimeSpecError(
                 f"{cli} credentials conflict with auth = '{policy}': {exc}; remove the conflict"

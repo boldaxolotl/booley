@@ -232,8 +232,13 @@ def _claim(mib: float, **kw) -> dict:
     return job_slots.MemoryClaim(6144.0, reservation_mb=mib, **kw).to_payload()
 
 
-def _snapshot(client: TestClient, worktree: Path | str) -> dict:
-    response = client.get("/api/snapshot", params={"worktree": str(worktree)})
+def _snapshot(
+    client: TestClient, worktree: Path | str, *, results_limit: int | str | None = None
+) -> dict:
+    params = {"worktree": str(worktree)}
+    if results_limit is not None:
+        params["results_limit"] = str(results_limit)
+    response = client.get("/api/snapshot", params=params)
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -598,7 +603,13 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
     second_run = next(row for row in second["now"] if row["run_id"] == "run-r")
     if hasattr(os, "sysconf"):
         assert second_run["resources"]["cpu_percent"] == pytest.approx(50.0)
-    assert first["results"] == {"jobs": [], "passed": 0, "failed": 0}
+    assert first["results"] == {
+        "jobs": [],
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "truncated": False,
+    }
 
 
 def test_results_are_newest_first_capped_with_counts_and_report_links(world, monkeypatch):
@@ -655,8 +666,13 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         assert isinstance(first_job.get("raw_report_url"), str)
         linked = client.get(first_job["report_url"])
         raw = client.get(first_job["raw_report_url"])
+        limits = {
+            k: _snapshot(client, world.wt, results_limit=k)["results"]
+            for k in (52, "all", 10, "999999999999999999999999999999")
+        }
 
-    jobs = body["results"]["jobs"]
+    res = body["results"]
+    jobs = res["jobs"]
     assert len(jobs) == 50
     stamps = [row["ended_at"] or row["started_at"] for row in jobs]
     assert stamps == sorted(stamps, reverse=True)
@@ -666,7 +682,7 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         "t3",
         "you",
     )
-    assert (body["results"]["passed"], body["results"]["failed"]) == (18, 31)
+    assert (res["passed"], res["failed"], res["total"], res["truncated"]) == (19, 33, 53, True)
     by_target = {row["target"]: row for row in jobs}
     assert (jobs[1]["result"], by_target["t10"]["result"]) == ("PASSED", "CANCELLED")
     assert by_target["t12"] == {
@@ -676,6 +692,7 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         "flow": "sim",
         "target": "t12",
         "owner": "you",
+        "owner_key": "you",
         "result": "PASSED",
         "headline": "2/2 tests passed · grade pass",
         "exit_code": 0,
@@ -732,11 +749,49 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         by_target["t20"]["metrics"],
     ) == (None, None, None, None, None, None, False, [], [])
     assert all("criterion" not in row for row in jobs)
-    assert linked.status_code == 200
-    assert linked.headers["content-type"].startswith("text/html")
+    assert linked.status_code == 200 and linked.headers["content-type"].startswith("text/html")
     assert "Back to Dashboard" in linked.text
     assert raw.status_code == 200
     assert raw.json() == {"run_id": "run-sa", "criterion_key": "k", "criterion_met": True}
+    lim52, lim_all, lim10, lim_huge = limits.values()
+    assert (
+        len(lim52["jobs"]),
+        lim52["jobs"][-1]["target"],
+        lim52["truncated"],
+        lim52["total"],
+        lim52["passed"],
+        lim52["failed"],
+    ) == (52, "t1", True, 53, 19, 33)
+    assert (
+        len(lim_all["jobs"]),
+        lim_all["jobs"][-1]["target"],
+        lim_all["truncated"],
+        lim_all["total"],
+        lim_all["passed"],
+        lim_all["failed"],
+    ) == (53, "t0", False, 53, 19, 33)
+    assert (
+        len(lim10["jobs"]),
+        lim10["total"],
+        lim10["truncated"],
+        len(lim_huge["jobs"]),
+        lim_huge["truncated"],
+    ) == (10, 53, True, 53, False)
+
+
+def test_snapshot_rejects_invalid_results_limit(world, monkeypatch):
+    _job(world, "run-leak", world.wt, target="leak")
+    bad_values = ("", "0", "-1", "abc", "1.5", "+5", " 5 ", "1_0", "ALL", "9" * 5000)
+
+    with _client(world, monkeypatch) as client:
+        for value in bad_values:
+            response = client.get(
+                "/api/snapshot", params={"worktree": str(world.wt), "results_limit": value}
+            )
+            assert response.status_code == 400, value
+            body = response.json()
+            assert list(body) == ["error"], value
+            assert "leak" not in response.text, value
 
 
 def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
@@ -1052,9 +1107,14 @@ def _page_js(client: TestClient) -> str:
     return response.text
 
 
-def _reply(client: TestClient, worktree: Path | str) -> dict:
+def _reply(
+    client: TestClient, worktree: Path | str, *, results_limit: int | str | None = None
+) -> dict:
     """What the page's `fetch` would get: the status and JSON body of one snapshot request."""
-    response = client.get("/api/snapshot", params={"worktree": str(worktree)})
+    params = {"worktree": str(worktree)}
+    if results_limit is not None:
+        params["results_limit"] = str(results_limit)
+    response = client.get("/api/snapshot", params=params)
     return {"status": response.status_code, "body": response.json()}
 
 
@@ -1421,7 +1481,10 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
             "responses": [first, second, third],
             "steps": [
                 {"toggle": "live", "target": {"dataset": {"cardKey": key_r}, "open": True}},
-                {"toggle": "results", "target": {"dataset": {"cardKey": key_p}, "open": True}},
+                {
+                    "toggle": "results-list",
+                    "target": {"dataset": {"cardKey": key_p}, "open": True},
+                },
                 {"poll": True},
                 {"toggle": "live", "target": {"dataset": {"cardKey": key_r}, "open": False}},
                 {"poll": True},
@@ -1617,6 +1680,294 @@ def test_page_shows_the_snapshot_error_instead_of_jobs(world, tmp_path, monkeypa
         assert 'class="error"' in last, kind
         for bad in ("leak", "earlier", "<details", "Memory Budget"):
             assert bad not in last, (kind, bad)
+
+
+def _copy_reply_with_owner(reply: dict, owner_key: str, new_owner: str) -> dict:
+    body = json.loads(json.dumps(reply["body"]))
+    for row in body["results"]["jobs"]:
+        if row.get("owner_key") == owner_key:
+            row["owner"] = new_owner
+    return {"status": reply["status"], "body": body}
+
+
+def test_dashboard_js_element_ids_exist_in_index_html(world, monkeypatch):
+    with _client(world, monkeypatch) as client:
+        html = client.get("/", params={"worktree": str(world.wt)}).text
+        js = client.get("/assets/dashboard.js").text
+    html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+    js_ids = set(re.findall(r"document\.getElementById\(['\"]([^'\"]+)['\"]\)", js))
+    assert js_ids <= html_ids
+
+
+def test_results_filters_search_and_clear(world, monkeypatch, tmp_path):
+    sim_report = {
+        "detail": {
+            "records": {
+                "uart": {"observation_counts": {"functional": {"pass": 2}}, "grade": "pass"}
+            }
+        }
+    }
+    lint_report = {"detail": {"total_warnings": 3, "eda_tools": {"lint_rtl": "verilator"}}}
+    _job(world, "r-sim", world.wt, endpoint="sim", target="uart_tb", report=sim_report)
+    _job(
+        world,
+        "r-lint",
+        world.wt,
+        endpoint="lint",
+        target="alu_rtl",
+        client="claude",
+        thread="t3-claude-thread-1a2b3c4d",
+        report=lint_report,
+    )
+    _job(world, "r-fail", world.wt, endpoint="sim", target="fifo_tb", exit_code=1)
+    _job(
+        world,
+        "r-err",
+        world.wt,
+        endpoint="reviewer",
+        target="dma_rtl",
+        client="codex",
+        thread="codex-thread-9c0d1e2f",
+        exit_code=2,
+    )
+    _job(
+        world,
+        "r-can",
+        world.wt,
+        endpoint="sim",
+        target="spi_tb",
+        status="cancelled",
+        exit_code=130,
+    )
+
+    with _client(world, monkeypatch) as client:
+        snap = _reply(client, world.wt)
+        js = _page_js(client)
+
+    by_target = {row["target"]: row for row in snap["body"]["results"]["jobs"]}
+    assert by_target["uart_tb"].get("headline") == "2/2 tests passed · grade pass"
+    assert by_target["alu_rtl"].get("headline") == "Lint: 3 warnings · verilator"
+    assert by_target["alu_rtl"].get("owner_key") == "claude:t3-claude-thread-1a2b3c4d"
+    assert by_target["uart_tb"].get("owner_key") == "you"
+
+    steps = [
+        {"toggle": "results-section", "open": True},
+        {"change": "results-filter-status", "value": "failed"},
+        {"change": "results-filter-status", "value": "passed"},
+        {"change": "results-filter-flow", "value": "lint"},
+        {"click": "results-clear"},
+        {"change": "results-filter-owner", "value": "codex:codex-thread-9c0d1e2f"},
+        {"click": "results-clear"},
+        {"input": "results-search", "value": "VERILATOR"},
+        {"input": "results-search", "value": "2/2 TESTS PASSED"},
+        {"input": "results-search", "value": "no-such-job"},
+        {"click": "results-list", "target": {"dataset": {"action": "clear-filters"}}},
+    ]
+    probe = _run_page(
+        js,
+        {
+            "search": _search(world.wt),
+            "hidden": [
+                "results-section",
+                "results-clear",
+                "results-match-count",
+                "results-footer",
+            ],
+            "responses": [snap],
+            "steps": steps,
+        },
+        tmp_path,
+    )
+    views = probe["views"]
+    assert all(f in views[0]["results-filter-flow"]["html"] for f in ("sim", "lint", "reviewer"))
+    assert "claude:t3-claude-thread-1a2b3c4d" in views[0]["results-filter-owner"]["html"]
+    # Step 2: status=failed -> fifo_tb and dma_rtl only
+    assert (
+        "fifo_tb" in views[2]["results-list"]["html"]
+        and "dma_rtl" in views[2]["results-list"]["html"]
+    )
+    assert (
+        "uart_tb" not in views[2]["results-list"]["html"]
+        and "spi_tb" not in views[2]["results-list"]["html"]
+    )
+    # Step 3: status=passed -> uart_tb (PASSED) and alu_rtl (PASSED with warnings)
+    assert (
+        "uart_tb" in views[3]["results-list"]["html"]
+        and "alu_rtl" in views[3]["results-list"]["html"]
+    )
+    assert "fifo_tb" not in views[3]["results-list"]["html"]
+    # Step 4: status=passed + flow=lint -> alu_rtl only; match count & clear visible
+    assert (
+        "alu_rtl" in views[4]["results-list"]["html"]
+        and "uart_tb" not in views[4]["results-list"]["html"]
+    )
+    assert views[4]["results-clear"]["hidden"] is False
+    assert views[4]["results-match-count"]["text"] == "1 of 5 shown"
+    # Step 5: toolbar clear resets all
+    assert views[5]["results-clear"]["hidden"] is True
+    assert (
+        "fifo_tb" in views[5]["results-list"]["html"]
+        and "uart_tb" in views[5]["results-list"]["html"]
+    )
+    # Step 6: owner=codex thread -> dma_rtl only
+    assert (
+        "dma_rtl" in views[6]["results-list"]["html"]
+        and "alu_rtl" not in views[6]["results-list"]["html"]
+    )
+    # Step 8 & 9: case-insensitive search matches real snapshot headlines
+    assert (
+        "alu_rtl" in views[8]["results-list"]["html"]
+        and "uart_tb" not in views[8]["results-list"]["html"]
+    )
+    assert (
+        "uart_tb" in views[9]["results-list"]["html"]
+        and "alu_rtl" not in views[9]["results-list"]["html"]
+    )
+    # Step 10: zero-match message + Clear filters button; step 11: empty-state clear restores all
+    assert "No Jobs match the current filters." in views[10]["results-list"]["html"]
+    assert 'data-action="clear-filters"' in views[10]["results-list"]["html"]
+    assert views[11]["results-search"]["value"] == ""
+    assert "spi_tb" in views[11]["results-list"]["html"]
+
+
+def test_results_filters_and_focus_survive_polling(world, monkeypatch, tmp_path):
+    thread = "t3-claude-thread-1a2b3c4d"
+    owner_key = f"claude:{thread}"
+    _job(world, "r-1", world.wt, endpoint="sim", target="uart_a", client="claude", thread=thread)
+    _job(world, "r-2", world.wt, endpoint="lint", target="spi_a")
+
+    with _client(world, monkeypatch) as client:
+        r1 = _reply(client, world.wt)
+        _job(
+            world,
+            "r-3",
+            world.wt,
+            endpoint="synth",
+            target="uart_b",
+            client="claude",
+            thread=thread,
+            ended="2026-10-08T10:00:10Z",
+        )
+        _job(world, "r-4", world.wt, endpoint="lint", target="i2c_b", ended="2026-10-08T10:00:11Z")
+        r2 = _copy_reply_with_owner(_reply(client, world.wt), owner_key, "Fix the UART")
+        r3 = _copy_reply_with_owner(_reply(client, world.wt), owner_key, "UART ready")
+        js = _page_js(client)
+
+    steps = [
+        {"toggle": "results-section", "open": True},
+        {"focus_id": "results-search"},
+        {"input": "results-search", "value": "uart"},
+        {"focus_id": "results-filter-flow"},
+        {"poll": True},
+        {"blur": "results-filter-flow"},
+        {"click": "results-clear"},
+        {"change": "results-filter-owner", "value": owner_key},
+        {"poll": True},
+    ]
+    probe = _run_page(
+        js,
+        {
+            "search": _search(world.wt),
+            "hidden": [
+                "results-section",
+                "results-clear",
+                "results-match-count",
+                "results-footer",
+            ],
+            "responses": [r1, r2, r3],
+            "steps": steps,
+        },
+        tmp_path,
+    )
+    views = probe["views"]
+    # While #results-search had "uart" and #results-filter-flow was focused across poll 2:
+    assert "uart_b" in views[5].get("results-list", {}).get("html", "")
+    assert "i2c_b" not in views[5]["results-list"]["html"]
+    assert views[5]["results-section"]["open"] is True
+    assert views[5]["results-section"]["writes"] == 0
+    assert views[5].get("results-toolbar", {}).get("writes", 0) == 0
+    assert views[5]["results-search"]["writes"] == 0
+    assert views[5]["results-filter-status"]["writes"] == 0
+    assert views[5]["results-search"]["value"] == "uart"
+    # Focused flow select deferred adding "synth" until blur
+    assert views[5]["results-filter-flow"]["writes"] == views[4]["results-filter-flow"]["writes"]
+    assert "synth" not in views[5]["results-filter-flow"]["html"]
+    assert "synth" in views[6]["results-filter-flow"]["html"]
+    # Owner filter stays matched across title resolution ("Fix the UART" -> "UART ready")
+    assert (
+        "uart_a" in views[8]["results-list"]["html"]
+        and "spi_a" not in views[8]["results-list"]["html"]
+    )
+    assert "Fix the UART" in views[8]["results-filter-owner"]["html"]
+    assert views[9]["results-filter-owner"]["value"] == owner_key
+    assert "UART ready" in views[9]["results-filter-owner"]["html"]
+    assert (
+        "uart_a" in views[9]["results-list"]["html"]
+        and "i2c_b" not in views[9]["results-list"]["html"]
+    )
+
+
+def test_results_load_more_and_show_all_update_polling(world, monkeypatch, tmp_path):
+    for i in range(110):
+        mm, ss = divmod(i, 60)
+        _job(
+            world, f"run-{i}", world.wt, target=f"t{i}", ended=f"2026-10-08T10:{mm:02d}:{ss:02d}Z"
+        )
+
+    with _client(world, monkeypatch) as client:
+        r50 = _reply(client, world.wt)
+        r100 = _reply(client, world.wt, results_limit=100)
+        r_all = _reply(client, world.wt, results_limit="all")
+        js = _page_js(client)
+
+    steps = [
+        {"toggle": "results-section", "open": True},
+        {"click": "results-footer", "target": {"dataset": {"action": "load-more"}}},
+        {"poll": True},
+        {"poll": True},  # held stale 50-job response
+        {"click": "results-footer", "target": {"dataset": {"action": "show-all"}}},
+        {"release": "/api/snapshot"},
+        {"poll": True},
+    ]
+    probe = _run_page(
+        js,
+        {
+            "search": _search(world.wt),
+            "hidden": [
+                "results-section",
+                "results-clear",
+                "results-match-count",
+                "results-footer",
+            ],
+            "responses": [r50, r100, r100, {**r50, "held": True}, r_all, r_all],
+            "steps": steps,
+        },
+        tmp_path,
+    )
+    views = probe["views"]
+    assert "(110)" in views[0].get("results-summary", {}).get("html", "")
+    assert views[0]["results-footer"]["hidden"] is False
+    assert "Showing 50 of 110" in views[0]["results-footer"]["html"]
+    assert "Load more" in views[0]["results-footer"]["html"]
+    assert "Show all" in views[0]["results-footer"]["html"]
+    assert "Showing 100 of 110" in views[2]["results-footer"]["html"]
+    assert (
+        "t10" in views[2]["results-list"]["html"] and "t0" not in views[2]["results-list"]["html"]
+    )
+    # After Show all and after releasing stale held response: all 110 loaded, footer hidden
+    assert views[5]["results-footer"]["hidden"] is True
+    assert "t0" in views[5]["results-list"]["html"]
+    assert views[6]["results-footer"]["hidden"] is True
+    assert "t0" in views[6]["results-list"]["html"]
+    queries = [parse_qs(urlparse(f["url"]).query) for f in probe["fetches"]]
+    assert [q.get("results_limit") for q in queries] == [
+        None,
+        ["100"],
+        ["100"],
+        ["100"],
+        ["all"],
+        ["all"],
+    ]
 
 
 def test_flow_declared_result_card_links_render_on_the_card(world, tmp_path):

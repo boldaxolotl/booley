@@ -12,7 +12,10 @@ import pytest
 
 from booley.core.atomic_files import WriteOnceConflictError
 from booley.core.booley_dir import reset_cache, resolve_common_booley_dir
+from booley.flows.fpga import implementation_report as fpga_impl_report
 from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.synth import implementation_report as synth_impl_report
+from booley.flows.synth.mode import SynthMode
 from booley.measurement import run_store
 from booley.measurement.metrics_file import Bound, MetricsRules, TableRules, TrackedMetric
 from booley.measurement.run_document import (
@@ -335,13 +338,21 @@ def test_duplicate_report_and_repeated_run_id_are_refused(tmp_path: Path) -> Non
         "duplicate-table",
         "met-without-value",
         "naive-time",
+        "non-impl-baseline",
+        "invalid-impl-baseline",
+        "errored-table-baseline",
     ],
 )
 def test_write_rejects_a_run_whose_results_do_not_cover_its_rules(
     tmp_path: Path, flaw: str
 ) -> None:
+    from tests.flows.test_implementation_report import _sample_synth_metrics
+
     repo, store, keyed = store_world(tmp_path)
-    run = make_run(keyed, "r1", omit_results=flaw == "missing-result")
+    flow = (
+        "sim" if flaw == "non-impl-baseline" else "synth" if flaw.endswith("-baseline") else "syn"
+    )
+    run = make_run(keyed, "r1", omit_results=flaw == "missing-result", flow=flow)
     table = run.tables[0]
     if flaw == "unknown-table":
         run = replace(run, tables=())
@@ -366,6 +377,26 @@ def test_write_rejects_a_run_whose_results_do_not_cover_its_rules(
         run = replace(run, tables=(replace(table, results=(*table.results, tracked)),))
     if flaw == "naive-time":
         run = replace(run, finished_at=run.finished_at.replace(tzinfo=None))
+    if flaw == "non-impl-baseline":
+        payload = synth_impl_report.synth_baseline_payload(
+            _sample_synth_metrics(SynthMode.PHYSICAL)
+        )
+        run = replace(run, tables=(replace(table, implementation_baseline=payload),))
+    if flaw == "invalid-impl-baseline":
+        run = replace(
+            run,
+            tables=(
+                replace(table, implementation_baseline={"schema_version": 1, "flow": "synth"}),
+            ),
+        )
+    if flaw == "errored-table-baseline":
+        payload = synth_impl_report.synth_baseline_payload(
+            _sample_synth_metrics(SynthMode.PHYSICAL)
+        )
+        errored = replace(table.results[0], value=None, verdict=Verdict.ERROR, detail="failed")
+        run = replace(
+            run, tables=(replace(table, results=(errored,), implementation_baseline=payload),)
+        )
 
     with pytest.raises(ValueError):
         store.write(run, [])
@@ -501,3 +532,80 @@ def test_non_commit_booley_commit_and_non_text_timestamp_are_refused(tmp_path: P
     )
     with pytest.raises(MeasurementStoreError, match=r"r1\.json"):
         store.measured(keyed.key)
+
+
+def test_implementation_baseline_persists_round_trips_and_loads_older_runs_as_absent(
+    tmp_path: Path,
+) -> None:
+    from tests.flows.test_implementation_report import _sample_fpga_metrics, _sample_synth_metrics
+
+    _, store, keyed = store_world(tmp_path)
+    synth_metrics = _sample_synth_metrics(SynthMode.PHYSICAL)
+    fpga_metrics = _sample_fpga_metrics()
+    synth_payload = synth_impl_report.synth_baseline_payload(synth_metrics)
+    fpga_payload = fpga_impl_report.fpga_baseline_payload(fpga_metrics)
+
+    bound = Bound("cell_count_max", "cell_count", "max", 1000, None, None, None)
+    table_rules = (
+        TableRules("asic", "acme:ip:x:1#asic", "synth", (bound,), ()),
+        TableRules("board", "acme:ip:x:1#board", "fpga", (bound,), ()),
+        TableRules("tb", "acme:ip:x:1#tb", "sim", (bound,), ()),
+    )
+    ok = (MetricResult("cell_count_max", 1000, 100, Verdict.MET, None),)
+    vals = FlowMetricValues({}, {})
+    tables = (
+        TableRun(
+            "acme:ip:x:1#asic", "synth", 2.0, vals, ok, implementation_baseline=synth_payload
+        ),
+        TableRun("acme:ip:x:1#board", "fpga", 3.0, vals, ok, implementation_baseline=fpga_payload),
+        TableRun("acme:ip:x:1#tb", "sim", 1.0, vals, ok),
+    )
+    run = MeasurementRun(
+        "r-impl",
+        keyed,
+        RunStatus.COMPLETED,
+        EPOCH,
+        EPOCH + timedelta(seconds=10),
+        10.0,
+        MetricsRules(Path("metrics.toml"), table_rules),
+        fingerprint(),
+        (),
+        tables,
+        (),
+    )
+
+    stored = store.write(run, [])
+    reloaded = store.history(keyed.key)[-1]
+    assert reloaded.implementation_baseline("acme:ip:x:1#asic", "synth") == synth_payload
+    assert reloaded.implementation_baseline("acme:ip:x:1#board", "fpga") == fpga_payload
+    assert reloaded.implementation_baseline("acme:ip:x:1#tb", "sim") is None
+    assert reloaded.implementation_baseline("missing", "synth") is None
+    assert "implementation_baseline" not in reloaded.document["tables"][2]
+    assert (
+        synth_impl_report.synth_metrics_from_baseline_payload(
+            reloaded.implementation_baseline("acme:ip:x:1#asic", "synth")
+        ).qor_detail()
+        == synth_metrics.qor_detail()
+    )
+    assert (
+        fpga_impl_report.fpga_metrics_from_baseline_payload(
+            reloaded.implementation_baseline("acme:ip:x:1#board", "fpga")
+        ).per_clock
+        == fpga_metrics.per_clock
+    )
+
+    # Older documents lacking the key (or with explicit null) load cleanly as absent.
+    doc = json.loads(stored.path.read_text(encoding="utf-8"))
+    doc["tables"][0].pop("implementation_baseline")
+    doc["tables"][1]["implementation_baseline"] = None
+    stored.path.write_bytes(json.dumps(doc).encode())
+    older = store.history(keyed.key)[-1]
+    assert older.implementation_baseline("acme:ip:x:1#asic", "synth") is None
+    assert older.implementation_baseline("acme:ip:x:1#board", "fpga") is None
+
+    # A corrupt non-null stored payload fails closed.
+    doc["tables"][0]["implementation_baseline"] = {"schema_version": 1, "flow": "synth"}
+    stored.path.write_bytes(json.dumps(doc).encode())
+    corrupt = store.history(keyed.key)[-1]
+    with pytest.raises(MeasurementStoreError):
+        corrupt.implementation_baseline("acme:ip:x:1#asic", "synth")

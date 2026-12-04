@@ -3228,3 +3228,51 @@ def test_execution_engine_honors_adapter_seam_capabilities(tmp_path: Path) -> No
 
     _assert_fallback_test_names(tmp_path)
     _assert_launch_batching(verilator_handle, verilator_prepared, cocotb_handle)
+
+
+@pytest.mark.parametrize("run_cwd", [None, "tests/work"], ids=["unset", "literal"])
+def test_private_launch_falls_back_to_shared_run_directory_when_symlinks_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    run_cwd: str | None,
+) -> None:
+    from booley.flows.sim.build import BuildOutcome
+    from booley.flows.sim.execution.composition import select_adapter_for_build
+    from booley.flows.sim.execution.engine import SimulationBuildHandle
+    from booley.flows.test_runs import build_test_run
+
+    (tmp_path / ".booley").mkdir()
+    toml = (
+        f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
+    ) + '[features]\nenable = ["sim-run-view"]\n'
+    (tmp_path / ".booley/booley.toml").write_bytes(toml.encode())
+    if run_cwd:
+        (tmp_path / run_cwd).mkdir(parents=True)
+    handle = _handle(tmp_path, eda_tool="verilator")
+    prepared = _prepared(handle, cocotb=False, eda_tool="verilator")
+    passed = BuildOutcome(ran=True, verdict="pass", failure_kind=None)
+    build = SimulationBuildHandle(
+        handle, prepared, TraceMode.VCD_FIFO, passed, select_adapter_for_build(prepared)
+    )
+    launched_cmds: list[str] = []
+
+    def fail_symlink(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("symlink denied")
+
+    def capture(cmd: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        launched_cmds.append(cmd[-1])
+        return SubprocessResult(returncode=0, stdout="")
+
+    monkeypatch.setattr(os, "symlink", fail_symlink)
+    with caplog.at_level("WARNING", logger="booley.flows.sim.execution.engine"):
+        SimulationExecution(invoke=capture, options=SimulationOptions()).launch(
+            build, (build_test_run("smoke"),)
+        )
+
+    assert (
+        Path(launched_work(launched_cmds[0]).run_cwd).resolve()
+        == (tmp_path / (run_cwd or ".")).resolve()
+    )
+    assert any("symlink denied" in rec.message for rec in caplog.records)

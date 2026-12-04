@@ -24,7 +24,7 @@ def _preview(issued: object | None = None, mismatch: str = "") -> session_issuan
         SimpleNamespace(license_profile=None),
         issued,
         mismatch,
-        session_issuance.SandboxMounts("claude", (), False, (), (), ""),
+        session_issuance.SandboxMounts("claude", (), (), ""),
     )
 
 

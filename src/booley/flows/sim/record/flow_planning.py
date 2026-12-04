@@ -35,6 +35,7 @@ from .codec import (
     SimulationRecordIntegrityError,
 )
 from .model import SimulationRecordPlan, create_simulation_record_plan
+from .own_run_directory import probe_run_view_symlinks, run_view_fallback_warning
 from .planning import derive_runtime_input_declarations, finalize_manifest
 
 
@@ -73,7 +74,7 @@ def plan_ordinary_hdl_simulation_record(
         raise SimulationRecordIntegrityError("planned groups and commands disagree")
     run_groups = preview.run_groups
     _require_matching_run_groups(groups, run_groups)
-    workload, sources = _workload_document(
+    workload, sources, warnings = _workload_document(
         handle, inspection, sources, trace, coverage=False, recorded_run_cwd=recorded_run_cwd
     )
     target = _target_document(handle, root, revision)
@@ -98,7 +99,7 @@ def plan_ordinary_hdl_simulation_record(
         planning_disclosures,
         work_items,
     )
-    return create_simulation_record_plan(manifest)
+    return create_simulation_record_plan(manifest, diagnostics=warnings)
 
 
 def plan_coarse_simulation_record(
@@ -128,7 +129,7 @@ def plan_coarse_simulation_record(
     runs = preview.run_groups
     root = handle.project_root.resolve()
     sources = _source_entries(root, inspection.inputs)
-    workload, sources = _workload_document(
+    workload, sources, warnings = _workload_document(
         handle,
         inspection,
         sources,
@@ -155,7 +156,7 @@ def plan_coarse_simulation_record(
         planning_disclosures,
         work_items,
     )
-    return create_simulation_record_plan(manifest)
+    return create_simulation_record_plan(manifest, diagnostics=warnings)
 
 
 def _validate_coarse_inputs(
@@ -257,13 +258,13 @@ def _recipes(
 
 def _planned_run_cwd(
     root: Path, recorded: Mapping[str, object] | None
-) -> tuple[str, str, str | None]:
-    """The run directory setting, its kind, and the in-directory ``cwd`` to plan with.
+) -> tuple[str, str, str | None, str | None]:
+    """The run directory setting, its kind, in-directory ``cwd``, and any fallback warning.
 
     A resume with ``run_cwd`` unset keeps its record's setting: the default
     may change between releases, and each work item identity hashes it. So does a resume
     of a record planned as a literal directory while ``run_cwd`` still names it, so turning
-    ``sim-run-view`` on never refuses a running record.
+    ``sim-run-view`` on or falling back on symlink failure never refuses a running record.
     """
     set_cwd = configured_run_cwd(root)
     if recorded is not None and (
@@ -273,12 +274,22 @@ def _planned_run_cwd(
             cast(str, recorded["configured"]),
             cast(str, recorded["kind"]),
             cast("str | None", recorded.get("cwd")),
+            None,
         )
     own = own_run_cwd(root)
     if own is not None:
-        return own, "own", run_view_cwd(root)
+        reason = probe_run_view_symlinks(root)
+        if reason is None:
+            return own, "own", run_view_cwd(root), None
+        shared = set_cwd or "."
+        return shared, "literal", None, run_view_fallback_warning(shared, reason)
     configured = resolve_run_cwd(root)
-    return configured, "templated" if parse_run_cwd_template(configured) else "literal", None
+    return (
+        configured,
+        "templated" if parse_run_cwd_template(configured) else "literal",
+        None,
+        None,
+    )
 
 
 def _workload_document(
@@ -290,10 +301,10 @@ def _workload_document(
     coverage: bool,
     no_waivers: bool = False,
     recorded_run_cwd: Mapping[str, object] | None = None,
-) -> tuple[dict[str, object], list[dict[str, object]]]:
+) -> tuple[dict[str, object], list[dict[str, object]], tuple[str, ...]]:
     root = handle.project_root.resolve()
     source_recipe, build_recipe = _recipes(handle, inspection, sources, trace)
-    configured_cwd, run_kind, view_cwd = _planned_run_cwd(root, recorded_run_cwd)
+    configured_cwd, run_kind, view_cwd, warning = _planned_run_cwd(root, recorded_run_cwd)
     placeholders = parse_run_cwd_template(configured_cwd)
     workload = {
         "mode": "simulate",
@@ -316,7 +327,7 @@ def _workload_document(
     if no_waivers:
         # Written only when requested and never as ``false``: absence means waivers apply.
         workload["no_waivers"] = True
-    return workload, sources
+    return workload, sources, (warning,) if warning is not None else ()
 
 
 def _target_document(handle: TargetHandle, root: Path, revision: str) -> dict[str, object]:

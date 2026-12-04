@@ -38,7 +38,7 @@ def _credential(home: Path, monkeypatch: pytest.MonkeyPatch, cli: str, state: st
     if state in {"key", "both"}:
         api_key(monkeypatch, cli)
     if state == "oauth-token":
-        auth_token.store_token("sk-ant-oat-test", cli)
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-test")
     if state == "booley-auth-token":
         auth_token.store_token("sk-test-key", cli)
     return {
@@ -88,8 +88,8 @@ def test_fresh_init_records_detected_auth(
         assert "--auth" not in output
     if state == "neither":
         fix = {
-            "claude": "run claude and use /login, or on the host: booley auth --cli claude",
-            "codex": "codex login",
+            "claude": "run 'Sign in to Claude' in T3 Code",
+            "codex": "run 'Sign in to Codex' in T3 Code",
         }[cli]
         assert f"{cli}: no credential found; sign in: {fix}" in output
 

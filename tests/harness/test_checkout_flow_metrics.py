@@ -210,6 +210,7 @@ def test_sim_and_lint_runs_return_their_typed_values(
     (lint_values,) = lint.metrics.values()
     assert lint_values.plain == {"warnings": 2, "errors": 0}
     assert (sim.unavailable, lint.unavailable) == ({}, {})
+    assert (sim.implementation_baselines, lint.implementation_baselines) == ({}, {})
 
 
 _WAIVERS = '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "{}"\n'
@@ -427,3 +428,128 @@ def test_failing_test_and_lint_errors_return_values_judged_unmet(
         verdicts, exit_code = judged(result, flow, key, metric)
         assert [v.verdict for v in verdicts] == [Verdict.UNMET]
         assert exit_code == 1
+
+
+def _write_synth_checkout_reports(outer: Path, metrics: Any, *, exit_code: int = 0) -> None:
+    from booley.flows.implementation_publication import ImplementationPublisher
+    from booley.flows.implementation_report import (
+        ImplementationContext,
+        build_implementation_aggregate,
+    )
+    from booley.flows.synth.implementation_report import build_synth_implementation_report
+
+    report_dir = outer / "flow-reports"
+    invocation = report_dir / "synth" / "1"
+    invocation.mkdir(parents=True, exist_ok=True)
+    ctx = ImplementationContext(
+        flow="synth", target="asic", eda_tool="yosys", invocation_run_id=RUN_ID
+    )
+    report = build_synth_implementation_report(ctx, metrics, None, fatal_timing=False)
+    ImplementationPublisher(outer, report_dir, invocation).publish_report(
+        report, {"passed": report.passed}
+    )
+    agg = build_implementation_aggregate({"asic": report})
+    detail = {**agg.detail, "asic": {**metrics.qor_detail(), **metrics.status_detail()}}
+    document = {"run_id": RUN_ID, "exit_code": exit_code, "detail": detail, "report_text": ""}
+    (invocation / "report.json").write_bytes(json.dumps(document).encode())
+
+
+def test_synth_and_fpga_checkout_runs_capture_implementation_baseline_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.fpga import implementation_report as fpga_impl_report
+    from booley.flows.fpga.flow import FpgaImplFlow
+    from booley.flows.synth import implementation_report as synth_impl_report
+    from booley.flows.synth.mode import SynthMode
+    from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
+    from tests.flows.test_implementation_report import _sample_synth_metrics
+
+    monkeypatch.setenv("BOOLEY_RUN_ID", RUN_ID)
+    fpga_proj = write_fpga_project(tmp_path / "fpga_proj")
+    fake = FakeVivado.install(monkeypatch, fpga_proj, tmp_path / "vivado")
+    fake.answer(
+        metrics={
+            "lut_count": 120,
+            "ff_count": 210,
+            "bram_count": 1.0,
+            "dsp_count": 2,
+            "wns_ns": 0.35,
+            "whs_ns": 0.12,
+            "per_clock": {"clk": {"period_ns": 10.0, "wns_ns": 0.35, "whs_ns": 0.12}},
+        }
+    )
+    fpga_outer = tmp_path / "fpga_out"
+    flow = FpgaImplFlow()
+    flow.parse_args(
+        [
+            "--target",
+            "fpga",
+            "--project",
+            str(fpga_proj),
+            "--report-dir",
+            str(fpga_outer / "flow-reports"),
+        ]
+    )
+    fpga_outcome = flow.execute_prepared().outcome
+    fpga_res = checkout_result(fpga_outer, "fpga", fpga_outcome.exit_code)
+    assert set(fpga_res.implementation_baselines) == {"fpga"}
+    restored_fpga = fpga_impl_report.fpga_metrics_from_baseline_payload(
+        fpga_res.implementation_baselines["fpga"]
+    )
+    assert (restored_fpga.lut_count, restored_fpga.ff_count, restored_fpga.wns_ns) == (
+        120,
+        210,
+        0.35,
+    )
+    assert restored_fpga.per_clock["clk"].period_ns == 10.0
+    assert restored_fpga.recipe_fingerprint and restored_fpga.recipe_snapshot
+
+    synth_outer = tmp_path / "synth_out"
+    synth_metrics = _sample_synth_metrics(SynthMode.PHYSICAL)
+    _write_synth_checkout_reports(synth_outer, synth_metrics)
+    synth_res = checkout_result(synth_outer, "synth", 0)
+    assert set(synth_res.implementation_baselines) == {"asic"}
+    restored_synth = synth_impl_report.synth_metrics_from_baseline_payload(
+        synth_res.implementation_baselines["asic"]
+    )
+    assert restored_synth.qor_detail() == synth_metrics.qor_detail()
+    assert restored_synth.recipe_fingerprint == synth_metrics.recipe_fingerprint
+    assert restored_synth.recipe_snapshot == synth_metrics.recipe_snapshot
+
+
+def test_errored_and_incomplete_implementation_checkout_runs_omit_baseline_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.fpga.flow import FpgaImplFlow
+    from booley.flows.synth.mode import SynthMode
+    from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
+    from tests.flows.test_implementation_report import _sample_synth_metrics
+
+    monkeypatch.setenv("BOOLEY_RUN_ID", RUN_ID)
+    fpga_proj = write_fpga_project(tmp_path / "fpga_fail")
+    fake = FakeVivado.install(monkeypatch, fpga_proj, tmp_path / "vivado_fail")
+    fake.answer(returncode=1, route=False)
+    fpga_outer = tmp_path / "fpga_fail_out"
+    flow = FpgaImplFlow()
+    flow.parse_args(
+        [
+            "--target",
+            "fpga",
+            "--project",
+            str(fpga_proj),
+            "--report-dir",
+            str(fpga_outer / "flow-reports"),
+        ]
+    )
+    fpga_outcome = flow.execute_prepared().outcome
+    assert (
+        checkout_result(fpga_outer, "fpga", fpga_outcome.exit_code).implementation_baselines == {}
+    )
+
+    synth_outer = tmp_path / "synth_fail_out"
+    broken = _sample_synth_metrics(SynthMode.PHYSICAL)
+    broken.ppa_complete = False
+    broken.returncode = 1
+    broken.termination = "design_failure"
+    _write_synth_checkout_reports(synth_outer, broken, exit_code=1)
+    assert checkout_result(synth_outer, "synth", 1).implementation_baselines == {}
