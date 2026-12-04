@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, ClassVar, cast
 
 from booley.config.project_config import lookup_target_section
+from booley.flows.base import ResultCardLink
 from booley.flows.cli_help import CliHelp
 from booley.flows.display import format_flow_display_label
 from booley.flows.endpoint_admission import AdmissionContext
@@ -54,7 +55,7 @@ from booley.flows.sim.live_progress import (
 from booley.flows.sim.record.run_directory_sweep import sweep_dead_run_directories
 from booley.flows.sim.record_invocation import SimulationRecordInvocation
 from booley.flows.sim.record_layout import RECORD_DIRECTORY
-from booley.flows.sim.record_reports import invocation_booley_dir
+from booley.flows.sim.record_reports import invocation_booley_dir, sim_result_card_links
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import AuthenticatedSimulationExecutionPort
 from booley.flows.target_test_plan import TargetTestPlan
@@ -236,6 +237,18 @@ class SimulateFlow(
     ) -> None:
         super().__init__()
         self._coverage_execution_factory = coverage_execution
+
+    @classmethod
+    def result_card_links(
+        cls,
+        worktree: Path,
+        report_path: Path | None,
+        report: Mapping[str, Any] | None,  # noqa: ARG003
+        *,
+        features: frozenset[str] = frozenset(),
+    ) -> tuple[ResultCardLink, ...]:
+        """Waveform links or unbuilt-store notes for this finished Simulation Job."""
+        return sim_result_card_links(worktree, report_path, features=features)
 
     def _start_invocation(self, request: FlowRequest | None = None) -> None:
         """Start an invocation with no Simulation Record outcomes: only this Flow keeps them."""

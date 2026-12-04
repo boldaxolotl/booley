@@ -1,7 +1,9 @@
 """``booley dashboard``: each worktree's Jobs as a page and JSON on the loopback interface.
 
 ``GET /api/snapshot?worktree=<absolute path>`` answers for the main checkout or one
-registered linked worktree; ``GET /api/report?...`` serves a report the snapshot links to.
+registered linked worktree; ``GET /api/report?...`` serves a report the snapshot links to,
+and ``GET /view/file?worktree=<path>&path=<path>[&raw=0|1][&download=0|1]`` renders or
+streams an allowlisted Job log or side artifact of that worktree.
 Every error is ``{"error": "<sentence>"}`` and carries no Jobs. ``GET /?worktree=<path>``
 serves the page that polls the snapshot, and its assets come from ``/assets/``. Without a
 worktree, ``GET /`` asks which one: the main checkout or one of T3 Code's worktrees; when
@@ -19,6 +21,8 @@ and 500 (the argument check itself failed, or the Job record cannot be written).
 
 While the ``waveform-view`` Feature Flag is on, ``GET /waveform`` serves the scoped Waveform
 Viewer page (with ``Content-Security-Policy: default-src 'self'``),
+``GET /waveform/open?worktree=&trace=`` redirects to ``/waveform`` with the trace's default view
+selection (spilling over to a view record when needed),
 ``GET /api/waveform/record?worktree=&record=<id>`` resolves a stored view record of the worktree
 (returning ``{"record", "selection", "trace_changed"}``),
 ``GET /api/waveform/info?worktree=&trace=&row=...`` (or ``?worktree=&record=<id>``)
@@ -43,7 +47,7 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from starlette.applications import Starlette
@@ -60,12 +64,13 @@ from starlette.responses import (
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from booley.bwave import view_url
 from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_checkout_root
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
 from booley.core.resources import package_data_dir
-from booley.harness.dashboard import web_run, web_waveform
+from booley.harness.dashboard import web_files, web_run, web_waveform
 from booley.harness.dashboard.git_worktrees import (
     Registration,
     WorktreeGitError,
@@ -81,6 +86,9 @@ from booley.harness.dashboard.targets import TargetsReader
 from booley.harness.dashboard.thread_titles import ThreadTitles
 from booley.harness.dashboard.web_snapshot import find_report, finished_sim_runs, read_snapshot
 from booley.runtime import job_slots, loopback_http
+
+if TYPE_CHECKING:
+    from booley.flows.base import BuiltinFlow
 
 HOST = "127.0.0.1"
 # T3 Code's preview panel names this server ``localhost``; any other name may be rebound.
@@ -389,10 +397,27 @@ def _run_routes(
     ]
 
 
+def _waveform_open_route(
+    main: Path, queries: web_waveform.EngineQueries, recorded: web_waveform.RecordedTraces
+) -> Callable[[Request], Response]:
+    def route(request: Request) -> Response:
+        host = _require_own_host(request, "a waveform request must name this Dashboard's own host")
+        worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+        try:
+            target = web_waveform.default_view_target(
+                queries, recorded, worktree, request.query_params, origin=f"http://{host}"
+            )
+        except web_waveform.WaveformRefusedError as exc:
+            raise _RefusalError(exc.status, str(exc)) from exc
+        return RedirectResponse(target, status_code=307)
+
+    return route
+
+
 def _waveform_routes(
     main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
 ) -> list[Route]:
-    """``GET /waveform`` and ``/api/waveform/{record,info,window,point}`` while flag is on."""
+    """``GET /waveform``, ``/waveform/open``, and ``/api/waveform/*`` while flag is on."""
     if not feature_enabled("waveform-view", features):
         return []
     assets = package_data_dir() / "dashboard_web"
@@ -417,6 +442,7 @@ def _waveform_routes(
 
     return [
         Route("/waveform", waveform_page),
+        Route(view_url.VIEW_OPEN_PATH, _waveform_open_route(main, queries, recorded)),
         Route(
             "/api/waveform/record",
             served(lambda wt, q: JSONResponse(web_waveform.view_record(wt, q))),
@@ -458,6 +484,40 @@ def _report_response(
     return Response(data, media_type="application/json")
 
 
+def _parse_bool_flag(query: Mapping[str, str], name: str) -> bool:
+    raw = query.get(name)
+    if raw is None:
+        return False
+    if raw in {"0", "1"}:
+        return raw == "1"
+    raise _RefusalError(400, f"{name} must be 0 or 1")
+
+
+def _file_view_response(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, _branch, registrations = _accepted_worktree_with_registrations(
+        main, request.query_params.get("worktree")
+    )
+    wanted = request.query_params.get("path")
+    if not wanted:
+        raise _RefusalError(400, "path is required: pass an absolute file path as ?path=")
+    if "\x00" in wanted or not Path(wanted).is_absolute() or ".." in Path(wanted).parts:
+        raise _RefusalError(400, "path must be a clean absolute path")
+    raw = _parse_bool_flag(request.query_params, "raw")
+    download = _parse_bool_flag(request.query_params, "download")
+    with lock:
+        opened = web_files.resolve_and_open_viewable_file(
+            reader, worktree, registrations, booley_dir, wanted
+        )
+    if opened is None:
+        raise _RefusalError(404, "no such file in this worktree")
+    pinned, fd, st = opened
+    if raw or download:
+        return web_files.stream_raw_response(pinned, fd, download=download)
+    return web_files.render_file_response(pinned, worktree, fd, st)
+
+
 def create_app(
     main: Path,
     booley_dir: Path,
@@ -465,6 +525,7 @@ def create_app(
     proc_root: Path = Path("/proc"),
     cgroup: Path = Path("/sys/fs/cgroup"),
     features: frozenset[str] = frozenset(),
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
 ) -> Starlette:
     """The page and JSON application of the Project whose main checkout is *main*.
 
@@ -490,17 +551,23 @@ def create_app(
                 branch=branch,
                 titles=titles,
                 worktree_count=count,
+                features=features,
+                flow_classes=flow_classes,
             )
         return JSONResponse(body)
 
     def report(request: Request) -> Response:
         return _report_response(main, reader, lock, request)
 
+    def file_view(request: Request) -> Response:
+        return _file_view_response(main, booley_dir, reader, lock, request)
+
     return Starlette(
         routes=[
             *_page_routes(main, booley_dir),
             Route("/api/snapshot", snapshot),
             Route("/api/report", report),
+            Route("/view/file", file_view),
             *_run_routes(main, booley_dir, reader, lock),
             *_waveform_routes(main, booley_dir, slots, proc_root, features),
         ],

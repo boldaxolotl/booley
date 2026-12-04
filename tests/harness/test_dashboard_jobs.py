@@ -11,7 +11,11 @@ import pytest
 from booley.core.booley_dir import reset_cache
 from booley.harness.dashboard.jobs import JobReader, JobView
 from booley.harness.dashboard.resources import Resources, ResourceSampler
-from booley.harness.standalone_job import standalone_jobs_dir
+from booley.harness.standalone_job import (
+    standalone_jobs_dir,
+    standalone_log_path,
+    standalone_transcript_dir,
+)
 from booley.runtime import job_records, job_slots
 from booley.runtime.pid import ProcessIdentity
 from booley.runtime.runtime_context import RuntimeLocation
@@ -314,6 +318,7 @@ def test_standalone_job_lists_with_log_and_report(layout, monkeypatch, capsys):
     assert view.state == "completed"
     assert view.report is not None  # found under the checkout's reports, by the run's own id
     assert view.report_path.name == "report.json"
+    assert view.log_path == str(standalone_log_path(layout.control, view.record.run_id))
 
 
 @pytest.mark.parametrize(
@@ -551,3 +556,212 @@ def test_job_view_enrichment_records_tools_resources_and_rejects_invalid(tmp_pat
     assert view_with({"eda_tools": {"a": None}}).recorded_eda_tools == ""
     assert view_with({"eda_tool": "yosys\t\n2"}).recorded_eda_tools == "yosys  2"
     assert view_with({"eda_tool": "\x1b[31mverilator"}).recorded_eda_tools == ""
+
+
+def test_job_reader_discovers_log_and_transcript_dir(layout):
+    s_root = standalone_jobs_dir(layout.control)
+    m_root = layout.control / "job_logs" / "sess1" / ".runtime" / "jobs"
+    cases = []
+
+    def add_job(root, run_id, endpoint, argv, work_dir):
+        job_records.write_record(
+            job_records.JobRecord(
+                run_id,
+                endpoint,
+                "2026-10-08T10:00:00Z",
+                60,
+                argv=argv,
+                status="done",
+                exit_code=0,
+                work_dir=str(work_dir),
+            ),
+            root,
+        )
+
+    # Detached Standalone Specialist
+    log_det = standalone_log_path(layout.control, "st-det")
+    log_det.parent.mkdir(parents=True, exist_ok=True)
+    log_det.write_bytes(b"det log\n")
+    tr_det = standalone_transcript_dir(layout.control, "st-det")
+    tr_det.mkdir(parents=True, exist_ok=True)
+    add_job(s_root, "st-det", "specialist", ["booley", "specialist", "debug"], layout.main)
+    cases.append(("st-det", str(log_det), str(tr_det)))
+
+    # Foreground Standalone Specialist: relative, absolute =, checkout .booley, nested worktree
+    for run_id, work_dir, tr_path, argv in (
+        (
+            "st-rel",
+            layout.main,
+            layout.main / "rel_tr",
+            ["booley", "specialist", "debug", "--transcript-dir", "rel_tr"],
+        ),
+        (
+            "st-abs",
+            layout.main,
+            layout.main / "abs_tr",
+            ["booley", "specialist", "debug", f"--transcript-dir={layout.main / 'abs_tr'}"],
+        ),
+        (
+            "st-booley",
+            layout.main,
+            layout.control / "custom_tr",
+            [
+                "booley",
+                "specialist",
+                "debug",
+                "--transcript-dir",
+                str(layout.control / "custom_tr"),
+            ],
+        ),
+        (
+            "st-nested-wt",
+            layout.worktree,
+            layout.worktree / "wt_tr",
+            ["booley", "specialist", "debug", "--transcript-dir", "wt_tr"],
+        ),
+    ):
+        tr_path.mkdir(parents=True, exist_ok=True)
+        lp = standalone_log_path(layout.control, run_id)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_bytes(b"fg\n")
+        add_job(s_root, run_id, "specialist", argv, work_dir)
+        cases.append((run_id, str(lp), str(tr_path)))
+
+    # MCP Specialist: session runtime root and project .runtime root
+    tr_sess = m_root.parent / "transcripts" / "debug" / "1"
+    tr_proj = layout.control / ".runtime" / "transcripts" / "debug" / "2"
+    for run_id, tr_path in (("mcp-sess", tr_sess), ("mcp-proj", tr_proj)):
+        tr_path.mkdir(parents=True, exist_ok=True)
+        lp = job_records.job_log_path(run_id, m_root)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_bytes(b"mcp\n")
+        add_job(
+            m_root,
+            run_id,
+            "debug",
+            ["booley", "specialist", "debug", "--transcript-dir", str(tr_path)],
+            layout.main,
+        )
+        cases.append((run_id, str(lp), str(tr_path)))
+
+    by_id = {j.record.run_id: j for j in snapshot_jobs(layout.control).jobs}
+    for run_id, want_log, want_tr in cases:
+        assert by_id[run_id].log_path == want_log, run_id
+        assert by_id[run_id].transcript_dir == want_tr, run_id
+
+
+def _setup_unsafe_job_case(layout, tmp_path, case, run_id):
+    s_root = standalone_jobs_dir(layout.control)
+    m_root = layout.control / "job_logs" / "sess1" / ".runtime" / "jobs"
+    outside = tmp_path / "outside"
+    outside.mkdir(exist_ok=True)
+    secret = outside / "secret.log"
+    secret.write_bytes(b"secret\n")
+    if case.startswith("mcp_"):
+        bad_tr = {
+            "mcp_wrong_endpoint": m_root.parent / "transcripts" / "other" / "1",
+            "mcp_bad_seq_zero": m_root.parent / "transcripts" / "debug" / "0",
+            "mcp_bad_seq_nested": m_root.parent / "transcripts" / "debug" / "1" / "sub",
+            "mcp_arbitrary_booley": layout.control / "transcripts" / "debug" / "1",
+        }[case]
+        bad_tr.mkdir(parents=True)
+        return m_root, "debug", ["booley", "specialist", "debug", "--transcript-dir", str(bad_tr)]
+    fg_targets = {
+        "fg_outside": outside,
+        "fg_other_wt": layout.worktree / "tr",
+        "fg_t3_wt": layout.control / "t3-worktrees" / "x",
+        "fg_runtime_internal": layout.control / ".runtime" / "tr",
+        "fg_checkout_root": layout.main,
+        "fg_linked_wt_main_booley": layout.control / "linked_tr",
+    }
+    if case in fg_targets:
+        fg_targets[case].mkdir(parents=True, exist_ok=True)
+        return (
+            s_root,
+            "specialist",
+            ["booley", "specialist", "debug", "--transcript-dir", str(fg_targets[case])],
+        )
+    if case == "fg_nested_git":
+        (layout.main / "sub" / ".git").mkdir(parents=True)
+        (layout.main / "sub" / "tr").mkdir()
+        return (
+            s_root,
+            "specialist",
+            ["booley", "specialist", "debug", "--transcript-dir", str(layout.main / "sub" / "tr")],
+        )
+    if case == "fg_dotdot":
+        return s_root, "specialist", ["booley", "specialist", "debug", "--transcript-dir", "../x"]
+    if case == "standalone_flow":
+        (layout.main / "tr").mkdir()
+        standalone_transcript_dir(layout.control, run_id).mkdir(parents=True)
+        return s_root, "sim", ["booley", "flow", "sim", "--transcript-dir", "tr"]
+    _setup_unsafe_fs_case(layout, run_id, case, outside, secret)
+    return s_root, "specialist", ["booley", "specialist", "debug"]
+
+
+def _setup_unsafe_fs_case(layout, run_id, case, outside, secret):
+    if case == "log_is_dir":
+        standalone_log_path(layout.control, run_id).mkdir(parents=True)
+    elif case == "tr_is_file":
+        tr = standalone_transcript_dir(layout.control, run_id)
+        tr.parent.mkdir(parents=True)
+        tr.write_bytes(b"not a dir")
+    elif case == "log_symlink":
+        lp = standalone_log_path(layout.control, run_id)
+        lp.parent.mkdir(parents=True)
+        symlink_or_skip(lp, secret)
+    elif case == "tr_symlink":
+        tr = standalone_transcript_dir(layout.control, run_id)
+        tr.parent.mkdir(parents=True)
+        symlink_or_skip(tr, outside, target_is_directory=True)
+    elif case == "log_parent_symlink":
+        run_dir = standalone_log_path(layout.control, run_id).parent
+        run_dir.parent.mkdir(parents=True, exist_ok=True)
+        (outside / "job.log").write_bytes(b"x")
+        symlink_or_skip(run_dir, outside, target_is_directory=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "log_is_dir",
+        "tr_is_file",
+        "log_symlink",
+        "tr_symlink",
+        "log_parent_symlink",
+        "standalone_flow",
+        "fg_outside",
+        "fg_other_wt",
+        "fg_t3_wt",
+        "fg_nested_git",
+        "fg_runtime_internal",
+        "fg_checkout_root",
+        "fg_linked_wt_main_booley",
+        "fg_dotdot",
+        "mcp_wrong_endpoint",
+        "mcp_bad_seq_zero",
+        "mcp_bad_seq_nested",
+        "mcp_arbitrary_booley",
+    ],
+)
+def test_job_reader_ignores_unsafe_log_and_transcript_paths(layout, tmp_path, case):
+    run_id = f"bad-{case}"
+    root, endpoint, argv = _setup_unsafe_job_case(layout, tmp_path, case, run_id)
+    work_dir = layout.worktree if case == "fg_linked_wt_main_booley" else layout.main
+    job_records.write_record(
+        job_records.JobRecord(
+            run_id,
+            endpoint,
+            "2026-10-08T10:00:00Z",
+            60,
+            argv=argv,
+            status="done",
+            exit_code=0,
+            work_dir=str(work_dir),
+        ),
+        root,
+    )
+    (view,) = [j for j in snapshot_jobs(layout.control).jobs if j.record.run_id == run_id]
+    assert view.log_path == ""
+    assert view.transcript_dir == ""

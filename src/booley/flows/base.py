@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
+from urllib.parse import urlsplit
 
 from booley.core.boundary import BoundaryError
 from booley.evidence.acceptance import PairedProjectBaseline
@@ -60,6 +61,35 @@ logger = logging.getLogger(__name__)
 
 # Default timeout for subprocess commands (10 minutes)
 DEFAULT_TIMEOUT_S = 600
+
+
+@dataclass(frozen=True)
+class ResultCardLink:
+    """One extra link or note a built-in Flow declares for a finished Job's result card."""
+
+    label: str
+    url: str | None = None
+    note: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.label:
+            raise ValueError("ResultCardLink label must not be empty")
+        if (self.url is None) == (self.note is None):
+            raise ValueError("ResultCardLink requires exactly one of url or note")
+        if self.url is not None and not _is_safe_card_url(self.url):
+            raise ValueError(f"ResultCardLink url must be a safe root-relative path: {self.url!r}")
+        if self.note is not None and not self.note:
+            raise ValueError("ResultCardLink note must not be empty")
+
+
+def _is_safe_card_url(url: str) -> bool:
+    bad = (
+        not url.startswith("/")
+        or url.startswith(("//", "/\\"))
+        or "\\" in url
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url)
+    )
+    return not bad and not urlsplit(url).scheme and not urlsplit(url).netloc
 
 
 @dataclass
@@ -741,6 +771,18 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         does not depend on the call needs only its default timeout.
         """
         return cls.default_timeout
+
+    @classmethod
+    def result_card_links(
+        cls,
+        worktree: Path,  # noqa: ARG003
+        report_path: Path | None,  # noqa: ARG003
+        report: Mapping[str, Any] | None,  # noqa: ARG003
+        *,
+        features: frozenset[str] = frozenset(),  # noqa: ARG003
+    ) -> tuple[ResultCardLink, ...]:
+        """Extra result-card links or notes for one finished Job of *worktree*."""
+        return ()
 
     @classmethod
     def _call_timeout_ms(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:

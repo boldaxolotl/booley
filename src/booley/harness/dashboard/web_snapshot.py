@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import monotonic
 from time import time as wall_clock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from booley.harness.dashboard.jobs import (
@@ -25,6 +25,7 @@ from booley.harness.dashboard.jobs import (
     bounded_text,
     job_elapsed_seconds,
 )
+from booley.harness.dashboard.launch import builtin_flow_class
 from booley.harness.dashboard.resources import ProcessSampler, Resources, ResourceSampler
 from booley.harness.dashboard.specialist_form import SimRun, sim_runs
 from booley.harness.dashboard.thread_titles import ThreadTitles
@@ -40,6 +41,9 @@ from booley.runtime.timefmt import (
     format_human_datetime_safe,
     parse_timestamp,
 )
+
+if TYPE_CHECKING:
+    from booley.flows.base import BuiltinFlow
 
 # The newest finished Jobs listed under Results.
 MAX_RESULTS = 50
@@ -60,6 +64,8 @@ def read_snapshot(
     branch: str | None,
     titles: ThreadTitles,
     worktree_count: int = 1,
+    features: frozenset[str] = frozenset(),
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
     now = wall_clock()
@@ -78,7 +84,9 @@ def read_snapshot(
     return {
         "header": _header(worktree, branch, resources, admission, worktree_count),
         "now": _now_rows(unfinished, now, names),
-        "results": _results(finished, worktree, now, names),
+        "results": _results(
+            finished, worktree, now, names, features=features, flow_classes=flow_classes
+        ),
     }
 
 
@@ -98,6 +106,11 @@ def find_report(reader: JobReader, worktree: Path, report: str) -> Path | None:
 def finished_sim_runs(reader: JobReader, worktree: Path) -> tuple[SimRun, ...]:
     """The finished Simulation Jobs of *worktree*, read now: their directories hold Coverage Records."""
     return sim_runs(_worktree_jobs(worktree, _read_jobs(reader, worktree, wall_clock())))
+
+
+def worktree_jobs(reader: JobReader, worktree: Path) -> list[JobView]:
+    """The Jobs owned by *worktree*, read now through the shared reader."""
+    return _worktree_jobs(worktree, _read_jobs(reader, worktree, wall_clock()))
 
 
 def _read_jobs(reader: JobReader, worktree: Path, now: float) -> tuple[JobView, ...]:
@@ -347,8 +360,33 @@ def _now_rows(
     ]
 
 
+def _result_links(
+    job: JobView,
+    worktree: Path,
+    features: frozenset[str],
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None,
+) -> list[dict[str, str]]:
+    endpoint = job.record.endpoint
+    flow_cls = (flow_classes or {}).get(endpoint) or builtin_flow_class(endpoint)
+    if flow_cls is None:
+        return []
+    links = flow_cls.result_card_links(worktree, job.report_path, job.report, features=features)
+    return [
+        {"label": lk.label, "url": lk.url}
+        if lk.url is not None
+        else {"label": lk.label, "note": lk.note or ""}
+        for lk in links
+    ]
+
+
 def _results(
-    finished: Sequence[JobView], worktree: Path, now: float, titles: Mapping[str, str]
+    finished: Sequence[JobView],
+    worktree: Path,
+    now: float,
+    titles: Mapping[str, str],
+    *,
+    features: frozenset[str] = frozenset(),
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
 ) -> dict[str, Any]:
     """The listed finished Jobs, with pass and fail counts over them."""
     rows: list[dict[str, Any]] = []
@@ -363,7 +401,8 @@ def _results(
         semantic = presentation.flow_word.semantic
         passed += semantic in _PASSED
         failed += semantic in _FAILED
-        row = {
+        links = _result_links(job, worktree, features, flow_classes)
+        row: dict[str, Any] = {
             "handle": job_label(job.handle, job.record.endpoint),
             "flow": job.record.endpoint,
             "target": job_records.target_arg(job.record.argv),
@@ -384,6 +423,8 @@ def _results(
             "report_url": report_url(worktree, job),
             **_extra_meta(job, presentation.args),
         }
+        if links:
+            row["links"] = links
         rows.append(row)
     return {"jobs": rows, "passed": passed, "failed": failed}
 

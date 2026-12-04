@@ -524,7 +524,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
     "booley.flows.mutation": InterfaceCeiling(2, 1),
-    "booley.flows.sim": InterfaceCeiling(83, 18),
+    "booley.flows.sim": InterfaceCeiling(84, 18),
     "booley.flows.synth": InterfaceCeiling(4, 3),
     "booley.fusesoc": InterfaceCeiling(27, 6),
     "booley.harness": InterfaceCeiling(7, 5),

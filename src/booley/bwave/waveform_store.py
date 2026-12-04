@@ -27,6 +27,8 @@ from typing import IO
 
 from booley.bwave.contract import EXIT_USAGE, BWaveListMetadata, decode_list_metadata
 from booley.bwave.view_url import parse_row, parse_ticks
+from booley.core.booley_dir import resolve_authoritative_booley_dir
+from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import (
     BoundaryError,
     require_dict,
@@ -889,3 +891,19 @@ def _structure_detail(structure: StoreStructure) -> str:
         StoreStructure.NO_VALUE_CHANGES: "FST contains no value-change data",
         StoreStructure.VIABLE: "",
     }[structure]
+
+
+def existing_vcd_store(worktree: Path, source: Path) -> Path | None:
+    """Return the fresh, viable converted store for VCD *source* under *worktree*, if built."""
+    if source.suffix.lower() != ".vcd":
+        return None
+    try:
+        digest = hashlib.sha256(str(source.resolve()).encode("utf-8")).hexdigest()[:12]
+        stores = resolve_authoritative_booley_dir(worktree) / ".runtime" / "bwave" / "stores"
+        dest = stores / f"{source.stem}-{digest}.fst"
+        fresh = dest.is_file() and dest.stat().st_mtime_ns >= source.stat().st_mtime_ns
+        if fresh and inspect_store(dest, probe_reader=False).structurally_usable:
+            return dest.resolve()
+    except (BooleyLayoutError, OSError, RuntimeError, ValueError):
+        return None
+    return None
