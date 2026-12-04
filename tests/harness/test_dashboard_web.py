@@ -713,6 +713,7 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         "resources": {"cpu_s": 2.0, "peak_rss_bytes": 64 * MIB},
         "report_url": by_target["t12"]["report_url"],
         "raw_report_url": by_target["t12"]["raw_report_url"],
+        "links": [],
         "facts": [{"label": "t12", "value": "2/2 tests passed · grade pass", "semantic": ""}],
         "metrics": [{"label": "Tests", "value": "2/2 passed", "semantic": "pass"}],
     }
@@ -2035,7 +2036,7 @@ def test_flow_declared_result_card_links_render_on_the_card(world, tmp_path):
         in render
     )
     assert '<span class="card-link-note">Ask the agent &lt;now&gt;</span>' in render
-    assert '<a class="report-link"' in render
+    assert '<a class="card-link report-link"' in render
     for bad in ("ProtoRel", "Backslash", "Slash", "Ctrl", "javascript:", "evil.example"):
         assert bad not in render
 
@@ -2440,3 +2441,450 @@ def test_file_viewer_serves_files_through_symlinked_booley_dir(tmp_path, monkeyp
         for path, needle in ((log_file, "symlink booley log"), (art, "symlink booley art")):
             r = client.get("/view/file", params={"worktree": str(main), "path": str(path)})
             assert r.status_code == 200 and needle in r.text
+
+
+def _transcript_dir(world: World, run_id: str, seq: int, wd: Path | None = None) -> Path:
+    tdir = world.booley / "job_logs" / "sess1" / ".runtime" / "transcripts" / "sim" / str(seq)
+    tdir.mkdir(parents=True, exist_ok=True)
+    _job(
+        world, run_id, world.main if wd is None else wd, extra_argv=("--transcript-dir", str(tdir))
+    )
+    return tdir
+
+
+def _assert_json_err(client: TestClient, route: str, params: dict[str, str], status: int) -> None:
+    r = client.get(route, params=params)
+    assert r.status_code == status, (route, params, r.status_code)
+    assert r.headers["content-type"].startswith("application/json")
+    body = r.json()
+    assert list(body) == ["error"] and isinstance(body["error"], str)
+
+
+def test_transcript_directory_and_entry_viewer_render_safely(world, tmp_path, monkeypatch):
+    tdir, out = _transcript_dir(world, "run-tr", 1), tmp_path / "out.txt"
+    out.write_bytes(b"TOP_SECRET\n")
+    (tdir / "01_a&b.jsonl").write_bytes(b'{"msg":"<script>x</script>"}\n')
+    (tdir / "02_notes.md").write_bytes(b"| A | B |\n|---|---|\n| 1 | 2 |\n<script>bad</script>\n")
+    (tdir / "03_prompt.json").write_bytes(b'{"k":"<v>"}')
+    big = b"a" * (262144 - 2) + "\U0001f680".encode() + b"tail-marker\n"
+    (tdir / "04_big.jsonl").write_bytes(big)
+    (tdir / "subdir").mkdir()
+    symlink_or_skip(tdir / "sym.txt", out)
+    wt = str(world.main)
+    with _client(world, monkeypatch) as c:
+        rd = c.get("/view/transcripts", params={"worktree": wt, "dir": str(tdir)})
+        assert rd.status_code == 200 and rd.headers["x-content-type-options"] == "nosniff"
+        assert rd.headers["content-security-policy"] == "default-src 'self'"
+        assert 'href="/assets/dashboard.css"' in rd.text and "Back to Dashboard" in rd.text
+        assert "01_a&amp;b.jsonl" in rd.text and "01_a&b.jsonl" not in rd.text
+        assert "subdir" not in rd.text and "sym.txt" not in rd.text
+        checks = (
+            (
+                "01_a&b.jsonl",
+                ("&lt;script&gt;x&lt;/script&gt;", "Back to Transcripts", "raw=1", "download=1"),
+            ),
+            ("02_notes.md", ("<table>",)),
+            ("03_prompt.json", ("  &quot;k&quot;: &quot;&lt;v&gt;&quot;",)),
+        )
+        for entry, needles in checks:
+            r = c.get(
+                "/view/transcript", params={"worktree": wt, "dir": str(tdir), "entry": entry}
+            )
+            assert (
+                r.status_code == 200
+                and "<script>" not in r.text
+                and all(n in r.text for n in needles)
+            )
+        rb = c.get(
+            "/view/transcript", params={"worktree": wt, "dir": str(tdir), "entry": "04_big.jsonl"}
+        )
+        assert rb.status_code == 200 and "\ufffd" not in rb.text and "tail-marker" not in rb.text
+        rr = c.get(
+            "/view/transcript",
+            params={"worktree": wt, "dir": str(tdir), "entry": "04_big.jsonl", "raw": "1"},
+        )
+        assert rr.status_code == 200 and rr.content == big and "content-length" not in rr.headers
+        assert rr.headers["content-security-policy"] == "default-src 'none'; sandbox"
+        dl = c.get(
+            "/view/transcript",
+            params={
+                "worktree": wt,
+                "dir": str(tdir),
+                "entry": "01_a&b.jsonl",
+                "raw": "1",
+                "download": "1",
+            },
+        )
+        assert dl.status_code == 200 and dl.headers["content-disposition"].startswith(
+            "attachment;"
+        )
+
+
+def test_transcript_directory_empty_and_bounded_listing(world, monkeypatch):
+    d_empty, d_many, d_noisy = (
+        _transcript_dir(world, "run-e", 1),
+        _transcript_dir(world, "run-m", 2),
+        _transcript_dir(world, "run-n", 3),
+    )
+    for i in range(205):
+        (d_many / f"f{i:03d}.jsonl").write_bytes(b"{}\n")
+    for i in range(1005):
+        (d_noisy / f"d{i:04d}").mkdir()
+    (d_noisy / "z.jsonl").write_bytes(b"{}\n")
+    wt = str(world.main)
+    with _client(world, monkeypatch) as c:
+        r0 = c.get("/view/transcripts", params={"worktree": wt, "dir": str(d_empty)})
+        assert r0.status_code == 200 and "Back to Dashboard" in r0.text
+        assert "viewer-notice" in r0.text and "viewer-list-row" not in r0.text
+        r1 = c.get("/view/transcripts", params={"worktree": wt, "dir": str(d_many)})
+        assert r1.status_code == 200 and r1.text.count("viewer-list-row") == 200
+        assert "viewer-warn" in r1.text and "200" in r1.text
+        r2 = c.get("/view/transcripts", params={"worktree": wt, "dir": str(d_noisy)})
+        assert r2.status_code == 200 and "viewer-warn" in r2.text and "1000" in r2.text
+
+
+def test_transcript_and_artifact_index_reject_invalid_worktrees_and_params(
+    world, tmp_path, monkeypatch
+):
+    deleted = tmp_path / "deleted"
+    git(world.main, "worktree", "add", "-q", "-b", "booley/del-tr", str(deleted), "HEAD")
+    shutil.rmtree(deleted)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    tdir, wt, key = _transcript_dir(world, "run-val", 1), str(world.main), "0123456789ab:run-val"
+    (tdir / "a.jsonl").write_bytes(b"{}\n")
+    wts = [
+        ({}, 400),
+        ({"worktree": ""}, 400),
+        ({"worktree": "rel"}, 400),
+        ({"worktree": str(tmp_path / "no")}, 404),
+        ({"worktree": str(deleted)}, 404),
+        ({"worktree": str(outside)}, 404),
+    ]
+    with _client(world, monkeypatch) as c:
+        for base, st in wts:
+            for route, extra in (
+                ("/view/transcripts", {"dir": str(tdir)}),
+                ("/view/transcript", {"dir": str(tdir), "entry": "a.jsonl"}),
+                ("/view/transcript", {"dir": str(tdir), "entry": "a.jsonl", "raw": "1"}),
+                ("/view/artifacts", {"job": key}),
+            ):
+                _assert_json_err(c, route, {**base, **extra}, st)
+        for bad_dir in (None, "", "rel", str(tdir / ".." / "x"), f"{tdir}\x00x"):
+            p = {"worktree": wt} if bad_dir is None else {"worktree": wt, "dir": bad_dir}
+            _assert_json_err(c, "/view/transcripts", p, 400)
+            _assert_json_err(c, "/view/transcript", {**p, "entry": "a.jsonl"}, 400)
+        for bad_e in (None, "", ".", "..", "a/b", "a\\b", "a\x00b"):
+            p = {"worktree": wt, "dir": str(tdir), **({} if bad_e is None else {"entry": bad_e})}
+            _assert_json_err(c, "/view/transcript", p, 400)
+            _assert_json_err(c, "/view/transcript", {**p, "raw": "1"}, 400)
+        for flag in ({"raw": "yes"}, {"download": "2"}):
+            _assert_json_err(
+                c,
+                "/view/transcript",
+                {"worktree": wt, "dir": str(tdir), "entry": "a.jsonl", **flag},
+                400,
+            )
+        for bad_j in (
+            None,
+            "",
+            "bad",
+            "ZZZZZZZZZZZZ:r",
+            "0123456789ab:..",
+            "0123456789ab:a/b",
+            "0123456789ab:a\x00b",
+            "/etc/passwd",
+        ):
+            _assert_json_err(
+                c,
+                "/view/artifacts",
+                {"worktree": wt, **({} if bad_j is None else {"job": bad_j})},
+                400,
+            )
+        deleted.mkdir()
+        _assert_json_err(c, "/view/transcripts", {"worktree": str(deleted), "dir": str(tdir)}, 404)
+        git(deleted, "init", "-q")
+        _assert_json_err(c, "/view/artifacts", {"worktree": str(deleted), "job": key}, 404)
+        (world.main / ".git" / "HEAD").write_bytes(b"garbage\n")
+        _assert_json_err(
+            c, "/view/transcripts", {"worktree": str(world.wt), "dir": str(tdir)}, 503
+        )
+
+
+def _setup_ownership_dirs(world: World, tmp_path: Path) -> tuple[Path, Path, Path]:
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    secret = outside_dir / "secret.txt"
+    secret.write_bytes(b"TOP_SECRET\n")
+    (outside_dir / "a.txt").write_bytes(b"TOP_SECRET\n")
+    main_t, other_t = (
+        _transcript_dir(world, "run-own-t", 1, world.main),
+        _transcript_dir(world, "run-oth-t", 2, world.other),
+    )
+    (main_t / "ok.jsonl").write_bytes(b"ok\n")
+    symlink_or_skip(main_t / "sym.jsonl", secret)
+    (other_t / "other.jsonl").write_bytes(b"TOP_SECRET\n")
+    base = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
+    a_own, a_oth, a_sym = (
+        base / "run-own-a" / "a.txt",
+        base / "run-oth-a" / "b.txt",
+        base / "run-sym-a" / "s.txt",
+    )
+    _job(world, "run-own-a", world.main, report={"artifacts": [str(a_own)]})
+    _job(world, "run-oth-a", world.other, report={"artifacts": [str(a_oth)]})
+    _job(world, "run-sym-a", world.main, report={"artifacts": [str(a_sym)]})
+    a_own.write_bytes(b"ok\n")
+    a_oth.write_bytes(b"TOP_SECRET\n")
+    symlink_or_skip(a_sym, secret)
+    return outside_dir, main_t, other_t
+
+
+def test_transcript_and_artifact_index_enforce_ownership_and_symlink_safety(
+    world, tmp_path, monkeypatch
+):
+    outside_dir, main_t, other_t = _setup_ownership_dirs(world, tmp_path)
+    wt = str(world.main)
+    with _client(world, monkeypatch) as c:
+        sm = c.get("/api/snapshot", params={"worktree": wt}).json()["results"]["jobs"]
+        so = c.get("/api/snapshot", params={"worktree": str(world.other)}).json()["results"][
+            "jobs"
+        ]
+        own_k = next(j["card_key"] for j in sm if j["run_id"] == "run-own-a")
+        sym_k = next(j["card_key"] for j in sm if j["run_id"] == "run-sym-a")
+        oth_k = next(j["card_key"] for j in so if j["run_id"] == "run-oth-a")
+        assert (
+            c.get("/view/transcripts", params={"worktree": wt, "dir": str(main_t)}).status_code
+            == 200
+        )
+        assert (
+            c.get(
+                "/view/transcript",
+                params={"worktree": wt, "dir": str(main_t), "entry": "ok.jsonl"},
+            ).status_code
+            == 200
+        )
+        assert c.get("/view/artifacts", params={"worktree": wt, "job": own_k}).status_code == 200
+        bad = (
+            ("/view/transcripts", {"worktree": wt, "dir": str(other_t)}),
+            ("/view/transcripts", {"worktree": wt, "dir": str(outside_dir)}),
+            ("/view/transcript", {"worktree": wt, "dir": str(outside_dir), "entry": "secret.txt"}),
+            (
+                "/view/transcript",
+                {"worktree": wt, "dir": str(outside_dir), "entry": "secret.txt", "raw": "1"},
+            ),
+            ("/view/transcript", {"worktree": wt, "dir": str(other_t), "entry": "other.jsonl"}),
+            (
+                "/view/transcript",
+                {"worktree": wt, "dir": str(other_t), "entry": "other.jsonl", "raw": "1"},
+            ),
+            ("/view/transcript", {"worktree": wt, "dir": str(main_t), "entry": "sym.jsonl"}),
+            (
+                "/view/transcript",
+                {"worktree": wt, "dir": str(main_t), "entry": "sym.jsonl", "raw": "1"},
+            ),
+            ("/view/artifacts", {"worktree": wt, "job": oth_k}),
+            ("/view/artifacts", {"worktree": wt, "job": sym_k}),
+        )
+        for route, params in bad:
+            _assert_json_err(c, route, params, 404)
+        shutil.rmtree(main_t)
+        symlink_or_skip(main_t, outside_dir, target_is_directory=True)
+        _assert_json_err(c, "/view/transcripts", {"worktree": wt, "dir": str(main_t)}, 404)
+        _assert_json_err(
+            c, "/view/transcript", {"worktree": wt, "dir": str(main_t), "entry": "secret.txt"}, 404
+        )
+        _assert_json_err(
+            c,
+            "/view/transcript",
+            {"worktree": wt, "dir": str(main_t), "entry": "secret.txt", "raw": "1"},
+            404,
+        )
+        own_dir = (
+            world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-own-a"
+        )
+        shutil.rmtree(own_dir)
+        symlink_or_skip(own_dir, outside_dir, target_is_directory=True)
+        _assert_json_err(c, "/view/artifacts", {"worktree": wt, "job": own_k}, 404)
+    if os.name != "nt":
+        from booley.harness.dashboard.web_files import open_dir_from_pinned_root, pin_trusted_root
+
+        real = tmp_path / "pin_dir"
+        (real / "sub" / "nested").mkdir(parents=True)
+        rfd = pin_trusted_root(real)
+        try:
+            shutil.rmtree(real / "sub")
+            symlink_or_skip(real / "sub", outside_dir, target_is_directory=True)
+            with pytest.raises(OSError):
+                open_dir_from_pinned_root(rfd, Path("sub/nested"))
+        finally:
+            os.close(rfd)
+
+
+def test_snapshot_results_include_card_links_overflow_and_flow_contributors(
+    world, tmp_path, monkeypatch
+):
+    log_f = world.booley / "job_logs" / "sess1" / ".runtime" / "jobs" / "run-rich" / "job.log"
+    log_f.parent.mkdir(parents=True)
+    log_f.write_bytes(b"log ok\n")
+    tdir = world.booley / "job_logs" / "sess1" / ".runtime" / "transcripts" / "sim" / "9"
+    tdir.mkdir(parents=True)
+    rep = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim" / "run-rich"
+    p_a = rep / "long_common_prefix_alpha_common_suffix_directory_name" / "out.txt"
+    p_b = rep / "long_common_prefix_beta__common_suffix_directory_name" / "out.txt"
+    p_c, p_d, p_e, outside = (
+        rep / "very_long_artifact_filename_exceeding_forty_characters_summary.md",
+        rep / "metrics.json",
+        rep / "trace.log",
+        tmp_path / "out.txt",
+    )
+    outside.write_bytes(b"no\n")
+    arts = [
+        str(p)
+        for p in (
+            p_a,
+            p_a,
+            p_b,
+            p_c,
+            p_d,
+            p_e,
+            rep / "report.json",
+            log_f,
+            rep / "missing.txt",
+            outside,
+        )
+    ]
+    _job(
+        world,
+        "run-rich",
+        world.main,
+        extra_argv=("--transcript-dir", str(tdir)),
+        report={"artifacts": arts},
+    )
+    for p in (p_a, p_b, p_c, p_d, p_e):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"data\n")
+    _job(world, "run-bare", world.main)
+    wt = str(world.main)
+    with _client(world, monkeypatch) as c:
+        rows = {
+            r["run_id"]: r
+            for r in c.get("/api/snapshot", params={"worktree": wt}).json()["results"]["jobs"]
+        }
+        assert "links" in rows["run-rich"] and rows["run-bare"]["links"] == []
+        links = rows["run-rich"]["links"]
+        assert [i["kind"] for i in links] == [
+            "log",
+            "artifact",
+            "artifact",
+            "artifact",
+            "artifacts",
+            "transcripts",
+        ]
+        assert (links[0]["label"], links[4]["label"], links[5]["label"]) == (
+            "Log",
+            "+2 more",
+            "Transcripts",
+        )
+        labels = [links[1]["label"], links[2]["label"], links[3]["label"]]
+        assert len(set(labels)) == 3 and all(len(lbl) <= 40 for lbl in labels)
+        r_ov = c.get(links[4]["url"])
+        assert r_ov.status_code == 200 and r_ov.text.count("viewer-list-row") == 5
+
+        from booley.harness.dashboard import card_links
+        from booley.harness.dashboard.web_files import PinnedFile
+
+        colliding = [
+            PinnedFile(Path("/repo"), Path("a"), "/repo/a/d1/d2/d3/d4/d5/out.txt", "artifact"),
+            PinnedFile(Path("/repo"), Path("b"), "/repo/b/d1/d2/d3/d4/d5/out.txt", "artifact"),
+            PinnedFile(Path("/repo"), Path("c"), "/repo/….txt", "artifact"),
+            PinnedFile(Path("/repo"), Path("d"), "/repo/d1/d2/d3/d4/d5/out.txt", "artifact"),
+        ]
+        clbls = card_links.artifact_labels(colliding)
+        assert len(set(clbls)) == 4 and all(len(lbl) <= 40 for lbl in clbls)
+
+        def _contrib(ctx: card_links.CardLinkContext) -> list[card_links.CardLink]:
+            return [
+                card_links.CardLink("Wave", f"/waveform?job={ctx.job.record.run_id}", "waveform"),
+                card_links.CardLink("Dup", f"/waveform?job={ctx.job.record.run_id}", "waveform"),
+                card_links.CardLink("", "/bad", "waveform"),
+            ]
+
+        card_links.register_flow_link_contributor("sim", _contrib)
+        try:
+            extra = {
+                r["run_id"]: r
+                for r in c.get("/api/snapshot", params={"worktree": wt}).json()["results"]["jobs"]
+            }
+            assert extra["run-rich"]["links"][-1] == {
+                "label": "Wave",
+                "url": "/waveform?job=run-rich",
+                "kind": "waveform",
+            }
+        finally:
+            card_links._CONTRIBUTORS["sim"].remove(_contrib)
+
+
+def _synth_job(key: str, result: str, report_url: str | None, links: list[dict[str, str]]) -> dict:
+    return {
+        "card_key": key,
+        "run_id": key,
+        "handle": "J-SIM1",
+        "flow": "sim",
+        "target": "t1",
+        "owner": "you",
+        "result": result,
+        "headline": "h",
+        "exit_code": 0,
+        "started_at": STARTED,
+        "started_text": None,
+        "ended_at": STARTED,
+        "ended_text": None,
+        "duration_s": 1.0,
+        "read_at": None,
+        "read_text": None,
+        "unread": False,
+        "eda_tool": None,
+        "args": [],
+        "resources": None,
+        "report_url": report_url,
+        "links": links,
+    }
+
+
+def test_page_renders_result_card_link_bar_with_escaping(world, monkeypatch, tmp_path):
+    with _client(world, monkeypatch) as c:
+        js = _page_js(c)
+        base = _reply(c, world.wt)
+    base["body"]["results"] = {
+        "passed": 2,
+        "failed": 1,
+        "jobs": [
+            _synth_job(
+                "k1",
+                "PASSED",
+                "/api/report?w=1&r=2",
+                [
+                    {"label": "Log", "url": "/view/file?w=1&p=2", "kind": "log"},
+                    {
+                        "label": "<script>a</script>",
+                        "url": '/view/file?a=1&b="2"',
+                        "kind": 'bad" onclick=x',
+                    },
+                    {"label": "Evil", "url": "javascript:alert(1)", "kind": "artifact"},
+                ],
+            ),
+            _synth_job(
+                "k2", "FAILED", None, [{"label": "Log", "url": "/view/file?p=f", "kind": "log"}]
+            ),
+            _synth_job("k3", "PASSED", None, []),
+        ],
+    }
+    cards = _run_page(js, {"search": _search(world.wt), "responses": [base]}, tmp_path)["renders"][
+        0
+    ].split("<article ")[1:]
+    assert 'class="card-links"' in cards[0] and 'class="card-link report-link"' in cards[0]
+    assert 'class="card-link card-link-log"' in cards[0]
+    assert "&lt;script&gt;a&lt;/script&gt;" in cards[0] and "<script>" not in cards[0]
+    assert "javascript:" not in cards[0] and "onclick=" not in cards[0]
+    assert 'failed"' in cards[1] and 'class="card-links"' in cards[1]
+    assert "card-links" not in cards[2]

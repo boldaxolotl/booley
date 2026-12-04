@@ -74,16 +74,17 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
   a linked worktree with that worktree's Jobs only: the unfinished Jobs, the
   newest 50 finished Jobs by default (set `results_limit` to any positive
-  integer or `all`) with a `report_url` (HTML report page) and
-  `raw_report_url` (raw JSON) for each report, aggregate `total`,
-  `passed`, and `failed` counts over all retained finished Jobs of the worktree
-  plus a boolean `truncated` flag when older finished Jobs are omitted, and the
-  Sandbox's CPU, memory, disk and Job admission figures. A Job started from an
-  agent's thread has an `owner`. For Claude it is the thread's Booley UI title,
-  else the agent and a short thread id. For Codex it is the agent and the time
-  the Job was submitted. A Standalone Job's `owner` is `you`. A missing,
-  relative or unknown `worktree`, or an invalid `results_limit`, gets a JSON
-  error (status 400 or 404) and no Jobs.
+  integer or `all`) with a `report_url` (HTML report page), `raw_report_url`
+  (raw JSON) for each report, and `links` for the Job log, artifacts, and
+  Specialist transcripts, aggregate `total`, `passed`, and `failed` counts over
+  all retained finished Jobs of the worktree plus a boolean `truncated` flag
+  when older finished Jobs are omitted, and the Sandbox's CPU, memory, disk and
+  Job admission figures. A Job started from an agent's thread has an `owner`.
+  For Claude it is the thread's Booley UI title, else the agent and a short
+  thread id. For Codex it is the agent and the time the Job was submitted. A
+  Standalone Job's `owner` is `you`. A missing, relative or unknown `worktree`,
+  or an invalid `results_limit`, gets a JSON error (status 400 or 404) and no
+  Jobs.
 
 Sessions and parallel work are explained in
 [Several agents at once](USAGE.md#several-agents-at-once), and measuring in

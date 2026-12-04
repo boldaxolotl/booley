@@ -6,8 +6,13 @@ get 400); ``GET /report/job?...`` renders a human-readable HTML Job report page,
 ``GET /api/report?...`` serves the raw JSON Job report the snapshot links to,
 ``GET /report?worktree=&kind=&report=`` renders the worktree's Markdown Measurement or
 Review report as an HTML page (with ``Content-Security-Policy: default-src 'self'``),
-and ``GET /view/file?worktree=<path>&path=<path>[&raw=0|1][&download=0|1]`` renders or
-streams an allowlisted Job log or side artifact of that worktree.
+``GET /view/file?worktree=<path>&path=<path>[&raw=0|1][&download=0|1]`` renders or
+streams an allowlisted Job log or side artifact of that worktree,
+``GET /view/transcripts?worktree=<path>&dir=<path>`` lists regular files in an owned
+Specialist transcript directory,
+``GET /view/transcript?worktree=<path>&dir=<path>&entry=<name>[&raw=0|1][&download=0|1]``
+renders or streams one transcript file, and ``GET /view/artifacts?worktree=<path>&job=<key>``
+lists all trusted side artifacts for an owned Job.
 Every error is ``{"error": "<sentence>"}`` and carries no Jobs. ``GET /?worktree=<path>``
 serves the page that polls the snapshot, and its assets come from ``/assets/``. Without a
 worktree, ``GET /`` asks which one: the main checkout or one of T3 Code's worktrees; when
@@ -74,7 +79,14 @@ from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_check
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
 from booley.core.resources import package_data_dir
-from booley.harness.dashboard import web_files, web_job_report, web_report, web_run, web_waveform
+from booley.harness.dashboard import (
+    card_links,
+    web_files,
+    web_job_report,
+    web_report,
+    web_run,
+    web_waveform,
+)
 from booley.harness.dashboard.git_worktrees import (
     Registration,
     WorktreeGitError,
@@ -94,6 +106,7 @@ from booley.harness.dashboard.web_snapshot import (
     finished_sim_runs,
     raw_report_url,
     read_snapshot,
+    worktree_jobs,
 )
 from booley.runtime import job_slots, loopback_http
 
@@ -189,11 +202,11 @@ def _selectable_worktrees(
 
 def _snapshot_worktree(
     main: Path, booley_dir: Path, request: Request
-) -> tuple[Path, str | None, int]:
+) -> tuple[Path, str | None, int, list[Registration]]:
     real, branch, regs = _accepted_worktree_with_registrations(
         main, request.query_params.get("worktree")
     )
-    return real, branch, len(_selectable_worktrees(regs, booley_dir))
+    return real, branch, len(_selectable_worktrees(regs, booley_dir)), regs
 
 
 def _choices(main: Path, booley_dir: Path) -> list[tuple[Path, str | None]]:
@@ -558,29 +571,128 @@ def _parse_bool_flag(query: Mapping[str, str], name: str) -> bool:
     raise _RefusalError(400, f"{name} must be 0 or 1")
 
 
+def _clean_abs_param(query: Mapping[str, str], name: str, meaning: str) -> str:
+    wanted = query.get(name)
+    if not wanted:
+        raise _RefusalError(400, f"{name} is required: {meaning}")
+    if "\x00" in wanted or not Path(wanted).is_absolute() or ".." in Path(wanted).parts:
+        raise _RefusalError(400, f"{name} must be a clean absolute path")
+    return wanted
+
+
 def _file_view_response(
     main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
 ) -> Response:
     worktree, _branch, registrations = _accepted_worktree_with_registrations(
         main, request.query_params.get("worktree")
     )
-    wanted = request.query_params.get("path")
-    if not wanted:
-        raise _RefusalError(400, "path is required: pass an absolute file path as ?path=")
-    if "\x00" in wanted or not Path(wanted).is_absolute() or ".." in Path(wanted).parts:
-        raise _RefusalError(400, "path must be a clean absolute path")
+    wanted = _clean_abs_param(request.query_params, "path", "pass an absolute file path as ?path=")
     raw = _parse_bool_flag(request.query_params, "raw")
     download = _parse_bool_flag(request.query_params, "download")
     with lock:
-        opened = web_files.resolve_and_open_viewable_file(
-            reader, worktree, registrations, booley_dir, wanted
-        )
+        jobs = worktree_jobs(reader, worktree)
+    opened = web_files.resolve_and_open_viewable_file(
+        jobs, worktree, registrations, booley_dir, wanted
+    )
     if opened is None:
         raise _RefusalError(404, "no such file in this worktree")
     pinned, fd, st = opened
     if raw or download:
         return web_files.stream_raw_response(pinned, fd, download=download)
     return web_files.render_file_response(pinned, worktree, fd, st)
+
+
+def _transcript_dir_response(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+    wanted_dir = _clean_abs_param(
+        request.query_params, "dir", "pass an absolute transcript directory as ?dir="
+    )
+    with lock:
+        jobs = worktree_jobs(reader, worktree)
+    listed = web_files.resolve_and_list_transcript_dir(jobs, worktree, booley_dir, wanted_dir)
+    if listed is None:
+        raise _RefusalError(404, "no such transcript directory in this worktree")
+    entries, list_truncated, scan_truncated = listed
+    return web_files.render_transcript_dir_response(
+        worktree, wanted_dir, entries, list_truncated=list_truncated, scan_truncated=scan_truncated
+    )
+
+
+def _transcript_entry_response(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+    wanted_dir = _clean_abs_param(
+        request.query_params, "dir", "pass an absolute transcript directory as ?dir="
+    )
+    entry = request.query_params.get("entry")
+    if not entry or not web_files.is_valid_entry_name(entry):
+        raise _RefusalError(400, "entry must be a single filename without path separators")
+    raw = _parse_bool_flag(request.query_params, "raw")
+    download = _parse_bool_flag(request.query_params, "download")
+    with lock:
+        jobs = worktree_jobs(reader, worktree)
+    opened = web_files.resolve_and_open_transcript_entry(
+        jobs, worktree, booley_dir, wanted_dir, entry
+    )
+    if opened is None:
+        raise _RefusalError(404, "no such transcript file in this worktree")
+    pinned, fd, st = opened
+    if raw or download:
+        return web_files.stream_raw_response(pinned, fd, download=download)
+    return web_files.render_file_response(
+        pinned,
+        worktree,
+        fd,
+        st,
+        raw_url=web_files.transcript_entry_url(worktree, wanted_dir, entry, raw=True),
+        dl_url=web_files.transcript_entry_url(
+            worktree, wanted_dir, entry, raw=True, download=True
+        ),
+        extra_back=("Back to Transcripts", web_files.transcript_dir_url(worktree, wanted_dir)),
+    )
+
+
+def _artifacts_index_response(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock, request: Request
+) -> Response:
+    worktree, _branch, registrations = _accepted_worktree_with_registrations(
+        main, request.query_params.get("worktree")
+    )
+    job_key = request.query_params.get("job")
+    if not job_key or not web_files.is_valid_card_key(job_key):
+        raise _RefusalError(400, "job must be a valid Job card key")
+    with lock:
+        jobs = worktree_jobs(reader, worktree)
+    resolved = web_files.resolve_job_artifacts(jobs, worktree, registrations, booley_dir, job_key)
+    if resolved is None:
+        raise _RefusalError(404, "no side artifacts for that Job in this worktree")
+    job, artifacts = resolved
+    return web_files.render_artifacts_index_response(
+        worktree, job, artifacts, card_links.artifact_labels(artifacts)
+    )
+
+
+def _view_routes(
+    main: Path, booley_dir: Path, reader: JobReader, lock: threading.Lock
+) -> list[Route]:
+    return [
+        Route("/view/file", lambda req: _file_view_response(main, booley_dir, reader, lock, req)),
+        Route(
+            "/view/transcripts",
+            lambda req: _transcript_dir_response(main, booley_dir, reader, lock, req),
+        ),
+        Route(
+            "/view/transcript",
+            lambda req: _transcript_entry_response(main, booley_dir, reader, lock, req),
+        ),
+        Route(
+            "/view/artifacts",
+            lambda req: _artifacts_index_response(main, booley_dir, reader, lock, req),
+        ),
+    ]
 
 
 def _report_routes(
@@ -615,7 +727,7 @@ def create_app(
     titles, lock = ThreadTitles(), threading.Lock()
 
     def snapshot(request: Request) -> Response:
-        wt, branch, count = _snapshot_worktree(main, booley_dir, request)
+        wt, branch, count, regs = _snapshot_worktree(main, booley_dir, request)
         results_limit = _parse_results_limit(request.query_params.get("results_limit"))
         with lock:
             body = read_snapshot(
@@ -629,21 +741,19 @@ def create_app(
                 titles=titles,
                 worktree_count=count,
                 results_limit=results_limit,
+                registrations=regs,
                 booley_dir=booley_dir,
                 features=features,
                 flow_classes=flow_classes,
             )
         return JSONResponse(body)
 
-    def file_view(request: Request) -> Response:
-        return _file_view_response(main, booley_dir, reader, lock, request)
-
     return Starlette(
         routes=[
             *_page_routes(main, booley_dir),
             *_report_routes(main, booley_dir, reader, lock),
             Route("/api/snapshot", snapshot),
-            Route("/view/file", file_view),
+            *_view_routes(main, booley_dir, reader, lock),
             *_run_routes(main, booley_dir, reader, lock),
             *_waveform_routes(main, booley_dir, slots, proc_root, features),
         ],

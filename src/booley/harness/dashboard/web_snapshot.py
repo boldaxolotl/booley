@@ -9,7 +9,6 @@ carry its start time, both formatted in the user's timezone.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -18,6 +17,12 @@ from time import time as wall_clock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
+from booley.harness.dashboard.card_links import (
+    CardLinkContext,
+    FlowLinkContributor,
+    build_job_card_links,
+)
+from booley.harness.dashboard.git_worktrees import Registration
 from booley.harness.dashboard.jobs import (
     FINISHED_JOB_STATES,
     JobReader,
@@ -31,6 +36,7 @@ from booley.harness.dashboard.resources import ProcessSampler, Resources, Resour
 from booley.harness.dashboard.reviewed_commit import ReviewStatus, read_review_status
 from booley.harness.dashboard.specialist_form import SimRun, sim_runs
 from booley.harness.dashboard.thread_titles import ThreadTitles
+from booley.harness.dashboard.web_files import card_key
 from booley.harness.dashboard.web_report import report_viewer_url
 from booley.presentation.report_results import present_job_report
 from booley.runtime import job_records, job_slots
@@ -82,9 +88,11 @@ def read_snapshot(
     titles: ThreadTitles,
     worktree_count: int = 1,
     results_limit: int | None = MAX_RESULTS,
+    registrations: Sequence[Registration] = (),
     booley_dir: Path | None = None,
     features: frozenset[str] = frozenset(),
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
+    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
     """Read every retained Job once and project the part that belongs to *worktree*."""
     assert results_limit is None or results_limit >= 1
@@ -110,8 +118,11 @@ def read_snapshot(
             now,
             names,
             limit=results_limit,
+            booley_dir=reader.booley_dir,
+            registrations=tuple(registrations),
             features=features,
             flow_classes=flow_classes,
+            link_contributors=link_contributors,
         ),
     }
 
@@ -356,11 +367,6 @@ def _read_text(job: JobView) -> str | None:
     return "unread" if rec.owner is not None else None
 
 
-def _card_key(job: JobView) -> str:
-    root, run_id = job.key
-    return f"{hashlib.sha256(root.encode()).hexdigest()[:12]}:{run_id}"
-
-
 def _extra_meta(job: JobView, args: Sequence[Any] | None = None) -> dict[str, Any]:
     started_at = job.record.run_started_at or job.record.started_at
     rows = (
@@ -371,7 +377,7 @@ def _extra_meta(job: JobView, args: Sequence[Any] | None = None) -> dict[str, An
         else args
     )
     return {
-        "card_key": _card_key(job),
+        "card_key": card_key(job),
         "run_id": job.record.run_id,
         "started_at": started_at,
         "started_text": format_human_datetime_safe(started_at) if started_at else None,
@@ -428,6 +434,27 @@ def _result_links(
     ]
 
 
+def _job_card_links(
+    job: JobView,
+    worktree: Path,
+    booley_dir: Path,
+    registrations: tuple[Registration, ...],
+    features: frozenset[str],
+    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None,
+    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None,
+) -> list[dict[str, str]]:
+    ctx = CardLinkContext(job, worktree, booley_dir, registrations, features)
+    links = build_job_card_links(ctx, contributors=link_contributors)
+    seen = {item["url"] for item in links if "url" in item}
+    for extra in _result_links(job, worktree, features, flow_classes):
+        url = extra.get("url")
+        if url is None or url not in seen:
+            if url is not None:
+                seen.add(url)
+            links.append(extra)
+    return links
+
+
 def _line_items(rows: Sequence[Any]) -> list[dict[str, str]]:
     return [{"label": r.label, "value": r.value, "semantic": r.semantic} for r in rows]
 
@@ -438,13 +465,10 @@ def _result_row(
     worktree: Path,
     now: float,
     titles: Mapping[str, str],
-    *,
-    features: frozenset[str],
-    flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None,
+    links: list[dict[str, str]],
 ) -> dict[str, Any]:
-    links = _result_links(job, worktree, features, flow_classes)
     has_report = job.report is not None
-    row: dict[str, Any] = {
+    return {
         "handle": job_label(job.handle, job.record.endpoint),
         "flow": job.record.endpoint,
         "target": job_records.target_arg(job.record.argv),
@@ -454,9 +478,7 @@ def _result_row(
         "headline": presentation.headline or None,
         "exit_code": job.record.exit_code,
         "ended_at": job.record.ended_at,
-        "ended_text": (
-            format_human_datetime(job.record.ended_at) if job.record.ended_at else None
-        ),
+        "ended_text": format_human_datetime(job.record.ended_at) if job.record.ended_at else None,
         "duration_s": job_elapsed_seconds(job, now),
         "read_at": job.record.read_at,
         "read_text": _read_text(job),
@@ -465,13 +487,11 @@ def _result_row(
         "resources": _recorded_resources(job),
         "report_url": report_url(worktree, job),
         "raw_report_url": raw_report_url(worktree, job),
+        "links": links,
         "facts": _line_items(presentation.result_rows) if has_report else [],
         "metrics": _line_items(presentation.metrics) if has_report else [],
         **_extra_meta(job, presentation.args),
     }
-    if links:
-        row["links"] = links
-    return row
 
 
 def _results(
@@ -481,8 +501,11 @@ def _results(
     titles: Mapping[str, str],
     *,
     limit: int | None = MAX_RESULTS,
+    booley_dir: Path,
+    registrations: tuple[Registration, ...],
     features: frozenset[str] = frozenset(),
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
+    link_contributors: Mapping[str, Sequence[FlowLinkContributor]] | None = None,
 ) -> dict[str, Any]:
     """The listed finished Jobs, with pass/fail counts and totals over all retained Jobs."""
     rows: list[dict[str, Any]] = []
@@ -498,17 +521,10 @@ def _results(
         passed += semantic in _PASSED
         failed += semantic in _FAILED
         if limit is None or index < limit:
-            rows.append(
-                _result_row(
-                    job,
-                    presentation,
-                    worktree,
-                    now,
-                    titles,
-                    features=features,
-                    flow_classes=flow_classes,
-                )
+            links = _job_card_links(
+                job, worktree, booley_dir, registrations, features, flow_classes, link_contributors
             )
+            rows.append(_result_row(job, presentation, worktree, now, titles, links))
     return {
         "jobs": rows,
         "total": len(finished),
