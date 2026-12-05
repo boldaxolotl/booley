@@ -18,6 +18,7 @@ import pytest
 
 from booley.flows.baseline_worktree import BaselineWorktreeError, baseline_worktree, git_short_sha
 from booley.runtime.submodule_materialization import materialize_submodules
+from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
 
 
