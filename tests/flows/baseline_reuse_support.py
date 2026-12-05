@@ -16,7 +16,6 @@ from typing import Any
 import pytest
 
 from booley.core.booley_dir import main_booley_dir_of
-from booley.flows.baseline_reuse import UNSCRUBBED_ENV_EXACT, UNSCRUBBED_ENV_PREFIXES
 from booley.measurement.run_key import resolve_measurement_key
 from booley.measurement.toolchain import collect_toolchain_fingerprint
 from tests.conftest import symlink_or_skip
@@ -124,12 +123,21 @@ def pdk_technology_snapshot(pdk: Mapping[str, Path], *, physical: bool = True) -
     return tech
 
 
+def _reuse_env_blocklist() -> tuple[frozenset[str], tuple[str, ...]]:
+    try:
+        from booley.flows.baseline_reuse import UNSCRUBBED_ENV_EXACT, UNSCRUBBED_ENV_PREFIXES
+    except ModuleNotFoundError:
+        return frozenset(), ()
+    return UNSCRUBBED_ENV_EXACT, UNSCRUBBED_ENV_PREFIXES
+
+
 def clean_reuse_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, with_pdk: bool = False
 ) -> dict[str, Path]:
     """Scrub unscrubbed env vars and isolate HOME/XDG_CONFIG_HOME for reuse eligibility."""
+    exact, prefixes = _reuse_env_blocklist()
     for name in list(os.environ):
-        if name in UNSCRUBBED_ENV_EXACT or name.startswith(UNSCRUBBED_ENV_PREFIXES):
+        if name in exact or name.startswith(prefixes):
             monkeypatch.delenv(name, raising=False)
     home = tmp_path / "_clean_home"
     xdg = tmp_path / "_clean_xdg"
