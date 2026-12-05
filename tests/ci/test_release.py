@@ -1419,7 +1419,7 @@ def _approval_guard_answers(
         f"{base}/commits/{cand}/statuses?per_page=100&page=1": Answer(statuses),
         f"{base}/commits/{cand}/check-runs?per_page=100&page=1": Answer(
             {
-                "total_count": 2,
+                "total_count": 1,
                 "check_runs": [
                     {
                         "id": 1,
@@ -1427,14 +1427,7 @@ def _approval_guard_answers(
                         "app": {"slug": "github-actions"},
                         "status": "completed",
                         "conclusion": "success",
-                    },
-                    {
-                        "id": 2,
-                        "name": "confidential-content",
-                        "app": {"slug": "github-actions"},
-                        "status": "completed",
-                        "conclusion": "success",
-                    },
+                    }
                 ],
             }
         ),

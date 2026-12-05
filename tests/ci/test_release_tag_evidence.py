@@ -123,16 +123,16 @@ def _no_release_commit(fake: HttpsOpenerFake) -> None:
     del fake.answers[_STATUSES], fake.answers[_COMPARE]
 
 
-def _statuses(*items: tuple[int, str, str]) -> Change:
+def _statuses(*items: tuple[int, str, str] | tuple[int, str, str, str]) -> Change:
     def apply(fake: HttpsOpenerFake) -> None:
         listed = [
             {
-                "id": number,
-                "context": name,
-                "state": state,
-                "creator": {"login": "booley-release[bot]"},
+                "id": item[0],
+                "context": item[1],
+                "state": item[2],
+                "creator": {"login": item[3] if len(item) == 4 else "booley-release[bot]"},
             }
-            for number, name, state in items
+            for item in items
         ]
         fake.answers[_STATUSES] = Answer(listed)
 
@@ -165,6 +165,10 @@ _ANSWERS: dict[str, tuple[Change, dict[str, Any]]] = {
         {"candidate_status": "pending"},
     ),
     "no candidate status": (_statuses((9, "other", "success")), {"candidate_status": None}),
+    "forged candidate status ignored": (
+        _statuses((2, _CONTEXT, "failure"), (9, _CONTEXT, "success", "someone-else")),
+        {"candidate_status": "failure"},
+    ),
     "diverged": (_set(_COMPARE, "status", value="diverged"), {"candidate_in_main": False}),
     "forgotten review commit and user": (
         _forgotten,
@@ -340,7 +344,7 @@ def _guard_fake(monkeypatch: pytest.MonkeyPatch) -> HttpsOpenerFake:
             ),
             f"{_G}/commits/{_CANDIDATE}/check-runs?per_page=100&page=1": Answer(
                 {
-                    "total_count": 3,
+                    "total_count": 2,
                     "check_runs": [
                         {
                             "id": 10,
@@ -352,13 +356,6 @@ def _guard_fake(monkeypatch: pytest.MonkeyPatch) -> HttpsOpenerFake:
                         {
                             "id": 11,
                             "name": "ci-required",
-                            "app": {"slug": "github-actions"},
-                            "status": "completed",
-                            "conclusion": "success",
-                        },
-                        {
-                            "id": 12,
-                            "name": "confidential-content",
                             "app": {"slug": "github-actions"},
                             "status": "completed",
                             "conclusion": "success",

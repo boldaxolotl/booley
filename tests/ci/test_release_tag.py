@@ -371,6 +371,16 @@ def test_decide_approval_requires_maintainer_approval_of_the_candidate(
             "booley-release/candidate is missing",
         ),
         (
+            "failed-cand-status",
+            _guard_record(tag_changes={"candidate_status": "failure"}),
+            "booley-release/candidate is failure",
+        ),
+        (
+            "pending-cand-status",
+            _guard_record(tag_changes={"candidate_status": "pending"}),
+            "booley-release/candidate is pending",
+        ),
+        (
             "forged-mergify",
             _guard_record(guard_commits=[_guard_commit(_CANDIDATE, _APP), forged]),
             "not verified by mergify[bot]",
