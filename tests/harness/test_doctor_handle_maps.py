@@ -1,10 +1,13 @@
 """Doctor warns when a Project's Job handle map nears its size cap (#1550)."""
 
+import os
+
 import pytest
 
 from booley.core.host_shell import quote_arg
 from booley.runtime import handles, session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
 
@@ -58,7 +61,29 @@ def test_handle_map_fix_names_the_restart_for_each_owner(tmp_path, monkeypatch, 
         "inside-hand-written": "stop this Sandbox, then start it again",
     }[owner]
     assert finding.fix == _PREFIX + expected
-    assert "session down" not in finding.fix
-    assert "VS Code" not in finding.fix
-    assert "Dev Containers" not in finding.fix
-    assert "headless," not in finding.fix
+
+
+def test_handle_map_fix_from_linked_worktree_names_main_checkout_container(tmp_path, monkeypatch):
+    isolate_git(tmp_path, monkeypatch)
+    main = tmp_path / "main"
+    main.mkdir()
+    booley_dir = write_project(main)
+    worktree = committed_linked_worktree(
+        main, tmp_path / "thread", monkeypatch, os.environ.get("PATH", "")
+    )
+    worktree_booley = worktree / ".booley"
+    worktree_booley.mkdir()
+    (worktree_booley / "booley.toml").write_bytes((booley_dir / "booley.toml").read_bytes())
+    patch_doctor_environment(monkeypatch, worktree, worktree_booley)
+    store = handles.HandleStore(booley_dir)
+    store.root.mkdir(parents=True)
+    with store.path.open("wb") as stream:
+        stream.truncate(THRESHOLD + 1)
+    main_container = quote_arg(session_runtime.session_container_name(main))
+
+    (finding,) = findings(run_doctor(worktree), "handles.map-size")
+
+    assert (
+        finding.fix
+        == _PREFIX + f"run `docker stop {main_container}`, then `booley session up` on the host"
+    )

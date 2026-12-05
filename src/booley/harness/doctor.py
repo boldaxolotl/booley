@@ -3603,7 +3603,9 @@ def _run_project_checks(
 
     _check_ticket_leftovers(project.common_booley_dir, reporter.warn_)
     _check_unclassified_paths(project.booley_dir, project.common_booley_dir, reporter)
-    _check_handle_map_size(project.common_booley_dir, project.project_root, reporter.warn_)
+    _check_handle_map_size(
+        project.common_booley_dir, (sandbox or project).project_root, reporter.warn_
+    )
     _check_project_gitignore(
         project.booley_dir,
         project.common_booley_dir,
@@ -3752,7 +3754,8 @@ def _handle_map_restart(project_root: Path) -> str:
         return "stop this Sandbox, then start it again"
     if runtime_context.inside_session_runtime():
         return "stop the Sandbox container with `docker stop`, then run `booley session up` on the host"
-    name = quote_arg(session_runtime.session_container_name(project_root))
+    owner = runtime_context.linked_worktree_owner(project_root) or project_root
+    name = quote_arg(session_runtime.session_container_name(owner))
     return f"run `docker stop {name}`, then `booley session up` on the host"
 
 

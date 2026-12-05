@@ -600,8 +600,6 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case):
 
     (failure,) = [i for i in _live_issuance(live_sandbox).findings if "relay" in i.message]
     assert failure.fix == _RELAY_REPAIR
-    assert "VS Code" not in failure.fix
-    assert "headless," not in failure.fix
 
 
 @pytest.mark.parametrize("spec", [None, "{"], ids=["missing", "unparsable"])

@@ -308,9 +308,6 @@ class TestIssuedRuntimeDriftFix:
         fix = sr.issued_runtime_drift_fix(workspace, drifted)
 
         assert fix == expected
-        assert "VS Code" not in fix
-        assert "Rebuild Container" not in fix
-        assert "headless," not in fix
 
     def test_a_linked_worktree_remedy_names_the_main_checkout(
         self, workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

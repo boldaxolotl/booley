@@ -1535,7 +1535,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
     A **host** command by design: it spawns a throwaway `booley-sandbox`
     container with the worktree bind-mounted at `/work` and the same security /
     resource flags as the MCP-tool-call path, so a host-side agent (or a person) can
-    poke at the toolchain during setup without starting a full Sandbox session. It cannot run
+    poke at the toolchain during setup without starting a full Sandbox. It cannot run
     inside the sandbox — the container has no Docker access (ADR 0016).
     """
     if runtime_context.inside_session_runtime():

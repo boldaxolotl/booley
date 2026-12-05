@@ -17,7 +17,7 @@ _GENERATED_TIMING_MODELS = frozenset(
     {".github/ci/linux-test-timings.json", ".github/ci/windows-test-timings.json"}
 )
 _VSCODE_TERMS = re.compile(
-    r"vs[\s-]*code|\bvsix\b|dev[\s-]+containers?|reopen[\s-]+in[\s-]+container|rebuild[\s-]+container",
+    r"vs[\s_-]*code|vsix|dev[\s_-]+containers?|devcontainers|reopen[\s_-]+in[\s_-]+container|rebuild[\s_-]+container",
     re.IGNORECASE,
 )
 
@@ -39,17 +39,21 @@ _ALLOWLIST: dict[str, _AllowEntry] = {
         2, "Refusal message for `booley session prepare` blocking Reopen in Container (#6098)."
     ),
     "src/booley/harness/host_diagnostics.py": _AllowEntry(
-        3, "Doctor host-side leftover Dev Containers container check (#6099)."
+        7, "Doctor host-side leftover Dev Containers container check (#6099)."
     ),
     "src/booley/presentation/colors.py": _AllowEntry(
         1, "Comment listing Windows terminals with ANSI support (WT, ConEmu, VSCode)."
     ),
     "src/booley/runtime/session_admission.py": _AllowEntry(
-        7, "Detects and refuses leftover Dev Containers containers (#6099)."
+        9, "Detects and refuses leftover Dev Containers containers (#6099)."
+    ),
+    "src/booley/runtime/session_refresh.py": _AllowEntry(
+        1,
+        "Calls refuse_devcontainers_containers to block refresh while leftover Dev Containers containers run (#6099).",
     ),
     "src/booley/runtime/session_runtime.py": _AllowEntry(
-        2,
-        "Docstrings for DevContainersContainerError and refuse_devcontainers_containers (#6099).",
+        10,
+        "DevContainersContainerError and refuse_devcontainers_containers leftover-container refusal (#6099).",
     ),
 }
 
@@ -68,7 +72,7 @@ def test_no_source_data_or_ci_names_retired_vscode_terms() -> None:
             continue
         try:
             text = path.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+        except UnicodeDecodeError:
             continue
         hits = len(_VSCODE_TERMS.findall(text))
         if hits:

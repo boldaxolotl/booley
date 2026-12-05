@@ -90,8 +90,6 @@ def test_sandbox_remedy_names_owner_workflow(
 
     assert remedy == expected
     assert host.docker.calls == []
-    assert "VS Code" not in remedy
-    assert "headless," not in remedy
 
 
 @pytest.mark.parametrize("stamp", ["corrupt", "misnamed"])
@@ -126,10 +124,7 @@ def test_inside_the_sandbox_lists_both_workflows(
     expected = (
         UNKNOWN_MANAGED if location == "issued" else sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS
     )
-    remedy = session_runtime.sandbox_remedy(host.root)
-    assert remedy == expected
-    assert "VS Code" not in remedy
-    assert "headless," not in remedy
+    assert session_runtime.sandbox_remedy(host.root) == expected
 
 
 @pytest.mark.parametrize("setting", ["invalid-value", "symlinked-booley-dir"])
