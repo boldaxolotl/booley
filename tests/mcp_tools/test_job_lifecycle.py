@@ -482,9 +482,9 @@ _RUN_ALONE = job_slots.MemoryClaim(budget_mb=1024.0, run_alone=True)
 class FastSupervisor(JobLifecycle):
     @staticmethod
     async def _run_process(cmd, **kwargs):
-        # Private seam: watchdog tick and cancel grace have no environment knob, and
+        # Watchdog tick and cancel grace have no environment knob, and
         # the default 5 s tick would make every queued-Job test slow.
-        return await endpoint_process._run_subprocess(
+        return await endpoint_process.run_subprocess(
             cmd, watchdog_tick=0.01, cancel_grace=0.1, **kwargs
         )
 

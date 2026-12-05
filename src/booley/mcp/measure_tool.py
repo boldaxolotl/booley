@@ -11,7 +11,7 @@ from __future__ import annotations
 import sys
 from typing import Any
 
-from booley.mcp.report_encoding import _format_mcp_tool_result
+from booley.mcp.report_encoding import ReportEncoder
 from booley.measurement.mcp_job import MEASURE_ENDPOINT
 from booley.measurement.measuring_rules import MEASURING_RULES
 
@@ -104,8 +104,8 @@ def result_text(exit_code: int, stdout: str, stderr: str, report: dict[str, Any]
         or not isinstance(summary, str)
         or report.get("exit_code") != exit_code
     ):
-        return _format_mcp_tool_result(exit_code, stdout, stderr, report)
-    head, _, notes = _format_mcp_tool_result(exit_code, "", stderr, None).partition("\n")
+        return ReportEncoder.text_result(exit_code, stdout, stderr, report)
+    head, _, notes = ReportEncoder.text_result(exit_code, "", stderr, None).partition("\n")
     return "\n".join([head, summary, *([notes] if notes else [])])
 
 
