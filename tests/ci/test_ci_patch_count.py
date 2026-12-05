@@ -228,3 +228,46 @@ def test_unreadable_input_fails_the_check(
     err = capsys.readouterr().err
     assert err.startswith("error:")
     assert named in err
+
+
+def test_defaults_base_precedence_tag_safety_and_missing_ref_exit_code(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.git_support import git
+
+    repo, base, head = _pull_request(
+        tmp_path,
+        {"tests/test_sample.py": _module(a="pass")},
+        {"tests/test_sample.py": _module(a=_PRIVATE)},
+    )
+    git(repo, "checkout", "-b", "feat")
+    git(repo, "branch", "-f", "main", base)
+    # A tag named origin/main at HEAD must not shadow refs/heads/main.
+    git(repo, "tag", "origin/main", head)
+
+    main = runpy.run_path(str(_SCRIPTS / "ci_patch_count.py"))["main"]
+    assert main(["--repo", str(repo)]) == 1
+    captured = capsys.readouterr()
+    assert "Booley-name patches 0 -> 1" in captured.out
+    assert "Booley-name patches rose from 0 to 1" in captured.err
+
+    # When refs/remotes/origin/main exists, it takes precedence over refs/heads/main.
+    git(repo, "update-ref", "refs/remotes/origin/main", head)
+    assert main(["--repo", str(repo)]) == 0
+    assert "0 changed test files" in capsys.readouterr().out
+
+    # Environment overrides support non-main PR bases and exempt labels.
+    monkeypatch.setenv("BOOLEY_PATCH_COUNT_BASE", base)
+    assert main(["--repo", str(repo)]) == 1
+    capsys.readouterr()
+    monkeypatch.setenv("BOOLEY_PATCH_COUNT_LABELS", "patch-count-exempt")
+    assert main(["--repo", str(repo)]) == 0
+    assert "exempt by the patch-count-exempt label" in capsys.readouterr().out
+    monkeypatch.delenv("BOOLEY_PATCH_COUNT_BASE")
+    monkeypatch.delenv("BOOLEY_PATCH_COUNT_LABELS")
+
+    # Missing both default branch refs exits 2 (unusable input, not a patch violation).
+    git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+    git(repo, "branch", "-D", "main")
+    assert main(["--repo", str(repo)]) == 2
+    assert capsys.readouterr().err.startswith("error:")

@@ -753,6 +753,68 @@ def _source_check_commands(python: Path, root: Path) -> tuple[Command, ...]:
             "lint",
             "before-commit",
         ),
+        # CI's test-ratio patch-count gate (coding principle 14), on committed HEAD.
+        Command(
+            "patch-count.check",
+            (
+                str(python),
+                "-B",
+                str(root / ".github/scripts/ci_patch_count.py"),
+                "--repo",
+                str(root),
+            ),
+            str(root),
+            "lint",
+            "handoff",
+        ),
+    )
+
+
+def _test_verification_commands(
+    common: tuple[str, ...], python: Path, root: Path, test_profile: str
+) -> tuple[Command, ...]:
+    return (
+        Command(
+            "architecture.dependency-contract",
+            (*common, "pytest", "tests/architecture/test_source_dependency_contract.py", "-q"),
+            str(root),
+            "test",
+            "handoff",
+        ),
+        Command(
+            "pytest.broad",
+            (
+                *common,
+                "pytest",
+                "tests/",
+                "--test-profile",
+                test_profile,
+                *_broad_pytest_options(root),
+                # Same measurement as CI's coverage shards; the global ratchet
+                # stays in CI, so the run itself never fails on a percentage.
+                "--cov=booley",
+                f"--cov-report=xml:{coverage_xml_path(root)}",
+                "--cov-fail-under=0",
+            ),
+            str(root),
+            "test",
+            "optional-broad-verification",
+        ),
+        # CI's "Enforce 90% changed-line coverage" step, run on the report the
+        # broad command above wrote for this same tree.
+        Command(
+            "coverage.changed-lines",
+            (
+                str(python),
+                "-B",
+                str(root / ".github/scripts/changed_line_coverage.py"),
+                "--coverage-xml",
+                str(coverage_xml_path(root)),
+            ),
+            str(root),
+            "coverage",
+            "handoff",
+        ),
     )
 
 
@@ -791,43 +853,7 @@ def _verification_commands(
     )
     if not native_ready:
         return lint
-    return (
-        *lint,
-        Command(
-            "pytest.broad",
-            (
-                *common,
-                "pytest",
-                "tests/",
-                "--test-profile",
-                test_profile,
-                *_broad_pytest_options(root),
-                # Same measurement as CI's coverage shards; the global ratchet
-                # stays in CI, so the run itself never fails on a percentage.
-                "--cov=booley",
-                f"--cov-report=xml:{coverage_xml_path(root)}",
-                "--cov-fail-under=0",
-            ),
-            str(root),
-            "test",
-            "optional-broad-verification",
-        ),
-        # CI's "Enforce 90% changed-line coverage" step, run on the report the
-        # broad command above wrote for this same tree.
-        Command(
-            "coverage.changed-lines",
-            (
-                str(python),
-                "-B",
-                str(root / ".github/scripts/changed_line_coverage.py"),
-                "--coverage-xml",
-                str(coverage_xml_path(root)),
-            ),
-            str(root),
-            "coverage",
-            "handoff",
-        ),
-    )
+    return (*lint, *_test_verification_commands(common, python, root, test_profile))
 
 
 # Local full-suite trials on a 24-CPU host: serial 18m25s, four workers 5m55s,

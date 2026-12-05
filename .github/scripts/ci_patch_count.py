@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import ast
 import io
+import os
 import re
 import subprocess
 import sys
@@ -341,18 +342,36 @@ def _count_pull_request(repo: str, base: str, head: str) -> tuple[int, str]:
     return verdict(before, after, {e.new_path: set(e.added) for e in entries})
 
 
+def _default_base(repo: str) -> str:
+    """Resolve the default base ref: ``refs/remotes/origin/main``, else ``refs/heads/main``."""
+    for ref in ("refs/remotes/origin/main", "refs/heads/main"):
+        try:
+            _git(repo, "rev-parse", "--verify", "--quiet", ref)
+        except subprocess.CalledProcessError:
+            continue
+        return ref
+    raise ValueError(
+        "neither refs/remotes/origin/main nor refs/heads/main exists; pass --base explicitly"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=".")
-    parser.add_argument("--base", required=True)
-    parser.add_argument("--head", required=True)
-    parser.add_argument("--labels", default="", help="newline-separated label names")
+    parser.add_argument("--base", default=None)
+    parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--labels", default=None, help="newline-separated label names")
     args = parser.parse_args(argv)
-    if EXEMPT_LABEL in args.labels.splitlines():
+    labels = (
+        args.labels if args.labels is not None else os.environ.get("BOOLEY_PATCH_COUNT_LABELS", "")
+    )
+    if EXEMPT_LABEL in labels.splitlines():
         print(f"exempt by the {EXEMPT_LABEL} label")
         return 0
     try:
-        code, message = _count_pull_request(args.repo, args.base, args.head)
+        env_base = os.environ.get("BOOLEY_PATCH_COUNT_BASE")
+        base = args.base if args.base is not None else (env_base or _default_base(args.repo))
+        code, message = _count_pull_request(args.repo, base, args.head)
     except subprocess.CalledProcessError as error:
         print(f"error: {error.stderr.decode('utf-8', errors='replace')}", file=sys.stderr)
         return 2
