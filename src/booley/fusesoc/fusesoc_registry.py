@@ -52,7 +52,6 @@ from fusesoc.vlnv import Vlnv
 
 from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
-from booley.core.booley_dir_links import resolve_through_entry
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.host_shell import quote_arg
 from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
@@ -1241,15 +1240,13 @@ def canonical_project_path(project_root: Path | str, path: Path | str) -> str:
     the repository. Consumers that edit files or compare them with Git output
     need the tracked target path, not the resolution-link spelling. Paths that
     resolve outside the project stay absolute so they cannot masquerade as
-    project-owned files. A path spelled through a symlinked Booley Directory
-    keeps its ``.booley/...`` spelling; any other route into the entry's target
-    stays absolute.
+    project-owned files.
     """
     root = Path(project_root).resolve()
     candidate = Path(path)
     if not candidate.is_absolute():
         candidate = root / candidate
-    resolved = resolve_through_entry(root / BOOLEY_DIR_NAME, candidate)
+    resolved = candidate.resolve()
     try:
         return resolved.relative_to(root).as_posix()
     except ValueError:
