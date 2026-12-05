@@ -260,7 +260,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     _baseline_full_sha: str | None
     _execution_role: str
     # The initially selected checkout: it tells primary-run artifacts from the
-    # temporary baseline ones while ``args.work_dir`` points at a baseline worktree.
+    # temporary baseline ones while ``args.work_dir`` points at a baseline export.
     _project_root: Path
 
     @classmethod
@@ -327,7 +327,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         raise NotImplementedError
 
     def _after_leased_baseline(self, metrics: MetricsT, target: str, /) -> None:
-        """Publish extra baseline artifacts while the worktree and lease are still owned."""
+        """Publish extra baseline artifacts while the baseline export and lease are still owned."""
 
     def _finish_target_phases(self, target: str, /) -> None:
         """Release any unreached Memory Reservation phases after a Target finishes."""
@@ -519,7 +519,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         return results, short_sha
 
     def _persist_baseline_log(self, target: str, output: str) -> str:
-        """Keep a baseline run's log in the real Project before its worktree is deleted."""
+        """Keep a baseline run's log in the real Project before its export is deleted."""
         root = getattr(self, "_project_root", Path(self.args.work_dir))
         log_dir = work_root_for(root, self.name, target, variant="baseline")
         return persist_run_log(log_dir / RUN_LOG_NAME, output, root=root)

@@ -239,6 +239,7 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch, l
     _plant(planted)
     _plant(worktree / ".booley" / "measurements" / ("a" * 40) / "r.json")
     leftovers = [
+        worktree / ".booley" / ".baseline-wt-1-ab" / "rtl.sv",
         worktree / ".booley" / "goals" / "G1" / "record.json",
         worktree / ".booley" / "tickets" / "history" / "t.md",
     ]
@@ -256,9 +257,11 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch, l
     assert "measurements" in warning.message
     assert "findings.jsonl" not in warning.message
     # Retired leftovers: Common ones are reported, versioned ones are not.
+    assert ".baseline-wt-1-ab" in warning.message
     assert "goals/G1" in warning.message
     assert "tickets/history" not in warning.message
     assert "git worktree remove" in warning.fix
+    assert ".baseline-wt-*" in warning.fix
     assert planted.is_file()  # Doctor reports; it never deletes.
     assert all(leftover.is_file() for leftover in leftovers)
     assert _messages(result, "pass", "Common Booley State") == []
@@ -419,7 +422,7 @@ def _git_failure(stderr):
         (_git_failure(""), "git exited 128"),
         (OSError("permission denied"), "permission denied"),
         (ValueError("bad utf-8"), "bad utf-8"),
-        (FileNotFoundError(), None),  # a baseline worktree removed while scanning
+        (FileNotFoundError(), None),  # a linked worktree removed while scanning
         ([f"common{index}" for index in range(7)], None),
     ],
     ids=["git-stderr", "git-exit-code", "os-error", "value-error", "removed", "many-paths"],
