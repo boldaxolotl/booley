@@ -988,7 +988,7 @@ def _warn_on_live_session_on_old_image(ctx: InitContext, image: str) -> None:
         warn(
             f"the running Sandbox '{name}' was created from the previous "
             f"{image} image and keeps serving it — this rebuild is invisible inside "
-            f"it. To restart it on the image just built, {sr.stale_image_advice(ctx.project_root, name)}."
+            f"it. To restart it on the image just built, {sr.stale_image_advice(ctx.project_root)}."
         )
 
 
