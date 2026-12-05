@@ -152,7 +152,6 @@ def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.Monke
     public = tmp_path / "coverage.json"
     manifest_path = (tmp_path / RECORD_DIRECTORY / "manifest.json").absolute()
     artifact = SimpleNamespace(path=public)
-    monkeypatch.setattr(coverage_analysis_input, "crossed_booley_dir_entry", lambda _p: None)
     monkeypatch.setattr(coverage_analysis_input, "_safe_path", lambda _p: None)
     monkeypatch.setattr(
         coverage_analysis_input,

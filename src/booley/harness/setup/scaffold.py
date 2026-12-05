@@ -1100,18 +1100,13 @@ def _inspect_hidden_footprint(
 ) -> _HiddenFootprint | None:
     """Find the footprint to remove, or ``None`` after refusing (nothing changed).
 
-    ``--stealth`` keeps the hidden layout. A symlinked (pinned) ``.booley``
-    belongs to the relocated Booley Directory family and is left alone.
+    ``--stealth`` keeps the hidden layout.
     """
     if choices.stealth:
         return _HiddenFootprint()
     booley_dir = ctx.project_root / BOOLEY_DIR_NAME
     exclude_entries = git_exclude_entries(ctx.project_root, (BOOLEY_DIR_NAME,))
     inner_git = booley_dir / ".git"
-    if booley_dir.is_symlink():
-        if exclude_entries or inner_git.exists():
-            warn(f"{booley_dir} is a symlink; leaving its hidden layout as is")
-        return _HiddenFootprint()
     if not inner_git.exists() and not inner_git.is_symlink():
         return _HiddenFootprint(None, exclude_entries)
     if inner_git.is_symlink() or _inner_repo_has_history(booley_dir):

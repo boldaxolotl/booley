@@ -39,10 +39,10 @@ class SimulationRecordWorkItemEvidence:
 
 
 def authenticate_work_item(
-    manifest_path: Path, work_item_id: str, *, booley_dir: Path | None = None
+    manifest_path: Path, work_item_id: str
 ) -> SimulationRecordWorkItemEvidence:
     """Return one exact terminal result from an authenticated complete Simulation Record scan."""
-    store = _store_for_manifest(manifest_path, booley_dir)
+    store = _store_for_manifest(manifest_path)
     try:
         manifest = store.load_manifest()
         digest = manifest_digest(manifest)
@@ -134,14 +134,12 @@ def _durable_results(
     )
 
 
-def _store_for_manifest(
-    manifest_path: Path, booley_dir: Path | None = None
-) -> SimulationRecordStore:
+def _store_for_manifest(manifest_path: Path) -> SimulationRecordStore:
     canonical = manifest_path.absolute()
     refuse_older_manifest_path(canonical)
     if canonical.name != "manifest.json" or canonical.parent.name != RECORD_DIRECTORY:
         raise SimulationRecordIntegrityError("expected exact record/manifest.json path")
-    return SimulationRecordStore(canonical.parent, booley_dir=booley_dir)
+    return SimulationRecordStore(canonical.parent)
 
 
 __all__ = [

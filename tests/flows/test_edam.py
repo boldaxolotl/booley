@@ -183,32 +183,22 @@ class TestSecurity:
         with pytest.raises(EdamSecurityError, match="outside the workspace"):
             _edam(ws, files=[_sv(outside)])
 
-    def test_file_behind_symlinked_booley_dir_entry_accepted(self, ws: Path, tmp_path: Path):
-        """A Codespace links ``/work/.booley``; links below the entry stay refused."""
-        # The fixture workspace is tmp_path itself, so both link targets live beside it.
-        data = tmp_path.parent / f"{tmp_path.name}-linked-data"
-        elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere"
-        (data / "build").mkdir(parents=True)
-        elsewhere.mkdir()
-        symlink_or_skip(ws / ".booley", data)
-        symlink_or_skip(data / "linked", elsewhere)
-        staged = data / "build" / "src" / "top.sv"
-        staged.parent.mkdir()
-        staged.write_text("module top; endmodule\n")
-        (elsewhere / "top.sv").write_text("module top; endmodule\n")
-
-        edam = _edam(ws, files=[_sv(ws / ".booley" / "build" / "src" / "top.sv")])
-        assert edam["files"][0]["name"] == str(staged.resolve())
+    @pytest.mark.parametrize("case", ["rtl_file", "booley_dir"])
+    def test_symlink_escape_rejected(self, ws: Path, tmp_path: Path, case: str):
+        if case == "rtl_file":
+            secret = tmp_path.parent / "secret.sv"
+            secret.write_text("module secret; endmodule\n", encoding="utf-8")
+            target = ws / "rtl" / "link.sv"
+            symlink_or_skip(target, secret)
+        else:
+            data = tmp_path.parent / f"{tmp_path.name}-linked-data"
+            staged = data / "build" / "src" / "top.sv"
+            staged.parent.mkdir(parents=True)
+            staged.write_text("module top; endmodule\n", encoding="utf-8")
+            symlink_or_skip(ws / ".booley", data, target_is_directory=True)
+            target = ws / ".booley" / "build" / "src" / "top.sv"
         with pytest.raises(EdamSecurityError, match="outside the workspace"):
-            _edam(ws, files=[_sv(ws / ".booley" / "linked" / "top.sv")])
-
-    def test_symlink_escape_rejected(self, ws: Path, tmp_path: Path):
-        secret = tmp_path.parent / "secret.sv"
-        secret.write_text("module secret; endmodule\n")
-        link = ws / "rtl" / "link.sv"
-        symlink_or_skip(link, secret)
-        with pytest.raises(EdamSecurityError, match="outside the workspace"):
-            _edam(ws, files=[_sv(link)])
+            _edam(ws, files=[_sv(target)])
 
     def test_non_whitelisted_flow_option_rejected(self, ws: Path):
         with pytest.raises(EdamSecurityError, match="not permitted"):

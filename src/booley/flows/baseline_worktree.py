@@ -36,7 +36,6 @@ from pathlib import Path
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.core.booley_dir import main_booley_dir_of
-from booley.core.booley_dir_links import lexical_booley_path
 from booley.core.booley_dir_parts import (
     BooleyDirClass,
     UnclassifiedBooleyPathError,
@@ -343,11 +342,6 @@ def _symlinks_under(root: Path) -> list[Path]:
 
 def _source_link_target(state_dir: Path, rel: Path, link_text: Path) -> Path:
     """Resolve *link_text* lexically as it would resolve from *state_dir* / *rel*."""
-    if state_dir.is_symlink():
-        physical_parent = state_dir.resolve() / rel.parent
-        return _lexical_path(
-            lexical_booley_path(state_dir, _lexical_path(physical_parent / link_text))
-        )
     return _lexical_path((state_dir / rel).parent / link_text)
 
 

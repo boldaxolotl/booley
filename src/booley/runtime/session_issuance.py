@@ -35,7 +35,6 @@ from booley.config.gateway import (
 )
 from booley.config.host_config import HostConfigError, load_host_policy
 from booley.core import docker_cli
-from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
 from booley.core.boundary import (
     BoundaryError,
@@ -2091,7 +2090,7 @@ def _validate_project_data_source(project: Path, candidate: Path) -> Path:
             "Booley Directory mount source or its ancestry must not be a symlink"
         )
     if candidate.is_symlink():
-        if is_booley_dir_entry(candidate, project / ".booley"):
+        if candidate.absolute() == (project / ".booley").absolute():
             raise RuntimeSpecError(str(SymlinkedBooleyDirError(candidate)))
         raise RuntimeSpecError(
             "Booley Directory mount source or its ancestry must not be a symlink"
