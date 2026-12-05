@@ -92,10 +92,8 @@ Recorded while implementing
   Booley Directory to `.booley` at the Project Root and delete the key.
 - **Fixed checkout location.** Without `[project].dir`, a checkout's Booley
   Directory is always `<Project Root>/.booley`. No production code reads
-  `[project].dir` except to refuse it; the checkout-local helpers temporarily
-  keep their signatures and return that constant location until `#6370`. Host
-  `BOOLEY_DIR` selection still works once `[project].dir` is deleted and does
-  not bypass the refusal.
+  `[project].dir` except to refuse it. Host `BOOLEY_DIR` selection works once
+  `[project].dir` is deleted and does not bypass the refusal.
 
 Recorded while implementing
 [#6373](https://github.com/boldaxolotl/booley/issues/6373).
