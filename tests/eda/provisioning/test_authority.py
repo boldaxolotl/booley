@@ -180,7 +180,7 @@ def test_grant_does_not_apply_to_a_copied_project(tmp_path: Path, private_state:
         ([".booley"], None, None),
         ([], None, r"no canonical \.git or \.booley"),
         # A retired directory makes the Booley Directory lookup raise BooleyLayoutError.
-        ([".booley_project"], None, "needs migration"),
+        ([".booley_project"], None, r"Booley 0\.4\.x"),
     ],
     ids=["git", "booley", "unmarked", "retired"],
 )

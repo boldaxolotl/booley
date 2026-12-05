@@ -12,8 +12,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import own_booley_dir_repo_path
-from booley.core.booley_layout import BooleyLayoutError, require_current_layout
+from booley.core.booley_layout import BOOLEY_DIR_NAME, BooleyLayoutError, require_current_layout
 from booley.core.differences import format_differences
 from booley.core.private_store import PrivateStore
 from booley.core.user_paths import config_dir
@@ -486,9 +485,7 @@ def _validate_new_grant_project(project: Path) -> None:
         raise AuthorityError(f"Project Root overlaps the private EDA authority: {project}")
     try:
         require_current_layout(project)
-        has_marker = (project / ".git").exists() or (
-            project / own_booley_dir_repo_path(project)
-        ).exists()
+        has_marker = (project / ".git").exists() or (project / BOOLEY_DIR_NAME).exists()
     except BooleyLayoutError as exc:
         raise AuthorityError(str(exc)) from exc
     if not has_marker:

@@ -14,7 +14,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir import in_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 
 PROJECTED_CORE_PREFIX = ".booley-projected-"
 PROJECTED_CORE_GLOB = f"{PROJECTED_CORE_PREFIX}*.core"
@@ -39,7 +39,7 @@ def native_cores_ignored(project_root: Path | str) -> bool:
 
 
 def _stealth_config(project_root: Path | str) -> dict[str, Any]:
-    config = in_checkout_booley_dir(Path(project_root)) / "booley.toml"
+    config = Path(project_root) / BOOLEY_DIR_NAME / "booley.toml"
     try:
         with config.open("rb") as stream:
             stealth = tomllib.load(stream).get("stealth")
@@ -59,7 +59,7 @@ def stealth_core_root(project_root: Path | str) -> Path:
     Purely structural -- no ``BOOLEY_DIR`` or process cache -- so discovery stays a
     deterministic function of the tree it is handed.
     """
-    return in_checkout_booley_dir(Path(project_root)) / STATE_CORES_SUBDIR
+    return Path(project_root) / BOOLEY_DIR_NAME / STATE_CORES_SUBDIR
 
 
 def stealth_core_relative(project_root: Path | str, path: Path) -> str | None:
@@ -110,7 +110,7 @@ def leftover_paths(project_root: Path | str) -> tuple[Path, ...]:
     record still claims a temporary. No link is followed: a path below a linked directory inside the Booley Directory is not listed.
     """
     root = Path(project_root)
-    booley_dir = in_checkout_booley_dir(root)
+    booley_dir = root / BOOLEY_DIR_NAME
     found = [path for path in root.glob(PROJECTED_CORE_GLOB) if _is_owned_projection(path)]
     candidates = [booley_dir / "tmp" / "fusesoc-isolated-cores", _publication_state(booley_dir)]
     for pattern in _LEFTOVER_MIRROR_GLOBS:
@@ -144,7 +144,7 @@ def sweep_leftovers(project_root: Path | str) -> tuple[Path, ...]:
     Raises OSError; callers treat a failure as best effort.
     """
     root = Path(project_root)
-    _drop_cancelled_publication(in_checkout_booley_dir(root))
+    _drop_cancelled_publication(root / BOOLEY_DIR_NAME)
     removed: list[Path] = []
     for path in leftover_paths(root):
         if path.is_dir():

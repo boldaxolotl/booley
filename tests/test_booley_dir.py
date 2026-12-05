@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
 
 from booley.commit_policy.policy import checkout_booley_dir
-from booley.core.booley_dir import booley_dir_relative, in_checkout_booley_dir
-from booley.core.booley_layout import BooleyLayoutError
+from booley.core.booley_layout import BooleyLayoutError, layout_metadata
 from booley.runtime.booley_dir import (
     booley_dir_for_init,
     checkout_booley_dir_relative_to,
@@ -17,9 +17,6 @@ from booley.runtime.booley_dir import (
     contains,
     crossed_booley_dir_entry,
     is_main_checkout,
-    own_booley_dir,
-    own_booley_dir_relative,
-    own_booley_dir_repo_path,
     reset_cache,
     resolve_authoritative_booley_dir,
     resolve_booley_dir,
@@ -258,6 +255,14 @@ class TestSourceCheckoutRefusal:
 
         with pytest.raises(SourceCheckoutProjectError, match="cannot be initialized"):
             resolve_booley_dir()
+
+    def test_source_checkout_guard_precedes_unrelated_ancestor_layout(self, tmp_path):
+        (tmp_path / ".booley_project").mkdir()
+        source = tmp_path / "framework"
+        init_repo(source)
+        (source / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
+        with pytest.raises(SourceCheckoutProjectError):
+            resolve_booley_dir(source)
 
 
 def alias_roots(monkeypatch: pytest.MonkeyPatch, root: Path, alias: Path) -> None:
@@ -555,18 +560,78 @@ def test_only_the_selected_projects_checkout_is_its_main_checkout(tmp_path, monk
 
 
 class TestCheckoutOwnBooleyDir:
-    """Checkout-local Booley Directory helpers always return ``.booley``."""
+    """Checkout-local Booley Directory helpers are removed; only the hook helper remains."""
 
-    def test_own_booley_dir_helpers_return_constant_default(self, tmp_path: Path) -> None:
+    def test_checkout_local_helpers_and_outside_error_are_removed(self, tmp_path: Path) -> None:
+        from booley.core import booley_dir as core_booley_dir
+        from booley.measurement import run_key
+        from booley.runtime import booley_dir as runtime_booley_dir
+        from booley.runtime import git as runtime_git
+
+        removed = (
+            (
+                core_booley_dir,
+                (
+                    "BooleyDirOutsideCheckoutError",
+                    "own_booley_dir",
+                    "own_booley_dir_relative",
+                    "booley_dir_relative",
+                    "own_booley_dir_repo_path",
+                    "in_checkout_booley_dir",
+                ),
+            ),
+            (
+                runtime_booley_dir,
+                (
+                    "BooleyDirOutsideCheckoutError",
+                    "own_booley_dir",
+                    "own_booley_dir_relative",
+                    "own_booley_dir_repo_path",
+                    "in_checkout_booley_dir",
+                    "sandbox_booley_dir",
+                ),
+            ),
+            (run_key, ("booley_dir_at",)),
+            (runtime_git, ("stealth_exclude_names",)),
+        )
+        for module, names in removed:
+            for name in names:
+                assert not hasattr(module, name), f"{module.__name__}.{name} still exists"
+
         root = tmp_path / "root"
-        write_config(root, '[project]\ndir = "state"\n')
-
-        assert own_booley_dir(root) == root / ".booley"
-        assert own_booley_dir_relative(root).as_posix() == ".booley"
-        assert own_booley_dir_repo_path(root).as_posix() == ".booley"
-        assert in_checkout_booley_dir(root) == root / ".booley"
-        assert booley_dir_relative("state").as_posix() == ".booley"
         assert checkout_booley_dir(root) == root / ".booley"
+
+    def test_resolve_booley_toml_normalizes_relative_and_parent_segments(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.core.config_paths import resolve_booley_toml
+
+        project_a = tmp_path / "a"
+        target_b = tmp_path / "b" / "child"
+        write_config(project_a / ".booley", "")
+        target_b.mkdir(parents=True)
+        monkeypatch.chdir(project_a)
+        assert resolve_booley_toml(Path()) == project_a / ".booley" / "booley.toml"
+
+        link = project_a / "link"
+        symlink_or_skip(link, target_b, target_is_directory=True)
+        assert resolve_booley_toml(link / "..") == project_a / ".booley" / "booley.toml"
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Win32 collapses '..' lexically before symlink resolution"
+    )
+    def test_is_main_checkout_preserves_symlink_parent_traversal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        isolate_git(tmp_path, monkeypatch)
+        main = main_project(tmp_path)
+        worktree = snapshot(main)
+        sub = worktree / "sub"
+        sub.mkdir()
+        link = main / "link"
+        symlink_or_skip(link, sub, target_is_directory=True)
+
+        assert not is_main_checkout(link / "..")
 
 
 def _assert_symlink_refusal(message: str, entry: Path, target: Path) -> None:
@@ -578,6 +643,90 @@ def _assert_symlink_refusal(message: str, entry: Path, target: Path) -> None:
         "recreate",
     ):
         assert expected in message
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    [
+        "ancestor-cache",
+        "beside-current",
+        "environment",
+        "selection",
+        "journal",
+        "env-override-directory",
+        "env-override-journal",
+    ],
+)
+def test_a_0_3_leftover_refuses_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leftover: str
+) -> None:
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_PROJECT_DIR", raising=False)
+    root = tmp_path / "project"
+    root.mkdir()
+    start: Path | None = root
+
+    if leftover == "ancestor-cache":
+        (tmp_path / ".booley").mkdir()
+        resolve_booley_dir(start=tmp_path)  # warm the process cache from ancestor
+        (root / ".booley_project").mkdir()
+    elif leftover == "beside-current":
+        (root / ".booley_project").mkdir()
+        (root / ".booley").mkdir()
+    elif leftover == "environment":
+        monkeypatch.setenv("BOOLEY_PROJECT_DIR", "")
+    elif leftover == "selection":
+        monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley_project"))
+        start = None
+    elif leftover == "journal":
+        journal = layout_metadata(root) / "directory-migration.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_bytes(b"{}\n")
+    elif leftover == "env-override-directory":
+        state = tmp_path / "state"
+        state.mkdir()
+        monkeypatch.setenv("BOOLEY_DIR", str(state))
+        (root / ".booley_project").mkdir()
+    else:
+        state = tmp_path / "state"
+        state.mkdir()
+        monkeypatch.setenv("BOOLEY_DIR", str(state))
+        journal = layout_metadata(root) / "directory-migration.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_bytes(b"{}\n")
+
+    with pytest.raises(BooleyLayoutError, match=r"upgrade through Booley 0\.4\.x"):
+        resolve_booley_dir(start=start)
+
+
+@pytest.mark.parametrize("via", ["root", "selection"])
+def test_older_booley_project_layout_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via: str
+) -> None:
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    root = tmp_path / "project"
+    (root / ".booley" / "project").mkdir(parents=True)
+    if via == "selection":
+        monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley" / "project"))
+        with pytest.raises(BooleyLayoutError, match=r"unsupported older \.booley/project"):
+            resolve_booley_dir()
+    else:
+        with pytest.raises(BooleyLayoutError, match="unsupported older Booley source/project"):
+            resolve_booley_dir(start=root)
+
+
+def test_home_watcher_state_is_not_adopted_even_with_dotfiles_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    ancestor = tmp_path / ".booley"
+    ancestor.mkdir()
+    (ancestor / "booley.toml").write_bytes(b"# actual Project\n")
+    home = tmp_path / "user"
+    init_repo(home)
+    (home / ".booley").mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert resolve_booley_dir(home) == ancestor
 
 
 def test_resolvers_refuse_symlinked_booley_dir_with_conversion_steps(

@@ -10,8 +10,7 @@ from pathlib import Path
 from booley.commit_policy import stealth_choice_unset
 from booley.core.booley_dir_parts import RETIRED_TICKET_HISTORY_DIR
 from booley.runtime import platform_paths, runtime_context
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
-from booley.runtime.git import stealth_exclude_names
+from booley.runtime.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.project_gitignore import project_transient_pattern
 from booley.runtime.project_repositories import is_git_worktree_root, run_git
@@ -329,7 +328,7 @@ def unrecorded_stealth_exclusions(root: Path, booley_dir: Path) -> tuple[str, ..
         lines = (root / relative.removesuffix("\n")).read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         return ()
-    return tuple(name for name in stealth_exclude_names(root) if f"/{name}" in lines)
+    return (BOOLEY_DIR_NAME,) if f"/{BOOLEY_DIR_NAME}" in lines else ()
 
 
 def inspect_project_trackability(
