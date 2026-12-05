@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
-from booley.core.booley_dir import own_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.target_inspection import (
     # Intentional private adapter seam: TargetCatalog is the only production
@@ -296,7 +296,7 @@ class TargetCatalog:
                 }
             )
         )
-        stealth_config = own_booley_dir(self.project_root) / "booley.toml"
+        stealth_config = self.project_root / BOOLEY_DIR_NAME / "booley.toml"
         self._require_fresh()
         return TargetCompileSurface(
             project_root=self.project_root,

@@ -10,11 +10,7 @@ from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Literal, overload
 
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    own_booley_dir,
-    resolve_authoritative_booley_dir,
-)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_authoritative_booley_dir
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
@@ -239,8 +235,8 @@ def _session_checkout(selected: Path | None) -> Path:
 def _has_own_booley_dir(root: Path) -> bool:
     """Whether *root* itself (never an ancestor, never ``BOOLEY_DIR``) has a Booley Directory."""
     try:
-        return own_booley_dir(root).is_dir()
-    except (BooleyLayoutError, OSError):
+        return (Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME).is_dir()
+    except OSError:
         return False
 
 

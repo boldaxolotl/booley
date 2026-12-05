@@ -136,9 +136,9 @@ from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import project_image as pi
 from booley.runtime.booley_dir import (
+    BOOLEY_DIR_NAME,
     booley_dir_for_init,
     init_booley_dir_scope,
-    own_booley_dir,
     require_supported_layout,
     reset_cache,
     resolve_booley_dir,
@@ -147,7 +147,7 @@ from booley.runtime.booley_dir import (
 )
 from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.docs_links import docs_url, sandbox_doc_path
-from booley.runtime.git import add_git_excludes, stealth_exclude_names
+from booley.runtime.git import add_git_excludes
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
 from booley.runtime.image_lifecycle import (
     ImageLifecycleError,
@@ -529,7 +529,7 @@ def _step_stealth_excludes(ctx: InitContext) -> None:
     # footprint holds even when the Interactive step returns early (offline).
     add_git_excludes(
         ctx.project_root,
-        [PROJECTED_CORE_GLOB, *stealth_exclude_names(ctx.project_root)]
+        [PROJECTED_CORE_GLOB, BOOLEY_DIR_NAME]
         if stealth_cores_enabled(ctx.project_root)
         else [PROJECTED_CORE_GLOB],
     )
@@ -1918,7 +1918,10 @@ def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
     if not ctx.check_only and sys.stdout.isatty():
         print(section_header(f"Seeding the Sandbox for {ctx.project_root}"))
         print()
-    if "BOOLEY_DIR" not in os.environ and not own_booley_dir(ctx.project_root).is_dir():
+    if (
+        "BOOLEY_DIR" not in os.environ
+        and not (Path(os.path.normpath(ctx.project_root.absolute())) / BOOLEY_DIR_NAME).is_dir()
+    ):
         _step_sandbox(ctx, agent_app=selection.provider)
         return _print_summary(ctx)
     pdk_root = nangate_pdk.ready_cache_root()

@@ -20,7 +20,7 @@ the Paired Checkout's ``HEAD`` moved in between.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.commit_export import versioned_booley_dir
@@ -58,15 +58,9 @@ def _in_tree(repository: Path, commit: str, path: str) -> bool:
     return True
 
 
-def booley_dir_at(repository: Path, commit: str) -> PurePosixPath:  # noqa: ARG001 - signature preserved until #6370
-    """Return the in-tree Booley Directory path relative to the checkout root."""
-    return PurePosixPath(BOOLEY_DIR_NAME)
-
-
 def _require_rules_in_commit(repository: Path, commit: str) -> None:
     """Fail unless the commit's own tree holds the Project's ``booley.toml``."""
-    place = booley_dir_at(repository, commit)
-    names = (f"{place.as_posix()}/booley.toml", f"{place.as_posix()}/pipeline.toml")
+    names = (f"{BOOLEY_DIR_NAME}/booley.toml", f"{BOOLEY_DIR_NAME}/pipeline.toml")
     if not any(_in_tree(repository, commit, name) for name in names):
         raise RulesNotVersionedError(
             f"rules must be versioned: {names[0]} is not in commit {commit[:12]}"

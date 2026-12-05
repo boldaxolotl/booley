@@ -264,7 +264,7 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
         raise CheckoutFlowError(f"the runner's environment is unusable: {exc}") from exc
     try:
         selected = booley_dir.resolve_authoritative_booley_dir(checkout)
-        own = booley_dir.own_booley_dir(checkout)
+        own = checkout / booley_dir.BOOLEY_DIR_NAME
     except (OSError, RuntimeError, ValueError) as exc:  # includes BooleyLayoutError
         raise CheckoutFlowError(
             f"checkout {checkout} has an unusable Booley configuration: {exc}"

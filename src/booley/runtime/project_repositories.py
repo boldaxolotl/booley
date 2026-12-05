@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from booley.runtime import platform_paths
-from booley.runtime.booley_dir import (
-    own_booley_dir,
-    own_booley_dir_relative,
-    resolve_checkout_booley_dir,
-)
+from booley.runtime.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.git_facts import run_remembered
 
@@ -117,9 +114,9 @@ def paired_project_repository(checkout_root: Path) -> RepositoryCheckout | None:
 
 def _paired_checkout_location(checkout_root: Path) -> tuple[Path, str] | None:
     """Locate the checkout's linked Booley Directory and its prefix in the composite."""
-    nested = own_booley_dir(checkout_root)
+    nested = Path(os.path.normpath(checkout_root.absolute())) / BOOLEY_DIR_NAME
     if (nested / ".git").is_file():
-        return nested, own_booley_dir_relative(checkout_root).as_posix()
+        return nested, BOOLEY_DIR_NAME
     return None
 
 
