@@ -68,8 +68,7 @@ def stealth_core_relative(project_root: Path | str, path: Path) -> str | None:
     Both the lexical and resolved spellings of ``<root>/.booley/cores`` are
     accepted so an aliased Project Root or a linked ``cores`` directory beneath
     a real ``.booley`` matches callers that hold a resolved path (the Target
-    catalog, the core-library plan). The lexical spelling is tried first so the
-    plain layout costs no ``resolve()``. *path* itself is never resolved: a
+    catalog, the core-library plan). *path* itself is never resolved: a
     ``.core`` link inside the root that points elsewhere stays outside it.
     """
     core_root = stealth_core_root(project_root)

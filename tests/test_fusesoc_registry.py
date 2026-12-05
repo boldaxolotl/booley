@@ -2407,10 +2407,6 @@ def test_explicit_lint_option_precedence_control(tmp_path, eda_tool):
     assert flow_can_drive("lint", handle) is (eda_tool != "slang")
 
 
-# ---------------------------------------------------------------------------
-# Stealth Booley Directory layout and symlink boundaries
-# ---------------------------------------------------------------------------
-
 _STEALTH_MODES = {
     "projected": "[stealth]\nenabled = true\n",
     "isolated": "[stealth]\nenabled = true\nignore_native_cores = true\n",
