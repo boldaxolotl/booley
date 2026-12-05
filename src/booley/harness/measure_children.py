@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from booley.core.booley_dir import own_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.flows.sim.config import shared_literal_run_cwd
 from booley.harness.checkout_flow import (
     STOP_GRACE_S,
@@ -531,7 +531,7 @@ def _request_for(
 
 def _sim_serial_key(checkout: Path) -> str | None:
     """Return the shared literal ``run_cwd`` key for *checkout*, or ``None`` when isolated."""
-    if not own_booley_dir(checkout).is_dir():
+    if not (checkout / BOOLEY_DIR_NAME).is_dir():
         return os.path.normcase(str(checkout.resolve(strict=False)))
     return shared_literal_run_cwd(checkout)
 
