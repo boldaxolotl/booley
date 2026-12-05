@@ -521,22 +521,27 @@ def test_link_within_the_cores_tree_stays_verbatim(tmp_path: Path) -> None:
         assert (copied / "util.v").read_text(encoding="utf-8") == "util\n"
 
 
-def test_link_target_missing_from_the_ref_is_refused(tmp_path: Path) -> None:
+def test_link_target_missing_from_the_ref_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The target exists in the working tree but not in the checkout (untracked
     or added after the ref) — the baseline cannot be built from that ref, and
     saying so beats a dangling path the Flows resolve however they like."""
-    _init_repo(tmp_path)
-    (tmp_path / "rtl").mkdir()
-    (tmp_path / "rtl" / "top.v").write_text("generated\n", encoding="utf-8")  # never committed
-    _stealth_core_linking_to_rtl(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    (repo / "rtl").mkdir()
+    (repo / "rtl" / "top.v").write_text("generated\n", encoding="utf-8")  # never committed
+    _stealth_core_linking_to_rtl(repo)
 
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     with (
         pytest.raises(BaselineWorktreeError, match="no source for stealth-core"),
-        baseline_worktree(tmp_path, "HEAD"),
+        baseline_worktree(repo, "HEAD"),
     ):
         pass
     # The failed setup still cleaned its export up.
-    assert not list((tmp_path / ".booley").glob(".baseline-wt-*"))
+    assert list(temp_root.iterdir()) == []
 
 
 def _write_hook(project: Path, script: str) -> None:

@@ -88,7 +88,7 @@ Checkout Booley State.
 - Engineers who work only in a terminal get no automatic worktree. They make
   one with Git or T3.
 - `--baseline` Flow runs use ephemeral commit exports in system temp rather
-  than Git worktrees, so they are outside T3's worktree lifecycle.
+  than Git worktrees, so they are outside T3 Code's worktree lifecycle.
 - Doctor can check that no Common Booley State path exists inside a Worktree
   Booley Directory.
 
@@ -103,6 +103,7 @@ Recorded while implementing
   of registering a `.baseline-wt-*` Git worktree in the Booley Directory.
   `.baseline-wt-*` leaves the live Booley Directory table and stays only as a
   leftover from older releases: Git still ignores it, Booley Directory
-  classification and Specialist Source Isolation still treat it as
-  disposable, worktree mount repair still prunes missing detached
-  registrations, and Doctor still names its `git worktree remove` remedy.
+  classification still treats it as Common Booley State and a linked worktree
+  subtree, Specialist Source Isolation still treats it as a disposable copy,
+  worktree mount repair still prunes missing detached, unlocked registrations
+  on mount change, and Doctor still names its `git worktree remove` remedy.
