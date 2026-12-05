@@ -336,7 +336,7 @@ One simulation attempt's view of the **Project Root**: a directory under the
 **Booley Directory** that links the Project's top-level entries and is private
 to the attempt ([ADR
 0101](adr/0101-run-each-simulation-attempt-in-its-own-run-view.md)). A
-relative literal `run_cwd` names the working directory inside it.
+relative literal `run_cwd` without `..` names the working directory inside it.
 _Avoid_: attempt directory, own run directory, owned run directory, attempt run
 directory, run directory (bare, for the whole view), overlay, mirror, shadow
 tree
