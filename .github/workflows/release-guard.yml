@@ -1,0 +1,223 @@
+name: Release guard
+
+# Default-branch release PR guard: detects non-Mergify commits/tampering and
+# publishes commit-exact approval status without pre-caching on draft/pending PRs.
+on:
+  pull_request_target:
+    branches: [main]
+    types:
+      - synchronize
+      - reopened
+      - edited
+      - ready_for_review
+      - converted_to_draft
+      - labeled
+      - unlabeled
+  workflow_run:
+    workflows:
+      - "Release PR review signal"
+      - "Release"
+      - "Tests"
+      - "Confidential content"
+    types: [completed]
+
+permissions: {}
+
+env:
+  PIP_RETRIES: "10"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  foreign-commits:
+    if: >-
+      ${{ github.event_name == 'pull_request_target' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.user.login == 'booley-release[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'release/') &&
+      (contains(fromJSON('["synchronize","reopened"]'), github.event.action) ||
+      (github.event.action == 'edited' && github.event.changes.base != null)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {checks: read, contents: read, issues: read, pull-requests: read, statuses: read}
+    outputs:
+      outcome: ${{ steps.decide.outputs.outcome }}
+      version: ${{ steps.decide.outputs.version }}
+      candidate: ${{ steps.decide.outputs.candidate }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: main, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Decide foreign commits
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_AFTER: ${{ github.event.after }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          version="${HEAD_REF#release/}"
+          evidence="${RUNNER_TEMP}/guard-evidence.json"
+          decision="${RUNNER_TEMP}/guard-decision"
+          python .github/scripts/release.py gather-guard-evidence \
+            --pull-request "${PR_NUMBER}" --version "${version}" \
+            --event-commit "${EVENT_BEFORE}" --event-commit "${EVENT_AFTER}" \
+            --event-commit "${HEAD_SHA}" > "${evidence}"
+          python .github/scripts/release.py decide-foreign-commits \
+            --evidence "${evidence}" > "${decision}"
+          cat "${decision}" >> "${GITHUB_OUTPUT}"
+          {
+            sed 's/^/- /' "${decision}"
+            printf '\n```json\n'
+            cat "${evidence}"
+            printf '```\n'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  fail-release:
+    needs: foreign-commits
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request_target' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.user.login == 'booley-release[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'release/') &&
+      (contains(fromJSON('["synchronize","reopened"]'), github.event.action) ||
+      (github.event.action == 'edited' && github.event.changes.base != null)) &&
+      (contains(fromJSON('["failure","cancelled"]'), needs.foreign-commits.result) ||
+      needs.foreign-commits.outputs.outcome == 'foreign') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: main, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Install the text scanner dependency
+        run: python -m pip install -r .github/ci/requirements-scanner.txt
+      - name: Create the release App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-issues: write
+          permission-statuses: write
+      - name: Notify maintainer
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
+          JOB_RESULT: ${{ needs.foreign-commits.result }}
+          OUTCOME: ${{ needs.foreign-commits.outputs.outcome }}
+          REASON: ${{ needs.foreign-commits.outputs.reason }}
+          VERSION: ${{ needs.foreign-commits.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MAINTAINER: ${{ vars.RELEASE_MAINTAINER }}
+        run: >-
+          python .github/scripts/release.py notify --stage foreign-commits
+          --job-result "${JOB_RESULT}" --outcome "${OUTCOME}" --reason "${REASON}"
+          --version "${VERSION}" --run-url "${RUN_URL}" --assignee "${MAINTAINER}"
+      - name: Invalidate release commits
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          CANDIDATE: ${{ needs.foreign-commits.outputs.candidate }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_AFTER: ${{ github.event.after }}
+          DESCRIPTION: ${{ needs.foreign-commits.outputs.reason || 'release branch guard failed' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python .github/scripts/release.py invalidate-release
+          --commit "${CANDIDATE}" --commit "${HEAD_SHA}"
+          --commit "${EVENT_BEFORE}" --commit "${EVENT_AFTER}"
+          --description "${DESCRIPTION}" --target-url "${RUN_URL}"
+      - name: Fail the release on foreign commits
+        if: ${{ !cancelled() && needs.foreign-commits.outputs.outcome == 'foreign' }}
+        env:
+          REASON: ${{ needs.foreign-commits.outputs.reason }}
+        run: |
+          printf '%s\n' "${REASON}" >&2
+          exit 1
+
+  approval-gate:
+    if: >-
+      ${{ github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'pull_request_target' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.user.login == 'booley-release[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'release/') &&
+      contains(fromJSON('["reopened","ready_for_review","converted_to_draft","labeled","unlabeled"]'), github.event.action)) ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      ((contains(fromJSON('["Release","Confidential content"]'), github.event.workflow_run.name) &&
+      github.event.workflow_run.head_branch == 'main') ||
+      (contains(fromJSON('["Release PR review signal","Tests"]'), github.event.workflow_run.name) &&
+      startsWith(github.event.workflow_run.head_branch, 'release/'))))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    concurrency:
+      group: release-approval-gate
+      cancel-in-progress: false
+    permissions: {checks: read, contents: read, issues: read, pull-requests: read, statuses: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: main, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Gather initial approval evidence
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          evidence="${RUNNER_TEMP}/guard-evidence.json"
+          if [[ "${EVENT_NAME}" == "pull_request_target" ]]; then
+            python .github/scripts/release.py gather-guard-evidence \
+              --pull-request "${PR_NUMBER}" --version "${PR_HEAD_REF#release/}" > "${evidence}"
+          elif [[ "${WORKFLOW_NAME}" == "Release" || "${WORKFLOW_NAME}" == "Confidential content" ]]; then
+            python .github/scripts/release.py gather-guard-evidence \
+              --head-branch "" > "${evidence}"
+          else
+            python .github/scripts/release.py gather-guard-evidence \
+              --head-branch "${RUN_HEAD_BRANCH}" > "${evidence}"
+          fi
+          python -c 'import json, sys; rec = json.load(open(sys.argv[1], encoding="utf-8")); print("candidate=" + ((rec.get("tag") or {}).get("candidate") or ""))' \
+            "${evidence}" >> "${GITHUB_OUTPUT}"
+      - name: Create the release App token
+        id: app-token
+        if: ${{ !cancelled() && steps.check.outputs.candidate != '' }}
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-statuses: write
+      - name: Revalidate and publish approval status
+        if: ${{ !cancelled() && steps.check.outputs.candidate != '' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          READ_TOKEN: ${{ github.token }}
+          MAINTAINER: ${{ vars.RELEASE_MAINTAINER }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python .github/scripts/release.py publish-approval
+          --evidence "${RUNNER_TEMP}/guard-evidence.json"
+          --maintainer "${MAINTAINER}" --target-url "${RUN_URL}"

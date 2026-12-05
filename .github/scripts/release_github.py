@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 
@@ -22,7 +22,9 @@ import release_candidate
 import release_changelog
 import release_demo
 import release_readiness
+import release_readiness_evidence
 import release_tag
+import release_tag_evidence
 
 from booley.core.boundary import (
     require_dict,
@@ -38,7 +40,7 @@ _REPOSITORY = release_demo.BOOLEY_REPOSITORY
 _LABEL = "release"
 _TIMEOUT_S = 600
 _DETAIL_CHARS = 2000
-_OUTCOMES = {"skip-for-cause": "skipped for cause", "fail": "failed"}
+_OUTCOMES = {"skip-for-cause": "skipped for cause", "fail": "failed", "foreign": "failed"}
 # The scan key stays in this process: no tool it starts needs it.
 _KEY_ENV = ("BOOLEY_LEAK_GUARD_KEY_B64", "BOOLEY_LEAK_GUARD_KEY_DIR")
 
@@ -164,33 +166,38 @@ def dispatch_candidate_validation(repo: Path, target: str, candidate: str) -> li
     return lines
 
 
+def _validate_target_url(target_url: str) -> None:
+    if (
+        not target_url.startswith("https://")
+        or len(target_url) <= len("https://")
+        or any(ch.isspace() for ch in target_url)
+    ):
+        raise ValueError(f"target_url must be an https URL without whitespace, got {target_url!r}")
+
+
 def set_candidate_status(
-    repo: Path, candidate: str, state: str, description: str, target_url: str
+    repo: Path,
+    candidate: str,
+    state: str,
+    description: str,
+    target_url: str,
+    *,
+    context: str = release_tag.CANDIDATE_STATUS,
 ) -> list[str]:
-    """Set the ``booley-release/candidate`` commit status on *candidate*."""
+    """Set a ``booley-release/*`` commit status on *candidate*."""
     command = "set-candidate-status"
     with _step(command, "validate arguments"):
         if release_readiness.COMMIT.fullmatch(candidate) is None:
             raise ValueError(f"candidate must be a 40-hex commit SHA, got {candidate!r}")
         if state not in ("success", "failure"):
             raise ValueError(f"state must be 'success' or 'failure', got {state!r}")
-        if (
-            not target_url.startswith("https://")
-            or len(target_url) <= len("https://")
-            or any(ch.isspace() for ch in target_url)
-        ):
-            raise ValueError(
-                f"target_url must be an https URL without whitespace, got {target_url!r}"
-            )
+        if context not in release_tag.STATUS_CONTEXTS:
+            raise ValueError(f"unsupported status context {context!r}")
+        _validate_target_url(target_url)
     text = " ".join(description.split()) or f"candidate validation {state}"
     if len(text) > 140:
         text = text[:137] + "..."
-    payload = {
-        "context": release_tag.CANDIDATE_STATUS,
-        "state": state,
-        "description": text,
-        "target_url": target_url,
-    }
+    payload = {"context": context, "state": state, "description": text, "target_url": target_url}
     with _step(command, "post the commit status"):
         _run(
             [
@@ -205,7 +212,76 @@ def set_candidate_status(
             cwd=repo,
             stdin=json.dumps(payload),
         )
-    return [f"context={release_tag.CANDIDATE_STATUS}", f"state={state}"]
+    return [f"context={context}", f"state={state}"]
+
+
+def invalidate_release_commits(
+    repo: Path, commits: Sequence[str], description: str, target_url: str
+) -> list[str]:
+    """Post failure on branch-guard and approval statuses for each unique valid commit."""
+    command = "invalidate-release"
+    with _step(command, "validate arguments"):
+        _validate_target_url(target_url)
+        unique: list[str] = []
+        for raw in commits:
+            sha = raw.strip()
+            if not sha or sha == "0" * 40:
+                continue
+            if release_readiness.COMMIT.fullmatch(sha) is None:
+                raise ValueError(f"commit must be a 40-hex SHA, got {sha!r}")
+            if sha not in unique:
+                unique.append(sha)
+        if not unique:
+            raise ValueError("at least one commit SHA is required")
+    lines: list[str] = []
+    for sha in unique:
+        for ctx in (release_tag.BRANCH_GUARD_STATUS, release_tag.APPROVAL_STATUS):
+            set_candidate_status(repo, sha, "failure", description, target_url, context=ctx)
+        lines.append(f"invalidated={sha}")
+    return lines
+
+
+def publish_approval(
+    repo: Path,
+    initial_record: object,
+    maintainer: str,
+    target_url: str,
+    *,
+    opener: release_readiness_evidence.Opener | None = None,
+) -> list[str]:
+    """Re-gather fresh guard evidence and publish ``booley-release/approval``."""
+    command = "publish-approval"
+    with _step(command, "validate arguments"):
+        _validate_target_url(target_url)
+        target = release_tag.guard_target(initial_record)
+    if target is None:
+        return ["outcome=closed", "state=failure", "candidate=", "status=skipped"]
+    pr_number, version, initial_candidate = target
+    read_token = os.environ.get("READ_TOKEN") or os.environ.get("GH_TOKEN")
+    with _step(command, "revalidate guard evidence"):
+        fresh = release_tag_evidence.gather_guard(
+            pr_number, version, opener=opener, token=read_token
+        )
+        decision = release_tag.decide_approval(fresh, maintainer)
+    if decision.outcome == "closed":
+        return ["outcome=closed", "state=failure", "candidate=", "status=skipped"]
+    outcome, state = decision.outcome, decision.state
+    candidate, reason = decision.candidate, decision.reason
+    # Status is posted on the candidate commit (not any later commit), so a
+    # Mergify update after the candidate fails safe and requires a new run.
+    target_sha = candidate or (initial_candidate or "")
+    if initial_candidate is not None and candidate != initial_candidate:
+        outcome, state = "refused", "failure"
+        reason = (
+            f"candidate changed from {initial_candidate[:12]} "
+            f"to {candidate[:12] or 'none'} during revalidation"
+        )
+        target_sha = initial_candidate
+    if target_sha:
+        set_candidate_status(
+            repo, target_sha, state, reason, target_url, context=release_tag.APPROVAL_STATUS
+        )
+    return [f"outcome={outcome}", f"state={state}", f"candidate={target_sha}", f"reason={reason}"]
 
 
 def _report(stage: str, job_result: str, outcome: str, reason: str) -> tuple[str, str] | None:
