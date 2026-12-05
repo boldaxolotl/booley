@@ -24,7 +24,11 @@ from booley.harness.setup.skills import (
     reconcile_host_qa_skills,
     reconcile_host_skills,
 )
-from booley.runtime.docker_capacity import DockerBuildPlan, ensure_docker_build_capacity
+from booley.runtime.docker_capacity import (
+    DockerBuildPlan,
+    DockerCapacityError,
+    ensure_docker_build_capacity,
+)
 from booley.runtime.host_install import host_install_error, inspect_host_installation
 from booley.runtime.image_lifecycle import ImageLifecycleError, Intent, LifecycleResult
 from booley.runtime.image_lifecycle import Status as ImageStatus
@@ -566,6 +570,8 @@ def _reconcile_base_image(
 ) -> tuple[LifecycleResult | None, BootstrapFinding]:
     try:
         result = reconcile_images(intent, verbose=verbose, capacity_plan=capacity_plan)
+    except DockerCapacityError as exc:
+        return None, BootstrapFinding("image-capacity", BootstrapState.ERROR, str(exc))
     except ImageLifecycleError as exc:
         return None, BootstrapFinding("base-image", BootstrapState.ERROR, str(exc))
     state = {
