@@ -1288,7 +1288,9 @@ def test_deep_check_skips_when_runtime_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(
         host_diagnostics,
         "inspect_host",
-        lambda _root: host_diagnostics.HostDiagnosticResult(DiagnosticReport(()), None),
+        lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
+            DiagnosticReport(()), None
+        ),
     )
 
     result = run_doctor(tmp_path, deep=True, record_clean=True)
@@ -3202,7 +3204,9 @@ def _prepare_row(monkeypatch, row):
         monkeypatch.setattr(
             host_diagnostics,
             "inspect_host",
-            lambda _root: host_diagnostics.HostDiagnosticResult(report, None),
+            lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
+                report, None
+            ),
         )
 
 
@@ -4947,52 +4951,64 @@ def test_stale_sim_output_name_that_is_not_utf8_is_printed_escaped(tmp_path, mon
     assert finding.message.endswith(", wave.ghw, z\\xe9.vcd")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
-def test_doctor_fails_on_booley_dir_pin_mismatch(tmp_path, monkeypatch, capsys):
-    """An unpinned or retargeted linked entry is one FAIL; Doctor then stops."""
-    from booley.core import booley_dir_pin
+def _assert_symlink_refusal_text(text: str, entry: Path, target: Path) -> None:
+    for expected in (
+        str(entry),
+        str(target.resolve()),
+        "booley init",
+        "Versioned Booley Directory",
+        "recreate",
+    ):
+        assert expected in text
+
+
+def _assert_symlink_doctor_finding(result: doctor.DoctorRunResult, entry: Path, ext: Path) -> None:
+    assert result.exit_code == 1 and len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.severity is Severity.FAIL and finding.check_id == "project.booley-dir-link"
+    assert str(entry) in finding.message and str(ext.resolve()) in finding.message
+    assert all(s in finding.fix for s in ("booley init", "Versioned Booley Directory", "recreate"))
+    assert finding.fix not in finding.message
+
+
+def _assert_symlink_cli_and_flow_refusals(
+    project: Path, entry: Path, ext: Path, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from booley.flows.lint.flow import LintFlow
     from booley.harness import booley as cli
+    from booley.harness import init_cmd
 
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    project = tmp_path / "project"
-    project.mkdir()
-    for name in ("ext-a", "ext-b"):
-        (tmp_path / name).mkdir()
-        (tmp_path / name / "booley.toml").write_text("[project]\n", encoding="utf-8")
-    entry = project / ".booley"
-    entry.symlink_to(tmp_path / "ext-a", target_is_directory=True)
-    args = argparse.Namespace(verbose=False, deep=False)
-
-    unpinned = doctor.run_doctor_result(args, project)
-    booley_dir_pin.write_pin(project, booley_dir_pin.current_target(entry))
-    entry.unlink()
-    entry.symlink_to(tmp_path / "ext-b", target_is_directory=True)
-    retargeted = doctor.run_doctor_result(args, project)
-
-    for result, remedy in ((unpinned, "booley init"), (retargeted, "--repin-booley-dir")):
-        assert len(result.findings) == 1
-        finding = result.findings[0]
-        assert finding.severity is Severity.FAIL
-        assert finding.check_id == "project.booley-dir-pin"
-        assert remedy in finding.fix
-        assert finding.fix not in finding.message  # the remedy is reported once, as the fix
-        assert result.exit_code == 1
-
-    def run_cli(*argv: str, cwd: Path) -> tuple[int, str]:
+    def run_cli(*argv: str, cwd: Path) -> tuple[int, str, str]:
         monkeypatch.chdir(cwd)
         monkeypatch.setattr(sys, "argv", ["booley", *argv])
         capsys.readouterr()
-        return cli.main(), capsys.readouterr().err
+        code = cli.main()
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
 
-    # Doctor is let past the guard to report the FAIL; every other command is refused.
-    assert run_cli("doctor", cwd=project)[0] == 1
-    for command in (("session", "status"), ("targets",)):
-        code, stderr = run_cli(*command, cwd=project)
-        assert code == 2
-        assert "ERROR:" in stderr and "--repin-booley-dir" in stderr
+    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+    code, stdout, stderr = run_cli("doctor", cwd=project)
+    assert code == 1 and "project.booley-dir-pin" not in (stdout + stderr)
+    assert str(entry) in stdout and str(ext.resolve()) in stdout
 
-    # An ancestor's untrusted link is not this checkout's FAIL to report.
+    for check_only in (True, False):
+        capsys.readouterr()
+        assert init_cmd.run_init(argparse.Namespace(check_only=check_only), project) == 2
+        captured = capsys.readouterr()
+        _assert_symlink_refusal_text(captured.out + captured.err, entry, ext)
+
+    code, _out, err = run_cli("flow", "lint", cwd=project)
+    assert code == 2
+    _assert_symlink_refusal_text(err, entry, ext)
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    result = LintFlow().execute(
+        LintFlow.request_type(target="lint_dut", work_dir=project, report_dir=tmp_path / "reports")
+    )
+    assert result.exit_code != 0
+    _assert_symlink_refusal_text(result.outcome.report_text, entry, ext)
+
+    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
     inner = project / "inner"
     inner.mkdir()
     run_bounded_child(["git", "init", str(inner)], check=True)
@@ -5000,30 +5016,33 @@ def test_doctor_fails_on_booley_dir_pin_mismatch(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
-@pytest.mark.parametrize("case", ["host-linked", "host-directory", "sandbox-linked"])
-def test_doctor_warns_that_a_linked_booley_dir_is_deprecated(tmp_path, monkeypatch, case):
-    from booley.core import booley_dir_pin
-
-    venue, layout = case.split("-")
+def test_doctor_fails_on_symlinked_booley_dir(tmp_path, monkeypatch, capsys):
+    """Symlinked ``.booley`` fails Doctor (project.booley-dir-link), init, and Flows."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    write_project(tmp_path)
-    entry, ext = tmp_path / ".booley", tmp_path / "ext"
-    if layout == "linked":
-        entry.rename(ext)
-        entry.symlink_to(ext, target_is_directory=True)
-        booley_dir_pin.write_pin(tmp_path, booley_dir_pin.current_target(entry))
-    patch_doctor_environment(monkeypatch, tmp_path, entry)
-    if venue == "sandbox":
-        enter_sandbox(monkeypatch)
-        fake_sandbox_meminfo(monkeypatch, tmp_path)
-    got = {f.check_id: f for f in run_doctor(tmp_path).findings}
-    assert "project.booley-dir-pin" not in got
-    warn = got.get("project.booley-dir-link")
-    assert (warn is None) == (layout == "directory")
-    if warn:
-        assert warn.severity is Severity.WARN and str(entry) in warn.message
-        assert str(ext) in warn.message
-        assert all(s in warn.fix for s in ("booley init", "Versioned", "recreate"))
+    project, ext = tmp_path / "project", tmp_path / "ext"
+    project.mkdir()
+    ext.mkdir()
+    (ext / "booley.toml").write_bytes(b"[project]\n")
+    entry = project / ".booley"
+    entry.symlink_to(ext, target_is_directory=True)
+    args = argparse.Namespace(verbose=False, deep=False)
+
+    for in_sandbox in (False, True):
+        if in_sandbox:
+            monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+        else:
+            monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+        _assert_symlink_doctor_finding(doctor.run_doctor_result(args, project), entry, ext)
+
+    _assert_symlink_cli_and_flow_refusals(project, entry, ext, tmp_path, monkeypatch, capsys)
+
+    real = tmp_path / "real"
+    real.mkdir()
+    write_project(real)
+    patch_doctor_environment(monkeypatch, real, real / ".booley")
+    ids = {f.check_id for f in run_doctor(real).findings}
+    assert "project.booley-dir-pin" not in ids and "project.booley-dir-link" not in ids
 
 
 class TestDoctorCommonStateFromWorktree:

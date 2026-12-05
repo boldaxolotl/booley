@@ -91,9 +91,6 @@ def inspect_ui(project_root: Path) -> DiagnosticReport:
         return findings.report()
     if state is None:
         _ui_not_applicable(findings, "the Sandbox is not running")
-    elif state.vscode:
-        _not_applicable(findings, "VS Code owns the Sandbox, which has no T3 Code relay")
-        _judge_dashboard(findings, state)
     elif (
         state.t3 in ("off", incontainer_setup.T3_PORT_TAKEN)
         and state.relay is None
@@ -166,10 +163,7 @@ def _judge_dashboard(findings: Findings, state: session_runtime.UiState) -> None
     if state.dashboard == "skipped":
         findings.skip("Dashboard check not applicable - the Sandbox allows no Agent CLI")
         return
-    # `session up` runs no hook in a Sandbox VS Code owns; the start hook VS Code runs does.
     remedy = "run `booley session up`"
-    if state.vscode:
-        remedy = "run `Dev Containers: Rebuild Container` in VS Code"
     if state.dashboard == "off":
         findings.fail(
             f"Dashboard does not answer on {_DASHBOARD}", f"{remedy}, which starts the Dashboard"

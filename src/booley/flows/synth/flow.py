@@ -2,7 +2,7 @@
 
 Wraps the Yosys synthesis flow (sv2v + Yosys + ABC) with structured reporting,
 critical-condition detection, and optional delta computation against a baseline
-git ref. The baseline is synthesized in a throwaway ``git worktree`` (see
+git ref. The baseline is synthesized in a throwaway commit export (see
 :mod:`booley.flows.baseline_worktree`) rather than by checking the ref out in place, so
 ``--baseline`` never touches the caller's working tree.
 
@@ -158,7 +158,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class _PlannedSynthRecipe:
-    """Resolved synthesis recipe retained for candidate execution."""
+    """Resolved synthesis recipe for one planning or execution pass."""
 
     command: tuple[str, ...]
     resolved: Any
@@ -1375,11 +1375,17 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """Freeze the normalized recipe and source evidence for one Target."""
         snapshot = synthesis_recipe_snapshot(resolved, self.args, target=target)
         recipe_fingerprint = synthesis_recipe_snapshot_fingerprint(snapshot)
+        source_revision = (
+            getattr(self, "_baseline_full_sha", None)
+            if getattr(self, "_execution_role", "candidate") == "baseline"
+            else None
+        )
         run_evidence = build_flow_run_evidence(
             flow=self.name,
             target=target,
             recipe_sha256=recipe_fingerprint,
             work_dir=Path(self.args.work_dir),
+            source_revision=source_revision,
         )
         evidence = getattr(self, "_recipe_evidence", None)
         if evidence is None:
@@ -1541,29 +1547,23 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if getattr(self, "_execution_role", "candidate") == "candidate":
             self.record_eda_tool(target, "yosys")
 
+        if getattr(self, "_recipe_evidence", None) is not None:
+            self._recipe_evidence.pop(target, None)
+
         # FuseSoC resolution happens in-process now (decision 4); a setup failure
         # becomes an infra error for this target, not an unhandled crash of the
         # whole _run.
         try:
-            planned = None
-            if getattr(self, "_execution_role", "candidate") == "candidate":
-                planned = getattr(self, "_planned_candidate_synth_recipes", {}).get(target)
-            if planned is None:
-                planned = self._resolve_synth_recipe(target)
-            else:
-                # The recipe was resolved before baseline execution. Refresh
-                # only invocation-local evidence, retaining those planned inputs.
-                self._record_recipe_evidence(target, planned.resolved)
+            planned = self._resolve_synth_recipe(target)
             cmd = list(planned.command)
-        except fusesoc_registry.TargetResolutionError as exc:
+        except fusesoc_registry.FuseSocError as exc:
             logger.warning("Synth %s: FuseSoC resolution failed: %s", target, exc)
             return _infra_metrics(str(exc)), str(exc)
-        except BoundaryError as exc:
-            # Wrong-typed [flows.synth] knob in booley.toml — a config
-            # error, not a synthesis failure. Surfaced like a resolution failure
-            # (returncode-2 infra error) so the fix-hint reaches the report
-            # instead of crashing the whole Flow run.
-            logger.warning("Synth %s: invalid Flow config: %s", target, exc)
+        except (BoundaryError, OSError, ValueError) as exc:
+            # Wrong-typed [flows.synth] knob or invalid source/constraint input —
+            # surfaced as a returncode-2 infra error so the fix-hint reaches the
+            # report instead of crashing the whole Flow run.
+            logger.warning("Synth %s: invalid Flow config or inputs: %s", target, exc)
             return _infra_metrics(str(exc)), str(exc)
 
         from booley.flows.terminal_progress import announce_unit, observe_logs
@@ -2178,8 +2178,9 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         return None
 
     def _begin_run(self, targets: list[str], /) -> None:  # noqa: ARG002 — overrides ImplementationFlow._begin_run
-        """Reset the per-run baseline state so a reused instance never leaks a stale value."""
+        """Reset per-run state so a reused instance never leaks a stale value."""
         self._baseline_timing = {}
+        self._recipe_evidence = {}
 
     def _result_text(
         self,
@@ -2305,14 +2306,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             for argument in normalize_plan_argv(planned.command, root)
         )
 
-    def _plan_candidate_unit(
-        self, target: str, revision: str | None, recipes: dict[str, _PlannedSynthRecipe]
-    ) -> WorkUnitPlan:
-        """Plan one candidate Target: in scratch for a dry run, else under its lease."""
+    def _plan_candidate_unit(self, target: str, revision: str | None) -> WorkUnitPlan:
+        """Plan one candidate Target in invocation-owned disposable scratch."""
         with self._candidate_plan_workspace(target) as build_root:
             planned = self._resolve_synth_recipe(target, build_root=build_root)
-            if build_root is None:
-                recipes[target] = planned
             return self._synth_work_unit(target, planned, role="candidate", revision=revision)
 
     def _plan_implementation(self, targets: list[str]) -> FlowPlan:
@@ -2321,26 +2318,17 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         baseline_units: list[WorkUnitPlan] = []
         errors: list[str] = []
         candidate_revision = git_full_sha("HEAD", Path(self.args.work_dir))
-        candidate_recipes: dict[str, _PlannedSynthRecipe] = {}
         for target in targets:
             try:
-                candidate_units.append(
-                    self._plan_candidate_unit(target, candidate_revision, candidate_recipes)
-                )
-            except (
-                BoundaryError,
-                edam.WorkRootLeaseError,
-                fusesoc_registry.FuseSocError,
-                OSError,
-                ValueError,
-            ) as exc:
+                candidate_units.append(self._plan_candidate_unit(target, candidate_revision))
+            except (BoundaryError, fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"candidate {target}: {exc}")
-        self._planned_candidate_synth_recipes = candidate_recipes
 
         baseline_ref = self.args.baseline
         if baseline_ref:
             baseline_units, baseline_errors = self._plan_synth_baselines(baseline_ref)
             errors.extend(baseline_errors)
+        self._recipe_evidence = {}
         return FlowPlan(
             flow="synth",
             mode="implementation",
@@ -2360,7 +2348,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         revision = git_full_sha(baseline_ref, project_root) or baseline_ref
         candidate_handles = self._target_handles
         candidate_refs = self._target_execution_refs
-        candidate_evidence = dict(getattr(self, "_recipe_evidence", {}))
         try:
             with baseline_worktree(
                 project_root, baseline_ref, paired_project=self._paired_project_baseline
@@ -2395,7 +2382,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             self.args.work_dir = project_root
             self._target_handles = candidate_handles
             self._target_execution_refs = candidate_refs
-            self._recipe_evidence = candidate_evidence
         return units, errors
 
     def _publish_baseline_timing(

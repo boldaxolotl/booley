@@ -12,7 +12,7 @@ FPGA Flow owns its fixed Vivado backend; the resolved Target's EDA-selection
 field controls FuseSoC resolution inputs, not the implementation backend.
 
 ``--baseline <ref>`` re-implements the design at a past commit in a throwaway
-``git worktree`` (see :mod:`booley.flows.baseline_worktree`) rather than checking the ref
+commit export (see :mod:`booley.flows.baseline_worktree`) rather than checking the ref
 out in place, so it never disturbs the caller's tree (ADR 0012).
 """
 
@@ -20,11 +20,14 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
+
+from fusesoc.vlnv import Vlnv
 
 from booley.core.boundary import as_float, as_int, as_str, require_bool
 from booley.core.build_paths import work_root_for
@@ -275,26 +278,17 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         baseline_units: list[WorkUnitPlan] = []
         errors: list[str] = []
         candidate_revision = git_full_sha("HEAD", Path(self.args.work_dir))
-        candidate_recipes: dict[str, ResolvedFpgaRecipe] = {}
         for target in targets:
             try:
                 with self._candidate_plan_workspace(target) as build_root:
                     recipe = self._resolve_fpga_recipe(target, build_root=build_root)
-                    if build_root is None:
-                        candidate_recipes[target] = recipe
                     candidate_units.append(
                         self._fpga_work_unit(
                             target, recipe, role="candidate", revision=candidate_revision
                         )
                     )
-            except (
-                edam_layer.WorkRootLeaseError,
-                fusesoc_registry.FuseSocError,
-                OSError,
-                ValueError,
-            ) as exc:
+            except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"candidate {target}: {exc}")
-        self._planned_candidate_fpga_recipes = candidate_recipes
 
         baseline_ref = self.args.baseline
         if baseline_ref:
@@ -371,6 +365,11 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             resolved.flow_options, override=getattr(self.args, "ppa_profile", None), target=target
         )
         snapshot = fpga_recipe_snapshot(resolved, target=target, profile=ppa_profile)
+        source_revision = (
+            getattr(self, "_baseline_full_sha", None)
+            if getattr(self, "_execution_role", "candidate") == "baseline"
+            else None
+        )
         return ResolvedFpgaRecipe(
             target=target,
             resolved=resolved,
@@ -385,7 +384,9 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             ppa_profile=ppa_profile,
             recipe_snapshot=snapshot,
             recipe_fingerprint=fpga_recipe_snapshot_fingerprint(snapshot),
-            source_evidence=run_evidence.capture_flow_source_evidence(work_dir, target),
+            source_evidence=run_evidence.capture_flow_source_evidence(
+                work_dir, target, source_revision=source_revision
+            ),
             reachable_dirs=self._reachable_dirs(target, resolved, sources, include_dirs),
         )
 
@@ -411,6 +412,10 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         work_dir = Path(self.args.work_dir)
         selected_root = build_root or work_root_for(work_dir, self.name, target, variant="fusesoc")
         handle = self._target_handle(target)
+        if build_root is None:
+            core_export_root = selected_root / Vlnv(handle.vlnv).sanitized_name
+            if core_export_root.exists():
+                shutil.rmtree(core_export_root)
         runner = setup_runner(self.name, target, "fpga_prepare")
         ref = getattr(self, "_target_execution_refs", {}).get(target)
         # The Target's judgment covers only Vivado: the setup keeps its own outcome.
@@ -429,7 +434,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
 
         announce_unit(f"{getattr(self, '_execution_role', 'candidate')}: configure", target=target)
         work_dir = Path(self.args.work_dir)
-        recipe = self._fpga_recipe_for_execution(target)
+        recipe = self._resolve_fpga_recipe(target)
         work_root = work_root_for(work_dir, "fpga", target)
         edam = self._materialize_fpga_project(recipe, work_root)
         fingerprint = fpga_cache.input_fingerprint(
@@ -465,14 +470,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                 self._target_handle(target), recipe.resolved
             ).spelled_from(recipe.resolved.build_root, work_root),
         )
-
-    def _fpga_recipe_for_execution(self, target: str) -> ResolvedFpgaRecipe:
-        """Reuse a planned candidate recipe or resolve the active execution revision."""
-        if getattr(self, "_execution_role", "candidate") == "candidate":
-            planned = getattr(self, "_planned_candidate_fpga_recipes", {}).get(target)
-            if planned is not None:
-                return planned
-        return self._resolve_fpga_recipe(target)
 
     def _materialize_fpga_project(
         self, recipe: ResolvedFpgaRecipe, work_root: Path

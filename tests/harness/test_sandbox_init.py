@@ -273,7 +273,6 @@ def test_sandbox_init_worktree_policy_follows_local_git(
     [
         ["--seed"],
         ["--force"],
-        ["--repin-booley-dir"],
         ["--scaffold", "uart"],
         ["--provider", "claude"],
         ["--auth", "subscription"],

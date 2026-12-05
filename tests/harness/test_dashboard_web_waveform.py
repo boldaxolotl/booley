@@ -1,4 +1,4 @@
-"""`booley dashboard`: the trace-info and window routes, behind the `waveform-view` flag."""
+"""`booley dashboard`: the trace-info, window, and waveform routes."""
 
 from __future__ import annotations
 
@@ -7,31 +7,23 @@ import hashlib
 import json
 import os
 import shutil
-import socket
-import threading
-import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-import uvicorn
 from starlette.testclient import TestClient
 
 from booley.bwave import sessions
-from booley.config.feature_flags import enabled_features
-from tests.bwave.gui_view_support import isolate_dashboard_probe
 from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
 from tests.bwave.session_store_support import isolate_temporary_store
 from tests.conftest import MINIMAL_FST_BYTES, symlink_or_skip
 from tests.harness import test_dashboard_web as web_tests
 from tests.harness.test_dashboard_web import _web
-from tests.time_budget import scaled
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 world = web_tests.world
 
-FLAG = "waveform-view"
 WINDOW = {"start": 10, "end": 20, "columns": 3, "rows": []}
 LISTING = {
     "data": {
@@ -49,16 +41,8 @@ LISTING = {
 }
 
 
-def _client(world, feature_flags, *, on=True) -> TestClient:
-    if on:
-        feature_flags.enable(world.booley, FLAG)
-    app = _web().create_app(
-        world.main,
-        world.booley,
-        proc_root=world.proc,
-        cgroup=world.cgroup,
-        features=enabled_features(world.main),
-    )
+def _client(world) -> TestClient:
+    app = _web().create_app(world.main, world.booley, proc_root=world.proc, cgroup=world.cgroup)
     return TestClient(app, base_url="http://127.0.0.1:8090")
 
 
@@ -165,7 +149,7 @@ _ALL_ROUTES = pytest.mark.parametrize(
 @pytest.mark.parametrize("which", ["main", "linked"])
 @_NAMERS
 def test_point_returns_exact_value_at_tick_for_a_session_or_job_trace(
-    world, feature_flags, tmp_path, monkeypatch, which, name
+    world, tmp_path, monkeypatch, which, name
 ):
     fake = fake_native_binary(tmp_path / "engine", monkeypatch)
 
@@ -225,7 +209,7 @@ def test_point_returns_exact_value_at_tick_for_a_session_or_job_trace(
     checkout = world.main if which == "main" else world.wt
     trace = name(world, checkout)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = _point(client, checkout, trace, rows=["tb.clk%b", "tb.temp%h"], tick=12)
         at_end = _point(client, checkout, trace, rows=["tb.clk%b", "tb.temp%h"], tick=u64_max)
 
@@ -266,13 +250,13 @@ def test_point_returns_exact_value_at_tick_for_a_session_or_job_trace(
 @pytest.mark.parametrize("which", ["main", "linked"])
 @_NAMERS
 def test_window_answers_for_a_trace_a_session_or_job_names(
-    world, feature_flags, tmp_path, monkeypatch, which, name
+    world, tmp_path, monkeypatch, which, name
 ):
     fake = _engine(tmp_path, monkeypatch)
     checkout = world.main if which == "main" else world.wt
     trace = name(world, checkout)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = _window(client, checkout, trace, rows=["tb.clk%h", "tb.dut.data[7:0]%b"])
 
     assert response.status_code == 200, response.text
@@ -292,14 +276,14 @@ def test_window_answers_for_a_trace_a_session_or_job_names(
 @pytest.mark.parametrize("which", ["main", "linked"])
 @_NAMERS
 def test_trace_info_answers_for_a_trace_a_session_or_job_names(
-    world, feature_flags, tmp_path, monkeypatch, which, name
+    world, tmp_path, monkeypatch, which, name
 ):
     fake = _engine(tmp_path, monkeypatch)
     checkout = world.main if which == "main" else world.wt
     trace = name(world, checkout)
     rows = ["tb.gen[0].x", "tb.dut.data[7:0]", "tb.clk", "tb.gone"]
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = _info(client, checkout, trace, rows)
 
     widths = [4, 8, 1, None]
@@ -378,13 +362,13 @@ def _nul(world, tmp_path):
 )
 @_ALL_ROUTES
 def test_waveform_routes_refuse_a_trace_no_session_or_job_of_the_worktree_names(
-    world, feature_flags, tmp_path, monkeypatch, send, case, status
+    world, tmp_path, monkeypatch, send, case, status
 ):
     fake = _engine(tmp_path, monkeypatch)
     isolate_temporary_store(monkeypatch, tmp_path)
     worktree, trace = case(world, tmp_path)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = send(client, worktree, trace)
 
     assert (response.status_code, response.headers["content-type"]) == (status, "application/json")
@@ -397,14 +381,12 @@ def test_waveform_routes_refuse_a_trace_no_session_or_job_of_the_worktree_names(
         assert not trace.exists()
 
 
-def test_trace_info_reads_a_job_that_finished_after_a_refusal(
-    world, feature_flags, tmp_path, monkeypatch
-):
+def test_trace_info_reads_a_job_that_finished_after_a_refusal(world, tmp_path, monkeypatch):
     _engine(tmp_path, monkeypatch)
     reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports"
     trace = reports / "sim" / "run-1" / "targets" / "uart" / "trace.fst"
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         before = _info(client, world.wt, trace)
         assert _recorded(world, world.wt) == trace
         after = _info(client, world.wt, trace)
@@ -416,9 +398,7 @@ def test_trace_info_reads_a_job_that_finished_after_a_refusal(
     assert answers == [404, 200, 200, 404], before.text
 
 
-def test_trace_info_follows_a_job_named_symlink_as_it_points_now(
-    world, feature_flags, tmp_path, monkeypatch
-):
+def test_trace_info_follows_a_job_named_symlink_as_it_points_now(world, tmp_path, monkeypatch):
     _engine(tmp_path, monkeypatch)
     target = _recorded(world, world.wt).parent
     first, second, link = (tmp_path / name for name in ("a.fst", "b.fst", "link.fst"))
@@ -427,7 +407,7 @@ def test_trace_info_follows_a_job_named_symlink_as_it_points_now(
     symlink_or_skip(link, first)
     _projection(target, str(link))
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         before = [_info(client, world.wt, trace).status_code for trace in (first, second)]
         link.unlink()
         symlink_or_skip(link, second)
@@ -436,9 +416,7 @@ def test_trace_info_follows_a_job_named_symlink_as_it_points_now(
     assert (before, after) == ([200, 404], [404, 200])
 
 
-def test_unreadable_job_evidence_names_nothing_and_spares_the_rest(
-    world, feature_flags, tmp_path, monkeypatch
-):
+def test_unreadable_job_evidence_names_nothing_and_spares_the_rest(world, tmp_path, monkeypatch):
     _engine(tmp_path, monkeypatch)
     trace = _recorded(world, world.wt)
     web_tests._job(world, "run-2", world.wt, report={})  # a Job with no targets/ directory
@@ -451,7 +429,7 @@ def test_unreadable_job_evidence_names_nothing_and_spares_the_rest(
     (shaped / "simulation.json").write_bytes(b'{"tests": {}}')
     (shaped / "trace.fst").write_bytes(MINIMAL_FST_BYTES)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         named = _info(client, world.wt, trace)
         unnamed = _info(client, world.wt, shaped / "trace.fst")
 
@@ -460,13 +438,11 @@ def test_unreadable_job_evidence_names_nothing_and_spares_the_rest(
 
 @pytest.mark.parametrize(("host", "status"), [("evil.example", 403), ("localhost:8090", 200)])
 @_ALL_ROUTES
-def test_waveform_routes_refuse_a_foreign_host(
-    world, feature_flags, tmp_path, monkeypatch, send, host, status
-):
+def test_waveform_routes_refuse_a_foreign_host(world, tmp_path, monkeypatch, send, host, status):
     fake = _engine(tmp_path, monkeypatch)
     trace = _named(world.wt)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = send(client, world.wt, trace, Host=host)
 
     assert response.status_code == status
@@ -510,27 +486,21 @@ def _assert_waveform_assets(client: TestClient, html_text: str) -> None:
     [_info, _window, _point, _record, _page, _open],
     ids=["info", "window", "point", "record", "page", "open"],
 )
-def test_waveform_routes_are_unknown_while_the_flag_is_off(
-    world, feature_flags, tmp_path, monkeypatch, send
-):
+def test_waveform_routes_are_served_by_default(world, tmp_path, monkeypatch, send):
     _engine(tmp_path, monkeypatch)
     trace = _named(world.wt)
 
-    with _client(world, feature_flags, on=False) as client:
-        off = send(client, world.wt, trace)
-        unknown = client.get("/api/no-such-route")
-    with _client(world, feature_flags) as client:
-        on = send(client, world.wt, trace)
-        assert (off.status_code, off.content) == (unknown.status_code, unknown.content)
-        assert on.status_code == 200
+    with _client(world) as client:
+        response = send(client, world.wt, trace)
+        assert response.status_code == 200
         if send is _page:
-            assert on.headers["content-type"].startswith("text/html")
-            assert on.headers["content-security-policy"] == "default-src 'self'"
-            _assert_waveform_assets(client, on.text)
+            assert response.headers["content-type"].startswith("text/html")
+            assert response.headers["content-security-policy"] == "default-src 'self'"
+            _assert_waveform_assets(client, response.text)
 
 
 def test_waveform_routes_resolve_view_record_and_enforce_limits_and_refusals(
-    world, feature_flags, tmp_path, monkeypatch
+    world, tmp_path, monkeypatch
 ):
     from booley.bwave import view_records, view_url
 
@@ -563,7 +533,7 @@ def test_waveform_routes_resolve_view_record_and_enforce_limits_and_refusals(
     )
     rec = view_records.write_view_record(world.wt, sel)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         r_rec = client.get(
             "/api/waveform/record", params={"worktree": str(world.wt), "record": rec.record_id}
         )
@@ -660,15 +630,13 @@ def test_waveform_routes_resolve_view_record_and_enforce_limits_and_refusals(
     assert "--signals=tb.clk%b" in pt_call.args and "--signals=tb.dut.data[7:0]%h" in pt_call.args
 
 
-def test_view_record_named_trace_is_isolated_to_its_worktree(
-    world, feature_flags, tmp_path, monkeypatch
-):
+def test_view_record_named_trace_is_isolated_to_its_worktree(world, tmp_path, monkeypatch):
     fake = _engine(tmp_path, monkeypatch)
     trace = _view_record(world, world.main)
     main_views = world.main / ".booley" / ".runtime" / "bwave" / "views"
     rec_id = next(main_views.glob("*.json")).stem
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         # Linked worktree cannot read main's record or inline-access main's record-only trace.
         assert (
             client.get(
@@ -701,7 +669,6 @@ def _gui_ns(target: str | None = None, **kwargs: object) -> argparse.Namespace:
         signals=kwargs.pop("signals", []),
         time=kwargs.pop("time", None),
         cursor=kwargs.pop("cursor", None),
-        append=kwargs.pop("append", False),
         no_clock=kwargs.pop("no_clock", False),
         groups=kwargs.pop("groups", []),
         max_signals=kwargs.pop("max_signals", None),
@@ -753,14 +720,12 @@ def _setup_long_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_routes(
-    world, feature_flags, tmp_path, monkeypatch, capsys
+    world, tmp_path, monkeypatch, capsys
 ):
     from booley.bwave import cli as bwave
     from booley.bwave import view_url as vu
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    isolate_dashboard_probe(monkeypatch)
-    feature_flags.enable(world.booley, FLAG)
     _setup_long_fake(tmp_path, monkeypatch)
     monkeypatch.chdir(world.main)
 
@@ -798,63 +763,19 @@ def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_ro
         bwave.cmd_gui(_gui_ns(str(bad_vcd)))
     assert bad_sibling.read_bytes() == b"keep-on-failure"
 
-    with _client(world, feature_flags, on=False) as client:
+    with _client(world) as client:
         for ref in (long_ref, fst_ref, vcd_ref):
             _assert_record_routes(client, world.main, world.wt, ref.record)
 
 
-def test_bwave_gui_reports_flag_mismatch_with_running_dashboard_server(
-    world, feature_flags, tmp_path, monkeypatch, capsys
-):
-    from booley.bwave import cli as bwave
-
-    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    app = _web().create_app(
-        world.main, world.booley, proc_root=world.proc, cgroup=world.cgroup, features=frozenset()
-    )
-    sock = socket.create_server(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + scaled(10.0)
-        while not server.started and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert server.started
-        from booley.bwave import gui_view
-
-        monkeypatch.setattr(  # boundary: redirect Dashboard loopback probe to ephemeral test port
-            gui_view, "DASHBOARD_PORT", port
-        )
-        feature_flags.enable(world.booley, FLAG)
-        _named(world.main)
-        monkeypatch.chdir(world.main)
-
-        with pytest.raises(SystemExit) as exc:
-            bwave.cmd_gui(_gui_ns("@a"))
-        assert exc.value.code == 1
-        out, err = capsys.readouterr()
-        assert out == ""
-        assert "restart" in err.lower()
-        views_dir = world.booley / ".runtime" / "bwave" / "views"
-        assert not views_dir.exists() or list(views_dir.glob("*.json")) == []
-    finally:
-        server.should_exit = True
-        thread.join(timeout=scaled(10.0))
-        sock.close()
-
-
 def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
-    world, feature_flags, tmp_path, monkeypatch, capsys
+    world, tmp_path, monkeypatch, capsys
 ):
     from booley.bwave import cli as bwave
     from booley.bwave import view_url as vu
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    isolate_dashboard_probe(monkeypatch)
     _engine(tmp_path, monkeypatch)
-    feature_flags.enable(world.wt / ".booley", FLAG)
     trace = _named(world.wt)
     monkeypatch.chdir(world.wt)
 
@@ -865,7 +786,7 @@ def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
     assert Path(parsed.worktree).resolve() == world.wt.resolve()
 
     parts = urlsplit(url)
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         page = client.get(f"{parts.path}?{parts.query}")
         assert page.status_code == 200
         assert page.headers["content-type"].startswith("text/html")
@@ -874,14 +795,12 @@ def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
 
 
 def test_bwave_gui_directory_vcd_progress_and_failed_conversion(
-    world, feature_flags, tmp_path, monkeypatch, capsys
+    world, tmp_path, monkeypatch, capsys
 ):
     from booley.bwave import cli as bwave
     from booley.bwave import view_url as vu
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    isolate_dashboard_probe(monkeypatch)
-    feature_flags.enable(world.booley, FLAG)
     _setup_long_fake(tmp_path, monkeypatch)
     monkeypatch.chdir(world.main)
 
@@ -904,14 +823,10 @@ def test_bwave_gui_directory_vcd_progress_and_failed_conversion(
     assert "queryable .fst store" in str(exc.value)
 
 
-def test_bwave_gui_refuses_missing_worktree_booley_dir(
-    world, feature_flags, tmp_path, monkeypatch
-):
+def test_bwave_gui_refuses_missing_worktree_booley_dir(world, tmp_path, monkeypatch):
     from booley.bwave import cli as bwave
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    isolate_dashboard_probe(monkeypatch)
-    feature_flags.enable(world.booley, FLAG)
     monkeypatch.setenv("BOOLEY_DIR", str(world.booley))
     shutil.rmtree(world.wt / ".booley")
     _setup_long_fake(tmp_path, monkeypatch)
@@ -933,14 +848,12 @@ def test_bwave_gui_refuses_missing_worktree_booley_dir(
 
 
 def test_bwave_gui_and_dashboard_retry_listing_past_one_million_signals(
-    world, feature_flags, tmp_path, monkeypatch, capsys
+    world, tmp_path, monkeypatch, capsys
 ):
     from booley.bwave import cli as bwave
     from booley.bwave import view_url as vu
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    isolate_dashboard_probe(monkeypatch)
-    feature_flags.enable(world.booley, FLAG)
     monkeypatch.chdir(world.main)
     trace = _named(world.main)
 
@@ -977,7 +890,7 @@ def test_bwave_gui_and_dashboard_retry_listing_past_one_million_signals(
     assert isinstance(sel, vu.ViewSelection)
     assert [r.name for r in sel.rows] == ["tb.clk", "tb.a"]
 
-    with _client(world, feature_flags, on=False) as client:
+    with _client(world) as client:
         resp = _info(client, world.main, trace)
         assert resp.status_code == 200, resp.text
         assert resp.json()["rows"] == [{"name": "tb.clk", "width": 1}]
@@ -1098,12 +1011,12 @@ def _seed_sim_card_jobs(world, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
 
 
 def test_sim_job_result_card_maps_recorded_traces_and_omits_missing_or_deleted(
-    world, feature_flags, tmp_path, monkeypatch
+    world, tmp_path, monkeypatch
 ):
     _engine(tmp_path, monkeypatch)
     single_trace, st_first, st_second, st_link = _seed_sim_card_jobs(world, tmp_path)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         rows = _snapshot_by_run(client, world.wt)
         assert [item["label"] for item in rows["run-single"]["links"]] == ["Waveform"]
         assert [item["label"] for item in rows["run-dedup"]["links"]] == ["Waveform"]
@@ -1134,7 +1047,7 @@ def test_sim_job_result_card_maps_recorded_traces_and_omits_missing_or_deleted(
 
 @pytest.mark.parametrize("which", ["main", "linked"])
 def test_sim_card_waveform_link_opens_default_view_and_unbuilt_store_shows_note(
-    world, feature_flags, tmp_path, monkeypatch, which
+    world, tmp_path, monkeypatch, which
 ):
     from booley.bwave import view_url
 
@@ -1163,7 +1076,7 @@ def test_sim_card_waveform_link_opens_default_view_and_unbuilt_store_shows_note(
         / "raw.vcd"
     )
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         rows = _snapshot_by_run(client, checkout)
         assert fake.calls() == []  # snapshot never invokes bwave or builds stores
         assert rows["run-vcd"]["links"] == [
@@ -1218,7 +1131,9 @@ def test_sim_card_waveform_link_opens_default_view_and_unbuilt_store_shows_note(
         assert rec.status_code == 200 and rec.json()["record"] == parsed.record
 
 
-def test_sim_result_cards_are_unchanged_with_flag_off(world, feature_flags, tmp_path, monkeypatch):
+def test_sim_result_cards_render_waveform_link_and_unbuilt_note_by_default(
+    world, tmp_path, monkeypatch
+):
     _engine(tmp_path, monkeypatch)
     reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
     for run_id, fname, payload in (
@@ -1230,32 +1145,22 @@ def test_sim_result_cards_are_unchanged_with_flag_off(world, feature_flags, tmp_
         _write_sim_projection(tdir, [{"name": "t0", "trace": fname}])
         (tdir / fname).write_bytes(payload)
 
-    with _client(world, feature_flags, on=False) as client:
-        off_reply = web_tests._reply(client, world.wt)
+    with _client(world) as client:
+        reply = web_tests._reply(client, world.wt)
         js = web_tests._page_js(client)
-    off_jobs = {row["run_id"]: row for row in off_reply["body"]["results"]["jobs"]}
-    assert off_jobs["run-built"]["links"] == [] and off_jobs["run-vcd"]["links"] == []
-    off_probe = web_tests._run_page(
-        js, {"search": web_tests._search(world.wt), "responses": [off_reply]}, tmp_path / "off"
+    jobs = {row["run_id"]: row for row in reply["body"]["results"]["jobs"]}
+    assert [item["label"] for item in jobs["run-built"]["links"]] == ["Waveform"]
+    assert "note" in jobs["run-vcd"]["links"][0]
+    probe = web_tests._run_page(
+        js, {"search": web_tests._search(world.wt), "responses": [reply]}, tmp_path / "default"
     )
-    assert "Waveform" not in off_probe["renders"][0]
-    assert "card-link-note" not in off_probe["renders"][0]
-    assert 'class="card-link report-link"' in off_probe["renders"][0]
-
-    with _client(world, feature_flags, on=True) as client:
-        on_reply = web_tests._reply(client, world.wt)
-    on_jobs = {row["run_id"]: row for row in on_reply["body"]["results"]["jobs"]}
-    assert on_jobs["run-built"]["links"][0]["label"] == "Waveform"
-    assert "note" in on_jobs["run-vcd"]["links"][0]
-    on_probe = web_tests._run_page(
-        js, {"search": web_tests._search(world.wt), "responses": [on_reply]}, tmp_path / "on"
-    )
-    assert 'class="card-link"' in on_probe["renders"][0]
-    assert 'class="card-link-note"' in on_probe["renders"][0]
+    assert 'class="card-link report-link"' in probe["renders"][0]
+    assert 'class="card-link"' in probe["renders"][0]
+    assert 'class="card-link-note"' in probe["renders"][0]
 
 
 def test_waveform_open_returns_json_errors_on_bad_listing_empty_trace_and_write_failure(
-    world, feature_flags, tmp_path, monkeypatch
+    world, tmp_path, monkeypatch
 ):
     fake = _engine(tmp_path, monkeypatch)
     reports = world.booley / "job_logs" / "sess1" / ".runtime" / "flow-reports" / "sim"
@@ -1269,7 +1174,7 @@ def test_waveform_open_returns_json_errors_on_bad_listing_empty_trace_and_write_
         fake.rules = [rule for rule in fake.rules if rule["words"] != ["list"]]
         fake.answer("list", stdout=payload)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         _set_list("{not-json")
         bad = _open(client, world.wt, trace, follow_redirects=False)
         assert bad.status_code == 500 and "error" in bad.json()

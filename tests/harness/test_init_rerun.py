@@ -665,7 +665,7 @@ class TestWindowsProjectDataLineEndings:
         self._assert_safe_and_linked(repo, hardlink=force_hardlink_fallback)
 
 
-@pytest.mark.parametrize("stale", ["none", "headless", "vscode"])
+@pytest.mark.parametrize("stale", ["none", "headless"])
 def test_image_convergence_reports_live_sandbox_drift(repo, monkeypatch, capsys, stale):
     image = pi.project_image_name(repo)
     changed = LifecycleResult(
@@ -674,9 +674,7 @@ def test_image_convergence_reports_live_sandbox_drift(repo, monkeypatch, capsys,
         status=ImageLifecycleStatus.CHANGED,
         changed_images=(image,),
     )
-    name = {"none": None, "headless": sr.session_container_name(repo), "vscode": "vsc-editor"}[
-        stale
-    ]
+    name = sr.session_container_name(repo) if stale == "headless" else None
     stale_sessions = [name] if name else []
     monkeypatch.setattr(init_cmd.image_lifecycle, "reconcile_planned", lambda *a, **k: changed)
     monkeypatch.setattr(sr, "sessions_on_stale_image", lambda root, selected: stale_sessions)
@@ -689,11 +687,6 @@ def test_image_convergence_reports_live_sandbox_drift(repo, monkeypatch, capsys,
     if stale == "headless":
         assert f"'{name}'" in output
         assert "To restart it on the image just built, run `booley session refresh`" in output
-    elif stale == "vscode":
-        assert (
-            "To restart it on the image just built, use Dev Containers: Rebuild Container."
-            in output
-        )
     else:
         assert "keeps serving it" not in output
 
@@ -1278,21 +1271,6 @@ def test_scaffold_removal_failure_keeps_the_exclusion(repo, monkeypatch, capsys)
     assert (repo / ".booley/.git").is_dir()
 
 
-def test_scaffold_leaves_symlinked_booley_footprint(repo, monkeypatch, capsys, tmp_path):
-    """A symlinked `.booley` with a hidden footprint is left alone with a warning."""
-    _plain_init_with_legacy_hidden_layout(repo)
-    real = tmp_path / "pinned"
-    (repo / ".booley").rename(real)
-    symlink_or_skip(repo / ".booley", real)
-    capsys.readouterr()
-
-    init_cmd.run_init(_after_init_scaffold_args(), repo)
-
-    assert "is a symlink; leaving its hidden layout as is" in capsys.readouterr().out
-    assert (real / ".git").is_dir()
-    assert "/.booley" in _exclude_lines(repo)
-
-
 def test_scaffold_ownership_conflict_keeps_hidden_layout(repo, monkeypatch, capsys):
     """Refusals precede the destructive step: a blocked write leaves the footprint."""
     _plain_init_with_legacy_hidden_layout(repo)
@@ -1582,3 +1560,24 @@ def test_gitignore_backfill_asks_for_a_commit_and_commits_nothing(repo, capsys, 
     assert git(repo, "status", "--porcelain", "--", ".booley/.gitignore") == status
     _initialize(repo)
     assert "review and commit" not in capsys.readouterr().out
+
+
+def test_seed_refuses_external_booley_dir_before_image_work(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    external = repo.parent / "external-booley"
+    external.mkdir()
+    monkeypatch.setenv("BOOLEY_DIR", str(external))
+    reset_cache()
+    args = _init_args()
+    args.seed = True
+
+    rc = init_cmd.run_init(args, repo)
+
+    output = capsys.readouterr().out
+    assert rc == 2
+    assert "BOOLEY_DIR" in output
+    assert str(external) in output
+    assert "unset" in output and ".booley" in output
+    assert "Sandbox Image lifecycle" not in output
+    assert "docker_image" not in output

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from booley.runtime.booley_dir import (
     crossed_booley_dir_entry,
     is_main_checkout,
     reset_cache,
+    resolve_authoritative_booley_dir,
     resolve_booley_dir,
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
@@ -109,16 +111,6 @@ class TestEnvVarOverride:
         monkeypatch.setenv("BOOLEY_DIR", str(global_project))
 
         assert checkout_runtime_dir(selected) == selected_project / ".runtime"
-
-    def test_checkout_relative_booley_dir_names_a_symlinked_entry(self, tmp_path, monkeypatch):
-        checkout = tmp_path / "checkout"
-        checkout.mkdir()
-        external = tmp_path / "external"
-        external.mkdir()
-        symlink_or_skip(checkout / ".booley", external, target_is_directory=True)
-        monkeypatch.delenv("BOOLEY_DIR", raising=False)
-
-        assert checkout_booley_dir_relative_to(checkout) == Path(".booley")
 
     def test_checkout_relative_booley_dir_rejects_external_path(self, tmp_path, monkeypatch):
         checkout = tmp_path / "ticket-checkout"
@@ -438,8 +430,8 @@ def _crossing_case(tmp_path: Path, case: str) -> tuple[Path, Path | None]:
     if case == "above":
         symlink_or_skip(tmp_path / "alias", project, target_is_directory=True)
     return {
-        "entry": (entry / "flow-reports/sim/1", entry),
-        "worktree": (entry / "worktrees/goal-x/.booley/cw", entry),
+        "entry": (entry / "flow-reports/sim/1", None),
+        "worktree": (entry / "worktrees/goal-x/.booley/cw", None),
         "plain": (entry / "flow-reports", None),
         "below": (entry / "flow-reports/sim", None),
         "above": (tmp_path / "alias/.booley/flow-reports", None),
@@ -451,8 +443,8 @@ def _crossing_case(tmp_path: Path, case: str) -> tuple[Path, Path | None]:
 @pytest.mark.parametrize(
     "case", ["entry", "worktree", "plain", "below", "above", "misnamed", "nested"]
 )
-def test_crossed_booley_dir_entry_names_only_the_entry(tmp_path, monkeypatch, case):
-    """Only the exact Booley Directory entry of a Git checkout counts as crossed (#2192)."""
+def test_crossed_booley_dir_entry_returns_none_for_all_paths(tmp_path, monkeypatch, case):
+    """Symlinked .booley entries are refused, so crossed_booley_dir_entry returns None."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     path, expected = _crossing_case(tmp_path, case)
 
@@ -628,3 +620,89 @@ class TestCheckoutOwnBooleyDir:
         symlink_or_skip(link, sub, target_is_directory=True)
 
         assert not is_main_checkout(link / "..")
+
+
+def _assert_symlink_refusal(message: str, entry: Path, target: Path) -> None:
+    for expected in (
+        str(entry),
+        str(target.resolve()),
+        "booley init",
+        "Versioned Booley Directory",
+        "recreate",
+    ):
+        assert expected in message
+
+
+def test_resolvers_refuse_symlinked_booley_dir_with_conversion_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host and Sandbox discovery refuse a symlinked ``.booley`` with conversion steps."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    project = tmp_path / "project"
+    project.mkdir()
+    external = tmp_path / "external"
+    write_config(external, "[project]\n")
+    entry = project / ".booley"
+    symlink_or_skip(entry, external, target_is_directory=True)
+
+    for in_sandbox in (False, True):
+        if in_sandbox:
+            monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+        else:
+            monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+        for resolver in (
+            resolve_booley_dir,
+            resolve_checkout_booley_dir,
+            resolve_authoritative_booley_dir,
+        ):
+            reset_cache()
+            with pytest.raises(BooleyLayoutError) as raised:
+                resolver(project)
+            _assert_symlink_refusal(str(raised.value), entry, external)
+
+    # Explicit host BOOLEY_DIR to a real directory still works, and non-Project ~/.booley is ignored.
+    reset_cache()
+    monkeypatch.setenv("BOOLEY_DIR", str(external))
+    assert resolve_booley_dir(project) == external.resolve()
+
+    reset_cache()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    fake_home = tmp_path / "home"
+    home_state = tmp_path / "home-state"
+    fake_home.mkdir()
+    home_state.mkdir()
+    symlink_or_skip(fake_home / ".booley", home_state, target_is_directory=True)
+    empty = fake_home / "empty"
+    empty.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home.resolve()))
+    with pytest.raises(FileNotFoundError, match="booley init"):
+        resolve_booley_dir(start=empty)
+
+
+def test_no_pin_files_read_or_written_for_symlinked_booley_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No production code or test fixture reads or writes Booley Directory pins."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    project = tmp_path / "project"
+    project.mkdir()
+    external = tmp_path / "external"
+    write_config(external, "[project]\n")
+    entry = project / ".booley"
+    symlink_or_skip(entry, external, target_is_directory=True)
+
+    assert not (tmp_path / "pin-config" / "booley" / "booley-dir-pins").exists()
+    assert not (xdg / "booley" / "booley-dir-pins").exists()
+    assert importlib.util.find_spec("booley.core.booley_dir_pin") is None
+
+    # Leftover corrupt pin files are ignored; discovery reports the symlink refusal.
+    pins_dir = xdg / "booley" / "booley-dir-pins"
+    pins_dir.mkdir(parents=True)
+    (pins_dir / "leftover.json").write_bytes(b"{corrupt")
+    with pytest.raises(BooleyLayoutError) as raised:
+        resolve_booley_dir(project)
+    assert "unreadable" not in str(raised.value)
+    _assert_symlink_refusal(str(raised.value), entry, external)
