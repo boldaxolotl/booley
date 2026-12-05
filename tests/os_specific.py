@@ -79,6 +79,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/core/test_build_paths.py",
     "tests/core/test_private_store.py",
     "tests/core/test_scope_matching.py",
+    "tests/core/test_worktree_lock.py",
     "tests/core/test_worktree_snapshot_links.py",
     "tests/dev_support/test_build_development_wheel.py",
     "tests/dev_support/test_build_development_wheel_stall.py",
@@ -340,7 +341,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/qa/test_uart_evaluator.py",
     "tests/review/test_declared_reviews.py",
     "tests/review/test_review_verify.py",
-    "tests/runtime/test_booley_dir_migration.py",
     "tests/runtime/test_bounded_capture_polling.py",
     "tests/runtime/test_bounded_docker_calls.py",
     "tests/runtime/test_claude_sdk_compatibility.py",
@@ -381,6 +381,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/runtime/test_pid.py",
     "tests/runtime/test_pinned_history.py",
     "tests/runtime/test_pipe.py",
+    "tests/runtime/test_primary_checkout.py",
     "tests/runtime/test_private_codex_home_contract.py",
     "tests/runtime/test_process_group.py",
     "tests/runtime/test_process_tree.py",
@@ -448,7 +449,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/test_timeout_headroom.py",
     "tests/test_version_attribution.py",
     "tests/test_worktree_mount_paths.py",
-    "tests/test_worktree_relocation.py",
 )
 _REGISTERED = frozenset(OS_SPECIFIC_TESTS)
 

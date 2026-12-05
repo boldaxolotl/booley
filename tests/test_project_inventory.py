@@ -72,6 +72,15 @@ def test_discovery_remembers_projects_and_prunes_their_subtrees(tmp_path: Path) 
     ]
 
 
+def test_discovery_skips_checkout_with_retired_leftover(tmp_path: Path) -> None:
+    search_root = tmp_path / "workplace"
+    clean = _project(search_root / "clean")
+    retired = _project(search_root / "retired")
+    (retired / ".booley_project").mkdir()
+
+    assert project_inventory.discover_projects((search_root,)) == (clean.resolve(),)
+
+
 def test_inventory_rejects_a_symlinked_state_file(tmp_path: Path) -> None:
     project_inventory.remember_project(_project(tmp_path / "project"))
     redirected = tmp_path / "redirected.json"
