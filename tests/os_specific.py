@@ -440,7 +440,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/test_source_checkout_support.py",
     "tests/test_source_map_from_core.py",
     "tests/test_stealth_cores.py",
-    "tests/test_submodule_materialization.py",
     "tests/test_subprocess_budget.py",
     "tests/test_target_catalog.py",
     "tests/test_target_surface.py",
