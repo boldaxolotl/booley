@@ -430,8 +430,7 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
 def test_project_endpoint_constructor_schema_loader_and_execution(base, runtime):
     import sys
 
-    # Private seam: the CLI and MCP loaders run only inside `booley tool` dispatch and the
-    # catalog worker process.
+    # Private seam: `_load_mcp_tool_class` runs only inside `booley tool` dispatch.
     from booley.harness.booley import _load_mcp_tool_class
     from booley.mcp.catalog import find_mcp_tool_class_in_module
     from booley.mcp.registry import extract_mcp_tool_info

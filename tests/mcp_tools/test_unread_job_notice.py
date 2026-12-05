@@ -287,6 +287,7 @@ async def test_notice_failure_keeps_result(monkeypatch, caplog):
     def broken(_self, _caller):
         raise RuntimeError("scan failed")
 
+    # No public hook forces unread_owned to raise during notice assembly.
     monkeypatch.setattr(JobLifecycle, "unread_owned", broken)
     with caplog.at_level(logging.WARNING):
         result = await _call(application, "booley_targets")
