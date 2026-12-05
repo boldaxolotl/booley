@@ -76,3 +76,43 @@ Recorded while implementing
   worktree. Migration still moves Goal Records byte for byte. The paragraph that
   begins "Finished/abandoned records and sealed results retain their original
   bytes" no longer describes Goal behavior.
+
+## Amendments (2026-12-04)
+
+Recorded while implementing
+[#6369](https://github.com/boldaxolotl/booley/issues/6369).
+
+- **Refuse `[project].dir` in `booley.toml`.** Project-authored configuration
+  must not relocate the Booley Directory across discovery, Git hooks, and
+  Sandbox Issuance, and silent fallback to `.booley` would hide a Project's
+  old layout. Any `booley.toml` that sets `[project].dir` (at the Project Root,
+  in `.booley`, or in `BOOLEY_DIR`) is refused by discovery, Doctor,
+  `booley init`, Sandbox Issuance, and the commit-policy Git hooks. The refusal
+  names `[project].dir`, the `booley.toml` file path, and the fix: move the
+  Booley Directory to `.booley` at the Project Root and delete the key.
+- **Fixed checkout location.** Without `[project].dir`, a checkout's Booley
+  Directory is always `<Project Root>/.booley`. No production code reads
+  `[project].dir` except to refuse it; the checkout-local helpers temporarily
+  keep their signatures and return that constant location until `#6370`. Host
+  `BOOLEY_DIR` selection still works once `[project].dir` is deleted and does
+  not bypass the refusal.
+
+Recorded while implementing
+[#6373](https://github.com/boldaxolotl/booley/issues/6373).
+
+- **`.booley` must be a real directory.** A symlinked `.booley` entry at the
+  Project Root is refused on both the host and inside the Sandbox, including
+  at discovery, `booley init`, Flows, and Sandbox Issuance. The refusal names
+  the link, its target, and the host conversion steps (remove the link, move
+  its target to `.booley` or clone it as a Versioned Booley Directory, rerun
+  `booley init`, and recreate a running Sandbox).
+- **Doctor FAILs and stops.** `booley doctor` reports a symlinked `.booley` at
+  the Project Root as a single `FAIL` under `project.booley-dir-link` and
+  stops before running later checks.
+- **In-Sandbox identity refuses a symlinked `.booley`.** The 2026-10-29
+  amendment above is revised: `<Project Root>/.booley` must be a real
+  directory, not a symlink. The `/booley` fixed alias remains accepted.
+- **Host pins removed.** Booley Directory pins, `booley init
+  --repin-booley-dir`, and `project.booley-dir-pin` are removed. Pin files
+  left from older releases are ignored. Host `BOOLEY_DIR` selections pointing
+  to a real directory remain supported.

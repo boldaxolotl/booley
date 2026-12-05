@@ -38,11 +38,11 @@ class Recorder:
         return {"points": [{"point_ref": "point:1"}], "next_cursor": "cursor"}
 
 
-def test_observed_hit_candidate_has_proof_to_isolate_contradiction():
+def test_observed_hit_candidate_queries_covered_points_without_proof():
     evidence = Recorder()
     result = provider.advisory(evidence, "observed-hit")
     assert evidence.requests[-1]["covered"] is True
-    assert result["waiver_candidates"][0]["proof_reference"] == "proof/parity.log"
+    assert "proof_reference" not in result["waiver_candidates"][0]
 
 
 def test_cross_simulation_record_uses_actual_foreign_selector(tmp_path, monkeypatch):

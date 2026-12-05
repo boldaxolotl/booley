@@ -116,7 +116,11 @@ Without `--timeout`, a Flow uses `[flows.<name>].timeout_ms` from
 
 `synth` and `fpga` also take `--baseline <git-ref>`: they run the Flow a
 second time at that commit and report the difference, so you can see what a
-change cost in area or timing.
+change cost in area or timing. The baseline runs from an exported copy of
+that commit with no `.git` directory, so generators or post-setup hooks that
+call `git` fail there. Repositories whose committed `.gitattributes` uses Git
+LFS, another Git filter, or `working-tree-encoding` are refused before any
+build runs.
 
 <details markdown>
 <summary>In stealth mode</summary>

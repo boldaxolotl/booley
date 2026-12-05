@@ -4,7 +4,7 @@
 Subcommands:
     worktree  Prepare a linked worktree made with Git or T3 Code
     cheat     Print quick-reference cheatsheet
-    coverage  List uncovered coverage points of a finished coverage run
+    coverage  List uncovered coverage points or convert waiver files
     doctor    Run environment health checks
     bootstrap Prepare Project-independent host resources
     init      Initialize a Project
@@ -26,7 +26,7 @@ import sys
 import textwrap
 import warnings
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import UTC
 from enum import Enum
 from pathlib import Path
@@ -536,7 +536,7 @@ def _build_parser(features: frozenset[str] = frozenset()) -> argparse.ArgumentPa
         help="Show top-level help and exit",
     )
     add_worktree_subparser(sub)
-    _add_utility_subparsers(sub, features)
+    _add_utility_subparsers(sub)
     _add_dashboard_subparser(sub)
 
     for command in GATED_COMMANDS:
@@ -798,11 +798,6 @@ def _add_init_subparser(sub) -> None:
         metavar="{subscription,api-key}",
         help="Agent authentication policy to record (default: detected from your credentials)",
     )
-    init_p.add_argument(
-        "--repin-booley-dir",
-        action="store_true",
-        help="Re-pin a symlinked .booley entry to its current target",
-    )
     _add_init_scaffold_arguments(init_p)
 
 
@@ -1048,7 +1043,7 @@ def _add_shell_subparser(sub) -> None:
     )
 
 
-def _add_utility_subparsers(sub, features: frozenset[str]) -> None:
+def _add_utility_subparsers(sub) -> None:
     """Add host utilities, setup commands, and direct Flow commands."""
     _add_cheat_subparser(sub)
 
@@ -1064,7 +1059,7 @@ def _add_utility_subparsers(sub, features: frozenset[str]) -> None:
     _add_commit_subparsers(sub)
     _add_targets_subparser(sub)
     resources_cli.add_subparser(sub)
-    coverage_cli.add_subparser(sub, features)
+    coverage_cli.add_subparser(sub)
 
     # Skill adapters stay registered; top-level help advertises human commands only.
     feedback_cli.add_subparser(sub)
@@ -1344,8 +1339,6 @@ def _session_up(args: argparse.Namespace, project_root: Path) -> int:
         before_stop=_warn_standalone_jobs,
     )
     name = result.name
-    if result.vscode:
-        print(f"Reusing Sandbox owned by VS Code: {name}")
     _report_session_health(
         project_root, startup_due_reason=startup_due_reason, started=result.started
     )
@@ -2187,16 +2180,20 @@ class ProjectRequiredError(RuntimeError):
 
 def _require_command_project(command: str, project_root: Path) -> None:
     """Validate required Project context before dispatch, allowing initialization."""
-    from booley.core.booley_dir_pin import BooleyDirPinError, entry_needs_pin
+    from booley.core.booley_layout import (
+        BOOLEY_DIR_NAME,
+        SymlinkedBooleyDirError,
+        require_current_layout,
+    )
     from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
     # Initialization creates the context this guard requires, including in non-Git folders.
     if command == "init":
         return
+    local_symlink = (project_root / BOOLEY_DIR_NAME).is_symlink()
     if command == "doctor":
-        from booley.core.booley_layout import require_current_layout
-
-        require_current_layout(project_root)
+        with suppress(SymlinkedBooleyDirError):
+            require_current_layout(project_root)
     try:
         with warnings.catch_warnings():
             # Replace the stale-selection warning with the CLI's actionable error.
@@ -2210,10 +2207,10 @@ def _require_command_project(command: str, project_root: Path) -> None:
         present = False
     except PermissionError as exc:
         raise ProjectRequiredError(f"cannot access Booley Directory: {exc}") from exc
-    except BooleyDirPinError:
-        # Doctor reports the checkout's own untrusted entry as a FAIL; an ancestor's
-        # untrusted link is not Doctor's to report, so it refuses like any command.
-        if command != "doctor" or not entry_needs_pin(project_root):
+    except SymlinkedBooleyDirError:
+        # Doctor reports this checkout's own symlinked .booley as a FAIL; an ancestor's
+        # symlink is not Doctor's to report, so it refuses like any other command.
+        if command != "doctor" or not local_symlink:
             raise
         present = True
     if not present:
@@ -2466,17 +2463,23 @@ def _dispatch_selected(
 
     if _outer_endpoint_selection(args) and command in {"flow", "specialist"}:
         args._cli_endpoint_project = project_root
-    from booley.runtime.layout_consumers import directory_consumer
-
-    guarded = binding is ProjectBinding.REQUIRED and command not in {"init"}
-    scope = (
-        directory_consumer(project_root) if guarded and project_root is not None else nullcontext()
-    )
-    with scope:
+    with _directory_consumer_scope(command, binding, project_root):
         early = _handle_early_exits(args, project_root)
     if early is not None:
         return early
     raise AssertionError(f"unhandled command: {command}")
+
+
+def _directory_consumer_scope(command: str, binding: ProjectBinding, project_root: Path | None):
+    """Acquire the layout gate for Project-bound commands except init and Doctor on a symlink."""
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
+    from booley.runtime.layout_consumers import directory_consumer
+
+    if binding is not ProjectBinding.REQUIRED or command == "init" or project_root is None:
+        return nullcontext()
+    if command == "doctor" and (project_root / BOOLEY_DIR_NAME).is_symlink():
+        return nullcontext()
+    return directory_consumer(project_root)
 
 
 def _dispatch_help_candidate(args: argparse.Namespace, project_root: Path | None) -> int:

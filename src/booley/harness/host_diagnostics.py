@@ -43,11 +43,12 @@ class HostDiagnosticResult:
     docker_exe: str | None
 
 
-def inspect_host(project_root: Path) -> HostDiagnosticResult:
+def inspect_host(project_root: Path, *, sandbox_root: Path) -> HostDiagnosticResult:
     """Probe health without installing or repairing host capabilities.
 
     *project_root* is the Project Doctor runs for: a Sandbox or Session stamp of that
     Project gates, while the same state of another Project is only a NOTE.
+    *sandbox_root* is the root of the Sandbox that serves the checkout.
     Inside a Sandbox, host preparation and clock probes are skipped.
     Environment probes retain their bounded process/network timeouts.
     """
@@ -75,6 +76,7 @@ def inspect_host(project_root: Path) -> HostDiagnosticResult:
         docker_exe = shutil.which("docker") if docker_ready else None
         if result.policy is not None:
             _inspect_sandbox_egress(result.policy.egress, docker_ready, project_root, report)
+        _inspect_devcontainers_containers(docker_ready, sandbox_root, report)
         _add_environment(host_environment.probe_host_clock(), report)
         _inspect_session_stores(project_root, report)
     return HostDiagnosticResult(report.report(), docker_exe)
@@ -200,6 +202,25 @@ def _inspect_sandbox_egress(
         report.pass_(
             f"{len(sandboxes)} running Booley Sandbox(es) match host egress mode {host_egress}"
         )
+
+
+def _inspect_devcontainers_containers(
+    docker_ready: bool, sandbox_root: Path, report: Findings
+) -> None:
+    """Fail once when a container Dev Containers created exists for *sandbox_root*."""
+    if not docker_ready:
+        report.skip("Dev Containers container check skipped - Docker is not ready")
+        return
+    try:
+        names = session_admission.devcontainers_containers(sandbox_root)
+    except session_admission.AdmissionError as exc:
+        report.fail(str(exc), "restore Docker, then rerun booley doctor")
+        return
+    if names:
+        message, fix = session_admission.devcontainers_finding(names)
+        report.fail(message, fix)
+        return
+    report.pass_("no container that Dev Containers created for this Project")
 
 
 def _inspect_host_installation(report: Findings) -> None:

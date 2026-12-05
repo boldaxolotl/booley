@@ -15,7 +15,7 @@ import shlex
 from enum import StrEnum
 from pathlib import Path
 
-from booley.core.booley_dir_pin import BooleyDirPinError
+from booley.core.booley_layout import SymlinkedBooleyDirError
 from booley.core.host_shell import quote_arg
 from booley.runtime.docs_links import docs_url
 from booley.runtime.runtime_context import booley_init_command, in_hand_written_sandbox
@@ -55,14 +55,14 @@ def shell_command(argv: list[str]) -> str:
 def image_is_managed(project_root: Path) -> bool:
     """Whether Booley builds the Project's Sandbox Image (the rule refresh uses).
 
-    An invalid ``[sandbox].image`` or an unpinned ``.booley`` link counts as
+    An invalid ``[sandbox].image`` or a symlinked ``.booley`` entry counts as
     managed: the remedy is advice, and ``booley init`` reports either itself.
     """
     from booley.runtime import image_lifecycle
 
     try:
         return not image_lifecycle.is_externally_managed(project_root)
-    except (image_lifecycle.ImageLifecycleError, BooleyDirPinError):
+    except (image_lifecycle.ImageLifecycleError, SymlinkedBooleyDirError):
         return True
 
 

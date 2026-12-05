@@ -69,7 +69,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -79,6 +79,7 @@ from booley.config.flow_enablement import flow_enabled
 from booley.core import sandbox_layout
 from booley.core.booley_layout import validate_environment
 from booley.core.boundary import as_dict, as_float
+from booley.flows.implementation_publication import read_implementation_baseline
 from booley.flows.metric_declarations import FlowMetricValues, MetricsUnavailable
 from booley.flows.sim.metrics import coverage_run_sim_metric_values
 from booley.harness.standalone_job import (
@@ -190,6 +191,10 @@ class CheckoutFlowResult:
     # The last report's ``elapsed_s``: the Flow's whole invocation, its wait for admission
     # included; ``None`` when the run left no readable report.
     elapsed_s: float | None = None
+    # Per-Target persisted implementation baseline payload (``synth``/``fpga`` completed runs).
+    implementation_baselines: Mapping[str, Mapping[str, Any]] = field(
+        default_factory=dict[str, Mapping[str, Any]]
+    )
 
 
 def _refuse_malformed_request(request: CheckoutFlowRequest) -> None:
@@ -250,9 +255,7 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
     """Refuse a checkout whose Booley configuration would not come from inside it.
 
     The child reads every input from the checkout's own Booley Directory. A commit
-    without one would silently fall back to Main's (``BOOLEY_DIR``), and a
-    ``[project].dir`` in an ancestor ``booley.toml`` would select a directory
-    outside the checkout (or inside it, steered from outside). Either would make
+    without one would silently fall back to Main's (``BOOLEY_DIR``), which would make
     the run measure something other than the commit.
     """
     try:
@@ -278,14 +281,10 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
             f"checkout {checkout} selects its own root as its Booley Directory; "
             "use a directory inside the checkout"
         )
-    # Only the checkout's own ``booley.toml`` may choose the directory: a selection
-    # from an ancestor, even one landing inside the checkout, is steered from outside.
     if not selected.is_relative_to(checkout) or selected != own.resolve():
         raise CheckoutFlowError(
             f"checkout {checkout} would read its Booley configuration from {selected}, "
-            "which its own booley.toml does not select inside it; commit a Booley "
-            "Directory inside the checkout, remove any [project].dir above it and fix a "
-            "[project].dir of its own that names a missing directory"
+            "which is outside the checkout; commit a Booley Directory at .booley inside the checkout"
         )
 
 
@@ -665,6 +664,26 @@ def _flow_status(final: job_records.JobRecord, *, timed_out: bool) -> CheckoutFl
     return CheckoutFlowStatus.FAILED
 
 
+def _implementation_baselines(
+    reports: Sequence[tuple[Path, dict[str, Any]]],
+    metrics: Mapping[str, FlowMetricValues],
+    unavailable: Mapping[str, str],
+    flow: str,
+    run_id: str,
+) -> dict[str, Mapping[str, Any]]:
+    if not reports or not metrics or unavailable:
+        return {}
+    invocation_dir = reports[-1][0].parent
+    baselines: dict[str, Mapping[str, Any]] = {}
+    for target in metrics:
+        baseline = read_implementation_baseline(
+            invocation_dir, flow=flow, target=target, run_id=run_id
+        )
+        if baseline is not None:
+            baselines[target] = baseline
+    return baselines
+
+
 def _result_from(
     request: CheckoutFlowRequest,
     run_id: str,
@@ -706,6 +725,9 @@ def _result_from(
         sim_unavailable=sim_unavailable,
         excerpt=excerpt,
         elapsed_s=as_float(last.get("elapsed_s")),
+        implementation_baselines=_implementation_baselines(
+            reports, metrics, unavailable, request.flow, run_id
+        ),
     )
 
 

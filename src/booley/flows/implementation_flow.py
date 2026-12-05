@@ -489,9 +489,9 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     def _run_baseline_configs(
         self, pairs: Sequence[TargetPairPlan], baseline_results: dict[str, MetricsT] | None = None
     ) -> tuple[dict[str, MetricsT] | EndpointOutcome, str | None]:
-        """Run each paired baseline Target in an ephemeral ``git worktree``.
+        """Run each paired baseline Target in an ephemeral commit export.
 
-        ``args.work_dir`` points at the worktree while it runs and the selected
+        ``args.work_dir`` points at the export while it runs and the selected
         checkout's handles, execution refs and role are restored afterwards, even
         when a baseline Target raises.
         """
@@ -678,7 +678,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
 
     def _publisher(self) -> ImplementationPublisher:
         return ImplementationPublisher(
-            work_dir=Path(self.args.work_dir),
+            work_dir=getattr(self, "_project_root", Path(self.args.work_dir)),
             report_dir=self.args.report_dir,
             invocation_dir=self.reserve_invocation_dir(),
         )

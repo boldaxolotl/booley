@@ -70,7 +70,11 @@ booley measure --validate         # check .booley/metrics.toml; measures nothing
   checkout and Booley UI's worktrees to pick from, or goes to the main checkout
   when it is the only one. The page's **Run** button launches enabled built-in
   Booley Flows and Specialists as Standalone Jobs in that worktree
-  ([The dashboard](USAGE.md#the-dashboard)). For a worktree whose `metrics.toml`
+  ([The dashboard](USAGE.md#the-dashboard)). It also serves scoped waveform
+  views, opened in Booley UI's preview panel, and adds **Waveform** links on
+  finished traced simulation Job cards
+  ([Viewing waveforms](USAGE.md#viewing-waveforms)). For a worktree whose
+  `metrics.toml`
   declares Target Metrics, the header shows its Measurement status and links to
   the rendered Measurement Report when one exists.
   `GET /api/snapshot?worktree=<absolute path>` answers for the main checkout or
@@ -127,6 +131,8 @@ booley cheat --all                # the whole cheatsheet
 booley cheat --metrics            # the measuring rules, then each Target's metrics as metrics.toml text (needs a Project)
 booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
 booley coverage uncovered <coverage.json> --metric branch --source rtl/fifo.sv
+booley coverage uncovered <coverage.json> --waiver-entries  # pasteable waiver entries
+booley coverage convert-waivers   # convert v1 approval-record waiver files to v2 entries
 booley doctor                     # check setup and environment health
 booley doctor --concise           # show only problems
 booley doctor --deep              # also run short real simulations, lints, syntheses, and FPGA implementations
@@ -199,10 +205,12 @@ booley session -C ../other status
 ```
 
 Give it once, before or after the command name. Every command that works on a
-Project accepts it; `bootstrap`, `projects`, and `eda` don't, because they work
-on the whole machine. Inside the Sandbox, `booley -C <path>` picks the Project
-the Developer Agent opens in. The directory must exist; only `booley init`
-accepts one that Booley hasn't set up yet.
+Project accepts it except `coverage` (run `coverage convert-waivers` and
+`coverage uncovered --waiver-entries` from inside the Project checkout);
+`bootstrap`, `projects`, and `eda` don't, because they work on the whole
+machine. Inside the Sandbox, `booley -C <path>` picks the Project the Developer
+Agent opens in. The directory must exist; only `booley init` accepts one that
+Booley hasn't set up yet.
 
 If a command misbehaves or this page is wrong, see
 [When Booley itself misbehaves](USAGE.md#when-booley-itself-misbehaves).

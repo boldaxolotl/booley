@@ -37,11 +37,10 @@ from booley.runtime.image_lifecycle import (
     Status,
 )
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import Attachment
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import repository
 from tests.runtime import test_session_issuance as issuance_fixtures
-from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED, VSCODE_SEED
+from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
 
 issued = issuance_fixtures.issued
@@ -63,7 +62,7 @@ def _image(
     )
 
 
-def _sandbox(name: str, container_id: str, *, vscode: bool = False) -> session_admission.Sandbox:
+def _sandbox(name: str, container_id: str) -> session_admission.Sandbox:
     return session_admission.Sandbox(
         container_id,
         name,
@@ -72,7 +71,6 @@ def _sandbox(name: str, container_id: str, *, vscode: bool = False) -> session_a
         datetime(2026, 1, 1, tzinfo=UTC),
         datetime(2026, 1, 1, tzinfo=UTC),
         True,
-        vscode,
     )
 
 
@@ -104,7 +102,6 @@ class _Host:
     leave_candidate_on_start_failure: bool = False
     break_lookup_after_start: bool = False
     lookup_broken: bool = False
-    vscode_appears_before_start: bool = False
 
     @property
     def canonical(self) -> str:
@@ -143,8 +140,8 @@ class _Host:
     def run_old_sandbox(self, container_id: str = "old-id", image: str = OLD_IMAGE) -> None:
         self.place_canonical(container_id, image)
 
-    def run_other_sandbox(self, name: str, *, vscode: bool = False) -> None:
-        self.other = _sandbox(name, "other-id", vscode=vscode)
+    def run_other_sandbox(self, name: str) -> None:
+        self.other = _sandbox(name, "other-id")
 
     def removal_calls(self) -> list[list[str]]:
         return [call for call in self.docker.calls if call[0] in {"stop", "rm"}]
@@ -195,8 +192,6 @@ class _Host:
         # The relay goes after the predecessor, and before the new Sandbox starts.
         assert not self.canonical_exists
         self.relay_exists = False
-        if self.vscode_appears_before_start:
-            self.run_other_sandbox("vscode-owned", vscode=True)
         return True
 
     def run_up_transaction(
@@ -364,7 +359,7 @@ def test_harness_converge_uses_host_init_engine(
         message = str(caught.value)
         assert "session refresh failed while reconciling Sandbox Images" in message
         assert cause in message and UNCHANGED in message and RERUN in message
-        assert host.mutations() == [] and host.docker.calls == []
+        assert host.mutations() == [] and {call[0] for call in host.docker.calls} <= {"ps"}
         assert not (host.project / ".devcontainer").exists()
 
     # An actionable plan error (#1083) reaches the user unchanged, before any image work.
@@ -539,16 +534,32 @@ def test_invalidation_cleanup_failure_reports_the_state_it_left(
     assert host.mutations() == []
 
 
-def test_vscode_ownership_refuses_before_any_change(host: _Host) -> None:
-    host.run_other_sandbox("vscode-owned", vscode=True)
+def test_devcontainers_container_refuses_refresh_before_any_change(host: _Host) -> None:
+    import os
 
-    with pytest.raises(sr.SessionError) as caught:
-        session_refresh.refresh(host.project, _images(host, _image()))
+    name = host.docker.add_headless_session(host.project, running=False)
+    record = host.docker.containers.pop(name)
+    record["Labels"]["devcontainer.local_folder"] = str(host.project)
+    host.docker.containers["vscode-box"] = record
+    stop_cmd = "& 'docker' 'stop' 'vscode-box'" if os.name == "nt" else "docker stop vscode-box"
+    rm_cmd = "& 'docker' 'rm' 'vscode-box'" if os.name == "nt" else "docker rm vscode-box"
 
-    assert str(caught.value).startswith(
-        "VS Code owns the active Sandbox 'vscode-owned'; use 'Dev Containers: "
-    )
+    images = _images(host, _image())
+    images.inspect.side_effect = AssertionError("refresh reached images.inspect")
+
+    with pytest.raises(sr.SandboxEntrySkippedError) as caught:
+        session_refresh.refresh(host.project, images)
+
+    message = str(caught.value)
+    assert type(caught.value).__name__ == "DevContainersContainerError"
+    assert "'vscode-box'" in message
+    assert f"`{stop_cmd}`" in message
+    assert f"`{rm_cmd}`" in message
+    assert "booley session up" in message
+    assert "VS Code" not in message
     assert host.events == []
+    assert host.mutations() == []
+    assert "vscode-box" in host.docker.containers
 
 
 _EXPORT = "export BOOLEY_GATEWAY_KEY before refreshing"
@@ -562,9 +573,6 @@ def _drop(key: str) -> Callable[[dict], None]:
 _TAMPERS: dict[str, Callable[[dict], None]] = {
     "foreign-project": lambda record: record["Labels"].update({docker_cli.PROJECT_ID_LABEL: "x"}),
     "no-role": _drop(docker_cli.ROLE_LABEL),
-    "editor-folder": lambda record: record["Labels"].update(
-        {docker_cli.DEVCONTAINER_FOLDER_LABEL: "/project"}
-    ),
     "empty-id": lambda record: record.update({"Id": ""}),
 }
 _NOT_OURS = "is not this Project's headless Sandbox"
@@ -586,7 +594,6 @@ _NO_IDENTITY = "has no immutable container identity"
         ),
         (None, True, _NOT_OURS, "container {canonical!r} was left in place.", "foreign-project"),
         (None, True, _NOT_OURS, "container {canonical!r} was left in place.", "no-role"),
-        (None, True, _NOT_OURS, "container {canonical!r} was left in place.", "editor-folder"),
         (None, True, _NO_IDENTITY, "container {canonical!r} was left in place.", "empty-id"),
     ],
     ids=[
@@ -596,7 +603,6 @@ _NO_IDENTITY = "has no immutable container identity"
         "parked-running",
         "foreign-project",
         "no-role",
-        "editor-folder",
         "empty-id",
     ],
 )
@@ -631,56 +637,26 @@ def test_failure_before_removal_reports_the_state_it_left(
     assert host.mutations() == ["reissue"] and host.relay_exists
 
 
-@pytest.mark.parametrize(
-    ("start_error", "failure", "state"),
-    [
-        (
-            sr.SessionError("docker run failed"),
-            "starting the new Sandbox: docker run failed",
-            "The Sandbox state could not be read: docker ps failed.",
-        ),
-        (
-            None,
-            "checking for a VS Code Sandbox: docker ps failed",
-            "The new Sandbox new-id is running.",
-        ),
-    ],
-    ids=["start-failed", "started"],
-)
-def test_state_lookup_failure_keeps_step_and_rerun_advice(
-    host: _Host, start_error: Exception | None, failure: str, state: str
-) -> None:
+def test_state_lookup_failure_keeps_step_and_rerun_advice(host: _Host) -> None:
     host.run_old_sandbox()
-    host.start_error = start_error
+    host.start_error = sr.SessionError("docker run failed")
     host.break_lookup_after_start = True
 
     with pytest.raises(sr.SessionError) as caught:
         session_refresh.refresh(host.project, _images(host, _image()))
 
+    failure = "starting the new Sandbox: docker run failed"
+    state = "The Sandbox state could not be read: docker ps failed."
     assert str(caught.value) == f"session refresh failed while {failure}. {state} {RERUN}"
     assert "finalize" not in host.events
 
 
-@pytest.mark.parametrize(
-    ("owner", "steps"),
-    [
-        (Attachment.HEADLESS, EXTERNAL + HEADLESS_RESEED),
-        (Attachment.VSCODE, EXTERNAL + VSCODE_SEED),
-    ],
-    ids=["headless", "vscode-stopped"],
-)
 def test_refresh_refuses_external_image_with_owner_steps(
-    host: _Host, monkeypatch: pytest.MonkeyPatch, owner: Attachment, steps: str
+    host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from booley.runtime.image_lifecycle import ImageRole
 
-    if owner is Attachment.HEADLESS:
-        host.run_old_sandbox()
-    else:  # a stopped VS Code Sandbox: Dev Containers labels its folder
-        name = host.docker.add_headless_session(host.project, running=False)
-        record = host.docker.containers.pop(name)
-        record["Labels"]["devcontainer.local_folder"] = str(host.project)
-        host.docker.containers["vscode-box"] = record
+    host.run_old_sandbox()
     plan = SimpleNamespace(nodes=(SimpleNamespace(role=ImageRole.EXTERNAL),))
     # Not Docker: the host image plan and issuance files; the refusal text is logic above them.
     monkeypatch.setattr(init_cmd.image_lifecycle, "plan", lambda *_args: plan)
@@ -692,27 +668,12 @@ def test_refresh_refuses_external_image_with_owner_steps(
         harness_refresh.refresh(host.project)
 
     assert str(caught.value) == (
-        "the selected Sandbox Image cannot use managed refresh: it is externally managed; " + steps
+        "the selected Sandbox Image cannot use managed refresh: it is externally managed; "
+        + EXTERNAL
+        + HEADLESS_RESEED
     )
     assert host.mutations() == []
     assert {call[0] for call in host.docker.calls} <= {"ps", "container"}
-
-
-def test_vscode_appearing_during_start_is_reported_untouched(host: _Host) -> None:
-    host.run_old_sandbox()
-    host.vscode_appears_before_start = True
-    # The real start step refuses while any Sandbox runs, before it makes any Docker call.
-
-    with pytest.raises(sr.SessionError) as caught:
-        session_refresh.refresh(host.project, _images(host, _image()))
-
-    message = str(caught.value)
-    assert "session refresh failed while starting the new Sandbox" in message
-    assert "VS Code started Sandbox 'vscode-owned' during refresh; it was not touched." in message
-    assert RERUN in message
-    # Only the old Sandbox was touched; nothing was run and nothing names VS Code's Sandbox.
-    assert host.removal_calls() == [["stop", "old-id"], ["rm", "-f", "old-id"]]
-    assert not [call for call in host.docker.calls if "run" in call or "vscode-owned" in call]
 
 
 @pytest.mark.skipif(
@@ -743,18 +704,17 @@ def test_refresh_refuses_ambiguous_project_inventory(
 ) -> None:
     workspace = tmp_path / "project"
     workspace.mkdir()
-    editor = docker.containers.pop(docker.add_headless_session(workspace)) | {"Id": "a" * 64}
-    editor["Labels"]["devcontainer.local_folder"] = str(workspace)  # VS Code's Sandbox
+    other = docker.containers.pop(docker.add_headless_session(workspace)) | {"Id": "a" * 64}
     if problem == "duplicate":
         docker.add_headless_session(workspace)
     else:
-        del editor["Labels"]["booley.project-id"]
-    docker.containers["editor"] = editor
+        del other["Labels"]["booley.project-id"]
+    docker.containers["other"] = other
     images = Mock(spec=session_refresh.RuntimeImageOperations)
+    images.converge.return_value = _image()
     cause = "multiple running Sandboxes" if problem == "duplicate" else "identity disagrees"
     with pytest.raises(sr.SessionError, match=cause):
         session_refresh.refresh(workspace, images)
-    assert images.method_calls == []
     assert {call[0] for call in docker.calls} <= {"ps", "container"}
 
 
@@ -782,7 +742,6 @@ def test_image_gc_deferral_does_not_block_completed_refresh(
     [
         ("plain", ["/.devcontainer", "/.claude"]),
         ("stealth", ["/.devcontainer", "/.claude", "/.booley"]),
-        ("relocated", ["/.devcontainer", "/.claude", "/.booley", "/tools/booley"]),
     ],
 )
 def test_finalization_reconciles_git_excludes(
@@ -793,14 +752,7 @@ def test_finalization_reconciles_git_excludes(
     project = repository(tmp_path / "project")
     source = project / ".booley"
     stealth = "[stealth]\nenabled = true\n"
-    if layout == "relocated":
-        (project / "booley.toml").write_text('[project]\ndir = "tools/booley"\n', "utf-8")
-        (project / "tools" / "booley").mkdir(parents=True)
-        (project / "tools" / "booley" / "booley.toml").write_text(stealth, "utf-8")
-        source = tmp_path / "authorized"  # a relocated Project authorizes its data by BOOLEY_DIR
-        monkeypatch.setenv("BOOLEY_DIR", str(source))
-    else:
-        monkeypatch.delenv("BOOLEY_DIR")
+    monkeypatch.delenv("BOOLEY_DIR")
     source.mkdir()
     if layout == "stealth":
         (source / "booley.toml").write_text(stealth, "utf-8")

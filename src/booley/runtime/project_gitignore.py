@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from fnmatch import fnmatchcase
 
-from booley.core.booley_dir_parts import RETIRED_TICKETS_DIR, BooleyDirPart, booley_dir_part
+from booley.core.booley_dir_parts import RETIRED_TICKETS_DIR, BooleyDirClass, booley_dir_class
 
 # Inside ``.booley/`` we ignore transient state that should never be
 # committed (tmp scratch, runtime logs, lockfiles).  ``job_logs/`` holds
@@ -111,7 +111,7 @@ def is_common_state_pattern(pattern: str) -> bool:
     path = pattern.removeprefix("/").rstrip("/")
     if not pattern.startswith("/") and "/" not in path:
         return False
-    return booley_dir_part(path) is BooleyDirPart.COMMON
+    return booley_dir_class(path) is BooleyDirClass.COMMON
 
 
 def missing_gitignore_patterns(content: str) -> list[str]:

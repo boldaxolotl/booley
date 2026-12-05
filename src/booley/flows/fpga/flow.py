@@ -12,7 +12,7 @@ FPGA Flow owns its fixed Vivado backend; the resolved Target's EDA-selection
 field controls FuseSoC resolution inputs, not the implementation backend.
 
 ``--baseline <ref>`` re-implements the design at a past commit in a throwaway
-``git worktree`` (see :mod:`booley.flows.baseline_worktree`) rather than checking the ref
+commit export (see :mod:`booley.flows.baseline_worktree`) rather than checking the ref
 out in place, so it never disturbs the caller's tree (ADR 0012).
 """
 
@@ -374,6 +374,11 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             resolved.flow_options, override=getattr(self.args, "ppa_profile", None), target=target
         )
         snapshot = fpga_recipe_snapshot(resolved, target=target, profile=ppa_profile)
+        source_revision = (
+            getattr(self, "_baseline_full_sha", None)
+            if getattr(self, "_execution_role", "candidate") == "baseline"
+            else None
+        )
         return ResolvedFpgaRecipe(
             target=target,
             resolved=resolved,
@@ -388,7 +393,9 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             ppa_profile=ppa_profile,
             recipe_snapshot=snapshot,
             recipe_fingerprint=fpga_recipe_snapshot_fingerprint(snapshot),
-            source_evidence=run_evidence.capture_flow_source_evidence(work_dir, target),
+            source_evidence=run_evidence.capture_flow_source_evidence(
+                work_dir, target, source_revision=source_revision
+            ),
             reachable_dirs=self._reachable_dirs(target, resolved, sources, include_dirs),
             rtl_source_digest=self._resolved_rtl_source_digest(resolved, work_dir=work_dir),
         )

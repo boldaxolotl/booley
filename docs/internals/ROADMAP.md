@@ -300,9 +300,9 @@ each worktree's Jobs in T3 Code's preview panel, shows what runs and links the
 reports of finished Flow and Specialist Jobs. Still missing is UI for
 supervising agents rather than editing code:
 
-- One-click waveform opening from a result. Booley has no
-  [Waveform Viewer](../../crates/bwave/GLOSSARY.md) of its own: `bwave gui`
-  fails with a message.
+- Adding signals from the trace hierarchy inside the
+  [Waveform Viewer](../../crates/bwave/GLOSSARY.md)
+  ([#6347](https://github.com/boldaxolotl/booley/issues/6347)).
 - Views for [Measurement Reports](../GLOSSARY.md) and
   [Review Runs](../GLOSSARY.md).
 

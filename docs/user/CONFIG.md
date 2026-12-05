@@ -40,14 +40,6 @@ The file sits in the Booley Directory, `.booley/` at the top of your repository.
 and [`/booley-feedback`](#feedback-feedback) replaces it with a placeholder in
 the copy it writes for you to share.
 
-`.booley` can be a symlink to a Booley Directory kept elsewhere, for example in
-a separate repository. Booley follows the link on the host and mounts its
-target into the Sandbox separately. `booley init` remembers where the link
-points. If you move the link on purpose, run `booley init --repin-booley-dir`;
-otherwise point it back. Until the two agree, `booley doctor` fails with `project.booley-dir-pin`.
-A running Sandbox keeps using the location it started with until you
-[recreate it](SANDBOX.md#applying-sandbox-changes).
-
 ### Additional Protected Inputs: `[project].protected_inputs`
 
 Booley's own configuration and `.booley/hooks/` are always protected. List your
@@ -335,11 +327,11 @@ output is shown and logged to `.booley/worktrees/.logs/main-checkout.log`. If
 the hook fails there, a warning names the hook and its log, and the Sandbox
 still starts.
 
-### Git submodules (`[submodules]`)
+## Git submodules (`[submodules]`)
 
-Baseline comparisons run in separate git worktrees. Booley
-fills each worktree's submodules from your local copy at the same path, at the
-commit the branch pins, without cloning anything, so private SSH URLs are
+Baseline comparisons and `booley measure` export the target commit and its
+pinned submodules. Booley reads each submodule's objects from your local
+checkout at the same path without cloning anything, so private SSH URLs are
 fine. Recursive submodules work the same way.
 
 Run this once on the host:
@@ -351,30 +343,25 @@ git submodule update --init --recursive
 <details markdown>
 <summary>In stealth mode</summary>
 
-`.booley` is its own Git repository, so initialize its submodules too:
+For baseline comparisons, `.booley` is its own Git repository, so initialize
+its submodules too:
 
 ```bash
 git -C .booley submodule update --init --recursive
 ```
 
-See [Stealth Mode](STEALTH.md).
+`booley measure` does not export `.booley` submodules. See
+[Stealth Mode](STEALTH.md).
 
 </details>
 
-Each submodule must be present, clean, and have its full history (not a
-shallow clone) before a baseline run starts. Otherwise the run stops
-with one of:
+Each selected submodule must be initialized locally and hold the objects for
+the commit the target revision pins. Otherwise the run stops with
+`submodule objects missing for <path>` and tells you to run
+`git submodule update --init`. Booley always exports the pinned commit, even
+when your live submodule checkout is on a different commit.
 
-- `submodule <path> not found in source Project; initialize it first`
-- `submodule <path> is dirty`
-- `submodule <path> is shallow; fetch its complete history first`
-- `local objects for submodule <path> are incomplete`
-
-The last one means your local copy lacks objects for the commit the branch
-pins; fetch in that submodule. Booley always uses the pinned commit, even when your checkout
-has a newer one.
-
-To copy only some submodules (skip a large docs or board submodule nothing
+To export only some submodules (skip a large docs or board submodule nothing
 builds from), list the ones you want in `booley.toml`:
 
 ```toml
@@ -382,15 +369,16 @@ builds from), list the ones you want in `booley.toml`:
 paths = ["deps/bus_pkg", "deps/axi_verif"]
 ```
 
-Without `paths`, every top-level submodule is copied; `paths = []` copies
-none. Unlisted submodules appear as empty directories in the worktree.
-Submodules nested inside a listed one are always copied.
+Without `paths`, every top-level submodule is exported; `paths = []` exports
+none. Unlisted submodules are left out of the export.
+Submodules nested inside a listed one are always exported.
 
 <details markdown>
 <summary>In stealth mode</summary>
 
-The list applies to the RTL repository only: every submodule of the `.booley`
-repository is always copied. See [Stealth Mode](STEALTH.md).
+The list applies to the RTL repository only: baseline comparisons export every
+submodule of the `.booley` repository, while `booley measure` does not export
+`.booley` submodules. See [Stealth Mode](STEALTH.md).
 
 </details>
 

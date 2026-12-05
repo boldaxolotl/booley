@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
 import os
 import sys
 from dataclasses import replace
@@ -14,18 +11,15 @@ from typing import Literal, cast
 import pytest
 
 from booley.flows.sim import coverage_waiver_files
+from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_policy import (
     CoverageCriterion,
     evaluate_coverage_record,
     evaluation_json,
     strict_reevaluation,
 )
-from booley.flows.sim.coverage_record import (
-    CoverageFinding,
-    CoverageRecord,
-    DurableTargetIdentity,
-    encode_coverage_point_id,
-)
+from booley.flows.sim.coverage_record import CoverageFinding, CoverageRecord, DurableTargetIdentity
+from booley.flows.sim.coverage_waiver_entries import point_id_lines, source_lines_sha256
 from booley.flows.sim.coverage_waivers import (
     CoverageRepositoryRoots,
     CoverageWaiverConfig,
@@ -37,12 +31,12 @@ from tests.conftest import symlink_or_skip
 from tests.flows.sim.test_coverage_policy import _TARGET
 from tests.flows.sim.test_coverage_policy import _coverage_record as _policy_record
 from tests.flows.sim.test_coverage_policy import _criterion as _policy_criterion
-from tests.flows.sim.test_coverage_record import _BRANCH_POINT_ID as _OTHER_POINT_ID
 from tests.flows.sim.test_coverage_record import _POINT_ID
 from tests.flows.sim.test_coverage_record import _TESTBENCH_POINT_ID as _SECOND_SOURCE_POINT_ID
 
-_SOURCE_SHA256 = "sha256:bc3ff1435b5f77923d2dc27891f85bce29bacdfd0fd9107dea0066141ecb736e"
 _CONFIG = CoverageWaiverConfig("project_data_repository", "coverage-waivers")
+_RTL_BYTES = b"module counter;\n" * 9 + b"  logic a;\nendmodule\n"
+_SECOND_RTL_BYTES = b"module counter_tb;\n" * 19 + b"  logic b;\nendmodule\n"
 
 # The public `SecureTree` picks `_WindowsSecureTree` only when `os.name == "nt"`; on POSIX
 # hosts the Windows open path is reachable only through this class.
@@ -88,7 +82,7 @@ def test_windows_open_does_not_require_missing_pywin32_constant(
     )
     _fake_pywin32(monkeypatch, win32file, OSError)
 
-    opened = _WINDOWS_OPEN(tmp_path / "approval.toml", expected_directory=False)
+    opened = _WINDOWS_OPEN(tmp_path / "waiver.toml", expected_directory=False)
 
     assert opened is handle
     assert observed["queried_handle"] == 7
@@ -135,86 +129,72 @@ def _roots(tmp_path: Path) -> CoverageRepositoryRoots:
     return CoverageRepositoryRoots(rtl_repository=rtl, project_data_repository=project_data)
 
 
-def _write_valid_approval(roots: CoverageRepositoryRoots) -> Path:
+def _write_valid_waiver(roots: CoverageRepositoryRoots) -> Path:
     source = roots.rtl_repository / "rtl" / "counter.sv"
-    source.parent.mkdir()
-    source.write_bytes(b"module counter; endmodule\n")
+    source.parent.mkdir(exist_ok=True)
+    source.write_bytes(_RTL_BYTES)
+    lines = point_id_lines(_POINT_ID)
+    assert lines is not None
+    digest = source_lines_sha256(_RTL_BYTES, lines[1], lines[2])
+    assert digest is not None
     waiver_file = roots.project_data_repository / "coverage-waivers" / "rtl" / "counter.sv.toml"
-    waiver_file.parent.mkdir(parents=True)
+    waiver_file.parent.mkdir(parents=True, exist_ok=True)
     waiver_file.write_text(
-        f'''schema = "booley.coverage-waivers/v1"
-source = "rtl/counter.sv"
-source_sha256 = "{_SOURCE_SHA256}"
+        f'''schema = "booley.coverage-waivers/v2"
 
-[[approval]]
-id = "counter-basic-block"
+[[waiver]]
 target = "{_TARGET}"
 point_id = "{_POINT_ID}"
 reason = "excluded"
 justification = "Reserved behavior is intentionally excluded."
-approved_by = "verification-owner@example.test"
-approved_at = "2026-08-31T09:00:00Z"
-approval_ref = "review:CR-1042"
+source_lines_sha256 = "{digest}"
 ''',
         encoding="utf-8",
     )
     return waiver_file
 
 
-def _make_approval_unreachable(
-    waiver_file: Path,
-    reference: str,
-    proof_sha256: str = "sha256:69ad078dd3a1c4e5796b11fbbf4e8faca01fe6cf98ff5501698b322da1d13bd3",
-    kind: str = "formal",
-) -> None:
-    document = waiver_file.read_text(encoding="utf-8")
-    document = document.replace('reason = "excluded"', 'reason = "unreachable"')
-    document += f'''
-[approval.proof]
-kind = "{kind}"
-reference = "{reference}"
-sha256 = "{proof_sha256}"
-'''
-    waiver_file.write_text(document, encoding="utf-8")
-
-
-def _write_second_approval(roots: CoverageRepositoryRoots) -> Path:
+def _write_second_waiver(roots: CoverageRepositoryRoots) -> Path:
     source = roots.rtl_repository / "tb" / "counter_tb.sv"
     source.parent.mkdir(exist_ok=True)
-    source.write_bytes(b"module counter_tb; endmodule\n")
+    source.write_bytes(_SECOND_RTL_BYTES)
+    lines = point_id_lines(_SECOND_SOURCE_POINT_ID)
+    assert lines is not None
+    digest = source_lines_sha256(_SECOND_RTL_BYTES, lines[1], lines[2])
+    assert digest is not None
     waiver_file = roots.project_data_repository / "coverage-waivers" / "tb" / "counter_tb.sv.toml"
     waiver_file.parent.mkdir(parents=True, exist_ok=True)
     waiver_file.write_text(
-        f'''schema = "booley.coverage-waivers/v1"
-source = "tb/counter_tb.sv"
-source_sha256 = "sha256:d264138a111ea9255474244eb7e1068eafd5b328e3c6ba7f8c127853d5045231"
+        f'''schema = "booley.coverage-waivers/v2"
 
-[[approval]]
-id = "counter-testbench-block"
+[[waiver]]
 target = "{_TARGET}"
 point_id = "{_SECOND_SOURCE_POINT_ID}"
 reason = "excluded"
 justification = "Reviewed second source."
-approved_by = "verification-owner@example.test"
-approved_at = "2026-08-31T09:00:00Z"
-approval_ref = "review:CR-1043"
+source_lines_sha256 = "{digest}"
 ''',
         encoding="utf-8",
     )
     return waiver_file
-
-
-def _incomplete_point_id() -> str:
-    payload = _POINT_ID.removeprefix("cp1:")
-    identity = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-    del identity["location"]["start"]
-    return encode_coverage_point_id(identity)
 
 
 def _coverage_record() -> CoverageRecord:
     record = _policy_record()
     covered, uncovered = record.points
-    return replace(record, points=(replace(uncovered, id=_POINT_ID), covered))
+    return replace(
+        record,
+        points=(replace(uncovered, id=_POINT_ID), covered),
+        source_closure=MappingProxyType(
+            {
+                "rtl": (
+                    MappingProxyType(
+                        {"path": "rtl/counter.sv", "sha256": content_digest(_RTL_BYTES)}
+                    ),
+                )
+            }
+        ),
+    )
 
 
 def _criterion() -> CoverageCriterion:
@@ -235,36 +215,7 @@ def test_omitted_configuration_returns_explicit_immutable_empty_set(tmp_path: Pa
         approved.digest
         == "sha256:ae024874fd9c68b49bff42973ac809b623666de39afb78cb51d6a01e901ca5f3"
     )
-    assert approved.waivers == ()
-
-
-def test_valid_source_mirrored_file_loads_exact_immutable_approval(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-
-    approved = _load(roots)
-
-    assert approved.configuration == {
-        "anchor": "project_data_repository",
-        "directory": "coverage-waivers",
-    }
-    assert approved.digest.startswith("sha256:")
-    assert len(approved.digest) == 71
-    assert len(approved.waivers) == 1
-    waiver = approved.waivers[0]
-    assert waiver.target == _TARGET
-    assert waiver.point_id == _POINT_ID
-    assert waiver.reason == "excluded"
-    assert waiver.waiver_id == "counter-basic-block"
-    assert waiver.waiver_file == "rtl/counter.sv.toml"
-    assert waiver.waiver_fingerprint != _SOURCE_SHA256
-    assert waiver.provenance == {
-        "justification": "Reserved behavior is intentionally excluded.",
-        "approved_by": "verification-owner@example.test",
-        "approved_at": "2026-08-31T09:00:00Z",
-        "approval_ref": "review:CR-1042",
-    }
-    assert waiver_file.is_file()
+    assert approved.entries == ()
 
 
 def test_invalid_anchor_and_unsafe_directory_are_aggregated_before_access(tmp_path: Path) -> None:
@@ -310,7 +261,7 @@ def test_only_an_absent_configured_directory_loads_as_an_empty_set(tmp_path: Pat
     directory.write_bytes(b"")
     not_a_directory = _refusal(roots)
 
-    assert (absent.waivers, absent.digest) == ((), empty.digest)
+    assert (absent.entries, absent.digest) == ((), empty.digest)
     assert [(item.severity, item.code) for item in absent.advisories] == [
         ("info", "COV_WAIVER_DIRECTORY_ABSENT")
     ]
@@ -347,7 +298,7 @@ def test_nested_symlinks_are_rejected_without_loading_targets(
         outside.mkdir()
         symlink_or_skip(waiver_directory / "rtl", outside, target_is_directory=True)
     else:
-        outside.write_text('schema = "waiver_candidate"\n', encoding="utf-8")
+        outside.write_text('schema = "booley.coverage-waivers/v2"\n', encoding="utf-8")
         (waiver_directory / "rtl").mkdir()
         symlink_or_skip(waiver_directory / "rtl" / "counter.sv.toml", outside)
 
@@ -361,14 +312,12 @@ def test_open_directory_replacement_cannot_redirect_enumeration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     roots = _roots(tmp_path)
-    _write_valid_approval(roots)
-    approval_directory = roots.project_data_repository / "coverage-waivers"
+    _write_valid_waiver(roots)
+    waiver_directory = roots.project_data_repository / "coverage-waivers"
     retained_directory = roots.project_data_repository / "retained-waivers"
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "candidate.toml").write_text(
-        'schema = "booley.coverage-waiver-candidate/v1"\n', encoding="utf-8"
-    )
+    (outside / "bad.toml").write_text('schema = "invalid"\n', encoding="utf-8")
     real_listdir = os.listdir
     replaced = False
 
@@ -376,234 +325,15 @@ def test_open_directory_replacement_cannot_redirect_enumeration(
         nonlocal replaced
         if not replaced:
             replaced = True
-            approval_directory.rename(retained_directory)
-            symlink_or_skip(approval_directory, outside, target_is_directory=True)
+            waiver_directory.rename(retained_directory)
+            symlink_or_skip(waiver_directory, outside, target_is_directory=True)
         return real_listdir(path)
 
     monkeypatch.setattr(coverage_waiver_files.os, "listdir", replace_before_enumeration)
 
-    approved = _load(roots)
+    loaded = _load(roots)
 
-    assert [item.waiver_id for item in approved.waivers] == ["counter-basic-block"]
-
-
-def test_malformed_and_candidate_files_are_aggregated_transactionally(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    directory = roots.project_data_repository / "coverage-waivers"
-    directory.mkdir()
-    (directory / "candidate.toml").write_text(
-        'schema = "booley.coverage-waiver-candidate/v1"\n[[waiver_candidate]]\nid = "x"\n',
-        encoding="utf-8",
-    )
-    (directory / "malformed.toml").write_text("schema = [\n", encoding="utf-8")
-
-    findings = _refusal(roots, ())
-
-    assert [(item.code, item.pointer) for item in findings] == [
-        ("COV_WAIVER_CANDIDATE_FORBIDDEN", "/files/candidate.toml/schema"),
-        ("COV_WAIVER_FILE_MALFORMED", "/files/malformed.toml"),
-    ]
-
-
-def test_mirrored_location_and_source_fingerprint_fail_together(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    misplaced = waiver_file.parents[1] / "copies" / "counter.sv.toml"
-    misplaced.parent.mkdir()
-    waiver_file.rename(misplaced)
-    (roots.rtl_repository / "rtl" / "counter.sv").write_bytes(b"changed\n")
-
-    findings = _refusal(roots)
-
-    assert [item.code for item in findings] == [
-        "COV_WAIVER_SOURCE_FILE_MISMATCH",
-        "COV_WAIVER_SOURCE_STALE",
-    ]
-
-
-@pytest.mark.parametrize("link_kind", ["directory", "file"])
-def test_rtl_source_symlink_is_rejected(tmp_path: Path, link_kind: str) -> None:
-    roots = _roots(tmp_path)
-    _write_valid_approval(roots)
-    source = roots.rtl_repository / "rtl" / "counter.sv"
-    source.unlink()
-    outside = tmp_path / "outside-source"
-    if link_kind == "directory":
-        source.parent.rmdir()
-        outside.mkdir()
-        (outside / "counter.sv").write_bytes(b"module counter; endmodule\n")
-        symlink_or_skip(source.parent, outside, target_is_directory=True)
-    else:
-        outside.write_bytes(b"module counter; endmodule\n")
-        symlink_or_skip(source, outside)
-
-    findings = _refusal(roots)
-
-    assert [item.code for item in findings] == ["COV_WAIVER_SOURCE_SYMLINK"]
-
-
-def test_unknown_target_inexact_binding_bad_timestamp_and_missing_proof_aggregate(
-    tmp_path: Path,
-) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    document = waiver_file.read_text(encoding="utf-8")
-    document = document.replace(str(_TARGET), "acme:demo:retired:1.0#sim_old")
-    document = document.replace(_POINT_ID, "line:rtl/counter.sv:10")
-    document = document.replace('reason = "excluded"', 'reason = "unreachable"')
-    document = document.replace("2026-08-31T09:00:00Z", "tomorrow")
-    waiver_file.write_text(document, encoding="utf-8")
-
-    findings = _refusal(roots)
-
-    assert [item.code for item in findings] == [
-        "COV_WAIVER_TARGET_UNKNOWN",
-        "COV_WAIVER_BINDING_NOT_EXACT",
-        "COV_WAIVER_APPROVED_AT_INVALID",
-        "COV_WAIVER_PROOF_REQUIRED",
-    ]
-
-
-def test_incomplete_canonical_point_identity_is_rejected_during_loading(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    document = waiver_file.read_text(encoding="utf-8").replace(_POINT_ID, _incomplete_point_id())
-    waiver_file.write_text(document, encoding="utf-8")
-
-    findings = _refusal(roots)
-
-    assert [item.code for item in findings] == ["COV_WAIVER_BINDING_NOT_EXACT"]
-
-
-@pytest.mark.parametrize(
-    ("proof_location", "proof_bytes", "expected_code"),
-    [
-        ("coverage-waivers/proofs/counter.sby", b"changed-proof\n", "COV_WAIVER_PROOF_STALE"),
-        ("proofs/counter.sby", b"proof-result\n", "COV_WAIVER_PROOF_MISSING"),
-    ],
-    ids=["stale-digest", "former-anchor-relative-location"],
-)
-def test_proof_file_must_be_beside_the_approvals_with_its_digest(
-    tmp_path: Path, proof_location: str, proof_bytes: bytes, expected_code: str
-) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    proof = roots.project_data_repository / proof_location
-    proof.parent.mkdir()
-    proof.write_bytes(proof_bytes)
-    _make_approval_unreachable(waiver_file, "proofs/counter.sby#cover_17")
-
-    assert [item.code for item in _refusal(roots)] == [expected_code]
-
-
-def test_valid_unreachable_proof_is_authenticated_and_retained(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    proof = roots.project_data_repository / "coverage-waivers" / "proofs" / "counter.sby"
-    proof.parent.mkdir()
-    proof.write_bytes(b"proof-result\n")
-    _make_approval_unreachable(waiver_file, "proofs/counter.sby#cover_17")
-
-    approved = _load(roots)
-
-    assert approved.waivers[0].reason == "unreachable"
-    assert approved.waivers[0].provenance["proof"] == {
-        "kind": "formal",
-        "reference": "proofs/counter.sby#cover_17",
-        "sha256": "sha256:69ad078dd3a1c4e5796b11fbbf4e8faca01fe6cf98ff5501698b322da1d13bd3",
-    }
-    evaluated = evaluate_coverage_record(_coverage_record(), _criterion(), approved)
-    assert evaluated.evaluation["status"] == "pass"
-    assert evaluated.points[0].disposition["kind"] == "waived"
-    assert evaluated.points[0].disposition["reason"] == "unreachable"
-    assert evaluated.points[0].disposition["provenance"]["proof"] == {
-        "kind": "formal",
-        "reference": "proofs/counter.sby#cover_17",
-        "sha256": "sha256:69ad078dd3a1c4e5796b11fbbf4e8faca01fe6cf98ff5501698b322da1d13bd3",
-    }
-
-
-@pytest.mark.parametrize(("kind", "accepted"), [("review", True), ("hunch", False)])
-def test_unreachable_review_proof_is_accepted_and_unknown_kinds_are_not(
-    tmp_path: Path, kind: str, accepted: bool
-) -> None:
-    """A review proof file authorizes `unreachable` like a formal one."""
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    proof = roots.project_data_repository / "coverage-waivers" / "proofs" / "counter.md"
-    proof.parent.mkdir()
-    proof.write_bytes(b"proof-result\n")
-    _make_approval_unreachable(waiver_file, "proofs/counter.md", kind=kind)
-
-    if not accepted:
-        assert "COV_WAIVER_PROOF_INVALID" in {item.code for item in _refusal(roots)}
-        return
-    approved = _load(roots)
-    assert approved.waivers[0].provenance["proof"]["kind"] == "review"
-    evaluated = evaluate_coverage_record(_coverage_record(), _criterion(), approved)
-    assert evaluated.evaluation["status"] == "pass"
-
-
-def test_unreferenced_non_toml_file_invalidates_approval_set(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    proof = roots.project_data_repository / "coverage-waivers" / "proofs" / "counter.sby"
-    proof.parent.mkdir()
-    proof.write_bytes(b"proof-result\n")
-    (proof.parent / "notes.txt").write_text("stray\n", encoding="utf-8")
-    _make_approval_unreachable(waiver_file, "proofs/counter.sby#cover_17")
-
-    findings = _refusal(roots)
-
-    assert [(item.code, item.pointer) for item in findings] == [
-        ("COV_WAIVER_FILE_UNREFERENCED", "/files/proofs/notes.txt")
-    ]
-
-
-@pytest.mark.parametrize(
-    ("reference", "proof_name", "expected"),
-    [
-        (
-            "../proofs/counter.sby#cover_17",
-            None,
-            [("COV_WAIVER_PROOF_INVALID", "/files/rtl/counter.sv.toml/approval/0/proof")],
-        ),
-        (
-            "proofs/proof.toml#cover_17",
-            "proofs/proof.toml",
-            [
-                ("COV_WAIVER_FILE_MALFORMED", "/files/proofs/proof.toml"),
-                ("COV_WAIVER_PROOF_INVALID", "/files/rtl/counter.sv.toml/approval/0/proof"),
-            ],
-        ),
-        (
-            "tb/counter_tb.sv.toml#cover_17",
-            "second-approval",
-            [("COV_WAIVER_PROOF_INVALID", "/files/rtl/counter.sv.toml/approval/0/proof")],
-        ),
-    ],
-    ids=["escaping-reference", "toml-proof-is-an-approval", "valid-approval-as-proof"],
-)
-def test_proof_reference_must_name_a_plain_file_inside_the_approvals(
-    tmp_path: Path, reference: str, proof_name: str | None, expected: list[tuple[str, str]]
-) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    proof_sha256 = None
-    if proof_name == "second-approval":
-        proof_sha256 = (
-            f"sha256:{hashlib.sha256(_write_second_approval(roots).read_bytes()).hexdigest()}"
-        )
-    elif proof_name is not None:
-        proof = roots.project_data_repository / "coverage-waivers" / proof_name
-        proof.parent.mkdir()
-        proof.write_bytes(b"proof-result\n")
-    if proof_sha256 is None:
-        _make_approval_unreachable(waiver_file, reference)
-    else:
-        _make_approval_unreachable(waiver_file, reference, proof_sha256)
-
-    assert [(item.code, item.pointer) for item in _refusal(roots)] == expected
+    assert [item.point_id for item in loaded.entries] == [_POINT_ID]
 
 
 def test_discovery_returns_lexical_missing_and_symlinked_directories(tmp_path: Path) -> None:
@@ -612,201 +342,10 @@ def test_discovery_returns_lexical_missing_and_symlinked_directories(tmp_path: P
 
     assert discover_approved_waiver_inputs(_CONFIG, roots) == expected
 
-    outside = tmp_path / "outside-approvals"
+    outside = tmp_path / "outside-waivers"
     outside.mkdir()
     symlink_or_skip(expected[0], outside)
     assert discover_approved_waiver_inputs(_CONFIG, roots) == expected
-
-
-def test_discovery_protects_approval_directory_without_redundant_proof_path(
-    tmp_path: Path,
-) -> None:
-    roots = _roots(tmp_path)
-    _make_approval_unreachable(_write_valid_approval(roots), "proofs/counter.sby#cover_17")
-
-    assert discover_approved_waiver_inputs(_CONFIG, roots) == (
-        roots.project_data_repository / "coverage-waivers",
-    )
-
-
-def test_invalid_approval_document_does_not_authorize_proof_artifact(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    proof = roots.project_data_repository / "coverage-waivers" / "proofs" / "counter.sby"
-    proof.parent.mkdir()
-    proof.write_bytes(b"proof-result\n")
-    _make_approval_unreachable(waiver_file, "proofs/counter.sby#cover_17")
-    with waiver_file.open("a", encoding="utf-8") as handle:
-        handle.write('\n[[approval]]\nreason = "malformed"\n')
-
-    findings = _refusal(roots)
-
-    assert findings[-1].code == "COV_WAIVER_FILE_UNREFERENCED"
-    assert findings[-1].pointer == "/files/proofs/counter.sby"
-
-
-def test_duplicate_ids_and_target_point_bindings_invalidate_the_whole_set(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    document = waiver_file.read_text(encoding="utf-8")
-    approval = document[document.index("[[approval]]") :]
-    waiver_file.write_text(f"{document}\n{approval}", encoding="utf-8")
-
-    findings = _refusal(roots)
-
-    assert [item.code for item in findings] == [
-        "COV_WAIVER_ID_DUPLICATE",
-        "COV_WAIVER_BINDING_DUPLICATE",
-    ]
-
-
-def test_duplicate_source_claim_is_reported_with_its_mirror_mismatch(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    duplicate = waiver_file.parents[1] / "copies" / "counter.sv.toml"
-    duplicate.parent.mkdir()
-    duplicate.write_bytes(waiver_file.read_bytes())
-
-    findings = _refusal(roots)
-
-    assert [item.code for item in findings] == [
-        "COV_WAIVER_SOURCE_FILE_MISMATCH",
-        "COV_WAIVER_SOURCE_DUPLICATE",
-    ]
-
-
-def test_parse_duplicate_source_and_unreferenced_findings_have_stable_order(
-    tmp_path: Path,
-) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    approval = waiver_file.read_text(encoding="utf-8")
-    record = approval[approval.index("[[approval]]") :]
-    waiver_file.write_text(f"{approval}\n{record}", encoding="utf-8")
-    duplicate = waiver_file.parents[1] / "copies" / "counter.sv.toml"
-    duplicate.parent.mkdir()
-    duplicate.write_bytes(waiver_file.read_bytes())
-    artifacts = waiver_file.parents[1] / "proofs"
-    artifacts.mkdir()
-    (artifacts / "z.txt").write_text("stray\n", encoding="utf-8")
-    (artifacts / "a.txt").write_text("stray\n", encoding="utf-8")
-
-    findings = _refusal(roots)
-
-    assert [(item.code, item.pointer) for item in findings] == [
-        ("COV_WAIVER_SOURCE_FILE_MISMATCH", "/files/copies/counter.sv.toml/source"),
-        ("COV_WAIVER_SOURCE_DUPLICATE", "/files/rtl/counter.sv.toml/source"),
-        ("COV_WAIVER_FILE_UNREFERENCED", "/files/proofs/a.txt"),
-        ("COV_WAIVER_FILE_UNREFERENCED", "/files/proofs/z.txt"),
-    ]
-
-
-def test_one_stale_match_blocks_evaluation_and_applies_no_valid_sibling(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    document = waiver_file.read_text(encoding="utf-8")
-    approval = document[document.index("[[approval]]") :]
-    stale = approval.replace("counter-basic-block", "stale-branch").replace(
-        _POINT_ID, _OTHER_POINT_ID
-    )
-    waiver_file.write_text(f"{document}\n{stale}", encoding="utf-8")
-    approved = _load(roots)
-
-    evaluated = evaluate_coverage_record(_coverage_record(), _criterion(), approved)
-
-    assert evaluated.evaluation["status"] == "blocked"
-    assert [item["code"] for item in evaluated.evaluation["diagnostics"]] == [
-        "COV_WAIVER_POINT_STALE"
-    ]
-    assert [point.disposition["kind"] for point in evaluated.points] == ["eligible", "eligible"]
-    assert evaluated.rollups[0].waived_points == 0
-
-
-@pytest.mark.parametrize("normalization", ["complete", "complete_with_unknown_records"])
-def test_exact_match_applies_approval_provenance_and_passes_policy(
-    tmp_path: Path, normalization: str
-) -> None:
-    roots = _roots(tmp_path)
-    _write_valid_approval(roots)
-    approved = _load(roots)
-    coverage_record = replace(
-        _coverage_record(), normalization=MappingProxyType({"status": normalization})
-    )
-
-    evaluated = evaluate_coverage_record(coverage_record, _criterion(), approved)
-
-    assert evaluated.evaluation["status"] == "pass"
-    assert evaluated.points[0].disposition == {
-        "kind": "waived",
-        "reason": "excluded",
-        "waiver_id": "counter-basic-block",
-        "waiver_file": "rtl/counter.sv.toml",
-        "waiver_fingerprint": approved.waivers[0].waiver_fingerprint,
-        "provenance": {
-            "justification": "Reserved behavior is intentionally excluded.",
-            "approved_by": "verification-owner@example.test",
-            "approved_at": "2026-08-31T09:00:00Z",
-            "approval_ref": "review:CR-1042",
-        },
-    }
-    assert evaluated.rollups[0].eligible_points == 1
-    assert evaluated.rollups[0].waived_points == 1
-
-
-@pytest.mark.parametrize(
-    ("case", "expected_code", "expected_message"),
-    [
-        ("stale", "COV_WAIVER_POINT_STALE", "Approval no longer matches a point."),
-        ("ambiguous", "COV_WAIVER_MATCH_AMBIGUOUS", "Approval matches multiple points."),
-        (
-            "source_mismatch",
-            "COV_WAIVER_POINT_SOURCE_MISMATCH",
-            "Matched point belongs to a different RTL source.",
-        ),
-        (
-            "unscored",
-            "COV_WAIVER_POINT_UNSCORABLE",
-            "Only V1-scored eligible RTL points can be waived.",
-        ),
-    ],
-)
-def test_ambiguous_or_ineligible_match_blocks_without_applying(
-    tmp_path: Path, case: str, expected_code: str, expected_message: str
-) -> None:
-    roots = _roots(tmp_path)
-    _write_valid_approval(roots)
-    approved = _load(roots)
-    coverage_record = _coverage_record()
-    first = coverage_record.points[0]
-    if case == "stale":
-        coverage_record = replace(
-            coverage_record, points=(replace(first, id="renamed-point"), coverage_record.points[1])
-        )
-    elif case == "ambiguous":
-        coverage_record = replace(coverage_record, points=(first, *coverage_record.points))
-    elif case == "source_mismatch":
-        identity = replace(first.identity, location=MappingProxyType({"source": "rtl/other.sv"}))
-        coverage_record = replace(
-            coverage_record, points=(replace(first, identity=identity), coverage_record.points[1])
-        )
-    else:
-        coverage_record = replace(
-            coverage_record,
-            points=(
-                replace(first, disposition=MappingProxyType({"kind": "unscored"})),
-                coverage_record.points[1],
-            ),
-        )
-
-    evaluated = evaluate_coverage_record(coverage_record, _criterion(), approved)
-
-    assert evaluated.evaluation["status"] == "blocked"
-    assert evaluated.evaluation["diagnostics"][0] == {
-        "code": expected_code,
-        "pointer": "/approved_waivers/rtl/counter.sv.toml#counter-basic-block",
-        "message": expected_message,
-    }
-    assert all(point.disposition["kind"] != "waived" for point in evaluated.points)
 
 
 @pytest.mark.parametrize("already_waived", [False, True])
@@ -814,7 +353,7 @@ def test_strict_reevaluation(tmp_path: Path, already_waived: bool) -> None:
     roots = _roots(tmp_path)
     (roots.project_data_repository / "coverage-waivers").mkdir()
     empty = _load(roots)
-    _write_valid_approval(roots)
+    _write_valid_waiver(roots)
     approved = _load(roots)
     persisted = evaluate_coverage_record(
         _coverage_record(), _criterion(), approved if already_waived else empty
@@ -827,31 +366,15 @@ def test_strict_reevaluation(tmp_path: Path, already_waived: bool) -> None:
     assert evaluation_json(evaluated)["status"] == "pass"
 
 
-def test_known_other_target_approval_is_valid_but_inapplicable(tmp_path: Path) -> None:
-    other = DurableTargetIdentity("acme:demo:counter:1.0#sim_other")
-    roots = _roots(tmp_path)
-    waiver_file = _write_valid_approval(roots)
-    waiver_file.write_text(
-        waiver_file.read_text(encoding="utf-8").replace(str(_TARGET), str(other)), encoding="utf-8"
-    )
-    approved = _load(roots, (_TARGET, other))
-
-    evaluated = evaluate_coverage_record(_coverage_record(), _criterion(), approved)
-
-    assert evaluated.evaluation["status"] == "fail"
-    assert evaluated.evaluation["diagnostics"] == ()
-    assert evaluated.points[0].disposition["kind"] == "eligible"
-
-
 def test_digest_is_stable_for_creation_order_and_sensitive_to_exact_file_bytes(
     tmp_path: Path,
 ) -> None:
     first_roots = _roots(tmp_path / "first")
     second_roots = _roots(tmp_path / "second")
-    _write_valid_approval(first_roots)
-    _write_second_approval(first_roots)
-    _write_second_approval(second_roots)
-    second_file = _write_valid_approval(second_roots)
+    _write_valid_waiver(first_roots)
+    _write_second_waiver(first_roots)
+    _write_second_waiver(second_roots)
+    second_file = _write_valid_waiver(second_roots)
 
     first = _load(first_roots)
     second = _load(second_roots)
@@ -862,16 +385,16 @@ def test_digest_is_stable_for_creation_order_and_sensitive_to_exact_file_bytes(
 
     assert first.digest == second.digest
     assert formatted.digest != second.digest
-    assert formatted.waivers[0].waiver_fingerprint != second.waivers[0].waiver_fingerprint
+    assert formatted.entries[0].waiver_fingerprint != second.entries[0].waiver_fingerprint
     assert (
-        replace(formatted.waivers[0], waiver_fingerprint=second.waivers[0].waiver_fingerprint)
-        == second.waivers[0]
+        replace(formatted.entries[0], waiver_fingerprint=second.entries[0].waiver_fingerprint)
+        == second.entries[0]
     )
 
 
 def test_digest_binds_exact_anchor_and_directory_configuration(tmp_path: Path) -> None:
     roots = _roots(tmp_path)
-    project_file = _write_valid_approval(roots)
+    project_file = _write_valid_waiver(roots)
     raw = project_file.read_bytes()
     rtl_file = roots.rtl_repository / "coverage-waivers" / "rtl" / "counter.sv.toml"
     rtl_file.parent.mkdir(parents=True)
@@ -894,37 +417,3 @@ def test_digest_binds_exact_anchor_and_directory_configuration(tmp_path: Path) -
     )
 
     assert len({project.digest, rtl.digest, alternate.digest}) == 3
-
-
-def _linked_booley_dir_roots(tmp_path: Path) -> CoverageRepositoryRoots:
-    """Roots whose ``project_data_repository`` anchor is a symlinked ``.booley`` entry."""
-    from tests.fusesoc_test_support import symlinked_booley_dir
-
-    project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
-    symlinked_booley_dir(project, tmp_path / "external-booley")
-    return CoverageRepositoryRoots(
-        rtl_repository=project, project_data_repository=project / ".booley"
-    )
-
-
-@pytest.mark.parametrize("linked", ["entry", "below"])
-def test_project_data_anchor_follows_only_the_booley_dir_entry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: str
-) -> None:
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    roots = _linked_booley_dir_roots(tmp_path)
-    if linked == "below":
-        (tmp_path / "elsewhere").mkdir()
-        symlink_or_skip(
-            roots.project_data_repository / "coverage-waivers",
-            tmp_path / "elsewhere",
-            target_is_directory=True,
-        )
-    _write_valid_approval(roots)
-
-    if linked == "below":
-        assert [item.code for item in _refusal(roots)] == ["COV_WAIVER_DIRECTORY_SYMLINK"]
-    else:
-        approved = _load(roots)
-        assert [waiver.waiver_id for waiver in approved.waivers] == ["counter-basic-block"]
