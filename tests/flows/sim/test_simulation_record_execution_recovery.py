@@ -401,13 +401,14 @@ def test_store_refuses_any_symlink(tmp_path, linked):
     project = tmp_path / "project"
     project.mkdir()
     entry = project / ".booley"
-    symlinked_booley_dir(project, tmp_path / "external")
-    if linked == "below":
+    if linked == "entry":
+        symlinked_booley_dir(project, tmp_path / "external")
+        (entry / "flow-reports").mkdir()
+    else:
+        entry.mkdir()
         outside = tmp_path / "outside"
         outside.mkdir()
         symlink_or_skip(entry / "flow-reports", outside, target_is_directory=True)
-    else:
-        (entry / "flow-reports").mkdir()
     store = SimulationRecordStore(
         entry / "flow-reports" / "sim" / "1" / "targets" / "sim" / "record"
     )

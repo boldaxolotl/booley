@@ -907,7 +907,10 @@ def test_invocation_lock_refuses_any_symlink(tmp_path, linked):
     project = tmp_path / "project"
     project.mkdir()
     entry = project / ".booley"
-    symlinked_booley_dir(project, tmp_path / "external")
+    if linked == "entry":
+        symlinked_booley_dir(project, tmp_path / "external")
+    else:
+        entry.mkdir()
     if linked == "below":
         outside = tmp_path / "outside"
         outside.mkdir()

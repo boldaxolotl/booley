@@ -358,7 +358,7 @@ class SimulateFlow(
         the caller leaves the Target out of progress and the card.
         """
         try:
-            publish_simulation_record_projections(Path(self.args.work_dir), (outcome,))
+            publish_simulation_record_projections((outcome,))
         except (OSError, ValueError, RuntimeError) as error:
             self._projection_failures.append((outcome, error))
             return False

@@ -240,17 +240,12 @@ def test_directory_checks_shared_once_and_refreshed_after_link_change(tmp_path, 
     assert cache.find(root, "sim", "1", "report") is None
 
 
-# Component 6 is the Project entry itself (the Booley Directory in production): it
-# may be a followed link, but is still refused when dangling or not a directory.
 @pytest.mark.parametrize(
     ("component", "refusal"),
     [
-        *((component, "link") for component in range(6)),
-        *(
-            (component, refusal)
-            for component in range(7)
-            for refusal in ("dangling", "non-directory")
-        ),
+        (component, refusal)
+        for component in range(7)
+        for refusal in ("link", "dangling", "non-directory")
     ],
 )
 @pytest.mark.parametrize("overflow", [True, False])

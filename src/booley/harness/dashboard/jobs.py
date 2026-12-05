@@ -261,10 +261,10 @@ def _transcript_dir_arg(argv: Sequence[str]) -> str | None:
 
 
 def checkout_booley_dir(worktree: Path) -> Path | None:
-    """Return *worktree*'s own existing Booley Directory without ambient fallback."""
+    """Return *worktree*'s own existing non-symlink Booley Directory without ambient fallback."""
     try:
         cb = own_booley_dir(worktree)
-        if not cb.is_dir():
+        if not _is_non_symlink_dir(cb):
             return None
         cb.resolve()
     except (OSError, ValueError, RuntimeError):
@@ -297,10 +297,12 @@ def _discover_log_path(job: JobObservation, booley_dir: Path, standalone: Path) 
         return ""
     if job.root == standalone:
         rel = Path(JOB_LOGS_DIR_NAME) / "standalone" / run_id / standalone_job.JOB_LOG_NAME
-        ok = booley_dir.is_dir() and verify_no_symlink_components(booley_dir, rel, directory=False)
+        ok = _is_non_symlink_dir(booley_dir) and verify_no_symlink_components(
+            booley_dir, rel, directory=False
+        )
         return str(standalone_job.standalone_log_path(booley_dir, run_id)) if ok else ""
     if matched := match_root_relative(job.root, booley_dir):
-        ok = matched[0].is_dir() and verify_no_symlink_components(
+        ok = _is_non_symlink_dir(matched[0]) and verify_no_symlink_components(
             matched[0], matched[1] / run_id / standalone_job.JOB_LOG_NAME, directory=False
         )
     else:
@@ -329,7 +331,7 @@ def _foreground_transcript_dir(raw: str, checkout: str) -> str:
     candidate = Path(raw) if Path(raw).is_absolute() else wt / raw
     cb = checkout_booley_dir(wt)
     if cb is not None and (
-        (mb := match_root_relative(candidate, cb)) is not None or candidate in {cb, cb.resolve()}
+        (mb := match_root_relative(candidate, cb)) is not None or candidate == cb
     ):
         ok = (
             mb is not None

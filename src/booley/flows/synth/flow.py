@@ -1147,15 +1147,9 @@ def _build_report_dict(
 # ---------------------------------------------------------------------------
 
 
-def _work_path(path: Path, work_dir: Path) -> Path:
-    """Return the physical path of *path* matching the physical *work_dir*."""
-    del work_dir
-    return path.resolve()
-
-
 def _work_relpath(path: Path, work_dir: Path) -> str:
-    """The POSIX path of *path* relative to the physical *work_dir* (see :func:`_work_path`)."""
-    return posix_relpath(_work_path(path, work_dir), work_dir.resolve())
+    """The POSIX path of *path* relative to the physical *work_dir*."""
+    return posix_relpath(path.resolve(), work_dir.resolve())
 
 
 def _tool_source_paths(planned: _PlannedSynthRecipe, build_dir: Path) -> ProjectSourcePaths:
@@ -1297,7 +1291,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         # treatment as --extra-rtl — each is a path relative to the worktree,
         # resolved against /work inside the sandbox.
         for sdc_file in resolved.sdc_files:
-            path = _work_path(sdc_file.absolute(resolved.build_root), work_dir)
+            path = sdc_file.absolute(resolved.build_root).resolve()
             try:
                 path.relative_to(work_dir.resolve())
             except ValueError as exc:

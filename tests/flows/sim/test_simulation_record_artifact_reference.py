@@ -133,16 +133,15 @@ def test_reference_rejects_missing_and_oversized_artifacts(tmp_path):
 def test_reference_refuses_any_symlink(tmp_path, layout):
     project = tmp_path / "project"
     project.mkdir()
-    external = symlinked_booley_dir(project, tmp_path / "external-booley")
     entry = project / ".booley"
     reports = entry / "flow-reports"
     if layout == "entry":
+        external = symlinked_booley_dir(project, tmp_path / "external-booley")
         (external / "flow-reports").mkdir()
     else:
+        entry.mkdir()
         (tmp_path / "real-reports").mkdir()
-        symlink_or_skip(
-            external / "flow-reports", tmp_path / "real-reports", target_is_directory=True
-        )
+        symlink_or_skip(reports, tmp_path / "real-reports", target_is_directory=True)
     origin = reports / "sim/1/targets/sim/record/manifest.json"
     origin.parent.mkdir(parents=True, exist_ok=True)
     origin.write_bytes(b'{"record":true}\n')

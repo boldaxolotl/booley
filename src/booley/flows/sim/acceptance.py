@@ -43,11 +43,8 @@ class _PublicCoverage:
     sha256: str
 
 
-def publish_simulation_record_projections(
-    work_dir: Path | None, outcomes: tuple[object, ...]
-) -> None:
+def publish_simulation_record_projections(outcomes: tuple[object, ...]) -> None:
     """Write each outcome's ``simulation.json`` projection next to its Target's record."""
-    del work_dir
     for item in outcomes:
         if not isinstance(item, SimulationRecordOutcome):
             raise TypeError("invalid Simulation Record outcome")

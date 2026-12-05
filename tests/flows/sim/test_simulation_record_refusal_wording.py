@@ -84,7 +84,7 @@ def test_store_refusals(tmp_path: Path) -> None:
 
 def test_projection_identity_must_be_a_version_four_uuid(tmp_path: Path) -> None:
     outcome = _outcome(tmp_path, _RESET)
-    publish_simulation_record_projections(tmp_path, (outcome,))
+    publish_simulation_record_projections((outcome,))
     path = outcome.manifest_path.parents[1] / "simulation.json"
     value = json.loads(path.read_text(encoding="utf-8"))
     for bad in ("not-a-uuid", "00000000-0000-1000-8000-000000000000"):
@@ -141,7 +141,7 @@ def test_coarse_planning_refuses_duplicate_test_runs(tmp_path: Path) -> None:
 
 def test_projection_publication_refuses_a_foreign_outcome() -> None:
     with pytest.raises(TypeError, match="invalid Simulation Record outcome"):
-        acceptance.publish_simulation_record_projections(None, (object(),))
+        acceptance.publish_simulation_record_projections((object(),))
 
 
 def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

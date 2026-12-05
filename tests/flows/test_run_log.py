@@ -220,8 +220,10 @@ def test_run_log_identity_refuses_symlinked_booley_dir_entry(tmp_path, linked):
     project = tmp_path / "project"
     project.mkdir()
     entry = project / ".booley"
-    symlinked_booley_dir(project, tmp_path / "external")
-    if linked == "below":
+    if linked == "entry":
+        symlinked_booley_dir(project, tmp_path / "external")
+    else:
+        entry.mkdir()
         outside = tmp_path / "outside"
         outside.mkdir()
         symlink_or_skip(entry / ".runtime", outside, target_is_directory=True)
