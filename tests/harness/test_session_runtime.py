@@ -1759,6 +1759,25 @@ class TestStaleBooleyBakeWarning:
         notes = [r for r in caplog.records if "equivalent Sandbox Image" in r.getMessage()]
         assert [r.levelname for r in notes] == ["DEBUG"] * moved
 
+    def test_no_staleness_warning_when_preflight_refuses_startup(
+        self, workspace: Path, started: FakeDocker, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        project = project_image.project_image_name(workspace)
+        _write_spec(workspace, _spec(image=_DIGEST))
+        started.images = {
+            _DIGEST: {"Id": _DIGEST, **_provenance("f" * 64)},
+            project: {"Id": _OTHER_DIGEST, **_provenance("e" * 64)},
+        }
+        started.networks = {}
+
+        with (
+            caplog.at_level("WARNING", logger=sandbox_up.logger.name),
+            pytest.raises(sr.SessionError, match="booley init"),
+        ):
+            sandbox_up.prepare_up_request(workspace)
+
+        assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
 
 _RELAY_SLOT_WIDTH = 16
 _RELAY_SLOTS = 300
