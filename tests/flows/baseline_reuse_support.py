@@ -16,7 +16,6 @@ from typing import Any
 import pytest
 
 from booley.core.booley_dir import main_booley_dir_of
-from booley.flows.baseline_reuse import UNSCRUBBED_ENV_EXACT, UNSCRUBBED_ENV_PREFIXES
 from booley.measurement.run_key import resolve_measurement_key
 from booley.measurement.toolchain import collect_toolchain_fingerprint
 from booley.runtime.timefmt import rfc3339_from_datetime
@@ -125,12 +124,34 @@ def pdk_technology_snapshot(pdk: Mapping[str, Path], *, physical: bool = True) -
     return tech
 
 
+_CLEAN_ENV_ALLOW_EXACT: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "USER",
+        "LOGNAME",
+        "TERM",
+    }
+)
+_CLEAN_ENV_ALLOW_PREFIXES: tuple[str, ...] = ("LC_", "BOOLEY_", "PYTEST_", "COV_", "COVERAGE_")
+
+
 def clean_reuse_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, with_pdk: bool = False
 ) -> dict[str, Path]:
-    """Scrub unscrubbed env vars and isolate HOME/XDG_CONFIG_HOME for reuse eligibility."""
+    """Scrub host env vars to a minimal allow-list and isolate HOME/XDG_CONFIG_HOME."""
     for name in list(os.environ):
-        if name in UNSCRUBBED_ENV_EXACT or name.startswith(UNSCRUBBED_ENV_PREFIXES):
+        upper = name.upper()
+        if upper not in _CLEAN_ENV_ALLOW_EXACT and not upper.startswith(_CLEAN_ENV_ALLOW_PREFIXES):
             monkeypatch.delenv(name, raising=False)
     home = tmp_path / "_clean_home"
     xdg = tmp_path / "_clean_xdg"
