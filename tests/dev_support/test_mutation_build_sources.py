@@ -11,7 +11,6 @@ import yaml
 from fusesoc.vlnv import Vlnv
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, snapshot
 from tests.conftest import symlink_or_skip
-from tests.fusesoc_test_support import symlinked_booley_dir
 from tests.subprocess_budget import run_bounded_child
 
 from booley.flows.mutation.build_sources import (
@@ -213,12 +212,6 @@ def _ignore_native_layout(
 ) -> tuple[Path, Path]:
     """Return ``(project root, build path)`` for one Project layout."""
     isolate_git(tmp_path, monkeypatch)
-    if layout == "symlinked-booley-dir":
-        root = tmp_path / "proj"
-        root.mkdir()
-        symlinked_booley_dir(root, tmp_path / "external-booley")
-        _write_ignore_native_project(root, ignore_native=ignore_native)
-        return root, root / ".booley" / ".runtime" / "mutant_1"
     if layout == "main":
         root = tmp_path / "main"
         init_repo(root)
@@ -248,7 +241,7 @@ def _prepare_variant(target, root, build_path, mutation=None):
     return handle, prepared
 
 
-@pytest.mark.parametrize("layout", ["main", "symlinked-booley-dir", "linked-worktree"])
+@pytest.mark.parametrize("layout", ["main", "linked-worktree"])
 def test_ignore_native_cores_mutation_writes_only_private_export(tmp_path, monkeypatch, layout):
     root, build_path = _ignore_native_layout(tmp_path, monkeypatch, layout)
     resolve = _prepare_variant
@@ -256,14 +249,12 @@ def test_ignore_native_cores_mutation_writes_only_private_export(tmp_path, monke
     spec = MutationSpec(1, "literal", "rtl/inc/message.svh", 1, "BASELINE", "MUTANT")
     variants = MutationVariantPlan.resolve([spec], root, ["rtl/inc/message.svh"])
     before = _tree_snapshot(root, excluded=build_path)
-    before_external = _tree_snapshot(tmp_path / "external-booley", build_path)
     _handle, prepared = resolve("sim", root, build_path, (variants, 1))
     exported = list(Path(prepared.resolved.build_root).rglob("message.svh"))
     assert exported
     assert all(b"MUTANT" in path.read_bytes() for path in exported)
     assert all(path.resolve().is_relative_to(build_path.resolve()) for path in exported)
     assert _tree_snapshot(root, excluded=build_path) == before
-    assert _tree_snapshot(tmp_path / "external-booley", build_path) == before_external
     assert (root / "rtl" / "inc" / "message.svh").read_text() == _HEADER
     if shutil.which("iverilog"):
         _run(["make", "all"], Path(prepared.resolved.build_root))

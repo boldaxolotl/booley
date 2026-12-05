@@ -74,7 +74,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/commit_policy/test_policy.py",
     "tests/config/test_eda.py",
     "tests/core/test_atomic_files.py",
-    "tests/core/test_booley_dir_links.py",
     "tests/core/test_booley_dir_parts.py",
     "tests/core/test_build_paths.py",
     "tests/core/test_private_store.py",
