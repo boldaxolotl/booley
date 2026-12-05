@@ -282,6 +282,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/harness/test_live_paths.py",
     "tests/harness/test_mcp_config.py",
     "tests/harness/test_mcp_probe.py",
+    "tests/harness/test_measure_children.py",
     "tests/harness/test_measure_children_flows.py",
     "tests/harness/test_measure_cli.py",
     "tests/harness/test_measure_command_flows.py",

@@ -8,6 +8,7 @@ The real child processes are covered in ``test_measure_children_flows.py``.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -27,10 +28,16 @@ from booley.measurement.run_document import RunStatus, Verdict
 from booley.measurement.verdicts import measure_exit_code
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
+from tests.conftest import require_symlinks
 from tests.test_job_slots import FakeWorld, make_store, spawn
 
 if TYPE_CHECKING:
-    from booley.harness.measure_children import ChildPlan, ChildrenOutcome, TableMeasurement
+    from booley.harness.measure_children import (
+        ChildPlan,
+        ChildrenOutcome,
+        ChildScheduler,
+        TableMeasurement,
+    )
 
 # The scheduler module is imported inside the helper or test that uses it, so its absence fails
 # that test, not collection.
@@ -127,6 +134,9 @@ def by_table(outcome: ChildrenOutcome) -> dict[tuple[str, str], TableMeasurement
 
 
 MET, UNMET, ERRORED = result(0), result(BOUND + 4), result(None)
+SIM_MET = shared_result(SIM_VALUES, None)
+SIM_UNMET = shared_result(replace(SIM_VALUES, plain={"tests_failed": 1, "tests_total": 2}), None)
+COV_MET = shared_result(LINE_VALUES, None)
 Claim = Callable[[job_slots.SlotStore, int], job_slots.SlotToken]
 
 
@@ -599,6 +609,51 @@ TIERS = [
 ]
 
 
+def _prepare_with_stub(
+    monkeypatch: pytest.MonkeyPatch, factory: Callable[[CheckoutFlowRequest], object]
+) -> None:
+    from booley.harness import measure_children
+
+    # Stand-in children let callers span all three cost tiers (the real stub Flow declares one)
+    # and drive scheduling/settlement deterministically with FakeChild without spawning processes.
+    monkeypatch.setattr(measure_children, "prepare_checkout_flow", factory)
+
+
+def _fleet_scheduler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    world: FakeWorld,
+    tables: Sequence[TableRules],
+    *,
+    booley_toml: str = "",
+    all_tables: bool = True,
+    progress: Callable[[int, int, tuple[str, ...]], None] | None = None,
+) -> tuple[Fleet, ChildScheduler]:
+    from booley.harness import measure_children
+
+    checkout, booley_dir = tmp_path / "checkout", tmp_path / "checkout" / ".booley"
+    booley_dir.mkdir(parents=True, exist_ok=True)
+    (booley_dir / "booley.toml").write_bytes(booley_toml.encode("utf-8"))
+    fleet = Fleet(tmp_path / "slots", world, slots=8)
+
+    def prepare(request: CheckoutFlowRequest) -> FakeChild:
+        child = FakeChild(fleet, request.target, fleet.slot_claim)
+        fleet.children[request.target] = child
+        return child
+
+    _prepare_with_stub(monkeypatch, prepare)
+    planned = measure_children.prepare_children(
+        tables,
+        checkout=checkout,
+        main_booley_dir=booley_dir,
+        report_dir=tmp_path / "r",
+        timeout_s=None,
+    )
+    return fleet, measure_children.ChildScheduler(
+        planned, fleet.store, all_tables=all_tables, progress=progress
+    )
+
+
 @pytest.mark.parametrize(
     ("tables", "children", "marks"),
     [
@@ -652,8 +707,7 @@ def test_measure_tables_plans_one_child_per_table_except_a_targets_sim_and_cover
         requests.append((request.target, request.flow, request.coverage, dict(request.settings)))
         return Instant()
 
-    # The real stub Flow declares one cost tier: only stand-in children span the three tiers.
-    monkeypatch.setattr(measure_children, "prepare_checkout_flow", prepare)
+    _prepare_with_stub(monkeypatch, prepare)
 
     outcome = measure_children.measure_tables(
         tables,
@@ -843,3 +897,138 @@ def test_prepared_children_drop_their_scratch_when_the_slot_store_cannot_open(
             cancelled=lambda: False,
         )
     assert prepared.discarded
+
+
+@pytest.mark.parametrize(
+    "booley_toml", ["", '[flows.sim]\nrun_cwd = ".booley/runs/sim"\n'], ids=["unset", "relative"]
+)
+def test_literal_run_cwd_serializes_sim_and_coverage_while_other_flows_run_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: FakeWorld, booley_toml: str
+) -> None:
+    reported: list[tuple[int, int, tuple[str, ...]]] = []
+    tables = [
+        table("l", "lint"),
+        sim_table("a"),
+        coverage_table("b"),
+        sim_table("c"),
+        table("s", "synth", bounded=False),
+    ]
+    fleet, scheduler = _fleet_scheduler(
+        tmp_path,
+        monkeypatch,
+        world,
+        tables,
+        booley_toml=booley_toml,
+        all_tables=True,
+        progress=lambda *report: reported.append(report),
+    )
+    assert scheduler.step(cancel=False) and fleet.started == ["l", "a", "s"]
+    assert scheduler.step(cancel=False) and reported[-1] == (0, 5, ("l.lint", "a.sim", "s.synth"))
+    fleet.child("l").finish(MET)
+    fleet.child("s").finish(MET)
+    fleet.child("a").finish(SIM_UNMET)
+    assert scheduler.step(cancel=False) and fleet.started == ["l", "a", "s", "c"]
+    fleet.child("c").finish(SIM_MET)
+    assert scheduler.step(cancel=False) and fleet.started == ["l", "a", "s", "c", "b"]
+    fleet.child("b").finish(COV_MET)
+    assert not scheduler.step(cancel=False)
+    outcome = scheduler.outcome()
+    scheduler.close()
+    assert outcome.status is RunStatus.COMPLETED
+
+
+def test_run_cwd_isolation_keeps_sim_concurrent_except_absolute_literal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: FakeWorld
+) -> None:
+    require_symlinks(tmp_path)
+    sim_view = '[features]\nenable = ["sim-run-view"]\n'
+    abs_cwd, tables = json.dumps(str(tmp_path / "shared")), [sim_table("a"), coverage_table("b")]
+    for name, toml in (
+        ("view-unset", sim_view),
+        ("view-rel", f'{sim_view}[flows.sim]\nrun_cwd = "tests/work"\n'),
+        ("templated", '[flows.sim]\nrun_cwd = "runs/{attempt}"\n'),
+        ("invalid-template", '[flows.sim]\nrun_cwd = "runs/{unknown}"\n'),
+    ):
+        fleet, scheduler = _fleet_scheduler(
+            tmp_path / name, monkeypatch, world, tables, booley_toml=toml
+        )
+        assert scheduler.step(cancel=False) and fleet.started == ["a", "b"], name
+        scheduler.close()
+    for name, toml, deny_symlinks in (
+        ("view-abs", f"{sim_view}[flows.sim]\nrun_cwd = {abs_cwd}\n", False),
+        ("symlink-fallback", sim_view, True),
+    ):
+        with monkeypatch.context() as mp:
+            if deny_symlinks:
+                mp.setattr(
+                    Path,
+                    "symlink_to",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("no")),
+                )
+            fleet, scheduler = _fleet_scheduler(
+                tmp_path / name, mp, world, tables, booley_toml=toml
+            )
+        assert scheduler.step(cancel=False) and fleet.started == ["a"], name
+        fleet.child("a").finish(SIM_MET)
+        assert scheduler.step(cancel=False) and fleet.started == ["a", "b"], name
+        scheduler.close()
+
+
+@pytest.mark.parametrize("kind", ["unmet", "error"])
+def test_failing_verdict_stops_held_contending_children_and_discards_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: FakeWorld, kind: str
+) -> None:
+    from booley.harness.measure_children import STOPPED_REASON
+
+    tables = [table("l", "lint"), sim_table("a"), coverage_table("b")]
+    fleet, scheduler = _fleet_scheduler(tmp_path, monkeypatch, world, tables, all_tables=False)
+    assert scheduler.step(cancel=False) and fleet.started == ["l", "a"]
+    held = fleet.children["b"]
+    assert not held.started and not held.discarded
+    if kind == "unmet":
+        fleet.child("l").finish(MET)
+        fleet.child("a").finish(SIM_UNMET)
+        assert not scheduler.step(cancel=False)
+    else:
+        for name in ("l", "a"):
+            token = fleet.child(name).token
+            assert token is not None and fleet.store.refresh(token).state == job_slots.HOLDING
+        fleet.child("l").finish(ERRORED)
+        assert scheduler.step(cancel=False) and not held.started and held.discarded
+        fleet.child("a").finish(SIM_MET)
+        assert not scheduler.step(cancel=False)
+    outcome = scheduler.outcome()
+    scheduler.close()
+    cov = by_table(outcome)[("b", "coverage")]
+    assert not held.started and held.discarded and outcome.status is RunStatus.STOPPED
+    assert [(r.verdict, r.detail) for r in cov.run.results] == [
+        (Verdict.NOT_EVALUATED, STOPPED_REASON)
+    ]
+    assert not cov.finished and cov.run.wall_time_s is None and cov.reports == ()
+
+
+def test_cancel_prevents_held_contending_children_from_starting_and_discards_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: FakeWorld
+) -> None:
+    from booley.harness.measure_children import CANCELLED_REASON
+
+    tables = [sim_table("a"), coverage_table("b")]
+    fleet, scheduler = _fleet_scheduler(tmp_path, monkeypatch, world, tables, all_tables=False)
+    assert scheduler.step(cancel=False) and fleet.started == ["a"]
+    first, held = fleet.child("a"), fleet.children["b"]
+    assert first.token is not None and fleet.store.refresh(first.token).state == job_slots.HOLDING
+    assert not held.started and not held.discarded
+    assert not scheduler.step(cancel=True)
+    outcome = scheduler.outcome()
+    scheduler.close()
+    runs = by_table(outcome)
+    assert not held.started and held.discarded and first.interrupted and first.settles == 1
+    assert outcome.status is RunStatus.CANCELLED
+    for key in (("a", "sim"), ("b", "coverage")):
+        assert {(r.verdict, r.detail) for r in runs[key].run.results} == {
+            (Verdict.NOT_EVALUATED, CANCELLED_REASON)
+        }
+        assert not runs[key].finished
+    assert (
+        runs[("b", "coverage")].run.wall_time_s is None and runs[("b", "coverage")].reports == ()
+    )
