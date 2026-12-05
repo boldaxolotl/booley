@@ -734,7 +734,6 @@ def _project_topology_checkout(tmp_path: Path, monkeypatch, topology: str) -> tu
 
 
 def _assert_topology_baseline(root: Path, candidate: Path, selector: str) -> None:
-    from booley.core.booley_dir import own_booley_dir
     from booley.targets.catalog import TargetCatalog
 
     assert root != candidate
@@ -742,7 +741,7 @@ def _assert_topology_baseline(root: Path, candidate: Path, selector: str) -> Non
     assert "current" in (candidate / "rtl/top.v").read_text(encoding="utf-8")
     assert (root / ".booley/cores/ip/top.core").is_file()
     assert "historical" in (root / ".booley/cores/ip/rtl/top.v").read_text(encoding="utf-8")
-    config = tomllib.loads((own_booley_dir(root) / "booley.toml").read_text(encoding="utf-8"))
+    config = tomllib.loads((root / ".booley" / "booley.toml").read_text(encoding="utf-8"))
     assert config["flows"]["sim"]["run_cwd"] == "."
     assert TargetCatalog.build(root).select(selector).identity == f"acme:lib:top:1#{selector}"
 
@@ -1199,13 +1198,11 @@ def test_transient_booley_target_uses_booley_dir_class(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     outer = tmp_path / "outer"
-    project = tmp_path / "project"
-    outer.mkdir()
-    project.mkdir()
+    project = outer / ".booley"
+    project.mkdir(parents=True)
     _init_repo(outer)
     _init_repo(project)
     (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
-    symlink_or_skip(outer / ".booley", project, target_is_directory=True)
     (project / "cores/ip").mkdir(parents=True)
     symlink_or_skip(
         project / "cores/ip/cache", Path("../../result-cache/entry"), target_is_directory=True

@@ -40,11 +40,7 @@ from pathlib import Path
 
 from booley.audit.project_schema import REDACT_EXTRA_PROBLEM
 from booley.commit_policy.policy import banned_spans, parse_stealth_vocabulary
-from booley.core.booley_dir import (
-    own_booley_dir,
-    own_booley_dir_repo_path,
-    resolve_main_checkout_root,
-)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_main_checkout_root
 from booley.core.boundary import BoundaryError, is_str_list
 from booley.runtime.worktrees import list_worktrees
 
@@ -190,13 +186,10 @@ def _core_identifiers(project_root: Path) -> set[str]:
     """
     names: set[str] = set()
     name_re = re.compile(r"^\s*(?:name|toplevel)\s*:\s*(.+?)\s*$", re.MULTILINE)
-    own_dir = project_root / own_booley_dir_repo_path(project_root)
     for core in sorted(project_root.rglob("*.core")):
         # Skip anything under a Booley state or VCS dir — those hold copies, and
         # walking them doubles the work on a big repo for no new names.
-        if core.is_relative_to(own_dir) or any(
-            part in {".git", ".booley", ".runtime"} for part in core.parts
-        ):
+        if any(part in {".git", BOOLEY_DIR_NAME, ".runtime"} for part in core.parts):
             continue
         try:
             text = core.read_text(encoding="utf-8", errors="replace")
@@ -269,38 +262,14 @@ def redact_identifiers_enabled(booley_toml: dict) -> bool:
     return True
 
 
-def _entry_target_spellings(entry: Path) -> set[str]:
-    """The distinct spellings of a symlinked entry's target: as linked, and resolved."""
-    spellings: set[str] = set()
-    try:
-        spellings.add(str(entry.resolve()))
-        # One hop as written, joined to the link's parent, without following further links.
-        linked = os.path.normpath(entry.parent / entry.readlink())
-        # Windows reports link text in the extended-length form, which no log shows.
-        spellings.add(linked.removeprefix("\\\\?\\"))
-    except (OSError, RuntimeError):  # unreadable link or a loop (RuntimeError before 3.13)
-        pass
-    return spellings
-
-
 def _register_path_literals(plan: RedactionPlan, project_root: Path) -> None:
-    """Register the absolute-path substitutions: Project Root, Booley Directory, home."""
+    """Register the absolute-path substitutions: Project Root and home."""
     # 1. Absolute paths. Longest first is handled at apply time; register both
     #    the resolved and the as-given form, which differ under symlinks.
     for path in {project_root, project_root.resolve()}:
         literal = str(path)
         plan.literals[literal] = "<repo>"
         plan.path_literals.add(literal)
-    # A symlinked Booley Directory entry names Project-private state elsewhere; callers
-    # may pass either the entry or its target (BOOLEY_DIR), so key on the entry. Register
-    # every spelling of the target: the link's own text (``ls -l``) and the fully
-    # resolved path differ whenever the target is reached through another link.
-    name = own_booley_dir_repo_path(project_root).as_posix()
-    entry = project_root / name
-    if entry.is_symlink():
-        for literal in _entry_target_spellings(entry):
-            plan.literals[literal] = f"<repo>/{name}"
-            plan.path_literals.add(literal)
     home = Path.home()
     if home != project_root and str(home) not in plan.literals:
         literal = str(home)
@@ -329,7 +298,7 @@ def build_plan(project_root: Path, booley_dir: Path | None = None) -> RedactionP
         booley_dir: The Booley Directory, holding ``booley.toml``. Defaults to
             the checkout's own Booley Directory (``<project_root>/.booley``).
     """
-    booley_dir = booley_dir or own_booley_dir(project_root)
+    booley_dir = booley_dir or Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
     booley_toml = _load_toml(booley_dir / "booley.toml")
     plan = RedactionPlan()
 

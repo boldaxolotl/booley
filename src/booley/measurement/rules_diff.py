@@ -17,12 +17,11 @@ so respelling a key shows as a removal and an addition and errs towards amber.
 from __future__ import annotations
 
 import difflib
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 
-from booley.core.booley_dir import BooleyDirOutsideCheckoutError
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.measurement.base import (
     Base,
     ChangedFiles,
@@ -38,7 +37,7 @@ from booley.measurement.metrics_file import (
     WrittenRules,
     parse_metrics_as_written,
 )
-from booley.measurement.run_key import KeyedCommit, booley_dir_at
+from booley.measurement.run_key import KeyedCommit
 from booley.runtime.commit_export import versioned_booley_dir
 from booley.runtime.pinned_history import FileCommitError, raw_git
 
@@ -269,14 +268,8 @@ def commit_file(repository: Path, commit: str, path: str) -> bytes | None:
     return raw_git(repository, "cat-file", "blob", f"{commit}:{path}")
 
 
-def _read_side(
-    repository: Path, label: str, commit: str, placement: Callable[[Path, str], PurePosixPath]
-) -> _Side:
-    """Read ``metrics.toml`` and ``tests.toml`` of *commit* from the place it keeps them."""
-    try:
-        place = placement(repository, commit)
-    except BooleyDirOutsideCheckoutError as exc:
-        return _Side(label, None, None, TESTS_FILE, f"{label} commit: {exc}")
+def _read_side(repository: Path, label: str, commit: str, place: PurePosixPath) -> _Side:
+    """Read ``metrics.toml`` and ``tests.toml`` of *commit* from *place*."""
     tests_path = (place / TESTS_FILE).as_posix()
     try:
         metrics = commit_file(repository, commit, (place / METRICS_FILE).as_posix())
@@ -318,14 +311,11 @@ def _tests_diff(before: _Side, after: _Side) -> str | None:
 
 
 def _compare(
-    repository: Path,
-    before_commit: str,
-    after_commit: str,
-    placement: Callable[[Path, str], PurePosixPath],
+    repository: Path, before_commit: str, after_commit: str, place: PurePosixPath
 ) -> RulesDiff:
     """The rules diff from *before_commit* to *after_commit*, both in *repository*."""
-    before = _read_side(repository, "base", before_commit, placement)
-    after = _read_side(repository, "measured", after_commit, placement)
+    before = _read_side(repository, "base", before_commit, place)
+    after = _read_side(repository, "measured", after_commit, place)
     problems = [side.problem for side in (before, after) if side.problem]
     if problems:
         return RulesDiff((), None, "\n".join(problems), None)
@@ -349,11 +339,6 @@ def _paired_repository(repository: Path) -> Path:
     return paired
 
 
-def _at_root(_repository: Path, _commit: str) -> PurePosixPath:
-    """The place of the files in a Versioned Booley Directory: its repository root."""
-    return PurePosixPath()
-
-
 def rules_diff(repository: Path, keyed: KeyedCommit, base: str | None) -> RulesDiff:
     """Compare the rules of the measured commit with those of its Base, from Git objects.
 
@@ -373,12 +358,12 @@ def rules_diff(repository: Path, keyed: KeyedCommit, base: str | None) -> RulesD
     if keyed.booley_commit is None:
         if base is None:
             return RulesDiff((), None, None, None)
-        return _compare(repository, base, keyed.commit, booley_dir_at)
+        return _compare(repository, base, keyed.commit, PurePosixPath(BOOLEY_DIR_NAME))
     paired = _paired_repository(repository)
     paired_base = resolve_rules_base(paired, keyed.booley_commit)
     if paired_base.commit is None:
         return RulesDiff((), None, None, paired_base)
-    diff = _compare(paired, paired_base.commit, keyed.booley_commit, _at_root)
+    diff = _compare(paired, paired_base.commit, keyed.booley_commit, PurePosixPath())
     return replace(diff, paired_base=paired_base)
 
 
@@ -426,15 +411,12 @@ def paired_protected_edits(
     Base; *protected* is the protected set of the measured export. Paths are prefixed
     with the measured commit's Booley Directory placement, the one the export uses.
     Empty when the rules are in the measured tree or the paired commit has no Base.
-
-    Raises:
-        BooleyDirOutsideCheckoutError: the measured commit's placement escapes the checkout.
     """
     if keyed.booley_commit is None or diff.paired_base is None or diff.paired_base.commit is None:
         return ()
     paired = _paired_repository(repository)
     changed = changed_files(paired, diff.paired_base.commit, keyed.booley_commit)
-    place = booley_dir_at(repository, keyed.commit)
+    place = PurePosixPath(BOOLEY_DIR_NAME)
     return protected_edits(_under(place, changed), protected)
 
 

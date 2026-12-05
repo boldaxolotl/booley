@@ -214,6 +214,17 @@ def window_options(
     return (*signals, f"--time={start}t:{end}t", f"--columns={columns}")
 
 
+def scope_options(scope: str | None = None) -> tuple[str, ...]:
+    """The engine ``list --children`` options for the top level or one nested *scope*."""
+    if scope is None:
+        return ("--children",)
+    if not scope:
+        raise ValueError("scope: must not be empty")
+    if "\0" in scope:
+        raise ValueError("scope: must not contain a NUL character")
+    return ("--children", f"--scope={scope}")
+
+
 def rejected_caller_input(return_code: int) -> bool:
     """Whether the engine's exit code blames the request, not the environment."""
     return return_code == EXIT_USAGE

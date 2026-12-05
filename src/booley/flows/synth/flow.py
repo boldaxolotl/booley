@@ -24,8 +24,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import (
     BoundaryError,
     as_dict,
@@ -381,6 +379,7 @@ class SynthMetrics:
     #: so a baseline pass cannot be overwritten by the later current pass.
     recipe_snapshot: dict[str, Any] = field(default_factory=dict)
     recipe_fingerprint: str = ""
+    rtl_source_digest: str = ""
     run_evidence: dict[str, Any] = field(default_factory=dict)
     #: Set only when OpenROAD was reused: ``producer_run_id`` and
     #: ``producer_started_at`` (UTC RFC 3339) of the run that produced its outputs.
@@ -1149,22 +1148,9 @@ def _build_report_dict(
 # ---------------------------------------------------------------------------
 
 
-def _work_path(path: Path, work_dir: Path) -> Path:
-    """Spell a resolved Target file the way the tools see it from *work_dir*.
-
-    Target files come back resolved (physical), and the tools run in the
-    physical *work_dir*. Both sides must match, or a checkout reached through
-    a link (a Codespace worktree under the symlinked ``.booley`` entry)
-    yields a relative path that climbs out of the checkout. A file behind the
-    checkout's own linked ``.booley`` entry stays named through the entry,
-    which is what ``/work`` shows in the Sandbox.
-    """
-    return lexical_booley_path(work_dir.resolve() / BOOLEY_DIR_NAME, path.resolve())
-
-
 def _work_relpath(path: Path, work_dir: Path) -> str:
-    """The POSIX path of *path* relative to the physical *work_dir* (see :func:`_work_path`)."""
-    return posix_relpath(_work_path(path, work_dir), work_dir.resolve())
+    """The POSIX path of *path* relative to the physical *work_dir*."""
+    return posix_relpath(path.resolve(), work_dir.resolve())
 
 
 def _tool_source_paths(planned: _PlannedSynthRecipe, build_dir: Path) -> ProjectSourcePaths:
@@ -1306,7 +1292,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         # treatment as --extra-rtl — each is a path relative to the worktree,
         # resolved against /work inside the sandbox.
         for sdc_file in resolved.sdc_files:
-            path = _work_path(sdc_file.absolute(resolved.build_root), work_dir)
+            path = sdc_file.absolute(resolved.build_root).resolve()
             try:
                 path.relative_to(work_dir.resolve())
             except ValueError as exc:
@@ -1375,6 +1361,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """Freeze the normalized recipe and source evidence for one Target."""
         snapshot = synthesis_recipe_snapshot(resolved, self.args, target=target)
         recipe_fingerprint = synthesis_recipe_snapshot_fingerprint(snapshot)
+        digest = self._resolved_rtl_source_digest(resolved, work_dir=Path(self.args.work_dir))
         source_revision = (
             getattr(self, "_baseline_full_sha", None)
             if getattr(self, "_execution_role", "candidate") == "baseline"
@@ -1390,7 +1377,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         evidence = getattr(self, "_recipe_evidence", None)
         if evidence is None:
             evidence = self._recipe_evidence = {}
-        evidence[target] = (snapshot, recipe_fingerprint, run_evidence.as_dict())
+        evidence[target] = (snapshot, recipe_fingerprint, run_evidence.as_dict(), digest)
 
     def _resolve_synth_recipe(
         self, target: str, *, build_root: Path | None = None
@@ -1734,7 +1721,12 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """Attach the recipe resolved before this run to its metrics."""
         evidence = getattr(self, "_recipe_evidence", {}).get(target)
         if evidence is not None:
-            metrics.recipe_snapshot, metrics.recipe_fingerprint, metrics.run_evidence = evidence
+            (
+                metrics.recipe_snapshot,
+                metrics.recipe_fingerprint,
+                metrics.run_evidence,
+                metrics.rtl_source_digest,
+            ) = evidence
         return metrics
 
     def _read_boundary_output(
@@ -2192,19 +2184,21 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         /,
     ) -> tuple[list[str], list[str], str]:
         """Build the synthesis table, notes and ``RESULT:`` headline from policy-resolved evidence."""
-        notes, failed_targets, selfcompare_msg = self._baseline_run_notes(
+        notes, failed_targets, selfcompare_targets = self._baseline_run_notes(
             targets, current, baseline, reports
         )
         violated = self._append_target_blocks(notes, failed_targets, targets, current)
         self._append_fatal_timing_failure(failed_targets, violated)
         headline = _result_line(
             failed_targets,
-            self._self_compare_headline() if selfcompare_msg else None,
+            self._self_compare_headline(selfcompare_targets) if selfcompare_targets else None,
             violated,
             self._eda_warning_headlines(targets, current),
             aggregate.exit_code,
         )
-        table = self._summary_table_lines(targets, current, baseline, selfcompare_msg, reports)
+        table = self._summary_table_lines(
+            targets, current, baseline, frozenset(selfcompare_targets), reports
+        )
         return table, notes, headline
 
     def _result_detail(
@@ -2604,7 +2598,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         targets: list[str],
         current: dict[str, SynthMetrics],
         baseline: dict[str, SynthMetrics],
-        selfcompare_msg: str | None,
+        selfcompare_targets: frozenset[str],
         reports: dict[str, ImplementationReport],
     ) -> list[str]:
         """The per-Target table: one row per Target; ``Δ`` columns only against a baseline."""
@@ -2618,8 +2612,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 current[target],
                 baseline.get(target),
                 with_delta,
-                # The self-compare WARN is run-level: it applies to every compared Target.
-                baseline_not_meaningful=bool(selfcompare_msg) and target in baseline,
+                baseline_not_meaningful=target in selfcompare_targets,
                 comparison_error=reports[target].grade == "error",
             )
             for target in targets
@@ -2675,7 +2668,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         ``FAIL (timing)`` for a fatal timing violation, ``WARN (<reasons>)``
         for every WARN reason this Target adds, else ``PASS``. The inputs are the
         ones ``_result_line`` is fed: ``_timing_violation``, the actionable EDA
-        warnings, and the run's self-compare message.
+        warnings, and whether this Target self-compared against its baseline.
         """
         timing = self._timing_violation(target, cur)
         if timing and getattr(self, "_timing_violation_is_fatal", False):

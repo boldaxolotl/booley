@@ -49,20 +49,18 @@ def stream_digest(path: Path) -> tuple[int, str]:
     return size, SHA256_PREFIX + digest
 
 
-def read_bounded(
-    path: Path, *, limit: int, error: type[Exception], booley_dir: Path | None = None
-) -> bytes:
+def read_bounded(path: Path, *, limit: int, error: type[Exception]) -> bytes:
     """Read a regular file of at most *limit* bytes reached without links.
 
-    Only the *booley_dir* entry may be a followed link.  A file that grows past
-    *limit* while it is read is refused.  Every refusal raises *error*.
+    A file that grows past *limit* while it is read is refused.  Every refusal
+    raises *error*.
     """
     descriptor: int | None = None
     try:
         # Refuse a link or FIFO before opening: open would follow or block.
         if is_report_link(path) or not stat.S_ISREG(path.lstat().st_mode):
             raise error(f"not a regular file reached without links: {path}")
-        descriptor = open_regular_nofollow(path, booley_dir=booley_dir)
+        descriptor = open_regular_nofollow(path)
         if os.fstat(descriptor).st_size > limit:
             raise error(f"file exceeds size limit: {path}")
         raw = bytearray()
@@ -99,9 +97,7 @@ def parse_json_object(
     return document
 
 
-def read_json_object(
-    path: Path, *, limit: int, error: type[Exception], booley_dir: Path | None = None
-) -> dict[str, object]:
+def read_json_object(path: Path, *, limit: int, error: type[Exception]) -> dict[str, object]:
     """Read a bounded file with ``read_bounded`` and parse it as one JSON object."""
-    raw = read_bounded(path, limit=limit, error=error, booley_dir=booley_dir)
+    raw = read_bounded(path, limit=limit, error=error)
     return parse_json_object(raw, error=error)

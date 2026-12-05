@@ -55,7 +55,7 @@ from booley.flows.sim.live_progress import (
 from booley.flows.sim.record.run_directory_sweep import sweep_dead_run_directories
 from booley.flows.sim.record_invocation import SimulationRecordInvocation
 from booley.flows.sim.record_layout import RECORD_DIRECTORY
-from booley.flows.sim.record_reports import invocation_booley_dir, sim_result_card_links
+from booley.flows.sim.record_reports import sim_result_card_links
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import AuthenticatedSimulationExecutionPort
 from booley.flows.target_test_plan import TargetTestPlan
@@ -342,13 +342,7 @@ class SimulateFlow(
             # publish the directory: a raced number or any mkdir failure.
             with ExitStack() as attempt:
                 try:
-                    attempt.enter_context(
-                        # The same derivation the artifact references use, so a custom
-                        # report root under a linked entry is refused here, up front.
-                        simulation_record_invocation_lock(
-                            invocation, booley_dir=invocation_booley_dir(invocation)
-                        )
-                    )
+                    attempt.enter_context(simulation_record_invocation_lock(invocation))
                     invocation.mkdir()
                 except (LockContentionError, FileExistsError):
                     number += 1
@@ -364,7 +358,7 @@ class SimulateFlow(
         the caller leaves the Target out of progress and the card.
         """
         try:
-            publish_simulation_record_projections(Path(self.args.work_dir), (outcome,))
+            publish_simulation_record_projections((outcome,))
         except (OSError, ValueError, RuntimeError) as error:
             self._projection_failures.append((outcome, error))
             return False
@@ -600,7 +594,7 @@ class SimulateFlow(
                 )
             if origin_manifest is not None:
                 paths.append(origin_manifest)
-            firings = collect_pre_sim_firings(*paths, booley_dir=invocation_booley_dir(invocation))
+            firings = collect_pre_sim_firings(*paths)
         except (OSError, ValueError) as exc:
             return self._retain_pre_sim_after_scan_error(result, exc)
         return self._project_published_pre_sim(result, firings, invocation)

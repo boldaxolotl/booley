@@ -1801,8 +1801,8 @@ def _spy_simulation_lifecycle(monkeypatch, events, terminal_phases, *, terminal_
                 raise OSError("injected terminal progress failure")
         return publish_checkpoint(path, payload)
 
-    def record(work_dir, outcomes):
-        projections(work_dir, outcomes)
+    def record(outcomes):
+        projections(outcomes)
         events.append("publish")
 
     def refresh_detail(self, result):

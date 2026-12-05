@@ -12,9 +12,10 @@ import pytest
 
 from booley.core.host_shell import quote_arg
 from booley.harness import doctor
-from booley.runtime import directory_migration_git
+from booley.runtime import primary_checkout
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
 from booley.runtime.worktree_evidence import tracked_booley_paths
+from tests.conftest import symlink_or_skip
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
 from tests.harness.git_support import git_stdout as _git
@@ -226,9 +227,14 @@ def _plant(path: Path, text: str = "planted\n"):
     path.write_text(text, encoding="utf-8")
 
 
-def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch):
+@pytest.mark.parametrize("linked", [False, True], ids=["real", "symlinked-worktree-booley"])
+def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch, linked):
     worktree = _linked_worktree(tmp_path, versioned=False, paired=False)
     root = tmp_path / "project"
+    if linked:
+        external = tmp_path / "external-wt-booley"
+        (worktree / ".booley").rename(external)
+        symlink_or_skip(worktree / ".booley", external, target_is_directory=True)
     planted = worktree / ".booley" / "runtime" / "job-handles" / "a"
     _plant(planted)
     _plant(worktree / ".booley" / "measurements" / ("a" * 40) / "r.json")
@@ -476,7 +482,7 @@ def test_common_state_check_skips_when_listing_worktrees_fails(
     def fail(_root: Path) -> Path:
         raise _git_failure(stderr)
 
-    monkeypatch.setattr(directory_migration_git, "primary_checkout", fail)
+    monkeypatch.setattr(primary_checkout, "primary_checkout", fail)
 
     result = _doctor(monkeypatch, tmp_path / "project")
 

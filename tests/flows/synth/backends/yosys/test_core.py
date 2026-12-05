@@ -898,30 +898,25 @@ class TestSynthTimingConfigTomlBoundary:
         cfg = syn_core.synth_timing_config(sdc=[str(first), str(second)], project_root=tmp_path)
         assert cfg.sdc == (first.resolve(), second.resolve())
 
-    def test_sdc_path_must_stay_inside_selected_checkout(self, tmp_path):
-        outside = tmp_path.parent / "outside.sdc"
-        outside.write_text("create_clock -period 4 [get_ports clk]\n", encoding="utf-8")
+    @pytest.mark.parametrize("case", ["outside", "linked-booley-dir"])
+    def test_sdc_path_must_stay_inside_selected_checkout(self, tmp_path, case):
+        if case == "outside":
+            root = tmp_path
+            outside = tmp_path.parent / "outside.sdc"
+            outside.write_text("create_clock -period 4 [get_ports clk]\n", encoding="utf-8")
+            sdc_arg = str(outside)
+        else:
+            root = tmp_path / "work"
+            data = tmp_path / "workspaces" / "repo"
+            (data / "cores").mkdir(parents=True)
+            root.mkdir()
+            symlink_or_skip(root / ".booley", data, target_is_directory=True)
+            (data / "cores" / "top.sdc").write_text(
+                "create_clock -period 4 [get_ports clk]\n", encoding="utf-8"
+            )
+            sdc_arg = ".booley/cores/top.sdc"
         with pytest.raises(SystemExit, match="escapes the selected checkout"):
-            syn_core.synth_timing_config(sdc=[str(outside)], project_root=tmp_path)
-
-    def test_sdc_follows_symlinked_booley_dir_entry(self, tmp_path):
-        """A Codespace links ``/work/.booley`` elsewhere; its SDC stays named through the entry."""
-        root = tmp_path / "work"
-        data = tmp_path / "workspaces" / "repo"
-        elsewhere = tmp_path / "elsewhere"
-        for directory in (root, data / "cores", elsewhere):
-            directory.mkdir(parents=True)
-        symlink_or_skip(root / ".booley", data)
-        symlink_or_skip(data / "linked", elsewhere)
-        for sdc in (data / "cores" / "top.sdc", elsewhere / "top.sdc"):
-            sdc.write_text("create_clock -period 4 [get_ports clk]\n", encoding="utf-8")
-
-        cfg = syn_core.synth_timing_config(sdc=[".booley/cores/top.sdc"], project_root=root)
-        assert cfg.sdc == (root.resolve() / ".booley" / "cores" / "top.sdc",)
-
-        # A link below the entry still leaves the selected checkout.
-        with pytest.raises(SystemExit, match="escapes the selected checkout"):
-            syn_core.synth_timing_config(sdc=[".booley/linked/top.sdc"], project_root=root)
+            syn_core.synth_timing_config(sdc=[sdc_arg], project_root=root)
 
     def test_missing_cli_sdc_file_raises_clear_error(self, tmp_path):
         # A silently-ignored bad path is the worst outcome; error loudly instead.
