@@ -120,6 +120,7 @@ class _PreparedFpgaCommand:
     source_bytes: int | None
     recipe_snapshot: dict[str, Any] = field(default_factory=dict)
     recipe_fingerprint: str = ""
+    rtl_source_digest: str = ""
     run_evidence: dict[str, Any] = field(default_factory=dict)
     ppa_profile: VivadoProfile = VIVADO_PROFILES["balanced"]
     console_logs: tuple[Path, ...] = ()
@@ -201,7 +202,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         /,
     ) -> tuple[list[str], list[str], str]:
         """Build the FPGA table, notes and ``RESULT:`` headline."""
-        notes, failures, selfcompare_msg = self._baseline_run_notes(
+        notes, failures, selfcompare_targets = self._baseline_run_notes(
             targets, current, baseline, reports
         )
         self._append_target_notes(notes, failures, targets, current)
@@ -209,11 +210,13 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             verdict = {0: "PASS", 1: "FAIL", 2: "ERROR"}[aggregate.exit_code]
             suffix = f" ({'; '.join(failures)})" if failures else ""
             headline = f"RESULT: {verdict}{suffix}"
-        elif selfcompare_msg:
-            headline = self._self_compare_headline()
+        elif selfcompare_targets:
+            headline = self._self_compare_headline(selfcompare_targets)
         else:
             headline = "RESULT: PASS"
-        table = self._summary_table_lines(targets, current, baseline, reports, selfcompare_msg)
+        table = self._summary_table_lines(
+            targets, current, baseline, reports, frozenset(selfcompare_targets)
+        )
         return table, notes, headline
 
     def _result_detail(
@@ -388,6 +391,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                 work_dir, target, source_revision=source_revision
             ),
             reachable_dirs=self._reachable_dirs(target, resolved, sources, include_dirs),
+            rtl_source_digest=self._resolved_rtl_source_digest(resolved, work_dir=work_dir),
         )
 
     def _reachable_dirs(
@@ -464,6 +468,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             source_bytes=resolved_source_bytes(recipe.resolved),
             recipe_snapshot=recipe.recipe_snapshot,
             recipe_fingerprint=recipe.recipe_fingerprint,
+            rtl_source_digest=recipe.rtl_source_digest,
             run_evidence=dispatch_evidence.as_dict(),
             ppa_profile=recipe.ppa_profile,
             project_paths=ProjectSourcePaths.for_target(
@@ -661,6 +666,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         """Attach the recipe materialized for this run to its metrics."""
         metrics.recipe_snapshot = getattr(prepared, "recipe_snapshot", {})
         metrics.recipe_fingerprint = getattr(prepared, "recipe_fingerprint", "")
+        metrics.rtl_source_digest = getattr(prepared, "rtl_source_digest", "")
         current_evidence = getattr(prepared, "run_evidence", {})
         if metrics.cached:
             metrics.cache_consumer_run_id = str(current_evidence.get("run_id", ""))
@@ -984,7 +990,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         current_results: dict[str, FpgaMetrics],
         baseline_results: dict[str, FpgaMetrics],
         reports: dict[str, ImplementationReport],
-        selfcompare_msg: str | None = None,
+        selfcompare_targets: frozenset[str] = frozenset(),
     ) -> list[str]:
         """The per-Target table; baseline deltas sit on a dimmed row under their Target."""
         headers = ["Target", "LUT", "FF", "BRAM", "DSP", "WNS", "WHS", "Fmax", "Time", "Status"]
@@ -996,7 +1002,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                     cfg,
                     cur,
                     comparison_error=reports[cfg].grade == "error",
-                    baseline_not_meaningful=bool(selfcompare_msg) and cfg in baseline_results,
+                    baseline_not_meaningful=cfg in selfcompare_targets,
                 )
             )
             delta_row = self._delta_row(cur, baseline_results.get(cfg))

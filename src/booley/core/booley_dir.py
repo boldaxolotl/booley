@@ -88,21 +88,17 @@ def _is_non_project_home_entry(candidate: Path) -> bool:
     )
 
 
-def _validate_walkup_layout(current: Path) -> None:
+def _validate_walkup_layout(current: Path, *, allow_symlink: bool = False) -> None:
     """Local retired layouts outrank ancestor selections, including warmed caches."""
     for parent in (current, *current.parents):
         candidate = parent / BOOLEY_DIR_NAME
         if not (candidate.is_symlink() and _is_non_project_home_entry(candidate)):
-            require_current_layout(parent)
+            try:
+                require_current_layout(parent)
+            except SymlinkedBooleyDirError:
+                if not allow_symlink:
+                    raise
         if candidate.is_dir():
-            break
-
-
-def _reject_walkup_project_dir(current: Path) -> None:
-    """Refuse ``[project].dir`` on the walk-up path even when ``BOOLEY_DIR`` is set."""
-    for parent in (current, *current.parents):
-        reject_project_dir_config(parent)
-        if (parent / BOOLEY_DIR_NAME).is_dir() or (parent / ".git").exists():
             break
 
 
@@ -123,6 +119,15 @@ def _environment_selection() -> Path | None:
     return None
 
 
+def require_supported_layout(checkout_root: Path) -> None:
+    """Refuse a 0.3.x leftover or unsupported layout at the root or in a selection."""
+    validate_environment()
+    # Checked here because a root with its own `.booley/` never resolves BOOLEY_DIR.
+    if selection := os.environ.get("BOOLEY_DIR"):
+        validate_selection(Path(selection))
+    _validate_walkup_layout(checkout_root.resolve())
+
+
 def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) -> Path:
     """Resolve the Booley Directory via 3-step discovery.
 
@@ -141,7 +146,7 @@ def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) 
         current = require_project_checkout(current)
     if os.environ.get("BOOLEY_DIR"):
         if start is not None:
-            _reject_walkup_project_dir(current)
+            _validate_walkup_layout(current, allow_symlink=True)
     else:
         current = require_project_checkout(current)
         _validate_walkup_layout(current)
@@ -252,7 +257,7 @@ def _main_checkout_root(checkout: Path) -> Path | None:
     """Return the main checkout of *checkout*'s repository, or ``None`` if unreadable.
 
     A bare repository, submodule or separate git dir has no ``.git`` directory
-    to take the main checkout from. A malformed marker or retired migration
+    to take the main checkout from. A malformed marker or retired Git
     pointer raises ``BooleyLayoutError``.
     """
     try:
