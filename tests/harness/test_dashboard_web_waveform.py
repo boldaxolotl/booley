@@ -1485,18 +1485,31 @@ def test_hierarchy_picker_routes_are_absent_when_flag_is_off(world, tmp_path, mo
     trace = _named(world.wt)
     body = _sel_body(world.wt, trace)
     with _client(world) as c:
+        page = c.get("/waveform")
+        assert page.status_code == 200 and "data-hierarchy-picker" not in page.text
+        assert page.headers["content-security-policy"] == "default-src 'self'"
+        _assert_waveform_assets(c, page.text)
         for hdrs in ({}, {"host": "evil.example:8090"}):
             assert _scope(c, world.wt, trace, **hdrs).status_code == 404
             assert _link(c, world.wt, body, **hdrs).status_code == 404
     served = capture_serving(monkeypatch)
-    for toml_bytes, expected in (
-        (b'[project]\nname = "demo"\n', 404),
-        (b'[project]\nname = "demo"\n\n[features]\nenable = ["waveform-hierarchy-picker"]\n', 200),
+    for toml_bytes, expected, has_attr in (
+        (b'[project]\nname = "demo"\n', 404, False),
+        (
+            b'[project]\nname = "demo"\n\n[features]\nenable = ["waveform-hierarchy-picker"]\n',
+            200,
+            True,
+        ),
     ):
         (world.booley / "booley.toml").write_bytes(toml_bytes)
         assert _web().serve(world.main, 0) == 0
         app = served[-1][0]
         assert isinstance(app, Starlette)
         with TestClient(app, base_url=_ORIGIN) as c:
+            page = c.get("/waveform")
+            assert page.status_code == 200
+            assert page.headers["content-security-policy"] == "default-src 'self'"
+            assert ('data-hierarchy-picker="1"' in page.text) is has_attr
+            _assert_waveform_assets(c, page.text)
             assert _scope(c, world.wt, trace).status_code == expected
             assert _link(c, world.wt, body).status_code == expected

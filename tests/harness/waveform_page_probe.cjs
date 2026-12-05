@@ -110,33 +110,59 @@ class FakeAbortController {
   }
 }
 
-function makeEl(id, hidden) {
+function makeEl(tag, hidden, id = '') {
   const listeners = [];
   const captured = new Set();
+  let elId = id;
   const el = {
-    id, hidden: Boolean(hidden), disabled: false, textContent: '', className: '', title: '',
-    style: {}, dataset: {}, children: [], clientWidth: 0, width: 0, height: 0,
+    tagName: String(tag || 'DIV').toUpperCase(),
+    hidden: Boolean(hidden), disabled: false, textContent: '', className: '', title: '',
+    value: '', href: '', type: '', placeholder: '', parentNode: null,
+    style: {}, dataset: {}, attributes: {}, children: [], clientWidth: 0, width: 0, height: 0,
+    get id() { return elId; },
+    set id(v) { elId = String(v || ''); if (elId) els[elId] = el; },
+    setAttribute(k, v) { el.attributes[k] = String(v); if (k === 'id') el.id = v; },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(el.attributes, k) ? el.attributes[k] : null; },
     addEventListener: (t, fn) => listeners.push({ t, fn }),
     _emit: (t, evt) => listeners.filter((l) => l.t === t).forEach((l) => l.fn(evt)),
     setPointerCapture: (pid) => captured.add(pid),
     releasePointerCapture: (pid) => captured.delete(pid),
     hasPointerCapture: (pid) => captured.has(pid),
   };
-  el.appendChild = (c) => { el.children.push(c); return c; };
-  el.replaceChildren = (...kids) => { el.children = [...kids]; };
+  el.appendChild = (c) => { c.parentNode = el; el.children.push(c); return c; };
+  el.insertBefore = (c, ref) => {
+    c.parentNode = el;
+    const i = el.children.indexOf(ref);
+    if (i === -1) el.children.push(c); else el.children.splice(i, 0, c);
+    return c;
+  };
+  el.replaceChildren = (...kids) => { for (const k of kids) k.parentNode = el; el.children = [...kids]; };
+  if (elId) els[elId] = el;
   return el;
 }
 
+const staticIds = new Set([
+  'wave-header', 'wave-trace', 'wave-range', 'wave-cursor',
+  'wave-zoom-in', 'wave-zoom-out', 'wave-fit', 'wave-status',
+  'wave-error', 'wave-notice', 'wave-view', 'wave-corner',
+  'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas',
+]);
 const hiddenDefaults = new Set(['wave-header', 'wave-error', 'wave-notice']);
 const disabledDefaults = new Set(['wave-zoom-in', 'wave-zoom-out', 'wave-fit']);
 const els = {};
 const byId = (id) => {
-  if (!els[id]) {
-    els[id] = makeEl(id, hiddenDefaults.has(id));
-    if (disabledDefaults.has(id)) els[id].disabled = true;
+  if (!els[id] && staticIds.has(id)) {
+    const el = makeEl('div', hiddenDefaults.has(id), id);
+    if (disabledDefaults.has(id)) el.disabled = true;
   }
-  return els[id];
+  return els[id] || null;
 };
+const mainEl = makeEl('main', false);
+mainEl.className = 'wave-main';
+const controlsEl = makeEl('div', false);
+controlsEl.className = 'wave-controls';
+for (const id of ['wave-header', 'wave-status', 'wave-error', 'wave-notice', 'wave-view']) mainEl.appendChild(byId(id));
+for (const id of ['wave-zoom-in', 'wave-zoom-out', 'wave-fit']) controlsEl.appendChild(byId(id));
 const plot = byId('wave-plot');
 plot.clientWidth = scenario.width || 600;
 if (scenario.shrinkPlotOnValues !== undefined) {
@@ -187,7 +213,14 @@ function replyWith(res) {
 
 function fetchStandIn(url, options) {
   const signal = options && options.signal;
-  const entry = { url, cache: options && options.cache, aborted: Boolean(signal && signal.aborted) };
+  const entry = {
+    url,
+    method: (options && options.method) || 'GET',
+    headers: (options && options.headers) || {},
+    body: options && options.body !== undefined ? options.body : null,
+    cache: options && options.cache,
+    aborted: Boolean(signal && signal.aborted),
+  };
   fetches.push(entry);
   const path = url.split('?')[0];
   const res = (routes[path] || []).shift() || { status: 404, body: { error: 'Not Found' } };
@@ -223,9 +256,27 @@ const winObj = {
   matchMedia: () => mediaQuery,
 };
 
+const copied = [];
+const pickerEnabled = typeof scenario.html === 'string' && scenario.html.includes('data-hierarchy-picker="1"');
+const docEl = { dataset: pickerEnabled ? { hierarchyPicker: '1' } : {} };
+const querySelector = (sel) => {
+  if (sel === '.wave-main') return mainEl;
+  if (sel === '.wave-controls') return controlsEl;
+  if (sel && sel.startsWith('#')) return byId(sel.slice(1));
+  return null;
+};
+
 const context = {
-  document: { getElementById: byId, createElement: (tag) => makeEl(tag, false), documentElement: {} },
+  document: { getElementById: byId, querySelector, createElement: (tag) => makeEl(tag, false), documentElement: docEl },
   window: winObj,
+  navigator: {
+    clipboard: {
+      writeText: (text) => {
+        copied.push(String(text));
+        return Promise.resolve();
+      },
+    },
+  },
   location: { pathname: parsedUrl.pathname, search: parsedUrl.search, href: parsedUrl.href },
   getComputedStyle: winObj.getComputedStyle,
   matchMedia: winObj.matchMedia,
@@ -236,6 +287,13 @@ const context = {
 
 const emitWin = (t, evt) => winListeners.filter((l) => l.t === t).forEach((l) => l.fn(evt));
 const settle = async () => { for (let i = 0; i < 40; i += 1) await new Promise((r) => setImmediate(r)); };
+const walkEls = (root, out = []) => {
+  if (!root) return out;
+  out.push(root);
+  for (const c of root.children || []) walkEls(c, out);
+  return out;
+};
+const treeBtns = (cls) => walkEls(els['wave-picker-tree']).filter((e) => e.className === cls);
 const snap = () => ({
   url: context.location.pathname + context.location.search,
   error: byId('wave-error').textContent,
@@ -267,6 +325,30 @@ const snap = () => ({
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },
   opCount: ops.length,
   lastBg: [...ops].reverse().find((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0)?.fill || '',
+  pickerPresent: Boolean(els['wave-picker']),
+  pickerOpen: mainEl.dataset.pickerOpen === 'true',
+  pickerCount: els['wave-picker-count'] ? els['wave-picker-count'].textContent : '',
+  pickerScopes: treeBtns('wave-picker-scope').map((b) => ({
+    path: b.dataset.scope || '',
+    text: b.textContent || b.children.map((k) => k.textContent).join(' '),
+    expanded: b.dataset.expanded === 'true',
+    disabled: Boolean(b.disabled),
+  })),
+  pickerSignals: treeBtns('wave-picker-signal').map((b) => ({
+    name: b.dataset.signal || '',
+    text: b.textContent || b.children.map((k) => k.textContent).join(' '),
+    selected: b.dataset.selected === 'true',
+    width: b.children.find((k) => k.className === 'wave-picker-width')?.textContent || '',
+  })),
+  pickerErrors: walkEls(els['wave-picker-tree']).filter((e) => e.className === 'wave-picker-error').map((e) => e.textContent || e.children.map((k) => k.textContent).join(' ')),
+  pickerMsg: els['wave-picker-msg'] && !els['wave-picker-msg'].hidden ? els['wave-picker-msg'].textContent : '',
+  linkBarPresent: Boolean(els['wave-link-bar']),
+  linkBarHidden: els['wave-link-bar'] ? els['wave-link-bar'].hidden : true,
+  linkHref: els['wave-link-anchor'] ? els['wave-link-anchor'].href : '',
+  linkText: els['wave-link-anchor'] ? els['wave-link-anchor'].textContent : '',
+  linkStatus: els['wave-link-status'] ? els['wave-link-status'].textContent : '',
+  linkCopyDisabled: els['wave-link-copy'] ? Boolean(els['wave-link-copy'].disabled) : true,
+  copied: [...copied],
 });
 
 (async () => {
@@ -307,6 +389,27 @@ const snap = () => ({
         key: s.key, shiftKey: Boolean(s.shiftKey), ctrlKey: false, metaKey: false, altKey: false,
         target: { tagName: s.targetTag || 'BODY', isContentEditable: false }, preventDefault() {},
       });
+    } else if (s.clickScope !== undefined) {
+      const btn = treeBtns('wave-picker-scope').find((b) => b.dataset.scope === s.clickScope);
+      if (btn && !btn.disabled) btn._emit('click', { preventDefault() {} });
+    } else if (s.clickRetry !== undefined) {
+      const btn = treeBtns('wave-picker-retry').find((b) => b.dataset.retryScope === s.clickRetry);
+      if (btn && !btn.disabled) btn._emit('click', { preventDefault() {} });
+    } else if (s.clickSignal !== undefined) {
+      const btn = treeBtns('wave-picker-signal').find((b) => b.dataset.signal === s.clickSignal);
+      if (btn && !btn.disabled) btn._emit('click', { preventDefault() {} });
+    } else if (s.search !== undefined) {
+      const inp = els['wave-picker-search'];
+      if (inp) { inp.value = s.search; inp._emit('input', { target: inp }); }
+    } else if (s.clickCopy) {
+      const btn = els['wave-link-copy'];
+      if (btn && !btn.disabled) btn._emit('click', { preventDefault() {} });
+    } else if (s.clickTogglePicker !== undefined) {
+      if (typeof s.clickTogglePicker === 'object' && s.clickTogglePicker && s.clickTogglePicker.nextWidth !== undefined) {
+        plot.clientWidth = s.clickTogglePicker.nextWidth;
+      }
+      const btn = els['wave-picker-toggle'];
+      if (btn && !btn.disabled) btn._emit('click', { preventDefault() {} });
     }
     await settle();
     views.push(snap());
