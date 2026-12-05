@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -104,6 +105,33 @@ def resolve_run_cwd(work_dir: Path | str | None = None) -> str:
     Feature Flag makes the unset default a per-attempt directory.
     """
     return configured_run_cwd(work_dir) or own_run_cwd(work_dir) or "."
+
+
+def shared_literal_run_cwd(project_root: Path | str) -> str | None:
+    """Return the canonical path of a shared literal ``run_cwd``, or ``None`` when isolated.
+
+    Mirrors ``_planned_run_cwd`` and ``expand_run_directory``: returns ``None`` when
+    ``sim-run-view`` isolates attempts with working symlinks, when ``run_cwd`` is templated,
+    or when the template is invalid (so Simulation Flow planning reports the error).
+    """
+    root = Path(project_root)
+    if own_run_cwd(root) is not None:
+        from booley.flows.sim.record.own_run_directory import probe_run_view_symlinks
+
+        if probe_run_view_symlinks(root) is None:
+            return None
+        configured = configured_run_cwd(root) or "."
+    else:
+        configured = resolve_run_cwd(root)
+    try:
+        placeholders = parse_run_cwd_template(configured)
+    except ValueError:
+        return None
+    if placeholders:
+        return None
+    path = Path(configured)
+    resolved = (path if path.is_absolute() else root / path).absolute()
+    return os.path.normcase(str(resolved.resolve(strict=False)))
 
 
 def unfilled_run_cwd(configured: str) -> str:
