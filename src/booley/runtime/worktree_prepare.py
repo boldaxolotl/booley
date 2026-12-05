@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from booley.core.booley_layout import require_current_layout
 from booley.runtime.booley_dir import own_booley_dir, own_booley_dir_relative
 from booley.runtime.filesystem_utils import safe_rmtree
 from booley.runtime.project_repositories import (
@@ -67,6 +68,7 @@ def prepare_target(path: Path) -> PrepareTarget | None:
     if common_dir.name != ".git":
         return _superproject_target(path)
     main = common_dir.parent
+    require_current_layout(main)
     if not ((main / "booley.toml").is_file() or own_booley_dir(main).is_dir()):
         return None
     if _is_booley_directory(main):

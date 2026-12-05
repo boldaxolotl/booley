@@ -2159,9 +2159,13 @@ def _host_install_authority_error(command: str | None) -> str | None:
 
 def _checkout_root_at(start: Path) -> Path:
     """Nearest Git checkout root at or above *start*, else *start* resolved."""
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
+
     current = start.resolve()
     for parent in (current, *current.parents):
-        if (parent / ".git").exists():
+        if (parent / ".git").exists() and not (
+            parent.name == BOOLEY_DIR_NAME and (parent.parent / ".git").exists()
+        ):
             return parent
     return current
 
@@ -2197,8 +2201,9 @@ def _require_command_project(command: str, project_root: Path) -> None:
     # Initialization creates the context this guard requires, including in non-Git folders.
     if command == "init":
         return
+    from booley.core.booley_layout import BooleyLayoutError
+
     if command == "doctor":
-        from booley.core.booley_layout import BooleyLayoutError
         from booley.runtime.booley_dir import require_supported_layout
 
         try:
@@ -2224,6 +2229,10 @@ def _require_command_project(command: str, project_root: Path) -> None:
         if command != "doctor" or not entry_needs_pin(project_root):
             raise
         present = True
+    except BooleyLayoutError:
+        if command == "doctor":
+            return  # run_doctor reports the refusal as a FAIL
+        raise
     if not present:
         from booley.runtime.project_discovery import linked_project_owner
 

@@ -163,12 +163,14 @@ _PREPARE_FAILURES = (
 def _prepare(path: Path) -> int:
     """``booley worktree prepare``: set up the linked worktree at *path*; 0 also outside a Project."""
     from booley.core.worktree_lock import worktree_mutation_lock
+    from booley.runtime.booley_dir import require_supported_layout
 
     try:
         target = prepare_target(path)
         if target is None:
             print("not in a Booley Project; nothing to prepare", file=sys.stderr)
             return 0
+        require_supported_layout(target.main)
         worktree_booley_dir(target.main)
         with worktree_mutation_lock(target.main):
             made, source = _prepare_locked(target)

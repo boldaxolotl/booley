@@ -34,7 +34,6 @@ from booley.core.booley_dir_pin import require_pinned_entry
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     git_common_directory,
-    reject_retired_path,
     require_current_layout,
     validate_environment,
     validate_selection,
@@ -129,8 +128,8 @@ def require_supported_layout(checkout_root: Path) -> None:
     validate_environment()
     # Checked here because a root with its own `.booley/` never resolves BOOLEY_DIR.
     if selection := os.environ.get("BOOLEY_DIR"):
-        reject_retired_path(Path(selection).absolute())
-    require_current_layout(checkout_root)
+        validate_selection(Path(selection))
+    _validate_walkup_layout(checkout_root.resolve())
     own_booley_dir(checkout_root)  # [project].dir is a selection too
 
 

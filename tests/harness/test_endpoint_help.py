@@ -1,4 +1,4 @@
-"""Help flags cannot admit Flow or Specialist execution from the host."""
+"""Help flags allow host help while Flow and Specialist execution stay Sandbox-only."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.mark.parametrize("command,name", [("flow", "lint"), ("specialist", "reviewer")])
 @pytest.mark.parametrize("tail", [[], ["--target", "demo"]])
-def test_host_refusal_precedes_execution_admission(
+def test_host_refuses_flow_and_specialist_without_help(
     project: Path, command: str, name: str, tail: list[str], cli_exit
 ) -> None:
     route = [command] if not tail else [command, name, *tail]

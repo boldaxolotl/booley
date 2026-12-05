@@ -365,6 +365,33 @@ def test_worktree_changes_of_one_project_wait_for_each_other(
     assert not (worktree / ".booley").exists()
 
 
+@pytest.mark.parametrize(
+    "leftover", ["beside-current", "directory-only", "journal", "environment", "selection"]
+)
+def test_prepare_refuses_a_0_3_leftover(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys, leftover: str
+) -> None:
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_PROJECT_DIR", raising=False)
+    worktree = _git_worktree(project, f"t3-{leftover}")
+    if leftover == "beside-current":
+        (project / ".booley_project").mkdir()
+    elif leftover == "directory-only":
+        (project / ".booley").rename(project / ".booley_project")
+    elif leftover == "journal":
+        journal = project / ".git" / "booley" / "directory-migration.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_bytes(b"{}\n")
+    elif leftover == "environment":
+        monkeypatch.setenv("BOOLEY_PROJECT_DIR", "")
+    else:
+        monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley_project"))
+
+    assert _prepare(worktree) == 1
+    assert "upgrade through Booley 0.4.x" in capsys.readouterr().err
+    assert not (worktree / ".booley").exists()
+
+
 def test_prepare_warns_when_a_root_guidance_link_cannot_be_made(project: Path, capsys) -> None:
     _write(project / ".booley" / "AGENTS.md", "# Guidance\n")
     _write(project / "CLAUDE.md", "tracked, differs\n")

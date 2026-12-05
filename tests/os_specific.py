@@ -383,6 +383,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/runtime/test_pid.py",
     "tests/runtime/test_pinned_history.py",
     "tests/runtime/test_pipe.py",
+    "tests/runtime/test_primary_checkout.py",
     "tests/runtime/test_private_codex_home_contract.py",
     "tests/runtime/test_process_group.py",
     "tests/runtime/test_process_tree.py",

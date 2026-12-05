@@ -170,31 +170,62 @@ def test_summary_tables_fit_the_terminal_width(columns, capsys, monkeypatch):
     assert max(map(colors.len_visible, tables)) <= columns
 
 
-def _setup_doctor_leftover(monkeypatch, repo, outside, leftover):
-    argv, cwd = ["booley", "doctor"], repo
-    if leftover == "env":
-        monkeypatch.setenv("BOOLEY_PROJECT_DIR", str(repo))
-        return argv, cwd, "BOOLEY_PROJECT_DIR"
-    if leftover in {"directory", "beside-current"}:
+def _setup_doctor_cli_leftover(monkeypatch, repo, outside, leftover):
+    if leftover == "non-git-subdir":
+        root = outside / "nongit"
+        (root / ".booley_project").mkdir(parents=True)
+        sub = root / "rtl"
+        sub.mkdir()
+        return ["booley", "doctor"], sub, str(root.resolve() / ".booley_project")
+    if leftover == "external-selection":
+        other = outside / "other"
+        (other / ".booley").mkdir(parents=True)
+        (other / ".booley_project").mkdir()
+        monkeypatch.setenv("BOOLEY_DIR", str(other / ".booley"))
+        return ["booley", "doctor"], repo, str(other.resolve() / ".booley_project")
+    if leftover == "versioned-booley-dir":
+        init_repo(repo / ".booley")
         (repo / ".booley_project").mkdir()
-        if leftover == "beside-current":
-            (repo / ".booley").mkdir()
-        return argv, cwd, str(repo.resolve() / ".booley_project")
-    if leftover == "journal":
-        journal = repo.resolve() / ".git" / "booley" / "directory-migration.json"
-        journal.parent.mkdir(parents=True)
-        journal.write_bytes(b"{}\n")
-        return argv, cwd, f"the interrupted migration journal {journal}"
-    if leftover == "selection":
-        selected = repo / ".booley_project"
-        monkeypatch.setenv("BOOLEY_DIR", str(selected))
-        return argv, cwd, str(selected.absolute())
-    if leftover == "toml":
-        (repo / "booley.toml").write_bytes(b'[project]\ndir = ".booley_project"\n')
-        return argv, cwd, str((repo.resolve() / ".booley_project").absolute())
+        return (
+            ["booley", "--project", str(repo / ".booley"), "doctor"],
+            outside,
+            str(repo.resolve() / ".booley_project"),
+        )
     (repo / ".booley_project").mkdir()
     flag = "--project" if leftover == "project-flag" else "-C"
     return ["booley", flag, str(repo), "doctor"], outside, str(repo.resolve() / ".booley_project")
+
+
+def _setup_doctor_leftover(monkeypatch, repo, outside, leftover):
+    if leftover in {
+        "non-git-subdir",
+        "external-selection",
+        "versioned-booley-dir",
+        "project-flag",
+        "chdir-flag",
+    }:
+        return _setup_doctor_cli_leftover(monkeypatch, repo, outside, leftover)
+    if leftover == "env":
+        monkeypatch.setenv("BOOLEY_PROJECT_DIR", str(repo))
+        subject = "BOOLEY_PROJECT_DIR"
+    elif leftover in {"directory", "beside-current"}:
+        (repo / ".booley_project").mkdir()
+        if leftover == "beside-current":
+            (repo / ".booley").mkdir()
+        subject = str(repo.resolve() / ".booley_project")
+    elif leftover == "journal":
+        journal = repo.resolve() / ".git" / "booley" / "directory-migration.json"
+        journal.parent.mkdir(parents=True)
+        journal.write_bytes(b"{}\n")
+        subject = f"the interrupted migration journal {journal}"
+    elif leftover == "selection":
+        selected = repo / ".booley_project"
+        monkeypatch.setenv("BOOLEY_DIR", str(selected))
+        subject = str(selected.absolute())
+    else:
+        (repo / "booley.toml").write_bytes(b'[project]\ndir = ".booley_project"\n')
+        subject = str((repo.resolve() / ".booley_project").absolute())
+    return ["booley", "doctor"], repo, subject
 
 
 @pytest.mark.parametrize(
@@ -208,6 +239,9 @@ def _setup_doctor_leftover(monkeypatch, repo, outside, leftover):
         "toml",
         "project-flag",
         "chdir-flag",
+        "non-git-subdir",
+        "external-selection",
+        "versioned-booley-dir",
     ],
 )
 def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, leftover):

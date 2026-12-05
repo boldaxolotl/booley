@@ -195,7 +195,15 @@ def _tree_snapshot(root: Path) -> dict[str, bytes | None]:
 
 @pytest.mark.parametrize(
     "leftover",
-    ["directory", "beside-current", "journal", "environment", "selection", "project-dir"],
+    [
+        "directory",
+        "beside-current",
+        "journal",
+        "environment",
+        "selection",
+        "project-dir",
+        "external-selection",
+    ],
 )
 @pytest.mark.parametrize("check_only", [False, True])
 def test_0_3_leftover_refusal_precedes_bootstrap_and_project_write(
@@ -222,13 +230,18 @@ def test_0_3_leftover_refusal_precedes_bootstrap_and_project_write(
         monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley_project"))
     elif leftover == "project-dir":
         (root / "booley.toml").write_bytes(b'[project]\ndir = ".booley_project"\n')
+    elif leftover == "external-selection":
+        other = tmp_path / "other"
+        (other / ".booley").mkdir(parents=True)
+        (other / ".booley_project").mkdir()
+        monkeypatch.setenv("BOOLEY_DIR", str(other / ".booley"))
 
     before = _tree_snapshot(root)
 
     def unexpected_bootstrap(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("0.3.x refusal must precede Host Bootstrap")
 
-    # boundary: Host Bootstrap inspects and builds Docker-backed host resources.
+    # Guard Host Bootstrap directly so any leak past layout preflight fails loudly.
     monkeypatch.setattr(init_cmd, "reconcile_bootstrap", unexpected_bootstrap)
 
     assert init_cmd.run_init(_args(check_only=check_only), root) == 2
@@ -236,6 +249,33 @@ def test_0_3_leftover_refusal_precedes_bootstrap_and_project_write(
     assert _tree_snapshot(root) == before
     if leftover != "beside-current":
         assert not (root / ".booley").exists()
+
+
+def test_cli_init_project_versioned_booley_dir_refuses_beside_retired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from booley.harness import booley as booley_cli
+
+    repo = tmp_path / "repo"
+    init_repo(repo)
+    init_repo(repo / ".booley")
+    (repo / ".booley_project").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_PROJECT_DIR", raising=False)
+    monkeypatch.setattr("sys.argv", ["booley", "--project", str(repo / ".booley"), "init"])
+
+    def unexpected_bootstrap(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("0.3.x refusal must precede Host Bootstrap")
+
+    monkeypatch.setattr("booley.runtime.host_install.host_install_error", lambda _source: None)
+    monkeypatch.setattr(init_cmd, "reconcile_bootstrap", unexpected_bootstrap)
+
+    assert booley_cli.main() == 2
+    assert "upgrade through Booley 0.4.x" in capsys.readouterr().out
+    assert not (repo / ".booley" / ".booley").exists()
 
 
 @pytest.mark.parametrize("check_only", [False, True])

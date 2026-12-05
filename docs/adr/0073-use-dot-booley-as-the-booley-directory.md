@@ -25,8 +25,7 @@ message directing the user to upgrade through Booley 0.4.x and run its
 
 `booley init` refuses before writing anything, and `booley doctor` reports the
 refusal as a failure. The older `.booley/project` and embedded Booley-source
-layouts are also unsupported; positive discovery, protection, and
-hook-installation branches for them are removed.
+layouts are also unsupported and refused rather than discovered or initialized.
 
 ## Why Booley does not carry a migrator
 
@@ -37,9 +36,8 @@ Dropping the migrator leaves a single read-only refusal boundary and a narrow
 per-Project worktree mutation lock for concurrent worktree preparation and
 rollback.
 
-This supersedes path spellings in ADR 0057 and ADR 0067 while preserving their
-source-checkout separation and immutable-history decisions. Sandbox home
-`~/.booley/`, XDG configuration, and caches keep their names.
+ADR 0057's source-checkout separation still stands. Sandbox home `~/.booley/`,
+XDG configuration, and caches keep their names.
 
 ## In-Sandbox selection
 
