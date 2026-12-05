@@ -18,7 +18,11 @@ class FpgaArguments(BuiltinArguments):
         HelpGroup(
             "FPGA options",
             (
-                HelpOption("no_cache", "When omitted, reuse compatible implementation results."),
+                HelpOption(
+                    "no_cache",
+                    "When omitted, reuse compatible implementation results and matching stored "
+                    "Measurement Runs for --baseline.",
+                ),
                 HelpOption(
                     "ppa_profile",
                     "When omitted, use Target flow_options.ppa_profile, else balanced.",

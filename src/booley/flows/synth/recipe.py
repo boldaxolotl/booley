@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.core.boundary import BoundaryError, require_bool, require_opt_str
+from booley.core.file_hash import file_sha256_or_none
 from booley.evidence.fields import (
     BASELINE_RECIPE_FINGERPRINT_DETAIL,
     BASELINE_RECIPE_SNAPSHOT_DETAIL,
@@ -26,6 +27,8 @@ from booley.evidence.recipe import (
     recipe_changes,
     recipe_snapshot_fingerprint,
 )
+from booley.flows.constraint_grammar import tcl_decline_reason
+from booley.flows.synth.backends.openroad.timing import openroad_pdk_paths
 from booley.flows.synth.backends.yosys.core import (
     DEFAULT_FRONTEND,
     resolve_frontend,
@@ -52,6 +55,7 @@ __all__ = [
     "default_recipe_args",
     "resolve_synth_mode",
     "synth_target_tools",
+    "synth_technology_snapshot",
     "synthesis_recipe_args",
     "synthesis_recipe_changes",
     "synthesis_recipe_fingerprint",
@@ -171,6 +175,51 @@ def _effective_ppa_settings(recipe_args: list[str], synth_mode: SynthMode) -> di
     return settings
 
 
+def _liberty_sha256(liberty: Path) -> str | None:
+    if not liberty.is_absolute():
+        return None
+    try:
+        content = liberty.read_bytes()
+    except OSError:
+        return None
+    if content.startswith(b"\x1f\x8b") or b"include_file" in content:
+        return None
+    return hashlib.sha256(content).hexdigest()
+
+
+def _layer_rc_sha256(layer_rc: Path) -> str | None:
+    if not layer_rc.is_absolute():
+        return None
+    try:
+        content = layer_rc.read_bytes()
+    except OSError:
+        return None
+    if tcl_decline_reason(content) is not None:
+        return None
+    return hashlib.sha256(content).hexdigest()
+
+
+def synth_technology_snapshot(synth_mode: SynthMode) -> dict[str, Any]:
+    """Return the normalized technology path and content identities for *synth_mode*."""
+    liberty, _found = resolve_liberty_lenient(None)
+    tech: dict[str, Any] = {
+        "liberty": liberty.as_posix(),
+        "liberty_sha256": _liberty_sha256(liberty),
+        "physical_pdk": "nangate45" if synth_mode == SynthMode.PHYSICAL else None,
+    }
+    if synth_mode.runs_openroad:
+        pdk = openroad_pdk_paths()
+        tech["physical_fanout_policy"] = "openroad-defaults-v2"
+        tech["tech_lef_sha256"] = (
+            file_sha256_or_none(pdk.tech_lef) if pdk.tech_lef.is_absolute() else None
+        )
+        tech["stdcell_lef_sha256"] = (
+            file_sha256_or_none(pdk.stdcell_lef) if pdk.stdcell_lef.is_absolute() else None
+        )
+        tech["layer_rc_sha256"] = _layer_rc_sha256(pdk.layer_rc)
+    return tech
+
+
 def synthesis_recipe_snapshot(
     resolved: Any, args: SynthRequest | argparse.Namespace, *, target: str
 ) -> dict[str, Any]:
@@ -192,7 +241,6 @@ def synthesis_recipe_snapshot(
 
     synth_mode = resolve_synth_mode(resolved.flow_options, target=target)
     recipe_args = synthesis_recipe_args(resolved.flow_options, args, target=target)
-    liberty, _found = resolve_liberty_lenient(None)
     return {
         "schema": 5 if synth_mode.runs_openroad else 4,
         "flow": "synth",
@@ -214,15 +262,7 @@ def synthesis_recipe_snapshot(
         "recipe_args": recipe_args,
         "effective_ppa_settings": _effective_ppa_settings(recipe_args, synth_mode),
         "constraints": constraints,
-        "technology": {
-            "liberty": liberty.as_posix(),
-            "physical_pdk": "nangate45" if synth_mode == SynthMode.PHYSICAL else None,
-            **(
-                {"physical_fanout_policy": "openroad-defaults-v2"}
-                if synth_mode.runs_openroad
-                else {}
-            ),
-        },
+        "technology": synth_technology_snapshot(synth_mode),
     }
 
 

@@ -313,7 +313,13 @@ def require_finite_number(value: Any, *, field: str) -> float:
     number = _finite_number(value)
     if number is None:
         raise BoundaryError(f"{field} must be a finite number, got {value!r}")
-    return float(number)
+    try:
+        parsed = float(number)
+    except OverflowError as exc:
+        raise BoundaryError(f"{field} overflows float range, got {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise BoundaryError(f"{field} must be a finite number, got {value!r}")
+    return parsed
 
 
 def require_finite_number_value(value: Any, *, field: str) -> int | float:

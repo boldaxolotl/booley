@@ -27,6 +27,7 @@ from booley.targets.domain import TargetHandle
 
 from . import edam
 from .base import BuiltinFlow, RequestT
+from .baseline_reuse import ReusedBaseline, resolve_reused_baseline, self_compare_warning_text
 from .baseline_worktree import (
     BaselineWorktreeError,
     baseline_worktree,
@@ -61,6 +62,7 @@ from .progress_lifecycle import ProgressPublicationError
 from .result_table import compose_result, note_line, tty_text
 from .run_log import RUN_LOG_NAME, persist_run_log
 from .source_fingerprint import compute_source_fingerprint
+from .terminal_progress import announce_unit
 
 logger = logging.getLogger(__name__)
 
@@ -116,12 +118,7 @@ def baseline_self_compare_warning(
         return None
     if cur != base:
         return None
-    return (
-        f"baseline and current {verb} byte-identical RTL with an unchanged "
-        "Target recipe -- the reported delta is a no-op self-comparison, not a "
-        "real regression check. Compare against a ref whose RTL or Target recipe "
-        "differs before trusting a +0.0% delta."
-    )
+    return self_compare_warning_text(verb)
 
 
 def _ignore_publish(metrics: object) -> None:
@@ -132,7 +129,9 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     """Target lookup, report publication and checkpoints for an implementation Flow."""
 
     _self_compare_verb: ClassVar[str] = "implemented"
+    _baseline_reuse_tools: ClassVar[frozenset[str]] = frozenset()
     _baseline_selfcompare_msg: str | None = None
+    _reused_baseline: ReusedBaseline[MetricsT] | None = None
     _implementation_reports: dict[str, ImplementationReport]
     _baseline_full_sha: str | None
     _execution_role: str
@@ -257,6 +256,43 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         """Return the message that blocks the run, or ``None``."""
         return None
 
+    def _reconstruct_baseline_metrics(self, _payload: Mapping[str, Any], /) -> MetricsT | None:
+        """Reconstruct Flow metrics from a stored baseline payload, or ``None``."""
+        return None
+
+    def _baseline_payload_matches(
+        self, _payload: Mapping[str, Any], _plan: TargetPairPlan, /
+    ) -> bool:
+        """Return True iff *payload* matches *plan* and current Flow settings."""
+        return False
+
+    @property
+    def _baseline_reused(self) -> bool:
+        return getattr(self, "_reused_baseline", None) is not None
+
+    @property
+    def _baseline_measurement_run_id(self) -> str | None:
+        reused = getattr(self, "_reused_baseline", None)
+        return reused.run_id if reused is not None else None
+
+    def _try_reuse_baseline(self) -> None:
+        baseline_ref = cast(_BaselineRequest, self.args).baseline
+        if not baseline_ref:
+            return
+        self._reused_baseline = resolve_reused_baseline(
+            flow=self.name,
+            project_root=Path(self.args.work_dir),
+            baseline_ref=baseline_ref,
+            request=self.args,
+            request_type=self.request_type,
+            pairs=self._target_pairs,
+            paired_project=self._paired_project_baseline,
+            flow_tools=self._baseline_reuse_tools,
+            self_compare_verb=self._self_compare_verb,
+            reconstruct_metrics=self._reconstruct_baseline_metrics,
+            payload_matches=self._baseline_payload_matches,
+        )
+
     def _begin_run(self, targets: list[str], /) -> None:
         """Reset per-run Flow state once planning has succeeded."""
 
@@ -283,6 +319,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         """Plan, run the optional baseline pass, run each Target and aggregate."""
         self._baseline_full_sha = None
         self._baseline_selfcompare_msg = None
+        self._reused_baseline = None
         self._implementation_reports = {}
         self._execution_role = "candidate"
         self._project_root = Path(self.args.work_dir)
@@ -291,6 +328,8 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             return handles
         self._target_handles = {handle.selector: handle for handle in handles}
         targets = [handle.selector for handle in handles]
+        if cast(_BaselineRequest, self.args).baseline:
+            self._try_reuse_baseline()
         plan = self._plan_implementation(targets)
         self._flow_plan = plan
         outcome = self._finish_planning(
@@ -364,6 +403,28 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         except ProgressPublicationError as exc:
             return progress.publication_failure(exc)
 
+    def _apply_reused_baseline(
+        self,
+        reused: ReusedBaseline[MetricsT],
+        project_root: Path,
+        pairs: Sequence[TargetPairPlan],
+        baseline_results: dict[str, MetricsT] | None,
+    ) -> tuple[dict[str, MetricsT], str]:
+        self._baseline_full_sha = reused.full_sha
+        self._project_root = project_root
+        self._baseline_selfcompare_msg = reused.self_compare_warning
+        results = baseline_results if baseline_results is not None else {}
+        targets = [plan.candidate.selector for plan in pairs]
+        for plan in pairs:
+            results[plan.candidate.selector] = copy.deepcopy(
+                reused.metrics_by_candidate[plan.candidate.selector]
+            )
+        self._write_progress_report(
+            targets, {}, results, phase="baseline", baseline_ref=reused.short_sha
+        )
+        announce_unit(f"baseline: reused from Measurement Run {reused.run_id}")
+        return results, reused.short_sha
+
     def _run_baseline_configs(
         self, pairs: Sequence[TargetPairPlan], baseline_results: dict[str, MetricsT] | None = None
     ) -> tuple[dict[str, MetricsT] | EndpointOutcome, str | None]:
@@ -377,6 +438,9 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         if not baseline_ref:
             return baseline_results or {}, None
         project_root = Path(self.args.work_dir)
+        reused = getattr(self, "_reused_baseline", None)
+        if reused is not None:
+            return self._apply_reused_baseline(reused, project_root, pairs, baseline_results)
         short_sha = git_short_sha(baseline_ref, project_root)
         full_sha = git_full_sha(str(baseline_ref), project_root)
         if full_sha is not None:
@@ -509,17 +573,23 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             for target in targets
         }
         aggregate = build_implementation_aggregate(
-            reports, baseline_ref=getattr(self, "_baseline_full_sha", None) or short_sha
+            reports,
+            baseline_ref=getattr(self, "_baseline_full_sha", None) or short_sha,
+            baseline_reused=self._baseline_reused,
+            baseline_measurement_run_id=self._baseline_measurement_run_id,
         )
         table, notes, headline = self._result_text(
             targets, current_results, baseline_results, reports, aggregate
         )
-        result = compose_result(
-            short_sha if cast(_BaselineRequest, self.args).baseline else None,
-            table,
-            notes,
-            headline,
-        )
+        baseline_header: str | None = None
+        if cast(_BaselineRequest, self.args).baseline and short_sha is not None:
+            reused = getattr(self, "_reused_baseline", None)
+            baseline_header = (
+                f"{short_sha} (reused from Measurement Run {reused.run_id})"
+                if reused is not None
+                else f"{short_sha} (fresh)"
+            )
+        result = compose_result(baseline_header, table, notes, headline)
         print(tty_text(result), flush=True)
         return EndpointOutcome(
             exit_code=aggregate.exit_code,
@@ -557,6 +627,8 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             baseline_ran=baseline is not None,
             requested_baseline_ref=cast(_BaselineRequest, self.args).baseline,
             resolved_baseline_ref=getattr(self, "_baseline_full_sha", None) or baseline_ref,
+            baseline_reused=self._baseline_reused,
+            baseline_measurement_run_id=self._baseline_measurement_run_id,
         )
         return self._build_implementation_report(context, current, baseline)
 

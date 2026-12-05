@@ -114,13 +114,17 @@ Without `--timeout`, a Flow uses `[flows.<name>].timeout_ms` from
 `[flows.sim].build_timeout_ms`; see
 [Simulation timeouts](FLOW-SIM.md#timeouts).
 
-`synth` and `fpga` also take `--baseline <git-ref>`: they run the Flow a
-second time at that commit and report the difference, so you can see what a
-change cost in area or timing. The baseline runs from an exported copy of
-that commit with no `.git` directory, so generators or post-setup hooks that
-call `git` fail there. Repositories whose committed `.gitattributes` uses Git
-LFS, another Git filter, or `working-tree-encoding` are refused before any
-build runs.
+`synth` and `fpga` also take `--baseline <git-ref>`: they compare your current
+run against that commit and report the difference, so you can see what a change
+cost in area or timing. When `<git-ref>` already has a matching stored
+Measurement Run (and neither `--no-cache` nor Flow overrides are passed), Booley
+reuses that Measurement Run without exporting a baseline copy; otherwise the
+baseline runs fresh from an exported copy of that commit with no `.git`
+directory (so generators or post-setup hooks that call `git` fail there). The
+`baseline:` header states whether the baseline was reused (naming the
+Measurement Run ID) or run fresh. Repositories whose committed `.gitattributes`
+uses Git LFS, another Git filter, or `working-tree-encoding` are refused before
+any build runs.
 
 <details markdown>
 <summary>In stealth mode</summary>

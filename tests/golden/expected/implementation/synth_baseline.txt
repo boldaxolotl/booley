@@ -26,6 +26,8 @@
   "wns_ns": 0.4,
   "baseline": {
     "ref": "abc1234",
+    "reused": false,
+    "measurement_run_id": null,
     "area_kge": 12.0,
     "area_um2": null,
     "area_source": "",
@@ -159,6 +161,8 @@
     "comparison": {
       "requested_ref": "v1.0",
       "resolved_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "baseline_reused": false,
+      "baseline_measurement_run_id": null,
       "baseline_target": "lite",
       "candidate_target": "lite",
       "baseline_target_identity": "::test:0#lite",
@@ -377,6 +381,8 @@
               "warning_reasons": []
             }
           },
+          "baseline_measurement_run_id": null,
+          "baseline_reused": false,
           "baseline_target": "lite",
           "baseline_target_identity": "::test:0#lite",
           "basis_errors": [],

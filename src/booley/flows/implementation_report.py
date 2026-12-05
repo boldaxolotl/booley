@@ -70,6 +70,8 @@ class ImplementationContext:
     candidate_target_identity: str | None = None
     requested_baseline_ref: str | None = None
     resolved_baseline_ref: str | None = None
+    baseline_reused: bool = False
+    baseline_measurement_run_id: str | None = None
     timestamp: str = field(default_factory=utc_now_rfc3339)
 
     def __post_init__(self) -> None:
@@ -85,6 +87,8 @@ def implementation_context(
     baseline_ran: bool,
     requested_baseline_ref: str | None,
     resolved_baseline_ref: str | None,
+    baseline_reused: bool = False,
+    baseline_measurement_run_id: str | None = None,
 ) -> ImplementationContext:
     """Build the report context for *target* from its validated pair *plan*.
 
@@ -103,6 +107,8 @@ def implementation_context(
         candidate_target_identity=plan.candidate.identity,
         requested_baseline_ref=requested_baseline_ref if baseline_ran else None,
         resolved_baseline_ref=resolved_baseline_ref if baseline_ran else None,
+        baseline_reused=baseline_reused if baseline_ran else False,
+        baseline_measurement_run_id=baseline_measurement_run_id if baseline_ran else None,
     )
 
 
@@ -324,6 +330,8 @@ def _comparison(
     comparison = {
         "requested_ref": context.requested_baseline_ref,
         "resolved_ref": context.resolved_baseline_ref,
+        "baseline_reused": context.baseline_reused,
+        "baseline_measurement_run_id": context.baseline_measurement_run_id,
         "baseline_target": context.baseline_target or context.target,
         "candidate_target": context.target,
         "baseline_target_identity": context.baseline_target_identity,
@@ -373,14 +381,18 @@ def build_implementation_report(
 
 
 def build_implementation_aggregate(
-    reports: Mapping[str, ImplementationReport], *, baseline_ref: str | None = None
+    reports: Mapping[str, ImplementationReport],
+    *,
+    baseline_ref: str | None = None,
+    baseline_reused: bool | None = None,
+    baseline_measurement_run_id: str | None = None,
 ) -> ImplementationAggregate:
     """Build a cross-Flow run summary from policy-resolved target reports."""
     ordered = {target: reports[target].mcp_entry() for target in reports}
     grades: list[Grade] = [report.grade for report in reports.values()]
     grade = max(grades, key=_GRADE_SEVERITY.__getitem__) if grades else "error"
     exit_code = 2 if grade == "error" else 1 if grade == "fail" else 0
-    detail = {
+    detail: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "targets": list(reports),
         "grade": grade,
@@ -388,6 +400,9 @@ def build_implementation_aggregate(
         "baseline_ref": baseline_ref,
         "results": ordered,
     }
+    if baseline_ref is not None:
+        detail["baseline_reused"] = bool(baseline_reused)
+        detail["baseline_measurement_run_id"] = baseline_measurement_run_id
     return ImplementationAggregate(detail=detail, exit_code=exit_code)
 
 

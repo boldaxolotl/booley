@@ -197,6 +197,14 @@ def test_report_context_carries_refs_and_pair_identity(monkeypatch: pytest.Monke
     assert comparison["baseline_target"] == "old"
     assert comparison["baseline_target_identity"] == "acme:lib:dut:1#old"
     assert comparison["candidate_target_identity"] == "acme:lib:dut:1#new"
+    assert comparison.get("baseline_reused") is False
+    assert comparison.get("baseline_measurement_run_id") is None
+    flow._baseline_full_sha = "a" * 40
+    flow._reused_baseline = SimpleNamespace(run_id="measure-99")  # type: ignore[assignment]
+    reused_canonical = flow._implementation_report("new", current, baseline, "short").canonical
+    assert reused_canonical["comparison"]["baseline_reused"] is True
+    assert reused_canonical["comparison"]["baseline_measurement_run_id"] == "measure-99"
+    flow._reused_baseline = None
     assert short_ref["comparison"]["resolved_ref"] == "short"
     assert without_baseline["comparison"] is None
     for canonical in (with_baseline, without_baseline):

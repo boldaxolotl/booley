@@ -31,7 +31,7 @@ def test_resolve_paired_booley_commit_wraps_repository_checkout_error(tmp_path: 
     (paired / ".git").write_text("gitdir: /nonexistent/booley-paired-gitdir\n", encoding="utf-8")
 
     with pytest.raises(bw.BaselineWorktreeError, match="Paired Checkout is unavailable"):
-        bw._resolve_paired_booley_commit(tmp_path, PairedProjectBaseline.standalone())
+        bw.resolve_paired_booley_commit(tmp_path, PairedProjectBaseline.standalone())
 
 
 def test_cleanup_baseline_export_logs_warning_on_oserror(

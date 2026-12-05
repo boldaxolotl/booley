@@ -11,7 +11,7 @@ DIGEST = "sha256:" + "ab" * 32
 
 
 def _fake_tools(monkeypatch: pytest.MonkeyPatch, found: dict[str, str]) -> None:
-    from booley.measurement import toolchain
+    from booley.evidence import measurement_runs as toolchain
 
     monkeypatch.setattr(toolchain.shutil, "which", found.get)
 
@@ -26,7 +26,7 @@ def _fake_tools(monkeypatch: pytest.MonkeyPatch, found: dict[str, str]) -> None:
 def test_fingerprint_on_release_and_development_installs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.measurement import toolchain
+    from booley.evidence import measurement_runs as toolchain
     from booley.runtime.execution_identity import IdentityError
 
     _fake_tools(monkeypatch, {"yosys": "/bin/yosys", "verilator": "/bin/broken"})
