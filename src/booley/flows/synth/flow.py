@@ -152,7 +152,7 @@ from .implementation_report import (
     synth_metrics_from_baseline_payload,
 )
 from .recipe import (
-    _effective_ppa_settings,
+    effective_ppa_settings,
     resolve_synth_mode,
     synth_technology_snapshot,
     synthesis_recipe_args,
@@ -1311,7 +1311,7 @@ def _synth_payload_matches(payload: Mapping[str, Any], plan: TargetPairPlan) -> 
         return False
     if mode.runs_openroad and not isinstance(eff.get("openroad"), Mapping):
         return False
-    if _effective_ppa_settings(list(recipe_args), mode) != eff:
+    if effective_ppa_settings(list(recipe_args), mode) != eff:
         return False
     return _synth_technology_matches(snapshot.get("technology"), mode)
 

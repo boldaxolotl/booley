@@ -103,6 +103,21 @@ _STEALTH_ERRORS = (
     tomllib.TOMLDecodeError,
 )
 _FALLBACK_ERRORS = (ValueError, KeyError, TypeError, OverflowError, RecursionError)
+_RESOLVE_ERRORS = (
+    BaselineWorktreeError,
+    RulesNotVersionedError,
+    FileCommitError,
+    MeasurementStoreError,
+    IdentityError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    OverflowError,
+    RecursionError,
+)
 
 UNSCRUBBED_ENV_EXACT: frozenset[str] = frozenset(
     {
@@ -433,9 +448,9 @@ def _untracked_root_fusesoc_ignore_present(project_root: Path, full_sha: str) ->
 def _rows_have_hook_or_guard_symlink(
     rows: Mapping[bytes, bytes], prefix: str, symlink_guards: tuple[bytes, ...]
 ) -> bool:
-    return any(rows.get(guard, b"").startswith(b"120000 ") for guard in symlink_guards) or any(
-        f"{prefix}{candidate}".encode() in rows for candidate in _HOOK_CANDIDATES
-    )
+    return any(
+        rows.get(guard, b"").startswith((b"120000 ", b"160000 ")) for guard in symlink_guards
+    ) or any(f"{prefix}{candidate}".encode() in rows for candidate in _HOOK_CANDIDATES)
 
 
 def _booley_hooks_are_clean(project_root: Path, full_sha: str, booley_commit: str | None) -> bool:
@@ -1770,21 +1785,7 @@ def resolve_reused_baseline(
     )
     try:
         return _resolve_reused_baseline_inner(ctx)
-    except (
-        BaselineWorktreeError,
-        RulesNotVersionedError,
-        FileCommitError,
-        MeasurementStoreError,
-        IdentityError,
-        OSError,
-        RuntimeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
-        OverflowError,
-        RecursionError,
-    ) as exc:
+    except _RESOLVE_ERRORS as exc:
         logger.debug(
             "Stored baseline reuse fell back to fresh for %s (%s): %s", flow, baseline_ref, exc
         )

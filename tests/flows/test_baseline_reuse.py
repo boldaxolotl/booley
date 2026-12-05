@@ -30,7 +30,7 @@ from booley.flows.synth.flow import SynthMetrics, _synth_payload_matches
 from booley.flows.synth.implementation_report import synth_baseline_payload
 from booley.flows.synth.recipe import (
     SynthMode,
-    _effective_ppa_settings,
+    effective_ppa_settings,
     synthesis_recipe_snapshot_fingerprint,
 )
 from booley.flows.synth.request import SynthRequest
@@ -104,7 +104,7 @@ def _logical_synth_payload(pdk: dict[str, Path], *, vlnv: str, target: str) -> d
         "toplevel": "top",
         "parameters": {},
         "recipe_args": recipe_args,
-        "effective_ppa_settings": _effective_ppa_settings(recipe_args, SynthMode.LOGICAL),
+        "effective_ppa_settings": effective_ppa_settings(recipe_args, SynthMode.LOGICAL),
         "constraints": [],
         "technology": pdk_technology_snapshot(pdk, physical=False),
     }
@@ -625,3 +625,25 @@ def test_copyto_with_parent_traversal_declines_reuse(
     )
     git_run(p, "init")
     assert _baseline_export_matches_measurement("synth", p, commit_all(p, "init"), None) is False
+
+
+def test_gitlink_hook_removed_in_live_repo_declines_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean_reuse_env(monkeypatch, tmp_path)
+    p = tmp_path / "gitlink_hook"
+    hooks_repo = p / ".booley" / "hooks"
+    hooks_repo.mkdir(parents=True)
+    (p / ".booley" / "booley.toml").write_bytes(b"")
+    (p / "top.sv").write_bytes(b"module top; endmodule\n")
+    (hooks_repo / "post-setup.sh").write_bytes(b"#!/bin/sh\necho side-effect\n")
+    git_run(hooks_repo, "init")
+    commit_all(hooks_repo, "add post-setup hook")
+
+    git_run(p, "init")
+    baseline_sha = commit_all(p, "commit repo with hooks gitlink")
+
+    # Remove the hook from the live nested repository so the snapshot check sees no extra file.
+    (hooks_repo / "post-setup.sh").unlink()
+    commit_all(hooks_repo, "remove post-setup hook in live repo")
+    assert _baseline_export_matches_measurement("synth", p, baseline_sha, None) is False

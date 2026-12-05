@@ -53,6 +53,7 @@ __all__ = [
     "RECIPE_SNAPSHOT_DETAIL",
     "RECIPE_SNAPSHOT_PARAM",
     "default_recipe_args",
+    "effective_ppa_settings",
     "resolve_synth_mode",
     "synth_target_tools",
     "synth_technology_snapshot",
@@ -160,7 +161,7 @@ def synth_target_tools(flow_options: Mapping[str, Any], target: str) -> SynthToo
     return SynthTools(synth_mode=mode.value, frontend=frontend, eda_tools=tuple(tools))
 
 
-def _effective_ppa_settings(recipe_args: list[str], synth_mode: SynthMode) -> dict[str, Any]:
+def effective_ppa_settings(recipe_args: list[str], synth_mode: SynthMode) -> dict[str, Any]:
     """Return the settings the backend resolves from *recipe_args*.
 
     The selected profile with the Target's and the call's overrides applied, so
@@ -175,28 +176,24 @@ def _effective_ppa_settings(recipe_args: list[str], synth_mode: SynthMode) -> di
     return settings
 
 
-def _liberty_sha256(liberty: Path) -> str | None:
+def _liberty_is_hashable(liberty: Path) -> bool:
     if not liberty.is_absolute():
-        return None
+        return False
     try:
         content = liberty.read_bytes()
     except OSError:
-        return None
-    if content.startswith(b"\x1f\x8b") or b"include_file" in content:
-        return None
-    return hashlib.sha256(content).hexdigest()
+        return False
+    return not (content.startswith(b"\x1f\x8b") or b"include_file" in content)
 
 
-def _layer_rc_sha256(layer_rc: Path) -> str | None:
+def _layer_rc_is_hashable(layer_rc: Path) -> bool:
     if not layer_rc.is_absolute():
-        return None
+        return False
     try:
         content = layer_rc.read_bytes()
     except OSError:
-        return None
-    if tcl_decline_reason(content) is not None:
-        return None
-    return hashlib.sha256(content).hexdigest()
+        return False
+    return tcl_decline_reason(content) is None
 
 
 def synth_technology_snapshot(synth_mode: SynthMode) -> dict[str, Any]:
@@ -204,7 +201,7 @@ def synth_technology_snapshot(synth_mode: SynthMode) -> dict[str, Any]:
     liberty, _found = resolve_liberty_lenient(None)
     tech: dict[str, Any] = {
         "liberty": liberty.as_posix(),
-        "liberty_sha256": _liberty_sha256(liberty),
+        "liberty_sha256": file_sha256_or_none(liberty) if _liberty_is_hashable(liberty) else None,
         "physical_pdk": "nangate45" if synth_mode == SynthMode.PHYSICAL else None,
     }
     if synth_mode.runs_openroad:
@@ -216,7 +213,9 @@ def synth_technology_snapshot(synth_mode: SynthMode) -> dict[str, Any]:
         tech["stdcell_lef_sha256"] = (
             file_sha256_or_none(pdk.stdcell_lef) if pdk.stdcell_lef.is_absolute() else None
         )
-        tech["layer_rc_sha256"] = _layer_rc_sha256(pdk.layer_rc)
+        tech["layer_rc_sha256"] = (
+            file_sha256_or_none(pdk.layer_rc) if _layer_rc_is_hashable(pdk.layer_rc) else None
+        )
     return tech
 
 
@@ -260,7 +259,7 @@ def synthesis_recipe_snapshot(
         "toplevel": resolved.toplevel,
         "parameters": jsonable(resolved.parameters),
         "recipe_args": recipe_args,
-        "effective_ppa_settings": _effective_ppa_settings(recipe_args, synth_mode),
+        "effective_ppa_settings": effective_ppa_settings(recipe_args, synth_mode),
         "constraints": constraints,
         "technology": synth_technology_snapshot(synth_mode),
     }
