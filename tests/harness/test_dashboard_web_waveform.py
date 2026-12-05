@@ -18,9 +18,9 @@ from booley.bwave import sessions
 from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
 from tests.bwave.session_store_support import isolate_temporary_store
 from tests.conftest import MINIMAL_FST_BYTES, symlink_or_skip
+from tests.git_command_fake import GitCommandFake
 from tests.harness import test_dashboard_web as web_tests
 from tests.harness.test_dashboard_web import _web
-from tests.path_tool_fake import PathToolFake
 from tests.uvicorn_support import capture_serving
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
@@ -714,9 +714,17 @@ def _setup_long_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             {"name": "tb.clk", "width": 1, "initial": {"bits": "1", "value": "1"}, "changes": []}
         ],
     }
+    short_listing = {
+        "data": {
+            **long_listing["data"],
+            "signal_count": 1,
+            "signals": [{"name": "clk", "width": 1}],
+        }
+    }
     fake = fake_native_binary(tmp_path / "engine", monkeypatch)
     answer_vcd_build(fake)
     fake.rules = [rule for rule in fake.rules if rule["words"] != ["list"]]
+    fake.answer("list", "-s", "clk", stdout=json.dumps(short_listing))
     fake.answer("list", stdout=json.dumps(long_listing))
     fake.answer("window", "--time=10t:11t", stdout=json.dumps(point_win))
     fake.answer("window", stdout=json.dumps(WINDOW))
@@ -747,10 +755,15 @@ def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_ro
     fst_ref = vu.parse_view_url(capsys.readouterr().out.strip())
     assert isinstance(fst_ref, vu.ViewRecordRef)
     bwave.cmd_gui(_gui_ns(str(direct_fst), signals=["clk"]))
-    short_fst_url = capsys.readouterr().out.strip()
-    assert len(short_fst_url) <= vu.MAX_INLINE_URL_LENGTH
-    short_fst_ref = vu.parse_view_url(short_fst_url)
+    short_fst_ref = vu.parse_view_url(capsys.readouterr().out.strip())
     assert isinstance(short_fst_ref, vu.ViewRecordRef)
+    from booley.bwave import gui_view, view_records
+
+    short_loaded = view_records.load_view_record(world.main, short_fst_ref.record)
+    assert len(short_loaded.selection.all_rows) == 1
+    assert len(gui_view.dashboard_origin() + vu.view_url(short_loaded.selection)) <= (
+        vu.MAX_INLINE_URL_LENGTH
+    )
 
     # 3) Direct unregistered .vcd builds into worktree-owned cache, preserving sibling .fst.
     raw_vcd = tmp_path / "raw.vcd"
@@ -1340,22 +1353,22 @@ def test_link_route_builds_inline_and_spillover_links_without_altering_existing_
 
     trace = name(world, world.wt)
     views = world.wt / ".booley" / ".runtime" / "bwave" / "views"
-    sel0 = view_url.ViewSelection(
-        str(world.wt), str(trace), (view_url.ViewRow("tb.clk", "h"),), 0, 5
-    )
-    existing = view_records.write_view_record(world.wt, sel0)
-    existing_path = views / f"{existing.record_id}.json"
-    existing_bytes = existing_path.read_bytes()
     with _picker_client(world) as c:
         short = _link(
             c,
             world.wt,
-            _sel_body(world.wt, trace),
+            _sel_body(world.wt, trace, end=str((1 << 64) - 1)),
             host="localhost:8090",
             origin="http://localhost:8090",
         )
         assert short.status_code == 200 and short.json()["record"] is None
         assert isinstance(view_url.parse_view_url(short.json()["url"]), view_url.ViewSelection)
+        sel0 = view_url.ViewSelection(
+            str(world.wt), str(trace), (view_url.ViewRow("tb.clk", "h"),), 0, 5
+        )
+        existing = view_records.write_view_record(world.wt, sel0)
+        existing_path = views / f"{existing.record_id}.json"
+        existing_bytes = existing_path.read_bytes()
         alias = tmp_path / f"alias-{name.__name__}.fst"
         symlink_or_skip(alias, trace)
         long_rows = [
@@ -1393,6 +1406,7 @@ def test_link_route_refuses_unnamed_traces_unbuilt_stores_and_invalid_selections
         {"rows": [{"name": "tb.clk", "radix": "h", "color": "pink"}]},
         {"rows": [{"name": "tb.clk", "radix": "h", "color": ""}]},
         {"start": "20", "end": "10"},
+        {"start": "0", "end": str(1 << 64)},
         {"start": "-1", "end": "10"},
         {"start": 0, "end": 10},
         {"groups": [{"name": "G", "rows": []}]},
@@ -1451,9 +1465,10 @@ def test_link_route_refuses_unnamed_traces_unbuilt_stores_and_invalid_selections
     ],
 )
 def test_link_route_enforces_post_guard_before_git_or_disk_reads(
-    world, tmp_path, monkeypatch, headers, content, status, fragment
+    world, monkeypatch, headers, content, status, fragment
 ):
-    git_fake = PathToolFake.install(tmp_path / "git-trap", "git", monkeypatch)
+    git_fake = GitCommandFake.install(monkeypatch)
+    git_fake.answer("worktree", returncode=128)
     views = world.wt / ".booley" / ".runtime" / "bwave" / "views"
     hdrs = {"content-type": "application/json", **headers}
     with _picker_client(world) as c:
@@ -1461,7 +1476,7 @@ def test_link_route_enforces_post_guard_before_git_or_disk_reads(
             "/api/waveform/link", params={"worktree": str(world.wt)}, content=content, headers=hdrs
         )
     assert resp.status_code == status and fragment in resp.json()["error"]
-    assert git_fake.calls() == [] and (not views.exists() or list(views.glob("*.json")) == [])
+    assert git_fake.commands == [] and (not views.exists() or list(views.glob("*.json")) == [])
 
 
 def test_hierarchy_picker_routes_are_absent_when_flag_is_off(world, tmp_path, monkeypatch):

@@ -749,6 +749,8 @@ def view_link(
         selection = view_records.parse_selection(body)
     except (BoundaryError, view_url.ViewUrlError) as exc:
         raise WaveformRefusedError(400, str(exc)) from exc
+    if selection.end > _U64_MAX:
+        raise WaveformRefusedError(400, f"ticks: must be between 0 and {_U64_MAX}")
     if len(selection.all_rows) > view_records.MAX_VIEW_ROWS:
         raise WaveformRefusedError(400, f"row: at most {view_records.MAX_VIEW_ROWS} rows per view")
     if any("\0" in row.name for row in selection.all_rows):
