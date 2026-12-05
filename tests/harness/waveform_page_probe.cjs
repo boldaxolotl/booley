@@ -257,9 +257,7 @@ const winObj = {
 };
 
 const copied = [];
-const pickerEnabled = Boolean(
-  scenario.hierarchyPicker || (typeof scenario.html === 'string' && scenario.html.includes('data-hierarchy-picker="1"')),
-);
+const pickerEnabled = typeof scenario.html === 'string' && scenario.html.includes('data-hierarchy-picker="1"');
 const docEl = { dataset: pickerEnabled ? { hierarchyPicker: '1' } : {} };
 const querySelector = (sel) => {
   if (sel === '.wave-main') return mainEl;
@@ -275,7 +273,7 @@ const context = {
     clipboard: {
       writeText: (text) => {
         copied.push(String(text));
-        return scenario.clipboardFail ? Promise.reject(new Error('denied')) : Promise.resolve();
+        return Promise.resolve();
       },
     },
   },
@@ -332,7 +330,7 @@ const snap = () => ({
   pickerCount: els['wave-picker-count'] ? els['wave-picker-count'].textContent : '',
   pickerScopes: treeBtns('wave-picker-scope').map((b) => ({
     path: b.dataset.scope || '',
-    text: b.textContent,
+    text: b.textContent || b.children.map((k) => k.textContent).join(' '),
     expanded: b.dataset.expanded === 'true',
     disabled: Boolean(b.disabled),
   })),

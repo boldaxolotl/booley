@@ -463,9 +463,10 @@ def _waveform_picker_routes(
     queries: web_waveform.EngineQueries,
     recorded: web_waveform.RecordedTraces,
     served: Callable[[Callable[[Path, QueryParams], Response]], Callable[[Request], Response]],
-    features: frozenset[str],
+    *,
+    picker_on: bool,
 ) -> list[Route]:
-    if not feature_enabled("waveform-hierarchy-picker", features):
+    if not picker_on:
         return []
     return [
         Route(
@@ -539,7 +540,7 @@ def _waveform_routes(
             "/api/waveform/point",
             served(lambda wt, q: JSONResponse(web_waveform.point(queries, recorded, wt, q))),
         ),
-        *_waveform_picker_routes(main, queries, recorded, served, features),
+        *_waveform_picker_routes(main, queries, recorded, served, picker_on=picker_on),
     ]
 
 

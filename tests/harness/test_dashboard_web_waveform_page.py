@@ -1361,7 +1361,7 @@ def test_hierarchy_picker_loads_one_scope_at_a_time_and_filters_loaded_scopes(
                     {"clickScope": "tb"},  # 5: collapse tb (no fetch)
                     {"clickScope": "tb"},  # 6: re-expand tb from cache (no fetch)
                     {"search": "clk"},  # 7: filter loaded scopes only (no fetch of tb.sub)
-                    {"key": "0", "targetTag": "INPUT"},  # 8: keyboard shortcut isolated
+                    {"key": "+", "targetTag": "INPUT"},  # 8: keyboard shortcut isolated
                     {"search": ""},  # 9: restore tree
                     {"clickScope": "tb.sub"},  # 10: fail 500 -> inline error + retry
                     {"clickRetry": "tb.sub"},  # 11: retry succeeds
@@ -1410,14 +1410,18 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
         "end_tick": 100,
         "rows": [{"name": "tb.clk", "width": 1}, {"name": "tb.bus", "width": 8}],
     }
-    w_init = _picker_window([("tb.clk", 1, "0"), ("tb.bus", 8, "AA")])
-    w_added = _picker_window([("tb.clk", 1, "0"), ("tb.data[7:0]", 8, "55"), ("tb.bus", 8, "AA")])
-    w_nogrp = _picker_window([("tb.clk", 1, "0"), ("tb.data[7:0]", 8, "55")])
-    w_one = _picker_window([("tb.clk", 1, "0")])
-    p_init = _picker_point([("tb.clk", 1, "1"), ("tb.bus", 8, "AA")])
-    p_added = _picker_point([("tb.clk", 1, "1"), ("tb.data[7:0]", 8, "55"), ("tb.bus", 8, "AA")])
-    p_nogrp = _picker_point([("tb.clk", 1, "1"), ("tb.data[7:0]", 8, "55")])
-    p_one = _picker_point([("tb.clk", 1, "1")])
+    w_init, w_added, w_nogrp, w_one = (
+        _picker_window([("tb.clk", 1, "0"), ("tb.bus", 8, "AA")]),
+        _picker_window([("tb.clk", 1, "0"), ("tb.data[7:0]", 8, "55"), ("tb.bus", 8, "AA")]),
+        _picker_window([("tb.clk", 1, "0"), ("tb.data[7:0]", 8, "55")]),
+        _picker_window([("tb.clk", 1, "0")]),
+    )
+    p_init, p_added, p_nogrp, p_one = (
+        _picker_point([("tb.clk", 1, "1"), ("tb.bus", 8, "AA")]),
+        _picker_point([("tb.clk", 1, "1"), ("tb.data[7:0]", 8, "55"), ("tb.bus", 8, "AA")]),
+        _picker_point([("tb.clk", 1, "1"), ("tb.data[7:0]", 8, "55")]),
+        _picker_point([("tb.clk", 1, "1")]),
+    )
     url = (
         f"/waveform?worktree={world.wt}&trace={trace}"
         "&row=tb.clk%25b&group=Bus&row=tb.bus%25h&ticks=0:100"
@@ -1446,13 +1450,17 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
                         {"status": 500, "body": {"error": "win fail 1"}},
                         {**_ok(w_added), "held": True},
                         {"status": 500, "body": {"error": "win fail 2"}},
+                        _ok(w_nogrp),
+                        {"status": 500, "body": {"error": "win fail 3"}},
                     ],
                     "/api/waveform/point": [
                         _ok(p_init),
                         _ok(p_added),
                         _ok(p_nogrp),
                         _ok(p_one),
+                        {**_ok(p_added), "held": True, "ignoreAbort": True},
                         _ok(p_added),
+                        _ok(p_nogrp),
                         _ok(p_added),
                     ],
                     "/api/waveform/link": [
@@ -1465,6 +1473,8 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
                             "ignoreAbort": True,
                         },
                         {**_ok({"url": link_added, "record": None}), "held": True},
+                        _ok({"url": "https://evil.example/bad", "record": None}),
+                        {**_ok({"url": link_added, "record": None}), "held": True},
                     ],
                 },
                 "steps": [
@@ -1474,20 +1484,29 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
                     {"clickSignal": "tb.bus"},  # 4: remove sole row in group Bus
                     {"clickSignal": "tb.data[7:0]"},  # 5: remove down to 1 row
                     {"clickSignal": "tb.clk"},  # 6: 0-row refusal (no fetch)
-                    {"clickSignal": "tb.data[7:0]"},  # 7: window 500 -> rollback while link held
                     {
-                        "release": "/api/waveform/link"
-                    },  # 8: late link response must not undo rollback
-                    {"clickSignal": "tb.data[7:0]"},  # 9: pending row change (window held)
+                        "clickSignal": "tb.data[7:0]"
+                    },  # 7: window 500 -> rollback while link/point held
+                    {
+                        "release": "/api/waveform/point"
+                    },  # 8: late point must not clear error/values
+                    {"release": "/api/waveform/link"},  # 9: late link must not undo rollback
+                    {"clickSignal": "tb.data[7:0]"},  # 10: pending row change (window held)
                     {
                         "clickTogglePicker": {"nextWidth": 520}
-                    },  # 10: replacement window 500 -> rollback
+                    },  # 11: replacement window 500 -> rollback
+                    {
+                        "clickSignal": "tb.data[7:0]"
+                    },  # 12: window ok, non-spillover link invalid URL
+                    {
+                        "clickSignal": "tb.bus"
+                    },  # 13: window 500 -> rollback must not inherit link_one
                 ],
             },
             tmp_path / "toggle",
         )
         link_posts = [f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/link"]
-        assert len(link_posts) == 5 and all(f["method"] == "POST" for f in link_posts)
+        assert len(link_posts) == 7 and all(f["method"] == "POST" for f in link_posts)
         first_body = json.loads(link_posts[0]["body"])
         assert first_body["rows"][-1] == {"name": "tb.data[7:0]", "radix": "h", "color": None}
         live_resp = wf._link(client, world.wt, first_body)
@@ -1505,17 +1524,26 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
     # Group Bus dropped when its last row was removed; 0-row toggle refused without network call.
     assert [x["className"] for x in out["views"][4]["labels"]] == ["wave-label", "wave-label"]
     assert "at least one" in out["views"][6]["pickerMsg"].lower()
-    # Rollback on window failure + late ignored-abort link does not undo rollback.
-    for idx in (7, 8, 10):
+    # Rollback on window failure preserves exact cursor value; late point/link do not undo it.
+    for idx in (7, 8, 9, 11):
         assert [x["title"] for x in out["views"][idx]["labels"]] == ["tb.clk"]
+        assert [v["text"] for v in out["views"][idx]["values"]] == ["1"]
         assert out["views"][idx]["linkHref"].endswith(link_one)
         assert out["views"][idx]["errorHidden"] is False
+    # Non-spillover invalid link URL shows link error with Copy disabled and does not inherit old link.
+    assert [x["title"] for x in out["views"][12]["labels"]] == ["tb.clk", "tb.data[7:0]"]
+    assert (
+        out["views"][12]["linkCopyDisabled"] is True
+        and "invalid waveform link" in out["views"][12]["linkStatus"].lower()
+    )
+    assert [x["title"] for x in out["views"][13]["labels"]] == ["tb.clk", "tb.data[7:0]"] and (
+        out["views"][13]["linkBarHidden"] is True and out["views"][13]["errorHidden"] is False
+    )
 
     # Pure helper checks for 256-row cap and duplicate-row removal.
-    max_sel = {
+    base_sel = {
         "worktree": str(world.wt),
         "trace": str(trace),
-        "rows": [{"name": f"tb.s{i}", "radix": "h", "color": None} for i in range(256)],
         "groups": [],
         "start": "0",
         "end": "100",
@@ -1523,21 +1551,38 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
         "bracket": None,
         "cursor": None,
     }
-    dup_sel = {
-        **max_sel,
-        "rows": [
-            {"name": "tb.a", "radix": "h", "color": None},
-            {"name": "tb.a", "radix": "d", "color": None},
-            {"name": "tb.b", "radix": "h", "color": None},
-        ],
-    }
     nav = _run_probe(
         assets,
         {
             "mode": "nav",
             "calls": [
-                {"fn": "toggleSignalInSelection", "args": [max_sel, "tb.overflow"]},
-                {"fn": "toggleSignalInSelection", "args": [dup_sel, "tb.a"]},
+                {
+                    "fn": "toggleSignalInSelection",
+                    "args": [
+                        {
+                            **base_sel,
+                            "rows": [
+                                {"name": f"tb.s{i}", "radix": "h", "color": None}
+                                for i in range(256)
+                            ],
+                        },
+                        "tb.overflow",
+                    ],
+                },
+                {
+                    "fn": "toggleSignalInSelection",
+                    "args": [
+                        {
+                            **base_sel,
+                            "rows": [
+                                {"name": "tb.a", "radix": "h", "color": None},
+                                {"name": "tb.a", "radix": "d", "color": None},
+                                {"name": "tb.b", "radix": "h", "color": None},
+                            ],
+                        },
+                        "tb.a",
+                    ],
+                },
             ],
         },
         tmp_path / "toggle_helpers",
@@ -1564,7 +1609,7 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
     short_bytes_before = short_rec_path.read_bytes()
 
     long_rows = tuple(view_url.ViewRow(f"tb.long_signal_name_{i:03d}_bus", "h") for i in range(95))
-    long_sel = view_url.ViewSelection(str(world.wt), str(trace), long_rows, 0, 100)
+    long_sel = view_url.ViewSelection(str(world.wt), str(trace), long_rows, 0, 100, cursor=45)
     long_rec = view_records.write_view_record(world.wt, long_sel)
     long_rec_path = (
         world.wt / ".booley" / ".runtime" / "bwave" / "views" / f"{long_rec.record_id}.json"
@@ -1641,17 +1686,26 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
     ]
     assert len(win_fetches) == 2 and len(pt_fetches) == 2
     assert parse_qs(urlsplit(win_fetches[0]["url"]).query)["record"] == [short_rec.record_id]
-    assert "record" not in parse_qs(urlsplit(win_fetches[1]["url"]).query)
-    assert parse_qs(urlsplit(win_fetches[1]["url"]).query)["row"] == ["tb.clk%b", "tb.extra%h"]
+    win1_qs = parse_qs(urlsplit(win_fetches[1]["url"]).query)
+    assert "record" not in win1_qs and win1_qs["row"] == ["tb.clk%b", "tb.extra%h"]
     assert "record" not in parse_qs(urlsplit(pt_fetches[1]["url"]).query)
-    assert short_out["url"] == short_rec.url
-    assert short_rec_path.read_bytes() == short_bytes_before
+    assert short_out["url"] == short_rec.url and short_rec_path.read_bytes() == short_bytes_before
 
     # 2) Long spillover record-opened view mints fresh record via POST /api/waveform/link first;
-    # resize/zoom during held POST keeps querying committed record cleanly on both success & failure.
+    # resize/zoom during held POST keeps querying committed record cleanly on both success & failure,
+    # and stale cursorWindow from interim resize is invalidated when the new selection commits.
     fresh_rec = "fedcba9876543210fedcba9876543210"
-    long_win = _picker_window([(r.name, 8, "00") for r in long_rows])
-    long_win2 = _picker_window([(r.name, 8, "00") for r in long_rows] + [("tb.extra", 8, "12")])
+    thinned = [{"tick": 48, "count": 2, "bits": "00000000", "value": "00"}]
+    long_win = _picker_window([(r.name, 8, "00") for r in long_rows], cols=10)
+    long_win["rows"][0]["changes"] = thinned
+    long_win2 = _picker_window(
+        [(r.name, 8, "00") for r in long_rows] + [("tb.extra", 8, "12")], cols=10
+    )
+    long_win2["rows"][0]["changes"] = thinned
+    cwin1, cwin2 = (
+        _picker_window([(r.name, 8, "AA") for r in long_rows], cols=1),
+        _picker_window([(r.name, 8, "BB") for r in long_rows] + [("tb.extra", 8, "CC")], cols=1),
+    )
     long_out = _run_probe(
         assets,
         {
@@ -1665,8 +1719,11 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
                 "/api/waveform/scope": [_ok(top)],
                 "/api/waveform/window": [
                     _ok(long_win),
+                    _ok(cwin1),  # initial exact cursor
                     _ok(long_win),  # resize while 1st spillover POST held -> committed long_rec
+                    _ok(cwin1),  # interim resize exact cursor (for committed long_rec)
                     _ok(long_win2),  # after 1st spillover POST resolves -> fresh_rec
+                    _ok(cwin2),  # fresh exact cursor for committed fresh_rec
                     _ok(long_win2),  # zoom while 2nd spillover POST held -> committed fresh_rec
                 ],
                 "/api/waveform/link": [
@@ -1684,8 +1741,10 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
             },
             "steps": [
                 {"clickSignal": "tb.extra"},  # 1: spillover POST held, no window yet
-                {"resize": 520},  # 2: queries committed long_rec
-                {"release": "/api/waveform/link"},  # 3: POST resolves -> window uses fresh_rec
+                {"resize": 520},  # 2: queries committed long_rec + interim cursorWindow
+                {
+                    "release": "/api/waveform/link"
+                },  # 3: POST resolves -> window + fresh cursorWindow
                 {"clickSignal": "tb.extra2"},  # 4: 2nd spillover POST held
                 {"clickButton": "wave-zoom-in"},  # 5: queries committed fresh_rec
                 {"release": "/api/waveform/link"},  # 6: POST fails -> rolls back to fresh_rec
@@ -1694,7 +1753,10 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
         tmp_path / "long_rec",
     )
     long_wins = [
-        f for f in long_out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/window"
+        f
+        for f in long_out["fetches"]
+        if urlsplit(f["url"]).path == "/api/waveform/window"
+        and not parse_qs(urlsplit(f["url"]).query).get("view", [""])[0].endswith("-cursor")
     ]
     assert [parse_qs(urlsplit(f["url"]).query).get("record") for f in long_wins] == [
         [long_rec.record_id],
@@ -1702,8 +1764,81 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
         [fresh_rec],
         [fresh_rec],
     ]
-    assert fresh_rec in long_out["views"][3]["linkHref"]
-    assert long_out["views"][6]["errorHidden"] is False
-    assert fresh_rec in long_out["views"][6]["linkHref"]
-    assert long_out["url"] == long_rec.url
-    assert long_rec_path.read_bytes() == long_bytes_before
+    assert (
+        long_out["views"][3]["values"][-1]["text"] == "CC"
+        and fresh_rec in (long_out["views"][3]["linkHref"])
+    )
+    assert (
+        long_out["views"][6]["errorHidden"] is False
+        and fresh_rec in (long_out["views"][6]["linkHref"])
+    )
+    assert long_out["url"] == long_rec.url and long_rec_path.read_bytes() == long_bytes_before
+    _assert_inline_to_spillover(assets, page_html, world.wt, trace, fresh_rec, tmp_path)
+
+
+def _assert_inline_to_spillover(
+    assets: dict[str, str], page_html: str, wt: Any, trace: Any, fresh_rec: str, tmp_path: Path
+) -> None:
+    """Rapid inline-to-spillover toggle invalidates superseded inline window failure."""
+    near_rows = [f"tb.near_sig_{i:02d}" for i in range(10)]
+    near_url = (
+        f"/waveform?worktree={wt}&trace={trace}&"
+        + "&".join(f"row={n}%25h" for n in near_rows)
+        + "&ticks=0:100"
+    )
+    long_sig = "tb." + "x" * 1700
+    near_top = {
+        "scope": None,
+        "scopes": [],
+        "signals": [{"name": "tb.s1", "width": 8}, {"name": long_sig, "width": 8}],
+    }
+    near_win = _picker_window([(n, 8, "00") for n in near_rows])
+    spill_win = _picker_window(
+        [(n, 8, "00") for n in near_rows] + [("tb.s1", 8, "11"), (long_sig, 8, "22")]
+    )
+    spill_out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": near_url,
+            "html": page_html,
+            "width": 400,
+            "routes": {
+                "/api/waveform/info": [_ok({"time_unit": "1ns", "end_tick": 100, "rows": []})],
+                "/api/waveform/scope": [_ok(near_top)],
+                "/api/waveform/window": [
+                    _ok(near_win),
+                    {
+                        "status": 500,
+                        "body": {"error": "stale inline"},
+                        "held": True,
+                        "ignoreAbort": True,
+                    },
+                    _ok(spill_win),
+                ],
+                "/api/waveform/link": [
+                    {
+                        **_ok(
+                            {
+                                "url": f"/waveform?worktree={wt}&record={fresh_rec}",
+                                "record": fresh_rec,
+                            }
+                        ),
+                        "held": True,
+                    },
+                    _ok(
+                        {"url": f"/waveform?worktree={wt}&record={fresh_rec}", "record": fresh_rec}
+                    ),
+                ],
+            },
+            "steps": [
+                {"clickSignal": "tb.s1"},  # 1: inline window held (will fail)
+                {"clickSignal": long_sig},  # 2: crosses into spillover
+                {"release": "/api/waveform/window"},  # 3: stale inline 500 must not roll back
+            ],
+        },
+        tmp_path / "inline_to_spill",
+    )
+    assert spill_out["views"][3]["errorHidden"] is True
+    assert fresh_rec in spill_out["views"][3]["linkHref"]
+    assert spill_out["views"][3]["labels"][-1]["title"] == long_sig

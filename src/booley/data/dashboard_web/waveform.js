@@ -492,6 +492,11 @@ function createHierarchyPicker(deps) {
     linkBarEl.hidden = !info; linkAnchor.href = info ? info.fullUrl : ''; linkAnchor.textContent = info ? info.fullUrl : '';
     linkStatusEl.textContent = ''; copyBtn.disabled = !info;
   };
+  const renderLinkPending = () => {
+    if (linkBarEl.hidden) return;
+    linkAnchor.href = ''; linkAnchor.textContent = '';
+    linkStatusEl.textContent = 'Updating link…'; copyBtn.disabled = true;
+  };
   const renderLinkError = (err) => {
     linkBarEl.hidden = false; linkAnchor.href = ''; linkAnchor.textContent = '';
     linkStatusEl.textContent = `Could not build updated link: ${errorMessage(err)}`; copyBtn.disabled = true;
@@ -525,8 +530,11 @@ function createHierarchyPicker(deps) {
       const isExp = expanded.has(sc.path);
       const btn = mk('button', {
         type: 'button', className: 'wave-picker-scope', disabled: !sc.has_children, title: sc.path,
-        textContent: `${sc.has_children ? (isExp ? '▾ ' : '▸ ') : '· '}${sc.name}`,
       });
+      btn.replaceChildren(mk('span', {
+        className: 'wave-picker-item-name',
+        textContent: `${sc.has_children ? (isExp ? '▾ ' : '▸ ') : '· '}${sc.name}`,
+      }));
       btn.dataset.scope = sc.path; btn.dataset.expanded = isExp ? 'true' : 'false';
       if (depth > 0) btn.style.paddingLeft = `${0.35 + depth * 0.75}rem`;
       btn.addEventListener('click', () => {
@@ -577,7 +585,7 @@ function createHierarchyPicker(deps) {
   });
   return {
     start(sel) { activeTrace = { worktree: sel.worktree, trace: sel.trace }; pickerEl.hidden = false; if (mainEl) mainEl.dataset.pickerOpen = 'true'; loadScope(''); },
-    refresh: renderTree, showMsg, renderLink, renderLinkError,
+    refresh: renderTree, showMsg, renderLink, renderLinkPending, renderLinkError,
     hideAll() { pickerEl.hidden = true; linkBarEl.hidden = true; if (mainEl) delete mainEl.dataset.pickerOpen; },
   };
 }
@@ -592,7 +600,7 @@ function boot() {
   let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
   let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
-  let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorSeq = 0;
+  let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
   const queryTarget = () => (
@@ -616,15 +624,19 @@ function boot() {
   };
   function rollbackPendingSelection() {
     if (linkController) linkController.abort();
-    linkSeq += 1; selSeq += 1; pendingRecordForSeq = null;
+    if (pointController) pointController.abort();
+    linkSeq += 1; pointSeq += 1; selSeq += 1; pendingRecordForSeq = null; cursorPending = false;
     if (committed) {
       const oldCommittedSeq = committed.seq;
       selection = committed.sel; activeRecordId = committed.recordId;
       offeredLink = committed.link; offeredLinkSelSeq = offeredLink ? selSeq : 0;
-      if (cursorDataSelSeq === oldCommittedSeq) cursorDataSelSeq = selSeq;
+      cursorData = committed.cursorData || null;
+      cursorDataSelSeq = cursorData ? selSeq : 0;
+      if (cursorWindowSelSeq === oldCommittedSeq) cursorWindowSelSeq = selSeq;
       committed = { ...committed, seq: selSeq };
     }
     if (picker) { picker.renderLink(committed?.link || null); picker.refresh(); }
+    redraw();
   }
   const populateValues = (drawnRows) => {
     const activeSel = committed ? committed.sel : selection;
@@ -649,14 +661,15 @@ function boot() {
     const cSeq = ++cursorSeq;
     cursorBusy = true;
     fetch(buildCursorRequest(target.sel, tick, `${viewId}-cursor`, target.recordId), { cache: 'no-store' }).then((r) => readResponse(r, parseWindowJson))
-      .then((d) => { if (cSeq !== cursorSeq) return; cursorBusy = false; if (!fatal) { cursorWindow = d; redraw(); } })
-      .catch((e) => { if (cSeq !== cursorSeq) return; cursorBusy = false; if (fatal) return; if (e?.status !== 409) cursorErr = `Cursor at tick ${tick}: could not read exact values (${e?.message || e}).`; redraw(); });
+      .then((d) => { if (cSeq !== cursorSeq || (committed && target.seq !== committed.seq)) return; cursorBusy = false; if (!fatal) { cursorWindow = d; cursorWindowSelSeq = target.seq; redraw(); } })
+      .catch((e) => { if (cSeq !== cursorSeq || (committed && target.seq !== committed.seq)) return; cursorBusy = false; if (fatal) return; if (e?.status !== 409) cursorErr = `Cursor at tick ${tick}: could not read exact values (${e?.message || e}).`; redraw(); });
   }
   function redraw() {
     if (!isReady()) return;
     const activeSel = committed ? committed.sel : selection;
     const effSel = cursorTick !== null ? { ...activeSel, cursor: cursorTick.toString() } : activeSel;
-    const cWin = cursorTick !== null ? null : cursorWindow;
+    const validCursorWindow = committed && cursorWindowSelSeq === committed.seq ? cursorWindow : null;
+    const cWin = cursorTick !== null ? null : validCursorWindow;
     let width = currentWidth();
     let drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin);
     cornerEl.textContent = latestInfo.time_unit || 'ticks'; cornerEl.style.height = `${drawing.headerHeight}px`;
@@ -677,7 +690,7 @@ function boot() {
     const ctx = canvasEl.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderWaveform(ctx, drawing, readPalette());
-    if (cursorTick === null && drawing.cursor?.needsExact && !cursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
+    if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
   }
   function fetchWindow(width) {
     if (windowController) windowController.abort();
@@ -689,9 +702,12 @@ function boot() {
       .then((data) => {
         if (fatal || seq !== windowSeq) return;
         windowBusy = false; latestWindow = data; viewStart = BigInt(data.start); viewEnd = BigInt(data.end);
+        const sameCommit = Boolean(committed && committed.seq === target.seq);
+        if (!sameCommit) { cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1; }
         const nextRec = target.seq === selSeq ? activeRecordId : target.recordId;
-        const nextLink = target.seq === selSeq && offeredLinkSelSeq === selSeq ? offeredLink : (committed ? committed.link : null);
-        committed = { sel: target.sel, seq: target.seq, recordId: nextRec, link: nextLink };
+        const nextLink = target.seq === selSeq && offeredLinkSelSeq === selSeq ? offeredLink : (sameCommit ? committed.link : null);
+        const nextCursorData = cursorDataSelSeq === target.seq ? cursorData : (sameCommit ? committed.cursorData : null);
+        committed = { sel: target.sel, seq: target.seq, recordId: nextRec, link: nextLink, cursorData: nextCursorData };
         clearTransientError(); redraw();
       })
       .catch((err) => {
@@ -718,12 +734,13 @@ function boot() {
     fetch(buildPointRequest(target.sel, tick, viewId, target.recordId), { cache: 'no-store', signal: ctrl.signal })
       .then((res) => readResponse(res, parseWindowJson))
       .then((data) => {
-        if (!fatal && seq === pointSeq) {
-          cursorPending = false; cursorData = data; cursorDataSelSeq = target.seq; clearTransientError(); redraw();
-        }
+        if (fatal || seq !== pointSeq || (target.seq !== selSeq && (!committed || target.seq !== committed.seq))) return;
+        cursorPending = false; cursorData = data; cursorDataSelSeq = target.seq;
+        if (committed && committed.seq === target.seq) committed = { ...committed, cursorData: data };
+        clearTransientError(); redraw();
       })
       .catch((err) => {
-        if (fatal || seq !== pointSeq || (err && err.name === 'AbortError')) return;
+        if (fatal || seq !== pointSeq || (err && err.name === 'AbortError') || (target.seq !== selSeq && (!committed || target.seq !== committed.seq))) return;
         cursorPending = false; cursorData = null; populateValues(); showTransientError(err);
       })
       .finally(() => { if (pointController === ctrl) pointController = null; });
@@ -773,11 +790,16 @@ function boot() {
     if (!res.ok) { picker.showMsg(res.reason); return; }
     picker.showMsg('');
     selection = res.selection; selSeq += 1;
-    cursorWindow = null; cursorErr = null; cursorBusy = false; cursorSeq += 1;
+    cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1;
+    picker.renderLinkPending();
     picker.refresh();
     const targetSelSeq = selSeq;
     const inlineUrl = buildRequests(selection, currentWidth(), viewId, { start: viewStart, end: viewEnd }, null).windowUrl;
     if (inlineUrl.length > MAX_INLINE_QUERY_LEN) {
+      if (windowController) windowController.abort();
+      if (pointController) pointController.abort();
+      windowSeq += 1; windowBusy = false; pointSeq += 1; cursorPending = false;
+      if (committed) { cursorData = committed.cursorData || null; cursorDataSelSeq = cursorData ? committed.seq : 0; redraw(); }
       pendingRecordForSeq = targetSelSeq;
       requestUpdatedLink(selection, targetSelSeq);
     } else {
