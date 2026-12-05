@@ -604,9 +604,7 @@ def test_step_writes_everything_in_fresh_repo(tmp_path: Path, monkeypatch, capsy
     assert "target 'sim_my_ip'" in capsys.readouterr().out
 
 
-def test_step_writes_config_through_a_symlinked_booley_directory(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
+def test_step_refuses_symlinked_booley_directory(tmp_path: Path, monkeypatch, capsys) -> None:
     project = tmp_path / "project"
     project.mkdir()
     store = tmp_path / "store"
@@ -614,12 +612,10 @@ def test_step_writes_config_through_a_symlinked_booley_directory(
     symlink_or_skip(project / ".booley", store, target_is_directory=True)
     ctx = _ctx(project, monkeypatch)
 
-    assert step_scaffold(ctx, _args()) is True
+    with pytest.raises(ValueError, match="outside Project Root"):
+        step_scaffold(ctx, _args())
 
-    assert ctx.results[-1].status == "ok"
-    assert (store / "booley.toml").is_file() and (store / "tests.toml").is_file()
-    assert (project / "rtl" / "my_ip.sv").is_file()
-    assert (project / ".booley").is_symlink()
+    assert not (store / "booley.toml").exists()
     capsys.readouterr()
 
 

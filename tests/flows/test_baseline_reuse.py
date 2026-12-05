@@ -25,7 +25,7 @@ from booley.flows.baseline_reuse import (
 )
 from booley.flows.baseline_worktree import PairedProjectBaseline
 from booley.flows.implementation_comparison import TargetPairPlan, target_pair_plans_for_handles
-from booley.flows.implementation_flow import baseline_self_compare_warning
+from booley.flows.source_fingerprint import compute_source_fingerprint
 from booley.flows.synth.flow import SynthMetrics, _synth_payload_matches
 from booley.flows.synth.implementation_report import synth_baseline_payload
 from booley.flows.synth.recipe import (
@@ -556,8 +556,10 @@ def test_stealth_self_compare_merged_overlay_preserves_main_repo_source(tmp_path
 
     fresh_wt = tmp_path / "fresh_export"
     export_commit(proj, main_sha, fresh_wt, booley_dir_commit=bd_sha)
-    fresh_warning = baseline_self_compare_warning(proj, fresh_wt, verb="synthesized")
-    assert fresh_warning == self_compare_warning_text("synthesized")
+    assert (
+        compute_source_fingerprint(proj)["rtl"]["digest"]
+        == compute_source_fingerprint(fresh_wt)["rtl"]["digest"]
+    )
     assert _stealth_self_compare_status(proj, main_sha, bd_sha) == "identical"
 
 

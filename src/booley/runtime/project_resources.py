@@ -258,7 +258,7 @@ def record_superseded_images(
     """Own the images an adoption moved off the Project's managed tags, for later cleanup.
 
     *before* and *after* are :func:`own_tag_snapshot` results around adoption;
-    this covers moved tags and removed ones (such as an obsolete layout tag).
+    this covers moved tags and removed ones.
     Only the init path calls this: session refresh keeps its prior images for
     rollback. A tag outside the Project's family (a shared substrate) never
     makes its bytes owned.

@@ -38,16 +38,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _booley_dir_or_none() -> Path | None:
-    """The Booley Directory entry the report roots may sit behind, or ``None`` without one."""
-    from booley.runtime.booley_dir import resolve_booley_dir
-
-    try:
-        return resolve_booley_dir()
-    except (OSError, RuntimeError, ValueError):
-        return None
-
-
 class EndpointState(ABC):
     """Per-invocation state and services, independent of request transport."""
 
@@ -306,7 +296,6 @@ class EndpointState(ABC):
                     killed_dir / "progress.json",
                     endpoint=self.name,
                     run_id=os.environ.get("BOOLEY_RUN_ID", ""),
-                    booley_dir=_booley_dir_or_none(),
                 )
             except (OSError, ValueError) as exc:
                 self._requeue_cleanup_errors.append(exc)

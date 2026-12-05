@@ -18,9 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from booley.config.coverage_waiver_inputs import CoverageWaiverConfig, parse_coverage_waiver_config
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.flows.sim.coverage_waiver_entries import parse_waiver_entries
 from booley.measurement.rules_diff import AmberReason, RulesDiff, commit_file
-from booley.measurement.run_key import KeyedCommit, booley_dir_at
+from booley.measurement.run_key import KeyedCommit
 from booley.runtime.commit_export import has_commit, versioned_booley_dir
 from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows
 
@@ -111,7 +112,7 @@ def _configuration(side: _Side) -> tuple[CoverageWaiverConfig | None, PurePosixP
     """The side's ``[coverage.waivers]`` and its Booley Directory place."""
     name = "booley.toml"
     try:
-        place = PurePosixPath() if side.versioned else booley_dir_at(side.repository, side.commit)
+        place = PurePosixPath() if side.versioned else PurePosixPath(BOOLEY_DIR_NAME)
         for name in ((place / "booley.toml").as_posix(), (place / "pipeline.toml").as_posix()):
             raw = commit_file(side.repository, side.commit, name)
             if raw is not None:

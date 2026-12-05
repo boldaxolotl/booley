@@ -27,11 +27,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal, cast, get_args
 
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list
 from booley.measurement.base import resolve_rules_base
 from booley.measurement.metrics_file import table_header
 from booley.measurement.rules_diff import commit_file
-from booley.measurement.run_key import KeyedCommit, booley_dir_at
+from booley.measurement.run_key import KeyedCommit
 from booley.runtime.commit_export import versioned_booley_dir
 from booley.runtime.pinned_history import FileCommitError, raw_git
 from booley.specialists.reviewer import RTL_FOCUSES, TB_FOCUS_CATEGORIES
@@ -329,11 +330,10 @@ def declared_reviews_at(repository: Path, keyed: KeyedCommit) -> tuple[TargetRev
         ReviewsFileError: the file has load errors.
         ValueError: ``keyed.booley_commit`` is set but *repository* has no Versioned
             Booley Directory.
-        BooleyDirOutsideCheckoutError: the commit's Booley Directory escapes the checkout.
     """
     if keyed.booley_commit is None:
         source, commit = repository, keyed.commit
-        place = booley_dir_at(repository, commit)
+        place = PurePosixPath(BOOLEY_DIR_NAME)
     else:
         paired = versioned_booley_dir(repository)
         if paired is None:
@@ -411,7 +411,7 @@ def _spec_changed(
     """
     path = PurePosixPath(spec)
     try:
-        place = booley_dir_at(repository, keyed.commit)
+        place = PurePosixPath(BOOLEY_DIR_NAME)
         if keyed.booley_commit is None or not path.is_relative_to(place):
             return _resolved_file(repository, base, spec) != _resolved_file(
                 repository, keyed.commit, spec

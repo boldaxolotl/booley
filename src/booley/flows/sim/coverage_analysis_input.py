@@ -8,8 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import BoundaryError, require_dict
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.sim.coverage_json import FrozenJson, freeze_coverage_mapping
@@ -36,7 +34,6 @@ from booley.flows.sim.record.codec import (
 )
 from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.sim.record_reports import report_link_ancestor, target_report_directory
-from booley.runtime.booley_dir import crossed_booley_dir_entry
 
 if TYPE_CHECKING:
     from booley.flows.sim.record import SimulationRecordWorkItemEvidence
@@ -109,11 +106,7 @@ def read_coverage_record(path: Path) -> LoadedCoverageRecord:
 
 
 def _safe_path(path: Path) -> None:
-    # A symlinked .booley entry is followed; every other link is refused.
-    if (
-        ".." in path.parts
-        or report_link_ancestor(path, crossed_booley_dir_entry(path)) is not None
-    ):
+    if ".." in path.parts or report_link_ancestor(path) is not None:
         raise CoverageAnalysisError(
             "Coverage Record and source paths must not contain links or traversal"
         )
@@ -164,14 +157,12 @@ def _reference_projection(
     owner = str(resolved.reference.document["simulation_record_id"])
     if document.get("simulation_record_id") != owner:
         raise CoverageAnalysisError("Simulation Record projection owner disagrees")
-    entry = crossed_booley_dir_entry(public_path)
     manifest_artifact = resolve_artifact_reference(
         document.get("simulation_record_manifest"),
         bases={"origin_target": public_path.parent},
         expected_kind="simulation_record_manifest",
         expected_owner=owner,
         maximum=MANIFEST_MAX_BYTES,
-        booley_dir=entry,
     )
     coverage_artifact = resolve_artifact_reference(
         document.get("coverage_record"),
@@ -179,7 +170,6 @@ def _reference_projection(
         expected_kind="coverage_record_reference",
         expected_owner=owner,
         maximum=MAX_REFERENCE_BYTES,
-        booley_dir=entry,
     )
     if manifest_artifact.path != expected_manifest or coverage_artifact.path != public_path:
         raise CoverageAnalysisError("Simulation Record projection pointers disagree")
@@ -224,11 +214,7 @@ def coverage_sources(
             if path.suffix.lower() in {".fst", ".vcd"}:
                 return None
             _safe_path(path)
-            # An input behind a symlinked Booley Directory entry counts as inside
-            # when spelled through the entry; _safe_path refused every other link.
-            if not lexical_booley_path(root / BOOLEY_DIR_NAME, path.resolve()).is_relative_to(
-                root
-            ):
+            if not path.resolve().is_relative_to(root):
                 return None
             category = "testbench" if "tb" in item.tags else "rtl"
             data = path.read_bytes()

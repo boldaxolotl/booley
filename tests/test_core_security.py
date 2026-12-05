@@ -273,25 +273,45 @@ class TestScriptProvenance:
             assert _kinds(violations) == {kind}
             assert str(outside.resolve()) in violations[0].message
 
-    def test_script_under_symlinked_booley_directory_is_project_relative(
-        self, tmp_path: Path
-    ) -> None:
-        project = tmp_path / "project"
-        project.mkdir()
-        store = tmp_path / "store"
-        (store / "cores").mkdir(parents=True)
-        (store / "cores" / "gen.py").write_text("# generated\n", encoding="utf-8")
-        symlink_or_skip(project / ".booley", store, target_is_directory=True)
-        core = project / ".booley" / "cores" / "x.core"
+    def test_script_under_booley_directory_resolution(self, tmp_path: Path) -> None:
+        real_project = tmp_path / "real-project"
+        (real_project / ".booley" / "cores").mkdir(parents=True)
+        (real_project / ".booley" / "cores" / "gen.py").write_text(
+            "# generated\n", encoding="utf-8"
+        )
+        real_core = real_project / ".booley" / "cores" / "x.core"
         doc = _doc(_GEN_CORE.format(script="gen.py"))
 
-        violations = validate_core(
-            doc, core_file=core, project_root=project, scope=[".booley/cores/gen.py"]
+        real_violations = validate_core(
+            doc, core_file=real_core, project_root=real_project, scope=[".booley/cores/gen.py"]
         )
+        assert _kinds(real_violations) == {"in_scope_script"}
+        assert ".booley/cores/gen.py" in real_violations[0].message
 
-        assert _kinds(violations) == {"in_scope_script"}
-        assert ".booley/cores/gen.py" in violations[0].message
-        assert str(store) not in violations[0].message
+        linked_project = tmp_path / "linked-project"
+        linked_project.mkdir()
+        store = tmp_path / "store"
+        (store / "cores").mkdir(parents=True)
+        gen = store / "cores" / "gen.py"
+        gen.write_text("# generated\n", encoding="utf-8")
+        symlink_or_skip(linked_project / ".booley", store, target_is_directory=True)
+        linked_core = linked_project / ".booley" / "cores" / "x.core"
+
+        assert (
+            validate_core(
+                doc,
+                core_file=linked_core,
+                project_root=linked_project,
+                scope=[".booley/cores/gen.py"],
+            )
+            == []
+        )
+        physical = str(gen.resolve())
+        linked_violations = validate_core(
+            doc, core_file=linked_core, project_root=linked_project, scope=[physical]
+        )
+        assert _kinds(linked_violations) == {"in_scope_script"}
+        assert physical in linked_violations[0].message
 
     def test_scripts_section_pre_run_hook_script(self, tmp_path: Path):
         # A top-level `scripts:` entry referenced by an in-sandbox hook, in-scope.

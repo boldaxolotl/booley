@@ -1117,9 +1117,7 @@ def _capacity(
 def _lane_registry(tmp_path: Path) -> ChildExecutionRegistry:
     """A registry over the Booley Directory ``_capacity`` uses, to read lane records."""
     project_data = tmp_path / "project" / ".booley"
-    return ChildExecutionRegistry.from_project_data(
-        _two_item_manifest(), project_data, booley_dir=project_data
-    )
+    return ChildExecutionRegistry.from_project_data(_two_item_manifest(), project_data)
 
 
 def _three_item_manifest(execution_id: str = ""):
@@ -1807,7 +1805,7 @@ def _common(request: WorkExecutionRequest) -> dict[str, object]:
 
 
 def _retained_invocation(
-    tmp_path: Path, *, reports: Path | None = None, booley_dir: Path | None = None
+    tmp_path: Path, *, reports: Path | None = None
 ) -> tuple[Path, Path, SimulationRecordStore]:
     source = tmp_path / "source"
     source.mkdir()
@@ -1819,10 +1817,7 @@ def _retained_invocation(
     target = invocation / "targets" / "sim"
     target.mkdir(parents=True)
     shutil.move(str(source_store.root), target / "record")
-    # Reports under a symlinked Booley Directory entry need the store to follow it (#2191).
-    store = SimulationRecordStore(
-        target / "record", **({"booley_dir": booley_dir} if booley_dir else {})
-    )
+    store = SimulationRecordStore(target / "record")
     store.regenerate_summary()
     manifest = store.load_manifest().document
     manifest_target = manifest["target"]

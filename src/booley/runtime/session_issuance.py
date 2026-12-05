@@ -35,7 +35,6 @@ from booley.config.gateway import (
 )
 from booley.config.host_config import HostConfigError, load_host_policy
 from booley.core import docker_cli
-from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
 from booley.core.boundary import (
     BoundaryError,
@@ -466,7 +465,7 @@ def keeper_image_for_identity(project_root: str) -> str:
 
 
 def initialize_command(executable: str = "booley") -> list[str]:
-    """Fixed host hook that refuses Reopen in Container."""
+    """Fixed host hook that refuses external devcontainer launchers."""
     return [executable, "session", "prepare", "--project", "${localWorkspaceFolder}"]
 
 
@@ -766,6 +765,7 @@ def issue(
     difference refuses the issuance.
     """
     project = request.project_root.resolve(strict=True)
+    reject_external_booley_dir(project)
     try:
         with eda_requirements.lease_requirements(
             project, vivado_enabled=flow_enabled("fpga", project)
@@ -1032,6 +1032,7 @@ def validate(project_root: Path, spec: dict[str, Any], spec_path: Path) -> Issua
         )
     egress = _host_egress_mode()
     stamp = authenticate(project, spec, spec_path)
+    _reject_external_issued_source(project, stamp.project_data_source)
     with _authority_errors(spec), _issuance_requirements(project, spec, stamp) as requirements:
         _validate_issued(project, spec, stamp, requirements, egress)
         return stamp
@@ -1748,9 +1749,53 @@ def _validate_bind_sources(mounts: list[str]) -> None:
             ) from exc
 
 
+def _is_external_booley_dir(project: Path, candidate: Path) -> bool:
+    if candidate.absolute() == (project / ".booley").absolute():
+        return False
+    normalized = Path(os.path.normpath(candidate))
+    if not normalized.is_relative_to(project):
+        try:
+            if candidate.name == ".booley" and candidate.parent.resolve() == project:
+                return False
+        except (OSError, RuntimeError):
+            pass
+        return True
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        return True
+    return not resolved.is_relative_to(project)
+
+
+def reject_external_booley_dir(project_root: Path) -> None:
+    """Refuse a host ``BOOLEY_DIR`` outside *project_root* before any image work."""
+    project = project_root.resolve(strict=True)
+    configured = os.environ.get("BOOLEY_DIR")
+    if not configured:
+        return
+    candidate = Path(configured).expanduser()
+    if not candidate.is_absolute():
+        raise RuntimeSpecError("BOOLEY_DIR must be an absolute host path")
+    if _is_external_booley_dir(project, candidate):
+        raise RuntimeSpecError(
+            f"Sandbox does not support an external host BOOLEY_DIR={configured} "
+            f"(outside Project Root {project}); move the Booley Directory to "
+            f"{project / '.booley'} and unset BOOLEY_DIR"
+        )
+
+
+def _reject_external_issued_source(project: Path, source: str | None) -> None:
+    if source and _is_external_booley_dir(project, Path(source)):
+        raise RuntimeSpecError(
+            f"external Booley Directory {source} is outside Project Root {project}; "
+            f"move the Booley Directory to {project / '.booley'} and reissue the Sandbox"
+        )
+
+
 def authorized_project_data_source(project_root: Path) -> Path:
     """Return the sole host-authorized Booley Directory for issuance."""
     project = project_root.resolve(strict=True)
+    reject_external_booley_dir(project)
     _require_current_project_layout(project)
     configured = os.environ.get("BOOLEY_DIR")
     if configured:
@@ -2084,6 +2129,7 @@ def _validate_selected_project_data(source: Path) -> None:
 def _validate_project_data_source(project: Path, candidate: Path) -> Path:
     if not candidate.is_absolute():
         raise RuntimeSpecError("BOOLEY_DIR must be an absolute host path")
+    _reject_external_issued_source(project, str(candidate))
     if any(char == "," or ord(char) < 32 for char in str(candidate)):
         raise RuntimeSpecError("Booley Directory path contains unsafe Docker mount grammar")
     if any(p.is_symlink() for p in candidate.parents):
@@ -2091,7 +2137,7 @@ def _validate_project_data_source(project: Path, candidate: Path) -> Path:
             "Booley Directory mount source or its ancestry must not be a symlink"
         )
     if candidate.is_symlink():
-        if is_booley_dir_entry(candidate, project / ".booley"):
+        if candidate.absolute() == (project / ".booley").absolute():
             raise RuntimeSpecError(str(SymlinkedBooleyDirError(candidate)))
         raise RuntimeSpecError(
             "Booley Directory mount source or its ancestry must not be a symlink"
@@ -2132,13 +2178,7 @@ def _pin_project_data_mount(
     # `index` raises ValueError if that stops holding.
     index = mounts.index(f"source={expected_source},target={BOOLEY_DIR_TARGET},type=bind")
     shadow_target = _project_data_shadow_target(project, project_data)
-    if shadow_target is None:
-        if _project_data_alias_capable(_resolve_image_id(str(spec.get("image", "")))):
-            raise RuntimeSpecError(
-                "selected image alias hides the external Booley Directory source; "
-                f"an ordinary {BOOLEY_DIR_TARGET} directory is required"
-            )
-        return
+    assert shadow_target is not None
     shadow_source = expected_source
     mounts.insert(index + 1, f"source={shadow_source},target={shadow_target},type=bind")
     if _project_data_alias_capable(_resolve_image_id(str(spec.get("image", "")))):
@@ -2387,7 +2427,7 @@ def _require_project_data_source(source: str | None) -> Path:
 
 def _require_project_data_mount(
     mounts: list[str], source: str | None, project_root: Path, *, layout: str = "legacy"
-) -> str | None:
+) -> str:
     project = _require_project_data_source(source)
     canonical = _validate_project_data_bind_source(project_root, project)
     if canonical != project:
@@ -2409,8 +2449,7 @@ def _require_project_data_mount(
     elif layout != "legacy" or matches != [expected]:
         raise RuntimeSpecError("Booley Directory target must have one exact host-authorized bind")
     shadow_target = _project_data_shadow_target(project_root, project)
-    if shadow_target is None:
-        return None
+    assert shadow_target is not None
     expected_shadow = f"source={expected_source},target={shadow_target},type=bind"
     shadows = [item for item in mounts if _mount_target(item) == shadow_target]
     if shadows != [expected_shadow] or (

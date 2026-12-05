@@ -10,8 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.core.booley_dir import own_booley_dir
-from booley.core.booley_dir_links import lexical_booley_path
 from booley.harness.setup.common import (
     InitContext,
     WriteOutcome,
@@ -73,8 +71,7 @@ class _Action:
 def _shell_bundle_resolution(project_root: Path, bundle_path: Path) -> str:
     """Resolve a checkout-local bundle, including a secondary worktree."""
     root = project_root.resolve()
-    # A bundle reached through a symlinked Booley Directory entry stays $ROOT-relative.
-    physical = lexical_booley_path(own_booley_dir(root), bundle_path.resolve())
+    physical = bundle_path.resolve()
     try:
         relative = physical.relative_to(root).as_posix()
     except ValueError:

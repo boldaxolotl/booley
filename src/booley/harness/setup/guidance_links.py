@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 from booley.core.sandbox_layout import WORK_DIR
-from booley.runtime.booley_dir import BooleyDirOutsideCheckoutError, own_booley_dir_relative
+from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.devcontainer import devcontainer_path
 from booley.runtime.git import add_git_excludes
 from booley.runtime.init_plan import (
@@ -242,13 +242,9 @@ def _portable_target(project_root: Path, canon: Path) -> Path:
 
     ``<project_root>/.booley/AGENTS.md`` names the same file in both
     contexts (the container reaches it through the workspace mount), so prefer it
-    whenever it exists. Falls back to *canon* when the Booley Directory is
-    outside the Project Root, where no such repo-local path exists.
+    whenever it exists, and fall back to *canon* otherwise.
     """
-    try:
-        repo_local = project_root / own_booley_dir_relative(project_root) / CANON_NAME
-    except BooleyDirOutsideCheckoutError:
-        return canon
+    repo_local = project_root / BOOLEY_DIR_NAME / CANON_NAME
     return repo_local if repo_local.is_file() else canon
 
 

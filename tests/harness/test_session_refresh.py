@@ -6,6 +6,7 @@ primitives, so a rerun after a failed step sees the state the failure left behin
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -37,6 +38,7 @@ from booley.runtime.image_lifecycle import (
     Status,
 )
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import repository
 from tests.runtime import test_session_issuance as issuance_fixtures
@@ -217,6 +219,7 @@ class _Host:
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> _Host:
     """A stateful fake host over the shared Docker fake; real lifecycle lock and guards."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     project = tmp_path / "project"
     project.mkdir(exist_ok=True)
     fake = _Host(project, docker)
@@ -254,6 +257,51 @@ def _images(
     images.reissue.side_effect = record("reissue")
     images.finalize.side_effect = record("finalize")
     return images
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "direct",
+        pytest.param(
+            "internal-symlink",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="directory symlink requires host privilege"
+            ),
+        ),
+        pytest.param(
+            "symlink-dotdot",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="directory symlink requires host privilege"
+            ),
+        ),
+    ],
+)
+def test_refresh_refuses_external_booley_dir_before_image_work(
+    host: _Host, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    external = host.project.parent / "external-booley"
+    external.mkdir()
+    if kind == "direct":
+        value = str(external)
+    else:
+        linked = host.project / "linked-data"
+        symlink_or_skip(linked, external, target_is_directory=True)
+        (external / "sub").mkdir()
+        value = str(linked) if kind == "internal-symlink" else str(linked / "sub" / "..")
+    monkeypatch.setenv("BOOLEY_DIR", value)
+    images = _images(host, _image())
+
+    with pytest.raises(sr.SessionError) as exc_info:
+        session_refresh.refresh(host.project, images)
+
+    message = str(exc_info.value)
+    assert "BOOLEY_DIR" in message
+    assert value in message
+    assert "unset" in message and ".booley" in message
+    images.inspect.assert_not_called()
+    images.converge.assert_not_called()
+    assert host.events == []
 
 
 def test_changed_image_replaces_running_sandbox(host: _Host) -> None:
@@ -700,8 +748,9 @@ def test_harness_refresh_reinitializes_project_after_replacement(
 
 @pytest.mark.parametrize("problem", ["duplicate", "unknown"])
 def test_refresh_refuses_ambiguous_project_inventory(
-    tmp_path: Path, docker: FakeDocker, problem: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker, problem: str
 ) -> None:
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     workspace = tmp_path / "project"
     workspace.mkdir()
     other = docker.containers.pop(docker.add_headless_session(workspace)) | {"Id": "a" * 64}

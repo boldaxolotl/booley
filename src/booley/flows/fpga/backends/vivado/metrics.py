@@ -136,7 +136,7 @@ class FpgaMetrics:
     failure_output: str = ""
     # Project-relative path of the persisted full run log (route reports + make
     # log/stderr), written on pass AND fail — including baseline runs, which
-    # persist under the Project's baseline work root before the worktree is removed.
+    # persist under the Project's baseline work root before the export is removed.
     log_path: str = ""
     # Work-dir-relative directories holding this run's artifacts (``build``,
     # ``impl``, ``synth``). The report names directories, not a file inventory
@@ -145,6 +145,7 @@ class FpgaMetrics:
     #: Normalized Target recipe used for this exact implementation run.
     recipe_snapshot: dict[str, Any] = field(default_factory=dict)
     recipe_fingerprint: str = ""
+    rtl_source_digest: str = ""
     #: Provenance for the run that produced these artifacts.
     run_evidence: dict[str, Any] = field(default_factory=dict)
     #: Current run consuming a prior producer's cached artifacts.
@@ -228,7 +229,7 @@ class FpgaMetrics:
 def _metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str, Any]:
     """Detail dict for one run's metrics; *baseline* suppresses the pointers.
 
-    A ``--baseline`` run happens inside a throwaway git worktree that is
+    A ``--baseline`` run happens inside a throwaway commit export that is
     deleted on context exit, and its report paths were relativized against
     THAT root — so the same relative string, read back against the real
     Project Root, lands on the CURRENT run's report files. Not a dangling
@@ -236,7 +237,7 @@ def _metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str
     comparison read two copies of the same numbers.
 
     ``log_path`` for baseline runs points at the log persisted under the
-    Project's baseline work root; ``dirs`` points inside the deleted worktree,
+    Project's baseline work root; ``dirs`` points inside the deleted export,
     so the artifact block is suppressed here instead of being filtered key by key.
     """
     pointers: dict[str, Any] = (

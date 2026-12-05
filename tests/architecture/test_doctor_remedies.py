@@ -82,7 +82,6 @@ _BASELINE: tuple[str, ...] = (
     "fail - flows/runtime_reality.py::_check_session_binary \"f'{label} (runtime/probe error: {exc})'\"",
     'fail - harness/doctor.py::_doctor_flow_command "f\'{label} could not enter the Sandbox: {"',
     'fail - harness/doctor.py::_prepare_selftest_invocation "f\'{label} could not enter the Sandbox: {"',
-    'warn handles.map-size harness/doctor.py::_check_handle_map_size "job handle map"',
     'fail - audit/agent_schema.py::audit_agent_table "booley.toml [agent] uses retired key(s):"',
     'fail - audit/host_environment.py::_run_container_probe "container runtime permission denied"',
     'fail - audit/project_schema.py::_feedback_field_findings "booley.toml [feedback].redact_identifier"',

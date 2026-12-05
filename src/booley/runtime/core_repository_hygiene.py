@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
-from booley.core.booley_dir import in_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.fusesoc import fusesoc_registry
 from booley.runtime import platform_paths
 
@@ -153,8 +153,8 @@ def _check_core_files_tracked(root: Path, findings: Findings) -> None:
     on_disk = [rel for rel in referenced if (root / rel).is_file()]
     if not on_disk:
         return
-    state_dir = in_checkout_booley_dir(root)
-    state_prefix = state_dir.relative_to(root).as_posix()  # ".booley" or the relocated dir
+    state_dir = root / BOOLEY_DIR_NAME
+    state_prefix = BOOLEY_DIR_NAME
     host_files = [
         rel for rel in on_disk if not rel.replace("\\", "/").startswith(state_prefix + "/")
     ]

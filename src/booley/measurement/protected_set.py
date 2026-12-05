@@ -17,7 +17,7 @@ from typing import Any
 
 from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
 from booley.config.protected_inputs import declaration_matches, parse_protected_inputs
-from booley.core.booley_dir import own_booley_dir, own_booley_dir_relative
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.config_paths import resolve_toml
 from booley.measurement.base import is_constraint
 from booley.targets.catalog import TargetCatalog
@@ -46,7 +46,7 @@ def _checkout_paths(root: Path) -> list[str]:
 def _read_config(root: Path) -> dict[str, Any]:
     """The checkout's own effective ``booley.toml``; empty when it has none."""
     try:
-        with resolve_toml(own_booley_dir(root)).open("rb") as stream:
+        with resolve_toml(root / BOOLEY_DIR_NAME).open("rb") as stream:
             return tomllib.load(stream)
     except FileNotFoundError:
         return {}
@@ -131,7 +131,7 @@ def _waiver_directory(root: Path, config: dict[str, Any]) -> str | None:
     waivers = parse_coverage_waiver_config(config)
     if waivers is None:
         return None
-    anchor = root if waivers.anchor == "rtl_repository" else own_booley_dir(root)
+    anchor = root if waivers.anchor == "rtl_repository" else root / BOOLEY_DIR_NAME
     relative = PurePosixPath(*(anchor / waivers.directory).relative_to(root).parts)
     escape = _committed_link_escape(root, relative)
     if escape is not None:
@@ -152,10 +152,9 @@ def protected_set(checkout: Path) -> tuple[str, ...]:
         ValueError: ``[project].protected_inputs`` or ``[coverage.waivers]`` is invalid.
     """
     root = checkout.resolve()
-    place = own_booley_dir_relative(root)
     config = _read_config(root)
     paths = _checkout_paths(root)
-    entries = {"booley.toml", *(f"{place}/{name}" for name in _CONFIG_FILES)}
+    entries = {"booley.toml", *(f"{BOOLEY_DIR_NAME}/{name}" for name in _CONFIG_FILES)}
     entries |= _target_paths(root)
     entries |= _declared_paths(parse_protected_inputs(config), paths)
     entries |= {path for path in paths if is_constraint(path)}

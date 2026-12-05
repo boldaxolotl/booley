@@ -86,9 +86,7 @@ class SimulationRecordCapacity:
         self._admission = admission
         self._item_claim = item_claim
         self._target = str(cast(Mapping[str, object], manifest.document["target"])["selector"])
-        self._lanes = ChildExecutionRegistry.from_project_data(
-            manifest, project_data, booley_dir=project_data
-        )
+        self._lanes = ChildExecutionRegistry.from_project_data(manifest, project_data)
         self._shutdown = threading.Event()
         self._outer_entered = False
         # Lanes an ``admitted_lane`` took on: it marks them terminal, not ``child_lane``.

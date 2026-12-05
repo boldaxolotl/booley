@@ -7,14 +7,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.commit_policy import stealth_enabled
+from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.runtime import license_relay, session_issuance, session_runtime
-from booley.runtime.git import add_git_excludes, git_excludes_pending, stealth_exclude_names
+from booley.runtime.git import add_git_excludes, git_excludes_pending
 
 
 def exclude_names(root: Path) -> tuple[str, ...]:
     """Fresh non-Stealth Projects keep durable Project content trackable."""
     names = (".devcontainer", ".claude")
-    return (*names, *stealth_exclude_names(root)) if stealth_enabled(root) else names
+    return (*names, BOOLEY_DIR_NAME) if stealth_enabled(root) else names
 
 
 @dataclass(frozen=True, slots=True)

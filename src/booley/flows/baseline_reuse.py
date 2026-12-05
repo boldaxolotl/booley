@@ -1605,8 +1605,8 @@ def _resolve_stealth_warning(
     self_compare_verb: str,
 ) -> tuple[bool, str | None]:
     if not (
-        stealth_core_root(project_root).is_dir()
-        and all(plan.baseline.identity == plan.candidate.identity for plan in pairs)
+        stealth_cores_enabled(project_root)
+        and any(plan.baseline.identity == plan.candidate.identity for plan in pairs)
     ):
         return True, None
     status = _stealth_self_compare_status(project_root, full_sha, booley_commit)

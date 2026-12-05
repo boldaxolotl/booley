@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import pytest
 
@@ -25,12 +25,7 @@ from booley.measurement.run_document import (
     TableRun,
     Verdict,
 )
-from booley.measurement.run_key import (
-    KeyedCommit,
-    RulesNotVersionedError,
-    booley_dir_at,
-    resolve_measurement_key,
-)
+from booley.measurement.run_key import KeyedCommit, RulesNotVersionedError, resolve_measurement_key
 from booley.measurement.run_store import FlowReport, MeasurementStore, MeasurementStoreError
 from booley.measurement.toolchain import ToolchainFingerprint
 from booley.runtime.pinned_history import FileCommitError
@@ -281,15 +276,6 @@ def test_unversioned_rules_fail_with_rules_must_be_versioned(tmp_path: Path) -> 
 
     with pytest.raises(RulesNotVersionedError, match="rules must be versioned"):
         key_of(repo, head)
-
-
-def test_booley_dir_at_ignores_project_dir_key(tmp_path: Path) -> None:
-    repo = new_repository(tmp_path / "repo")
-    write(repo / "booley.toml", '[project]\ndir = "cfg/booley"\n')
-    write(repo / "cfg" / "booley" / "booley.toml", "[project]\n")
-    commit = commit_all(repo)
-
-    assert booley_dir_at(repo, commit) == PurePosixPath(".booley")
 
 
 def test_reports_beyond_the_cap_are_dropped_and_named(

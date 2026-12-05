@@ -51,8 +51,6 @@ class RunDirectory:
     # Deepest directory above the attempt that no placeholder touches (kept, never
     # removed); None for literal directories.
     template_root: Path | None
-    # The one Booley Directory entry that may be a symlink (#2191); None keeps every link refused.
-    booley_dir: Path | None = None
 
 
 def _template_root(configured: str, resolved: Path) -> Path | None:
@@ -140,7 +138,6 @@ def expand_run_directory(
         owned=rendered != configured,
         lock_path=checkout_runtime_dir(project_root) / "simulation-run-locks" / lock_name,
         template_root=_template_root(configured, resolved) if rendered != configured else None,
-        booley_dir=checkout_runtime_dir(project_root).parent,
     )
 
 
@@ -171,7 +168,7 @@ def _claimed_run_directory(
         require_literal_run_directory(run.path)
         yield run.path
         return
-    _require_no_links(run.path, run.booley_dir)
+    _require_no_links(run.path)
     marker = run.path / _MARKER
     expected = canonical_json_bytes(dict(identity))
     created = False
@@ -213,7 +210,7 @@ def mark_run_directory_kept(
     attempt, its Target, whether it failed, and the record's invocation directory.
     """
     with _held_path_lock(run.lock_path, discard=run.owned):
-        _require_no_links(run.path, run.booley_dir)
+        _require_no_links(run.path)
         if not run.path.is_dir():
             return False
         _require_attempt_marker(run, identity)
@@ -239,7 +236,7 @@ def remove_kept_run_directory(run: RunDirectory, identity: Mapping[str, str]) ->
 
 def _remove_matching(run: RunDirectory, identity: Mapping[str, str], *, kept: bool) -> bool:
     with _held_path_lock(run.lock_path, discard=run.owned):
-        _require_no_links(run.path, run.booley_dir)
+        _require_no_links(run.path)
         if not run.path.is_dir():
             return False
         _require_attempt_marker(run, identity)
@@ -304,7 +301,7 @@ def cleanup_interrupted_run_directory(
     """
     with _held_path_lock(run.lock_path, discard=run.owned, wait=wait):
         if refuse_links and run.owned:
-            _require_no_links(run.path, run.booley_dir)
+            _require_no_links(run.path)
         return _cleanup_interrupted_run_directory(run, identity=identity)
 
 
@@ -395,13 +392,10 @@ def _remove_unmarked_attempt(run: RunDirectory, expected: bytes) -> bool:
 
 
 def restore_run_directory_from_project_data(
-    document: Mapping[str, object], *, project_data: Path, booley_dir: Path | None = None
+    document: Mapping[str, object], *, project_data: Path
 ) -> RunDirectory:
-    """Reconstruct a persisted run directory from resolved Booley Directory.
-
-    Only *booley_dir*, the caller-validated entry, may be a symlink (#2191).
-    """
-    return _restore_run_directory(document, project_data / ".runtime", booley_dir)
+    """Reconstruct a persisted run directory from resolved Booley Directory."""
+    return _restore_run_directory(document, project_data / ".runtime")
 
 
 def _current_spelling(value: str) -> str:
@@ -426,9 +420,7 @@ def _stored_collision_key(document: Mapping[str, object]) -> str:
     return os.path.normcase(str(Path(current).resolve(strict=False)))
 
 
-def _restore_run_directory(
-    document: Mapping[str, object], runtime: Path, booley_dir: Path | None
-) -> RunDirectory:
+def _restore_run_directory(document: Mapping[str, object], runtime: Path) -> RunDirectory:
     path = stored_run_path(document)
     collision_key = os.path.normcase(str(path.resolve(strict=False)))
     if collision_key != _stored_collision_key(document):
@@ -444,7 +436,6 @@ def _restore_run_directory(
         template_root=(
             _template_root(str(document["configured"]), path) if bool(document["owned"]) else None
         ),
-        booley_dir=booley_dir,
     )
 
 
@@ -646,11 +637,11 @@ def _remove_owned_tree(root: Path) -> None:
     root.rmdir()
 
 
-def _require_no_links(path: Path, booley_dir: Path | None) -> None:
+def _require_no_links(path: Path) -> None:
     existing = path
     while not existing.exists() and existing != existing.parent:
         existing = existing.parent
-    parent = report_link_ancestor(existing, booley_dir)
+    parent = report_link_ancestor(existing)
     if parent is not None:
         raise SimulationRecordIntegrityError(f"run-directory path contains a link: {parent}")
 

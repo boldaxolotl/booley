@@ -1,7 +1,7 @@
-"""Headless lifecycle for the Sandbox container (``booley session``).
+"""Lifecycle for the Sandbox container (``booley session``).
 
-This is the supported way into the Sandbox: the spec's host hook refuses VS
-Code's "Reopen in Container". The module reads the generated
+This is the supported way into the Sandbox: the spec's host hook refuses
+external devcontainer launchers. The module reads the generated
 ``.devcontainer/devcontainer.json`` and derives the ``docker run`` argv from it
 through :mod:`session_argv`: mounts, env, network, user, and the
 ``postCreateCommand``. It is emphatically
@@ -30,8 +30,7 @@ from booley.config import gateway
 from booley.core import docker_cli
 from booley.core.boundary import require_dict, require_str, require_str_value
 from booley.core.differences import format_differences
-from booley.core.project_identity import project_label_id
-from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, DASHBOARD_PORT
+from booley.core.sandbox_layout import DASHBOARD_PORT
 from booley.runtime import auth_token, incontainer_setup, license_relay, session_argv
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
@@ -40,15 +39,8 @@ from booley.runtime.platform_paths import (
     docker_mount_path,
     host_path_from_docker_mount,
     run_captured_bounded,
-    same_host_path,
 )
-from booley.runtime.runtime_context import booley_init_command
-from booley.runtime.sandbox_apply import (
-    Attachment,
-    apply_steps,
-    image_is_managed,
-    in_sandbox_steps,
-)
+from booley.runtime.sandbox_apply import apply_steps, image_is_managed, in_sandbox_steps
 from booley.runtime.session_errors import SessionError
 
 if TYPE_CHECKING:
@@ -213,7 +205,7 @@ def _warn_on_unforwarded_credentials(spec: dict) -> None:
 
 def stale_image_advice(workspace: Path) -> str:
     """Steps that restart the live Sandbox on the image just built."""
-    return apply_steps(Attachment.HEADLESS, managed=image_is_managed(workspace))
+    return apply_steps(managed=image_is_managed(workspace))
 
 
 def run_argv(
@@ -498,44 +490,6 @@ def _inspected_running(state: dict) -> bool | None:
     return status["Running"]
 
 
-def _vscode_runtime_labels_for_workspace(
-    state: dict, workspace: Path, expected: dict[str, str]
-) -> dict[str, Any] | None:
-    """Return labels only for a positively identified VS Code Sandbox."""
-    config = state.get("Config")
-    labels = config.get("Labels") if isinstance(config, dict) else None
-    if not isinstance(labels, dict):
-        return None
-    local_folder = labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL)
-    if (
-        labels.get(docker_cli.PROJECT_ID_LABEL) != expected[docker_cli.PROJECT_ID_LABEL]
-        or not isinstance(local_folder, str)
-        or not same_host_path(local_folder, workspace)
-    ):
-        return None
-    return labels
-
-
-def _vscode_config_matches_workspace(labels: Mapping[str, Any], workspace: Path) -> bool:
-    """Whether Dev Containers named this Project's current configuration file."""
-    config_file = labels.get("devcontainer.config_file")
-    return isinstance(config_file, str) and same_host_path(
-        config_file, dc.devcontainer_path(workspace)
-    )
-
-
-def _outdated_vscode_container_remedy(names: list[str], checkout: Path | None) -> str:
-    """Name the host repair for running VS Code containers with outdated mounts."""
-    joined = " ".join(names)
-    return (
-        f"close VS Code, then on the host run `docker stop {joined}` and `docker rm {joined}` "
-        "(mounted folders and named volumes survive; anything written only inside the "
-        f"container is lost), run {booley_init_command(checkout, seed=True, code=True)}, "
-        "and reopen the folder in the "
-        "container (Dev Containers: Rebuild Container)"
-    )
-
-
 def _ambiguous_sandbox_remedy(names: list[str]) -> str:
     """Name the manual inspection for Sandbox resources Booley cannot identify as its own."""
     joined = ", ".join(repr(name) for name in names)
@@ -578,61 +532,19 @@ def _strict_sandbox_states(
     return states
 
 
-def _classify_drifted_container(
-    name: str, workspace: Path, issuance: Issuance, expected: dict[str, str], pending: Path
-) -> str:
-    """Return ``vscode``, ``outdated`` (running, old mount layout), or ``ambiguous``."""
-    state = _probe_container(name, docker_cli.inspect)
-    if state is None:
-        return "ambiguous"
-    labels = _vscode_runtime_labels_for_workspace(state, workspace, expected)
-    is_ours = labels is not None and _vscode_config_matches_workspace(labels, workspace)
-    running = _inspected_running(state)
-    if not is_ours or running is None:
-        return "ambiguous"
-    if not running:
-        return "vscode"
-    try:
-        pinned = _project_data_mount_root_is_pinned(
-            state, workspace, pending, layout=issuance.project_data_layout
-        )
-    except SessionError:
-        # The image probe failed: treat the container as unproven, not as a crash.
-        return "ambiguous"
-    return "vscode" if pinned else "outdated"
-
-
 def issued_runtime_drift_fix(
-    workspace: Path, issuance: Issuance, drifted: list[str], *, checkout: Path | None = None
+    workspace: Path, drifted: list[str], *, checkout: Path | None = None
 ) -> str:
     """Return the documented recreate steps for each drifted Sandbox resource."""
-    from booley.runtime import session_issuance as runtime_spec
-
-    expected = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))
     canonical = session_container_name(workspace)
     managed = image_is_managed(workspace)
-    assert issuance.project_data_source is not None
-    pending = Path(issuance.project_data_source)
-    groups: dict[str, list[str]] = {"vscode": [], "outdated": [], "ambiguous": []}
-    for name in drifted:
-        if name != canonical:
-            kind = _classify_drifted_container(name, workspace, issuance, expected, pending)
-            groups[kind].append(name)
-    ambiguous, outdated, vscode = groups["ambiguous"], groups["outdated"], groups["vscode"]
+    ambiguous = [name for name in drifted if name != canonical]
     actions: list[str] = []
     if ambiguous:
         actions.append(_ambiguous_sandbox_remedy(ambiguous))
-    if outdated:
-        actions.append(_outdated_vscode_container_remedy(outdated, checkout))
-    if vscode:
-        names = ", ".join(repr(name) for name in vscode)
-        steps = apply_steps(Attachment.VSCODE, managed=managed, checkout=checkout)
-        actions.append(f"for VS Code Sandbox(s) {names}, {steps}")
-    if canonical in drifted:
-        actions.append(apply_steps(Attachment.HEADLESS, managed=managed, checkout=checkout))
-    if actions:
-        return "; ".join(actions)
-    return apply_steps(None, managed=managed, checkout=checkout)
+    if canonical in drifted or not actions:
+        actions.append(apply_steps(managed=managed, checkout=checkout))
+    return "; ".join(actions)
 
 
 def _remove_stopped_session_container(name: str) -> None:
@@ -720,65 +632,6 @@ def _assert_no_other_project_sessions(project_id: str, *, excluding: str = "") -
             f"cannot reconcile stale Sandbox resources while other Project "
             f"Sessions exist: {joined}; stop them and retry `booley init`"
         )
-
-
-def _project_data_mount_root_is_pinned(
-    state: dict[str, Any], workspace: Path, pending_project_data: Path, *, layout: str
-) -> bool:
-    local_source = workspace.resolve() / ".booley"
-    mounts = state.get("Mounts")
-    if not isinstance(mounts, list) or any(not isinstance(item, dict) for item in mounts):
-        return False
-    by_target = {item.get("Destination"): item for item in mounts}
-    if pending_project_data != local_source:
-        # An external Booley Directory is bound straight at the target.
-        external = _writable_bind(by_target.get(BOOLEY_DIR_TARGET))
-        raw_external = external.get("Source", "") if external is not None else None
-        return (
-            isinstance(raw_external, str)
-            and host_path_from_docker_mount(raw_external) == pending_project_data
-        )
-    canonical_alias = layout == "canonical-alias"
-    # The container's own image proves its alias: a Sandbox started before the mount
-    # point moved has the same /work/.booley bind as a new one.
-    container_image = state.get("Image")
-    if canonical_alias and (
-        not isinstance(container_image, str)
-        or not _project_data_alias_capable(container_image)
-        or any(
-            isinstance(target, str)
-            and (target == BOOLEY_DIR_TARGET or target.startswith(f"{BOOLEY_DIR_TARGET}/"))
-            for target in by_target
-        )
-    ):
-        by_target = {}
-    project_data = _writable_bind(
-        by_target.get("/work/.booley" if canonical_alias else BOOLEY_DIR_TARGET)
-    )
-    if project_data is None:
-        return False
-    raw_source = project_data.get("Source", "")
-    source = host_path_from_docker_mount(raw_source) if isinstance(raw_source, str) else None
-    if source is None or source != local_source:
-        return False
-    workspace_view = _writable_bind(by_target.get("/work/.booley"))
-    if workspace_view is None:
-        return False
-    ws_raw = workspace_view.get("Source", "")
-    ws_source = host_path_from_docker_mount(ws_raw) if isinstance(ws_raw, str) else None
-    return ws_source is not None and ws_source == source
-
-
-def _writable_bind(raw: object) -> dict[str, object] | None:
-    """Return the inspected mount when it is a writable bind with a string source."""
-    if (
-        isinstance(raw, dict)
-        and raw.get("Type") == "bind"
-        and raw.get("RW") is True
-        and isinstance(raw.get("Source"), str)
-    ):
-        return raw
-    return None
 
 
 def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
@@ -1394,23 +1247,6 @@ def ui_status(workspace: Path) -> str | None:
     return f"T3 Code: {t3}\nT3 Code relay: {relay}\nDashboard: {dashboard}"
 
 
-def _project_data_alias_capable(image_id: str) -> bool:
-    from booley.runtime.project_image import (
-        DockerImageError,
-        ImageLayoutMissingError,
-        project_data_alias_capable,
-    )
-
-    if not isinstance(image_id, str):
-        raise SessionError("Sandbox image identity is unavailable for Booley Directory proof")
-    try:
-        return project_data_alias_capable(image_id)
-    except ImageLayoutMissingError:
-        return False
-    except DockerImageError as exc:
-        raise SessionError(str(exc)) from exc
-
-
 def refresh_container_id(workspace: Path) -> str:
     """Require the immutable identity of the verified canonical Sandbox."""
     from booley.runtime import sandbox_up
@@ -1431,22 +1267,6 @@ SANDBOX_HOST_INSPECTION_REMEDY = (
 )
 
 
-def sandbox_attachment(workspace: Path) -> Attachment | None:
-    """Return how the Project's Sandbox is entered, running or stopped.
-
-    ``None`` when no Sandbox container exists. Raises ``SessionError`` when
-    Docker cannot be inventoried.
-    """
-    if resolve_running_sandbox(workspace) is not None:
-        return Attachment.HEADLESS
-    project_id = project_label_id(str(workspace.resolve()))
-    canonical = session_container_name(workspace)
-    for name, _state in _strict_all_sandbox_states(project_id):
-        if name == canonical:
-            return Attachment.HEADLESS
-    return None
-
-
 def _misnamed_stamp_prefix(workspace: Path) -> str:
     """Name the file to remove first when the issuance stamp is named by the old rule."""
     from booley.runtime import session_issuance as runtime_spec
@@ -1458,19 +1278,6 @@ def _misnamed_stamp_prefix(workspace: Path) -> str:
     except runtime_spec.RuntimeSpecError:
         return f"remove {store.paths(root)[-1]}, then "
     return ""
-
-
-def _owner_steps(
-    workspace: Path, attachment: Attachment | None, *, refreshable: bool, checkout: Path | None
-) -> str:
-    """Return the documented steps for *attachment*, with the first-step prefixes."""
-    managed = image_is_managed(workspace)
-    prefix = "" if managed else "rebuild/pull the selected external image, then "
-    if not refreshable:
-        prefix = _misnamed_stamp_prefix(workspace) + prefix
-    return prefix + apply_steps(
-        attachment, managed=managed, refreshable=refreshable, checkout=checkout
-    )
 
 
 def sandbox_remedy(workspace: Path, *, checkout: Path | None = None) -> str:
@@ -1490,13 +1297,11 @@ def sandbox_remedy(workspace: Path, *, checkout: Path | None = None) -> str:
         # A stamp that is merely absent (withdrawn by an EDA Grant change) is what
         # refresh repairs; a corrupt or misnamed one still needs the reseed workflow.
         refreshable = runtime_spec.stamp_is_absent(workspace)
-    try:
-        attachment = sandbox_attachment(workspace)
-    except SessionError:
-        return (
-            "restore Docker connectivity and inspect Sandbox ownership on the host before repair"
-        )
-    return _owner_steps(workspace, attachment, refreshable=refreshable, checkout=checkout)
+    managed = image_is_managed(workspace)
+    prefix = "" if managed else "rebuild/pull the selected external image, then "
+    if not refreshable:
+        prefix = _misnamed_stamp_prefix(workspace) + prefix
+    return prefix + apply_steps(managed=managed, refreshable=refreshable, checkout=checkout)
 
 
 def sandbox_entry_remedy(workspace: Path, exc: Exception, *, checkout: Path | None = None) -> str:

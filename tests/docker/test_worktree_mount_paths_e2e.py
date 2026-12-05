@@ -8,7 +8,6 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -16,11 +15,7 @@ from tests.docker.isolation.container_names import next_ci_container_name
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.core.booley_dir import reset_cache
-from booley.harness import image_lifecycle as harness
-from booley.runtime import image_identity, project_image
-from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime.paths import docker_data_dir
+from booley.runtime import project_image
 
 
 def _run(args: list[str], *, cwd: Path | None = None):
@@ -140,66 +135,6 @@ subprocess.run(['git', '-C', '/work', 'config', 'extensions.relativeWorktrees', 
 """
 
 
-@pytest.fixture
-def layout_builder(tmp_path: Path, docker_image, monkeypatch):
-    """Build layout images for one Project through the guarded builder; remove them after."""
-
-    root = tmp_path / "project"
-    root.mkdir()
-    parent = project_image.inspect_layout_image(docker_image)
-    # Private seam: public ``prepare`` builds a layout only inside a whole planned Project
-    # graph, which needs the full source-built image chain.
-    docker = harness._docker_adapter()
-    # Private for the same reason: the guarded builder behind public ``prepare``.
-    adapter = harness._IncrementalBuildAdapter(root, docker, verbose=False)
-    references: list[str] = []
-
-    def build(external: Path) -> str:
-        external.mkdir(exist_ok=True)
-        monkeypatch.setenv("BOOLEY_DIR", str(external))
-        reset_cache()
-        node = _layout_fixture_node(root, docker_image, parent)
-        references.append(node.reference)
-        built = adapter.prepare(
-            node, candidate_reference=node.reference, parent_reference=docker_image
-        )
-        assert built == node.reference
-        return built
-
-    try:
-        yield SimpleNamespace(root=root, parent_id=docker_image, docker=docker, build=build)
-    finally:
-        for reference in references:
-            if docker.image_id(reference) is not None:
-                docker.remove_tag(reference)
-        reset_cache()
-
-
-@pytest.mark.slow
-def test_external_directory_layout_uses_actual_guarded_builder(tmp_path: Path, layout_builder):
-    external = tmp_path / "external"
-    external.mkdir()
-    (external / "proof").write_text("external-state\n", "utf-8", newline="\n")
-    root, parent_id = layout_builder.root, layout_builder.parent_id
-
-    output = layout_builder.build(external)
-
-    child = project_image.inspect_layout_image(output)
-    project_image.verify_layout_parent_identity(child["Id"], parent_id)
-    assert child["Config"]["Labels"][lifecycle.LABEL_WHEEL_SHA256] == "a" * 64
-    _assert_layout_logical_selection(output, parent_id, root)
-    result = _container(
-        output,
-        root,
-        {"/booley": external},
-        "from pathlib import Path; assert not Path('/booley').is_symlink(); "
-        "assert Path('/booley/proof').read_text() == 'external-state\\n'; "
-        "assert not Path('/work/.booley').exists()",
-    )
-    assert result.returncode == 0, result.stderr
-    assert not (root / ".booley").exists()
-
-
 @pytest.mark.slow
 def test_canonical_mount_pins_state_and_preserves_discovery_boundary(tmp_path: Path, docker_image):
     root, state = _repository(tmp_path)
@@ -254,48 +189,3 @@ def _canonical_alias_recipe() -> str:
     start = wheel.index("RUN if test -e /booley")
     alias = wheel[start : wheel.index("USER agent", start)]
     return alias
-
-
-def _layout_fixture_node(root: Path, parent_id: str, parent: dict):
-    labels = parent["Config"]["Labels"]
-    upstream = lifecycle.ImageNode(
-        parent_id,
-        docker_data_dir() / "Dockerfile.wheel",
-        lifecycle.PayloadProvenance(
-            "3", labels[lifecycle.LABEL_VERSION], labels.get(lifecycle.LABEL_PAYLOAD_FINGERPRINT)
-        ),
-        lifecycle.BuildProvenance(labels[lifecycle.LABEL_RECIPE_FINGERPRINT], None),
-        role=lifecycle.ImageRole.WHEEL_OVERLAY,
-        wheel_source_fingerprint="fixture-source",
-        logical_selection_fingerprint=labels[lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT],
-    )
-    # Private: public ``plan`` yields this node only inside a whole planned Project graph.
-    return lifecycle._layout_node(project_image.layout_topology(root), upstream, parent_id)
-
-
-def _assert_layout_logical_selection(output: str, parent_id: str, root: Path) -> None:
-    def inspect(reference):
-        return image_identity.decode_image_metadata(
-            reference, [project_image.inspect_layout_image(reference)]
-        )
-
-    assert (
-        image_identity.compare_logical_selection(
-            output, parent_id, inspect, project_root=root
-        ).status
-        is image_identity.Status.MATCH
-    )
-
-
-@pytest.mark.slow
-def test_layout_cleanup_uses_actual_docker_latest_inventory(tmp_path: Path, layout_builder):
-    stale = layout_builder.build(tmp_path / "first")
-    current = layout_builder.build(tmp_path / "second")
-    # Private: public lifecycle intents run this cleanup only after a whole Project graph.
-    cleaned = lifecycle._reconcile_layout_tag_cleanup(
-        layout_builder.root, current, lifecycle.Intent.ENSURE, layout_builder.docker
-    )
-
-    assert cleaned.removed == (stale + ":latest",)
-    assert layout_builder.docker.image_id(stale) is None
-    assert layout_builder.docker.image_id(current) is not None

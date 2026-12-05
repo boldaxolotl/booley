@@ -58,7 +58,7 @@ from mcp.types import Tool as McpSdkTool
 from booley import __version__
 from booley.config.feature_flags import FeatureConfigError, enabled_features, readable_features
 from booley.config.retired import RetiredConfigError, refuse_retired_config
-from booley.core.booley_layout import JOB_LOGS_DIR_NAME, BooleyLayoutError
+from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME, BooleyLayoutError
 from booley.core.boundary import BoundaryError, require_finite_number
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.mcp import (
@@ -100,11 +100,7 @@ from booley.mcp.tool_changes import ChangingToolsServer, ToolChanges
 from booley.measurement import mcp_job
 from booley.runtime import job_records as jobrec
 from booley.runtime import loopback_http, pid, runtime_context
-from booley.runtime.booley_dir import (
-    own_booley_dir_repo_path,
-    resolve_booley_dir,
-    resolve_common_booley_dir,
-)
+from booley.runtime.booley_dir import resolve_booley_dir, resolve_common_booley_dir
 from booley.runtime.build_metadata import format_status_line
 from booley.runtime.checkout_role import SourceCheckoutProjectError
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
@@ -1754,17 +1750,8 @@ def _logs_dir_writable(logs_dir: str) -> bool:
 
 
 def _logs_dir_in_own_booley_dir(logs_dir: str) -> bool:
-    """Whether *logs_dir* sits under the probe's own Booley Directory.
-
-    Doctor runs the probe with the Project Root as the working directory, so the
-    directory spelling (``.booley``) comes from that checkout. An unusable layout
-    reads as "not ok".
-    """
-    try:
-        booley_dir = own_booley_dir_repo_path(Path.cwd()).as_posix()
-    except BooleyLayoutError:
-        return False
-    return f"/{booley_dir}/{JOB_LOGS_DIR_NAME}/" in logs_dir.replace("\\", "/")
+    """Whether *logs_dir* sits under the checkout's own Booley Directory (``.booley``)."""
+    return f"/{BOOLEY_DIR_NAME}/{JOB_LOGS_DIR_NAME}/" in logs_dir.replace("\\", "/")
 
 
 def _sdk_tool_result(

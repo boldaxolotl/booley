@@ -11,16 +11,27 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 
 import confidential_content_guard
+import release_candidate
 import release_changelog
 import release_demo
+import release_readiness
+import release_tag
 
-from booley.core.boundary import require_dict, require_int, require_list, require_str
+from booley.core.boundary import (
+    require_dict,
+    require_int,
+    require_list,
+    require_positive_int,
+    require_str,
+    require_str_value,
+)
 from booley.runtime.changelog import parse_stable_version
 
 _REPOSITORY = release_demo.BOOLEY_REPOSITORY
@@ -69,18 +80,20 @@ def _scan(repo: Path, title: str, body: str) -> None:
         files = [Path(directory) / "title", Path(directory) / "body"]
         for file, text in zip(files, (title, body), strict=True):
             file.write_bytes(text.encode("utf-8"))
-        if confidential_content_guard.pr_text_main(repo, files):
+        with redirect_stdout(sys.stderr):
+            blocked = confidential_content_guard.pr_text_main(repo, files)
+        if blocked:
             raise ValueError("the confidential-content guard refused the text")
 
 
-def _push(repo: Path, branch: str) -> None:
+def _push(repo: Path, branch: str, commit: str) -> None:
     ref = f"refs/heads/{branch}"
     # The checkout keeps no credential: hand Git the token that ``gh`` holds.
     helper = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
     # An empty lease refuses a branch that exists, even one this push would fast-forward.
     lease = f"--force-with-lease={ref}:"
     try:
-        _run(["git", *helper, "push", "origin", lease, f"HEAD:{ref}"], cwd=repo)
+        _run(["git", *helper, "push", "origin", lease, f"{commit}:{ref}"], cwd=repo)
     except subprocess.CalledProcessError as exc:
         if b"stale info" not in exc.stderr:
             raise
@@ -102,7 +115,8 @@ def open_release_pr(repo: Path, target: str) -> list[str]:
     with _step(command, "scan the pull request text"):
         _scan(repo, title, body)
     with _step(command, "push the branch"):
-        _push(repo, branch)
+        candidate = _run(["git", "rev-parse", "HEAD"], cwd=repo).strip()
+        _push(repo, branch, candidate)
     advice = (
         f"; if no pull request was opened for {branch}, delete that branch before running again"
     )
@@ -110,7 +124,88 @@ def open_release_pr(repo: Path, target: str) -> list[str]:
     create += ["--title", title, "--label", _LABEL, "--body-file", "-"]
     with _step(command, "open the pull request", advice):
         url = _run(create, cwd=repo, stdin=body).strip()
-    return [f"branch={branch}", f"pull_request={url}"]
+    return [f"branch={branch}", f"candidate={candidate}", f"pull_request={url}"]
+
+
+def dispatch_candidate_validation(repo: Path, target: str, candidate: str) -> list[str]:
+    """Verify ``release/<target>`` points at *candidate*, then dispatch all validation runs."""
+    command = "dispatch-candidate-validation"
+    with _step(command, "validate arguments"):
+        parse_stable_version(target)
+        if release_readiness.COMMIT.fullmatch(candidate) is None:
+            raise ValueError(f"candidate must be a 40-hex commit SHA, got {candidate!r}")
+    branch = f"release/{target}"
+    with _step(command, "verify the release branch"):
+        ref_raw = _run(["gh", "api", f"repos/{_REPOSITORY}/git/ref/heads/{branch}"], cwd=repo)
+        obj = require_dict(
+            require_dict(json.loads(ref_raw), field="ref").get("object"), field="object"
+        )
+        kind = require_str_value(obj.get("type"), field="object.type")
+        sha = require_str_value(obj.get("sha"), field="object.sha")
+        if kind != "commit" or sha != candidate:
+            raise ValueError(
+                f"{branch} points to {kind} {sha[:12]}, not candidate {candidate[:12]}"
+            )
+    lines: list[str] = []
+    for key, workflow, _ in release_candidate.VALIDATION_WORKFLOWS:
+        payload: dict[str, object] = {"ref": branch, "return_run_details": True}
+        if workflow == "test.yml":
+            payload["inputs"] = release_candidate.TESTS_DISPATCH_INPUTS
+        endpoint = f"repos/{_REPOSITORY}/actions/workflows/{workflow}/dispatches"
+        with _step(command, f"dispatch {workflow}"):
+            raw = _run(
+                ["gh", "api", "--method", "POST", endpoint, "--input", "-"],
+                cwd=repo,
+                stdin=json.dumps(payload),
+            )
+            data = require_dict(json.loads(raw), field="dispatch")
+            run_id = require_positive_int(data.get("workflow_run_id"), field="workflow_run_id")
+        lines.append(f"{key}_id={run_id}")
+    return lines
+
+
+def set_candidate_status(
+    repo: Path, candidate: str, state: str, description: str, target_url: str
+) -> list[str]:
+    """Set the ``booley-release/candidate`` commit status on *candidate*."""
+    command = "set-candidate-status"
+    with _step(command, "validate arguments"):
+        if release_readiness.COMMIT.fullmatch(candidate) is None:
+            raise ValueError(f"candidate must be a 40-hex commit SHA, got {candidate!r}")
+        if state not in ("success", "failure"):
+            raise ValueError(f"state must be 'success' or 'failure', got {state!r}")
+        if (
+            not target_url.startswith("https://")
+            or len(target_url) <= len("https://")
+            or any(ch.isspace() for ch in target_url)
+        ):
+            raise ValueError(
+                f"target_url must be an https URL without whitespace, got {target_url!r}"
+            )
+    text = " ".join(description.split()) or f"candidate validation {state}"
+    if len(text) > 140:
+        text = text[:137] + "..."
+    payload = {
+        "context": release_tag.CANDIDATE_STATUS,
+        "state": state,
+        "description": text,
+        "target_url": target_url,
+    }
+    with _step(command, "post the commit status"):
+        _run(
+            [
+                "gh",
+                "api",
+                "--method",
+                "POST",
+                f"repos/{_REPOSITORY}/statuses/{candidate}",
+                "--input",
+                "-",
+            ],
+            cwd=repo,
+            stdin=json.dumps(payload),
+        )
+    return [f"context={release_tag.CANDIDATE_STATUS}", f"state={state}"]
 
 
 def _report(stage: str, job_result: str, outcome: str, reason: str) -> tuple[str, str] | None:

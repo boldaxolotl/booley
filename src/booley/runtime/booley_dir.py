@@ -2,23 +2,18 @@
 
 from __future__ import annotations
 
-import stat
 from pathlib import Path
 from stat import S_ISDIR
 
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
-    BooleyDirOutsideCheckoutError,
     booley_dir_for_init,
     checkout_booley_dir_relative_to,
     committed_project_scope,
-    in_checkout_booley_dir,
     init_booley_dir_scope,
     is_main_checkout,
     linked_worktree_main,
-    own_booley_dir,
-    own_booley_dir_relative,
-    own_booley_dir_repo_path,
+    require_supported_layout,
     reset_cache,
     resolve_authoritative_booley_dir,
     resolve_booley_dir,
@@ -30,26 +25,20 @@ from booley.runtime.filesystem_utils import make_directories
 
 __all__ = [
     "BOOLEY_DIR_NAME",
-    "BooleyDirOutsideCheckoutError",
     "booley_dir_for_init",
     "checkout_booley_dir_relative_to",
     "committed_project_scope",
     "contains",
-    "crossed_booley_dir_entry",
-    "in_checkout_booley_dir",
     "init_booley_dir_scope",
     "is_main_checkout",
     "linked_worktree_main",
-    "own_booley_dir",
-    "own_booley_dir_relative",
-    "own_booley_dir_repo_path",
+    "require_supported_layout",
     "reset_cache",
     "resolve_authoritative_booley_dir",
     "resolve_booley_dir",
     "resolve_checkout_booley_dir",
     "resolve_common_booley_dir",
     "resolve_main_checkout_root",
-    "sandbox_booley_dir",
 ]
 
 
@@ -110,44 +99,3 @@ def contains(path: str | Path, *, booley_dir: Path | None = None) -> Path | None
         return resolved if resolved.is_relative_to(root) else authoritative
     except (OSError, RuntimeError):
         return None
-
-
-def _is_link(path: Path) -> bool:
-    """A symlink or a Windows junction/reparse point, tested without following it."""
-    info = path.lstat()
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    )
-
-
-def crossed_booley_dir_entry(path: Path) -> Path | None:
-    """The Booley Directory entry that *path* reaches through a link, or None.
-
-    The first link on *path* (walked from the filesystem root) counts only when it
-    is exactly the configured Booley Directory entry of the Git checkout that
-    contains it. Callers pass the result as the one component they may follow
-    (``is_booley_dir_entry`` / ``booley_dir=``); any other first link, ``..``, a
-    filesystem error, or an unresolvable checkout gives None, so the caller keeps
-    refusing links exactly as without an entry. Configuration is read only when a
-    link is crossed.
-    """
-    absolute = path.absolute()
-    if ".." in absolute.parts:
-        return None
-    try:
-        for item in reversed((absolute, *absolute.parents)):
-            if not _is_link(item):
-                continue
-            checkout = item.parent
-            if not (checkout / ".git").exists():
-                return None
-            entry = resolve_authoritative_booley_dir(checkout)
-            return item if entry == checkout.resolve() / item.name else None
-    except (OSError, RuntimeError):
-        return None
-    return None
-
-
-def sandbox_booley_dir(project_root: Path) -> str:
-    """Return the in-Sandbox ``BOOLEY_DIR`` for the repo mounted at ``/work``."""
-    return f"/work/{own_booley_dir_repo_path(project_root).as_posix()}"

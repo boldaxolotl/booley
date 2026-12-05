@@ -150,9 +150,10 @@ def test_develop_reports_verification_commands(checkout, capsys):
     python = str(readiness.venv_python(Path(document["commands"][0]["argv"][-3])))
     scripts, report = root / ".github/scripts", readiness.coverage_xml_path(root)
     commands = {command["id"]: command for command in document["commands"]}
-    assert " ".join(commands) == (
-        "python.bootstrap-agent-tools readiness.rerun-develop ruff.agent-gate ruff.ci-check "
-        "ruff.ci-format pyright.ci-check markdown.line-length function-length.check pytest.broad coverage.changed-lines"
+    assert " ".join(command["id"] for command in document["commands"]) == (
+        "python.bootstrap-agent-tools readiness.rerun-develop ruff.ci-check "
+        "ruff.ci-format pyright.ci-check markdown.line-length function-length.check "
+        "patch-count.check architecture.dependency-contract pytest.broad coverage.changed-lines"
     )
     options = ["-n", "auto", "--maxprocesses=8", "--dist=loadscope"]
     if sys.platform != "win32":
@@ -160,13 +161,19 @@ def test_develop_reports_verification_commands(checkout, capsys):
     coverage = ["--cov=booley", f"--cov-report=xml:{report}", "--cov-fail-under=0"]
     tool, launcher = [python, "-m"], [python, "-B"]
     expected = {
-        "ruff.agent-gate": [*tool, "ruff", "check", "src/", "tests/"],
         "ruff.ci-check": [*tool, "ruff", "check", "."],
         "ruff.ci-format": [*tool, "ruff", "format", "--check", "."],
         # CI's bare `pyright` step, with imports resolved in the shared environment.
         "pyright.ci-check": [*tool, "pyright", "--pythonpath", python],
         "markdown.line-length": [*launcher, str(scripts / "markdown_line_length.py")],
         "function-length.check": [*launcher, str(scripts / "check_function_length.py")],
+        "patch-count.check": [*launcher, str(scripts / "ci_patch_count.py"), "--repo", str(root)],
+        "architecture.dependency-contract": [
+            *tool,
+            "pytest",
+            "tests/architecture/test_source_dependency_contract.py",
+            "-q",
+        ],
         "pytest.broad": [
             *tool,
             "pytest",
@@ -184,7 +191,13 @@ def test_develop_reports_verification_commands(checkout, capsys):
             str(report),
         ],
     }
-    handoff = {"ruff.ci-check", "ruff.ci-format", "pyright.ci-check", "coverage.changed-lines"}
+    handoff = {
+        "ruff.ci-format",
+        "pyright.ci-check",
+        "patch-count.check",
+        "architecture.dependency-contract",
+        "coverage.changed-lines",
+    }
     for identifier, argv in expected.items():
         required_at = "handoff" if identifier in handoff else "before-commit"
         if identifier == "pytest.broad":
@@ -192,6 +205,8 @@ def test_develop_reports_verification_commands(checkout, capsys):
         assert commands[identifier]["argv"] == argv, identifier
         assert commands[identifier]["required_at"] == required_at, identifier
         assert commands[identifier]["cwd"] == str(root), identifier
+    assert commands["ruff.ci-check"]["purpose"] == "lint"
+    assert commands["ruff.ci-format"]["purpose"] == "format"
 
 
 def test_broad_pytest_keeps_default_basetemp_on_windows(tmp_path, monkeypatch):

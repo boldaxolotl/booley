@@ -13,8 +13,8 @@ from enum import Enum
 from pathlib import Path
 
 from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
     linked_worktree_main,
-    own_booley_dir,
     resolve_authoritative_booley_dir,
 )
 from booley.core.egress_modes import EGRESS_MODES
@@ -54,7 +54,7 @@ def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path
     Location alone proves it, so unreadable ``/work/...`` Git pointers do not matter.
     """
     for candidate in checkout.parents:
-        own = own_booley_dir(candidate)
+        own = Path(os.path.normpath(candidate.absolute())) / BOOLEY_DIR_NAME
         if (
             any(checkout.parent == (own / name).resolve() for name in directories)
             and resolve_authoritative_booley_dir(candidate).is_dir()

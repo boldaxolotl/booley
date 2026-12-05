@@ -26,8 +26,7 @@ from booley.config.tests_toml_rules import (
     option_key,
     validate_env_table,
 )
-from booley.core.booley_dir import in_checkout_booley_dir
-from booley.core.booley_dir_links import lexical_booley_path
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.flows import edam as edam_layer
 from booley.flows import source_paths
 from booley.flows.base import SubprocessResult
@@ -96,7 +95,6 @@ from booley.flows.sim.live_progress import (
     observe_stage,
     prepare_attempt_log,
 )
-from booley.flows.sim.record_reports import simulation_booley_dir
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputError,
     declared_runtime_inputs,
@@ -485,13 +483,8 @@ class PreparedOrdinaryGroup:
         identities: set[Path] = set()
         root = self._attempt.prepared.build_root.resolve()
         project_root = self._handle.project_root.resolve()
-        # The Booley Directory entry spelled under the resolved root, so sources that
-        # physically sit behind a symlinked entry stay project-relative (#2191).
-        entry = simulation_booley_dir(self._handle.project_root)
-        booley_dir = None if entry is None else entry.parent.resolve() / entry.name
         for item in self._attempt.prepared.resolved.files:
             source = item.absolute(root)
-            source = lexical_booley_path(booley_dir, source)
             try:
                 if not source.is_file() or not source.is_relative_to(project_root):
                     raise SimulationBuildSlotError(
@@ -2409,7 +2402,7 @@ def _trace_candidates_clause(
     work_dir = Path(attempt.work.work_dir or attempt.work.build_dir)
     work_dir = (work_dir if work_dir.is_absolute() else root / work_dir).resolve()
     owned = attempt.adapter.owned_trace_paths(work_dir, trace_policy.run_cwd)
-    ignored = {(in_checkout_booley_dir(root) / ".runtime").resolve()}
+    ignored = {(root / BOOLEY_DIR_NAME / ".runtime").resolve()}
     ignored.add((resolve_checkout_booley_dir(root) / ".runtime").resolve())
     listed, omitted = trace_policy.fresh_candidates(
         owned=owned, ignored_dirs=tuple(sorted(ignored)), limit=_MAX_TRACE_CANDIDATES

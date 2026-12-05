@@ -58,9 +58,10 @@ _SOURCE_TIED = BooleyDirClass.SOURCE_TIED
 
 # Booley Directory subtrees that are or hold linked worktrees. A checkout's files in
 # them are not the Main Booley Directory's own.
-LINKED_WORKTREE_DIRECTORIES: tuple[str, ...] = ("worktrees/", "t3-worktrees/", ".baseline-wt-*/")
+LINKED_WORKTREE_DIRECTORIES: tuple[str, ...] = ("worktrees/", "t3-worktrees/")
 
 # Shared names of some of the retired leftovers in :data:`RETIRED_LEFTOVER_PATHS`.
+RETIRED_BASELINE_WORKTREE_DIR = ".baseline-wt-*"
 RETIRED_GOALS_DIR = "goals"
 RETIRED_GOALSETS_DIR = "goalsets"
 RETIRED_TICKETS_DIR = "tickets"
@@ -134,7 +135,6 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "result-cache/": _COMMON,
         "measurements/": _COMMON,
         **dict.fromkeys(LINKED_WORKTREE_DIRECTORIES, _COMMON),
-        "directory-layout.lock": _COMMON,
         ".directory-relocation.json": _COMMON,
         "findings.jsonl": _COMMON,
         "BOOLEY-FEEDBACK.md": _COMMON,
@@ -174,6 +174,7 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
 # removes the retired Specialist's scratch tree.
 RETIRED_LEFTOVER_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
     {
+        f"{RETIRED_BASELINE_WORKTREE_DIR}/": _COMMON,
         "criteria.toml": _VERSIONED,
         f"{RETIRED_GOALS_DIR}/": _COMMON,
         f"{RETIRED_GOALS_DIR}/history/": _VERSIONED,
@@ -204,9 +205,14 @@ def _covering_depth(pattern: str, parts: tuple[str, ...]) -> int | None:
 
 
 def in_linked_worktree(relative: str | PurePath) -> bool:
-    """Return whether *relative* (to the Booley Directory) is in a linked worktree subtree."""
+    """Return whether *relative* (to the Booley Directory) is in a linked worktree subtree.
+
+    Includes retired ``.baseline-wt-*`` leftovers from older releases so callers
+    keep skipping their copies too.
+    """
     parts = PurePath(relative).parts
-    return any(_covering_depth(row, parts) is not None for row in LINKED_WORKTREE_DIRECTORIES)
+    patterns = (*LINKED_WORKTREE_DIRECTORIES, f"{RETIRED_BASELINE_WORKTREE_DIR}/")
+    return any(_covering_depth(row, parts) is not None for row in patterns)
 
 
 def booley_dir_part(relative: str | PurePath) -> BooleyDirPart:

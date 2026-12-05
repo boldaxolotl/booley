@@ -18,7 +18,7 @@ from booley.config.gateway import (
     gateway_model_pin_from_env,
 )
 from booley.config.sandbox import SANDBOX_IMAGE, project_sandbox_image
-from booley.core.booley_dir import own_booley_dir, resolve_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.core.boundary import as_dict
 from booley.core.config_paths import resolve_toml
 from booley.core.sandbox_detection import inside_session_runtime
@@ -488,7 +488,11 @@ def unrecorded_cli_policy(cli: str, project_root: Path) -> str:
     if not visitor_mode_honoured() or env_auth_mode(os.environ.get("BOOLEY_PRIMARY_AUTH")):
         return VISITOR_AUTH
     env_dir = os.environ.get("BOOLEY_DIR")
-    booley_dir = Path(env_dir) if env_dir else own_booley_dir(project_root)
+    booley_dir = (
+        Path(env_dir)
+        if env_dir
+        else Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
+    )
     data = _read_toml(_resolve_booley_toml(booley_dir)) or {}
     section = data.get("agent")
     try:
@@ -816,7 +820,11 @@ def load_agent_settings(project_root: Path, *, booley_dir: Path | None = None) -
     silently run a backend or model the project didn't ask for.
     """
     global _agent_settings
-    data = _read_toml(_resolve_booley_toml(booley_dir or own_booley_dir(project_root)))
+    data = _read_toml(
+        _resolve_booley_toml(
+            booley_dir or Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
+        )
+    )
     settings = settings_from_data(data or {}, lazy=False)
     if data is not None:
         try:

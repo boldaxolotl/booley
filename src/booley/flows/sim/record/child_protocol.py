@@ -64,32 +64,20 @@ class ChildExecutionRegistry:
     """Give parallel lanes execution identities and make interrupted ones terminal."""
 
     def __init__(self, manifest: SimulationRecordManifest, project_root: Path) -> None:
-        project_data = resolve_checkout_booley_dir(project_root)
-        self._configure(manifest, project_data, project_data)
+        self._configure(manifest, resolve_checkout_booley_dir(project_root))
 
     @classmethod
     def from_project_data(
-        cls,
-        manifest: SimulationRecordManifest,
-        project_data: Path,
-        *,
-        booley_dir: Path | None = None,
+        cls, manifest: SimulationRecordManifest, project_data: Path
     ) -> ChildExecutionRegistry:
-        """Bind recovery to an already resolved Booley Directory root.
-
-        *booley_dir* is the validated entry that may be a symlink (#2191); a caller-supplied
-        *project_data* is never followed unless the caller proves it is that entry.
-        """
+        """Bind recovery to an already resolved Booley Directory root."""
         registry = cls.__new__(cls)
-        registry._configure(manifest, project_data, booley_dir)
+        registry._configure(manifest, project_data)
         return registry
 
-    def _configure(
-        self, manifest: SimulationRecordManifest, project_data: Path, booley_dir: Path | None
-    ) -> None:
+    def _configure(self, manifest: SimulationRecordManifest, project_data: Path) -> None:
         self._manifest = manifest
         self._project_data_root = project_data
-        self._booley_dir = booley_dir
         # A lane's mark_terminal and the cancel path (recover_execution) each
         # read-check-write one execution record. Serialize them per execution so
         # those steps never interleave.
@@ -128,7 +116,7 @@ class ChildExecutionRegistry:
         )
         context_raw = canonical_json_bytes(self._context(identity))
         paths = execution_paths(execution_id, booley_dir=self._project_data)
-        _publish_or_verify(paths.context, context_raw, booley_dir=self._booley_dir)
+        _publish_or_verify(paths.context, context_raw)
         if read_json(paths.record) is None:
             atomic_write_json(paths.record, _waiting_record())
         return PreparedChild(execution_id, paths.context)
@@ -225,13 +213,10 @@ def _terminal_record(cause: str) -> dict[str, object]:
     }
 
 
-def _publish_or_verify(path: Path, raw: bytes, *, booley_dir: Path | None = None) -> None:
+def _publish_or_verify(path: Path, raw: bytes) -> None:
     if path.exists():
         current = read_bounded(
-            path,
-            limit=_PROTOCOL_RECORD_LIMIT,
-            error=SimulationRecordIntegrityError,
-            booley_dir=booley_dir,
+            path, limit=_PROTOCOL_RECORD_LIMIT, error=SimulationRecordIntegrityError
         )
         if current != raw:
             raise SimulationRecordIntegrityError(
@@ -242,12 +227,7 @@ def _publish_or_verify(path: Path, raw: bytes, *, booley_dir: Path | None = None
         durable_create(path, raw)
     except FileExistsError:
         if (
-            read_bounded(
-                path,
-                limit=_PROTOCOL_RECORD_LIMIT,
-                error=SimulationRecordIntegrityError,
-                booley_dir=booley_dir,
-            )
+            read_bounded(path, limit=_PROTOCOL_RECORD_LIMIT, error=SimulationRecordIntegrityError)
             != raw
         ):
             raise SimulationRecordIntegrityError(
@@ -261,15 +241,12 @@ def recover_interrupted_lanes(
     attempts: Mapping[str, Mapping[str, object]],
     project_data: Path,
     *,
-    booley_dir: Path | None = None,
     main_booley_dir: Path,
 ) -> None:
     """Make the lane of every interrupted attempt terminal, or raise when one cannot be proven."""
     # Lanes are in main; releases before #5913 recorded them in the checkout's own directory.
-    for data, entry in dict.fromkeys(
-        ((main_booley_dir, main_booley_dir), (project_data, booley_dir))
-    ):
-        registry = ChildExecutionRegistry.from_project_data(manifest, data, booley_dir=entry)
+    for data in dict.fromkeys((main_booley_dir, project_data)):
+        registry = ChildExecutionRegistry.from_project_data(manifest, data)
         for document in attempts.values():
             if document["child_execution_id"] is not None:
                 registry.recover_lane(ExecutionId(cast(str, document["child_execution_id"])))
@@ -277,18 +254,13 @@ def recover_interrupted_lanes(
 
 @reads_simulation_record_documents
 def interrupted_run_directories(
-    attempts: Mapping[str, Mapping[str, object]],
-    project_data: Path,
-    *,
-    booley_dir: Path | None = None,
+    attempts: Mapping[str, Mapping[str, object]], project_data: Path
 ) -> list[tuple[RunDirectory, dict[str, str]]]:
     """Each interrupted attempt's recorded run directory with the identity that marks it."""
     return [
         (
             restore_run_directory_from_project_data(
-                cast(Mapping[str, object], document["run_directory"]),
-                project_data=project_data,
-                booley_dir=booley_dir,
+                cast(Mapping[str, object], document["run_directory"]), project_data=project_data
             ),
             {
                 "simulation_record_id": cast(str, document["simulation_record_id"]),
@@ -306,7 +278,6 @@ def recover_interrupted_attempts(
     attempts: Mapping[str, Mapping[str, object]],
     project_data: Path,
     *,
-    booley_dir: Path | None = None,
     main_booley_dir: Path,
 ) -> None:
     """Make every interrupted lane terminal, then remove the attempts' owned run directories.
@@ -316,12 +287,8 @@ def recover_interrupted_attempts(
     run directory goes: a lane that cannot be proven terminal raises and leaves every
     run directory in place, since a live lane may still use one.
     """
-    recover_interrupted_lanes(
-        manifest, attempts, project_data, booley_dir=booley_dir, main_booley_dir=main_booley_dir
-    )
-    for run, identity in interrupted_run_directories(
-        attempts, project_data, booley_dir=booley_dir
-    ):
+    recover_interrupted_lanes(manifest, attempts, project_data, main_booley_dir=main_booley_dir)
+    for run, identity in interrupted_run_directories(attempts, project_data):
         cleanup_interrupted_run_directory(run, identity=identity)
 
 

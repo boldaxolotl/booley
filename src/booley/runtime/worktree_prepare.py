@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 from booley.core.booley_layout import require_current_layout
-from booley.runtime.booley_dir import own_booley_dir, own_booley_dir_relative
+from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.filesystem_utils import safe_rmtree
 from booley.runtime.project_repositories import (
     GitDirectoryInspectionError,
@@ -74,7 +74,7 @@ def prepare_target(path: Path) -> PrepareTarget | None:
             f"{main} is a Booley Directory, not a worktree; "
             "run booley worktree prepare in the worktree that holds it"
         )
-    if not own_booley_dir(main).is_dir():
+    if not (main / BOOLEY_DIR_NAME).is_dir():
         return None
     if directories.git_dir == common_dir:
         raise WorktreePrepareError(
@@ -103,7 +103,7 @@ def _is_booley_directory(folder: Path) -> bool:
     """Whether *folder* is the Booley Directory of the checkout around it."""
     around = run_git(folder.parent, "rev-parse", "--show-toplevel")
     return around.returncode == 0 and (
-        own_booley_dir(Path(around.stdout.strip())).resolve() == folder.resolve()
+        (Path(around.stdout.strip()) / BOOLEY_DIR_NAME).resolve() == folder.resolve()
     )
 
 
@@ -114,8 +114,7 @@ def check_booley_dir(target: PrepareTarget, source: Path | None) -> Path:
         WorktreePrepareError: the directory links out of the worktree, or an
             existing one is not a Paired Checkout of a Versioned Project.
     """
-    relative = own_booley_dir_relative(target.worktree)
-    nested = target.worktree / relative
+    nested = target.worktree / BOOLEY_DIR_NAME
     if nested.is_symlink() or not nested.resolve().is_relative_to(target.worktree.resolve()):
         raise WorktreePrepareError(
             f"{nested} is a link out of the worktree; it would share another checkout's configuration"
@@ -166,7 +165,7 @@ def _give_snapshot(target: PrepareTarget, nested: Path) -> WorktreeBooleyDir:
     staging = nested.with_name(f"{nested.name}.prepare-{os.getpid()}")
     safe_rmtree(staging)  # a killed run's leftovers (the process ID may repeat) are never kept
     try:
-        skipped = copy_snapshot(own_booley_dir(target.main), staging)
+        skipped = copy_snapshot(target.main / BOOLEY_DIR_NAME, staging)
         staging.rename(nested)
     finally:
         safe_rmtree(staging)
@@ -174,18 +173,9 @@ def _give_snapshot(target: PrepareTarget, nested: Path) -> WorktreeBooleyDir:
 
 
 def remove_booley_dir(target: PrepareTarget, made: WorktreeBooleyDir, source: Path | None) -> None:
-    """Remove the Booley Directory this run created; keep one it found.
-
-    Raises:
-        WorktreePrepareError: the post-setup hook moved the worktree's Booley
-            Directory, so removing what was made would name another path.
-    """
+    """Remove the Booley Directory this run created; keep one it found."""
     if not made.created:
         return
-    if own_booley_dir(target.worktree) != made.path:
-        raise WorktreePrepareError(
-            f"the post-setup hook changed the worktree's Booley Directory; remove {made.path} by hand"
-        )
     if source is not None:
         rollback_project_pairing(source, target.worktree, target.name)
     else:

@@ -25,12 +25,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from booley.core.boundary import is_str_list, require_dict
 from booley.core.config_paths import resolve_toml
-from booley.runtime.booley_dir import (
-    BooleyDirOutsideCheckoutError,
-    in_checkout_booley_dir,
-    own_booley_dir,
-    own_booley_dir_relative,
-)
+from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows, validate_pin
 from booley.runtime.project_repositories import (
     RepositoryCheckoutError,
@@ -314,7 +309,7 @@ def versioned_booley_dir(repository: Path) -> Path | None:
     paired = paired_project_repository(repository)
     if paired is not None:
         return paired.worktree
-    own = own_booley_dir(repository)
+    own = Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME
     return own if is_standalone_git_repository(own) else None
 
 
@@ -324,7 +319,7 @@ def _require_new_destination(
     if os.path.lexists(destination):
         raise CommitExportError(f"export destination already exists: {destination}")
     target = destination.parent.resolve() / destination.name
-    live = [repository, own_booley_dir(repository)]
+    live = [repository, Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME]
     if bd_repository is not None:
         live.append(bd_repository)
     for path in live:
@@ -345,13 +340,7 @@ def _populate(
     export_booley_dir_submodules: bool = False,
 ) -> tuple[tuple[SubmoduleDrift, ...], str | None]:
     rows = _export_repository(repository, commit, root)
-    try:
-        bd_relative = own_booley_dir_relative(root)
-        place = root / bd_relative
-    except BooleyDirOutsideCheckoutError as exc:
-        raise CommitExportError(
-            f"{exc}; the export would resolve configuration from the live directory"
-        ) from exc
+    place = root / BOOLEY_DIR_NAME
     excluded: frozenset[str] = frozenset()
     drift: list[SubmoduleDrift] = []
     if bd_repository is not None and paired_commit is not None:
@@ -362,13 +351,13 @@ def _populate(
                 bd_repository,
                 bd_rows,
                 place,
-                PurePosixPath(bd_relative.as_posix()),
+                PurePosixPath(BOOLEY_DIR_NAME),
                 None,
                 frozenset(),
                 drift,
             )
-        excluded = frozenset({bd_relative.as_posix()})
-    selected = configured_submodule_paths(resolve_toml(in_checkout_booley_dir(root)))
+        excluded = frozenset({BOOLEY_DIR_NAME})
+    selected = configured_submodule_paths(resolve_toml(place))
     _export_gitlinks(repository, rows, root, PurePosixPath(), selected, excluded, drift)
     return tuple(drift), paired_commit
 

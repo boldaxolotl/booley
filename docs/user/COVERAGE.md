@@ -226,8 +226,8 @@ splitting on them.
   missing since collection, the entry comments that `source_lines_sha256` is
   unavailable.
 - The path must be the exact `sim/<N>/targets/<target>/coverage.json`, reached
-  without passing through symlinked folders other than `.booley`. For a
-  per-file count, pipe the list:
+  without passing through symlinked folders.
+- For a per-file count, pipe the list:
   `booley coverage uncovered <coverage.json> | awk -F: 'NF > 1 {print $1}' | sort | uniq -c | sort -rn`.
 
 Ask the Developer Agent, which runs the

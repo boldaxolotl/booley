@@ -10,7 +10,7 @@ from typing import cast
 
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.record_files import read_bounded
-from booley.flows.sim.record_reports import invocation_booley_dir, is_report_link
+from booley.flows.sim.record_reports import is_report_link
 
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -40,14 +40,7 @@ class ResolvedArtifact:
 
 
 def build_artifact_reference(
-    path: Path,
-    *,
-    base_name: str,
-    base: Path,
-    kind: str,
-    owner: str,
-    maximum: int,
-    booley_dir: Path | None = None,
+    path: Path, *, base_name: str, base: Path, kind: str, owner: str, maximum: int
 ) -> ArtifactReference:
     """Build a typed reference after authenticating an already published file."""
     base = base.absolute()
@@ -57,9 +50,7 @@ def build_artifact_reference(
     except ValueError as exc:
         raise ArtifactReferenceError("artifact is outside its declared base") from exc
     contained = _contained_path(base, relative)
-    raw = read_bounded(
-        contained, limit=maximum, error=ArtifactReferenceError, booley_dir=booley_dir
-    )
+    raw = read_bounded(contained, limit=maximum, error=ArtifactReferenceError)
     return _artifact_reference(
         path_base=base_name,
         path=relative,
@@ -89,7 +80,6 @@ def resolve_artifact_reference(
     expected_kind: str,
     expected_owner: str,
     maximum: int,
-    booley_dir: Path | None = None,
 ) -> ResolvedArtifact:
     """Resolve a recorded reference below its named base and match its bytes.
 
@@ -103,7 +93,7 @@ def resolve_artifact_reference(
     except KeyError as exc:
         raise ArtifactReferenceError("artifact base is unavailable") from exc
     path = base / cast(str, reference["path"])
-    raw = read_bounded(path, limit=maximum, error=ArtifactReferenceError, booley_dir=booley_dir)
+    raw = read_bounded(path, limit=maximum, error=ArtifactReferenceError)
     if len(raw) != reference["bytes"] or content_digest(raw) != reference["sha256"]:
         raise ArtifactReferenceError("artifact bytes disagree with reference")
     return ResolvedArtifact(path, raw)
@@ -183,13 +173,7 @@ def report_artifact_reference(
     else:
         return None
     reference = build_artifact_reference(
-        path,
-        base_name=base_name,
-        base=base,
-        kind=kind,
-        owner=owner,
-        maximum=maximum,
-        booley_dir=invocation_booley_dir(report_invocation),
+        path, base_name=base_name, base=base, kind=kind, owner=owner, maximum=maximum
     )
     return encode_artifact_reference(reference)
 

@@ -73,7 +73,7 @@ def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€
     from booley.flows.sim.coverage_point_query import uncovered_points
 
     # `..` is normalized lexically so a typed relative path works; the shared reader
-    # still refuses every symlinked folder except the `.booley` entry.
+    # refuses every symlinked folder.
     record = Path(os.path.normpath(Path.cwd() / args.coverage_json))
     try:
         coverage_record = read_coverage_record(record).coverage_record

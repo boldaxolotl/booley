@@ -18,7 +18,7 @@ from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import issuance_invalidation, license_relay, session_argv
+from booley.runtime import issuance_invalidation, license_relay, session_argv, session_issuance
 from booley.runtime import session_runtime as sr
 from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
@@ -287,6 +287,10 @@ def refresh(
     ``before_stop`` is called before a running Sandbox is stopped for replacement.
     """
     project = project_root.resolve(strict=True)
+    try:
+        session_issuance.reject_external_booley_dir(project)
+    except session_issuance.RuntimeSpecError as exc:
+        raise sr.SessionError(str(exc)) from exc
     with host_lifecycle_lock("session refresh"):
         # A withdrawn stamp is what refresh repairs, so it completes pending invalidations
         # and continues instead of asking for a rerun.
@@ -357,12 +361,11 @@ def _current_container(
 def finalize_project(project: Path) -> None:
     """Reconcile the ancillary Git excludes; safe to repeat."""
     from booley.commit_policy import stealth_enabled
-    from booley.runtime.git import add_git_excludes, stealth_exclude_names
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
+    from booley.runtime.git import add_git_excludes
 
     names = (".devcontainer", ".claude")
-    add_git_excludes(
-        project, (*names, *stealth_exclude_names(project)) if stealth_enabled(project) else names
-    )
+    add_git_excludes(project, (*names, BOOLEY_DIR_NAME) if stealth_enabled(project) else names)
 
 
 def _cleanup_owned_images(project: Path) -> None:

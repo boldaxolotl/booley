@@ -37,7 +37,6 @@ from booley.runtime import (
 from booley.runtime import image_keepers as runtime_image_keepers
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import Attachment
 from booley.runtime.session_issuance import keeper_image
 from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
@@ -667,15 +666,9 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     assert session_issuance.stamp_is_absent(project)
     with pytest.raises(session_issuance.RuntimeSpecError, match="Sandbox issuance was withdrawn"):
         session_issuance.validate(project, spec, path)
-    # The Session takes the withdrawn-stamp path: an editor-owned Sandbox is told to rebuild
-    # from VS Code, which reissues the stamp that no longer exists.
-    # The attachment kind comes from `docker ps` labels, which the shared fake does not model,
-    # so the editor-owned answer is stubbed at the Booley seam.
+    # The Session takes the withdrawn-stamp path: `booley session refresh` reissues the stamp.
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(session_runtime, "sandbox_attachment", lambda _root: Attachment.VSCODE)
-    assert session_runtime.sandbox_remedy(project) == (
-        "on the host run `booley init`, then use Dev Containers: Rebuild Container"
-    )
+    assert session_runtime.sandbox_remedy(project) == "run `booley session refresh` on the host"
     session_issuance.issue(ask)
     assert session_issuance.validate(project, spec, path).image_id == _A
 

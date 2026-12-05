@@ -20,11 +20,14 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
+
+from fusesoc.vlnv import Vlnv
 
 from booley.core.boundary import as_float, as_int, as_str, require_bool
 from booley.core.build_paths import work_root_for
@@ -122,6 +125,7 @@ class _PreparedFpgaCommand:
     source_bytes: int | None
     recipe_snapshot: dict[str, Any] = field(default_factory=dict)
     recipe_fingerprint: str = ""
+    rtl_source_digest: str = ""
     run_evidence: dict[str, Any] = field(default_factory=dict)
     ppa_profile: VivadoProfile = VIVADO_PROFILES["balanced"]
     console_logs: tuple[Path, ...] = ()
@@ -243,7 +247,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         /,
     ) -> tuple[list[str], list[str], str]:
         """Build the FPGA table, notes and ``RESULT:`` headline."""
-        notes, failures, selfcompare_msg = self._baseline_run_notes(
+        notes, failures, selfcompare_targets = self._baseline_run_notes(
             targets, current, baseline, reports
         )
         self._append_target_notes(notes, failures, targets, current)
@@ -251,11 +255,13 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             verdict = {0: "PASS", 1: "FAIL", 2: "ERROR"}[aggregate.exit_code]
             suffix = f" ({'; '.join(failures)})" if failures else ""
             headline = f"RESULT: {verdict}{suffix}"
-        elif selfcompare_msg:
-            headline = self._self_compare_headline()
+        elif selfcompare_targets:
+            headline = self._self_compare_headline(selfcompare_targets)
         else:
             headline = "RESULT: PASS"
-        table = self._summary_table_lines(targets, current, baseline, reports, selfcompare_msg)
+        table = self._summary_table_lines(
+            targets, current, baseline, reports, frozenset(selfcompare_targets)
+        )
         return table, notes, headline
 
     def _result_detail(
@@ -320,26 +326,17 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         baseline_units: list[WorkUnitPlan] = []
         errors: list[str] = []
         candidate_revision = git_full_sha("HEAD", Path(self.args.work_dir))
-        candidate_recipes: dict[str, ResolvedFpgaRecipe] = {}
         for target in targets:
             try:
                 with self._candidate_plan_workspace(target) as build_root:
                     recipe = self._resolve_fpga_recipe(target, build_root=build_root)
-                    if build_root is None:
-                        candidate_recipes[target] = recipe
                     candidate_units.append(
                         self._fpga_work_unit(
                             target, recipe, role="candidate", revision=candidate_revision
                         )
                     )
-            except (
-                edam_layer.WorkRootLeaseError,
-                fusesoc_registry.FuseSocError,
-                OSError,
-                ValueError,
-            ) as exc:
+            except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"candidate {target}: {exc}")
-        self._planned_candidate_fpga_recipes = candidate_recipes
 
         baseline_ref = self.args.baseline
         disclosures = [
@@ -369,7 +366,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         return _fpga_payload_matches(payload, plan)
 
     def _plan_fpga_baselines(self, baseline_ref: str) -> tuple[list[WorkUnitPlan], list[str]]:
-        """Resolve each unique baseline Target in a disposable checkout."""
+        """Resolve each unique baseline Target in a disposable commit export."""
         units: list[WorkUnitPlan] = []
         errors: list[str] = []
         project_root = Path(self.args.work_dir)
@@ -451,6 +448,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                 work_dir, target, source_revision=source_revision
             ),
             reachable_dirs=self._reachable_dirs(target, resolved, sources, include_dirs),
+            rtl_source_digest=self._resolved_rtl_source_digest(resolved, work_dir=work_dir),
         )
 
     def _reachable_dirs(
@@ -475,6 +473,10 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         work_dir = Path(self.args.work_dir)
         selected_root = build_root or work_root_for(work_dir, self.name, target, variant="fusesoc")
         handle = self._target_handle(target)
+        if build_root is None:
+            core_export_root = selected_root / Vlnv(handle.vlnv).sanitized_name
+            if core_export_root.exists():
+                shutil.rmtree(core_export_root)
         runner = setup_runner(self.name, target, "fpga_prepare")
         ref = getattr(self, "_target_execution_refs", {}).get(target)
         # The Target's judgment covers only Vivado: the setup keeps its own outcome.
@@ -493,7 +495,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
 
         announce_unit(f"{getattr(self, '_execution_role', 'candidate')}: configure", target=target)
         work_dir = Path(self.args.work_dir)
-        recipe = self._fpga_recipe_for_execution(target)
+        recipe = self._resolve_fpga_recipe(target)
         work_root = work_root_for(work_dir, "fpga", target)
         edam = self._materialize_fpga_project(recipe, work_root)
         fingerprint = fpga_cache.input_fingerprint(
@@ -523,20 +525,13 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             source_bytes=resolved_source_bytes(recipe.resolved),
             recipe_snapshot=recipe.recipe_snapshot,
             recipe_fingerprint=recipe.recipe_fingerprint,
+            rtl_source_digest=recipe.rtl_source_digest,
             run_evidence=dispatch_evidence.as_dict(),
             ppa_profile=recipe.ppa_profile,
             project_paths=ProjectSourcePaths.for_target(
                 self._target_handle(target), recipe.resolved
             ).spelled_from(recipe.resolved.build_root, work_root),
         )
-
-    def _fpga_recipe_for_execution(self, target: str) -> ResolvedFpgaRecipe:
-        """Reuse a planned candidate recipe or resolve the active execution revision."""
-        if getattr(self, "_execution_role", "candidate") == "candidate":
-            planned = getattr(self, "_planned_candidate_fpga_recipes", {}).get(target)
-            if planned is not None:
-                return planned
-        return self._resolve_fpga_recipe(target)
 
     def _materialize_fpga_project(
         self, recipe: ResolvedFpgaRecipe, work_root: Path
@@ -728,6 +723,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         """Attach the recipe materialized for this run to its metrics."""
         metrics.recipe_snapshot = getattr(prepared, "recipe_snapshot", {})
         metrics.recipe_fingerprint = getattr(prepared, "recipe_fingerprint", "")
+        metrics.rtl_source_digest = getattr(prepared, "rtl_source_digest", "")
         current_evidence = getattr(prepared, "run_evidence", {})
         if metrics.cached:
             metrics.cache_consumer_run_id = str(current_evidence.get("run_id", ""))
@@ -1051,7 +1047,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         current_results: dict[str, FpgaMetrics],
         baseline_results: dict[str, FpgaMetrics],
         reports: dict[str, ImplementationReport],
-        selfcompare_msg: str | None = None,
+        selfcompare_targets: frozenset[str] = frozenset(),
     ) -> list[str]:
         """The per-Target table; baseline deltas sit on a dimmed row under their Target."""
         headers = ["Target", "LUT", "FF", "BRAM", "DSP", "WNS", "WHS", "Fmax", "Time", "Status"]
@@ -1063,7 +1059,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                     cfg,
                     cur,
                     comparison_error=reports[cfg].grade == "error",
-                    baseline_not_meaningful=bool(selfcompare_msg) and cfg in baseline_results,
+                    baseline_not_meaningful=cfg in selfcompare_targets,
                 )
             )
             delta_row = self._delta_row(cur, baseline_results.get(cfg))

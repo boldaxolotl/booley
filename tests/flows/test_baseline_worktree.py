@@ -1,8 +1,8 @@
-"""Tests for the ephemeral baseline worktree helper (:mod:`._baseline_worktree`).
+"""Tests for the ephemeral baseline commit export helper (:mod:`booley.flows.baseline_worktree`).
 
-These exercise the real ``git worktree`` mechanism against a throwaway repo — no
-mocking — since the whole point of the helper is that it interacts correctly with
-git without disturbing the caller's working tree.
+These exercise the real commit export mechanism against a throwaway repo — no
+mocking — since the whole point of the helper is that it exports the baseline
+commit without disturbing the caller's working tree.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from pathlib import Path
 import pytest
 
 from booley.flows.baseline_worktree import BaselineWorktreeError, baseline_worktree, git_short_sha
-from booley.runtime.submodule_materialization import materialize_submodules
 from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
 
@@ -315,7 +314,7 @@ def test_paired_project_uses_ticket_fork_recipe(tmp_path: Path) -> None:
     paired = ticket / ".booley"
     _git(project, "worktree", "add", "-b", "booley-ticket/ticket", str(paired), "master")
     _git(paired, "branch", "--set-upstream-to=master")
-    materialize_submodules(project, paired)
+    _git(paired / "vendor/dependency", "clone", "-q", str(tmp_path / "dependency"), ".")
     (paired / "cores" / "top.core").write_text("recipe: current\n", encoding="utf-8")
     _commit_all(paired, "change target recipe")
 
@@ -343,7 +342,7 @@ def _stealth_core_linking_to_rtl(repo: Path, link_name: str = "rtl") -> Path:
 
 def test_resolution_symlink_is_preserved_not_dereferenced(tmp_path: Path) -> None:
     """The delta-lying bug: ``copytree`` dereferencing a resolution link copies
-    the LIVE working tree's RTL into the baseline worktree, so both sides of a
+    the LIVE working tree's RTL into the baseline export, so both sides of a
     ``--baseline`` run synthesize the modified design and report +0.0%."""
     _init_repo(tmp_path)
     rtl = tmp_path / "rtl"
@@ -364,7 +363,7 @@ def test_resolution_symlink_is_preserved_not_dereferenced(tmp_path: Path) -> Non
 
         copied = wt / ".booley" / "cores" / "ip" / "rtl"
         assert copied.is_symlink(), "resolution link was dereferenced into a real dir"
-        # It resolves inside the worktree, onto the *baseline* revision...
+        # It resolves inside the export, onto the *baseline* revision...
         assert (copied / "top.v").read_text(encoding="utf-8") == "baseline\n"
         assert (copied / "top.v").resolve() == (wt / "rtl" / "top.v").resolve()
         # ...while the live tree keeps the modified RTL.
@@ -373,7 +372,7 @@ def test_resolution_symlink_is_preserved_not_dereferenced(tmp_path: Path) -> Non
 
 def test_absolute_in_project_symlink_is_rebased_onto_the_worktree(tmp_path: Path) -> None:
     """An absolute link still names the live tree after a verbatim copy — it
-    must be rewritten to the worktree's own copy of the same path."""
+    must be rewritten to the export's own copy of the same path."""
     _init_repo(tmp_path)
     rtl = tmp_path / "rtl"
     rtl.mkdir()
@@ -393,7 +392,7 @@ def test_absolute_in_project_symlink_is_rebased_onto_the_worktree(tmp_path: Path
 
 def test_symlink_outside_the_project_is_left_verbatim(tmp_path: Path, monkeypatch) -> None:
     """A link to a shared tree outside the project names the same thing from
-    either worktree; rebasing it would invent a path that does not exist."""
+    either tree; rebasing it would invent a path that does not exist."""
     repo = tmp_path / "repo"
     repo.mkdir()
     _init_repo(repo)
@@ -521,22 +520,27 @@ def test_link_within_the_cores_tree_stays_verbatim(tmp_path: Path) -> None:
         assert (copied / "util.v").read_text(encoding="utf-8") == "util\n"
 
 
-def test_link_target_missing_from_the_ref_is_refused(tmp_path: Path) -> None:
+def test_link_target_missing_from_the_ref_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The target exists in the working tree but not in the checkout (untracked
     or added after the ref) — the baseline cannot be built from that ref, and
     saying so beats a dangling path the Flows resolve however they like."""
-    _init_repo(tmp_path)
-    (tmp_path / "rtl").mkdir()
-    (tmp_path / "rtl" / "top.v").write_text("generated\n", encoding="utf-8")  # never committed
-    _stealth_core_linking_to_rtl(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    (repo / "rtl").mkdir()
+    (repo / "rtl" / "top.v").write_text("generated\n", encoding="utf-8")  # never committed
+    _stealth_core_linking_to_rtl(repo)
 
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     with (
         pytest.raises(BaselineWorktreeError, match="no source for stealth-core"),
-        baseline_worktree(tmp_path, "HEAD"),
+        baseline_worktree(repo, "HEAD"),
     ):
         pass
-    # The failed setup still cleaned its worktree up.
-    assert not list((tmp_path / ".booley").glob(".baseline-wt-*"))
+    # The failed setup still cleaned its export up.
+    assert list(temp_root.iterdir()) == []
 
 
 def _write_hook(project: Path, script: str) -> None:
@@ -729,7 +733,6 @@ def _project_topology_checkout(tmp_path: Path, monkeypatch, topology: str) -> tu
 
 
 def _assert_topology_baseline(root: Path, candidate: Path, selector: str) -> None:
-    from booley.core.booley_dir import own_booley_dir
     from booley.targets.catalog import TargetCatalog
 
     assert root != candidate
@@ -737,7 +740,7 @@ def _assert_topology_baseline(root: Path, candidate: Path, selector: str) -> Non
     assert "current" in (candidate / "rtl/top.v").read_text(encoding="utf-8")
     assert (root / ".booley/cores/ip/top.core").is_file()
     assert "historical" in (root / ".booley/cores/ip/rtl/top.v").read_text(encoding="utf-8")
-    config = tomllib.loads((own_booley_dir(root) / "booley.toml").read_text(encoding="utf-8"))
+    config = tomllib.loads((root / ".booley" / "booley.toml").read_text(encoding="utf-8"))
     assert config["flows"]["sim"]["run_cwd"] == "."
     assert TargetCatalog.build(root).select(selector).identity == f"acme:lib:top:1#{selector}"
 
@@ -1194,13 +1197,11 @@ def test_transient_booley_target_uses_booley_dir_class(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     outer = tmp_path / "outer"
-    project = tmp_path / "project"
-    outer.mkdir()
-    project.mkdir()
+    project = outer / ".booley"
+    project.mkdir(parents=True)
     _init_repo(outer)
     _init_repo(project)
     (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
-    symlink_or_skip(outer / ".booley", project, target_is_directory=True)
     (project / "cores/ip").mkdir(parents=True)
     symlink_or_skip(
         project / "cores/ip/cache", Path("../../result-cache/entry"), target_is_directory=True

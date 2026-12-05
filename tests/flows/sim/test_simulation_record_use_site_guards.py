@@ -203,7 +203,6 @@ def test_coverage_owner_refuses_malformed_result_evidence(
         result=SimpleNamespace(document={"evidence": (evidence,)}),
     )
     monkeypatch.setattr(record, "authenticate_work_item", lambda *_args, **_kwargs: authenticated)
-    monkeypatch.setattr(coverage_reference, "crossed_booley_dir_entry", lambda _path: None)
     resolved = SimpleNamespace(
         reference=SimpleNamespace(
             document={"coverage_record": {}, "simulation_work_item_id": "item"}

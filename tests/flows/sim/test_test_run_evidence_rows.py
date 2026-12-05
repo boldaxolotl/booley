@@ -67,7 +67,7 @@ def test_evidence_rows_refuse_a_manifest_the_facts_do_not_name(tmp_path: Path):
 def _v3_document(tmp_path: Path) -> dict:
     """The ``simulation.json`` that publishing the one-Test-Run outcome writes."""
     outcome = _outcome(tmp_path, _RESET)
-    publish_simulation_record_projections(tmp_path, (outcome,))
+    publish_simulation_record_projections((outcome,))
     path = outcome.manifest_path.parents[1] / "simulation.json"
     return json.loads(path.read_text(encoding="utf-8"))
 

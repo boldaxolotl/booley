@@ -54,7 +54,6 @@ from booley.harness import booley, eda_grants, init_cmd
 from booley.harness.session_refresh import _RuntimeImages
 from booley.runtime import (
     auth_token,
-    image_lifecycle,
     inspection,
     issuance_invalidation,
     project_image,
@@ -67,7 +66,6 @@ from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.platform_paths import docker_mount_path
-from booley.runtime.sandbox_apply import Attachment
 
 # Issuance fixtures replace PATH with a synthetic launcher directory.
 _HOST_PATH = os.environ.get("PATH", os.defpath)
@@ -634,12 +632,9 @@ def _issue_with_editor_keys(editor_keys: dict):
         ),
     ],
 )
-def test_doctor_names_repair_for_rejected_issuance(
-    issued, monkeypatch, request, damage, fix, detail
-) -> None:
+def test_doctor_names_repair_for_rejected_issuance(issued, request, damage, fix, detail) -> None:
     """Doctor FAILs a rejected pre-0.3.0 issuance and names the repair that applies."""
     project, _spec, _path, _stamp = issued
-    monkeypatch.setattr(session_runtime, "sandbox_attachment", lambda _root: Attachment.HEADLESS)
     damage(project)
     reset_cache()
     request.addfinalizer(reset_cache)
@@ -679,7 +674,6 @@ def _issue_previous_release_spec(project: Path, _devcontainer: Path) -> None:
 
 
 _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
-_INIT_REMEDY = "on the host run `booley init`, then use Dev Containers: Rebuild Container"
 
 
 @pytest.mark.parametrize(
@@ -731,9 +725,9 @@ def test_spec_refusal_names_the_repair_for_its_cause(
         if damage is _write_host_egress:
             assert "sandbox.egress" in message
     else:
-        assert message.endswith(
-            f"in VS Code, {_INIT_REMEDY}; headless, run `booley session refresh` on the host"
-        )
+        assert message.endswith("; run `booley session refresh` on the host")
+        assert "VS Code" not in message
+        assert "headless," not in message
 
 
 def test_credential_policy_refusal_keeps_the_parser_line_of_the_stamped_directory(tmp_path):
@@ -792,7 +786,6 @@ def _revoke_issued_project(project: Path, monkeypatch: pytest.MonkeyPatch) -> No
     cleanup.assert_called_once_with(str(project.resolve()), runner=idk.relay_docker)
 
 
-@pytest.mark.usefixtures("fake_sandbox_attachment")
 @pytest.mark.parametrize("boundary", ["up", "ensure", "enter", "cli"])
 def test_real_revoke_reports_withdrawal_at_enter_and_cli(
     issued, docker: FakeDocker, monkeypatch, capsys, boundary
@@ -870,7 +863,6 @@ def test_recovery_snapshot_rejects_a_foreign_stamp(issued, field: str, match: st
         runtime_spec.load_issued_snapshot(project)
 
 
-@pytest.mark.usefixtures("fake_sandbox_attachment")
 def test_no_eda_issuance_and_validation_never_open_authority_store(
     issuable_project: Path, docker: FakeDocker, request: pytest.FixtureRequest
 ) -> None:
@@ -1210,9 +1202,7 @@ def _external_alias(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeD
             ),
         ),
         pytest.param(_uncanonical_source, "no longer canonical", id="source-noncanonical"),
-        pytest.param(
-            _external_alias, "requires checkout-local Booley Directory", id="alias-external"
-        ),
+        pytest.param(_external_alias, "outside Project Root", id="alias-external"),
     ],
 )
 def test_validate_refuses_drift_since_issuance(
@@ -1602,40 +1592,16 @@ def test_issue_refuses_an_image_id_docker_resolves_elsewhere(
 
 @pytest.mark.parametrize(
     "case",
-    [
-        "root",
-        "broad",
-        "mount-grammar",
-        "symlink",
-        "project-authored-relative",
-        "project-authored-absolute",
-        "ordinary-file",
-    ],
+    ["mount-grammar", "project-authored-relative", "project-authored-absolute", "ordinary-file"],
 )
 def test_project_data_source_refusals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    project = _new_project(tmp_path, monkeypatch)
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    # On macOS /home is a symlink, so the symlink check rejects it first.
-    refused = (
-        "too broad|mount grammar|unavailable|must be an absolute host path|must not be a symlink"
-    )
-    if case in ("root", "broad"):
-        monkeypatch.setenv("BOOLEY_DIR", {"root": "/", "broad": "/home"}[case])
-    elif case == "mount-grammar":
-        # A real directory: only the grammar check may refuse it.
-        comma = tmp_path / "evil,data"
-        comma.mkdir()
-        monkeypatch.setenv("BOOLEY_DIR", str(comma.resolve()))
+    if case == "mount-grammar":
+        project = _new_project(tmp_path / "evil,data", monkeypatch)
         refused = "unsafe Docker mount grammar"
-    elif case == "symlink":
-        actual = tmp_path / "project-data"
-        actual.mkdir()
-        symlink_or_skip(tmp_path / "linked-data", actual, target_is_directory=True)
-        monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "linked-data"))
-        refused = "symlink"
     elif case in ("project-authored-relative", "project-authored-absolute"):
+        project = _new_project(tmp_path, monkeypatch)
         value = "state" if case == "project-authored-relative" else "/home"
         toml_path = project / "booley.toml"
         toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
@@ -1645,24 +1611,68 @@ def test_project_data_source_refusals(
             + r".*is removed.*\.booley.*delete the key"
         )
     else:
-        ordinary = tmp_path / "not-a-directory"
-        ordinary.write_bytes(b"keep")
-        monkeypatch.setenv("BOOLEY_DIR", str(ordinary.resolve()))
-        refused = "mount source is not a directory"
+        project = _new_project(tmp_path, monkeypatch)
+        shutil.rmtree(project / ".booley")
+        (project / ".booley").write_bytes(b"keep")
+        refused = "expected a real directory"
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match=refused):
         runtime_spec.authorized_project_data_source(project)
+
+
+def test_external_booley_dir_refused_with_variable_value_and_fix(
+    licensed_project: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
+) -> None:
+    project = licensed_project
+    external = project.parent / "external-booley"
+    external.mkdir()
+    missing = project.parent / "missing-booley"
+    escaped = project / ".." / external.name
+    cases = [str(external), str(missing), str(escaped)]
+    if os.name != "nt":
+        linked = project / "linked-data"
+        symlink_or_skip(linked, external, target_is_directory=True)
+        (external / "sub").mkdir()
+        cases.extend([str(linked), str(linked / "sub" / "..")])
+
+    ask = runtime_spec.IssuanceRequest(project, None, agent_app=dc.APP_NONE)
+    for value in cases:
+        monkeypatch.setenv("BOOLEY_DIR", value)
+        docker.forget_calls()
+        for call in (
+            lambda: runtime_spec.authorized_project_data_source(project),
+            lambda: runtime_spec.preview_issuance(ask),
+            lambda: runtime_spec.issue(ask),
+        ):
+            with pytest.raises(runtime_spec.RuntimeSpecError) as exc_info:
+                call()
+            message = str(exc_info.value)
+            assert "BOOLEY_DIR" in message
+            assert value in message
+            assert "unset" in message and ".booley" in message
+        assert docker.calls == []
+
+    # A previously-issued licensed external stamp is refused before any Docker call.
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    runtime_spec.issue(ask)
+    spec_path = dc.devcontainer_path(project)
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    rewrite_stamp(project, lambda document: document.update(project_data_source=str(external)))
+    docker.forget_calls()
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="outside Project Root"):
+        runtime_spec.validate(project, spec, spec_path)
+    assert docker.calls == []
 
 
 def test_authorized_project_data_source_refuses_env_booley_dir_project_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = _new_project(tmp_path, monkeypatch)
-    external = tmp_path / "external-data"
-    external.mkdir()
-    toml_path = external / "booley.toml"
+    booley_dir = project / ".booley"
+    toml_path = booley_dir / "booley.toml"
     toml_path.write_bytes(b'[project]\ndir = "state"\n')
-    monkeypatch.setenv("BOOLEY_DIR", str(external.resolve()))
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir.resolve()))
 
     with pytest.raises(runtime_spec.RuntimeSpecError) as exc_info:
         runtime_spec.authorized_project_data_source(project)
@@ -2151,19 +2161,14 @@ def test_issuance_document_refusals(issued, edit, match: str) -> None:
         runtime_spec.issuance_from_document(raw)
 
 
-def test_seal_pins_external_project_identity_and_detects_stale_config(
-    issuable_project: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    request: pytest.FixtureRequest,
+def test_seal_pins_project_identity_and_detects_stale_config(
+    issuable_project: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     project = issuable_project
     request.addfinalizer(reset_cache)
-    external = tmp_path / "external-data"
-    external.mkdir()
-    config = external / "booley.toml"
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    config = project / ".booley" / "booley.toml"
     config.write_bytes(b'[agent.git]\nname="Mounted Agent"\nemail="mounted@example.invalid"\n')
-    monkeypatch.setenv("BOOLEY_DIR", str(external))
     reset_cache()
 
     spec, path, _stamp = issue_project(project)
@@ -2265,21 +2270,15 @@ def test_runtime_directory_mount_requires_host_source_authority(issued) -> None:
         runtime_spec._require_project_data_mount([], None, project)
 
 
-@pytest.mark.parametrize("boundary", ["issuance", "runtime", "lifecycle"])
 def test_directory_alias_proof_refuses_missing_image_identity_before_docker(
-    docker: FakeDocker, boundary: str
+    docker: FakeDocker,
 ) -> None:
     docker.forget_calls()
-    # private: no public path hands any of these three proofs a missing image identity.
-    checks = {
-        "issuance": (runtime_spec._project_data_alias_capable, runtime_spec.RuntimeSpecError),
-        "runtime": (session_runtime._project_data_alias_capable, session_runtime.SessionError),
-        "lifecycle": (image_lifecycle._layout_alias_capable, image_lifecycle.ImageLifecycleError),
-    }
-    check, error = checks[boundary]
-
-    with pytest.raises(error, match="Sandbox image identity is unavailable"):
-        check(None)
+    # private: no public path hands this proof a missing image identity.
+    with pytest.raises(
+        runtime_spec.RuntimeSpecError, match="Sandbox image identity is unavailable"
+    ):
+        runtime_spec._project_data_alias_capable(None)
 
     assert docker.calls == []
 
@@ -2414,11 +2413,6 @@ def _change_source(
         monkeypatch.setenv("TZ", "Asia/Tbilisi")
     if setting == "credential-forwarding":
         monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_REFRESH_OAUTH")
-    if setting == "project-data-source":
-        source = tmp_path / "new-trusted-source"
-        source.mkdir()
-        (source / "booley.toml").write_bytes(config.read_bytes())
-        monkeypatch.setenv("BOOLEY_DIR", str(source))
     if setting == "eda-policy":
         # A policy revision bump is a Booley upgrade, which no input reproduces.
         monkeypatch.setattr(
@@ -2438,7 +2432,6 @@ def _change_source(
         "token-seed",
         "credential-forwarding",
         "skills",
-        "project-data-source",
         "eda-policy",
     ],
 )
@@ -2459,30 +2452,6 @@ def test_current_spec_follows_each_source(
     assert (after != before) == (setting != "unchanged")
 
 
-def test_current_spec_reads_settings_from_the_trusted_booley_directory(
-    issuable_project: Path, init_host: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    skill = init_host / ".agents" / "skills" / "custom"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_bytes(b"fixture")
-    external = tmp_path / "trusted-data"
-    external.mkdir()
-    (external / "pipeline.toml").write_bytes(
-        b'[agent]\nprovider="codex"\n'
-        b'[sandbox]\nmemory="8g"\nmask_paths=["private"]\nmount_host_skills=true\n'
-    )
-    monkeypatch.setenv("BOOLEY_DIR", str(external))
-    reset_cache()
-
-    spec = init_cmd.current_interactive_spec(issuable_project, "sha256:image")
-
-    assert spec["remoteEnv"]["BOOLEY_AGENT_APP"] == "codex"
-    assert "8g" in " ".join(spec["runArgs"])
-    mounts = "\n".join(spec["mounts"])
-    assert "target=/work/private" in mounts
-    assert f"source={docker_mount_path(skill)}," in mounts
-
-
 # private: no public entry runs the refresh adapter without building the image graph
 # (`harness.session_refresh.refresh` converges it, then runs Project Initialization).
 class _HeldImages(_RuntimeImages):
@@ -2500,7 +2469,6 @@ class _HeldImages(_RuntimeImages):
         return self.image
 
 
-@pytest.mark.usefixtures("fake_sandbox_attachment")
 def test_refresh_keeps_a_current_sandbox_and_replaces_a_drifted_one(
     issued, init_host: Path, docker: FakeDocker, request: pytest.FixtureRequest
 ) -> None:

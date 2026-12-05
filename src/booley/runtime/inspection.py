@@ -29,7 +29,6 @@ from booley.config.agent import RetiredAuthError
 from booley.config.eda import EdaConfig
 from booley.core import docker_cli, sandbox_layout
 from booley.core.boundary import require_dict
-from booley.core.host_shell import quote_arg
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.eda.provisioning.policies.vivado import (
     CONTAINER_TARGET,
@@ -50,9 +49,9 @@ from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.devcontainer import devcontainer_path
 from booley.runtime.filesystem_utils import read_file_bytes
-from booley.runtime.git import _git_common_dir, stealth_exclude_names
+from booley.runtime.git import _git_common_dir
 from booley.runtime.platform_paths import run_captured_bounded, same_host_path
-from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS, Attachment
+from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS
 
 
 @dataclass(frozen=True, slots=True)
@@ -532,7 +531,7 @@ def _inspect_live_runtime(
         report.fail(
             "live Sandbox state differs from current host issuance",
             session_runtime.issued_runtime_drift_fix(
-                request.project_root, issuance, drifted, checkout=request.checkout
+                request.project_root, drifted, checkout=request.checkout
             ),
         )
     elif containers:
@@ -688,32 +687,7 @@ def _runtime_path_exposed(path: Path) -> bool:
         return False
 
 
-def _relay_repair(project_root: Path, containers: list[str]) -> str:
-    """Name the repair that rebuilds the licensed relay topology for the Sandbox's owner.
-
-    ``booley session down`` removes the relay topology, but refuses a running
-    VS Code Sandbox. A VS Code owner therefore removes its container first, runs
-    ``session down`` for the relay, and reopens the folder. A headless owner
-    follows ``session down`` with ``session up --rebuild``.
-    """
-    try:
-        attachment = session_runtime.sandbox_attachment(project_root)
-    except session_runtime.SessionError:
-        attachment = None
-    headless = "run `booley session down`, then `booley session up --rebuild` on the host"
-    remove = ""
-    if containers:
-        names = " ".join(quote_arg(name) for name in containers)
-        remove = f"`docker stop {names}` and `docker rm {names}`, "
-    vscode = (
-        f"close VS Code, then on the host run {remove}run `booley session down` "
-        "to remove the relay topology, and reopen the folder in the container"
-    )
-    if attachment is Attachment.VSCODE:
-        return vscode
-    if attachment is Attachment.HEADLESS:
-        return headless
-    return f"in VS Code, {vscode}; headless, {headless}"
+_RELAY_REPAIR = "run `booley session down`, then `booley session up --rebuild` on the host"
 
 
 def _check_issued_license_relay(
@@ -740,9 +714,7 @@ def _check_issued_license_relay(
     relay = license_relay.resources(project_root)
     if not license_relay.exists(relay):
         if containers:
-            report.fail(
-                "licensed Sandbox has no relay topology", _relay_repair(project_root, containers)
-            )
+            report.fail("licensed Sandbox has no relay topology", _RELAY_REPAIR)
         return
     try:
         license_relay.validate(
@@ -754,8 +726,7 @@ def _check_issued_license_relay(
         )
     except RelayDockerError as exc:
         report.fail(
-            f"live FlexNet relay topology differs from host issuance: {exc}",
-            _relay_repair(project_root, containers),
+            f"live FlexNet relay topology differs from host issuance: {exc}", _RELAY_REPAIR
         )
         return
     report.pass_("live FlexNet relay bytes, hardening, endpoints, and aliases verified")
@@ -926,9 +897,7 @@ def _check_devcontainer_excludes(project_root: Path, report: Findings) -> None:
     exclude = (common / "info" / "exclude") if common else None
     body = exclude.read_text(encoding="utf-8") if exclude and exclude.is_file() else ""
     required = (
-        (".devcontainer", *stealth_exclude_names(project_root))
-        if stealth_enabled(project_root)
-        else (".devcontainer",)
+        (".devcontainer", BOOLEY_DIR_NAME) if stealth_enabled(project_root) else (".devcontainer",)
     )
     missing = [name for name in required if f"/{name}" not in body]
     if not missing:

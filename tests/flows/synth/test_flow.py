@@ -25,10 +25,9 @@ from unittest.mock import patch
 import pytest
 
 from booley.core.build_paths import work_root_for
-from booley.flows import artifacts
+from booley.flows import artifacts, run_evidence
 from booley.flows.base import SubprocessResult
-from booley.flows.edam import work_root_lease
-from booley.flows.implementation_flow import baseline_self_compare_warning
+from booley.flows.edam import try_work_root_lease, work_root_lease
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import configure
 from booley.flows.synth.backends import pipeline as syn_make
@@ -218,9 +217,15 @@ def _fake_synth_resolved(
         / "syn_demo_0"
         / "syn"
     )
-    staged_sdc = build_root / "src" / "syn_demo_0" / "constraints" / "dut.sdc"
-    staged_sdc.parent.mkdir(parents=True, exist_ok=True)
-    staged_sdc.write_text("create_clock -name clk -period 4.0 [get_ports clk]\n", encoding="utf-8")
+    for rel, body in (
+        ("rtl/include/defs.svh", b"`define WIDTH 8\n"),
+        ("rtl/pkg.sv", b"package pkg; endpackage\n"),
+        ("rtl/dut.sv", b"module dut(input logic clk); endmodule\n"),
+        ("constraints/dut.sdc", b"create_clock -name clk -period 4.0 [get_ports clk]\n"),
+    ):
+        staged = build_root / "src" / "syn_demo_0" / rel
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(body)
     files = (
         fusesoc_registry.ResolvedFile(
             name="src/syn_demo_0/rtl/include/defs.svh",
@@ -1118,29 +1123,134 @@ def test_timeout_precedence(
 
 
 def test_resolution_gets_a_clean_isolated_build_root(synth_cli: SynthCli, tmp_path: Path) -> None:
-    """The build root is wiped before resolution, so FuseSoC re-stages current RTL."""
-    stale = work_root_for(tmp_path, "synth", "lite") / "core_0" / "lite" / "src" / "old.sv"
+    """Planning uses unleased scratch; execution wipes and stages under the lease."""
+    work_root = work_root_for(tmp_path, "synth", "lite")
+    stale = work_root / "core_0" / "lite" / "src" / "old.sv"
     stale.parent.mkdir(parents=True)
     stale.write_text("module old; endmodule\n", encoding="utf-8")
-    seen: list[tuple[str, Path, str, str | None, bool]] = []
+    seen: list[tuple[str, Path, str, bool, bool]] = []
 
     def resolve(handle, *, build_root, **_kwargs):
-        seen.append(
-            (
-                handle.selector,
-                Path(handle.project_root).resolve(),
-                Path(build_root).relative_to(handle.project_root).as_posix(),
-                handle.vlnv,
-                stale.exists(),
+        with try_work_root_lease(work_root) as probe:
+            seen.append(
+                (
+                    handle.selector,
+                    Path(handle.project_root).resolve(),
+                    Path(build_root).relative_to(handle.project_root).as_posix(),
+                    stale.exists(),
+                    probe is None,
+                )
             )
-        )
         return _fake_synth_resolved(tmp_path)
 
     synth_cli.resolution.resolve = resolve
-
     assert synth_cli.run().exit_code == EXIT_SUCCESS
+    assert len(seen) == 2
+    plan_sel, plan_root, plan_rel, plan_stale, plan_leased = seen[0]
+    assert (plan_sel, plan_root, plan_stale, plan_leased) == (
+        "lite",
+        tmp_path.resolve(),
+        True,
+        False,
+    )
+    assert "/.plan-" in plan_rel and plan_rel.endswith("/lite")
+    assert seen[1] == ("lite", tmp_path.resolve(), _SYNTH_ROOT, False, True)
 
-    assert seen == [("lite", tmp_path.resolve(), _SYNTH_ROOT, "::test:0", False)]
+
+def _write_logical_syn_demo_git_project(tmp_path: Path) -> None:
+    _write_syn_demo_project(tmp_path)
+    (tmp_path / ".booley").mkdir(exist_ok=True)
+    core_path = tmp_path / "syn_demo.core"
+    core_path.write_text(
+        core_path.read_text(encoding="utf-8").replace(
+            "arch: xilinx", "arch: xilinx, synth_mode: logical"
+        ),
+        encoding="utf-8",
+    )
+    _git_project(tmp_path)
+
+
+def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
+    synth_cli: SynthCli, tmp_path: Path
+) -> None:
+    """A workspace overwrite between planning and execution cannot split staged RTL and evidence."""
+    _write_logical_syn_demo_git_project(tmp_path)
+    work_root = work_root_for(tmp_path, "synth", "syn")
+    staged_rtl = work_root / "syn_demo_0" / "syn" / "src" / "syn_demo_0" / "rtl" / "dut.sv"
+    v2_rtl = b"module dut #(parameter WIDTH=8)(input logic clk); wire v2; endmodule\n"
+    v2_sdc = b"create_clock -name clk -period 2.5 [get_ports clk]\n"
+    candidate_calls: list[tuple[Path, bool]] = []
+    executed_rtl: list[bytes] = []
+    corrupted = False
+
+    def resolve(handle, *, build_root, **kwargs):
+        nonlocal corrupted
+        if Path(handle.project_root).resolve() == tmp_path.resolve():
+            with try_work_root_lease(work_root) as probe:
+                candidate_calls.append((Path(build_root), probe is None))
+        elif not corrupted:
+            corrupted = True
+            (tmp_path / "rtl" / "dut.sv").write_bytes(v2_rtl)
+            (tmp_path / "constraints" / "dut.sdc").write_bytes(v2_sdc)
+            staged_rtl.parent.mkdir(parents=True, exist_ok=True)
+            staged_rtl.write_bytes(b"// CORRUPTED\n")
+        return _real_resolve_handle(handle, build_root=build_root, **kwargs)
+
+    def tool_output(_cmd: list[str]) -> SubprocessResult:
+        if getattr(synth_cli.flow, "_execution_role", "candidate") == "candidate":
+            executed_rtl.append(staged_rtl.read_bytes())
+        return _PASS_OUTPUT
+
+    synth_cli.resolution.resolve = resolve
+    synth_cli.tool_output = tool_output
+    assert synth_cli.run("--baseline", "HEAD", target="syn").exit_code == EXIT_SUCCESS
+    assert len(candidate_calls) == 2
+    assert "/.plan-" in candidate_calls[0][0].as_posix() and candidate_calls[0][1] is False
+    assert candidate_calls[1] == (work_root, True)
+    assert executed_rtl == [v2_rtl]
+    report = synth_cli.report("syn")
+    expected_src = run_evidence.capture_flow_source_evidence(tmp_path, "syn").source_sha256
+    assert report["run_evidence"]["source_sha256"] == expected_src
+    assert (
+        report["implementation"]["recipe"]["snapshot"]["constraints"][0]["sha256"]
+        == hashlib.sha256(v2_sdc).hexdigest()
+    )
+
+
+def test_execution_stale_catalog_error_surfaces_as_infra_error(
+    synth_cli: SynthCli, tmp_path: Path
+) -> None:
+    """A .core edit between planning and execution fails as a per-Target infra error."""
+    _write_logical_syn_demo_git_project(tmp_path)
+    edited = False
+    candidate_dispatched = 0
+
+    def resolve(handle, *, build_root, **kwargs):
+        nonlocal edited
+        if Path(handle.project_root).resolve() != tmp_path.resolve() and not edited:
+            edited = True
+            core_path = tmp_path / "syn_demo.core"
+            core_path.write_text(
+                core_path.read_text(encoding="utf-8") + "\n# edited after planning\n",
+                encoding="utf-8",
+            )
+        return _real_resolve_handle(handle, build_root=build_root, **kwargs)
+
+    def tool_output(_cmd: list[str]) -> SubprocessResult:
+        nonlocal candidate_dispatched
+        if getattr(synth_cli.flow, "_execution_role", "candidate") == "candidate":
+            candidate_dispatched += 1
+        return _PASS_OUTPUT
+
+    synth_cli.resolution.resolve = resolve
+    synth_cli.tool_output = tool_output
+    outcome = synth_cli.run("--baseline", "HEAD", target="syn")
+    assert outcome.exit_code == EXIT_ERROR
+    assert candidate_dispatched == 0
+    report = synth_cli.report("syn")
+    assert "stale" in report["infra_error"].lower()
+    assert report["implementation"]["recipe"]["fingerprint"] is None
+    assert report["implementation"]["recipe"]["snapshot"] is None
 
 
 def test_resolution_failure_is_an_infrastructure_error(synth_cli: SynthCli) -> None:
@@ -1403,7 +1513,7 @@ def test_failed_fusesoc_setup_is_recorded_as_synth_prepare(
 
 @pytest.mark.skipif(
     shutil.which("git") is None or os.name == "nt",
-    reason="the baseline worktree runs only on POSIX with git",
+    reason="the baseline commit export runs only on POSIX with git",
 )
 @pytest.mark.parametrize("recipe_changed", [False, True])
 def test_stable_constraint_identity_preserves_selfcompare_diagnostic(
@@ -3000,8 +3110,8 @@ def _fake_baseline_worktree(project_root: Path, ref: str, *, paired_project):
 
 
 class TestBaselineFlow:
-    """Baseline comparison synthesizes the ``--baseline`` ref in a throwaway git
-    worktree — never the caller's tree — so it works in both Ticket and
+    """Baseline comparison synthesizes the ``--baseline`` ref in a throwaway commit
+    export — never the caller's tree — so it works in both Ticket and
     a Developer Agent session (see also test_interactive_smoke)."""
 
     def test_baseline_dual_run(self, synth_cli: SynthCli, capsys: pytest.CaptureFixture[str]):
@@ -3074,7 +3184,7 @@ class TestBaselineFlow:
         assert outcome.detail["lite"]["baseline_metrics"]["total_warnings"] == 1
 
     def test_worktree_setup_failure_rejected(self, synth_cli: SynthCli):
-        """A worktree that cannot be created (bad ref) is surfaced as an error
+        """An export that cannot be created (bad ref) is surfaced as an error
         rather than crashing the run."""
         _git_project(synth_cli.project)
 
@@ -3630,7 +3740,7 @@ def test_failure_logger_is_single_line_with_log_pointer(
 def test_baseline_timing_reports_are_published_beside_candidate(
     synth_cli: SynthCli, case: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The baseline worktree is deleted on exit, so a published copy has to outlive it."""
+    """The baseline commit export is deleted on exit, so a published copy has to outlive it."""
     _git_project(synth_cli.project)
     # The baseline checkout holds no Booley config, so the physical recipe comes from here.
     synth_cli.resolution.resolve = _resolving(
@@ -3686,8 +3796,7 @@ def test_baseline_timing_reports_are_published_beside_candidate(
     )
 
 
-# A minimal stealth `.core` (authored under .booley/cores/) whose single
-# rtl file is what compute_source_fingerprint hashes into the "rtl" digest.
+# A minimal stealth `.core` authored under .booley/cores/ for self-compare fixtures.
 _STEALTH_CORE_TEXT = (
     "CAPI=2:\n"
     "name: ::stealth:0\n"
@@ -3701,48 +3810,110 @@ _STEALTH_CORE_TEXT = (
 )
 
 
-def _author_stealth_core(root: Path, rtl_body: str, booley_dir: str = ".booley") -> None:
+def _author_stealth_core(
+    root: Path, rtl_body: str, booley_dir: str = ".booley", *, enabled: bool = True
+) -> None:
     """Author a stealth .core + its rtl source under ``root/<booley_dir>/cores/``."""
     cores = root / booley_dir / "cores"
     cores.mkdir(parents=True, exist_ok=True)
+    (root / booley_dir / "booley.toml").write_bytes(
+        f"[stealth]\nenabled = {'true' if enabled else 'false'}\n".encode()
+    )
     (cores / "design.core").write_text(_STEALTH_CORE_TEXT, encoding="utf-8")
     rtl = cores / "rtl" / "dut.sv"
     rtl.parent.mkdir(parents=True, exist_ok=True)
     rtl.write_text(rtl_body, encoding="utf-8")
 
 
-@pytest.mark.parametrize("case", ["identical", "changed", "no-stealth-cores"])
-def test_baseline_self_compare_warning(synth_cli: SynthCli, tmp_path: Path, case: str) -> None:
-    body = "module dut(input logic clk); endmodule\n"
-    if case == "changed":
-        # The run mirrors the live Booley Directory into its baseline checkout, so both
-        # sides are identical by construction there; trees that differ only meet in the
-        # guard itself.
-        current, baseline = tmp_path / "cur", tmp_path / "wt"
-        _author_stealth_core(current, body, ".booley")
-        _author_stealth_core(baseline, body.replace("clk", "clk, rst"), ".booley")
-        warning = baseline_self_compare_warning(current, baseline, verb="synthesized")
-        assert warning is None
+def _setup_multi_target_stealth_synth(synth_cli: SynthCli, case: str) -> str:
+    project = synth_cli.project
+    (project / "rtl").mkdir(parents=True, exist_ok=True)
+    (project / "rtl" / "a.sv").write_bytes(b"module dut_a(input logic clk); endmodule\n")
+    (project / "rtl" / "b.sv").write_bytes(b"module dut_b(input logic clk); endmodule\n")
+    _git_project(project)
+    _author_stealth_core(project, "module dut(input logic clk); endmodule\n")
+    if case in ("single-target-sibling-edited", "mixed-rtl-changed"):
+        (project / "rtl" / "b.sv").write_bytes(b"module dut_b(input logic clk, rst); endmodule\n")
+    if case == "all-changed":
+        (project / "rtl" / "a.sv").write_bytes(b"module dut_a(input logic clk, rst); endmodule\n")
+
+    def resolve(handle, **_kwargs):
+        root = Path(handle.project_root)
+        resolved = _fake_synth_resolved(root, config=handle.selector)
+        src_name = "rtl/a.sv" if handle.selector == "target_a" else "rtl/b.sv"
+        (resolved.build_root / "src/syn_demo_0/rtl/dut.sv").write_bytes(
+            (root / src_name).read_bytes()
+        )
+        if (
+            case in ("mixed-recipe-changed", "all-changed")
+            and handle.selector == "target_b"
+            and root.resolve() != project.resolve()
+        ):
+            resolved = dataclasses.replace(
+                resolved, flow_options={**resolved.flow_options, "flatten": False}
+            )
+        return resolved
+
+    synth_cli.resolution.resolve = resolve
+    _by_target(synth_cli, {"target_a": _PASS_OUTPUT, "target_b": _PASS_OUTPUT})
+    return "target_a" if case == "single-target-sibling-edited" else "target_a,target_b"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "identical",
+        "no-stealth-cores",
+        "stealth-disabled",
+        "single-target-sibling-edited",
+        "mixed-rtl-changed",
+        "mixed-recipe-changed",
+        "all-changed",
+    ],
+)
+def test_baseline_self_compare_warning(synth_cli: SynthCli, case: str) -> None:
+    if case in ("identical", "no-stealth-cores", "stealth-disabled"):
+        _git_project(synth_cli.project)
+        if case != "no-stealth-cores":
+            _author_stealth_core(
+                synth_cli.project,
+                "module dut(input logic clk); endmodule\n",
+                enabled=(case == "identical"),
+            )
+        _by_target(
+            synth_cli,
+            {"core": _PASS_OUTPUT, "slow": _ok(_YOSYS_AREA + "STA_WORST_SLACK_NS: -0.100000\n")},
+        )
+        outcome = synth_cli.run("--baseline", "HEAD", target="core,slow")
+        statuses = TestSummaryTable._status_by_target(outcome.report_text)
+        result_line = TestSummaryTable._result_line(outcome.report_text)
+        if case == "identical":
+            assert statuses == {"core": "WARN (baseline)", "slow": "WARN (baseline, timing)"}
+            assert "core, slow" in outcome.report_text
+            assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
+        else:
+            assert statuses == {"core": "PASS", "slow": "WARN (timing)"}
+            assert "no-op self-comparison" not in outcome.report_text
+            assert result_line.startswith("RESULT: WARN -- timing VIOLATED")
         return
-    _git_project(synth_cli.project)
-    if case == "identical":
-        _author_stealth_core(synth_cli.project, body)
-    _by_target(
-        synth_cli,
-        {"core": _PASS_OUTPUT, "slow": _ok(_YOSYS_AREA + "STA_WORST_SLACK_NS: -0.100000\n")},
-    )
 
-    outcome = synth_cli.run("--baseline", "HEAD", target="core,slow")
-
+    targets = _setup_multi_target_stealth_synth(synth_cli, case)
+    outcome = synth_cli.run("--baseline", "HEAD", target=targets)
     statuses = TestSummaryTable._status_by_target(outcome.report_text)
     result_line = TestSummaryTable._result_line(outcome.report_text)
-    if case == "identical":
-        # The self-comparison outranks the timing violation of the second Target.
-        assert statuses == {"core": "WARN (baseline)", "slow": "WARN (baseline, timing)"}
+    warn_lines = [ln for ln in outcome.report_text.splitlines() if "no-op self-comparison" in ln]
+    if case == "all-changed":
+        assert statuses == {"target_a": "PASS", "target_b": "PASS"}
+        assert not warn_lines
+        assert result_line == "RESULT: PASS"
+    elif case == "single-target-sibling-edited":
+        assert statuses == {"target_a": "WARN (baseline)"}
+        assert warn_lines and "target_a" in warn_lines[0]
         assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
     else:
-        assert statuses == {"core": "PASS", "slow": "WARN (timing)"}
-        assert result_line.startswith("RESULT: WARN -- timing VIOLATED")
+        assert statuses == {"target_a": "WARN (baseline)", "target_b": "PASS"}
+        assert warn_lines and "target_a" in warn_lines[0] and "target_b" not in warn_lines[0]
+        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
 
 
 _TIMING_POLICY_CASES = {
@@ -3876,7 +4047,7 @@ class TestIncompleteResourceResults:
     def test_baseline_failure_returns_before_current_matrix(self, tmp_path: Path):
         # This guards the execution-time return in ``ImplementationFlow._run_planned``:
         # it needs the baseline pass to fail after planning succeeded, and a real
-        # checkout cannot make the second worktree creation fail after the first.
+        # checkout cannot make the second export creation fail after the first.
         flow = AsicSynthesizeFlow()
         flow.parse_args(
             [

@@ -155,6 +155,20 @@ def _symlinked_generation(tmp_path: Path) -> tuple[Path, Path, str, str]:
     return tmp_path, generation, "a" * 32, "generation parent is a symlink"
 
 
+def _symlinked_booley_dir(tmp_path: Path) -> tuple[Path, Path, str, str]:
+    checkout = tmp_path / "work"
+    data = tmp_path / "external"
+    checkout.mkdir()
+    (data / ".runtime" / "g").mkdir(parents=True)
+    (checkout / ".booley").symlink_to(data, target_is_directory=True)
+    return (
+        checkout,
+        checkout / ".booley" / ".runtime" / "g",
+        "a" * 32,
+        "generation parent is a symlink",
+    )
+
+
 def _invalid_token(tmp_path: Path) -> tuple[Path, Path, str, str]:
     return tmp_path, tmp_path / "slot", "not-a-token", "invalid Doctor attempt token"
 
@@ -165,6 +179,7 @@ def _invalid_token(tmp_path: Path) -> tuple[Path, Path, str, str]:
         pytest.param(_symlinked_parent, marks=_SYMLINKS, id="symlinked-parent"),
         pytest.param(_outside_project, id="build-outside-project"),
         pytest.param(_symlinked_generation, marks=_SYMLINKS, id="symlinked-generation"),
+        pytest.param(_symlinked_booley_dir, marks=_SYMLINKS, id="symlinked-booley-dir"),
         pytest.param(_invalid_token, id="invalid-attempt-token"),
     ],
 )
@@ -411,35 +426,6 @@ def test_managed_runtime_view_validates_slot_against_checkout_root(tmp_path: Pat
     ) as view:
         assert (view / "fixture.hex").read_text(encoding="utf-8") == "bad\n"
     assert not view.exists()
-
-
-@_SYMLINKS
-def test_managed_runtime_view_follows_only_a_symlinked_booley_dir_entry(tmp_path: Path) -> None:
-    """A Codespace links ``/work/.booley``; links below the entry stay refused."""
-    checkout = tmp_path / "work"
-    data = tmp_path / "workspaces" / "repo"
-    elsewhere = tmp_path / "elsewhere"
-    for directory in (checkout, data, elsewhere):
-        directory.mkdir(parents=True)
-    (checkout / ".booley").symlink_to(data, target_is_directory=True)
-    booley_dir = checkout / ".booley"
-    _write_overlay(booley_dir)
-    run_cwd = checkout / "runtime-assets"
-    run_cwd.mkdir()
-    generation_parent = booley_dir / ".runtime" / "g"
-    generation_parent.mkdir(parents=True)
-
-    with selftest_overlay.managed_runtime_view(
-        checkout, booley_dir, "sim", run_cwd, generation_parent, "d" * 32
-    ) as view:
-        assert (view / "fixture.hex").read_text(encoding="utf-8") == "bad\n"
-    assert not view.exists()
-
-    (data / "linked").symlink_to(elsewhere, target_is_directory=True)
-    with pytest.raises(
-        selftest_overlay.SelftestOverlayError, match="generation parent is a symlink"
-    ):
-        selftest_overlay.doctor_runtime_view_path(checkout, booley_dir / "linked" / "g", "d" * 32)
 
 
 def test_sim_doctor_overlay_reads_the_checkouts_selftest(

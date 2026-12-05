@@ -37,7 +37,6 @@ from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import Attachment
 
 
 @pytest.fixture(autouse=True)
@@ -48,8 +47,8 @@ def _isolate_active_inventory(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _host_side(monkeypatch, fake_sandbox_attachment):
-    """Inspect as the host does, with an unknown Sandbox owner; in-runtime tests override it."""
+def _host_side(monkeypatch):
+    """Inspect as the host does; in-runtime tests override it."""
     place(monkeypatch, RuntimeLocation.HOST)
 
 
@@ -577,26 +576,11 @@ def test_spec_sharing_errors_are_retried(
         assert any("host issuance is invalid" in m and present in m for m in messages)
 
 
-_RELAY_HEADLESS = "run `booley session down`, then `booley session up --rebuild` on the host"
-_RELAY_VSCODE = (
-    f"close VS Code, then on the host run `docker stop {quote_arg('runtime-1')}` "
-    f"and `docker rm {quote_arg('runtime-1')}`, "
-    "run `booley session down` to remove the relay topology, "
-    "and reopen the folder in the container"
-)
+_RELAY_REPAIR = "run `booley session down`, then `booley session up --rebuild` on the host"
 
 
-@pytest.mark.parametrize(
-    ("case", "owner", "expected"),
-    [
-        ("missing", "headless", _RELAY_HEADLESS),
-        ("missing", "vscode", _RELAY_VSCODE),
-        ("missing", None, f"in VS Code, {_RELAY_VSCODE}; headless, {_RELAY_HEADLESS}"),
-        ("differs", "vscode", _RELAY_VSCODE),
-        ("differs", "docker-down", f"in VS Code, {_RELAY_VSCODE}; headless, {_RELAY_HEADLESS}"),
-    ],
-)
-def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case, owner, expected):
+@pytest.mark.parametrize("case", ["missing", "differs"])
+def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case):
     root, docker = live_sandbox.root, live_sandbox.docker
     issuance = replace(live_sandbox.issuance, relay_image_id="sha256:relay")
     profile = SimpleNamespace(
@@ -614,16 +598,8 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case, owne
     if case == "differs":
         docker.networks[resources_for_session(str(root.resolve())).private_network] = {}
 
-    def attachment(_root):
-        if owner == "docker-down":
-            raise session_runtime.SessionError("docker unavailable")
-        return {"vscode": Attachment.VSCODE, "headless": Attachment.HEADLESS}.get(owner)
-
-    # Each owner needs its own live Docker state; test_session_runtime.py covers that lookup.
-    monkeypatch.setattr(session_runtime, "sandbox_attachment", attachment)
-
     (failure,) = [i for i in _live_issuance(live_sandbox).findings if "relay" in i.message]
-    assert failure.fix == expected
+    assert failure.fix == _RELAY_REPAIR
 
 
 @pytest.mark.parametrize("spec", [None, "{"], ids=["missing", "unparsable"])

@@ -3,9 +3,10 @@ name: Release
 # No pull request code reaches the App key: only schedule and dispatch trigger this, and token
 # jobs run main's code, keep no credential and expand nothing in a script. A dispatched branch
 # brings its own copy of this file, so the `release` Environment must deploy from main only.
-# Re-run all jobs, never only failed ones: `prepare` alone would reuse the old decision. A
-# "not release base" readiness failure means main moved; re-run. A newer run cancels a
-# waiting one (GitHub keeps one pending run per group), never the running one.
+# Before `prepare` opens `release/<v>`, re-run all jobs (`prepare` alone would reuse the old
+# decision); after `prepare` succeeds, re-run only failed validation/status jobs. A "not release
+# base" readiness failure means main moved; re-run. A newer run cancels a waiting one (GitHub
+# keeps one pending run per group), never the running one.
 on:
   schedule:
     - cron: "0 6 * * 1" # Monday 06:00 UTC
@@ -97,6 +98,10 @@ jobs:
     timeout-minutes: 15
     environment: release
     permissions: {contents: read} # only the checkout; the App token writes
+    outputs:
+      branch: ${{ steps.open-pr.outputs.branch }}
+      candidate: ${{ steps.open-pr.outputs.candidate }}
+      pull_request: ${{ steps.open-pr.outputs.pull_request }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {ref: "${{ needs.readiness.outputs.release_base }}", persist-credentials: false}
@@ -126,21 +131,153 @@ jobs:
           permission-pull-requests: write
       # A failure after the pull request opens leaves it open.
       - name: Push the branch and open the pull request
+        id: open-pr
         env:
           VERSION: ${{ needs.readiness.outputs.version }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
-        run: python .github/scripts/release.py open-release-pr --target "${VERSION}"
+        run: >-
+          python .github/scripts/release.py open-release-pr --target "${VERSION}"
+          | tee -a "${GITHUB_OUTPUT}"
+
+  dispatch-validation:
+    needs: [readiness, prepare]
+    if: ${{ github.ref == 'refs/heads/main' && inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions: {contents: read}
+    outputs:
+      tests_run_id: ${{ steps.dispatch.outputs.tests_run_id }}
+      confidential_content_run_id: ${{ steps.dispatch.outputs.confidential_content_run_id }}
+      docker_publish_run_id: ${{ steps.dispatch.outputs.docker_publish_run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: main, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Create the release App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-actions: write
+          permission-contents: read
+      - name: Dispatch candidate validation workflows
+        id: dispatch
+        env:
+          VERSION: ${{ needs.readiness.outputs.version }}
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: >-
+          python .github/scripts/release.py dispatch-candidate-validation
+          --target "${VERSION}" --candidate "${CANDIDATE}"
+          | tee -a "${GITHUB_OUTPUT}"
+
+  wait-validation:
+    needs: [readiness, prepare, dispatch-validation]
+    if: ${{ github.ref == 'refs/heads/main' && inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions: {contents: read, actions: read}
+    outputs:
+      status: ${{ steps.wait.outputs.status }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: main, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Wait for candidate validation runs
+        id: wait
+        env:
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+          TESTS_RUN_ID: ${{ needs.dispatch-validation.outputs.tests_run_id }}
+          CONFIDENTIAL_RUN_ID: ${{ needs.dispatch-validation.outputs.confidential_content_run_id }}
+          DOCKER_RUN_ID: ${{ needs.dispatch-validation.outputs.docker_publish_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python .github/scripts/release.py wait-candidate-validation
+          --candidate "${CANDIDATE}" --tests-run-id "${TESTS_RUN_ID}"
+          --confidential-content-run-id "${CONFIDENTIAL_RUN_ID}"
+          --docker-publish-run-id "${DOCKER_RUN_ID}" --timeout-seconds 13800
+          | tee -a "${GITHUB_OUTPUT}"
+
+  candidate-status:
+    needs: [readiness, prepare, dispatch-validation, wait-validation]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.dry_run != true && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions: {contents: read, actions: read}
+    outputs:
+      outcome: ${{ steps.decide.outputs.outcome }}
+      state: ${{ steps.decide.outputs.state }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: main, persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.13"}
+      - name: Gather and decide candidate validation
+        id: decide
+        env:
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+          TESTS_RUN_ID: ${{ needs.dispatch-validation.outputs.tests_run_id }}
+          CONFIDENTIAL_RUN_ID: ${{ needs.dispatch-validation.outputs.confidential_content_run_id }}
+          DOCKER_RUN_ID: ${{ needs.dispatch-validation.outputs.docker_publish_run_id }}
+          WAIT_RESULT: ${{ needs.wait-validation.result }}
+          WAIT_OUTPUT: ${{ needs.wait-validation.outputs.status }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          evidence="${RUNNER_TEMP}/candidate-evidence.json"
+          decision="${RUNNER_TEMP}/candidate-decision"
+          python .github/scripts/release.py gather-candidate-evidence \
+            --candidate "${CANDIDATE}" --tests-run-id "${TESTS_RUN_ID}" \
+            --confidential-content-run-id "${CONFIDENTIAL_RUN_ID}" \
+            --docker-publish-run-id "${DOCKER_RUN_ID}" \
+            --wait-result "${WAIT_RESULT}" --wait-output "${WAIT_OUTPUT}" > "${evidence}"
+          python .github/scripts/release.py decide-candidate-validation \
+            --candidate "${CANDIDATE}" --evidence "${evidence}" > "${decision}"
+          cat "${decision}" >> "${GITHUB_OUTPUT}"
+          {
+            sed 's/^/- /' "${decision}"
+            printf '\n```json\n'
+            cat "${evidence}"
+            printf '```\n'
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Create the release App token
+        id: app-token
+        if: ${{ !cancelled() }}
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-statuses: write
+      - name: Set the candidate validation status
+        if: ${{ !cancelled() }}
+        env:
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+          STATE: ${{ steps.decide.outcome == 'success' && steps.decide.outputs.state || 'failure' }}
+          DESCRIPTION: ${{ steps.decide.outcome == 'success' && steps.decide.outputs.reason || 'candidate validation failed before a decision was reached' }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: >-
+          python .github/scripts/release.py set-candidate-status
+          --candidate "${CANDIDATE}" --state "${STATE}"
+          --description "${DESCRIPTION}" --target-url "${TARGET_URL}"
 
   notify:
-    needs: [readiness, prepare]
+    needs: [readiness, prepare, candidate-status]
     # Off for a hold, a quiet skip and a successful run, which only write the summary. In
     # a run that was not cancelled, a cancelled job is one that hit its time limit.
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.dry_run != true &&
       (contains(fromJSON('["failure","cancelled"]'), needs.readiness.result) ||
       contains(fromJSON('["failure","cancelled"]'), needs.prepare.result) ||
-      contains(fromJSON('["skip-for-cause","fail"]'), needs.readiness.outputs.outcome)) }}
+      contains(fromJSON('["failure","cancelled"]'), needs.candidate-status.result) ||
+      contains(fromJSON('["skip-for-cause","fail"]'), needs.readiness.outputs.outcome) ||
+      needs.candidate-status.outputs.outcome == 'fail') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -184,3 +321,14 @@ jobs:
           python .github/scripts/release.py notify --stage prepare
           --job-result "${JOB_RESULT}" --version "${VERSION}"
           --run-url "${RUN_URL}" --assignee "${MAINTAINER}"
+      - name: Report validation
+        env:
+          JOB_RESULT: ${{ needs.candidate-status.result }}
+          OUTCOME: ${{ needs.candidate-status.outputs.outcome }}
+          REASON: ${{ needs.candidate-status.outputs.reason }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
+        run: >-
+          python .github/scripts/release.py notify --stage validation
+          --job-result "${JOB_RESULT}" --outcome "${OUTCOME}" --reason "${REASON}"
+          --version "${VERSION}" --run-url "${RUN_URL}" --assignee "${MAINTAINER}"

@@ -54,25 +54,25 @@ def sweep_dead_run_directories(invocation: Path, project_root: Path) -> None:
         return
     for other in others:
         try:
-            with simulation_record_invocation_lock(other, booley_dir=entry):
-                _sweep_invocation(other, entry, project_data, main_dir)
+            with simulation_record_invocation_lock(other):
+                _sweep_invocation(other, project_data, main_dir)
         except LockContentionError:
             continue
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("cannot sweep run directories of %s: %s", other, exc)
 
 
-def _sweep_invocation(invocation: Path, entry: Path, project_data: Path, main_dir: Path) -> None:
+def _sweep_invocation(invocation: Path, project_data: Path, main_dir: Path) -> None:
     for record in sorted((invocation / "targets").glob("*/record")):
         try:
-            _sweep_record(record, entry, project_data, main_dir)
+            _sweep_record(record, project_data, main_dir)
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("cannot sweep run directories of %s: %s", record, exc)
 
 
-def _sweep_record(record: Path, entry: Path, project_data: Path, main_dir: Path) -> None:
+def _sweep_record(record: Path, project_data: Path, main_dir: Path) -> None:
     """Recover the lanes of one unfinished record, then remove its interrupted attempts' directories."""
-    store = SimulationRecordStore(record, booley_dir=entry)
+    store = SimulationRecordStore(record)
     if store.summary_path.exists():  # finished: its attempts already removed their directories
         return
     manifest = store.load_manifest()
@@ -82,13 +82,11 @@ def _sweep_record(record: Path, entry: Path, project_data: Path, main_dir: Path)
     attempts = store.interrupted_attempts(store.scan(manifest))
     if not attempts:
         return
-    recover_interrupted_lanes(
-        manifest, attempts, project_data, booley_dir=project_data, main_booley_dir=main_dir
-    )
+    recover_interrupted_lanes(manifest, attempts, project_data, main_booley_dir=main_dir)
     for work_item_id, document in attempts.items():
         try:  # one attempt at a time: a bad one never keeps the others' directories
             ((run, identity),) = interrupted_run_directories(
-                {work_item_id: document}, project_data, booley_dir=project_data
+                {work_item_id: document}, project_data
             )
             cleanup_interrupted_run_directory(
                 run, identity=identity, wait=False, refuse_links=True

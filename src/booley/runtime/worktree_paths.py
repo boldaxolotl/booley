@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 
 from booley.core import sandbox_layout
 from booley.core.booley_dir import (
-    own_booley_dir_relative,
+    BOOLEY_DIR_NAME,
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
 )
@@ -21,7 +21,7 @@ class BooleyDirMismatchError(ValueError):
 
 
 def worktree_state_dir(project_root: Path, *, booley_dir: Path | None = None) -> Path:
-    """Return the Booley Directory for worktrees and baselines: *booley_dir*, else the Main one.
+    """Return the Booley Directory for linked worktrees: *booley_dir*, else the Main one.
 
     A checkout-local spelling is used only when it names that same directory.
     """
@@ -105,7 +105,7 @@ def worktree_booley_dir(project_root: Path) -> PurePosixPath:
         BooleyDirMismatchError: ``BOOLEY_DIR`` names any other directory.
     """
     root = Path(os.path.normpath(project_root.absolute()))
-    relative = own_booley_dir_relative(root)
+    relative = PurePosixPath(BOOLEY_DIR_NAME)
     own = root / relative
     ambient = os.environ.get("BOOLEY_DIR")
     if ambient:

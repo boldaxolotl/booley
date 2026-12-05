@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import TypeVar, cast
 
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.flows.artifact_durability import (
     discard_published_staging,
     discard_staged_files,
@@ -117,7 +116,7 @@ def _invocation_of(simulation_record_root: Path) -> Path | None:
     return None
 
 
-def _require_safe_parents(path: Path, root: Path, booley_dir: Path | None = None) -> None:
+def _require_safe_parents(path: Path, root: Path) -> None:
     try:
         path.absolute().relative_to(root.absolute())
     except ValueError as exc:
@@ -126,7 +125,7 @@ def _require_safe_parents(path: Path, root: Path, booley_dir: Path | None = None
     current = Path(absolute.anchor)
     for component in absolute.parts[1:]:
         current /= component
-        if is_report_link(current) and not is_booley_dir_entry(current, booley_dir):
+        if is_report_link(current):
             raise SimulationRecordIntegrityError(f"record path contains a link: {current}")
 
 
@@ -137,18 +136,12 @@ def _create_immutable(path: Path, raw: bytes) -> None:
 class SimulationRecordStore:
     """Append-only authoritative storage rooted at one ``record`` directory."""
 
-    def __init__(
-        self, simulation_record_directory: Path, *, booley_dir: Path | None = None
-    ) -> None:
+    def __init__(self, simulation_record_directory: Path) -> None:
         self.root = simulation_record_directory.absolute()
-        # The one link component the store may cross (#2191); ``None`` is strict.
-        self.booley_dir = booley_dir
 
     def _read(self, path: Path, *, limit: int) -> bytes:
         discard_published_staging(path)
-        return read_bounded(
-            path, limit=limit, error=SimulationRecordIntegrityError, booley_dir=self.booley_dir
-        )
+        return read_bounded(path, limit=limit, error=SimulationRecordIntegrityError)
 
     def _decode_located(self, decode: Callable[[bytes], _T], path: Path, limit: int) -> _T:
         """Read and decode one record; a Booley 0.3.0 refusal names its invocation."""
@@ -175,12 +168,12 @@ class SimulationRecordStore:
 
     def publish_manifest(self, manifest: SimulationRecordManifest) -> str:
         raw = encode_simulation_record_manifest(manifest)
-        _require_safe_parents(self.manifest_path, self.root, self.booley_dir)
+        _require_safe_parents(self.manifest_path, self.root)
         _create_immutable(self.manifest_path, raw)
         return manifest_digest(manifest)
 
     def load_manifest(self) -> SimulationRecordManifest:
-        _require_safe_parents(self.manifest_path, self.root, self.booley_dir)
+        _require_safe_parents(self.manifest_path, self.root)
         return self._decode_located(
             decode_simulation_record_manifest, self.manifest_path, MANIFEST_MAX_BYTES
         )
@@ -195,11 +188,11 @@ class SimulationRecordStore:
         Holding it, discard the staged files a killed publication left in the
         record and its Target directory: only the lock holder writes there.
         """
-        _require_safe_parents(self.root, self.root, self.booley_dir)
+        _require_safe_parents(self.root, self.root)
         if not self.root.is_dir():
             raise SimulationRecordIntegrityError("Simulation Record directory disappeared")
         path = self.root / ".lock"
-        _require_safe_parents(path, self.root, self.booley_dir)
+        _require_safe_parents(path, self.root)
         with path.open("a+", encoding="utf-8") as stream, nonblocking_file_lock(stream):
             discard_staged_files(self.root.parent)
             for staged in self.root.glob(".summary.json.*.tmp"):
@@ -307,7 +300,7 @@ class SimulationRecordStore:
             attempt,
             result,
             self._load_shared_bundle(directory, result),
-            _load_build_execution(directory, result.document, self.booley_dir),
+            _load_build_execution(directory, result.document),
         )
 
     def _load_shared_bundle(self, directory: Path, result: BundleBuildResult) -> SimulatorBundle:
@@ -329,7 +322,7 @@ class SimulationRecordStore:
     ) -> Path:
         """Durably create a contained attempt sidecar without replacing an existing firing."""
         path = directory / "pre-sim" / f"{ordinal:04d}.json"
-        _require_safe_parents(path, self.root, self.booley_dir)
+        _require_safe_parents(path, self.root)
         if len(raw) > MANIFEST_MAX_BYTES:
             raise SimulationRecordIntegrityError("Pre-Sim Commands evidence exceeds byte limit")
         _create_immutable(path, raw)
@@ -410,7 +403,7 @@ class SimulationRecordStore:
         return tuple(firings)
 
     def _publish(self, path: Path, value: _T, encoder: Callable[[_T], bytes]) -> Path:
-        _require_safe_parents(path, self.root, self.booley_dir)
+        _require_safe_parents(path, self.root)
         _create_immutable(path, encoder(value))
         return path
 
@@ -559,14 +552,12 @@ class SimulationRecordStore:
         raw = canonical_json_bytes(document)
         if len(raw) > MANIFEST_MAX_BYTES:
             raise SimulationRecordIntegrityError("summary exceeds size ceiling")
-        _require_safe_parents(self.summary_path, self.root, self.booley_dir)
+        _require_safe_parents(self.summary_path, self.root)
         atomic_replace_bytes(self.summary_path, raw)
         return json.loads(raw)
 
 
-def collect_pre_sim_firings(
-    *manifest_paths: Path, booley_dir: Path | None = None
-) -> tuple[PreSimFiring, ...]:
+def collect_pre_sim_firings(*manifest_paths: Path) -> tuple[PreSimFiring, ...]:
     """Read each named record's Pre-Sim firings; the only entry that does.
 
     Deduplicates by full firing identity ``(campaign_id, work_item_id,
@@ -578,7 +569,7 @@ def collect_pre_sim_firings(
         refuse_older_manifest_path(path)
         if path.name != "manifest.json" or path.parent.name != RECORD_DIRECTORY:
             raise SimulationRecordIntegrityError("expected exact Simulation Record manifest path")
-        store = SimulationRecordStore(path.parent, booley_dir=booley_dir)
+        store = SimulationRecordStore(path.parent)
         manifest = store.load_manifest()
         recovery = store.scan(manifest, manifest_digest(manifest))
         for firing in store._simulation_record_firings(manifest, recovery):
@@ -610,16 +601,12 @@ def _variant_digest(build_variant_id: str) -> str:
     return digest
 
 
-def _load_build_execution(
-    directory: Path, result: Mapping[str, object], booley_dir: Path | None = None
-) -> Mapping[str, object]:
+def _load_build_execution(directory: Path, result: Mapping[str, object]) -> Mapping[str, object]:
     references = cast(tuple[Mapping[str, object], ...], result["evidence"])
     (match,) = [item for item in references if item["kind"] == "simulation_build_execution"]
     path = directory / cast(str, match["path"])
     discard_published_staging(path)
-    document = read_json_object(
-        path, limit=RECORD_MAX_BYTES, error=SimulationRecordIntegrityError, booley_dir=booley_dir
-    )
+    document = read_json_object(path, limit=RECORD_MAX_BYTES, error=SimulationRecordIntegrityError)
     if document.get("$schema") != "booley.simulation-build-execution/v1":
         raise SimulationRecordIntegrityError("build execution evidence schema disagrees")
     return document

@@ -3,23 +3,28 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import runpy
 import shutil
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from booley.core.booley_layout import layout_metadata
 from booley.core.host_shell import quote_arg
+from booley.core.worktree_lock import worktree_mutation_lock
 from booley.harness import booley as tlr
 from booley.harness import worktree_cmd
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.project_runtime_git_support import NEW_RUNTIME_PATHS
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
+from tests.time_budget import hang_guard_s
 
 
 def test_worktree_requires_a_subcommand(capsys) -> None:
@@ -262,22 +267,109 @@ def test_prepare_links_the_root_guidance_to_the_worktrees_own_file(
     assert not any(name in status for name in names)
 
 
-def test_prepare_warns_when_the_link_step_cannot_take_the_layout_gate(
+def test_prepare_warns_when_the_link_step_cannot_take_the_worktree_lock(
     project: Path, capsys
 ) -> None:
     _write(project / ".booley" / "AGENTS.md", "# Guidance\n")
-    # A hook that leaves an interrupted directory migration, which the second gate refuses.
-    journal = layout_metadata(project) / "directory-migration.json"
+    # A hook that replaces the lock file with a directory so _link_root_guidance cannot open it.
+    lock_path = layout_metadata(project) / "worktree-mutation.lock"
     _write(
         project / ".booley" / "hooks/post-setup.py",
-        f"import pathlib\npathlib.Path({str(journal)!r}).write_text('{{}}')\n",
+        (
+            "import pathlib\n"
+            f"p = pathlib.Path({str(lock_path)!r})\n"
+            "p.unlink(missing_ok=True)\n"
+            "p.mkdir()\n"
+        ),
     )
     worktree = _git_worktree(project, "t3-locked")
 
     assert _prepare(worktree) == 0
 
-    assert "WARNING: root guidance links not created: interrupted" in capsys.readouterr().err
+    assert "WARNING: root guidance links not created:" in capsys.readouterr().err
     assert not os.path.lexists(worktree / "AGENTS.md")
+
+
+def _wait_until(predicate, *, label: str) -> None:
+    deadline = time.monotonic() + hang_guard_s()
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {label}")
+
+
+@pytest.mark.parametrize("phase", ["prepare", "rollback"])
+def test_worktree_changes_of_one_project_wait_for_each_other(
+    versioned_project: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture, phase: str
+) -> None:
+    caplog.set_level(logging.WARNING, logger="booley.core.worktree_lock")
+    worktree = _git_worktree(versioned_project, f"t3-serial-{phase}")
+
+    if phase == "prepare":
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with worktree_mutation_lock(versioned_project):
+                future = pool.submit(_prepare, worktree)
+                _wait_until(lambda: "waiting up to" in caplog.text, label="prepare lock wait")
+                assert not (worktree / ".booley").exists()
+                assert not future.done()
+            code = future.result(timeout=hang_guard_s())
+        assert code == 0
+        assert (worktree / ".booley").is_dir()
+        return
+
+    entered = tmp_path / "hook-entered"
+    release = tmp_path / "hook-release"
+    _commit_hook(
+        versioned_project / ".booley",
+        (
+            "import pathlib, sys, time\n"
+            f"pathlib.Path({str(entered)!r}).write_bytes(b'1')\n"
+            f"deadline = time.monotonic() + {hang_guard_s()!r}\n"
+            f"while time.monotonic() < deadline and not pathlib.Path({str(release)!r}).exists():\n"
+            "    time.sleep(0.02)\n"
+            "sys.exit(3)\n"
+        ),
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_prepare, worktree)
+        _wait_until(entered.exists, label="post-setup hook entry")
+        with worktree_mutation_lock(versioned_project):
+            release.write_bytes(b"1")
+            _wait_until(lambda: "waiting up to" in caplog.text, label="rollback lock wait")
+            assert (worktree / ".booley").is_dir()
+            assert not future.done()
+        code = future.result(timeout=hang_guard_s())
+    assert code == 1
+    assert not (worktree / ".booley").exists()
+
+
+@pytest.mark.parametrize(
+    "leftover", ["beside-current", "directory-only", "journal", "environment", "selection"]
+)
+def test_prepare_refuses_a_0_3_leftover(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys, leftover: str
+) -> None:
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_PROJECT_DIR", raising=False)
+    worktree = _git_worktree(project, f"t3-{leftover}")
+    if leftover == "beside-current":
+        (project / ".booley_project").mkdir()
+    elif leftover == "directory-only":
+        (project / ".booley").rename(project / ".booley_project")
+    elif leftover == "journal":
+        journal = project / ".git" / "booley" / "directory-migration.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_bytes(b"{}\n")
+    elif leftover == "environment":
+        monkeypatch.setenv("BOOLEY_PROJECT_DIR", "")
+    else:
+        monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley_project"))
+
+    assert _prepare(worktree) == 1
+    assert "upgrade through Booley 0.4.x" in capsys.readouterr().err
+    assert not (worktree / ".booley").exists()
 
 
 def test_prepare_warns_when_a_root_guidance_link_cannot_be_made(project: Path, capsys) -> None:

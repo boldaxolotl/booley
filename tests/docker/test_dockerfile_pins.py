@@ -63,7 +63,6 @@ _SYMBOLIC_PARENTS = frozenset(
         "booley-standard-substrate",
         "booley-substrate",
         "booley-project-parent",
-        "booley-layout-parent",
     }
 )
 
@@ -92,11 +91,7 @@ _MANUAL_PINS: dict[str, tuple[str, frozenset[str], frozenset[str]]] = {
 }
 
 # Build inputs with a default that name no upstream dependency.
-_NOT_PINS = {
-    ("Dockerfile.project-data-layout", "BOOLEY_LAYOUT_USER"): (
-        "build input: src/booley/harness/image_lifecycle.py always passes it as a build argument"
-    )
-}
+_NOT_PINS: dict[tuple[str, str], str] = {}
 
 
 def _is_real_default(default: str | None) -> bool:

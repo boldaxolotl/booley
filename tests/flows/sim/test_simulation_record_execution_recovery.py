@@ -397,35 +397,25 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
 
 
 @pytest.mark.parametrize("linked", ["entry", "below"])
-def test_store_follows_only_the_booley_dir_entry(tmp_path, linked):
-    """#2191: a Simulation Record store crosses the Booley Directory link, never a link below it."""
+def test_store_refuses_any_symlink(tmp_path, linked):
     project = tmp_path / "project"
     project.mkdir()
     entry = project / ".booley"
-    symlinked_booley_dir(project, tmp_path / "external")
-    if linked == "below":
-        # A link below the entry (flow-reports) stays refused.
+    if linked == "entry":
+        symlinked_booley_dir(project, tmp_path / "external")
+        (entry / "flow-reports").mkdir()
+    else:
+        entry.mkdir()
         outside = tmp_path / "outside"
         outside.mkdir()
         symlink_or_skip(entry / "flow-reports", outside, target_is_directory=True)
-    else:
-        (entry / "flow-reports").mkdir()
     store = SimulationRecordStore(
-        entry / "flow-reports" / "sim" / "1" / "targets" / "sim" / "record", booley_dir=entry
+        entry / "flow-reports" / "sim" / "1" / "targets" / "sim" / "record"
     )
     manifest = _manifest_for(("smoke",))
 
-    if linked == "below":
-        with pytest.raises(SimulationRecordIntegrityError, match="contains a link"):
-            store.publish_manifest(manifest)
-        return
-    digest = store.publish_manifest(manifest)
-    assert store.load_manifest().document == manifest.document
-    assert store.manifest_sha256() == digest
-    store.regenerate_summary()
-    assert json.loads(store.summary_path.read_text())["complete"] is False
-    with store.mutation_lock():
-        assert (store.root / ".lock").exists()
+    with pytest.raises(SimulationRecordIntegrityError, match="contains a link"):
+        store.publish_manifest(manifest)
 
 
 @pytest.mark.parametrize(

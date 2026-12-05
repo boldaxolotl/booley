@@ -81,8 +81,8 @@ def checkout_report_root(project_root: Path) -> str | None:
     from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
     try:
-        # Resolved like the common directory the Dashboard scans from: a symlinked
-        # ``.booley`` is outside that scan root under its lexical name.
+        # Resolved like the common directory the Dashboard scans from so a symlinked
+        # workspace matches its canonical scan root.
         return str(resolve_checkout_booley_dir(project_root).resolve())
     except (OSError, ValueError, RuntimeError):
         return None

@@ -1,4 +1,4 @@
-"""Read-only layout/refusal boundary for the Booley Directory transition."""
+"""Read-only layout and refusal boundary for the Booley Directory."""
 
 from __future__ import annotations
 
@@ -34,8 +34,21 @@ GOAL_ID_PATTERN = re.compile(rf"(?P<slug>{GOAL_SLUG_PATTERN.pattern})-\d{{8}}T\d
 GOAL_RECORD_LOGS_DIR = "logs"
 
 
+UPGRADE_THROUGH_0_4 = (
+    "upgrade through Booley 0.4.x and run its `booley init` first, then upgrade to this release"
+)
+
+
 class BooleyLayoutError(RuntimeError):
     """Project layout requires explicit initialization or human reconciliation."""
+
+
+def retired_layout_error(subject: str) -> BooleyLayoutError:
+    """The one refusal for a Booley 0.3.x leftover, which this release does not migrate."""
+    return BooleyLayoutError(
+        f"{subject} is retired: this release does not migrate Booley 0.3.x "
+        f"Projects; {UPGRADE_THROUGH_0_4}"
+    )
 
 
 class SymlinkedBooleyDirError(BooleyLayoutError):
@@ -61,21 +74,18 @@ class Layout(StrEnum):
 
     ABSENT = "absent"
     CURRENT = "current"
-    RETIRED = "migration-needed"
 
 
 def validate_environment() -> None:
     """Reject the obsolete selection variable even when it is empty."""
     if RETIRED_ENV in os.environ:
-        raise BooleyLayoutError(f"{RETIRED_ENV} is retired; unset it and use BOOLEY_DIR")
+        raise retired_layout_error(RETIRED_ENV)
 
 
 def reject_retired_path(path: Path) -> None:
     """An explicit selection cannot bypass the hard cut."""
     if RETIRED_DIR_NAME in path.parts:
-        raise BooleyLayoutError(
-            f"{path} needs migration to {BOOLEY_DIR_NAME}; run `booley init` from its Project Root"
-        )
+        raise retired_layout_error(str(path))
     if any(
         a == BOOLEY_DIR_NAME and b == "project"
         for a, b in zip(path.parts, path.parts[1:], strict=False)
@@ -121,35 +131,26 @@ def reject_project_dir_config(root: Path) -> None:
 
 
 def classify_layout(root: Path) -> Layout:
-    """Classify a checkout; collisions and unsupported layouts always refuse."""
+    """Classify a checkout; unsafe and unsupported layouts always refuse."""
     reject_project_dir_config(root)
-    current, retired = root / BOOLEY_DIR_NAME, root / RETIRED_DIR_NAME
+    current = root / BOOLEY_DIR_NAME
     if current.is_symlink():
         raise SymlinkedBooleyDirError(current)
     _safe_directory(current)
-    _safe_directory(retired)
-    if _present(current) and _present(retired):
-        raise BooleyLayoutError(
-            f"both Booley Directories exist: {retired} and {current}; preserve both trees. "
-            "Run migration before pulling a tracked rename; do not `git add -A` local "
-            "runtime state. See the changelog's manual recovery procedure."
-        )
     if current.is_dir():
         if _present(current / "project") or is_booley_source_checkout(current):
             raise BooleyLayoutError(f"unsupported older Booley source/project layout at {current}")
         return Layout.CURRENT
-    return Layout.RETIRED if retired.is_dir() else Layout.ABSENT
+    return Layout.ABSENT
 
 
 def require_current_layout(root: Path) -> None:
-    """Diagnose local old-only Projects before ancestor/config/cache fallbacks."""
-    if pending_journal(root) is not None:
-        raise BooleyLayoutError(f"interrupted directory migration at {root}; run `booley init`")
-    if classify_layout(root) is Layout.RETIRED:
-        raise BooleyLayoutError(
-            f"{root / RETIRED_DIR_NAME} needs migration to {root / BOOLEY_DIR_NAME}; "
-            "run `booley init` from the Project Root"
-        )
+    """Refuse any local Booley 0.3.x leftover before ancestor, config, or cache fallbacks."""
+    if (journal := pending_journal(root)) is not None:
+        raise retired_layout_error(f"the interrupted migration journal {journal}")
+    if _present(root / RETIRED_DIR_NAME):
+        raise retired_layout_error(str(root / RETIRED_DIR_NAME))
+    classify_layout(root)
 
 
 def validate_selection(path: Path) -> None:
@@ -171,9 +172,7 @@ def git_common_directory(root: Path) -> Path | None:
         admin = Path(raw.removeprefix("gitdir: "))
         marker = admin if admin.is_absolute() else root / admin
         if not marker.is_dir() and RETIRED_DIR_NAME in marker.parts:
-            raise BooleyLayoutError(
-                "interrupted directory migration left a retired Git pointer; run `booley init` from the primary Project Root"
-            )
+            raise retired_layout_error(f"the Git pointer {root / '.git'}")
         common = marker / "commondir"
         if common.is_file():
             marker = (marker / common.read_text(encoding="utf-8").strip()).resolve()
@@ -183,11 +182,12 @@ def git_common_directory(root: Path) -> Path | None:
 
 
 def layout_metadata(root: Path) -> Path:
-    """Stable coordination state outside the moved directory and non-Git RTL trees."""
+    """Stable Project coordination state outside the Booley Directory and non-Git RTL trees."""
     common = git_common_directory(root)
     if common is not None:
         return common / "booley"
     key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()
+    # Keep the 0.4.x directory name so a leftover non-Git migration journal is still found.
     return config_dir() / "directory-migrations" / key
 
 
@@ -196,14 +196,14 @@ def ensure_layout_metadata(root: Path) -> Path:
     directory = layout_metadata(root)
     if git_common_directory(root) is None:
         return PrivateStore(
-            directory, config_dir().parent, "directory migration", BooleyLayoutError
+            directory, config_dir().parent, "Project coordination", BooleyLayoutError
         ).ensure_directory()
     directory.mkdir(parents=True, exist_ok=True)
     return directory
 
 
 def pending_journal(root: Path) -> Path | None:
-    """Find a pending migration without invoking Git or creating files."""
+    """Find a leftover 0.4.x migration journal without invoking Git or creating files."""
     journal = layout_metadata(root) / "directory-migration.json"
     return journal if journal.is_file() else None
 

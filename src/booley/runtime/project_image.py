@@ -43,29 +43,14 @@ logger = logging.getLogger(__name__)
 __all__ = ["is_managed_sandbox_image", "project_image_name", "project_sandbox_image"]
 
 BASE_IMAGE = SANDBOX_IMAGE
-LABEL_LAYOUT_REFERENCE = "io.booley.project-data.layout-reference"
 MANAGED_PROJECT_PARENT = "booley-project-parent"
 
 
 def is_managed_sandbox_image(project_root: Path, image: str) -> bool:
     """Return whether Booley owns the selected image's provenance contract."""
-    return (
-        image == project_image_name(project_root)
-        or image.startswith(project_image_name(project_root) + "-")
-        or (
-            image.startswith(project_layout_prefix(project_root))
-            and re.fullmatch(
-                r"[0-9a-f]{16}", image.removeprefix(project_layout_prefix(project_root))
-            )
-            is not None
-        )
+    return image == project_image_name(project_root) or image.startswith(
+        project_image_name(project_root) + "-"
     )
-
-
-def project_layout_prefix(project_root: Path) -> str:
-    """Namespace internal layout tags by the complete Project Root identity."""
-    owner = hashlib.sha256(str(project_root.resolve()).encode()).hexdigest()[:24]
-    return f"{project_image_name(project_root)}-layout-{owner}-"
 
 
 # Packages the base sandbox image pins and manages (ADR 0019). A project
@@ -407,13 +392,6 @@ def managed_project_image_files(
     )
 
 
-def _layout_layers(record: dict) -> object:
-    rootfs = record.get("RootFS")
-    if not isinstance(rootfs, dict):
-        raise RuntimeError("Booley Directory layout filesystem ancestry is missing")
-    return rootfs.get("Layers")
-
-
 @lru_cache(maxsize=256)
 def project_data_alias_capable(image_id: str) -> bool:
     """Probe an image's root-owned Booley Directory mount point: alias True, directory False.
@@ -495,224 +473,6 @@ def probe_docker_host_memory(image: str) -> HostMemory:
         return parse_meminfo(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError, DockerImageError) as exc:
         raise DockerImageError(f"cannot read the Docker host's swap with {image}: {exc}") from exc
-
-
-@dataclass(frozen=True, slots=True)
-class LayoutTopology:
-    """Resolved external Booley Directory inputs for one Project's layout derivative."""
-
-    project_root: Path
-    booley_dir: Path
-    recipe: Path
-    recipe_fingerprint: str
-
-    def identity(self, parent_id: str) -> tuple[str, str]:
-        """Return the layout tag and effective-inputs hash for one immutable parent."""
-        identity = hashlib.sha256(
-            f"{self.project_root}|external-directory|{self.booley_dir}|{parent_id}"
-            f"|{self.recipe_fingerprint}".encode()
-        ).hexdigest()
-        return f"{project_layout_prefix(self.project_root)}{identity[:16]}", identity
-
-
-def layout_recipe() -> Path:
-    """Return the one trusted layout recipe path (resolved at call time)."""
-    from booley.runtime.paths import docker_data_dir
-
-    return docker_data_dir() / "Dockerfile.project-data-layout"
-
-
-def layout_topology(project_root: Path) -> LayoutTopology | None:
-    """Derive the layout inputs once; ``None`` unless the Booley Directory is external."""
-    from booley.runtime.booley_dir import resolve_booley_dir
-    from booley.runtime.image_provenance import resolve_recipe_fingerprint
-
-    root = project_root.resolve()
-    try:
-        selected = resolve_booley_dir(root)
-    except (FileNotFoundError, ValueError):
-        return None
-    data = selected.resolve()
-    if data == (root / ".booley").resolve() or selected.is_relative_to(root):
-        return None
-    if data.is_relative_to(root):
-        return None
-    recipe = layout_recipe()
-    return LayoutTopology(root, data, recipe, resolve_recipe_fingerprint((recipe,)))
-
-
-def inspect_layout_image(image: str, *, executable: str = "docker") -> dict:
-    """Read bounded Docker configuration and immutable identity for a layout build."""
-
-    def run(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
-        return run_captured_bounded([executable, *args], timeout=timeout)
-
-    failed = f"cannot inspect Booley Directory layout image {image}"
-    try:
-        return docker_cli.inspect(run, "image", image, timeout=30)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"{failed}: {exc}") from exc
-    except docker_cli.InspectError as exc:
-        if exc.result is not None:
-            raise RuntimeError(f"{failed}: {docker_cli.failure_detail(exc.result)}") from exc
-        raise RuntimeError(
-            f"invalid Booley Directory layout image inspection: {image}: {exc.__cause__}"
-        ) from exc
-
-
-def layout_image_user(parent: dict) -> str:
-    """Return a safe USER build argument while retaining default-root semantics."""
-    config = parent.get("Config")
-    user = config.get("User", "") if isinstance(config, dict) else None
-    if not isinstance(user, str) or (
-        user and re.fullmatch(r"[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?", user) is None
-    ):
-        raise RuntimeError("Booley Directory layout parent has an unsupported User configuration")
-    return user or "root"
-
-
-def verify_layout_image(parent: dict, candidate: dict, *, executable: str = "docker") -> None:
-    """Reject changed runtime configuration or a substituted Docker parent."""
-    original, actual = parent.get("Config"), candidate.get("Config")
-    if not isinstance(original, dict) or not isinstance(actual, dict):
-        raise RuntimeError("Booley Directory layout image configuration is missing")
-    _verify_layout_labels(original, actual)
-    for key in ("Architecture", "Os", "Variant"):
-        if parent.get(key) != candidate.get(key):
-            raise RuntimeError("Booley Directory layout derivative changed parent platform")
-    left, right = dict(original), dict(actual)
-    left.pop("Labels", None)
-    right.pop("Labels", None)
-    if not left.get("User") and right.get("User") == "root":
-        left["User"] = "root"
-    if left != right:
-        raise RuntimeError(
-            "Booley Directory layout derivative changed parent runtime configuration"
-        )
-    before = _layout_layers(parent)
-    after = _layout_layers(candidate)
-    if (
-        not isinstance(before, list)
-        or not isinstance(after, list)
-        or len(after) != len(before) + 1
-        or after[: len(before)] != before
-    ):
-        raise RuntimeError("Booley Directory layout derivative has a substituted parent")
-    parent_id, child_id = parent.get("Id"), candidate.get("Id")
-    if (
-        not isinstance(parent_id, str)
-        or not parent_id
-        or not isinstance(child_id, str)
-        or not child_id
-    ):
-        raise RuntimeError("Booley Directory layout immutable identity is missing")
-    _verify_layout_history(parent_id, child_id, executable)
-    _probe_layout_directory(child_id, executable=executable)
-
-
-@lru_cache(maxsize=256)
-def verify_layout_parent_identity(
-    image_id: str, parent_id: str, executable: str = "docker"
-) -> None:
-    """Cache successful immutable parent/configuration/ancestry layout proofs."""
-    parent = inspect_layout_image(parent_id, executable=executable)
-    child = inspect_layout_image(image_id, executable=executable)
-    if parent.get("Id") != parent_id or child.get("Id") != image_id:
-        raise RuntimeError("Booley Directory layout inspection changed immutable identity")
-    verify_layout_image(parent, child, executable=executable)
-
-
-def _verify_layout_labels(original: dict, actual: dict) -> None:
-    from booley.runtime import image_provenance as provenance
-
-    mutable_labels = {
-        provenance.LABEL_SCHEMA,
-        provenance.LABEL_ARTIFACT_ROLE,
-        provenance.LABEL_EFFECTIVE_INPUTS,
-        provenance.LABEL_RECIPE_FINGERPRINT,
-        provenance.LABEL_PARENT_ARTIFACT,
-        provenance.LABEL_PARENT_ARTIFACT_KIND,
-        provenance.LABEL_BUILD_ORIGIN,
-        provenance.LABEL_LOGICAL_SELECTION_FINGERPRINT,
-        LABEL_LAYOUT_REFERENCE,
-    }
-    original_labels = original.get("Labels") or {}
-    actual_labels = actual.get("Labels") or {}
-    if not isinstance(original_labels, dict) or not isinstance(actual_labels, dict):
-        raise RuntimeError("Booley Directory layout image labels are invalid")
-    retained = {key: value for key, value in original_labels.items() if key not in mutable_labels}
-    resulting = {key: value for key, value in actual_labels.items() if key not in mutable_labels}
-    if retained != resulting:
-        raise RuntimeError("Booley Directory layout derivative changed parent payload labels")
-
-
-def _probe_layout_directory(image_id: str, *, executable: str = "docker") -> None:
-    target = sandbox_layout.BOOLEY_DIR_TARGET
-    try:
-        result = run_captured_bounded(
-            [
-                executable,
-                "run",
-                "--rm",
-                "--pull=never",
-                "--network=none",
-                "--entrypoint=sh",
-                "--user=0:0",
-                image_id,
-                "-c",
-                f'test -d {target} && ! test -L {target} && test "$(stat -c %u {target})" = 0',
-            ],
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"cannot verify Booley Directory layout directory: {exc}") from exc
-    if result.returncode:
-        raise RuntimeError(
-            "Booley Directory layout derivative lacks its root-owned alias directory"
-        )
-
-
-def _image_history(image_id: str, executable: str) -> list[str]:
-    try:
-        result = run_captured_bounded(
-            [executable, "history", "--no-trunc", "--format", "{{.CreatedBy}}", image_id],
-            timeout=30,
-        )
-        result.check_returncode()
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"cannot verify Booley Directory layout build history: {exc}") from exc
-    if len(result.stdout) > 1_048_576:
-        raise RuntimeError("Booley Directory layout build history exceeds bounds")
-    return result.stdout.splitlines()
-
-
-def _verify_layout_history(parent_id: str, image_id: str, executable: str) -> None:
-    before, after = _image_history(parent_id, executable), _image_history(image_id, executable)
-    if not before or len(after) <= len(before) or after[-len(before) :] != before:
-        raise RuntimeError("Booley Directory layout build history has a substituted parent")
-    try:
-        recipe = layout_recipe().read_text()
-        run = recipe.split("RUN ", 1)[1].split("\nUSER ", 1)[0].replace("\\\n", " ")
-    except (OSError, IndexError, UnicodeError) as exc:
-        raise RuntimeError(
-            "Booley Directory layout trusted recipe is unavailable or malformed"
-        ) from exc
-    expected = " ".join(run.split())
-    commands = []
-    for original in after[: -len(before)]:
-        entry = original
-        if "#(nop)" in entry:
-            entry = entry.split("#(nop)", 1)[1].strip()
-        if entry.startswith(("USER ", "ARG ", "LABEL ")):
-            continue
-        if "/bin/sh -c " not in entry:
-            raise RuntimeError(
-                "Booley Directory layout build history contains an unknown operation"
-            )
-        command = entry.split("/bin/sh -c ", 1)[1].removesuffix(" # buildkit")
-        commands.append(" ".join(command.split()))
-    if commands != [expected]:
-        raise RuntimeError("Booley Directory layout build history differs from its trusted recipe")
 
 
 # ---------------------------------------------------------------------------

@@ -155,12 +155,12 @@ def _pre_sim_environment(
     try:
         # The checkout's own directory, not the selected one: a linked worktree
         # inside the Sandbox must not be handed the Main Booley Directory.
-        own_booley_dir = resolve_checkout_booley_dir(root)
+        checkout_dir = resolve_checkout_booley_dir(root)
     except (OSError, RuntimeError, ValueError):
         cache_root = build_root / "python-artifacts"
     else:
-        environment["BOOLEY_DIR"] = str(own_booley_dir)
-        cache_root = own_booley_dir / ".runtime" / "python-artifacts"
+        environment["BOOLEY_DIR"] = str(checkout_dir)
+        cache_root = checkout_dir / ".runtime" / "python-artifacts"
     scope = f"pre-sim:{handle.selector}:{resolved_run_cwd}:{' '.join(test_names)}"
     return relocate_python_artifacts(environment, cache_root, pytest_scope=scope)
 

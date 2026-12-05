@@ -24,9 +24,8 @@ import os
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from booley.core.booley_dir_links import lexical_booley_path
 from booley.core.booley_layout import (
     BOOLEY_DIR_NAME,
     SymlinkedBooleyDirError,
@@ -88,21 +87,17 @@ def _is_non_project_home_entry(candidate: Path) -> bool:
     )
 
 
-def _validate_walkup_layout(current: Path) -> None:
+def _validate_walkup_layout(current: Path, *, allow_symlink: bool = False) -> None:
     """Local retired layouts outrank ancestor selections, including warmed caches."""
     for parent in (current, *current.parents):
         candidate = parent / BOOLEY_DIR_NAME
         if not (candidate.is_symlink() and _is_non_project_home_entry(candidate)):
-            require_current_layout(parent)
+            try:
+                require_current_layout(parent)
+            except SymlinkedBooleyDirError:
+                if not allow_symlink:
+                    raise
         if candidate.is_dir():
-            break
-
-
-def _reject_walkup_project_dir(current: Path) -> None:
-    """Refuse ``[project].dir`` on the walk-up path even when ``BOOLEY_DIR`` is set."""
-    for parent in (current, *current.parents):
-        reject_project_dir_config(parent)
-        if (parent / BOOLEY_DIR_NAME).is_dir() or (parent / ".git").exists():
             break
 
 
@@ -123,6 +118,15 @@ def _environment_selection() -> Path | None:
     return None
 
 
+def require_supported_layout(checkout_root: Path) -> None:
+    """Refuse a 0.3.x leftover or unsupported layout at the root or in a selection."""
+    validate_environment()
+    # Checked here because a root with its own `.booley/` never resolves BOOLEY_DIR.
+    if selection := os.environ.get("BOOLEY_DIR"):
+        validate_selection(Path(selection))
+    _validate_walkup_layout(checkout_root.resolve())
+
+
 def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) -> Path:
     """Resolve the Booley Directory via 3-step discovery.
 
@@ -141,7 +145,7 @@ def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) 
         current = require_project_checkout(current)
     if os.environ.get("BOOLEY_DIR"):
         if start is not None:
-            _reject_walkup_project_dir(current)
+            _validate_walkup_layout(current, allow_symlink=True)
     else:
         current = require_project_checkout(current)
         _validate_walkup_layout(current)
@@ -252,7 +256,7 @@ def _main_checkout_root(checkout: Path) -> Path | None:
     """Return the main checkout of *checkout*'s repository, or ``None`` if unreadable.
 
     A bare repository, submodule or separate git dir has no ``.git`` directory
-    to take the main checkout from. A malformed marker or retired migration
+    to take the main checkout from. A malformed marker or retired Git
     pointer raises ``BooleyLayoutError``.
     """
     try:
@@ -344,12 +348,14 @@ def is_main_checkout(project_root: Path) -> bool:
     checkout = root if (root / ".git").exists() else owning_checkout(root)
     try:
         if checkout is None:
-            return own_booley_dir(root).samefile(resolve_common_booley_dir(root))
+            return (Path(os.path.normpath(root)) / BOOLEY_DIR_NAME).samefile(
+                resolve_common_booley_dir(root)
+            )
         main = _main_checkout_root(checkout)
         if main is None or main.resolve() != checkout.resolve():
             return False
         selected = resolve_common_booley_dir(checkout)
-        own = own_booley_dir(checkout)
+        own = Path(os.path.normpath(checkout)) / BOOLEY_DIR_NAME
         if own.exists() and own.samefile(selected):
             return True
         # A selection outside every checkout is the host's own choice for this one.
@@ -362,10 +368,7 @@ def is_main_checkout(project_root: Path) -> bool:
 def checkout_booley_dir_relative_to(project_root: Path) -> Path:
     """Return the selected checkout's Booley Directory as a safe relative path."""
     root = project_root.resolve()
-    # A symlinked ``.booley`` entry is reported by its lexical name, not its target.
-    booley_dir = lexical_booley_path(
-        root / BOOLEY_DIR_NAME, resolve_checkout_booley_dir(root).resolve()
-    )
+    booley_dir = resolve_checkout_booley_dir(root).resolve()
     try:
         relative = booley_dir.relative_to(root)
     except ValueError as exc:
@@ -373,47 +376,6 @@ def checkout_booley_dir_relative_to(project_root: Path) -> Path:
     if relative == Path():
         raise ValueError("Booley Directory cannot be the checkout root")
     return relative
-
-
-class BooleyDirOutsideCheckoutError(ValueError):
-    """A checkout's Booley Directory is not strictly inside the checkout."""
-
-    def __init__(self, directory: Path | str, root: Path | str) -> None:
-        super().__init__(
-            f"Booley Directory {directory} is outside the checkout {root}; "
-            f"worktrees need the Booley Directory at {BOOLEY_DIR_NAME} inside the checkout"
-        )
-
-
-def own_booley_dir(checkout_root: Path) -> Path:
-    """Return one checkout's own Booley Directory, spelled lexically under its root.
-
-    Always ``<root>/.booley``. Unlike :func:`resolve_checkout_booley_dir` this
-    never reads ``BOOLEY_DIR`` or the process cache, resolves no symlink, and
-    does not require the directory to exist, so a Sandbox mount spelling such as
-    ``/booley`` can never leak into a path built from it.
-    """
-    return Path(os.path.normpath(checkout_root.absolute())) / BOOLEY_DIR_NAME
-
-
-def own_booley_dir_relative(checkout_root: Path) -> PurePosixPath:  # noqa: ARG001 - signature preserved until #6370
-    """Return :func:`own_booley_dir` relative to the root (always ``.booley``)."""
-    return PurePosixPath(BOOLEY_DIR_NAME)
-
-
-def booley_dir_relative(configured: str = "") -> PurePosixPath:  # noqa: ARG001 - signature preserved until #6370
-    """Return the in-checkout Booley Directory relative path (always ``.booley``)."""
-    return PurePosixPath(BOOLEY_DIR_NAME)
-
-
-def own_booley_dir_repo_path(checkout_root: Path) -> PurePosixPath:  # noqa: ARG001 - signature preserved until #6370
-    """Return the checkout's own Booley Directory as a repository-relative path."""
-    return PurePosixPath(BOOLEY_DIR_NAME)
-
-
-def in_checkout_booley_dir(checkout_root: Path) -> Path:
-    """Return the checkout's own Booley Directory (``<root>/.booley``)."""
-    return checkout_root / BOOLEY_DIR_NAME
 
 
 def reset_cache() -> None:

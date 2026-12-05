@@ -33,7 +33,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import in_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.config_paths import resolve_toml
 from booley.runtime import booley_dir
 
@@ -103,7 +103,7 @@ def _read(path: Path) -> str:
 
 def input_findings(checkout: Path, roots: Sequence[LiveRoot]) -> list[str]:
     """Findings for committed symlinks and authored files of *checkout* that reach a live root."""
-    config_dir = in_checkout_booley_dir(checkout)
+    config_dir = checkout / BOOLEY_DIR_NAME
     # Of the Booley Directory, only what a checkout run reads: the Project configuration
     # in use, ``tests.toml`` and ``metrics.toml``. No Flow reads another file there, and a
     # Doctor waiver's subject (``doctor-waivers.toml``) may be a path in the live tree.

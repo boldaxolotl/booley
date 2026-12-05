@@ -15,15 +15,12 @@ import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import ExitStack
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import Any, BinaryIO
 
 import pytest
 
 from tests.memory_budget_support import measure_or_fall_back, pin_budget
 from tests.python_command_support import interpreter_first_path, python_path_entry
-
-if TYPE_CHECKING:
-    from booley.runtime.sandbox_apply import Attachment
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -645,7 +642,7 @@ def _isolate_host_lifecycle_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 @pytest.fixture(autouse=True)
 def _isolate_directory_layout_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Non-Git layout gates must not create coordination state in the real host config."""
+    """Non-Git coordination locks must not create state in the real host config."""
     from booley.core import booley_layout
 
     monkeypatch.setattr(booley_layout, "config_dir", lambda: tmp_path / "layout-config" / "booley")
@@ -803,26 +800,6 @@ FST_HEADER_BYTES = bytes([0]) + (329).to_bytes(8, "big") + b"\x00" * 321
 FST_VCDATA_BYTES = bytes([1]) + (16).to_bytes(8, "big") + b"\x00" * 8
 #: Smallest byte string that reads as a real, queryable waveform store.
 MINIMAL_FST_BYTES = FST_HEADER_BYTES + FST_VCDATA_BYTES
-
-
-@pytest.fixture
-def fake_sandbox_attachment(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
-    """Fake the Sandbox owner inventory so remedy text never asks the host's Docker.
-
-    The owner starts unknown (``None``); call the returned function with an
-    ``Attachment`` to give the Sandbox one, and with a Project Root to give it
-    to that Project's Sandbox only.
-    """
-    from booley.runtime import session_runtime
-
-    def attach(owner: Attachment | None, root: Path | None = None) -> None:
-        def attachment(project_root: Path) -> Attachment | None:
-            return owner if root is None or project_root == root else None
-
-        monkeypatch.setattr(session_runtime, "sandbox_attachment", attachment)
-
-    attach(None)
-    return attach
 
 
 @pytest.fixture(autouse=True)
