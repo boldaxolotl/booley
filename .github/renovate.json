@@ -23,8 +23,7 @@
     "booley-runtime-base",
     "booley-substrate",
     "booley-standard-substrate",
-    "booley-project-parent",
-    "booley-layout-parent"
+    "booley-project-parent"
   ],
   "lockFileMaintenance": {
     "enabled": false

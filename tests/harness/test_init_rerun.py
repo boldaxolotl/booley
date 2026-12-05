@@ -1560,3 +1560,24 @@ def test_gitignore_backfill_asks_for_a_commit_and_commits_nothing(repo, capsys, 
     assert git(repo, "status", "--porcelain", "--", ".booley/.gitignore") == status
     _initialize(repo)
     assert "review and commit" not in capsys.readouterr().out
+
+
+def test_seed_refuses_external_booley_dir_before_image_work(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    external = repo.parent / "external-booley"
+    external.mkdir()
+    monkeypatch.setenv("BOOLEY_DIR", str(external))
+    reset_cache()
+    args = _init_args()
+    args.seed = True
+
+    rc = init_cmd.run_init(args, repo)
+
+    output = capsys.readouterr().out
+    assert rc == 2
+    assert "BOOLEY_DIR" in output
+    assert str(external) in output
+    assert "unset" in output and ".booley" in output
+    assert "Sandbox Image lifecycle" not in output
+    assert "docker_image" not in output

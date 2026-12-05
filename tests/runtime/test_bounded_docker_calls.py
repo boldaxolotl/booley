@@ -199,35 +199,6 @@ def _sites() -> list[_Site]:
             "canonical-alias",
             {"ok": "returned:True"} | _same("DockerImageError"),
         ),
-        _Site(
-            "project_image inspect_layout_image",
-            project_image,
-            ["docker", "image", "inspect"],
-            30,
-            lambda _root: project_image.inspect_layout_image("img"),
-            '{"Id": "x"}',
-            {"ok": "returned:{'Id': 'x'}"} | _same("RuntimeError"),
-        ),
-        # Private drive: layout verification inspects and probes the image around this run, so the public route cannot show this call alone.
-        _Site(
-            "project_image probe layout directory",
-            project_image,
-            ["docker", "run", "--rm", "--pull=never", "--network=none", "--entrypoint=sh"],
-            30,
-            lambda _root: project_image._probe_layout_directory(_IMAGE_ID),
-            "",
-            {"ok": "returned:None"} | _same("RuntimeError"),
-        ),
-        # Private drive: layout verification reads image history among other checks, so the public route cannot show this call alone.
-        _Site(
-            "project_image image history",
-            project_image,
-            ["docker", "history"],
-            30,
-            lambda _root: project_image._image_history(_IMAGE_ID, "docker"),
-            "one\ntwo\n",
-            {"ok": "returned:['one', 'two']"} | _same("RuntimeError"),
-        ),
     ]
 
 

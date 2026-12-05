@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import io
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -43,7 +45,7 @@ from booley.runtime import resource_history
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.canned_process_support import canned_command
-from tests.flows.fpga.vivado_fake import FakeVivado
+from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
 from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
@@ -160,6 +162,7 @@ class _Resolution:
     seen: list[tuple[str, Path, Path]] = dataclasses.field(default_factory=list)
     edit: Callable[[ResolvedTarget], ResolvedTarget] = lambda resolved: resolved
     errors: dict[str, Exception] = dataclasses.field(default_factory=dict)
+    resolve: Callable[..., ResolvedTarget] | None = None
 
 
 def _with_options(**options: object) -> Callable[[ResolvedTarget], ResolvedTarget]:
@@ -185,11 +188,13 @@ def resolution(_adr0039_lenient_selection):
     """
     resolution = _Resolution()
 
-    def resolve(handle, *, build_root, **_kwargs):
+    def resolve(handle, *, build_root, **kwargs):
         root = Path(handle.project_root)
         resolution.seen.append((handle.selector, root, Path(build_root)))
         if handle.selector in resolution.errors:
             raise resolution.errors[handle.selector]
+        if resolution.resolve is not None:
+            return resolution.resolve(handle, build_root=build_root, **kwargs)
         return resolution.edit(_fake_fpga_resolved(root, config=handle.selector))
 
     with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
@@ -470,7 +475,7 @@ def test_baseline_setup_records_keep_their_outcome_when_vivado_fails(
     for record in resource_history.load_records(tmp_path / ".booley"):
         outcomes.setdefault(record["key"]["phase"], []).append(record["outcome"])
     assert outcomes["fpga_prepare"] == ["exit_zero"] * len(outcomes["fpga_prepare"])
-    assert len(outcomes["fpga_prepare"]) == 3
+    assert len(outcomes["fpga_prepare"]) == 4
     assert set(outcomes["fpga_impl"]) == {"exit_nonzero"}
 
 
@@ -703,9 +708,11 @@ def test_resolution_forwards_sources_top_and_defines(
     outcome, _ = _run_fpga(tmp_path)
 
     assert outcome.exit_code == EXIT_SUCCESS
-    # The first resolution is the Flow's own: Target, Project Root and an
-    # isolated build dir distinct from the Vivado work root.
-    selector, root, build_root = resolution.seen[0]
+    assert len(resolution.seen) == 2
+    plan_sel, plan_root, plan_build_root = resolution.seen[0]
+    assert (plan_sel, plan_root) == ("default", tmp_path)
+    assert "/.plan-" in plan_build_root.as_posix()
+    selector, root, build_root = resolution.seen[1]
     assert (selector, root) == ("default", tmp_path)
     assert build_root.as_posix().endswith("fpga/default-fusesoc")
     # Sources keep Target order and declared types, whatever the suffix; the
@@ -1897,10 +1904,11 @@ def test_fpga_workspace_lease_timeout_is_infra_error(tmp_path: Path, vivado: Fak
     work_root = work_root_for(tmp_path, "fpga", "default")
 
     with edam_layer.work_root_lease(work_root, timeout_s=hang_guard_s()):
-        outcome, _ = _run_fpga(tmp_path)
+        outcome, report = _run_fpga(tmp_path)
 
     assert outcome.exit_code == EXIT_ERROR
-    error = outcome.detail["default"]["infra_error"]
+    assert report is not None
+    error = report["infra_error"]
     assert "cannot lease" in error
     assert str(work_root) in error
 
@@ -2022,6 +2030,72 @@ def test_fpga_baseline_self_compare_warning(
         assert not warn_lines
         assert all(row.rstrip().endswith("PASS") for row in row_by_target.values())
         assert result_line == "RESULT: PASS"
+
+
+def _init_fpga_git_project(tmp_path: Path) -> list[str]:
+    write_fpga_project(tmp_path)
+    (tmp_path / ".gitignore").write_bytes(
+        b".booley/.runtime/\nreports/\nruntime/\nfake_vivado.py\nrun*.json\nvivado_calls.jsonl\n"
+    )
+    for git_args in (
+        ("init", "-q"),
+        ("config", "core.autocrlf", "false"),
+        ("config", "user.email", "t@example.com"),
+        ("config", "user.name", "Test"),
+        ("add", "-A"),
+        ("commit", "-qm", "project"),
+    ):
+        _git(tmp_path, *git_args)
+    return (
+        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
+        if shutil.which("fusesoc")
+        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
+    )
+
+
+def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
+) -> None:
+    """Candidate execution re-stages fresh bytes even after a same-size/mtime overwrite."""
+    fusesoc_cmd = _init_fpga_git_project(tmp_path)
+    work_root = work_root_for(tmp_path, "fpga", "fpga")
+    fusesoc_root = work_root_for(tmp_path, "fpga", "fpga", variant="fusesoc")
+    staged_rtl = fusesoc_root / "demo_0" / "fpga" / "src" / "demo_0" / "rtl" / "top.sv"
+    v2_rtl = b"module top #(parameter WIDTH = 9); endmodule\n"
+    v2_xdc = b"create_clock -period 5 [get_ports clk]\n"
+    candidate_calls: list[tuple[Path, bool]] = []
+    corrupted = False
+
+    def resolve(handle, *, build_root, **kwargs):
+        nonlocal corrupted
+        if Path(handle.project_root).resolve() == tmp_path.resolve():
+            with edam_layer.try_work_root_lease(work_root) as probe:
+                candidate_calls.append((Path(build_root), probe is None))
+        elif not corrupted:
+            corrupted = True
+            (tmp_path / "rtl" / "top.sv").write_bytes(v2_rtl)
+            (tmp_path / "timing.xdc").write_bytes(v2_xdc)
+            staged_rtl.parent.mkdir(parents=True, exist_ok=True)
+            staged_rtl.write_bytes(b"module top #(parameter WIDTH = 0); endmodule\n")
+            st = (tmp_path / "rtl" / "top.sv").stat()
+            os.utime(staged_rtl, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return _REAL_RESOLVE_HANDLE(
+            handle, build_root=build_root, fusesoc_cmd=fusesoc_cmd, **kwargs
+        )
+
+    resolution.resolve = resolve
+    outcome = _fpga_flow(tmp_path, "--baseline", "HEAD", targets="fpga").execute_prepared().outcome
+    assert outcome.exit_code == EXIT_SUCCESS
+    assert len(candidate_calls) == 2
+    assert "/.plan-" in candidate_calls[0][0].as_posix() and candidate_calls[0][1] is False
+    assert candidate_calls[1] == (fusesoc_root, True)
+    assert staged_rtl.read_bytes() == v2_rtl
+    report = json.loads((tmp_path / "reports" / "fpga_fpga.json").read_text(encoding="utf-8"))
+    expected_src = run_evidence.capture_flow_source_evidence(tmp_path, "fpga").source_sha256
+    assert report["run_evidence"]["source_sha256"] == expected_src
+    assert (
+        report["recipe_snapshot"]["constraints"][0]["sha256"] == hashlib.sha256(v2_xdc).hexdigest()
+    )
 
 
 @pytest.mark.parametrize("topology", ["plain", "stealth-versioned", "non-versioned"])
