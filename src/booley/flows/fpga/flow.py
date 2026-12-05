@@ -309,7 +309,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         )
 
     def _plan_fpga_baselines(self, baseline_ref: str) -> tuple[list[WorkUnitPlan], list[str]]:
-        """Resolve each unique baseline Target in a disposable checkout."""
+        """Resolve each unique baseline Target in a disposable commit export."""
         units: list[WorkUnitPlan] = []
         errors: list[str] = []
         project_root = Path(self.args.work_dir)

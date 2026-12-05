@@ -155,7 +155,7 @@ def test_probe_reports_no_log_location_without_a_usable_booley_directory(
 
 
 def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> None:
-    """`--baseline` synthesizes a past ref in a throwaway ``git worktree``, so it works in a
+    """`--baseline` synthesizes a past ref in a throwaway commit export, so it works in a
     Developer Agent session (no ``BOOLEY_SLUG``) without disturbing the user's tree."""
     from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics
     from booley.runtime.endpoint_execution import EndpointOutcome
@@ -184,12 +184,12 @@ def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> Non
     seen_work_dirs: list[Path] = []
 
     def fake_single(target: str, *, baseline: bool = False):
-        # Capture the tree the baseline run reads from (the worktree, not repo).
+        # Capture the tree the baseline run reads from (the baseline export, not repo).
         seen_work_dirs.append(Path(tool.args.work_dir))
         return SynthMetrics(returncode=0), "baseline output"
 
     # private: the public `execute` runs Yosys for both refs; only the baseline step, which
-    # owns the worktree, is driven here, with the Yosys run replaced.
+    # owns the baseline export, is driven here, with the Yosys run replaced.
     with patch.object(tool, "_execute_target", side_effect=fake_single):
         handle = TargetCatalog.build(repo).select("synth_default", for_flow="synth")
         plans = target_pair_plans_for_handles((handle,), flow="synth")

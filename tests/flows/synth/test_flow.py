@@ -1513,7 +1513,7 @@ def test_failed_fusesoc_setup_is_recorded_as_synth_prepare(
 
 @pytest.mark.skipif(
     shutil.which("git") is None or os.name == "nt",
-    reason="the baseline worktree runs only on POSIX with git",
+    reason="the baseline commit export runs only on POSIX with git",
 )
 @pytest.mark.parametrize("recipe_changed", [False, True])
 def test_stable_constraint_identity_preserves_selfcompare_diagnostic(
@@ -3110,8 +3110,8 @@ def _fake_baseline_worktree(project_root: Path, ref: str, *, paired_project):
 
 
 class TestBaselineFlow:
-    """Baseline comparison synthesizes the ``--baseline`` ref in a throwaway git
-    worktree — never the caller's tree — so it works in both Ticket and
+    """Baseline comparison synthesizes the ``--baseline`` ref in a throwaway commit
+    export — never the caller's tree — so it works in both Ticket and
     a Developer Agent session (see also test_interactive_smoke)."""
 
     def test_baseline_dual_run(self, synth_cli: SynthCli, capsys: pytest.CaptureFixture[str]):
@@ -3184,7 +3184,7 @@ class TestBaselineFlow:
         assert outcome.detail["lite"]["baseline_metrics"]["total_warnings"] == 1
 
     def test_worktree_setup_failure_rejected(self, synth_cli: SynthCli):
-        """A worktree that cannot be created (bad ref) is surfaced as an error
+        """An export that cannot be created (bad ref) is surfaced as an error
         rather than crashing the run."""
         _git_project(synth_cli.project)
 
@@ -3357,7 +3357,7 @@ def test_failure_logger_is_single_line_with_log_pointer(
 def test_baseline_timing_reports_are_published_beside_candidate(
     synth_cli: SynthCli, case: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The baseline worktree is deleted on exit, so a published copy has to outlive it."""
+    """The baseline commit export is deleted on exit, so a published copy has to outlive it."""
     _git_project(synth_cli.project)
     # The baseline checkout holds no Booley config, so the physical recipe comes from here.
     synth_cli.resolution.resolve = _resolving(
@@ -3664,7 +3664,7 @@ class TestIncompleteResourceResults:
     def test_baseline_failure_returns_before_current_matrix(self, tmp_path: Path):
         # This guards the execution-time return in ``ImplementationFlow._run_planned``:
         # it needs the baseline pass to fail after planning succeeded, and a real
-        # checkout cannot make the second worktree creation fail after the first.
+        # checkout cannot make the second export creation fail after the first.
         flow = AsicSynthesizeFlow()
         flow.parse_args(
             [

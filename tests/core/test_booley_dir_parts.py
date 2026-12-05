@@ -62,7 +62,9 @@ def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
 
 
 def test_retired_paths_are_leftovers_outside_the_live_table():
+    from booley.core import booley_dir_parts
     from booley.core.booley_dir_parts import (
+        LINKED_WORKTREE_DIRECTORIES,
         LIVE_BOOLEY_DIR_PATHS,
         RETIRED_GOALS_DIR,
         RETIRED_GOALSETS_DIR,
@@ -70,9 +72,11 @@ def test_retired_paths_are_leftovers_outside_the_live_table():
         RETIRED_MUTATION_SCRATCH_DIR,
         RETIRED_TICKET_HISTORY_DIR,
         RETIRED_TICKETS_DIR,
+        in_linked_worktree,
     )
 
     retired = {
+        ".baseline-wt-*/",
         "goals/",
         "goals/history/",
         "goalsets/",
@@ -84,8 +88,11 @@ def test_retired_paths_are_leftovers_outside_the_live_table():
         "tmp/core-projection-publication/",
     }
     assert retired.isdisjoint(LIVE_BOOLEY_DIR_PATHS)
+    assert ".baseline-wt-*/" not in LINKED_WORKTREE_DIRECTORIES
+    assert in_linked_worktree(".baseline-wt-1-ab/x")
     # The names the remaining readers use are on the leftover list.
     for directory in (
+        booley_dir_parts.RETIRED_BASELINE_WORKTREE_DIR,
         RETIRED_GOALS_DIR,
         RETIRED_GOALSETS_DIR,
         RETIRED_TICKETS_DIR,
@@ -168,6 +175,7 @@ def test_copy_snapshot_names_every_unclassified_path_without_git(
     (source / "eval_tmp" / "x").write_text("x\n", encoding="utf-8")
     copied_leftovers = {"goals/history/H1.md", "tickets/history/t.md", "criteria.toml"}
     leftovers = copied_leftovers | {
+        ".baseline-wt-1-ab/x",
         "goals/G1/record.json",
         "tickets/board/t.md",
         "goalsets/g.md",
