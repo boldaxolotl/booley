@@ -334,16 +334,18 @@ def is_main_checkout(project_root: Path) -> bool:
     Main Booley Directory counts. Directories are compared by file identity, so
     the Sandbox's ``/booley`` and ``/work`` mounts of one directory match.
     """
-    root = Path(os.path.normpath(project_root.absolute()))
+    root = project_root.absolute()
     checkout = root if (root / ".git").exists() else owning_checkout(root)
     try:
         if checkout is None:
-            return (root / BOOLEY_DIR_NAME).samefile(resolve_common_booley_dir(root))
+            return (Path(os.path.normpath(root)) / BOOLEY_DIR_NAME).samefile(
+                resolve_common_booley_dir(root)
+            )
         main = _main_checkout_root(checkout)
         if main is None or main.resolve() != checkout.resolve():
             return False
         selected = resolve_common_booley_dir(checkout)
-        own = checkout / BOOLEY_DIR_NAME
+        own = Path(os.path.normpath(checkout)) / BOOLEY_DIR_NAME
         if own.exists() and own.samefile(selected):
             return True
         # A selection outside every checkout is the host's own choice for this one.

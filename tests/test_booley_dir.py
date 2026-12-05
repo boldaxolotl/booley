@@ -615,3 +615,16 @@ class TestCheckoutOwnBooleyDir:
         link = project_a / "link"
         symlink_or_skip(link, target_b, target_is_directory=True)
         assert resolve_booley_toml(link / "..") == project_a / ".booley" / "booley.toml"
+
+    def test_is_main_checkout_preserves_symlink_parent_traversal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        isolate_git(tmp_path, monkeypatch)
+        main = main_project(tmp_path)
+        worktree = snapshot(main)
+        sub = worktree / "sub"
+        sub.mkdir()
+        link = main / "link"
+        symlink_or_skip(link, sub, target_is_directory=True)
+
+        assert not is_main_checkout(link / "..")

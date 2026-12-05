@@ -173,18 +173,9 @@ def _give_snapshot(target: PrepareTarget, nested: Path) -> WorktreeBooleyDir:
 
 
 def remove_booley_dir(target: PrepareTarget, made: WorktreeBooleyDir, source: Path | None) -> None:
-    """Remove the Booley Directory this run created; keep one it found.
-
-    Raises:
-        WorktreePrepareError: the post-setup hook moved the worktree's Booley
-            Directory, so removing what was made would name another path.
-    """
+    """Remove the Booley Directory this run created; keep one it found."""
     if not made.created:
         return
-    if target.worktree / BOOLEY_DIR_NAME != made.path:
-        raise WorktreePrepareError(
-            f"the post-setup hook changed the worktree's Booley Directory; remove {made.path} by hand"
-        )
     if source is not None:
         rollback_project_pairing(source, target.worktree, target.name)
     else:
