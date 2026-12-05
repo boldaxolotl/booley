@@ -27,7 +27,7 @@ def test_downward_consumption_remains_allowed():
         ("eda.provisioning.policies.vivado", "core.resources"),
         ("runtime.session_issuance", "eda.provisioning.session_requirements"),
         ("runtime.private_store", "core.private_store"),
-        ("runtime.file_lock", "core.file_lock"),
+        ("runtime.lifecycle_lock", "core.file_lock"),
         ("core.private_store", "core.file_lock"),
     ]
     dependencies = tuple(

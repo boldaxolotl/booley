@@ -16,7 +16,8 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from booley.flows import endpoint_admission, endpoint_reporting, endpoint_session, execution
+from booley.config.flow_enablement import flow_enabled
+from booley.flows import endpoint_admission, endpoint_reporting, endpoint_session
 from booley.flows.cli_help import CliHelp, SurfaceHelp
 from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.job_estimates import JobRequest
@@ -80,7 +81,7 @@ class EndpointState(ABC):
     def _flow_enabled(self) -> bool:
         """Return whether this Flow is enabled in the scoped config."""
         work_dir = Path(getattr(self.args, "work_dir", ".")) if self.args else None
-        return execution.flow_enabled(self.name, work_dir)
+        return flow_enabled(self.name, work_dir)
 
     @property
     def _selected_target(self) -> str:

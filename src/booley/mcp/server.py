@@ -60,6 +60,7 @@ from booley.config.feature_flags import FeatureConfigError, enabled_features, re
 from booley.config.retired import RetiredConfigError, refuse_retired_config
 from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME, BooleyLayoutError
 from booley.core.boundary import BoundaryError, require_finite_number
+from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.mcp import (
     call_context,
@@ -102,7 +103,6 @@ from booley.runtime import job_records as jobrec
 from booley.runtime import loopback_http, pid, runtime_context
 from booley.runtime.booley_dir import resolve_booley_dir, resolve_common_booley_dir
 from booley.runtime.build_metadata import format_status_line
-from booley.runtime.checkout_role import SourceCheckoutProjectError
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
 from booley.runtime.git import is_linked_worktree
 from booley.runtime.heartbeat import REAPER_HEARTBEAT_PATH, touch_reaper_heartbeat
@@ -425,8 +425,6 @@ def _resolve_transcript_dir(
         # reviewer failure could not be inspected at all). Persist under the
         # project's own .runtime tree so the transcript survives and is
         # discoverable. Fall back to a tempdir only when no project exists.
-        from booley.runtime.checkout_role import SourceCheckoutProjectError
-
         try:
             from booley.runtime.booley_dir import runtime_dir as _project_runtime_dir
 

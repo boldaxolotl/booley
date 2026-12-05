@@ -25,8 +25,7 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   Runtime builds the agent backend from `AgentSettings` and owns Sandbox Issuance. Both use the
   neutral `core.private_store`, `core.atomic_files`, `core.directories`, `core.file_lock`,
   `core.resources`, `core.docker_cli`, and `core.user_paths`; D25 keeps these mechanisms free of
-  caller policy. `eda.config`, `runtime.file_lock`, and `runtime.paths.package_data_dir` only
-  re-export; new code imports the owner.
+  caller policy. `runtime.paths.package_data_dir` only re-exports; new code imports the owner.
 - Targets and FuseSoC (D12, D13, D27, D28): `core.build_paths.work_root_for` owns the Edalize
   build directory name and `core.scope_matching` owns pure Scope matching, so neither package
   needs Runtime or Flows. Runtime keeps glob expansion and Git staging. These two packages are the
@@ -508,7 +507,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.audit": InterfaceCeiling(34, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
     "booley.commit_policy": InterfaceCeiling(13, 2),
-    "booley.config": InterfaceCeiling(160, 18),
+    "booley.config": InterfaceCeiling(147, 17),
     "booley.core": InterfaceCeiling(175, 34),
     "booley.data": InterfaceCeiling(0, 0),
     "booley.data.docker": InterfaceCeiling(1, 1),
@@ -516,10 +515,10 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.dev_support": InterfaceCeiling(3, 1),
     "booley.docker": InterfaceCeiling(1, 1),
     "booley.eda": InterfaceCeiling(1, 1),
-    "booley.eda.provisioning": InterfaceCeiling(20, 5),
+    "booley.eda.provisioning": InterfaceCeiling(19, 5),
     "booley.evidence": InterfaceCeiling(42, 8),
     "booley.feedback": InterfaceCeiling(8, 5),
-    "booley.flows": InterfaceCeiling(231, 55),
+    "booley.flows": InterfaceCeiling(228, 53),
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
     "booley.flows.mutation": InterfaceCeiling(2, 1),
@@ -528,13 +527,13 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.fusesoc": InterfaceCeiling(27, 6),
     "booley.harness": InterfaceCeiling(7, 5),
     "booley.harness.dashboard": InterfaceCeiling(1, 1),
-    "booley.harness.setup": InterfaceCeiling(47, 14),
+    "booley.harness.setup": InterfaceCeiling(44, 12),
     "booley.mcp": InterfaceCeiling(17, 5),
     "booley.measurement": InterfaceCeiling(59, 18),
     "booley.presentation": InterfaceCeiling(32, 6),
     "booley.projects": InterfaceCeiling(12, 3),
     "booley.review": InterfaceCeiling(30, 4),
-    "booley.runtime": InterfaceCeiling(485, 110),
+    "booley.runtime": InterfaceCeiling(445, 104),
     "booley.runtime.job_observation": InterfaceCeiling(2, 1),
     "booley.specialists": InterfaceCeiling(10, 6),
     "booley.targets": InterfaceCeiling(46, 8),

@@ -38,7 +38,11 @@ import tomlkit
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.booley_dir_parts import in_linked_worktree
 from booley.harness.setup.common import InitContext, err, info, ok, warn
-from booley.harness.setup.plan import (
+from booley.harness.setup.project_origin import record_scaffold_origin
+from booley.runtime.booley_dir import reset_cache
+from booley.runtime.docs_links import docs_url, sandbox_doc_path
+from booley.runtime.git import git_exclude_entries, remove_git_excludes
+from booley.runtime.init_plan import (
     FilesystemMutation,
     InitFilesystemRequest,
     InitPlan,
@@ -48,10 +52,6 @@ from booley.harness.setup.plan import (
     apply_init_plan,
     plan_init_filesystem,
 )
-from booley.harness.setup.project_origin import record_scaffold_origin
-from booley.runtime.booley_dir import reset_cache
-from booley.runtime.docs_links import docs_url, sandbox_doc_path
-from booley.runtime.git import git_exclude_entries, remove_git_excludes
 from booley.runtime.project_repositories import is_standalone_git_repository, run_git
 
 # Choice vocabulary. `sv` = a plain self-checking SystemVerilog TB scored by

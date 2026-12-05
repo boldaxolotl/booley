@@ -2084,7 +2084,7 @@ def _reject_source_project_command(command: str, project_root: Path) -> int | No
         ProjectBinding.FEEDBACK,
     }:
         return None
-    from booley.runtime.checkout_role import SourceCheckoutProjectError, require_project_checkout
+    from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 
     try:
         require_project_checkout(project_root)
@@ -2520,8 +2520,8 @@ def _dispatch_help_candidate(args: argparse.Namespace, project_root: Path | None
 def main() -> int:
     """Run the CLI with one rendering boundary for lifecycle contention."""
     from booley.core.booley_layout import BooleyLayoutError
+    from booley.core.checkout_role import SourceCheckoutProjectError
     from booley.mcp.endpoint_config import EndpointConfigError
-    from booley.runtime.checkout_role import SourceCheckoutProjectError
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     try:

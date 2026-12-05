@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TypeVar, cast
 
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.file_lock import nonblocking_file_lock
 from booley.flows.artifact_durability import (
     discard_published_staging,
     discard_staged_files,
@@ -27,7 +28,6 @@ from booley.flows.artifact_durability import (
 from booley.flows.sim.record_files import read_bounded, read_json_object
 from booley.flows.sim.record_layout import RECORD_DIRECTORY, refuse_older_manifest_path
 from booley.flows.sim.record_reports import is_report_link
-from booley.runtime.file_lock import nonblocking_file_lock
 
 from .codec import (
     MANIFEST_MAX_BYTES,
