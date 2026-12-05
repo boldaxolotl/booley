@@ -168,7 +168,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
 
     @contextlib.contextmanager
     def _target_workspace_lease(self, target: str) -> Iterator[Path]:
-        """Hold the per-Target workspace lease for planning or execution."""
+        """Hold the per-Target workspace lease during execution."""
         with edam.work_root_lease(
             self._target_work_root(target),
             timeout_s=self._get_timeout(),
@@ -177,26 +177,17 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             yield lease_path
 
     @contextlib.contextmanager
-    def _candidate_plan_workspace(self, target: str) -> Iterator[Path | None]:
-        """Provide disposable scratch for a dry run, else hold the Target workspace lease."""
-        if self.args.dry_run:
-            with self._dry_run_build_root(target) as build_root:
-                yield build_root
-            return
-        with self._target_workspace_lease(target):
-            yield None
-
-    @contextlib.contextmanager
-    def _dry_run_build_root(self, target: str) -> Iterator[Path]:
+    def _candidate_plan_workspace(self, target: str) -> Iterator[Path]:
         """A disposable build root for planning *target*, beside its real work root.
 
-        A killed dry run cannot remove it, so it lives in the Booley Directory's
-        ignored build tree and never in the Project Root itself.
+        Candidate planning never acquires the shared Target workspace lease or
+        mutates the live build tree; a killed run leaves any leftover scratch
+        inside the Booley Directory's ignored build tree, never in Project Root.
         """
-        parent = self._target_work_root(target).parent
-        make_directories(parent)
-        with tempfile.TemporaryDirectory(prefix=".plan-", dir=parent) as scratch:
-            yield Path(scratch) / target
+        work_root = self._target_work_root(target)
+        make_directories(work_root.parent)
+        with tempfile.TemporaryDirectory(prefix=".plan-", dir=work_root.parent) as scratch:
+            yield Path(scratch) / work_root.name
 
     # -- Flow hooks -----------------------------------------------------------
 
