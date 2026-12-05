@@ -110,14 +110,9 @@ _RESOLVE_ERRORS = (
     MeasurementStoreError,
     IdentityError,
     OSError,
-    RuntimeError,
     ValueError,
-    KeyError,
-    TypeError,
-    AttributeError,
-    OverflowError,
-    RecursionError,
 )
+_STEALTH_INCLUDE_RE = re.compile(r'^\s*`include\s+"[^"]+"', re.MULTILINE)
 
 UNSCRUBBED_ENV_EXACT: frozenset[str] = frozenset(
     {
@@ -202,7 +197,7 @@ class ReusedBaseline(Generic[MetricsT]):
     full_sha: str
     short_sha: str
     metrics_by_candidate: dict[str, MetricsT]
-    self_compare_warning: str | None = None
+    self_compare_identical_targets: frozenset[str] = frozenset()
     toolchain_verified: bool = True
 
     def planning_disclosure(self) -> str:
@@ -216,16 +211,6 @@ class ReusedBaseline(Generic[MetricsT]):
             f"Baseline reuse candidate: Measurement Run {self.run_id} ({self.short_sha}); "
             "toolchain match verified at execution (no baseline worktree planned)."
         )
-
-
-def self_compare_warning_text(verb: str) -> str:
-    """Shared self-comparison warning message for both fresh and reused baselines."""
-    return (
-        f"baseline and current {verb} byte-identical RTL with an unchanged "
-        "Target recipe -- the reported delta is a no-op self-comparison, not a "
-        "real regression check. Compare against a ref whose RTL or Target recipe "
-        "differs before trusting a +0.0% delta."
-    )
 
 
 def has_cli_flow_overrides(request: Any, request_type: type[Any]) -> bool:
@@ -1474,6 +1459,15 @@ def _stealth_checkout_is_unprovable(
     return _has_active_checkout_attrs(bd_repo, booley_commit, bd_rows, bd_checked)
 
 
+def _rtl_files_use_include(project_root: Path, rtl_files: Sequence[str]) -> bool:
+    """Return True if any RTL file uses `` `include "..." `` (may reach non-RTL headers)."""
+    for rel in rtl_files:
+        text = (project_root / rel).read_text(encoding="utf-8", errors="ignore")
+        if _STEALTH_INCLUDE_RE.search(text):
+            return True
+    return False
+
+
 def _stealth_self_compare_status(
     project_root: Path, full_sha: str, booley_commit: str | None
 ) -> Literal["different", "identical", "unprovable"]:
@@ -1486,14 +1480,18 @@ def _stealth_self_compare_status(
         resolved_root = project_root.resolve()
         live_core_rels = [c.resolve().relative_to(resolved_root).as_posix() for c in live_cores]
         rtl_files: list[str] = list(cur_rtl["files"])
-        if not live_cores or _stealth_checkout_is_unprovable(
-            project_root,
-            full_sha,
-            booley_commit,
-            main_rows,
-            bd_repo,
-            bd_rows,
-            [*rtl_files, *live_core_rels],
+        if (
+            not live_cores
+            or _rtl_files_use_include(project_root, rtl_files)
+            or _stealth_checkout_is_unprovable(
+                project_root,
+                full_sha,
+                booley_commit,
+                main_rows,
+                bd_repo,
+                bd_rows,
+                [*rtl_files, *live_core_rels],
+            )
         ):
             return "unprovable"
     except _STEALTH_ERRORS:
@@ -1597,22 +1595,22 @@ def _reconstruct_for_pairs(
         return None
 
 
-def _resolve_stealth_warning(
-    project_root: Path,
-    full_sha: str,
-    booley_commit: str | None,
-    pairs: Sequence[TargetPairPlan],
-    self_compare_verb: str,
-) -> tuple[bool, str | None]:
-    if not (
-        stealth_cores_enabled(project_root)
-        and any(plan.baseline.identity == plan.candidate.identity for plan in pairs)
-    ):
-        return True, None
+def _resolve_stealth_self_compare(
+    project_root: Path, full_sha: str, booley_commit: str | None, pairs: Sequence[TargetPairPlan]
+) -> tuple[bool, frozenset[str]]:
+    if not stealth_cores_enabled(project_root):
+        return True, frozenset()
+    same_identity = frozenset(
+        plan.candidate.selector
+        for plan in pairs
+        if plan.baseline.identity == plan.candidate.identity
+    )
+    if not same_identity:
+        return True, frozenset()
     status = _stealth_self_compare_status(project_root, full_sha, booley_commit)
-    if status == "unprovable":
-        return False, None
-    return True, self_compare_warning_text(self_compare_verb) if status == "identical" else None
+    if status != "identical":
+        return False, frozenset()
+    return True, same_identity
 
 
 def _validate_stored_payloads_and_toolchain(
@@ -1654,7 +1652,6 @@ class _ReuseCtx(Generic[MetricsT]):
     pairs: Sequence[TargetPairPlan]
     paired_project: PairedProjectBaseline
     flow_tools: frozenset[str]
-    self_compare_verb: str
     reconstruct_metrics: Callable[[Mapping[str, Any]], MetricsT | None]
     payload_matches: Callable[[Mapping[str, Any], TargetPairPlan], bool]
     dry_run: bool
@@ -1698,8 +1695,8 @@ def _build_reused_baseline(
     run_id: str,
     payloads: Mapping[str, Mapping[str, Any]],
 ) -> ReusedBaseline[MetricsT] | None:
-    stealth_ok, warning = _resolve_stealth_warning(
-        ctx.project_root, full_sha, booley_commit, ctx.pairs, ctx.self_compare_verb
+    stealth_ok, identical_targets = _resolve_stealth_self_compare(
+        ctx.project_root, full_sha, booley_commit, ctx.pairs
     )
     metrics = (
         _reconstruct_for_pairs(payloads, ctx.pairs, ctx.reconstruct_metrics)
@@ -1718,7 +1715,7 @@ def _build_reused_baseline(
         full_sha=full_sha,
         short_sha=short_sha,
         metrics_by_candidate=metrics,
-        self_compare_warning=warning,
+        self_compare_identical_targets=identical_targets,
         toolchain_verified=not ctx.dry_run,
     )
 
@@ -1763,7 +1760,6 @@ def resolve_reused_baseline(
     pairs: Sequence[TargetPairPlan],
     paired_project: PairedProjectBaseline,
     flow_tools: frozenset[str],
-    self_compare_verb: str,
     reconstruct_metrics: Callable[[Mapping[str, Any]], MetricsT | None],
     payload_matches: Callable[[Mapping[str, Any], TargetPairPlan], bool],
     dry_run: bool = False,
@@ -1778,7 +1774,6 @@ def resolve_reused_baseline(
         pairs=pairs,
         paired_project=paired_project,
         flow_tools=flow_tools,
-        self_compare_verb=self_compare_verb,
         reconstruct_metrics=reconstruct_metrics,
         payload_matches=payload_matches,
         dry_run=dry_run,

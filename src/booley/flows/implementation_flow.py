@@ -214,7 +214,7 @@ def self_compared_targets(
     baseline_results: Mapping[str, _TargetMetrics],
     *,
     pairs: Sequence[TargetPairPlan] = (),
-    reused_identical_rtl: bool = False,
+    reused_identical_rtl_targets: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
     """Return executed Targets that compared identical RTL and recipe in Stealth Mode."""
     if not baseline_results or not stealth_cores_enabled(project_root):
@@ -229,7 +229,7 @@ def self_compared_targets(
         pair = pairs_by_selector.get(target)
         if pair is not None and pair.baseline.identity != pair.candidate.identity:
             continue
-        rtl_identical = reused_identical_rtl or (
+        rtl_identical = target in reused_identical_rtl_targets or (
             bool(cur.rtl_source_digest) and cur.rtl_source_digest == base.rtl_source_digest
         )
         if (
@@ -410,7 +410,6 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             pairs=self._target_pairs,
             paired_project=self._paired_project_baseline,
             flow_tools=self._baseline_reuse_tools,
-            self_compare_verb=self._self_compare_verb,
             reconstruct_metrics=self._reconstruct_baseline_metrics,
             payload_matches=self._baseline_payload_matches,
             dry_run=bool(self.args.dry_run),
@@ -835,7 +834,9 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             current_results,
             baseline_results,
             pairs=getattr(self, "_target_pairs", ()),
-            reused_identical_rtl=reused is not None and bool(reused.self_compare_warning),
+            reused_identical_rtl_targets=(
+                reused.self_compare_identical_targets if reused is not None else frozenset()
+            ),
         )
         if affected:
             lines.append(

@@ -21,7 +21,6 @@ from booley.flows.baseline_reuse import (
     _live_snapshot_has_additions,
     _stealth_self_compare_status,
     resolve_reused_baseline,
-    self_compare_warning_text,
 )
 from booley.flows.baseline_worktree import PairedProjectBaseline
 from booley.flows.implementation_comparison import TargetPairPlan, target_pair_plans_for_handles
@@ -364,7 +363,6 @@ def test_logical_synth_and_multitarget_partial_and_dry_run(
         pairs=(pair,),
         paired_project=paired,
         flow_tools=frozenset({"yosys"}),
-        self_compare_verb="synthesized",
         reconstruct_metrics=lambda p: p,
         payload_matches=_synth_payload_matches,
         dry_run=True,
@@ -372,7 +370,29 @@ def test_logical_synth_and_multitarget_partial_and_dry_run(
     assert reused is not None
     assert reused.run_id == "measure-logical"
     assert reused.toolchain_verified is False
-    assert reused.self_compare_warning == self_compare_warning_text("synthesized")
+    assert reused.self_compare_identical_targets == frozenset({"lite"})
+
+    # Partial RTL edit in Stealth Mode fails closed (cannot prove per-Target parity)
+    (project / "rtl" / "other.sv").write_bytes(
+        b"module other(input logic clk); wire a; endmodule\n"
+    )
+    assert (
+        resolve_reused_baseline(
+            flow="synth",
+            project_root=project,
+            baseline_ref="HEAD",
+            request=req,
+            request_type=SynthRequest,
+            pairs=(pair,),
+            paired_project=paired,
+            flow_tools=frozenset({"yosys"}),
+            reconstruct_metrics=lambda p: p,
+            payload_matches=_synth_payload_matches,
+            dry_run=True,
+        )
+        is None
+    )
+    (project / "rtl" / "other.sv").write_bytes(b"module other(input logic clk); endmodule\n")
 
     # Multi-target partial match (second target missing) falls back cleanly
     second = _synth_pair(project, selector="full")
@@ -385,7 +405,6 @@ def test_logical_synth_and_multitarget_partial_and_dry_run(
         pairs=(pair, second),
         paired_project=paired,
         flow_tools=frozenset({"yosys"}),
-        self_compare_verb="synthesized",
         reconstruct_metrics=lambda p: p,
         payload_matches=_synth_payload_matches,
         dry_run=True,
@@ -408,6 +427,13 @@ def test_stealth_self_compare_parity_and_crash_safety(tmp_path: Path) -> None:
         b"module other(input logic clk); wire a; endmodule\n"
     )
     assert _stealth_self_compare_status(project, proj_sha, bd_sha) == "different"
+    (project / "rtl" / "other.sv").write_bytes(b"module other(input logic clk); endmodule\n")
+
+    # RTL with relative `include "..." -> "unprovable" (may reach non-RTL header)
+    (project / "rtl" / "other.sv").write_bytes(
+        b'`include "../tb/defs.svh"\nmodule other(input logic clk); endmodule\n'
+    )
+    assert _stealth_self_compare_status(project, proj_sha, bd_sha) == "unprovable"
     (project / "rtl" / "other.sv").write_bytes(b"module other(input logic clk); endmodule\n")
 
     # Toggled [stealth] setting -> "unprovable"

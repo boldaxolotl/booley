@@ -495,6 +495,14 @@ def test_self_compared_targets_and_stealth_gating(tmp_path: Path) -> None:
     assert self_compared_targets(stealth_proj, list(cur_map), cur_map, base_map, pairs=pairs) == (
         "alpha",
     )
+    assert self_compared_targets(
+        stealth_proj,
+        list(cur_map),
+        cur_map,
+        {**base_map, "alpha": empty_m},
+        pairs=pairs,
+        reused_identical_rtl_targets=frozenset({"alpha", "beta", "renamed"}),
+    ) == ("alpha",)
 
     for name, toml_bytes in (
         ("plain", None),
