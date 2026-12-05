@@ -17,7 +17,6 @@ from pathlib import Path
 import pytest
 
 from booley.flows.baseline_worktree import BaselineWorktreeError, baseline_worktree, git_short_sha
-from booley.runtime.submodule_materialization import materialize_submodules
 from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
 
@@ -315,7 +314,7 @@ def test_paired_project_uses_ticket_fork_recipe(tmp_path: Path) -> None:
     paired = ticket / ".booley"
     _git(project, "worktree", "add", "-b", "booley-ticket/ticket", str(paired), "master")
     _git(paired, "branch", "--set-upstream-to=master")
-    materialize_submodules(project, paired)
+    _git(paired / "vendor/dependency", "clone", "-q", str(tmp_path / "dependency"), ".")
     (paired / "cores" / "top.core").write_text("recipe: current\n", encoding="utf-8")
     _commit_all(paired, "change target recipe")
 
