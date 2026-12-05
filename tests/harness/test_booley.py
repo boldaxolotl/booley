@@ -113,6 +113,11 @@ def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
         (["doctor", "--skip-agent-checks"], "--skip-agent-checks requires --deep"),
         (["init", "--sim-tool", "verilator"], "unrecognized arguments: --sim-tool verilator"),
         (["init", "--lint-tool", "verilator"], "unrecognized arguments: --lint-tool verilator"),
+        pytest.param(
+            ["init", "--repin-booley-dir"],
+            "unrecognized arguments: --repin-booley-dir",
+            id="repin-booley-dir",
+        ),
         (["init", "--provider", "codex", "--auth", "auto"], "choose subscription or api-key"),
         (["init", "--provider", "codex", "--auth", "visitor"], "choose subscription or api-key"),
         (["bootstrap", "--check-only", "--force"], "not allowed with argument"),
@@ -341,7 +346,7 @@ def stub_session(tmp_path, monkeypatch):
         events.append("up")
         if kw["rebuild"]:
             kw["before_stop"](SimpleNamespace(container_id="c1"))
-        return session_runtime.EnsureResult("s", False, True)
+        return session_runtime.EnsureResult("s", True)
 
     monkeypatch.setattr(session_runtime, "ensure", ensure)
     monkeypatch.setattr(
@@ -467,7 +472,7 @@ def mounted_health_project(tmp_path, monkeypatch, request):
         starts.append(started)
         if started:
             assert run("session-start") is not None
-        return session_runtime.EnsureResult("session", False, started)
+        return session_runtime.EnsureResult("session", started)
 
     monkeypatch.setattr(
         doctor, "run_doctor_result", lambda *_a, **_kw: _healthy_session_probe(calls)
@@ -1132,9 +1137,7 @@ def _checkout(path: Path, config: str | None = None) -> Path:
     [
         ("source", ["--status"], None),  # #1551: status keeps the source checkout's context
         ("subdirectory", ["--token-stdin"], "project"),  # #1571
-        ("external", ["--token-stdin"], "project"),  # #1571: [project] dir names the data
         ("nested", ["--token-stdin"], None),  # #1571: a nested checkout is not the ancestor's
-        ("nested-override", ["--token-stdin"], None),  # #1571: nor is its [project] dir
     ],
 )
 def test_auth_selects_only_the_owning_project(
@@ -1143,18 +1146,6 @@ def test_auth_selects_only_the_owning_project(
     project = tmp_path / "project"
     if layout == "source":
         cwd = _source_checkout(project)
-    elif layout == "external":
-        _checkout(project)
-        (tmp_path / "external").mkdir()
-        (project / "booley.toml").write_text('[project]\ndir="../external"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "external"))
-        cwd = project / "src"
-    elif layout == "nested-override":
-        _checkout(project)
-        (project / "external").mkdir()
-        (project / "booley.toml").write_text('[project]\ndir="external"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(project / "external"))
-        cwd = _checkout(project / "nested")
     else:
         _checkout(project, '[agent]\nprovider="claude"\nauth="subscription"\n')
         cwd = _checkout(project / "nested") if layout == "nested" else project / "src"

@@ -209,23 +209,6 @@ def _commit_hook(source: Path, body: str) -> None:
     git(source, "commit", "-qm", "Add post-setup hook")
 
 
-def _configured_project(tmp_path: Path, monkeypatch, directory: str) -> Path:
-    """A committed Git Project whose root ``booley.toml`` sets ``[project].dir``."""
-    root = tmp_path / "repo"
-    root.mkdir()
-    for args in (
-        ("init",),
-        ("config", "user.name", "Test User"),
-        ("config", "user.email", "test@example.com"),
-    ):
-        assert _git(root, *args).returncode == 0
-    _write(root / "README.md", "hello\n")
-    _write(root / "booley.toml", f'[project]\ndir = "{directory}"\n')
-    assert _git(root, "add", "README.md", "booley.toml").returncode == 0
-    assert _git(root, "commit", "-m", "init").returncode == 0
-    return root
-
-
 def _registrations(root: Path) -> list[Path]:
     """Every administrative directory of the Project Root's and the Booley Directory's repository."""
     found: list[Path] = []
@@ -422,16 +405,11 @@ def test_prepare_outside_a_project_changes_nothing(
     assert _bytes_of(folder) == before
 
 
-@pytest.mark.parametrize("case", ["main", "outside", "linked", "dirty-crlf", "missing"])
-def test_prepare_refuses_the_main_checkout_and_an_outside_booley_dir(
-    case: str, request, tmp_path: Path, monkeypatch, capsys
+@pytest.mark.parametrize("case", ["main", "linked", "dirty-crlf", "missing"])
+def test_prepare_refuses_the_main_checkout_and_invalid_targets(
+    case: str, request, tmp_path: Path, capsys
 ) -> None:
-    external = tmp_path / "external"
-    external.mkdir()
-    if case == "outside":
-        root = _configured_project(tmp_path, monkeypatch, external.as_posix())
-    else:
-        root = request.getfixturevalue("project")
+    root = request.getfixturevalue("project")
     if case == "dirty-crlf":
         assert _git(root, "config", "core.autocrlf", "true").returncode == 0
     target = root if case == "main" else tmp_path / "absent"
@@ -448,15 +426,48 @@ def test_prepare_refuses_the_main_checkout_and_an_outside_booley_dir(
 
     message = {
         "main": "linked worktree",
-        "outside": "relative [project].dir",
-        "linked": "link out of the worktree",
+        "linked": "symlinked .booley is not supported",
         "dirty-crlf": "uncommitted changes",
         "missing": "not a directory",
     }[case]
     assert message in capsys.readouterr().err
-    assert list(external.iterdir()) == []
     if case == "dirty-crlf":
         assert (target / "README.md").read_text(encoding="utf-8") == "edited\n"
+
+
+@pytest.mark.parametrize("location", ["main-without-booley-dir", "worktree"])
+def test_prepare_refuses_project_dir_key(location: str, tmp_path: Path, capsys) -> None:
+    if location == "main-without-booley-dir":
+        root = tmp_path / "repo"
+        root.mkdir()
+        assert _git(root, "init").returncode == 0
+        assert _git(root, "config", "user.email", "test@example.com").returncode == 0
+        assert _git(root, "config", "user.name", "Test").returncode == 0
+        _write(root / "README.md", "hello\n")
+        assert _git(root, "add", "README.md").returncode == 0
+        assert _git(root, "commit", "-m", "init").returncode == 0
+        target = _git_worktree(root, "t3-refused")
+        toml_path = root / "booley.toml"
+    else:
+        root = tmp_path / "repo"
+        root.mkdir()
+        assert _git(root, "init").returncode == 0
+        assert _git(root, "config", "user.email", "test@example.com").returncode == 0
+        assert _git(root, "config", "user.name", "Test").returncode == 0
+        _write(root / "README.md", "hello\n")
+        _write(root / ".booley/booley.toml", "[project]\n")
+        assert _git(root, "add", "README.md").returncode == 0
+        assert _git(root, "commit", "-m", "init").returncode == 0
+        target = _git_worktree(root, "t3-refused")
+        toml_path = target / "booley.toml"
+    _write(toml_path, '[project]\ndir = "state"\n')
+
+    assert _prepare(target) == 1
+    err = capsys.readouterr().err
+    assert "[project].dir" in err
+    assert str(toml_path) in err
+    assert "delete the key" in err
+    assert not (target / ".booley").exists()
 
 
 @pytest.mark.parametrize("layout", ["tracked", "snapshot", "versioned"])
@@ -669,7 +680,7 @@ def test_prepare_refuses_before_it_writes_any_setting(project: Path, capsys) -> 
 
     assert _prepare(worktree) == 1
 
-    assert "link out of the worktree" in capsys.readouterr().err
+    assert "symlinked .booley is not supported" in capsys.readouterr().err
     assert _git(worktree, "config", "--get", "core.autocrlf").stdout == ""
 
 

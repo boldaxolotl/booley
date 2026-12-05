@@ -488,17 +488,7 @@ def test_checkout_flow_refuses_live_state_paths(
 
 
 @linux_only
-@pytest.mark.parametrize(
-    "case",
-    [
-        "no-own-dir",
-        "ancestor-selects",
-        "ancestor-selects-inside",
-        "own-root",
-        "own-selects-outside",
-        "unusable-config",
-    ],
-)
+@pytest.mark.parametrize("case", ["no-own-dir", "unusable-config"])
 def test_checkout_flow_refuses_booley_config_outside_the_checkout(
     world: World, tmp_path: Path, case: str
 ) -> None:
@@ -512,44 +502,19 @@ def test_checkout_flow_refuses_booley_config_outside_the_checkout(
         checkout.mkdir(parents=True)
         (checkout / "dut.sv").write_bytes(b"module dut; endmodule\n")
         offending = world.main
-    elif case == "ancestor-selects":
-        # An ancestor's ``[project].dir`` selects a directory outside the checkout.
-        offending = tmp_path / "selected"
-        offending.mkdir()
-        (checkout.parent / "booley.toml").write_bytes(
-            f'[project]\ndir = "{offending.as_posix()}"\n'.encode()
-        )
-    elif case == "ancestor-selects-inside":
-        # Even a directory inside the checkout is refused when an ancestor chose it.
-        offending = checkout / "steered"
-        offending.mkdir()
-        (checkout.parent / "booley.toml").write_bytes(
-            f'[project]\ndir = "{checkout.name}/steered"\n'.encode()
-        )
-    elif case == "own-root":
-        # The checkout's own ``booley.toml`` selects the checkout root itself.
-        offending = checkout
-        (checkout / "booley.toml").write_bytes(b'[project]\ndir = "."\n')
-    elif case == "unusable-config":
+    else:
         # A Booley Directory that is not a directory is the checkout's problem.
         offending = checkout
         shutil.rmtree(checkout / ".booley")
         (checkout / ".booley").write_bytes(b"not a directory\n")
-    else:
-        # The checkout's own ``booley.toml`` selects a directory above it.
-        offending = checkout.parent / "selected"
-        offending.mkdir()
-        (checkout / "booley.toml").write_bytes(b'[project]\ndir = "../selected"\n')
     request = world.request("pass", checkout=checkout)
 
     with pytest.raises(CheckoutFlowError) as refused:
         run_checkout_flow(request)
 
     assert str(offending.resolve()) in str(refused.value)
-    if case in ("own-root", "unusable-config"):
-        assert {"own-root": "selects its own root", "unusable-config": "unusable Booley"}[
-            case
-        ] in str(refused.value)
+    if case == "unusable-config":
+        assert "unusable Booley" in str(refused.value)
     # Refused before anything was created: no Job record, no environment directory.
     assert not standalone_jobs_dir(world.main).exists()
     assert not list(checkout.parent.glob(".*env-*"))
@@ -976,8 +941,7 @@ def test_child_selects_the_checkout_explicitly(
     monkeypatch.chdir(world.checkout)
     # private: the public boundary cannot show the selection: every layout where discovery and
     # ``--project`` disagree is refused by the parent first (dropping ``--project`` left
-    # ``child_main`` passing with an ancestor ``[project].dir`` and with RTL_PROJECT_ROOT
-    # set), so only the argv handed to the CLI does.
+    # ``child_main`` passing with RTL_PROJECT_ROOT set), so only the argv handed to the CLI does.
     monkeypatch.setattr(booley_cli, "main", main)
 
     assert checkout_flow._run_flow_cli(FLOW, ["--target", "pass"]) == 0

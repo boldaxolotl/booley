@@ -399,7 +399,7 @@ def test_runtime_accepts_booley_dir_under_symlinked_project_root(
     assert any("Booley Directory identity verified" in f.message for f in report.findings)
 
 
-@pytest.mark.parametrize("spelling", ["fixed-alias", "project-directory", "project-symlink"])
+@pytest.mark.parametrize("spelling", ["fixed-alias", "project-directory"])
 def test_runtime_accepts_supported_booley_dir_spellings(
     mounted_runtime, monkeypatch, tmp_path, spelling
 ):
@@ -426,6 +426,7 @@ def test_runtime_accepts_supported_booley_dir_spellings(
         "fixed-alias",
         "outside-project-root",
         "other-directory-dot-booley",
+        "project-symlink",
         "project-dangling-symlink",
         "project-relative",
     ],

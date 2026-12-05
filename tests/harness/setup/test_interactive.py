@@ -125,19 +125,3 @@ def test_refresh_preview_does_not_plan_or_apply_stopped_runtime_cleanup(tmp_path
         session_issuance.IssuanceRequest(tmp_path, "sha256:prepared", nangate_pdk_root=None)
     )
     forbidden.assert_not_called()
-
-
-def test_exclude_names_cover_relocated_booley_dir_in_stealth(tmp_path, monkeypatch):
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    (tmp_path / "tools/booley").mkdir(parents=True)
-    (tmp_path / "tools/booley/booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
-    reset_cache()
-
-    assert interactive.exclude_names(tmp_path) == (
-        ".devcontainer",
-        ".claude",
-        ".booley",
-        "tools/booley",
-    )
-    reset_cache()

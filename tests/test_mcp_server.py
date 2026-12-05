@@ -735,8 +735,6 @@ class TestCoverageEvidenceTool:
 
 
 def test_bwave_definition_states_the_investigation_contract():
-    from dataclasses import replace
-
     definitions = catalog.visible_definitions(catalog.Exposure.from_mapping(_DEV), [])
     description = next(tool for tool in definitions if tool["name"] == "bwave")["description"]
 
@@ -751,14 +749,6 @@ def test_bwave_definition_states_the_investigation_contract():
     # Detailed syntax and presentation guidance are discovered through these entry points.
     assert 'extra_args=["skill"]' in description
     assert 'extra_args=["--help"]' in description
-    assert "preview_open" not in description
-
-    flag_on = catalog.visible_definitions(
-        replace(catalog.Exposure.from_mapping(_DEV), features=frozenset({"waveform-view"})), []
-    )
-    flag_on_desc = next(tool for tool in flag_on if tool["name"] == "bwave")["description"]
-    assert "before editing RTL" in flag_on_desc
-    assert 'extra_args=["skill"]' in flag_on_desc
     for phrase in (
         "preview_open",
         "T3 Code's preview panel",
@@ -766,7 +756,7 @@ def test_bwave_definition_states_the_investigation_contract():
         "host's browser cannot reach",
         "repeat the full selection",
     ):
-        assert phrase in flag_on_desc
+        assert phrase in description
 
 
 # ---------------------------------------------------------------------------
@@ -1175,19 +1165,6 @@ class TestLoadAgentSettingsFromToml:
         self._load()
 
         assert self._get().settings.default_cli == "claude"
-
-    def test_nested_relocated_booley_dir_is_read_in_place(self, tmp_path, monkeypatch):
-        # ``dir = "cfg/state"``: the Booley Directory's parent is not the Project Root,
-        # so the loader must read BOOLEY_DIR itself rather than ``<parent>/.booley``.
-        (tmp_path / "booley.toml").write_text('[project]\ndir = "cfg/state"\n')
-        state = tmp_path / "cfg" / "state"
-        state.mkdir(parents=True)
-        (state / "booley.toml").write_text('[agent]\nprovider = "codex"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(state))
-
-        self._load()
-
-        assert self._get().settings.default_cli == "codex"
 
     def test_falls_back_to_cwd_when_env_unset(self, tmp_path, monkeypatch):
         root = self._write_project(tmp_path, '[agent]\nprovider = "claude"\n')

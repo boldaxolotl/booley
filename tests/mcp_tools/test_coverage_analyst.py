@@ -355,12 +355,7 @@ def test_unknown_model_short_references_report_all_json_pointers(tmp_path):
                 "hypotheses": [{"point_refs": ["point:404"], "explanation": "Unsupported"}],
                 "recommendations": [],
                 "waiver_candidates": [
-                    {
-                        "point_ref": "point:405",
-                        "reason": "excluded",
-                        "evidence": "Unsupported",
-                        "proof_reference": "",
-                    }
+                    {"point_ref": "point:405", "reason": "excluded", "evidence": "Unsupported"}
                 ],
             }
         )
@@ -630,7 +625,6 @@ def test_verified_candidate_is_ready_only_for_human_review(
                         "point_ref": result["points"][0]["point_ref"],
                         "reason": "excluded",
                         "evidence": "Project scope excludes this hardware",
-                        "proof_reference": "",
                     }
                 ],
             }
@@ -641,7 +635,8 @@ def test_verified_candidate_is_ready_only_for_human_review(
     candidate = analyst.coverage_analyst(path).to_dict()["waiver_candidates"][0]
     assert candidate["screening"] == "ready_for_human_review"
     assert candidate["point_identity"] == point["identity"]
-    assert candidate["approval"] == "not_approved"
+    assert "source_lines_sha256" in candidate
+    assert "approval" not in candidate
 
 
 # The fixture point sits on line 10, "  // line 10".
@@ -649,17 +644,14 @@ TEN_LINE_RTL = b"".join(b"  // line %d\n" % number for number in range(1, 13))
 LINE_10_SHA256 = "sha256:1839c8e0c78b4cb262b995d9076d6086f63510ab1bdf5a887af9a15814c67315"
 
 
-def test_flag_on_candidate_is_advice_with_its_source_line_digest(
+def test_candidate_is_advice_with_its_source_line_digest(
     tmp_path, monkeypatch, fresh_evidence_session
 ):
     from booley.mcp import coverage_evidence
 
     path = source_project(tmp_path, TEN_LINE_RTL)
     (tmp_path / ".booley").mkdir()
-    # Written directly: the feature_flags fixture would hide a missing registration.
-    (tmp_path / ".booley/booley.toml").write_bytes(
-        b'[features]\nenable = ["coverage-waivers-v2"]\n'
-    )
+    (tmp_path / ".booley/booley.toml").write_bytes(b"")
     seen = []
 
     def model(params):
@@ -1055,97 +1047,3 @@ def test_image_alias_analyst_traversal_uses_domain_error(project_alias) -> None:
     analyst = CoverageAnalystSpecialist()
     with pytest.raises(CoverageAnalysisError, match="traversal"):
         analyst.coverage_analyst(alias / "child/../coverage.json")
-
-
-@pytest.mark.parametrize("linked", ["worktree", "below"])
-def test_analysis_follows_only_the_booley_dir_entry(tmp_path, monkeypatch, linked):
-    """A Goal worktree below a symlinked ``.booley`` entry keeps verified sources (#2192)."""
-    from tests.conftest import symlink_or_skip
-    from tests.fusesoc_test_support import symlinked_booley_dir
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
-    worktrees = symlinked_booley_dir(project, tmp_path / "external-booley") / "worktrees"
-    if linked == "below":
-        (tmp_path / "elsewhere").mkdir()
-        symlink_or_skip(worktrees, tmp_path / "elsewhere", target_is_directory=True)
-        worktrees = tmp_path / "elsewhere"
-    # Build the Goal worktree through its physical spelling; analyze it lexically.
-    physical = worktrees / "goal-x"
-    (physical / ".booley").mkdir(parents=True)
-    path = project / ".booley/worktrees/goal-x" / source_project(physical).relative_to(physical)
-    worktree = project / ".booley/worktrees/goal-x"
-    model = Model()
-    analyst = CoverageAnalystSpecialist(model=model)
-    analyst.parse_args(["--project", str(worktree), "--record", str(path)])
-
-    if linked == "below":
-        with pytest.raises(CoverageAnalysisError, match="links or traversal"):
-            analyst.coverage_analyst(path)
-        return
-    assert analyst.coverage_analyst(path).to_dict()["source_access"] == "verified"
-
-
-@pytest.mark.parametrize("linked", ["entry", "below", "above"])
-def test_source_inspection_accepts_inputs_under_a_linked_entry(tmp_path, monkeypatch, linked):
-    """Stealth-disabled source inspection reads inputs behind a linked ``.booley`` (#2250).
-
-    Only the exact entry is followed: a link below it, or a link above the
-    Project Root, still degrades to report-only analysis.
-    """
-    from booley.flows.sim.coverage_analysis_input import coverage_sources, read_coverage_record
-    from booley.runtime.booley_dir import reset_cache
-    from tests.conftest import symlink_or_skip
-    from tests.fusesoc_test_support import symlinked_booley_dir
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
-    data = symlinked_booley_dir(project, tmp_path / "external-booley")
-    path = source_project(project)
-    # Move the testbench behind the entry and point the core and closure at it.
-    tb_home = data
-    if linked == "below":
-        tb_home = tmp_path / "elsewhere"
-        tb_home.mkdir()
-        symlink_or_skip(data / "tb", tb_home / "tb", target_is_directory=True)
-    (tb_home / "tb").mkdir(exist_ok=True)
-    (project / "tb/counter_tb.sv").rename(tb_home / "tb/counter_tb.sv")
-    core = project / "counter.core"
-    core.write_text(core.read_text().replace("[tb/counter_tb.sv]", "[.booley/tb/counter_tb.sv]"))
-    _rebind_source_digests(path, project)
-    reset_cache()
-    work_dir = project
-    if linked == "above":
-        work_dir = tmp_path / "alias"
-        symlink_or_skip(work_dir, project, target_is_directory=True)
-
-    sources = coverage_sources(read_coverage_record(path).coverage_record, work_dir)
-
-    if linked != "entry":
-        assert sources is None
-        return
-    assert sources is not None
-    assert sorted(sources.files) == [".booley/tb/counter_tb.sv", "rtl/counter.sv"]
-
-
-def _rebind_source_digests(path: Path, root: Path) -> None:
-    """Rewrite the Coverage Record closure for a testbench moved under ``.booley``."""
-    from booley.flows.sim.coverage_json import content_digest
-    from booley.flows.sim.coverage_provenance import coverage_digest
-
-    document = json.loads(path.read_text())
-    document["source_closure"]["testbench"] = [
-        {
-            "path": ".booley/tb/counter_tb.sv",
-            "sha256": content_digest((root / ".booley/tb/counter_tb.sv").read_bytes()),
-        }
-    ]
-    document["fingerprints"]["testbench_sources"] = coverage_digest(
-        document["source_closure"]["testbench"]
-    )
-    document["fingerprints"]["target_definition"] = coverage_digest(
-        {"core": (root / "counter.core").read_text(), "identity": document["target"]["identity"]}
-    )
-    path.write_text(json.dumps(document))

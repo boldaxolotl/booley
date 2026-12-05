@@ -199,7 +199,9 @@ def test_baseline_uses_worktree_and_leaves_tree_untouched(tmp_path: Path) -> Non
     assert not isinstance(results, EndpointOutcome), results.report_text
     assert "synth_default" in results
     assert short_sha  # HEAD~1 resolved to a short sha
-    assert seen_work_dirs and ".baseline-wt-" in str(seen_work_dirs[0])
+    assert (
+        seen_work_dirs and seen_work_dirs[0] != repo and not (seen_work_dirs[0] / ".git").exists()
+    )
     assert marker.read_text(encoding="utf-8") == before
     assert Path(tool.args.work_dir) == repo
     assert not seen_work_dirs[0].exists()

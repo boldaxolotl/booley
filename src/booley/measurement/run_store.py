@@ -28,6 +28,7 @@ from typing import Any
 
 from booley.core.atomic_files import WriteOnceConflictError, atomic_write_once
 from booley.core.boundary import require_dict
+from booley.flows.implementation_report import validate_implementation_baseline
 from booley.measurement.run_document import (
     SCHEMA,
     MeasurementRun,
@@ -70,6 +71,24 @@ class StoredRun:
     def markdown(self) -> Path:
         """Where ``booley measure`` publishes this run's Markdown Measurement Report."""
         return self.path.with_suffix(".md")
+
+    def implementation_baseline(self, identity: str, flow: str) -> dict[str, Any] | None:
+        """Return the validated implementation baseline payload for *(identity, flow)*, or None."""
+        for table in self.document.get("tables", ()):
+            if not isinstance(table, dict):
+                continue
+            if (table.get("identity"), table.get("flow")) != (identity, flow):
+                continue
+            raw = table.get("implementation_baseline")
+            if raw is None:
+                return None
+            try:
+                return validate_implementation_baseline(raw, expected_flow=flow)
+            except ValueError as error:
+                raise MeasurementStoreError(
+                    f"invalid implementation_baseline in {self.path} for {identity} {flow}: {error}"
+                ) from error
+        return None
 
 
 def _load(path: Path) -> StoredRun:

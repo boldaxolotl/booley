@@ -15,7 +15,6 @@ from booley.core.booley_dir import (
     own_booley_dir,
     resolve_authoritative_booley_dir,
 )
-from booley.core.booley_dir_pin import BooleyDirPinError
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
@@ -41,31 +40,13 @@ def has_git_worktree_marker(path: Path) -> bool:
         return False
 
 
-def _is_configured_booley_dir(path: Path) -> bool:
-    """Whether *path* is the Booley Directory its nearest strict Git ancestor configures.
-
-    The ``.booley`` name rule cannot recognize a directory that ``[project].dir``
-    relocated (or the Paired Checkout inside it). Only the nearest checkout
-    ancestor is consulted, and read errors mean "not one".
-    """
-    location = path.absolute()
-    for ancestor in location.parents:
-        if has_git_worktree_marker(ancestor):
-            try:
-                return own_booley_dir(ancestor) == location
-            except (BooleyLayoutError, OSError):
-                return False
-    return False
-
-
 def _data_root(
     start: Path, checkouts: list[Path], checkout_data: Callable[[Path], Path | None]
 ) -> Path | None:
     for parent in (start, *start.parents):
-        if (
-            parent.name == BOOLEY_DIR_NAME
-            and (parent != Path.home() / BOOLEY_DIR_NAME or has_git_worktree_marker(parent.parent))
-        ) or _is_configured_booley_dir(parent):
+        if parent.name == BOOLEY_DIR_NAME and (
+            parent != Path.home() / BOOLEY_DIR_NAME or has_git_worktree_marker(parent.parent)
+        ):
             return parent
         if parent in checkouts:
             break
@@ -109,7 +90,6 @@ def _checkout_candidates(start: Path | None) -> tuple[Path, list[Path]]:
             for p in paths
             if has_git_worktree_marker(p)
             and not (p.name == BOOLEY_DIR_NAME and has_git_worktree_marker(p.parent))
-            and not _is_configured_booley_dir(p)
         )
     )
     return current, checkouts
@@ -129,6 +109,16 @@ def _owning_checkouts(
             except OSError:
                 pass
     return owners
+
+
+def _reraise_owning_layout_error(data: Path, layout_errors: dict[Path, BooleyLayoutError]) -> None:
+    for root, exc in layout_errors.items():
+        try:
+            candidate_dir = root / BOOLEY_DIR_NAME
+            if candidate_dir.exists() and candidate_dir.samefile(data):
+                raise exc
+        except OSError:
+            pass
 
 
 @overload
@@ -151,13 +141,16 @@ def discover_project_root(
 ) -> Path | None:
     """Resolve explicit selection or an independently proven owning checkout."""
 
+    layout_errors: dict[Path, BooleyLayoutError] = {}
+
     @cache
-    def checkout_data(root):
+    def checkout_data(root: Path) -> Path | None:
         try:
             return resolve_authoritative_booley_dir(require_project_checkout(root))
-        except (SourceCheckoutProjectError, BooleyDirPinError):
-            # An unpinned or retargeted linked entry is no match here; commands
-            # run inside that Project are refused by the dispatch guard.
+        except BooleyLayoutError as exc:
+            layout_errors[root] = exc
+            return None
+        except SourceCheckoutProjectError:
             return None
 
     current, checkouts = _checkout_candidates(start)
@@ -184,6 +177,8 @@ def discover_project_root(
             owners = _owning_checkouts(cwd_checkouts, data, checkout_data)
         if len(owners) == 1 and explicit is None:
             return owners.pop()
+        if not owners and explicit is None:
+            _reraise_owning_layout_error(data, layout_errors)
         raise ProjectRootDiscoveryError(
             "Cannot determine Project Root from Booley Directory; "
             "run from the Project Root or set RTL_PROJECT_ROOT to it."

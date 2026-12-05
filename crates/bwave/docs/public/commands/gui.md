@@ -1,9 +1,28 @@
 # gui
 
-Booley has no waveform viewer for now, so `gui` shows nothing. It resolves its
-target and its selection, reports any error in them, and otherwise exits
-non-zero with a message that says there is no viewer. `gui` is a command of the
-Booley wrapper, not of the native binary; `bwave gui --help` lists the selection
-flags it checks.
+`bwave gui` prints a Waveform Viewer URL served by the Sandbox's Dashboard.
+Open the URL in Booley UI's preview panel; it is served inside the Sandbox and
+cannot open in a host browser tab. To change what is shown, repeat the full
+selection.
 
-To read values, use `signal` / `find` / `value` / `stats`. They need no viewer.
+`gui` is a command of the Booley wrapper, not of the native binary. Run
+`bwave gui --help` for the full flag list.
+
+## Target resolution
+
+`@ALIAS` uses a registered session, an explicit `.fst` path is used directly,
+an explicit `.vcd` path is converted to a cached `.fst` store, a sim directory
+resolves like `register`, and omitting the target uses the latest registered
+trace.
+
+## Composing views
+
+- Omitting `--signals` and `--group` builds a default view of top-level signals.
+- `--signals GLOB[%RADIX][@COLOR]` and `--group NAME=GLOB[%RADIX][@COLOR]`
+  compose scoped, grouped views (`%b`, `%h`, `%d`; `@red`, `@blue`, `@green`).
+- The trace's clock is included automatically unless `--no-clock` is passed.
+- `--time START:END` and `--cursor T` take the same time tokens and session
+  markers as `query -t` and require `--signals` or `--group`.
+- Combined expansion is capped by `--max-signals` and a 256-row ceiling.
+
+To read values directly, use `signal` / `find` / `value` / `stats` / `wave`.

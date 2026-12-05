@@ -17,7 +17,7 @@ import pytest
 
 from booley.harness import auth_cmd
 from booley.harness import booley as tlr
-from booley.runtime import auth_token, issuance_invalidation, session_runtime
+from booley.runtime import auth_token, issuance_invalidation, session_argv, session_runtime
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
@@ -187,7 +187,7 @@ class TestInjection:
         if app:
             auth_token.store_token(value, app)
 
-        assert session_runtime.substitute(f"${{localEnv:{var}}}", home) == expected
+        assert session_argv.substitute(f"${{localEnv:{var}}}", home) == expected
 
     def test_sandbox_injects_stored_codex_key(self, home, monkeypatch):
         from booley.harness import sandbox

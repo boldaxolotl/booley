@@ -69,13 +69,13 @@ def prepare_target(path: Path) -> PrepareTarget | None:
         return _superproject_target(path)
     main = common_dir.parent
     require_current_layout(main)
-    if not ((main / "booley.toml").is_file() or own_booley_dir(main).is_dir()):
-        return None
     if _is_booley_directory(main):
         raise WorktreePrepareError(
             f"{main} is a Booley Directory, not a worktree; "
             "run booley worktree prepare in the worktree that holds it"
         )
+    if not own_booley_dir(main).is_dir():
+        return None
     if directories.git_dir == common_dir:
         raise WorktreePrepareError(
             f"{main} is the main checkout of a Booley Project; "
@@ -86,7 +86,9 @@ def prepare_target(path: Path) -> PrepareTarget | None:
         raise WorktreePrepareError(
             f"cannot find the worktree root of {path}: {top.stderr.strip()}"
         )
-    return PrepareTarget(main, Path(top.stdout.strip()))
+    worktree = Path(top.stdout.strip())
+    require_current_layout(worktree)
+    return PrepareTarget(main, worktree)
 
 
 def _superproject_target(path: Path) -> PrepareTarget | None:

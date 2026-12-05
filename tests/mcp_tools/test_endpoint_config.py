@@ -135,11 +135,13 @@ def test_entry_points_render_a_configuration_error_without_traceback(
     assert "[specialists.*]" in error and "Traceback" not in error
 
 
-def test_endpoint_validation_reads_the_resolved_booley_directory(tmp_path: Path) -> None:
+def test_endpoint_validation_reads_the_resolved_booley_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     project = tmp_path / "project-data"
     project.mkdir()
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "project-data"\n')
     (project / "booley.toml").write_text("[specialists.reveiwer]\nenabled = false\n")
+    monkeypatch.setenv("BOOLEY_DIR", str(project))
 
     with pytest.raises(ValueError, match="reveiwer"):
         validate_custom_endpoints(tmp_path)

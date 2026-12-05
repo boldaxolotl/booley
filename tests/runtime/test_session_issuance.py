@@ -43,7 +43,6 @@ from tests.time_budget import hang_guard_s
 from booley.audit.diagnostic_results import Severity
 from booley.config.host_config import host_config_path
 from booley.config.sandbox import project_image_name
-from booley.core import booley_dir_pin
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
@@ -59,6 +58,7 @@ from booley.runtime import (
     inspection,
     issuance_invalidation,
     project_image,
+    session_argv,
     session_refresh,
     session_runtime,
 )
@@ -1164,7 +1164,7 @@ def _swap_source_for_link(
 ) -> None:
     replacement = project / "replacement-data"
     (project / ".booley").rename(replacement)
-    (project / ".booley").symlink_to(replacement, target_is_directory=True)  # unpinned
+    (project / ".booley").symlink_to(replacement, target_is_directory=True)
 
 
 def _uncanonical_source(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker) -> None:
@@ -1573,7 +1573,7 @@ def test_licensed_seal_gives_vscode_and_headless_the_same_networks_and_labels(
     def flag_values(argv: list[str], flag: str) -> set[str]:
         return {argv[index + 1] for index, item in enumerate(argv) if item == flag}
 
-    headless = session_runtime.docker_run_argv(spec, project, "session")
+    headless = session_argv.docker_run_argv(spec, project, "session")
     assert flag_values(spec["runArgs"], "--network") == {shared, private}
     assert flag_values(headless, "--network") == {shared, private}
 
@@ -1601,7 +1601,16 @@ def test_issue_refuses_an_image_id_docker_resolves_elsewhere(
 
 
 @pytest.mark.parametrize(
-    "case", ["root", "broad", "mount-grammar", "symlink", "project-authored", "ordinary-file"]
+    "case",
+    [
+        "root",
+        "broad",
+        "mount-grammar",
+        "symlink",
+        "project-authored-relative",
+        "project-authored-absolute",
+        "ordinary-file",
+    ],
 )
 def test_project_data_source_refusals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -1626,9 +1635,15 @@ def test_project_data_source_refusals(
         symlink_or_skip(tmp_path / "linked-data", actual, target_is_directory=True)
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "linked-data"))
         refused = "symlink"
-    elif case == "project-authored":
-        (project / "booley.toml").write_bytes(b'[project]\ndir = "/home"\n')
-        refused = "cannot authorize"
+    elif case in ("project-authored-relative", "project-authored-absolute"):
+        value = "state" if case == "project-authored-relative" else "/home"
+        toml_path = project / "booley.toml"
+        toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
+        refused = (
+            r"\[project\]\.dir.*"
+            + re.escape(str(toml_path))
+            + r".*is removed.*\.booley.*delete the key"
+        )
     else:
         ordinary = tmp_path / "not-a-directory"
         ordinary.write_bytes(b"keep")
@@ -1637,6 +1652,24 @@ def test_project_data_source_refusals(
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match=refused):
         runtime_spec.authorized_project_data_source(project)
+
+
+def test_authorized_project_data_source_refuses_env_booley_dir_project_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _new_project(tmp_path, monkeypatch)
+    external = tmp_path / "external-data"
+    external.mkdir()
+    toml_path = external / "booley.toml"
+    toml_path.write_bytes(b'[project]\ndir = "state"\n')
+    monkeypatch.setenv("BOOLEY_DIR", str(external.resolve()))
+
+    with pytest.raises(runtime_spec.RuntimeSpecError) as exc_info:
+        runtime_spec.authorized_project_data_source(project)
+    message = str(exc_info.value)
+    assert "[project].dir" in message
+    assert str(toml_path.resolve()) in message
+    assert "delete the key" in message
 
 
 _LAUNCHER = "booley.exe" if os.name == "nt" else "booley"
@@ -1898,146 +1931,45 @@ def _fresh_preview(project: Path) -> runtime_spec.IssuancePreview:
     return runtime_spec.preview_issuance(runtime_spec.IssuanceRequest(project, None))
 
 
-def _link_booley_dir_entry(project: Path, target: Path) -> None:
-    """Replace or create ``<project>/.booley`` as a directory symlink to *target*."""
-    entry = project / ".booley"
-    if entry.is_dir() and not entry.is_symlink():
-        entry.rmdir()
-    entry.symlink_to(target, target_is_directory=True)
-
-
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires host privilege")
-@pytest.mark.parametrize("layout", ["directory", "canonical-alias"], ids=["legacy", "alias"])
-def test_symlinked_booley_dir_entry_issues_the_real_directory_mounts(
-    issued, alias_probe, tmp_path: Path, layout: str
-) -> None:
-    """A symlinked ``.booley`` entry issues the same mounts as a real directory."""
-    project, _spec, _path, _stamp = issued
-    alias_probe(layout)
-    entry = project / ".booley"
-    (entry / "booley.toml").write_text("[project]\n", encoding="utf-8")
-    real_directory_mounts = list(_fresh_preview(project).spec["mounts"])
-
-    external = tmp_path / "external-data"
-    entry.rename(external)
-    _link_booley_dir_entry(project, external)
-    booley_dir_pin.write_pin(project, booley_dir_pin.current_target(entry))
-    ask = runtime_spec.IssuanceRequest(project, None)
-    spec = runtime_spec.preview_issuance(ask).spec
-
-    assert spec["mounts"] == real_directory_mounts
-    expected_source = docker_mount_path(entry)
-    assert f"source={expected_source},target=/work/.booley,type=bind" in spec["mounts"]
-    stamp = runtime_spec.issue(ask).issuance
-    path = dc.devcontainer_path(project)
-    assert runtime_spec.validate(project, spec, path) == stamp
-    assert stamp.project_data_source == str(entry)
-    assert stamp.project_data_layout == ("legacy" if layout == "directory" else layout)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="directory symlink requires host privilege")
-def test_linked_entry_issuance_requires_the_host_pin(
+def test_symlinked_booley_dir_is_refused_with_conversion_steps(
     issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A linked entry is issued only while it still resolves to the target ``init`` pinned."""
+    """Sandbox issuance refuses a symlinked ``.booley`` with conversion steps."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    project, _spec, _path, _stamp = issued
+    project, spec, path, _stamp = issued
     entry = project / ".booley"
-    ext_a, ext_b = tmp_path / "ext-a", tmp_path / "ext-b"
-    for directory in (ext_a, ext_b):
-        directory.mkdir()
-        (directory / "booley.toml").write_text("[project]\n", encoding="utf-8")
-    entry.rename(tmp_path / "original-entry")
-    entry.symlink_to(ext_a, target_is_directory=True)
-
-    # No host record authorizes the target yet: refuse with the init remedy.
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="booley init"):
-        runtime_spec.authorized_project_data_source(project)
-
-    booley_dir_pin.write_pin(project, booley_dir_pin.current_target(entry))
+    external = tmp_path / "external-data"
+    entry.rename(external)
+    (external / "booley.toml").write_bytes(b"[project]\n")
+    entry.symlink_to(external, target_is_directory=True)
     ask = runtime_spec.IssuanceRequest(project, None)
-    spec = runtime_spec.preview_issuance(ask).spec
-    runtime_spec.issue(ask)
-    path = dc.devcontainer_path(project)
-    runtime_spec.validate(project, spec, path)
 
-    def assert_refused(action) -> None:
+    for action in (
+        lambda: runtime_spec.authorized_project_data_source(project),
+        lambda: runtime_spec.preview_issuance(ask),
+        lambda: runtime_spec.issue(ask),
+        lambda: runtime_spec.validate(project, spec, path),
+    ):
         with pytest.raises(runtime_spec.RuntimeSpecError) as raised:
             action()
-        for expected in (str(ext_a.resolve()), str(ext_b.resolve()), "--repin-booley-dir"):
+        for expected in (
+            str(entry),
+            str(external.resolve()),
+            "booley init",
+            "Versioned Booley Directory",
+            "recreate",
+        ):
             assert expected in str(raised.value)
 
+    # A symlink in the BOOLEY_DIR ancestry still fails with the mount-safety message.
     entry.unlink()
-    entry.symlink_to(ext_b, target_is_directory=True)
-    assert_refused(lambda: runtime_spec.validate(project, spec, path))
-    assert_refused(lambda: _fresh_preview(project))
-    assert_refused(lambda: runtime_spec.issue(ask))
-
-    entry.unlink()
-    entry.symlink_to(os.path.relpath(ext_b, project), target_is_directory=True)
-    assert_refused(lambda: _fresh_preview(project))
-
-    # The pin is on the target, not the spelling: a relative link back to it passes.
-    entry.unlink()
-    entry.symlink_to(os.path.relpath(ext_a, project), target_is_directory=True)
-    runtime_spec.validate(project, spec, path)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="directory symlink requires host privilege")
-@pytest.mark.parametrize(
-    ("case", "message"),
-    [
-        pytest.param("inside-project", "overlaps the Project", id="inside-project"),
-        pytest.param("home", "too broad", id="home"),
-        pytest.param("link-not-entry", "must not be a symlink", id="link-not-entry"),
-        pytest.param(
-            "target-without-booley-toml", "not a Booley Directory", id="target-without-booley-toml"
-        ),
-        pytest.param("linked-booley-toml", "not a Booley Directory", id="linked-booley-toml"),
-        pytest.param("link-loop", "unavailable", id="link-loop"),
-    ],
-)
-def test_symlinked_booley_dir_entry_keeps_mount_safety_refusals(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str
-) -> None:
-    """Only the exact entry may be a link, and its target keeps every mount check."""
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    project = tmp_path / "project"
-    project.mkdir()
-    booley_files = tmp_path / "booley-files"
-    booley_files.mkdir()
-    (booley_files / "booley.toml").write_text("[project]\n", encoding="utf-8")
-    if case == "inside-project":
-        inner = project / "inner"
-        inner.mkdir()
-        (inner / "booley.toml").write_text("[project]\n", encoding="utf-8")
-        _link_booley_dir_entry(project, inner)
-    elif case == "home":
-        home = tmp_path / "home"
-        home.mkdir()
-        (home / "booley.toml").write_text("[project]\n", encoding="utf-8")
-        monkeypatch.setenv("HOME", str(home))
-        _link_booley_dir_entry(project, home)
-    elif case == "target-without-booley-toml":
-        # Stand-in for a user-owned directory that is not a Booley Directory.
-        unrelated = tmp_path / "unrelated-config"
-        unrelated.mkdir()
-        _link_booley_dir_entry(project, unrelated)
-    elif case == "linked-booley-toml":
-        # The marker itself may not be a link into an unrelated file.
-        (booley_files / "booley.toml").unlink()
-        (booley_files / "booley.toml").symlink_to(tmp_path / "unrelated.toml")
-        (tmp_path / "unrelated.toml").write_text("", encoding="utf-8")
-        _link_booley_dir_entry(project, booley_files)
-    elif case == "link-loop":
-        _link_booley_dir_entry(project, project / ".booley")
-    else:
-        _link_booley_dir_entry(project, booley_files)
-    if case == "link-not-entry":
-        alias = tmp_path / "alias"
-        alias.symlink_to(project, target_is_directory=True)
-        monkeypatch.setenv("BOOLEY_DIR", str(alias / ".booley"))
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=message):
+    external.rename(entry)
+    alias = tmp_path / "alias"
+    alias.symlink_to(project, target_is_directory=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(alias / ".booley"))
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="must not be a symlink"):
         runtime_spec.authorized_project_data_source(project)
 
 

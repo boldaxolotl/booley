@@ -249,6 +249,69 @@ def per_target(outcome: ChildrenOutcome, value: Callable[..., object]) -> dict[s
     return {measured.run.identity.split("#")[1]: value(measured) for measured in outcome.tables}
 
 
+def test_measure_children_persists_baseline_only_on_completed_implementation_tables(
+    world: FakeWorld, root_dir: Path
+) -> None:
+    from booley.flows.fpga import implementation_report as fpga_impl_report
+    from booley.flows.synth import implementation_report as synth_impl_report
+    from booley.flows.synth.mode import SynthMode
+    from booley.harness.measure_children import ChildPlan
+    from tests.flows.test_implementation_report import _sample_fpga_metrics, _sample_synth_metrics
+
+    synth_payload = synth_impl_report.synth_baseline_payload(
+        _sample_synth_metrics(SynthMode.PHYSICAL)
+    )
+    fpga_payload = fpga_impl_report.fpga_baseline_payload(_sample_fpga_metrics())
+
+    def impl_table(name: str, flow: str, metric: str) -> ChildPlan:
+        bound = Bound(f"{metric}_max", metric, "max", 10, None, None, None)
+        return ChildPlan(TableRules(name, f"core#{name}", flow, (bound,), ()))
+
+    fleet = Fleet(root_dir, world, slots=6)
+    plans = [
+        impl_table("s_ok", "synth", "area_kge"),
+        impl_table("f_unmet", "fpga", "lut_count"),
+        impl_table("s_fail", "synth", "area_kge"),
+        impl_table("s_err", "synth", "area_kge"),
+        ChildPlan(table("l_ok", "lint")),
+        impl_table("f_skip", "fpga", "lut_count"),
+    ]
+    scheduler = fleet.scheduler(plans, all_tables=True)
+    fleet.refuse_start("f_skip")
+    assert scheduler.step(cancel=False)
+
+    def settled(
+        target: str, plain: dict[str, float | int] | None, baseline: dict[str, object] | None
+    ) -> CheckoutFlowResult:
+        metrics = {} if plain is None else {target: FlowMetricValues(plain=plain, per_clock={})}
+        baselines = {} if baseline is None else {target: baseline}
+        return replace(
+            result(None),
+            status=CheckoutFlowStatus.PASSED if plain is not None else CheckoutFlowStatus.FAILED,
+            exit_code=0 if plain is not None else 1,
+            metrics=metrics,
+            implementation_baselines=baselines,
+        )
+
+    fleet.child("s_ok").finish(settled("s_ok", {"area_kge": 5.0}, synth_payload))
+    fleet.child("f_unmet").finish(settled("f_unmet", {"lut_count": 25}, fpga_payload))
+    fleet.child("s_fail").finish(settled("s_fail", None, synth_payload))
+    fleet.child("s_err").finish(settled("s_err", {}, synth_payload))
+    fleet.child("l_ok").finish(MET)
+    while scheduler.step(cancel=False):
+        pass
+    outcome = scheduler.outcome()
+    scheduler.close()
+    tables = by_table(outcome)
+
+    assert tables[("s_ok", "synth")].run.implementation_baseline == synth_payload
+    assert tables[("f_unmet", "fpga")].run.implementation_baseline == fpga_payload
+    assert tables[("s_fail", "synth")].run.implementation_baseline is None
+    assert tables[("s_err", "synth")].run.implementation_baseline is None
+    assert tables[("l_ok", "lint")].run.implementation_baseline is None
+    assert tables[("f_skip", "fpga")].run.implementation_baseline is None
+
+
 def by_target(outcome: ChildrenOutcome) -> dict[str, object]:
     return per_target(outcome, lambda measured: tuple(r.verdict for r in measured.run.results))
 

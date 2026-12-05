@@ -155,6 +155,7 @@ from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment, unknown_sandbox_steps
+from booley.runtime.session_argv import exec_argv
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
 from booley.runtime.timefmt import format_duration
 from booley.runtime.worktree_evidence import untracked_common_paths
@@ -340,9 +341,7 @@ class _DoctorFlowRuntime:
             except session_runtime.SessionError as exc:
                 self.startup_error = exc
                 raise
-        argv = session_runtime.exec_argv(
-            self.container_name, inner, tty=False, env=env, cwd=work_dir
-        )
+        argv = exec_argv(self.container_name, inner, tty=False, env=env, cwd=work_dir)
         argv[0] = self.docker_exe
         return argv
 
@@ -782,23 +781,23 @@ def _create_reporter(
     return reporter
 
 
-def _booley_dir_pin_failure(
+def _booley_dir_link_failure(
     project_root: Path, profile: _DoctorProfile, *, verbose: bool, concise: bool
 ) -> DoctorRunResult | None:
-    """Report an untrusted linked Booley Directory entry as the only finding.
+    """Report a symlinked Booley Directory entry as the only finding.
 
     Every later check would follow the link, so Doctor stops after this FAIL.
     """
-    from booley.core.booley_dir_pin import BooleyDirPinError, require_pinned_entry
+    from booley.core.booley_layout import SymlinkedBooleyDirError
 
-    try:
-        require_pinned_entry(project_root)
-    except BooleyDirPinError as exc:
-        waivers = DoctorWaivers.empty(project_root / BOOLEY_DIR_NAME / WAIVER_FILENAME)
-        reporter = _Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
-        reporter.fail_(exc.detail, exc.remedy, check_id="project.booley-dir-pin")
-        return reporter.result(reporter.finish())
-    return None
+    entry = project_root / BOOLEY_DIR_NAME
+    if not entry.is_symlink():
+        return None
+    exc = SymlinkedBooleyDirError(entry)
+    waivers = DoctorWaivers.empty(entry / WAIVER_FILENAME)
+    reporter = _Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
+    reporter.fail_(exc.detail, exc.remedy, check_id="project.booley-dir-link")
+    return reporter.result(reporter.finish())
 
 
 def record_manual_result(
@@ -830,11 +829,19 @@ def record_manual_result(
 
 def run_doctor(args: argparse.Namespace, project_root: Path) -> int:
     """Run setup health checks."""
-    from booley.core.booley_layout import BooleyLayoutError
+    from booley.core.booley_layout import (
+        BOOLEY_DIR_NAME,
+        BooleyLayoutError,
+        SymlinkedBooleyDirError,
+    )
     from booley.runtime.booley_dir import require_supported_layout
 
     try:
         require_supported_layout(project_root)
+    except SymlinkedBooleyDirError as exc:
+        if not (project_root / BOOLEY_DIR_NAME).is_symlink():
+            print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
+            return 2
     except BooleyLayoutError as exc:
         print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
         return 2
@@ -869,9 +876,11 @@ def run_doctor_result(
     concise = getattr(args, "concise", False)
     deep = getattr(args, "deep", False)
     profile = _DoctorProfile.from_args(args)
-    pin_failure = _booley_dir_pin_failure(project_root, profile, verbose=verbose, concise=concise)
-    if pin_failure is not None:
-        return pin_failure
+    link_failure = _booley_dir_link_failure(
+        project_root, profile, verbose=verbose, concise=concise
+    )
+    if link_failure is not None:
+        return link_failure
     reporter = _create_reporter(project_root, profile=profile, verbose=verbose, concise=concise)
     _note_linked_worktree(project_root, reporter)
     report_progress = progress or (lambda _message: None)
@@ -1025,9 +1034,7 @@ def _observe_sandbox_identity(
         if selected is None:
             return None, None
         container = selected.container_id
-    argv = session_runtime.exec_argv(
-        container, ["python3", "-I", "-c", _IDENTITY_PROBE], tty=False
-    )
+    argv = exec_argv(container, ["python3", "-I", "-c", _IDENTITY_PROBE], tty=False)
     try:
         # exec_argv keeps stdin open (-i); never forward the caller's stdin into the probe.
         result = run_captured_bounded(argv, timeout=15, stdin=subprocess.DEVNULL)
@@ -1048,7 +1055,8 @@ def _run_project_phase(
 ) -> tuple[str | None, ProjectAudit | None]:
     """Run host, config, Git, and leftover-directory checks."""
     _section("Host checks")
-    host = host_diagnostics.inspect_host(project_root)
+    sandbox_root = runtime_context.linked_worktree_owner(project_root) or project_root
+    host = host_diagnostics.inspect_host(project_root, sandbox_root=sandbox_root)
     reporter.diagnostics(host.report)
     docker_exe = host.docker_exe
     loaded = readiness.load_project(project_root)
@@ -1060,7 +1068,6 @@ def _run_project_phase(
     _check_legacy_source_stashes(project_root, reporter)
     _check_goal_leftovers(common_dir, booley_dir, reporter)
     _check_job_logs_leftover(common_dir, reporter)
-    _check_booley_dir_link(project_root, reporter)
     if project is None:
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
@@ -1434,20 +1441,6 @@ def _check_job_logs_leftover(main_booley_dir: Path | None, reporter: _Reporter) 
     _warning_sink(reporter.warn_, "job-logs.leftover", subject=str(leftover))(
         f"{leftover} holds session logs from an earlier Booley version; Booley no longer reads it",
         f"delete it: `{command}`",
-    )
-
-
-def _check_booley_dir_link(project_root: Path, reporter: _Reporter) -> None:
-    """Warn that a symlinked Booley Directory entry is deprecated (#6372)."""
-    entry = project_root / BOOLEY_DIR_NAME
-    if not entry.is_symlink():
-        return
-    _warning_sink(reporter.warn_, "project.booley-dir-link")(
-        f"{entry} is a symlink to {os.path.realpath(entry)}; a symlinked "
-        f"{BOOLEY_DIR_NAME} is deprecated and a coming minor release refuses it",
-        "on the host, remove the link; move its target to .booley at the Project Root, or, "
-        "if the target is its own Git repository, clone that repository there as a "
-        "Versioned Booley Directory; rerun `booley init`; then recreate a running Sandbox",
     )
 
 
@@ -5716,7 +5709,7 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
     the FAIL hint is often read from the host (where the same files sit under
     ``<repo>/.booley/``). For that well-known mount, print the
     repo-relative rendering that resolves on both host and runtime; any other Booley Directory
-    (host default, or an explicit ``[project].dir`` override) is printed as-is.
+    (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
     """
     if project.booley_dir.as_posix() not in {
         dc.BOOLEY_DIR_TARGET,

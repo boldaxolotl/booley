@@ -4,7 +4,7 @@
 Subcommands:
     worktree  Prepare a linked worktree made with Git or T3 Code
     cheat     Print quick-reference cheatsheet
-    coverage  List uncovered coverage points of a finished coverage run
+    coverage  List uncovered coverage points or convert waiver files
     doctor    Run environment health checks
     bootstrap Prepare Project-independent host resources
     init      Initialize a Project
@@ -535,7 +535,7 @@ def _build_parser(features: frozenset[str] = frozenset()) -> argparse.ArgumentPa
         help="Show top-level help and exit",
     )
     add_worktree_subparser(sub)
-    _add_utility_subparsers(sub, features)
+    _add_utility_subparsers(sub)
     _add_dashboard_subparser(sub)
 
     for command in GATED_COMMANDS:
@@ -797,11 +797,6 @@ def _add_init_subparser(sub) -> None:
         metavar="{subscription,api-key}",
         help="Agent authentication policy to record (default: detected from your credentials)",
     )
-    init_p.add_argument(
-        "--repin-booley-dir",
-        action="store_true",
-        help="Re-pin a symlinked .booley entry to its current target",
-    )
     _add_init_scaffold_arguments(init_p)
 
 
@@ -1047,7 +1042,7 @@ def _add_shell_subparser(sub) -> None:
     )
 
 
-def _add_utility_subparsers(sub, features: frozenset[str]) -> None:
+def _add_utility_subparsers(sub) -> None:
     """Add host utilities, setup commands, and direct Flow commands."""
     _add_cheat_subparser(sub)
 
@@ -1063,7 +1058,7 @@ def _add_utility_subparsers(sub, features: frozenset[str]) -> None:
     _add_commit_subparsers(sub)
     _add_targets_subparser(sub)
     resources_cli.add_subparser(sub)
-    coverage_cli.add_subparser(sub, features)
+    coverage_cli.add_subparser(sub)
 
     # Skill adapters stay registered; top-level help advertises human commands only.
     feedback_cli.add_subparser(sub)
@@ -1343,8 +1338,6 @@ def _session_up(args: argparse.Namespace, project_root: Path) -> int:
         before_stop=_warn_standalone_jobs,
     )
     name = result.name
-    if result.vscode:
-        print(f"Reusing Sandbox owned by VS Code: {name}")
     _report_session_health(
         project_root, startup_due_reason=startup_due_reason, started=result.started
     )
@@ -2193,23 +2186,41 @@ class ProjectRequiredError(RuntimeError):
     """A Project-bound CLI command has no initialized Project context."""
 
 
+def _doctor_reports_layout_failure(project_root: Path) -> bool:
+    """Whether ``run_doctor`` should report this checkout's layout failure as a FAIL."""
+    from booley.core.booley_layout import (
+        BOOLEY_DIR_NAME,
+        BooleyLayoutError,
+        SymlinkedBooleyDirError,
+    )
+    from booley.runtime.booley_dir import require_supported_layout
+
+    try:
+        require_supported_layout(project_root)
+    except SymlinkedBooleyDirError:
+        if not (project_root / BOOLEY_DIR_NAME).is_symlink():
+            raise
+        return True  # run_doctor reports this checkout's symlinked .booley as a FAIL
+    except BooleyLayoutError:
+        return True  # run_doctor reports the refusal as a FAIL
+    return False
+
+
 def _require_command_project(command: str, project_root: Path) -> None:
     """Validate required Project context before dispatch, allowing initialization."""
-    from booley.core.booley_dir_pin import BooleyDirPinError, entry_needs_pin
+    from booley.core.booley_layout import (
+        BOOLEY_DIR_NAME,
+        BooleyLayoutError,
+        SymlinkedBooleyDirError,
+    )
     from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
     # Initialization creates the context this guard requires, including in non-Git folders.
     if command == "init":
         return
-    from booley.core.booley_layout import BooleyLayoutError
-
-    if command == "doctor":
-        from booley.runtime.booley_dir import require_supported_layout
-
-        try:
-            require_supported_layout(project_root)
-        except BooleyLayoutError:
-            return  # run_doctor reports the refusal as a FAIL
+    if command == "doctor" and _doctor_reports_layout_failure(project_root):
+        return
+    local_symlink = (project_root / BOOLEY_DIR_NAME).is_symlink()
     try:
         with warnings.catch_warnings():
             # Replace the stale-selection warning with the CLI's actionable error.
@@ -2223,10 +2234,10 @@ def _require_command_project(command: str, project_root: Path) -> None:
         present = False
     except PermissionError as exc:
         raise ProjectRequiredError(f"cannot access Booley Directory: {exc}") from exc
-    except BooleyDirPinError:
-        # Doctor reports the checkout's own untrusted entry as a FAIL; an ancestor's
-        # untrusted link is not Doctor's to report, so it refuses like any command.
-        if command != "doctor" or not entry_needs_pin(project_root):
+    except SymlinkedBooleyDirError:
+        # Doctor reports this checkout's own symlinked .booley as a FAIL; an ancestor's
+        # symlink is not Doctor's to report, so it refuses like any other command.
+        if command != "doctor" or not local_symlink:
             raise
         present = True
     except BooleyLayoutError:

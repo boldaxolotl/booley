@@ -21,7 +21,13 @@ from booley.core.boundary import BoundaryError
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import image_identity, incontainer_setup, license_relay, project_image
+from booley.runtime import (
+    image_identity,
+    incontainer_setup,
+    license_relay,
+    project_image,
+    session_argv,
+)
 from booley.runtime import session_runtime as sr
 from booley.runtime.project_prepare import find_post_setup_hook
 from booley.runtime.sandbox_apply import Attachment, apply_steps, image_is_managed
@@ -133,7 +139,7 @@ def _warn_on_stale_session_containers(spec: dict, workspace: Path) -> None:
             "'%s'; to pick up the new image, %s.",
             name,
             image,
-            sr.stale_image_advice(workspace, name),
+            sr.stale_image_advice(workspace),
         )
 
 
@@ -166,7 +172,7 @@ class HeadlessContainer:
             raise SessionError("Sandbox inspection contains invalid labels") from exc
 
     def is_project_sandbox(self, project_id: str) -> bool:
-        """True when the labels name this Project's Sandbox, whichever app owns it."""
+        """True when the labels name this Project's Sandbox."""
         labels = self.labels
         return (
             labels.get(docker_cli.ROLE_LABEL) == "interactive"
@@ -317,7 +323,8 @@ class UpRequest:
     ui: bool = True
 
 
-def prepare_up_request(workspace: Path) -> UpRequest:
+def validate_up_spec(workspace: Path) -> tuple[dict[str, Any], Any]:
+    """Load and validate the host-issued Sandbox spec without touching Docker."""
     from booley.runtime import session_issuance as runtime_spec
 
     spec = sr.load_spec(workspace)
@@ -327,6 +334,13 @@ def prepare_up_request(workspace: Path) -> UpRequest:
         raise SessionError(
             f"refusing Sandbox startup: {exc}; {sr.spec_refusal_remedy(workspace, exc)}"
         ) from exc
+    return spec, issuance
+
+
+def prepare_up_request(workspace: Path) -> UpRequest:
+    from booley.runtime import session_issuance as runtime_spec
+
+    spec, issuance = validate_up_spec(workspace)
     _warn_on_image_drift(spec, workspace)
     profile = sr.requested_issued_license(workspace, issuance)
     _preflight(spec, license_required=profile is not None)
@@ -395,7 +409,9 @@ def _run_main_checkout_setup(
     if find_post_setup_hook(workspace) is None:
         return
     try:
-        result = sr.run_argv(sr.hook_argv(request.name, _MAIN_CHECKOUT_SETUP, env), capture=False)
+        result = sr.run_argv(
+            session_argv.hook_argv(request.name, _MAIN_CHECKOUT_SETUP, env), capture=False
+        )
     except BaseException:
         # The next `session up` reuses a running Sandbox without its lifecycle commands.
         if created:
@@ -408,7 +424,7 @@ def _run_main_checkout_setup(
 def _require_resumable(workspace: Path, request: UpRequest) -> None:
     """Refuse to resume an existing Sandbox that does not match the current issuance."""
     # The match skips a gateway variable this shell lacks, so name it first.
-    sr.require_forwarded_gateway(request.spec)
+    session_argv.require_forwarded_gateway(request.spec)
     if not sr.container_matches_issuance(
         request.name, request.issuance, spec=request.spec, workspace=workspace
     ):
@@ -475,7 +491,7 @@ def _create_session_container(
     relay_image_id: str | None,
 ) -> None:
     """Create the issued Session and roll back every owned relay on failure."""
-    result = sr.run_argv(sr.docker_run_argv(spec, workspace, name))
+    result = sr.run_argv(session_argv.docker_run_argv(spec, workspace, name))
     if result.returncode != 0:
         if relay_created:
             license_relay.remove(relay)

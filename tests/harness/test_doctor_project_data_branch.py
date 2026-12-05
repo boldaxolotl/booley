@@ -489,52 +489,20 @@ def test_tracked_paths_lookup_raises_with_git_stderr_on_failure(tmp_path: Path):
     assert raised.value.stderr
 
 
-def _relocated_linked_worktree(tmp_path: Path, *, versioned: bool) -> Path:
-    """A primary checkout with ``[project].dir = "state"`` and a linked worktree copying it."""
+def test_common_state_scan_skips_a_worktree_with_a_retired_layout(tmp_path, monkeypatch):
     root = tmp_path / "project"
     root.mkdir()
     _git(root, "init", "-q")
     _identify(root)
-    booley_dir = write_project(root)
-    state = booley_dir.rename(root / "state")
-    (root / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    _git(root, "add", "booley.toml")
+    write_project(root)
+    (root / "rtl.v").write_text("module m; endmodule\n", encoding="utf-8")
+    _git(root, "add", "rtl.v")
     _git(root, "commit", "-qm", "base")
-    if versioned:
-        _git(state, "init", "-q")
-        _identify(state)
-        _git(state, "add", ".")
-        _git(state, "commit", "-qm", "project")
     worktree = tmp_path / "linked"
     _git(root, "worktree", "add", "--detach", str(worktree), "HEAD")
-    shutil.copytree(state, worktree / "state", ignore=shutil.ignore_patterns(".git", "tickets"))
-    return worktree
+    (worktree / ".booley_project").mkdir()
 
-
-def test_plain_copy_at_relocated_directory_warns(tmp_path, monkeypatch):
-    worktree = _relocated_linked_worktree(tmp_path, versioned=True)
-
-    [warning] = _warnings(_doctor(monkeypatch, worktree), "project-data.worktree-unpaired")
-
-    assert str(worktree / "state") in warning.message
-
-
-def test_common_state_scan_reads_the_relocated_directory(tmp_path, monkeypatch):
-    worktree = _relocated_linked_worktree(tmp_path, versioned=False)
-    _plant(worktree / "state" / "runtime" / "job-handles" / "a")
-    _plant(worktree / ".booley" / "runtime" / "job-handles" / "ignored")
-
-    result = _doctor(monkeypatch, tmp_path / "project")
-
-    warnings = _warnings(result, "project-data.common-state-in-worktree")
-    assert [f.subject for f in warnings] == [str(worktree / "state")]
-
-
-def test_common_state_scan_skips_a_worktree_with_a_retired_layout(tmp_path, monkeypatch):
-    worktree = _relocated_linked_worktree(tmp_path, versioned=False)
-    (worktree / "booley.toml").write_text('[project]\ndir = ".booley_project"\n', encoding="utf-8")
-
-    result = _doctor(monkeypatch, tmp_path / "project")
+    result = _doctor(monkeypatch, root)
 
     assert _warnings(result, "project-data.common-state-in-worktree") == []
     assert _messages(result, "pass", "Common Booley State") == [

@@ -1757,8 +1757,8 @@ def _logs_dir_in_own_booley_dir(logs_dir: str) -> bool:
     """Whether *logs_dir* sits under the probe's own Booley Directory.
 
     Doctor runs the probe with the Project Root as the working directory, so the
-    directory spelling (``.booley`` by default, or the relocated ``[project].dir``)
-    comes from that checkout. An unusable layout reads as "not ok".
+    directory spelling (``.booley``) comes from that checkout. An unusable layout
+    reads as "not ok".
     """
     try:
         booley_dir = own_booley_dir_repo_path(Path.cwd()).as_posix()
@@ -2036,9 +2036,8 @@ def _load_agent_settings_from_toml() -> None:
     reads ``BOOLEY_DIR/booley.toml`` when the env hand-off is absent —
     so they no longer silently fall back to a default provider either.)
 
-    ``BOOLEY_DIR`` names the Booley Directory itself when set, wherever
-    ``[project].dir`` put it, so it is passed through as-is; the Project Root is
-    its parent (else CWD). A missing/unparseable booley.toml is handled inside
+    ``BOOLEY_DIR`` names the Booley Directory itself when set, so it is passed
+    through as-is; the Project Root is its parent (else CWD). A missing/unparseable booley.toml is handled inside
     ``load_agent_settings`` (defaults preserved); the broad guard only covers
     import-time surprises so a config hiccup never blocks server startup.
     """
