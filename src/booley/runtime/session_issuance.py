@@ -1750,7 +1750,7 @@ def _validate_bind_sources(mounts: list[str]) -> None:
 
 
 def _is_external_booley_dir(project: Path, candidate: Path) -> bool:
-    if is_booley_dir_entry(candidate, project / ".booley"):
+    if candidate.absolute() == (project / ".booley").absolute():
         return False
     normalized = Path(os.path.normpath(candidate))
     if not normalized.is_relative_to(project):
