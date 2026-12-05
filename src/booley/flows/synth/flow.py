@@ -163,7 +163,6 @@ class _PlannedSynthRecipe:
     command: tuple[str, ...]
     resolved: Any
     project_paths: ProjectSourcePaths
-    rtl_source_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -1373,17 +1372,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             handle, build_root=selected_root, runner=runner
         )
 
-    def _record_recipe_evidence(
-        self, target: str, resolved: Any, rtl_source_digest: str | None = None
-    ) -> str:
+    def _record_recipe_evidence(self, target: str, resolved: Any) -> None:
         """Freeze the normalized recipe and source evidence for one Target."""
         snapshot = synthesis_recipe_snapshot(resolved, self.args, target=target)
         recipe_fingerprint = synthesis_recipe_snapshot_fingerprint(snapshot)
-        digest = (
-            self._resolved_rtl_source_digest(resolved, work_dir=Path(self.args.work_dir))
-            if rtl_source_digest is None
-            else rtl_source_digest
-        )
+        digest = self._resolved_rtl_source_digest(resolved, work_dir=Path(self.args.work_dir))
         source_revision = (
             getattr(self, "_baseline_full_sha", None)
             if getattr(self, "_execution_role", "candidate") == "baseline"
@@ -1400,7 +1393,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if evidence is None:
             evidence = self._recipe_evidence = {}
         evidence[target] = (snapshot, recipe_fingerprint, run_evidence.as_dict(), digest)
-        return digest
 
     def _resolve_synth_recipe(
         self, target: str, *, build_root: Path | None = None
@@ -1413,7 +1405,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         artifacts remain isolated. The argv also remains runnable for dry-run.
         """
         resolved = self._resolve_synth_target(target, build_root=build_root)
-        digest = self._record_recipe_evidence(target, resolved)
+        self._record_recipe_evidence(target, resolved)
         work_dir = Path(self.args.work_dir)
         cmd = ["python3", "-m", "booley.flows.synth.backends.configure", "configure"]
         top = self._append_rtl_source_args(cmd, resolved, work_dir)
@@ -1429,7 +1421,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         except SystemExit as exc:
             raise BoundaryError(str(exc.code)) from None
         paths = ProjectSourcePaths.for_target(self._target_handle(target), resolved)
-        return _PlannedSynthRecipe(tuple(cmd), resolved, paths, rtl_source_digest=digest)
+        return _PlannedSynthRecipe(tuple(cmd), resolved, paths)
 
     def _build_synth_cmd(self, target: str) -> list[str]:
         """Return the mutable compatibility argv for one resolved recipe."""
