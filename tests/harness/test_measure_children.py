@@ -614,7 +614,8 @@ def _prepare_with_stub(
 ) -> None:
     from booley.harness import measure_children
 
-    # The real stub Flow declares one cost tier: only stand-in children span the three tiers.
+    # Stand-in children let callers span all three cost tiers (the real stub Flow declares one)
+    # and drive scheduling/settlement deterministically with FakeChild without spawning processes.
     monkeypatch.setattr(measure_children, "prepare_checkout_flow", factory)
 
 
@@ -946,6 +947,7 @@ def test_run_cwd_isolation_keeps_sim_concurrent_except_absolute_literal(
         ("view-unset", sim_view),
         ("view-rel", f'{sim_view}[flows.sim]\nrun_cwd = "tests/work"\n'),
         ("templated", '[flows.sim]\nrun_cwd = "runs/{attempt}"\n'),
+        ("invalid-template", '[flows.sim]\nrun_cwd = "runs/{unknown}"\n'),
     ):
         fleet, scheduler = _fleet_scheduler(
             tmp_path / name, monkeypatch, world, tables, booley_toml=toml
