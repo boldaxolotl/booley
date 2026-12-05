@@ -2,16 +2,54 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 
 from booley.runtime import platform_paths
-from booley.runtime.submodule_materialization import SubmoduleMaterializationError, submodule_paths
 
 _TIMEOUT_S = 30
+_INDEX_TIMEOUT_S = 300
+_GIT_CONFIG = ("-c", "protocol.allow=never", "-c", "submodule.recurse=false")
 
 
 class WorktreeRelocationError(RuntimeError):
     """A linked worktree fails a native-submodule check for the Booley Directory migration."""
+
+
+def submodule_paths(repository: Path) -> list[Path]:
+    """Return validated stage-zero gitlink paths from a repository index."""
+    records = [record for record in _git_index(repository).split("\0") if record]
+    paths: list[Path] = []
+    for record in records:
+        if not record.startswith("160000 "):
+            continue
+        metadata, separator, raw_path = record.partition("\t")
+        fields = metadata.split()
+        if not separator or len(fields) != 3:
+            raise WorktreeRelocationError("Git index contains an invalid entry")
+        _mode, _object_id, stage = fields
+        if stage != "0":
+            raise WorktreeRelocationError(f"Git index has a conflicted gitlink: {raw_path}")
+        _validate_relative_path(raw_path)
+        paths.append(Path(raw_path))
+    if len(paths) != len(set(paths)):
+        raise WorktreeRelocationError("Git index contains duplicate submodule paths")
+    return paths
+
+
+def _validate_relative_path(value: str) -> None:
+    if (
+        not value
+        or value != value.strip()
+        or not value.isprintable()
+        or value.startswith(("-", "/"))
+        or "\\" in value
+        or PureWindowsPath(value).drive
+        or any(part in {"", ".", ".."} for part in value.split("/"))
+    ):
+        raise WorktreeRelocationError(
+            f"unsafe submodule path {value!r}; expected a repository-relative POSIX path"
+        )
 
 
 def _validate_source(source: Path) -> None:
@@ -19,10 +57,7 @@ def _validate_source(source: Path) -> None:
 
 
 def _validate_submodule_layout(repository: Path, worktree_root: Path) -> None:
-    try:
-        paths = submodule_paths(repository)
-    except SubmoduleMaterializationError as exc:
-        raise WorktreeRelocationError(str(exc)) from exc
+    paths = submodule_paths(repository)
     for relative in paths:
         submodule = repository / relative
         if not submodule.exists():
@@ -60,3 +95,29 @@ def _git(repository: Path, *args: str) -> str:
         detail = (result.stderr or result.stdout).strip()
         raise WorktreeRelocationError(f"git {' '.join(args)} failed in {repository}: {detail}")
     return result.stdout.strip()
+
+
+def _git_index(repository: Path) -> str:
+    result = platform_paths.run_captured_bounded(
+        ["git", *_GIT_CONFIG, "-C", str(repository), "ls-files", "--stage", "-z"],
+        timeout=_INDEX_TIMEOUT_S,
+        env=_offline_env(),
+        errors="strict",
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or str(result.returncode)).strip()
+        raise WorktreeRelocationError(f"running local Git command failed: {detail}")
+    return result.stdout
+
+
+def _offline_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(
+        {
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+    )
+    return env
