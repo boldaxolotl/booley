@@ -1344,8 +1344,6 @@ def _session_up(args: argparse.Namespace, project_root: Path) -> int:
         before_stop=_warn_standalone_jobs,
     )
     name = result.name
-    if result.vscode:
-        print(f"Reusing Sandbox owned by VS Code: {name}")
     _report_session_health(
         project_root, startup_due_reason=startup_due_reason, started=result.started
     )

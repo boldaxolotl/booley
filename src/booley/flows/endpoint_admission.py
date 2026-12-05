@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from booley.config.jobs import SeatCapError, required_seats
+from booley.core.booley_dir import main_booley_dir_of
 from booley.core.boundary import as_float
 from booley.flows.endpoint_reporting import removed_root
 from booley.flows.endpoint_session import PreparedExecution
@@ -306,7 +307,14 @@ def _admission_root(endpoint: EndpointState) -> tuple[Path | None, Path] | None:
     try:
         project = resolve_common_booley_dir()
     except (OSError, ValueError, RuntimeError):
-        project = None
+        work_dir = getattr(getattr(endpoint, "_args", None), "work_dir", None)
+        if work_dir is not None:
+            try:
+                project = main_booley_dir_of(Path(work_dir))
+            except (OSError, ValueError, RuntimeError):
+                project = None
+        else:
+            project = None
     root = job_slots.slots_dir(project)
     return None if root is None else (project, root)
 
