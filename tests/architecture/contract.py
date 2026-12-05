@@ -414,12 +414,12 @@ def _tightening_module_scc_problem(
         remaining_text = ", ".join(f"({', '.join(sorted(group))})" for group in remaining)
         return ContractProblem(
             "module-scc",
-            f"approved module-level import cycle shrunk; tighten APPROVED_MODULE_SCCS "
+            f"approved module-level import cycle shrunk; tighten the approved module SCC baseline "
             f"by replacing ({base_text}) with {remaining_text}",
         )
     return ContractProblem(
         "module-scc",
-        f"approved module-level import cycle eliminated; tighten APPROVED_MODULE_SCCS "
+        f"approved module-level import cycle eliminated; tighten the approved module SCC baseline "
         f"by removing ({base_text})",
     )
 

@@ -183,7 +183,7 @@ _D = "booley.pkg.d"
             (frozenset((_A, _B, _C)),),
             ["module-scc"],
             (
-                "approved module-level import cycle shrunk; tighten APPROVED_MODULE_SCCS",
+                "approved module-level import cycle shrunk; tighten the approved module SCC baseline",
                 "(booley.pkg.a, booley.pkg.b, booley.pkg.c)",
                 "(booley.pkg.a, booley.pkg.b)",
             ),
@@ -194,7 +194,7 @@ _D = "booley.pkg.d"
             (frozenset((_A, _B, _C, _D)),),
             ["module-scc"],
             (
-                "approved module-level import cycle shrunk; tighten APPROVED_MODULE_SCCS",
+                "approved module-level import cycle shrunk; tighten the approved module SCC baseline",
                 "(booley.pkg.a, booley.pkg.b, booley.pkg.c, booley.pkg.d)",
                 "(booley.pkg.a, booley.pkg.b)",
                 "(booley.pkg.c, booley.pkg.d)",
@@ -206,7 +206,8 @@ _D = "booley.pkg.d"
             (frozenset((_A, _B)),),
             ["module-scc"],
             (
-                "approved module-level import cycle eliminated; tighten APPROVED_MODULE_SCCS "
+                "approved module-level import cycle eliminated; "
+                "tighten the approved module SCC baseline "
                 "by removing (booley.pkg.a, booley.pkg.b)",
             ),
             (),
