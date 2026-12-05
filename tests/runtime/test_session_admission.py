@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import subprocess
@@ -20,13 +19,7 @@ from booley.config.host_config import host_config_path
 from booley.core import host_shell
 from booley.core.user_paths import config_dir
 from booley.runtime import devcontainer as dc
-from booley.runtime import (
-    platform_paths,
-    sandbox_apply,
-    session_admission,
-    session_issuance,
-    session_runtime,
-)
+from booley.runtime import platform_paths, sandbox_apply, session_admission, session_runtime
 from booley.runtime.session_runtime import session_container_name
 
 
@@ -89,14 +82,16 @@ def _cap(max_sessions: int) -> None:
 
 def _serve(docker: FakeDocker, documents: dict[str, dict]) -> None:
     """Answer the listings and inspections of *documents*; serve again after editing one."""
-    running, every = "", ""
+    running, running_with_folder, every = "", "", ""
     for container_id, document in documents.items():
         folder = document["Config"]["Labels"].get("devcontainer.local_folder", "")
         every += f"{container_id}\teditor\t{folder}\n"
         if document["State"]["Running"]:
             running += f"{container_id}\teditor\n"
+            running_with_folder += f"{container_id}\teditor\t{folder}\n"
         docker.answer("inspect", container_id, stdout=json.dumps(document))
     docker.answer("ps", stdout=running)
+    docker.answer("ps", "{{.Label", stdout=running_with_folder)
     docker.answer("ps", "-a", stdout=every)
 
 
@@ -127,7 +122,7 @@ def test_new_sandbox_at_cap_is_refused_with_live_project_and_age(
     current.mkdir()
     other = tmp_path / "other project"
     other.mkdir()
-    _listing(docker, ["abc\texisting"], _headless_inspection("abc", "existing", other))
+    _listing(docker, ["abc\texisting\t"], _headless_inspection("abc", "existing", other))
     _cap(1)
 
     with pytest.raises(session_admission.AdmissionError) as caught:
@@ -174,8 +169,8 @@ def test_invalid_host_policy_is_an_admission_error(tmp_path: Path) -> None:
     [
         ("admit_start", {"code": 1, "stderr": "daemon unavailable"}, "daemon unavailable"),
         ("admit_start", {"stdout": "missing-tab\n"}, "incomplete Sandbox listing"),
-        ("vscode_sandboxes", {"code": 1, "stderr": "daemon unavailable"}, "daemon unavailable"),
-        ("vscode_sandboxes", {"stdout": "too\tfew\n"}, "incomplete VS Code Sandbox listing"),
+        ("devcontainers", {"code": 1, "stderr": "daemon unavailable"}, "daemon unavailable"),
+        ("devcontainers", {"stdout": "missing-tab\n"}, "incomplete listing"),
     ],
 )
 def test_listing_failure_fails_closed(
@@ -189,7 +184,7 @@ def test_listing_failure_fails_closed(
         if entry == "admit_start":
             session_admission.admit_start(project, target_name="headless")
         else:
-            session_admission.vscode_sandboxes(project)
+            session_admission.devcontainers_containers(project)
 
 
 @pytest.mark.parametrize(
@@ -204,15 +199,15 @@ def test_inspection_revalidates_role_and_name(
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    document = _vscode_inspection(project, running=True, started="2026-09-27T08:00:00Z")
+    document = _headless_inspection("abc", "existing", project)
     if field == "role":
         document["Config"]["Labels"]["booley.role"] = value
     else:
         document["Name"] = value
-    _serve(docker, {"editor-id": document})
+    _listing(docker, ["abc\texisting\t"], document)
 
     with pytest.raises(session_admission.AdmissionError, match=message):
-        session_admission.vscode_sandboxes(project)
+        session_admission.admit_start(project, target_name="headless")
 
 
 @pytest.mark.parametrize(("field", "value"), [("Name", 7), ("StartedAt", "0001-01-01T00:00:00Z")])
@@ -221,13 +216,12 @@ def test_malformed_live_inspection_fails_closed(
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    document = _vscode_inspection(project, running=True, started="2026-09-27T08:00:00Z")
+    document = _headless_inspection("abc", "existing", project)
     if field == "StartedAt":
         document["State"][field] = value
     else:
         document[field] = value
-
-    _serve(docker, {"editor-id": document})
+    _listing(docker, ["abc\texisting\t"], document)
 
     with pytest.raises(session_admission.AdmissionError, match="incomplete inspection"):
         session_admission.admit_start(project, target_name="headless")
@@ -236,8 +230,8 @@ def test_malformed_live_inspection_fails_closed(
 @pytest.mark.parametrize(
     ("second", "message"),
     [
-        ((1, "", "gone"), "cannot revalidate Sandbox editor-id: gone"),
-        ((0, "[]", ""), "cannot revalidate Sandbox editor-id identity"),
+        ((1, "", "gone"), "cannot revalidate Sandbox abc: gone"),
+        ((0, "[]", ""), "cannot revalidate Sandbox abc identity"),
     ],
 )
 def test_workspace_revalidation_reports_a_failed_second_inspection(
@@ -245,10 +239,10 @@ def test_workspace_revalidation_reports_a_failed_second_inspection(
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    document = _vscode_inspection(project, running=True, started="2026-09-27T08:00:00Z")
-    labels = document["Config"]["Labels"]
-    row = f"editor-id\teditor\t{project}\t{labels['booley.project-id']}\tinteractive\n"
-    document["Mounts"] = [{"Type": "bind", "Source": str(project), "Destination": "/work"}]
+    document = _headless_inspection("abc", "existing", project)
+    project_id = dc.canonical_project_id(project)
+    document["Config"]["Labels"]["booley.project-id"] = project_id
+    row = f"abc\texisting\t\t{project_id}\tinteractive\n"
     docker.answer("ps", stdout=row)
     docker.answer_in_turn("inspect", answers=[(0, json.dumps(document), ""), second])
 
@@ -259,32 +253,23 @@ def test_workspace_revalidation_reports_a_failed_second_inspection(
 def test_running_exact_target_is_idempotent_at_cap(tmp_path: Path, docker: FakeDocker) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    _listing(docker, ["abc\theadless"], _headless_inspection("abc", "headless", project))
+    _listing(docker, ["abc\theadless\t"], _headless_inspection("abc", "headless", project))
     _cap(1)
 
     session_admission.admit_start(project, target_name="headless")
 
 
-@pytest.mark.parametrize("entry", ["cleanup", "admit"])
-def test_mismatched_sealed_project_identity_is_refused(
-    tmp_path: Path, docker: FakeDocker, entry: str
-) -> None:
+def test_mismatched_sealed_project_identity_is_refused(tmp_path: Path, docker: FakeDocker) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    _serve(
-        docker,
-        {
-            "editor-id": _vscode_inspection(
-                project, running=True, started="2026-09-27T08:00:00Z", project_id="wrong"
-            )
-        },
-    )
+    document = _headless_inspection("abc", "existing", project)
+    document["Config"]["Labels"]["booley.project-id"] = "wrong"
+    row = "abc\texisting\t\twrong\tinteractive\n"
+    _listing(docker, [row.strip()], document)
 
-    with pytest.raises(session_admission.AdmissionError, match="identity disagrees"):
-        if entry == "admit":
-            session_admission.admit_start(project, target_name="headless")
-        else:
-            session_admission.vscode_sandboxes(project)
+    with pytest.raises(session_admission.AdmissionError, match="identity disagrees") as caught:
+        session_admission.running_project_sandboxes(project)
+    assert "Then run `booley session up`." in str(caught.value)
 
 
 def test_unrelated_stopped_sandbox_is_not_in_admission_boundary(
@@ -294,7 +279,8 @@ def test_unrelated_stopped_sandbox_is_not_in_admission_boundary(
     project.mkdir()
     other = tmp_path / "other"
     other.mkdir()
-    malformed = _vscode_inspection(other)
+    malformed = _headless_inspection("old", "old", other)
+    malformed["State"]["Running"] = False
     malformed["Name"] = 7
     _serve(docker, {"old": malformed})
     _cap(1)
@@ -310,7 +296,7 @@ def test_runtime_reports_legacy_host_policy_migration(
     project, other = tmp_path / "project", tmp_path / "other"
     project.mkdir()
     other.mkdir()
-    _listing(docker, ["abc\texisting"], _headless_inspection("abc", "existing", other))
+    _listing(docker, ["abc\texisting\t"], _headless_inspection("abc", "existing", other))
     original = (
         f"[interactive]\nmax_sessions = {2 if canonical else 1}\n"
         'idle_timeout_seconds = 600\negress_allowlist = ["foo.test"]\n'
@@ -335,72 +321,7 @@ def test_runtime_reports_legacy_host_policy_migration(
     assert path.read_bytes() == original.encode()
 
 
-def _issued_labels(project: Path) -> dict[str, str]:
-    issuance = session_issuance.Issuance(
-        version=1,
-        project_root=str(project.resolve()),
-        spec_sha256="a" * 64,
-        image="image",
-        image_id="sha256:" + "b" * 64,
-        keeper_image="keeper",
-        policy_revision=1,
-        installation=None,
-        license_profile=None,
-        wrapper_sha256=None,
-        relay_image_id=None,
-        validator_sha256="c" * 64,
-    )
-    return dict(label.split("=", 1) for label in session_issuance.labels(issuance))
-
-
-def test_admission_accepts_real_issuance_labels(tmp_path, docker):
-    project = tmp_path / "project"
-    project.mkdir()
-    _cap(4)
-    document = _vscode_inspection(project, running=True, started="2026-09-27T08:00:00Z")
-    document["Config"]["Labels"].update(_issued_labels(project))
-    _serve(docker, {"editor-id": document})
-    session_admission.admit_start(project, target_name="headless")
-
-
-def test_editor_boundaries_accept_real_issuance_labels(tmp_path, docker):
-    project = tmp_path / "project"
-    project.mkdir()
-    document = _vscode_inspection(project, running=True, started="2026-09-27T08:00:00Z")
-    document["Config"]["Labels"].update(_issued_labels(project))
-    _serve(docker, {"editor-id": document})
-    assert session_admission.vscode_sandboxes(project)[0].container_id == "editor-id"
-
-
-def test_deleted_root_observed_spelling_is_verified_before_label_acceptance(
-    tmp_path, monkeypatch, docker
-):
-    project = tmp_path / "Project"
-    project.mkdir()
-    observed = str(project).upper()
-    monkeypatch.setattr(session_admission.os.path, "normcase", str.lower)
-    # Private: a case-insensitive host may canonicalize to a spelling that differs in case
-    # from the observed label, and no public entry point can make POSIX do that.
-    canonical_text = session_admission._canonical_text
-    monkeypatch.setattr(
-        session_admission, "_canonical_text", lambda value: canonical_text(value).lower()
-    )
-    document = _vscode_inspection(project)
-    document["Config"]["Labels"]["devcontainer.local_folder"] = observed
-    document["Config"]["Labels"]["booley.project-id"] = hashlib.sha256(
-        observed.encode()
-    ).hexdigest()
-    _serve(docker, {"editor-id": document})
-    project.rmdir()
-    assert session_admission.vscode_sandboxes(project)
-    document["Config"]["Labels"]["booley.project-id"] = hashlib.sha256(b"/unrelated").hexdigest()
-    _serve(docker, {"editor-id": document})
-    with pytest.raises(session_admission.AdmissionError, match="identity disagrees"):
-        session_admission.vscode_sandboxes(project)
-
-
-@pytest.mark.parametrize("vscode", [False, True])
-@pytest.mark.parametrize("shell", ["posix", "nt"])
+@pytest.mark.parametrize(("vscode", "shell"), [(False, "posix"), (False, "nt"), (True, "posix")])
 def test_capacity_refusal_names_owner_recovery(tmp_path, monkeypatch, docker, vscode, shell):
     """The nt case also guards PowerShell quoting of a metacharacter Project Root."""
     from types import SimpleNamespace
@@ -408,12 +329,14 @@ def test_capacity_refusal_names_owner_recovery(tmp_path, monkeypatch, docker, vs
     project, other = tmp_path / "project", tmp_path / "A&B's $work"
     project.mkdir()
     other.mkdir()
+    _cap(1)
     if vscode:
         editor = _vscode_inspection(other, running=True, started="2026-09-27T08:00:00Z")
         _serve(docker, {"editor-id": editor})
-    else:
-        _listing(docker, ["abc\texisting"], _headless_inspection("abc", "existing", other))
-    _cap(1)
+        session_admission.admit_start(project, target_name="headless")
+        return
+
+    _listing(docker, ["abc\texisting\t"], _headless_inspection("abc", "existing", other))
     fake_os = SimpleNamespace(name=shell, path=session_admission.os.path)
     for module in (session_admission, sandbox_apply, host_shell):
         monkeypatch.setattr(module, "os", fake_os)
@@ -422,11 +345,23 @@ def test_capacity_refusal_names_owner_recovery(tmp_path, monkeypatch, docker, vs
         session_admission.admit_start(project, target_name="headless")
 
     message = str(caught.value)
-    assert ("Dev Containers" in message) is vscode
+    assert "Dev Containers" not in message
     down = "& 'booley' 'session' 'down'" if shell == "nt" else "booley session down"
-    assert (down in message) is not vscode
-    if shell == "nt" and not vscode:
+    assert down in message
+    if shell == "nt":
         assert f"'--project' '{tmp_path.resolve()}{os.sep}A&B''s $work'" in message
+
+
+def test_devcontainers_containers_preserves_trailing_space_in_folder(tmp_path, docker):
+    if os.name == "nt":
+        pytest.skip("Windows normalizes trailing spaces in directory names")
+    plain = tmp_path / "project"
+    spaced = tmp_path / "project "
+    plain.mkdir()
+    spaced.mkdir()
+    docker.answer("ps", "-a", stdout=f"spaced-editor\t{spaced}\nplain-editor\t{plain}\n")
+    assert session_admission.devcontainers_containers(plain) == ("plain-editor",)
+    assert session_admission.devcontainers_containers(spaced) == ("spaced-editor",)
 
 
 def test_project_root_identity_preserves_posix_case_and_symlinks(tmp_path, docker):
@@ -438,10 +373,10 @@ def test_project_root_identity_preserves_posix_case_and_symlinks(tmp_path, docke
     assert not platform_paths.same_host_path(str(upper), str(lower))
     alias = tmp_path / "alias"
     alias.symlink_to(upper, target_is_directory=True)
-    _serve(docker, {"editor-id": _vscode_inspection(upper)})
-    assert session_admission.vscode_sandboxes(alias)[0].container_id == "editor-id"
-    _serve(docker, {"editor-id": _vscode_inspection(lower)})
-    assert session_admission.vscode_sandboxes(alias) == ()
+    docker.answer("ps", "-a", stdout=f"bad\trelative/path\neditor\t{upper}\n")
+    assert session_admission.devcontainers_containers(alias) == ("editor",)
+    docker.answer("ps", "-a", stdout=f"editor\t{lower}\n")
+    assert session_admission.devcontainers_containers(alias) == ()
     assert platform_paths.same_host_path(str(alias), str(upper))
 
 
@@ -463,7 +398,6 @@ def test_project_inventory_skips_host_sidecars(tmp_path: Path, docker: FakeDocke
     [
         # A sidecar role does not hide a row that carries Project identity.
         "odd-id\todd\t\tsome-project-id\treaper",
-        "odd-id\todd\t{folder}\t\treaper",
         # Nor does it hide a row under the local Sandbox name.
         "odd-id\t{local}\t\t\treaper",
         # Sandbox roles and unlabeled roles stay fail-closed too.
@@ -476,7 +410,7 @@ def test_project_inventory_still_inspects_possible_sandboxes(
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    row = row.format(folder=project, local=session_container_name(project))
+    row = row.format(local=session_container_name(project))
     _listing(docker, [row])
 
     with pytest.raises(session_admission.AdmissionError):
@@ -486,7 +420,7 @@ def test_project_inventory_still_inspects_possible_sandboxes(
 
 def _relay_hinted_row(project: Path) -> str:
     """A listing row hinted `license-relay` under a name other than the local Sandbox's."""
-    return f"hinted-id\thinted\t{project}\t{dc.canonical_project_id(project)}\tlicense-relay"
+    return f"hinted-id\thinted\t\t{dc.canonical_project_id(project)}\tlicense-relay"
 
 
 def _hinted_document(project: Path, *, workspace_bind: bool) -> dict:
@@ -579,7 +513,9 @@ def test_every_listing_is_bounded_through_the_session_runner(tmp_path: Path) -> 
     project.mkdir()
     listings = {
         "running_sandboxes": lambda run: session_admission.running_sandboxes(run=run),
-        "vscode_sandboxes": lambda run: session_admission.vscode_sandboxes(project, run=run),
+        "devcontainers_containers": lambda run: session_admission.devcontainers_containers(
+            project, run=run
+        ),
         "running_project_sandboxes": lambda run: session_admission.running_project_sandboxes(
             project, run=run
         ),

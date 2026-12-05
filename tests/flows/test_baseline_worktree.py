@@ -10,17 +10,13 @@ from __future__ import annotations
 import io
 import logging
 import subprocess
+import tempfile
 import tomllib
 from pathlib import Path
 
 import pytest
 
-from booley.flows.baseline_worktree import (
-    BaselineWorktreeError,
-    baseline_worktree,
-    git_full_sha,
-    git_short_sha,
-)
+from booley.flows.baseline_worktree import BaselineWorktreeError, baseline_worktree, git_short_sha
 from booley.runtime.submodule_materialization import materialize_submodules
 from tests.subprocess_budget import run_bounded_child
 
@@ -81,35 +77,117 @@ def _add_private_project_submodule(project: Path, dependency: Path) -> None:
     )
 
 
-def test_yields_baseline_content_and_leaves_tree_untouched(tmp_path: Path) -> None:
-    _init_repo(tmp_path)
+def _isolate_tmpdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    temp_root = tmp_path / "sys-tmp"
+    temp_root.mkdir(parents=True, exist_ok=True)
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(var, str(temp_root))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    return temp_root
+
+
+def _worktree_count(repo: Path) -> int:
+    return _git(repo, "worktree", "list", "--porcelain").count("worktree ")
+
+
+def _commit_index_entry(repo: Path, path: str, content: bytes) -> None:
+    tmp_blob = repo.parent / ".hash-blob"
+    tmp_blob.write_bytes(content)
+    try:
+        blob = _git(repo, "hash-object", "-w", str(tmp_blob))
+    finally:
+        tmp_blob.unlink(missing_ok=True)
+    _git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+
+
+def _commit_attribute_repo(repo: Path, attr_line: str, filename: str = "top.v") -> str:
+    _init_repo(repo)
+    _commit_index_entry(repo, ".gitattributes", attr_line.encode("utf-8"))
+    _commit_index_entry(repo, filename, b"module top; endmodule\n")
+    _git(repo, "commit", "-qm", "add attributed file")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _make_baseline_topology_project(tmp_path: Path, topology: str) -> tuple[Path, str, Path]:
+    project = tmp_path / "project"
+    project.mkdir()
+    _init_repo(project)
+    (project / ".git/info/exclude").write_bytes(b"/.booley\n")
+    (project / "rtl").mkdir()
+    (project / "constraints").mkdir()
+    (project / "constraints/timing.xdc").write_bytes(b"create_clock\n")
+    (project / "rtl/top.v").write_bytes(b"module top; // historical\nendmodule\n")
+    _commit_all(project, "historical RTL")
+    revision = _git(project, "rev-parse", "HEAD")
+    (project / "rtl/top.v").write_bytes(b"module top; // current\nendmodule\n")
+    _commit_all(project, "current RTL")
+    booley_dir = project / ".booley"
+    booley_dir.mkdir(exist_ok=True)
+    (booley_dir / "booley.toml").write_bytes(
+        b"[flows.synth]\nenabled = true\n[flows.fpga]\nenabled = true\n[jobs.seats]\nvivado = 1\n"
+    )
+    if topology == "plain":
+        return project, revision, Path("rtl/top.v")
+    (booley_dir / "cores/ip").mkdir(parents=True)
+    (booley_dir / "cores/ip/top.core").write_bytes(
+        b"CAPI=2:\nname: acme:lib:top:1\nfilesets:\n  rtl:\n    files: [rtl/top.v]\n"
+        b"    file_type: verilogSource\n"
+    )
+    symlink_or_skip(booley_dir / "cores/ip/rtl", Path("../../../rtl"), target_is_directory=True)
+    if topology == "stealth-versioned":
+        _git(booley_dir, "init", "-q", "-b", "main")
+        _git(booley_dir, "config", "user.email", "t@example.com")
+        _git(booley_dir, "config", "user.name", "Test")
+        _commit_all(booley_dir, "stealth cores")
+    return project, revision, Path(".booley/cores/ip/rtl/top.v")
+
+
+def test_yields_baseline_content_and_leaves_tree_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     # A dirty working-tree edit that an in-place checkout would clobber.
-    (tmp_path / "f.txt").write_text("dirty\n", encoding="utf-8")
+    (repo / "f.txt").write_text("dirty\n", encoding="utf-8")
 
-    with baseline_worktree(tmp_path, "HEAD~1") as wt:
-        # The worktree holds the *baseline* content...
+    with baseline_worktree(repo, "HEAD~1") as wt:
         assert (wt / "f.txt").read_text(encoding="utf-8") == "v1\n"
-        # ...it lives under .booley/ and is PID-tagged.
-        assert wt.parent.name == ".booley"
-        assert ".baseline-wt-" in wt.name
-        # ...while the caller's tree still has the dirty edit.
-        assert (tmp_path / "f.txt").read_text(encoding="utf-8") == "dirty\n"
+        assert wt.resolve().is_relative_to(temp_root.resolve())
+        assert not (wt / ".git").exists()
+        assert _worktree_count(repo) == 1
+        assert (repo / "f.txt").read_text(encoding="utf-8") == "dirty\n"
 
-    # Cleaned up on exit; caller's tree untouched throughout.
     assert not wt.exists()
-    assert (tmp_path / "f.txt").read_text(encoding="utf-8") == "dirty\n"
+    assert list(temp_root.iterdir()) == []
+    assert not list((repo / ".booley").glob(".baseline-wt-*"))
+    assert _worktree_count(repo) == 1
+    assert (repo / "f.txt").read_text(encoding="utf-8") == "dirty\n"
 
 
-def test_worktree_removed_even_when_body_raises(tmp_path: Path) -> None:
-    _init_repo(tmp_path)
+@pytest.mark.parametrize(
+    "exc_type", [RuntimeError, KeyboardInterrupt], ids=["failure", "cancellation"]
+)
+def test_worktree_removed_even_when_body_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc_type: type[BaseException]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     captured: list[Path] = []
 
-    with pytest.raises(RuntimeError, match="boom"), baseline_worktree(tmp_path, "HEAD~1") as wt:
+    with pytest.raises(exc_type), baseline_worktree(repo, "HEAD~1") as wt:
         captured.append(wt)
-        assert wt.exists()
-        raise RuntimeError("boom")
+        assert wt.resolve().is_relative_to(temp_root.resolve())
+        assert _worktree_count(repo) == 1
+        raise exc_type("boom")
 
     assert captured and not captured[0].exists()
+    assert list(temp_root.iterdir()) == []
+    assert not list((repo / ".booley").glob(".baseline-wt-*"))
+    assert _worktree_count(repo) == 1
 
 
 def test_untracked_root_quarantine_marker_is_copied(tmp_path: Path) -> None:
@@ -120,13 +198,20 @@ def test_untracked_root_quarantine_marker_is_copied(tmp_path: Path) -> None:
         assert (wt / "FUSESOC_IGNORE").read_text(encoding="utf-8") == "quarantine\n"
 
 
-def test_bad_ref_raises_baseline_worktree_error(tmp_path: Path) -> None:
-    _init_repo(tmp_path)
+def test_bad_ref_raises_baseline_worktree_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     with (
-        pytest.raises(BaselineWorktreeError, match="worktree add"),
-        baseline_worktree(tmp_path, "no-such-ref"),
+        pytest.raises(BaselineWorktreeError, match="no-such-ref"),
+        baseline_worktree(repo, "no-such-ref"),
     ):
         pass
+    assert list(temp_root.iterdir()) == []
+    assert not list((repo / ".booley").glob(".baseline-wt-*"))
 
 
 def test_submodule_sources_are_checked_out_at_baseline_revision(
@@ -163,24 +248,28 @@ def test_submodule_sources_are_checked_out_at_baseline_revision(
 def test_submodule_checkout_failure_is_an_infrastructure_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _init_repo(tmp_path)
-    (tmp_path / ".gitmodules").write_text(
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    (repo / ".gitmodules").write_text(
         '[submodule "missing"]\n\tpath = missing\n\turl = /no/such/repository\n', encoding="utf-8"
     )
     sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
     ).stdout.strip()
-    _git(tmp_path, "add", ".gitmodules")
-    _git(tmp_path, "update-index", "--add", "--cacheinfo", f"160000,{sha},missing")
-    _git(tmp_path, "commit", "-qm", "add broken submodule")
+    _git(repo, "add", ".gitmodules")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},missing")
+    _git(repo, "commit", "-qm", "add broken submodule")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
 
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     with (
-        pytest.raises(BaselineWorktreeError, match="initializing submodules"),
-        baseline_worktree(tmp_path, "HEAD"),
+        pytest.raises(BaselineWorktreeError, match="submodule objects missing for missing"),
+        baseline_worktree(repo, "HEAD"),
     ):
         pass
-    assert not list((tmp_path / ".booley").glob(".baseline-wt-*"))
+    assert list(temp_root.iterdir()) == []
+    assert not list((repo / ".booley").glob(".baseline-wt-*"))
 
 
 def test_stealth_cores_copied_into_worktree(tmp_path: Path) -> None:
@@ -232,7 +321,7 @@ def test_paired_project_uses_ticket_fork_recipe(tmp_path: Path) -> None:
     with baseline_worktree(ticket, "HEAD") as baseline:
         frozen = baseline / ".booley" / "cores" / "top.core"
         assert frozen.read_text(encoding="utf-8") == "recipe: baseline\n"
-        assert (baseline / ".booley" / ".git").is_file()
+        assert not (baseline / ".booley" / ".git").exists()
         dependency_file = baseline / ".booley/vendor/dependency/f.txt"
         assert dependency_file.read_text(encoding="utf-8") == "v2\n"
 
@@ -348,9 +437,9 @@ def test_stealth_core_inputs_elsewhere_in_booley_directory_are_mirrored(tmp_path
     project = tmp_path / ".booley"
     (project / "cores").mkdir()
     (project / "cores" / "top.core").write_text("CAPI=2:\n", encoding="utf-8")
-    (project / "synth").mkdir()
-    (project / "synth" / "top.sdc").write_text("create_clock\n", encoding="utf-8")
-    (project / "cores" / "synth").symlink_to("../synth")
+    (project / "tools").mkdir()
+    (project / "tools" / "top.sdc").write_text("create_clock\n", encoding="utf-8")
+    (project / "cores" / "tools").symlink_to("../tools")
     (project / "worktrees" / "other").mkdir(parents=True)
     (project / "worktrees" / "other" / "big.v").write_text("x\n", encoding="utf-8")
     (project / "runtime").mkdir()
@@ -358,56 +447,38 @@ def test_stealth_core_inputs_elsewhere_in_booley_directory_are_mirrored(tmp_path
 
     with baseline_worktree(tmp_path, "HEAD") as wt:
         mirrored = wt / ".booley"
-        assert (mirrored / "synth" / "top.sdc").read_text(encoding="utf-8") == "create_clock\n"
+        assert (mirrored / "tools" / "top.sdc").read_text(encoding="utf-8") == "create_clock\n"
         # A link to a mirrored directory names the copy, not the live tree.
-        assert (mirrored / "cores" / "synth").readlink() == Path("../synth")
+        assert (mirrored / "cores" / "tools").readlink() == Path("../tools")
         assert not (mirrored / "worktrees").exists()
         assert not (mirrored / "runtime").exists()
         assert not list(mirrored.glob(".baseline-wt-*"))
 
 
-@pytest.mark.parametrize("versioned", [True, False], ids=["versioned", "unversioned"])
-def test_booley_directory_mirror_honors_its_ignore_rules(tmp_path: Path, versioned: bool) -> None:
-    """Untracked authored files are mirrored; files the directory ignores are not."""
+@pytest.mark.parametrize("versioned", [True, False], ids=["versioned", "snapshot"])
+def test_snapshot_and_versioned_booley_dir_exclusions(tmp_path: Path, versioned: bool) -> None:
+    """Versioned Booley Directories export only committed files; Snapshots skip transient/unclassified."""
     _init_repo(tmp_path)
     (tmp_path / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
     project = tmp_path / ".booley"
     (project / "cores").mkdir()
     (project / "cores" / "top.core").write_text("CAPI=2:\n", encoding="utf-8")
-    (project / ".gitignore").write_text("runs/\n", encoding="utf-8")
     if versioned:
         _git(project, "init", "-q")
         _git(project, "config", "user.name", "Test")
         _git(project, "config", "user.email", "t@example.invalid")
         _commit_all(project, "cores")
-    (project / "synth").mkdir()
-    (project / "synth" / "top.sdc").write_text("new\n", encoding="utf-8")  # untracked
-    (project / "runs").mkdir()
-    (project / "runs" / "wave.fst").write_text("huge\n", encoding="utf-8")  # ignored
+    (project / "unclassified").mkdir()
+    (project / "unclassified" / "note.txt").write_text("skip\n", encoding="utf-8")
+    (project / "runtime").mkdir()
+    (project / "runtime" / "state.json").write_text("{}\n", encoding="utf-8")
 
     with baseline_worktree(tmp_path, "HEAD") as wt:
         mirrored = wt / ".booley"
         assert (mirrored / "cores" / "top.core").is_file()
-        assert (mirrored / "synth" / "top.sdc").read_text(encoding="utf-8") == "new\n"
-        assert not (mirrored / "runs").exists()
+        assert not (mirrored / "unclassified").exists()
+        assert not (mirrored / "runtime").exists()
         assert not (mirrored / ".git").exists()
-
-
-def test_booley_directory_mirror_ignores_global_excludes(tmp_path: Path, monkeypatch) -> None:
-    """A user's global ignore file must not silently drop an authored input."""
-    excludes = tmp_path / "global-ignore"
-    excludes.write_text("*.sdc\n", encoding="utf-8")
-    config = tmp_path / "global-config"
-    config.write_text(f"[core]\n\texcludesFile = {excludes.as_posix()}\n", encoding="utf-8")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
-    _init_repo(tmp_path)
-    project = tmp_path / ".booley"
-    (project / "cores").mkdir()
-    (project / "cores" / "top.core").write_text("CAPI=2:\n", encoding="utf-8")
-    (project / "top.sdc").write_text("create_clock\n", encoding="utf-8")
-
-    with baseline_worktree(tmp_path, "HEAD") as wt:
-        assert (wt / ".booley" / "top.sdc").is_file()
 
 
 def test_versioned_booley_directory_submodule_is_mirrored(tmp_path: Path) -> None:
@@ -536,8 +607,10 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
         _commit_all(own, "worktree files")
         pair = PairedProjectBaseline.entry_pinned(_git(own, "rev-parse", "HEAD"))
 
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     with baseline_worktree(worktree, "HEAD", paired_project=pair) as baseline:
-        assert baseline.parent == (main / ".booley").resolve()
+        assert baseline.resolve().is_relative_to(temp_root.resolve())
+        assert not (baseline / ".git").exists()
         assert untracked_common_paths(worktree, own) == []
         copied = resolve_checkout_booley_dir(baseline)
         assert copied == baseline / ".booley"
@@ -557,8 +630,7 @@ def test_nonstealth_ignored_project_baseline_keeps_live_tests_resolution(tmp_pat
     tests = project / "tests.toml"
     tests.write_text('[top]\ntests=["smoke"]\n', encoding="utf-8")
     with baseline_worktree(tmp_path, "HEAD") as worktree:
-        assert not (worktree / ".booley").exists()
-        assert resolve_checkout_booley_dir(worktree) == project
+        assert resolve_checkout_booley_dir(worktree) == worktree / ".booley"
         assert (
             resolve_checkout_booley_dir(worktree) / "tests.toml"
         ).read_bytes() == tests.read_bytes()
@@ -675,6 +747,7 @@ def test_standalone_project_baseline_failure_cleans_worktree(tmp_path, monkeypat
     if failure == "planning":
         (root / "missing.v").write_text("generated\n", encoding="utf-8")
         (root / ".booley/cores/ip/missing").symlink_to("../../../missing.v")
+        _commit_all(root / ".booley", "link missing target")
         with (
             pytest.raises(BaselineWorktreeError, match="no source for stealth-core"),
             baseline_worktree(root, revision),
@@ -727,6 +800,7 @@ def test_external_standalone_project_baseline_copies_cores(tmp_path, monkeypatch
     _init_repo(project)
     (project / "cores").mkdir()
     (project / "cores/top.core").write_text("CAPI=2:\nname: acme:lib:top:1\n", encoding="utf-8")
+    _commit_all(project, "add top core")
     monkeypatch.setenv("BOOLEY_DIR", str(project))
     reset_cache()
     with baseline_worktree(root, "HEAD~1") as baseline:
@@ -801,7 +875,7 @@ def _assert_paired_baseline(goal: Path, paired: Path, expected: str, rule: str, 
     recipe = (paired / "cores/top.core").read_bytes()
     caplog.set_level(logging.INFO, logger="booley.flows.baseline_worktree")
     with baseline_worktree(goal, "HEAD") as baseline:
-        assert git_full_sha("HEAD", baseline / ".booley") == expected
+        assert not (baseline / ".booley/.git").exists()
         assert (baseline / ".booley/cores/top.core").read_text().strip() == _git(
             paired, "show", f"{expected}:cores/top.core"
         )
@@ -920,7 +994,10 @@ def test_explicit_pairing_pin_bypasses_standalone_policy(tmp_path, caplog, detac
         _git(paired, "checkout", "--detach", "HEAD")
     policy = PairedProjectBaseline.entry_pinned(entry_sha)
     with baseline_worktree(goal, "HEAD", paired_project=policy) as baseline:
-        assert git_full_sha("HEAD", baseline / ".booley") == entry_sha
+        assert not (baseline / ".booley/.git").exists()
+        assert (baseline / ".booley/cores/top.core").read_text().strip() == _git(
+            paired, "show", f"{entry_sha}:cores/top.core"
+        )
     assert not baseline.exists()
     assert "Paired Checkout baseline:" not in caplog.text
 
@@ -991,3 +1068,178 @@ def test_paired_baseline_without_progress_observer_emits_no_direct_output(tmp_pa
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
+
+
+@pytest.mark.parametrize("case", ["project-rtl", "booley-authored"])
+def test_versioned_booley_dir_missing_link_target_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    _init_repo(outer)
+    (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
+    (outer / "rtl").mkdir()
+    (outer / "rtl/top.v").write_text("module top; endmodule\n", encoding="utf-8")
+    _commit_all(outer, "add rtl")
+
+    project = outer / ".booley"
+    (project / "cores/ip").mkdir(parents=True)
+    _git(project, "init", "-q")
+    _git(project, "config", "user.email", "t@example.com")
+    _git(project, "config", "user.name", "Test")
+    (project / ".gitignore").write_text("/worktrees/\n", encoding="utf-8")
+    (project / "cores/ip/top.core").write_text("CAPI=2:\nname: x:ip:top:1\n", encoding="utf-8")
+    if case == "project-rtl":
+        symlink_or_skip(project / "cores/ip/rtl", Path("../../../rtl"), target_is_directory=True)
+        expected_link = r"\.booley[\\/]cores[\\/]ip[\\/]rtl"
+        ref = "HEAD~1"
+    else:
+        symlink_or_skip(project / "cores/tools", Path("../tools"), target_is_directory=True)
+        expected_link = r"\.booley[\\/]cores[\\/]tools"
+        ref = "HEAD"
+    _commit_all(project, "project baseline")
+
+    ticket = project / "worktrees/ticket"
+    _git(outer, "worktree", "add", "-b", "ticket", str(ticket), "HEAD")
+    paired = ticket / ".booley"
+    _git(project, "worktree", "add", "-b", "booley-ticket/ticket", str(paired), "master")
+    _git(paired, "branch", "--set-upstream-to=master")
+    if case == "booley-authored":
+        (paired / "tools").mkdir()
+        (paired / "tools/top.sdc").write_text("create_clock clk\n", encoding="utf-8")
+        _commit_all(paired, "add tools on ticket")
+
+    with pytest.raises(BaselineWorktreeError, match=expected_link), baseline_worktree(ticket, ref):
+        pass
+    assert list(temp_root.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("attr_line", "expected_cause"),
+    [
+        ("*.v filter=lfs diff=lfs merge=lfs -text\n", "Git LFS"),
+        ("*.v filter=custom\n", "filter"),
+        ("*.v working-tree-encoding=UTF-16\n", "working-tree-encoding"),
+    ],
+    ids=["lfs", "filter", "working-tree-encoding"],
+)
+def test_filter_and_encoding_attributes_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attr_line: str, expected_cause: str
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    head = _commit_attribute_repo(repo, attr_line)
+
+    with (
+        pytest.raises(
+            BaselineWorktreeError,
+            match=rf"unsupported committed input transformation: top\.v.*{expected_cause}",
+        ),
+        baseline_worktree(repo, head),
+    ):
+        pass
+    assert _worktree_count(repo) == 1
+    assert list(temp_root.iterdir()) == []
+
+
+def test_committed_booley_dir_symlink_is_refused_without_touching_live_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    live_dir = tmp_path / "live-booley"
+    (live_dir / "cores").mkdir(parents=True)
+    live_link = live_dir / "cores/rtl"
+    symlink_or_skip(live_link, Path("../rtl"), target_is_directory=True)
+    symlink_or_skip(repo / ".booley", live_dir, target_is_directory=True)
+    _commit_all(repo, "commit escaping booley symlink")
+
+    with (
+        pytest.raises(BaselineWorktreeError, match=r"committed symlink \.booley"),
+        baseline_worktree(repo, "HEAD"),
+    ):
+        pass
+    assert live_link.readlink() == Path("../rtl")
+    assert list(temp_root.iterdir()) == []
+
+
+def test_partially_tracked_booley_dir_preserves_committed_and_adds_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    _isolate_tmpdir(tmp_path, monkeypatch)
+    (repo / ".booley").mkdir()
+    (repo / ".booley/booley.toml").write_text("# v1\n", encoding="utf-8")
+    _commit_all(repo, "commit v1 booley.toml")
+    (repo / ".booley/booley.toml").write_text("# v2\n", encoding="utf-8")
+    _commit_all(repo, "commit v2 booley.toml")
+    (repo / ".booley/cores/ip").mkdir(parents=True)
+    (repo / ".booley/cores/ip/top.core").write_text(
+        "CAPI=2:\nname: x:ip:top:1\n", encoding="utf-8"
+    )
+
+    with baseline_worktree(repo, "HEAD~1") as wt:
+        assert (wt / ".booley/booley.toml").read_text(encoding="utf-8") == "# v1\n"
+        assert (wt / ".booley/cores/ip/top.core").read_text(encoding="utf-8").startswith("CAPI=2:")
+
+
+def test_transient_booley_target_uses_booley_dir_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outer = tmp_path / "outer"
+    project = tmp_path / "project"
+    outer.mkdir()
+    project.mkdir()
+    _init_repo(outer)
+    _init_repo(project)
+    (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
+    symlink_or_skip(outer / ".booley", project, target_is_directory=True)
+    (project / "cores/ip").mkdir(parents=True)
+    symlink_or_skip(
+        project / "cores/ip/cache", Path("../../result-cache/entry"), target_is_directory=True
+    )
+    _commit_all(project, "add result-cache link")
+    (project / "result-cache/entry").mkdir(parents=True)
+    (project / "result-cache/entry/data.txt").write_text("live-cache\n", encoding="utf-8")
+    _isolate_tmpdir(tmp_path, monkeypatch)
+
+    with baseline_worktree(outer, "HEAD") as wt:
+        assert (wt / ".booley/cores/ip/cache/data.txt").read_text(
+            encoding="utf-8"
+        ) == "live-cache\n"
+
+    # Missing authored VERSIONED path matching unanchored 'tmp/' must be refused, not read live.
+    symlink_or_skip(
+        project / "cores/ip/tmp_input", Path("../../tools/tmp/input.v"), target_is_directory=False
+    )
+    _commit_all(project, "add authored tools/tmp link")
+    (project / "tools/tmp").mkdir(parents=True)
+    (project / "tools/tmp/input.v").write_text("live-only\n", encoding="utf-8")
+
+    with (
+        pytest.raises(BaselineWorktreeError, match=r"\.booley[/\\]cores[/\\]ip[/\\]tmp_input"),
+        baseline_worktree(outer, "HEAD"),
+    ):
+        pass
+
+
+def test_main_booley_dir_ignores_other_project_env_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.core.booley_dir import reset_cache, resolve_booley_dir
+    from booley.flows.baseline_worktree import _main_booley_dir
+
+    project_a = tmp_path / "project_a"
+    project_b = tmp_path / "project_b"
+    (project_a / ".booley").mkdir(parents=True)
+    (project_b / ".booley").mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(project_a / ".booley"))
+    reset_cache()
+    assert resolve_booley_dir() == (project_a / ".booley").resolve()
+    assert _main_booley_dir(project_b) == (project_b / ".booley").resolve()
