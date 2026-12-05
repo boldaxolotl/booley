@@ -333,7 +333,7 @@
       "enabled": false
     },
     {
-      "description": "Noise: the VS Code engines range is a compatibility floor, not a pin.",
+      "description": "Noise: an engines range is a compatibility floor, not a pin.",
       "matchDepTypes": ["engines"],
       "enabled": false
     },

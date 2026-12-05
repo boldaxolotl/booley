@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
@@ -696,6 +697,10 @@ def test_top_level_help_drops_per_command_location_tags(monkeypatch, capsys):
     help_text = capsys.readouterr().out
     assert not re.search(r"\[(Sandbox|either|host|mixed)\]", help_text)
     assert "Locations:" not in help_text
+    assert "VS Code" not in help_text
+    probe = argparse.ArgumentParser().add_subparsers()
+    tlr._add_session_subparser(probe)
+    assert "VS Code" not in (probe._choices_actions[0].help or "")
 
 
 # ===========================================================================

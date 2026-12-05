@@ -1,6 +1,6 @@
 """Mechanisms for registering and starting Booley inside a container.
 
-ADR 0018/0023: the MCP server lives inside the dev container and serves
+ADR 0018/0023: the MCP server lives inside the Sandbox and serves
 the Sandbox over **streamable HTTP on loopback**. This module, run from
 the devcontainer ``postCreateCommand``/``postStartCommand`` as ``python -m
 booley.harness.incontainer_register``, does two things on every container start:
@@ -733,7 +733,7 @@ def upsert_claude(path: Path) -> bool:
 #
 # On the host, ``booley init`` Step 8 symlinks the packaged skills into the
 # user's skills dirs. That deployment targets the *host* home and never reaches
-# the dev container, so an interactive container session would see the MCP tools
+# the Sandbox, so an interactive container session would see the MCP tools
 # but none of the ``booley-*`` skills. Mirror Step 8 here, container side, so the
 # agent discovers the skills on every container start.
 #
@@ -1057,8 +1057,8 @@ def _prepare_codex_registration(path: Path) -> tuple[str, str, str]:
 # the mounted seed. Claude Code applies settings.json `env` ON TOP of the
 # process env (verified against the 2.1.207 CLI: settings env is
 # Object.assign-ed over process.env, and every credential check is a
-# truthiness test, so VS Code resolving an absent localEnv to "" is treated
-# as unset). Writing the ambient value when one is exported therefore keeps
+# truthiness test, so resolving an absent localEnv to "" is treated as
+# unset). Writing the ambient value when one is exported therefore keeps
 # "explicit export wins" true under either precedence direction.
 
 
@@ -1082,13 +1082,12 @@ def _write_private_json(path: Path, data: dict) -> None:
 def _apply_claude_credential(token: str | None, home: Path | None = None) -> str:
     """Sync ``settings.json`` ``env.CLAUDE_CODE_OAUTH_TOKEN`` with *token*.
 
-    Claude Code applies the settings ``env`` map to every session — CLI and VS
-    Code extension alike — which makes it the one container-side location that
-    reaches a "Reopen in Container" session. The entry is treated as
-    Booley-managed: when no credential is available anymore (``booley auth
-    --clear`` + rebuild), it is REMOVED, else the stale token would sit on the
-    persistent ``~/.claude`` state volume overriding the freshly seeded
-    subscription credentials forever.
+    Claude Code applies the settings ``env`` map to every session, which makes
+    it the one container-side location that reaches every ``docker exec``
+    session. The entry is treated as Booley-managed: when no credential is
+    available anymore (``booley auth --clear`` + rebuild), it is REMOVED, else
+    the stale token would sit on the persistent ``~/.claude`` state volume
+    overriding the freshly seeded subscription credentials forever.
     """
     path = claude_settings_path(home)
     data = _read_json_object(path, "Claude settings")
@@ -1644,10 +1643,9 @@ def hide_gateway_from_claude(home: Path | None = None) -> str:
 
     Only in an issued Sandbox whose ``BOOLEY_AGENT_CLIS`` record puts Codex on the
     gateway (the gateway routes Codex, never Claude); a hand-written spec keeps today's
-    Claude environment. Claude applies that map to every session, CLI and VS Code
-    extension alike, so an empty value shadows whatever the container environment
-    carries. Every key is blanked whether or not it is set at this start: VS Code may
-    resolve ``localEnv`` again on a later attach without rerunning ``postStart``.
+    Claude environment. Claude applies that map to every session, so an empty value
+    shadows whatever the container environment carries. Every key is blanked whether
+    or not it is set at this start, so a later ``docker exec`` cannot re-expose it.
     ``BOOLEY_HIDDEN_GATEWAY=1`` tells Doctor "hidden" from "never configured".
 
     Returns ``off`` (not applicable) or ``hidden``. Raises ``ValueError`` for an

@@ -52,7 +52,7 @@ from booley.runtime import devcontainer as dc
 from booley.runtime import image_lifecycle as lifecycle
 from booley.runtime.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
+from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.targets.catalog import TargetCatalog
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import (
@@ -88,12 +88,7 @@ from tests.harness.doctor_run_support import (
     write_bad_overlay,
     write_project,
 )
-from tests.runtime.test_sandbox_remedy_workflows import (
-    EXTERNAL,
-    HEADLESS_REFRESH,
-    VSCODE_INIT,
-    VSCODE_SEED,
-)
+from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_REFRESH, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 
@@ -104,7 +99,7 @@ def _docker_helper_uses_subprocess_run(monkeypatch):
     route_docker_helper_through_subprocess_run(monkeypatch)
 
 
-pytestmark = pytest.mark.usefixtures("isolated_git_attributes", "fake_sandbox_attachment")
+pytestmark = pytest.mark.usefixtures("isolated_git_attributes")
 
 
 project_sandbox_resolution = resolution_fixtures.project_sandbox_resolution
@@ -556,13 +551,10 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     assert not any("no .devcontainer/devcontainer.json" in f.message for f in result.findings)
     notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
     assert len(notes) == (checkout == "worktree")
-    # The drift remedy recreates the main checkout's Sandbox, so it names that checkout.
+    # The drift remedy recreates the main checkout's Sandbox via `booley session refresh`.
     [warning] = drift
-    named = f"booley init --project {quote_arg(str(main.resolve()))}"
-    if checkout == "worktree":
-        assert named in warning.message and "`booley init`" not in warning.message
-    else:
-        assert "`booley init`" in warning.message and "--project" not in warning.message
+    assert HEADLESS_REFRESH in warning.message
+    assert "VS Code" not in warning.message
 
 
 @pytest.mark.parametrize("image", ["absent", "stale"])
@@ -594,7 +586,8 @@ def test_doctor_remedies_for_the_main_checkout_name_it_from_a_linked_worktree(
 
     scope = f" --project {quote_arg(str(main.resolve()))}" if checkout == "worktree" else ""
     [marker] = findings(result, "sandbox.runtime-marker")
-    assert f"on the host run `booley init{scope}`, then" in marker.message
+    assert UNKNOWN_SANDBOX_STEPS in marker.message
+    assert "VS Code" not in marker.message
     [auth] = findings(result, "agent.credential-policy")
     assert auth.fix.endswith(f"in booley.toml, or re-run booley init{scope}")
     notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
@@ -604,13 +597,14 @@ def test_doctor_remedies_for_the_main_checkout_name_it_from_a_linked_worktree(
         assert missing.fix == f"booley init{scope} or build the configured sandbox image"
         return
     [stale] = findings(result, "sandbox.image-stale")
-    assert f"on the host run `booley init{scope}`, then" in stale.message
+    assert HEADLESS_REFRESH in stale.message
+    assert "VS Code" not in stale.message
 
 
 def _seed_remedy_naming(main: Path) -> str:
-    """The VS Code reseed steps for an external image, as a linked worktree reads them."""
+    """The reseed steps for an external image, as a linked worktree reads them."""
     seed = f"booley init --seed --project {quote_arg(str(main.resolve()))}"
-    return EXTERNAL + VSCODE_SEED.replace("booley init --seed", seed)
+    return EXTERNAL + HEADLESS_RESEED.replace("booley init --seed", seed)
 
 
 _CONTAINER_POINTERS = {
@@ -660,9 +654,7 @@ def _divergent_checkout(venue: str, tmp_path: Path, main: Path) -> Path:
     return root
 
 
-def _sandbox_boundaries(
-    monkeypatch, venue: str, main: Path, attach
-) -> tuple[list[Path], list[Path]]:
+def _sandbox_boundaries(monkeypatch, venue: str) -> tuple[list[Path], list[Path]]:
     """Record the Project Roots whose Sandbox Doctor starts and asks Docker about."""
     started: list[Path] = []
     inspected: list[Path] = []
@@ -677,7 +669,6 @@ def _sandbox_boundaries(
     monkeypatch.setattr(runtime, "up_without_recovery", start)  # boundary: starts the container
     # Records which Project Root Doctor asks Docker about; Doctor's fakes answer no inventory.
     monkeypatch.setattr(runtime, "resolve_running_sandbox", inspected.append)
-    attach(Attachment.VSCODE, main)
     return started, inspected
 
 
@@ -699,7 +690,7 @@ _SKIPPED = {
 
 @pytest.mark.parametrize("venue", [*_MOUNTED, *_SKIPPED, "start-failure", "sandbox"])
 def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_targets(
-    tmp_path, monkeypatch, fake_sandbox_attachment, venue
+    tmp_path, monkeypatch, venue
 ):
     isolate_git(tmp_path, monkeypatch)
     main = tmp_path / "main"
@@ -708,7 +699,7 @@ def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_target
     owner = main if venue == "unprepared" else root
     booley_dir = owner / ".booley"
     commands = patch_doctor_environment(monkeypatch, owner, booley_dir)
-    started, inspected = _sandbox_boundaries(monkeypatch, venue, main, fake_sandbox_attachment)
+    started, inspected = _sandbox_boundaries(monkeypatch, venue)
     if venue == "sandbox":
         enter_sandbox(monkeypatch)
         fake_sandbox_meminfo(monkeypatch, tmp_path)
@@ -1244,7 +1235,7 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
 @pytest.mark.parametrize(
     ("error", "fix"),
     [
-        ("bad issuance", VSCODE_INIT + ", then retry"),
+        ("bad issuance", HEADLESS_REFRESH + ", then retry"),
         (
             "Sandbox start refused: host is at capacity",
             "free Sandbox capacity using the command in the refusal, then retry",
@@ -1253,11 +1244,10 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
     ids=["entry-failure", "capacity"],
 )
 def test_doctor_deep_fails_hard_when_issued_runtime_cannot_start(
-    tmp_path, monkeypatch, fake_sandbox_attachment, error, fix
+    tmp_path, monkeypatch, error, fix
 ):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    fake_sandbox_attachment(Attachment.VSCODE)
 
     def fail_up(_root):
         raise doctor.session_runtime.SessionError(error)
@@ -2254,7 +2244,6 @@ targets:
 
 _OLD = "2000-01-01T00:00:00Z"
 _NEW = "2099-01-01T00:00:00Z"
-_REBUILD = "on the host run `booley init`, then use Dev Containers: Rebuild Container"
 _MISMATCH = doctor.image_identity.Comparison(
     doctor.image_identity.Status.MISMATCH, "revision old -> new"
 )
@@ -2268,7 +2257,6 @@ def _staleness_run(
     image: str | None = None,
     dockerfile_mtime: float | None = None,
     bakes: doctor.image_identity.Comparison | None = None,
-    owner: Attachment | None = None,
     managed: bool = True,
 ) -> doctor.DoctorRunResult:
     """Run Doctor on a Project whose Sandbox Images carry the given build times.
@@ -2291,7 +2279,6 @@ def _staleness_run(
         _write_project_dockerfile(tmp_path, dockerfile_mtime)
     if bakes is not None:
         monkeypatch.setattr(doctor.idk, "compare_issued_build", lambda *_a, **_k: bakes)
-    monkeypatch.setattr(doctor.session_runtime, "sandbox_attachment", lambda _root: owner)
     monkeypatch.setattr(doctor.session_runtime, "image_is_managed", lambda _root: managed)
     return run_doctor(tmp_path)
 
@@ -2343,14 +2330,7 @@ _STALENESS_ROWS = {
 @pytest.mark.parametrize("row", _STALENESS_ROWS)
 def test_sandbox_image_staleness(row, tmp_path, monkeypatch):
     created, options, kind, text = _STALENESS_ROWS[row]
-    bound = kind == "warn"
-    result = _staleness_run(
-        tmp_path,
-        monkeypatch,
-        created=created,
-        owner=Attachment.VSCODE if bound else None,
-        **options,
-    )
+    result = _staleness_run(tmp_path, monkeypatch, created=created, **options)
 
     warns = finding_messages(result, Severity.WARN, check_id="sandbox.image-stale")
     passes = finding_messages(result, Severity.PASS)
@@ -2362,26 +2342,26 @@ def test_sandbox_image_staleness(row, tmp_path, monkeypatch):
     else:
         (warning,) = warns
         assert text in warning
-        assert _REBUILD in warning
-        assert not any(w in warning for w in ("--force", "session refresh", "will not rebuild"))
+        assert HEADLESS_REFRESH in warning
+        assert not any(
+            w in warning
+            for w in ("--force", "VS Code", "Rebuild Container", "headless,", "will not rebuild")
+        )
 
 
 @pytest.mark.parametrize(
-    ("owner", "managed", "steps"),
-    [
-        (Attachment.VSCODE, True, VSCODE_INIT),
-        (Attachment.HEADLESS, True, HEADLESS_REFRESH),
-        (Attachment.VSCODE, False, EXTERNAL + VSCODE_SEED),
-    ],
-    ids=["vscode", "headless", "own-image"],
+    ("managed", "steps"),
+    [(True, HEADLESS_REFRESH), (False, EXTERNAL + HEADLESS_RESEED)],
+    ids=["managed", "own-image"],
 )
-def test_image_stale_names_each_owner_workflow(owner, managed, steps, tmp_path, monkeypatch):
-    result = _staleness_run(
-        tmp_path, monkeypatch, created={}, bakes=_MISMATCH, owner=owner, managed=managed
-    )
+def test_image_stale_names_each_owner_workflow(managed, steps, tmp_path, monkeypatch):
+    result = _staleness_run(tmp_path, monkeypatch, created={}, bakes=_MISMATCH, managed=managed)
 
     (warning,) = finding_messages(result, Severity.WARN, check_id="sandbox.image-stale")
     assert warning.endswith(steps + ".")
+    assert "VS Code" not in warning
+    assert "Rebuild Container" not in warning
+    assert "headless," not in warning
 
 
 _UNADOPTED = "the selected image is built but this Project has not adopted it"
@@ -2416,7 +2396,7 @@ def test_doctor_reports_sandbox_image_provenance(kwargs, reason, outcome, tmp_pa
     if reason:
         assert reason in found[outcome][0]
     if outcome == "warn":
-        assert _REBUILD in found["warn"][0]
+        assert HEADLESS_REFRESH in found["warn"][0]
 
 
 # ---------------------------------------------------------------------------
@@ -3270,7 +3250,8 @@ def test_runtime_location(row, tmp_path, monkeypatch):
     elif row == "inside-fallback":
         (warning,) = warns
         assert "/.dockerenv fallback" in warning
-        assert "recreate the Sandbox: in VS Code, " in warning
+        assert f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}" in warning
+        assert "VS Code" not in warning
         assert "--force" not in warning
         assert any("Memory Reservation store root writable" in m for m in passes)
     elif row == "inside-unwritable":
@@ -3285,7 +3266,8 @@ def test_runtime_location(row, tmp_path, monkeypatch):
         assert warns == []
     elif row in {"host-no-marker", "host-unreadable-env"}:
         (warning,) = warns
-        assert "recreate the Sandbox: in VS Code, " in warning
+        assert f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}" in warning
+        assert "VS Code" not in warning
         assert not any("runtime marker" in m for m in finding_messages(result, Severity.FAIL))
     elif row == "host-image-absent":
         assert any("runtime marker check skipped" in m for m in skips)

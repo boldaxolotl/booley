@@ -30,7 +30,7 @@ from booley.runtime import (
 )
 from booley.runtime import session_runtime as sr
 from booley.runtime.project_prepare import find_post_setup_hook
-from booley.runtime.sandbox_apply import Attachment, apply_steps, image_is_managed
+from booley.runtime.sandbox_apply import apply_steps, image_is_managed
 from booley.runtime.session_errors import SessionError
 
 if TYPE_CHECKING:
@@ -257,7 +257,7 @@ def _park_session_for_rebuild(
     if request.profile is not None:
         raise SessionError(
             "`booley session up --rebuild` cannot preserve a licensed relay topology; "
-            "instead, " + apply_steps(Attachment.HEADLESS, managed=image_is_managed(workspace))
+            "instead, " + apply_steps(managed=image_is_managed(workspace))
         )
     backup = f"{name}{idk.REFRESH_BACKUP_SUFFIX}"
     if idk.container_exists(backup):
