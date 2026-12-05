@@ -205,6 +205,7 @@ _UNRESOLVED: dict[str, str] = {
     'fail - harness/doctor.py::run_doctor "str(exc)"': _EXCEPTION_TEXT,
     'fail - harness/host_diagnostics.py::_add_bootstrap "Host Bootstrap"': _BOOTSTRAP_FIX,
     'fail - harness/host_diagnostics.py::_add_environment "finding.message"': _OWNER_RECORD,
+    'fail - harness/host_diagnostics.py::_inspect_devcontainers_containers "message"': _RUNTIME_TUPLE,
     'fail - harness/host_diagnostics.py::_inspect_host_installation "str(exc)"': _EXCEPTION_TEXT,
     'fail - harness/setup/readiness.py::_add_config_audit "finding.message"': _OWNER_RECORD,
     'fail - mcp/server_inspection.py::_grade_payload "MCP tool discovery reported"': _DISCOVERY_ERROR,

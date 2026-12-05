@@ -664,7 +664,7 @@ def test_session_up_reports_deep_once_through_all_health_branches(
     monkeypatch.setattr(
         doctor.session_runtime,
         "ensure",
-        lambda *_args, **_kw: doctor.session_runtime.EnsureResult("sandbox", False, True),
+        lambda *_args, **_kw: doctor.session_runtime.EnsureResult("sandbox", True),
     )
     monkeypatch.setattr(
         health, "due_reason", lambda _: "plain expired" if early == "scheduled" else None

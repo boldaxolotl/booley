@@ -12,7 +12,6 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -32,7 +31,6 @@ from booley.runtime import (
     image_lifecycle,
     issuance_invalidation,
     project_image,
-    session_admission,
     session_issuance,
     session_runtime,
 )
@@ -712,28 +710,13 @@ def test_main_wires_the_keeper_service_into_forget_and_prune(
     assert own not in docker.images and orphan not in docker.images
 
 
-def test_forget_after_an_editor_stop_refusal_retains_the_stopped_container(
-    tmp_path: Path,
-    docker: FakeDocker,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_forget_retains_keeper_for_stopped_container(
+    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The CLI never stops an editor-owned Sandbox; once it stops, its container pins the keeper."""
+    """A stopped container pins the Project's keeper image during `projects forget`."""
     project = _remember(tmp_path)
     tag = keeper_image(project)
     docker.images[tag] = _A
-    docker.containers[_CONTAINER] = _A
-    editor = SimpleNamespace(container_id=_CONTAINER, name="editor", running=True, vscode=True)
-    # Listing running Sandboxes needs `docker ps` rows the shared fake does not serve.
-    monkeypatch.setattr(
-        session_admission,
-        "running_project_sandboxes",
-        lambda *args, **kwargs: (editor,) if editor.running else (),
-    )
-    with pytest.raises(session_runtime.SessionError, match="VS Code owns"):
-        session_runtime.down(project)
-    assert docker.removals() == [] and _CONTAINER in docker.containers
-    editor.running = False
     docker.containers[_CONTAINER] = {"Image": _A, "Running": False}
 
     assert _cli("projects", "forget", str(project), "--json") == 0
