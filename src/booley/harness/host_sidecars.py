@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -126,7 +127,7 @@ class _ContainerState:
 class _ActiveSession:
     name: str
     project_root: str
-    vscode: bool = False
+    remedy: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1053,20 +1054,23 @@ def _project_root_from_inspection(
     return None
 
 
+def _active_session_remedy(name: str, project_root: str, labels: Mapping[str, str]) -> str:
+    """Return the host command that stops and removes one blocking Sandbox container."""
+    if docker_cli.DEVCONTAINER_FOLDER_LABEL in labels:
+        # `booley session down` intentionally ignores leftover containers carrying this label.
+        stop = _shell_command(["docker", "stop", name])
+        rm = _shell_command(["docker", "rm", name])
+        return f"run `{stop}` and `{rm}`"
+    command = _shell_command(["booley", "session", "down", "--project", project_root])
+    return f"run `{command}`"
+
+
 def _active_session_summary(sessions: tuple[_ActiveSession, ...]) -> str:
     """Describe active Sessions with a copyable Project-scoped shutdown command."""
-    descriptions = []
-    for session in sessions:
-        if session.vscode:
-            # `session down` always refuses an editor-owned Sandbox; name its owner's remedy.
-            remedy = "close its VS Code window or stop it with Dev Containers"
-        else:
-            command = _shell_command(
-                ["booley", "session", "down", "--project", session.project_root]
-            )
-            remedy = f"run `{command}`"
-        descriptions.append(f"{session.name} (Project {session.project_root}; {remedy})")
-    return ", ".join(descriptions)
+    return ", ".join(
+        f"{session.name} (Project {session.project_root}; {session.remedy})"
+        for session in sessions
+    )
 
 
 def _parked_predecessor_summary(parked: tuple[_ActiveSession, ...]) -> str:
@@ -1118,8 +1122,8 @@ def _active_sessions(docker: _DockerPort) -> tuple[_ActiveSession, ...]:
             raise SidecarError(f"cannot prove active Session ownership for {name}")
         if state.project_root is None:
             raise SidecarError(f"cannot identify owning Project for active Session {name}")
-        vscode = docker_cli.DEVCONTAINER_FOLDER_LABEL in (state.labels or {})
-        sessions.append(_ActiveSession(name, state.project_root, vscode))
+        remedy = _active_session_remedy(name, state.project_root, state.labels or {})
+        sessions.append(_ActiveSession(name, state.project_root, remedy))
     return tuple(sorted(sessions, key=lambda session: session.name))
 
 

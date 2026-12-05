@@ -24,10 +24,9 @@ from booley.flows.fpga.vivado_startup import inspect_vivado_startup
 from booley.flows.runtime_reality import FlowRuntimeInspectionRequest
 from booley.runtime import session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import Attachment
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.canned_process_support import canned_command
-from tests.runtime.test_sandbox_remedy_workflows import VSCODE_INIT
+from tests.runtime.test_sandbox_remedy_workflows import HEADLESS_REFRESH
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import scaled
@@ -128,7 +127,7 @@ def test_unavailable_runtime_skips(tmp_path):
     assert built == []
 
 
-_REMEDY = VSCODE_INIT + ", then retry"
+_REMEDY = HEADLESS_REFRESH + ", then retry"
 
 
 @pytest.mark.parametrize(
@@ -156,14 +155,10 @@ _REMEDY = VSCODE_INIT + ", then retry"
     ],
     ids=["outer-timeout", "recovery-pending", "sandbox-start", "os-error"],
 )
-def test_sandbox_failure_is_a_finding(
-    tmp_path, monkeypatch, error, finding, fake_sandbox_attachment
-):
-    # The remedy is the host's: tell the host from the Sandbox, and answer the Docker
-    # inventory that names how the Project's Sandbox is entered.
+def test_sandbox_failure_is_a_finding(tmp_path, monkeypatch, error, finding):
+    # The remedy is the host's: tell the host from the Sandbox.
     place(monkeypatch, RuntimeLocation.HOST)
     (tmp_path / "main").mkdir()
-    fake_sandbox_attachment(Attachment.VSCODE, tmp_path / "main")
 
     def failing_builder(_argv):
         raise error
@@ -174,13 +169,12 @@ def test_sandbox_failure_is_a_finding(
     ]
 
 
-def test_entry_remedy_names_the_main_checkout_from_a_linked_worktree(
-    tmp_path, monkeypatch, fake_sandbox_attachment
-):
+def test_entry_remedy_names_the_main_checkout_from_a_linked_worktree(tmp_path, monkeypatch):
     isolate_git(tmp_path, monkeypatch)
     place(monkeypatch, RuntimeLocation.HOST)
     main = main_project(tmp_path)
-    fake_sandbox_attachment(Attachment.VSCODE, main)
+    (main / ".booley").mkdir(exist_ok=True)
+    (main / ".booley" / "booley.toml").write_bytes(b'[sandbox]\nimage = "own:1"\n')
 
     def refuse(_argv):
         raise session_runtime.SessionError("sandbox did not start")
@@ -197,7 +191,7 @@ def test_entry_remedy_names_the_main_checkout_from_a_linked_worktree(
 
     (finding,) = inspect_vivado_startup(request).findings
 
-    assert f"`booley init --project {quote_arg(str(main.resolve()))}`" in finding.fix
+    assert f"`booley init --seed --project {quote_arg(str(main.resolve()))}`" in finding.fix
 
 
 def test_sandbox_command_that_cannot_start_is_a_probe_error(tmp_path, monkeypatch):

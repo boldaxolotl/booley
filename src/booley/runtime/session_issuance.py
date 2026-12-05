@@ -466,7 +466,7 @@ def keeper_image_for_identity(project_root: str) -> str:
 
 
 def initialize_command(executable: str = "booley") -> list[str]:
-    """Fixed host hook that refuses Reopen in Container."""
+    """Fixed host hook that refuses external devcontainer launchers."""
     return [executable, "session", "prepare", "--project", "${localWorkspaceFolder}"]
 
 

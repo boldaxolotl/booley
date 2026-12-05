@@ -5,7 +5,6 @@ import pytest
 from booley.core.host_shell import quote_arg
 from booley.runtime import handles, session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import Attachment
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
 
@@ -23,7 +22,6 @@ def _host_with_map(tmp_path, monkeypatch, *, size):
 
 
 @pytest.mark.parametrize("excess", [0, 1], ids=["at-threshold", "above"])
-@pytest.mark.usefixtures("fake_sandbox_attachment")
 def test_handle_map_size_warns_only_above_three_quarters_of_cap(tmp_path, monkeypatch, excess):
     _host_with_map(tmp_path, monkeypatch, size=THRESHOLD + excess)
 
@@ -37,39 +35,30 @@ def test_handle_map_size_warns_only_above_three_quarters_of_cap(tmp_path, monkey
     assert rows[0].fix.startswith("restart the Sandbox so its MCP server prunes")
 
 
-_VSCODE_RESTART = (
-    "stop the Sandbox through Dev Containers, then reopen the folder in the container"
-)
-_UNKNOWN_HEADLESS = (
+_INSIDE_RESTART = (
     "stop the Sandbox container with `docker stop`, then run `booley session up` on the host"
 )
 _PREFIX = "restart the Sandbox so its MCP server prunes expired handles at start: "
 
 
-@pytest.mark.parametrize(
-    "owner", ["vscode", "headless", "unknown", "inside", "inside-hand-written"]
-)
-def test_handle_map_fix_names_the_restart_for_each_owner(
-    tmp_path, monkeypatch, fake_sandbox_attachment, owner
-):
+@pytest.mark.parametrize("owner", ["host", "inside", "inside-hand-written"])
+def test_handle_map_fix_names_the_restart_for_each_owner(tmp_path, monkeypatch, owner):
     _host_with_map(tmp_path, monkeypatch, size=THRESHOLD + 1)
     if owner == "inside":
         enter_sandbox(monkeypatch)
     if owner == "inside-hand-written":
         enter_sandbox(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
-    attachment = {"vscode": Attachment.VSCODE, "headless": Attachment.HEADLESS}.get(owner)
-    fake_sandbox_attachment(attachment)
     name = quote_arg(session_runtime.session_container_name(tmp_path))
 
     (finding,) = findings(run_doctor(tmp_path), "handles.map-size")
 
-    both = f"in VS Code, {_VSCODE_RESTART}; headless, {_UNKNOWN_HEADLESS}"
     expected = {
-        "vscode": _VSCODE_RESTART,
-        "headless": f"run `docker stop {name}`, then `booley session up` on the host",
-        "unknown": both,
-        "inside": both,
+        "host": f"run `docker stop {name}`, then `booley session up` on the host",
+        "inside": _INSIDE_RESTART,
         "inside-hand-written": "stop this Sandbox, then start it again",
     }[owner]
     assert finding.fix == _PREFIX + expected
     assert "session down" not in finding.fix
+    assert "VS Code" not in finding.fix
+    assert "Dev Containers" not in finding.fix
+    assert "headless," not in finding.fix

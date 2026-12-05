@@ -66,7 +66,6 @@ from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.booley_dir import reset_cache
 from booley.runtime.platform_paths import docker_mount_path
-from booley.runtime.sandbox_apply import Attachment
 
 # Issuance fixtures replace PATH with a synthetic launcher directory.
 _HOST_PATH = os.environ.get("PATH", os.defpath)
@@ -633,12 +632,9 @@ def _issue_with_editor_keys(editor_keys: dict):
         ),
     ],
 )
-def test_doctor_names_repair_for_rejected_issuance(
-    issued, monkeypatch, request, damage, fix, detail
-) -> None:
+def test_doctor_names_repair_for_rejected_issuance(issued, request, damage, fix, detail) -> None:
     """Doctor FAILs a rejected pre-0.3.0 issuance and names the repair that applies."""
     project, _spec, _path, _stamp = issued
-    monkeypatch.setattr(session_runtime, "sandbox_attachment", lambda _root: Attachment.HEADLESS)
     damage(project)
     reset_cache()
     request.addfinalizer(reset_cache)
@@ -678,7 +674,6 @@ def _issue_previous_release_spec(project: Path, _devcontainer: Path) -> None:
 
 
 _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
-_INIT_REMEDY = "on the host run `booley init`, then use Dev Containers: Rebuild Container"
 
 
 @pytest.mark.parametrize(
@@ -730,9 +725,9 @@ def test_spec_refusal_names_the_repair_for_its_cause(
         if damage is _write_host_egress:
             assert "sandbox.egress" in message
     else:
-        assert message.endswith(
-            f"in VS Code, {_INIT_REMEDY}; headless, run `booley session refresh` on the host"
-        )
+        assert message.endswith("; run `booley session refresh` on the host")
+        assert "VS Code" not in message
+        assert "headless," not in message
 
 
 def test_credential_policy_refusal_keeps_the_parser_line_of_the_stamped_directory(tmp_path):
@@ -791,7 +786,6 @@ def _revoke_issued_project(project: Path, monkeypatch: pytest.MonkeyPatch) -> No
     cleanup.assert_called_once_with(str(project.resolve()), runner=idk.relay_docker)
 
 
-@pytest.mark.usefixtures("fake_sandbox_attachment")
 @pytest.mark.parametrize("boundary", ["up", "ensure", "enter", "cli"])
 def test_real_revoke_reports_withdrawal_at_enter_and_cli(
     issued, docker: FakeDocker, monkeypatch, capsys, boundary
@@ -869,7 +863,6 @@ def test_recovery_snapshot_rejects_a_foreign_stamp(issued, field: str, match: st
         runtime_spec.load_issued_snapshot(project)
 
 
-@pytest.mark.usefixtures("fake_sandbox_attachment")
 def test_no_eda_issuance_and_validation_never_open_authority_store(
     issuable_project: Path, docker: FakeDocker, request: pytest.FixtureRequest
 ) -> None:
@@ -2277,20 +2270,15 @@ def test_runtime_directory_mount_requires_host_source_authority(issued) -> None:
         runtime_spec._require_project_data_mount([], None, project)
 
 
-@pytest.mark.parametrize("boundary", ["issuance", "runtime"])
 def test_directory_alias_proof_refuses_missing_image_identity_before_docker(
-    docker: FakeDocker, boundary: str
+    docker: FakeDocker,
 ) -> None:
     docker.forget_calls()
-    # private: no public path hands either of these two proofs a missing image identity.
-    checks = {
-        "issuance": (runtime_spec._project_data_alias_capable, runtime_spec.RuntimeSpecError),
-        "runtime": (session_runtime._project_data_alias_capable, session_runtime.SessionError),
-    }
-    check, error = checks[boundary]
-
-    with pytest.raises(error, match="Sandbox image identity is unavailable"):
-        check(None)
+    # private: no public path hands this proof a missing image identity.
+    with pytest.raises(
+        runtime_spec.RuntimeSpecError, match="Sandbox image identity is unavailable"
+    ):
+        runtime_spec._project_data_alias_capable(None)
 
     assert docker.calls == []
 
@@ -2481,7 +2469,6 @@ class _HeldImages(_RuntimeImages):
         return self.image
 
 
-@pytest.mark.usefixtures("fake_sandbox_attachment")
 def test_refresh_keeps_a_current_sandbox_and_replaces_a_drifted_one(
     issued, init_host: Path, docker: FakeDocker, request: pytest.FixtureRequest
 ) -> None:
