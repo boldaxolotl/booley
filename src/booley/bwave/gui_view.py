@@ -196,16 +196,14 @@ def build_view_selection(
 
 def publish_view_url(worktree: Path, selection: view_url.ViewSelection) -> str:
     origin = dashboard_origin()
-    inline = origin + view_url.view_url(selection)
-    if (
-        len(inline) <= view_url.MAX_INLINE_URL_LENGTH
-        and Path(selection.trace).resolve() in session_store(worktree).named_traces()
-    ):
-        return inline
+    force_record = Path(selection.trace).resolve() not in session_store(worktree).named_traces()
     try:
-        return origin + view_records.write_view_record(worktree, selection).url
+        built = view_records.build_view_link(
+            worktree, selection, origin=origin, force_record=force_record
+        )
     except view_records.ViewRecordError as exc:
         sys.exit(f"ERROR: {exc}")
+    return origin + built.url
 
 
 def run_gui_view(args: argparse.Namespace, worktree: Path) -> None:
