@@ -19,9 +19,9 @@ from booley.runtime import devcontainer as dc
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.session_errors import SessionError
 
-# The command that keeps the container alive. "Reopen in Container" leaves the
-# VS Code server running as PID 1's child; headlessly there is no server, so the
-# container needs a process that never exits or `docker run -d` would return an
+# The command that keeps the container alive. `booley session up` runs the
+# Sandbox detached with no foreground IDE server, so the container needs a
+# process that never exits or `docker run -d` would return an
 # immediately-exited container.
 KEEPALIVE_CMD = ("sleep", "infinity")
 
@@ -48,15 +48,15 @@ def _local_env(name: str) -> str:
 def substitute(value: str, workspace: Path) -> str:
     """Resolve the devcontainer variables Booley's own spec uses.
 
-    The Dev Containers CLI resolves these at container-create time; headlessly we
-    do it ourselves. Only the three forms :mod:`devcontainer` emits are handled —
-    an unknown ``${...}`` is left alone rather than silently blanked, so a spec
-    using a variable this function does not model fails loudly at ``docker run``
-    instead of quietly mounting the wrong path.
+    ``booley session up`` resolves these at container-create time. Only the
+    three forms :mod:`devcontainer` emits are handled — an unknown ``${...}``
+    is left alone rather than silently blanked, so a spec using a variable this
+    function does not model fails loudly at ``docker run`` instead of quietly
+    mounting the wrong path.
 
-    ``${localEnv:VAR}`` resolves to the empty string when unset, matching the Dev
-    Containers CLI. When ``OPENAI_API_KEY`` is not exported, a Codex API key
-    stored by ``booley auth --cli codex`` resolves instead.
+    ``${localEnv:VAR}`` resolves to the empty string when unset. When
+    ``OPENAI_API_KEY`` is not exported, a Codex API key stored by
+    ``booley auth --cli codex`` resolves instead.
     """
     # Basename first: it is a prefix-extension of localWorkspaceFolder, so the
     # shorter key would otherwise consume the front of the longer one.
@@ -118,7 +118,7 @@ def require_forwarded_gateway(spec: dict) -> None:
         if not os.environ.get(key, "").strip():
             raise SessionError(
                 f"the Sandbox routes Codex through the gateway but {key} is not set in this "
-                "environment; export it (VS Code: reopen it from a shell that exports it)"
+                "environment; export it and retry"
             )
     if keys:
         try:
@@ -153,13 +153,13 @@ def _append_environment(
 def docker_run_argv(spec: dict, workspace: Path, name: str) -> DockerRunArgv:
     """Derive the ``docker run`` argv for *spec*.
 
-    Mirrors how the Dev Containers CLI consumes the spec:
+    Translates the generated ``devcontainer.json`` fields into ``docker run``:
     ``workspaceMount`` + ``mounts`` -> ``--mount`` (used over ``-v`` because a
     Windows source path contains a colon, which ``-v`` would mis-split),
     ``remoteEnv`` -> ``-e``, ``remoteUser`` -> ``--user``, ``workspaceFolder`` ->
     ``--workdir``, and ``runArgs`` verbatim (that is where the network, label,
-    and hardening flags live). ``customizations``/``shutdownAction`` are VS Code
-    concerns with no ``docker run`` analog and are ignored.
+    and hardening flags live). ``customizations``/``shutdownAction`` have no
+    ``docker run`` analog and are ignored.
     """
     image = spec.get("image")
     if not image:
@@ -199,8 +199,7 @@ def hook_argv(name: str, hook: str, env: Mapping[str, str] | None = None) -> lis
     """``docker exec`` argv running a devcontainer lifecycle *hook* in *name*.
 
     ``docker exec`` inherits the container's configured user and env, so the hook
-    sees exactly what ``docker run --user/-e`` established — the same environment
-    the Dev Containers CLI gives it, plus *env* for this run.
+    sees exactly what ``docker run --user/-e`` established, plus *env* for this run.
     """
     pairs = [f"{key}={value}" for key, value in (env or {}).items()]
     return [
