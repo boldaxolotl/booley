@@ -1951,10 +1951,7 @@ def test_fpga_baseline_self_compare_warning(
         assert result_line == "RESULT: PASS"
 
 
-def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
-    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
-) -> None:
-    """Candidate execution re-stages fresh bytes even after a same-size/mtime overwrite."""
+def _init_fpga_git_project(tmp_path: Path) -> list[str]:
     write_fpga_project(tmp_path)
     (tmp_path / ".gitignore").write_bytes(
         b".booley/.runtime/\nreports/\nruntime/\nfake_vivado.py\nrun*.json\nvivado_calls.jsonl\n"
@@ -1968,16 +1965,23 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
         ("commit", "-qm", "project"),
     ):
         _git(tmp_path, *git_args)
+    return (
+        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
+        if shutil.which("fusesoc")
+        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
+    )
+
+
+def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
+) -> None:
+    """Candidate execution re-stages fresh bytes even after a same-size/mtime overwrite."""
+    fusesoc_cmd = _init_fpga_git_project(tmp_path)
     work_root = work_root_for(tmp_path, "fpga", "fpga")
     fusesoc_root = work_root_for(tmp_path, "fpga", "fpga", variant="fusesoc")
     staged_rtl = fusesoc_root / "demo_0" / "fpga" / "src" / "demo_0" / "rtl" / "top.sv"
     v2_rtl = b"module top #(parameter WIDTH = 9); endmodule\n"
     v2_xdc = b"create_clock -period 5 [get_ports clk]\n"
-    fusesoc_cmd = (
-        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-        if shutil.which("fusesoc")
-        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    )
     candidate_calls: list[tuple[Path, bool]] = []
     corrupted = False
 

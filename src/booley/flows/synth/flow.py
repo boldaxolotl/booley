@@ -158,7 +158,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class _PlannedSynthRecipe:
-    """Resolved synthesis recipe retained for candidate execution."""
+    """Resolved synthesis recipe for one planning or execution pass."""
 
     command: tuple[str, ...]
     resolved: Any
