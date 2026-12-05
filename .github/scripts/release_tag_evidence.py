@@ -118,7 +118,9 @@ def commit_status(
 
 
 def _candidate_status(http_: sources.Http, candidate: str) -> str | None:
-    return commit_status(http_, candidate, release_tag.CANDIDATE_STATUS)
+    return commit_status(
+        http_, candidate, release_tag.CANDIDATE_STATUS, creator=release_tag.RELEASE_APP
+    )
 
 
 def gather(
@@ -217,8 +219,11 @@ def _event_commit(http_: sources.Http, sha: str) -> dict[str, object]:
         return _guard_commit(require_dict(answer[0], field="commit"))
 
 
+_GITHUB_ACTIONS_BOT = "github-actions[bot]"
+
+
 def _required_checks(http_: sources.Http, commit: str) -> dict[str, str | None]:
-    newest: dict[str, tuple[int, str | None]] = {}
+    newest: tuple[int, str | None] | None = None
     base_url = f"{sources.GITHUB}/commits/{commit}/check-runs"
     for page in range(1, 11):
         request = f"{base_url}?per_page=100&page={page}"
@@ -233,7 +238,7 @@ def _required_checks(http_: sources.Http, commit: str) -> dict[str, str | None]:
                 if require_dict(app, field="check_runs[].app").get("slug") != "github-actions":
                     continue
                 name = require_str_value(item.get("name"), field="check_runs[].name")
-                if name not in release_tag.REQUIRED_CHECKS:
+                if name != "ci-required":
                     continue
                 run_id = require_positive_int(item.get("id"), field="check_runs[].id")
                 status = require_str_value(item.get("status"), field="check_runs[].status")
@@ -246,15 +251,17 @@ def _required_checks(http_: sources.Http, commit: str) -> dict[str, str | None]:
                     if status == "completed"
                     else None
                 )
-                prev = newest.get(name)
-                if prev is None or run_id > prev[0]:
-                    newest[name] = (run_id, conclusion)
+                if newest is None or run_id > newest[0]:
+                    newest = (run_id, conclusion)
         if 'rel="next"' not in headers.get("Link", ""):
             break
     else:
         raise sources.EvidenceError(f"GET {base_url}: more than 10 pages of check runs")
     return {
-        name: newest[name][1] if name in newest else None for name in release_tag.REQUIRED_CHECKS
+        "ci-required": newest[1] if newest is not None else None,
+        "confidential-content": commit_status(
+            http_, commit, "confidential-content", creator=_GITHUB_ACTIONS_BOT
+        ),
     }
 
 
@@ -263,7 +270,7 @@ def _timeline(http_: sources.Http, number: int) -> tuple[list[dict[str, object]]
     shas: list[str] = []
     for request, item in sources.listing(http_, f"{sources.GITHUB}/issues/{number}/timeline"):
         with sources.reading(request):
-            kind = item.get("event")
+            kind = require_str_value(item.get("event"), field="timeline[].event")
             if kind == "committed":
                 shas.append(sources.matching(item.get("sha"), "sha", release_readiness.COMMIT))
             elif kind in release_tag.BRANCH_EVENTS:

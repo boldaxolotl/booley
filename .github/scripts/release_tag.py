@@ -19,7 +19,6 @@ from release_readiness import COMMIT, PREFIX, ReadinessError, matching, record_f
 from booley.core.boundary import (
     BoundaryError,
     require_bool_value,
-    require_dict,
     require_list,
     require_positive_int,
     require_str_value,
@@ -315,19 +314,19 @@ def _read_branch_event(value: object) -> BranchEvent:
 
 
 def _read_required_checks(value: object) -> dict[str, str | None]:
-    raw = require_dict(value, field=f"{PREFIX}required_checks")
-    checks: dict[str, str | None] = {}
-    for name in REQUIRED_CHECKS:
-        checks[name] = _optional(
-            raw.get(name), f"required_checks.{name}", release_readiness.CONCLUSION
-        )
-    return checks
+    raw = record_fields(value, "required_checks", REQUIRED_CHECKS)
+    return {
+        name: _optional(raw[name], f"required_checks.{name}", release_readiness.CONCLUSION)
+        for name in REQUIRED_CHECKS
+    }
 
 
 def _decidable_guard(record: object) -> _GuardRecord:
     try:
         item = record_fields(record, "", _GuardRecord._fields)
         is_open = require_bool_value(item["open"], field=f"{PREFIX}open")
+        if not is_open:
+            raise ReadinessError(f"{PREFIX}open must be true for a full guard record")
         labels = [
             require_str_value(lbl, field=f"{PREFIX}labels[]")
             for lbl in require_list(item["labels"], field=f"{PREFIX}labels")

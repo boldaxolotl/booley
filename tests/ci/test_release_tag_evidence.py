@@ -125,7 +125,15 @@ def _no_release_commit(fake: HttpsOpenerFake) -> None:
 
 def _statuses(*items: tuple[int, str, str]) -> Change:
     def apply(fake: HttpsOpenerFake) -> None:
-        listed = [{"id": number, "context": name, "state": state} for number, name, state in items]
+        listed = [
+            {
+                "id": number,
+                "context": name,
+                "state": state,
+                "creator": {"login": "booley-release[bot]"},
+            }
+            for number, name, state in items
+        ]
         fake.answers[_STATUSES] = Answer(listed)
 
     return apply
@@ -316,6 +324,18 @@ def _guard_fake(monkeypatch: pytest.MonkeyPatch) -> HttpsOpenerFake:
                         "state": "failure",
                         "creator": {"login": "booley-release[bot]"},
                     },
+                    {
+                        "id": 4,
+                        "context": "confidential-content",
+                        "state": "success",
+                        "creator": {"login": "github-actions[bot]"},
+                    },
+                    {
+                        "id": 5,
+                        "context": "confidential-content",
+                        "state": "failure",
+                        "creator": {"login": "someone-else"},
+                    },
                 ]
             ),
             f"{_G}/commits/{_CANDIDATE}/check-runs?per_page=100&page=1": Answer(
@@ -468,6 +488,17 @@ def test_gather_guard_evidence_records_provenance_timeline_checks_and_branch_dis
         release.main(
             ["gather-guard-evidence", "--pull-request", "77", "--version", "1.2.10"],
             opener=bad_pull,
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    bad_timeline = _guard_fake(monkeypatch)
+    bad_timeline.answers[f"{_G}/issues/77/timeline?per_page=100&page=1"] = Answer([{}])
+    assert (
+        release.main(
+            ["gather-guard-evidence", "--pull-request", "77", "--version", "1.2.10"],
+            opener=bad_timeline,
         )
         == 2
     )

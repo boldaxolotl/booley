@@ -464,3 +464,14 @@ def test_decide_foreign_commits_catches_reverted_forged_and_timeline_tampering(
         res = decide(rec)
         assert res["outcome"] == "foreign", label
         assert needle in res["reason"], label
+
+    # Full guard records with open=False or malformed required_checks fail loudly.
+    bad_open = tmp_path / "bad_open.json"
+    bad_open.write_text(json.dumps(_guard_record(open=False)), encoding="utf-8")
+    assert release.main(["decide-foreign-commits", "--evidence", str(bad_open)]) == 2
+    bad_checks = tmp_path / "bad_checks.json"
+    bad_checks.write_text(
+        json.dumps(_guard_record(required_checks={"ci-required": "success"})), encoding="utf-8"
+    )
+    assert release.main(["decide-foreign-commits", "--evidence", str(bad_checks)]) == 2
+    capsys.readouterr()

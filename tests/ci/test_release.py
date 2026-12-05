@@ -1373,18 +1373,23 @@ def _approval_guard_answers(
             "repo": {"full_name": "boldaxolotl/booley"},
         },
     }
-    statuses = (
-        [
+    statuses: list[dict[str, Any]] = [
+        {
+            "id": 2,
+            "context": "confidential-content",
+            "state": "success",
+            "creator": {"login": "github-actions[bot]"},
+        }
+    ]
+    if cand_status:
+        statuses.append(
             {
                 "id": 1,
                 "context": "booley-release/candidate",
                 "state": cand_status,
                 "creator": {"login": "booley-release[bot]"},
             }
-        ]
-        if cand_status
-        else []
-    )
+        )
     return {
         f"{base}/pulls/77": Answer(pull),
         f"{base}/pulls/77/reviews?per_page=100&page=1": Answer(
