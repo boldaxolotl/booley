@@ -17,7 +17,6 @@ from typing import Any
 from booley.bwave import view_url
 from booley.core.atomic_files import atomic_write_json
 from booley.core.booley_dir import resolve_authoritative_booley_dir
-from booley.core.booley_dir_pin import BooleyDirPinError
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import (
     BoundaryError,
@@ -33,7 +32,7 @@ from booley.core.sharing_retry import unlink_file
 
 MAX_VIEW_ROWS = view_url.MAX_VIEW_ROWS
 SCHEMA_VERSION = 1
-_NO_STORE_ERRORS = (SourceCheckoutProjectError, BooleyLayoutError, BooleyDirPinError, OSError)
+_NO_STORE_ERRORS = (SourceCheckoutProjectError, BooleyLayoutError, OSError)
 
 
 class ViewRecordError(ValueError):

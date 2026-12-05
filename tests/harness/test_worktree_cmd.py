@@ -331,7 +331,7 @@ def test_prepare_refuses_the_main_checkout_and_invalid_targets(
 
     message = {
         "main": "linked worktree",
-        "linked": "link out of the worktree",
+        "linked": "symlinked .booley is not supported",
         "dirty-crlf": "uncommitted changes",
         "missing": "not a directory",
     }[case]
@@ -585,7 +585,7 @@ def test_prepare_refuses_before_it_writes_any_setting(project: Path, capsys) -> 
 
     assert _prepare(worktree) == 1
 
-    assert "link out of the worktree" in capsys.readouterr().err
+    assert "symlinked .booley is not supported" in capsys.readouterr().err
     assert _git(worktree, "config", "--get", "core.autocrlf").stdout == ""
 
 

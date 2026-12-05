@@ -949,32 +949,25 @@ def test_invocation_booley_dir_ignores_a_refused_layout_beside_a_custom_root(
 
 
 @pytest.mark.parametrize(
-    ("reports_name", "expect_refused"),
+    "reports_name",
     [
-        ("flow-reports", False),
-        (".runtime/flow-reports", False),
-        ("tmp/doctor/flow-reports", False),
-        ("job_logs/session-1/.runtime/flow-reports", False),
-        ("goals/demo-20261027T000000Z/.runtime/flow-reports", False),
-        ("custom", True),
-        ("tmp/flow-reports", True),
-        ("job_logs/flow-reports", True),
-        ("job_logs/a/b/.runtime/flow-reports", True),
-        ("goals/flow-reports", True),
-        ("other/run-1/.runtime/flow-reports", True),
+        "flow-reports",
+        ".runtime/flow-reports",
+        "tmp/doctor/flow-reports",
+        "job_logs/session-1/.runtime/flow-reports",
+        "goals/demo-20261027T000000Z/.runtime/flow-reports",
+        "custom",
+        "tmp/flow-reports",
+        "job_logs/flow-reports",
+        "job_logs/a/b/.runtime/flow-reports",
+        "goals/flow-reports",
+        "other/run-1/.runtime/flow-reports",
     ],
 )
-def test_host_run_reserves_through_the_entry_only_for_a_derivable_report_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reports_name: str, expect_refused: bool
+def test_host_run_refuses_reservation_under_symlinked_booley_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reports_name: str
 ) -> None:
-    """#2191: a custom report root under a linked entry is refused at the lock, not later.
-
-    Booley-owned roots are derivable: the default ones, deep Doctor's own
-    ``tmp/doctor/flow-reports``, and the per-run runtime roots of in-Sandbox MCP sessions
-    MCP sessions (``job_logs/<session>/.runtime/flow-reports``) and Goal
-    Records (``goals/<goal-id>/.runtime/flow-reports``). A Codespace links
-    ``/work/.booley``.
-    """
+    """A symlinked ``.booley`` is refused at reservation for every report root."""
     from booley.runtime.booley_dir import reset_cache
 
     project = tmp_path / "project"
@@ -987,12 +980,8 @@ def test_host_run_reserves_through_the_entry_only_for_a_derivable_report_root(
 
     flow = SimulateFlow()
     flow._args = SimRequest(report_dir=report_dir)
-    if expect_refused:
-        with pytest.raises(ValueError, match="must not contain symlinks"):
-            flow.reserve_invocation_dir()
-        return
-    with flow.publication_resources:
-        assert flow.reserve_invocation_dir() == report_dir / "sim" / "1"
+    with pytest.raises(ValueError, match="must not contain symlinks"):
+        flow.reserve_invocation_dir()
 
 
 _BUILD_STAGE = {
