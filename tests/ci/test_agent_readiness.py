@@ -150,8 +150,8 @@ def test_develop_reports_verification_commands(checkout, capsys):
     python = str(readiness.venv_python(Path(document["commands"][0]["argv"][-3])))
     scripts, report = root / ".github/scripts", readiness.coverage_xml_path(root)
     commands = {command["id"]: command for command in document["commands"]}
-    assert " ".join(commands) == (
-        "python.bootstrap-agent-tools readiness.rerun-develop ruff.agent-gate ruff.ci-check "
+    assert " ".join(command["id"] for command in document["commands"]) == (
+        "python.bootstrap-agent-tools readiness.rerun-develop ruff.ci-check "
         "ruff.ci-format pyright.ci-check markdown.line-length function-length.check "
         "patch-count.check architecture.dependency-contract pytest.broad coverage.changed-lines"
     )
@@ -161,7 +161,6 @@ def test_develop_reports_verification_commands(checkout, capsys):
     coverage = ["--cov=booley", f"--cov-report=xml:{report}", "--cov-fail-under=0"]
     tool, launcher = [python, "-m"], [python, "-B"]
     expected = {
-        "ruff.agent-gate": [*tool, "ruff", "check", "src/", "tests/"],
         "ruff.ci-check": [*tool, "ruff", "check", "."],
         "ruff.ci-format": [*tool, "ruff", "format", "--check", "."],
         # CI's bare `pyright` step, with imports resolved in the shared environment.
@@ -193,7 +192,6 @@ def test_develop_reports_verification_commands(checkout, capsys):
         ],
     }
     handoff = {
-        "ruff.ci-check",
         "ruff.ci-format",
         "pyright.ci-check",
         "patch-count.check",
@@ -207,6 +205,8 @@ def test_develop_reports_verification_commands(checkout, capsys):
         assert commands[identifier]["argv"] == argv, identifier
         assert commands[identifier]["required_at"] == required_at, identifier
         assert commands[identifier]["cwd"] == str(root), identifier
+    assert commands["ruff.ci-check"]["purpose"] == "lint"
+    assert commands["ruff.ci-format"]["purpose"] == "format"
 
 
 def test_broad_pytest_keeps_default_basetemp_on_windows(tmp_path, monkeypatch):

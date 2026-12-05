@@ -824,13 +824,8 @@ def _verification_commands(
     common = (str(python), "-m")
     lint = (
         Command(
-            "ruff.agent-gate",
-            (*common, "ruff", "check", "src/", "tests/"),
-            str(root),
-            "lint",
-            "before-commit",
+            "ruff.ci-check", (*common, "ruff", "check", "."), str(root), "lint", "before-commit"
         ),
-        Command("ruff.ci-check", (*common, "ruff", "check", "."), str(root), "lint", "handoff"),
         Command(
             "ruff.ci-format",
             (*common, "ruff", "format", "--check", "."),
