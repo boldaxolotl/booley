@@ -82,7 +82,7 @@ can replace the Python packages.
 | Python | 3.14 |
 | Verilator | v5.054 (commit `bbb60a403932a9f695cb6ff001ceb73de6ad9234`) |
 | Icarus Verilog | v13_0 |
-| Yosys | v0.70, with its built-in `slang` frontend |
+| Yosys | v0.71, with its built-in `slang` frontend |
 | sv2v | v0.0.13 |
 | OpenROAD | 26Q4 (commit `c4d317e4fa2398b9880920a1411c20258a2175a9`; reports itself as `26Q3-2927-gc4d317e4fa`) |
 | Verible | v0.0-4298-g085eef05 |
