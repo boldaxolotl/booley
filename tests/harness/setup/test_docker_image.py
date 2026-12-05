@@ -34,6 +34,7 @@ from booley.runtime.docker_capacity import (
     BuildEstimateClass,
     DockerBuildPlan,
     DockerBuildRequest,
+    DockerCapacityError,
 )
 from booley.runtime.image_lifecycle import (
     BASE_IMAGE,
@@ -595,8 +596,9 @@ def test_local_build_streams_docker_output_as_utf8(
     assert not any("--no-cache" in call for call in builds)
 
 
+@pytest.mark.parametrize("capacity", [False, True], ids=["timeout", "capacity"])
 def test_runtime_base_build_timeout_names_the_override(
-    source_checkout, monkeypatch, capsys, docker
+    source_checkout, monkeypatch, capsys, docker, capacity: bool
 ) -> None:
     # A real build timeout needs a real wait, so ``acquire`` reports it directly. private: the
     # runtime-base report is reached only through the local build of a whole Sandbox Image.
@@ -606,14 +608,18 @@ def test_runtime_base_build_timeout_names_the_override(
     )
 
     def acquire(*_args, **_kwargs):
-        raise failure
+        raise DockerCapacityError("capacity refused") if capacity else failure
 
     monkeypatch.setattr(harness_lifecycle, "acquire", acquire)
 
-    with pytest.raises(ImageLifecycleError, match="build timed out"):
+    expected = DockerCapacityError if capacity else ImageLifecycleError
+    with pytest.raises(expected, match="capacity refused" if capacity else "build timed out"):
         _host_build(monkeypatch, source_checkout)
 
     output = capsys.readouterr().out
+    if capacity:
+        assert "runtime-base acquisition failed" not in output
+        return
     assert (
         "docker build timed out after 2h 00m (override with BOOLEY_IMAGE_BUILD_TIMEOUT)" in output
     )

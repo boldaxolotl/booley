@@ -504,6 +504,8 @@ class _IncrementalBuildAdapter:
                 capacity_plan=DockerBuildPlan((_capacity_request(node), *remaining)),
                 verbose=self.verbose,
             )
+        except DockerCapacityError:
+            raise
         except RuntimeBaseBuildError as exc:
             _report_runtime_base_build_failure(exc)
         except (OSError, ValueError, RuntimeError) as exc:
