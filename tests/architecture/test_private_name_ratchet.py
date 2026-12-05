@@ -15,7 +15,7 @@ import pytest
 _SOURCE_ROOT = Path(__file__).parents[2] / "src"
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
-PRIVATE_NAME_CEILING = 153
+PRIVATE_NAME_CEILING = 122
 
 # A local name keeps every import target it gets, as in a try/except ImportError fallback.
 _Bindings = dict[str, set[str]]
@@ -166,8 +166,21 @@ def test_private_names_across_modules_stay_at_the_ceiling() -> None:
     [
         ("booley.flows.sim.record_presentation", None),
         ("booley.flows.sim.record.coverage_execution", "booley.flows.sim.record_presentation"),
+        ("booley.mcp.catalog", None),
+        ("booley.mcp.endpoint_process", None),
+        ("booley.mcp.job_lifecycle", None),
+        ("booley.mcp.job_results", None),
+        ("booley.mcp.report_encoding", None),
     ],
-    ids=["record-presentation", "coverage-executor-by-presentation"],
+    ids=[
+        "record-presentation",
+        "coverage-executor-by-presentation",
+        "mcp-catalog",
+        "mcp-endpoint-process",
+        "mcp-job-lifecycle",
+        "mcp-job-results",
+        "mcp-report-encoding",
+    ],
 )
 def test_private_names_stay_in_their_module(owner: str, user: str | None) -> None:
     """Another source module (or *user* alone) uses none of *owner*'s private names."""

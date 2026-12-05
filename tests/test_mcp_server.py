@@ -312,7 +312,7 @@ class TestRunSubprocess:
 
         async def drive():
             try:  # the server's wrapper does not forward the watchdog tick
-                await endpoint_process._run_subprocess(
+                await endpoint_process.run_subprocess(
                     _orphaning_child(tmp_path),
                     on_spawn=children.append,
                     is_queued=is_queued,
@@ -327,7 +327,7 @@ class TestRunSubprocess:
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
     def test_queue_credit_times_out_a_child_that_left_its_output_held(self, tmp_path):
         async def drive():
-            result = await endpoint_process._run_subprocess(
+            result = await endpoint_process.run_subprocess(
                 _orphaning_child(tmp_path),
                 timeout=math.ceil(scaled(5)),  # covers two interpreter startups
                 is_queued=lambda: False,
@@ -766,9 +766,9 @@ def test_bwave_definition_states_the_investigation_contract():
 
 class TestBooleyStatus:
     def test_status_mcp_tool_list_entry_is_appended(self, monkeypatch):
-        # Private patch: empties the B-Wave list so the listing shows only meta tools and Flows;
+        # Empties the B-Wave list so the listing shows only meta tools and Flows;
         # the list is module data with no public setter or environment switch.
-        monkeypatch.setattr(catalog, "_BWAVE_MCP_TOOLS", [])
+        monkeypatch.setattr(catalog, "BWAVE_MCP_TOOLS", [])
         monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
         monkeypatch.delenv("BOOLEY_MCP_TOOLS", raising=False)
         monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
@@ -864,9 +864,9 @@ class TestBooleySleep:
         assert "booley_sleep" in [mcp_tool["name"] for mcp_tool in mcp_tools]
 
     def test_list_entry_appended_when_enabled(self, monkeypatch):
-        # Private patch: empties the B-Wave list so the listing shows only meta tools and Flows;
+        # Empties the B-Wave list so the listing shows only meta tools and Flows;
         # the list is module data with no public setter or environment switch.
-        monkeypatch.setattr(catalog, "_BWAVE_MCP_TOOLS", [])
+        monkeypatch.setattr(catalog, "BWAVE_MCP_TOOLS", [])
         monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
         monkeypatch.delenv("BOOLEY_MCP_TOOLS", raising=False)
         monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")

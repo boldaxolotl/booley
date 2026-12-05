@@ -141,14 +141,14 @@ def _import_and_extract_file(py_path: Path) -> tuple[dict[str, Any] | None, str 
     if err is not None:
         return None, err
 
-    found = catalog._find_mcp_tool_class_in_module(mod, str(py_path))
+    found = catalog.find_mcp_tool_class_in_module(mod, str(py_path))
     if found is None:
         msg = f"NO MCP ENDPOINT CLASS FOUND: custom MCP tool {py_path} has no recognized MCP endpoint subclass"
         logger.warning(msg)
         return None, msg
 
     _, instance, schema = found
-    return catalog._mcp_tool_def_from_endpoint(
+    return catalog.mcp_tool_def_from_endpoint(
         instance,
         schema,
         py_path.stem,
