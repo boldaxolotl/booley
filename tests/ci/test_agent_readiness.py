@@ -152,7 +152,8 @@ def test_develop_reports_verification_commands(checkout, capsys):
     commands = {command["id"]: command for command in document["commands"]}
     assert " ".join(commands) == (
         "python.bootstrap-agent-tools readiness.rerun-develop ruff.agent-gate ruff.ci-check "
-        "ruff.ci-format pyright.ci-check markdown.line-length function-length.check pytest.broad coverage.changed-lines"
+        "ruff.ci-format pyright.ci-check markdown.line-length function-length.check "
+        "patch-count.check architecture.dependency-contract pytest.broad coverage.changed-lines"
     )
     options = ["-n", "auto", "--maxprocesses=8", "--dist=loadscope"]
     if sys.platform != "win32":
@@ -167,6 +168,13 @@ def test_develop_reports_verification_commands(checkout, capsys):
         "pyright.ci-check": [*tool, "pyright", "--pythonpath", python],
         "markdown.line-length": [*launcher, str(scripts / "markdown_line_length.py")],
         "function-length.check": [*launcher, str(scripts / "check_function_length.py")],
+        "patch-count.check": [*launcher, str(scripts / "ci_patch_count.py"), "--repo", str(root)],
+        "architecture.dependency-contract": [
+            *tool,
+            "pytest",
+            "tests/architecture/test_source_dependency_contract.py",
+            "-q",
+        ],
         "pytest.broad": [
             *tool,
             "pytest",
@@ -184,7 +192,14 @@ def test_develop_reports_verification_commands(checkout, capsys):
             str(report),
         ],
     }
-    handoff = {"ruff.ci-check", "ruff.ci-format", "pyright.ci-check", "coverage.changed-lines"}
+    handoff = {
+        "ruff.ci-check",
+        "ruff.ci-format",
+        "pyright.ci-check",
+        "patch-count.check",
+        "architecture.dependency-contract",
+        "coverage.changed-lines",
+    }
     for identifier, argv in expected.items():
         required_at = "handoff" if identifier in handoff else "before-commit"
         if identifier == "pytest.broad":
