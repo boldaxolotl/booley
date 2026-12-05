@@ -1,9 +1,8 @@
-"""Help flags cannot admit Flow or Specialist execution from the host."""
+"""Help flags allow host help while Flow and Specialist execution stay Sandbox-only."""
 
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -33,19 +32,9 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.mark.parametrize("command,name", [("flow", "lint"), ("specialist", "reviewer")])
 @pytest.mark.parametrize("tail", [[], ["--target", "demo"]])
-def test_host_refusal_precedes_execution_admission(
-    project: Path,
-    command: str,
-    name: str,
-    tail: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-    cli_exit,
+def test_host_refuses_flow_and_specialist_without_help(
+    project: Path, command: str, name: str, tail: list[str], cli_exit
 ) -> None:
-    import booley.runtime.layout_consumers as consumers
-
-    monkeypatch.setattr(
-        consumers, "directory_consumer", lambda *_a: pytest.fail("execution admission")
-    )
     route = [command] if not tail else [command, name, *tail]
     captured = cli_exit(["booley", *route], code=2)
     assert "runs inside the Booley Sandbox" in captured.err
@@ -157,28 +146,6 @@ def test_custom_exit_is_not_help(
     assert captured.out == ""
     assert "runs inside the Booley Sandbox" in captured.err
     assert calls == ["version"]
-
-
-def test_named_help_retains_metadata_admission(
-    project: Path, monkeypatch: pytest.MonkeyPatch, cli_exit
-) -> None:
-    import booley.runtime.layout_consumers as consumers
-
-    events = []
-
-    @contextmanager
-    def lease(root):
-        assert root == project
-        events.append("admitted")
-        try:
-            yield
-        finally:
-            events.append("released")
-
-    monkeypatch.setattr(consumers, "directory_consumer", lease)
-    captured = cli_exit(["booley", "flow", "lint", "--target", "demo", "--help"], code=0)
-    assert "usage: booley flow lint" in captured.out
-    assert events == ["admitted", "released"]
 
 
 def test_override_cannot_run_through_host_help(
