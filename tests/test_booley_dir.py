@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -616,6 +617,9 @@ class TestCheckoutOwnBooleyDir:
         symlink_or_skip(link, target_b, target_is_directory=True)
         assert resolve_booley_toml(link / "..") == project_a / ".booley" / "booley.toml"
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Win32 collapses '..' lexically before symlink resolution"
+    )
     def test_is_main_checkout_preserves_symlink_parent_traversal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
