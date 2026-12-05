@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import math
 import re
 import time
 import urllib.request
@@ -20,6 +19,7 @@ from release_readiness_evidence import EvidenceError
 from booley.core.boundary import (
     BoundaryError,
     require_dict,
+    require_finite_number,
     require_positive_int,
     require_str_value,
 )
@@ -146,6 +146,27 @@ def gather(
     return record
 
 
+def _wait_inputs(
+    candidate: str, run_ids: Mapping[str, int | None], poll_interval: float, timeout_seconds: float
+) -> tuple[float, float, dict[str, tuple[str, int]]]:
+    if COMMIT.fullmatch(candidate) is None:
+        raise EvidenceError(f"candidate must be a 40-hex commit SHA, got {candidate!r}")
+    try:
+        interval = require_finite_number(poll_interval, field="poll_interval")
+        timeout = require_finite_number(timeout_seconds, field="timeout_seconds")
+        pending = {
+            key: (workflow, require_positive_int(run_ids.get(key), field=f"{key}_id"))
+            for key, workflow, _ in VALIDATION_WORKFLOWS
+        }
+    except BoundaryError as exc:
+        raise EvidenceError(str(exc)) from exc
+    if interval <= 0 or timeout < 0:
+        raise EvidenceError(
+            f"poll_interval must be > 0 and timeout_seconds >= 0, got {poll_interval!r}, {timeout_seconds!r}"
+        )
+    return interval, timeout, pending
+
+
 def wait(
     candidate: str,
     run_ids: Mapping[str, int | None],
@@ -157,29 +178,21 @@ def wait(
     sleep: Callable[[float], None] = time.sleep,
 ) -> list[str]:
     """Poll the three validation runs until all complete or *timeout_seconds* elapses."""
-    if COMMIT.fullmatch(candidate) is None:
-        raise EvidenceError(f"candidate must be a 40-hex commit SHA, got {candidate!r}")
-    if not math.isfinite(poll_interval) or poll_interval <= 0:
-        raise EvidenceError(f"poll_interval must be > 0, got {poll_interval!r}")
-    if not math.isfinite(timeout_seconds) or timeout_seconds < 0:
-        raise EvidenceError(f"timeout_seconds must be >= 0, got {timeout_seconds!r}")
-    pending: dict[str, tuple[str, int]] = {}
-    for key, workflow, _ in VALIDATION_WORKFLOWS:
-        run_id = run_ids.get(key)
-        if run_id is None or isinstance(run_id, bool) or run_id <= 0:
-            raise EvidenceError(f"wait-candidate-validation needs a positive {key} ID")
-        pending[key] = (workflow, run_id)
-    http_, deadline, errors = (
-        _http("wait-candidate-validation", opener),
-        clock() + timeout_seconds,
-        0,
-    )
+    interval, timeout, pending = _wait_inputs(candidate, run_ids, poll_interval, timeout_seconds)
+    http_, deadline, errors = _http("wait-candidate-validation", opener), clock() + timeout, 0
     while pending:
         try:
             for key, (workflow, run_id) in list(pending.items()):
                 fetched = _fetch_run(http_, workflow, run_id, allow_missing=False)
-                if fetched is not None and fetched[0] == "completed":
-                    del pending[key]
+                if fetched is not None:
+                    commit = str(fetched[1]["commit"])
+                    if commit != candidate:
+                        raise EvidenceError(
+                            f"unexpected answer: {workflow} run {run_id} ran on "
+                            f"{commit[:12]}, not candidate {candidate[:12]}"
+                        )
+                    if fetched[0] == "completed":
+                        del pending[key]
             errors = 0
         except EvidenceError as exc:
             errors += 1
@@ -191,7 +204,7 @@ def wait(
         remaining = deadline - clock()
         if remaining <= 0:
             return ["status=timed_out"]
-        sleep(min(poll_interval, remaining))
+        sleep(min(interval, remaining))
     return ["status=completed"]
 
 

@@ -963,8 +963,11 @@ def test_open_release_pr_pushes_the_commit_and_describes_it_with_the_changelog_e
     assert _option(call.args, "--label") == "release"
     assert _option(call.args, "--title") == "chore: release 1.2.3"
     assert call.input == _NOTES
-    assert f"candidate={head}" in result.stdout.splitlines()
-    assert f"pull_request={_PR_URL}" in result.stdout.splitlines()
+    assert result.stdout.splitlines() == [
+        "branch=release/1.2.3",
+        f"candidate={head}",
+        f"pull_request={_PR_URL}",
+    ]
 
 
 def _branch_exists(publisher: _Publisher) -> None:

@@ -11,9 +11,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 
 import confidential_content_guard
@@ -79,7 +80,9 @@ def _scan(repo: Path, title: str, body: str) -> None:
         files = [Path(directory) / "title", Path(directory) / "body"]
         for file, text in zip(files, (title, body), strict=True):
             file.write_bytes(text.encode("utf-8"))
-        if confidential_content_guard.pr_text_main(repo, files):
+        with redirect_stdout(sys.stderr):
+            blocked = confidential_content_guard.pr_text_main(repo, files)
+        if blocked:
             raise ValueError("the confidential-content guard refused the text")
 
 

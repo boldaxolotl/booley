@@ -184,8 +184,10 @@ def test_candidate_path_never_publishes_version_or_latest_image_tag() -> None:
         for name, job in wf["jobs"].items():
             if name in tag_only:
                 continue
+            assert "uses" not in job, f"{workflow_file}:{name} calls reusable workflow"
             for step in job.get("steps", []):
                 uses = str(step.get("uses", ""))
+                assert not uses.startswith("docker/metadata-action@"), f"{workflow_file}:{name}"
                 if uses.startswith("docker/build-push-action@") and step.get("with", {}).get(
                     "push"
                 ):

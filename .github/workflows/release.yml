@@ -3,9 +3,10 @@ name: Release
 # No pull request code reaches the App key: only schedule and dispatch trigger this, and token
 # jobs run main's code, keep no credential and expand nothing in a script. A dispatched branch
 # brings its own copy of this file, so the `release` Environment must deploy from main only.
-# Re-run all jobs, never only failed ones: `prepare` alone would reuse the old decision. A
-# "not release base" readiness failure means main moved; re-run. A newer run cancels a
-# waiting one (GitHub keeps one pending run per group), never the running one.
+# Before `prepare` opens `release/<v>`, re-run all jobs (`prepare` alone would reuse the old
+# decision); after `prepare` succeeds, re-run only failed validation/status jobs. A "not release
+# base" readiness failure means main moved; re-run. A newer run cancels a waiting one (GitHub
+# keeps one pending run per group), never the running one.
 on:
   schedule:
     - cron: "0 6 * * 1" # Monday 06:00 UTC

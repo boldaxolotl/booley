@@ -255,6 +255,32 @@ def test_gather_candidate_evidence_records_dispatched_runs_and_rejects_wrong_wor
     assert record == _valid_record()
     assert module.decide(record, _CANDIDATE).outcome == "pass"
 
+    empty_argv = [
+        "gather-candidate-evidence",
+        "--candidate",
+        _CANDIDATE,
+        "--tests-run-id",
+        "",
+        "--confidential-content-run-id",
+        "",
+        "--docker-publish-run-id",
+        "",
+        "--wait-result",
+        "skipped",
+        "--wait-output",
+        "",
+    ]
+    assert release.main(empty_argv, opener=HttpsOpenerFake({})) == 0
+    empty_record = json.loads(capsys.readouterr().out)
+    assert empty_record == {
+        "candidate": _CANDIDATE,
+        "wait_status": "skipped",
+        "tests_run": None,
+        "confidential_content_run": None,
+        "docker_publish_run": None,
+        "demo_smoke_job": None,
+    }
+
     answers = _api_answers()
     answers[_RUN_URLS[101]] = Answer(
         _api_run(101, "test.yml", status="queued", conclusion=None, started_at=None)
@@ -288,10 +314,27 @@ def test_gather_candidate_evidence_records_dispatched_runs_and_rejects_wrong_wor
 
 
 def test_wait_candidate_validation_polls_until_complete_handles_timeout_and_transient_errors(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    module, sources = _script(), _script("release_readiness_evidence")
+    module, release, sources = _script(), _script("release"), _script("release_readiness_evidence")
     monkeypatch.setenv("GH_TOKEN", "ghs_test")
+    wait_argv = [
+        "wait-candidate-validation",
+        "--candidate",
+        _CANDIDATE,
+        "--tests-run-id",
+        "101",
+        "--confidential-content-run-id",
+        "102",
+        "--docker-publish-run-id",
+        "103",
+        "--poll-interval",
+        "1",
+        "--timeout-seconds",
+        "10",
+    ]
+    assert release.main(wait_argv, opener=HttpsOpenerFake(_api_answers())) == 0
+    assert capsys.readouterr().out.splitlines() == ["status=completed"]
     run_ids = {"tests_run": 101, "confidential_content_run": 102, "docker_publish_run": 103}
     now, sleeps, hits = [0.0], [], {}
 
@@ -365,3 +408,20 @@ def test_wait_candidate_validation_polls_until_complete_handles_timeout_and_tran
                 sleep=fake_sleep,
             )
         assert len(sleeps) == expected_sleeps
+
+    wrong_commit = _api_answers()
+    wrong_commit[_RUN_URLS[101]] = Answer(
+        _api_run(101, "test.yml", status="in_progress", conclusion=None, commit=_OTHER)
+    )
+    sleeps.clear()
+    with pytest.raises(sources.EvidenceError, match="not candidate"):
+        module.wait(
+            _CANDIDATE,
+            run_ids,
+            poll_interval=5.0,
+            timeout_seconds=100.0,
+            opener=HttpsOpenerFake(wrong_commit),
+            clock=lambda: now[0],
+            sleep=fake_sleep,
+        )
+    assert sleeps == []
