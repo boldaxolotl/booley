@@ -436,21 +436,6 @@ class TestIssuedRuntimeDriftFix:
 
         assert sr.issued_runtime_drift_fix(workspace, issuance, ["editor"]) == fix
 
-    def test_external_booley_dir_must_be_bound_at_the_current_target(
-        self, workspace: Path, fake_docker: FakeDocker
-    ) -> None:
-        external = workspace.parent / "external-project-data"
-        state = _vscode_container(workspace, booley_dir_targets=("/booley",))
-        state["Mounts"][0]["Source"] = str(external)
-        _place(fake_docker, "editor", state)
-        issuance = _test_issuance(workspace)
-        issuance.project_data_source = str(external)
-
-        assert sr.issued_runtime_drift_fix(workspace, issuance, ["editor"]) == _VSCODE_FIX
-        state["Mounts"][0]["Destination"] = "/former-mount"
-        _place(fake_docker, "editor", state)
-        assert sr.issued_runtime_drift_fix(workspace, issuance, ["editor"]) == _OUTDATED_FIX
-
     def test_a_linked_worktree_remedy_names_the_main_checkout(
         self,
         workspace: Path,
@@ -1577,34 +1562,61 @@ class TestImageDriftWarning:
         assert [r.levelname for r in notes] == ["DEBUG"] * moved
 
 
+_CURRENT_BUILD_LABELS = {
+    "org.opencontainers.image.version": "1.0",
+    "org.opencontainers.image.revision": "abc123",
+    "io.booley.wheel.source-fingerprint": "current",
+}
+_STALE_BUILD_LABELS = {
+    "org.opencontainers.image.version": "1.0",
+    "org.opencontainers.image.revision": "def456",
+    "io.booley.wheel.source-fingerprint": "stale",
+}
+_STALE_REMEDY = (
+    "in VS Code, on the host run `booley init`, then use Dev Containers: "
+    "Rebuild Container; headless, run `booley session refresh` on the host"
+)
+
+
 class TestStaleBooleyBakeWarning:
-    """The stale-wheel guard: `up` compares the image's wheel-source fingerprint label
-    against the current checkout and warns when the session would run stale
-    Booley code. Advisory only — no verdict (pip install, unlabeled image) must
-    stay silent."""
+    """Unified Sandbox startup staleness warnings: spec-image drift and stale
+    Booley code merge into at most one WARNING with one remedy, while equivalent
+    same-source rebuilds and unlabeled images stay silent."""
 
     @pytest.mark.parametrize(
-        ("labels", "warns"),
+        ("issued_fp", "project_fp", "labels", "drift_warns", "bake_warns", "moved"),
         [
+            pytest.param(None, None, _STALE_BUILD_LABELS, False, True, 0, id="mismatch"),
+            pytest.param(None, None, _CURRENT_BUILD_LABELS, False, False, 0, id="match"),
+            pytest.param(None, None, {}, False, False, 0, id="unknown-identity"),
             pytest.param(
-                {
-                    "org.opencontainers.image.version": "1.0",
-                    "org.opencontainers.image.revision": "def456",
-                    "io.booley.wheel.source-fingerprint": "stale",
-                },
-                True,
-                id="mismatch",
-            ),
-            pytest.param(
-                {
-                    "org.opencontainers.image.version": "1.0",
-                    "org.opencontainers.image.revision": "abc123",
-                    "io.booley.wheel.source-fingerprint": "current",
-                },
+                "f" * 64,
+                "f" * 64,
+                _CURRENT_BUILD_LABELS,
                 False,
-                id="match",
+                False,
+                1,
+                id="same-selection-current-code",
             ),
-            pytest.param({}, False, id="unknown-identity"),
+            pytest.param(
+                "f" * 64,
+                "e" * 64,
+                _CURRENT_BUILD_LABELS,
+                True,
+                False,
+                0,
+                id="spec-image-drift-only",
+            ),
+            pytest.param(
+                "f" * 64,
+                "f" * 64,
+                _STALE_BUILD_LABELS,
+                False,
+                True,
+                1,
+                id="same-selection-stale-code",
+            ),
+            pytest.param("f" * 64, "e" * 64, _STALE_BUILD_LABELS, True, True, 0, id="both-stale"),
         ],
     )
     def test_warns_only_when_the_issued_image_proves_drift(
@@ -1613,25 +1625,63 @@ class TestStaleBooleyBakeWarning:
         started: FakeDocker,
         caplog: pytest.LogCaptureFixture,
         monkeypatch: pytest.MonkeyPatch,
+        issued_fp: str | None,
+        project_fp: str | None,
         labels: dict[str, str],
-        warns: bool,
+        drift_warns: bool,
+        bake_warns: bool,
+        moved: int,
     ) -> None:
-        # The host installation's build identity is host environment, not Booley's own code.
-        monkeypatch.setattr(
+        monkeypatch.setattr(  # boundary: host installation build identity
             image_identity,
             "current_host_build_identity",
             lambda: image_identity.BooleyBuildIdentity("1.0", "abc123", None, "current"),
         )
-        image = project_image.project_image_name(workspace)
-        started.images[image] = {"Id": _DIGEST, "Labels": labels}
+        project = project_image.project_image_name(workspace)
+        if issued_fp is not None and project_fp is not None:
+            _write_spec(workspace, _spec(image=_DIGEST))
+            started.images = {
+                _DIGEST: {"Id": _DIGEST, "Labels": {**_provenance(issued_fp)["Labels"], **labels}},
+                project: {"Id": _OTHER_DIGEST, **_provenance(project_fp)},
+            }
+        else:
+            started.images[project] = {"Id": _DIGEST, "Labels": labels}
 
-        sandbox_up.prepare_up_request(workspace)
+        with caplog.at_level("DEBUG", logger=sandbox_up.logger.name):
+            sandbox_up.prepare_up_request(workspace)
 
-        assert ("stale Booley code" in caplog.text) is warns
-        if warns:
-            assert "revision abc123 -> def456" in caplog.text
-            assert "wheel_source_fingerprint current -> stale" in caplog.text
-            assert sr.sandbox_remedy(workspace) in caplog.text
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == int(drift_warns or bake_warns)
+        if warnings:
+            message = warnings[0].getMessage()
+            assert (f"!= [sandbox].image '{project}'" in message) is drift_warns
+            assert ("[sandbox].image" in message) is drift_warns
+            assert ("stale Booley code" in message) is bake_warns
+            if bake_warns:
+                assert "revision abc123 -> def456" in message
+                assert "wheel_source_fingerprint current -> stale" in message
+            assert message.count(_STALE_REMEDY) == 1
+        notes = [r for r in caplog.records if "equivalent Sandbox Image" in r.getMessage()]
+        assert [r.levelname for r in notes] == ["DEBUG"] * moved
+
+    def test_no_staleness_warning_when_preflight_refuses_startup(
+        self, workspace: Path, started: FakeDocker, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        project = project_image.project_image_name(workspace)
+        _write_spec(workspace, _spec(image=_DIGEST))
+        started.images = {
+            _DIGEST: {"Id": _DIGEST, **_provenance("f" * 64)},
+            project: {"Id": _OTHER_DIGEST, **_provenance("e" * 64)},
+        }
+        started.networks = {}
+
+        with (
+            caplog.at_level("WARNING", logger=sandbox_up.logger.name),
+            pytest.raises(sr.SessionError, match="booley init"),
+        ):
+            sandbox_up.prepare_up_request(workspace)
+
+        assert [r for r in caplog.records if r.levelname == "WARNING"] == []
 
 
 _RELAY_SLOT_WIDTH = 16
@@ -2885,6 +2935,7 @@ class TestSessionRefresh:
     ) -> FakeDocker:
         """A Project under isolated host state, and the Docker fake its commands reach."""
         (workspace / ".booley").mkdir()
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
         isolate_session_cli(monkeypatch, tmp_path)
         # The Doctor-due check reads host health state that no session command can set up.
         monkeypatch.setattr(health, "due_reason", lambda _root: None)
@@ -3656,9 +3707,6 @@ def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=Fa
     # Private: the gate reads the test runner's install location, which no CLI argument sets.
     monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
     monkeypatch.setattr(
-        "booley.runtime.layout_consumers.directory_consumer", lambda *_: nullcontext()
-    )
-    monkeypatch.setattr(
         "booley.runtime.lifecycle_lock.host_lifecycle_lock", lambda *_: nullcontext()
     )
     reset_cache()
@@ -4160,6 +4208,7 @@ def _kept_container(workspace: Path, image: RefreshImage | None = None) -> str |
 def test_refresh_keeps_sandbox_ignoring_calling_shell_env(
     workspace, project_sandbox_resolution, monkeypatch
 ):
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     fixture = project_sandbox_resolution
     container_id = fixture.state["Id"]
 
@@ -4187,6 +4236,7 @@ def test_refresh_keeps_sandbox_ignoring_calling_shell_env(
 def test_refresh_keeps_licensed_sandbox_only_with_running_relay(
     workspace, project_sandbox_resolution, monkeypatch
 ):
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     fixture = project_sandbox_resolution
     fixture.issuance.license_profile = "site"
     # The running Sandbox carries the licensed issuance's labels.

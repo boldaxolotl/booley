@@ -5,11 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import subprocess
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from enum import StrEnum
-from pathlib import Path
 
 from booley.core.boundary import (
     BoundaryError,
@@ -37,7 +35,6 @@ from booley.runtime.image_provenance import (
     LABEL_STANDARD_SUBSTRATE_CONTRACT,
     LABEL_VERSION,
     LABEL_WHEEL_SOURCE_FINGERPRINT,
-    PARENT_ARTIFACT_LOCAL_IMAGE_ID,
     PARENT_ARTIFACT_REGISTRY_DIGEST,
     PROVENANCE_SCHEMA,
 )
@@ -262,25 +259,44 @@ def _final_selection_node(metadata: ImageMetadata) -> dict[str, str] | None:
     }
 
 
+def _nonfinal_managed_role(metadata: ImageMetadata) -> str | None:
+    if metadata.labels.get(LABEL_SCHEMA) != PROVENANCE_SCHEMA:
+        return None
+    role = _available(metadata.labels.get(LABEL_ARTIFACT_ROLE))
+    if role is None or role in {"wheel-overlay", "project-overlay"}:
+        return None
+    return role
+
+
 def compare_logical_selection(  # noqa: PLR0911 -- tri-state evidence exits stay explicit
     issued_reference: str,
     configured_reference: str,
     inspect_issued: Callable[[str], ImageMetadata | None],
     inspect_configured: Callable[[str], ImageMetadata | None] | None = None,
-    *,
-    project_root: Path | None = None,
-    executable: str = "docker",
 ) -> Comparison:
     """Compare selection identity while ignoring local IDs and wheel contents."""
-    issued = _logical_metadata(issued_reference, inspect_issued, project_root, executable)
-    configured = _logical_metadata(
-        configured_reference, inspect_configured or inspect_issued, project_root, executable
-    )
+    issued = inspect_issued(issued_reference)
+    configured = (inspect_configured or inspect_issued)(configured_reference)
     if issued is None or configured is None:
         return Comparison(Status.UNKNOWN)
     left = _final_selection_node(issued)
     right = _final_selection_node(configured)
     if left is None or right is None:
+        if (
+            left is not None
+            and (configured_role := _nonfinal_managed_role(configured)) is not None
+        ):
+            return Comparison(
+                Status.MISMATCH,
+                "final image: "
+                + format_differences({"role": left["role"]}, {"role": configured_role}),
+            )
+        if right is not None and (issued_role := _nonfinal_managed_role(issued)) is not None:
+            return Comparison(
+                Status.MISMATCH,
+                "final image: "
+                + format_differences({"role": issued_role}, {"role": right["role"]}),
+            )
         return Comparison(Status.UNKNOWN)
     issued_fingerprint = left.pop("selection_fingerprint")
     configured_fingerprint = right.pop("selection_fingerprint")
@@ -301,62 +317,3 @@ def compare_logical_selection(  # noqa: PLR0911 -- tri-state evidence exits stay
     if left == right:
         return Comparison(Status.MATCH)
     return Comparison(Status.MISMATCH, format_differences({field: left}, {field: right}))
-
-
-def _logical_metadata(
-    reference: str,
-    inspect: Callable[[str], ImageMetadata | None],
-    project_root: Path | None,
-    executable: str,
-) -> ImageMetadata | None:
-    """Project a proven layout-only derivative onto its immutable logical parent."""
-    metadata = inspect(reference)
-    if metadata is None or metadata.labels.get(LABEL_ARTIFACT_ROLE) != "project-data-layout":
-        return metadata
-    from booley.runtime import project_image
-
-    if project_root is None:
-        return None
-    try:
-        parent_id = _layout_parent_id(metadata, project_root)
-    except (OSError, ValueError, RuntimeError):
-        parent_id = None
-    if parent_id is None:
-        return None
-    labels = metadata.labels
-    parent = inspect(parent_id)
-    if (
-        parent is None
-        or parent.image_id != parent_id
-        or parent.labels.get(LABEL_ARTIFACT_ROLE) == "project-data-layout"
-        or labels.get(LABEL_LOGICAL_SELECTION_FINGERPRINT)
-        != parent.labels.get(LABEL_LOGICAL_SELECTION_FINGERPRINT)
-    ):
-        return None
-    try:
-        project_image.verify_layout_parent_identity(metadata.image_id, parent_id, executable)
-    except (RuntimeError, OSError, subprocess.SubprocessError):
-        return None
-    return parent
-
-
-def _layout_parent_id(metadata: ImageMetadata, project_root: Path) -> str | None:
-    from booley.runtime import project_image
-
-    topology = project_image.layout_topology(project_root)
-    labels = metadata.labels
-    parent_id = labels.get(LABEL_PARENT_ARTIFACT, "")
-    if (
-        topology is None
-        or labels.get(LABEL_SCHEMA) != PROVENANCE_SCHEMA
-        or labels.get(LABEL_PARENT_ARTIFACT_KIND) != PARENT_ARTIFACT_LOCAL_IMAGE_ID
-        or labels.get(LABEL_RECIPE_FINGERPRINT) != topology.recipe_fingerprint
-        or re.fullmatch(r"sha256:[0-9a-f]{64}", parent_id) is None
-        or re.fullmatch(r"sha256:[0-9a-f]{64}", metadata.image_id) is None
-    ):
-        return None
-    scope = labels.get(project_image.LABEL_LAYOUT_REFERENCE, "")
-    inputs = labels.get(LABEL_EFFECTIVE_INPUTS, "")
-    if (scope, inputs) != topology.identity(parent_id):
-        return None
-    return parent_id

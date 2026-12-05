@@ -45,13 +45,11 @@ _RUN: Runner = functools.partial(
 )
 
 
-def _token() -> str:
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-    if sources.PRINTABLE.fullmatch(token) is None:
-        raise EvidenceError(
-            "gather-publication-evidence needs a printable GH_TOKEN or GITHUB_TOKEN"
-        )
-    return token
+def token(command: str = "gather-publication-evidence") -> str:
+    value = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if sources.PRINTABLE.fullmatch(value) is None:
+        raise EvidenceError(f"{command} needs a printable GH_TOKEN or GITHUB_TOKEN")
+    return value
 
 
 def _tag_commit(http_: sources.Http, version: StableVersion) -> str:
@@ -73,7 +71,7 @@ def _changelog_entry(http_: sources.Http, commit: str, version: StableVersion) -
         return release_changelog.extract(Path(directory) / "CHANGELOG.md", str(version))
 
 
-def _demo_smoke_job(http_: sources.Http, run_id: int) -> dict[str, str | None] | None:
+def demo_smoke_job(http_: sources.Http, run_id: int) -> dict[str, str | None] | None:
     url = f"{sources.GITHUB}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
     value, headers = http_.github(url)
     found = None
@@ -168,13 +166,13 @@ def gather(
     """Return the publication evidence record of release *target*."""
     version = parse_stable_version(target)
     http_ = sources.Http(
-        _token(), opener or functools.partial(urllib.request.urlopen, timeout=sources.TIMEOUT)
+        token(), opener or functools.partial(urllib.request.urlopen, timeout=sources.TIMEOUT)
     )
     commit = _tag_commit(http_, version)
     entry = _changelog_entry(http_, commit, version)
     publish = sources.latest_run(http_, "publish.yml", "push", f"v{version}")
     docker = sources.latest_run(http_, "docker-publish.yml", "push", f"v{version}")
-    job = None if docker is None else _demo_smoke_job(http_, docker.run_id)
+    job = None if docker is None else demo_smoke_job(http_, docker.run_id)
     release = _release(http_, version)
     checksums, archive = _assets(http_, version, release[1] if release else [], run or _RUN)
     return {

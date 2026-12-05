@@ -929,7 +929,12 @@ def test_main_push_runs_only_the_cache_writing_tier(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("event_name", "ref"),
-    [("schedule", MAIN_REF), ("workflow_dispatch", MAIN_REF), ("push", "refs/tags/v1.2.3")],
+    [
+        ("schedule", MAIN_REF),
+        ("workflow_dispatch", MAIN_REF),
+        ("workflow_dispatch", "refs/heads/release/1.2.3"),
+        ("push", "refs/tags/v1.2.3"),
+    ],
 )
 def test_nightly_manual_and_release_runs_keep_every_job(
     tmp_path: Path, event_name: str, ref: str

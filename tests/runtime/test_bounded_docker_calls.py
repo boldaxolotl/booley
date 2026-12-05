@@ -26,7 +26,6 @@ from typing import Any
 import pytest
 
 from booley.runtime import (
-    booley_dir_migration,
     docker_capacity,
     host_base_acquisition,
     image_lifecycle,
@@ -68,31 +67,6 @@ def _sites() -> list[_Site]:
     # Private drive: no public route builds the Docker CLI wrapper without running Docker.
     cli = image_lifecycle._DockerCli()
     return [
-        # Private drive: booley init migration also checks layout and containers around this call, so the public route cannot show this call alone.
-        _Site(
-            "booley_dir_migration docker ps",
-            booley_dir_migration,
-            ["docker", "ps"],
-            30,
-            lambda _root: booley_dir_migration._running_sandboxes(),
-            "",
-            {"ok": "returned:[]"}
-            | _same("BooleyLayoutError")
-            | {"missing": "FileNotFoundError"}
-            | {"timeout": "TimeoutExpired"},
-        ),
-        # Private drive: booley init migration runs `docker ps` first and migrates after, so the public route cannot show this call alone.
-        _Site(
-            "booley_dir_migration docker inspect",
-            booley_dir_migration,
-            ["docker", "container", "inspect"],
-            30,
-            lambda _root: booley_dir_migration._running_sandboxes(),
-            "not json",
-            {"ok": "BooleyLayoutError", "nonzero": "BooleyLayoutError"}
-            | {"missing": "FileNotFoundError", "timeout": "TimeoutExpired"},
-            prior_stdout="abc\n",
-        ),
         # Private drive: the capacity preflight runs three probes and disk checks around one, so the public route cannot show this call alone.
         _Site(
             "docker_capacity probe",
@@ -198,35 +172,6 @@ def _sites() -> list[_Site]:
             lambda _root: project_image.project_data_alias_capable(_IMAGE_ID),
             "canonical-alias",
             {"ok": "returned:True"} | _same("DockerImageError"),
-        ),
-        _Site(
-            "project_image inspect_layout_image",
-            project_image,
-            ["docker", "image", "inspect"],
-            30,
-            lambda _root: project_image.inspect_layout_image("img"),
-            '{"Id": "x"}',
-            {"ok": "returned:{'Id': 'x'}"} | _same("RuntimeError"),
-        ),
-        # Private drive: layout verification inspects and probes the image around this run, so the public route cannot show this call alone.
-        _Site(
-            "project_image probe layout directory",
-            project_image,
-            ["docker", "run", "--rm", "--pull=never", "--network=none", "--entrypoint=sh"],
-            30,
-            lambda _root: project_image._probe_layout_directory(_IMAGE_ID),
-            "",
-            {"ok": "returned:None"} | _same("RuntimeError"),
-        ),
-        # Private drive: layout verification reads image history among other checks, so the public route cannot show this call alone.
-        _Site(
-            "project_image image history",
-            project_image,
-            ["docker", "history"],
-            30,
-            lambda _root: project_image._image_history(_IMAGE_ID, "docker"),
-            "one\ntwo\n",
-            {"ok": "returned:['one', 'two']"} | _same("RuntimeError"),
         ),
     ]
 
