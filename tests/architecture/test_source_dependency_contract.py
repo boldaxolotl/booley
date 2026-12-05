@@ -602,8 +602,6 @@ def _is_retired_shim_module(target: str) -> bool:
 
 
 def _retired_shim_import_scan(module: SourceModule, tree: ast.Module) -> list[str]:
-    if module.path.resolve() == Path(__file__).resolve():
-        return []
     return _retired_shim_import_violations(tree, module.name, module.is_package)
 
 
@@ -649,8 +647,6 @@ def _retired_shim_text_references() -> list[str]:
                     hits.append(
                         f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
                     )
-    if _RETIRED_SHIM_SHORT_PATTERN.search(booley_contract.__doc__ or ""):
-        hits.append("tests/architecture/booley_contract.py:__doc__")
     return hits
 
 
