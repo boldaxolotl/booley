@@ -903,10 +903,7 @@ _FPGA_CORE = (
     "CAPI=2:\nname: ::design:0\ntargets:\n  fpga_board:\n    flow: generic\n"
     "    flow_options: {tool: verilator, part: xc7a35tcsg324-1, booley: {doctor: [fpga]}}\n"
 )
-_BAKE_REMEDY = (
-    "in VS Code, on the host run `booley init`, then use Dev Containers: Rebuild Container; "
-    "headless, run `booley session refresh` on the host"
-)
+_BAKE_REMEDY = "run `booley session refresh` on the host"
 _RUNTIME_ROWS = {
     "binary missing": (
         "lint",

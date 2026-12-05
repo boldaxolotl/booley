@@ -32,7 +32,7 @@ from booley.core.project_identity import matches_project_label
 from booley.runtime import devcontainer as dc
 from booley.runtime.host_docker import relay_docker
 from booley.runtime.platform_paths import host_path_from_docker_mount, same_host_path
-from booley.runtime.sandbox_apply import Attachment, apply_steps, image_is_managed, shell_command
+from booley.runtime.sandbox_apply import apply_steps, image_is_managed, shell_command
 from booley.runtime.timefmt import format_age, parse_timestamp
 
 _PROJECT_LISTING_FORMAT = (
@@ -218,7 +218,7 @@ def recreate_remedy(item: Sandbox) -> str:
     managed = image_is_managed(Path(root))
     if not Path(root).is_dir():
         return f"stop it: run `booley session down --project {quote_arg(root)}`"
-    steps = apply_steps(Attachment.HEADLESS, managed=managed, project=root)
+    steps = apply_steps(managed=managed, project=root)
     return f"recreate it: {steps}"
 
 

@@ -19,23 +19,22 @@ from booley.core.host_shell import quote_arg
 from booley.flows import runtime_reality as owner
 from booley.runtime import sandbox_apply, session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
+from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
-from tests.runtime.test_sandbox_remedy_workflows import VSCODE_INIT
+from tests.runtime.test_sandbox_remedy_workflows import HEADLESS_REFRESH
 from tests.sandbox_venue_fake import place
 
 _BAKE = "bake verilator into the Sandbox Image, then recreate the Sandbox: "
 _BAKE_FIX_INSIDE = _BAKE + UNKNOWN_SANDBOX_STEPS
-_BAKE_FIX_VSCODE = _BAKE + VSCODE_INIT
+_BAKE_FIX_HOST = _BAKE + HEADLESS_REFRESH
 
 
 @pytest.fixture
-def vscode_owner(monkeypatch, tmp_path, fake_sandbox_attachment):
-    """The Sandbox of the request's ``sandbox_root`` is a VS Code container on the host."""
+def host_sandbox(monkeypatch, tmp_path):
+    """Run from the host with the request's ``sandbox_root`` present."""
     place(monkeypatch, RuntimeLocation.HOST)
     (tmp_path / "main").mkdir()
-    fake_sandbox_attachment(Attachment.VSCODE, tmp_path / "main")
 
 
 @pytest.fixture
@@ -120,13 +119,13 @@ def test_present_binary_passes(tmp_path, lint_core, monkeypatch):
     assert _summary(inside) == expected
 
 
-def test_missing_binary_fails(tmp_path, lint_core, monkeypatch, vscode_owner):
+def test_missing_binary_fails(tmp_path, lint_core, monkeypatch, host_sandbox):
     """An absent binary FAILs with the host or in-Sandbox wording and the bake fix."""
 
     probe = _HostProbe(monkeypatch, returncode=1)
     report = owner.inspect_flow_runtime_reality(_request(tmp_path, command=probe.command))
     assert _summary(report) == [
-        (Severity.FAIL, "lint: 'verilator' is not on the issued Sandbox PATH", _BAKE_FIX_VSCODE)
+        (Severity.FAIL, "lint: 'verilator' is not on the issued Sandbox PATH", _BAKE_FIX_HOST)
     ]
 
     monkeypatch.setattr(owner.shutil, "which", lambda binary: None)
@@ -140,16 +139,15 @@ def test_missing_binary_fails(tmp_path, lint_core, monkeypatch, vscode_owner):
     assert finding.fix == _BAKE + sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS
 
 
-def test_remedies_name_the_main_checkout_from_a_linked_worktree(
-    tmp_path, monkeypatch, fake_sandbox_attachment
-):
+def test_remedies_name_the_main_checkout_from_a_linked_worktree(tmp_path, monkeypatch):
     isolate_git(tmp_path, monkeypatch)
     place(monkeypatch, RuntimeLocation.HOST)
     main = main_project(tmp_path)
+    (main / ".booley").mkdir(exist_ok=True)
+    (main / ".booley" / "booley.toml").write_bytes(b'[sandbox]\nimage = "own:1"\n')
     linked = snapshot(main)
     _write_lint_core(linked, {"lint_style": "verilator"})
-    fake_sandbox_attachment(Attachment.VSCODE, main)
-    named = f"`booley init --project {quote_arg(str(main.resolve()))}`"
+    named = f"`booley init --seed --project {quote_arg(str(main.resolve()))}`"
 
     # A missing binary names the bake steps; a refused Sandbox entry names the recreate steps.
     for error in (None, session_runtime.SessionError("sandbox did not start")):
@@ -180,9 +178,9 @@ def test_unavailable_runtime_skips(tmp_path, lint_core, monkeypatch):
     assert probe.run_calls == []
 
 
-def test_probe_error_fails(tmp_path, lint_core, monkeypatch, vscode_owner):
+def test_probe_error_fails(tmp_path, lint_core, monkeypatch, host_sandbox):
     """A Sandbox start failure or a missing runtime executable is a probe-error FAIL."""
-    fix = VSCODE_INIT + ", then retry"
+    fix = HEADLESS_REFRESH + ", then retry"
     for error in (
         session_runtime.SessionError("sandbox did not start"),
         FileNotFoundError("docker"),

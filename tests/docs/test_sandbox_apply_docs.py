@@ -8,12 +8,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.host_shell import quote_arg
-from booley.runtime.sandbox_apply import (
-    APPLY_DOC_URL,
-    UNKNOWN_SANDBOX_STEPS,
-    Attachment,
-    apply_steps,
-)
+from booley.runtime.sandbox_apply import APPLY_DOC_URL, UNKNOWN_SANDBOX_STEPS, apply_steps
 
 SANDBOX_MD = Path(__file__).resolve().parents[2] / "docs" / "user" / "SANDBOX.md"
 
@@ -44,11 +39,11 @@ def _printed(steps: str) -> list[str]:
 
 @pytest.mark.parametrize("managed", [True, False], ids=["booley-image", "own-image"])
 def test_apply_steps_match_the_documented_workflow(managed: bool) -> None:
-    assert _printed(apply_steps(Attachment.HEADLESS, managed=managed)) == _documented()[managed]
+    assert _printed(apply_steps(managed=managed)) == _documented()[managed]
 
 
 def test_project_scoped_steps_keep_the_documented_commands() -> None:
-    commands = _printed(apply_steps(Attachment.HEADLESS, managed=False, project="/work/p"))
+    commands = _printed(apply_steps(managed=False, project="/work/p"))
 
     assert [c.split(" --project")[0] for c in commands] == _documented()[False]
     assert all(c.endswith(f"--project {quote_arg('/work/p')}") for c in commands)
