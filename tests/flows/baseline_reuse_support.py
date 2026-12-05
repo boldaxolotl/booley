@@ -16,77 +16,11 @@ from typing import Any
 import pytest
 
 from booley.core.booley_dir import main_booley_dir_of
+from booley.flows.baseline_reuse import UNSCRUBBED_ENV_EXACT, UNSCRUBBED_ENV_PREFIXES
 from booley.measurement.run_key import resolve_measurement_key
 from booley.measurement.toolchain import collect_toolchain_fingerprint
 from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
-
-_GUARD_ENV_EXACT = (
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONSTARTUP",
-    "PYTHONUSERBASE",
-    "PYTHONPLATLIBDIR",
-    "PYTHONWARNINGS",
-    "PYTHONOPT",
-    "BASH_ENV",
-    "ENV",
-    "CDPATH",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "GLOBIGNORE",
-    "POSIXLY_CORRECT",
-    "IFS",
-    "FPATH",
-    "ZDOTDIR",
-    "SHINIT",
-    "FUSESOC_CORES",
-    "MAKEFLAGS",
-    "MAKEFILES",
-    "GNUMAKEFLAGS",
-    "MFLAGS",
-    "MAKELEVEL",
-    "MAKEOVERRIDES",
-    "GLIBC_TUNABLES",
-    "GCONV_PATH",
-    "LOCPATH",
-    "MALLOC_CHECK_",
-    "MALLOC_PERTURB_",
-    "ENABLE_GPU",
-    "ENABLE_EXTRA_DPL",
-    "REPORTS_DIR",
-    "BUILD_WORKSPACE_DIRECTORY",
-    "MYVIVADO",
-    "XILINX",
-    "QT_PLUGIN_PATH",
-    "QT_QPA_PLATFORM_PLUGIN_PATH",
-)
-
-_GUARD_ENV_PREFIXES = (
-    "BASH_FUNC_",
-    "LD_",
-    "DYLD_",
-    "MALLOC_",
-    "FUSESOC_",
-    "EDALIZE_",
-    "TCL",
-    "TK_",
-    "OPENROAD",
-    "OR_",
-    "RSZ_",
-    "GPL_",
-    "KOKKOS_",
-    "OMP_",
-    "YOSYS_",
-    "SV2V_",
-    "SLANG_",
-    "XILINX_",
-    "XIL_",
-    "VIVADO_",
-    "RDI_",
-    "_RDI_",
-    "HDI_",
-)
 
 SHARED_FALLBACK_CASES: tuple[str, ...] = (
     "errored_latest",
@@ -195,7 +129,7 @@ def clean_reuse_env(
 ) -> dict[str, Path]:
     """Scrub unscrubbed env vars and isolate HOME/XDG_CONFIG_HOME for reuse eligibility."""
     for name in list(os.environ):
-        if name in _GUARD_ENV_EXACT or name.startswith(_GUARD_ENV_PREFIXES):
+        if name in UNSCRUBBED_ENV_EXACT or name.startswith(UNSCRUBBED_ENV_PREFIXES):
             monkeypatch.delenv(name, raising=False)
     home = tmp_path / "_clean_home"
     xdg = tmp_path / "_clean_xdg"

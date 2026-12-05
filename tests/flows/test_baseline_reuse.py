@@ -25,6 +25,7 @@ from booley.flows.baseline_reuse import (
 )
 from booley.flows.baseline_worktree import PairedProjectBaseline
 from booley.flows.implementation_comparison import TargetPairPlan, target_pair_plans_for_handles
+from booley.flows.implementation_flow import baseline_self_compare_warning
 from booley.flows.synth.flow import SynthMetrics, _synth_payload_matches
 from booley.flows.synth.implementation_report import synth_baseline_payload
 from booley.flows.synth.recipe import (
@@ -34,6 +35,7 @@ from booley.flows.synth.recipe import (
 )
 from booley.flows.synth.request import SynthRequest
 from booley.mcp.report_encoding import _minimum_comparison
+from booley.runtime.commit_export import export_commit
 from booley.targets.catalog import TargetCatalog
 from tests.flows.baseline_reuse_support import (
     clean_reuse_env,
@@ -531,3 +533,95 @@ def test_versioned_booley_overlay_preserves_main_repo_booley_entries(
         git_run(bd, "init")
         bd_sha = commit_all(bd, "init versioned booley without legacy entry")
         assert _baseline_export_matches_measurement("synth", proj, main_sha, bd_sha) is False
+
+
+def test_stealth_self_compare_merged_overlay_preserves_main_repo_source(tmp_path: Path) -> None:
+    proj = tmp_path / "overlay_self_cmp"
+    (proj / ".booley" / "cores").mkdir(parents=True)
+    legacy_bytes = b"module legacy(input logic clk); endmodule\n"
+    (proj / ".booley" / "cores" / "legacy.sv").write_bytes(legacy_bytes)
+    git_run(proj, "init")
+    main_sha = commit_all(proj, "track legacy.sv under .booley in main repo")
+
+    bd = proj / ".booley"
+    (bd / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
+    (bd / "cores" / "legacy.core").write_bytes(
+        b"CAPI=2:\nname: ::legacy:0\nfilesets:\n  rtl:\n"
+        b"    files: [.booley/cores/legacy.sv]\n    file_type: systemVerilogSource\n"
+        b"targets:\n  default:\n    filesets: [rtl]\n    toplevel: legacy\n"
+    )
+    (bd / ".gitignore").write_bytes(b"cores/legacy.sv\n")
+    git_run(bd, "init")
+    bd_sha = commit_all(bd, "init versioned booley omitting legacy.sv")
+
+    fresh_wt = tmp_path / "fresh_export"
+    export_commit(proj, main_sha, fresh_wt, booley_dir_commit=bd_sha)
+    fresh_warning = baseline_self_compare_warning(proj, fresh_wt, verb="synthesized")
+    assert fresh_warning == self_compare_warning_text("synthesized")
+    assert _stealth_self_compare_status(proj, main_sha, bd_sha) == "identical"
+
+
+def test_symlinked_hdl_include_and_fileset_preserve_logical_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean_reuse_env(monkeypatch, tmp_path)
+
+    # Trigger 1: symlink at repo root pointing deep; ../outside.inc escapes from root
+    p1 = tmp_path / "inc_escape_parent"
+    (p1 / ".booley").mkdir(parents=True)
+    (p1 / ".booley" / "booley.toml").write_bytes(b"")
+    (p1 / "a" / "b").mkdir(parents=True)
+    (p1 / "a" / "outside.inc").write_bytes(b"wire benign;\n")
+    (p1 / "a" / "b" / "inner.inc").write_bytes(b'`include "../outside.inc"\n')
+    symlink_or_skip(p1 / "link.inc", "a/b/inner.inc")
+    (p1 / "top.sv").write_bytes(b'`include "link.inc"\nmodule top; endmodule\n')
+    git_run(p1, "init")
+    assert _baseline_export_matches_measurement("synth", p1, commit_all(p1, "init"), None) is False
+
+    # Trigger 2: sibling decoy next to symlink parent is scanned
+    p2 = tmp_path / "inc_sibling_decoy"
+    (p2 / ".booley").mkdir(parents=True)
+    (p2 / ".booley" / "booley.toml").write_bytes(b"")
+    (p2 / "rtl").mkdir()
+    (p2 / "deep").mkdir()
+    (p2 / "deep" / "inner.inc").write_bytes(b'`include "sibling.inc"\n')
+    (p2 / "deep" / "sibling.inc").write_bytes(b"wire benign;\n")
+    (p2 / "rtl" / "sibling.inc").write_bytes(b'initial $readmemh("/tmp/ext.hex", m);\n')
+    symlink_or_skip(p2 / "rtl" / "link.inc", "../deep/inner.inc")
+    (p2 / "rtl" / "top.sv").write_bytes(b'`include "link.inc"\nmodule top; endmodule\n')
+    git_run(p2, "init")
+    assert _baseline_export_matches_measurement("synth", p2, commit_all(p2, "init"), None) is False
+
+    # Trigger 3: is_include_file symlink in .core keeps symlink parent dir in include_dirs
+    p3 = tmp_path / "inc_fileset_symlink"
+    (p3 / ".booley").mkdir(parents=True)
+    (p3 / ".booley" / "booley.toml").write_bytes(b"")
+    (p3 / "inc").mkdir()
+    (p3 / "deep").mkdir()
+    (p3 / "deep" / "real_defs.inc").write_bytes(b'`include "sibling.inc"\n')
+    (p3 / "deep" / "sibling.inc").write_bytes(b"wire benign;\n")
+    (p3 / "inc" / "sibling.inc").write_bytes(b'`include "/tmp/ext.svh"\n')
+    symlink_or_skip(p3 / "inc" / "defs.inc", "../deep/real_defs.inc")
+    (p3 / "top.core").write_bytes(
+        b"CAPI=2:\nname: '::inc_sym:0'\nfilesets:\n  rtl:\n    files:\n"
+        b"      - inc/defs.inc: {file_type: user, is_include_file: true}\n"
+    )
+    git_run(p3, "init")
+    assert _baseline_export_matches_measurement("synth", p3, commit_all(p3, "init"), None) is False
+
+
+def test_copyto_with_parent_traversal_declines_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean_reuse_env(monkeypatch, tmp_path)
+    p = tmp_path / "copyto_escape"
+    (p / ".booley").mkdir(parents=True)
+    (p / ".booley" / "booley.toml").write_bytes(b"")
+    (p / "a" / "b").mkdir(parents=True)
+    (p / "a" / "b" / "top.sv").write_bytes(b"module top; endmodule\n")
+    (p / "a" / "b" / "core.core").write_bytes(
+        b"CAPI=2:\nname: '::copyto:0'\nfilesets:\n  rtl:\n    files:\n"
+        b"      - top.sv: {file_type: systemVerilogSource, copyto: '../../escape.sv'}\n"
+    )
+    git_run(p, "init")
+    assert _baseline_export_matches_measurement("synth", p, commit_all(p, "init"), None) is False

@@ -104,7 +104,7 @@ _STEALTH_ERRORS = (
 )
 _FALLBACK_ERRORS = (ValueError, KeyError, TypeError, OverflowError, RecursionError)
 
-_UNSCRUBBED_ENV_EXACT = frozenset(
+UNSCRUBBED_ENV_EXACT: frozenset[str] = frozenset(
     {
         "BASH_ENV",
         "ENV",
@@ -146,7 +146,7 @@ _UNSCRUBBED_ENV_EXACT = frozenset(
         "QT_QPA_PLATFORM_PLUGIN_PATH",
     }
 )
-_UNSCRUBBED_ENV_PREFIXES = (
+UNSCRUBBED_ENV_PREFIXES: tuple[str, ...] = (
     "BASH_FUNC_",
     "LD_",
     "DYLD_",
@@ -345,7 +345,7 @@ def _caller_env_is_clean() -> bool:
             continue
         if name == "PYTHONUSERBASE" and in_sandbox and value == _SANDBOX_DEFAULT_PYTHONUSERBASE:
             continue
-        if name in _UNSCRUBBED_ENV_EXACT or name.startswith(_UNSCRUBBED_ENV_PREFIXES):
+        if name in UNSCRUBBED_ENV_EXACT or name.startswith(UNSCRUBBED_ENV_PREFIXES):
             return False
     return True
 
@@ -684,7 +684,7 @@ class _BaselineTree:
 
 @dataclass
 class _CoreScanLists:
-    hdl_seeds: list[str]
+    hdl_seeds: list[tuple[str, str]]
     vhdl_paths: list[str]
     constraint_paths: list[str]
     include_dirs: set[str]
@@ -761,6 +761,16 @@ def _normalize_core_doc(doc: dict[Any, Any]) -> bool:
     return _normalize_targets(doc.get("targets"))
 
 
+def _logical_parent_dir(tree: _BaselineTree, rel_path: str) -> str | None:
+    parent = posixpath.dirname(rel_path)
+    if not parent or parent == ".":
+        return ""
+    resolved = tree.resolve_path(parent, allow_root=True)
+    if resolved is None:
+        return None
+    return "" if resolved == "." else resolved
+
+
 def _check_confined_relpath(tree: _BaselineTree, base_dir: str, raw_path: str) -> str | None:
     if _is_unsafe_path_token(raw_path):
         return None
@@ -781,6 +791,7 @@ def _parse_fileset_entry(entry: Any) -> tuple[str, Mapping[str, Any]] | None:
 def _record_fileset_candidate(
     rel: str,
     *,
+    logical_parent: str,
     attrs: Mapping[str, Any],
     ft: str,
     target_constraint_ft: str,
@@ -788,13 +799,29 @@ def _record_fileset_candidate(
 ) -> None:
     is_include = bool(attrs.get("is_include_file"))
     if is_include:
+        lists.include_dirs.add(logical_parent)
         lists.include_dirs.add(posixpath.dirname(rel))
     if is_include or ft.startswith(("verilogsource", "systemverilogsource")):
-        lists.hdl_seeds.append(rel)
+        lists.hdl_seeds.append((logical_parent, rel))
     if ft.startswith("vhdlsource"):
         lists.vhdl_paths.append(rel)
     if ft == target_constraint_ft:
         lists.constraint_paths.append(rel)
+
+
+def _inspect_fileset_entry_attrs(
+    tree: _BaselineTree, attrs: Mapping[str, Any], *, base_dir: str, lists: _CoreScanLists
+) -> bool:
+    inc_path = attrs.get("include_path")
+    if inc_path is not None:
+        if (
+            not isinstance(inc_path, str)
+            or (r := _check_confined_relpath(tree, base_dir, inc_path)) is None
+        ):
+            return False
+        lists.include_dirs.add("" if r == "." else r)
+    copyto = attrs.get("copyto")
+    return copyto is None or not _is_unsafe_file_param_value(copyto)
 
 
 def _inspect_fileset_entry(
@@ -811,27 +838,26 @@ def _inspect_fileset_entry(
         return False
     raw_expr, attrs = parsed
     ft = str(attrs.get("file_type", fs_ft)).casefold()
-    if ft == "tclsource":
+    if ft == "tclsource" or not _inspect_fileset_entry_attrs(
+        tree, attrs, base_dir=base_dir, lists=lists
+    ):
         return False
-    for attr_key in ("include_path", "copyto"):
-        val = attrs.get(attr_key)
-        if val is not None:
-            if (
-                not isinstance(val, str)
-                or (r := _check_confined_relpath(tree, base_dir, val)) is None
-            ):
-                return False
-            if attr_key == "include_path":
-                lists.include_dirs.add(r)
     expanded = _expand_capi2_expr(raw_expr)
     if expanded is None:
         return False
     for cand in expanded:
         rel = _check_confined_relpath(tree, base_dir, cand)
-        if rel is None:
+        joined = f"{base_dir}/{cand}" if base_dir and base_dir != "." else cand
+        logical_parent = _logical_parent_dir(tree, joined) if rel is not None else None
+        if rel is None or logical_parent is None:
             return False
         _record_fileset_candidate(
-            rel, attrs=attrs, ft=ft, target_constraint_ft=target_constraint_ft, lists=lists
+            rel,
+            logical_parent=logical_parent,
+            attrs=attrs,
+            ft=ft,
+            target_constraint_ft=target_constraint_ft,
+            lists=lists,
         )
     return True
 
@@ -1035,7 +1061,10 @@ def _enqueue_hdl_includes(
             target = tree.resolve_regular_blob(cand)
             if target is not None:
                 matched = True
-                nxt = (posixpath.dirname(target[0]), target[0])
+                logical_parent = _logical_parent_dir(tree, cand)
+                if logical_parent is None:
+                    return False
+                nxt = (logical_parent, target[0])
                 if nxt not in visited:
                     if len(visited) >= _MAX_HDL_VISITS:
                         return False
@@ -1047,15 +1076,15 @@ def _enqueue_hdl_includes(
 
 
 def _check_hdl_transitive(
-    tree: _BaselineTree, seeds: Sequence[str], include_dirs: set[str]
+    tree: _BaselineTree, seeds: Sequence[tuple[str, str]], include_dirs: set[str]
 ) -> bool:
     visited: set[tuple[str, str]] = set()
     queue: list[tuple[str, str]] = []
-    for seed in seeds:
+    for logical_parent, seed in seeds:
         resolved = tree.resolve_regular_blob(seed)
         if resolved is None:
             return False
-        item = (posixpath.dirname(seed), resolved[0])
+        item = (logical_parent, resolved[0])
         if item not in visited:
             visited.add(item)
             queue.append(item)
@@ -1120,7 +1149,10 @@ def _baseline_trees_are_eligible(
             if not _inspect_core_file(tree, rel, flow=flow, lists=lists):
                 return False
         elif PurePosixPath(lower).suffix in _HDL_SUFFIXES:
-            lists.hdl_seeds.append(rel)
+            logical_parent = _logical_parent_dir(tree, rel)
+            if logical_parent is None:
+                return False
+            lists.hdl_seeds.append((logical_parent, rel))
         elif PurePosixPath(lower).suffix in _VHDL_SUFFIXES:
             lists.vhdl_paths.append(rel)
         elif lower.endswith(constraint_suffix):
@@ -1191,6 +1223,44 @@ def _live_symlinks_match_baseline(
     return True
 
 
+def _has_symlink_or_gitlink_ancestor(rows: Mapping[bytes, bytes], key_rel: str) -> bool:
+    parts = PurePosixPath(key_rel).parts
+    for idx in range(len(parts)):
+        meta = rows.get("/".join(parts[: idx + 1]).encode("utf-8"))
+        if meta is not None and (meta.startswith(b"120000 ") or meta.startswith(b"160000 ")):
+            return True
+    return False
+
+
+def _read_merged_baseline_blob(
+    rel_name: str,
+    project_root: Path,
+    full_sha: str,
+    booley_commit: str | None,
+    main_rows: Mapping[bytes, bytes],
+    bd_repo: Path | None,
+    bd_rows: Mapping[bytes, bytes],
+) -> bytes | None:
+    if _has_symlink_or_gitlink_ancestor(main_rows, rel_name):
+        return None
+    source: tuple[Path, str, str] | None = None
+    if booley_commit is not None and rel_name.startswith(f"{BOOLEY_DIR_NAME}/"):
+        key_rel = rel_name.removeprefix(f"{BOOLEY_DIR_NAME}/")
+        if bd_repo is None or _has_symlink_or_gitlink_ancestor(bd_rows, key_rel):
+            return None
+        if key_rel.encode("utf-8") in bd_rows:
+            source = (bd_repo, booley_commit, key_rel)
+    if source is None and rel_name.encode("utf-8") in main_rows:
+        source = (project_root, full_sha, rel_name)
+    if source is None:
+        return b""
+    repo, commit, key = source
+    try:
+        return raw_git(repo, "cat-file", "blob", f"{commit}:{key}")
+    except FileCommitError:
+        return None
+
+
 def _baseline_rtl_digest(
     project_root: Path,
     full_sha: str,
@@ -1202,26 +1272,11 @@ def _baseline_rtl_digest(
 ) -> str | None:
     digest = hashlib.sha256()
     for rel_name in sorted({PurePosixPath(n).as_posix() for n in rtl_files}):
-        in_bd = booley_commit is not None and rel_name.startswith(f"{BOOLEY_DIR_NAME}/")
-        repo, commit, rows = (
-            (bd_repo, booley_commit, bd_rows) if in_bd else (project_root, full_sha, main_rows)
+        data = _read_merged_baseline_blob(
+            rel_name, project_root, full_sha, booley_commit, main_rows, bd_repo, bd_rows
         )
-        key_rel = rel_name.removeprefix(f"{BOOLEY_DIR_NAME}/") if in_bd else rel_name
-        if repo is None or commit is None:
+        if data is None:
             return None
-        parts = PurePosixPath(key_rel).parts
-        for idx in range(len(parts)):
-            meta = rows.get("/".join(parts[: idx + 1]).encode("utf-8"))
-            if meta is not None and (meta.startswith(b"120000 ") or meta.startswith(b"160000 ")):
-                return None
-        try:
-            data = (
-                raw_git(repo, "cat-file", "blob", f"{commit}:{key_rel}")
-                if key_rel.encode("utf-8") in rows
-                else b""
-            )
-        except FileCommitError:
-            data = b""
         digest.update(
             rel_name.encode("utf-8")
             + b"\0"
@@ -1394,10 +1449,20 @@ def _stealth_self_compare_status(
         live_core_rels = [c.resolve().relative_to(resolved_root).as_posix() for c in live_cores]
         rtl_files: list[str] = list(cur_rtl["files"])
         checked = [*rtl_files, *live_core_rels]
+        bd_checked = [
+            rel.removeprefix(f"{BOOLEY_DIR_NAME}/")
+            for rel in checked
+            if rel.startswith(f"{BOOLEY_DIR_NAME}/")
+        ]
         if (
             not live_cores
             or any(rel == g or rel.startswith(f"{g}/") for rel in checked for g in gitlinks)
             or _has_active_checkout_attrs(project_root, full_sha, main_rows, checked)
+            or (
+                bd_repo is not None
+                and booley_commit is not None
+                and _has_active_checkout_attrs(bd_repo, booley_commit, bd_rows, bd_checked)
+            )
         ):
             return "unprovable"
     except _STEALTH_ERRORS:
