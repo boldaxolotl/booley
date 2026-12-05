@@ -51,14 +51,6 @@ def project(tmp_path):
     return root
 
 
-def _symlink_booley_dir(project, target, *, link=".booley", link_text=None):
-    """Move the project's Booley Directory to *target* and leave a symlink entry at *link*."""
-    (project / ".booley").rename(target)
-    entry = project / link
-    entry.parent.mkdir(parents=True, exist_ok=True)
-    symlink_or_skip(entry, link_text or target)
-
-
 class TestScrubbing:
     @pytest.mark.parametrize(
         ("text", "gone", "kept"),
@@ -88,28 +80,14 @@ class TestScrubbing:
         if kept:
             assert kept in out
 
-    @pytest.mark.parametrize("spelling", ["entry", "target"])
-    def test_symlinked_booley_dir_target_is_project_private(self, project, spelling):
+    def test_symlinked_booley_dir_target_is_not_special_cased(self, project):
         target = project.parent / "booley-dir-elsewhere"
-        _symlink_booley_dir(project, target)
-        booley_dir = project / ".booley" if spelling == "entry" else target
+        (project / ".booley").rename(target)
+        symlink_or_skip(project / ".booley", target, target_is_directory=True)
 
-        out, _ = apply_plan(f"see {target}/runtime/x.log", build_plan(project, booley_dir))
+        out, _ = apply_plan(f"see {target}/runtime/x.log", build_plan(project))
 
-        assert out == "see <repo>/.booley/runtime/x.log"
-
-    def test_symlinked_booley_dir_target_redacted_in_every_spelling(self, project):
-        real = project.parent / "real-data"
-        target = real / "prj-booley"
-        real.mkdir()
-        alias = project.parent / "alias-data"
-        symlink_or_skip(alias, real)
-        # The link text names the target through another link; resolve() would not.
-        _symlink_booley_dir(project, target, link_text=alias / "prj-booley")
-
-        out, _ = apply_plan(f"{alias / 'prj-booley'}/x and {target}/y", build_plan(project))
-
-        assert out == "<repo>/.booley/x and <repo>/.booley/y"
+        assert "<repo>/.booley" not in out
 
     @pytest.mark.parametrize(
         ("section", "term", "text"),

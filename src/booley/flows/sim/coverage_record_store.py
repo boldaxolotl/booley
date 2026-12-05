@@ -14,7 +14,6 @@ from pathlib import Path
 from booley.core.atomic_files import atomic_write_once
 from booley.core.boundary import BoundaryError, require_dict, require_int, require_str
 from booley.core.sandbox_layout import canonical_project_alias_path
-from booley.runtime.booley_dir import crossed_booley_dir_entry
 from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.regular_file import open_regular_nofollow
 
@@ -257,13 +256,12 @@ def _expected_scoring(collection: Mapping[str, object]) -> dict[str, object]:
 
 
 def _contains_link(path: Path) -> bool:
-    # A symlinked .booley entry is followed; every other link is refused.
-    return report_link_ancestor(path, crossed_booley_dir_entry(path)) is not None
+    return report_link_ancestor(path) is not None
 
 
 def _open_regular(path: Path) -> int:
     try:
-        return open_regular_nofollow(path, booley_dir=crossed_booley_dir_entry(path))
+        return open_regular_nofollow(path)
     except OSError as exc:
         raise CoverageRecordStoreError(
             "COV_PATH_UNSAFE", f"Cannot open retained regular file: {path}"

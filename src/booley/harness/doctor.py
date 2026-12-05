@@ -1163,7 +1163,7 @@ def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> N
     from booley.runtime.primary_checkout import primary_checkout
 
     local = Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
-    is_copy = local.is_dir() and not local.is_symlink() and not (local / ".git").exists()
+    is_copy = local.is_dir() and not (local / ".git").exists()
     if not (project_root / ".git").is_file() or not is_copy:
         return
     try:
@@ -1295,7 +1295,7 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
     warned = False
     for entry in linked:
         booley_dir = entry.path / BOOLEY_DIR_NAME
-        if booley_dir.is_symlink() or not booley_dir.is_dir() or booley_dir.resolve() == main_dir:
+        if not booley_dir.is_dir() or booley_dir.resolve() == main_dir:
             continue
         try:
             untracked = untracked_common_paths(entry.path, booley_dir)

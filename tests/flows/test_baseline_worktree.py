@@ -1193,13 +1193,11 @@ def test_transient_booley_target_uses_booley_dir_class(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     outer = tmp_path / "outer"
-    project = tmp_path / "project"
-    outer.mkdir()
-    project.mkdir()
+    project = outer / ".booley"
+    project.mkdir(parents=True)
     _init_repo(outer)
     _init_repo(project)
     (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
-    symlink_or_skip(outer / ".booley", project, target_is_directory=True)
     (project / "cores/ip").mkdir(parents=True)
     symlink_or_skip(
         project / "cores/ip/cache", Path("../../result-cache/entry"), target_is_directory=True

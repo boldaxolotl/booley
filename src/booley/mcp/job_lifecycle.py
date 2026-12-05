@@ -210,14 +210,9 @@ class JobLifecycle:
         jobrec.write_record(rec, root=self._write_root(rec))
 
     def _repair_progress(self, rec: jobrec.JobRecord) -> None:
-        """Terminalize the Job's checkpoint, following the Booley Directory entry."""
+        """Terminalize the Job's checkpoint after reaping."""
         located = self._repository.locate(rec.run_id)
-        repair_progress_after_reap(
-            self._repository.report_dirs(located),
-            rec.endpoint,
-            rec.run_id,
-            booley_dir=self._repository.report_booley_dir(),
-        )
+        repair_progress_after_reap(self._repository.report_dirs(located), rec.endpoint, rec.run_id)
         if (booley_dir := self._repository.report_booley_dir()) is not None:
             sweep_cancelled_run_inputs(booley_dir)
 

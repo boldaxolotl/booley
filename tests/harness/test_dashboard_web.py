@@ -2398,7 +2398,7 @@ def test_file_viewer_rejects_symlink_artifacts_and_ancestors(world, tmp_path, mo
             os.close(root_fd)
 
 
-def test_file_viewer_serves_files_through_symlinked_booley_dir(tmp_path, monkeypatch):
+def test_file_viewer_refuses_files_through_symlinked_booley_dir(tmp_path, monkeypatch):
     main = tmp_path / "repo"
     main.mkdir()
     git(main, "init", "-q")
@@ -2438,9 +2438,46 @@ def test_file_viewer_serves_files_through_symlinked_booley_dir(tmp_path, monkeyp
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
     app = web.create_app(main, sym_booley, proc_root=tmp_path / "proc", cgroup=tmp_path / "cg")
     with TestClient(app) as client:
-        for path, needle in ((log_file, "symlink booley log"), (art, "symlink booley art")):
+        for path in (log_file, art):
             r = client.get("/view/file", params={"worktree": str(main), "path": str(path)})
-            assert r.status_code == 200 and needle in r.text
+            assert r.status_code == 404
+
+
+def test_dashboard_refuses_symlinked_booley_dir_for_transcripts_and_side_artifacts(tmp_path):
+    from booley.harness.dashboard import jobs as dash_jobs
+    from booley.harness.dashboard.web_files import trusted_side_artifacts
+
+    main = tmp_path / "repo"
+    main.mkdir()
+    real_booley = tmp_path / "real_booley"
+    (real_booley / "transcripts").mkdir(parents=True)
+    sym_booley = main / ".booley"
+    symlink_or_skip(sym_booley, real_booley, target_is_directory=True)
+
+    # Foreground transcript validation refuses both spelled and resolved paths via symlinked .booley.
+    assert dash_jobs._foreground_transcript_dir(str(sym_booley / "transcripts"), str(main)) == ""
+    assert dash_jobs._foreground_transcript_dir(str(real_booley / "transcripts"), str(main)) == ""
+
+    # Side-artifact validation refuses both spelled and resolved paths via symlinked .booley.
+    side_spelled = sym_booley / "side.txt"
+    side_resolved = real_booley / "side.txt"
+    side_resolved.write_bytes(b"side\n")
+    job_view = dash_jobs.JobView(
+        record=job_records.JobRecord("run-sym", "sim", "2026-10-08T10:00:00Z", 60, status="done"),
+        root=tmp_path / "other-jobs",
+        handle="J-S1",
+        state="done",
+        artifacts=(str(side_spelled), str(side_resolved)),
+    )
+    assert trusted_side_artifacts(job_view, main.resolve(), (), tmp_path / "main-booley") == ()
+
+    # A real .booley inside a symlinked workspace is still accepted.
+    real_ws = tmp_path / "real_ws"
+    (real_ws / ".booley" / "transcripts").mkdir(parents=True)
+    sym_ws = tmp_path / "sym_ws"
+    symlink_or_skip(sym_ws, real_ws, target_is_directory=True)
+    expected_tr = str(real_ws.resolve() / ".booley" / "transcripts")
+    assert dash_jobs._foreground_transcript_dir(".booley/transcripts", str(sym_ws)) == expected_tr
 
 
 def _transcript_dir(world: World, run_id: str, seq: int, wd: Path | None = None) -> Path:

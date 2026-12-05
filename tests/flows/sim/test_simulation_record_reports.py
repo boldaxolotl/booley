@@ -903,35 +903,31 @@ def test_projection_rejects_corrupt_record(tmp_path, error):
 
 
 @pytest.mark.parametrize("linked", ["entry", "below", "above"])
-def test_invocation_lock_follows_only_the_booley_dir_entry(tmp_path, linked):
-    """#2191: the lock crosses the Booley Directory link, never a link below or above it."""
+def test_invocation_lock_refuses_any_symlink(tmp_path, linked):
     project = tmp_path / "project"
     project.mkdir()
     entry = project / ".booley"
-    symlinked_booley_dir(project, tmp_path / "external")
+    if linked == "entry":
+        symlinked_booley_dir(project, tmp_path / "external")
+    else:
+        entry.mkdir()
     if linked == "below":
-        # A link below the entry (flow-reports) stays refused.
         outside = tmp_path / "outside"
         outside.mkdir()
         symlink_or_skip(entry / "flow-reports", outside, target_is_directory=True)
     invocation = entry / "flow-reports" / "sim" / "1"
     invocation.parent.mkdir(parents=True, exist_ok=True)
     if linked == "above":
-        # The entry itself is exempt, but a link above it (the Project reached by alias) is not.
         alias = tmp_path / "alias"
         symlink_or_skip(alias, project, target_is_directory=True)
         entry = alias / ".booley"
         invocation = entry / "flow-reports" / "sim" / "1"
 
-    if linked != "entry":
-        with (
-            pytest.raises(ValueError, match="must not contain symlinks"),
-            record_reports.simulation_record_invocation_lock(invocation, booley_dir=entry),
-        ):
-            pass
-        return
-    with record_reports.simulation_record_invocation_lock(invocation, booley_dir=entry):
-        assert (invocation.parent / ".invocation-1.lock").exists()
+    with (
+        pytest.raises(ValueError, match="must not contain symlinks"),
+        record_reports.simulation_record_invocation_lock(invocation),
+    ):
+        pass
 
 
 def test_invocation_booley_dir_ignores_a_refused_layout_beside_a_custom_root(
