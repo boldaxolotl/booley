@@ -46,9 +46,7 @@ PARENT_MARKER = ".booley-simulation-parent.json"
 def _restore(run: RunDirectory, root: Path) -> RunDirectory:
     """Reconstruct a persisted run directory the way resume and prune do."""
     project_data = resolve_checkout_booley_dir(root)
-    return restore_run_directory_from_project_data(
-        _document(run), project_data=project_data, booley_dir=project_data
-    )
+    return restore_run_directory_from_project_data(_document(run), project_data=project_data)
 
 
 def _run(
@@ -520,7 +518,7 @@ def test_sweep_skips_a_running_record(tmp_path: Path, monkeypatch: pytest.Monkey
         tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
     )
 
-    with simulation_record_invocation_lock(reports / "sim/1", booley_dir=tmp_path / ".booley"):
+    with simulation_record_invocation_lock(reports / "sim/1"):
         _run_again(tmp_path, reports, executions)
 
     assert (leftover / "out.log").read_bytes() == b"partial"
@@ -534,9 +532,7 @@ def test_sweep_skips_a_busy_run_lock_without_waiting_and_ignores_other_entries(
     )
     document = json.loads(next(manifest.parent.rglob("attempt.json")).read_bytes())
     data = resolve_checkout_booley_dir(tmp_path)
-    run = restore_run_directory_from_project_data(
-        document["run_directory"], project_data=data, booley_dir=data
-    )
+    run = restore_run_directory_from_project_data(document["run_directory"], project_data=data)
     finished = reports / "sim/0/targets/sim_0/record"
     finished.mkdir(parents=True)
     (finished / "summary.json").write_bytes(b"{}")

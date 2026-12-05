@@ -1160,7 +1160,7 @@ def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> N
     from booley.runtime.directory_migration_git import primary_checkout
 
     local = own_booley_dir(project_root)
-    is_copy = local.is_dir() and not local.is_symlink() and not (local / ".git").exists()
+    is_copy = local.is_dir() and not (local / ".git").exists()
     if not (project_root / ".git").is_file() or not is_copy:
         return
     try:
@@ -1297,7 +1297,6 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
             continue  # A retired layout in that worktree is not this scan's finding.
         if (
             not booley_dir.is_relative_to(entry.path)
-            or booley_dir.is_symlink()
             or not booley_dir.is_dir()
             or booley_dir.resolve() == main_dir
         ):

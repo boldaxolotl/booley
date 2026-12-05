@@ -31,7 +31,6 @@ enumerate — so the exported report says so out loud instead of pretending othe
 from __future__ import annotations
 
 import logging
-import os
 import re
 import subprocess
 import tomllib
@@ -269,38 +268,14 @@ def redact_identifiers_enabled(booley_toml: dict) -> bool:
     return True
 
 
-def _entry_target_spellings(entry: Path) -> set[str]:
-    """The distinct spellings of a symlinked entry's target: as linked, and resolved."""
-    spellings: set[str] = set()
-    try:
-        spellings.add(str(entry.resolve()))
-        # One hop as written, joined to the link's parent, without following further links.
-        linked = os.path.normpath(entry.parent / entry.readlink())
-        # Windows reports link text in the extended-length form, which no log shows.
-        spellings.add(linked.removeprefix("\\\\?\\"))
-    except (OSError, RuntimeError):  # unreadable link or a loop (RuntimeError before 3.13)
-        pass
-    return spellings
-
-
 def _register_path_literals(plan: RedactionPlan, project_root: Path) -> None:
-    """Register the absolute-path substitutions: Project Root, Booley Directory, home."""
+    """Register the absolute-path substitutions: Project Root and home."""
     # 1. Absolute paths. Longest first is handled at apply time; register both
     #    the resolved and the as-given form, which differ under symlinks.
     for path in {project_root, project_root.resolve()}:
         literal = str(path)
         plan.literals[literal] = "<repo>"
         plan.path_literals.add(literal)
-    # A symlinked Booley Directory entry names Project-private state elsewhere; callers
-    # may pass either the entry or its target (BOOLEY_DIR), so key on the entry. Register
-    # every spelling of the target: the link's own text (``ls -l``) and the fully
-    # resolved path differ whenever the target is reached through another link.
-    name = own_booley_dir_repo_path(project_root).as_posix()
-    entry = project_root / name
-    if entry.is_symlink():
-        for literal in _entry_target_spellings(entry):
-            plan.literals[literal] = f"<repo>/{name}"
-            plan.path_literals.add(literal)
     home = Path.home()
     if home != project_root and str(home) not in plan.literals:
         literal = str(home)

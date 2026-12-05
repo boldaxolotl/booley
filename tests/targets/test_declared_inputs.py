@@ -258,10 +258,8 @@ def _pre_sim_project(tmp_path: Path, *, linked: bool) -> tuple[Path, Path]:
     return project, data
 
 
-@pytest.mark.parametrize("linked", [False, True], ids=["plain", "linked"])
-def test_pre_sim_program_under_booley_dir_entry_is_kept(tmp_path: Path, linked: bool) -> None:
-    """A linked ``.booley`` entry yields the same labels as a plain directory (#2250)."""
-    project, _data = _pre_sim_project(tmp_path, linked=linked)
+def test_pre_sim_program_under_booley_dir_entry_is_kept(tmp_path: Path) -> None:
+    project, _data = _pre_sim_project(tmp_path, linked=False)
 
     paths = project_config_program_paths(
         _sim_hook("bash .booley/hooks/x.sh"), project_root=project, strict=True
@@ -273,12 +271,15 @@ def test_pre_sim_program_under_booley_dir_entry_is_kept(tmp_path: Path, linked: 
     ]
 
 
-@pytest.mark.parametrize("through", ["below-linked-entry", "above-entry-spelling"])
+@pytest.mark.parametrize(
+    "through", ["linked-booley-entry", "below-linked-entry", "above-entry-spelling"]
+)
 def test_link_out_of_the_project_stays_excluded(tmp_path: Path, through: str) -> None:
-    """Only the exact ``.booley`` entry is followed, not a link below it or above it."""
     project, data = _pre_sim_project(tmp_path, linked=True)
     elsewhere = tmp_path / "elsewhere"
-    if through == "below-linked-entry":
+    if through == "linked-booley-entry":
+        config = _sim_hook("bash .booley/hooks/x.sh")
+    elif through == "below-linked-entry":
         _write(elsewhere, "y.sh")
         symlink_or_skip(data / "escape", elsewhere, target_is_directory=True)
         config = _sim_hook("bash .booley/escape/y.sh")

@@ -161,18 +161,14 @@ def _report_for_run_id(
 
 
 def _progress_for_run_id(
-    endpoint: str,
-    run_id: str,
-    *,
-    report_dirs: tuple[Path, ...] | None = None,
-    booley_dir: Path | None = None,
+    endpoint: str, run_id: str, *, report_dirs: tuple[Path, ...] | None = None
 ) -> dict[str, Any] | None:
     """Newest run-scoped checkpoint when a killed matrix has no final report."""
     reports = _endpoint_report_dirs(_locate_job(run_id)) if report_dirs is None else report_dirs
     if not reports:
         return None
     try:
-        found = read_progress_for_run(reports, endpoint, run_id, booley_dir=booley_dir)
+        found = read_progress_for_run(reports, endpoint, run_id)
     except OSError as exc:
         raise jobrec.JobRecordError(f"Job progress for {run_id} unreadable: {exc}") from exc
     if found is None:
@@ -439,11 +435,7 @@ class JobRepository:
         )
 
     def report_booley_dir(self) -> Path | None:
-        """The Booley Directory entry the Job's report roots live under, if any.
-
-        Always the session's Booley Directory, so a linked entry stays refused
-        (fail closed), as it was before the entry was followed.
-        """
+        """The Booley Directory the Job's report roots live under, if any."""
         return project_booley_dir()
 
     def progress_for_run(self, endpoint: str, run_id: str) -> dict[str, Any] | None:
@@ -451,12 +443,7 @@ class JobRepository:
             job_dir = self._command_dir(run_id)
             return None if job_dir is None else read_progress(job_dir)
         located = self.locate(run_id)
-        return _progress_for_run_id(
-            endpoint,
-            run_id,
-            report_dirs=self.report_dirs(located),
-            booley_dir=self.report_booley_dir(),
-        )
+        return _progress_for_run_id(endpoint, run_id, report_dirs=self.report_dirs(located))
 
     def report(self, rec: jobrec.JobRecord | None) -> tuple[dict[str, Any] | None, bool]:
         return _job_report(rec, repository=self)

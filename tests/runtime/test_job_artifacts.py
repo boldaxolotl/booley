@@ -123,17 +123,16 @@ def test_overflow_reuses_unchanged_documents(tmp_path, monkeypatch, invalid):
 
 
 @pytest.mark.parametrize("kind", ["report", "progress"])
-def test_project_boundary_follows_only_the_booley_directory_entry(tmp_path, monkeypatch, kind):
+def test_project_boundary_refuses_symlinked_root(tmp_path, monkeypatch, kind):
     real = tmp_path / "real"
     progress(report(real / "project/jobs", "sim", 1).with_name("progress.json"))
     if kind == "progress":
         bound(monkeypatch, 0)
-    # The entry itself (the cache's Project is the Booley Directory) is followed.
     linked_project = tmp_path / "linked"
-    linked_project.symlink_to(real / "project", target_is_directory=True)
+    symlink_or_skip(linked_project, real / "project", target_is_directory=True)
     cache = JobArtifactCache(linked_project)
     cache.begin()
-    assert cache.find(linked_project / "jobs", "sim", "1", kind) is not None
+    assert cache.find(linked_project / "jobs", "sim", "1", kind) is None
 
 
 @pytest.mark.parametrize(

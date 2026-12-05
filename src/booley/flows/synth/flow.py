@@ -24,8 +24,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import (
     BoundaryError,
     as_dict,
@@ -1150,16 +1148,9 @@ def _build_report_dict(
 
 
 def _work_path(path: Path, work_dir: Path) -> Path:
-    """Spell a resolved Target file the way the tools see it from *work_dir*.
-
-    Target files come back resolved (physical), and the tools run in the
-    physical *work_dir*. Both sides must match, or a checkout reached through
-    a link (a Codespace worktree under the symlinked ``.booley`` entry)
-    yields a relative path that climbs out of the checkout. A file behind the
-    checkout's own linked ``.booley`` entry stays named through the entry,
-    which is what ``/work`` shows in the Sandbox.
-    """
-    return lexical_booley_path(work_dir.resolve() / BOOLEY_DIR_NAME, path.resolve())
+    """Return the physical path of *path* matching the physical *work_dir*."""
+    del work_dir
+    return path.resolve()
 
 
 def _work_relpath(path: Path, work_dir: Path) -> str:

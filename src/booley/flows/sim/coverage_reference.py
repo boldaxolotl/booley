@@ -25,7 +25,6 @@ from booley.flows.sim.record_layout import (
     RECORD_DIRECTORY,
     refuse_older_nested_path,
 )
-from booley.runtime.booley_dir import crossed_booley_dir_entry
 
 if TYPE_CHECKING:
     from booley.flows.sim.record import SimulationRecordWorkItemEvidence
@@ -89,10 +88,7 @@ def publish_coverage_record_reference(
         durable_create(path, raw)
     except FileExistsError:
         existing = read_bounded(
-            path,
-            limit=MAX_REFERENCE_BYTES,
-            error=CoverageRecordReferenceError,
-            booley_dir=crossed_booley_dir_entry(path),
+            path, limit=MAX_REFERENCE_BYTES, error=CoverageRecordReferenceError
         )
         decoded = decode_coverage_record_reference(existing)
         if existing != raw:
@@ -109,12 +105,7 @@ def resolve_coverage_record_reference(path: Path) -> ResolvedCoverageRecord:
         absolute = canonical_project_alias_path(path.absolute())
     except ValueError as exc:
         raise CoverageRecordReferenceError(str(exc)) from exc
-    raw = read_bounded(
-        absolute,
-        limit=MAX_REFERENCE_BYTES,
-        error=CoverageRecordReferenceError,
-        booley_dir=crossed_booley_dir_entry(absolute),
-    )
+    raw = read_bounded(absolute, limit=MAX_REFERENCE_BYTES, error=CoverageRecordReferenceError)
     return _resolve_located(absolute, raw)
 
 
@@ -140,10 +131,7 @@ def _resolve_coverage_record_reference_bytes(absolute: Path, raw: bytes) -> Reso
     target_root = absolute.parent
     coverage_record_path = _contained_relative(target_root, cast(str, nested["path"]))
     coverage_record_raw = read_bounded(
-        coverage_record_path,
-        limit=MAX_MANIFEST_BYTES,
-        error=CoverageRecordReferenceError,
-        booley_dir=crossed_booley_dir_entry(coverage_record_path),
+        coverage_record_path, limit=MAX_MANIFEST_BYTES, error=CoverageRecordReferenceError
     )
     loaded = load_coverage_record_bytes(coverage_record_path, coverage_record_raw)
     coverage_record = loaded.coverage_record
@@ -192,10 +180,7 @@ def build_coverage_record_reference(
 ) -> CoverageRecordReference:
     """Construct a reference from an already committed nested Coverage Record."""
     raw = read_bounded(
-        coverage_record_path,
-        limit=MAX_MANIFEST_BYTES,
-        error=CoverageRecordReferenceError,
-        booley_dir=crossed_booley_dir_entry(coverage_record_path),
+        coverage_record_path, limit=MAX_MANIFEST_BYTES, error=CoverageRecordReferenceError
     )
     loaded = load_coverage_record_bytes(coverage_record_path, raw)
     relative = coverage_record_path.relative_to(origin_target_directory).as_posix()
@@ -239,9 +224,7 @@ def authenticate_coverage_record_owner(
     manifest_path = resolved.reference_path.parent / RECORD_DIRECTORY / "manifest.json"
     try:
         authenticated = authenticate_work_item(
-            manifest_path,
-            cast(str, document["simulation_work_item_id"]),
-            booley_dir=crossed_booley_dir_entry(manifest_path),
+            manifest_path, cast(str, document["simulation_work_item_id"])
         )
     except SimulationRecordWorkItemError as exc:
         raise CoverageRecordReferenceError(
