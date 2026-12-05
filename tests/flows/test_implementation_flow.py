@@ -368,15 +368,23 @@ def test_base_run_target_leases_and_persists_baseline_log(tmp_path: Path) -> Non
 
 
 def _resolved_for_digest(
-    root: Path, rtl: bytes, hdr: bytes, *, tb: bytes = b"tb1\n", sdc: bytes = b"c1\n"
+    root: Path,
+    rtl: bytes,
+    hdr: bytes,
+    *,
+    tb: bytes = b"tb1\n",
+    tb_hdr: bytes = b"`define TB 1\n",
+    sdc: bytes = b"c1\n",
 ) -> Any:
     from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
 
     (root / "rtl").mkdir(parents=True, exist_ok=True)
+    (root / "tb").mkdir(parents=True, exist_ok=True)
     for rel, body in (
         ("rtl/a.sv", rtl),
         ("rtl/defs.svh", hdr),
         ("rtl/tb.sv", tb),
+        ("tb/defs.svh", tb_hdr),
         ("rtl/c.sdc", sdc),
     ):
         (root / rel).write_bytes(body)
@@ -391,6 +399,12 @@ def _resolved_for_digest(
             ResolvedFile(name=str(root / "rtl/a.sv"), file_type="systemVerilogSource"),
             ResolvedFile(name="../rtl/defs.svh", file_type="systemVerilogSource", is_include=True),
             ResolvedFile(name="../rtl/tb.sv", file_type="systemVerilogSource", tags=("tb",)),
+            ResolvedFile(
+                name="../tb/defs.svh",
+                file_type="systemVerilogSource",
+                is_include=True,
+                tags=("tb",),
+            ),
             ResolvedFile(name="../rtl/c.sdc", file_type="SDC"),
         ),
         parameters={},
@@ -399,26 +413,31 @@ def _resolved_for_digest(
     )
 
 
-def test_per_target_self_compare_guard(tmp_path: Path) -> None:
-    from booley.flows import implementation_flow as impl_flow
+def test_resolved_rtl_source_digest_and_relative_includes(tmp_path: Path) -> None:
+    from booley.flows.implementation_flow import resolved_rtl_source_digest
     from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
-    from tests.fusesoc_test_support import relocated_project
-
-    assert hasattr(impl_flow, "resolved_rtl_source_digest")
-    assert hasattr(impl_flow, "self_compared_targets")
 
     cur_dir, base_dir = tmp_path / "cur", tmp_path / "base"
-    d_cur = impl_flow.resolved_rtl_source_digest(
-        _resolved_for_digest(cur_dir, b"mod a;\n", b"`define X 1\n"), work_dir=cur_dir
+    rtl_with_rel_inc = b'`include "../tb/defs.svh"\nmodule a; endmodule\n'
+    d_cur = resolved_rtl_source_digest(
+        _resolved_for_digest(cur_dir, rtl_with_rel_inc, b"`define X 1\n"), work_dir=cur_dir
     )
-    d_same = impl_flow.resolved_rtl_source_digest(
-        _resolved_for_digest(base_dir, b"mod a;\n", b"`define X 1\n", tb=b"tb2\n", sdc=b"c2\n"),
+    d_same = resolved_rtl_source_digest(
+        _resolved_for_digest(
+            base_dir, rtl_with_rel_inc, b"`define X 1\n", tb=b"tb2\n", sdc=b"c2\n"
+        ),
         work_dir=base_dir,
     )
-    d_hdr = impl_flow.resolved_rtl_source_digest(
-        _resolved_for_digest(base_dir, b"mod a;\n", b"`define X 2\n"), work_dir=base_dir
+    d_hdr = resolved_rtl_source_digest(
+        _resolved_for_digest(base_dir, rtl_with_rel_inc, b"`define X 2\n"), work_dir=base_dir
     )
-    assert d_cur and d_cur == d_same and d_cur != d_hdr
+    d_rel_tb_hdr = resolved_rtl_source_digest(
+        _resolved_for_digest(
+            base_dir, rtl_with_rel_inc, b"`define X 1\n", tb_hdr=b"`define TB 2\n"
+        ),
+        work_dir=base_dir,
+    )
+    assert d_cur and d_cur == d_same and d_cur not in (d_hdr, d_rel_tb_hdr)
 
     for name, files in (
         ("e", (ResolvedFile(name="c.xdc", file_type="xdc"),)),
@@ -434,14 +453,19 @@ def test_per_target_self_compare_guard(tmp_path: Path) -> None:
             build_root=cur_dir / "build",
             edam_path=cur_dir / "build" / f"{name}.eda.yml",
         )
-        assert impl_flow.resolved_rtl_source_digest(rt, work_dir=cur_dir) == ""
+        assert resolved_rtl_source_digest(rt, work_dir=cur_dir) == ""
+
+
+def test_self_compared_targets_and_stealth_gating(tmp_path: Path) -> None:
+    from booley.flows.implementation_flow import self_compared_targets
+    from tests.fusesoc_test_support import relocated_project
 
     reloc = tmp_path / "reloc"
     relocated_project(reloc)
     (reloc / "state" / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
-    same_m = _ProbeMetrics(recipe_fingerprint="r1", rtl_source_digest=d_cur)
-    diff_m = _ProbeMetrics(recipe_fingerprint="r2", rtl_source_digest=d_cur)
-    err_m = _ProbeMetrics(recipe_fingerprint="r1", rtl_source_digest=d_cur, infra_error="boom")
+    same_m = _ProbeMetrics(recipe_fingerprint="r1", rtl_source_digest="d1")
+    diff_m = _ProbeMetrics(recipe_fingerprint="r2", rtl_source_digest="d1")
+    err_m = _ProbeMetrics(recipe_fingerprint="r1", rtl_source_digest="d1", infra_error="boom")
     empty_m = _ProbeMetrics(recipe_fingerprint="r1", rtl_source_digest="")
     cur_map = {"alpha": same_m, "beta": diff_m, "err": err_m, "empty": empty_m, "renamed": same_m}
     base_map = {
@@ -461,17 +485,8 @@ def test_per_target_self_compare_guard(tmp_path: Path) -> None:
             candidate=SimpleNamespace(selector="renamed", identity="demo#renamed"),
         ),
     )
-    assert impl_flow.self_compared_targets(
-        reloc, list(cur_map), cur_map, base_map, pairs=pairs
-    ) == ("alpha",)
-    warn = impl_flow.baseline_self_compare_warning(
-        reloc, ["alpha", "beta"], cur_map, base_map, verb="synthesized"
-    )
-    assert (
-        warn is not None
-        and "Target alpha:" in warn
-        and "beta" not in warn
-        and "synthesized" in warn
+    assert self_compared_targets(reloc, list(cur_map), cur_map, base_map, pairs=pairs) == (
+        "alpha",
     )
 
     for name, toml_bytes in (
@@ -484,13 +499,4 @@ def test_per_target_self_compare_guard(tmp_path: Path) -> None:
         (proj / ".booley" / "cores").mkdir(parents=True)
         if toml_bytes is not None:
             (proj / ".booley" / "booley.toml").write_bytes(toml_bytes)
-        assert (
-            impl_flow.self_compared_targets(proj, ["alpha"], {"alpha": same_m}, {"alpha": same_m})
-            == ()
-        )
-        assert (
-            impl_flow.baseline_self_compare_warning(
-                proj, ["alpha"], {"alpha": same_m}, {"alpha": same_m}
-            )
-            is None
-        )
+        assert self_compared_targets(proj, ["alpha"], {"alpha": same_m}, {"alpha": same_m}) == ()

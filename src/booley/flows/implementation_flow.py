@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -88,6 +89,20 @@ MetricsT = TypeVar("MetricsT", bound=_TargetMetrics)
 
 
 _CONSTRAINT_FILE_TYPES = frozenset({"sdc", "xdc"})
+_INCLUDE_RE = re.compile(r'^\s*`include\s+"([^"]+)"', re.MULTILINE)
+
+
+def _relative_posix_path(path: Path, *, build_root: Path, work_dir: Path | None) -> str:
+    """Return a checkout-independent POSIX path relative to *build_root* or *work_dir*."""
+    resolved = path.resolve()
+    for base in (build_root, work_dir):
+        if base is None:
+            continue
+        try:
+            return resolved.relative_to(base.resolve()).as_posix()
+        except ValueError:
+            continue
+    return resolved.as_posix()
 
 
 def _normalized_resolved_file_name(
@@ -102,26 +117,62 @@ def _normalized_resolved_file_name(
         and (not posix.parts or posix.parts[0] != "..")
     ):
         return posix.as_posix()
-    resolved = item.absolute(build_root)
-    for base in (build_root, work_dir):
-        if base is None:
-            continue
-        try:
-            return resolved.relative_to(base.resolve()).as_posix()
-        except ValueError:
-            continue
-    return resolved.as_posix()
+    return _relative_posix_path(
+        item.absolute(build_root), build_root=build_root, work_dir=work_dir
+    )
+
+
+def _collect_relative_includes(
+    initial_paths: Sequence[Path],
+    *,
+    search_dirs: Sequence[Path],
+    build_root: Path,
+    work_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Hash headers reached via `` `include "..." `` outside ``resolved.rtl_files``."""
+    seen = {p.resolve() for p in initial_paths}
+    pending = list(seen)
+    extra: list[dict[str, Any]] = []
+    while pending:
+        current = pending.pop()
+        text = current.read_text(encoding="utf-8", errors="ignore")
+        for match in _INCLUDE_RE.finditer(text):
+            inc_name = match.group(1)
+            for base in (current.parent, *search_dirs, build_root):
+                candidate = (base / inc_name).resolve()
+                if not candidate.is_file():
+                    continue
+                if candidate not in seen:
+                    seen.add(candidate)
+                    pending.append(candidate)
+                    digest, size = file_sha256_and_size(candidate)
+                    extra.append(
+                        {
+                            "name": _relative_posix_path(
+                                candidate, build_root=build_root, work_dir=work_dir
+                            ),
+                            "file_type": "include",
+                            "is_include": True,
+                            "sha256": digest,
+                            "size": size,
+                        }
+                    )
+                break
+    return sorted(extra, key=lambda entry: entry["name"])
 
 
 def resolved_rtl_source_digest(resolved: ResolvedTarget, *, work_dir: Path | None = None) -> str:
     """Hash one Target's resolved non-TB, non-constraint RTL sources; ``""`` on error."""
     try:
         entries: list[dict[str, Any]] = []
+        rtl_paths: list[Path] = []
         build_root = Path(resolved.build_root)
         for item in resolved.rtl_files:
             if item.file_type.lower() in _CONSTRAINT_FILE_TYPES:
                 continue
-            digest, size = file_sha256_and_size(item.absolute(build_root))
+            abs_path = item.absolute(build_root)
+            digest, size = file_sha256_and_size(abs_path)
+            rtl_paths.append(abs_path)
             entries.append(
                 {
                     "name": _normalized_resolved_file_name(
@@ -135,9 +186,17 @@ def resolved_rtl_source_digest(resolved: ResolvedTarget, *, work_dir: Path | Non
             )
         if not entries:
             return ""
+        entries.extend(
+            _collect_relative_includes(
+                rtl_paths,
+                search_dirs=resolved.rtl_include_dirs,
+                build_root=build_root,
+                work_dir=work_dir,
+            )
+        )
         payload = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
-    except Exception:  # guard must never fail the implementation run
+    except (OSError, ValueError):  # guard must never fail the implementation run
         logger.debug(
             "resolved RTL source digest failed for target %s",
             getattr(resolved, "name", "?"),
@@ -155,32 +214,26 @@ def self_compared_targets(
     pairs: Sequence[TargetPairPlan] = (),
 ) -> tuple[str, ...]:
     """Return executed Targets that compared identical RTL and recipe in Stealth Mode."""
-    if not baseline_results:
+    if not baseline_results or not stealth_cores_enabled(project_root):
         return ()
-    try:
-        if not stealth_cores_enabled(project_root):
-            return ()
-        pairs_by_selector = {plan.candidate.selector: plan for plan in pairs}
-        affected: list[str] = []
-        for target in targets:
-            cur = current_results.get(target)
-            base = baseline_results.get(target)
-            if cur is None or base is None or cur.infra_error or base.infra_error:
-                continue
-            pair = pairs_by_selector.get(target)
-            if pair is not None and pair.baseline.identity != pair.candidate.identity:
-                continue
-            if (
-                cur.rtl_source_digest
-                and cur.rtl_source_digest == base.rtl_source_digest
-                and cur.recipe_fingerprint
-                and cur.recipe_fingerprint == base.recipe_fingerprint
-            ):
-                affected.append(target)
-        return tuple(affected)
-    except Exception:  # guard must never fail the implementation run
-        logger.debug("baseline self-compare check failed for %s", project_root, exc_info=True)
-        return ()
+    pairs_by_selector = {plan.candidate.selector: plan for plan in pairs}
+    affected: list[str] = []
+    for target in targets:
+        cur = current_results.get(target)
+        base = baseline_results.get(target)
+        if cur is None or base is None or cur.infra_error or base.infra_error:
+            continue
+        pair = pairs_by_selector.get(target)
+        if pair is not None and pair.baseline.identity != pair.candidate.identity:
+            continue
+        if (
+            cur.rtl_source_digest
+            and cur.rtl_source_digest == base.rtl_source_digest
+            and cur.recipe_fingerprint
+            and cur.recipe_fingerprint == base.recipe_fingerprint
+        ):
+            affected.append(target)
+    return tuple(affected)
 
 
 def _format_self_compare_warning(affected: Sequence[str], *, verb: str) -> str:
@@ -192,22 +245,6 @@ def _format_self_compare_warning(affected: Sequence[str], *, verb: str) -> str:
         "real regression check. Compare against a ref whose RTL or Target recipe "
         "differs before trusting a +0.0% delta."
     )
-
-
-def baseline_self_compare_warning(
-    project_root: Path,
-    targets: Sequence[str],
-    current_results: Mapping[str, _TargetMetrics],
-    baseline_results: Mapping[str, _TargetMetrics],
-    *,
-    pairs: Sequence[TargetPairPlan] = (),
-    verb: str = "implemented",
-) -> str | None:
-    """Detect per-Target ``--baseline`` self-comparisons in Stealth Mode and format a warning."""
-    affected = self_compared_targets(
-        project_root, targets, current_results, baseline_results, pairs=pairs
-    )
-    return _format_self_compare_warning(affected, verb=verb) if affected else None
 
 
 def _ignore_publish(metrics: object) -> None:

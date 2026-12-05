@@ -1905,6 +1905,29 @@ def test_fpga_workspace_lease_timeout_is_infra_error(tmp_path: Path, vivado: Fak
     assert str(work_root) in error
 
 
+def _multi_target_fpga_editor(
+    tmp_path: Path, case: str
+) -> Callable[[ResolvedTarget], ResolvedTarget]:
+    def edit_multi(resolved: ResolvedTarget) -> ResolvedTarget:
+        src = "rtl/a.sv" if resolved.name == "target_a" else "rtl/b.sv"
+        updated = dataclasses.replace(
+            resolved,
+            files=(
+                ResolvedFile(name=src, file_type="systemVerilogSource"),
+                ResolvedFile(name="constraints/timing.xdc", file_type="xdc"),
+            ),
+        )
+        if (
+            case in ("mixed-recipe-changed", "all-changed")
+            and resolved.name == "target_b"
+            and resolved.build_root.resolve() != tmp_path.resolve()
+        ):
+            updated = _with_options(out_of_context=True)(updated)
+        return updated
+
+    return edit_multi
+
+
 def _setup_fpga_self_compare_case(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, case: str
 ) -> str:
@@ -1936,25 +1959,7 @@ def _setup_fpga_self_compare_case(
     if case == "all-changed":
         (tmp_path / "rtl" / "a.sv").write_bytes(b"module dut_top; wire x; endmodule\n")
     if multi:
-
-        def edit_multi(resolved: ResolvedTarget) -> ResolvedTarget:
-            src = "rtl/a.sv" if resolved.name == "target_a" else "rtl/b.sv"
-            updated = dataclasses.replace(
-                resolved,
-                files=(
-                    ResolvedFile(name=src, file_type="systemVerilogSource"),
-                    ResolvedFile(name="constraints/timing.xdc", file_type="xdc"),
-                ),
-            )
-            if (
-                case in ("mixed-recipe-changed", "all-changed")
-                and resolved.name == "target_b"
-                and resolved.build_root.resolve() != tmp_path.resolve()
-            ):
-                updated = _with_options(out_of_context=True)(updated)
-            return updated
-
-        resolution.edit = edit_multi
+        resolution.edit = _multi_target_fpga_editor(tmp_path, case)
     elif case == "recipe-changed":
         resolution.edit = lambda resolved: (
             _with_options(out_of_context=True)(resolved)

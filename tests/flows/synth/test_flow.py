@@ -3344,8 +3344,7 @@ def test_baseline_timing_reports_are_published_beside_candidate(
     )
 
 
-# A minimal stealth `.core` (authored under .booley/cores/) whose single
-# rtl file is what compute_source_fingerprint hashes into the "rtl" digest.
+# A minimal stealth `.core` authored under .booley/cores/ for self-compare fixtures.
 _STEALTH_CORE_TEXT = (
     "CAPI=2:\n"
     "name: ::stealth:0\n"
