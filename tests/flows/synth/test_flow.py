@@ -25,9 +25,9 @@ from unittest.mock import patch
 import pytest
 
 from booley.core.build_paths import work_root_for
-from booley.flows import artifacts
+from booley.flows import artifacts, run_evidence
 from booley.flows.base import SubprocessResult
-from booley.flows.edam import work_root_lease
+from booley.flows.edam import try_work_root_lease, work_root_lease
 from booley.flows.implementation_flow import baseline_self_compare_warning
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import configure
@@ -1118,29 +1118,134 @@ def test_timeout_precedence(
 
 
 def test_resolution_gets_a_clean_isolated_build_root(synth_cli: SynthCli, tmp_path: Path) -> None:
-    """The build root is wiped before resolution, so FuseSoC re-stages current RTL."""
-    stale = work_root_for(tmp_path, "synth", "lite") / "core_0" / "lite" / "src" / "old.sv"
+    """Planning uses unleased scratch; execution wipes and stages under the lease."""
+    work_root = work_root_for(tmp_path, "synth", "lite")
+    stale = work_root / "core_0" / "lite" / "src" / "old.sv"
     stale.parent.mkdir(parents=True)
     stale.write_text("module old; endmodule\n", encoding="utf-8")
-    seen: list[tuple[str, Path, str, str | None, bool]] = []
+    seen: list[tuple[str, Path, str, bool, bool]] = []
 
     def resolve(handle, *, build_root, **_kwargs):
-        seen.append(
-            (
-                handle.selector,
-                Path(handle.project_root).resolve(),
-                Path(build_root).relative_to(handle.project_root).as_posix(),
-                handle.vlnv,
-                stale.exists(),
+        with try_work_root_lease(work_root) as probe:
+            seen.append(
+                (
+                    handle.selector,
+                    Path(handle.project_root).resolve(),
+                    Path(build_root).relative_to(handle.project_root).as_posix(),
+                    stale.exists(),
+                    probe is None,
+                )
             )
-        )
         return _fake_synth_resolved(tmp_path)
 
     synth_cli.resolution.resolve = resolve
-
     assert synth_cli.run().exit_code == EXIT_SUCCESS
+    assert len(seen) == 2
+    plan_sel, plan_root, plan_rel, plan_stale, plan_leased = seen[0]
+    assert (plan_sel, plan_root, plan_stale, plan_leased) == (
+        "lite",
+        tmp_path.resolve(),
+        True,
+        False,
+    )
+    assert "/.plan-" in plan_rel and plan_rel.endswith("/lite")
+    assert seen[1] == ("lite", tmp_path.resolve(), _SYNTH_ROOT, False, True)
 
-    assert seen == [("lite", tmp_path.resolve(), _SYNTH_ROOT, "::test:0", False)]
+
+def _write_logical_syn_demo_git_project(tmp_path: Path) -> None:
+    _write_syn_demo_project(tmp_path)
+    (tmp_path / ".booley").mkdir(exist_ok=True)
+    core_path = tmp_path / "syn_demo.core"
+    core_path.write_text(
+        core_path.read_text(encoding="utf-8").replace(
+            "arch: xilinx", "arch: xilinx, synth_mode: logical"
+        ),
+        encoding="utf-8",
+    )
+    _git_project(tmp_path)
+
+
+def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
+    synth_cli: SynthCli, tmp_path: Path
+) -> None:
+    """A workspace overwrite between planning and execution cannot split staged RTL and evidence."""
+    _write_logical_syn_demo_git_project(tmp_path)
+    work_root = work_root_for(tmp_path, "synth", "syn")
+    staged_rtl = work_root / "syn_demo_0" / "syn" / "src" / "syn_demo_0" / "rtl" / "dut.sv"
+    v2_rtl = b"module dut #(parameter WIDTH=8)(input logic clk); wire v2; endmodule\n"
+    v2_sdc = b"create_clock -name clk -period 2.5 [get_ports clk]\n"
+    candidate_calls: list[tuple[Path, bool]] = []
+    executed_rtl: list[bytes] = []
+    corrupted = False
+
+    def resolve(handle, *, build_root, **kwargs):
+        nonlocal corrupted
+        if Path(handle.project_root).resolve() == tmp_path.resolve():
+            with try_work_root_lease(work_root) as probe:
+                candidate_calls.append((Path(build_root), probe is None))
+        elif not corrupted:
+            corrupted = True
+            (tmp_path / "rtl" / "dut.sv").write_bytes(v2_rtl)
+            (tmp_path / "constraints" / "dut.sdc").write_bytes(v2_sdc)
+            staged_rtl.parent.mkdir(parents=True, exist_ok=True)
+            staged_rtl.write_bytes(b"// CORRUPTED\n")
+        return _real_resolve_handle(handle, build_root=build_root, **kwargs)
+
+    def tool_output(_cmd: list[str]) -> SubprocessResult:
+        if getattr(synth_cli.flow, "_execution_role", "candidate") == "candidate":
+            executed_rtl.append(staged_rtl.read_bytes())
+        return _PASS_OUTPUT
+
+    synth_cli.resolution.resolve = resolve
+    synth_cli.tool_output = tool_output
+    assert synth_cli.run("--baseline", "HEAD", target="syn").exit_code == EXIT_SUCCESS
+    assert len(candidate_calls) == 2
+    assert "/.plan-" in candidate_calls[0][0].as_posix() and candidate_calls[0][1] is False
+    assert candidate_calls[1] == (work_root, True)
+    assert executed_rtl == [v2_rtl]
+    report = synth_cli.report("syn")
+    expected_src = run_evidence.capture_flow_source_evidence(tmp_path, "syn").source_sha256
+    assert report["run_evidence"]["source_sha256"] == expected_src
+    assert (
+        report["implementation"]["recipe"]["snapshot"]["constraints"][0]["sha256"]
+        == hashlib.sha256(v2_sdc).hexdigest()
+    )
+
+
+def test_execution_stale_catalog_error_surfaces_as_infra_error(
+    synth_cli: SynthCli, tmp_path: Path
+) -> None:
+    """A .core edit between planning and execution fails as a per-Target infra error."""
+    _write_logical_syn_demo_git_project(tmp_path)
+    edited = False
+    candidate_dispatched = 0
+
+    def resolve(handle, *, build_root, **kwargs):
+        nonlocal edited
+        if Path(handle.project_root).resolve() != tmp_path.resolve() and not edited:
+            edited = True
+            core_path = tmp_path / "syn_demo.core"
+            core_path.write_text(
+                core_path.read_text(encoding="utf-8") + "\n# edited after planning\n",
+                encoding="utf-8",
+            )
+        return _real_resolve_handle(handle, build_root=build_root, **kwargs)
+
+    def tool_output(_cmd: list[str]) -> SubprocessResult:
+        nonlocal candidate_dispatched
+        if getattr(synth_cli.flow, "_execution_role", "candidate") == "candidate":
+            candidate_dispatched += 1
+        return _PASS_OUTPUT
+
+    synth_cli.resolution.resolve = resolve
+    synth_cli.tool_output = tool_output
+    outcome = synth_cli.run("--baseline", "HEAD", target="syn")
+    assert outcome.exit_code == EXIT_ERROR
+    assert candidate_dispatched == 0
+    report = synth_cli.report("syn")
+    assert "stale" in report["infra_error"].lower()
+    assert report["implementation"]["recipe"]["fingerprint"] is None
+    assert report["implementation"]["recipe"]["snapshot"] is None
 
 
 def test_resolution_failure_is_an_infrastructure_error(synth_cli: SynthCli) -> None:
