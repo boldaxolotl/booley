@@ -1271,21 +1271,6 @@ def test_scaffold_removal_failure_keeps_the_exclusion(repo, monkeypatch, capsys)
     assert (repo / ".booley/.git").is_dir()
 
 
-def test_scaffold_leaves_symlinked_booley_footprint(repo, monkeypatch, capsys, tmp_path):
-    """A symlinked `.booley` with a hidden footprint is left alone with a warning."""
-    _plain_init_with_legacy_hidden_layout(repo)
-    real = tmp_path / "pinned"
-    (repo / ".booley").rename(real)
-    symlink_or_skip(repo / ".booley", real)
-    capsys.readouterr()
-
-    init_cmd.run_init(_after_init_scaffold_args(), repo)
-
-    assert "is a symlink; leaving its hidden layout as is" in capsys.readouterr().out
-    assert (real / ".git").is_dir()
-    assert "/.booley" in _exclude_lines(repo)
-
-
 def test_scaffold_ownership_conflict_keeps_hidden_layout(repo, monkeypatch, capsys):
     """Refusals precede the destructive step: a blocked write leaves the footprint."""
     _plain_init_with_legacy_hidden_layout(repo)

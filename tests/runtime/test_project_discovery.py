@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 import pytest
-from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -152,30 +151,6 @@ def test_source_stale_data_refuses_goal_but_feedback_routes(
     assert _command_project_root("feedback") == tmp_path
 
 
-@pytest.mark.parametrize("selection", ["cwd", "start", "explicit"])
-def test_checkout_owned_external_symlink_data_resolves_logical_parent(
-    tmp_path, monkeypatch, selection
-):
-    from booley.runtime.project_discovery import ProjectRootDiscoveryError, discover_project_root
-
-    outer = tmp_path / "checkout"
-    data = tmp_path / "external-data"
-    outer.mkdir()
-    data.mkdir()
-    alias = outer / ".booley"
-    symlink_or_skip(alias, data, target_is_directory=True)
-    for root in (outer, data):
-        _git("init", str(root))
-    if selection == "explicit":
-        monkeypatch.setenv("RTL_PROJECT_ROOT", str(alias))
-        with pytest.raises(ProjectRootDiscoveryError, match="run from the Project Root"):
-            discover_project_root(outer)
-        return
-    monkeypatch.chdir(data)
-    monkeypatch.setenv("PWD", str(alias))
-    assert discover_project_root(alias if selection == "start" else None) == outer
-
-
 def test_malformed_project_selection_does_not_crash_discovery(tmp_path, monkeypatch):
     from booley.runtime.project_discovery import discover_project_root
 
@@ -240,7 +215,7 @@ def test_session_owner_git_administration(tmp_path, monkeypatch, admin):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
-def test_unpinned_linked_ancestor_does_not_block_nested_discovery(tmp_path, monkeypatch):
+def test_symlinked_ancestor_does_not_block_nested_discovery(tmp_path, monkeypatch):
     from booley.runtime.project_discovery import discover_project_root
 
     outer = tmp_path / "outer"

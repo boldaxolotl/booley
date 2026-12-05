@@ -20,7 +20,6 @@ from booley.flows.sim.record.codec import (
     decode_simulation_record_manifest,
     encode_simulation_record_manifest,
 )
-from booley.flows.sim.record.coordinator import SimulationRecord, SimulationRecordRecoveryStatus
 from booley.flows.sim.record.model import SimulationRecordPlan, create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.record.resume import (
@@ -33,7 +32,6 @@ from booley.flows.sim.request import SimRequest
 from booley.flows.test_runs import build_test_run, test_run_document
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.targets.catalog import TargetCatalog
-from tests.fusesoc_test_support import symlinked_booley_dir
 from tests.runtime.test_sandbox_layout import project_alias
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S
 
@@ -319,45 +317,6 @@ def test_validated_resume_manifest_names_its_record_origin_and_report_root(
     assert validated.record_directory == record
     assert validated.origin_invocation == tmp_path / "reports/sim/7"
     assert validated.report_root == tmp_path / "reports"
-
-
-@pytest.mark.parametrize("spelling", ["lexical", "physical", "below"])
-def test_resume_reads_through_the_booley_dir_entry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
-) -> None:
-    """#2191: resume follows a symlinked ``.booley`` entry, in either spelling, and no deeper."""
-    root = tmp_path.resolve()
-    project = root / "project"
-    project.mkdir()
-    external = symlinked_booley_dir(project, root / "external-booley")
-    entry = project / ".booley"
-    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    # Publish through the physical spelling: only resume itself crosses the entry.
-    reports = external / "flow-reports"
-    if spelling == "below":
-        # ``flow-reports`` below the entry is a link: refused exactly as today.
-        (root / "real-reports").mkdir()
-        reports.symlink_to(root / "real-reports", target_is_directory=True)
-        reports = root / "real-reports"
-    published = SimulationRecordStore(reports / "000001/targets/sim/record")
-    published.publish_manifest(manifest)
-    lexical = entry / "flow-reports" / published.manifest_path.relative_to(reports)
-    physical = external / "flow-reports" / published.manifest_path.relative_to(reports)
-    _stub_resume_target(monkeypatch, manifest)
-
-    if spelling == "below":
-        with pytest.raises(SimulationRecordIntegrityError, match="not a regular file"):
-            validate_resume_manifest(lexical, project_root=project)
-        return
-    validated = validate_resume_manifest(
-        lexical if spelling == "lexical" else physical, project_root=project
-    )
-
-    # A copied physical path yields the same lexical origin, and recovery reads through it.
-    assert validated.path == lexical
-    assert validated.booley_dir == entry
-    status = SimulationRecord().inspect_resume(validated)
-    assert isinstance(status, SimulationRecordRecoveryStatus)
 
 
 def test_simulation_record_store_rejects_linked_root_before_lock_write(tmp_path: Path) -> None:

@@ -80,3 +80,14 @@ the only gate the user could not pre-answer in a Codespace.
   instead of silently losing the file.
 - The Codex edit uses the existing in-place TOML editor; its rewrite is
   tracked in [#1666](https://github.com/boldaxolotl/booley/issues/1666).
+
+## Amendments (2026-12-04)
+
+Recorded while implementing
+[#6373](https://github.com/boldaxolotl/booley/issues/6373).
+
+- **No symlinked `.booley` trust root.** A symlinked `.booley` entry is
+  refused on both the host and inside the Sandbox (see ADR 0073). Recording
+  both resolved and spelled trust roots remains only for a symlinked workspace
+  and the `/booley` bind spelling; trusting a Booley Directory that resolves
+  to the Project Root or any of its ancestors remains refused.

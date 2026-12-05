@@ -391,31 +391,6 @@ def test_absolute_in_project_symlink_is_rebased_onto_the_worktree(tmp_path: Path
         assert (copied / "top.v").read_text(encoding="utf-8") == "baseline\n"
 
 
-def test_relative_link_through_symlinked_booley_dir_is_classified_physically(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """The OS resolves a relative link from the entry's physical target, not from ``.booley``."""
-    from booley.core.booley_dir import reset_cache
-
-    root = tmp_path / "root"
-    data = tmp_path / "data"
-    root.mkdir()
-    _init_repo(root)
-    (root / ".git" / "info" / "exclude").write_text("/.booley\n", encoding="utf-8", newline="\n")
-    (root / "rtl").mkdir()
-    (root / "rtl" / "top.v").write_text("baseline\n", encoding="utf-8")
-    _commit_all(root, "add rtl")
-    (data / "cores").mkdir(parents=True)
-    symlink_or_skip(root / ".booley", data)
-    # Physically ``data/cores/rtl`` -> ``<tmp>/root/rtl``: repository RTL.
-    symlink_or_skip(data / "cores" / "rtl", Path("../../root/rtl"))
-    monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
-    reset_cache()
-
-    with baseline_worktree(root, "HEAD") as wt:
-        assert (wt / ".booley" / "cores" / "rtl").resolve() == (wt / "rtl").resolve()
-
-
 def test_symlink_outside_the_project_is_left_verbatim(tmp_path: Path, monkeypatch) -> None:
     """A link to a shared tree outside the project names the same thing from
     either worktree; rebasing it would invent a path that does not exist."""

@@ -30,7 +30,6 @@ from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.stealth_cores import stealth_core_root, stealth_cores_enabled
 from booley.targets.catalog import TargetCatalog
-from tests.fusesoc_test_support import symlinked_booley_dir
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -92,17 +91,13 @@ def _core(
     return "CAPI=2:\n" + yaml.safe_dump(body, sort_keys=False)
 
 
-def _write_project(
-    root: Path, variant: str, *, symlinked_booley: Path | None = None, **core_kwargs
-) -> Path:
+def _write_project(root: Path, variant: str, **core_kwargs) -> Path:
     """Create a Project: ``isolated``, ``projected`` (stealth, native core) or ``plain``.
 
     An ``isolated`` Project also holds a native core that FuseSoC rejects, so
     every test that resolves it shows the core is never loaded.
     """
     root.mkdir(parents=True, exist_ok=True)
-    if symlinked_booley is not None:
-        symlinked_booley_dir(root, symlinked_booley)
     (root / "rtl" / "inc").mkdir(parents=True)
     (root / "constraints").mkdir()
     (root / "rtl" / "top.v").write_text(_TOP, encoding="utf-8")
@@ -247,10 +242,9 @@ def test_isolated_include_dirs_hold_only_listed_headers(tmp_path: Path, flow_nam
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
 @pytest.mark.parametrize("variant", ["isolated", "projected"])
-@pytest.mark.parametrize("layout", ["plain-dir", "symlinked-booley-dir"])
 @pytest.mark.parametrize("folder", ["rtl/inc", "tb"])
 def test_stealth_tb_file_in_exported_sources_is_in_vivado_key(
-    tmp_path: Path, variant: str, layout: str, folder: str
+    tmp_path: Path, variant: str, folder: str
 ) -> None:
     """A test-only header Vivado can read moves the key: via an include dir or a ``../``."""
     sim_only = {
@@ -264,8 +258,7 @@ def test_stealth_tb_file_in_exported_sources_is_in_vivado_key(
         ],
         "tags": ["tb"],
     }
-    external = tmp_path / "external-booley" if layout == "symlinked-booley-dir" else None
-    root = _write_project(tmp_path / "proj", variant, symlinked_booley=external)
+    root = _write_project(tmp_path / "proj", variant)
     header = root / folder / "sim_only.vh"
     header.parent.mkdir(parents=True, exist_ok=True)
     header.write_text("// sim v1\n", encoding="utf-8")

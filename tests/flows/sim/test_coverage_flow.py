@@ -1943,38 +1943,6 @@ def test_job_report_coverage_metrics_match_coverage_record(tmp_path, monkeypatch
     assert report["detail"]["targets"]["sim_0"]["coverage_metrics"]["line"]["met"] is None
 
 
-def _linked_coverage_project(tmp_path, monkeypatch):
-    """A coverage Project whose ``.booley`` is a symlink outside the Project Root (#2192)."""
-    from tests.fusesoc_test_support import symlinked_booley_dir
-
-    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    _pin_revision(monkeypatch, "a" * 40)
-    root = tmp_path / "project"
-    (root / ".git").mkdir(parents=True)
-    project(root)
-    external = symlinked_booley_dir(root, tmp_path / "external-booley")
-    (external / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
-    return root, root / ".booley" / "flow-reports"
-
-
-def test_symlinked_booley_dir_publishes_and_analyses_coverage(tmp_path, monkeypatch):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
-
-    root, reports = _linked_coverage_project(tmp_path, monkeypatch)
-
-    result = _coverage(root, report_dir=reports)
-
-    assert result.exit_code == 0
-    coverage_record_path = reports / "sim/1/targets/sim_0/coverage.json"
-    assert json.loads(coverage_record_path.read_text())["$schema"] == REFERENCE_SCHEMA
-    resolved = resolve_coverage_record_reference(coverage_record_path)
-    assert (
-        read_coverage_record(coverage_record_path).coverage_record
-        == resolved.loaded.coverage_record
-    )
-
-
 def test_coverage_analysis_refuses_a_coverage_record_written_by_booley_0_3_0(tmp_path):
     from booley.flows.sim.coverage_analysis_input import (
         CoverageAnalysisError,

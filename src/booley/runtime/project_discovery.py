@@ -15,7 +15,6 @@ from booley.core.booley_dir import (
     own_booley_dir,
     resolve_authoritative_booley_dir,
 )
-from booley.core.booley_dir_pin import BooleyDirPinError
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
@@ -151,9 +150,7 @@ def discover_project_root(
         except BooleyLayoutError as exc:
             layout_errors[root] = exc
             return None
-        except (SourceCheckoutProjectError, BooleyDirPinError):
-            # An unpinned, retargeted, or retired-layout ancestor is no match here;
-            # commands run inside that Project are refused by the dispatch guard.
+        except SourceCheckoutProjectError:
             return None
 
     current, checkouts = _checkout_candidates(start)
