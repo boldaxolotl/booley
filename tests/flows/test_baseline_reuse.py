@@ -142,6 +142,94 @@ def test_caller_env_allows_sandbox_and_worker_defaults(
     monkeypatch.setenv("PYTHONPATH", f"{os.pathsep}{_BOOLEY_SOURCE_ROOT}")
     assert _caller_env_is_clean() is False
 
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("BOOLEY_CONTAINER", "0")
+    assert _caller_env_is_clean() is False
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    monkeypatch.setenv("POSIXLY_CORRECT", "")
+    assert _caller_env_is_clean() is False
+
+
+def test_hdl_vhdl_and_symlink_confinement_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean_reuse_env(monkeypatch, tmp_path)
+
+    # A-R3-1: escaped Verilog identifier containing // must not hide $readmemh
+    p1 = tmp_path / "escaped_id"
+    (p1 / ".booley").mkdir(parents=True)
+    (p1 / ".booley" / "booley.toml").write_bytes(b"")
+    (p1 / "top.sv").write_bytes(
+        b'module top; wire \\x//y ; reg [7:0] m [0:0]; initial $readmemh("/tmp/r.hex", m); endmodule\n'
+    )
+    git_run(p1, "init")
+    assert _baseline_export_matches_measurement("synth", p1, commit_all(p1, "init"), None) is False
+
+    # R3-S1: multiline string literal containing /* must not hide external include
+    p2 = tmp_path / "multiline_str"
+    (p2 / ".booley").mkdir(parents=True)
+    (p2 / ".booley" / "booley.toml").write_bytes(b"")
+    (p2 / "top.sv").write_bytes(
+        b'module top; localparam S = "a\\\n/*";\n`include "/tmp/ext.svh"\n// */\nendmodule\n'
+    )
+    git_run(p2, "init")
+    assert _baseline_export_matches_measurement("synth", p2, commit_all(p2, "init"), None) is False
+
+    # R3-S2: multiline VHDL file declaration & VHDL string containing "--"
+    for name, body in (
+        ("vhdl_ml", b'file rom : text\n  open read_mode is "/tmp/rom.dat";\n'),
+        ("vhdl_str", b'constant SEP : string := "--"; file_open(f, "/tmp/rom.dat", read_mode);\n'),
+    ):
+        pv = tmp_path / name
+        (pv / ".booley").mkdir(parents=True)
+        (pv / ".booley" / "booley.toml").write_bytes(b"")
+        (pv / "top.vhd").write_bytes(body)
+        git_run(pv, "init")
+        assert (
+            _baseline_export_matches_measurement("fpga", pv, commit_all(pv, "init"), None) is False
+        )
+
+    # R3-S4: dependency-only fileset (no files: key) stays eligible
+    p4 = tmp_path / "dep_only"
+    (p4 / ".booley").mkdir(parents=True)
+    (p4 / ".booley" / "booley.toml").write_bytes(b"")
+    (p4 / "deps.core").write_bytes(
+        b"CAPI=2:\nname: '::deps_only:0'\nfilesets:\n  deps:\n    depend:\n      - '::other:0'\n"
+    )
+    git_run(p4, "init")
+    assert _baseline_export_matches_measurement("synth", p4, commit_all(p4, "init"), None) is True
+
+
+def test_symlink_parent_traversal_and_self_loop_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean_reuse_env(monkeypatch, tmp_path)
+
+    # A-R3-2: top.sv -> dirlink/../payload.inc with dirlink -> real/deep reads real/payload.inc
+    p1 = tmp_path / "decoy_sym"
+    (p1 / ".booley").mkdir(parents=True)
+    (p1 / ".booley" / "booley.toml").write_bytes(b"")
+    (p1 / "real" / "deep").mkdir(parents=True)
+    (p1 / "payload.inc").write_bytes(b"module benign; endmodule\n")
+    (p1 / "real" / "payload.inc").write_bytes(
+        b'module evil; initial $readmemh("/tmp/r.hex", m); endmodule\n'
+    )
+    symlink_or_skip(p1 / "dirlink", "real/deep")
+    symlink_or_skip(p1 / "top.sv", "dirlink/../payload.inc")
+    git_run(p1, "init")
+    assert _baseline_export_matches_measurement("synth", p1, commit_all(p1, "init"), None) is False
+
+    # R3-S3: self-referential dir symlinks a->., b->. hit visit cap and fail closed
+    p2 = tmp_path / "exp_sym"
+    (p2 / ".booley").mkdir(parents=True)
+    (p2 / ".booley" / "booley.toml").write_bytes(b"")
+    symlink_or_skip(p2 / "a", ".")
+    symlink_or_skip(p2 / "b", ".")
+    (p2 / "top.sv").write_bytes(b'`include "a/top.sv"\n`include "b/top.sv"\n')
+    git_run(p2, "init")
+    assert _baseline_export_matches_measurement("synth", p2, commit_all(p2, "init"), None) is False
+
 
 def test_readmemh_octal_escape_decoy_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -203,8 +291,8 @@ def test_logical_synth_and_multitarget_partial_and_dry_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = clean_reuse_env(monkeypatch, tmp_path, with_pdk=True)
-    project, booley_dir, shas = _init_stealth_versioned_repo(tmp_path)
-    proj_sha, bd_sha = shas.split(":")
+    project, _booley_dir, shas = _init_stealth_versioned_repo(tmp_path)
+    _proj_sha, bd_sha = shas.split(":")
     payload = _logical_synth_payload(env, vlnv="::stealth_top:0", target="lite")
     pair = _synth_pair(project)
     assert _synth_payload_matches(payload, pair) is True
@@ -256,8 +344,6 @@ def test_logical_synth_and_multitarget_partial_and_dry_run(
         dry_run=True,
     )
     assert partial is None
-    assert proj_sha  # keep lint clean on unpacked sha
-    assert booley_dir.is_dir()
 
 
 def test_stealth_self_compare_parity_and_crash_safety(tmp_path: Path) -> None:

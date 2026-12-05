@@ -21,6 +21,7 @@ import os
 import posixpath
 import re
 import tomllib
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -76,7 +77,9 @@ _HOOK_CANDIDATES = ("hooks/post-setup.sh", "hooks/post-setup.py", "hooks/post-se
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _HDL_SUFFIXES = frozenset({".sv", ".v", ".svh", ".vh"})
 _VHDL_SUFFIXES = frozenset({".vhd", ".vhdl"})
-_COMMENT_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\\r\n])*"|/\*[\s\S]*?\*/|//[^\r\n]*')
+_COMMENT_OR_STR_RE = re.compile(
+    r'"(?:\\(?:\r?\n|.)|[^"\\\r\n])*"|\\[^\s]+|/\*[\s\S]*?\*/|//[^\r\n]*'
+)
 _INCLUDE_RE = re.compile(r"`include\b([^\r\n]*)")
 _QUOTED_INCLUDE_RE = re.compile(r'^[ \t]+"([^"\r\n]*)"[ \t]*$')
 _FORBIDDEN_SYS_IO_RE = re.compile(
@@ -84,7 +87,9 @@ _FORBIDDEN_SYS_IO_RE = re.compile(
 )
 _READMEM_RE = re.compile(r"(?i)\$readmem[hb]\b")
 _READMEM_LITERAL_RE = re.compile(r'^\(\s*"([^"\r\n]+)"\s*,')
-_VHDL_FILE_RE = re.compile(r"(?i)\bfile_open\b|\bfile\b[^\r\n;]*\bis\b")
+_VHDL_COMMENT_OR_STR_RE = re.compile(r'"(?:""|[^"\r\n])*"|--[^\r\n]*')
+_VHDL_FILE_RE = re.compile(r"(?i)\bfile_open\b|\bfile\b[^;]*\bis\b")
+_MAX_HDL_VISITS = 4096
 _STEALTH_ERRORS = (
     OSError,
     RuntimeError,
@@ -328,9 +333,9 @@ def _pythonpath_is_booley_only(value: str) -> bool:
 
 
 def _caller_env_is_clean() -> bool:
-    in_sandbox = bool(os.environ.get("BOOLEY_CONTAINER"))
+    in_sandbox = os.environ.get("BOOLEY_CONTAINER") == "1"
     for name, value in os.environ.items():
-        if name == "IFS" or name.startswith("BASH_FUNC_"):
+        if name in {"IFS", "POSIXLY_CORRECT"} or name.startswith("BASH_FUNC_"):
             return False
         if not value:
             continue
@@ -602,34 +607,31 @@ class _BaselineTree:
         return self._blob_cache[key]
 
     def resolve_path(self, rel_path: str) -> str | None:
-        """Resolve *rel_path* through confined in-tree symlinks (bounded depth 40)."""
+        """Resolve *rel_path* through confined in-tree symlinks (POSIX order, bounded depth 40)."""
         if _is_unsafe_path_token(rel_path):
             return None
-        current = posixpath.normpath(rel_path)
-        if current in ("", ".") or current == ".." or current.startswith("../"):
-            return None
-        for _ in range(40):
-            parts = current.split("/")
-            replaced = False
-            for idx in range(len(parts)):
-                prefix = "/".join(parts[: idx + 1])
-                target = self.symlinks.get(prefix)
-                if target is None:
-                    continue
-                parent, rest = posixpath.dirname(prefix), "/".join(parts[idx + 1 :])
-                joined = (
-                    posixpath.join(parent, target, rest)
-                    if rest
-                    else posixpath.join(parent, target)
-                )
-                current = posixpath.normpath(joined)
-                if current in ("", ".") or current == ".." or current.startswith("../"):
+        pending: deque[str] = deque(rel_path.split("/"))
+        resolved: list[str] = []
+        expansions = 0
+        while pending:
+            part = pending.popleft()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not resolved:
                     return None
-                replaced = True
-                break
-            if not replaced:
-                return current
-        return None
+                resolved.pop()
+                continue
+            candidate = "/".join((*resolved, part)) if resolved else part
+            target = self.symlinks.get(candidate)
+            if target is not None:
+                expansions += 1
+                if expansions > 40 or _is_unsafe_path_token(target):
+                    return None
+                pending.extendleft(reversed(target.split("/")))
+            else:
+                resolved.append(part)
+        return "/".join(resolved) if resolved else None
 
     def resolve_regular_blob(self, rel_path: str) -> tuple[str, bytes] | None:
         """Resolve *rel_path* to ``(canonical_rel, regular_blob_bytes)``, or ``None``."""
@@ -840,7 +842,7 @@ def _inspect_one_fileset(
     if not isinstance(fs, Mapping):
         return False
     fs_ft = str(fs.get("file_type", "")).casefold()
-    fs_inc, files = fs.get("include_path"), fs.get("files", ())
+    fs_inc, files = fs.get("include_path"), fs.get("files", [])
     if fs_ft == "tclsource" or not isinstance(files, list):
         return False
     if fs_inc is not None:
@@ -972,7 +974,9 @@ def _inspect_core_file(
 def _strip_hdl_comments(text: str) -> str:
     def _replace(match: re.Match[str]) -> str:
         token = match.group(0)
-        return token if token.startswith('"') else (" " if token.startswith("/*") else "")
+        if token.startswith(('"', "\\")):
+            return token
+        return " " if token.startswith("/*") else ""
 
     return _COMMENT_OR_STR_RE.sub(_replace, text)
 
@@ -1049,6 +1053,8 @@ def _enqueue_hdl_includes(
                 matched = True
                 nxt = (posixpath.dirname(cand), target[0])
                 if nxt not in visited:
+                    if len(visited) >= _MAX_HDL_VISITS:
+                        return False
                     visited.add(nxt)
                     queue.append(nxt)
         if not matched:
@@ -1086,6 +1092,12 @@ def _check_hdl_transitive(
     return True
 
 
+def _strip_vhdl_comments(text: str) -> str:
+    return _VHDL_COMMENT_OR_STR_RE.sub(
+        lambda m: m.group(0) if m.group(0).startswith('"') else "", text
+    )
+
+
 def _check_vhdl_and_constraints(
     tree: _BaselineTree, flow: str, vhdl_paths: Sequence[str], constraint_paths: Sequence[str]
 ) -> bool:
@@ -1094,7 +1106,7 @@ def _check_vhdl_and_constraints(
         if blob is None:
             return False
         try:
-            stripped = re.sub(r"--[^\r\n]*", "", blob[1].decode("utf-8"))
+            stripped = _strip_vhdl_comments(blob[1].decode("utf-8"))
         except UnicodeDecodeError:
             return False
         if _VHDL_FILE_RE.search(stripped) is not None:
@@ -1512,76 +1524,6 @@ def _validate_stored_payloads_and_toolchain(
     return payloads
 
 
-def _load_matching_stored_run(
-    *,
-    flow: str,
-    project_root: Path,
-    full_sha: str,
-    booley_commit: str | None,
-    keyed_key: Any,
-    pairs: Sequence[TargetPairPlan],
-    flow_tools: frozenset[str],
-    payload_matches: Callable[[Mapping[str, Any], TargetPairPlan], bool],
-    dry_run: bool = False,
-) -> tuple[str, dict[str, dict[str, Any]]] | None:
-    try:
-        stored = latest_completed_measurement(main_booley_dir_of(project_root), keyed_key)
-    except (MeasurementStoreError, OSError, RuntimeError, ValueError) as exc:
-        logger.warning("Stored Measurement Run lookup fell back to fresh baseline: %s", exc)
-        return None
-    if stored is None:
-        logger.debug("Stored baseline reuse declined for %s: no completed run for key", flow)
-        return None
-    if not _baseline_export_matches_measurement(flow, project_root, full_sha, booley_commit):
-        logger.debug(
-            "Stored baseline reuse declined for %s: export equivalence check failed", flow
-        )
-        return None
-    payloads = _validate_stored_payloads_and_toolchain(
-        stored,
-        pairs,
-        flow=flow,
-        flow_tools=flow_tools,
-        payload_matches=payload_matches,
-        dry_run=dry_run,
-    )
-    return (stored.run_id, payloads) if payloads is not None else None
-
-
-def _build_reused_baseline(
-    *,
-    flow: str,
-    baseline_ref: str,
-    project_root: Path,
-    full_sha: str,
-    short_sha: str,
-    booley_commit: str | None,
-    run_id: str,
-    payloads: Mapping[str, Mapping[str, Any]],
-    pairs: Sequence[TargetPairPlan],
-    self_compare_verb: str,
-    reconstruct_metrics: Callable[[Mapping[str, Any]], MetricsT | None],
-    dry_run: bool,
-) -> ReusedBaseline[MetricsT] | None:
-    stealth_ok, warning = _resolve_stealth_warning(
-        project_root, full_sha, booley_commit, pairs, self_compare_verb
-    )
-    metrics = _reconstruct_for_pairs(payloads, pairs, reconstruct_metrics) if stealth_ok else None
-    if metrics is None:
-        logger.debug(
-            "Stored baseline reuse declined for %s (%s): stealth/metrics", flow, baseline_ref
-        )
-        return None
-    return ReusedBaseline(
-        run_id=run_id,
-        full_sha=full_sha,
-        short_sha=short_sha,
-        metrics_by_candidate=metrics,
-        self_compare_warning=warning,
-        toolchain_verified=not dry_run,
-    )
-
-
 @dataclass(frozen=True)
 class _ReuseCtx(Generic[MetricsT]):
     flow: str
@@ -1596,6 +1538,69 @@ class _ReuseCtx(Generic[MetricsT]):
     reconstruct_metrics: Callable[[Mapping[str, Any]], MetricsT | None]
     payload_matches: Callable[[Mapping[str, Any], TargetPairPlan], bool]
     dry_run: bool
+
+
+def _load_matching_stored_run(
+    ctx: _ReuseCtx[Any], full_sha: str, booley_commit: str | None, keyed_key: Any
+) -> tuple[str, dict[str, dict[str, Any]]] | None:
+    try:
+        stored = latest_completed_measurement(main_booley_dir_of(ctx.project_root), keyed_key)
+    except (MeasurementStoreError, OSError, RuntimeError, ValueError) as exc:
+        logger.warning("Stored Measurement Run lookup fell back to fresh baseline: %s", exc)
+        return None
+    if stored is None:
+        logger.debug("Stored baseline reuse declined for %s: no completed run for key", ctx.flow)
+        return None
+    if not _baseline_export_matches_measurement(
+        ctx.flow, ctx.project_root, full_sha, booley_commit
+    ):
+        logger.debug(
+            "Stored baseline reuse declined for %s: export equivalence check failed", ctx.flow
+        )
+        return None
+    payloads = _validate_stored_payloads_and_toolchain(
+        stored,
+        ctx.pairs,
+        flow=ctx.flow,
+        flow_tools=ctx.flow_tools,
+        payload_matches=ctx.payload_matches,
+        dry_run=ctx.dry_run,
+    )
+    return (stored.run_id, payloads) if payloads is not None else None
+
+
+def _build_reused_baseline(
+    ctx: _ReuseCtx[MetricsT],
+    *,
+    full_sha: str,
+    short_sha: str,
+    booley_commit: str | None,
+    run_id: str,
+    payloads: Mapping[str, Mapping[str, Any]],
+) -> ReusedBaseline[MetricsT] | None:
+    stealth_ok, warning = _resolve_stealth_warning(
+        ctx.project_root, full_sha, booley_commit, ctx.pairs, ctx.self_compare_verb
+    )
+    metrics = (
+        _reconstruct_for_pairs(payloads, ctx.pairs, ctx.reconstruct_metrics)
+        if stealth_ok
+        else None
+    )
+    if metrics is None:
+        logger.debug(
+            "Stored baseline reuse declined for %s (%s): stealth/metrics",
+            ctx.flow,
+            ctx.baseline_ref,
+        )
+        return None
+    return ReusedBaseline(
+        run_id=run_id,
+        full_sha=full_sha,
+        short_sha=short_sha,
+        metrics_by_candidate=metrics,
+        self_compare_warning=warning,
+        toolchain_verified=not ctx.dry_run,
+    )
 
 
 def _resolve_reused_baseline_inner(ctx: _ReuseCtx[MetricsT]) -> ReusedBaseline[MetricsT] | None:
@@ -1614,33 +1619,17 @@ def _resolve_reused_baseline_inner(ctx: _ReuseCtx[MetricsT]) -> ReusedBaseline[M
         ctx.project_root, ctx.paired_project, announce=False
     )
     keyed = resolve_measurement_key(ctx.project_root, full_sha, booley_commit=booley_commit)
-    loaded = _load_matching_stored_run(
-        flow=ctx.flow,
-        project_root=ctx.project_root,
-        full_sha=full_sha,
-        booley_commit=keyed.booley_commit,
-        keyed_key=keyed.key,
-        pairs=ctx.pairs,
-        flow_tools=ctx.flow_tools,
-        payload_matches=ctx.payload_matches,
-        dry_run=ctx.dry_run,
-    )
+    loaded = _load_matching_stored_run(ctx, full_sha, keyed.booley_commit, keyed.key)
     if loaded is None:
         return None
     run_id, payloads = loaded
     return _build_reused_baseline(
-        flow=ctx.flow,
-        baseline_ref=ctx.baseline_ref,
-        project_root=ctx.project_root,
+        ctx,
         full_sha=full_sha,
         short_sha=short_sha,
         booley_commit=keyed.booley_commit,
         run_id=run_id,
         payloads=payloads,
-        pairs=ctx.pairs,
-        self_compare_verb=ctx.self_compare_verb,
-        reconstruct_metrics=ctx.reconstruct_metrics,
-        dry_run=ctx.dry_run,
     )
 
 
