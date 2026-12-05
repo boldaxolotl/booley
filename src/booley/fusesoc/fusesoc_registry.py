@@ -51,11 +51,7 @@ from fusesoc.utils import yaml_read as fusesoc_yaml_read
 from fusesoc.vlnv import Vlnv
 
 from booley.core.atomic_files import Durability, atomic_write_text
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    in_checkout_booley_dir,
-    resolve_checkout_booley_dir,
-)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.core.booley_dir_links import resolve_through_entry
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.host_shell import quote_arg
@@ -224,9 +220,7 @@ def discover_cores(project_root: Path | str) -> list[Path]:
     project's selectable Targets.
     """
     root = Path(project_root)
-    cores = (
-        [] if native_cores_ignored(root) else _scan_core_root(root, in_checkout_booley_dir(root))
-    )
+    cores = [] if native_cores_ignored(root) else _scan_core_root(root, root / BOOLEY_DIR_NAME)
     stealth_root = stealth_core_root(root)
     if stealth_root.is_dir():
         # Second root, not an exception to the Booley Directory skip: the skip above
@@ -242,7 +236,7 @@ def target_snapshot_id(project_root: Path | str) -> str:
     root = Path(project_root).resolve()
     digest = hashlib.sha256(str(root).encode())
     paths = list(discover_cores(root))
-    config = in_checkout_booley_dir(root) / "booley.toml"
+    config = root / BOOLEY_DIR_NAME / "booley.toml"
     if config.is_file():
         paths.append(config)
     for path in sorted(set(paths)):
@@ -271,7 +265,7 @@ class CoreLibraryPlan:
 
 def _core_library_ignored_dirs(root: Path) -> frozenset[str]:
     """Return real paths CoreManager must prune from the Project-root library."""
-    booley_dir = in_checkout_booley_dir(root)
+    booley_dir = root / BOOLEY_DIR_NAME
     excluded_roots: set[Path] = set()
     symlink_targets: set[Path] = set()
     for current, dirnames, _filenames in os.walk(root, followlinks=False):
@@ -373,7 +367,7 @@ def core_setup_hazards(project_root: Path | str) -> list[CoreSetupHazard]:
     hazards = (
         []
         if native_cores_ignored(root)
-        else _recursive_symlink_hazards(root, in_checkout_booley_dir(root))
+        else _recursive_symlink_hazards(root, root / BOOLEY_DIR_NAME)
     )
     stealth_root = stealth_core_root(root)
     if stealth_root.is_dir():

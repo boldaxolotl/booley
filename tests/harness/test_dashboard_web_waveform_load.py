@@ -16,7 +16,17 @@ from tests.bwave.native_binary import fake_native_binary
 from tests.execution_test_support import wait_for
 from tests.file_lock_probe import handle_lock_is_held
 from tests.harness import test_dashboard_web_waveform as route_tests
-from tests.harness.test_dashboard_web_waveform import _client, _info, _named, _point, _window
+from tests.harness.test_dashboard_web_waveform import (
+    SCOPE_CHILD,
+    SCOPE_TOP,
+    _client,
+    _info,
+    _named,
+    _picker_client,
+    _point,
+    _scope,
+    _window,
+)
 from tests.time_budget import hang_guard_s, scaled
 
 pytestmark = [
@@ -332,3 +342,60 @@ def test_an_oversized_window_returns_413_even_if_a_child_holds_stderr(
             )
 
     assert after.status_code == 200, after.text
+
+
+def test_scope_route_enforces_load_limits_without_superseding_siblings(
+    world, tmp_path, monkeypatch
+):
+    lock_path = tmp_path / "scope-overflow.lock"
+    overflow = (
+        f"import fcntl\nlock = open({str(lock_path)!r}, 'wb')\n"
+        f"fcntl.flock(lock.fileno(), fcntl.LOCK_EX)\n{_OVERFLOW_WRITE}time.sleep({10 * hang_guard_s()})\n"
+    )
+    gate, started = tmp_path / "release-siblings", tmp_path / "sib-started"
+    sib = (
+        f"import sys, time\nfrom pathlib import Path\n"
+        f"m, g, end = Path({str(started)!r}), Path({str(gate)!r}), time.monotonic() + {hang_guard_s()}\n"
+        f"with m.open('a', encoding='utf-8') as f: f.write('1\\n')\n"
+        f"while not g.exists() and time.monotonic() < end: time.sleep(0.01)\n"
+        f"sys.stdout.write({json.dumps(SCOPE_CHILD)!r})\n"
+    )
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    fake.answer("window", "--columns=1", hang_s=10 * hang_guard_s())
+    fake.answer("window", "--columns=2", stdout="{}")
+    fake.answer("list", "--children", "--scope=tb.sib1", script=sib)
+    fake.answer("list", "--children", "--scope=tb.sib2", script=sib)
+    fake.answer("list", "--children", "--scope=tb.slow", hang_s=10 * hang_guard_s())
+    fake.answer("list", "--children", "--scope=tb.huge", script=overflow)
+    fake.answer("list", "--children", stdout=json.dumps(SCOPE_TOP))
+    trace = _named(world.wt)
+
+    with _picker_client(world) as client:
+        with _hanging(client, world.wt, trace, CAP) as held:
+            _settled(fake, held)
+            assert _scope(client, world.wt, trace).status_code == 429
+        with ThreadPoolExecutor(2) as pool:
+            f1 = pool.submit(_scope, client, world.wt, trace, scope="tb.sib1")
+            f2 = pool.submit(_scope, client, world.wt, trace, scope="tb.sib2")
+            try:
+                wait_for(
+                    lambda: started.exists() and len(started.read_text().splitlines()) >= 2,
+                    failure="sibling scope queries did not run concurrently",
+                    timeout_s=hang_guard_s(),
+                )
+            finally:
+                gate.touch()
+            assert [
+                f1.result(timeout=hang_guard_s()).status_code,
+                f2.result(timeout=hang_guard_s()).status_code,
+            ] == [200, 200]
+        with monkeypatch.context() as short:
+            short.setattr(  # boundary: the scope query's deadline (clock); no input shortens 30 s
+                web_waveform, "WINDOW_TIMEOUT_S", scaled(0.5)
+            )
+            assert _scope(client, world.wt, trace, scope="tb.slow").status_code == 503
+        assert _scope(client, world.wt, trace).status_code == 200
+        oversized = _scope(client, world.wt, trace, scope="tb.huge")
+        assert oversized.status_code == 413 and "16 MiB" in oversized.json()["error"]
+        assert lock_path.exists() and not _lock_held(lock_path)
+        assert _scope(client, world.wt, trace).status_code == 200

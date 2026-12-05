@@ -8,17 +8,13 @@ from stat import S_ISDIR
 
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
-    BooleyDirOutsideCheckoutError,
     booley_dir_for_init,
     checkout_booley_dir_relative_to,
     committed_project_scope,
-    in_checkout_booley_dir,
     init_booley_dir_scope,
     is_main_checkout,
     linked_worktree_main,
-    own_booley_dir,
-    own_booley_dir_relative,
-    own_booley_dir_repo_path,
+    require_supported_layout,
     reset_cache,
     resolve_authoritative_booley_dir,
     resolve_booley_dir,
@@ -30,26 +26,21 @@ from booley.runtime.filesystem_utils import make_directories
 
 __all__ = [
     "BOOLEY_DIR_NAME",
-    "BooleyDirOutsideCheckoutError",
     "booley_dir_for_init",
     "checkout_booley_dir_relative_to",
     "committed_project_scope",
     "contains",
     "crossed_booley_dir_entry",
-    "in_checkout_booley_dir",
     "init_booley_dir_scope",
     "is_main_checkout",
     "linked_worktree_main",
-    "own_booley_dir",
-    "own_booley_dir_relative",
-    "own_booley_dir_repo_path",
+    "require_supported_layout",
     "reset_cache",
     "resolve_authoritative_booley_dir",
     "resolve_booley_dir",
     "resolve_checkout_booley_dir",
     "resolve_common_booley_dir",
     "resolve_main_checkout_root",
-    "sandbox_booley_dir",
 ]
 
 
@@ -146,8 +137,3 @@ def crossed_booley_dir_entry(path: Path) -> Path | None:
     except (OSError, RuntimeError):
         return None
     return None
-
-
-def sandbox_booley_dir(project_root: Path) -> str:
-    """Return the in-Sandbox ``BOOLEY_DIR`` for the repo mounted at ``/work``."""
-    return f"/work/{own_booley_dir_repo_path(project_root).as_posix()}"

@@ -58,9 +58,9 @@ def _load_toml_from_root(root: Path) -> dict | None:
     quiet fallback to whatever the caller does when this returns None.
     Never touches the CWD-derived module cache — pure function over *root*.
     """
-    from booley.core.booley_dir import own_booley_dir
+    from booley.core.booley_dir import BOOLEY_DIR_NAME
 
-    booley_dir = own_booley_dir(root)
+    booley_dir = Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME
     candidates = (booley_dir / "booley.toml", booley_dir / "pipeline.toml")
     for path in candidates:
         if not path.is_file():

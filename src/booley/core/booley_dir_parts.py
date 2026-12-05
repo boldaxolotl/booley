@@ -134,7 +134,6 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "result-cache/": _COMMON,
         "measurements/": _COMMON,
         **dict.fromkeys(LINKED_WORKTREE_DIRECTORIES, _COMMON),
-        "directory-layout.lock": _COMMON,
         ".directory-relocation.json": _COMMON,
         "findings.jsonl": _COMMON,
         "BOOLEY-FEEDBACK.md": _COMMON,
