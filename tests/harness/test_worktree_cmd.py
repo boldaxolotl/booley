@@ -320,9 +320,8 @@ def test_worktree_changes_of_one_project_wait_for_each_other(
 
     entered = tmp_path / "hook-entered"
     release = tmp_path / "hook-release"
-    hook = versioned_project / ".booley" / "hooks" / "post-setup.py"
-    _write(
-        hook,
+    _commit_hook(
+        versioned_project / ".booley",
         (
             "import pathlib, sys, time\n"
             f"pathlib.Path({str(entered)!r}).write_bytes(b'1')\n"
@@ -332,8 +331,6 @@ def test_worktree_changes_of_one_project_wait_for_each_other(
             "sys.exit(3)\n"
         ),
     )
-    assert _git(versioned_project / ".booley", "add", "hooks/post-setup.py").returncode == 0
-    assert _git(versioned_project / ".booley", "commit", "-m", "blocking hook").returncode == 0
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(_prepare, worktree)
