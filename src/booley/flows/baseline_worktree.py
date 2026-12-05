@@ -44,7 +44,7 @@ from booley.core.booley_dir_parts import (
 from booley.evidence.acceptance import PairedBaselineMode, PairedProjectBaseline
 from booley.flows import job_resources
 from booley.flows.terminal_progress import announce_unit
-from booley.runtime.booley_dir import in_checkout_booley_dir, resolve_checkout_booley_dir
+from booley.runtime.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.runtime.commit_export import (
     CommitExportError,
     export_commit,
@@ -260,7 +260,7 @@ def _prepare_baseline_booley_dir(
     project_root: Path, checkout: Path, scratch: Path, paired_commit: str | None
 ) -> list[Path]:
     """Populate a non-versioned Snapshot if needed and retarget links in the baseline Booley Dir."""
-    dst = in_checkout_booley_dir(checkout)
+    dst = checkout / BOOLEY_DIR_NAME
     try:
         require_real_placement(checkout, dst)
     except CommitExportError as exc:

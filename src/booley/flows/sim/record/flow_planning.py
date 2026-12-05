@@ -9,7 +9,7 @@ from typing import cast
 
 from booley.config.project_config import load_test_configuration, lookup_target_section
 from booley.config.tests_toml_rules import parse_test_variants
-from booley.core.booley_dir import BooleyDirOutsideCheckoutError, own_booley_dir_relative
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.flows.sim.config import (
     configured_run_cwd,
     own_run_cwd,
@@ -418,13 +418,12 @@ def _required_suite(
         relative = ""
     else:
         try:
-            suite_file = own_booley_dir_relative(root) / "tests.toml"
-            raw = (root / suite_file).read_bytes()
-        except (OSError, BooleyDirOutsideCheckoutError) as exc:
+            raw = (root / BOOLEY_DIR_NAME / "tests.toml").read_bytes()
+        except OSError as exc:
             raise SimulationRecordIntegrityError(
                 "registered Required Simulation Suite has no readable tests.toml"
             ) from exc
-        relative = suite_file.as_posix()
+        relative = f"{BOOLEY_DIR_NAME}/tests.toml"
     return {
         "names": ordered,
         "default_invocation": not backed,

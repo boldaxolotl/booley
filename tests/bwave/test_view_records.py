@@ -199,3 +199,37 @@ def test_writing_a_view_record_prunes_dangling_symlink_trace(tmp_path: Path) -> 
     vr.write_view_record(worktree, _selection(worktree, live_trace, row_count=1))
     with pytest.raises(vr.ViewRecordNotFoundError):
         vr.load_view_record(worktree, link_rec.record_id)
+
+
+def test_build_view_link_handles_inline_spillover_force_record_and_row_limit(
+    tmp_path: Path,
+) -> None:
+    from booley.bwave import view_records as vr
+
+    wt, trace = _init_worktree(tmp_path)
+    origin, views = "http://127.0.0.1:8090", wt / ".booley" / ".runtime" / "bwave" / "views"
+    short = _selection(wt, trace, row_count=2)
+    assert vr.parse_selection(vr.selection_payload(short)) == short
+
+    inline = vr.build_view_link(wt, short, origin=origin)
+    assert inline.record_id is None and vu.parse_view_url(inline.url) == short
+    assert not views.exists()
+
+    forced = vr.build_view_link(wt, short, origin=origin, force_record=True)
+    assert forced.record_id is not None and vu.is_valid_record_id(forced.record_id)
+    assert vu.parse_view_url(forced.url) == vu.ViewRecordRef(str(wt), forced.record_id)
+    forced_file = views / f"{forced.record_id}.json"
+    forced_bytes = forced_file.read_bytes()
+
+    long_rows = tuple(vu.ViewRow(f"tb.sig_{i:03d}_{'x' * 50}", "h") for i in range(40))
+    long_sel = vu.ViewSelection(str(wt), str(trace), long_rows, 0, 100)
+    assert len(origin + vu.view_url(long_sel)) > vu.MAX_INLINE_URL_LENGTH
+    spilled = vr.build_view_link(wt, long_sel, origin=origin)
+    assert spilled.record_id not in (None, forced.record_id)
+    assert vr.load_view_record(wt, spilled.record_id).selection == long_sel
+    assert forced_file.read_bytes() == forced_bytes
+
+    with pytest.raises(vr.ViewRecordLimitError, match="256"):
+        vr.build_view_link(
+            wt, _selection(wt, trace, row_count=vr.MAX_VIEW_ROWS + 1), origin=origin
+        )

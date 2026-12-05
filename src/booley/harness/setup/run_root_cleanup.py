@@ -16,7 +16,7 @@ from typing import Any
 
 from booley.feedback import findings, materialize
 from booley.runtime.booley_dir import (
-    own_booley_dir_relative,
+    BOOLEY_DIR_NAME,
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
 )
@@ -54,8 +54,7 @@ def _locate(project_root: Path, run_id: str) -> tuple[Path, Path]:
     root = project_root.resolve()
     try:
         selected = resolve_checkout_booley_dir(root)
-        # The checkout's own directory, spelled lexically; an outside one is refused here.
-        booley_dir = root / own_booley_dir_relative(root)
+        booley_dir = root / BOOLEY_DIR_NAME
     except (OSError, RuntimeError, ValueError) as exc:
         raise CleanupRefusedError(f"cannot resolve the Booley Directory: {exc}") from exc
     if selected.resolve() != booley_dir.resolve() or not booley_dir.is_dir():
