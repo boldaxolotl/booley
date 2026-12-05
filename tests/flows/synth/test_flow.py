@@ -3496,6 +3496,69 @@ class TestBaselineFlow:
         assert rep["implementation"]["comparison"]["baseline_reused"] is False
         assert rep["implementation"]["comparison"]["baseline_measurement_run_id"] is None
 
+    def test_baseline_reuse_rechecks_after_candidate_setup_mutates_liberty(
+        self, synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A candidate-only generator mutating PRJ_LIB_DIR during planning must cancel reuse."""
+        from tests.flows.baseline_reuse_support import (
+            commit_all,
+            track_baseline_worktrees,
+            write_stored_measurement,
+        )
+
+        baseline_sha, env, payload = self._init_reuse_synth_repo(synth_cli, tmp_path, monkeypatch)
+        write_stored_measurement(
+            synth_cli.project,
+            run_id="measure-base",
+            flow="synth",
+            identity="::syn_demo:0#lite",
+            payload=payload,
+        )
+        original_liberty = env["liberty"].read_bytes()
+        created = track_baseline_worktrees(monkeypatch)
+        control = synth_cli.run("--baseline", baseline_sha, "--dry-run")
+        assert control.exit_code == EXIT_SUCCESS
+        assert not [u for u in synth_cli.run_plan.work_units if u.role == "baseline"]
+        assert created == []
+
+        (synth_cli.project / "candidate.txt").write_bytes(b"candidate-only change\n")
+        commit_all(synth_cli.project, "candidate")
+        project_resolved = synth_cli.project.resolve()
+
+        def resolve_with_candidate_mutation(root: Path) -> fusesoc_registry.ResolvedTarget:
+            if root.resolve() == project_resolved:
+                env["liberty"].write_bytes(b"library(NangateOpenCellLibrary) { /* mutated */ }\n")
+            return _with_synth_mode(_fake_synth_resolved(root), "physical")
+
+        synth_cli.resolution.resolve = _resolving(resolve_with_candidate_mutation)
+        dry = synth_cli.run("--baseline", baseline_sha, "--dry-run")
+        assert dry.exit_code == EXIT_SUCCESS
+        assert [u for u in synth_cli.run_plan.work_units if u.role == "baseline"]
+        assert len(created) >= 1
+
+        env["liberty"].write_bytes(original_liberty)
+        created.clear()
+        sta_files = {
+            "openroad.log": "STA_WORST_SLACK_NS: 2.000000\n"
+            + _STA_CLOCK.format(wns="2.000000", whs="0.1")
+            + "Design area 7000.0 u^2 50% utilization.\n"
+        }
+        roles = _baseline_then_candidate(
+            synth_cli,
+            baseline=(_ok(""), {**_stat_files(51200.0, 100), **sta_files}),
+            candidate=(_ok(""), {**_stat_files(52480.0, 110), **sta_files}),
+        )
+        outcome = synth_cli.run("--baseline", baseline_sha, "--report-dir", "reports")
+        assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+        assert len(created) >= 1
+        assert "baseline" in roles
+        assert f"baseline: {baseline_sha} (fresh)" in outcome.report_text
+        rep = json.loads((synth_cli.project / "reports/synth_lite.json").read_text("utf-8"))
+        assert rep["baseline"]["reused"] is False
+        assert rep["baseline"]["measurement_run_id"] is None
+        assert rep["implementation"]["comparison"]["baseline_reused"] is False
+        assert rep["implementation"]["comparison"]["baseline_measurement_run_id"] is None
+
 
 # ===========================================================================
 # Build command

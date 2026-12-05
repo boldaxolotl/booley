@@ -347,12 +347,11 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             "EDA commands are not executed."
         ]
         if baseline_ref:
-            reused = getattr(self, "_reused_baseline", None)
-            if reused is not None:
-                disclosures.append(reused.planning_disclosure())
-            else:
-                baseline_units, baseline_errors = self._plan_fpga_baselines(baseline_ref)
-                errors.extend(baseline_errors)
+            baseline_units, baseline_errors, reuse_disclosures = self._plan_baseline_or_reuse(
+                baseline_ref, self._plan_fpga_baselines
+            )
+            errors.extend(baseline_errors)
+            disclosures.extend(reuse_disclosures)
         return FlowPlan(
             flow="fpga",
             mode="implementation",

@@ -57,7 +57,7 @@ from .implementation_report import (
     implementation_context,
 )
 from .invocation import BudgetPlan
-from .plan import FlowPlan
+from .plan import FlowPlan, WorkUnitPlan
 from .progress_lifecycle import ProgressPublicationError
 from .result_table import compose_result, note_line, tty_text
 from .run_log import RUN_LOG_NAME, persist_run_log
@@ -294,6 +294,17 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             dry_run=bool(self.args.dry_run),
         )
 
+    def _plan_baseline_or_reuse(
+        self, baseline_ref: str, plan_fresh: Callable[[str], tuple[list[WorkUnitPlan], list[str]]]
+    ) -> tuple[list[WorkUnitPlan], list[str], list[str]]:
+        """Resolve stored baseline reuse after candidate setup, else plan a fresh baseline."""
+        self._try_reuse_baseline()
+        reused = getattr(self, "_reused_baseline", None)
+        if reused is not None:
+            return [], [], [reused.planning_disclosure()]
+        units, errors = plan_fresh(baseline_ref)
+        return units, errors, []
+
     def _begin_run(self, targets: list[str], /) -> None:
         """Reset per-run Flow state once planning has succeeded."""
 
@@ -329,8 +340,6 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             return handles
         self._target_handles = {handle.selector: handle for handle in handles}
         targets = [handle.selector for handle in handles]
-        if cast(_BaselineRequest, self.args).baseline:
-            self._try_reuse_baseline()
         plan = self._plan_implementation(targets)
         self._flow_plan = plan
         outcome = self._finish_planning(
