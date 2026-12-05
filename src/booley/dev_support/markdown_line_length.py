@@ -1,7 +1,8 @@
 """Fail a branch that adds or changes a Markdown prose line over 80 columns.
 
-Only lines the branch adds or changes are checked (against the newest merge
-base with ``main``, or ``--base``), so existing long lines never fail. A line
+Only lines the branch adds or changes (against the newest merge base with
+``main``, or ``--base``) and every line of untracked, non-ignored Markdown
+files are checked, so existing long lines never fail. A line
 is not prose, and never fails, inside a fenced code block, as a table row
 (Markdown or HTML), an ATX heading, YAML front matter or a generated block;
 when it is only a link (a linked image included), URL or link reference
@@ -74,11 +75,30 @@ def _skipped(path: str) -> bool:
     return path.startswith(_FRAGMENT_PREFIX) and path != _FRAGMENT_README
 
 
+def _line_count(text: str) -> int:
+    if not text:
+        return 0
+    return text.count("\n") + (0 if text.endswith("\n") else 1)
+
+
+def _untracked_lines(root: Path) -> dict[str, set[int]]:
+    """Return all line numbers of each untracked, non-ignored Markdown file."""
+    listing = _git(root, "ls-files", "-z", "--others", "--exclude-standard", "--", "*.md")
+    untracked: dict[str, set[int]] = {}
+    for path in listing.split("\0"):
+        if not path or _skipped(path):
+            continue
+        text = (root / path).read_text(encoding="utf-8", errors="replace")
+        untracked[path] = set(range(1, _line_count(text) + 1))
+    return untracked
+
+
 def changed_lines(root: Path, base: str) -> dict[str, set[int]]:
-    """Return the new-side line numbers the working tree adds to each Markdown file.
+    """Return added line numbers for diff-changed and untracked Markdown files.
 
     Body lines are walked rather than taking each hunk header's range, so a
-    user's ``diff.interHunkContext`` cannot pull an unchanged line in.
+    user's ``diff.interHunkContext`` cannot pull an unchanged line in. Every
+    line of an untracked, non-ignored Markdown file counts as added.
     """
     diff = _git(
         root,
@@ -113,7 +133,8 @@ def changed_lines(root: Path, base: str) -> dict[str, set[int]]:
             number += 1
         elif path is not None and line.startswith(" "):
             number += 1
-    return {name: lines for name, lines in changed.items() if not _skipped(name)}
+    filtered = {name: lines for name, lines in changed.items() if not _skipped(name)}
+    return _untracked_lines(root) | filtered
 
 
 def _token_reaches_end(line: str) -> bool:
