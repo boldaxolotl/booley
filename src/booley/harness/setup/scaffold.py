@@ -35,7 +35,7 @@ from pathlib import Path
 
 import tomlkit
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME, own_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.booley_dir_parts import in_linked_worktree
 from booley.harness.setup.common import InitContext, err, info, ok, warn
 from booley.harness.setup.plan import (
@@ -318,8 +318,8 @@ def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
     Booley Directory are skipped even when that directory is not hidden.
     """
     found: list[Path] = []
-    base = Path(os.path.normpath(root.absolute()))  # the spelling own_booley_dir returns
-    booley_dir = own_booley_dir(base)
+    base = Path(os.path.normpath(root.absolute()))
+    booley_dir = base / BOOLEY_DIR_NAME
     for path in sorted(base.rglob("*")):
         rel = path.relative_to(base)
         if path.is_relative_to(booley_dir) and in_linked_worktree(path.relative_to(booley_dir)):

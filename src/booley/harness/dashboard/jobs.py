@@ -11,11 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-from booley.core.booley_layout import JOB_LOGS_DIR_NAME
+from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
 from booley.core.boundary import as_dict, as_float
 from booley.harness import standalone_job
 from booley.runtime import job_records
-from booley.runtime.booley_dir import own_booley_dir
 from booley.runtime.handles import HandleStore, job_handle_expired
 from booley.runtime.job_observation import JobObservation, JobObserver
 from booley.runtime.timefmt import parse_timestamp
@@ -263,7 +262,7 @@ def _transcript_dir_arg(argv: Sequence[str]) -> str | None:
 def checkout_booley_dir(worktree: Path) -> Path | None:
     """Return *worktree*'s own existing Booley Directory without ambient fallback."""
     try:
-        cb = own_booley_dir(worktree)
+        cb = Path(os.path.normpath(worktree.absolute())) / BOOLEY_DIR_NAME
         if not cb.is_dir():
             return None
         cb.resolve()
