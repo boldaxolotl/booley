@@ -245,7 +245,7 @@ class TestDiscovery:
             ((".git/objects/ab",), None),
             # FuseSoC's scanner convention: a FUSESOC_IGNORE file excludes its tree.
             (("vendored", "vendored/nested"), "vendored"),
-            # Per-ticket / baseline worktrees under .booley/ carry stale VLNV-colliding
+            # Linked / leftover baseline worktrees under .booley/ carry stale VLNV-colliding
             # copies that would shadow the Project Root's cores and drop its Targets.
             ((".booley/worktrees/scalar_1bfe1733", ".booley/.baseline-wt-123-abc"), None),
         ],

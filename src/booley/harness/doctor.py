@@ -1306,7 +1306,7 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
         try:
             untracked = untracked_common_paths(entry.path, booley_dir)
         except FileNotFoundError:
-            continue  # A baseline worktree removed while scanning.
+            continue  # A linked worktree removed while scanning.
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or "").strip() or f"git exited {exc.returncode}"
             reporter.skip_(f"Common Booley State in {booley_dir} skipped - {detail}")
@@ -1783,7 +1783,8 @@ def _check_worktree_core_shadow_guard(
 ) -> None:
     """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of scan.
 
-    Goal / baseline git worktrees under ``.booley/`` are full
+    Linked git worktrees under ``.booley/`` (``t3-worktrees/`` and leftover
+    ``worktrees/`` or ``.baseline-wt-*`` checkouts from older releases) are full
     checkouts carrying COPIES of the project's ``.core`` files (same VLNV). A
     stale copy shadows the source at the Project Root in FuseSoC's recursive
     ``--cores-root`` scan — silently building the worktree's RTL, not ``/work``'s.
