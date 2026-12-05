@@ -226,7 +226,8 @@ def _is_unsafe_path_token(raw: str) -> bool:
         not raw
         or "\x00" in raw
         or "$" in raw
-        or raw.startswith(("/", "\\", "~"))
+        or "\\" in raw
+        or raw.startswith(("/", "~"))
         or _WIN_DRIVE_RE.match(raw) is not None
         or PurePosixPath(raw).is_absolute()
     )
@@ -317,9 +318,9 @@ def snapshot_matches_common(
 
 
 def _pythonpath_is_booley_only(value: str) -> bool:
-    entries = [part for part in value.split(os.pathsep) if part]
-    if not entries:
-        return True
+    entries = value.split(os.pathsep)
+    if not entries or any(not part for part in entries):
+        return False
     try:
         return all(Path(part).resolve() == _BOOLEY_SOURCE_ROOT for part in entries)
     except OSError:
@@ -1206,7 +1207,8 @@ def _baseline_rtl_digest(
             (bd_repo, booley_commit, bd_rows) if in_bd else (project_root, full_sha, main_rows)
         )
         key_rel = rel_name.removeprefix(f"{BOOLEY_DIR_NAME}/") if in_bd else rel_name
-        assert repo is not None and commit is not None
+        if repo is None or commit is None:
+            return None
         parts = PurePosixPath(key_rel).parts
         for idx in range(len(parts)):
             meta = rows.get("/".join(parts[: idx + 1]).encode("utf-8"))

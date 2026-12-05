@@ -16,6 +16,7 @@ from booley.evidence.measurement_runs import (
 )
 from booley.flows.baseline_reuse import (
     _BOOLEY_SOURCE_ROOT,
+    _baseline_export_matches_measurement,
     _caller_env_is_clean,
     _live_snapshot_has_additions,
     _stealth_self_compare_status,
@@ -135,19 +136,44 @@ def test_caller_env_allows_sandbox_and_worker_defaults(
     monkeypatch.setenv("PYTHONPATH", f"{_BOOLEY_SOURCE_ROOT}{os.pathsep}{tmp_path}")
     assert _caller_env_is_clean() is False
 
+    monkeypatch.setenv("PYTHONPATH", os.pathsep)
+    assert _caller_env_is_clean() is False
+
+    monkeypatch.setenv("PYTHONPATH", f"{os.pathsep}{_BOOLEY_SOURCE_ROOT}")
+    assert _caller_env_is_clean() is False
+
+
+def test_readmemh_octal_escape_decoy_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("literal backslash filenames are POSIX-only")
+    clean_reuse_env(monkeypatch, tmp_path)
+    project = tmp_path / "proj"
+    (project / ".booley").mkdir(parents=True)
+    (project / ".booley" / "booley.toml").write_bytes(b"")
+    decoy = r".\057..\057rom.hex"
+    (project / decoy).write_bytes(b"00\n")
+    (project / "top.sv").write_bytes(
+        f'module top; reg [7:0] m [0:0]; initial $readmemh("{decoy}", m); endmodule\n'.encode()
+    )
+    git_run(project, "init")
+    sha = commit_all(project, "init")
+    assert _baseline_export_matches_measurement("synth", project, sha, None) is False
+
 
 def test_toolchain_matches_rejects_unknown_flow_tool() -> None:
     current = ToolchainFingerprint(
         image="img-1",
         booley="b-1",
-        booley_kind="git",
+        booley_kind="build",
         booley_note="clean",
         tools={"yosys": UNKNOWN_VERSION, "openroad": "2.0"},
     )
     stored = {
         "image": "img-1",
         "booley": "b-1",
-        "booley_kind": "git",
+        "booley_kind": "build",
         "booley_note": "clean",
         "tools": {"yosys": UNKNOWN_VERSION, "openroad": "2.0"},
     }

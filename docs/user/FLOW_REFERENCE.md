@@ -118,15 +118,15 @@ Without `--timeout`, a Flow uses `[flows.<name>].timeout_ms` from
 run against that commit and report the difference, so you can see what a change
 cost in area or timing. When `<git-ref>` already has a matching stored
 [Measurement Run](METRIC-DRIVEN-DEVELOPMENT.md#measure-a-commit) (a stored
-`booley measure` run), the stored run and this checkout are proven equivalent,
-and you did not pass `--no-cache` or an option that overrides Target settings
-(such as `--ppa-profile`), Booley reuses its results instead of running the Flow
-at that commit again; otherwise the baseline runs fresh from an exported copy of
-that commit with no `.git` directory (so generators or post-setup hooks that
-call `git` fail there). The `baseline:` header states whether the baseline was
-reused (naming the Measurement Run ID) or run fresh. Repositories whose
-committed `.gitattributes` uses Git LFS, another Git filter, or
-`working-tree-encoding` are refused before any build runs.
+`booley measure` run) whose toolchain, Target recipe, and inputs match what a
+fresh baseline run would use, and you did not pass `--no-cache` or an option
+that overrides Target settings (such as `--ppa-profile`), Booley reuses its
+results instead of running the Flow at that commit again; otherwise the baseline
+runs fresh from an exported copy of that commit with no `.git` directory (so
+generators or post-setup hooks that call `git` fail there). The `baseline:`
+header states whether the baseline was reused (naming the Measurement Run ID) or
+run fresh. Repositories whose committed `.gitattributes` uses Git LFS, another
+Git filter, or `working-tree-encoding` are refused before any build runs.
 
 <details markdown>
 <summary>In stealth mode</summary>
