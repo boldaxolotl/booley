@@ -15,7 +15,7 @@ from booley.flows.sim.coverage_analysis_input import (
 from booley.flows.sim.coverage_evidence import CoverageEvidenceError, CoverageEvidenceSession
 from booley.flows.sim.coverage_json import freeze_coverage_mapping
 
-_SessionKey = tuple[str, str, str, str, str]
+_SessionKey = tuple[str, str, str, str]
 
 _ACTIVE_SESSION: tuple[_SessionKey, CoverageEvidenceSession] | None = None
 _TERMINAL_ERROR: tuple[_SessionKey, str] | None = None
@@ -31,9 +31,7 @@ def query_active_coverage_evidence(value: Mapping[str, object]) -> dict[str, obj
     if not coverage_record_path or not project_root:
         raise CoverageEvidenceError("No active Coverage Record is bound to this tool")
     audit_path = os.environ.get("BOOLEY_COVERAGE_AUDIT", "")
-    # The Analyst passes its Feature Flag decision: this child cannot re-read the flags.
-    line_digests = os.environ.get("BOOLEY_COVERAGE_LINE_DIGESTS", "")
-    key = (coverage_record_path, project_root, source_snapshot, audit_path, line_digests)
+    key = (coverage_record_path, project_root, source_snapshot, audit_path)
     if _TERMINAL_ERROR is not None and _TERMINAL_ERROR[0] == key:
         _write_terminal_audit(key, audit_path, _TERMINAL_ERROR[1])
         raise CoverageEvidenceError(f"Evidence session already failed: {_TERMINAL_ERROR[1]}")
@@ -41,9 +39,7 @@ def query_active_coverage_evidence(value: Mapping[str, object]) -> dict[str, obj
         if _ACTIVE_SESSION is None or _ACTIVE_SESSION[0] != key:
             _ACTIVE_SESSION = (
                 key,
-                _load_session(
-                    coverage_record_path, project_root, source_snapshot, line_digests == "1"
-                ),
+                _load_session(coverage_record_path, project_root, source_snapshot),
             )
             _TERMINAL_ERROR = None
         result = _ACTIVE_SESSION[1].query(value)
@@ -68,12 +64,12 @@ def _write_terminal_audit(key: _SessionKey, audit_path: str, error: str) -> None
 
 
 def _load_session(
-    coverage_record_path: str, project_root: str, source_snapshot: str, line_digests: bool = False
+    coverage_record_path: str, project_root: str, source_snapshot: str
 ) -> CoverageEvidenceSession:
     loaded = read_coverage_record(Path(coverage_record_path))
     if not source_snapshot:
         sources = coverage_sources(loaded.coverage_record, Path(project_root))
-        return CoverageEvidenceSession(loaded.coverage_record, sources, line_digests=line_digests)
+        return CoverageEvidenceSession(loaded.coverage_record, sources)
     document = require_dict(
         json.loads(Path(source_snapshot).read_text(encoding="utf-8")),
         field="verified source snapshot",
@@ -85,7 +81,7 @@ def _load_session(
     sources = verified_source_snapshot(loaded.coverage_record, sources)
     if sources is None:
         raise CoverageEvidenceError("Verified source snapshot disagrees with Coverage Record")
-    return CoverageEvidenceSession(loaded.coverage_record, sources, line_digests=line_digests)
+    return CoverageEvidenceSession(loaded.coverage_record, sources)
 
 
 def _write_audit(path: Path, value: Mapping[str, object]) -> None:

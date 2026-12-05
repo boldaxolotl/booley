@@ -30,7 +30,7 @@ from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.stealth_cores import stealth_core_root, stealth_cores_enabled
 from booley.targets.catalog import TargetCatalog
-from tests.fusesoc_test_support import relocated_project, symlinked_booley_dir
+from tests.fusesoc_test_support import symlinked_booley_dir
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -93,12 +93,7 @@ def _core(
 
 
 def _write_project(
-    root: Path,
-    variant: str,
-    *,
-    symlinked_booley: Path | None = None,
-    relocated: bool = False,
-    **core_kwargs,
+    root: Path, variant: str, *, symlinked_booley: Path | None = None, **core_kwargs
 ) -> Path:
     """Create a Project: ``isolated``, ``projected`` (stealth, native core) or ``plain``.
 
@@ -114,7 +109,7 @@ def _write_project(
     for name in ("listed", "keep", "unlisted"):
         (root / "rtl" / "inc" / f"{name}.vh").write_text(f"// {name} v1\n", encoding="utf-8")
     (root / "constraints" / "timing.xdc").write_text("create_clock\n", encoding="utf-8")
-    booley = relocated_project(root) if relocated else root / ".booley"
+    booley = root / ".booley"
     booley.mkdir(exist_ok=True)
     if variant == "isolated":
         (root / "broken.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
@@ -233,12 +228,9 @@ def _lint_incdirs(root: Path) -> tuple[Path, list[Path], str]:
 
 
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
 @pytest.mark.parametrize("flow_name", ["fpga", "lint"])
-def test_isolated_include_dirs_hold_only_listed_headers(
-    tmp_path: Path, flow_name: str, relocated: bool
-) -> None:
-    root = _write_project(tmp_path / "proj", "isolated", relocated=relocated)
+def test_isolated_include_dirs_hold_only_listed_headers(tmp_path: Path, flow_name: str) -> None:
+    root = _write_project(tmp_path / "proj", "isolated")
     if flow_name == "fpga":
         folders, export = _fpga_dirs(_fpga_flow(root)), _fpga_fusesoc_root(root).resolve()
     else:
@@ -304,12 +296,9 @@ def test_isolated_absolute_in_checkout_include_folder_is_in_vivado_key(tmp_path:
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
-def test_isolated_synth_include_dirs_hold_only_listed_headers(
-    tmp_path: Path, relocated: bool
-) -> None:
+def test_isolated_synth_include_dirs_hold_only_listed_headers(tmp_path: Path) -> None:
     """AC1: synthesis ``--inc-dir`` and ``--extra-rtl`` stay inside the synth work root."""
-    root = _write_project(tmp_path / "proj", "isolated", relocated=relocated)
+    root = _write_project(tmp_path / "proj", "isolated")
     flow = AsicSynthesizeFlow()
     flow.parse_args(["--target", "synth", "--work-dir", str(root)])
     resolved = flow._resolve_synth_target("synth")

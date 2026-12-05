@@ -43,11 +43,6 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         5735,
     ),
     FeatureFlag(
-        "coverage-waivers-v2",
-        "booley flow sim --coverage: per-point waiver entries; a stale entry costs only itself",
-        3605,
-    ),
-    FeatureFlag(
         "coverage-test-metrics-removal",
         "metrics.toml: a coverage table declares coverage metrics only; "
         "booley init writes the test bound under [defaults.sim]",
@@ -62,9 +57,6 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "egress-probes",
         "booley doctor: in a proxy Sandbox, connect to the egress proxy and check that direct egress is blocked",
         5939,
-    ),
-    FeatureFlag(
-        "waveform-view", "booley dashboard: scoped waveform views drawn from B-Wave data", 4373
     ),
 )
 

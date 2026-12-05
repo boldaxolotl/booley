@@ -215,7 +215,9 @@ def _patch_host_environment(monkeypatch, root: Path) -> None:
     monkeypatch.setattr(
         host_diagnostics,
         "inspect_host",
-        lambda _root: host_diagnostics.HostDiagnosticResult(report, "docker"),
+        lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
+            report, "docker"
+        ),
     )
 
 

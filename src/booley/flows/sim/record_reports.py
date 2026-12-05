@@ -12,7 +12,6 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 from booley.bwave import view_url, waveform_store
-from booley.config.feature_flags import feature_enabled
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.booley_dir_links import is_booley_dir_entry
@@ -213,11 +212,9 @@ def _waveform_labels(entries: Sequence[ProjectionTrace]) -> tuple[str, ...]:
     return tuple(f"Waveform ({e.path.name})" for e in entries)
 
 
-def sim_result_card_links(
-    worktree: Path, report_path: Path | None, *, features: frozenset[str] = frozenset()
-) -> tuple[ResultCardLink, ...]:
+def sim_result_card_links(worktree: Path, report_path: Path | None) -> tuple[ResultCardLink, ...]:
     """Waveform result-card links or unbuilt-store notes for one finished Simulation Job."""
-    if not feature_enabled("waveform-view", features) or report_path is None:
+    if report_path is None:
         return ()
     skip = (waveform_store.StoreStructure.MISSING, waveform_store.StoreStructure.NOT_REGULAR)
     items = [

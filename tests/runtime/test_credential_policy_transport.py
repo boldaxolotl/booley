@@ -13,7 +13,7 @@ import pytest
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.runtime import auth_token, host_docker, session_issuance, session_runtime
+from booley.runtime import auth_token, host_docker, session_argv, session_issuance
 
 pytestmark = pytest.mark.docker_cli  # a real Docker integration test
 
@@ -155,7 +155,7 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
     project, issued = _issued_transport_spec(root, image, app, policy, monkeypatch)
     spec = _probe_spec(issued, root)
     name = f"booley-auth-probe-{uuid.uuid4().hex[:12]}"
-    argv = session_runtime.docker_run_argv(spec, project, name)
+    argv = session_argv.docker_run_argv(spec, project, name)
     environment = argv.environment
     if route == "editor-contract":
         # VS Code resolves localEnv against its own process env, with no store fallback.
@@ -211,7 +211,7 @@ def test_editor_missing_api_key_cannot_fall_back(transport_host, monkeypatch):
     project, issued = _issued_transport_spec(root, image, "claude", "api_key", monkeypatch)
     spec = _probe_spec(issued, root)
     name = f"booley-auth-probe-{uuid.uuid4().hex[:12]}"
-    argv = session_runtime.docker_run_argv(spec, project, name)
+    argv = session_argv.docker_run_argv(spec, project, name)
     environment = {**argv.environment, "ANTHROPIC_API_KEY": ""}
     try:
         result = run_bounded_child(argv, env=environment)

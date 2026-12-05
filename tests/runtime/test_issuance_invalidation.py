@@ -287,8 +287,8 @@ def _waiting_runtime_command(
     images.inspect.side_effect = reached
 
     # Needs a real issued Sandbox to answer, and no public input provides one: refresh
-    # sees no VS Code Sandbox and ends at the first image step, after taking the lock.
-    monkeypatch.setattr(session_runtime, "vscode_session_container", lambda _root: None)
+    # sees no Dev Containers container and ends at the first image step, after taking the lock.
+    monkeypatch.setattr(session_runtime, "refuse_devcontainers_containers", lambda _root: None)
 
     def run() -> object:
         with suppress(_RefreshReachedError):

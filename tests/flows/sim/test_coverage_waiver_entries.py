@@ -1,9 +1,10 @@
-"""Per-point coverage waiver entries behind ``coverage-waivers-v2`` (ADR 0097)."""
+"""Per-point coverage waiver entries (ADR 0097)."""
 
 from __future__ import annotations
 
 import gzip
 import hashlib
+import json
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -76,9 +77,8 @@ def _write_waivers(roots: CoverageRepositoryRoots, *entries: Mapping[str, str]) 
     return path
 
 
-def _load(roots: CoverageRepositoryRoots, *, per_point_entries: bool = True):
-    config = replace(_CONFIG, per_point_entries=True) if per_point_entries else _CONFIG
-    return load_approved_waiver_set(config, roots, known_targets=(_TARGET, _OTHER_TARGET))
+def _load(roots: CoverageRepositoryRoots):
+    return load_approved_waiver_set(_CONFIG, roots, known_targets=(_TARGET, _OTHER_TARGET))
 
 
 def _record(raw: bytes) -> CoverageRecord:
@@ -308,24 +308,10 @@ def test_source_lines_digest_is_pinned() -> None:
     assert source_lines_sha256(source, 5, 5) is None
 
 
-def test_flag_off_refuses_an_entry_file_as_unsupported_schema(tmp_path: Path) -> None:
-    roots = _roots(tmp_path)
-    _write_rtl(roots, _RTL)
-    _write_waivers(roots, _line_entry())
-
-    with pytest.raises(CoverageWaiverValidationError) as raised:
-        _load(roots, per_point_entries=False)
-
-    assert "COV_WAIVER_SCHEMA_UNSUPPORTED" in [item.code for item in raised.value.findings]
-
-
-def _flag_on_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A coverage Project with the flag on; return the waiver file path."""
+def _waiver_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A coverage Project with a waiver directory; return the waiver file path."""
     data = _coverage_project(root, monkeypatch)
-    # Written directly: the feature_flags fixture would register a test flag of the same
-    # name and hide a missing registration.
     (data / "booley.toml").write_bytes(
-        b'[features]\nenable = ["coverage-waivers-v2"]\n'
         b'[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "waivers"\n'
     )
     path = data / "waivers" / _WAIVER_FILE
@@ -338,10 +324,10 @@ def _published(reports: Path) -> tuple[Path, CoverageRecord]:
     return path, resolve_coverage_record_reference(path).loaded.coverage_record
 
 
-def test_flag_on_entries_waive_and_stale_entries_only_warn(
+def test_entries_waive_and_stale_entries_only_warn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    waiver_file = _flag_on_project(tmp_path, monkeypatch)
+    waiver_file = _waiver_project(tmp_path, monkeypatch)
     lines = [b"module counter;", b"  logic a;", b"endmodule"]
     (tmp_path / "rtl" / "counter.sv").write_bytes(b"\n".join(lines) + b"\n")
 
@@ -384,14 +370,21 @@ def test_flag_on_entries_waive_and_stale_entries_only_warn(
     assert any("not a known Target" in item for item in _stale_messages(record))
     # Every published file: the Coverage Record, its point store, and the reports.
     files = [item for item in (tmp_path / "waived").rglob("*") if item.is_file()]
-    contents = [
-        gzip.decompress(item.read_bytes()) if item.suffix == ".gz" else item.read_bytes()
-        for item in files
-    ]
     assert {"coverage.json", "coverage-points.jsonl.gz"} <= {item.name for item in files}
-    published = b"".join(contents) + report.encode()
-    for stamp in ("approved_by", "approved_at", "approval_ref"):
-        assert stamp.encode() not in published
+    store_path = next(item for item in files if item.name == "coverage-points.jsonl.gz")
+    waived_points = [
+        row
+        for line in gzip.decompress(store_path.read_bytes()).decode("utf-8").splitlines()
+        if (row := json.loads(line)).get("disposition", {}).get("kind") == "waived"
+    ]
+    assert len(waived_points) == 1
+    assert set(waived_points[0]["disposition"]["provenance"]) == {
+        "waiver_file",
+        "point_id",
+        "target",
+        "reason",
+        "justification",
+    }
 
 
 _VALID = _document(_line_entry())
@@ -417,7 +410,7 @@ _FILE_ERRORS: dict[str, tuple[bytes, str]] = {
         "COV_WAIVER_RECORD_INVALID",
     ),
     "unknown_entry_field": (
-        _document(_line_entry(approved_by="someone")).encode(),
+        _document(_line_entry(extra_field="someone")).encode(),
         "COV_WAIVER_ENTRY_FIELD_UNKNOWN",
     ),
     "missing_field": (
@@ -451,7 +444,7 @@ def test_file_level_error_blocks_with_exit_2(
     if case == "unreadable" and (os.name == "nt" or os.geteuid() == 0):
         pytest.skip("needs a file mode that denies reading")
     content, code = _FILE_ERRORS[case]
-    waiver_file = _flag_on_project(tmp_path, monkeypatch)
+    waiver_file = _waiver_project(tmp_path, monkeypatch)
     waiver_file.write_bytes(content)
     if case == "unreadable":
         waiver_file.chmod(0)
@@ -469,7 +462,7 @@ def test_file_level_error_blocks_with_exit_2(
 def test_current_format_file_names_the_converter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    waiver_file = _flag_on_project(tmp_path, monkeypatch)
+    waiver_file = _waiver_project(tmp_path, monkeypatch)
     waiver_file.write_bytes(b'schema = "booley.coverage-waivers/v1"\n')
 
     result = _coverage(tmp_path)

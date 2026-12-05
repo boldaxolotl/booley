@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import Any
 
-from booley.evidence.timing import per_clock_to_json
+from booley.evidence.timing import CLOCK_TIMING_FIELDS, ClockTiming, per_clock_to_json
 from booley.flows.implementation_report import (
     ImplementationContext,
     ImplementationReport,
     ImplementationRun,
     MetricPolicy,
     build_implementation_report,
+    validate_implementation_baseline,
 )
 
-if TYPE_CHECKING:
-    from .backends.vivado.metrics import FpgaMetrics
+from .backends.vivado.metrics import FpgaMetrics
 
 _FPGA_DELTA_METRICS = ("lut_count", "ff_count", "bram_count", "dsp_count", "wns_ns", "whs_ns")
 
@@ -89,4 +90,52 @@ def build_fpga_implementation_report(
     )
     return build_implementation_report(
         context, _run(current), _run(baseline) if baseline is not None else None, policy
+    )
+
+
+def fpga_baseline_payload(metrics: FpgaMetrics, *, invocation_run_id: str = "") -> dict[str, Any]:
+    """Serialize *metrics* into a validated persisted implementation baseline payload."""
+    return _run(metrics).baseline_payload("fpga", invocation_run_id=invocation_run_id)
+
+
+def fpga_metrics_from_baseline_payload(payload: Mapping[str, Any]) -> FpgaMetrics:
+    """Reconstruct :class:`FpgaMetrics` from a validated persisted baseline payload."""
+    data = validate_implementation_baseline(payload, expected_flow="fpga")
+    status, metrics, conditions = data["status"], data["metrics"], data["conditions"]
+    recipe, provenance, cache = data["recipe"], data["provenance"], data["cache"]
+    per_clock = {
+        name: ClockTiming(
+            clock=name,
+            **{
+                field: None if row.get(field) is None else float(row[field])
+                for field in CLOCK_TIMING_FIELDS
+            },
+        )
+        for name, row in metrics["per_clock"].items()
+    }
+    return FpgaMetrics(
+        lut_count=int(metrics["lut_count"]),
+        ff_count=int(metrics["ff_count"]),
+        bram_count=None if metrics.get("bram_count") is None else float(metrics["bram_count"]),
+        dsp_count=metrics.get("dsp_count"),
+        wns_ns=float(metrics["wns_ns"]),
+        whs_ns=float(metrics["whs_ns"]),
+        per_clock=per_clock,
+        elapsed_s=float(status["elapsed_s"]),
+        cached=bool(cache["cached"]),
+        cache_fingerprint=str(cache["fingerprint"]) if cache.get("fingerprint") else "",
+        latches=int(conditions["latches"]),
+        comb_loops=int(conditions["comb_loops"]),
+        multi_driven=int(conditions["multi_driven"]),
+        expected_latches=int(conditions["expected_latches"]),
+        expected_comb_loops=int(conditions["expected_comb_loops"]),
+        returncode=int(status["tool_returncode"]),
+        route_completed=bool(status["completion"]["route"]),
+        timed_out=bool(status["timed_out"]),
+        recipe_fingerprint=str(recipe["fingerprint"]),
+        recipe_snapshot=dict(recipe["snapshot"]),
+        run_evidence=dict(provenance["producer"]) if provenance.get("producer") else {},
+        cache_consumer_run_id=(
+            str(provenance["consumer_run_id"]) if provenance.get("consumer_run_id") else ""
+        ),
     )

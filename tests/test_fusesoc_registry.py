@@ -65,7 +65,6 @@ from tests.fusesoc_test_support import CORE_TEXT as _CORE_TEXT
 from tests.fusesoc_test_support import (
     INHERITED_CORE_TEXT,
     fusesoc_setup_runner,
-    relocated_project,
     shadowed_stealth_project,
     symlinked_booley_dir,
     touch_declared_sources,
@@ -1559,7 +1558,6 @@ class TestResolveTargetHandleReal:
         [
             ("plain", "none"),
             ("symlinked", "none"),
-            ("relocated", "none"),
             ("plain", "owned"),
             ("plain", "foreign"),
             ("plain", "foreign-registered"),
@@ -1570,11 +1568,8 @@ class TestResolveTargetHandleReal:
         self, tmp_path: Path, layout: str, root_file: str
     ):
         pytest.importorskip("fusesoc")
-        if layout == "relocated":
-            project, state = _relocated_stealth_project(tmp_path, _SYMLINK_MODES["projected"])
-        else:
-            project = _stealth_layout(tmp_path, "projected", symlinked=layout == "symlinked")
-            state = project / ".booley"
+        project = _stealth_layout(tmp_path, "projected", symlinked=layout == "symlinked")
+        state = project / ".booley"
         git(project, "init", "-q", "-b", "main")
         (project / ".git" / "info" / "exclude").write_text(
             f"{state.name}\n.booley\n", encoding="utf-8"
@@ -2635,64 +2630,3 @@ def test_fusesoc_core_rejection_ignores_files_fusesoc_skips_silently(tmp_path: P
     headerless = tmp_path / "headerless.core"
     headerless.write_text("name: acme:ip:x:0\ntargets: {a: {bogus: 1}}\n", encoding="utf-8")
     assert fusesoc_registry.fusesoc_core_rejection(headerless) is None
-
-
-# ---------------------------------------------------------------------------
-# #2917: core discovery follows a relocated Booley Directory
-# ---------------------------------------------------------------------------
-
-
-def _relocated_stealth_project(tmp_path: Path, mode: str = "") -> tuple[Path, Path]:
-    """A Project whose Booley Directory is ``state`` and holds one stealth core.
-
-    Deliberately no ``state/FUSESOC_IGNORE``: the directory itself, not the
-    marker, must keep worktree copies out of discovery.
-    """
-    project = tmp_path / "proj"
-    state = relocated_project(project)
-    (state / "booley.toml").write_text(mode, encoding="utf-8")
-    # Sources only at the Project Root: a copy beside the core would be refused (#6324).
-    _write_core(
-        state / "cores", _CORE_TEXT.replace("::demo_core:0", "::stealth:0"), create_sources=False
-    )
-    for relative in ("rtl/counter_pkg.sv", "rtl/counter.sv", "tb/tb_counter.sv"):
-        (project / relative).parent.mkdir(parents=True, exist_ok=True)
-        (project / relative).write_text("// fixture\n", encoding="utf-8")
-    return project, state
-
-
-class TestRelocatedBooleyDirectory:
-    def test_discovery_scans_stealth_root_and_skips_the_directory(self, tmp_path: Path):
-        project, state = _relocated_stealth_project(tmp_path)
-        _write_core(state / "worktrees" / "w" / "ip", _CORE_TEXT.replace("::demo_core:0", "::s:0"))
-        assert discover_cores(project) == [state / "cores" / "design.core"]
-
-    def test_cross_root_collision_names_the_relocated_zone(self, tmp_path: Path):
-        project, _state = _relocated_stealth_project(tmp_path)
-        _write_core(project / "ip", _CORE_TEXT.replace("::demo_core:0", "::stealth:0"))
-        with pytest.raises(CoreCollisionError, match=r"both core roots.*\(state/cores/\)"):
-            TargetCatalog.build(project)
-
-    def test_snapshot_id_tracks_relocated_config(self, tmp_path: Path):
-        project, state = _relocated_stealth_project(tmp_path)
-        before = fusesoc_registry.target_snapshot_id(project)
-        (state / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-        assert fusesoc_registry.target_snapshot_id(project) != before
-
-    def test_library_ignore_and_hazard_scan_skip_the_directory(self, tmp_path: Path):
-        project, state = _relocated_stealth_project(tmp_path)
-        worktree = state / "worktrees" / "w"
-        worktree.mkdir(parents=True)
-        symlink_or_skip(worktree / "self", worktree, target_is_directory=True)
-        plan = fusesoc_registry.prepare_core_library_plan(project)
-        assert str(state.resolve()) in plan.ignored_dirs[0]
-        assert core_setup_hazards(project) == []
-
-    @pytest.mark.parametrize("mode", sorted(_SYMLINK_MODES))
-    def test_core_library_plan_follows_the_directory(self, tmp_path: Path, mode: str):
-        project, state = _relocated_stealth_project(tmp_path, _SYMLINK_MODES[mode])
-        plan = fusesoc_registry.prepare_core_library_plan(project)
-        roots = ((state / "cores").resolve(),)
-        assert plan.roots == (roots if mode == "isolated" else (project.resolve(), *roots))
-        assert plan.launcher_roots == ((state / "cores").resolve(), project.resolve())
-        assert not (project / ".booley").exists()

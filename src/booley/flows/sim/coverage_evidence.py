@@ -188,7 +188,6 @@ class CoverageEvidenceSession:
         sources: CoverageSourceClosure | None,
         *,
         total_budget_bytes: int = DEFAULT_TOTAL_BUDGET_BYTES,
-        line_digests: bool = False,
     ) -> None:
         if total_budget_bytes <= 0:
             raise CoverageEvidenceError("Evidence budget must be positive")
@@ -196,7 +195,6 @@ class CoverageEvidenceSession:
             raise CoverageEvidenceError("Coverage Point count exceeds session limit")
         self._coverage_record = coverage_record
         self._sources = sources
-        self._line_digests = line_digests
         self._points = tuple(sorted(coverage_record.points, key=_point_id))
         self._by_id = {point.id: point for point in self._points}
         self._point_counts, self._uncovered_metrics, self._uncovered_sources = _overview_counts(
@@ -344,7 +342,7 @@ class CoverageEvidenceSession:
     def _with_line_digest(
         self, record: dict[str, object], point: CoveragePoint
     ) -> dict[str, object]:
-        if self._line_digests and self._sources is not None:
+        if self._sources is not None:
             digest = self._sources.point_source_lines_sha256(point)
             if digest is not None:
                 record["source_lines_sha256"] = digest

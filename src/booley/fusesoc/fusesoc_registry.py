@@ -96,8 +96,7 @@ _IMPLICIT_TARGET = "default"
 # unearthed under these are resolution artifacts, not authored design-description.
 _BUILD_DIR_NAMES = frozenset({"build", "_build", ".runtime"})
 
-# The Booley Directory (``.booley``, or the checkout's relative ``[project].dir``;
-# discovery skips both). It holds transient checkouts — per-ticket git
+# The Booley Directory (``.booley``). It holds transient checkouts — per-ticket git
 # worktrees (``.booley/worktrees/<name>``) and ephemeral baseline
 # worktrees (``.booley/.baseline-wt-*``) — each a full clone carrying a
 # COPY of the project's ``.core`` files with the same VLNV. A stale copy left
@@ -216,8 +215,7 @@ def discover_cores(project_root: Path | str) -> list[Path]:
     Git metadata and generated build/cache trees (``build/``, ``.runtime/``)
     are skipped — a ``.core`` copied there by a prior resolution is an
     artifact, not a source.
-    The rest of the Booley Directory (:data:`_STATE_DIR_NAME`, or the relocated
-    ``[project].dir``) is skipped:
+    The rest of the Booley Directory (:data:`_STATE_DIR_NAME`) is skipped:
     its per-ticket / baseline git worktrees carry stale VLNV-colliding copies of
     the project's cores that must never shadow the authored source. Directories
     carrying a ``FUSESOC_IGNORE`` marker file are skipped as well, mirroring

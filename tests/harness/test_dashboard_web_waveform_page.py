@@ -57,8 +57,8 @@ def _run_probe(
     return json.loads(done.stdout)
 
 
-def test_page_parses_the_shared_url_contract_fixture(world, feature_flags, tmp_path):
-    with wf._client(world, feature_flags) as client:
+def test_page_parses_the_shared_url_contract_fixture(world, tmp_path):
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
     bad_urls = [
         (BASE_URL.replace("/waveform", "/other"), "path"),
@@ -116,9 +116,7 @@ def test_page_parses_the_shared_url_contract_fixture(world, feature_flags, tmp_p
         assert expected in result["error"].lower(), (url, result["error"])
 
 
-def test_page_requests_match_the_waveform_routes_for_url_and_width(
-    world, feature_flags, tmp_path, monkeypatch
-):
+def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_path, monkeypatch):
     fake = wf._engine(tmp_path, monkeypatch)
     trace = wf._named(world.wt, "sim/dump 1.fst")
     view_url = (
@@ -126,7 +124,7 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(
         "&row=tb.clk%25b%40green&group=Bus&row=tb.dut.data%5B7%3A0%5D%25h%40blue"
         "&ticks=9007199254740993:18446744073709551615"
     )
-    with wf._client(world, feature_flags) as client:
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
         page_out = _run_probe(
             assets,
@@ -214,8 +212,8 @@ def _rich_window_json() -> str:
     )
 
 
-def test_drawing_data_covers_bit_bus_xz_and_many_changes_columns(world, feature_flags, tmp_path):
-    with wf._client(world, feature_flags) as client:
+def test_drawing_data_covers_bit_bus_xz_and_many_changes_columns(world, tmp_path):
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
     out = _run_probe(
         assets,
@@ -338,10 +336,8 @@ def _single_bit_window(cols: int, val: str) -> dict[str, Any]:
     }
 
 
-def test_resize_refetches_at_new_width_and_ignores_superseded_responses(
-    world, feature_flags, tmp_path
-):
-    with wf._client(world, feature_flags) as client:
+def test_resize_refetches_at_new_width_and_ignores_superseded_responses(world, tmp_path):
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
     info_body = {"time_unit": "1ns", "end_tick": 100, "rows": [{"name": "tb.clk", "width": 1}]}
     out = _run_probe(
@@ -404,14 +400,14 @@ def test_resize_refetches_at_new_width_and_ignores_superseded_responses(
     ],
 )
 def test_page_shows_error_message_without_a_blank_canvas(
-    world, feature_flags, tmp_path, monkeypatch, kind, expected
+    world, tmp_path, monkeypatch, kind, expected
 ):
     trace = wf._named(world.wt)
     info_ok = {
         "status": 200,
         "body": {"time_unit": "1ns", "end_tick": 10, "rows": [{"name": "tb.clk", "width": 1}]},
     }
-    with wf._client(world, feature_flags) as client:
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
         url = f"/waveform?worktree={world.wt}&trace={trace}&row=tb.clk%25b&ticks=0:10"
         routes: dict[str, list[dict[str, Any]]] = {}
@@ -494,10 +490,8 @@ def _assert_rich_theme_renders(renders: dict[str, list[dict[str, object]]]) -> N
     assert "oklch(70% 0.16 250 / 0.16)" in {o["fill"] for o in renders["dark"]}
 
 
-def test_drawing_data_covers_groups_colors_markers_bracket_and_cursor(
-    world, feature_flags, tmp_path
-):
-    with wf._client(world, feature_flags) as client:
+def test_drawing_data_covers_groups_colors_markers_bracket_and_cursor(world, tmp_path):
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
     sel = _sample_rich_selection()
     out = _run_probe(
@@ -683,8 +677,8 @@ def _assert_thinned_cursor_page(assets: tuple[str, str], tmp_path: Path) -> None
     assert page_exact["labels"][0]["parts"][1]["text"] == "0"
 
 
-def test_page_annotations_at_window_endpoints_stay_inside_canvas(world, feature_flags, tmp_path):
-    with wf._client(world, feature_flags) as client:
+def test_page_annotations_at_window_endpoints_stay_inside_canvas(world, tmp_path):
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
     sel = {
         "worktree": "/w",
@@ -733,8 +727,8 @@ def test_page_annotations_at_window_endpoints_stay_inside_canvas(world, feature_
     assert 499.5 in cursor_xs
 
 
-def test_page_exact_cursor_handles_overlap_409_and_error_notice(world, feature_flags, tmp_path):
-    with wf._client(world, feature_flags) as client:
+def test_page_exact_cursor_handles_overlap_409_and_error_notice(world, tmp_path):
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
     info_100, thinned_win, exact_win = _thinned_fixtures()
     url = "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:100&cursor=5"
@@ -787,8 +781,8 @@ def test_page_exact_cursor_handles_overlap_409_and_error_notice(world, feature_f
     assert "could not read exact values" in "\n".join(err_page["notices"])
 
 
-def test_page_u64_max_exact_cursor_and_label_width_remeasure(world, feature_flags, tmp_path):
-    with wf._client(world, feature_flags) as client:
+def test_page_u64_max_exact_cursor_and_label_width_remeasure(world, tmp_path):
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
     u64_max = "18446744073709551615"
     u64_prev = "18446744073709551614"
@@ -880,9 +874,9 @@ def test_page_u64_max_exact_cursor_and_label_width_remeasure(world, feature_flag
     ],
 )
 def test_page_shows_notice_for_invalid_value_while_the_rest_draws(
-    world, feature_flags, tmp_path, extra, expected_fragments, expected_win_row
+    world, tmp_path, extra, expected_fragments, expected_win_row
 ):
-    with wf._client(world, feature_flags) as client:
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
     url = f"/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:100{extra}"
     rows = [{"name": "tb.clk", "width": 1}]
@@ -949,10 +943,8 @@ def _big(val: int | str) -> dict[str, str]:
     return {"$big": str(val)}
 
 
-def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url(
-    world, feature_flags, tmp_path
-):
-    with wf._client(world, feature_flags) as client:
+def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url(world, tmp_path):
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
     big_end, mid = str((1 << 64) - 1), str(1 << 63)
     calls = [
@@ -1024,10 +1016,8 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
     assert out["url"] == url and out["range"] == "0:1000" and out["dragging"] == ""
 
 
-def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses(
-    world, feature_flags, tmp_path
-):
-    with wf._client(world, feature_flags) as client:
+def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses(world, tmp_path):
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
     info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
     pt_stale = {
@@ -1090,9 +1080,7 @@ def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses
     assert out["errorHidden"] is True
 
 
-def test_click_places_cursor_and_displays_exact_point_values(
-    world, feature_flags, tmp_path, monkeypatch
-):
+def test_click_places_cursor_and_displays_exact_point_values(world, tmp_path, monkeypatch):
     fake = fake_native_binary(tmp_path / "engine", monkeypatch)
     rows = [
         {
@@ -1115,7 +1103,7 @@ def test_click_places_cursor_and_displays_exact_point_values(
         "end_tick": 100,
         "rows": [{"name": "tb.data[7:0]", "width": 8}] * 2,
     }
-    with wf._client(world, feature_flags) as client:
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
         pt_resp = wf._point(
             client, world.wt, trace, rows=["tb.data[7:0]%h", "tb.data[7:0]%d"], tick=25
@@ -1150,7 +1138,7 @@ def test_click_places_cursor_and_displays_exact_point_values(
 
 
 def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when_trace_changed(
-    world, feature_flags, tmp_path, monkeypatch
+    world, tmp_path, monkeypatch
 ):
     from booley.bwave import view_records, view_url
 
@@ -1172,7 +1160,7 @@ def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when
     rec = view_records.write_view_record(world.wt, sel)
     trace.write_bytes(wf.MINIMAL_FST_BYTES + b"!")
 
-    with wf._client(world, feature_flags) as client:
+    with wf._client(world) as client:
         assets = _waveform_assets(client)
         rec_resp = client.get(
             "/api/waveform/record", params={"worktree": str(world.wt), "record": rec.record_id}

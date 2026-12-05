@@ -1084,9 +1084,9 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
     tmp_path, monkeypatch, old: str, infrastructure: bool, stage: str
 ):
     from booley.flows.sim.coverage_policy import (
-        ApprovedWaiverSet,
         CoverageCriterion,
         CoverageThreshold,
+        WaiverSet,
         evaluate_coverage_record,
     )
     from booley.flows.sim.coverage_record import DurableTargetIdentity
@@ -1117,7 +1117,7 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         (CoverageThreshold("line", Fraction(50)),),
         None,
     )
-    waivers = ApprovedWaiverSet(MappingProxyType({"status": "disabled"}), "sha256:empty", ())
+    waivers = WaiverSet(MappingProxyType({"status": "disabled"}), "sha256:empty")
     assert evaluate_coverage_record(record, criterion, waivers).evaluation["status"] == "blocked"
 
 
@@ -1651,7 +1651,7 @@ def test_absent_waiver_directory_is_evaluated_and_an_invalid_one_blocks(tmp_path
     absent = run("absent")
     assert absent.exit_code == 0
     assert _coverage_evaluation_status(tmp_path / "absent", "sim_0") == "not_requested"
-    assert "No approvals found" in absent.outcome.report_text
+    assert "No waivers found" in absent.outcome.report_text
     assert "missing-waivers" in absent.outcome.report_text
 
     _configure_waiver_directory(tmp_path, "booley.toml")

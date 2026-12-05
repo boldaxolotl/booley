@@ -1288,7 +1288,9 @@ def test_deep_check_skips_when_runtime_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(
         host_diagnostics,
         "inspect_host",
-        lambda _root: host_diagnostics.HostDiagnosticResult(DiagnosticReport(()), None),
+        lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
+            DiagnosticReport(()), None
+        ),
     )
 
     result = run_doctor(tmp_path, deep=True, record_clean=True)
@@ -3202,7 +3204,9 @@ def _prepare_row(monkeypatch, row):
         monkeypatch.setattr(
             host_diagnostics,
             "inspect_host",
-            lambda _root: host_diagnostics.HostDiagnosticResult(report, None),
+            lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
+                report, None
+            ),
         )
 
 
@@ -5089,58 +5093,22 @@ class TestDoctorCommonStateFromWorktree:
         assert stores and set(stores) == {common}
 
 
-# ---------------------------------------------------------------------------
-# Relocated Booley Directory ([project].dir = "tools/booley", issue #2919)
-# ---------------------------------------------------------------------------
-
-
-def _relocated_project(tmp_path: Path, *, stealth: bool = False) -> tuple[Path, Path]:
-    """Return ``(root, booley_dir)`` for a Git checkout whose Booley Directory is relocated."""
-
+@pytest.mark.parametrize("spelling", ["relative", "absolute"])
+def test_doctor_refuses_project_dir_key(tmp_path: Path, capsys, spelling: str) -> None:
     root = tmp_path / "rtl"
-    root.mkdir()
-    _history_git(root, "init", "-q", "-b", "main")
-    (root / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    project = root / "tools" / "booley"
-    project.mkdir(parents=True)
-    flag = "true" if stealth else "false"
-    (project / "booley.toml").write_bytes(f"[stealth]\nenabled = {flag}\n".encode())
+    (root / ".booley").mkdir(parents=True)
+    value = "tools/booley" if spelling == "relative" else (tmp_path / "ext").as_posix()
+    toml_path = root / "booley.toml"
+    toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
     reset_cache()
-    return root, project
 
-
-def test_stealth_exclude_check_requires_relocated_entry(tmp_path):
-    root, project = _relocated_project(tmp_path, stealth=True)
-    exclude = root / ".git/info/exclude"
-    exclude.write_bytes(b"/.devcontainer\n/.booley\n/tools/booley\n")
-    request = doctor.inspection.InteractiveGitRequest(root, project)
-    assert _findings(doctor.inspection.inspect_interactive_git(request), Severity.WARN) == []
-
-    # Only the default spelling present: the relocated entry is reported missing.
-    exclude.write_bytes(b"/.devcontainer\n/.booley\n")
-    findings = _findings(doctor.inspection.inspect_interactive_git(request), Severity.WARN)
-    assert [f.subject for f in findings] == ["tools/booley"]
-
-    # The writers also hide `.booley`, so Doctor requires it beside the relocated entry.
-    exclude.write_bytes(b"/.devcontainer\n/tools/booley\n")
-    findings = _findings(doctor.inspection.inspect_interactive_git(request), Severity.WARN)
-    assert [f.subject for f in findings] == [".booley"]
-
-
-def test_sandbox_commands_pass_relocated_booley_dir(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    root, _project = _relocated_project(tmp_path)
-
-    # In-Sandbox Doctor sees the relocated directory at /work/tools/booley.
-    sandbox_dir = Path("/work/tools/booley")
-    in_sandbox = SimpleNamespace(booley_dir=sandbox_dir, project_root=root)
-    # `/work` exists only in the Sandbox, so stub the containment lookup. Resolve
-    # like the real lookup does: on Windows a drive-less path gains a drive, and
-    # the code compares against the resolved Booley Directory.
-    monkeypatch.setattr(doctor, "contains", lambda path, booley_dir: Path(path).resolve())
-    hint = doctor._display_report_dir(in_sandbox, sandbox_dir / "tmp" / "r")
-    assert hint == "tools/booley/tmp/r (under the Project Root)"
+    rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), root)
+    output = capsys.readouterr().out
+    assert rc == 2
+    assert "[project].dir" in output
+    assert str(toml_path) in output
+    assert ".booley" in output
+    assert "delete the key" in output
 
 
 # ---------------------------------------------------------------------------

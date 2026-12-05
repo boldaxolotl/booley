@@ -2,7 +2,7 @@
 
 Wraps the Yosys synthesis flow (sv2v + Yosys + ABC) with structured reporting,
 critical-condition detection, and optional delta computation against a baseline
-git ref. The baseline is synthesized in a throwaway ``git worktree`` (see
+git ref. The baseline is synthesized in a throwaway commit export (see
 :mod:`booley.flows.baseline_worktree`) rather than by checking the ref out in place, so
 ``--baseline`` never touches the caller's working tree.
 
@@ -1375,11 +1375,17 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """Freeze the normalized recipe and source evidence for one Target."""
         snapshot = synthesis_recipe_snapshot(resolved, self.args, target=target)
         recipe_fingerprint = synthesis_recipe_snapshot_fingerprint(snapshot)
+        source_revision = (
+            getattr(self, "_baseline_full_sha", None)
+            if getattr(self, "_execution_role", "candidate") == "baseline"
+            else None
+        )
         run_evidence = build_flow_run_evidence(
             flow=self.name,
             target=target,
             recipe_sha256=recipe_fingerprint,
             work_dir=Path(self.args.work_dir),
+            source_revision=source_revision,
         )
         evidence = getattr(self, "_recipe_evidence", None)
         if evidence is None:
