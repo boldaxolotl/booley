@@ -238,3 +238,175 @@ def test_gather_tag_evidence_fails_on_an_answer_it_cannot_read(
     output = capsys.readouterr()
     assert output.out == ""
     assert error in output.err
+
+
+def _guard_fake(monkeypatch: pytest.MonkeyPatch) -> HttpsOpenerFake:
+    monkeypatch.setenv("GH_TOKEN", "ghs_test")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    foreign = "f" * 40
+    gc_sha = "e" * 40
+    pull = {
+        "number": 77,
+        "state": "open",
+        "merged": False,
+        "draft": False,
+        "labels": [{"name": "release"}],
+        "commits": 2,
+        "user": {"login": "booley-release[bot]"},
+        "head": {
+            "ref": "release/1.2.10",
+            "sha": _UPDATE,
+            "repo": {"full_name": "boldaxolotl/Booley"},
+        },
+    }
+    return HttpsOpenerFake(
+        {
+            f"{_G}/pulls?state=open&base=main&per_page=100&page=1": Answer([pull]),
+            _PULL: Answer(pull),
+            _REVIEWS: Answer(
+                [
+                    {
+                        "id": 1,
+                        "user": {"login": "boldaxolotl"},
+                        "author_association": "OWNER",
+                        "state": "APPROVED",
+                        "commit_id": _CANDIDATE,
+                    }
+                ]
+            ),
+            _COMMITS: Answer(
+                [
+                    {
+                        "sha": _CANDIDATE,
+                        "author": {"login": "booley-release[bot]"},
+                        "committer": {"login": "booley-release[bot]"},
+                        "commit": {
+                            "message": "chore: release 1.2.10",
+                            "verification": {"verified": True, "reason": "valid"},
+                        },
+                    },
+                    {
+                        "sha": _UPDATE,
+                        "author": {"login": "mergify[bot]"},
+                        "committer": {"login": "web-flow"},
+                        "commit": {
+                            "message": "Merge branch 'main'",
+                            "verification": {"verified": True, "reason": "valid"},
+                        },
+                    },
+                ]
+            ),
+            _STATUSES: Answer(
+                [
+                    {"id": 2, "context": "booley-release/candidate", "state": "success"},
+                    {"id": 3, "context": "booley-release/branch-guard", "state": "failure"},
+                ]
+            ),
+            f"{_G}/commits/{_CANDIDATE}/check-runs?per_page=100&page=1": Answer(
+                {
+                    "total_count": 3,
+                    "check_runs": [
+                        {
+                            "id": 10,
+                            "name": "ci-required",
+                            "app": {"slug": "other-app"},
+                            "status": "completed",
+                            "conclusion": "failure",
+                        },
+                        {
+                            "id": 11,
+                            "name": "ci-required",
+                            "app": {"slug": "github-actions"},
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                        {
+                            "id": 12,
+                            "name": "confidential-content",
+                            "app": {"slug": "github-actions"},
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                    ],
+                }
+            ),
+            f"{_G}/issues/77/timeline?per_page=100&page=1": Answer(
+                [
+                    {"event": "committed", "sha": foreign},
+                    {
+                        "event": "head_ref_force_pushed",
+                        "actor": {"login": "someone"},
+                        "commit_id": foreign,
+                    },
+                    {"event": "base_ref_changed", "actor": {"login": "someone"}},
+                ]
+            ),
+            f"{_G}/commits/{foreign}": Answer(
+                {
+                    "sha": foreign,
+                    "author": {"login": "someone"},
+                    "committer": {"login": "someone"},
+                    "commit": {
+                        "message": "slip in",
+                        "verification": {"verified": False, "reason": "unsigned"},
+                    },
+                }
+            ),
+            f"{_G}/commits/{gc_sha}": Answer({}, status=404),
+        }
+    )
+
+
+def test_gather_guard_evidence_records_provenance_timeline_checks_and_branch_discovery(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _script()
+    release = importlib.import_module("release")
+    fake = _guard_fake(monkeypatch)
+    foreign, gc_sha = "f" * 40, "e" * 40
+
+    assert (
+        release.main(
+            [
+                "gather-guard-evidence",
+                "--pull-request",
+                "77",
+                "--version",
+                "1.2.10",
+                "--event-commit",
+                gc_sha,
+            ],
+            opener=fake,
+        )
+        == 0
+    )
+    rec = json.loads(capsys.readouterr().out)
+    assert (rec["open"], rec["draft"], rec["labels"]) == (True, False, ["release"])
+    assert rec["branch_guard_status"] == "failure"
+    assert rec["required_checks"] == {"ci-required": "success", "confidential-content": "success"}
+    assert rec["guard_commits"][1]["committer"] == "web-flow"
+    assert rec["guard_commits"][1]["verified"] is True
+    assert {e["event"] for e in rec["branch_events"]} == {
+        "head_ref_force_pushed",
+        "base_ref_changed",
+    }
+    by_sha = {c["commit"]: c for c in rec["event_commits"]}
+    assert by_sha[foreign]["author"] == "someone"
+    assert (by_sha[gc_sha]["verified"], by_sha[gc_sha]["verification_reason"]) == (
+        False,
+        "missing",
+    )
+
+    for branch_arg in ("release/1.2.10", ""):
+        assert (
+            release.main(["gather-guard-evidence", "--head-branch", branch_arg], opener=fake) == 0
+        )
+        found = json.loads(capsys.readouterr().out)
+        assert found["open"] is True and found["tag"]["pull_request"] == 77
+
+    fake.answers[f"{_G}/pulls?state=open&base=main&per_page=100&page=1"] = Answer([])
+    assert (
+        release.main(["gather-guard-evidence", "--head-branch", "release/1.2.10"], opener=fake)
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {"open": False}
