@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.core.atomic_files import Durability, atomic_replace_bytes
-from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.flows import artifacts
 from booley.runtime.filesystem_utils import (
     is_transient_read_error,
@@ -42,14 +41,12 @@ def begin_run_log(
     target: str,
     run: str | None = None,
     owner: Path | None = None,
-    booley_dir: Path | None = None,
 ) -> Path:
     """Open a fresh run log with ownership and in-progress markers."""
     path = Path(work_dir, RUN_LOG_NAME)
     absolute = Path(os.path.abspath(path))  # noqa: PTH100 — preserve links
     for ancestor in (absolute, *absolute.parents):
-        # The exact Booley Directory entry may be a link (#2191); any other stays refused.
-        if ancestor.is_symlink() and not is_booley_dir_entry(ancestor, booley_dir):
+        if ancestor.is_symlink():
             raise OSError("run log path contains a symbolic link")
         if owner is None or ancestor == owner:
             break
@@ -73,27 +70,18 @@ class RunLogIdentity:
     run: str
     attempt: str
     fingerprint: tuple[int, ...]
-    booley_dir: Path | None = None
 
     @classmethod
     def create(
-        cls,
-        root: Path,
-        target: str,
-        attempt: str,
-        allowed: tuple[Path, ...],
-        *,
-        booley_dir: Path | None = None,
+        cls, root: Path, target: str, attempt: str, allowed: tuple[Path, ...]
     ) -> RunLogIdentity:
         path = Path(os.path.abspath(root / RUN_LOG_NAME))  # noqa: PTH100 — preserve links
         owner = next((parent for parent in allowed if path.is_relative_to(parent)), None)
         if owner is None:
             raise OSError("run log lies outside the owned evidence roots")
         run = current_run_token()
-        path = begin_run_log(
-            root, flow="sim", target=target, run=run, owner=owner, booley_dir=booley_dir
-        )
-        return cls(path, target, run, attempt, cls._fingerprint(path), booley_dir)
+        path = begin_run_log(root, flow="sim", target=target, run=run, owner=owner)
+        return cls(path, target, run, attempt, cls._fingerprint(path))
 
     @staticmethod
     def _fingerprint(path: Path) -> tuple[int, ...]:
@@ -109,10 +97,7 @@ class RunLogIdentity:
             fingerprint = self._fingerprint(self.path)
             if fingerprint != self.fingerprint:
                 with os.fdopen(
-                    open_with_sharing_retry(
-                        lambda: open_regular_nofollow(self.path, booley_dir=self.booley_dir),
-                        self.path,
-                    ),
+                    open_with_sharing_retry(lambda: open_regular_nofollow(self.path), self.path),
                     "r",
                     encoding="utf-8",
                 ) as stream:

@@ -20,8 +20,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import BoundaryError, is_str_list, require_finite_number, require_opt_str
 from booley.flows.synth.backends.yosys.discovery import (
     DEFAULT_LIB_DIR,
@@ -746,11 +744,7 @@ def _resolve_sta_sdc_paths(sdc: list[str] | None, root: Path | None = None) -> l
     resolved_sdc: list[Path] = []
     for raw in sdc or []:
         sdc_path = Path(raw)
-        physical = sdc_path.resolve() if sdc_path.is_absolute() else (base / sdc_path).resolve()
-        # A stealth core's SDC behind a symlinked Booley Directory entry (a Codespace's
-        # /work/.booley) is named through the entry, as the Flow forwards it; any
-        # other link out of the checkout is still refused below.
-        resolved = lexical_booley_path(base / BOOLEY_DIR_NAME, physical)
+        resolved = sdc_path.resolve() if sdc_path.is_absolute() else (base / sdc_path).resolve()
         try:
             resolved.relative_to(base)
         except ValueError:

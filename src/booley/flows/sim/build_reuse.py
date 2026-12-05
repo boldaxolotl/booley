@@ -36,13 +36,11 @@ from pathlib import Path
 
 import yaml
 
-from booley.core.booley_dir_links import lexical_booley_path
 from booley.core.boundary import as_dict, as_str
 from booley.core.file_hash import file_sha256
 from booley.fusesoc import fusesoc_registry
 
 from .compiler_cache import RESERVED as COMPILER_CACHE_MANAGED
-from .record_reports import simulation_booley_dir
 
 # Upper bound on files a read closure may name; a larger closure is not reused.
 MAX_CLOSURE_FILES = 100_000
@@ -234,9 +232,7 @@ def has_generated_core_behavior(core_data: object) -> bool:
 # --------------------------------------------------------------------------
 
 
-def generation_neutral_core_path(
-    core_file: Path, project_root: Path, generation: Path
-) -> str | None:
+def generation_neutral_core_path(core_file: Path, generation: Path) -> str | None:
     """Name a core of the build's generation without the generation id.
 
     A core written into the build's own generation lies inside *generation* and
@@ -245,10 +241,10 @@ def generation_neutral_core_path(
     keeps its own spelling. *core_file* is spelled as :func:`capture_core_closure`
     spells it.
     """
-    lexical = lexical_booley_path(simulation_booley_dir(project_root), generation.resolve())
-    if not core_file.is_relative_to(lexical):
+    resolved = generation.resolve()
+    if not core_file.is_relative_to(resolved):
         return None
-    return f"<generation>/{core_file.relative_to(lexical).as_posix()}"
+    return f"<generation>/{core_file.relative_to(resolved).as_posix()}"
 
 
 def capture_core_closure(
@@ -272,18 +268,14 @@ def capture_core_closure(
         for name, core in sorted(cores.items(), key=lambda item: str(item[0])):
             if not isinstance(core, dict) or not isinstance(core.get("core_file"), str):
                 return None
-            # FuseSoC writes the path lexically: apply ``..`` before any link is followed,
-            # then keep a core behind a symlinked Booley Directory project-relative (#2191).
-            core_file = lexical_booley_path(
-                simulation_booley_dir(project_root),
-                Path(os.path.normpath(edam_path.parent / core["core_file"])).resolve(),
-            )
+            # FuseSoC writes the path lexically: apply ``..`` before resolving links.
+            core_file = Path(os.path.normpath(edam_path.parent / core["core_file"])).resolve()
             if not core_file.is_relative_to(root) or not core_file.is_file():
                 return None
             if has_generated_core_behavior(fusesoc_registry.read_core(core_file)):
                 return None
             relative = (
-                generation_neutral_core_path(core_file, project_root, generation)
+                generation_neutral_core_path(core_file, generation)
                 or core_file.relative_to(root).as_posix()
             )
             closure[str(name)] = f"{relative}:{file_sha256(core_file)}"

@@ -24,8 +24,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import (
     BoundaryError,
     as_dict,
@@ -1150,22 +1148,9 @@ def _build_report_dict(
 # ---------------------------------------------------------------------------
 
 
-def _work_path(path: Path, work_dir: Path) -> Path:
-    """Spell a resolved Target file the way the tools see it from *work_dir*.
-
-    Target files come back resolved (physical), and the tools run in the
-    physical *work_dir*. Both sides must match, or a checkout reached through
-    a link (a Codespace worktree under the symlinked ``.booley`` entry)
-    yields a relative path that climbs out of the checkout. A file behind the
-    checkout's own linked ``.booley`` entry stays named through the entry,
-    which is what ``/work`` shows in the Sandbox.
-    """
-    return lexical_booley_path(work_dir.resolve() / BOOLEY_DIR_NAME, path.resolve())
-
-
 def _work_relpath(path: Path, work_dir: Path) -> str:
-    """The POSIX path of *path* relative to the physical *work_dir* (see :func:`_work_path`)."""
-    return posix_relpath(_work_path(path, work_dir), work_dir.resolve())
+    """The POSIX path of *path* relative to the physical *work_dir*."""
+    return posix_relpath(path.resolve(), work_dir.resolve())
 
 
 def _tool_source_paths(planned: _PlannedSynthRecipe, build_dir: Path) -> ProjectSourcePaths:
@@ -1307,7 +1292,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         # treatment as --extra-rtl — each is a path relative to the worktree,
         # resolved against /work inside the sandbox.
         for sdc_file in resolved.sdc_files:
-            path = _work_path(sdc_file.absolute(resolved.build_root), work_dir)
+            path = sdc_file.absolute(resolved.build_root).resolve()
             try:
                 path.relative_to(work_dir.resolve())
             except ValueError as exc:
@@ -1401,7 +1386,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
         FuseSoC owns design description; this command-gen exception forwards
         its staged sources into Booley's make-driven Yosys/OpenROAD module.
-        Baselines point ``work_dir`` at a separate worktree, so resolution and
+        Baselines point ``work_dir`` at a separate commit export, so resolution and
         artifacts remain isolated. The argv also remains runnable for dry-run.
         """
         resolved = self._resolve_synth_target(target, build_root=build_root)
@@ -1508,7 +1493,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """One request per Target, planning the tools its mode and frontend run.
 
         With ``--baseline`` every Target plans all three tools: the baseline
-        revision's mode and frontend are known only once its worktree exists,
+        revision's mode and frontend are known only once its commit export exists,
         and the baselines run first, under the largest tool estimate.
         """
         catalog = TargetCatalog.build(self.args.work_dir)
@@ -1540,7 +1525,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     def _synthesize_target(self, target: str) -> tuple[SynthMetrics, str]:
         """Run synthesis for one target. Returns (metrics, raw_output).
 
-        Baseline runs are isolated by their separate worktree.
+        Baseline runs are isolated by their separate commit export.
         """
         # Resolved once per run in _run (defaults to builtin/sandbox when a
         # test drives this method directly without going through _run).
@@ -1653,7 +1638,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     def _run_physical_stages(self, target: str, plan: Any, yosys_tmp: Path) -> _SynthRun:
         """Run Yosys, then OpenROAD unless the Target's reuse slot matches every input.
 
-        A baseline runs in a throwaway worktree, so it neither reads nor
+        A baseline runs in a throwaway commit export, so it neither reads nor
         writes a slot. Before OpenROAD runs, the slot is invalidated: a run
         that fails, times out or is interrupted leaves no slot that can hit.
         """
@@ -2350,7 +2335,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         )
 
     def _plan_synth_baselines(self, baseline_ref: str) -> tuple[list[WorkUnitPlan], list[str]]:
-        """Resolve each unique baseline Target in a disposable checkout."""
+        """Resolve each unique baseline Target in a disposable commit export."""
         units: list[WorkUnitPlan] = []
         errors: list[str] = []
         project_root = Path(self.args.work_dir)
@@ -2400,9 +2385,9 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         pairs: Sequence[TargetPairPlan],
         project_root: Path,
     ) -> None:
-        """Copy the baseline's timing reports out of the ephemeral worktree.
+        """Copy the baseline's timing reports out of the ephemeral commit export.
 
-        Runs while the worktree and the work-root lease still exist. The copy
+        Runs while the commit export and the work-root lease still exist. The copy
         lands beside each paired candidate's own ``timing/`` directory.
         """
         invocation_dir = self.reserve_invocation_dir()

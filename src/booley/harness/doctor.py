@@ -156,7 +156,7 @@ from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
-from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment, unknown_sandbox_steps
+from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.session_argv import exec_argv
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
 from booley.runtime.timefmt import format_duration
@@ -1163,7 +1163,7 @@ def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> N
     from booley.runtime.primary_checkout import primary_checkout
 
     local = Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
-    is_copy = local.is_dir() and not local.is_symlink() and not (local / ".git").exists()
+    is_copy = local.is_dir() and not (local / ".git").exists()
     if not (project_root / ".git").is_file() or not is_copy:
         return
     try:
@@ -1295,12 +1295,12 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
     warned = False
     for entry in linked:
         booley_dir = entry.path / BOOLEY_DIR_NAME
-        if booley_dir.is_symlink() or not booley_dir.is_dir() or booley_dir.resolve() == main_dir:
+        if not booley_dir.is_dir() or booley_dir.resolve() == main_dir:
             continue
         try:
             untracked = untracked_common_paths(entry.path, booley_dir)
         except FileNotFoundError:
-            continue  # A baseline worktree removed while scanning.
+            continue  # A linked worktree removed while scanning.
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or "").strip() or f"git exited {exc.returncode}"
             reporter.skip_(f"Common Booley State in {booley_dir} skipped - {detail}")
@@ -1474,13 +1474,7 @@ def _run_runtime_phase(
         )
         reporter.diagnostics(readiness.inspect_worktree_portability(request))
     _check_runtime_location(
-        docker_exe,
-        sandbox_image,
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        reporter.fail_,
-        checkout=checkout,
+        docker_exe, sandbox_image, reporter.pass_, reporter.warn_, reporter.skip_, reporter.fail_
     )
     _check_sandbox_memory(sandbox, reporter.pass_, reporter.warn_, reporter.skip_, reporter.note_)
     _check_sandbox_swap(
@@ -1777,7 +1771,8 @@ def _check_worktree_core_shadow_guard(
 ) -> None:
     """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of scan.
 
-    Goal / baseline git worktrees under ``.booley/`` are full
+    Linked git worktrees under ``.booley/`` (``t3-worktrees/`` and leftover
+    ``worktrees/`` or ``.baseline-wt-*`` checkouts from older releases) are full
     checkouts carrying COPIES of the project's ``.core`` files (same VLNV). A
     stale copy shadows the source at the Project Root in FuseSoC's recursive
     ``--cores-root`` scan — silently building the worktree's RTL, not ``/work``'s.
@@ -1830,12 +1825,9 @@ def _check_worktree_core_shadow_guard(
 # Both runtime-marker failures share one fix: the marker is baked by
 # the sandbox image build, and the derived-image drift gotcha means the base
 # rebuild alone silently leaves per-project images stale.
-def _runtime_marker_fix(checkout: Path | None) -> str:
-    """The recreate steps for an image without the marker, as read from *checkout*."""
-    return (
-        "the image predates the Sandbox runtime marker; recreate the Sandbox: "
-        f"{unknown_sandbox_steps(checkout)}"
-    )
+_RUNTIME_MARKER_FIX = (
+    f"the image predates the Sandbox runtime marker; recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}"
+)
 
 
 _HAND_WRITTEN_MARKER_FIX = (
@@ -2063,8 +2055,6 @@ def _check_runtime_location(
     _warn: Check,
     _skip: Check,
     _fail: Fail,
-    *,
-    checkout: Path | None,
 ) -> None:
     """ADR 0028: runtime detection must be authoritative on both sides.
 
@@ -2090,9 +2080,7 @@ def _check_runtime_location(
                 )
             )
         _check_host_agent_session(_pass)
-        _check_image_bakes_runtime_marker(
-            docker_exe, sandbox_image, _pass, _warn, _skip, checkout=checkout
-        )
+        _check_image_bakes_runtime_marker(docker_exe, sandbox_image, _pass, _warn, _skip)
         return
 
     if os.environ.get("BOOLEY_CONTAINER") == "1":
@@ -2101,7 +2089,7 @@ def _check_runtime_location(
         _warn(
             "container detected only via the /.dockerenv fallback — "
             f"BOOLEY_CONTAINER=1 is missing; "
-            f"{_HAND_WRITTEN_MARKER_FIX if runtime_context.in_hand_written_sandbox() else _runtime_marker_fix(None)}"
+            f"{_HAND_WRITTEN_MARKER_FIX if runtime_context.in_hand_written_sandbox() else _RUNTIME_MARKER_FIX}"
         )
     _check_slot_store_writable(_pass, _fail)
 
@@ -2149,13 +2137,7 @@ def _check_slot_store_writable(_pass: Check, _fail: Fail) -> None:
 
 
 def _check_image_bakes_runtime_marker(
-    docker_exe: str | None,
-    sandbox_image: str,
-    _pass: Check,
-    _warn: Check,
-    _skip: Check,
-    *,
-    checkout: Path | None,
+    docker_exe: str | None, sandbox_image: str, _pass: Check, _warn: Check, _skip: Check
 ) -> None:
     """Host-side runtime check: the image must bake the marker."""
     _warn = _warning_sink(_warn, "sandbox.runtime-marker", subject=sandbox_image)
@@ -2177,9 +2159,7 @@ def _check_image_bakes_runtime_marker(
     if "BOOLEY_CONTAINER=1" in env_list:
         _pass(f"{sandbox_image} bakes BOOLEY_CONTAINER=1 (runtime marker)")
     else:
-        _warn(
-            f"{sandbox_image} does not bake BOOLEY_CONTAINER=1 — {_runtime_marker_fix(checkout)}"
-        )
+        _warn(f"{sandbox_image} does not bake BOOLEY_CONTAINER=1 — {_RUNTIME_MARKER_FIX}")
 
 
 # Shown wherever a Claude session cannot grade the gateway it was deliberately kept from.
@@ -3619,7 +3599,9 @@ def _run_project_checks(
 
     _check_ticket_leftovers(project.common_booley_dir, reporter.warn_)
     _check_unclassified_paths(project.booley_dir, project.common_booley_dir, reporter)
-    _check_handle_map_size(project.common_booley_dir, project.project_root, reporter.warn_)
+    _check_handle_map_size(
+        project.common_booley_dir, (sandbox or project).project_root, reporter.warn_
+    )
     _check_project_gitignore(
         project.booley_dir,
         project.common_booley_dir,
@@ -3757,37 +3739,20 @@ def _check_leftover_guidance(booley_dir: Path, _warn: Check) -> None:
         warning(f"leftover Ticket guidance in {path}", fix)
 
 
-_HANDLE_MAP_VSCODE = (
-    "stop the Sandbox through Dev Containers, then reopen the folder in the container"
-)
-
-
 def _handle_map_restart(project_root: Path) -> str:
     """Name the smallest step that restarts the MCP server, which prunes handles at start.
 
     The server starts from ``postStartCommand``, so stopping and resuming the
-    container restarts it. ``booley session down`` would remove a headless
-    container, and refuses a running VS Code one, so neither owner is told to
-    run it. Inside the Sandbox, or when the owner cannot be found, both steps
-    are named.
+    container restarts it without removing the Sandbox container (as
+    ``booley session down`` would).
     """
-    attachment = None
-    if not runtime_context.inside_session_runtime():
-        try:
-            attachment = session_runtime.sandbox_attachment(project_root)
-        except session_runtime.SessionError:
-            attachment = None
-    if attachment is Attachment.VSCODE:
-        return _HANDLE_MAP_VSCODE
-    if attachment is Attachment.HEADLESS:
-        name = quote_arg(session_runtime.session_container_name(project_root))
-        return f"run `docker stop {name}`, then `booley session up` on the host"
     if runtime_context.in_hand_written_sandbox():
         return "stop this Sandbox, then start it again"
-    return (
-        f"in VS Code, {_HANDLE_MAP_VSCODE}; headless, stop the Sandbox container "
-        "with `docker stop`, then run `booley session up` on the host"
-    )
+    if runtime_context.inside_session_runtime():
+        return "stop the Sandbox container with `docker stop`, then run `booley session up` on the host"
+    owner = runtime_context.linked_worktree_owner(project_root) or project_root
+    name = quote_arg(session_runtime.session_container_name(owner))
+    return f"run `docker stop {name}`, then `booley session up` on the host"
 
 
 def _check_handle_map_size(booley_dir: Path, project_root: Path, _warn: Check) -> None:

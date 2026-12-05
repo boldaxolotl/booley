@@ -163,13 +163,13 @@ async def test_job_creation_allocates_handles_and_broken_maps_do_not_gate_execut
 
 
 @pytest.mark.asyncio
-async def test_job_progress_follows_symlinked_booley_dir_entry(context, tmp_path, monkeypatch):
-    """Progress behind a Job report is read and repaired through the linked entry."""
+async def test_job_progress_refuses_symlinked_booley_dir_entry(context, tmp_path, monkeypatch):
+    """Progress behind a symlinked ``.booley`` entry is refused like any other symlink."""
     real = tmp_path / "real-booley-dir"
     entry = tmp_path / "project" / ".booley"
     entry.parent.mkdir()
-    real.mkdir()  # the pin needs an existing target
-    symlink_or_skip(entry, real)
+    real.mkdir()
+    symlink_or_skip(entry, real, target_is_directory=True)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(entry / "runtime"))
     monkeypatch.setattr(job_results, "project_booley_dir", lambda: entry)
     rec = job_records.JobRecord("run-1", "sim", utc_now_rfc3339(), JOB_TIMEOUT)
@@ -190,30 +190,10 @@ async def test_job_progress_follows_symlinked_booley_dir_entry(context, tmp_path
         encoding="utf-8",
     )
 
-    partial = job_results.JobRepository().progress_for_run("sim", "run-1")
-    assert partial is not None
-    assert partial["partial"] is True
+    assert job_results.JobRepository().progress_for_run("sim", "run-1") is None
 
-    unfinished = checkpoint.read_text(encoding="utf-8")
-    JobLifecycle().reconcile_orphaned()  # the PID-less record reads as failed
-    assert json.loads(checkpoint.read_text(encoding="utf-8"))["phase"] == "aborted"
-
-    # The supervisor repairs it too, when its own child exits with it unfinished.
-    live = dataclasses.replace(
-        context,
-        jobs_root=entry / "runtime" / "jobs",
-        subprocess_env_overrides={"BOOLEY_RUNTIME_DIR": str(entry / "runtime")},
-    )
-    script = f"""
-        import os, pathlib
-        text = {unfinished!r}.replace("run-1", os.environ["BOOLEY_RUN_ID"])
-        pathlib.Path({str(checkpoint)!r}).write_text(text, encoding="utf-8")
-        raise SystemExit(1)
-    """
-    await JobLifecycle().submit_and_wait(
-        "sim", command(script), JOB_TIMEOUT, context=live, wait_seconds=WAIT_TIMEOUT
-    )
-    assert json.loads(checkpoint.read_text(encoding="utf-8"))["phase"] == "aborted"
+    JobLifecycle().reconcile_orphaned()
+    assert json.loads(checkpoint.read_text(encoding="utf-8"))["phase"] == "running"
 
 
 @pytest.mark.asyncio

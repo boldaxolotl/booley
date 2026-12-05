@@ -183,7 +183,7 @@ def resolution(_adr0039_lenient_selection):
 
     Without it, preparation would shell out to a real ``fusesoc run --setup``
     against a project with no ``.core``. The stub resolves from the handle's
-    Project Root, so a baseline worktree resolves its own files; tests bend the
+    Project Root, so a baseline commit export resolves its own files; tests bend the
     answer through the yielded ``_Resolution``.
     """
     resolution = _Resolution()
@@ -408,7 +408,7 @@ def _commit_project(tmp_path: Path) -> None:
         b".booley/.runtime/\nreports/\nruntime/\nfake_vivado.py\nrun*.json\nvivado_calls.jsonl\n"
     )
     _git(tmp_path, "init", "-q")
-    # Pin LF line endings so the baseline worktree matches the fixture bytes on Windows (core.autocrlf=true).
+    # Pin LF line endings so the baseline export matches the fixture bytes on Windows (core.autocrlf=true).
     _git(tmp_path, "config", "core.autocrlf", "false")
     _git(tmp_path, "config", "user.email", "t@example.com")
     _git(tmp_path, "config", "user.name", "Test")
@@ -433,7 +433,7 @@ def test_baseline_runs_the_candidate_target_at_the_baseline_revision(
         == ".booley/.runtime/edalize/fpga/default-baseline/run.log"
     )
     assert (tmp_path / report["baseline_metrics"]["log_path"]).is_file()
-    # Resolution saw the candidate Project, then the baseline worktree's copy.
+    # Resolution saw the candidate Project, then the baseline export's copy.
     roots = [root.resolve() for selector, root, _ in resolution.seen if selector == "default"]
     assert roots[0] == tmp_path.resolve()
     assert any(root != tmp_path.resolve() for root in roots)
@@ -1585,7 +1585,7 @@ def test_fpga_baseline_materializes_project_topologies(
     assert (report["baseline_target"], report["candidate_target"]) == ("fpga_core", "fpga_core")
     assert report["baseline_target_identity"] == report["candidate_target_identity"]
     assert report["candidate_target_identity"].endswith("#fpga_core")
-    # The candidate ran back in the Project, not in the baseline worktree.
+    # The candidate ran back in the Project, not in the baseline export.
     assert (root / report["metrics"]["artifacts"]["live_dirs"]["build"]).is_dir()
 
 
@@ -1764,7 +1764,7 @@ def test_baseline_summary_rows_notes_and_result(
     assert f"{_RED}CRITICAL\x1b[0m" in printed
     assert f"{_RED}ERROR\x1b[0m" in printed
     assert f"{_DIM}Δ +1.0%" in printed, "the delta sub-row is dimmed on the console"
-    # The baseline ran in a worktree that is gone: its report paths would point at the
+    # The baseline ran in an export that is gone: its report paths would point at the
     # current run's files.
     for target, snippet in (
         ("default", "ERROR: baseline broke"),

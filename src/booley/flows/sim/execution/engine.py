@@ -27,7 +27,6 @@ from booley.config.tests_toml_rules import (
     validate_env_table,
 )
 from booley.core.booley_dir import BOOLEY_DIR_NAME
-from booley.core.booley_dir_links import lexical_booley_path
 from booley.flows import edam as edam_layer
 from booley.flows import source_paths
 from booley.flows.base import SubprocessResult
@@ -96,7 +95,6 @@ from booley.flows.sim.live_progress import (
     observe_stage,
     prepare_attempt_log,
 )
-from booley.flows.sim.record_reports import simulation_booley_dir
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputError,
     declared_runtime_inputs,
@@ -485,13 +483,8 @@ class PreparedOrdinaryGroup:
         identities: set[Path] = set()
         root = self._attempt.prepared.build_root.resolve()
         project_root = self._handle.project_root.resolve()
-        # The Booley Directory entry spelled under the resolved root, so sources that
-        # physically sit behind a symlinked entry stay project-relative (#2191).
-        entry = simulation_booley_dir(self._handle.project_root)
-        booley_dir = None if entry is None else entry.parent.resolve() / entry.name
         for item in self._attempt.prepared.resolved.files:
             source = item.absolute(root)
-            source = lexical_booley_path(booley_dir, source)
             try:
                 if not source.is_file() or not source.is_relative_to(project_root):
                     raise SimulationBuildSlotError(

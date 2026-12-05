@@ -7,13 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from booley.core.booley_dir_links import lexical_booley_path
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.artifact_durability import discard_published_staging
 from booley.flows.baseline_worktree import git_full_sha
 from booley.flows.sim.record_files import read_bounded
 from booley.flows.sim.record_layout import RECORD_DIRECTORY, refuse_older_manifest_path
-from booley.flows.sim.record_reports import simulation_booley_dir
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 
@@ -42,8 +40,6 @@ class ValidatedResumeManifest:
 
     candidate: ValidatedManifestNode
     target_handles: tuple[TargetHandle, ...]
-    # The one symlinked Booley Directory entry this manifest was read through (#2191).
-    booley_dir: Path | None = None
 
     @property
     def path(self) -> Path:
@@ -87,10 +83,7 @@ def validate_resume_manifest(
         raise SimulationRecordIntegrityError(
             "--resume-from must name one exact record/manifest.json"
         )
-    booley_dir = simulation_booley_dir(project_root)
-    # A copied physical path names the same lexical origin, so receipts stay consistent.
-    canonical = lexical_booley_path(booley_dir, canonical)
-    candidate = _load_node(canonical, booley_dir)
+    candidate = _load_node(canonical)
     if candidate.manifest.document["prerequisites"]:
         raise SimulationRecordIntegrityError(
             "this Simulation Record measured Cycle Counts against a baseline revision, "
@@ -105,7 +98,7 @@ def validate_resume_manifest(
         raise SimulationRecordIntegrityError(
             f"resolved Target identity disagrees with manifest: {target['selector']}"
         )
-    return ValidatedResumeManifest(candidate, (handle,), booley_dir)
+    return ValidatedResumeManifest(candidate, (handle,))
 
 
 def _verify_revision(root: Path, target: Mapping[str, str]) -> None:
@@ -125,11 +118,9 @@ def _origin_invocation(path: Path) -> Path:
     return path.parents[3]
 
 
-def _load_node(path: Path, booley_dir: Path | None) -> ValidatedManifestNode:
+def _load_node(path: Path) -> ValidatedManifestNode:
     discard_published_staging(path)
-    raw = read_bounded(
-        path, limit=MANIFEST_MAX_BYTES, error=SimulationRecordIntegrityError, booley_dir=booley_dir
-    )
+    raw = read_bounded(path, limit=MANIFEST_MAX_BYTES, error=SimulationRecordIntegrityError)
     try:
         manifest = decode_simulation_record_manifest(raw)
     except UnsupportedSimulationRecordFormatError as exc:

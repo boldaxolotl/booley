@@ -107,7 +107,7 @@ def _configured_outputs(value: object, table: tuple[str, ...] = ()) -> list[Path
 
 def _booley_copy_roots(directory: Path) -> list[Path]:
     """Known disposable copies in one authoritative or checkout Booley Directory."""
-    from booley.core.booley_dir_parts import RETIRED_GOALS_DIR
+    from booley.core.booley_dir_parts import RETIRED_BASELINE_WORKTREE_DIR, RETIRED_GOALS_DIR
     from booley.core.booley_layout import (
         GOAL_RECORD_LOGS_DIR,
         JOB_LOGS_DIR_NAME,
@@ -127,7 +127,7 @@ def _booley_copy_roots(directory: Path) -> list[Path]:
             JOB_LOGS_DIR_NAME,
         )
     ]
-    roots.extend(directory.glob(".baseline-wt-*"))
+    roots.extend(directory.glob(RETIRED_BASELINE_WORKTREE_DIR))
     goals = directory / RETIRED_GOALS_DIR
     for child in goals.iterdir() if goals.is_dir() else ():
         if not is_goal_record_name(child.name):

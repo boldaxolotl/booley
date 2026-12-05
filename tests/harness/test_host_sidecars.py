@@ -417,11 +417,18 @@ def test_active_sessions_block_stale_replacement(
     assert result.findings[-1].state is _ERROR
     assert (
         "booley-session-vscode (Project /projects/a; "
-        "close its VS Code window or stop it with Dev Containers)"
+        "run `docker stop booley-session-vscode` and `docker rm booley-session-vscode`)"
     ) in detail
     assert (f"{headless} (Project {root}; run `booley session down --project {root}`)") in detail
+    assert "VS Code" not in detail
+    assert "Dev Containers" not in detail
     assert "/projects/elsewhere" not in detail
     assert not any(call[0] == "rm" or call[:2] == ["network", "rm"] for call in docker.calls)
+
+    docker.containers.pop("booley-session-vscode")
+    docker.containers.pop(headless)
+    cleared = sidecars.reconcile_sidecars(_POLICY, Intent.ENSURE)
+    assert all(finding.state is not _ERROR for finding in cleared.findings)
 
 
 @pytest.mark.parametrize(
@@ -974,11 +981,11 @@ def test_unproxied_bootstrap_keeps_proxy_while_sandboxes_exist(
     _leftover_egress(docker, reaper=False)
     if blocker == "running":
         _add_session(docker, "booley-session-a", networks=(_NETWORK,))
-        # The fake Session carries the VS Code folder label: `session down` refuses it.
+        # A leftover container carrying the devcontainer folder label is ignored by `session down`.
         expected = [
             "booley-session-a",
             "/projects/a",
-            "close its VS Code window or stop it with Dev Containers",
+            "run `docker stop booley-session-a` and `docker rm booley-session-a`",
         ]
     elif blocker == "parked-predecessor":
         name = "booley-session-a-pre-refresh"
@@ -1128,7 +1135,10 @@ def test_restarting_predecessor_is_listed_once(docker: FakeDocker) -> None:
 
     proxy = _row(result, "proxy")
     assert proxy.state is _ERROR
-    assert proxy.detail.count(name) == 1, "an active predecessor must not also be listed parked"
+    assert proxy.detail.count(f"{name} (Project ") == 1, (
+        "an active predecessor must not also be listed parked"
+    )
+    assert "parked by" not in proxy.detail
 
 
 def test_unproxied_reaper_image_error_skips_retirement(docker: FakeDocker) -> None:

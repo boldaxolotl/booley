@@ -65,14 +65,11 @@ def stealth_core_root(project_root: Path | str) -> Path:
 def stealth_core_relative(project_root: Path | str, path: Path) -> str | None:
     """Return *path* below the stealth core root as POSIX text, or ``None``.
 
-    ``<root>/.booley`` may be a symlink to another directory, so the same core
-    is spelled ``<root>/.booley/cores/x.core`` by callers that walk the Project
-    and ``<target>/cores/x.core`` by those that hold a resolved path (the Target
-    catalog, the core-library plan).  Both spellings of the root are accepted;
-    the lexical one is tried first, so a stealth core in the plain layout costs
-    no ``resolve()`` (any other path pays one).
-    *path* itself is never resolved: a ``.core`` link inside the root that
-    points elsewhere stays outside it.
+    Both the lexical and resolved spellings of ``<root>/.booley/cores`` are
+    accepted so an aliased Project Root or a linked ``cores`` directory beneath
+    a real ``.booley`` matches callers that hold a resolved path (the Target
+    catalog, the core-library plan). *path* itself is never resolved: a
+    ``.core`` link inside the root that points elsewhere stays outside it.
     """
     core_root = stealth_core_root(project_root)
     for base in (core_root, core_root.resolve()):

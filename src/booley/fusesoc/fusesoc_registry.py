@@ -52,7 +52,6 @@ from fusesoc.vlnv import Vlnv
 
 from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
-from booley.core.booley_dir_links import resolve_through_entry
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.host_shell import quote_arg
 from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
@@ -92,10 +91,10 @@ _IMPLICIT_TARGET = "default"
 # unearthed under these are resolution artifacts, not authored design-description.
 _BUILD_DIR_NAMES = frozenset({"build", "_build", ".runtime"})
 
-# The Booley Directory (``.booley``). It holds transient checkouts — per-ticket git
-# worktrees (``.booley/worktrees/<name>``) and ephemeral baseline
-# worktrees (``.booley/.baseline-wt-*``) — each a full clone carrying a
-# COPY of the project's ``.core`` files with the same VLNV. A stale copy left
+# The Booley Directory (``.booley``). It holds linked git worktrees
+# (``.booley/t3-worktrees/``, ``.booley/worktrees/<name>``, and leftover
+# ``.booley/.baseline-wt-*`` checkouts from older releases) — each a full clone
+# carrying a COPY of the project's ``.core`` files with the same VLNV. A stale copy left
 # there shadows the core at the Project Root in FuseSoC's recursive ``--cores-root`` scan
 # (silently building the worktree's RTL, not ``/work``'s) and collapses under
 # Booley's own version-dedup (:func:`_enumerate_all`). With one exception
@@ -212,8 +211,9 @@ def discover_cores(project_root: Path | str) -> list[Path]:
     are skipped — a ``.core`` copied there by a prior resolution is an
     artifact, not a source.
     The rest of the Booley Directory (:data:`_STATE_DIR_NAME`) is skipped:
-    its per-ticket / baseline git worktrees carry stale VLNV-colliding copies of
-    the project's cores that must never shadow the authored source. Directories
+    linked git worktrees (and leftover ``.baseline-wt-*`` checkouts from older
+    releases) carry stale VLNV-colliding copies of the project's cores that
+    must never shadow the authored source. Directories
     carrying a ``FUSESOC_IGNORE`` marker file are skipped as well, mirroring
     FuseSoC's own library-scanner convention, so vendored third-party cores
     (with their unresolvable deps and colliding Target names) stay out of the
@@ -1240,15 +1240,13 @@ def canonical_project_path(project_root: Path | str, path: Path | str) -> str:
     the repository. Consumers that edit files or compare them with Git output
     need the tracked target path, not the resolution-link spelling. Paths that
     resolve outside the project stay absolute so they cannot masquerade as
-    project-owned files. A path spelled through a symlinked Booley Directory
-    keeps its ``.booley/...`` spelling; any other route into the entry's target
-    stays absolute.
+    project-owned files.
     """
     root = Path(project_root).resolve()
     candidate = Path(path)
     if not candidate.is_absolute():
         candidate = root / candidate
-    resolved = resolve_through_entry(root / BOOLEY_DIR_NAME, candidate)
+    resolved = candidate.resolve()
     try:
         return resolved.relative_to(root).as_posix()
     except ValueError:
