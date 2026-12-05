@@ -56,6 +56,7 @@ XDG configuration, and caches keep their names.
   separately from the host-authority checks (Docker sockets, host EDA
   configuration, SSH credentials) and the mounted-Vivado checks, which run
   whatever the identity result.
+
 ## Amendments (2026-12-04)
 
 Recorded while implementing
