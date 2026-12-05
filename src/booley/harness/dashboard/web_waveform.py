@@ -1,11 +1,11 @@
-"""The Dashboard's waveform routes: view record, default open, trace info, window, and point queries.
+"""The Dashboard's waveform routes: view record, default open, trace info, window, point, scope, and link.
 
 These routes answer only for a trace one of the worktree's own B-Wave sessions, view records, or
 finished Simulation Jobs names (a Job names the waveforms its Test Runs recorded), from a store
 that is already built; nothing is built and no other trace is read. Their engine processes run
-through one ``EngineQueries``, which bounds how many run, for how long, and (for window and point
-queries) how much output they may buffer: at most 256 ``row`` parameters, ``columns`` up to 8,192,
-and 16 MiB of serialized stdout (refused with HTTP 413 if exceeded).
+through one ``EngineQueries``, which bounds how many run, for how long, and (for window, point,
+and scope queries) how much output they may buffer: at most 256 ``row`` parameters, ``columns`` up
+to 8,192, and 16 MiB of serialized stdout (refused with HTTP 413 if exceeded).
 """
 
 from __future__ import annotations
@@ -17,8 +17,8 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO, Any
 
@@ -27,7 +27,13 @@ from starlette.datastructures import QueryParams
 from booley.bwave import view_records, view_url, waveform_store
 from booley.bwave.sessions import session_store
 from booley.bwave.waveform_store import inspect_store
-from booley.core.boundary import require_dict, require_int, require_list, require_str_value
+from booley.core.boundary import (
+    BoundaryError,
+    require_dict,
+    require_int,
+    require_list,
+    require_str_value,
+)
 from booley.flows.sim.record_reports import projection_traces
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.dashboard.web_snapshot import finished_sim_runs
@@ -506,11 +512,8 @@ def default_view_target(
         selection = view_url.default_view_selection(str(worktree), str(store), data)
     except view_url.ViewUrlError as exc:
         raise WaveformRefusedError(409, f"cannot open default waveform view: {exc}") from exc
-    target = view_url.view_url(selection)
-    if len(origin + target) <= view_url.MAX_INLINE_URL_LENGTH:
-        return target
     try:
-        return view_records.write_view_record(worktree, selection).url
+        return view_records.build_view_link(worktree, selection, origin=origin).url
     except (view_records.ViewRecordError, OSError) as exc:
         raise WaveformRefusedError(500, f"cannot store waveform view record: {exc}") from exc
 
@@ -695,3 +698,69 @@ def point(
         status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
         raise WaveformRefusedError(status, f"B-Wave refused the point: {_engine_error(done)}")
     return _decode_point(done.stdout, query.tick, at_end=query.at_end)
+
+
+def _scope_options(params: QueryParams) -> tuple[str, ...]:
+    values = params.getlist("scope")
+    if len(values) > 1:
+        raise WaveformRefusedError(400, "scope: must appear at most once")
+    try:
+        return waveform_store.scope_options(values[0] if values else None)
+    except ValueError as exc:
+        raise WaveformRefusedError(400, str(exc)) from exc
+
+
+def scope_command(binary: str, store: Path, options: tuple[str, ...]) -> list[str]:
+    """The engine's direct-children scope listing command; the store follows ``--``."""
+    return [binary, "list", *options, "--", str(store)]
+
+
+def scope(
+    queries: EngineQueries, recorded: RecordedTraces, worktree: Path, params: QueryParams
+) -> bytes:
+    """List one scope's direct child scopes and signals as JSON using the window route's bounds."""
+    store = _named_store(worktree, params.get("trace"), recorded)
+    options = _scope_options(params)
+    command = scope_command(_native_binary(), store, options)
+    done = queries.run(
+        command, timeout_s=WINDOW_TIMEOUT_S, view=None, max_output_bytes=MAX_WINDOW_OUTPUT_BYTES
+    )
+    if done.returncode != 0:
+        status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
+        raise WaveformRefusedError(
+            status, f"B-Wave refused the scope listing: {_engine_error(done)}"
+        )
+    return done.stdout
+
+
+def _matches_worktree(worktree: Path, raw_worktree: str) -> bool:
+    try:
+        candidate = Path(raw_worktree)
+        return candidate.is_absolute() and candidate.resolve() == worktree.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def view_link(
+    recorded: RecordedTraces, worktree: Path, body: Mapping[str, Any], *, origin: str
+) -> dict[str, Any]:
+    """Validate a JSON view selection for a named trace and return an inline or view-record URL."""
+    try:
+        selection = view_records.parse_selection(body)
+    except (BoundaryError, view_url.ViewUrlError) as exc:
+        raise WaveformRefusedError(400, str(exc)) from exc
+    if selection.end > _U64_MAX:
+        raise WaveformRefusedError(400, f"ticks: must be between 0 and {_U64_MAX}")
+    if len(selection.all_rows) > view_records.MAX_VIEW_ROWS:
+        raise WaveformRefusedError(400, f"row: at most {view_records.MAX_VIEW_ROWS} rows per view")
+    if any("\0" in row.name for row in selection.all_rows):
+        raise WaveformRefusedError(400, "row: must not contain a NUL character")
+    if not _matches_worktree(worktree, selection.worktree):
+        raise WaveformRefusedError(400, "selection worktree must match the target worktree")
+    store = _named_store(worktree, selection.trace, recorded)
+    canonical = replace(selection, worktree=str(worktree), trace=str(store))
+    try:
+        built = view_records.build_view_link(worktree, canonical, origin=origin)
+    except (view_records.ViewRecordError, OSError) as exc:
+        raise WaveformRefusedError(500, f"cannot store waveform view record: {exc}") from exc
+    return {"url": built.url, "record": built.record_id}
