@@ -118,6 +118,10 @@ SHARED_FALLBACK_CASES: tuple[str, ...] = (
     "core_vlogdefine_default",
     "target_param_override",
     "target_param_append_override",
+    "snapshot_unsafe_vlogdefine",
+    "snapshot_unsafe_file_param",
+    "duplicate_table_key",
+    "malformed_core_non_string_key",
     "xdg_fusesoc_conf",
     "committed_malformed_fusesoc_conf",
     "committed_library_fusesoc_conf",
@@ -198,6 +202,9 @@ def clean_reuse_env(
     home.mkdir(parents=True, exist_ok=True)
     xdg.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     if with_pdk:
         pdk = write_temp_pdk(tmp_path / "_pdk")
@@ -473,7 +480,46 @@ def _mutate_hdl_and_env_case(case: str, ctx: _FallbackCtx) -> bool:
     return True
 
 
+def _mutate_snapshot_and_table_case(case: str, ctx: _FallbackCtx) -> bool:
+    if case in ("snapshot_unsafe_vlogdefine", "snapshot_unsafe_file_param"):
+        mutated = copy.deepcopy(dict(ctx.payload))
+        mutated["recipe"]["snapshot"]["parameters"] = (
+            {"LOAD": {"datatype": "str", "paramtype": "vlogdefine", "default": "$readmemh"}}
+            if case == "snapshot_unsafe_vlogdefine"
+            else {"ROM": {"datatype": "file", "paramtype": "vlogparam", "default": "/etc/passwd"}}
+        )
+        write_stored_measurement(
+            ctx.project,
+            run_id="measure-snap-param",
+            flow=ctx.flow,
+            identity=ctx.identity,
+            payload=ctx.rehash_snapshot(mutated),
+            started_at=utc_stamp(2),
+            finished_at=utc_stamp(3),
+        )
+        return True
+    if case == "duplicate_table_key":
+        doc = json.loads(ctx.store_path.read_text("utf-8"))
+        err_table = copy.deepcopy(doc["tables"][0])
+        err_table["results"] = [{"metric": "m", "verdict": "error"}]
+        doc["tables"] = [err_table, doc["tables"][0]]
+        ctx.store_path.write_text(json.dumps(doc), encoding="utf-8")
+        return True
+    if case == "malformed_core_non_string_key":
+        ignored = ctx.project / "ignored_cores"
+        ignored.mkdir(parents=True, exist_ok=True)
+        (ignored / "FUSESOC_IGNORE").write_bytes(b"")
+        (ignored / "extra.core").write_bytes(
+            b"CAPI=2:\nname: acme:lib:badkey:1\nfilesets:\n  rtl:\n    1: oops\n"
+        )
+        _recommit_and_store(ctx)
+        return True
+    return False
+
+
 def _mutate_param_and_conf_case(case: str, ctx: _FallbackCtx) -> bool:
+    if _mutate_snapshot_and_table_case(case, ctx):
+        return True
     if case in (
         "core_vlogdefine_default",
         "target_param_override",
@@ -492,11 +538,7 @@ def _mutate_param_and_conf_case(case: str, ctx: _FallbackCtx) -> bool:
                 f"targets:\n  default:\n    {key}:\n      - 'LOAD=$readmemh'\n"
             )
         (ctx.project / "extra.core").write_bytes(body.encode("utf-8"))
-        mutated = copy.deepcopy(dict(ctx.payload))
-        mutated["recipe"]["snapshot"]["parameters"] = {
-            "LOAD": {"datatype": "str", "paramtype": "vlogdefine", "default": "$readmemh"}
-        }
-        _recommit_and_store(ctx, ctx.rehash_snapshot(mutated))
+        _recommit_and_store(ctx)
         return True
     if case == "xdg_fusesoc_conf":
         conf = ctx.env["xdg"] / "fusesoc" / "fusesoc.conf"

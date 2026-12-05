@@ -2084,6 +2084,9 @@ def test_baseline_reuses_stored_measurement_run(
     )
 
     project, sha, _env, payload = _init_reuse_fpga_repo(tmp_path, monkeypatch)
+    managed = project / ".booley" / ".managed" / "project-git-hooks.pyz"
+    managed.parent.mkdir(parents=True, exist_ok=True)
+    managed.write_bytes(b"zip")
     vivado = FakeVivado.install(monkeypatch, project, tmp_path / "vivado")
     run_id = f"measure-{verdict}-1"
     write_stored_measurement(
@@ -2256,6 +2259,10 @@ def _apply_fpga_fallback_case(
         "core_vlogdefine_default",
         "target_param_override",
         "target_param_append_override",
+        "snapshot_unsafe_vlogdefine",
+        "snapshot_unsafe_file_param",
+        "duplicate_table_key",
+        "malformed_core_non_string_key",
         "env_dependent_xdc",
         "vivado_home_init_tcl",
         "xdg_fusesoc_conf",

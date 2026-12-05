@@ -25,9 +25,9 @@ options, logs, exit codes), see [Running Flows](FLOW_REFERENCE.md).
     >
     > *"Try the `max_frequency` profile on `synth_core` and tell me what Fmax it reaches."*
 
-3. **Read the result.** The agent runs synthesis at the current code and,
-   when you gave a revision, again at that revision, then reports the area,
-   timing and verdict of each Target with the change in percent.
+3. **Read the result.** The agent reports the area, timing, and verdict of each
+   Target, plus percentage changes against the baseline when you gave a
+   revision.
 
 To reproduce a run yourself inside the Sandbox:
 
@@ -47,8 +47,8 @@ the baseline build too:
 | `frontend` | `--frontend <sv2v\|slang>` | How SystemVerilog is read. Default: `sv2v`; switch only when it fails. See [RTL frontend](#rtl-frontend-sv2v-vs-slang). |
 | `slang_options` | none | Options passed unchanged to the `slang` frontend. Add `--single-unit` when the RTL relies on macros from a header included only once at the top of the file list. |
 | `advanced_settings_yosys`, `advanced_settings_openroad` | the expert options | Override single settings of the profile. See [Optimization profiles](#optimization-profiles). |
-| none | `--baseline <git-ref>` | Compare the Target against that revision and add the change in percent to every row, reusing a matching stored Measurement Run when eligible or running fresh. Fresh baseline timing reports are kept beside the current run's; the JSON report names both. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
-| none | `--no-cache` | Run OpenROAD even when [its results could be reused](#reusing-earlier-runs) and run `--baseline` fresh instead of reusing a stored Measurement Run. |
+| none | `--baseline <git-ref>` | Compare the Target against that revision and add the change in percent to every row. Fresh baseline timing reports are kept beside the current run's; the JSON report names both. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
+| none | `--no-cache` | Run OpenROAD even when [its results could be reused](#reusing-earlier-runs) and run `--baseline` fresh instead of reusing a stored [Measurement Run](METRIC-DRIVEN-DEVELOPMENT.md#measure-a-commit). |
 
 ## Reading results
 
@@ -56,7 +56,7 @@ The run prints one row per Target. Example (Yosys and OpenROAD), with
 `--baseline main`:
 
 ```text
-baseline: main (fresh)
+baseline: a1b2c3d (fresh)
   Target       Area       Δ       Crit path   Δ       Fmax      Setup slack   Time    Status
   ──────────   ────────   ─────   ─────────   ─────   ───────   ───────────   ─────   ──────
   synth_core   45.2 kGE   +2.7%   2,380 ps    +3.5%   420 MHz   +0.120 ns     61.0s   PASS
@@ -277,8 +277,8 @@ SDC files that use Tcl beyond plain constraint commands (variables, `set`,
 `expr`, `source`, `;`) always run OpenROAD, as do runs outside the Sandbox,
 a library that includes other files, and a preloaded library (`LD_PRELOAD`). The stored results survive
 cleaning the Target's build directory. Pass `--no-cache`, or ask the agent
-for a fresh run, to run OpenROAD anyway, bypass stored Measurement Run baseline
-reuse, and replace the stored OpenROAD results.
+for a fresh run, to run OpenROAD anyway, run `--baseline` fresh instead of
+reusing a stored Measurement Run, and replace the stored OpenROAD results.
 
 ## Fast logical estimates
 

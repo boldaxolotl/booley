@@ -3230,6 +3230,9 @@ class TestBaselineFlow:
             recipe_snapshot=snapshot,
         )
         payload = synth_baseline_payload(baseline_metrics)
+        managed = synth_cli.project / ".booley" / ".managed" / "project-git-hooks.pyz"
+        managed.parent.mkdir(parents=True, exist_ok=True)
+        managed.write_bytes(b"zip")
         return sha, env, payload
 
     @pytest.mark.parametrize("verdict", ["met", "unmet"])
@@ -3426,6 +3429,10 @@ class TestBaselineFlow:
             "core_vlogdefine_default",
             "target_param_override",
             "target_param_append_override",
+            "snapshot_unsafe_vlogdefine",
+            "snapshot_unsafe_file_param",
+            "duplicate_table_key",
+            "malformed_core_non_string_key",
             "env_dependent_sdc",
             "xdg_fusesoc_conf",
             "committed_malformed_fusesoc_conf",

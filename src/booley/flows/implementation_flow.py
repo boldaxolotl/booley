@@ -291,6 +291,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             self_compare_verb=self._self_compare_verb,
             reconstruct_metrics=self._reconstruct_baseline_metrics,
             payload_matches=self._baseline_payload_matches,
+            dry_run=bool(self.args.dry_run),
         )
 
     def _begin_run(self, targets: list[str], /) -> None:

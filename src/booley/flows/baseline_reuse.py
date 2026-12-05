@@ -87,6 +87,7 @@ _READMEM_LITERAL_RE = re.compile(r'^\(\s*"([^"\r\n]+)"\s*,')
 _VHDL_FILE_RE = re.compile(r"(?i)\bfile_open\b|\bfile\b[^\r\n;]*\bis\b")
 _STEALTH_ERRORS = (
     OSError,
+    RuntimeError,
     ValueError,
     KeyError,
     TypeError,
@@ -163,6 +164,8 @@ _UNSCRUBBED_ENV_PREFIXES = (
     "_RDI_",
     "HDI_",
 )
+_BOOLEY_SOURCE_ROOT = Path(__file__).resolve().parents[2]
+_SANDBOX_DEFAULT_PYTHONUSERBASE = "/home/agent/.local"
 _FLOW_REQUEST_FIELDS = frozenset(f.name for f in dataclasses.fields(FlowRequest)) | {
     "baseline",
     "no_cache",
@@ -178,6 +181,19 @@ class ReusedBaseline(Generic[MetricsT]):
     short_sha: str
     metrics_by_candidate: dict[str, MetricsT]
     self_compare_warning: str | None = None
+    toolchain_verified: bool = True
+
+    def planning_disclosure(self) -> str:
+        """Return the planning disclosure line for this reused or candidate baseline."""
+        if self.toolchain_verified:
+            return (
+                f"Baseline reused from Measurement Run {self.run_id} ({self.short_sha}); "
+                "no baseline worktree or EDA execution planned."
+            )
+        return (
+            f"Baseline reuse candidate: Measurement Run {self.run_id} ({self.short_sha}); "
+            "toolchain match verified at execution (no baseline worktree planned)."
+        )
 
 
 def self_compare_warning_text(verb: str) -> str:
@@ -300,11 +316,28 @@ def snapshot_matches_common(
     return snapshot if recipe_snapshot_fingerprint(snapshot) == stored_fp else None
 
 
+def _pythonpath_is_booley_only(value: str) -> bool:
+    entries = [part for part in value.split(os.pathsep) if part]
+    if not entries:
+        return True
+    try:
+        return all(Path(part).resolve() == _BOOLEY_SOURCE_ROOT for part in entries)
+    except OSError:
+        return False
+
+
 def _caller_env_is_clean() -> bool:
+    in_sandbox = bool(os.environ.get("BOOLEY_CONTAINER"))
     for name, value in os.environ.items():
         if name == "IFS" or name.startswith("BASH_FUNC_"):
             return False
-        if value and (name in _UNSCRUBBED_ENV_EXACT or name.startswith(_UNSCRUBBED_ENV_PREFIXES)):
+        if not value:
+            continue
+        if name == "PYTHONPATH" and _pythonpath_is_booley_only(value):
+            continue
+        if name == "PYTHONUSERBASE" and in_sandbox and value == _SANDBOX_DEFAULT_PYTHONUSERBASE:
+            continue
+        if name in _UNSCRUBBED_ENV_EXACT or name.startswith(_UNSCRUBBED_ENV_PREFIXES):
             return False
     return True
 
@@ -409,6 +442,27 @@ def _booley_hooks_are_clean(project_root: Path, full_sha: str, booley_commit: st
     return not any(f"{prefix}{candidate}".encode() in rows for candidate in _HOOK_CANDIDATES)
 
 
+def _walk_snapshot_dir_has_additions(entry: Path, src: Path, committed: set[str]) -> bool:
+    had_error = False
+
+    def on_error(_exc: OSError) -> None:
+        nonlocal had_error
+        had_error = True
+
+    for dirpath, dirnames, filenames in os.walk(entry, followlinks=False, onerror=on_error):
+        if had_error:
+            return True
+        dirnames[:] = [d for d in dirnames if d not in {".git", ".venv", "__pycache__"}]
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            child = base / name
+            if (child.is_symlink() or not child.is_dir()) and (
+                child.relative_to(src).as_posix() not in committed
+            ):
+                return True
+    return had_error
+
+
 def _live_snapshot_has_additions(project_root: Path, full_sha: str) -> bool:
     try:
         src = resolve_checkout_booley_dir(project_root)
@@ -422,20 +476,15 @@ def _live_snapshot_has_additions(project_root: Path, full_sha: str) -> bool:
         if name.startswith(f"{BOOLEY_DIR_NAME}/".encode())
     }
     for rel in copied:
+        if rel == ".managed" or rel.startswith(".managed/"):
+            continue
         entry = src / rel
         if entry.is_symlink() or not entry.is_dir():
             if rel not in committed:
                 return True
             continue
-        for dirpath, dirnames, filenames in os.walk(entry, followlinks=False):
-            dirnames[:] = [d for d in dirnames if d not in {".git", ".venv", "__pycache__"}]
-            base = Path(dirpath)
-            for name in (*dirnames, *filenames):
-                child = base / name
-                if (child.is_symlink() or not child.is_dir()) and (
-                    child.relative_to(src).as_posix() not in committed
-                ):
-                    return True
+        if _walk_snapshot_dir_has_additions(entry, src, committed):
+            return True
     return False
 
 
@@ -643,8 +692,10 @@ def _expand_capi2_expr(raw: str) -> list[str] | None:
     return out
 
 
-def _merge_append_keys(mapping: dict[str, Any], allowed_appends: frozenset[str]) -> bool:
+def _merge_append_keys(mapping: dict[Any, Any], allowed_appends: frozenset[str]) -> bool:
     for key in list(mapping.keys()):
+        if not isinstance(key, str):
+            return False
         if not key.endswith("_append"):
             continue
         if key not in allowed_appends:
@@ -679,8 +730,8 @@ def _normalize_targets(targets: Any) -> bool:
     return True
 
 
-def _normalize_core_doc(doc: dict[str, Any]) -> bool:
-    if any(k.endswith("_append") for k in doc):
+def _normalize_core_doc(doc: dict[Any, Any]) -> bool:
+    if any(not isinstance(k, str) or k.endswith("_append") for k in doc):
         return False
     filesets = doc.get("filesets")
     if filesets is not None:
@@ -1296,23 +1347,22 @@ def _stealth_self_compare_status(
         main_rows = tree_rows(project_root, full_sha)
         bd_repo = versioned_booley_dir(project_root) if booley_commit is not None else None
         bd_rows = tree_rows(bd_repo, booley_commit) if (bd_repo and booley_commit) else {}
+        gitlinks = [
+            name.decode("utf-8", "surrogateescape")
+            for name, meta in main_rows.items()
+            if meta.startswith(b"160000 ")
+        ]
+        resolved_root = project_root.resolve()
+        live_core_rels = [c.resolve().relative_to(resolved_root).as_posix() for c in live_cores]
+        rtl_files: list[str] = list(cur_rtl["files"])
+        checked = [*rtl_files, *live_core_rels]
+        if (
+            not live_cores
+            or any(rel == g or rel.startswith(f"{g}/") for rel in checked for g in gitlinks)
+            or _has_active_checkout_attrs(project_root, full_sha, main_rows, checked)
+        ):
+            return "unprovable"
     except _STEALTH_ERRORS:
-        return "unprovable"
-    gitlinks = [
-        name.decode("utf-8", "surrogateescape")
-        for name, meta in main_rows.items()
-        if meta.startswith(b"160000 ")
-    ]
-    live_core_rels = [
-        c.resolve().relative_to(project_root.resolve()).as_posix() for c in live_cores
-    ]
-    rtl_files: list[str] = list(cur_rtl["files"])
-    checked = [*rtl_files, *live_core_rels]
-    if (
-        not live_cores
-        or any(rel == g or rel.startswith(f"{g}/") for rel in checked for g in gitlinks)
-        or _has_active_checkout_attrs(project_root, full_sha, main_rows, checked)
-    ):
         return "unprovable"
     base_digest = _baseline_rtl_digest(
         project_root, full_sha, booley_commit, main_rows, bd_repo, bd_rows, rtl_files
@@ -1367,11 +1417,20 @@ def _extract_valid_payloads(
     raw_tables = document.get("tables")
     if not isinstance(raw_tables, list) or not all(isinstance(t, Mapping) for t in raw_tables):
         return None
-    by_key = {
-        (t["identity"], t["flow"]): t
-        for t in raw_tables
-        if isinstance(t.get("identity"), str) and isinstance(t.get("flow"), str)
-    }
+    by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for table in raw_tables:
+        identity, table_flow = table.get("identity"), table.get("flow")
+        if (
+            not isinstance(identity, str)
+            or not identity
+            or not isinstance(table_flow, str)
+            or not table_flow
+        ):
+            return None
+        key = (identity, table_flow)
+        if key in by_key:
+            return None
+        by_key[key] = table
     validated: dict[str, dict[str, Any]] = {}
     for plan in pairs:
         table = by_key.get((plan.baseline.identity, flow))
@@ -1422,6 +1481,35 @@ def _resolve_stealth_warning(
     return True, self_compare_warning_text(self_compare_verb) if status == "identical" else None
 
 
+def _validate_stored_payloads_and_toolchain(
+    stored: Any,
+    pairs: Sequence[TargetPairPlan],
+    *,
+    flow: str,
+    flow_tools: frozenset[str],
+    payload_matches: Callable[[Mapping[str, Any], TargetPairPlan], bool],
+    dry_run: bool,
+) -> dict[str, dict[str, Any]] | None:
+    try:
+        payloads = _extract_valid_payloads(
+            stored.document, pairs, flow=flow, payload_matches=payload_matches
+        )
+        if payloads is None:
+            logger.debug("Stored baseline reuse declined for %s: payload validation failed", flow)
+            return None
+        if not dry_run and not toolchain_matches(
+            stored.document.get("toolchain"),
+            collect_toolchain_fingerprint(),
+            flow_tools=flow_tools,
+        ):
+            logger.debug("Stored baseline reuse declined for %s: toolchain mismatch", flow)
+            return None
+    except (*_FALLBACK_ERRORS, IdentityError) as exc:
+        logger.debug("Stored baseline reuse declined for %s: %s", flow, exc)
+        return None
+    return payloads
+
+
 def _load_matching_stored_run(
     *,
     flow: str,
@@ -1432,32 +1520,126 @@ def _load_matching_stored_run(
     pairs: Sequence[TargetPairPlan],
     flow_tools: frozenset[str],
     payload_matches: Callable[[Mapping[str, Any], TargetPairPlan], bool],
+    dry_run: bool = False,
 ) -> tuple[str, dict[str, dict[str, Any]]] | None:
-    if not _baseline_export_matches_measurement(flow, project_root, full_sha, booley_commit):
-        return None
     try:
         stored = latest_completed_measurement(main_booley_dir_of(project_root), keyed_key)
     except (MeasurementStoreError, OSError, RuntimeError, ValueError) as exc:
         logger.warning("Stored Measurement Run lookup fell back to fresh baseline: %s", exc)
         return None
     if stored is None:
+        logger.debug("Stored baseline reuse declined for %s: no completed run for key", flow)
         return None
-    try:
-        payloads = _extract_valid_payloads(
-            stored.document, pairs, flow=flow, payload_matches=payload_matches
+    if not _baseline_export_matches_measurement(flow, project_root, full_sha, booley_commit):
+        logger.debug(
+            "Stored baseline reuse declined for %s: export equivalence check failed", flow
         )
-        current_tc = collect_toolchain_fingerprint() if payloads is not None else None
-    except (*_FALLBACK_ERRORS, IdentityError):
         return None
+    payloads = _validate_stored_payloads_and_toolchain(
+        stored,
+        pairs,
+        flow=flow,
+        flow_tools=flow_tools,
+        payload_matches=payload_matches,
+        dry_run=dry_run,
+    )
+    return (stored.run_id, payloads) if payloads is not None else None
+
+
+def _build_reused_baseline(
+    *,
+    flow: str,
+    baseline_ref: str,
+    project_root: Path,
+    full_sha: str,
+    short_sha: str,
+    booley_commit: str | None,
+    run_id: str,
+    payloads: Mapping[str, Mapping[str, Any]],
+    pairs: Sequence[TargetPairPlan],
+    self_compare_verb: str,
+    reconstruct_metrics: Callable[[Mapping[str, Any]], MetricsT | None],
+    dry_run: bool,
+) -> ReusedBaseline[MetricsT] | None:
+    stealth_ok, warning = _resolve_stealth_warning(
+        project_root, full_sha, booley_commit, pairs, self_compare_verb
+    )
+    metrics = _reconstruct_for_pairs(payloads, pairs, reconstruct_metrics) if stealth_ok else None
+    if metrics is None:
+        logger.debug(
+            "Stored baseline reuse declined for %s (%s): stealth/metrics", flow, baseline_ref
+        )
+        return None
+    return ReusedBaseline(
+        run_id=run_id,
+        full_sha=full_sha,
+        short_sha=short_sha,
+        metrics_by_candidate=metrics,
+        self_compare_warning=warning,
+        toolchain_verified=not dry_run,
+    )
+
+
+@dataclass(frozen=True)
+class _ReuseCtx(Generic[MetricsT]):
+    flow: str
+    project_root: Path
+    baseline_ref: str
+    request: Any
+    request_type: type[Any]
+    pairs: Sequence[TargetPairPlan]
+    paired_project: PairedProjectBaseline
+    flow_tools: frozenset[str]
+    self_compare_verb: str
+    reconstruct_metrics: Callable[[Mapping[str, Any]], MetricsT | None]
+    payload_matches: Callable[[Mapping[str, Any], TargetPairPlan], bool]
+    dry_run: bool
+
+
+def _resolve_reused_baseline_inner(ctx: _ReuseCtx[MetricsT]) -> ReusedBaseline[MetricsT] | None:
     if (
-        payloads is None
-        or current_tc is None
-        or not toolchain_matches(
-            stored.document.get("toolchain"), current_tc, flow_tools=flow_tools
-        )
+        not ctx.pairs
+        or getattr(ctx.request, "no_cache", False)
+        or has_cli_flow_overrides(ctx.request, ctx.request_type)
     ):
+        logger.debug(
+            "Stored baseline reuse skipped for %s (%s): CLI/cache", ctx.flow, ctx.baseline_ref
+        )
         return None
-    return stored.run_id, payloads
+    full_sha = resolve_baseline_commit(ctx.project_root, ctx.baseline_ref)
+    short_sha = git_short_sha(full_sha, ctx.project_root)
+    booley_commit = resolve_paired_booley_commit(
+        ctx.project_root, ctx.paired_project, announce=False
+    )
+    keyed = resolve_measurement_key(ctx.project_root, full_sha, booley_commit=booley_commit)
+    loaded = _load_matching_stored_run(
+        flow=ctx.flow,
+        project_root=ctx.project_root,
+        full_sha=full_sha,
+        booley_commit=keyed.booley_commit,
+        keyed_key=keyed.key,
+        pairs=ctx.pairs,
+        flow_tools=ctx.flow_tools,
+        payload_matches=ctx.payload_matches,
+        dry_run=ctx.dry_run,
+    )
+    if loaded is None:
+        return None
+    run_id, payloads = loaded
+    return _build_reused_baseline(
+        flow=ctx.flow,
+        baseline_ref=ctx.baseline_ref,
+        project_root=ctx.project_root,
+        full_sha=full_sha,
+        short_sha=short_sha,
+        booley_commit=keyed.booley_commit,
+        run_id=run_id,
+        payloads=payloads,
+        pairs=ctx.pairs,
+        self_compare_verb=ctx.self_compare_verb,
+        reconstruct_metrics=ctx.reconstruct_metrics,
+        dry_run=ctx.dry_run,
+    )
 
 
 def resolve_reused_baseline(
@@ -1473,46 +1655,41 @@ def resolve_reused_baseline(
     self_compare_verb: str,
     reconstruct_metrics: Callable[[Mapping[str, Any]], MetricsT | None],
     payload_matches: Callable[[Mapping[str, Any], TargetPairPlan], bool],
+    dry_run: bool = False,
 ) -> ReusedBaseline[MetricsT] | None:
     """Resolve a reusable stored Measurement Run for *baseline_ref*, or ``None`` to run fresh."""
-    if (
-        not pairs
-        or getattr(request, "no_cache", False)
-        or has_cli_flow_overrides(request, request_type)
-    ):
-        return None
-    try:
-        full_sha = resolve_baseline_commit(project_root, baseline_ref)
-        short_sha = git_short_sha(full_sha, project_root)
-        booley_commit = resolve_paired_booley_commit(project_root, paired_project, announce=False)
-        keyed = resolve_measurement_key(project_root, full_sha, booley_commit=booley_commit)
-    except (BaselineWorktreeError, RulesNotVersionedError, FileCommitError, ValueError):
-        return None
-    loaded = _load_matching_stored_run(
+    ctx = _ReuseCtx(
         flow=flow,
         project_root=project_root,
-        full_sha=full_sha,
-        booley_commit=keyed.booley_commit,
-        keyed_key=keyed.key,
+        baseline_ref=baseline_ref,
+        request=request,
+        request_type=request_type,
         pairs=pairs,
+        paired_project=paired_project,
         flow_tools=flow_tools,
+        self_compare_verb=self_compare_verb,
+        reconstruct_metrics=reconstruct_metrics,
         payload_matches=payload_matches,
+        dry_run=dry_run,
     )
-    if loaded is None:
+    try:
+        return _resolve_reused_baseline_inner(ctx)
+    except (
+        BaselineWorktreeError,
+        RulesNotVersionedError,
+        FileCommitError,
+        MeasurementStoreError,
+        IdentityError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ) as exc:
+        logger.debug(
+            "Stored baseline reuse fell back to fresh for %s (%s): %s", flow, baseline_ref, exc
+        )
         return None
-    run_id, payloads = loaded
-    stealth_ok, warning = _resolve_stealth_warning(
-        project_root, full_sha, keyed.booley_commit, pairs, self_compare_verb
-    )
-    if not stealth_ok:
-        return None
-    metrics_by_candidate = _reconstruct_for_pairs(payloads, pairs, reconstruct_metrics)
-    if metrics_by_candidate is None:
-        return None
-    return ReusedBaseline(
-        run_id=run_id,
-        full_sha=full_sha,
-        short_sha=short_sha,
-        metrics_by_candidate=metrics_by_candidate,
-        self_compare_warning=warning,
-    )

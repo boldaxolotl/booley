@@ -349,10 +349,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         if baseline_ref:
             reused = getattr(self, "_reused_baseline", None)
             if reused is not None:
-                disclosures.append(
-                    f"Baseline reused from Measurement Run {reused.run_id} ({reused.short_sha}); "
-                    "no baseline worktree or EDA execution planned."
-                )
+                disclosures.append(reused.planning_disclosure())
             else:
                 baseline_units, baseline_errors = self._plan_fpga_baselines(baseline_ref)
                 errors.extend(baseline_errors)

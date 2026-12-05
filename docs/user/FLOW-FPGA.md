@@ -54,8 +54,8 @@ to the baseline build too:
 | `part` | none | The FPGA part. Required. |
 | `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
 | `out_of_context` | none | `true` builds the block without I/O buffers. Default: `false`. See [Out-of-context builds](#out-of-context-builds). |
-| none | `--baseline <git-ref>` | Also build the Target at that revision and add the change in percent. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
-| none | `--no-cache` | Build again even when [an earlier build could be reused](#reusing-earlier-runs) and run `--baseline` fresh instead of reusing a stored Measurement Run. |
+| none | `--baseline <git-ref>` | Compare the Target against that revision and add the change in percent. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
+| none | `--no-cache` | Build again even when [an earlier build could be reused](#reusing-earlier-runs) and run `--baseline` fresh instead of reusing a stored [Measurement Run](METRIC-DRIVEN-DEVELOPMENT.md#measure-a-commit). |
 
 ## Reading results
 
@@ -182,7 +182,8 @@ When every input matches an earlier passing build of this Target in this
 checkout (sources, constraints, part, profile, parameters, Target options, and
 tool versions), Booley reuses its results instead of running Vivado again; the
 row shows `cached`. Pass `--no-cache`, or ask the agent for a fresh build, to
-force a new one and bypass stored Measurement Run baseline reuse.
+force a new one and run `--baseline` fresh instead of reusing a stored
+Measurement Run.
 
 ## Out-of-context builds
 
