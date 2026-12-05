@@ -56,7 +56,7 @@ simulation, synthesis, linting, and measurement workflows.
 - Ruff findings are repository work: during Python work, fix every finding
   reported across the repository, including pre-existing or unrelated findings.
   Before committing, run the complete Ruff lint command reported by Agent
-  Readiness (`ruff check .`) and make it pass; a changed-files-only check is
+  Readiness (`ruff.ci-check`) and make it pass; a changed-files-only check is
   insufficient.
 - Keep project-specific content in the directory resolved by `booley.runtime.booley_dir`;
   framework code must not hardcode project paths or names.
