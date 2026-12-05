@@ -129,7 +129,7 @@ ENV PATH="/opt/riscv/bin:${PATH}"
 # make a broken build fail the image loudly.
 # ---------------------------------------------------------------------------
 # renovate: datasource=git-refs depName=riscv-isa-sim packageName=https://github.com/riscv-software-src/riscv-isa-sim currentValue=master
-ARG SPIKE_REF=4094d29094b690a7c4ae392c6d71260e5ec30b6b
+ARG SPIKE_REF=1d1fdefd17e5fae0f399c2f6ab716cd8c9bb92d8
 RUN echo ">>> Building Spike (riscv-isa-sim) ${SPIKE_REF} from source..." \
     && git init /tmp/spike \
     && cd /tmp/spike \
