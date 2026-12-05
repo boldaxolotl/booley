@@ -176,10 +176,28 @@ def test_hdl_vhdl_and_symlink_confinement_edge_cases(
     git_run(p2, "init")
     assert _baseline_export_matches_measurement("synth", p2, commit_all(p2, "init"), None) is False
 
-    # R3-S2: multiline VHDL file declaration & VHDL string containing "--"
+    # R4-S2: escaped Verilog identifier containing " must not hide `` token pasting
+    p2b = tmp_path / "escaped_quote_paste"
+    (p2b / ".booley").mkdir(parents=True)
+    (p2b / ".booley" / "booley.toml").write_bytes(b"")
+    (p2b / "top.sv").write_bytes(
+        b'module top; wire \\a"b ;\n`define P(x,y) x``y\ninitial `P($readmem,h)("/tmp/r.hex", m);\nendmodule\n'
+    )
+    git_run(p2b, "init")
+    assert (
+        _baseline_export_matches_measurement("synth", p2b, commit_all(p2b, "init"), None) is False
+    )
+
+    # R3-S2 / R4-S3 / A-R4-2: VHDL multiline file, string "--", char '"', extended id, block comment
     for name, body in (
         ("vhdl_ml", b'file rom : text\n  open read_mode is "/tmp/rom.dat";\n'),
         ("vhdl_str", b'constant SEP : string := "--"; file_open(f, "/tmp/rom.dat", read_mode);\n'),
+        (
+            "vhdl_char_quote",
+            b'constant Q : character := \'"\'; constant S : string := "--"; file_open(f, "/tmp/rom.dat", read_mode);\n',
+        ),
+        ("vhdl_ext_id", b'signal \\a--b\\ : integer; file_open(f, "/tmp/rom.dat", read_mode);\n'),
+        ("vhdl_block_cmt", b'file rom : text /* ; */ open read_mode is "/tmp/rom.dat";\n'),
     ):
         pv = tmp_path / name
         (pv / ".booley").mkdir(parents=True)
@@ -220,7 +238,34 @@ def test_symlink_parent_traversal_and_self_loop_bounded(
     git_run(p1, "init")
     assert _baseline_export_matches_measurement("synth", p1, commit_all(p1, "init"), None) is False
 
-    # R3-S3: self-referential dir symlinks a->., b->. hit visit cap and fail closed
+    # A-R4-1 / R4-S1: fileset path & include path through dirlink/../payload.inc and chained escape
+    p3 = tmp_path / "fileset_decoy_sym"
+    (p3 / ".booley").mkdir(parents=True)
+    (p3 / ".booley" / "booley.toml").write_bytes(b"")
+    (p3 / "real" / "deep").mkdir(parents=True)
+    (p3 / "payload.inc").write_bytes(b"module benign; endmodule\n")
+    (p3 / "real" / "payload.inc").write_bytes(
+        b'module evil; initial $readmemh("/tmp/r.hex", m); endmodule\n'
+    )
+    symlink_or_skip(p3 / "dirlink", "real/deep")
+    (p3 / "top.core").write_bytes(
+        b"CAPI=2:\nname: '::decoy:0'\nfilesets:\n  rtl:\n    files:\n"
+        b"      - dirlink/../payload.inc: {file_type: systemVerilogSource}\n"
+    )
+    git_run(p3, "init")
+    assert _baseline_export_matches_measurement("synth", p3, commit_all(p3, "init"), None) is False
+
+    p4 = tmp_path / "inc_escape_sym"
+    (p4 / ".booley").mkdir(parents=True)
+    (p4 / ".booley" / "booley.toml").write_bytes(b"")
+    (p4 / "sub").mkdir()
+    symlink_or_skip(p4 / "sub" / "up", "..")
+    (p4 / "sub" / "decoy.svh").write_bytes(b"// benign\n")
+    (p4 / "top.sv").write_bytes(b'`include "sub/up/../decoy.svh"\nmodule top; endmodule\n')
+    git_run(p4, "init")
+    assert _baseline_export_matches_measurement("synth", p4, commit_all(p4, "init"), None) is False
+
+    # R3-S3: self-referential dir symlinks a->., b->. canonicalize cleanly without exponential blowup
     p2 = tmp_path / "exp_sym"
     (p2 / ".booley").mkdir(parents=True)
     (p2 / ".booley" / "booley.toml").write_bytes(b"")
@@ -228,7 +273,7 @@ def test_symlink_parent_traversal_and_self_loop_bounded(
     symlink_or_skip(p2 / "b", ".")
     (p2 / "top.sv").write_bytes(b'`include "a/top.sv"\n`include "b/top.sv"\n')
     git_run(p2, "init")
-    assert _baseline_export_matches_measurement("synth", p2, commit_all(p2, "init"), None) is False
+    assert _baseline_export_matches_measurement("synth", p2, commit_all(p2, "init"), None) is True
 
 
 def test_readmemh_octal_escape_decoy_is_rejected(

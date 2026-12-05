@@ -87,7 +87,9 @@ _FORBIDDEN_SYS_IO_RE = re.compile(
 )
 _READMEM_RE = re.compile(r"(?i)\$readmem[hb]\b")
 _READMEM_LITERAL_RE = re.compile(r'^\(\s*"([^"\r\n]+)"\s*,')
-_VHDL_COMMENT_OR_STR_RE = re.compile(r'"(?:""|[^"\r\n])*"|--[^\r\n]*')
+_VHDL_COMMENT_OR_STR_RE = re.compile(
+    r"'[^'\r\n]'|\"(?:\"\"|[^\"\r\n])*\"|\\(?:\\\\|[^\\\r\n])+\\|/\*[\s\S]*?\*/|--[^\r\n]*"
+)
 _VHDL_FILE_RE = re.compile(r"(?i)\bfile_open\b|\bfile\b[^;]*\bis\b")
 _MAX_HDL_VISITS = 4096
 _STEALTH_ERRORS = (
@@ -606,7 +608,7 @@ class _BaselineTree:
                 return None
         return self._blob_cache[key]
 
-    def resolve_path(self, rel_path: str) -> str | None:
+    def resolve_path(self, rel_path: str, *, allow_root: bool = False) -> str | None:
         """Resolve *rel_path* through confined in-tree symlinks (POSIX order, bounded depth 40)."""
         if _is_unsafe_path_token(rel_path):
             return None
@@ -631,7 +633,9 @@ class _BaselineTree:
                 pending.extendleft(reversed(target.split("/")))
             else:
                 resolved.append(part)
-        return "/".join(resolved) if resolved else None
+        if resolved:
+            return "/".join(resolved)
+        return "." if allow_root else None
 
     def resolve_regular_blob(self, rel_path: str) -> tuple[str, bytes] | None:
         """Resolve *rel_path* to ``(canonical_rel, regular_blob_bytes)``, or ``None``."""
@@ -646,10 +650,12 @@ class _BaselineTree:
 
     def _booley_symlinks_valid(self) -> bool:
         for rel in self.symlinks:
+            resolved = self.resolve_path(rel, allow_root=True)
+            if resolved is None:
+                return False
             if not rel.startswith(f"{BOOLEY_DIR_NAME}/"):
                 continue
-            resolved = self.resolve_path(rel)
-            if resolved is None or resolved.startswith(f"{BOOLEY_DIR_NAME}/.runtime/"):
+            if resolved == "." or resolved.startswith(f"{BOOLEY_DIR_NAME}/.runtime/"):
                 return False
             if resolved not in self.entries and not any(
                 k.startswith(f"{resolved}/") for k in self.entries
@@ -666,7 +672,7 @@ class _BaselineTree:
         except (tomllib.TOMLDecodeError, UnicodeDecodeError):
             return False
         stealth = parsed.get("stealth")
-        return isinstance(stealth, dict) and bool(stealth.get("enabled", False))
+        return isinstance(stealth, dict) and stealth.get("enabled") is True
 
 
 @dataclass
@@ -751,16 +757,8 @@ def _normalize_core_doc(doc: dict[Any, Any]) -> bool:
 def _check_confined_relpath(tree: _BaselineTree, base_dir: str, raw_path: str) -> str | None:
     if _is_unsafe_path_token(raw_path):
         return None
-    joined = (
-        posixpath.normpath(posixpath.join(base_dir, raw_path))
-        if base_dir
-        else posixpath.normpath(raw_path)
-    )
-    if joined == ".." or joined.startswith("../"):
-        return None
-    if joined != "." and tree.resolve_path(joined) is None:
-        return None
-    return joined
+    joined = f"{base_dir}/{raw_path}" if base_dir and base_dir != "." else raw_path
+    return tree.resolve_path(joined, allow_root=True)
 
 
 def _parse_fileset_entry(entry: Any) -> tuple[str, Mapping[str, Any]] | None:
@@ -982,20 +980,7 @@ def _strip_hdl_comments(text: str) -> str:
 
 
 def _has_token_paste_outside_strings(text: str) -> bool:
-    in_str, escaped = False, False
-    for idx, ch in enumerate(text):
-        if in_str:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch == "`" and idx + 1 < len(text) and text[idx + 1] == "`":
-            return True
-    return False
+    return "``" in _COMMENT_OR_STR_RE.sub(" ", text)
 
 
 def _readmem_call_is_confined(tree: _BaselineTree, tail: str) -> bool:
@@ -1034,24 +1019,16 @@ def _enqueue_hdl_includes(
         if qmatch is None or _is_unsafe_path_token(inc_path := qmatch.group(1)):
             return False
         for base in (*search_bases, f"{BOOLEY_DIR_NAME}/.runtime/flow/target"):
-            joined = (
-                posixpath.normpath(posixpath.join(base, inc_path))
-                if base
-                else posixpath.normpath(inc_path)
-            )
-            if joined == ".." or joined.startswith("../"):
+            raw_cand = f"{base}/{inc_path}" if base and base != "." else inc_path
+            if tree.resolve_path(raw_cand, allow_root=True) is None:
                 return False
         matched = False
         for base in search_bases:
-            cand = (
-                posixpath.normpath(posixpath.join(base, inc_path))
-                if base
-                else posixpath.normpath(inc_path)
-            )
+            cand = f"{base}/{inc_path}" if base and base != "." else inc_path
             target = tree.resolve_regular_blob(cand)
             if target is not None:
                 matched = True
-                nxt = (posixpath.dirname(cand), target[0])
+                nxt = (posixpath.dirname(target[0]), target[0])
                 if nxt not in visited:
                     if len(visited) >= _MAX_HDL_VISITS:
                         return False
@@ -1093,9 +1070,13 @@ def _check_hdl_transitive(
 
 
 def _strip_vhdl_comments(text: str) -> str:
-    return _VHDL_COMMENT_OR_STR_RE.sub(
-        lambda m: m.group(0) if m.group(0).startswith('"') else "", text
-    )
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith(("'", '"', "\\")):
+            return token
+        return " " if token.startswith("/*") else ""
+
+    return _VHDL_COMMENT_OR_STR_RE.sub(_replace, text)
 
 
 def _check_vhdl_and_constraints(
@@ -1305,7 +1286,8 @@ def _stealth_settings_match(
     )
     raw_stealth = parsed.get("stealth")
     cfg: dict[str, Any] = raw_stealth if isinstance(raw_stealth, dict) else {}
-    return (bool(cfg.get("enabled", False)), bool(cfg.get("ignore_native_cores", False))) == (
+    enabled = cfg.get("enabled") is True
+    return (enabled, enabled and cfg.get("ignore_native_cores") is True) == (
         stealth_cores_enabled(project_root),
         native_cores_ignored(project_root),
     )
