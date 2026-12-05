@@ -1431,6 +1431,34 @@ def _prove_identical_stealth_classification(
     return "identical" if matched else "unprovable"
 
 
+def _stealth_checkout_is_unprovable(
+    project_root: Path,
+    full_sha: str,
+    booley_commit: str | None,
+    main_rows: Mapping[bytes, bytes],
+    bd_repo: Path | None,
+    bd_rows: Mapping[bytes, bytes],
+    checked: Sequence[str],
+) -> bool:
+    gitlinks = [
+        name.decode("utf-8", "surrogateescape")
+        for name, meta in main_rows.items()
+        if meta.startswith(b"160000 ")
+    ]
+    if any(rel == g or rel.startswith(f"{g}/") for rel in checked for g in gitlinks):
+        return True
+    if _has_active_checkout_attrs(project_root, full_sha, main_rows, checked):
+        return True
+    if bd_repo is None or booley_commit is None:
+        return False
+    bd_checked = [
+        rel.removeprefix(f"{BOOLEY_DIR_NAME}/")
+        for rel in checked
+        if rel.startswith(f"{BOOLEY_DIR_NAME}/")
+    ]
+    return _has_active_checkout_attrs(bd_repo, booley_commit, bd_rows, bd_checked)
+
+
 def _stealth_self_compare_status(
     project_root: Path, full_sha: str, booley_commit: str | None
 ) -> Literal["different", "identical", "unprovable"]:
@@ -1440,29 +1468,17 @@ def _stealth_self_compare_status(
         main_rows = tree_rows(project_root, full_sha)
         bd_repo = versioned_booley_dir(project_root) if booley_commit is not None else None
         bd_rows = tree_rows(bd_repo, booley_commit) if (bd_repo and booley_commit) else {}
-        gitlinks = [
-            name.decode("utf-8", "surrogateescape")
-            for name, meta in main_rows.items()
-            if meta.startswith(b"160000 ")
-        ]
         resolved_root = project_root.resolve()
         live_core_rels = [c.resolve().relative_to(resolved_root).as_posix() for c in live_cores]
         rtl_files: list[str] = list(cur_rtl["files"])
-        checked = [*rtl_files, *live_core_rels]
-        bd_checked = [
-            rel.removeprefix(f"{BOOLEY_DIR_NAME}/")
-            for rel in checked
-            if rel.startswith(f"{BOOLEY_DIR_NAME}/")
-        ]
-        if (
-            not live_cores
-            or any(rel == g or rel.startswith(f"{g}/") for rel in checked for g in gitlinks)
-            or _has_active_checkout_attrs(project_root, full_sha, main_rows, checked)
-            or (
-                bd_repo is not None
-                and booley_commit is not None
-                and _has_active_checkout_attrs(bd_repo, booley_commit, bd_rows, bd_checked)
-            )
+        if not live_cores or _stealth_checkout_is_unprovable(
+            project_root,
+            full_sha,
+            booley_commit,
+            main_rows,
+            bd_repo,
+            bd_rows,
+            [*rtl_files, *live_core_rels],
         ):
             return "unprovable"
     except _STEALTH_ERRORS:
