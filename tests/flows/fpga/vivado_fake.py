@@ -160,22 +160,29 @@ class FakeVivado:
     def answer(self, **answers: object) -> None:
         """Set the next runs' ``stdout`` (``{work_root}`` names the run's work root),
         ``stderr``, ``returncode``, ``route`` (default: the run exits 0), the
-        ``metrics`` its reports state over ``METRICS`` (``None`` leaves one out) and a
+        ``metrics`` its reports state over ``METRICS`` (a dict, list of dicts, or
+        callable ``(work_root, work_dir) -> dict``; ``None`` leaves one out) and a
         ``broken_report`` (``"<report>:<fault>"``, fault ``missing``, ``empty`` or
         ``stale``). A list answers one run each, in run order: baseline Targets
         first, then current, each in Target order."""
         metrics = answers.get("metrics", {})
-        named = set().union(*(metrics if isinstance(metrics, list) else [metrics]))
-        assert not answers.keys() - _ANSWER_KEYS and not named - _METRIC_KEYS, answers
+        if not callable(metrics):
+            named = set().union(*(metrics if isinstance(metrics, list) else [metrics]))
+            assert not named - _METRIC_KEYS, answers
+        assert not answers.keys() - _ANSWER_KEYS, answers
         self.answers = {key: list(v) if isinstance(v, list) else v for key, v in answers.items()}
 
     def _take(self, key: str, default: object) -> object:
         value = self.answers.get(key, default)
         return value.pop(0) if isinstance(value, list) else value
 
-    def _command(self, work_root: Path, _work_dir: Path) -> list[str]:
+    def _command(self, work_root: Path, work_dir: Path) -> list[str]:
         returncode = self._take("returncode", 0)
-        metrics = {**METRICS, **self._take("metrics", {})}
+        raw_metrics = self._take("metrics", {})
+        resolved_metrics = (
+            raw_metrics(work_root, work_dir) if callable(raw_metrics) else raw_metrics
+        )
+        metrics = {**METRICS, **resolved_metrics}
         answer = {
             "returncode": returncode,
             "files": _routed_files(metrics) if self._take("route", returncode == 0) else {},

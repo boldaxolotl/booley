@@ -177,7 +177,7 @@ def _initialized_project(project_root: Path) -> Path:
 
 
 def _has_booley_dir(project: Path) -> bool:
-    """Whether *project* has its own Booley Directory (``.booley`` or a relative ``[project].dir``)."""
+    """Whether *project* has its own Booley Directory (``.booley``)."""
     from booley.core.booley_dir import BooleyDirOutsideCheckoutError, own_booley_dir_relative
 
     try:

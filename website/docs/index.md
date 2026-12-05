@@ -55,9 +55,10 @@ document: Booley product datasheet
           <p>It also gets tools for checking its own work. Waveform queries let
           it ask questions about real simulation traces (“when did
           <code>data_o</code> equal <code>0xDEADBEEF</code>?”) instead of
-          guessing from the RTL. Mutation testing plants small bugs in the RTL
-          and counts how many the testbench catches, which shows whether the
-          tests would notice a real bug.</p>
+          guessing from the RTL, and the agent can open scoped waveform views
+          for you in Booley UI’s preview panel. Mutation testing plants small
+          bugs in the RTL and counts how many the testbench catches, which shows
+          whether the tests would notice a real bug.</p>
           <p>For a second opinion, the agent can call an independent reviewer
           that didn’t write the code. Reviewers follow guides written by
           hardware engineers, covering common RTL bugs, style rules and typical
@@ -86,7 +87,8 @@ document: Booley product datasheet
           <p>Agent chats and terminals sit in Booley UI, a web interface in your
           browser built on open-source
           <a href="https://github.com/pingdotgg/t3code">T3 Code</a>, and a
-          dashboard there shows each worktree’s Jobs.</p>
+          dashboard in its preview panel shows each worktree’s Jobs and links to
+          each traced simulation’s waveform view.</p>
         </div>
         <div class="feat__fig">
 --8<-- "feature-parallel.svg"
@@ -342,7 +344,7 @@ document: Booley product datasheet
         <tr><td data-l="Flow" class="sym">lint</td><td data-l="Tools">Verilator, Verible</td><td data-l="Conditions and notes"></td><td data-l="Status" class="st"><span class="st-ok">Supported</span></td></tr>
         <tr><td data-l="Flow" class="sym">synth</td><td data-l="Tools">Yosys, OpenROAD</td><td data-l="Conditions and notes">Physical timing on Nangate45. A PPA estimate, not tape-out</td><td data-l="Status" class="st"><span class="st-ok">Supported</span></td></tr>
         <tr><td data-l="Flow" class="sym">fpga</td><td data-l="Tools">AMD Vivado 2025.2</td><td data-l="Conditions and notes">From your own licensed install, not included in the container</td><td data-l="Status" class="st"><span class="st-ok">Supported</span></td></tr>
-        <tr><td data-l="Flow" class="sym">bwave</td><td data-l="Tools">Booley B-Wave</td><td data-l="Conditions and notes">Waveform queries for the agent: find, sample, snapshot, measure</td><td data-l="Status" class="st"><span class="st-ok">Supported</span></td></tr>
+        <tr><td data-l="Flow" class="sym">bwave</td><td data-l="Tools">Booley B-Wave</td><td data-l="Conditions and notes">Waveform queries for the agent and scoped waveform views in Booley UI’s preview panel</td><td data-l="Status" class="st"><span class="st-ok">Supported</span></td></tr>
         <tr><td data-l="Flow" class="sym">sim</td><td data-l="Tools">Synopsys VCS, Cadence Xcelium</td><td data-l="Conditions and notes"></td><td data-l="Status" class="st"><span class="st-wip">In progress</span></td></tr>
       </tbody>
     </table>

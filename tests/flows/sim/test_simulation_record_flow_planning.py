@@ -153,14 +153,8 @@ def test_copyto_destination_outside_the_run_directory_is_refused_at_planning(tmp
 
 
 @pytest.mark.parametrize("linked", ["entry", "below"])
-def test_target_input_under_symlinked_booley_dir_is_project_relative(
-    tmp_path: Path, linked: str
-) -> None:
-    """#2191: a stealth-core input below the linked entry is project-relative.
-
-    An input reached through a link *below* the entry that points outside the
-    Project Root still escapes it.
-    """
+def test_target_input_under_symlinked_booley_dir_is_refused(tmp_path: Path, linked: str) -> None:
+    """An input reached through a symlinked ``.booley`` or a link below it escapes Project Root."""
     root = tmp_path / "root"
     root.mkdir()
     _project, handle, inspection, preview = _planning_fixture(root)
@@ -182,13 +176,8 @@ def test_target_input_under_symlinked_booley_dir_is_project_relative(
     )
     planned = dataclasses.replace(inspection, inputs=inputs)
 
-    if linked == "below":
-        with pytest.raises(SimulationRecordIntegrityError, match="escapes Project Root"):
-            _plan(handle, planned, preview, ("reset", "count"))
-        return
-    document = _plan(handle, planned, preview, ("reset", "count"))
-    closure = document["build_variants"][0]["source_closure"]  # type: ignore[index]
-    assert [entry_["path"] for entry_ in closure] == [".booley/cores/dut.sv"]
+    with pytest.raises(SimulationRecordIntegrityError, match="escapes Project Root"):
+        _plan(handle, planned, preview, ("reset", "count"))
 
 
 _VARIANTS = (

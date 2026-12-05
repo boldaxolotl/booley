@@ -45,14 +45,14 @@ world = route_tests.world
     ids=["exit", "not-json", "cut-listing", "no-row"],
 )
 def test_trace_info_refuses_what_the_engine_or_request_cannot_answer(
-    world, feature_flags, tmp_path, monkeypatch, answer, rows, status, text
+    world, tmp_path, monkeypatch, answer, rows, status, text
 ):
     fake_native_binary(tmp_path / "engine", monkeypatch).answer(
         "list", **{"stdout": json.dumps(LISTING), **answer}
     )
     trace = _named(world.wt)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = _info(client, world.wt, trace, rows)
 
     assert response.status_code == status
@@ -63,23 +63,19 @@ def _answering_engine(tmp_path, monkeypatch) -> None:
     fake_native_binary(tmp_path / "engine", monkeypatch).answer("list", stdout=json.dumps(LISTING))
 
 
-def test_trace_info_accepts_a_symlink_to_a_named_trace(
-    world, feature_flags, tmp_path, monkeypatch
-):
+def test_trace_info_accepts_a_symlink_to_a_named_trace(world, tmp_path, monkeypatch):
     _answering_engine(tmp_path, monkeypatch)
     trace = _named(world.wt)
     link = world.wt / "link.fst"
     symlink_or_skip(link, trace)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = _info(client, world.wt, link)
 
     assert response.status_code == 200, response.text
 
 
-def test_trace_info_ignores_a_session_alias_that_cannot_resolve(
-    world, feature_flags, tmp_path, monkeypatch
-):
+def test_trace_info_ignores_a_session_alias_that_cannot_resolve(world, tmp_path, monkeypatch):
     _answering_engine(tmp_path, monkeypatch)
     trace = _named(world.wt)
     broken = world.wt / "sim" / "broken.fst"
@@ -94,7 +90,7 @@ def test_trace_info_ignores_a_session_alias_that_cannot_resolve(
 
     monkeypatch.setattr(Path, "resolve", resolve)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         named = _info(client, world.wt, trace)
         loop = _info(client, world.wt, broken)
 
@@ -132,13 +128,13 @@ def test_trace_info_ignores_a_session_alias_that_cannot_resolve(
     ],
 )
 def test_window_refuses_what_the_engine_or_request_cannot_answer(
-    world, feature_flags, tmp_path, monkeypatch, answer, request_, status, text
+    world, tmp_path, monkeypatch, answer, request_, status, text
 ):
     fake = fake_native_binary(tmp_path / "engine", monkeypatch)
     fake.answer("window", **(answer or {}))
     trace = _named(world.wt)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = _window(client, world.wt, trace, **request_)
 
     assert response.status_code == status, response.text
@@ -146,16 +142,14 @@ def test_window_refuses_what_the_engine_or_request_cannot_answer(
     assert len(fake.calls()) == (answer is not None)
 
 
-def test_window_accepts_requests_at_the_exact_upper_bounds(
-    world, feature_flags, tmp_path, monkeypatch
-):
+def test_window_accepts_requests_at_the_exact_upper_bounds(world, tmp_path, monkeypatch):
     limit = 16 * 1024 * 1024
     fake = fake_native_binary(tmp_path / "engine", monkeypatch)
     fake.answer("window", script=f'stdout = \'{{"pad":"\' + "a" * ({limit} - 10) + \'"}}\'')
     trace = _named(world.wt)
     rows = [f"tb.s{i}%h" for i in range(256)]
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = _window(client, world.wt, trace, rows=rows, columns=8192)
         over = _window(client, world.wt, trace, rows=[*rows, "tb.extra%h"], columns=8192)
 
@@ -169,7 +163,7 @@ def test_window_accepts_requests_at_the_exact_upper_bounds(
     assert "--columns=8192" in calls[0].args
 
 
-def test_window_refuses_output_over_the_16_mib_limit(world, feature_flags, tmp_path, monkeypatch):
+def test_window_refuses_output_over_the_16_mib_limit(world, tmp_path, monkeypatch):
     limit = 16 * 1024 * 1024
     script = (
         "import sys\n"
@@ -184,7 +178,7 @@ def test_window_refuses_output_over_the_16_mib_limit(world, feature_flags, tmp_p
     fake.answer("window", script=script)
     trace = _named(world.wt)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = _window(client, world.wt, trace)
 
     assert response.status_code == 413, response.text
@@ -192,14 +186,14 @@ def test_window_refuses_output_over_the_16_mib_limit(world, feature_flags, tmp_p
     assert "16 MiB" in response.json()["error"]
 
 
-def test_window_reports_an_engine_that_cannot_start(world, feature_flags, tmp_path, monkeypatch):
+def test_window_reports_an_engine_that_cannot_start(world, tmp_path, monkeypatch):
     broken = tmp_path / "bwave.exe"
     broken.write_bytes(b"\0 not a program")
     broken.chmod(0o755)
     monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(broken))
     trace = _named(world.wt)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = _window(client, world.wt, trace)
 
     assert response.status_code == 500, response.text
@@ -242,13 +236,13 @@ def test_window_reports_an_engine_that_cannot_start(world, feature_flags, tmp_pa
     ],
 )
 def test_point_refuses_what_the_engine_or_request_cannot_answer(
-    world, feature_flags, tmp_path, monkeypatch, answer, request_, status, text
+    world, tmp_path, monkeypatch, answer, request_, status, text
 ):
     fake = fake_native_binary(tmp_path / "engine", monkeypatch)
     fake.answer("window", **(answer or {}))
     trace = _named(world.wt)
 
-    with _client(world, feature_flags) as client:
+    with _client(world) as client:
         response = _point(client, world.wt, trace, **request_)
 
     assert response.status_code == status, response.text

@@ -24,7 +24,6 @@ from booley.flows.sim import build_reuse
 from booley.flows.sim.build_session import simulation_build_slot
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
-from tests.conftest import symlink_or_skip
 from tests.flows.sim.test_verilator_build_reuse_engine import (
     _edit_keeping_mtime,
     _isolate_native_cores,
@@ -135,28 +134,23 @@ def _edit_flag(project: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("isolated", "relocated", "edit"),
+    ("isolated", "edit"),
     [
-        (False, False, _edit_rtl),
-        (False, False, _edit_include),
-        (False, False, _edit_flag),
-        (True, False, _edit_rtl),
-        (True, False, _edit_include),
-        (True, True, _edit_rtl),
+        (False, _edit_rtl),
+        (False, _edit_include),
+        (False, _edit_flag),
+        (True, _edit_rtl),
+        (True, _edit_include),
     ],
-    ids=["rtl", "include", "flag", "isolated-rtl", "isolated-include", "isolated-relocated"],
+    ids=["rtl", "include", "flag", "isolated-rtl", "isolated-include"],
 )
 def test_flow_sim_input_edit_misses_then_hits(
-    flow_project: Path,
-    tmp_path: Path,
-    isolated: bool,
-    relocated: bool,
-    edit: Callable[[Path], None],
+    flow_project: Path, tmp_path: Path, isolated: bool, edit: Callable[[Path], None]
 ) -> None:
     """An edit to a source, listed header or flag prevents reuse; an isolated build is reused."""
     reports = tmp_path / "reports"
     if isolated:
-        _isolate_native_cores(flow_project, relocated=relocated)
+        _isolate_native_cores(flow_project)
         _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
         _assert_hit(_flow_sim(flow_project, reports, "first"))
     else:
@@ -238,55 +232,13 @@ def test_flow_sim_legacy_pre_sim_change_to_generation_forces_build(
     assert [path.name for path in _generations(flow_project)] == [retained]
 
 
-def test_symlinked_booley_directory_runs_and_reuses_build(
+def test_stealth_booley_directory_accepts_declared_source_below_entry(
     flow_project: Path, tmp_path: Path
 ) -> None:
-    """A Project whose ``.booley`` is a symlink runs like the plain layout (#2191).
+    """A Simulation source a core declares under ``.booley`` stays in the Project.
 
-    Reports land in the default ``<entry>/flow-reports`` and the second
-    identical run still reuses the retained image, so every link-sensitive
-    Simulation place (lock, run log, Simulation Record store, build reference) is crossed.
-    """
-    entry = flow_project / ".booley"
-    external = tmp_path / "external-booley"
-    entry.rename(external)
-    symlink_or_skip(entry, external, target_is_directory=True)
-    reports = entry / "flow-reports"
-    builds = []
-    for _ in range(2):
-        before = _report_runs(reports)
-        result = SimulateFlow().execute(
-            SimRequest(
-                target="sim",
-                work_dir=flow_project,
-                test=("first",),
-                timeout_ms=hang_guard_s() * 1000,
-            )
-        )
-        assert result.exit_code == 0, result.outcome.report_text
-        (run,) = _report_runs(reports) - before
-        assert (run / "report.json").is_file()
-        progress = json.loads((run / "progress.json").read_text(encoding="utf-8"))
-        assert progress["phase"] == "complete"
-        (document,) = run.glob("targets/sim/record/**/evidence/build-execution.json")
-        builds.append(json.loads(document.read_text(encoding="utf-8"))["build"])
-    _assert_built(builds[0], "missing provenance")
-    _assert_hit(builds[1])
-    # The attempt log is written through the entry link by the run itself.
-    (log,) = run.glob("**/run.log")
-    assert log.read_text(encoding="utf-8").startswith("[BOOLEY RUN_LOG]")
-
-
-@pytest.mark.parametrize("linked", [True, False], ids=["linked", "plain"])
-def test_symlinked_booley_directory_accepts_declared_source_below_entry(
-    flow_project: Path, tmp_path: Path, linked: bool
-) -> None:
-    """A Simulation source a core declares under a linked ``.booley`` stays in the Project.
-
-    The picorv32 demo keeps its Verilator C++ main in ``.booley/sim/``, and its
-    ``.booley`` is a symlink to a sibling Project repo. The declaration is spelled
-    through the entry, so it must not be refused as escaping the Project. With
-    ``ignore_native_cores`` the Stealth core is read in place.
+    With ``ignore_native_cores`` the Stealth core is read in place and its
+    declared source under ``.booley/sim/`` is kept in the Project closure.
     """
     entry = flow_project / ".booley"
     (entry / "sim").mkdir()
@@ -304,10 +256,6 @@ def test_symlinked_booley_directory_accepts_declared_source_below_entry(
         encoding="utf-8",
     )
     core.unlink()
-    if linked:
-        external = tmp_path / "external-booley"
-        entry.rename(external)
-        symlink_or_skip(entry, external, target_is_directory=True)
 
     reports = tmp_path / "reports"
     _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
@@ -328,5 +276,5 @@ def test_symlinked_booley_directory_accepts_declared_source_below_entry(
         "inc/defs.svh",
         ".booley/sim/helper.cpp",
     }
-    # The second identical run reuses the image in both layouts: the core is read in place.
+    # The second identical run reuses the image: the core is read in place.
     _assert_hit(_flow_sim(flow_project, reports, "first"))

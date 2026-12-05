@@ -55,7 +55,7 @@ STATE_CORES_SUBDIR = "cores"
 def stealth_core_root(project_root: Path | str) -> Path:
     """Return the stealth authored-cores root, ``<Booley Directory>/cores`` (ADR 0036).
 
-    The Booley Directory is the checkout's own (``[project].dir``, else ``.booley``).
+    The Booley Directory is the checkout's own (``.booley``).
     Purely structural -- no ``BOOLEY_DIR`` or process cache -- so discovery stays a
     deterministic function of the tree it is handed.
     """

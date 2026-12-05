@@ -30,14 +30,10 @@ from tests.test_guidance_links import _make_project
 
 
 def test_checkout_cannot_be_its_own_booley_directory(tmp_path, monkeypatch):
-    config = tmp_path / "booley.toml"
-    original = '[project]\ndir = "."\n'
-    config.write_text(original, encoding="utf-8")
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
     reset_cache()
     with pytest.raises(ValueError, match="Booley Directory cannot be the checkout root"):
         checkout_booley_dir_relative_to(tmp_path)
-    assert config.read_text(encoding="utf-8") == original
 
 
 def test_authority_refuses_unavailable_project_root(tmp_path):
@@ -83,19 +79,6 @@ def test_absent_pairing_policy_refuses_existing_paired_inputs(tmp_path, monkeypa
     ):
         pytest.fail("unexpected paired inputs were accepted")
     assert baseline.git_full_sha("HEAD", paired) == head
-
-
-def test_missing_pairing_on_cleanup_preserves_unowned_directory(tmp_path, caplog):
-    _init_repo(tmp_path)
-    scratch = tmp_path / "unowned-baseline"
-    scratch.mkdir()
-    sentinel = scratch / "keep.txt"
-    sentinel.write_text("keep", encoding="utf-8")
-    # private: baseline_worktree removes the whole outer worktree right after this
-    # step, so only the step shows that it leaves a directory it does not own alone.
-    baseline._remove_paired_project_baseline(tmp_path, scratch)
-    assert "Paired Checkout disappeared before baseline cleanup" in caplog.text
-    assert sentinel.read_text(encoding="utf-8") == "keep"
 
 
 def test_doctor_outside_git_names_the_rtl_repository(tmp_path, monkeypatch):

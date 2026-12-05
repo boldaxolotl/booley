@@ -25,10 +25,9 @@ from unittest.mock import patch
 import pytest
 
 from booley.core.build_paths import work_root_for
-from booley.flows import artifacts
+from booley.flows import artifacts, run_evidence
 from booley.flows.base import SubprocessResult
-from booley.flows.baseline_worktree import baseline_worktree_path
-from booley.flows.edam import work_root_lease
+from booley.flows.edam import try_work_root_lease, work_root_lease
 from booley.flows.implementation_flow import baseline_self_compare_warning
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.synth.backends import configure
@@ -53,7 +52,6 @@ from booley.targets.domain import TargetHandle
 from tests.canned_process_support import canned_command
 from tests.conftest import symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
-from tests.fusesoc_test_support import relocated_project
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
@@ -966,44 +964,6 @@ def test_unusable_sdc_fails_physical_planning(
     assert message in outcome.report_text, outcome.report_text
 
 
-def _linked_booley_project(tmp_path: Path) -> tuple[Path, Callable[[Path], object]]:
-    """A Project whose ``.booley`` is a link, plus a resolver factory for one SDC path."""
-    root = tmp_path / "project"
-    data = tmp_path / "booley-data"
-    elsewhere = tmp_path / "elsewhere"
-    for directory in (root, data / "cores", elsewhere):
-        directory.mkdir(parents=True)
-    symlink_or_skip(root / ".booley", data)
-    symlink_or_skip(data / "linked", elsewhere)
-    for sdc in (data / "cores" / "top.sdc", elsewhere / "top.sdc"):
-        sdc.write_text("create_clock -period 4 [get_ports clk]\n", encoding="utf-8")
-
-    def resolver(sdc: Path):
-        resolved = dataclasses.replace(
-            _with_synth_mode(_fake_synth_resolved(root), "physical"),
-            files=(fusesoc_registry.ResolvedFile(name=str(sdc), file_type="SDC"),),
-        )
-        return lambda *_a, **_k: resolved
-
-    return root, resolver
-
-
-def test_sta_sdc_follows_symlinked_booley_dir_entry(synth_cli: SynthCli, tmp_path: Path) -> None:
-    """A stealth core's SDC under a linked entry is named through the entry."""
-    root, resolver = _linked_booley_project(tmp_path)
-    synth_cli.project = root
-
-    synth_cli.resolution.resolve = resolver(root / ".booley" / "cores" / "top.sdc")
-    synth_cli.run()
-    assert _operands(synth_cli.configured["lite"], "--sta-sdc") == [".booley/cores/top.sdc"]
-
-    # A link below the entry still leaves the selected checkout.
-    synth_cli.resolution.resolve = resolver(root / ".booley" / "linked" / "top.sdc")
-    outcome = synth_cli.run("--dry-run")
-    assert outcome.exit_code == EXIT_ERROR
-    assert "escapes the selected checkout" in outcome.report_text
-
-
 def test_paths_resolve_from_a_worktree_behind_a_linked_ancestor(
     synth_cli: SynthCli, tmp_path: Path
 ) -> None:
@@ -1158,29 +1118,134 @@ def test_timeout_precedence(
 
 
 def test_resolution_gets_a_clean_isolated_build_root(synth_cli: SynthCli, tmp_path: Path) -> None:
-    """The build root is wiped before resolution, so FuseSoC re-stages current RTL."""
-    stale = work_root_for(tmp_path, "synth", "lite") / "core_0" / "lite" / "src" / "old.sv"
+    """Planning uses unleased scratch; execution wipes and stages under the lease."""
+    work_root = work_root_for(tmp_path, "synth", "lite")
+    stale = work_root / "core_0" / "lite" / "src" / "old.sv"
     stale.parent.mkdir(parents=True)
     stale.write_text("module old; endmodule\n", encoding="utf-8")
-    seen: list[tuple[str, Path, str, str | None, bool]] = []
+    seen: list[tuple[str, Path, str, bool, bool]] = []
 
     def resolve(handle, *, build_root, **_kwargs):
-        seen.append(
-            (
-                handle.selector,
-                Path(handle.project_root).resolve(),
-                Path(build_root).relative_to(handle.project_root).as_posix(),
-                handle.vlnv,
-                stale.exists(),
+        with try_work_root_lease(work_root) as probe:
+            seen.append(
+                (
+                    handle.selector,
+                    Path(handle.project_root).resolve(),
+                    Path(build_root).relative_to(handle.project_root).as_posix(),
+                    stale.exists(),
+                    probe is None,
+                )
             )
-        )
         return _fake_synth_resolved(tmp_path)
 
     synth_cli.resolution.resolve = resolve
-
     assert synth_cli.run().exit_code == EXIT_SUCCESS
+    assert len(seen) == 2
+    plan_sel, plan_root, plan_rel, plan_stale, plan_leased = seen[0]
+    assert (plan_sel, plan_root, plan_stale, plan_leased) == (
+        "lite",
+        tmp_path.resolve(),
+        True,
+        False,
+    )
+    assert "/.plan-" in plan_rel and plan_rel.endswith("/lite")
+    assert seen[1] == ("lite", tmp_path.resolve(), _SYNTH_ROOT, False, True)
 
-    assert seen == [("lite", tmp_path.resolve(), _SYNTH_ROOT, "::test:0", False)]
+
+def _write_logical_syn_demo_git_project(tmp_path: Path) -> None:
+    _write_syn_demo_project(tmp_path)
+    (tmp_path / ".booley").mkdir(exist_ok=True)
+    core_path = tmp_path / "syn_demo.core"
+    core_path.write_text(
+        core_path.read_text(encoding="utf-8").replace(
+            "arch: xilinx", "arch: xilinx, synth_mode: logical"
+        ),
+        encoding="utf-8",
+    )
+    _git_project(tmp_path)
+
+
+def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
+    synth_cli: SynthCli, tmp_path: Path
+) -> None:
+    """A workspace overwrite between planning and execution cannot split staged RTL and evidence."""
+    _write_logical_syn_demo_git_project(tmp_path)
+    work_root = work_root_for(tmp_path, "synth", "syn")
+    staged_rtl = work_root / "syn_demo_0" / "syn" / "src" / "syn_demo_0" / "rtl" / "dut.sv"
+    v2_rtl = b"module dut #(parameter WIDTH=8)(input logic clk); wire v2; endmodule\n"
+    v2_sdc = b"create_clock -name clk -period 2.5 [get_ports clk]\n"
+    candidate_calls: list[tuple[Path, bool]] = []
+    executed_rtl: list[bytes] = []
+    corrupted = False
+
+    def resolve(handle, *, build_root, **kwargs):
+        nonlocal corrupted
+        if Path(handle.project_root).resolve() == tmp_path.resolve():
+            with try_work_root_lease(work_root) as probe:
+                candidate_calls.append((Path(build_root), probe is None))
+        elif not corrupted:
+            corrupted = True
+            (tmp_path / "rtl" / "dut.sv").write_bytes(v2_rtl)
+            (tmp_path / "constraints" / "dut.sdc").write_bytes(v2_sdc)
+            staged_rtl.parent.mkdir(parents=True, exist_ok=True)
+            staged_rtl.write_bytes(b"// CORRUPTED\n")
+        return _real_resolve_handle(handle, build_root=build_root, **kwargs)
+
+    def tool_output(_cmd: list[str]) -> SubprocessResult:
+        if getattr(synth_cli.flow, "_execution_role", "candidate") == "candidate":
+            executed_rtl.append(staged_rtl.read_bytes())
+        return _PASS_OUTPUT
+
+    synth_cli.resolution.resolve = resolve
+    synth_cli.tool_output = tool_output
+    assert synth_cli.run("--baseline", "HEAD", target="syn").exit_code == EXIT_SUCCESS
+    assert len(candidate_calls) == 2
+    assert "/.plan-" in candidate_calls[0][0].as_posix() and candidate_calls[0][1] is False
+    assert candidate_calls[1] == (work_root, True)
+    assert executed_rtl == [v2_rtl]
+    report = synth_cli.report("syn")
+    expected_src = run_evidence.capture_flow_source_evidence(tmp_path, "syn").source_sha256
+    assert report["run_evidence"]["source_sha256"] == expected_src
+    assert (
+        report["implementation"]["recipe"]["snapshot"]["constraints"][0]["sha256"]
+        == hashlib.sha256(v2_sdc).hexdigest()
+    )
+
+
+def test_execution_stale_catalog_error_surfaces_as_infra_error(
+    synth_cli: SynthCli, tmp_path: Path
+) -> None:
+    """A .core edit between planning and execution fails as a per-Target infra error."""
+    _write_logical_syn_demo_git_project(tmp_path)
+    edited = False
+    candidate_dispatched = 0
+
+    def resolve(handle, *, build_root, **kwargs):
+        nonlocal edited
+        if Path(handle.project_root).resolve() != tmp_path.resolve() and not edited:
+            edited = True
+            core_path = tmp_path / "syn_demo.core"
+            core_path.write_text(
+                core_path.read_text(encoding="utf-8") + "\n# edited after planning\n",
+                encoding="utf-8",
+            )
+        return _real_resolve_handle(handle, build_root=build_root, **kwargs)
+
+    def tool_output(_cmd: list[str]) -> SubprocessResult:
+        nonlocal candidate_dispatched
+        if getattr(synth_cli.flow, "_execution_role", "candidate") == "candidate":
+            candidate_dispatched += 1
+        return _PASS_OUTPUT
+
+    synth_cli.resolution.resolve = resolve
+    synth_cli.tool_output = tool_output
+    outcome = synth_cli.run("--baseline", "HEAD", target="syn")
+    assert outcome.exit_code == EXIT_ERROR
+    assert candidate_dispatched == 0
+    report = synth_cli.report("syn")
+    assert "stale" in report["infra_error"].lower()
+    assert report["implementation"]["recipe"]["fingerprint"] is None
+    assert report["implementation"]["recipe"]["snapshot"] is None
 
 
 def test_resolution_failure_is_an_infrastructure_error(synth_cli: SynthCli) -> None:
@@ -2358,23 +2423,19 @@ def _git_project(project: Path) -> str:
 def _baseline_then_candidate(
     synth_cli: SynthCli, baseline: _Run | dict[str, _Run], candidate: _Run | dict[str, _Run]
 ) -> list[str]:
-    """Answer ``make`` from *baseline* while the baseline checkout exists, else *candidate*.
-
-    Either may map Target names to their runs. The execution worktree lives only during
-    the baseline pass, so the role comes from the real checkout, not from the order of
-    the calls. Returns the roles of the runs, in order.
-    """
-    worktree = baseline_worktree_path(synth_cli.project, "HEAD")
+    """Answer ``make`` from *baseline* while running in the baseline export, else *candidate*."""
     roles: list[str] = []
 
     def run(argv: list[str]) -> SubprocessResult:
-        is_baseline = worktree.exists()
+        assert synth_cli.flow is not None
+        active = Path(synth_cli.flow.args.work_dir)
+        is_baseline = active.resolve() != synth_cli.project.resolve()
         roles.append("baseline" if is_baseline else "candidate")
         spec = baseline if is_baseline else candidate
         if isinstance(spec, dict):
             spec = spec[Path(argv[2]).parent.name]
         result, files = _split(spec)
-        _leave((worktree if is_baseline else synth_cli.project) / argv[2], files)
+        _leave(active / argv[2], files)
         return result
 
     synth_cli.tool_output = run
@@ -3097,9 +3158,9 @@ class TestBaselineFlow:
             ("candidate", "lite"),
             ("candidate", "full"),
         ]
-        # The baseline ran in the throwaway worktree first and the worktree is gone.
+        # The baseline ran in the throwaway export first and left no worktree behind.
         assert [role for role, _ in itertools.groupby(roles)] == ["baseline", "candidate"]
-        assert not baseline_worktree_path(synth_cli.project, "HEAD").exists()
+        assert not list((synth_cli.project / ".booley").glob(".baseline-wt-*"))
         assert synth_cli.flow is not None
         assert Path(synth_cli.flow.args.work_dir) == synth_cli.project
 
@@ -3139,7 +3200,10 @@ class TestBaselineFlow:
 
         def failing_baseline_execution(handle, **kwargs):
             # Planning resolves the baseline once; the failure comes on its execution.
-            if ".baseline-wt-" in str(handle.project_root) and handle.selector != "ok":
+            if (
+                Path(handle.project_root).resolve() != synth_cli.project.resolve()
+                and handle.selector != "ok"
+            ):
                 baseline_calls[handle.selector] = baseline_calls.get(handle.selector, 0) + 1
                 if baseline_calls[handle.selector] > 1:
                     raise fusesoc_registry.TargetResolutionError(message)
@@ -3190,13 +3254,17 @@ class TestBaselineFlow:
         assert report["baseline"]["ref"] == sha
 
     def test_worktree_cleaned_up_and_workdir_restored_on_crash(self, synth_cli: SynthCli):
-        """Even if baseline synth crashes, the worktree is removed and ``work_dir`` is
+        """Even if baseline synth crashes, the export is removed and ``work_dir`` is
         restored to the real project tree."""
         _git_project(synth_cli.project)
-        worktree = baseline_worktree_path(synth_cli.project, "HEAD")
+        captured: list[Path] = []
 
         def crash(_argv: list[str]) -> SubprocessResult:
-            assert worktree.exists()
+            assert synth_cli.flow is not None
+            active = Path(synth_cli.flow.args.work_dir)
+            assert active.resolve() != synth_cli.project.resolve()
+            assert active.exists()
+            captured.append(active)
             raise RuntimeError("synthesis exploded")
 
         synth_cli.tool_output = crash
@@ -3205,7 +3273,7 @@ class TestBaselineFlow:
 
         assert outcome.exit_code == EXIT_ERROR
         assert "synthesis exploded" in outcome.report_text
-        assert not worktree.exists()
+        assert captured and not captured[0].exists()
         listing = run_bounded_child(
             ["git", "worktree", "list", "--porcelain"], cwd=synth_cli.project, check=True
         ).stdout
@@ -3365,30 +3433,18 @@ def _author_stealth_core(root: Path, rtl_body: str, booley_dir: str = ".booley")
     rtl.write_text(rtl_body, encoding="utf-8")
 
 
-@pytest.mark.parametrize("case", ["identical", "relocated", "changed", "no-stealth-cores"])
+@pytest.mark.parametrize("case", ["identical", "changed", "no-stealth-cores"])
 def test_baseline_self_compare_warning(synth_cli: SynthCli, tmp_path: Path, case: str) -> None:
     body = "module dut(input logic clk); endmodule\n"
-    if case in ("relocated", "changed"):
+    if case == "changed":
         # The run mirrors the live Booley Directory into its baseline checkout, so both
-        # sides are identical by construction there; trees that differ or sit in a
-        # relocated Booley Directory only meet in the guard itself.
+        # sides are identical by construction there; trees that differ only meet in the
+        # guard itself.
         current, baseline = tmp_path / "cur", tmp_path / "wt"
-        for root in (current, baseline):
-            if case == "relocated":
-                relocated_project(root)
-        directory = "state" if case == "relocated" else ".booley"
-        _author_stealth_core(current, body, directory)
-        _author_stealth_core(
-            baseline, body if case == "relocated" else body.replace("clk", "clk, rst"), directory
-        )
-        # The guard itself sees two trees that differ or sit in a relocated Booley Directory.
+        _author_stealth_core(current, body, ".booley")
+        _author_stealth_core(baseline, body.replace("clk", "clk, rst"), ".booley")
         warning = baseline_self_compare_warning(current, baseline, verb="synthesized")
-        if case == "relocated":
-            assert not (current / ".booley").exists()
-            assert warning is not None
-            assert "self-comparison" in warning
-        else:
-            assert warning is None
+        assert warning is None
         return
     _git_project(synth_cli.project)
     if case == "identical":
@@ -4825,3 +4881,81 @@ def test_synth_output_matches_golden(
 
     text = render_implementation_output(flow, "synth_lite.json", outcome, tmp_path)
     assert_matches_golden(f"implementation/synth_{case}.txt", text)
+
+
+@pytest.mark.parametrize("topology", ["plain", "stealth-versioned", "non-versioned"])
+def test_synth_baseline_commit_export_topologies_and_delta(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, topology: str
+) -> None:
+    from booley.core.booley_dir import reset_cache
+    from tests.flows.test_baseline_worktree import (
+        _isolate_tmpdir,
+        _make_baseline_topology_project,
+        _worktree_count,
+    )
+
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    project, revision, rtl_rel = _make_baseline_topology_project(tmp_path, topology)
+    synth_cli.project = project
+    monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
+    reset_cache()
+    seen: list[tuple[Path, bool, int]] = []
+
+    def run(_argv: list[str]) -> SubprocessResult:
+        assert synth_cli.flow is not None
+        active = Path(synth_cli.flow.args.work_dir)
+        seen.append((active, (active / ".git").exists(), _worktree_count(project)))
+        rtl = (active / rtl_rel).read_text(encoding="utf-8")
+        area = 6400.0 if "historical" in rtl else 8000.0
+        cells = 100 if "historical" in rtl else 125
+        return _ok(f"Chip area for top module '\\dut': {area}\nNumber of cells: {cells}\n")
+
+    synth_cli.tool_output = run
+    outcome = synth_cli.run("--baseline", revision, "--report-dir", str(project / "reports"))
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert len(seen) == 2
+    baseline_dir, has_git, wt_count = seen[0]
+    assert baseline_dir.resolve().is_relative_to(temp_root.resolve())
+    assert not has_git
+    assert wt_count == 1
+    assert "no-op self-comparison" not in outcome.report_text
+    report = json.loads((project / "reports/synth_lite.json").read_text(encoding="utf-8"))
+    assert report["delta_pct"] == pytest.approx(25.0, rel=0.05)
+    assert report["baseline_run_evidence"]["source_revision"] == revision
+    assert (work_root_for(project, "synth", "lite", variant="baseline") / "run.log").is_file()
+    assert list(temp_root.iterdir()) == []
+    assert not list((project / ".booley").glob(".baseline-wt-*"))
+
+
+@pytest.mark.parametrize(
+    ("attr_line", "expected_cause"),
+    [
+        ("*.v filter=lfs diff=lfs merge=lfs -text\n", "Git LFS"),
+        ("*.v filter=custom\n", "filter"),
+        ("*.v working-tree-encoding=UTF-16\n", "working-tree-encoding"),
+    ],
+    ids=["lfs", "filter", "working-tree-encoding"],
+)
+def test_synth_baseline_refuses_git_filter_before_build(
+    synth_cli: SynthCli,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attr_line: str,
+    expected_cause: str,
+) -> None:
+    from tests.flows.test_baseline_worktree import _commit_attribute_repo, _isolate_tmpdir
+
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    head = _commit_attribute_repo(project, attr_line)
+    synth_cli.project = project
+
+    outcome = synth_cli.run("--baseline", head)
+
+    assert outcome.exit_code == EXIT_ERROR
+    assert "unsupported committed input transformation" in outcome.report_text
+    assert expected_cause in outcome.report_text
+    assert synth_cli.commands == []
+    assert list(temp_root.iterdir()) == []

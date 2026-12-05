@@ -122,7 +122,7 @@ def _bootstrap_state(name: str, flag: str) -> str:
 
 
 def _sandbox_probe_returncode() -> int:
-    box = Sandbox("cid", "n", "/p", None, datetime.now(UTC), None, True, False)
+    box = Sandbox("cid", "n", "/p", None, datetime.now(UTC), None, True)
     return sandbox_stop_warning._run_probe(box).returncode
 
 

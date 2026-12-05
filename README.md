@@ -28,9 +28,10 @@ Verilog for simulation.
 
 It also gets tools for checking its own work. Waveform queries let it ask
 questions about real simulation traces ("when did `data_o` equal `0xDEADBEEF`?")
-instead of guessing from the RTL. Mutation testing plants small bugs in the RTL
-and counts how many the testbench catches, which shows whether the tests would
-notice a real bug.
+instead of guessing from the RTL, and the agent can open scoped waveform views
+for you in Booley UI's preview panel. Mutation testing plants small bugs in the
+RTL and counts how many the testbench catches, which shows whether the tests
+would notice a real bug.
 
 For a second opinion, the agent can call an independent reviewer that didn't
 write the code. Reviewers follow guides written by hardware engineers, covering
@@ -60,7 +61,8 @@ behind big ones and nothing runs out of memory.
 
 Agent chats and terminals sit in Booley UI, a web interface in your browser
 built on open-source [T3 Code](https://github.com/pingdotgg/t3code), and a
-dashboard there shows each worktree's Jobs.
+dashboard in its preview panel shows each worktree's Jobs and links to each
+traced simulation's waveform view.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://booley.dev/docs/assets/feature-parallel-dark.svg">
@@ -148,7 +150,8 @@ Current integrations:
 - **Simulate / elaborate** — Verilator, Icarus Verilog; cocotb testbenches supported
 - **Lint** — Verilator, Verible
 - **ASIC synthesis** (PPA estimate, not tape-out) — logical Yosys or physical Yosys + OpenROAD
-- **Waveform debug** — `bwave`
+- **Waveform debug** — `bwave` queries and scoped waveform views in Booley UI's
+  preview panel
 - **FPGA implementation** — AMD Vivado
 - **Coming soon** — Synopsys VCS, Cadence Xcelium
 

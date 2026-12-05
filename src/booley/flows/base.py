@@ -289,9 +289,11 @@ class FlowMechanics:
         location_error = runtime_context.container_only_error(f"booley flow {self.name}")
         if location_error is not None:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=location_error)
+        from booley.core.booley_layout import BooleyLayoutError
+
         try:
             execution.flow_enabled(self.name, Path(self.args.work_dir))
-        except execution.FlowConfigError as exc:
+        except (execution.FlowConfigError, BooleyLayoutError) as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=str(exc))
         return None
 
