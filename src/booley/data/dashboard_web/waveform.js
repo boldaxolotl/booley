@@ -8,6 +8,7 @@ const RADIXES = new Set(['h', 'd', 'b']), COLORS = new Set(['red', 'blue', 'gree
 const TICKS_RE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/, TICK_RE = /^(0|[1-9][0-9]*)$/, NEG_RE = /^-[1-9][0-9]*$/;
 const U64_KEYS = new Set(['start', 'end', 'tick', 'count', 'end_tick']), U64_MAX = 18446744073709551615n;
 const AXIS_HEIGHT = 28, MARKER_HEIGHT = 20, GROUP_HEIGHT = 24, ROW_HEIGHT = 32, PAD_Y = 6, DRAG_THRESHOLD_PX = 4;
+const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
 const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
 
 function singleParam(pairs, key) {
@@ -107,6 +108,51 @@ function buildPointRequest(selection, tick, viewId, recordId = null) {
   if (!recordId) allRows(selection).forEach((row) => pt.append('row', `${row.name}%${row.radix}`));
   pt.append('tick', BigInt(tick).toString());
   return `/api/waveform/point?${pt}`;
+}
+function buildScopeRequest(worktree, trace, scopePath = null) {
+  const p = new URLSearchParams({ worktree, trace });
+  if (scopePath) p.set('scope', scopePath);
+  return `/api/waveform/scope?${p}`;
+}
+const buildLinkRequest = (worktree) => `/api/waveform/link?${new URLSearchParams({ worktree })}`;
+function selectionPayload(sel, range = null, cursorOverride = undefined) {
+  const r = range || { start: sel.start, end: sel.end }, mapRow = (row) => ({ name: row.name, radix: row.radix, color: row.color ?? null });
+  const rawCursor = cursorOverride !== undefined ? cursorOverride : sel.cursor;
+  return {
+    worktree: sel.worktree, trace: sel.trace, rows: (sel.rows || []).map(mapRow),
+    groups: (sel.groups || []).map((g) => ({ name: g.name, rows: g.rows.map(mapRow) })),
+    start: String(r.start), end: String(r.end),
+    markers: (sel.markers || []).map((m) => ({ name: m.name, tick: String(m.tick) })),
+    bracket: sel.bracket ? { start: String(sel.bracket.start), end: String(sel.bracket.end) } : null,
+    cursor: rawCursor != null ? String(rawCursor) : null,
+  };
+}
+function toggleSignalInSelection(sel, signalName) {
+  const flat = allRows(sel);
+  if (flat.some((r) => r.name === signalName)) {
+    const nextRows = (sel.rows || []).filter((r) => r.name !== signalName);
+    const nextGroups = (sel.groups || []).map((g) => ({ ...g, rows: g.rows.filter((r) => r.name !== signalName) })).filter((g) => g.rows.length > 0);
+    if (!nextRows.length && !nextGroups.length) return { ok: false, reason: 'At least one signal row must remain in the view.' };
+    return { ok: true, action: 'removed', selection: { ...sel, rows: nextRows, groups: nextGroups } };
+  }
+  if (flat.length >= MAX_VIEW_ROWS) return { ok: false, reason: `Cannot add more than ${MAX_VIEW_ROWS} signal rows to a view.` };
+  return { ok: true, action: 'added', selection: { ...sel, rows: [...(sel.rows || []), { name: signalName, radix: 'h', color: null }] } };
+}
+const signalDisplayName = (signalName, scopePath) => (scopePath && signalName.startsWith(`${scopePath}.`) ? signalName.slice(scopePath.length + 1) : signalName);
+function filterLoadedScopes(scopeCache, query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return [];
+  const visited = new Set(), seen = new Set(), out = [];
+  const walk = (scopePath) => {
+    if (visited.has(scopePath)) return;
+    visited.add(scopePath);
+    const listing = scopeCache instanceof Map ? scopeCache.get(scopePath) : scopeCache?.[scopePath];
+    if (!listing) return;
+    for (const sig of listing.signals || []) if (!seen.has(sig.name) && sig.name.toLowerCase().includes(q)) { seen.add(sig.name); out.push({ name: sig.name, width: sig.width }); }
+    for (const child of listing.scopes || []) walk(child.path);
+  };
+  walk('');
+  return out;
 }
 const traceBound = (traceEnd) => { const end = BigInt(traceEnd); return end > 1n ? end : 1n; };
 const fitWindow = (traceEnd) => ({ start: 0n, end: traceBound(traceEnd) });
@@ -416,6 +462,134 @@ function errorMessage(err) {
   const msg = err && err.message ? err.message : String(err);
   return err && err.isHttpError ? msg : `The Dashboard server did not answer: ${msg}`;
 }
+function createHierarchyPicker(deps) {
+  const { mainEl, viewEl, controlsEl, getSelection, isFatal, onToggleSignal, onToggleVisibility } = deps;
+  const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
+  const toggleBtn = mk('button', { id: 'wave-picker-toggle', type: 'button', textContent: 'Signals', title: 'Toggle signal hierarchy browser' });
+  if (controlsEl) controlsEl.appendChild(toggleBtn);
+  const linkBarEl = mk('div', { id: 'wave-link-bar', className: 'wave-link-bar', hidden: true });
+  linkBarEl.setAttribute('role', 'region'); linkBarEl.setAttribute('aria-label', 'Updated waveform link');
+  const linkAnchor = mk('a', { id: 'wave-link-anchor', className: 'wave-link-anchor', href: '', textContent: '' });
+  const linkStatusEl = mk('span', { id: 'wave-link-status', className: 'wave-link-status', textContent: '' });
+  const copyBtn = mk('button', { id: 'wave-link-copy', type: 'button', textContent: 'Copy link', disabled: true });
+  linkBarEl.replaceChildren(mk('span', { className: 'wave-link-label', textContent: 'Updated link:' }), linkAnchor, linkStatusEl, copyBtn);
+  const pickerEl = mk('aside', { id: 'wave-picker', className: 'wave-picker', hidden: true });
+  pickerEl.setAttribute('aria-label', 'Signal hierarchy');
+  const countEl = mk('span', { id: 'wave-picker-count', className: 'wave-picker-count', textContent: `0/${MAX_VIEW_ROWS}` });
+  const headEl = mk('div', { className: 'wave-picker-head' });
+  headEl.replaceChildren(mk('span', { textContent: 'Signals' }), countEl);
+  const searchInput = mk('input', { id: 'wave-picker-search', className: 'wave-picker-search', type: 'search', placeholder: 'Filter loaded scopes…' });
+  searchInput.setAttribute('aria-label', 'Filter loaded scopes');
+  const msgEl = mk('div', { id: 'wave-picker-msg', className: 'wave-picker-msg', hidden: true });
+  msgEl.setAttribute('role', 'status');
+  const treeEl = mk('div', { id: 'wave-picker-tree', className: 'wave-picker-tree' });
+  pickerEl.replaceChildren(headEl, searchInput, msgEl, treeEl);
+  if (mainEl && viewEl) { mainEl.insertBefore(linkBarEl, viewEl); mainEl.insertBefore(pickerEl, viewEl); }
+  const scopeCache = new Map(), expanded = new Set(), scopeLoading = new Set(), scopeErrors = new Map();
+  let activeTrace = null;
+  const showMsg = (text) => { msgEl.textContent = text || ''; msgEl.hidden = !text; };
+  const renderLink = (info) => {
+    linkBarEl.hidden = !info; linkAnchor.href = info ? info.fullUrl : ''; linkAnchor.textContent = info ? info.fullUrl : '';
+    linkStatusEl.textContent = ''; copyBtn.disabled = !info;
+  };
+  const renderLinkPending = () => {
+    if (linkBarEl.hidden) return;
+    linkAnchor.href = ''; linkAnchor.textContent = '';
+    linkStatusEl.textContent = 'Updating link…'; copyBtn.disabled = true;
+  };
+  const renderLinkError = (err) => {
+    linkBarEl.hidden = false; linkAnchor.href = ''; linkAnchor.textContent = '';
+    linkStatusEl.textContent = `Could not build updated link: ${errorMessage(err)}`; copyBtn.disabled = true;
+  };
+  function makeSignalBtn(sig, label, depth) {
+    const selSet = new Set(allRows(getSelection() || { rows: [], groups: [] }).map((r) => r.name));
+    const isSel = selSet.has(sig.name);
+    const btn = mk('button', { type: 'button', className: 'wave-picker-signal', title: sig.name });
+    btn.dataset.signal = sig.name; btn.dataset.selected = isSel ? 'true' : 'false';
+    if (depth > 0) btn.style.paddingLeft = `${0.35 + depth * 0.75}rem`;
+    btn.replaceChildren(
+      mk('span', { className: 'wave-picker-item-name', textContent: `${isSel ? '✓ ' : '+ '}${label}` }),
+      mk('span', { className: 'wave-picker-width', textContent: `${sig.width}b` }),
+    );
+    btn.addEventListener('click', () => onToggleSignal(sig.name));
+    return btn;
+  }
+  function makeErrorRow(scopePath, msg, depth) {
+    const row = mk('div', { className: 'wave-picker-error' });
+    if (depth > 0) row.style.paddingLeft = `${0.35 + depth * 0.75}rem`;
+    const retry = mk('button', { type: 'button', className: 'wave-picker-retry', textContent: 'Retry' });
+    retry.dataset.retryScope = scopePath;
+    retry.addEventListener('click', () => loadScope(scopePath));
+    row.replaceChildren(mk('span', { textContent: msg }), retry);
+    return row;
+  }
+  function renderScopeChildren(scopePath, depth, nodes) {
+    const listing = scopeCache.get(scopePath);
+    if (!listing) return;
+    for (const sc of listing.scopes || []) {
+      const isExp = expanded.has(sc.path);
+      const btn = mk('button', {
+        type: 'button', className: 'wave-picker-scope', disabled: !sc.has_children, title: sc.path,
+      });
+      btn.replaceChildren(mk('span', {
+        className: 'wave-picker-item-name',
+        textContent: `${sc.has_children ? (isExp ? '▾ ' : '▸ ') : '· '}${sc.name}`,
+      }));
+      btn.dataset.scope = sc.path; btn.dataset.expanded = isExp ? 'true' : 'false';
+      if (depth > 0) btn.style.paddingLeft = `${0.35 + depth * 0.75}rem`;
+      btn.addEventListener('click', () => {
+        if (!sc.has_children) return;
+        if (expanded.has(sc.path)) { expanded.delete(sc.path); renderTree(); return; }
+        expanded.add(sc.path);
+        if (scopeCache.has(sc.path)) renderTree(); else loadScope(sc.path);
+      });
+      nodes.push(btn);
+      if (isExp) {
+        if (scopeLoading.has(sc.path)) nodes.push(mk('div', { className: 'wave-picker-empty', textContent: 'Loading…' }));
+        else if (scopeErrors.has(sc.path)) nodes.push(makeErrorRow(sc.path, scopeErrors.get(sc.path), depth + 1));
+        else renderScopeChildren(sc.path, depth + 1, nodes);
+      }
+    }
+    for (const sig of listing.signals || []) nodes.push(makeSignalBtn(sig, signalDisplayName(sig.name, scopePath), depth));
+  }
+  function renderTree() {
+    const sel = getSelection(), q = searchInput.value.trim(), nodes = [];
+    countEl.textContent = `${sel ? allRows(sel).length : 0}/${MAX_VIEW_ROWS}`;
+    if (q) {
+      const matches = filterLoadedScopes(scopeCache, q);
+      if (!matches.length) nodes.push(mk('div', { className: 'wave-picker-empty', textContent: 'No matching signals in loaded scopes.' }));
+      else for (const sig of matches) nodes.push(makeSignalBtn(sig, sig.name, 0));
+    } else if (scopeLoading.has('')) nodes.push(mk('div', { className: 'wave-picker-empty', textContent: 'Loading hierarchy…' }));
+    else if (scopeErrors.has('')) nodes.push(makeErrorRow('', scopeErrors.get(''), 0));
+    else renderScopeChildren('', 0, nodes);
+    treeEl.replaceChildren(...nodes);
+  }
+  function loadScope(scopePath) {
+    if (!activeTrace || scopeLoading.has(scopePath)) return;
+    scopeLoading.add(scopePath); scopeErrors.delete(scopePath); renderTree();
+    fetch(buildScopeRequest(activeTrace.worktree, activeTrace.trace, scopePath || null), { cache: 'no-store' })
+      .then((res) => readResponse(res, JSON.parse))
+      .then((data) => { if (!isFatal()) { scopeLoading.delete(scopePath); scopeCache.set(scopePath, data); renderTree(); } })
+      .catch((err) => { if (!isFatal()) { scopeLoading.delete(scopePath); scopeErrors.set(scopePath, errorMessage(err)); renderTree(); } });
+  }
+  searchInput.addEventListener('input', () => renderTree());
+  copyBtn.addEventListener('click', () => {
+    const text = linkAnchor.href || linkAnchor.textContent || '';
+    if (!text || copyBtn.disabled) return;
+    Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => { linkStatusEl.textContent = 'Copied'; }).catch(() => { linkStatusEl.textContent = 'Copy failed'; });
+  });
+  toggleBtn.addEventListener('click', () => {
+    const open = pickerEl.hidden; pickerEl.hidden = !open;
+    if (mainEl) { if (open) mainEl.dataset.pickerOpen = 'true'; else delete mainEl.dataset.pickerOpen; }
+    onToggleVisibility();
+  });
+  return {
+    start(sel) { activeTrace = { worktree: sel.worktree, trace: sel.trace }; pickerEl.hidden = false; if (mainEl) mainEl.dataset.pickerOpen = 'true'; loadScope(''); },
+    refresh: renderTree, showMsg, renderLink, renderLinkPending, renderLinkError,
+    hideAll() { pickerEl.hidden = true; linkBarEl.hidden = true; if (mainEl) delete mainEl.dataset.pickerOpen; },
+  };
+}
+
 function boot() {
   const byId = (id) => document.getElementById(id);
   const [headerEl, statusEl, errorEl, noticeEl, viewEl] = ['wave-header', 'wave-status', 'wave-error', 'wave-notice', 'wave-view'].map(byId);
@@ -425,18 +599,50 @@ function boot() {
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
   let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
+  let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
+  let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
+  const queryTarget = () => (
+    pendingRecordForSeq === selSeq && committed
+      ? { sel: committed.sel, seq: committed.seq, recordId: committed.recordId }
+      : { sel: selection, seq: selSeq, recordId: activeRecordId }
+  );
   const showNotices = (ms) => { noticeEl.hidden = !ms.length; noticeEl.replaceChildren(...ms.map((m) => Object.assign(document.createElement('p'), { textContent: m }))); };
   const clearTransientError = () => { errorEl.textContent = ''; errorEl.hidden = true; };
   const showTransientError = (err) => { errorEl.textContent = errorMessage(err); errorEl.hidden = false; };
+  const picker = document.documentElement?.dataset?.hierarchyPicker === '1'
+    ? createHierarchyPicker({
+      mainEl: document.querySelector?.('.wave-main') || null, viewEl, controlsEl: document.querySelector?.('.wave-controls') || null,
+      getSelection: () => selection, isFatal: () => fatal, onToggleSignal: (name) => handleToggleSignal(name),
+      onToggleVisibility: () => { if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
+    }) : null;
   const showError = (message) => {
     fatal = true; statusEl.hidden = true; viewEl.hidden = true; headerEl.hidden = true; noticeEl.hidden = true;
+    if (picker) picker.hideAll();
     namesEl.replaceChildren(); valuesEl.replaceChildren(); errorEl.textContent = message; errorEl.hidden = false;
   };
+  function rollbackPendingSelection() {
+    if (linkController) linkController.abort();
+    if (pointController) pointController.abort();
+    linkSeq += 1; pointSeq += 1; selSeq += 1; pendingRecordForSeq = null; cursorPending = false;
+    if (committed) {
+      const oldCommittedSeq = committed.seq;
+      selection = committed.sel; activeRecordId = committed.recordId;
+      offeredLink = committed.link; offeredLinkSelSeq = offeredLink ? selSeq : 0;
+      cursorData = committed.cursorData || null;
+      cursorDataSelSeq = cursorData ? selSeq : 0;
+      if (cursorWindowSelSeq === oldCommittedSeq) cursorWindowSelSeq = selSeq;
+      committed = { ...committed, seq: selSeq };
+    }
+    if (picker) { picker.renderLink(committed?.link || null); picker.refresh(); }
+    redraw();
+  }
   const populateValues = (drawnRows) => {
+    const activeSel = committed ? committed.sel : selection;
+    const activeCursor = committed && cursorDataSelSeq === committed.seq ? cursorData : null;
     const items = [], rowVal = (idx) => {
-      const row = cursorData?.rows?.[idx], drawn = drawnRows?.[idx];
+      const row = activeCursor?.rows?.[idx], drawn = drawnRows?.[idx];
       const text = cursorPending ? '…' : (row ? row.value : (drawn?.cursorValue != null ? drawn.cursorValue : '—'));
       const el = Object.assign(document.createElement('div'), { className: 'wave-value', textContent: text, title: text });
       if (row) el.dataset.state = valueState(row.bits);
@@ -444,29 +650,33 @@ function boot() {
       return el;
     };
     let i = 0;
-    for (const _ of selection?.rows || []) items.push(rowVal(i++));
-    for (const g of selection?.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: '' })); for (const _ of g.rows) items.push(rowVal(i++)); }
+    for (const _ of activeSel?.rows || []) items.push(rowVal(i++));
+    for (const g of activeSel?.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: '' })); for (const _ of g.rows) items.push(rowVal(i++)); }
     valuesEl.replaceChildren(...items);
   };
   const onFail = (err) => showError(errorMessage(err));
   const currentWidth = () => Math.max(1, Math.floor(plotEl.clientWidth));
   function fetchCursor(tick) {
+    const target = committed || { sel: selection, seq: selSeq, recordId: activeRecordId };
+    const cSeq = ++cursorSeq;
     cursorBusy = true;
-    fetch(buildCursorRequest(selection, tick, `${viewId}-cursor`, recordId), { cache: 'no-store' }).then((r) => readResponse(r, parseWindowJson))
-      .then((d) => { cursorBusy = false; if (!fatal) { cursorWindow = d; redraw(); } })
-      .catch((e) => { cursorBusy = false; if (fatal) return; if (e?.status !== 409) cursorErr = `Cursor at tick ${tick}: could not read exact values (${e?.message || e}).`; redraw(); });
+    fetch(buildCursorRequest(target.sel, tick, `${viewId}-cursor`, target.recordId), { cache: 'no-store' }).then((r) => readResponse(r, parseWindowJson))
+      .then((d) => { if (cSeq !== cursorSeq || (committed && target.seq !== committed.seq)) return; cursorBusy = false; if (!fatal) { cursorWindow = d; cursorWindowSelSeq = target.seq; redraw(); } })
+      .catch((e) => { if (cSeq !== cursorSeq || (committed && target.seq !== committed.seq)) return; cursorBusy = false; if (fatal) return; if (e?.status !== 409) cursorErr = `Cursor at tick ${tick}: could not read exact values (${e?.message || e}).`; redraw(); });
   }
   function redraw() {
     if (!isReady()) return;
-    const effSel = cursorTick !== null ? { ...selection, cursor: cursorTick.toString() } : selection;
-    const cWin = cursorTick !== null ? null : cursorWindow;
+    const activeSel = committed ? committed.sel : selection;
+    const effSel = cursorTick !== null ? { ...activeSel, cursor: cursorTick.toString() } : activeSel;
+    const validCursorWindow = committed && cursorWindowSelSeq === committed.seq ? cursorWindow : null;
+    const cWin = cursorTick !== null ? null : validCursorWindow;
     let width = currentWidth();
     let drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin);
     cornerEl.textContent = latestInfo.time_unit || 'ticks'; cornerEl.style.height = `${drawing.headerHeight}px`;
     if (valuesHeadEl) valuesHeadEl.style.height = `${drawing.headerHeight}px`;
     namesEl.replaceChildren(...labelElements(effSel, drawing.rows));
     populateValues(drawing.rows);
-    traceEl.textContent = selection.trace;
+    traceEl.textContent = activeSel.trace;
     rangeEl.textContent = `${latestWindow.start}:${latestWindow.end}`;
     cursorEl.textContent = cursorTick !== null ? formatCursorLabel(cursorTick, latestInfo.time_unit) : (drawing.cursor ? `cursor: ${drawing.cursor.label}` : '');
     zoomInBtn.disabled = false; zoomOutBtn.disabled = false; fitBtn.disabled = false;
@@ -480,24 +690,34 @@ function boot() {
     const ctx = canvasEl.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderWaveform(ctx, drawing, readPalette());
-    if (cursorTick === null && drawing.cursor?.needsExact && !cursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
+    if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
   }
   function fetchWindow(width) {
     if (windowController) windowController.abort();
     const ctrl = (windowController = new AbortController()), seq = ++windowSeq;
+    const target = queryTarget();
     requestedWidth = width; windowBusy = true;
-    fetch(buildRequests(selection, width, viewId, { start: viewStart, end: viewEnd }, recordId).windowUrl, { cache: 'no-store', signal: ctrl.signal })
+    fetch(buildRequests(target.sel, width, viewId, { start: viewStart, end: viewEnd }, target.recordId).windowUrl, { cache: 'no-store', signal: ctrl.signal })
       .then((res) => readResponse(res, parseWindowJson))
       .then((data) => {
         if (fatal || seq !== windowSeq) return;
         windowBusy = false; latestWindow = data; viewStart = BigInt(data.start); viewEnd = BigInt(data.end);
+        const sameCommit = Boolean(committed && committed.seq === target.seq);
+        if (!sameCommit) { cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1; }
+        const nextRec = target.seq === selSeq ? activeRecordId : target.recordId;
+        const nextLink = target.seq === selSeq && offeredLinkSelSeq === selSeq ? offeredLink : (sameCommit ? committed.link : null);
+        const nextCursorData = cursorDataSelSeq === target.seq ? cursorData : (sameCommit ? committed.cursorData : null);
+        committed = { sel: target.sel, seq: target.seq, recordId: nextRec, link: nextLink, cursorData: nextCursorData };
         clearTransientError(); redraw();
       })
       .catch((err) => {
         if (fatal || seq !== windowSeq || (err && err.name === 'AbortError')) return;
         windowBusy = false;
-        if (isReady()) { viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end); showTransientError(err); }
-        else onFail(err);
+        if (isReady()) {
+          viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
+          if (committed && target.seq !== committed.seq) rollbackPendingSelection();
+          showTransientError(err);
+        } else onFail(err);
       })
       .finally(() => { if (windowController === ctrl) windowController = null; });
   }
@@ -507,17 +727,87 @@ function boot() {
   };
   function placeCursor(tick) {
     if (!isReady()) return;
+    const target = queryTarget();
     cursorTick = tick; cursorData = null; cursorPending = true; redraw();
     if (pointController) pointController.abort();
     const ctrl = (pointController = new AbortController()), seq = ++pointSeq;
-    fetch(buildPointRequest(selection, tick, viewId, recordId), { cache: 'no-store', signal: ctrl.signal })
+    fetch(buildPointRequest(target.sel, tick, viewId, target.recordId), { cache: 'no-store', signal: ctrl.signal })
       .then((res) => readResponse(res, parseWindowJson))
-      .then((data) => { if (!fatal && seq === pointSeq) { cursorPending = false; cursorData = data; clearTransientError(); redraw(); } })
+      .then((data) => {
+        if (fatal || seq !== pointSeq || (target.seq !== selSeq && (!committed || target.seq !== committed.seq))) return;
+        cursorPending = false; cursorData = data; cursorDataSelSeq = target.seq;
+        if (committed && committed.seq === target.seq) committed = { ...committed, cursorData: data };
+        clearTransientError(); redraw();
+      })
       .catch((err) => {
-        if (fatal || seq !== pointSeq || (err && err.name === 'AbortError')) return;
+        if (fatal || seq !== pointSeq || (err && err.name === 'AbortError') || (target.seq !== selSeq && (!committed || target.seq !== committed.seq))) return;
         cursorPending = false; cursorData = null; populateValues(); showTransientError(err);
       })
       .finally(() => { if (pointController === ctrl) pointController = null; });
+  }
+  function requestUpdatedLink(targetSel, targetSelSeq) {
+    if (linkController) linkController.abort();
+    const ctrl = (linkController = new AbortController()), seq = ++linkSeq;
+    const body = selectionPayload(targetSel, { start: viewStart, end: viewEnd }, cursorTick !== null ? cursorTick : targetSel.cursor);
+    fetch(buildLinkRequest(targetSel.worktree), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store', signal: ctrl.signal,
+    })
+      .then((res) => readResponse(res, JSON.parse))
+      .then((data) => {
+        if (fatal || seq !== linkSeq || targetSelSeq !== selSeq) return;
+        if (!data || typeof data.url !== 'string' || !data.url.startsWith('/waveform?')) {
+          throw new Error('The Dashboard server answered with an invalid waveform link.');
+        }
+        const fullUrl = new URL(data.url, location.href).href;
+        offeredLink = { url: data.url, fullUrl, record: data.record || null };
+        offeredLinkSelSeq = targetSelSeq;
+        if (picker) picker.renderLink(offeredLink);
+        if (pendingRecordForSeq === targetSelSeq) {
+          pendingRecordForSeq = null; activeRecordId = data.record || null;
+          fetchWindow(currentWidth());
+          if (cursorTick !== null) placeCursor(cursorTick);
+        } else {
+          if (data.record) activeRecordId = data.record;
+          if (committed && committed.seq === targetSelSeq) {
+            committed = { ...committed, link: offeredLink, recordId: data.record || committed.recordId };
+          }
+        }
+      })
+      .catch((err) => {
+        if (fatal || seq !== linkSeq || targetSelSeq !== selSeq || (err && err.name === 'AbortError')) return;
+        if (pendingRecordForSeq === targetSelSeq) {
+          rollbackPendingSelection(); showTransientError(err);
+        } else {
+          offeredLink = null; offeredLinkSelSeq = 0;
+          if (picker) picker.renderLinkError(err);
+        }
+      })
+      .finally(() => { if (linkController === ctrl) linkController = null; });
+  }
+  function handleToggleSignal(signalName) {
+    if (!isReady() || !picker) return;
+    const res = toggleSignalInSelection(selection, signalName);
+    if (!res.ok) { picker.showMsg(res.reason); return; }
+    picker.showMsg('');
+    selection = res.selection; selSeq += 1;
+    cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1;
+    picker.renderLinkPending();
+    picker.refresh();
+    const targetSelSeq = selSeq;
+    const inlineUrl = buildRequests(selection, currentWidth(), viewId, { start: viewStart, end: viewEnd }, null).windowUrl;
+    if (inlineUrl.length > MAX_INLINE_QUERY_LEN) {
+      if (windowController) windowController.abort();
+      if (pointController) pointController.abort();
+      windowSeq += 1; windowBusy = false; pointSeq += 1; cursorPending = false;
+      if (committed) { cursorData = committed.cursorData || null; cursorDataSelSeq = cursorData ? committed.seq : 0; redraw(); }
+      pendingRecordForSeq = targetSelSeq;
+      requestUpdatedLink(selection, targetSelSeq);
+    } else {
+      pendingRecordForSeq = null; activeRecordId = null;
+      fetchWindow(currentWidth());
+      if (cursorTick !== null) placeCursor(cursorTick);
+      requestUpdatedLink(selection, targetSelSeq);
+    }
   }
   const endDrag = (pid) => {
     if (canvasEl.hasPointerCapture && canvasEl.hasPointerCapture(pid)) canvasEl.releasePointerCapture(pid);
@@ -526,12 +816,13 @@ function boot() {
   const canvasX = (clientX) => clientX - (canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect().left : 0);
 
   function startSelection(sel, notices) {
-    selection = sel; parseNotices = notices;
+    selection = sel; parseNotices = notices; selSeq += 1; activeRecordId = recordId; committed = null; pendingRecordForSeq = null;
     viewStart = BigInt(selection.start); viewEnd = BigInt(selection.end);
     showNotices(parseNotices); namesEl.replaceChildren(...labelElements(selection, null));
     populateValues(null);
+    if (picker) picker.start(selection);
     const initialWidth = currentWidth();
-    fetch(buildRequests(selection, initialWidth, viewId, null, recordId).infoUrl, { cache: 'no-store' })
+    fetch(buildRequests(selection, initialWidth, viewId, null, activeRecordId).infoUrl, { cache: 'no-store' })
       .then((res) => readResponse(res, parseWindowJson))
       .then((data) => { if (!fatal) { latestInfo = data; redraw(); } })
       .catch((err) => { if (!fatal) onFail(err); });
@@ -615,5 +906,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     parseViewUrl, parsePageUrl, buildRecordRequest, buildRequests, buildCursorRequest, buildPointRequest, parseWindowJson,
     zoomWindow, panWindow, fitWindow, xToTick, buildDrawing, renderWaveform, readPalette,
+    MAX_VIEW_ROWS, MAX_INLINE_QUERY_LEN, buildScopeRequest, buildLinkRequest,
+    selectionPayload, toggleSignalInSelection, signalDisplayName, filterLoadedScopes,
   };
 } else { boot(); }

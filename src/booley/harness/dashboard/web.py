@@ -46,10 +46,10 @@ waveform routes accept at most 256 rows, and window/point routes cap engine outp
 process of that kind. The Host of these routes must be ``127.0.0.1`` or ``localhost``, as for the
 POST routes; errors are 400, 403, 404, 409 (no built store, or a superseded request), 413 (output
 over 16 MiB), 429 (too many engine processes running), 500 and 503 (no native B-Wave binary, or an
-engine process past its deadline). When the ``waveform-hierarchy-picker`` Feature Flag is enabled,
-``GET /api/waveform/scope`` lists one scope's direct children with the same Host, named-trace, and
-load limits, and ``POST /api/waveform/link`` builds an inline or view-record URL behind the POST
-guard.
+engine process past its deadline). When the ``waveform-hierarchy-picker`` Feature Flag is enabled, ``GET /waveform`` enables the
+hierarchy browser and offered-link UI, ``GET /api/waveform/scope`` lists one scope's direct
+children with the same Host, named-trace, and load limits, and ``POST /api/waveform/link`` builds
+an inline or view-record URL behind the POST guard.
 """
 
 from __future__ import annotations
@@ -463,9 +463,10 @@ def _waveform_picker_routes(
     queries: web_waveform.EngineQueries,
     recorded: web_waveform.RecordedTraces,
     served: Callable[[Callable[[Path, QueryParams], Response]], Callable[[Request], Response]],
-    features: frozenset[str],
+    *,
+    picker_on: bool,
 ) -> list[Route]:
-    if not feature_enabled("waveform-hierarchy-picker", features):
+    if not picker_on:
         return []
     return [
         Route(
@@ -480,6 +481,17 @@ def _waveform_picker_routes(
     ]
 
 
+def _waveform_page_response(assets: Path, *, picker_on: bool) -> Response:
+    page = assets / "waveform.html"
+    if not picker_on:
+        return FileResponse(page, headers=_PAGE_HEADERS)
+    raw = page.read_text(encoding="utf-8")
+    marker = '<html lang="en">'
+    assert marker in raw, 'waveform.html must contain <html lang="en">'
+    rendered = raw.replace(marker, '<html lang="en" data-hierarchy-picker="1">', 1)
+    return HTMLResponse(rendered, headers=_PAGE_HEADERS)
+
+
 def _waveform_routes(
     main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
 ) -> list[Route]:
@@ -489,9 +501,10 @@ def _waveform_routes(
     recorded = web_waveform.RecordedTraces(
         JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
     )
+    picker_on = feature_enabled("waveform-hierarchy-picker", features)
 
     def waveform_page(_request: Request) -> Response:
-        return FileResponse(assets / "waveform.html", headers=_PAGE_HEADERS)
+        return _waveform_page_response(assets, picker_on=picker_on)
 
     def served(read: Callable[[Path, QueryParams], Response]) -> Callable[[Request], Response]:
         def route(request: Request) -> Response:
@@ -527,7 +540,7 @@ def _waveform_routes(
             "/api/waveform/point",
             served(lambda wt, q: JSONResponse(web_waveform.point(queries, recorded, wt, q))),
         ),
-        *_waveform_picker_routes(main, queries, recorded, served, features),
+        *_waveform_picker_routes(main, queries, recorded, served, picker_on=picker_on),
     ]
 
 

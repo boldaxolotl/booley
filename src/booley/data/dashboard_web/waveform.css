@@ -98,3 +98,34 @@
 .wave-plot { min-width: 0; overflow: hidden; }
 #wave-canvas { display: block; width: 100%; cursor: grab; user-select: none; touch-action: none; }
 #wave-canvas[data-dragging="true"] { cursor: grabbing; }
+
+.wave-main[data-picker-open="true"] { display: grid; grid-template-columns: minmax(13rem, 17rem) minmax(0, 1fr); gap: 0.6rem; align-items: start; }
+.wave-main[data-picker-open="true"] > :not(#wave-picker):not(#wave-view) { grid-column: 1 / -1; }
+.wave-main[data-picker-open="true"] > .wave-header,
+.wave-main[data-picker-open="true"] > .wave-notice,
+.wave-main[data-picker-open="true"] > .wave-link-bar { margin-bottom: 0; }
+@media (max-width: 720px) { .wave-main[data-picker-open="true"] { grid-template-columns: minmax(0, 1fr); } }
+.wave-link-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; margin-bottom: 0.6rem; padding: 0.45rem 0.75rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--info-surface); color: var(--info-foreground); font-size: 0.82rem; }
+.wave-link-bar[hidden], .wave-picker[hidden], .wave-picker-msg[hidden] { display: none; }
+.wave-link-label { font-weight: 600; white-space: nowrap; }
+.wave-link-anchor { flex: 1 1 16rem; min-width: 0; font-family: var(--font-mono); font-size: 0.78rem; color: var(--primary); overflow-wrap: anywhere; }
+.wave-link-status { font-size: 0.78rem; color: var(--muted-foreground); }
+.wave-link-bar button { padding: 0.2rem 0.55rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--foreground); font: 12px/1.2 var(--font-mono); cursor: pointer; }
+.wave-link-bar button:hover:not(:disabled) { border-color: var(--primary); }
+.wave-link-bar button:focus-visible, .wave-picker-search:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.wave-link-bar button:disabled { opacity: 0.5; cursor: default; }
+.wave-picker { display: flex; flex-direction: column; gap: 0.45rem; padding: 0.55rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--foreground); min-width: 0; }
+.wave-picker-head { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; font-size: 0.8rem; font-weight: 600; }
+.wave-picker-count { padding: 0.08rem 0.4rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--muted); color: var(--muted-foreground); font-family: var(--font-mono); font-size: 0.74rem; font-weight: 500; }
+.wave-picker-search { width: 100%; padding: 0.3rem 0.45rem; border: 1px solid var(--input); border-radius: var(--radius); background: var(--background); color: var(--foreground); font: 12px/1.3 var(--font-mono); }
+.wave-picker-msg { padding: 0.35rem 0.45rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--warning-surface); color: var(--warning-foreground); font-size: 0.78rem; }
+.wave-picker-tree { display: flex; flex-direction: column; gap: 0.15rem; max-height: 70vh; overflow-y: auto; font-family: var(--font-mono); font-size: 12px; }
+.wave-picker-scope, .wave-picker-signal { display: flex; align-items: center; justify-content: space-between; gap: 0.35rem; width: 100%; padding: 0.22rem 0.35rem; border: 1px solid transparent; border-radius: calc(var(--radius) - 0.25rem); background: transparent; color: var(--foreground); font: inherit; text-align: left; cursor: pointer; }
+.wave-picker-scope:hover:not(:disabled), .wave-picker-signal:hover:not(:disabled) { background: var(--accent-surface); border-color: var(--border); }
+.wave-picker-scope:disabled { color: var(--muted-foreground); opacity: 0.65; cursor: default; }
+.wave-picker-signal[data-selected="true"] { background: var(--info-surface); border-color: var(--primary); color: var(--info-foreground); }
+.wave-picker-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wave-picker-width { flex-shrink: 0; color: var(--muted-foreground); font-size: 0.74rem; }
+.wave-picker-error { display: flex; align-items: center; justify-content: space-between; gap: 0.35rem; padding: 0.25rem 0.35rem; border-radius: calc(var(--radius) - 0.25rem); background: var(--destructive-surface); color: var(--destructive-foreground); font-size: 0.75rem; }
+.wave-picker-retry { padding: 0.1rem 0.4rem; border: 1px solid var(--border); border-radius: calc(var(--radius) - 0.25rem); background: var(--card); color: var(--foreground); font: 11px/1.2 var(--font-mono); cursor: pointer; }
+.wave-picker-empty { padding: 0.25rem 0.35rem; color: var(--muted-foreground); font-size: 0.78rem; }
