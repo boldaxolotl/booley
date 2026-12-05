@@ -5,9 +5,9 @@ checks run in-process against Git trees without creating a baseline worktree.
 Any mismatch, ambiguity, or unreadable artifact fails closed to ``None``, so
 the caller falls back cleanly to a fresh baseline worktree run.
 
-Note on residual risk (settled by ``d6606-2``): external data-file parameters
-passed to tool-bundled vendor IP primitives (such as Vivado ``xpm_memory_sprom``
-``.MEMORY_INIT_FILE``) are accepted residual risk under ADR 0092's trust model.
+Note on residual risk: external data-file parameters passed to tool-bundled
+vendor IP primitives (such as Vivado ``xpm_memory_sprom`` ``.MEMORY_INIT_FILE``)
+are accepted residual risk under ADR 0092's trust model.
 """
 
 from __future__ import annotations
@@ -430,24 +430,32 @@ def _untracked_root_fusesoc_ignore_present(project_root: Path, full_sha: str) ->
     return False
 
 
+def _rows_have_hook_or_guard_symlink(
+    rows: Mapping[bytes, bytes], prefix: str, symlink_guards: tuple[bytes, ...]
+) -> bool:
+    return any(rows.get(guard, b"").startswith(b"120000 ") for guard in symlink_guards) or any(
+        f"{prefix}{candidate}".encode() in rows for candidate in _HOOK_CANDIDATES
+    )
+
+
 def _booley_hooks_are_clean(project_root: Path, full_sha: str, booley_commit: str | None) -> bool:
     try:
+        main_rows = tree_rows(project_root, full_sha)
+        if _rows_have_hook_or_guard_symlink(
+            main_rows,
+            f"{BOOLEY_DIR_NAME}/",
+            (BOOLEY_DIR_NAME.encode(), f"{BOOLEY_DIR_NAME}/hooks".encode()),
+        ):
+            return False
         if booley_commit is None:
-            rows = tree_rows(project_root, full_sha)
-            prefix = f"{BOOLEY_DIR_NAME}/"
-            symlink_guards = (BOOLEY_DIR_NAME.encode(), f"{BOOLEY_DIR_NAME}/hooks".encode())
-        else:
-            bd_repo = versioned_booley_dir(project_root)
-            if bd_repo is None:
-                return False
-            rows = tree_rows(bd_repo, booley_commit)
-            prefix = ""
-            symlink_guards = (b"hooks",)
+            return True
+        bd_repo = versioned_booley_dir(project_root)
+        if bd_repo is None:
+            return False
+        bd_rows = tree_rows(bd_repo, booley_commit)
+        return not _rows_have_hook_or_guard_symlink(bd_rows, "", (b"hooks",))
     except FileCommitError:
         return False
-    if any(rows.get(guard, b"").startswith(b"120000 ") for guard in symlink_guards):
-        return False
-    return not any(f"{prefix}{candidate}".encode() in rows for candidate in _HOOK_CANDIDATES)
 
 
 def _walk_snapshot_dir_has_additions(entry: Path, src: Path, committed: set[str]) -> bool:
@@ -561,12 +569,8 @@ class _BaselineTree:
         cls, project_root: Path, booley_commit: str, entries: dict[str, _TreeEntry]
     ) -> bool:
         bd_repo = versioned_booley_dir(project_root)
-        if bd_repo is None:
+        if bd_repo is None or BOOLEY_DIR_NAME in entries:
             return False
-        for key in [
-            p for p in entries if p == BOOLEY_DIR_NAME or p.startswith(f"{BOOLEY_DIR_NAME}/")
-        ]:
-            del entries[key]
         return cls._index_commit(bd_repo, booley_commit, BOOLEY_DIR_NAME, entries, depth=0)
 
     @classmethod
@@ -649,12 +653,15 @@ class _BaselineTree:
         return (canonical, data) if data is not None else None
 
     def _booley_symlinks_valid(self) -> bool:
-        for rel in self.symlinks:
+        for rel, target in self.symlinks.items():
             resolved = self.resolve_path(rel, allow_root=True)
             if resolved is None:
                 return False
             if not rel.startswith(f"{BOOLEY_DIR_NAME}/"):
                 continue
+            lexical = posixpath.normpath(posixpath.join(posixpath.dirname(rel), target))
+            if self.resolve_path(lexical, allow_root=True) != resolved:
+                return False
             if resolved == "." or resolved.startswith(f"{BOOLEY_DIR_NAME}/.runtime/"):
                 return False
             if resolved not in self.entries and not any(
@@ -779,14 +786,14 @@ def _record_fileset_candidate(
     target_constraint_ft: str,
     lists: _CoreScanLists,
 ) -> None:
-    if attrs.get("is_include_file"):
-        lists.hdl_seeds.append(rel)
+    is_include = bool(attrs.get("is_include_file"))
+    if is_include:
         lists.include_dirs.add(posixpath.dirname(rel))
-    elif ft.startswith(("verilogsource", "systemverilogsource")):
+    if is_include or ft.startswith(("verilogsource", "systemverilogsource")):
         lists.hdl_seeds.append(rel)
-    elif ft.startswith("vhdlsource"):
+    if ft.startswith("vhdlsource"):
         lists.vhdl_paths.append(rel)
-    elif ft == target_constraint_ft:
+    if ft == target_constraint_ft:
         lists.constraint_paths.append(rel)
 
 
@@ -1242,9 +1249,7 @@ def _collect_baseline_symlinks_and_cores(
             links[rel] = raw_git(project_root, "cat-file", "blob", f"{full_sha}:{rel}").decode(
                 "utf-8"
             )
-        elif rel.endswith(".core") and not (
-            booley_commit is not None and rel.startswith(f"{BOOLEY_DIR_NAME}/")
-        ):
+        elif rel.endswith(".core"):
             cores[rel] = raw_git(project_root, "cat-file", "blob", f"{full_sha}:{rel}")
     if bd_repo and booley_commit:
         for raw_k, meta in bd_rows.items():
@@ -1293,6 +1298,51 @@ def _stealth_settings_match(
     )
 
 
+def _in_core_scan_scope(rel: str) -> bool:
+    return not rel.startswith(f"{BOOLEY_DIR_NAME}/") or rel.startswith(f"{BOOLEY_DIR_NAME}/cores/")
+
+
+def _base_fusesoc_ignores(
+    main_rows: Mapping[bytes, bytes], bd_rows: Mapping[bytes, bytes]
+) -> set[str]:
+    ignores = {
+        rel
+        for k in main_rows
+        if (k == b"FUSESOC_IGNORE" or k.endswith(b"/FUSESOC_IGNORE"))
+        and _in_core_scan_scope(rel := k.decode("utf-8"))
+    }
+    ignores.update(
+        prefixed
+        for k in bd_rows
+        if (k == b"FUSESOC_IGNORE" or k.endswith(b"/FUSESOC_IGNORE"))
+        and _in_core_scan_scope(prefixed := f"{BOOLEY_DIR_NAME}/{k.decode('utf-8')}")
+    )
+    return ignores
+
+
+def _live_fusesoc_ignores(project_root: Path) -> set[str]:
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    found: set[str] = set()
+    for root, skip_booley in ((project_root, True), (stealth_core_root(project_root), False)):
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(
+            root, followlinks=False, onerror=_raise_walk_error
+        ):
+            current = Path(dirpath)
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d != ".git"
+                and not (skip_booley and current == project_root and d == BOOLEY_DIR_NAME)
+            ]
+            if "FUSESOC_IGNORE" in filenames and (current / "FUSESOC_IGNORE").is_file():
+                found.add((current / "FUSESOC_IGNORE").relative_to(project_root).as_posix())
+    return found
+
+
 def _prove_identical_stealth_classification(
     project_root: Path,
     full_sha: str,
@@ -1308,16 +1358,8 @@ def _prove_identical_stealth_classification(
             project_root, full_sha, booley_commit, main_rows, bd_repo, bd_rows
         ):
             return "unprovable"
-        base_ignores = {
-            k.decode("utf-8")
-            for k in main_rows
-            if k == b"FUSESOC_IGNORE" or k.endswith(b"/FUSESOC_IGNORE")
-        }
-        live_ignores = {
-            p.relative_to(project_root).as_posix()
-            for p in project_root.rglob("FUSESOC_IGNORE")
-            if p.is_file() and ".git" not in p.parts
-        }
+        base_ignores = _base_fusesoc_ignores(main_rows, bd_rows)
+        live_ignores = _live_fusesoc_ignores(project_root)
         baseline_links, base_cores = _collect_baseline_symlinks_and_cores(
             project_root, full_sha, booley_commit, main_rows, bd_repo, bd_rows
         )

@@ -156,7 +156,7 @@ def test_hdl_vhdl_and_symlink_confinement_edge_cases(
 ) -> None:
     clean_reuse_env(monkeypatch, tmp_path)
 
-    # A-R3-1: escaped Verilog identifier containing // must not hide $readmemh
+    # Escaped Verilog identifier containing // must not hide $readmemh
     p1 = tmp_path / "escaped_id"
     (p1 / ".booley").mkdir(parents=True)
     (p1 / ".booley" / "booley.toml").write_bytes(b"")
@@ -166,7 +166,7 @@ def test_hdl_vhdl_and_symlink_confinement_edge_cases(
     git_run(p1, "init")
     assert _baseline_export_matches_measurement("synth", p1, commit_all(p1, "init"), None) is False
 
-    # R3-S1: multiline string literal containing /* must not hide external include
+    # Multiline string literal containing /* must not hide external include
     p2 = tmp_path / "multiline_str"
     (p2 / ".booley").mkdir(parents=True)
     (p2 / ".booley" / "booley.toml").write_bytes(b"")
@@ -176,7 +176,7 @@ def test_hdl_vhdl_and_symlink_confinement_edge_cases(
     git_run(p2, "init")
     assert _baseline_export_matches_measurement("synth", p2, commit_all(p2, "init"), None) is False
 
-    # R4-S2: escaped Verilog identifier containing " must not hide `` token pasting
+    # Escaped Verilog identifier containing " must not hide `` token pasting
     p2b = tmp_path / "escaped_quote_paste"
     (p2b / ".booley").mkdir(parents=True)
     (p2b / ".booley" / "booley.toml").write_bytes(b"")
@@ -188,7 +188,7 @@ def test_hdl_vhdl_and_symlink_confinement_edge_cases(
         _baseline_export_matches_measurement("synth", p2b, commit_all(p2b, "init"), None) is False
     )
 
-    # R3-S2 / R4-S3 / A-R4-2: VHDL multiline file, string "--", char '"', extended id, block comment
+    # VHDL multiline file, string "--", char '"', extended id, block comment
     for name, body in (
         ("vhdl_ml", b'file rom : text\n  open read_mode is "/tmp/rom.dat";\n'),
         ("vhdl_str", b'constant SEP : string := "--"; file_open(f, "/tmp/rom.dat", read_mode);\n'),
@@ -208,7 +208,7 @@ def test_hdl_vhdl_and_symlink_confinement_edge_cases(
             _baseline_export_matches_measurement("fpga", pv, commit_all(pv, "init"), None) is False
         )
 
-    # R3-S4: dependency-only fileset (no files: key) stays eligible
+    # Dependency-only fileset (no files: key) stays eligible
     p4 = tmp_path / "dep_only"
     (p4 / ".booley").mkdir(parents=True)
     (p4 / ".booley" / "booley.toml").write_bytes(b"")
@@ -224,7 +224,7 @@ def test_symlink_parent_traversal_and_self_loop_bounded(
 ) -> None:
     clean_reuse_env(monkeypatch, tmp_path)
 
-    # A-R3-2: top.sv -> dirlink/../payload.inc with dirlink -> real/deep reads real/payload.inc
+    # top.sv -> dirlink/../payload.inc with dirlink -> real/deep reads real/payload.inc
     p1 = tmp_path / "decoy_sym"
     (p1 / ".booley").mkdir(parents=True)
     (p1 / ".booley" / "booley.toml").write_bytes(b"")
@@ -238,7 +238,7 @@ def test_symlink_parent_traversal_and_self_loop_bounded(
     git_run(p1, "init")
     assert _baseline_export_matches_measurement("synth", p1, commit_all(p1, "init"), None) is False
 
-    # A-R4-1 / R4-S1: fileset path & include path through dirlink/../payload.inc and chained escape
+    # Fileset path & include path through dirlink/../payload.inc and chained escape
     p3 = tmp_path / "fileset_decoy_sym"
     (p3 / ".booley").mkdir(parents=True)
     (p3 / ".booley" / "booley.toml").write_bytes(b"")
@@ -265,7 +265,7 @@ def test_symlink_parent_traversal_and_self_loop_bounded(
     git_run(p4, "init")
     assert _baseline_export_matches_measurement("synth", p4, commit_all(p4, "init"), None) is False
 
-    # R3-S3: self-referential dir symlinks a->., b->. canonicalize cleanly without exponential blowup
+    # Self-referential dir symlinks a->., b->. canonicalize cleanly without exponential blowup
     p2 = tmp_path / "exp_sym"
     (p2 / ".booley").mkdir(parents=True)
     (p2 / ".booley" / "booley.toml").write_bytes(b"")
@@ -440,3 +440,94 @@ def test_mcp_minimum_comparison_preserves_baseline_reuse_fields() -> None:
     trimmed = _minimum_comparison(comp)
     assert trimmed["baseline_reused"] is True
     assert trimmed["baseline_measurement_run_id"] == "measure-1"
+
+
+def test_booley_symlink_retarget_divergence_declines_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean_reuse_env(monkeypatch, tmp_path)
+    p = tmp_path / "retarget_diverge"
+    (p / ".booley").mkdir(parents=True)
+    (p / ".booley" / "booley.toml").write_bytes(b"")
+    (p / "real" / "deep").mkdir(parents=True)
+    (p / "real" / "payload.dat").write_bytes(b"module top; wire from_real; endmodule\n")
+    (p / ".booley" / "payload.dat").write_bytes(b"module top; wire from_booley; endmodule\n")
+    symlink_or_skip(p / ".booley" / "a", "../real/deep")
+    symlink_or_skip(p / ".booley" / "top.sv", "a/../payload.dat")
+    git_run(p, "init")
+    sha = commit_all(p, "init")
+    assert _baseline_export_matches_measurement("synth", p, sha, None) is False
+
+
+def test_include_file_flag_still_scans_constraints_and_vhdl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean_reuse_env(monkeypatch, tmp_path)
+    cases = (
+        ("synth", "timing.con", "SDC", b"create_clock -period $::env(CLK_P) [get_ports clk]\n"),
+        ("fpga", "timing.con", "xdc", b"source /tmp/ext.xdc\n"),
+        ("fpga", "rom.inc", "vhdlSource", b'file_open(f, "/tmp/rom.dat", read_mode);\n'),
+    )
+    for idx, (flow, fname, ftype, body) in enumerate(cases):
+        p = tmp_path / f"inc_scan_{idx}"
+        (p / ".booley").mkdir(parents=True)
+        (p / ".booley" / "booley.toml").write_bytes(b"")
+        (p / fname).write_bytes(body)
+        (p / "top.core").write_bytes(
+            f"CAPI=2:\nname: '::t{idx}:0'\nfilesets:\n  rtl:\n    files:\n"
+            f"      - {fname}: {{file_type: {ftype}, is_include_file: true}}\n".encode()
+        )
+        git_run(p, "init")
+        assert _baseline_export_matches_measurement(flow, p, commit_all(p, "init"), None) is False
+
+
+def test_stealth_self_compare_fusesoc_ignore_scope_and_bd_deletion(tmp_path: Path) -> None:
+    project, booley_dir, shas = _init_stealth_versioned_repo(tmp_path)
+    proj_sha, bd_sha = shas.split(":")
+
+    # Standard .booley/FUSESOC_IGNORE and .booley/worktrees/FUSESOC_IGNORE are outside core roots
+    (booley_dir / "FUSESOC_IGNORE").write_bytes(b"")
+    (booley_dir / "worktrees").mkdir()
+    (booley_dir / "worktrees" / "FUSESOC_IGNORE").write_bytes(b"")
+    assert _stealth_self_compare_status(project, proj_sha, bd_sha) == "identical"
+
+    # Deleting a committed .booley/cores/<sub >/FUSESOC_IGNORE live must not report "identical"
+    ignored_dir = booley_dir / "cores" / "ignored"
+    ignored_dir.mkdir()
+    (ignored_dir / "FUSESOC_IGNORE").write_bytes(b"")
+    (ignored_dir / "extra.core").write_bytes(
+        b"CAPI=2:\nname: ::extra:0\nfilesets:\n  rtl:\n    files: [rtl/top.sv]\n"
+        b"    file_type: systemVerilogSource\n"
+    )
+    bd_sha2 = commit_all(booley_dir, "add ignored core")
+    (ignored_dir / "FUSESOC_IGNORE").unlink()
+    assert _stealth_self_compare_status(project, proj_sha, bd_sha2) == "unprovable"
+
+
+def test_versioned_booley_overlay_preserves_main_repo_booley_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean_reuse_env(monkeypatch, tmp_path)
+    for case, rel_path, body in (
+        ("hook", ".booley/hooks/post-setup.sh", b"#!/bin/sh\necho hi\n"),
+        (
+            "core",
+            ".booley/cores/extra.core",
+            b"CAPI=2:\nname: '::extra:0'\nfilesets:\n  rtl:\n    files: [/tmp/ext.sv]\n",
+        ),
+    ):
+        proj = tmp_path / f"overlay_{case}"
+        (proj / "rtl").mkdir(parents=True)
+        (proj / "rtl" / "top.sv").write_bytes(b"module top; endmodule\n")
+        target_file = proj / rel_path
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        target_file.write_bytes(body)
+        git_run(proj, "init")
+        main_sha = commit_all(proj, "track booley entry in main repo")
+
+        bd = proj / ".booley"
+        (bd / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
+        target_file.unlink()
+        git_run(bd, "init")
+        bd_sha = commit_all(bd, "init versioned booley without legacy entry")
+        assert _baseline_export_matches_measurement("synth", proj, main_sha, bd_sha) is False
