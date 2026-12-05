@@ -1218,3 +1218,492 @@ def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when
         qs = parse_qs(urlsplit(f["url"]).query)
         assert qs["record"] == [rec.record_id]
         assert "trace" not in qs and "row" not in qs
+
+
+def _picker_window(rows: list[tuple[str, int, str]], *, cols: int = 400) -> dict[str, Any]:
+    return {
+        "start": 0,
+        "end": 100,
+        "columns": cols,
+        "rows": [
+            {
+                "name": name,
+                "width": width,
+                "initial": {"bits": "0" * width if width else None, "value": val},
+                "changes": [],
+            }
+            for name, width, val in rows
+        ],
+    }
+
+
+def _picker_point(rows: list[tuple[str, int, str]], *, tick: int = 25) -> dict[str, Any]:
+    return {
+        "tick": tick,
+        "rows": [
+            {"name": name, "width": width, "bits": "0" * width if width else None, "value": val}
+            for name, width, val in rows
+        ],
+    }
+
+
+def test_hierarchy_picker_mounts_only_when_flag_is_enabled(world, tmp_path):
+    with wf._client(world) as off_client, wf._picker_client(world) as on_client:
+        assets = _waveform_assets(on_client)
+        off_html = off_client.get("/waveform").text
+        on_html = on_client.get("/waveform").text
+    info = {"time_unit": "1ns", "end_tick": 100, "rows": [{"name": "tb.clk", "width": 1}]}
+    win = _picker_window([("tb.clk", 1, "0")])
+    top = {
+        "scope": None,
+        "scopes": [{"name": "tb", "path": "tb", "has_children": True}],
+        "signals": [],
+    }
+    url = f"/waveform?worktree={world.wt}&trace={world.wt}/t.fst&row=tb.clk%25b&ticks=0:100"
+
+    off_out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": url,
+            "html": off_html,
+            "width": 400,
+            "routes": {"/api/waveform/info": [_ok(info)], "/api/waveform/window": [_ok(win)]},
+        },
+        tmp_path / "off",
+    )
+    assert off_out["pickerPresent"] is False and off_out["linkBarPresent"] is False
+    assert [urlsplit(f["url"]).path for f in off_out["fetches"]] == [
+        "/api/waveform/info",
+        "/api/waveform/window",
+    ]
+
+    on_out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": url,
+            "html": on_html,
+            "width": 400,
+            "routes": {
+                "/api/waveform/info": [_ok(info)],
+                "/api/waveform/window": [_ok(win)],
+                "/api/waveform/scope": [_ok(top)],
+            },
+        },
+        tmp_path / "on",
+    )
+    assert on_out["pickerPresent"] is True and on_out["pickerOpen"] is True
+    assert on_out["linkBarPresent"] is True and on_out["linkBarHidden"] is True
+    scope_fetches = [
+        f for f in on_out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/scope"
+    ]
+    assert len(scope_fetches) == 1 and "scope" not in parse_qs(
+        urlsplit(scope_fetches[0]["url"]).query
+    )
+    assert not any(urlsplit(f["url"]).path == "/api/waveform/link" for f in on_out["fetches"])
+
+
+def test_hierarchy_picker_loads_one_scope_at_a_time_and_filters_loaded_scopes(
+    world, tmp_path, monkeypatch
+):
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    trace = wf._named(world.wt)
+    top = {
+        "scope": None,
+        "scopes": [
+            {"name": "tb", "path": "tb", "has_children": True},
+            {"name": "empty", "path": "empty", "has_children": False},
+        ],
+        "signals": [],
+    }
+    tb_scope = {
+        "scope": "tb",
+        "scopes": [{"name": "sub", "path": "tb.sub", "has_children": True}],
+        "signals": [{"name": "tb.clk", "width": 1}],
+    }
+    sub_scope = {
+        "scope": "tb.sub",
+        "scopes": [],
+        "signals": [{"name": "tb.sub.data[7:0]", "width": 8}],
+    }
+    fake.answer("list", "--children", stdout=json.dumps(top))
+    fake.answer("list", "--scope=tb", "--children", stdout=json.dumps(tb_scope))
+    fake.answer("list", "--scope=tb.sub", "--children", stdout=json.dumps(sub_scope))
+    info = {"time_unit": "1ns", "end_tick": 100, "rows": [{"name": "tb.clk", "width": 1}]}
+    win = _picker_window([("tb.clk", 1, "0")])
+    url = f"/waveform?worktree={world.wt}&trace={trace}&row=tb.clk%25b&ticks=0:100"
+
+    with wf._picker_client(world) as client:
+        assets = _waveform_assets(client)
+        out = _run_probe(
+            assets,
+            {
+                "mode": "page",
+                "url": url,
+                "html": client.get("/waveform").text,
+                "width": 400,
+                "routes": {
+                    "/api/waveform/info": [_ok(info)],
+                    "/api/waveform/window": [_ok(win)],
+                    "/api/waveform/scope": [
+                        _ok(top),
+                        _ok(tb_scope),
+                        {"status": 500, "body": {"error": "scope boom"}},
+                        _ok(sub_scope),
+                    ],
+                },
+                "steps": [
+                    {"search": "data"},  # 1: search before expand finds nothing, no fetch
+                    {"search": ""},  # 2: clear search
+                    {"clickScope": "empty"},  # 3: disabled empty scope issues no fetch
+                    {"clickScope": "tb"},  # 4: lazy load tb
+                    {"clickScope": "tb"},  # 5: collapse tb (no fetch)
+                    {"clickScope": "tb"},  # 6: re-expand tb from cache (no fetch)
+                    {"search": "clk"},  # 7: filter loaded scopes only (no fetch of tb.sub)
+                    {"key": "0", "targetTag": "INPUT"},  # 8: keyboard shortcut isolated
+                    {"search": ""},  # 9: restore tree
+                    {"clickScope": "tb.sub"},  # 10: fail 500 -> inline error + retry
+                    {"clickRetry": "tb.sub"},  # 11: retry succeeds
+                    {"search": "data"},  # 12: now matches loaded tb.sub.data[7:0]
+                ],
+            },
+            tmp_path / "scopes",
+        )
+        scope_urls = [
+            f["url"] for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/scope"
+        ]
+        assert [parse_qs(urlsplit(u).query).get("scope") for u in scope_urls] == [
+            None,
+            ["tb"],
+            ["tb.sub"],
+            ["tb.sub"],
+        ]
+        for u in (scope_urls[0], scope_urls[1], scope_urls[3]):
+            assert client.get(u).status_code == 200
+    assert out["views"][0]["pickerScopes"][1]["disabled"] is True
+    assert out["views"][1]["pickerSignals"] == []
+    assert [s["name"] for s in out["views"][4]["pickerSignals"]] == ["tb.clk"]
+    assert out["views"][5]["pickerSignals"] == []
+    assert [s["name"] for s in out["views"][6]["pickerSignals"]] == ["tb.clk"]
+    assert [s["name"] for s in out["views"][7]["pickerSignals"]] == ["tb.clk"]
+    assert (
+        len([f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/window"]) == 1
+    )
+    assert any("scope boom" in e for e in out["views"][10]["pickerErrors"])
+    assert [s["name"] for s in out["views"][12]["pickerSignals"]] == ["tb.sub.data[7:0]"]
+
+
+def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(world, tmp_path):
+    trace = wf._named(world.wt)
+    top = {
+        "scope": None,
+        "scopes": [],
+        "signals": [
+            {"name": "tb.clk", "width": 1},
+            {"name": "tb.bus", "width": 8},
+            {"name": "tb.data[7:0]", "width": 8},
+        ],
+    }
+    info = {
+        "time_unit": "1ns",
+        "end_tick": 100,
+        "rows": [{"name": "tb.clk", "width": 1}, {"name": "tb.bus", "width": 8}],
+    }
+    w_init = _picker_window([("tb.clk", 1, "0"), ("tb.bus", 8, "AA")])
+    w_added = _picker_window([("tb.clk", 1, "0"), ("tb.data[7:0]", 8, "55"), ("tb.bus", 8, "AA")])
+    w_nogrp = _picker_window([("tb.clk", 1, "0"), ("tb.data[7:0]", 8, "55")])
+    w_one = _picker_window([("tb.clk", 1, "0")])
+    p_init = _picker_point([("tb.clk", 1, "1"), ("tb.bus", 8, "AA")])
+    p_added = _picker_point([("tb.clk", 1, "1"), ("tb.data[7:0]", 8, "55"), ("tb.bus", 8, "AA")])
+    p_nogrp = _picker_point([("tb.clk", 1, "1"), ("tb.data[7:0]", 8, "55")])
+    p_one = _picker_point([("tb.clk", 1, "1")])
+    url = (
+        f"/waveform?worktree={world.wt}&trace={trace}"
+        "&row=tb.clk%25b&group=Bus&row=tb.bus%25h&ticks=0:100"
+    )
+    link_added = f"/waveform?worktree={world.wt}&trace={trace}&row=tb.clk%25b&row=tb.data%5B7%3A0%5D%25h&group=Bus&row=tb.bus%25h&ticks=0:100&cursor=25"
+    link_nogrp = f"/waveform?worktree={world.wt}&trace={trace}&row=tb.clk%25b&row=tb.data%5B7%3A0%5D%25h&ticks=0:100&cursor=25"
+    link_one = f"/waveform?worktree={world.wt}&trace={trace}&row=tb.clk%25b&ticks=0:100&cursor=25"
+
+    with wf._picker_client(world) as client:
+        assets = _waveform_assets(client)
+        out = _run_probe(
+            assets,
+            {
+                "mode": "page",
+                "url": url,
+                "html": client.get("/waveform").text,
+                "width": 400,
+                "routes": {
+                    "/api/waveform/info": [_ok(info)],
+                    "/api/waveform/scope": [_ok(top)],
+                    "/api/waveform/window": [
+                        _ok(w_init),
+                        _ok(w_added),
+                        _ok(w_nogrp),
+                        _ok(w_one),
+                        {"status": 500, "body": {"error": "win fail 1"}},
+                        {**_ok(w_added), "held": True},
+                        {"status": 500, "body": {"error": "win fail 2"}},
+                    ],
+                    "/api/waveform/point": [
+                        _ok(p_init),
+                        _ok(p_added),
+                        _ok(p_nogrp),
+                        _ok(p_one),
+                        _ok(p_added),
+                        _ok(p_added),
+                    ],
+                    "/api/waveform/link": [
+                        _ok({"url": link_added, "record": None}),
+                        _ok({"url": link_nogrp, "record": None}),
+                        _ok({"url": link_one, "record": None}),
+                        {
+                            **_ok({"url": link_added, "record": None}),
+                            "held": True,
+                            "ignoreAbort": True,
+                        },
+                        {**_ok({"url": link_added, "record": None}), "held": True},
+                    ],
+                },
+                "steps": [
+                    {"clickCanvas": {"x": 100}},  # 1: place cursor at 25
+                    {"clickSignal": "tb.data[7:0]"},  # 2: add unselected signal
+                    {"clickCopy": True},  # 3: copy offered link
+                    {"clickSignal": "tb.bus"},  # 4: remove sole row in group Bus
+                    {"clickSignal": "tb.data[7:0]"},  # 5: remove down to 1 row
+                    {"clickSignal": "tb.clk"},  # 6: 0-row refusal (no fetch)
+                    {"clickSignal": "tb.data[7:0]"},  # 7: window 500 -> rollback while link held
+                    {
+                        "release": "/api/waveform/link"
+                    },  # 8: late link response must not undo rollback
+                    {"clickSignal": "tb.data[7:0]"},  # 9: pending row change (window held)
+                    {
+                        "clickTogglePicker": {"nextWidth": 520}
+                    },  # 10: replacement window 500 -> rollback
+                ],
+            },
+            tmp_path / "toggle",
+        )
+        link_posts = [f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/link"]
+        assert len(link_posts) == 5 and all(f["method"] == "POST" for f in link_posts)
+        first_body = json.loads(link_posts[0]["body"])
+        assert first_body["rows"][-1] == {"name": "tb.data[7:0]", "radix": "h", "color": None}
+        live_resp = wf._link(client, world.wt, first_body)
+        assert live_resp.status_code == 200 and live_resp.json()["url"].startswith("/waveform?")
+
+    # Added row updated drawing, cursor values, and offered link while keeping original URL intact.
+    v_add = out["views"][2]
+    assert v_add["url"] == url and v_add["linkBarHidden"] is False
+    assert v_add["linkHref"].endswith(link_added) and v_add["linkCopyDisabled"] is False
+    assert [v["text"] for v in v_add["values"]] == ["1", "55", "", "AA"]
+    assert (
+        out["views"][3]["copied"] == [v_add["linkHref"]]
+        and out["views"][3]["linkStatus"] == "Copied"
+    )
+    # Group Bus dropped when its last row was removed; 0-row toggle refused without network call.
+    assert [x["className"] for x in out["views"][4]["labels"]] == ["wave-label", "wave-label"]
+    assert "at least one" in out["views"][6]["pickerMsg"].lower()
+    # Rollback on window failure + late ignored-abort link does not undo rollback.
+    for idx in (7, 8, 10):
+        assert [x["title"] for x in out["views"][idx]["labels"]] == ["tb.clk"]
+        assert out["views"][idx]["linkHref"].endswith(link_one)
+        assert out["views"][idx]["errorHidden"] is False
+
+    # Pure helper checks for 256-row cap and duplicate-row removal.
+    max_sel = {
+        "worktree": str(world.wt),
+        "trace": str(trace),
+        "rows": [{"name": f"tb.s{i}", "radix": "h", "color": None} for i in range(256)],
+        "groups": [],
+        "start": "0",
+        "end": "100",
+        "markers": [],
+        "bracket": None,
+        "cursor": None,
+    }
+    dup_sel = {
+        **max_sel,
+        "rows": [
+            {"name": "tb.a", "radix": "h", "color": None},
+            {"name": "tb.a", "radix": "d", "color": None},
+            {"name": "tb.b", "radix": "h", "color": None},
+        ],
+    }
+    nav = _run_probe(
+        assets,
+        {
+            "mode": "nav",
+            "calls": [
+                {"fn": "toggleSignalInSelection", "args": [max_sel, "tb.overflow"]},
+                {"fn": "toggleSignalInSelection", "args": [dup_sel, "tb.a"]},
+            ],
+        },
+        tmp_path / "toggle_helpers",
+    )["results"]
+    assert nav[0]["value"]["ok"] is False and "256" in nav[0]["value"]["reason"]
+    assert nav[1]["value"]["ok"] is True and [
+        r["name"] for r in nav[1]["value"]["selection"]["rows"]
+    ] == ["tb.b"]
+
+
+def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_record(
+    world, tmp_path
+):
+    from booley.bwave import view_records, view_url
+
+    trace = wf._named(world.wt)
+    short_sel = view_url.ViewSelection(
+        str(world.wt), str(trace), (view_url.ViewRow("tb.clk", "b"),), 0, 100
+    )
+    short_rec = view_records.write_view_record(world.wt, short_sel)
+    short_rec_path = (
+        world.wt / ".booley" / ".runtime" / "bwave" / "views" / f"{short_rec.record_id}.json"
+    )
+    short_bytes_before = short_rec_path.read_bytes()
+
+    long_rows = tuple(view_url.ViewRow(f"tb.long_signal_name_{i:03d}_bus", "h") for i in range(95))
+    long_sel = view_url.ViewSelection(str(world.wt), str(trace), long_rows, 0, 100)
+    long_rec = view_records.write_view_record(world.wt, long_sel)
+    long_rec_path = (
+        world.wt / ".booley" / ".runtime" / "bwave" / "views" / f"{long_rec.record_id}.json"
+    )
+    long_bytes_before = long_rec_path.read_bytes()
+
+    top = {
+        "scope": None,
+        "scopes": [],
+        "signals": [
+            {"name": "tb.clk", "width": 1},
+            {"name": "tb.extra", "width": 8},
+            {"name": "tb.extra2", "width": 8},
+        ],
+    }
+    with wf._picker_client(world) as client:
+        assets = _waveform_assets(client)
+        page_html = client.get("/waveform").text
+        short_rec_body = client.get(
+            "/api/waveform/record",
+            params={"worktree": str(world.wt), "record": short_rec.record_id},
+        ).json()
+        long_rec_body = client.get(
+            "/api/waveform/record",
+            params={"worktree": str(world.wt), "record": long_rec.record_id},
+        ).json()
+
+    # 1) Short record-opened view switches off original recordId to inline params on edit.
+    short_out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": short_rec.url,
+            "html": page_html,
+            "width": 400,
+            "routes": {
+                "/api/waveform/record": [_ok(short_rec_body)],
+                "/api/waveform/info": [
+                    _ok(
+                        {
+                            "time_unit": "1ns",
+                            "end_tick": 100,
+                            "rows": [{"name": "tb.clk", "width": 1}],
+                        }
+                    )
+                ],
+                "/api/waveform/scope": [_ok(top)],
+                "/api/waveform/window": [
+                    _ok(_picker_window([("tb.clk", 1, "0")])),
+                    _ok(_picker_window([("tb.clk", 1, "0"), ("tb.extra", 8, "FF")])),
+                ],
+                "/api/waveform/point": [
+                    _ok(_picker_point([("tb.clk", 1, "1")])),
+                    _ok(_picker_point([("tb.clk", 1, "1"), ("tb.extra", 8, "FF")])),
+                ],
+                "/api/waveform/link": [
+                    _ok(
+                        {
+                            "url": f"/waveform?worktree={world.wt}&trace={trace}&row=tb.clk%25b&row=tb.extra%25h&ticks=0:100&cursor=25",
+                            "record": None,
+                        }
+                    )
+                ],
+            },
+            "steps": [{"clickCanvas": {"x": 100}}, {"clickSignal": "tb.extra"}],
+        },
+        tmp_path / "short_rec",
+    )
+    win_fetches = [
+        f for f in short_out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
+    pt_fetches = [
+        f for f in short_out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/point"
+    ]
+    assert len(win_fetches) == 2 and len(pt_fetches) == 2
+    assert parse_qs(urlsplit(win_fetches[0]["url"]).query)["record"] == [short_rec.record_id]
+    assert "record" not in parse_qs(urlsplit(win_fetches[1]["url"]).query)
+    assert parse_qs(urlsplit(win_fetches[1]["url"]).query)["row"] == ["tb.clk%b", "tb.extra%h"]
+    assert "record" not in parse_qs(urlsplit(pt_fetches[1]["url"]).query)
+    assert short_out["url"] == short_rec.url
+    assert short_rec_path.read_bytes() == short_bytes_before
+
+    # 2) Long spillover record-opened view mints fresh record via POST /api/waveform/link first;
+    # resize/zoom during held POST keeps querying committed record cleanly on both success & failure.
+    fresh_rec = "fedcba9876543210fedcba9876543210"
+    long_win = _picker_window([(r.name, 8, "00") for r in long_rows])
+    long_win2 = _picker_window([(r.name, 8, "00") for r in long_rows] + [("tb.extra", 8, "12")])
+    long_out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": long_rec.url,
+            "html": page_html,
+            "width": 400,
+            "routes": {
+                "/api/waveform/record": [_ok(long_rec_body)],
+                "/api/waveform/info": [_ok({"time_unit": "1ns", "end_tick": 100, "rows": []})],
+                "/api/waveform/scope": [_ok(top)],
+                "/api/waveform/window": [
+                    _ok(long_win),
+                    _ok(long_win),  # resize while 1st spillover POST held -> committed long_rec
+                    _ok(long_win2),  # after 1st spillover POST resolves -> fresh_rec
+                    _ok(long_win2),  # zoom while 2nd spillover POST held -> committed fresh_rec
+                ],
+                "/api/waveform/link": [
+                    {
+                        **_ok(
+                            {
+                                "url": f"/waveform?worktree={world.wt}&record={fresh_rec}",
+                                "record": fresh_rec,
+                            }
+                        ),
+                        "held": True,
+                    },
+                    {"status": 500, "body": {"error": "link store full"}, "held": True},
+                ],
+            },
+            "steps": [
+                {"clickSignal": "tb.extra"},  # 1: spillover POST held, no window yet
+                {"resize": 520},  # 2: queries committed long_rec
+                {"release": "/api/waveform/link"},  # 3: POST resolves -> window uses fresh_rec
+                {"clickSignal": "tb.extra2"},  # 4: 2nd spillover POST held
+                {"clickButton": "wave-zoom-in"},  # 5: queries committed fresh_rec
+                {"release": "/api/waveform/link"},  # 6: POST fails -> rolls back to fresh_rec
+            ],
+        },
+        tmp_path / "long_rec",
+    )
+    long_wins = [
+        f for f in long_out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
+    assert [parse_qs(urlsplit(f["url"]).query).get("record") for f in long_wins] == [
+        [long_rec.record_id],
+        [long_rec.record_id],
+        [fresh_rec],
+        [fresh_rec],
+    ]
+    assert fresh_rec in long_out["views"][3]["linkHref"]
+    assert long_out["views"][6]["errorHidden"] is False
+    assert fresh_rec in long_out["views"][6]["linkHref"]
+    assert long_out["url"] == long_rec.url
+    assert long_rec_path.read_bytes() == long_bytes_before
