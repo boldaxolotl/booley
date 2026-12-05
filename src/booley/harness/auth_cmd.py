@@ -111,13 +111,7 @@ def _host_policy(policy: str, *, handoff: bool) -> str:
 def _status_booley_dir(project_root: Path) -> Path:
     """The Booley Directory ``booley auth --status`` reads for *project_root*."""
     from booley.core.booley_dir import resolve_authoritative_booley_dir
-    from booley.core.booley_layout import (
-        BOOLEY_DIR_NAME,
-        RETIRED_DIR_NAME,
-        BooleyLayoutError,
-        require_current_layout,
-        validate_environment,
-    )
+    from booley.core.booley_layout import BOOLEY_DIR_NAME, validate_selection
     from booley.core.checkout_role import require_project_checkout
     from booley.runtime import runtime_context
 
@@ -128,21 +122,8 @@ def _status_booley_dir(project_root: Path) -> Path:
             if candidate.is_dir():
                 return candidate
         else:
-            validate_environment()
             candidate = Path(env).expanduser()
-            absolute = candidate.absolute()
-            if RETIRED_DIR_NAME in absolute.parts:
-                raise BooleyLayoutError(
-                    f"{absolute} needs migration to {BOOLEY_DIR_NAME}; "
-                    "run `booley init` from its Project Root"
-                )
-            if any(
-                a == BOOLEY_DIR_NAME and b == "project"
-                for a, b in zip(absolute.parts, absolute.parts[1:], strict=False)
-            ):
-                raise BooleyLayoutError(f"unsupported older .booley/project layout: {absolute}")
-            if candidate.name == BOOLEY_DIR_NAME:
-                require_current_layout(candidate.parent)
+            validate_selection(candidate)
             require_project_checkout(
                 candidate.parent if candidate.name == BOOLEY_DIR_NAME else candidate
             )
