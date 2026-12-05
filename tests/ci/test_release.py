@@ -1350,6 +1350,7 @@ def test_invalidate_release_posts_branch_guard_and_approval_failures(
 def _approval_guard_answers(
     cand: str,
     *,
+    state: str = "open",
     draft: bool = False,
     review_commit: str | None = None,
     cand_status: str | None = "success",
@@ -1360,7 +1361,7 @@ def _approval_guard_answers(
     base = "https://api.github.com/repos/boldaxolotl/booley"
     pull = {
         "number": 77,
-        "state": "open",
+        "state": state,
         "merged": False,
         "draft": draft,
         "labels": [{"name": "release"}],
@@ -1373,7 +1374,14 @@ def _approval_guard_answers(
         },
     }
     statuses = (
-        [{"id": 1, "context": "booley-release/candidate", "state": cand_status}]
+        [
+            {
+                "id": 1,
+                "context": "booley-release/candidate",
+                "state": cand_status,
+                "creator": {"login": "booley-release[bot]"},
+            }
+        ]
         if cand_status
         else []
     )
@@ -1497,3 +1505,31 @@ def test_publish_approval_revalidates_before_posting(
         _approval_guard_answers(cand, draft=False, review_commit=other)
     )
     assert run_publish(ready_wrong_sha, ready_wrong_sha) == "failure"
+
+    # Candidate changing between initial gather and revalidation posts failure on initial SHA.
+    changed_cand = HttpsOpenerFake(_approval_guard_answers(other))
+    assert run_publish(clean, changed_cand) == "failure"
+    assert "candidate changed" in json.loads(gh.calls()[-1].input or "")["description"]
+
+    # Closed PR during revalidation skips posting any status.
+    calls_before = len(gh.calls())
+    closed = HttpsOpenerFake(_approval_guard_answers(cand, state="closed"))
+    assert (
+        release.main(
+            [
+                "--repo",
+                str(tmp_path),
+                "publish-approval",
+                "--evidence",
+                str(tmp_path / "initial.json"),
+                "--maintainer",
+                "boldaxolotl",
+                "--target-url",
+                _RUN_URL,
+            ],
+            opener=closed,
+        )
+        == 0
+    )
+    assert "status=skipped" in capsys.readouterr().out
+    assert len(gh.calls()) == calls_before

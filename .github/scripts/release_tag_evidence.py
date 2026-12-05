@@ -100,13 +100,17 @@ def _commits(http_: sources.Http, number: int, count: int) -> list[release_tag.C
     return commits
 
 
-def commit_status(http_: sources.Http, commit: str, context: str) -> str | None:
+def commit_status(
+    http_: sources.Http, commit: str, context: str, *, creator: str | None = None
+) -> str | None:
     """The state of the newest status with *context* on *commit*, by ID."""
     found: list[tuple[int, str]] = []
     url = f"{sources.GITHUB}/commits/{commit}/statuses"
     for request, item in sources.listing(http_, url):
         with sources.reading(request):
             if require_str_value(item.get("context"), field="context") != context:
+                continue
+            if creator is not None and _login(item.get("creator"), "creator") != creator:
                 continue
             state = sources.matching(item.get("state"), "state", release_tag.STATUS_STATE)
             found.append((require_positive_int(item.get("id"), field="id"), state))
@@ -224,7 +228,9 @@ def _required_checks(http_: sources.Http, commit: str) -> dict[str, str | None]:
             for raw in runs:
                 item = require_dict(raw, field="check_runs[]")
                 app = item.get("app")
-                if not isinstance(app, dict) or app.get("slug") != "github-actions":
+                if app is None:
+                    continue
+                if require_dict(app, field="check_runs[].app").get("slug") != "github-actions":
                     continue
                 name = require_str_value(item.get("name"), field="check_runs[].name")
                 if name not in release_tag.REQUIRED_CHECKS:
@@ -245,6 +251,8 @@ def _required_checks(http_: sources.Http, commit: str) -> dict[str, str | None]:
                     newest[name] = (run_id, conclusion)
         if 'rel="next"' not in headers.get("Link", ""):
             break
+    else:
+        raise sources.EvidenceError(f"GET {base_url}: more than 10 pages of check runs")
     return {
         name: newest[name][1] if name in newest else None for name in release_tag.REQUIRED_CHECKS
     }
@@ -315,13 +323,16 @@ def _guard_pull(
     value, _ = http_.github(url)
     with sources.reading(url):
         pull = require_dict(value)
-        is_open = pull.get("state") != "closed"
-        draft = require_bool_value(pull.get("draft", False), field="draft")
+        state = require_str_value(pull.get("state"), field="state")
+        if state not in ("open", "closed"):
+            raise sources.EvidenceError(f"unexpected pull request state {state!r}")
+        is_open = state == "open"
+        draft = require_bool_value(pull.get("draft"), field="draft")
         labels = [
             require_str_value(
                 require_dict(lbl, field="labels[]").get("name"), field="labels[].name"
             )
-            for lbl in require_list(pull.get("labels", []), field="labels")
+            for lbl in require_list(pull.get("labels"), field="labels")
         ]
         head = require_dict(pull.get("head"), field="head")
         repository = head.get("repo")
@@ -356,8 +367,13 @@ def _extra_event_commits(
 ) -> list[dict[str, object]]:
     seen = {str(c["commit"]) for c in guarded}
     extras: list[dict[str, object]] = []
-    for sha in (*event_commits, *timeline_shas):
-        if sha and sha != "0" * 40 and release_readiness.COMMIT.fullmatch(sha) and sha not in seen:
+    for raw in (*event_commits, *timeline_shas):
+        sha = raw.strip()
+        if not sha or sha == "0" * 40:
+            continue
+        if release_readiness.COMMIT.fullmatch(sha) is None:
+            raise sources.EvidenceError(f"event commit must be a 40-hex SHA, got {sha!r}")
+        if sha not in seen:
             seen.add(sha)
             extras.append(_event_commit(http_, sha))
     return extras
@@ -403,8 +419,12 @@ def gather_guard(
     cand_status = guard_status = None
     checks: dict[str, str | None] = dict.fromkeys(release_tag.REQUIRED_CHECKS, None)
     if candidate is not None:
-        cand_status = commit_status(http_, candidate, release_tag.CANDIDATE_STATUS)
-        guard_status = commit_status(http_, candidate, release_tag.BRANCH_GUARD_STATUS)
+        cand_status = commit_status(
+            http_, candidate, release_tag.CANDIDATE_STATUS, creator=release_tag.RELEASE_APP
+        )
+        guard_status = commit_status(
+            http_, candidate, release_tag.BRANCH_GUARD_STATUS, creator=release_tag.RELEASE_APP
+        )
         checks = _required_checks(http_, candidate)
     branch_events, timeline_shas = _timeline(http_, pr_number)
     return {

@@ -298,8 +298,24 @@ def _guard_fake(monkeypatch: pytest.MonkeyPatch) -> HttpsOpenerFake:
             ),
             _STATUSES: Answer(
                 [
-                    {"id": 2, "context": "booley-release/candidate", "state": "success"},
-                    {"id": 3, "context": "booley-release/branch-guard", "state": "failure"},
+                    {
+                        "id": 2,
+                        "context": "booley-release/candidate",
+                        "state": "success",
+                        "creator": {"login": "booley-release[bot]"},
+                    },
+                    {
+                        "id": 99,
+                        "context": "booley-release/candidate",
+                        "state": "failure",
+                        "creator": {"login": "someone-else"},
+                    },
+                    {
+                        "id": 3,
+                        "context": "booley-release/branch-guard",
+                        "state": "failure",
+                        "creator": {"login": "booley-release[bot]"},
+                    },
                 ]
             ),
             f"{_G}/commits/{_CANDIDATE}/check-runs?per_page=100&page=1": Answer(
@@ -382,6 +398,7 @@ def test_gather_guard_evidence_records_provenance_timeline_checks_and_branch_dis
     )
     rec = json.loads(capsys.readouterr().out)
     assert (rec["open"], rec["draft"], rec["labels"]) == (True, False, ["release"])
+    assert rec["tag"]["candidate_status"] == "success"
     assert rec["branch_guard_status"] == "failure"
     assert rec["required_checks"] == {"ci-required": "success", "confidential-content": "success"}
     assert rec["guard_commits"][1]["committer"] == "web-flow"
@@ -410,3 +427,48 @@ def test_gather_guard_evidence_records_provenance_timeline_checks_and_branch_dis
         == 0
     )
     assert json.loads(capsys.readouterr().out) == {"open": False}
+
+    # Malformed event commit, truncated check-runs pagination, and bad pull state fail loudly.
+    assert (
+        release.main(
+            [
+                "gather-guard-evidence",
+                "--pull-request",
+                "77",
+                "--version",
+                "1.2.10",
+                "--event-commit",
+                "not-a-sha",
+            ],
+            opener=fake,
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    paged = _guard_fake(monkeypatch)
+    for page in range(1, 11):
+        paged.answers[f"{_G}/commits/{_CANDIDATE}/check-runs?per_page=100&page={page}"] = Answer(
+            {"total_count": 1100, "check_runs": []},
+            headers={
+                "Link": f'<{_G}/commits/{_CANDIDATE}/check-runs?page={page + 1}>; rel="next"'
+            },
+        )
+    assert (
+        release.main(
+            ["gather-guard-evidence", "--pull-request", "77", "--version", "1.2.10"], opener=paged
+        )
+        == 2
+    )
+    assert "more than 10 pages" in capsys.readouterr().err
+
+    bad_pull = _guard_fake(monkeypatch)
+    _body(bad_pull, _PULL)["state"] = "unknown"
+    assert (
+        release.main(
+            ["gather-guard-evidence", "--pull-request", "77", "--version", "1.2.10"],
+            opener=bad_pull,
+        )
+        == 2
+    )
+    capsys.readouterr()

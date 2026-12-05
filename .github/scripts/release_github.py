@@ -251,32 +251,26 @@ def publish_approval(
 ) -> list[str]:
     """Re-gather fresh guard evidence and publish ``booley-release/approval``."""
     command = "publish-approval"
-    if initial_record == {"open": False}:
-        return ["outcome=closed", "state=failure", "candidate=", "status=skipped"]
     with _step(command, "validate arguments"):
         _validate_target_url(target_url)
-        release_tag.decide_approval(initial_record, maintainer)
-        initial = require_dict(initial_record, field="initial_record")
-        tag = require_dict(initial.get("tag"), field="initial_record.tag")
-        pr_number = require_positive_int(tag.get("pull_request"), field="pull_request")
-        version = require_str_value(tag.get("version"), field="version")
-        initial_candidate = tag.get("candidate")
+        target = release_tag.guard_target(initial_record)
+    if target is None:
+        return ["outcome=closed", "state=failure", "candidate=", "status=skipped"]
+    pr_number, version, initial_candidate = target
     read_token = os.environ.get("READ_TOKEN") or os.environ.get("GH_TOKEN")
     with _step(command, "revalidate guard evidence"):
         fresh = release_tag_evidence.gather_guard(
             pr_number, version, opener=opener, token=read_token
         )
-        decision = dict(
-            line.split("=", 1) for line in release_tag.decide_approval(fresh, maintainer)
-        )
-    if decision["outcome"] == "closed":
+        decision = release_tag.decide_approval(fresh, maintainer)
+    if decision.outcome == "closed":
         return ["outcome=closed", "state=failure", "candidate=", "status=skipped"]
-    outcome, state = decision["outcome"], decision["state"]
-    candidate, reason = decision["candidate"], decision["reason"]
-    target_sha = candidate or (
-        str(initial_candidate) if isinstance(initial_candidate, str) else ""
-    )
-    if isinstance(initial_candidate, str) and candidate != initial_candidate:
+    outcome, state = decision.outcome, decision.state
+    candidate, reason = decision.candidate, decision.reason
+    # Status is posted on the candidate commit (not any later commit), so a
+    # Mergify update after the candidate fails safe and requires a new run.
+    target_sha = candidate or (initial_candidate or "")
+    if initial_candidate is not None and candidate != initial_candidate:
         outcome, state = "refused", "failure"
         reason = (
             f"candidate changed from {initial_candidate[:12]} "

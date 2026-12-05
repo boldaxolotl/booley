@@ -411,15 +411,33 @@ def decide_foreign_guard(record: object) -> list[str]:
     ]
 
 
-def decide_approval(record: object, maintainer: str) -> list[str]:
+class ApprovalDecision(NamedTuple):
+    outcome: str
+    state: str
+    candidate: str
+    reason: str
+
+    def lines(self) -> list[str]:
+        return [
+            f"outcome={self.outcome}",
+            f"state={self.state}",
+            f"candidate={self.candidate}",
+            f"reason={self.reason}",
+        ]
+
+
+def guard_target(record: object) -> tuple[int, str, str | None] | None:
+    """Validate *record* once and return ``(pull_request, version, candidate)`` or ``None``."""
+    if record == {"open": False}:
+        return None
+    guard = _decidable_guard(record)
+    return guard.tag.pull_request, str(guard.tag.version), guard.tag.candidate
+
+
+def decide_approval(record: object, maintainer: str) -> ApprovalDecision:
     """Decide whether ``booley-release/approval`` may be set to ``success``."""
     if record == {"open": False}:
-        return [
-            "outcome=closed",
-            "state=failure",
-            "candidate=",
-            "reason=no open release pull request",
-        ]
+        return ApprovalDecision("closed", "failure", "", "no open release pull request")
     if NAME.fullmatch(maintainer) is None:
         raise ReadinessError(f"the maintainer must be a GitHub login, got {maintainer!r}")
     guard = _decidable_guard(record)
@@ -445,15 +463,7 @@ def decide_approval(record: object, maintainer: str) -> list[str]:
     if guard.branch_guard_status == "failure":
         reasons.append(f"branch guard status {BRANCH_GUARD_STATUS} is failure")
     if reasons or candidate is None:
-        return [
-            "outcome=refused",
-            "state=failure",
-            f"candidate={candidate or ''}",
-            f"reason={'; '.join(reasons)}",
-        ]
-    return [
-        "outcome=approved",
-        "state=success",
-        f"candidate={candidate}",
-        f"reason=candidate {candidate[:12]} is approved by {maintainer}",
-    ]
+        return ApprovalDecision("refused", "failure", candidate or "", "; ".join(reasons))
+    return ApprovalDecision(
+        "approved", "success", candidate, f"candidate {candidate[:12]} is approved by {maintainer}"
+    )

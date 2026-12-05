@@ -70,11 +70,15 @@ priority_rules:
   - name: urgent incident fix
     conditions:
       - label = urgent
+      - -label = release
+      - -head ~= ^release/
     priority: high
     allow_checks_interruption: false
   - name: CI fix
     conditions:
       - label = ci
+      - -label = release
+      - -head ~= ^release/
     priority: high
     allow_checks_interruption: false
 

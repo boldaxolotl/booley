@@ -304,6 +304,7 @@ def test_release_guard_fails_and_notifies_on_non_mergify_commit() -> None:
     gate_if = str(gate_job["if"])
     for action in ("reopened", "ready_for_review", "converted_to_draft", "labeled", "unlabeled"):
         assert f'"{action}"' in gate_if, action
+    assert '["Release","Confidential content"]' in gate_if
     check_step = next(s for s in gate_job["steps"] if s.get("id") == "check")
     assert '--head-branch ""' in check_step["run"]
     assert '--head-branch "${RUN_HEAD_BRANCH}"' in check_step["run"]

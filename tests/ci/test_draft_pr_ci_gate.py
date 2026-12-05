@@ -184,7 +184,10 @@ def test_mergify_queues_only_approved_validated_release_pr_at_ordinary_priority(
     assert _eval_mergify(queue_rule["conditions"], valid)
     assert _eval_mergify(default_queue["queue_conditions"], valid)
     assert _mergify_priority(config, valid) == "medium"
-    assert _mergify_priority(config, _release_pr(labels=["release", "urgent", "ci"])) == "medium"
+    expedited_release = _release_pr(labels=["release", "urgent", "ci"])
+    assert _mergify_priority(config, expedited_release) == "medium"
+    high_rules = [r for r in config["priority_rules"] if r["priority"] == "high"]
+    assert all(not _eval_mergify(r["conditions"], expedited_release) for r in high_rules)
     ordinary = _release_pr(author="contributor", labels=[], head="feat/demo", approved_by=[])
     assert not _eval_mergify(queue_rule["conditions"], ordinary)
     assert _eval_mergify(default_queue["queue_conditions"], ordinary)

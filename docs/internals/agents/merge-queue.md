@@ -38,7 +38,13 @@ work and first-in, first-out within it:
 
 Apply the label before queueing. A priority change does not interrupt running
 checks, so an expedited PR waits for them and the CI time already spent is
-kept. Labels are the only priority mechanism; agents never reorder the queue.
+kept. Labels are the only priority mechanism for ordinary PRs; agents never
+reorder the queue.
+
+Release PRs (labeled `release` or on a `release/` branch) enter the queue
+automatically at ordinary priority once the maintainer approves the candidate
+and validation passes, and they ignore `urgent` and `ci` priority labels. Only
+the release App's PRs on `release/` branches can enter the queue.
 
 ### Live GitHub settings
 

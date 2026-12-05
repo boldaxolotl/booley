@@ -752,7 +752,7 @@ def _tag_command(
     elif args.command == "decide-tag":
         lines = release_tag.decide(_read_record(args.evidence), args.maintainer).lines()
     elif args.command == "decide-approval":
-        lines = release_tag.decide_approval(_read_record(args.evidence), args.maintainer)
+        lines = release_tag.decide_approval(_read_record(args.evidence), args.maintainer).lines()
     elif args.command == "decide-foreign-commits":
         lines = release_tag.decide_foreign_guard(_read_record(args.evidence))
     else:
