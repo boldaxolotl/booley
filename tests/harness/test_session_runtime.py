@@ -436,21 +436,6 @@ class TestIssuedRuntimeDriftFix:
 
         assert sr.issued_runtime_drift_fix(workspace, issuance, ["editor"]) == fix
 
-    def test_external_booley_dir_must_be_bound_at_the_current_target(
-        self, workspace: Path, fake_docker: FakeDocker
-    ) -> None:
-        external = workspace.parent / "external-project-data"
-        state = _vscode_container(workspace, booley_dir_targets=("/booley",))
-        state["Mounts"][0]["Source"] = str(external)
-        _place(fake_docker, "editor", state)
-        issuance = _test_issuance(workspace)
-        issuance.project_data_source = str(external)
-
-        assert sr.issued_runtime_drift_fix(workspace, issuance, ["editor"]) == _VSCODE_FIX
-        state["Mounts"][0]["Destination"] = "/former-mount"
-        _place(fake_docker, "editor", state)
-        assert sr.issued_runtime_drift_fix(workspace, issuance, ["editor"]) == _OUTDATED_FIX
-
     def test_a_linked_worktree_remedy_names_the_main_checkout(
         self,
         workspace: Path,
@@ -2885,6 +2870,7 @@ class TestSessionRefresh:
     ) -> FakeDocker:
         """A Project under isolated host state, and the Docker fake its commands reach."""
         (workspace / ".booley").mkdir()
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
         isolate_session_cli(monkeypatch, tmp_path)
         # The Doctor-due check reads host health state that no session command can set up.
         monkeypatch.setattr(health, "due_reason", lambda _root: None)
@@ -4160,6 +4146,7 @@ def _kept_container(workspace: Path, image: RefreshImage | None = None) -> str |
 def test_refresh_keeps_sandbox_ignoring_calling_shell_env(
     workspace, project_sandbox_resolution, monkeypatch
 ):
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     fixture = project_sandbox_resolution
     container_id = fixture.state["Id"]
 
@@ -4187,6 +4174,7 @@ def test_refresh_keeps_sandbox_ignoring_calling_shell_env(
 def test_refresh_keeps_licensed_sandbox_only_with_running_relay(
     workspace, project_sandbox_resolution, monkeypatch
 ):
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     fixture = project_sandbox_resolution
     fixture.issuance.license_profile = "site"
     # The running Sandbox carries the licensed issuance's labels.

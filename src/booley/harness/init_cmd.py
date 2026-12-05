@@ -1886,6 +1886,17 @@ def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> N
     ctx.record("guidance_links", "ok", f"{len(links)} link(s)")
 
 
+def _reject_seed_external_booley_dir(ctx: InitContext) -> bool:
+    """Refuse an external host ``BOOLEY_DIR`` before ``--seed`` does any image work."""
+    try:
+        session_issuance.reject_external_booley_dir(ctx.project_root)
+    except session_issuance.RuntimeSpecError as exc:
+        err(str(exc))
+        ctx.record("interactive", "err", str(exc))
+        return False
+    return True
+
+
 def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
     """Seed only the Sandbox devcontainer for this folder/worktree.
 
@@ -2352,13 +2363,13 @@ def _run_init_unlocked(args: argparse.Namespace, project_root: Path) -> int:
     ctx = _init_context(args, project_root)
     _print_init_banner(ctx)
 
-    if not _project_checkout_ready(ctx):
+    seed = getattr(args, "seed", False)
+    if not _project_checkout_ready(ctx) or (seed and not _reject_seed_external_booley_dir(ctx)):
         return _print_summary(ctx)
 
     if _reconcile_init_bootstrap(ctx, args) is None:
         return _print_summary(ctx)
 
-    seed = getattr(args, "seed", False)
     agent_config_path = _agent_config_path(ctx.project_root, seed=seed)
     migration_ready = _project_config_migration_preflight(ctx, agent_config_path)
     if not migration_ready and not ctx.check_only:
