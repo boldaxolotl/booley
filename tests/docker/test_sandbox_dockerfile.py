@@ -148,7 +148,7 @@ def test_claude_code_mcp_limits_outlast_booley_wait_windows() -> None:
 
     longest_wait_ms = 1000 * max(
         server._DEFAULT_JOB_INLINE_WAIT_SECONDS,
-        catalog._DEFAULT_JOB_POLL_WAIT_SECONDS,
+        catalog.DEFAULT_JOB_POLL_WAIT_SECONDS,
         server._POLL_WAIT_SECONDS_MAX,
     )
     # One 2h client cap everywhere: image ENVs and the registrar's per-server timeout.
