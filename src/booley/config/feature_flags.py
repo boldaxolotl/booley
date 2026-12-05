@@ -58,6 +58,11 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         "booley doctor: in a proxy Sandbox, connect to the egress proxy and check that direct egress is blocked",
         5939,
     ),
+    FeatureFlag(
+        "waveform-hierarchy-picker",
+        "Waveform Viewer: add or remove signals from the trace's hierarchy and build an updated link",
+        4373,
+    ),
 )
 
 
