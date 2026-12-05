@@ -458,11 +458,10 @@ def test_resolved_rtl_source_digest_and_relative_includes(tmp_path: Path) -> Non
 
 def test_self_compared_targets_and_stealth_gating(tmp_path: Path) -> None:
     from booley.flows.implementation_flow import self_compared_targets
-    from tests.fusesoc_test_support import relocated_project
 
-    reloc = tmp_path / "reloc"
-    relocated_project(reloc)
-    (reloc / "state" / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
+    stealth_proj = tmp_path / "stealth"
+    (stealth_proj / ".booley" / "cores").mkdir(parents=True)
+    (stealth_proj / ".booley" / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
     same_m = _ProbeMetrics(recipe_fingerprint="r1", rtl_source_digest="d1")
     diff_m = _ProbeMetrics(recipe_fingerprint="r2", rtl_source_digest="d1")
     err_m = _ProbeMetrics(recipe_fingerprint="r1", rtl_source_digest="d1", infra_error="boom")
@@ -485,7 +484,7 @@ def test_self_compared_targets_and_stealth_gating(tmp_path: Path) -> None:
             candidate=SimpleNamespace(selector="renamed", identity="demo#renamed"),
         ),
     )
-    assert self_compared_targets(reloc, list(cur_map), cur_map, base_map, pairs=pairs) == (
+    assert self_compared_targets(stealth_proj, list(cur_map), cur_map, base_map, pairs=pairs) == (
         "alpha",
     )
 
