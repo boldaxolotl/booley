@@ -91,6 +91,12 @@ To fix a problem yourself, follow the `→` hint under it.
 | none | `✗` | A core in `.booley/cores/` names a file path that exists both beside that core and at the Project Root, so different runs would read different files: remove or rename the file beside the core. |
 | none | `✗` | A core in `.booley/cores/` cannot be read: fix or replace the file. |
 
+### Symlinked `.booley` directory
+
+| Check ID | Level | Meaning and fix |
+|---|---|---|
+| `project.booley-dir-link` | `✗` | `.booley` at the Project Root is a symlink, so Doctor stops immediately. On the host, remove the link, move its target to `.booley` at the Project Root (or, if the target is its own Git repository, clone it to `.booley`), rerun `booley init`, then recreate a running Sandbox. |
+
 ## Automatic checks
 
 Booley runs plain Doctor in the background when the Sandbox starts, if the

@@ -97,6 +97,26 @@ Recorded while implementing
   `BOOLEY_DIR` selection still works once `[project].dir` is deleted and does
   not bypass the refusal.
 
+Recorded while implementing
+[#6373](https://github.com/boldaxolotl/booley/issues/6373).
+
+- **`.booley` must be a real directory.** A symlinked `.booley` entry at the
+  Project Root is refused on both the host and inside the Sandbox, including
+  at discovery, `booley init`, Flows, and Sandbox Issuance. The refusal names
+  the link, its target, and the host conversion steps (remove the link, move
+  its target to `.booley` or clone it as a Versioned Booley Directory, rerun
+  `booley init`, and recreate a running Sandbox).
+- **Doctor FAILs and stops.** `booley doctor` reports a symlinked `.booley` at
+  the Project Root as a single `FAIL` under `project.booley-dir-link` and
+  stops before running later checks.
+- **In-Sandbox identity refuses a symlinked `.booley`.** The 2026-10-29
+  amendment above is revised: `<Project Root>/.booley` must be a real
+  directory, not a symlink. The `/booley` fixed alias remains accepted.
+- **Host pins removed.** Booley Directory pins, `booley init
+  --repin-booley-dir`, and `project.booley-dir-pin` are removed. Pin files
+  left from older releases are ignored. Host `BOOLEY_DIR` selections pointing
+  to a real directory remain supported.
+
 ## Amendments (2026-12-05)
 
 Recorded while implementing
@@ -107,12 +127,12 @@ Recorded while implementing
   Directory outside the Project Root into a Sandbox previously required
   building and verifying a derived Sandbox Image whose `/booley` was a real
   directory instead of the `/booley -> /work/.booley` symlink alias. Requiring
-  a checkout-local `.booley` (or a pinned `.booley` symlink entry) removes that
-  extra image layer and keeps Sandbox mount layout uniform. Issuing or
-  refreshing a Sandbox (including `booley init --seed`) refuses any host
-  `BOOLEY_DIR` outside the Project Root before any Docker or image work, naming
-  `BOOLEY_DIR`, its value, and the fix: move the Booley Directory to `.booley`
-  at the Project Root and unset `BOOLEY_DIR`.
+  a checkout-local `.booley` removes that extra image layer and keeps Sandbox
+  mount layout uniform. Issuing or refreshing a Sandbox (including
+  `booley init --seed`) refuses any host `BOOLEY_DIR` outside the Project Root
+  before any Docker or image work, naming `BOOLEY_DIR`, its value, and the fix:
+  move the Booley Directory to `.booley` at the Project Root and unset
+  `BOOLEY_DIR`.
 - **No derived layout image.** Booley builds, verifies, and selects no derived
   layout image to rewrite `/booley`. Any pre-existing Docker image carrying the
   retired `` `project-data-layout` `` artifact role label is refused if
@@ -120,5 +140,5 @@ Recorded while implementing
 - **Preserved host and Sandbox paths.** Host commands that do not issue,
   reseed, or refresh a Sandbox (such as `booley auth --status`, `booley
   doctor`, and CI runs) continue to honor an external `BOOLEY_DIR`. The default
-  `.booley`, a pinned symlinked `.booley` entry, and images whose `/booley` is
-  a real directory (`legacy` layout) remain supported for Sandboxes.
+  `.booley` and images whose `/booley` is a real directory (`legacy` layout)
+  remain supported for Sandboxes.

@@ -38,6 +38,24 @@ class BooleyLayoutError(RuntimeError):
     """Project layout requires explicit initialization or human reconciliation."""
 
 
+class SymlinkedBooleyDirError(BooleyLayoutError):
+    """A Project's ``.booley`` entry is a symlink, which Booley refuses."""
+
+    def __init__(self, entry: Path) -> None:
+        target = os.path.realpath(entry)
+        self.entry = entry
+        self.target = target
+        self.detail = (
+            f"{entry} is a symlink to {target}; a symlinked {BOOLEY_DIR_NAME} is not supported"
+        )
+        self.remedy = (
+            "on the host, remove the link; move its target to .booley at the Project Root, or, "
+            "if the target is its own Git repository, clone that repository there as a "
+            "Versioned Booley Directory; rerun `booley init`; then recreate a running Sandbox"
+        )
+        super().__init__(f"{self.detail}; {self.remedy}")
+
+
 class Layout(StrEnum):
     """The observed local directory arrangement, without following links."""
 
@@ -106,8 +124,9 @@ def classify_layout(root: Path) -> Layout:
     """Classify a checkout; collisions and unsupported layouts always refuse."""
     reject_project_dir_config(root)
     current, retired = root / BOOLEY_DIR_NAME, root / RETIRED_DIR_NAME
-    if not current.is_symlink():
-        _safe_directory(current)
+    if current.is_symlink():
+        raise SymlinkedBooleyDirError(current)
+    _safe_directory(current)
     _safe_directory(retired)
     if _present(current) and _present(retired):
         raise BooleyLayoutError(

@@ -113,6 +113,11 @@ def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
         (["doctor", "--skip-agent-checks"], "--skip-agent-checks requires --deep"),
         (["init", "--sim-tool", "verilator"], "unrecognized arguments: --sim-tool verilator"),
         (["init", "--lint-tool", "verilator"], "unrecognized arguments: --lint-tool verilator"),
+        pytest.param(
+            ["init", "--repin-booley-dir"],
+            "unrecognized arguments: --repin-booley-dir",
+            id="repin-booley-dir",
+        ),
         (["init", "--provider", "codex", "--auth", "auto"], "choose subscription or api-key"),
         (["init", "--provider", "codex", "--auth", "visitor"], "choose subscription or api-key"),
         (["bootstrap", "--check-only", "--force"], "not allowed with argument"),
