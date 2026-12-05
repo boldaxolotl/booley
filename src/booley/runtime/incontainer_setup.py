@@ -60,6 +60,7 @@ from typing import IO, cast
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.project_config import configured_project_name
 from booley.core import atomic_files
+from booley.core.booley_dir import resolve_booley_dir, runtime_dir
 from booley.core.boundary import require_dict, require_int, require_str
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
@@ -71,7 +72,6 @@ from booley.core.sandbox_layout import (
     T3_POLICY_TARGET,
 )
 from booley.runtime import auth_token
-from booley.runtime.booley_dir import resolve_booley_dir, runtime_dir
 from booley.runtime.mcp_config import (
     CLAUDE_CALLER_HEADERS,
     DEVELOPER_AGENT_ENV,

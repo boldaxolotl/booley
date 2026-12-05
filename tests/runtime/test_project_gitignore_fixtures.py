@@ -165,7 +165,7 @@ def test_reconciled_checkout_stays_clean_after_real_reviewer(tmp_path, monkeypat
     install_agent(monkeypatch, {"issues": []})  # the otherwise real Reviewer run's agent call
     selected_rtl = worktree
     monkeypatch.chdir(worktree)
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     reset_cache()
     result = ReviewerSpecialist().execute_cli(

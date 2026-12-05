@@ -8,7 +8,7 @@ Lists the ``docs-postreview`` pull requests merged in the window
 opens one issue with two checkboxes per pull request. The maintainer steps are
 in the issue body, rendered by ``render``. Reads ``GH_REPO``
 (``owner/name``) or asks ``gh``. Run from a full-history checkout, with
-``PYTHONPATH=src`` so ``booley.runtime.timefmt`` imports. Exit 1 names a
+``PYTHONPATH=src`` so ``booley.core.timefmt`` imports. Exit 1 names a
 failure; a failed run opens no issue. ``--dry-run`` prints and writes nothing.
 """
 
@@ -31,7 +31,7 @@ from typing import Any
 from doc_change_class import ClassifierError, classify, load_rules
 
 from booley.core.boundary import require_dict, require_int, require_list, require_str
-from booley.runtime.timefmt import format_human_date, parse_timestamp, rfc3339_from_datetime
+from booley.core.timefmt import format_human_date, parse_timestamp, rfc3339_from_datetime
 
 LABEL = "docs-postreview-digest"
 MAX_PAGES = 100  # 100 nodes per page: far above any real count, so a loop cannot run away

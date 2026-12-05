@@ -33,9 +33,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.booley_dir import BOOLEY_DIR_NAME, contains
 from booley.core.config_paths import resolve_toml
-from booley.runtime import booley_dir
 
 # Characters after which a path token may start: whitespace, quotes, and the separators of
 # shell words (``a&&/x``, ``@/x.f``), TOML/YAML values, ``+incdir+/x``, ``--opt=/x`` and URLs.
@@ -63,7 +62,7 @@ class LiveRoot:
 def _inside(path: Path, roots: Iterable[LiveRoot]) -> tuple[LiveRoot, Path] | None:
     """The first root that contains *path* (symlinks and ``..`` resolved) and its resolved path."""
     for root in roots:
-        found = booley_dir.contains(path, booley_dir=root.path)
+        found = contains(path, booley_dir=root.path)
         if found is not None:
             return root, found
     return None

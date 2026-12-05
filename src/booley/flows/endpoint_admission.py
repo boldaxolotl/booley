@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from booley.config.jobs import SeatCapError, required_seats
-from booley.core.booley_dir import main_booley_dir_of
+from booley.core.booley_dir import main_booley_dir_of, resolve_common_booley_dir
 from booley.core.boundary import as_float
 from booley.flows.endpoint_reporting import removed_root
 from booley.flows.endpoint_session import PreparedExecution
@@ -27,7 +27,6 @@ from booley.flows.memory_admission import (
 )
 from booley.flows.reservation_phases import PhasePlan, ReservationShrinker, shrinking
 from booley.runtime import job_slots, oom_priority
-from booley.runtime.booley_dir import resolve_common_booley_dir
 from booley.runtime.cpu_budget import available_cpu_count
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,

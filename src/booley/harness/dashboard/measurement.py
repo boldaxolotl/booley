@@ -9,6 +9,7 @@ from pathlib import Path
 
 from booley.core.booley_dir import main_booley_dir_of, resolve_checkout_booley_dir
 from booley.core.boundary import as_int
+from booley.core.timefmt import format_duration
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.measurement.base import BaseError, resolve_base
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, read_progress
@@ -20,7 +21,6 @@ from booley.measurement.run_key import (
 )
 from booley.measurement.run_store import MeasurementStore, MeasurementStoreError, StoredRun
 from booley.runtime.pinned_history import FileCommitError, raw_git
-from booley.runtime.timefmt import format_duration
 
 SHORT = 7
 _COUNTED = (("error", "error"), ("unmet", "unmet"), ("not_evaluated", "not evaluated"))

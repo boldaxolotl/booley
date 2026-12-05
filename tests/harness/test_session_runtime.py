@@ -641,7 +641,7 @@ def attached(started: FakeDocker, monkeypatch: pytest.MonkeyPatch) -> SimpleName
 
 def _configure_image(monkeypatch: pytest.MonkeyPatch, workspace: Path, image: str) -> None:
     """Point `[sandbox].image` of the Project's real `booley.toml` at *image*."""
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     (workspace / ".booley" / "booley.toml").write_text(
         f'[sandbox]\nimage = "{image}"\n', encoding="utf-8"
@@ -3462,8 +3462,8 @@ def _replace_file(path, text):
 
 
 def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=False):
+    from booley.core.booley_dir import reset_cache
     from booley.harness import booley as cli
-    from booley.runtime.booley_dir import reset_cache
 
     root = tmp_path / "owner"
     root.mkdir()

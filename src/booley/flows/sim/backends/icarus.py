@@ -46,6 +46,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core.directories import make_directories
 from booley.flows.sim.adapter_contract import (
     ICARUS_CAPABILITIES,
     PreparedSimulationWork,
@@ -68,7 +69,6 @@ from booley.flows.sim.backends.supervision import SimulatorLaunch, run_supervise
 from booley.flows.sim.backends.trace_finalization import finalize_trace, native_pending_publisher
 from booley.flows.sim.config import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.trace_session import TraceSession
-from booley.runtime.filesystem_utils import make_directories
 
 # The dump module's explicit ``$dumpfile`` name — identical to iverilog's
 # default with ``-fst`` omitted. vvp writes it into the run cwd.

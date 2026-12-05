@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from booley.core.atomic_files import STAGED_SUFFIX
-from booley.runtime.filesystem_utils import missing_directories
+from booley.core.directories import missing_directories
 
 
 def durable_copy(source: Path, destination: Path, *, mode: int = 0o600) -> None:

@@ -19,13 +19,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from booley.core import boundary
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.fusesoc.fusesoc_registry import (
     FuseSocError,
     classified_sources,
     discover_cores,
     source_dirs_from_core,
 )
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.targets.catalog import TargetCatalog
 from booley.targets.declared_inputs import project_config_program_paths
 

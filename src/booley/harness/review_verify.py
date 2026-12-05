@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from booley.core.timefmt import rfc3339_from_datetime
 from booley.evidence.review_vocabulary import OPEN_STATUSES, STATUS_WAIVED
 from booley.harness.review_command import (
     ReviewProgress,
@@ -58,7 +59,6 @@ from booley.review.review_run import (
     verify_document,
 )
 from booley.runtime.pinned_history import FileCommitError, raw_git
-from booley.runtime.timefmt import rfc3339_from_datetime
 from booley.specialists.review_recheck import RecheckInput
 from booley.specialists.reviewer import ReviewerSpecialist
 

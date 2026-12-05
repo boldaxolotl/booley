@@ -138,8 +138,8 @@ def _booley_copy_roots(directory: Path) -> list[Path]:
 
 def owned_copy_roots(real_root: Path) -> tuple[Path, ...]:
     """Read artifact authorities without creating runtime state in the live tree."""
+    from booley.core.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
     from booley.core.config_paths import resolve_toml
-    from booley.runtime.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
 
     roots = [
         Path(value)

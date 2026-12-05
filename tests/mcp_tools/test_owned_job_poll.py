@@ -21,13 +21,13 @@ except ImportError:
 
 from starlette.testclient import TestClient
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.mcp import job_ownership
 from booley.mcp.agent_thread import AgentThread
 from booley.mcp.application import McpApplication, McpRequestContext, McpToolPayload
 from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
-from booley.runtime.timefmt import utc_now_rfc3339
 from tests import mcp_runner_fake
 from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 from tests.time_budget import hang_guard_s

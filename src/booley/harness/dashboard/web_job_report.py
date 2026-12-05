@@ -9,6 +9,7 @@ from time import time as wall_clock
 from typing import Any
 
 from booley.core.boundary import as_dict, as_float, as_int, as_str_list, require_dict
+from booley.core.timefmt import format_duration, format_human_datetime_safe
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.harness.dashboard.web_job_report_flows import render_flow_sections
 from booley.harness.dashboard.web_job_report_runs import RootReportView, render_root_report
@@ -16,7 +17,6 @@ from booley.harness.dashboard.web_job_report_specialists import render_specialis
 from booley.harness.dashboard.web_snapshot import job_label
 from booley.presentation.report_results import present_job_report
 from booley.runtime import job_records
-from booley.runtime.timefmt import format_duration, format_human_datetime_safe
 
 _MAX_RAW_CHARS, _MAX_DEPTH, _MAX_ITEMS = 64 * 1024, 4, 100
 _MAX_NODES, _MAX_SCALAR_CHARS, _MAX_TABLE_COLS = 1000, 2000, 8

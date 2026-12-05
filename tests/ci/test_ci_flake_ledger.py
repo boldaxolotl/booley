@@ -15,7 +15,7 @@ import pytest
 from tests.ci.gh_api_fake import GhApiFake
 from tests.path_tool_fake import PathToolFake
 
-from booley.runtime.timefmt import format_human_date
+from booley.core.timefmt import format_human_date
 
 sys.path.insert(0, str(Path(__file__).parents[2] / ".github/scripts"))
 

@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from booley.runtime.filesystem_utils import make_directories
+from booley.core.directories import make_directories
 
 
 def _is_structured_only_agent_text(text: str) -> bool:

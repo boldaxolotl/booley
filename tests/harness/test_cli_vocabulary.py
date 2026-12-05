@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import resolve_booley_dir
 from booley.flows.builtin_cli import build_cli_parser, build_parser, parse_request
 from booley.flows.cli_arguments import add_timeout_args
 from booley.flows.cli_selection import (
@@ -26,7 +27,6 @@ from booley.harness.endpoint_help import tail_project_selections
 from booley.mcp.base import McpTool
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.registry import discover_mcp_tools
-from booley.runtime.booley_dir import resolve_booley_dir
 from booley.runtime.project_discovery import discover_project_root
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.reviewer import ReviewerSpecialist

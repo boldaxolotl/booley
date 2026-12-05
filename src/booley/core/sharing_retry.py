@@ -1,8 +1,7 @@
 """Retrying file primitives for Windows sharing violations.
 
 Shared host storage lives in ``booley.core`` so that ``PrivateStore`` can retry
-without importing ``booley.runtime``; ``booley.runtime.filesystem_utils``
-re-exports the names its existing importers use.
+without importing ``booley.runtime``.
 """
 
 from __future__ import annotations

@@ -17,8 +17,8 @@ import pytest
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.subprocess_budget import run_bounded_child
 
+from booley.core import timefmt
 from booley.runtime import host_base_acquisition as owner
-from booley.runtime import timefmt
 from booley.runtime.docker_capacity import (
     BuildEstimateClass,
     DockerBuildPlan,

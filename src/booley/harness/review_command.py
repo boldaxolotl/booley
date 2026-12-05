@@ -30,6 +30,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
+from booley.core.timefmt import rfc3339_from_datetime
 from booley.evidence.review_vocabulary import ORIGIN_PRE_EXISTING
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.prepared_invocation import PreparedInvocation
@@ -58,7 +59,6 @@ from booley.review.review_run import (
 from booley.runtime.commit_export import CommitExport, CommitExportError, export_commit
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.pinned_history import FileCommitError, raw_git
-from booley.runtime.timefmt import rfc3339_from_datetime
 from booley.specialists.review_change import committed_review_change, under_folder
 from booley.specialists.reviewer import ReviewerSpecialist
 from booley.specialists.specialist_workspace import initialize_snapshot_git

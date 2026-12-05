@@ -11,6 +11,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from booley.core import timefmt
 from booley.core.sharing_retry import replace_file, unlink_file
 
 STAGED_SUFFIX = ".booley-staged"
@@ -147,3 +148,23 @@ def durable_unlink(path: Path) -> bool:
         return False
     fsync_directory(path.parent)
     return True
+
+
+def keep_unreadable(path: Path) -> Path:
+    """Move an unreadable state file aside, beside itself, and return the kept path.
+
+    The copy is named ``<name>.unreadable-<UTC time>``, with ``-2``, ``-3``, ...
+    appended when that name is taken, so an earlier kept copy is never replaced.
+    The caller holds the lock that serializes writers of *path*. ``OSError``
+    propagates; one raised by the rename leaves *path* in place, one raised by
+    the directory sync after it leaves the file at the kept path.
+    """
+    stem = f"{path.name}.unreadable-{timefmt.compact_utc_now()}"
+    kept = path.with_name(stem)
+    number = 1
+    while kept.exists():
+        number += 1
+        kept = path.with_name(f"{stem}-{number}")
+    replace_file(path, kept)
+    fsync_directory(path.parent)
+    return kept

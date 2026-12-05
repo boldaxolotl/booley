@@ -11,12 +11,12 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
+from booley.core.booley_dir import reset_cache
+from booley.core.timefmt import rfc3339_from_datetime
 from booley.harness import auto_doctor, doctor
 from booley.harness import booley as cli
 from booley.mcp import server
 from booley.runtime import health, health_presentation
-from booley.runtime.booley_dir import reset_cache
-from booley.runtime.timefmt import rfc3339_from_datetime
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 
 NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)

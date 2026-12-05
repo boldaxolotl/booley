@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.harness import standalone_worker as worker
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.standalone_job import (
@@ -26,7 +27,6 @@ from booley.harness.standalone_job import (
 )
 from booley.runtime import detached_job, job_records, job_slots
 from booley.runtime.pid import DEAD, ZOMBIE, ProcessIdentity, observe_process
-from booley.runtime.timefmt import utc_now_rfc3339
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 

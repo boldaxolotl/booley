@@ -23,12 +23,12 @@ from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
 from booley.core.build_paths import work_root_for
+from booley.core.directories import make_directories
 from booley.core.file_hash import file_sha256_and_size
 from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
 from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
-from booley.runtime.filesystem_utils import make_directories
 from booley.targets.domain import TargetHandle
 
 from . import edam

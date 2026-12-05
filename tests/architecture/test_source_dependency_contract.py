@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import importlib.util
 import re
 from pathlib import Path
@@ -567,3 +568,77 @@ def test_contract_docstring_names_only_existing_functions(
 
     assert named
     assert sorted(named - set(production_source.findings(_FUNCTION_SCAN))) == []
+
+
+def _test_files_importing_retired_runtime_module(short_name: str) -> list[str]:
+    retired = f"booley.runtime.{short_name}"
+    importers: list[str] = []
+    for path in sorted(_TESTS_ROOT.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Import)
+                and any(
+                    alias.name == retired or alias.name.startswith(f"{retired}.")
+                    for alias in node.names
+                )
+            ) or (
+                isinstance(node, ast.ImportFrom)
+                and (
+                    (
+                        node.module is not None
+                        and (node.module == retired or node.module.startswith(f"{retired}."))
+                    )
+                    or (
+                        node.module == "booley.runtime"
+                        and any(alias.name == short_name for alias in node.names)
+                    )
+                )
+            ):
+                importers.append(f"{path.relative_to(_TESTS_ROOT).as_posix()}:{node.lineno}")
+    return importers
+
+
+@pytest.mark.parametrize(
+    ("short_name", "core_exports"),
+    [
+        pytest.param(
+            "timefmt",
+            (("booley.core.timefmt", ("utc_now_rfc3339", "format_human_date")),),
+            id="timefmt",
+        ),
+        pytest.param(
+            "booley_dir",
+            (("booley.core.booley_dir", ("contains", "runtime_dir", "checkout_runtime_dir")),),
+            id="booley_dir",
+        ),
+        pytest.param(
+            "filesystem_utils",
+            (
+                ("booley.core.directories", ("safe_rmtree",)),
+                ("booley.core.atomic_files", ("keep_unreadable",)),
+            ),
+            id="filesystem_utils",
+        ),
+    ],
+)
+def test_moved_core_utilities_have_no_runtime_shims_or_imports(
+    production_source: SourceTreeAnalysis,
+    short_name: str,
+    core_exports: tuple[tuple[str, tuple[str, ...]], ...],
+) -> None:
+    """Moved Core utilities have no Runtime shim modules or production/test imports."""
+    retired = f"booley.runtime.{short_name}"
+    assert importlib.util.find_spec(retired) is None, f"{retired} must be retired"
+    for owner_module, symbols in core_exports:
+        owner = importlib.import_module(owner_module)
+        missing = [name for name in symbols if not hasattr(owner, name)]
+        assert not missing, f"{owner_module} missing moved symbols: {missing}"
+    prod_importers = [
+        f"{edge.source}:{edge.line}"
+        for edge in production_source.dependencies
+        if edge.target == retired or edge.target.startswith(f"{retired}.")
+    ]
+    assert not prod_importers, f"Production code still imports {retired}: {prod_importers}"
+    test_importers = _test_files_importing_retired_runtime_module(short_name)
+    assert not test_importers, f"Test code still imports {retired}: {test_importers}"

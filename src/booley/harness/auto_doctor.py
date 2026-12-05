@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+from booley.core.booley_dir import resolve_common_booley_dir
+from booley.core.timefmt import format_duration
 from booley.runtime import health
-from booley.runtime.booley_dir import resolve_common_booley_dir
-from booley.runtime.timefmt import format_duration
 
 _RUN_LOCK_NAME = "auto.lock"
 _MAX_PASSES = 2

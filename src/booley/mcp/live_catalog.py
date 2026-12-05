@@ -18,13 +18,13 @@ from typing import Any
 import anyio
 
 from booley.config.feature_flags import readable_features
+from booley.core.booley_dir import resolve_booley_dir
 from booley.core.file_hash import file_sha256
 from booley.mcp.application import McpApplication
 from booley.mcp.catalog import GATED_MCP_TOOLS
 from booley.mcp.catalog_worker import run_schema_worker
 from booley.mcp.endpoint_config import read_endpoint_config
 from booley.mcp.registry import McpToolInfo, discover_mcp_inventory, discover_mcp_tools
-from booley.runtime.booley_dir import resolve_booley_dir
 
 logger = logging.getLogger(__name__)
 Definitions = list[dict[str, Any]]

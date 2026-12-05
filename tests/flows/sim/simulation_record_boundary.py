@@ -131,7 +131,7 @@ def run_simulation_record_sim(
     ``report_dir=None`` keeps the endpoint default report root; *project_data*
     places ``.booley`` outside *tmp_path*; *flow* reuses one Flow object across requests.
     """
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     data = write_sim_preview_project(tmp_path, targets)

@@ -8,13 +8,13 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.flows.base import BuiltinFlow
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.lint.flow import LintFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.mcp.call_context import resolve_call_context, resolve_work_dir
 from booley.runtime import job_records as jobrec
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
 from tests.sharing_error_support import hold_opens

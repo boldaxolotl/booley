@@ -23,7 +23,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 from urllib.parse import urlsplit
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
+from booley.core.directories import make_directories
 from booley.evidence.acceptance import PairedProjectBaseline
 from booley.flows import execution, job_resources
 from booley.flows.cli_arguments import BuiltinArguments
@@ -42,7 +44,6 @@ from booley.flows.prepared_invocation import (
 from booley.flows.request import FlowRequest
 from booley.fusesoc.stealth_cores import sweep_leftovers
 from booley.runtime import runtime_context
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     OOM_STOPPED_MESSAGE,
@@ -51,7 +52,6 @@ from booley.runtime.endpoint_execution import (
     job_stopped_after_oom,
     note_job_oom_kill,
 )
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.process_group import own_process_group, release_process_group
 from booley.runtime.python_artifacts import relocate_python_artifacts
 from booley.targets.catalog import PreparedTargetSelection

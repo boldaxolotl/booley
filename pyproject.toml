@@ -347,7 +347,7 @@ strict = [
     # External-input coercion and the Booley Directory trust boundary.
     "src/booley/core/boundary.py",
     "src/booley/targets",
-    "src/booley/runtime/booley_dir.py",
+    "src/booley/core/booley_dir.py",
     # Persisted simulator-result structures and verdict parsing.
     "src/booley/flows/sim/backends/cocotb_results.py",
     "src/booley/flows/sim/result.py",

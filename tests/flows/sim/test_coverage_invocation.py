@@ -43,8 +43,8 @@ def _criterion(tests: tuple[str, ...] | None) -> CoverageCriterion:
 
 
 def test_coverage_context_prefers_checkout_local_project_data(tmp_path, monkeypatch):
+    from booley.core.booley_dir import reset_cache, resolve_booley_dir
     from booley.flows.sim import coverage_flow_context
-    from booley.runtime.booley_dir import reset_cache, resolve_booley_dir
 
     checkout = tmp_path / "checkout"
     local_project_data = checkout / ".booley"

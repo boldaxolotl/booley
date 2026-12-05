@@ -110,8 +110,8 @@ def test_flow_fails_naming_its_removed_root(
     case, publishes, dry_run, runtime, monkeypatch, capsys
 ):
     from booley.core.booley_dir import reset_cache
+    from booley.core.directories import safe_rmtree
     from booley.runtime.endpoint_execution import EndpointOutcome
-    from booley.runtime.filesystem_utils import safe_rmtree
     from booley.targets.selection import UnknownTargetError
 
     if case == "booley-dir-publishes":
@@ -152,8 +152,8 @@ def test_flow_fails_naming_its_removed_root(
 
 def _flow_removing(monkeypatch, removed, *, raises):
     """A lint Flow whose run deletes *removed* and then raises or returns."""
+    from booley.core.directories import safe_rmtree
     from booley.runtime.endpoint_execution import EndpointOutcome
-    from booley.runtime.filesystem_utils import safe_rmtree
     from booley.targets.selection import UnknownTargetError
 
     flow = LintFlow()
@@ -334,7 +334,7 @@ def test_direct_simulation_invocations_share_report_numbering(runtime, monkeypat
 
 
 def test_uninitialized_flow_fails_before_execution(runtime, monkeypatch):
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     uninitialized = runtime / "uninitialized"
     uninitialized.mkdir()

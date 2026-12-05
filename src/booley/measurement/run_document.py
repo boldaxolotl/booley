@@ -16,12 +16,12 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
+from booley.core.timefmt import rfc3339_from_datetime
 from booley.flows.implementation_report import validate_implementation_baseline
 from booley.flows.metric_declarations import FlowMetricValues
 from booley.measurement.metrics_file import MetricsRules
 from booley.measurement.run_key import KeyedCommit
 from booley.measurement.toolchain import ToolchainFingerprint
-from booley.runtime.timefmt import rfc3339_from_datetime
 
 SCHEMA = 1
 

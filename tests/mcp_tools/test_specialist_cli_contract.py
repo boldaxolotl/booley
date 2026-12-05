@@ -320,7 +320,7 @@ def test_real_public_and_module_execution_preserve_reports(
     monkeypatch.setattr(ProjectSpecialist, "_invoke_agent", model)
     project_data = tmp_path / "durable"
     monkeypatch.setattr(
-        "booley.runtime.booley_dir.resolve_checkout_booley_dir", lambda _root: project_data
+        "booley.core.booley_dir.resolve_checkout_booley_dir", lambda _root: project_data
     )
     argv = ["--work-dir", str(tmp_path)]
     assert specialist_command([ProjectSpecialist.name, *argv], tmp_path) == verdict

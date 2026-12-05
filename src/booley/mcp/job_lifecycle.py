@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.progress_lifecycle import repair_progress_after_reap
 from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
 from booley.mcp.call_context import CallContext
@@ -36,7 +37,6 @@ from booley.runtime import job_slots
 from booley.runtime.display_identity import DisplayScope
 from booley.runtime.handles import register_job
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.timefmt import compact_utc_now, utc_now_rfc3339
 
 logger = logging.getLogger(__name__)
 _DISK_POLL_TICK_SECONDS = 5.0
@@ -167,7 +167,7 @@ class JobLifecycle:
         # A deleted server cwd leaves nothing to record and must not stop the call.
         with contextlib.suppress(FileNotFoundError):
             rec.work_dir = str(context.work_dir)
-        from booley.runtime.booley_dir import resolve_common_booley_dir
+        from booley.core.booley_dir import resolve_common_booley_dir
 
         try:
             project = resolve_common_booley_dir()

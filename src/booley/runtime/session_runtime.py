@@ -31,10 +31,10 @@ from booley.core import docker_cli
 from booley.core.boundary import require_dict, require_str, require_str_value
 from booley.core.differences import format_differences
 from booley.core.sandbox_layout import DASHBOARD_PORT
+from booley.core.sharing_retry import read_file_bytes
 from booley.runtime import auth_token, incontainer_setup, license_relay, session_argv
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime.filesystem_utils import read_file_bytes
 from booley.runtime.platform_paths import (
     docker_mount_path,
     host_path_from_docker_mount,

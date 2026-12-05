@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.progress_lifecycle import progress_document
 from booley.mcp import endpoint_process, job_results
 from booley.mcp.call_context import CallContext
@@ -24,7 +25,6 @@ from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records, job_slots
 from booley.runtime.handles import HandleStore
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.timefmt import utc_now_rfc3339
 from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
@@ -135,7 +135,7 @@ async def test_job_creation_allocates_handles_and_broken_maps_do_not_gate_execut
 ):
     project = tmp_path / "project-data"
     project.mkdir()
-    monkeypatch.setattr("booley.runtime.booley_dir.resolve_common_booley_dir", lambda: project)
+    monkeypatch.setattr("booley.core.booley_dir.resolve_common_booley_dir", lambda: project)
     store = HandleStore(project)
     if broken:
         store.root.mkdir(parents=True)

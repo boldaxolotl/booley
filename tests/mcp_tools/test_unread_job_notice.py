@@ -21,10 +21,10 @@ except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
 
 from booley.core.booley_dir import reset_cache
+from booley.core.timefmt import utc_now_rfc3339
 from booley.mcp.application import McpInputRequired
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
-from booley.runtime.timefmt import utc_now_rfc3339
 
 SERVER = "mcp-stdio:developer:pid:test:1:1"
 NESTED_SERVER = "mcp-stdio:nested:pid:test:2:2"

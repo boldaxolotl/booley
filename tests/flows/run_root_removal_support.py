@@ -16,9 +16,9 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.directories import safe_rmtree
 from booley.flows.base import BooleyFlow
 from booley.runtime.endpoint_execution import EndpointOutcome
-from booley.runtime.filesystem_utils import safe_rmtree
 from booley.runtime.pid import is_pid_alive
 from tests.time_budget import hang_guard_s, scaled
 

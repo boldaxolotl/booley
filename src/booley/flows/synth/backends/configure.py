@@ -15,6 +15,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
 from booley.flows.implementation_profiles import DEFAULT_PPA_PROFILE, PPA_PROFILE_CHOICES
 from booley.flows.synth.backends import pipeline as syn_make
@@ -34,7 +35,6 @@ from booley.flows.synth.timing import (
 )
 from booley.flows.target_parameters import ParameterValue
 from booley.runtime import shared_infra
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.shared_infra import check_paths as _check_paths
 from booley.runtime.shared_infra import get_rtl_dir, get_syn_output_dir
 

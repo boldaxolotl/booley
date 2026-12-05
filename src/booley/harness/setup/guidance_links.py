@@ -22,8 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.sandbox_layout import WORK_DIR
-from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.devcontainer import devcontainer_path
 from booley.runtime.git import add_git_excludes
 from booley.runtime.init_plan import (
