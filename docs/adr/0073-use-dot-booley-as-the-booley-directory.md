@@ -16,8 +16,7 @@ message directing the user to upgrade through Booley 0.4.x and run its
 `booley init` first:
 
 - `BOOLEY_PROJECT_DIR` set in the environment, even when empty.
-- An explicit selection through `.booley_project` (`BOOLEY_DIR` or
-  `[project].dir`).
+- An explicit selection through `.booley_project` (`BOOLEY_DIR`).
 - `.booley_project/` at the Project Root, with or without `.booley/`.
 - A leftover 0.4.x migration journal (`directory-migration.json` under Git
   common metadata or the host configuration directory).

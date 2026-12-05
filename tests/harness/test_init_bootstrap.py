@@ -195,15 +195,7 @@ def _tree_snapshot(root: Path) -> dict[str, bytes | None]:
 
 @pytest.mark.parametrize(
     "leftover",
-    [
-        "directory",
-        "beside-current",
-        "journal",
-        "environment",
-        "selection",
-        "project-dir",
-        "external-selection",
-    ],
+    ["directory", "beside-current", "journal", "environment", "selection", "external-selection"],
 )
 @pytest.mark.parametrize("check_only", [False, True])
 def test_0_3_leftover_refusal_precedes_bootstrap_and_project_write(
@@ -228,8 +220,6 @@ def test_0_3_leftover_refusal_precedes_bootstrap_and_project_write(
         monkeypatch.setenv("BOOLEY_PROJECT_DIR", "")
     elif leftover == "selection":
         monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley_project"))
-    elif leftover == "project-dir":
-        (root / "booley.toml").write_bytes(b'[project]\ndir = ".booley_project"\n')
     elif leftover == "external-selection":
         other = tmp_path / "other"
         (other / ".booley").mkdir(parents=True)

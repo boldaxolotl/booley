@@ -126,7 +126,6 @@ def require_supported_layout(checkout_root: Path) -> None:
     if selection := os.environ.get("BOOLEY_DIR"):
         validate_selection(Path(selection))
     _validate_walkup_layout(checkout_root.resolve())
-    own_booley_dir(checkout_root)  # [project].dir is a selection too
 
 
 def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) -> Path:

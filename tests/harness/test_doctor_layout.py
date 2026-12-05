@@ -218,13 +218,10 @@ def _setup_doctor_leftover(monkeypatch, repo, outside, leftover):
         journal.parent.mkdir(parents=True)
         journal.write_bytes(b"{}\n")
         subject = f"the interrupted migration journal {journal}"
-    elif leftover == "selection":
+    else:
         selected = repo / ".booley_project"
         monkeypatch.setenv("BOOLEY_DIR", str(selected))
         subject = str(selected.absolute())
-    else:
-        (repo / "booley.toml").write_bytes(b'[project]\ndir = ".booley_project"\n')
-        subject = str((repo.resolve() / ".booley_project").absolute())
     return ["booley", "doctor"], repo, subject
 
 
@@ -236,7 +233,6 @@ def _setup_doctor_leftover(monkeypatch, repo, outside, leftover):
         "beside-current",
         "journal",
         "selection",
-        "toml",
         "project-flag",
         "chdir-flag",
         "non-git-subdir",
