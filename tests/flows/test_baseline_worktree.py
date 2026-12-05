@@ -1,8 +1,8 @@
-"""Tests for the ephemeral baseline worktree helper (:mod:`._baseline_worktree`).
+"""Tests for the ephemeral baseline commit export helper (:mod:`booley.flows.baseline_worktree`).
 
-These exercise the real ``git worktree`` mechanism against a throwaway repo — no
-mocking — since the whole point of the helper is that it interacts correctly with
-git without disturbing the caller's working tree.
+These exercise the real commit export mechanism against a throwaway repo — no
+mocking — since the whole point of the helper is that it exports the baseline
+commit without disturbing the caller's working tree.
 """
 
 from __future__ import annotations
@@ -343,7 +343,7 @@ def _stealth_core_linking_to_rtl(repo: Path, link_name: str = "rtl") -> Path:
 
 def test_resolution_symlink_is_preserved_not_dereferenced(tmp_path: Path) -> None:
     """The delta-lying bug: ``copytree`` dereferencing a resolution link copies
-    the LIVE working tree's RTL into the baseline worktree, so both sides of a
+    the LIVE working tree's RTL into the baseline export, so both sides of a
     ``--baseline`` run synthesize the modified design and report +0.0%."""
     _init_repo(tmp_path)
     rtl = tmp_path / "rtl"
@@ -364,7 +364,7 @@ def test_resolution_symlink_is_preserved_not_dereferenced(tmp_path: Path) -> Non
 
         copied = wt / ".booley" / "cores" / "ip" / "rtl"
         assert copied.is_symlink(), "resolution link was dereferenced into a real dir"
-        # It resolves inside the worktree, onto the *baseline* revision...
+        # It resolves inside the export, onto the *baseline* revision...
         assert (copied / "top.v").read_text(encoding="utf-8") == "baseline\n"
         assert (copied / "top.v").resolve() == (wt / "rtl" / "top.v").resolve()
         # ...while the live tree keeps the modified RTL.
@@ -373,7 +373,7 @@ def test_resolution_symlink_is_preserved_not_dereferenced(tmp_path: Path) -> Non
 
 def test_absolute_in_project_symlink_is_rebased_onto_the_worktree(tmp_path: Path) -> None:
     """An absolute link still names the live tree after a verbatim copy — it
-    must be rewritten to the worktree's own copy of the same path."""
+    must be rewritten to the export's own copy of the same path."""
     _init_repo(tmp_path)
     rtl = tmp_path / "rtl"
     rtl.mkdir()
@@ -393,7 +393,7 @@ def test_absolute_in_project_symlink_is_rebased_onto_the_worktree(tmp_path: Path
 
 def test_symlink_outside_the_project_is_left_verbatim(tmp_path: Path, monkeypatch) -> None:
     """A link to a shared tree outside the project names the same thing from
-    either worktree; rebasing it would invent a path that does not exist."""
+    either tree; rebasing it would invent a path that does not exist."""
     repo = tmp_path / "repo"
     repo.mkdir()
     _init_repo(repo)
@@ -535,7 +535,7 @@ def test_link_target_missing_from_the_ref_is_refused(tmp_path: Path) -> None:
         baseline_worktree(tmp_path, "HEAD"),
     ):
         pass
-    # The failed setup still cleaned its worktree up.
+    # The failed setup still cleaned its export up.
     assert not list((tmp_path / ".booley").glob(".baseline-wt-*"))
 
 

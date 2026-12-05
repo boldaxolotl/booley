@@ -63,7 +63,7 @@ logger = logging.getLogger(__name__)
 
 
 class BaselineWorktreeError(RuntimeError):
-    """The baseline checkout could not be fully materialized.
+    """The baseline commit export could not be fully materialized.
 
     Carries an actionable message (e.g. the ref does not exist, a submodule
     cannot be exported, or a Git filter is configured) that the Flow surfaces

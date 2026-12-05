@@ -4,8 +4,8 @@ A Sandbox mount point change leaves the pointers Git wrote under the old mount
 (a checkout's ``.git`` file, a registration's ``gitdir``, ``core.worktree`` and
 ``core.hooksPath``) naming paths that no longer exist. ``repair_mount_registrations``
 rebases each such pointer onto the current mount, keeping its absolute or
-relative spelling, and drops only the registration of a disposable baseline
-scratch checkout whose directory is gone. Everything else it cannot repair is
+relative spelling, and drops only the registration of a leftover baseline
+worktree from an older release whose directory is gone. Everything else it cannot repair is
 reported and left as found, because Git's own prune would delete it.
 """
 
@@ -159,9 +159,9 @@ def _pointer_fix(
 
 
 def _is_disposable(admin: Path, checkout: Path, project_root: Path) -> bool:
-    """A detached, unlocked registration of a baseline scratch checkout of this Booley Directory.
+    """A detached, unlocked registration of a leftover baseline worktree of this Booley Directory.
 
-    The nested Paired Checkout baseline sits one level below its scratch checkout.
+    Older releases nested a Paired Checkout one level below a ``.baseline-wt-*`` checkout.
     """
     try:
         head = (admin / "HEAD").read_text(encoding="utf-8").strip()
