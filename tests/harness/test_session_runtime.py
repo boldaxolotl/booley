@@ -1370,10 +1370,7 @@ _STALE_BUILD_LABELS = {
     "org.opencontainers.image.revision": "def456",
     "io.booley.wheel.source-fingerprint": "stale",
 }
-_STALE_REMEDY = (
-    "in VS Code, on the host run `booley init`, then use Dev Containers: "
-    "Rebuild Container; headless, run `booley session refresh` on the host"
-)
+_STALE_REMEDY = "run `booley session refresh` on the host"
 
 
 class TestStaleBooleyBakeWarning:
