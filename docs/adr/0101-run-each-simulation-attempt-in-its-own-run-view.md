@@ -1,10 +1,8 @@
 # Run each simulation attempt in its own Run View
 
 Status: accepted (2026-12-05). Supersedes
-[ADR 0075](0075-keep-project-root-as-default-simulation-cwd.md)
-when [#6410](https://github.com/boldaxolotl/booley/issues/6410) deletes the
-`sim-run-view` Feature Flag; until then it applies with the flag on. Decided
-in [#6401](https://github.com/boldaxolotl/booley/issues/6401).
+[ADR 0075](0075-keep-project-root-as-default-simulation-cwd.md). Decided in
+[#6401](https://github.com/boldaxolotl/booley/issues/6401).
 
 ## Context
 

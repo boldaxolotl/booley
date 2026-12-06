@@ -1,9 +1,7 @@
 # Keep Project Root as the default Simulation working directory
 
 Status: superseded by
-[ADR 0101](0101-run-each-simulation-attempt-in-its-own-run-view.md) when
-[#6410](https://github.com/boldaxolotl/booley/issues/6410) deletes the
-`sim-run-view` Feature Flag.
+[ADR 0101](0101-run-each-simulation-attempt-in-its-own-run-view.md).
 
 ## Context
 

@@ -1652,8 +1652,8 @@ def _configured_run_cwd(root: Path) -> Path:
     """Freeze the configured source runtime directory for one attempt.
 
     A templated value keeps its placeholders as ``<name>``: the attempt that
-    launches claims the filled directory. A literal value under ``sim-run-view`` is that
-    directory's ``run_cwd`` inside it.
+    launches claims the filled directory. A relative literal value is placed inside
+    each attempt's Run View.
     """
     return (root / _unfilled_view_run_cwd(root)).resolve()
 
@@ -1722,7 +1722,7 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
 def _build_own_run_directory(
     handle: TargetHandle, attempt: _Attempt, path: Path, cwd: PurePosixPath
 ) -> None:
-    """Fill the claimed own run directory of a ``sim-run-view`` launch (#6424, #6413)."""
+    """Fill the claimed Run View of a private launch (#6424, #6413)."""
     from booley.flows.sim.record.own_run_directory import (
         OwnRunDirectory,
         OwnRunDirectoryError,

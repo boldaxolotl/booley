@@ -10,9 +10,10 @@ from string import Formatter
 from typing import Any, Final
 
 from booley.config import flow_knobs
-from booley.config.feature_flags import feature_enabled, readable_features
 from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import BoundaryError, require_bool, require_dict, require_str_value
+from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.flows.invocation import default_timeout_ms, resolve_timeout_ms
 from booley.flows.sim.record_reports import is_report_link
 from booley.targets.flow_names import config_section
@@ -61,12 +62,12 @@ def sim_runs_root(work_dir: Path | str) -> Path:
 
 
 def own_run_cwd(work_dir: Path | str | None = None) -> str | None:
-    """Return the per-attempt template of the ``sim-run-view`` Feature Flag, or ``None``.
+    """Return the per-attempt Run View template, or ``None``.
 
-    ``None`` unless *work_dir* is given, the flag is on, and ``[flows.sim].run_cwd`` is unset
+    ``None`` unless *work_dir* is given inside a Project and ``[flows.sim].run_cwd`` is unset
     or a literal path relative to the Project Root (which :func:`run_view_cwd` places inside
-    the attempt directory). The template is spelled relative to the Project Root when the
-    Booley Directory lies inside it, absolute otherwise. No directory is created.
+    the Run View). The template is spelled relative to the Project Root when the Booley
+    Directory lies inside it, absolute otherwise. No directory is created.
     """
     if work_dir is None:
         return None
@@ -74,9 +75,10 @@ def own_run_cwd(work_dir: Path | str | None = None) -> str | None:
     if configured is not None and _view_cwd(configured) is None:
         return None
     root = Path(work_dir)
-    if not feature_enabled("sim-run-view", readable_features(root)):
+    try:
+        runs = sim_runs_root(root)
+    except (BooleyLayoutError, FileNotFoundError, SourceCheckoutProjectError):
         return None
-    runs = sim_runs_root(root)
     for base in (root, root.resolve()):
         if runs.is_relative_to(base):
             runs = runs.relative_to(base)
@@ -85,10 +87,10 @@ def own_run_cwd(work_dir: Path | str | None = None) -> str | None:
 
 
 def run_view_cwd(work_dir: Path | str | None = None) -> str | None:
-    """Return the literal ``run_cwd`` that ``sim-run-view`` places inside the attempt directory.
+    """Return the literal ``run_cwd`` placed inside each attempt's Run View.
 
-    ``None`` when ``run_cwd`` is unset, ``.`` (the attempt directory itself), templated,
-    absolute, or the flag is off.
+    ``None`` when ``run_cwd`` is unset, ``.`` (the Run View root itself), templated,
+    absolute, or outside a Project.
     """
     if own_run_cwd(work_dir) is None:
         return None
@@ -100,9 +102,9 @@ def run_view_cwd(work_dir: Path | str | None = None) -> str | None:
 def resolve_run_cwd(work_dir: Path | str | None = None) -> str:
     """Return the simulation cwd relative to the Project Root.
 
-    ``.`` is explicit when unset so every run-half uses the Project Root rather
-    than falling back to its simulator build directory; the ``sim-run-view``
-    Feature Flag makes the unset default a per-attempt directory.
+    Each attempt defaults to its own Run View inside a Project, falling back to ``.``
+    (the Project Root) outside a Project so no run falls back to its simulator build
+    directory.
     """
     return configured_run_cwd(work_dir) or own_run_cwd(work_dir) or "."
 
@@ -110,9 +112,9 @@ def resolve_run_cwd(work_dir: Path | str | None = None) -> str:
 def shared_literal_run_cwd(project_root: Path | str) -> str | None:
     """Return the canonical path of a shared literal ``run_cwd``, or ``None`` when isolated.
 
-    Mirrors ``_planned_run_cwd`` and ``expand_run_directory``: returns ``None`` when
-    ``sim-run-view`` isolates attempts with working symlinks, when ``run_cwd`` is templated,
-    or when the template is invalid (so Simulation Flow planning reports the error).
+    Mirrors ``_planned_run_cwd`` and ``expand_run_directory``: returns ``None`` when a
+    Run View isolates attempts with working symlinks, when ``run_cwd`` is templated, or
+    when the template is invalid (so Simulation Flow planning reports the error).
     """
     root = Path(project_root)
     if own_run_cwd(root) is not None:
@@ -263,20 +265,16 @@ def resolve_pre_sim_build_access(work_dir: Path | str | None = None) -> str:
     return str(value)
 
 
-def resolve_pre_sim_concurrency(work_dir: Path | str | None = None) -> str | None:
-    """Return how Pre-Sim Command firings take turns, or ``None`` without ``sim-run-view``.
+def resolve_pre_sim_concurrency(work_dir: Path | str | None = None) -> str:
+    """Return how Pre-Sim Command firings take turns.
 
     ``per-target`` (default) lets one firing of a Target run at a time; ``per-test`` lets
-    firings of different Tests overlap. The flag is checked first, so with it off an invalid
-    value is never read.
+    firings of different Tests overlap.
 
     Raises:
-        BoundaryError: The flag is on and the value is not a mode.
+        BoundaryError: The configured value is not a valid mode.
     """
-    root = None if work_dir is None else Path(work_dir)
-    if root is None or not feature_enabled("sim-run-view", readable_features(root)):
-        return None
-    return flow_knobs.pre_sim_concurrency("sim", _sim_config(root))
+    return flow_knobs.pre_sim_concurrency("sim", _sim_config(work_dir))
 
 
 def resolve_max_rundir_bytes(work_dir: Path | str | None = None) -> int:

@@ -351,7 +351,7 @@ def _frozen_hook_execution(tmp_path, data, received):
             from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
 
             evidence = run_pre_sim_commands(
-                SimpleNamespace(project_root=tmp_path, selector="sim_0"),
+                SimpleNamespace(project_root=tmp_path, selector="sim_0", identity="sim_0-id"),
                 test_names=(request.test.name,),
                 build_root=tmp_path / "build",
                 eda_tool="verilator",

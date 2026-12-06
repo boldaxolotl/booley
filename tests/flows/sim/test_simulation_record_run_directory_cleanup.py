@@ -413,7 +413,7 @@ def test_canonical_collision_keys_serialize_aliased_claims(
 _TEMPLATED = '[flows.sim]\nrun_cwd = "runs/{record}/{test}/{attempt}"\n'
 
 
-_OWN = '[features]\nenable = ["sim-run-view"]\n'
+_OWN = ""
 
 
 def _killed_with_leftover(
@@ -594,7 +594,10 @@ def test_sweep_leaves_a_killed_record_with_a_literal_run_cwd_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     reports, _manifest, executions = _interrupted_simulation_record(
-        tmp_path, monkeypatch, report_dir=tmp_path / ".booley/flow-reports"
+        tmp_path,
+        monkeypatch,
+        booley_toml=f"[flows.sim]\nrun_cwd = {json.dumps(str(tmp_path))}\n",
+        report_dir=tmp_path / ".booley/flow-reports",
     )
     (tmp_path / "keep.txt").write_bytes(b"keep")
 

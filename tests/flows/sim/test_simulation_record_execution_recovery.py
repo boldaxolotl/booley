@@ -318,13 +318,13 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
     command = shlex.quote(sys.executable) + " hook.py"
     config = project / ".booley"
     config.mkdir()
-    own = configured == "own"  # ``sim-run-view`` with no ``run_cwd`` (#6424)
+    own = configured == "own"
     (config / "booley.toml").write_text(
         "[flows.sim]\n"
         + ("" if own else "run_cwd = " + json.dumps(configured))
         + "\npre_run_commands = "
         + json.dumps([command])
-        + ('\n[features]\nenable = ["sim-run-view"]\n' if own else "\n"),
+        + "\n",
         encoding="utf-8",
     )
     if own:

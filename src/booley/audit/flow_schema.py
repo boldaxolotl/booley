@@ -13,7 +13,6 @@ from booley.audit.config_common import (
     warn_finding,
 )
 from booley.config import flow_knobs
-from booley.config.feature_flags import FeatureConfigError, parse_enabled_features
 from booley.core.boundary import BoundaryError, as_dict
 from booley.targets.flow_names import (
     DEFAULT_TARGET_KEY,
@@ -78,13 +77,9 @@ def audit_flow_tables(data: Mapping[str, Any], required_flows: Sequence[str]) ->
     flows = as_dict(data.get("flows", {}))
     if flows is None:
         return failure("booley.toml [flows] must be a table", "rewrite [flows] as a TOML table")
-    try:
-        features = parse_enabled_features(data)
-    except FeatureConfigError:
-        features = frozenset()  # audit_features_table already fails it
     findings = _retired_flow_findings(flows)
-    findings.extend(_required_flow_findings(flows, required_flows, features))
-    findings.extend(_additional_flow_findings(flows, required_flows, features))
+    findings.extend(_required_flow_findings(flows, required_flows))
+    findings.extend(_additional_flow_findings(flows, required_flows))
     return ConfigTableAudit(tuple(findings))
 
 
@@ -109,7 +104,7 @@ def _retired_flow_findings(flows: Mapping[str, Any]) -> list[ConfigFinding]:
 
 
 def _required_flow_findings(
-    flows: Mapping[str, Any], required_flows: Sequence[str], features: frozenset[str]
+    flows: Mapping[str, Any], required_flows: Sequence[str]
 ) -> list[ConfigFinding]:
     findings: list[ConfigFinding] = []
     for flow_name in required_flows:
@@ -126,12 +121,12 @@ def _required_flow_findings(
                 )
             )
         else:
-            findings.extend(audit_flow_table(flow_name, section, features=features).findings)
+            findings.extend(audit_flow_table(flow_name, section).findings)
     return findings
 
 
 def _additional_flow_findings(
-    flows: Mapping[str, Any], required_flows: Sequence[str], features: frozenset[str]
+    flows: Mapping[str, Any], required_flows: Sequence[str]
 ) -> list[ConfigFinding]:
     findings: list[ConfigFinding] = []
     validated = set(required_flows)
@@ -141,18 +136,13 @@ def _additional_flow_findings(
         flow_name = canonical(raw_name)
         if flow_name in validated:
             continue
-        findings.extend(audit_flow_table(flow_name, section, features=features).findings)
+        findings.extend(audit_flow_table(flow_name, section).findings)
         validated.add(flow_name)
     return findings
 
 
-def audit_flow_table(
-    flow_name: str, section: Any, *, features: frozenset[str] = frozenset()
-) -> ConfigTableAudit:
-    """Audit one canonical Flow table without rendering its findings.
-
-    *features* are the Feature Flags ``booley.toml`` enables, for the settings they gate.
-    """
+def audit_flow_table(flow_name: str, section: Any) -> ConfigTableAudit:
+    """Audit one canonical Flow table without rendering its findings."""
     section_table = as_dict(section)
     if section_table is None:
         return failure(
@@ -162,7 +152,7 @@ def audit_flow_table(
     findings.extend(_target_recipe_findings(flow_name, section_table))
     findings.extend(_shared_knob_findings(flow_name, section_table))
     findings.extend(_ignored_flow_knob_findings(flow_name, section_table))
-    findings.extend(_pre_sim_concurrency_findings(flow_name, section_table, features))
+    findings.extend(_pre_sim_concurrency_findings(flow_name, section_table))
     return ConfigTableAudit(tuple(findings))
 
 
@@ -240,20 +230,11 @@ def _shared_knob_findings(flow_name: str, section: Mapping[str, Any]) -> list[Co
 
 
 def _pre_sim_concurrency_findings(
-    flow_name: str, section: Mapping[str, Any], features: frozenset[str]
+    flow_name: str, section: Mapping[str, Any]
 ) -> list[ConfigFinding]:
-    """``sim-run-view`` gates ``pre_sim_concurrency``: ignored without it, checked with it."""
+    """Validate ``[flows.sim].pre_sim_concurrency`` when configured."""
     if flow_name != "sim" or "pre_sim_concurrency" not in section:
         return []
-    if "sim-run-view" not in features:
-        return [
-            warn_finding(
-                "booley.toml [flows.sim].pre_sim_concurrency is set but has no effect",
-                "config.flow-knob-ignored",
-                subject="sim.pre_sim_concurrency",
-                fix="delete [flows.sim].pre_sim_concurrency",
-            )
-        ]
     try:
         flow_knobs.pre_sim_concurrency(flow_name, section)
     except BoundaryError as exc:
