@@ -72,7 +72,7 @@ def _interrupted_simulation_record(
         raise KeyboardInterrupt("durable ordinary interruption")
 
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.OrdinaryHdlSerialExecutor.execute",
+        "booley.flows.sim.execution.record_executor.SimulationRecordExecutor.execute",
         interrupt_execution,
     )
 
@@ -99,7 +99,7 @@ def _resume_until_execution(monkeypatch):
         raise KeyboardInterrupt("resume reached execution")
 
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.OrdinaryHdlSerialExecutor.execute", resumed
+        "booley.flows.sim.execution.record_executor.SimulationRecordExecutor.execute", resumed
     )
 
 
@@ -453,7 +453,7 @@ def test_cli_resume_announces_validated_origin_before_execution(
     # Private seam: executing the first item is an observable point after the origin is
     # announced.
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.OrdinaryHdlSerialExecutor.execute",
+        "booley.flows.sim.execution.record_executor.SimulationRecordExecutor.execute",
         before_execution,
     )
     if mode == "mismatch":

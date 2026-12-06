@@ -23,7 +23,7 @@ from booley.flows.sim import verilator_coverage_execution
 from booley.flows.sim.build_session import SimulationBuildSlotError, resolve_target_compile_surface
 from booley.flows.sim.execution.contract import PreSimEvidence
 from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
-from booley.flows.sim.record import serial_execution
+from booley.flows.sim.execution.record_executor import compile_surface_guard
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.test_verilator_coverage_execution import (
@@ -240,7 +240,7 @@ def test_immutable_step_coverage_guard_changes_only_coverage_firings(
     execution, target, raw_path, _ = _execution_fixture(tmp_path, monkeypatch)
     handle = execution._handle
     surface = resolve_target_compile_surface(handle)
-    plain_guard = partial(serial_execution._compile_surface_guard, surface)
+    plain_guard = partial(compile_surface_guard, surface)
     raw_path.parent.mkdir(parents=True)
     published: list[PreSimEvidence] = []
 
