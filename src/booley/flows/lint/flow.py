@@ -545,9 +545,9 @@ def _lint_warnings_as_errors(work_dir: Path) -> bool:
     exits 0. Best-effort read; any config failure keeps the strict default.
     """
     try:
-        from booley.runtime.shared_infra import _load_rtl_config
+        from booley.runtime.shared_infra import load_rtl_config
 
-        cfg = _load_rtl_config(work_dir)
+        cfg = load_rtl_config(work_dir)
     except Exception:  # noqa: BLE001 — best-effort config read; strict default
         return True
     if not cfg:

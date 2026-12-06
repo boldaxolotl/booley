@@ -12,8 +12,8 @@ from pathlib import Path
 from booley.runtime import image_build_contracts
 from booley.runtime.build_stamp import (
     BuildProfile,
-    _iter_development_context_files,
     development_context_path,
+    iter_development_context_files,
     resolve_build_commit,
     stamp_path,
     write_build_stamp,
@@ -26,7 +26,7 @@ def _validate_checkout(checkout: Path) -> None:
             raise ValueError(f"refusing generated directory symlink: {generated}")
         if generated.exists() and not generated.is_dir():
             raise ValueError(f"generated directory is not a directory: {generated}")
-    for source in _iter_development_context_files(checkout):
+    for source in iter_development_context_files(checkout):
         for parent in source.parents:
             if parent == checkout:
                 break

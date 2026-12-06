@@ -359,7 +359,7 @@ def _wire(
     )
     monkeypatch.setattr(lifecycle, "_expected_version", lambda: "0.2.6")
     monkeypatch.setattr(docker_base_contract, "contract", lambda _root: "stable-contract")
-    monkeypatch.setattr(lifecycle, "_docker_adapter", lambda: docker)
+    monkeypatch.setattr(lifecycle, "docker_adapter", lambda: docker)
     try:
         contracts = lifecycle._expected_image_build_contracts()
     except (lifecycle.ImageLifecycleError, ValueError):
@@ -1825,7 +1825,7 @@ def _fail(docker_cli: FakeDockerCli, words: tuple[str, ...], reply) -> AbstractC
 
 def _host_release_check() -> lifecycle.LifecycleResult:
     return _reconcile_host(
-        lifecycle._docker_adapter(),
+        lifecycle.docker_adapter(),
         lifecycle.Intent.CHECK,
         lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY,
     )

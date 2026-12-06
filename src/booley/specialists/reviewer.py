@@ -270,9 +270,9 @@ class TbProjectPolicy:
 def _load_tb_project_policy(work_dir: Path) -> TbProjectPolicy:
     """Read configured sentinel and trace contracts without leaking CWD config."""
     try:
-        from booley.runtime.shared_infra import _load_rtl_config
+        from booley.runtime.shared_infra import load_rtl_config
 
-        cfg = _load_rtl_config(work_dir)
+        cfg = load_rtl_config(work_dir)
     except ImportError:
         return TbProjectPolicy()
     flows = as_dict((cfg or {}).get("flows"), default={}) or {}

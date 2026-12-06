@@ -80,7 +80,7 @@ from booley.runtime.mcp_config import (
     HTTP_IDENTITY_PATH,
     HTTP_IDENTITY_SERVER,
     HTTP_PORT_ENV,
-    _codex_editor,
+    codex_editor,
     gateway_provider_toml,
     http_port,
 )
@@ -129,7 +129,7 @@ def http_url() -> str:
     return f"http://127.0.0.1:{http_port()}{HTTP_ENDPOINT_PATH}"
 
 
-def _agent_home() -> Path:
+def agent_home() -> Path:
     return Path(os.environ.get("HOME", "/home/agent"))
 
 
@@ -662,7 +662,7 @@ def _run_t3_project(cmd: list[str], action: str) -> subprocess.CompletedProcess[
 
 
 def claude_config_path(home: Path | None = None) -> Path:
-    return (home or _agent_home()) / ".claude.json"
+    return (home or agent_home()) / ".claude.json"
 
 
 def desired_claude_entry() -> dict:
@@ -752,7 +752,7 @@ _HOST_SKILLS_SIDECAR = Path(".booley-host-skills")
 def skills_target_dir(app: str, home: Path | None = None) -> Path | None:
     """Return the container-side skills dir *app* reads, or ``None`` if unknown."""
     rel = _SKILLS_REL.get(app)
-    return None if rel is None else (home or _agent_home()) / rel
+    return None if rel is None else (home or agent_home()) / rel
 
 
 def _project_features() -> frozenset[str]:
@@ -846,7 +846,7 @@ def deploy_host_skills(app: str, home: Path | None = None) -> int:
     target = skills_target_dir(app, home)
     if target is None:
         return 0
-    sidecar = (home or _agent_home()) / _HOST_SKILLS_SIDECAR
+    sidecar = (home or agent_home()) / _HOST_SKILLS_SIDECAR
     if not sidecar.is_dir():
         return 0
     return _link_skills(sidecar, target)
@@ -858,7 +858,7 @@ def deploy_host_skills(app: str, home: Path | None = None) -> int:
 
 
 def codex_config_path(home: Path | None = None) -> Path:
-    return (home or _agent_home()) / ".codex" / "config.toml"
+    return (home or agent_home()) / ".codex" / "config.toml"
 
 
 def codex_section() -> str:
@@ -885,7 +885,7 @@ def _validate_codex_shape(parsed):
 
 def _parse_codex_config(path: Path, text: str | None = None):
     """The shared document step: parse once, check shape; returns ``(text, document)``."""
-    editor = _codex_editor()
+    editor = codex_editor()
     if text is None:
         text = _read_codex_config(path)
     try:
@@ -964,7 +964,7 @@ def _set_codex_table_key(parent, table: str, key: str, value) -> None:
     A new key in a section goes first, so it never lands after a comment that
     introduces the next table.
     """
-    editor = _codex_editor()
+    editor = codex_editor()
     if table not in parent:
         parent[table] = editor.table()
     container = parent[table]
@@ -980,7 +980,7 @@ def _set_codex_table_key(parent, table: str, key: str, value) -> None:
 
 def _append_codex_tables(document, text: str) -> None:
     """Append Booley's own *text* tables after every user table and comment."""
-    for key, value in _codex_editor().parse(text).body:
+    for key, value in codex_editor().parse(text).body:
         if key is not None:
             document.append(key, value)
 
@@ -998,7 +998,7 @@ def _prepare_codex_mcp(document) -> None:
     }:
         return
     servers = document.get("mcp_servers", {})
-    if isinstance(servers, _codex_editor().items.InlineTable):
+    if isinstance(servers, codex_editor().items.InlineTable):
         raise ValueError("an inline mcp_servers table cannot take the Booley server")
     servers.pop(MCP_SERVER_NAME, None)
     _append_codex_tables(document, codex_section())
@@ -1025,7 +1025,7 @@ def _prepare_codex_registration(path: Path) -> tuple[str, str, str]:
         mcp_only = document.as_string()
         _prepare_codex_permissions(document)
         combined = document.as_string()
-    except (ValueError, _codex_editor().exceptions.TOMLKitError) as exc:
+    except (ValueError, codex_editor().exceptions.TOMLKitError) as exc:
         raise ValueError(_INVALID_CODEX.format(path, exc)) from exc
     parsed = {
         text: _parse_codex_config(path, text)[1] for text in {mcp_only, combined} - {existing}
@@ -1049,7 +1049,7 @@ def _prepare_codex_registration(path: Path) -> tuple[str, str, str]:
 #
 # For Codex under ``api_key`` or ``visitor``, the devcontainer spec bind-mounts
 # the API key stored by `booley auth --cli codex` read-only at a home sidecar
-# (see devcontainer._APP_TOKEN_SEED_TARGET). Applying it container-side on
+# (see devcontainer.APP_TOKEN_SEED_TARGET). Applying it container-side on
 # every container start lets an updated key propagate on the next start without
 # baking the secret into the spec.
 #
@@ -1063,11 +1063,11 @@ def _prepare_codex_registration(path: Path) -> tuple[str, str, str]:
 
 
 def claude_settings_path(home: Path | None = None) -> Path:
-    return (home or _agent_home()) / ".claude" / "settings.json"
+    return (home or agent_home()) / ".claude" / "settings.json"
 
 
 def codex_auth_path(home: Path | None = None) -> Path:
-    return (home or _agent_home()) / ".codex" / "auth.json"
+    return (home or agent_home()) / ".codex" / "auth.json"
 
 
 def _write_private_json(path: Path, data: dict) -> None:
@@ -1241,7 +1241,7 @@ def _apply_claude_permission_mode(home: Path | None = None) -> str:
 
 def _validate_persisted_policy(app: str, policy: str, home: Path | None) -> None:
     """Refuse incompatible user state; clear only recognized managed entries."""
-    base = home or _agent_home()
+    base = home or agent_home()
     if app == auth_token.APP_CLAUDE:
         auth_token.inspect_config_seed(base / ".claude.json", policy)
         settings = claude_settings_path(home)
@@ -1337,7 +1337,7 @@ def apply_stored_credential(app: str, home: Path | None = None) -> str:
         # there is no auth.json. Leave any Booley-managed credential copies
         # untouched and validate nothing.
         return "none"
-    base = home or _agent_home()
+    base = home or agent_home()
     _reconcile_subscription_login(app, policy, base)
     plan = auth_token.credential_plan(app, policy, home=base)
     credential = auth_token.credential_for_app(app)
@@ -1393,7 +1393,7 @@ def _claude_credential_present(home: Path | None) -> bool:
         auth_token.APP_CLAUDE, Path.cwd()
     )
     credential = auth_token.effective_credential(
-        auth_token.APP_CLAUDE, policy, home=home or _agent_home()
+        auth_token.APP_CLAUDE, policy, home=home or agent_home()
     )
     return credential is not None
 
@@ -1473,7 +1473,7 @@ def apply_claude_post_signin(home: Path | None = None) -> str:
 def _trust_codex_project(document, key: str) -> None:
     """Edit *document* to trust *key*: in its existing entry, else in a new table."""
     projects = document.get("projects", {})
-    if isinstance(projects, _codex_editor().items.InlineTable):
+    if isinstance(projects, codex_editor().items.InlineTable):
         raise ValueError("an inline projects table cannot take a new entry")
     if projects.get(key) is None:
         spelled = json.dumps(key, ensure_ascii=False)
@@ -1500,7 +1500,7 @@ def _apply_codex_trust(home: Path | None, trust: Sequence[str]) -> str:
             _trust_codex_project(document, key)
             checked = _parse_codex_config(path, document.as_string())[1].unwrap()
             trusted = checked.get("projects", {}).get(key, {}).get("trust_level") == "trusted"
-        except (ValueError, _codex_editor().exceptions.TOMLKitError):
+        except (ValueError, codex_editor().exceptions.TOMLKitError):
             trusted = False
         if trusted:
             good = document.as_string()
@@ -1525,7 +1525,7 @@ _AUTH_HELPER_MARGIN_S = 15
 
 def _desired_provider(provider_toml: str) -> dict:
     """The parsed ``booley_gateway`` table a registration should leave in the config."""
-    return _codex_editor().parse(provider_toml).unwrap()["model_providers"][GATEWAY_PROVIDER_ID]
+    return codex_editor().parse(provider_toml).unwrap()["model_providers"][GATEWAY_PROVIDER_ID]
 
 
 def _add_gateway_settings(document, provider_toml: str, model_pin: str | None) -> None:
@@ -1625,7 +1625,7 @@ def _apply_codex_gateway(home: Path | None = None) -> str:
         _add_gateway_settings(document, provider_toml, model_pin)
         updated = document.as_string()
         data = _parse_codex_config(path, updated)[1].unwrap()
-    except (ValueError, _codex_editor().exceptions.TOMLKitError):  # a layout we cannot extend
+    except (ValueError, codex_editor().exceptions.TOMLKitError):  # a layout we cannot extend
         data = None
     if data is None or not _gateway_entries_present(data, provider_toml):
         print(

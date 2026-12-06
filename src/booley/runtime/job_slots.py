@@ -86,7 +86,7 @@ from booley.runtime.execution_records import (
     verify_inherited_execution_id,
 )
 from booley.runtime.execution_recovery import recover_execution, recover_process_owner
-from booley.runtime.job_records import DEADLINE_SLACK_SECONDS, _proc_cmdline, parse_stamp
+from booley.runtime.job_records import DEADLINE_SLACK_SECONDS, parse_stamp, proc_cmdline
 from booley.runtime.pid import (
     DEAD_PROCESS_STATES,
     ProcessIdentity,
@@ -908,7 +908,7 @@ class SlotStore:
         root: Path,
         *,
         is_pid_alive: Callable[[int], bool] = _default_pid_alive,
-        read_cmdline: Callable[[int], list[str] | None] = _proc_cmdline,
+        read_cmdline: Callable[[int], list[str] | None] = proc_cmdline,
         now: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
         capture_identity: Callable[[int], ProcessIdentity | None] = capture_process_identity,
