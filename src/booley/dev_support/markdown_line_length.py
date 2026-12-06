@@ -31,8 +31,6 @@ _EXIT_FAILED = 1
 _EXIT_UNUSABLE = 2
 # Written by a generator, so a human cannot wrap them.
 _GENERATED_PATHS = frozenset({"CHANGELOG.md"})
-# Snapshots of shipped guidance whose hashes a test pins.
-_TEST_OWNED_PREFIXES = ("tests/fixtures/ticket_guidance/",)
 # Changelog fragments move into the generated CHANGELOG.md and sit outside the
 # docs principles' scope; the directory's README stays checked.
 _FRAGMENT_PREFIX = "changelog.d/"
@@ -70,7 +68,7 @@ def _git(root: Path, *args: str) -> str:
 
 
 def _skipped(path: str) -> bool:
-    if path in _GENERATED_PATHS or path.startswith(_TEST_OWNED_PREFIXES):
+    if path in _GENERATED_PATHS:
         return True
     return path.startswith(_FRAGMENT_PREFIX) and path != _FRAGMENT_README
 
