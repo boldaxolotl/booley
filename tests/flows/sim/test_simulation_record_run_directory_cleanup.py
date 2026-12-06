@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -661,3 +662,16 @@ def test_sweep_leaves_a_record_without_interrupted_attempts_alone(
     sweep_module.sweep_dead_run_directories(current, tmp_path)
 
     assert (leftover / "out.log").read_bytes() == b"partial"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_cleanup_interrupted_run_directory_removes_leftover_fifo(tmp_path: Path) -> None:
+    """Cleanup removes an interrupted owned run directory holding a leftover trace FIFO."""
+    run, identity = _run(tmp_path, "rec", "t")
+    run.path.mkdir(parents=True)
+    (run.path / ATTEMPT_MARKER).write_bytes(canonical_json_bytes(identity))
+    os.mkfifo(run.path / "declared.vcd")
+
+    cleanup_interrupted_run_directory(run, identity=identity)
+
+    assert not run.path.exists()

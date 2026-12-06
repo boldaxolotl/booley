@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,7 +44,7 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.result import count_sva_errors
 from booley.flows.sim.trace_recipe import TraceMode
-from booley.fusesoc.fusesoc_registry import ResolvedTarget
+from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
 from booley.runtime.endpoint_execution import ExecutionResult
 from booley.targets.catalog import TargetCatalog
 from tests.flows.sim.launched_work import launched_work
@@ -170,6 +171,23 @@ def run_simulation_record_sim(
     return SimulationRecordSimRun(result, flow, launches, len(configured))
 
 
+def _stage_copyto_files(
+    handle: Any, inspection: Any, build_root: Path
+) -> tuple[ResolvedFile, ...]:
+    """Copy declared ``copyto:`` user files into *build_root* like FuseSoC does."""
+    resolved_files: list[ResolvedFile] = []
+    for item in inspection.inputs:
+        copyto = item.attributes.get("copyto")
+        if item.file_type.lower() == "user" and isinstance(copyto, str) and copyto:
+            src = handle.project_root / item.path
+            dst = build_root / copyto
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            resolved_files.append(ResolvedFile(name=copyto, file_type=item.file_type))
+    return tuple(resolved_files)
+
+
 def _install_fakes(
     monkeypatch: Any,
     process: SubprocessResult | ProcessFactory,
@@ -192,7 +210,7 @@ def _install_fakes(
             vlnv=handle.vlnv,
             toplevel=inspection.toplevel,
             eda_tool=inspection.eda_tool or "verilator",
-            files=(),
+            files=_stage_copyto_files(handle, inspection, build_root),
             parameters={},
             build_root=build_root,
             edam_path=build_root / "test.eda.yml",

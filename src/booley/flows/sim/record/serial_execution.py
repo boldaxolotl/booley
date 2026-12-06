@@ -393,9 +393,6 @@ def staged_runtime_inputs(
         run_cwd=run_cwd,
         declarations=declarations,
         owned_run_directory=run_directory.owned,
-        booley_dir=resolve_checkout_booley_dir(request.project_root),
-        # a claimed, removed directory needs no ledger
-        ledger=not plans_own_run_directory(request.manifest),
     ) as bindings:
         faults.fault_point("after:runtime_inputs")
         yield bindings

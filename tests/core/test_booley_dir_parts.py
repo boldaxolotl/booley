@@ -87,6 +87,7 @@ def test_retired_paths_are_leftovers_outside_the_live_table():
         "tickets/",
         "tickets/history/",
         ".runtime/mutation_tester/",
+        ".runtime/staged-runtime-inputs/",
         "tmp/fusesoc-isolated-cores/",
         "tmp/core-projection-publication/",
     }

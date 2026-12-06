@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import sys
 import time
 from collections.abc import Iterator, Mapping
@@ -618,13 +619,23 @@ def _remove_marked_empty_directory(directory: Path) -> bool:
     return True
 
 
+def is_owned_run_directory(run_cwd: Path) -> bool:
+    """Return whether ``run_cwd`` lies inside a Booley-owned attempt run directory."""
+    resolved = run_cwd.resolve(strict=False)
+    for directory in (resolved, *resolved.parents):
+        marker = directory / _MARKER
+        if not marker.is_symlink() and marker.is_file():
+            return True
+    return False
+
+
 def _remove_owned_tree(root: Path) -> None:
     for path in sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True):
         if is_report_link(path):
             path.unlink()
         elif path.is_dir():
             path.rmdir()
-        elif path.is_file():
+        elif path.is_file() or stat.S_ISFIFO(path.lstat().st_mode):
             path.unlink()
         else:
             raise SimulationRecordIntegrityError(f"unsafe run-directory entry: {path}")
@@ -646,6 +657,7 @@ __all__ = [
     "cleanup_interrupted_run_directory",
     "discard_run_directory",
     "expand_run_directory",
+    "is_owned_run_directory",
     "literal_run_path",
     "mark_run_directory_kept",
     "read_kept_marker",

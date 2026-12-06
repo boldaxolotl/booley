@@ -906,7 +906,7 @@ def test_sim_on_an_unseeded_target_passes_no_seed(tmp_path: Path, monkeypatch):
 
 
 def test_mutant_launch_forwards_the_project_sim_settings(tmp_path: Path, monkeypatch):
-    """Verdict sentinels, and the trace files the adapter can clear a stale pipe at."""
+    """Verdict sentinels and project sim settings are forwarded to the adapter."""
     _write_tests_toml(tmp_path, _SMOKE_TESTS)
     (tmp_path / ".booley" / "booley.toml").write_text(
         '[project]\nname = "demo"\n\n[flows.sim]\n'
@@ -924,7 +924,6 @@ def test_mutant_launch_forwards_the_project_sim_settings(tmp_path: Path, monkeyp
     assert work.pass_sentinels == ("Correct operation validated.",)
     assert work.fail_sentinels == ("ERROR!",)
     assert work.trace_files == ("fpu.vcd",)
-    assert work.booley_dir == str(tmp_path / ".booley")
     assert (work.max_rundir_bytes, work.sim_time_grace_s) == (12345, 7)
 
 
