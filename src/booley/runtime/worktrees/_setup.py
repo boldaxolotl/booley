@@ -26,6 +26,7 @@ from booley.runtime.project_repositories import (
     git_directories,
     run_git,
 )
+from booley.runtime.worktrees._errors import WorktreeError
 
 _MARKER_LINE = (
     b"# Booley Directory: keep transient worktree .core copies out of FuseSoC/Booley "
@@ -38,7 +39,7 @@ _PARENT_LOCK_TIMEOUT_S = 300.0
 _ABSOLUTE_POINTER = re.compile(r"^(/|[A-Za-z]:)")
 
 
-class WorktreeSetupError(RuntimeError):
+class WorktreeSetupError(WorktreeError):
     """A setup step failed; the message names the cause."""
 
 

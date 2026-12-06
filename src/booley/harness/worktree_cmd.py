@@ -19,28 +19,12 @@ from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.booley_layout import BooleyLayoutError
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
-from booley.runtime.project_worktree_pairing import (
-    ProjectPairingError,
-    project_pairing_source,
-    prune_missing_checkouts,
+from booley.runtime.worktrees import (
+    WorktreeError,
+    prepare_worktree,
+    rollback_prepared_worktree,
+    skipped_line,
 )
-from booley.runtime.worktree_paths import worktree_booley_dir
-from booley.runtime.worktree_prepare import (
-    PrepareTarget,
-    WorktreeBooleyDir,
-    WorktreePrepareError,
-    check_booley_dir,
-    give_booley_dir,
-    prepare_target,
-    remove_booley_dir,
-)
-from booley.runtime.worktree_setup import (
-    WorktreeSetupError,
-    configure_worktree_git,
-    copy_root_fusesoc_ignore,
-    mark_fusesoc_ignore,
-)
-from booley.runtime.worktree_snapshot import SnapshotError, skipped_line
 
 # Left-out Project files named in the warning before it falls back to a count.
 _LEFT_OUT_LISTED = 10
@@ -90,28 +74,6 @@ class WorktreePostSetupError(Exception):
     """The post-setup step failed."""
 
 
-class WorktreeMountRepairError(Exception):
-    """A worktree registration naming a former mount point cannot be repaired."""
-
-
-def _repair_mount_registrations(project_root: Path) -> None:
-    """Repair registrations naming a former mount before a prune can delete them."""
-    from booley.runtime.mount_history import MountHistoryError
-    from booley.runtime.worktree_mount_repair import repair_mount_registrations
-
-    try:
-        result = repair_mount_registrations(project_root)
-    except MountHistoryError as exc:
-        raise WorktreeMountRepairError(
-            f"cannot check worktree registrations after a Sandbox mount point change: {exc}"
-        ) from exc
-    if result.problems:
-        raise WorktreeMountRepairError(
-            "worktree registrations name a former Sandbox mount point and cannot be repaired; "
-            "nothing was created:\n" + "\n".join(p.message() for p in result.problems)
-        )
-
-
 def run(args: argparse.Namespace, project_root: Path) -> int:
     """Dispatch ``prepare``."""
     return _prepare(args.path or project_root)
@@ -147,51 +109,39 @@ def run_post_setup(booley_dir: Path, worktree: Path, name: str) -> None:
 
 
 # Failures reported as one ERROR line; anything else is a defect and propagates.
-_PREPARE_FAILURES = (
-    WorktreePostSetupError,
-    WorktreeMountRepairError,
-    ProjectPairingError,
-    WorktreeSetupError,
-    OSError,
-    WorktreePrepareError,
-    SnapshotError,
-    BooleyLayoutError,
-    ValueError,
-)
+_PREPARE_FAILURES = (WorktreePostSetupError, WorktreeError, OSError, BooleyLayoutError, ValueError)
 
 
 def _prepare(path: Path) -> int:
     """``booley worktree prepare``: set up the linked worktree at *path*; 0 also outside a Project."""
-    from booley.core.booley_dir import require_supported_layout
-    from booley.core.worktree_lock import worktree_mutation_lock
-
     try:
-        target = prepare_target(path)
-        if target is None:
+        prepared = prepare_worktree(path)
+        if prepared is None:
             print("not in a Booley Project; nothing to prepare", file=sys.stderr)
             return 0
-        require_supported_layout(target.main)
-        worktree_booley_dir(target.main)
-        with worktree_mutation_lock(target.main):
-            made, source = _prepare_locked(target)
     except _PREPARE_FAILURES as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    made = prepared.booley_dir
     for skipped in made.skipped:
         print(skipped_line(skipped), file=sys.stderr)
-    if made.left_out and source is not None:
-        print(_left_out_warning(made.left_out, source), file=sys.stderr)
+    if made.left_out and prepared.source is not None:
+        print(_left_out_warning(made.left_out, prepared.source), file=sys.stderr)
     try:
-        run_post_setup(target.main / BOOLEY_DIR_NAME, target.worktree, target.name)
+        run_post_setup(prepared.main / BOOLEY_DIR_NAME, prepared.worktree, prepared.name)
     except BaseException as exc:
-        _undo_prepare(target, made, source, exc)
+        try:
+            rollback_prepared_worktree(prepared)
+        except _PREPARE_FAILURES as cleanup:
+            exc.add_note(f"rollback failed: {cleanup}")
+            print(f"ERROR: rollback failed: {cleanup}", file=sys.stderr)
         if not isinstance(exc, _PREPARE_FAILURES):
             raise
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    _link_root_guidance(target.main, target.worktree, made.path)
+    _link_root_guidance(prepared.main, prepared.worktree, made.path)
     kept = "" if made.created else " (kept)"
-    print(f"Prepared worktree {target.name!r}: {made.kind}{kept}", file=sys.stderr)
+    print(f"Prepared worktree {prepared.name!r}: {made.kind}{kept}", file=sys.stderr)
     return 0
 
 
@@ -208,31 +158,3 @@ def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
             ensure_guidance_links(worktree, booley_dir)
     except (OSError, InitPreconditionError, BooleyLayoutError) as exc:
         print(f"WARNING: root guidance links not created: {exc}", file=sys.stderr)
-
-
-def _prepare_locked(target: PrepareTarget) -> tuple[WorktreeBooleyDir, Path | None]:
-    """Run the prepare steps that need the worktree mutation lock; return the Booley Directory and its source."""
-    main_dir = target.main / BOOLEY_DIR_NAME
-    _repair_mount_registrations(target.main)
-    source = project_pairing_source(target.main)
-    check_booley_dir(target, source)  # refuse before anything is written
-    if source is not None:
-        prune_missing_checkouts(source)
-    mark_fusesoc_ignore(main_dir, paired=source is not None)
-    configure_worktree_git(target.main, target.worktree, booley_dir=main_dir)
-    copy_root_fusesoc_ignore(target.main, target.worktree)
-    return give_booley_dir(target, source), source
-
-
-def _undo_prepare(
-    target: PrepareTarget, made: WorktreeBooleyDir, source: Path | None, failure: BaseException
-) -> None:
-    """Remove what the run created after the hook failed; the post-setup hook runs outside the worktree mutation lock."""
-    from booley.core.worktree_lock import worktree_mutation_lock
-
-    try:
-        with worktree_mutation_lock(target.main):
-            remove_booley_dir(target, made, source)
-    except _PREPARE_FAILURES as cleanup:
-        failure.add_note(f"rollback failed: {cleanup}")
-        print(f"ERROR: rollback failed: {cleanup}", file=sys.stderr)

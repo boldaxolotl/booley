@@ -10,7 +10,7 @@ import pytest
 
 @pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
 def test_copy_snapshot_refuses_a_destination_link_that_aliases_the_source(tmp_path: Path) -> None:
-    from booley.runtime.worktree_snapshot import SnapshotError, copy_snapshot
+    from booley.runtime.worktrees import SnapshotError, copy_snapshot
 
     source, destination = tmp_path / "data", tmp_path / "copy"
     record = source / "goals" / "history" / "H1.md"
