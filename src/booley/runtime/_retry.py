@@ -52,7 +52,7 @@ def _is_bare_cli_exit(text: str) -> bool:
     return text.startswith(_BARE_CLI_EXIT_PREFIX)
 
 
-def _is_transient_error(exc: Exception) -> bool:
+def is_transient_error(exc: Exception) -> bool:
     """Check if an exception represents a transient API/network error."""
     text = str(exc).lower()
     return (

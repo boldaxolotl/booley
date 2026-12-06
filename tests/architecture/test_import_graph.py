@@ -148,6 +148,37 @@ def test_projected_package_sccs_detect_a_reverse_edge(tmp_path: Path) -> None:
     assert mutual_package_pairs(dependencies) == ()
 
 
+def test_module_sccs_detect_intra_package_and_multi_node_cycles(tmp_path: Path) -> None:
+    package = tmp_path / "booley"
+    pkg = package / "pkg"
+    pkg.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8", newline="\n")
+    (pkg / "__init__.py").write_text("", encoding="utf-8", newline="\n")
+    (pkg / "a.py").write_text("import booley.pkg.b\n", encoding="utf-8", newline="\n")
+    (pkg / "b.py").write_text(
+        "import booley.pkg.b\nimport booley.pkg.c\n", encoding="utf-8", newline="\n"
+    )
+    (pkg / "c.py").write_text("", encoding="utf-8", newline="\n")
+    (pkg / "d.py").write_text("import booley.pkg.c\n", encoding="utf-8", newline="\n")
+
+    assert import_graph.module_sccs(analyze_imports(package)) == (
+        ("booley.pkg.a",),
+        ("booley.pkg.b",),
+        ("booley.pkg.c",),
+        ("booley.pkg.d",),
+    )
+
+    (pkg / "c.py").write_text(
+        "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import booley.pkg.a\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert import_graph.module_sccs(analyze_imports(package)) == (
+        ("booley.pkg.a", "booley.pkg.b", "booley.pkg.c"),
+        ("booley.pkg.d",),
+    )
+
+
 def test_fan_out_counts_unique_targets_deterministically(tmp_path: Path) -> None:
     package = tmp_path / "booley"
     _write_package(package, {"alpha": ("booley.beta", "booley.gamma"), "beta": (), "gamma": ()})

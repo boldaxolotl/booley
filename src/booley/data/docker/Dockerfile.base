@@ -165,9 +165,22 @@ RUN echo ">>> Building Verilator ${VERILATOR_VERSION} (${VERILATOR_REF}) from so
     && test "$(git rev-parse HEAD)" = "${VERILATOR_REF}" \
     && autoconf && ./configure --prefix=/usr/local \
     && make -j4 && make install \
+    && test -f /usr/local/bin/verilator_bin \
+    && test -f /usr/local/bin/verilator_coverage_bin \
+    && test -f /usr/local/bin/verilator_bin_dbg \
+    && test -f /usr/local/bin/verilator_coverage_bin_dbg \
+    && rm -f /usr/local/bin/verilator_bin_dbg \
+        /usr/local/bin/verilator_coverage_bin_dbg \
+        /usr/local/share/verilator/bin/verilator_bin_dbg \
+        /usr/local/share/verilator/bin/verilator_coverage_bin_dbg \
+    && test ! -e /usr/local/bin/verilator_bin_dbg \
+    && test ! -e /usr/local/bin/verilator_coverage_bin_dbg \
+    && test ! -e /usr/local/share/verilator/bin/verilator_bin_dbg \
+    && test ! -e /usr/local/share/verilator/bin/verilator_coverage_bin_dbg \
     && find /usr/local/bin -maxdepth 1 -type f -name 'verilator*_bin*' \
         -exec strip --strip-unneeded {} + \
     && verilator --version | grep -F "Verilator ${VERILATOR_VERSION#v}" \
+    && verilator_coverage --version | grep -F "Verilator ${VERILATOR_VERSION#v}" \
     && printf '%s\n' \
         "Verilator release: ${VERILATOR_VERSION}" \
         "Verilator source revision: ${VERILATOR_REF}" \
@@ -298,10 +311,13 @@ RUN echo ">>> Installing Verible ${VERIBLE_VERSION}..." \
     -o /tmp/verible.tar.gz \
     && echo "${VERIBLE_SHA256}  /tmp/verible.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/verible.tar.gz -C /tmp \
-    && cp /tmp/verible-${VERIBLE_VERSION}/bin/* /usr/local/bin/ \
-    && strip --strip-unneeded /usr/local/bin/verible-* \
+    && cp /tmp/verible-${VERIBLE_VERSION}/bin/verible-verilog-lint \
+        /tmp/verible-${VERIBLE_VERSION}/bin/verible-verilog-format \
+        /usr/local/bin/ \
+    && strip --strip-unneeded /usr/local/bin/verible-verilog-lint /usr/local/bin/verible-verilog-format \
     && rm -rf /tmp/verible.tar.gz /tmp/verible-${VERIBLE_VERSION} \
-    && verible-verilog-lint --version
+    && verible-verilog-lint --version \
+    && verible-verilog-format --version
 
 # Headless Chrome for T3 Code's preview panel: every Sandbox
 # Image carries it. Chrome for Testing's headless shell at the version T3
@@ -349,10 +365,16 @@ RUN echo ">>> Installing Node.js ${NODE_VERSION} and exact agent CLIs..." \
     && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
     && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner \
     && rm -f /tmp/node.tar.xz \
+    && test -d /usr/local/include/node \
+    && rm -rf /usr/local/include/node \
+    && test ! -e /usr/local/include/node \
     && test "$(npm --version)" = "${NPM_VERSION}" \
     && apt-get update \
     && apt-get install -y --no-install-recommends bubblewrap \
-    && npm ci --prefix /opt/agent-clis --omit=dev --no-audit --no-fund --fetch-retries 5 \
+    && npm ci --prefix /opt/agent-clis --cache /tmp/npm-cache --omit=dev --no-audit --no-fund --fetch-retries 5 \
+    && rm -rf /tmp/npm-cache /root/.npm \
+    && test ! -e /tmp/npm-cache \
+    && test ! -e /root/.npm \
     && CLAUDE_GLIBC=/opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64/claude \
     && CLAUDE_ACTIVE=/opt/agent-clis/node_modules/@anthropic-ai/claude-code/bin/claude.exe \
     && CLAUDE_MUSL=/opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64-musl \

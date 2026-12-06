@@ -29,22 +29,12 @@ from booley.core.models import AgentArtifactPaths, AgentCallParams, AgentResult
 from booley.core.sandbox_detection import container_marker_file, inside_session_runtime
 
 from ._codex_live_usage import CodexLiveUsage
-from ._codex_transcript_md import (  # noqa: F401 — re-exported for backward compat
-    CodexParsedEvents,
-    _codex_md_item_lines,
-    _codex_md_usage_lines,
-    _codex_parse_events,
-    _codex_write_markdown,
-    _is_structured_only_agent_text,
-    _mcp_result_text,
-    _strip_bash_wrapper,
-    _truncate_transcript_block,
-)
+from ._codex_transcript_md import parse_codex_events, write_codex_markdown
 from ._cost import estimate_cost, format_usage_log
 from ._retry import (
     MAX_API_RETRIES,
-    _is_transient_error,
     compute_backoff,
+    is_transient_error,
     transcript_path_for_attempt,
     transcript_path_for_label,
 )
@@ -161,6 +151,15 @@ def _codex_build_prompt(
             parts.append(deny_msg)
     parts.append(prompt)
     return "\n\n".join(parts)
+
+
+def _codex_transcript_prompt(params: AgentCallParams) -> str | None:
+    """Return the prompt header for the Codex Markdown transcript, if any."""
+    return (
+        _codex_build_prompt(params.prompt, params.system_prompt)
+        if params.system_prompt or params.prompt
+        else None
+    )
 
 
 def _codex_extract_structured(output: str) -> tuple[dict | None, bool]:
@@ -335,16 +334,13 @@ class CodexBackend:
                 auth_mode=self._auth_mode,
                 on_start=on_start,
             )
-            output, in_tok, out_tok, cached_tok, error_msg, events = _codex_parse_events(
-                raw_output
-            )
+            output, in_tok, out_tok, cached_tok, error_msg, events = parse_codex_events(raw_output)
             _codex_write_transcript(events, transcript_path)
-            _codex_write_markdown(
+            write_codex_markdown(
                 events,
                 transcript_path,
                 markdown_path=paths.transcript_markdown,
-                system_prompt=params.system_prompt,
-                user_prompt=params.prompt,
+                actual_prompt=_codex_transcript_prompt(params),
             )
             _codex_check_errors(
                 error_msg, output, returncode, raw_stderr, raw_output, model=params.model
@@ -920,7 +916,7 @@ def _raise_for_codex_detail(detail: str, *, prefix: str, model: str) -> None:
         raise model_unavailable_error(model, "codex", detail)
     if is_auth_failure(detail) and _gateway_token_command_active():
         raise AgentAuthError(f"{prefix}: {detail}", provider="codex")
-    if _is_transient_error(RuntimeError(detail)):
+    if is_transient_error(RuntimeError(detail)):
         raise TransientAPIError(f"{prefix}: {detail}", retry_after=10)
     raise AgentProviderError(f"{prefix}: {detail}", provider="codex")
 
