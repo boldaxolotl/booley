@@ -1930,7 +1930,8 @@ def _measure_commit(args: argparse.Namespace, project_root: Path) -> int:
 
 def _cmd_review(args: argparse.Namespace, project_root: Path) -> int:
     """`booley review`: run the Declared Reviews of a commit and store the Review Run."""
-    from booley.harness.review_command import ReviewRequest, run_review
+    from booley.harness.review_command import run_review
+    from booley.harness.review_support import ReviewRequest
 
     request = ReviewRequest(
         args.revision,
