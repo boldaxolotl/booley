@@ -318,6 +318,10 @@ def _native_plan(tmp_path: Path, seed: int | None = None) -> Any:
 
 def _write_native_core(root: Path) -> None:
     """Author a native Verilator Target that names no Test."""
+    from tests.booley_checkouts_support import init_repo
+
+    if not (root / ".git").exists():
+        init_repo(root)
     (root / "dut.core").write_text(
         "CAPI=2:\n"
         "name: acme:lib:dut:1\n"

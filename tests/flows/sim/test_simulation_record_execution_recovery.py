@@ -50,7 +50,7 @@ from booley.runtime.supervised_execution import (
     supervised_execution_scope,
 )
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
-from tests.conftest import symlink_or_skip
+from tests.conftest import require_symlinks, symlink_or_skip
 from tests.execution_test_support import run_with_recovery_between_read_and_write
 from tests.flows.sim.simulation_record_test_support import (
     _BAD_DIGEST,
@@ -318,13 +318,13 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
     command = shlex.quote(sys.executable) + " hook.py"
     config = project / ".booley"
     config.mkdir()
-    own = configured == "own"  # ``sim-run-view`` with no ``run_cwd`` (#6424)
+    own = configured == "own"
     (config / "booley.toml").write_text(
         "[flows.sim]\n"
         + ("" if own else "run_cwd = " + json.dumps(configured))
         + "\npre_run_commands = "
         + json.dumps([command])
-        + ('\n[features]\nenable = ["sim-run-view"]\n' if own else "\n"),
+        + "\n",
         encoding="utf-8",
     )
     if own:
@@ -357,6 +357,8 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
 def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, configured: str
 ) -> None:
+    if configured == "own":
+        require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     project, plan, disclosures = _project_relative_hook_simulation_record(
         tmp_path, route, configured

@@ -552,7 +552,13 @@ _TIMING_KEYS = {
 }
 
 
-_ROOT_KEYS = {"manifest_sha256", "simulation_record_id", "work_item_id", "workload_sha256"}
+_ROOT_KEYS = {
+    "kept_run_directory",
+    "manifest_sha256",
+    "simulation_record_id",
+    "work_item_id",
+    "workload_sha256",
+}
 
 
 def _comparable(value, *, per_root: bool = False):
@@ -660,9 +666,9 @@ def _fresh_native_execution(_plan, _options, _commands, _access) -> NativeExecut
     return native
 
 
-def _coverage_case(root: Path):
+def _coverage_case(root: Path, *, run_cwd: str | None = None):
     root.mkdir()
-    plan, target = _coverage_simulation_record_plan(root, runtime_input=True)
+    plan, target = _coverage_simulation_record_plan(root, runtime_input=True, run_cwd=run_cwd)
     record = SimulationRecord(
         CoverageAggregateExecutor(
             plans={target.handle.identity: target}, execution_factory=_fresh_native_execution
@@ -1234,7 +1240,9 @@ def test_cancelled_attempt_leaves_no_runtime_input(
             case.record, case.request, case.store, case.plan, "x"
         )
     else:
-        record, request, resume_request, _store, _target = _coverage_case(tmp_path / "case")
+        record, request, resume_request, _store, _target = _coverage_case(
+            tmp_path / "case", run_cwd=str(tmp_path / "case")
+        )
         run = lambda: record.run(request)  # noqa: E731
         project = request.project_root
         destination, parent = project / "data/stimulus.bin", project / "data"

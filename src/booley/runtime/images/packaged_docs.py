@@ -66,6 +66,7 @@ PLAIN_TEXT_TARGETS: frozenset[str] = frozenset(
         "docs/user/SETUP.md",
         "docs/user/USAGE.md",
         "docs/user/DOCTOR.md",
+        "docs/user/FEATURES.md",
         "docs/user/STEALTH.md",
         "docs/user/SPECIALISTS.md",
         "docs/user/REVIEWER.md",

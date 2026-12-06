@@ -77,7 +77,12 @@ from .codec import (
     encode_simulator_bundle,
     reads_simulation_record_documents,
 )
-from .coordinator import SerialWorkExecutor, WorkExecutionRequest, simulation_options_from_policy
+from .coordinator import (
+    SerialWorkExecutor,
+    WorkExecutionRequest,
+    publish_pre_sim_firing,
+    simulation_options_from_policy,
+)
 from .model import (
     AssertionObservation,
     BundleBuildAttempt,
@@ -101,7 +106,6 @@ from .own_run_directory import (
     written_paths,
 )
 from .planning import manifest_digest
-from .pre_sim_evidence import publish_pre_sim_firing
 from .run_directory import (
     RunDirectory,
     claimed_run_directory,
@@ -343,7 +347,7 @@ def claimed_attempt_run_directory(
 
 
 def _own_view(request: WorkExecutionRequest, run_cwd: Path) -> OwnRunDirectory | None:
-    """The own run directory claimed at *run_cwd* when the record plans one (``sim-run-view``)."""
+    """The Run View claimed at *run_cwd* when the record plans one."""
     if not plans_own_run_directory(request.manifest):
         return None
     workload = cast(Mapping[str, object], request.manifest.document["workload"])

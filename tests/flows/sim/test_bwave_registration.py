@@ -54,7 +54,7 @@ def _simulate(launch: Launch, *, failing: frozenset[str], traced: bool) -> Subpr
     failed = bool(failing & set(launch.tests))
     output = f"[SIM_RESULT] {'FAILED' if failed else 'PASSED'}\n"
     if traced:
-        dump = launch.cwd / f"{'+'.join(launch.tests)}.fst"
+        dump = (launch.cwd / launch.work.run_cwd) / f"{'+'.join(launch.tests)}.fst"
         dump.write_bytes(b"waveform")
         output += f"TRACE_OK: {dump}\n"
     return SubprocessResult(returncode=int(failed), stdout=output, duration_s=0.1)

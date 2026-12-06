@@ -17,16 +17,15 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from booley.core.boundary import is_str_list
-from booley.harness.dashboard.launch import (
-    NO_FACTS,
+from booley.harness.dashboard.launch import NO_FACTS, Launcher, review_check, shell_command
+from booley.harness.dashboard.review import Occupants, RunFacts, agent_refusal, review_lines
+from booley.harness.dashboard.run_form import (
+    NO_FORM,
     ArgumentsError,
-    Launcher,
-    RunFacts,
-    review_check,
-    shell_command,
+    FormError,
+    RunForm,
+    command_argv,
 )
-from booley.harness.dashboard.review import Occupants, agent_refusal, review_lines
-from booley.harness.dashboard.run_form import NO_FORM, FormError, RunForm, form_argv
 from booley.harness.dashboard.specialist_form import (
     COVERAGE_ANALYST,
     NO_COVERAGE_RECORDS,
@@ -216,26 +215,28 @@ def _argv(launcher: Launcher, worktree: Path, run: RunRequest) -> tuple[str, ...
     built, problem = _built(launcher, worktree, run.kind, run.name)
     if built is None:
         raise RunRefusedError(problem)
-    chosen: Mapping[str, str | tuple[str, ...]]
     if isinstance(built, RunForm):
         tests = {field.dest for field in built.fields if field.kind == "tests"}
         if any(
             isinstance(value, list) and dest not in tests for dest, value in run.values.items()
         ):
             raise InvalidRunError("only a Flow's tests field takes a list")
-        chosen = {
+        chosen: Mapping[str, str | tuple[str, ...]] = {
             dest: tuple(value) if isinstance(value, list) else value
             for dest, value in run.values.items()
         }
-    else:
-        texts = {dest: value for dest, value in run.values.items() if isinstance(value, str)}
-        if run.extra or len(texts) != len(run.values):
-            raise InvalidRunError("a Specialist takes text values and no extra arguments")
-        chosen = built.changed({**built.initial(), **texts})
-    try:
-        return form_argv(built, chosen, run.extra)
-    except ArgumentsError as exc:
-        raise RunRefusedError(str(exc)) from exc
+        try:
+            return command_argv(built, chosen, run.extra)
+        except ArgumentsError as exc:
+            raise RunRefusedError(str(exc)) from exc
+    texts = {dest: value for dest, value in run.values.items() if isinstance(value, str)}
+    if run.extra or len(texts) != len(run.values):
+        raise InvalidRunError("a Specialist takes text values and no extra arguments")
+    specialist_values = built.changed({**built.initial(), **texts})
+    refusal = built.refusal(specialist_values)
+    if refusal:
+        raise RunRefusedError(refusal)
+    return built.argv(specialist_values)
 
 
 def command(launcher: Launcher, worktree: Path, run: RunRequest) -> dict[str, Any]:

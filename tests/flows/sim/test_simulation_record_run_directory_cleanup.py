@@ -23,7 +23,7 @@ from booley.flows.sim.record.run_directory import (
 )
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
-from tests.conftest import symlink_or_skip
+from tests.conftest import require_symlinks, symlink_or_skip
 from tests.flows.sim.test_simulation_record_resume_diagnostics import (
     _interrupted_simulation_record,
     _resume_until_execution,
@@ -413,13 +413,15 @@ def test_canonical_collision_keys_serialize_aliased_claims(
 _TEMPLATED = '[flows.sim]\nrun_cwd = "runs/{record}/{test}/{attempt}"\n'
 
 
-_OWN = '[features]\nenable = ["sim-run-view"]\n'
+_OWN = ""
 
 
 def _killed_with_leftover(
     root: Path, monkeypatch: pytest.MonkeyPatch, reports: Path, booley_toml: str = _TEMPLATED
 ):
     """A killed record plus the owned run directory a SIGKILL during its simulation leaves."""
+    if booley_toml == _OWN:
+        require_symlinks(root)
     reports, manifest, executions = _interrupted_simulation_record(
         root, monkeypatch, booley_toml=booley_toml, report_dir=reports
     )
@@ -594,7 +596,10 @@ def test_sweep_leaves_a_killed_record_with_a_literal_run_cwd_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     reports, _manifest, executions = _interrupted_simulation_record(
-        tmp_path, monkeypatch, report_dir=tmp_path / ".booley/flow-reports"
+        tmp_path,
+        monkeypatch,
+        booley_toml=f"[flows.sim]\nrun_cwd = {json.dumps(str(tmp_path))}\n",
+        report_dir=tmp_path / ".booley/flow-reports",
     )
     (tmp_path / "keep.txt").write_bytes(b"keep")
 

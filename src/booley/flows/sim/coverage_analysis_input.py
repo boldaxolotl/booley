@@ -17,9 +17,9 @@ from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
     REFERENCE_SCHEMA,
     ResolvedCoverageRecord,
-    authenticate_coverage_record_owner,
     resolve_coverage_record_reference,
 )
+from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
 from booley.flows.sim.coverage_waiver_entries import point_source_lines_sha256
 from booley.flows.sim.record import (
     SimulationProjection,

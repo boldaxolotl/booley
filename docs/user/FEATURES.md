@@ -173,11 +173,11 @@ one test. With no tests named it runs every Test of the Target; name tests to
 run a subset, or list them in a file. Run a test N times with different random
 seeds (`stress@x20`), or pin one seed to reproduce a failure. Test Variants
 give one test several named sets of run-time arguments, such as a `soak`
-variant with a longer run. Give each Test Run its own
-[run directory](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) and they run
-in parallel, as many at once as [Job Admission](#job-admission) allows; by
-default they run one at a time. `--coverage` merges coverage from all of them
-into one result and runs them one at a time.
+variant with a longer run. Each Test Run runs in its own
+[Run View](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) by default, so
+Tests run in parallel, as many at once as [Job Admission](#job-admission)
+allows. `--coverage` merges coverage from all of them into one result and runs
+them one at a time.
 
 The report gives one verdict for the whole run and names the seed of every
 failure, with the command that reruns it with that seed. A multi-hour run that

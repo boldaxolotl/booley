@@ -261,8 +261,8 @@ def _planned_run_cwd(
 
     A resume with ``run_cwd`` unset keeps its record's setting: the default
     may change between releases, and each work item identity hashes it. So does a resume
-    of a record planned as a literal directory while ``run_cwd`` still names it, so turning
-    ``sim-run-view`` on or falling back on symlink failure never refuses a running record.
+    of a record planned as a literal directory while ``run_cwd`` still names it, so
+    changing defaults or falling back on symlink failure never refuses a running record.
     """
     set_cwd = configured_run_cwd(root)
     if recorded is not None and (
