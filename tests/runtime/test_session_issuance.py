@@ -2762,16 +2762,16 @@ def test_issuance_refuses_a_symlinked_devcontainer_folder(issued, monkeypatch, r
 
 def test_interrupted_policy_copy_leaves_the_issued_spec_alone(issued, monkeypatch, request):
     project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
-    answer = idk._run_docker
+    answer = idk.run_docker
 
-    # private: every call still reaches the shared fake; only a Ctrl-C mid-copy, which a
+    # Every call still reaches the shared fake; only a Ctrl-C mid-copy, which a
     # program on PATH cannot deliver to this process, is added.
     def interrupted(args: list[str], **kwargs: object):
         if args[:2] == ["container", "cp"]:
             raise KeyboardInterrupt
         return answer(args, **kwargs)
 
-    monkeypatch.setattr("booley.runtime.host_docker._run_docker", interrupted)
+    monkeypatch.setattr("booley.runtime.host_docker.run_docker", interrupted)
     before = dc.devcontainer_path(project).read_bytes()
     with pytest.raises(KeyboardInterrupt):
         issue_project(project, agent_app="claude")

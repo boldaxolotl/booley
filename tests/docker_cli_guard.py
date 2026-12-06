@@ -1,6 +1,6 @@
 """Answers and routing at the Docker CLI boundary.
 
-``booley.runtime.host_docker._run_docker`` is the seam the interactive Docker CLI
+``booley.runtime.host_docker.run_docker`` is the seam the interactive Docker CLI
 calls go through; other runtime modules call
 ``booley.runtime.platform_paths.run_captured_bounded`` directly.  The guard that fails a
 test starting ``docker`` is ``tests/docker_cli_guard_plugin.py``.
@@ -35,20 +35,19 @@ from booley.runtime import (
 def _record_run_docker(
     monkeypatch: pytest.MonkeyPatch, reply: Callable[..., subprocess.CompletedProcess[str]]
 ) -> list[list[str]]:
-    """Replace ``_run_docker`` with *reply*; return the argument list of every call."""
+    """Replace ``run_docker`` with *reply*; return the argument list of every call."""
     calls: list[list[str]] = []
 
     def recorded(args: list[str], *rest: object, **options: object):
         calls.append(list(args))
         return reply(args, *rest, **options)
 
-    # Private: no public name starts the interactive Docker CLI, which _run_docker does.
-    monkeypatch.setattr(host_docker, "_run_docker", recorded)  # boundary: the Docker CLI
+    monkeypatch.setattr(host_docker, "run_docker", recorded)  # boundary: the Docker CLI
     return calls
 
 
 def docker_cli_absent(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """Make ``_run_docker`` fail as if ``docker`` were not installed; return each call's arguments."""
+    """Make ``run_docker`` fail as if ``docker`` were not installed; return each call's arguments."""
 
     def absent(*_args: object, **_kwargs: object):
         raise FileNotFoundError(2, "No such file or directory", "docker")
@@ -57,7 +56,7 @@ def docker_cli_absent(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
 
 def docker_cli_answers(monkeypatch: pytest.MonkeyPatch, stdout: str) -> list[list[str]]:
-    """Make every ``_run_docker`` call succeed with *stdout*; return each call's arguments."""
+    """Make every ``run_docker`` call succeed with *stdout*; return each call's arguments."""
 
     def answer(args: list[str], *_args: object, **_kwargs: object):
         return subprocess.CompletedProcess(["docker", *args], 0, stdout=stdout, stderr="")
@@ -75,7 +74,7 @@ def route_docker_helper_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) 
     """
 
     def routed(args: list[str], *, timeout: float = 30, executable: str = "docker"):
-        # Unbounded child: stands in for production _run_docker; tests' subprocess.run fakes must intercept this call
+        # Unbounded child: stands in for production run_docker; tests' subprocess.run fakes must intercept this call
         return subprocess.run(
             [executable, *args],
             capture_output=True,

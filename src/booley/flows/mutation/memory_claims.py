@@ -20,7 +20,7 @@ from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.runtime import job_slots, oom_priority
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON, host_oom_kill_explanation
-from booley.runtime.job_records import _proc_cmdline
+from booley.runtime.job_records import proc_cmdline
 
 if TYPE_CHECKING:
     from booley.flows.job_estimates import JobRequest
@@ -68,7 +68,7 @@ class CampaignClaims:
         token = store.acquire(
             job_slots.CLASS_MEMORY,
             pid=pid,
-            argv=_proc_cmdline(pid) or [],
+            argv=proc_cmdline(pid) or [],
             role=admission.role,
             timeout_s=admission.timeout_seconds,
             should_abort=admission.cancellation,

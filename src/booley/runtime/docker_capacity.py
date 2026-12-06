@@ -278,7 +278,7 @@ def _request_from_document(entry: object) -> DockerBuildRequest:
     return DockerBuildRequest(managed_image, output_tag, BuildEstimateClass(estimate_class))
 
 
-def _plan_from_file(path: Path, current_index: int) -> tuple[DockerBuildRequest, DockerBuildPlan]:
+def plan_from_file(path: Path, current_index: int) -> tuple[DockerBuildRequest, DockerBuildPlan]:
     try:
         payload = require_dict(json.loads(path.read_text(encoding="utf-8")), field="root")
         entries = require_list(payload.get("requests"), field="requests")
@@ -308,7 +308,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         current = plan = None
         if args.plan_file is not None:
-            current, plan = _plan_from_file(args.plan_file, args.current_index)
+            current, plan = plan_from_file(args.plan_file, args.current_index)
             if current.output_tag != args.image:
                 raise DockerCapacityError("current plan output tag does not match --image")
         ensure_docker_build_capacity(

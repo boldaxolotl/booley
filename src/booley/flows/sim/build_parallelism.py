@@ -9,7 +9,7 @@ from typing import Literal
 
 from booley.core.boundary import as_dict
 from booley.flows.memory_admission import job_thread_count
-from booley.runtime.cpu_budget import _affinity_cpu_count, _read_text, available_cpu_count
+from booley.runtime.cpu_budget import available_cpu_count
 from booley.targets.domain import TargetInspection
 
 LaneKind = Literal["admitted", "unreserved"]
@@ -57,7 +57,5 @@ def verilator_backend_arguments(
     if lane_kind == "unreserved":
         return ("-j1", "VM_PARALLEL_BUILDS=1")
     threads = job_thread_count()
-    make_jobs = (
-        available_cpu_count(_affinity_cpu_count, _read_text) if threads is None else threads
-    )
+    make_jobs = available_cpu_count() if threads is None else threads
     return (f"-j{make_jobs}", "VM_PARALLEL_BUILDS=1")
