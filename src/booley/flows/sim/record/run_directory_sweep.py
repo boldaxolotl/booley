@@ -14,12 +14,12 @@ from pathlib import Path
 from typing import cast
 
 from booley.core.booley_dir import main_booley_dir_of, resolve_checkout_booley_dir
+from booley.core.file_lock import LockContentionError
 from booley.flows.sim.record_reports import (
     invocation_booley_dir,
     simulation_booley_dir,
     simulation_record_invocation_lock,
 )
-from booley.runtime.file_lock import LockContentionError
 
 from .child_protocol import interrupted_run_directories, recover_interrupted_lanes
 from .run_directory import cleanup_interrupted_run_directory

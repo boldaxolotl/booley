@@ -50,6 +50,7 @@ from booley.audit.doctor_waivers import (
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
 from booley.config.feature_flags import feature_enabled, readable_features
+from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import (
     GATEWAY_AUTH,
     GATEWAY_EFFORT_ENV,
@@ -85,6 +86,7 @@ from booley.core.boundary import (
     require_str,
     require_str_value,
 )
+from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
@@ -93,7 +95,7 @@ from booley.core.sandbox_layout import (
     WORK_DIR,
 )
 from booley.core.timefmt import format_duration
-from booley.flows import execution, runtime_reality, target_test_plan_inspection
+from booley.flows import runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.fpga import vivado_startup
 from booley.flows.invocation import default_timeout_ms
@@ -147,7 +149,6 @@ from booley.runtime import handles as handle_maps
 from booley.runtime import host_docker as idk
 from booley.runtime import project_image as pi
 from booley.runtime.agent_errors import ModelUnavailableError
-from booley.runtime.checkout_role import SourceCheckoutProjectError
 from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
 from booley.runtime.image_lifecycle import ImageLifecycleError, ProjectImageScope
 from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
@@ -5617,7 +5618,7 @@ def _run_one_selftest(
 
 def _flow_enabled(project: ProjectAudit, flow_name: str) -> bool:
     """Return *flow_name*'s enablement from parsed booley.toml."""
-    return execution.flow_enabled_from_config(flow_name, project.booley_toml)
+    return flow_enabled_from_config(flow_name, project.booley_toml)
 
 
 def _fpga_doctor_applicable(project: ProjectAudit) -> bool:

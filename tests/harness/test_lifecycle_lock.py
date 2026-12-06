@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.file_lock import LockContentionError
 from booley.runtime import lifecycle_lock
-from booley.runtime.file_lock import LockContentionError
 from tests.lifecycle_lock_support import held_lifecycle_lock, observe_lifecycle_contention
 from tests.time_budget import hang_guard_s
 

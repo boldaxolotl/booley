@@ -10,9 +10,9 @@ from pathlib import Path
 import pytest
 
 from booley.core.booley_layout import SymlinkedBooleyDirError
+from booley.core.file_lock import LockTimeoutError
 from booley.flows.sim.record import run_directory as rd
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
-from booley.runtime.file_lock import LockTimeoutError
 from tests.conftest import symlink_or_skip
 from tests.fusesoc_test_support import symlinked_booley_dir
 from tests.mount_change_support import simulate_mount_change
