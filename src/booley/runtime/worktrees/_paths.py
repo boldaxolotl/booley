@@ -14,9 +14,10 @@ from booley.core.booley_dir import (
     resolve_common_booley_dir,
 )
 from booley.runtime import platform_paths
+from booley.runtime.worktrees._errors import WorktreeError
 
 
-class BooleyDirMismatchError(ValueError):
+class BooleyDirMismatchError(WorktreeError, ValueError):
     """The ambient or configured Booley Directory is not the checkout's own, usable one."""
 
 

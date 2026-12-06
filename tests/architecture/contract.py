@@ -11,6 +11,7 @@ from typing import Literal
 from tests.architecture.import_graph import (
     Dependency,
     InterfaceWidth,
+    module_sccs,
     top_level_package,
     top_level_package_sccs,
 )
@@ -115,7 +116,7 @@ class InterfaceCeiling:
 class ContractProblem:
     """One deterministic contract failure."""
 
-    kind: Literal["metadata", "direction", "stale-waiver", "scc", "interface-width"]
+    kind: Literal["metadata", "direction", "stale-waiver", "scc", "module-scc", "interface-width"]
     message: str
     rule: str | None = None
     dependency: Dependency | None = None
@@ -159,6 +160,27 @@ def evaluate_interface_widths(
         for unit in ceilings.keys() - {width.unit for width in widths}
     )
     return tuple(sorted(problems, key=_problem_key))
+
+
+def evaluate_module_sccs(
+    dependencies: tuple[Dependency, ...], approved_sccs: tuple[frozenset[str], ...]
+) -> tuple[ContractProblem, ...]:
+    """Return every metadata, regression, and tightening problem for module-level SCCs."""
+    metadata_problems = _module_scc_metadata_problems(approved_sccs)
+    if metadata_problems:
+        return metadata_problems
+    actual = {frozenset(group) for group in module_sccs(dependencies) if len(group) > 1}
+    approved_set = set(approved_sccs)
+    problems: list[ContractProblem] = [
+        _unapproved_module_scc_problem(dependencies, group, approved_set)
+        for group in sorted(actual, key=sorted)
+        if not any(group <= base for base in approved_set)
+    ]
+    for base in sorted(approved_set, key=sorted):
+        problem = _tightening_module_scc_problem(base, actual)
+        if problem is not None:
+            problems.append(problem)
+    return tuple(problems)
 
 
 def format_problems(problems: tuple[ContractProblem, ...]) -> str:
@@ -308,6 +330,98 @@ def _scc_problems(
             )
         )
     return tuple(problems)
+
+
+def _module_scc_metadata_problems(
+    approved_sccs: tuple[frozenset[str], ...],
+) -> tuple[ContractProblem, ...]:
+    problems: list[ContractProblem] = []
+    seen_groups: set[frozenset[str]] = set()
+    seen_modules: set[str] = set()
+    for group in approved_sccs:
+        if len(group) < 2:
+            problems.append(
+                ContractProblem(
+                    "metadata",
+                    f"approved module SCC has fewer than 2 modules: {', '.join(sorted(group))}",
+                )
+            )
+            continue
+        if group in seen_groups:
+            problems.append(
+                ContractProblem(
+                    "metadata", f"duplicate approved module SCC: {', '.join(sorted(group))}"
+                )
+            )
+            continue
+        overlap = sorted(group & seen_modules)
+        if overlap:
+            problems.append(
+                ContractProblem(
+                    "metadata", f"approved module SCCs overlap on: {', '.join(overlap)}"
+                )
+            )
+        seen_groups.add(group)
+        seen_modules.update(group)
+    return tuple(problems)
+
+
+def _unapproved_module_scc_problem(
+    dependencies: tuple[Dependency, ...], group: frozenset[str], approved_set: set[frozenset[str]]
+) -> ContractProblem:
+    overlapping = [base for base in sorted(approved_set, key=sorted) if group & base]
+    modules_text = ", ".join(sorted(group))
+    witnesses = _format_module_scc_witnesses(dependencies, group, overlapping)
+    if not overlapping:
+        message = f"new module-level import cycle: {modules_text}; witness edges:\n{witnesses}"
+    else:
+        added = sorted(group - {module for base in overlapping for module in base})
+        if added:
+            message = (
+                f"approved module-level import cycle grew (added {', '.join(added)}); "
+                f"current cycle: {modules_text}; witness edges:\n{witnesses}"
+            )
+        else:
+            message = (
+                f"approved module-level import cycles merged: {modules_text}; "
+                f"witness edges:\n{witnesses}"
+            )
+    return ContractProblem("module-scc", message)
+
+
+def _format_module_scc_witnesses(
+    dependencies: tuple[Dependency, ...], group: frozenset[str], overlapping: list[frozenset[str]]
+) -> str:
+    witnesses = {
+        f"- {dep.path}:{dep.line}:{dep.column + 1}: {dep.source} -> {dep.target}"
+        for dep in dependencies
+        if dep.source in group
+        and dep.target in group
+        and dep.source != dep.target
+        and not any(dep.source in base and dep.target in base for base in overlapping)
+    }
+    return "\n".join(sorted(witnesses))
+
+
+def _tightening_module_scc_problem(
+    base: frozenset[str], actual: set[frozenset[str]]
+) -> ContractProblem | None:
+    if base in actual or any(group & base and not (group <= base) for group in actual):
+        return None
+    base_text = ", ".join(sorted(base))
+    remaining = sorted((group for group in actual if group < base), key=sorted)
+    if remaining:
+        remaining_text = ", ".join(f"({', '.join(sorted(group))})" for group in remaining)
+        return ContractProblem(
+            "module-scc",
+            f"approved module-level import cycle shrunk; tighten the approved module SCC baseline "
+            f"by replacing ({base_text}) with {remaining_text}",
+        )
+    return ContractProblem(
+        "module-scc",
+        f"approved module-level import cycle eliminated; tighten the approved module SCC baseline "
+        f"by removing ({base_text})",
+    )
 
 
 def _policy_metadata_problems(
