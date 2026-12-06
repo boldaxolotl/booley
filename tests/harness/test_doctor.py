@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -1669,29 +1670,6 @@ def test_doctor_fails_when_job_logs_tracked(tmp_path, monkeypatch, capsys):
     assert rc == 1
     assert "job_logs/ has 1 tracked file(s)" in output
     assert "git rm -r --cached job_logs" in output
-
-
-def test_doctor_warns_about_leftover_interactive_logs_and_keeps_them(
-    tmp_path, monkeypatch, capsys
-):
-    booley_dir = write_project(tmp_path)
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    leftover = booley_dir / ".interactive_logs"
-    (leftover / "s1").mkdir(parents=True)
-    (leftover / "s1" / "a.log").write_bytes(b"old session\n")
-
-    doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
-
-    output = " ".join(colors.strip_ansi(capsys.readouterr().out).split())
-    command = (
-        f"Remove-Item -LiteralPath '{leftover}' -Recurse -Force"
-        if os.name == "nt"
-        else f"rm -rf {leftover}"
-    )
-    assert f"{leftover} holds session logs from an earlier Booley version" in output
-    assert f"delete it: `{command}`" in output
-    assert f"every path in {booley_dir} has a Booley Directory classification" in output
-    assert (leftover / "s1" / "a.log").read_bytes() == b"old session\n"
 
 
 @pytest.mark.skipif(
@@ -3457,6 +3435,8 @@ def test_deep_selftest_runs_in_place_inside_the_sandbox(tmp_path, monkeypatch, c
     ticket_vars = {
         "BOOLEY_SLUG": "active-ticket",
         "BOOLEY_TICKET_FILE": "/ticket.md",
+        "BOOLEY_TICKET_SLUG": "active-ticket",
+        "BOOLEY_TICKET_TYPE": "bug",
         "BOOLEY_LOGS_DIR": "/ticket-logs",
         "BOOLEY_RUNTIME_DIR": "/ticket-logs/.runtime",
         "BOOLEY_EXECUTION_ID": "resume-generation",
@@ -4493,7 +4473,6 @@ def test_project_checks_run_custom_endpoint_checks_and_no_criteria_check(tmp_pat
         b"class Lint(McpTool):\n    name = 'lint'\n    description = 'x'\n"
     )
     for name in (
-        "_check_ticket_leftovers",
         "_check_handle_map_size",
         "_check_project_gitignore",
         "_check_project_trackability",
@@ -5079,7 +5058,7 @@ def test_doctor_fails_on_symlinked_booley_dir(tmp_path, monkeypatch, capsys):
 
 
 class TestDoctorCommonStateFromWorktree:
-    """Doctor's Common Booley State (probes, Dockerfile, Ticket Board) lives in main."""
+    """Doctor's Common Booley State (probes, Dockerfile, handle maps) lives in main."""
 
     @pytest.fixture
     def worktree_project(self, tmp_path, monkeypatch):
@@ -5105,12 +5084,8 @@ class TestDoctorCommonStateFromWorktree:
 
         assert warns and "predates" in warns[0]
 
-    def test_ticket_board_leftovers_and_handle_maps_are_read_from_main(
-        self, worktree_project, monkeypatch, capsys
-    ):
+    def test_handle_maps_are_read_from_main(self, worktree_project, monkeypatch):
         common, project = worktree_project
-        (common / "tickets" / "board").mkdir(parents=True)
-        (common / "tickets" / "board" / "T-1.json").write_text("{}", encoding="utf-8")
         stores: list[Path] = []
         real_store = doctor.handle_maps.HandleStore
         monkeypatch.setattr(
@@ -5134,10 +5109,6 @@ class TestDoctorCommonStateFromWorktree:
 
         doctor._run_project_checks(project, reporter)
 
-        assert (
-            f"leftover Ticket Board data in {common / 'tickets' / 'board'}"
-            in capsys.readouterr().out
-        )
         assert stores and set(stores) == {common}
 
 
@@ -5275,7 +5246,7 @@ def test_project_gitignore_names_each_missing_pattern(
     kept = [
         pattern
         for pattern in project_gitignore.PROJECT_GITIGNORE_PATTERNS
-        if not pattern.startswith("tickets/") and pattern not in dropped
+        if pattern not in dropped
     ]
     original = "".join(f"{pattern}\n" for pattern in kept)
     booley_dir = _core_project(tmp_path, monkeypatch, {".booley/.gitignore": original})
@@ -5284,7 +5255,7 @@ def test_project_gitignore_names_each_missing_pattern(
 
     (message,) = _warnings(result, "project.gitignore").values()
     expected = project_gitignore.missing_gitignore_patterns(original)
-    assert len(expected) == 13
+    assert len(expected) == 8
     assert all(pattern in message for pattern in expected)
     assert _fixes(result, "pattern(s)") == ["booley init"]
     assert (booley_dir / ".gitignore").read_text(encoding="utf-8") == original
@@ -5298,11 +5269,6 @@ def _respelled_policy(spelling: dict[str, str]) -> str:
 @pytest.mark.parametrize(
     ("spelling", "missing"),
     [
-        pytest.param(
-            {"tickets/board/": "/tickets/board/", "tickets/state/": "/tickets/state/"},
-            [],
-            id="anchored-nested",
-        ),
         pytest.param({"worktrees/": "/worktrees/"}, ["worktrees/"], id="anchored-top-level"),
         pytest.param(
             {p: p.lstrip("/") for p in _FIXED_EVIDENCE_PATTERNS},
@@ -5314,8 +5280,7 @@ def _respelled_policy(spelling: dict[str, str]) -> str:
 def test_missing_gitignore_patterns_compare_anchored_spellings(
     spelling: dict[str, str], missing: list[str]
 ) -> None:
-    # `worktrees/` matches at any depth; `/worktrees/` only at the top; a slash inside makes both
-    # spellings equivalent.
+    # `worktrees/` matches at any depth; `/worktrees/` only at the top.
     content = _respelled_policy(spelling)
 
     assert sorted(project_gitignore.missing_gitignore_patterns(content)) == sorted(missing)
@@ -6358,3 +6323,36 @@ def test_doctor_names_main_for_the_booley_directory_a_worktree_inherits(
     if not prepared:  # a prepared worktree's .gitignore fix is the commit in main
         [ignore] = [f for f in result.findings if ".gitignore missing" in f.message]
         assert ignore.fix == f"booley init{scope}"
+
+
+def test_doctor_ignores_retired_ticket_leftovers_and_legacy_stashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    booley_dir = write_project(project)
+    patch_doctor_environment(monkeypatch, project, booley_dir)
+    board_file = booley_dir / "tickets" / "board" / "T-1.md"
+    board_file.parent.mkdir(parents=True, exist_ok=True)
+    board_file.write_text("# Ticket\n", encoding="utf-8")
+    (booley_dir / "ticket_creation.md").write_text("# Guidance\n", encoding="utf-8")
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    (temp / "booley_isolation_old.manifest.json").write_text(
+        json.dumps({"work_dir": str(project.resolve()), "stash_dir": str(temp / "stash")}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+
+    result = run_doctor(project)
+
+    retired_ids = {
+        "tickets.leftover-board",
+        "tickets.leftover-guidance",
+        "workspace.legacy-source-stash",
+    }
+    assert not [f for f in result.findings if f.check_id in retired_ids]
+    assert ("project-data.unclassified-path", "ticket_creation.md") in {
+        (f.check_id, f.subject) for f in result.findings
+    }
+    assert importlib.util.find_spec("booley.agent_workspace.legacy_stashes") is None

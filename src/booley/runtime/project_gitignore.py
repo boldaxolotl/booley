@@ -11,7 +11,6 @@ from fnmatch import fnmatchcase
 
 from booley.core.booley_dir_parts import (
     RETIRED_BASELINE_WORKTREE_DIR,
-    RETIRED_TICKETS_DIR,
     BooleyDirClass,
     booley_dir_class,
 )
@@ -34,10 +33,8 @@ from booley.core.booley_dir_parts import (
 # etc.) are deliberately NOT listed — they vary per project and often live
 # outside ``.booley/``.
 #
-# ``/.baseline-wt-*/`` and the ``tickets/*`` patterns keep an upgraded Project's
-# leftover baseline worktrees and Ticket Board data from older releases out of
-# commits. ``tickets/history/`` (Closed Tickets) has no pattern and stays
-# tracked.
+# ``/.baseline-wt-*/`` keeps an upgraded Project's leftover baseline worktrees
+# from older releases out of commits.
 #
 # ``__pycache__/`` + ``*.pyc``: Project-authored Python lifecycle hooks may
 # still run in ``.booley/hooks/``. The managed Git policy bundle is
@@ -51,11 +48,6 @@ PROJECT_GITIGNORE_PATTERNS = (
     "reviewer-state/",
     "/logs/",
     f"/{RETIRED_BASELINE_WORKTREE_DIR}/",
-    f"{RETIRED_TICKETS_DIR}/board/",
-    f"{RETIRED_TICKETS_DIR}/state/",
-    f"{RETIRED_TICKETS_DIR}/waiver-candidates/",
-    f"{RETIRED_TICKETS_DIR}/logs/",
-    f"{RETIRED_TICKETS_DIR}/locks/",
     "job_logs/",
     ".runtime/",
     "runtime/",
@@ -90,7 +82,7 @@ def _gitignore_line_key(line: str) -> str:
     """Normalize one ignore line so equivalent spellings compare equal.
 
     A pattern with a slash before its end is anchored to the ``.gitignore``
-    directory either way, so ``/tickets/board/`` and ``tickets/board/`` match
+    directory either way, so ``/sub/dir/`` and ``sub/dir/`` match
     the same paths. A pattern without one (``worktrees/``) is not equivalent
     to its anchored form and keeps its spelling. A ``!`` re-include keeps its
     prefix and normalizes the pattern after it.
