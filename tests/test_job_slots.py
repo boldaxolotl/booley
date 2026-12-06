@@ -955,7 +955,8 @@ class TestGhostReaping:
         if case == "project-unresolvable":
             # No file-level setup makes project resolution fail; the patch is the only route.
 
-            def fail_project_resolution():
+            def fail_project_resolution(_start=None, *, cache_result=True):
+                del cache_result
                 raise RuntimeError("project unavailable")
 
             monkeypatch.setattr(runtime_booley_dir, "resolve_booley_dir", fail_project_resolution)
