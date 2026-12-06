@@ -31,14 +31,14 @@ def simulation_status_from_observations(observations: tuple[Mapping[str, object]
     return "not_run"
 
 
-def _freeze_json(value: object) -> FrozenJson:
+def freeze_json(value: object) -> FrozenJson:
     """Copy JSON-shaped input into recursively immutable storage."""
     if isinstance(value, Mapping):
         if any(not isinstance(key, str) for key in value):
             raise TypeError("document object keys must be strings")
-        return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
+        return MappingProxyType({key: freeze_json(item) for key, item in value.items()})
     if isinstance(value, list | tuple):
-        return tuple(_freeze_json(item) for item in value)
+        return tuple(freeze_json(item) for item in value)
     if value is None or isinstance(value, str | int | float | bool):
         return value
     raise TypeError(f"document contains non-JSON value {type(value).__name__}")
@@ -110,7 +110,7 @@ class SimulationRecordDocument:
     document: Mapping[str, FrozenJson]
 
     def __post_init__(self) -> None:
-        frozen = _freeze_json(self.document)
+        frozen = freeze_json(self.document)
         if not isinstance(frozen, Mapping):
             raise TypeError("record document must be an object")
         object.__setattr__(self, "document", frozen)
@@ -130,7 +130,7 @@ def frozen_pre_sim_commands(manifest: SimulationRecordManifest) -> tuple[str, ..
     """The Pre-Sim Commands the manifest froze, in execution order."""
     workload = cast(Mapping[str, object], manifest.document["workload"])
     recipe = cast(Mapping[str, object], workload["source_recipe"])
-    # Planning writes pre_sim_commands as a list of strings; _freeze_json makes it a tuple.
+    # Planning writes pre_sim_commands as a list of strings; freeze_json makes it a tuple.
     return tuple(cast(tuple[str, ...], recipe["pre_sim_commands"]))
 
 

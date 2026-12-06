@@ -65,15 +65,14 @@ def test_a_request_outside_the_sandbox_is_refused(tmp_path: Path, monkeypatch):
 
 
 def test_simulation_record_work_units_are_summed_over_every_target(tmp_path: Path):
-    # Private seam: the Target catalog and skip list need a real FuseSoC resolve.
+    # Patch rationale: the Target catalog and skip list need a real FuseSoC resolve.
     with (
         patch(
-            "booley.flows.sim.watchdog_sizing._get_test_names",
+            "booley.flows.sim.watchdog_sizing.get_test_names",
             return_value={"one": ["smoke", "stress", "known_hang"], "two": ["smoke"]},
         ),
         patch(
-            "booley.flows.sim.watchdog_sizing._get_test_skips",
-            return_value={"one": ["known_hang"]},
+            "booley.flows.sim.watchdog_sizing.get_test_skips", return_value={"one": ["known_hang"]}
         ),
     ):
         assert resolve_simulation_record_work_units(tmp_path, "one,two") == 3

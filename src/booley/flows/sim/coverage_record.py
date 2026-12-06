@@ -1441,7 +1441,7 @@ def _decode_valid_coverage_record(
     )
 
 
-def _decode_manifest(
+def decode_manifest(
     manifest: Mapping[str, object],
     points: list[dict[str, object]],
     expected_target: DurableTargetIdentity,

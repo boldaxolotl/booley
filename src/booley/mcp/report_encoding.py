@@ -13,7 +13,7 @@ import logging
 import os
 from typing import Any
 
-from booley.flows.endpoint_reporting import _contains_whole_line_block
+from booley.flows.endpoint_reporting import contains_whole_line_block
 from booley.runtime.endpoint_execution import OOM_REQUEUE_MARKER
 
 logger = logging.getLogger(__name__)
@@ -512,10 +512,10 @@ def _append_report_section(
             continue
         if field == "report_text":
             report_text = str(report[field])
-            shown_in_stdout = _contains_whole_line_block(
+            shown_in_stdout = contains_whole_line_block(
                 shown_stdout, report_text, leading_truncated=stdout_truncated
             )
-            shown_in_stderr = _contains_whole_line_block(
+            shown_in_stderr = contains_whole_line_block(
                 shown_stderr, report_text, leading_truncated=stderr_truncated
             )
             if shown_in_stdout or shown_in_stderr:

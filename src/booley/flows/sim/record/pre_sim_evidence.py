@@ -60,7 +60,7 @@ def _firing_key(value: Mapping[str, object]) -> tuple[str, str, str, int]:
     )
 
 
-def _reference(path: Path, raw: bytes, owner: str) -> dict[str, object]:
+def pre_sim_reference(path: Path, raw: bytes, owner: str) -> dict[str, object]:
     return {
         "kind": "pre_sim_commands",
         "path": f"pre-sim/{path.name}",
@@ -98,7 +98,7 @@ def publish_pre_sim_firing(
     scope = current_supervised_execution()
     if scope is not None and scope.cancelled():
         raise PreSimScopeStoppedError("execution scope stopped after Pre-Sim Commands")
-    return _reference(path, raw, request.attempt_id)
+    return pre_sim_reference(path, raw, request.attempt_id)
 
 
 def decode_pre_sim_firing(raw: bytes) -> Mapping[str, object]:

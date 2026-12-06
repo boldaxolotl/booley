@@ -12,7 +12,7 @@ from booley.core.directories import run_roots
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.endpoint_cli import runtime_report_root
 from booley.flows.endpoint_reporting import (
-    _StdoutWitness,
+    StdoutWitness,
     removed_root,
     report_root_removed,
     start_elapsed_clock,
@@ -46,7 +46,7 @@ class PreparedExecution:
     invocation: PreparedInvocation
 
 
-def _apply_pre_state_gate(endpoint: EndpointState) -> EndpointOutcome | None:
+def apply_pre_state_gate(endpoint: EndpointState) -> EndpointOutcome | None:
     """Render an early gate rejection without reading or writing ticket state."""
     result = endpoint._pre_state_gate()
     if result is None:
@@ -229,7 +229,7 @@ def invoke_endpoint(
     endpoint: EndpointState, prepared: PreparedExecution, *, admission: object | None
 ) -> EndpointOutcome:
     """Run the prepared invocation under the neutral coordinator."""
-    witness = _StdoutWitness(sys.stdout)
+    witness = StdoutWitness(sys.stdout)
     endpoint._stdout_witness = witness
     sys.stdout = witness  # type: ignore[assignment]
     try:
