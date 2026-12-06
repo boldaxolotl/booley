@@ -148,7 +148,8 @@ jobs:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-issues: write
-      - name: Report tag
+      - id: report-tag
+        name: Report tag
         if: ${{ needs.tag.outputs.tagged != 'true' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -165,10 +166,16 @@ jobs:
           elif [[ "${TAGGED}" == "uncertain" ]]; then
             args+=(--job-result success --outcome uncertain --reason "${REASON}" --blocker)
           else
-            args+=(--job-result "${JOB_RESULT}" --outcome "" --reason "${REASON}" --blocker)
+            job_result="${JOB_RESULT}"; outcome=""; reason="${REASON}"
+            if [[ "${job_result}" == "success" ]]; then
+              outcome="uncertain"
+              reason="${reason:-tag push did not confirm tagged=true (tagged=${TAGGED:-empty}, push=${PUSH_OUTCOME:-empty})}"
+            fi
+            args+=(--job-result "${job_result}" --outcome "${outcome}" --reason "${reason}" --blocker)
           fi
           python .github/scripts/release.py notify "${args[@]}"
-      - name: Report publication
+      - id: report-publication
+        name: Report publication
         if: ${{ needs.tag.outputs.tagged == 'true' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -182,13 +189,17 @@ jobs:
           TAG_RESULT: ${{ needs.tag.result }}
           TAG_REASON: ${{ needs.tag.outputs.reason }}
         run: |
-          outcome="${VERDICT}"; reason="${REASON}"
+          job_result="${JOB_RESULT}"; outcome="${VERDICT}"; reason="${REASON}"
           if [[ "${WAIT_STATUS}" == "timed_out" && "${VERDICT}" != "fail" ]]; then
-            outcome="timed_out"; reason="publication wait timed out${reason:+; ${reason}}"
+            job_result="success"; outcome="timed_out"; reason="publication wait timed out${reason:+; ${reason}}"
+          elif [[ "${VERIFIED}" == "success" && "${VERDICT}" == "fail" ]]; then
+            job_result="success"; outcome="fail"
           elif [[ "${JOB_RESULT}" == "success" && "${VERDICT}" == "pass" && "${WAIT_STATUS}" == "completed" && "${TAG_RESULT}" != "success" ]]; then
             outcome="fail"; reason="tag job ${TAG_RESULT} after tag landed${TAG_REASON:+; ${TAG_REASON}}"
+          elif [[ "${JOB_RESULT}" == "success" && "${outcome}" != "fail" && "${outcome}" != "timed_out" ]]; then
+            outcome="fail"; reason="publication verification did not pass (verdict=${VERDICT:-empty}, wait=${WAIT_STATUS:-empty})${reason:+; ${reason}}"
           fi
-          args=(--stage publication --job-result "${JOB_RESULT}" --outcome "${outcome}" --reason "${reason}" --version "${VERSION}" --run-url "${RUN_URL}" --assignee "${MAINTAINER}" --blocker)
+          args=(--stage publication --job-result "${job_result}" --outcome "${outcome}" --reason "${reason}" --version "${VERSION}" --run-url "${RUN_URL}" --assignee "${MAINTAINER}" --blocker)
           [[ "${VERIFIED}" == "success" ]] && args+=(--published "${PUBLISHED}")
           python .github/scripts/release.py notify "${args[@]}"
 

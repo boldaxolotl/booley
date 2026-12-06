@@ -1606,7 +1606,18 @@ def test_notify_blocker_records_published_surfaces_from_verdict_and_unknown(
     assert dedupe.returncode == 0 and "commented=#11" in dedupe.stdout.splitlines()
     publisher.gh.answer("issue", "list", stdout="[]")
 
-    assert call_notify("publication", "timed_out", "wait timed out", published="").returncode == 0
+    ev_empty = tmp_path / "empty.json"
+    ev_empty.write_bytes(json.dumps(_publication_evidence(partial=False)).encode("utf-8"))
+    empty_verdict = _kv(
+        _release("verify-publication", "--target", "1.2.3", "--evidence", str(ev_empty)).stdout
+    )
+    assert empty_verdict["verdict"] == "fail" and empty_verdict["published"] == ""
+    assert (
+        call_notify(
+            "publication", "timed_out", "wait timed out", published=empty_verdict["published"]
+        ).returncode
+        == 0
+    )
     assert "Published surfaces: none (verified)" in (publisher.gh.calls()[-1].input or "")
     assert call_notify("tag", "uncertain", "remote tag state unknown").returncode == 0
     assert "Published surfaces: unknown (publication evidence could not be gathered)" in (
@@ -1628,41 +1639,44 @@ def test_notify_blocker_records_published_surfaces_from_verdict_and_unknown(
     assert blocked.returncode == 2 and len(publisher.gh.calls()) == before
 
 
-def _install_git_observer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+def _install_git_fake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[PathToolFake, Path]:
     import shutil
 
     real_git = shutil.which("git")
     assert real_git is not None
-    wrap_dir, log_file, mode_file = tmp_path / "gitwrap", tmp_path / "git.jsonl", tmp_path / "mode"
-    wrap_dir.mkdir()
+    mode_file = tmp_path / "git-mode"
     script = (
-        f"#!{sys.executable}\n"
-        "import json, subprocess, sys\nfrom pathlib import Path\n"
-        f"real_git, log, mode_f = {real_git!r}, Path({str(log_file)!r}), Path({str(mode_file)!r})\n"
-        "args = sys.argv[1:]\n"
-        "with log.open('a', encoding='utf-8') as f: f.write(json.dumps(args) + '\\n')\n"
+        "from pathlib import Path\nimport subprocess\n"
+        f"real_git, mode_f = {real_git!r}, Path({str(mode_file)!r})\n"
         "mode = mode_f.read_text(encoding='utf-8').strip() if mode_f.exists() else ''\n"
         "if 'push' in args and mode == 'reject-push':\n"
-        "    sys.stderr.write('remote rejected\\n'); raise SystemExit(1)\n"
-        "if 'ls-remote' in args and mode == 'fail-ls-remote':\n"
-        "    sys.stderr.write('network unreachable\\n'); raise SystemExit(128)\n"
-        "res = subprocess.run([real_git, *args])\n"
-        "if 'push' in args and mode == 'fail-after-push':\n"
-        "    sys.stderr.write('connection reset after push\\n'); raise SystemExit(1)\n"
-        "raise SystemExit(res.returncode)\n"
+        "    stderr, returncode = 'remote rejected\\n', 1\n"
+        "elif 'ls-remote' in args and mode == 'fail-ls-remote':\n"
+        "    stderr, returncode = 'network unreachable\\n', 128\n"
+        "else:\n"
+        "    res = subprocess.run([real_git, *args], capture_output=True, text=True, timeout=30)\n"
+        "    stdout, stderr, returncode = res.stdout, res.stderr, res.returncode\n"
+        "    if 'push' in args and mode == 'fail-after-push':\n"
+        "        stderr, returncode = stderr + 'connection reset after push\\n', 1\n"
     )
-    wrapper = wrap_dir / "git"
-    wrapper.write_bytes(script.encode("utf-8"))
-    wrapper.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{wrap_dir}{os.pathsep}{os.environ['PATH']}")
-    return log_file, mode_file
+    git_fake = PathToolFake.install(tmp_path / "gitbin", "git", monkeypatch)
+    git_fake.answer(script=script)
+    return git_fake, mode_file
 
 
-def _git_pushes(log_file: Path) -> list[list[str]]:
-    if not log_file.exists():
-        return []
-    lines = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln]
-    return [argv for argv in lines if "push" in argv]
+def _git_pushes(git_fake: PathToolFake) -> list[list[str]]:
+    return [call.args for call in git_fake.calls() if "push" in call.args]
+
+
+def _shallow_clone(tmp_path: Path, origin: Path) -> Path:
+    git(origin, "config", "uploadpack.allowReachableSHA1InWant", "true")
+    shallow = tmp_path / "shallow"
+    git(
+        tmp_path, "clone", "--depth=1", "--branch", "main", origin.resolve().as_uri(), str(shallow)
+    )
+    return shallow
 
 
 @_TOOLS_BY_NAME
@@ -1672,39 +1686,37 @@ def test_push_tag_creates_annotated_tag_and_reconciles_without_retry(
     publisher = _publisher(tmp_path, monkeypatch)
     cand = git(publisher.repo, "rev-parse", "HEAD~1")
     head = git(publisher.repo, "rev-parse", "HEAD")
-    log_file, mode_file = _install_git_observer(tmp_path, monkeypatch)
+    shallow = _shallow_clone(tmp_path, publisher.origin)
+    git_fake, mode_file = _install_git_fake(tmp_path, monkeypatch)
 
-    prep = _release(
-        "--repo", str(publisher.repo), "prepare-tag", "--target", "1.2.3", "--commit", cand
-    )
+    # Shallow clone lacks ancestor candidate commit; prepare-tag fetches it from origin.
+    prep = _release("--repo", str(shallow), "prepare-tag", "--target", "1.2.3", "--commit", cand)
     assert prep.returncode == 0, prep.stderr
-    assert _git_pushes(log_file) == []
-    assert git(publisher.repo, "cat-file", "-t", "refs/tags/v1.2.3") == "tag"
-    assert git(publisher.repo, "rev-parse", "refs/tags/v1.2.3^{commit}") == cand
+    assert _git_pushes(git_fake) == []
+    assert git(shallow, "cat-file", "-t", "refs/tags/v1.2.3") == "tag"
+    assert git(shallow, "rev-parse", "refs/tags/v1.2.3^{commit}") == cand
     assert "booley-release[bot]" in git(
-        publisher.repo, "for-each-ref", "--format=%(taggername)", "refs/tags/v1.2.3"
+        shallow, "for-each-ref", "--format=%(taggername)", "refs/tags/v1.2.3"
     )
 
-    pushed = _release(
-        "--repo", str(publisher.repo), "push-tag", "--target", "1.2.3", "--commit", cand
-    )
+    pushed = _release("--repo", str(shallow), "push-tag", "--target", "1.2.3", "--commit", cand)
     assert pushed.returncode == 0, pushed.stderr
     assert _kv(pushed.stdout)["tagged"] == "true" and _kv(pushed.stdout)["reconciled"] == "false"
     assert git(publisher.origin, "rev-parse", "refs/tags/v1.2.3^{commit}") == cand
 
     # Failed push where tag landed on origin reconciles as tagged=true without retrying push.
     mode_file.write_bytes(b"fail-after-push")
-    before_pushes = len(_git_pushes(log_file))
+    before_pushes = len(_git_pushes(git_fake))
     rec = _release(
         "--repo", str(publisher.repo), "push-tag", "--target", "1.2.4", "--commit", cand
     )
     assert rec.returncode == 0, rec.stderr
     assert _kv(rec.stdout)["tagged"] == "true" and _kv(rec.stdout)["reconciled"] == "true"
-    assert len(_git_pushes(log_file)) == before_pushes + 1
-    assert "--force" not in _git_pushes(log_file)[-1] and "-f" not in _git_pushes(log_file)[-1]
+    assert len(_git_pushes(git_fake)) == before_pushes + 1
+    assert "--force" not in _git_pushes(git_fake)[-1] and "-f" not in _git_pushes(git_fake)[-1]
 
     # --reconcile-only confirms landed tag with zero push calls and returns uncertain on mismatch/unreadable.
-    before_pushes = len(_git_pushes(log_file))
+    before_pushes = len(_git_pushes(git_fake))
     mode_file.write_bytes(b"")
     ro = _release(
         "--repo",
@@ -1719,7 +1731,7 @@ def test_push_tag_creates_annotated_tag_and_reconciles_without_retry(
     assert (
         ro.returncode == 0
         and _kv(ro.stdout)["tagged"] == "true"
-        and len(_git_pushes(log_file)) == before_pushes
+        and len(_git_pushes(git_fake)) == before_pushes
     )
     wrong = _release(
         "--repo",
@@ -1751,10 +1763,14 @@ def test_push_tag_creates_annotated_tag_and_reconciles_without_retry(
     )
     assert unreach.returncode == 0 and _kv(unreach.stdout)["tagged"] == "uncertain"
 
-    bad = _release(
-        "--repo", str(publisher.repo), "prepare-tag", "--target", "1.2.6", "--commit", "not-a-sha"
-    )
-    assert bad.returncode == 2
+    before_pushes = len(_git_pushes(git_fake))
+    mode_file.write_bytes(b"")
+    for bad_commit in ("not-a-sha", "0" * 40):
+        bad = _release(
+            "--repo", str(shallow), "prepare-tag", "--target", "1.2.6", "--commit", bad_commit
+        )
+        assert bad.returncode == 2
+    assert len(_git_pushes(git_fake)) == before_pushes
 
 
 def _pr_payload(

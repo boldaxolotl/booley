@@ -367,8 +367,6 @@ def notify(
 
 def _validate_tag_args(target: str, commit: str) -> str:
     parsed = parse_stable_version(target)
-    if str(parsed) != target:
-        raise ValueError(f"target must be canonical X.Y.Z, got {target!r}")
     if release_readiness.COMMIT.fullmatch(commit) is None:
         raise ValueError(f"commit must be a 40-hex commit SHA, got {commit!r}")
     return f"v{parsed}"
@@ -468,7 +466,8 @@ def _is_allowlisted_release_branch(branch: str) -> bool:
         return False
     version = branch.removeprefix("release/")
     try:
-        return str(parse_stable_version(version)) == version
+        parse_stable_version(version)
+        return True
     except ValueError:
         return False
 

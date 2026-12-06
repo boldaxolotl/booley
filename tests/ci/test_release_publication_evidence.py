@@ -476,3 +476,38 @@ def test_wait_publication_polls_both_workflows_handles_timeout_and_rejects_wrong
                 sleep=lambda _: None,
             )
         assert len(err_fake.requests) == max_calls
+
+
+def test_gather_and_verify_handles_queued_run_with_null_started_at(fake: HttpsOpenerFake) -> None:
+    """A queued run with run_started_at=null still gathers already-published surfaces."""
+    fake.answers[_DOCKER] = Answer(
+        {
+            "workflow_runs": [
+                {
+                    "id": 23,
+                    "path": ".github/workflows/docker-publish.yml",
+                    "event": "push",
+                    "head_branch": "v1.2.10",
+                    "head_sha": _COMMIT,
+                    "status": "queued",
+                    "conclusion": None,
+                    "created_at": "2026-11-30T10:00:00Z",
+                    "run_started_at": None,
+                }
+            ]
+        }
+    )
+    fake.answers[f"{_G}/actions/runs/23/jobs?filter=latest&per_page=100"] = Answer({"jobs": []})
+    fake.answers[_MANIFEST] = _UNKNOWN
+    fake.answers[_RISCV] = _UNKNOWN
+
+    record = _gather(fake)
+    assert record["docker_publish_run"] == {
+        "conclusion": None,
+        "started_at": "2026-11-30T10:00:00Z",
+        "commit": _COMMIT,
+    }
+    verdict = _script("release_publication").verify(record, "1.2.10")
+    assert not verdict.passed
+    assert "PyPI release booley-rtl 1.2.10" in verdict.published
+    assert "GitHub Release v1.2.10" in verdict.published
