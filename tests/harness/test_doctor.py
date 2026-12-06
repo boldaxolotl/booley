@@ -5229,8 +5229,7 @@ def _respelled_policy(spelling: dict[str, str]) -> str:
 def test_missing_gitignore_patterns_compare_anchored_spellings(
     spelling: dict[str, str], missing: list[str]
 ) -> None:
-    # `worktrees/` matches at any depth; `/worktrees/` only at the top; a slash inside makes both
-    # spellings equivalent.
+    # `worktrees/` matches at any depth; `/worktrees/` only at the top.
     content = _respelled_policy(spelling)
 
     assert sorted(project_gitignore.missing_gitignore_patterns(content)) == sorted(missing)

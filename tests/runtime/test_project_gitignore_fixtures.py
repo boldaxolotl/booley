@@ -18,6 +18,19 @@ def test_the_policy_reports_nothing_missing_from_itself() -> None:
     assert missing_gitignore_patterns(PROJECT_GITIGNORE) == []
 
 
+def test_nested_gitignore_patterns_treat_leading_slash_as_equivalent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from booley.runtime import project_gitignore as policy
+
+    monkeypatch.setattr(policy, "PROJECT_GITIGNORE_PATTERNS", ("sub/dir/",))
+    assert missing_gitignore_patterns("/sub/dir/\n") == []
+    assert missing_gitignore_patterns("sub/dir/\n") == []
+
+    monkeypatch.setattr(policy, "PROJECT_GITIGNORE_PATTERNS", ("/sub/dir/",))
+    assert missing_gitignore_patterns("sub/dir/\n") == []
+
+
 def test_managed_patterns_classify_through_the_booley_directory_table() -> None:
     from booley.runtime.project_gitignore import is_common_state_pattern, is_project_transient_path
 
