@@ -617,3 +617,119 @@ def test_riscv_runtime_contract_requires_both_offline_isa_volumes() -> None:
     for volume in ("unprivileged", "privileged"):
         for extension in ("pdf", "html"):
             assert f"/opt/riscv-docs/riscv-isa-{volume}.{extension}" in docs
+
+
+def _make_riscv_contract_tree(root: Path, gcc_version: str) -> None:
+    bin_dir, target_bin = root / "bin", root / "riscv-none-elf/bin"
+    bin_dir.mkdir(parents=True)
+    target_bin.mkdir(parents=True)
+    for left, right in (("c++", "g++"), ("gcc", f"gcc-{gcc_version}"), ("ld", "ld.bfd")):
+        orig = bin_dir / f"riscv-none-elf-{left}"
+        orig.write_bytes(left.encode())
+        os.link(orig, bin_dir / f"riscv-none-elf-{right}")
+    h = ("ar", "as", "ld", "ld.bfd", "nm", "objcopy", "objdump", "ranlib", "readelf", "strip")
+    for helper in h:
+        orig = bin_dir / f"riscv-none-elf-{helper}"
+        if not orig.exists():
+            orig.write_bytes(helper.encode())
+        os.link(orig, target_bin / helper)
+    (bin_dir / "riscv32-unknown-elf-gcc").symlink_to(bin_dir / "riscv-none-elf-gcc")
+    for idx in range(32):
+        sub = root / "riscv-none-elf/lib" / f"m{idx:02d}"
+        sub.mkdir(parents=True)
+        (sub / "libc.a").write_bytes(f"c-{idx}".encode())
+        os.link(sub / "libc.a", sub / "libg.a")
+        (sub / "libc_nano.a").write_bytes(f"n-{idx}".encode())
+        if idx < 22:
+            os.link(sub / "libc_nano.a", sub / "libg_nano.a")
+        else:
+            (sub / "libg_nano.a").write_bytes(f"diff-{idx}".encode())
+    for rel in (
+        "lib/python3.13",
+        f"lib/gcc/riscv-none-elf/{gcc_version}/plugin",
+        f"libexec/gcc/riscv-none-elf/{gcc_version}",
+    ):
+        (root / rel).mkdir(parents=True)
+    (root / "lib/python3.13/os.pyc").write_bytes(b"pyc")
+
+
+def _run_probe(command: str, env: dict[str, str] | None = None) -> int:
+    return run_bounded_child(
+        ["bash", "-euo", "pipefail", "-c", command], env=env, check=False
+    ).returncode
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
+def test_riscv_xpack_contract_probes_enforce_pruning_symlinks_and_nano_links(
+    tmp_path: Path,
+) -> None:
+    standard = image_contract.load_contract(CONTRACT, "standard")
+    riscv = image_contract.load_contract(CONTRACT, "riscv")
+    probes = {probe["name"]: probe["command"] for probe in riscv["probes"]}
+    prune_name = "xPack unused components pruned and bin symlinks resolve"
+    assert prune_name in probes, f"missing probe: {prune_name}"
+    df = (DOCKER_DIR / "Dockerfile.riscv").read_text(encoding="utf-8")
+    ver = dockerfile_syntax.argument_default(df, "XPACK_GCC_VERSION").rsplit("-", 1)[0]
+    root = tmp_path / "opt-riscv"
+    _make_riscv_contract_tree(root, ver)
+    dup_cmd = probes["xPack duplicate files share storage"].replace("/opt/riscv", str(root))
+    prune_cmd = probes[prune_name].replace("/opt/riscv", str(root))
+    assert _run_probe(dup_cmd) == 0 and _run_probe(prune_cmd) == 0
+    nano_dup = root / "riscv-none-elf/lib/m00/libg_nano.a"
+    nano_dup.unlink()
+    nano_dup.write_bytes((root / "riscv-none-elf/lib/m00/libc_nano.a").read_bytes())
+    assert _run_probe(dup_cmd) != 0
+    nano_dup.unlink()
+    os.link(root / "riscv-none-elf/lib/m00/libc_nano.a", nano_dup)
+    for bad in (root / "bin/riscv-none-elf-lto-dump", root / "lib/python3.13/test/x.py"):
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"bad")
+        assert _run_probe(prune_cmd) != 0
+        bad.unlink()
+    (root / "lib/python3.13/test").rmdir()
+    (root / "bin/riscv32-unknown-elf-gfortran").symlink_to(root / "bin/missing")
+    assert _run_probe(prune_cmd) != 0
+    riscv_groups = [g for g in riscv["hard_link_groups"] if g not in standard["hard_link_groups"]]
+    assert riscv_groups and all(any("libg_nano.a" in p for p in g) for g in riscv_groups)
+    linked: list[Entry] = [(o.lstrip("/"), "file", "") for o, _ in riscv_groups] + [
+        (d.lstrip("/"), "hardlink", o.lstrip("/")) for o, d in riscv_groups
+    ]
+    copied: list[Entry] = [(p.lstrip("/"), "file", "") for g in riscv_groups for p in g]
+    assert image_contract.audit_layer_links(_archive([(linked, "none")]), riscv_groups)[1] == []
+    assert image_contract.audit_layer_links(_archive([(copied, "none")]), riscv_groups)[1]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
+def test_riscv_multilib_probe_exercises_nano_lto_and_gdb_across_triples(tmp_path: Path) -> None:
+    riscv = image_contract.load_contract(CONTRACT, "riscv")
+    probe = next(
+        p["command"] for p in riscv["probes"] if p["name"] == "RISC-V multilib C and C++ links"
+    )
+    stub_bin, log = tmp_path / "bin", tmp_path / "calls.log"
+    stub_bin.mkdir()
+    stub_body = (
+        f'#!/bin/sh\nprintf "%s %s\\n" "$(basename "$0")" "$*" >> "{log}"\n'
+        'if [ "$1" = "-print-multi-lib" ]; then seq 1 32; exit 0; fi\n'
+        'prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then : > "$a"; fi; prev="$a"; done\n'
+    )
+    triples = ("riscv-none-elf", "riscv32-unknown-elf", "riscv64-unknown-elf")
+    gdb_tools = ("riscv-none-elf-gdb", "riscv-none-elf-gdb-py3")
+    for name in (*(f"{t}-{c}" for t in triples for c in ("gcc", "g++")), *gdb_tools):
+        (stub_bin / name).write_text(stub_body, encoding="utf-8")
+        (stub_bin / name).chmod(0o755)
+    env = {**os.environ, "PATH": f"{stub_bin}{os.pathsep}{os.environ['PATH']}"}
+    assert _run_probe(probe, env=env) == 0
+    calls = log.read_text(encoding="utf-8").splitlines()
+    for triple in triples:
+        for compiler in ("gcc", "g++"):
+            assert any(
+                line.startswith(f"{triple}-{compiler} ")
+                and "--specs=nano.specs" in line
+                and "-flto" in line
+                for line in calls
+            ), f"missing nano+lto call for {triple}-{compiler}"
+    assert any("-g " in line and "--specs=nano.specs" in line for line in calls)
+    assert any(line.startswith("riscv-none-elf-gdb ") for line in calls)
+    assert any(line.startswith("riscv-none-elf-gdb-py3 ") for line in calls)
+    (stub_bin / "riscv-none-elf-gdb-py3").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    assert _run_probe(probe, env=env) != 0

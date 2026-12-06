@@ -623,3 +623,118 @@ def test_agent_policy_probe_derives_node_and_npm_from_the_packaged_recipe() -> N
         dockerfile_syntax.argument_default(base, "NODE_VERSION"),
         dockerfile_syntax.argument_default(base, "NPM_VERSION"),
     )
+
+
+def _add_tar_bytes(tar: tarfile.TarFile, name: str, data: bytes, mode: int = 0o644) -> None:
+    info = tarfile.TarInfo(f"xpack-riscv-none-elf-gcc/{name}")
+    info.size = len(data)
+    info.mode = mode
+    tar.addfile(info, io.BytesIO(data))
+
+
+_H = ("ar", "as", "ld", "ld.bfd", "nm", "objcopy", "objdump", "ranlib", "readelf", "strip")
+_XPACK_PY_PRUNED = ("test", "idlelib", "tkinter", "ensurepip")
+
+
+def _write_xpack_fixture(tarball: Path, gcc_version: str) -> None:
+    libexec = f"libexec/gcc/riscv-none-elf/{gcc_version}"
+    libgcc = f"lib/gcc/riscv-none-elf/{gcc_version}"
+    bins = ("gcc", f"gcc-{gcc_version}", "c++", "g++", "gdb", "gdb-py3", "gfortran", "lto-dump")
+    with tarfile.open(tarball, "w:gz") as tar:
+        for name in bins:
+            _add_tar_bytes(tar, f"bin/riscv-none-elf-{name}", b"#!/bin/sh\necho gcc\n", 0o755)
+        for helper in _H:
+            body = f"#!/bin/sh\n# {helper}\n".encode()
+            _add_tar_bytes(tar, f"bin/riscv-none-elf-{helper}", body, 0o755)
+            _add_tar_bytes(tar, f"riscv-none-elf/bin/{helper}", body, 0o755)
+        for idx in range(32):
+            sub = f"m{idx:02d}"
+            for base, dup, diff in (
+                ("libc.a", "libg.a", False),
+                ("libc_nano.a", "libg_nano.a", idx >= 22),
+            ):
+                data = f"{base}-{idx}".encode()
+                _add_tar_bytes(tar, f"riscv-none-elf/lib/{sub}/{base}", data)
+                _add_tar_bytes(tar, f"riscv-none-elf/lib/{sub}/{dup}", b"diff" if diff else data)
+            for rel in (
+                f"riscv-none-elf/lib/{sub}/libgfortran.a",
+                f"riscv-none-elf/lib/{sub}/libgfortran.spec",
+                f"{libgcc}/{sub}/finclude/m.mod",
+                f"{libgcc}/{sub}/libcaf_single.a",
+            ):
+                _add_tar_bytes(tar, rel, b"gf")
+        for rel in (
+            f"{libexec}/f951",
+            f"{libexec}/plugin/gengtype",
+            f"{libexec}/liblto_plugin.so",
+            f"{libgcc}/include/ISO_Fortran_binding.h",
+            f"{libgcc}/plugin/include/gcc-plugin.h",
+            f"{libgcc}/plugin/gtype.state",
+            f"{libgcc}/plugin/libcc1plugin.so",
+            "lib/python3.13/os.pyc",
+            *(f"lib/python3.13/{name}/x.py" for name in _XPACK_PY_PRUNED),
+        ):
+            _add_tar_bytes(tar, rel, b"payload")
+
+
+def _xpack_expected_paths(gcc_version: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    libexec, libgcc = (
+        f"libexec/gcc/riscv-none-elf/{gcc_version}",
+        f"lib/gcc/riscv-none-elf/{gcc_version}",
+    )
+    triples = ("riscv-none-elf", "riscv32-unknown-elf", "riscv64-unknown-elf")
+    absent = (
+        *(f"bin/{t}-{tool}" for t in triples for tool in ("gfortran", "lto-dump")),
+        f"{libexec}/f951",
+        f"{libexec}/plugin/gengtype",
+        f"{libgcc}/include/ISO_Fortran_binding.h",
+        f"{libgcc}/plugin/include",
+        f"{libgcc}/plugin/gtype.state",
+        *(f"lib/python3.13/{name}" for name in _XPACK_PY_PRUNED),
+    )
+    kept = (
+        "bin/riscv-none-elf-gdb",
+        "bin/riscv-none-elf-gdb-py3",
+        f"{libexec}/liblto_plugin.so",
+        f"{libgcc}/plugin/libcc1plugin.so",
+        "lib/python3.13/os.pyc",
+    )
+    return absent, kept
+
+
+@pytest.mark.skipif(os.name == "nt", reason="xPack install requires POSIX shell and tar")
+def test_riscv_xpack_install_prunes_unused_components_and_hardlinks_nano(tmp_path: Path) -> None:
+    text = (_DOCKER_DIR / "Dockerfile.riscv").read_text(encoding="utf-8")
+    release = dockerfile_syntax.argument_default(text, "XPACK_GCC_VERSION")
+    gcc_version = release.rsplit("-", 1)[0]
+    tarball, opt_riscv = tmp_path / "xpack.tar.gz", tmp_path / "opt-riscv"
+    _write_xpack_fixture(tarball, gcc_version)
+    install = (
+        next(
+            item.value
+            for item in logical_instructions(text)
+            if item.keyword == "RUN" and "Installing xPack RISC-V GNU toolchain" in item.value
+        )
+        .replace("/opt/riscv", str(opt_riscv))
+        .replace("/tmp/riscv-toolchain.tar.gz", str(tmp_path / "dl.tar.gz"))
+    )
+    env = {
+        **os.environ,
+        "XPACK_GCC_VERSION": release,
+        "XPACK_GCC_SHA256": hashlib.sha256(tarball.read_bytes()).hexdigest(),
+        "FIXTURE_TAR": str(tarball),
+    }
+    curl = 'curl() { for arg; do if [ "$arg" = "-o" ]; then shift; break; fi; shift; done; cp "$FIXTURE_TAR" "$1"; }; '
+    result = run_bounded_child(["sh", "-c", curl + install], env=env, check=False)
+    assert result.returncode == 0, result.stderr
+    absent, kept = _xpack_expected_paths(gcc_version)
+    for rel in absent:
+        assert not (opt_riscv / rel).exists() and not (opt_riscv / rel).is_symlink(), rel
+    assert all((opt_riscv / rel).exists() for rel in kept)
+    assert not [p for p in (opt_riscv / "bin").iterdir() if p.is_symlink() and not p.exists()]
+    for idx in range(32):
+        sub = opt_riscv / "riscv-none-elf/lib" / f"m{idx:02d}"
+        assert not (sub / "libgfortran.a").exists() and not (sub / "libgfortran.spec").exists()
+        assert ((sub / "libc_nano.a").stat().st_ino == (sub / "libg_nano.a").stat().st_ino) is (
+            idx < 22
+        ), idx
