@@ -10,10 +10,10 @@ from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
     ResolvedCoverageRecord,
-    authenticate_coverage_record_owner,
     encode_coverage_record_reference,
     resolve_coverage_record_reference,
 )
+from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
 from booley.flows.sim.record import (
     SIMULATION_PROJECTION_SCHEMA,
     OutcomeObservation,

@@ -37,18 +37,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.flows.sim.coverage_invocation", "booley.flows.sim.coverage_provenance")),
     frozenset(
         (
-            "booley.flows.sim.coverage_reference",
-            "booley.flows.sim.record",
-            "booley.flows.sim.record.coordinator",
-            "booley.flows.sim.record.inspection",
-            "booley.flows.sim.record.manifest_view",
-            "booley.flows.sim.record.outcome_view",
-            "booley.flows.sim.record.pre_sim_evidence",
-            "booley.flows.sim.record.store",
-        )
-    ),
-    frozenset(
-        (
             "booley.flows.sim.flow",
             "booley.flows.sim.flow_resume",
             "booley.flows.sim.record_invocation",
