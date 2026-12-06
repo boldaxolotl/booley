@@ -29,11 +29,11 @@ from booley.core.boundary import (
 from booley.core.egress_modes import declared_egress
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import matches_project_label
+from booley.core.timefmt import format_age, parse_timestamp
 from booley.runtime import devcontainer as dc
 from booley.runtime.host_docker import relay_docker
 from booley.runtime.platform_paths import host_path_from_docker_mount, same_host_path
 from booley.runtime.sandbox_apply import apply_steps, image_is_managed, shell_command
-from booley.runtime.timefmt import format_age, parse_timestamp
 
 _PROJECT_LISTING_FORMAT = (
     f'{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}'

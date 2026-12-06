@@ -12,8 +12,8 @@ import pytest
 from mcp import Client, MCPError
 from mcp.types import TextContent
 
+from booley.core.booley_dir import reset_cache
 from booley.mcp import catalog, server
-from booley.runtime.booley_dir import reset_cache
 from tests import mcp_runner_fake
 from tests.time_budget import hang_guard_s, scaled
 
@@ -375,7 +375,7 @@ def test_observation_generation_is_independent(project, monkeypatch):
         custom = write_endpoint(project)
         custom.write_text(
             custom.read_text()
-            + "\nfrom booley.runtime.booley_dir import resolve_booley_dir\n"
+            + "\nfrom booley.core.booley_dir import resolve_booley_dir\n"
             + f"assert str(resolve_booley_dir()) == {str(project)!r}\n"
         )
         await catalog.refresh()

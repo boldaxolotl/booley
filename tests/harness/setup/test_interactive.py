@@ -8,10 +8,10 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.harness import session_refresh
 from booley.harness.setup import interactive
 from booley.runtime import session_issuance
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.git import add_git_excludes
 from tests.fake_docker_executable import install_fake_docker
 from tests.git_support import repository

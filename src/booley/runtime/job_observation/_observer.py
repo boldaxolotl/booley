@@ -10,13 +10,13 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
+from booley.core.timefmt import parse_timestamp
 from booley.runtime import job_records, job_slots
 from booley.runtime.artifact_paths import available_paths
 from booley.runtime.job_observation._artifacts import JobArtifactCache
 from booley.runtime.job_observation._model import JobObservation, ObservationSnapshot
 from booley.runtime.job_observation._unfinished import UnfinishedIndex
 from booley.runtime.pid import ProcessIdentity, ProcessState, observe_process
-from booley.runtime.timefmt import parse_timestamp
 
 MAX_JOBS = 4096
 # Examine at most four times the projected record capacity before selecting newest records.

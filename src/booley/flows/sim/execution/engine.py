@@ -26,7 +26,7 @@ from booley.config.tests_toml_rules import (
     option_key,
     validate_env_table,
 )
-from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.flows import edam as edam_layer
 from booley.flows import source_paths
 from booley.flows.base import SubprocessResult
@@ -107,7 +107,6 @@ from booley.flows.target_test_plan_loading import load_target_test_plan, plusarg
 from booley.flows.terminal_progress import announce_unit, observe_source_names
 from booley.flows.test_runs import TestRun
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 

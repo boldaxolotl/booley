@@ -9,6 +9,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
+from booley.core.directories import safe_rmtree
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.coverage_progress import CoverageProgress
 from booley.flows.sim.coverage_record_store import load_coverage_record
@@ -21,7 +22,6 @@ from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.fusesoc import fusesoc_registry
 from booley.mcp.flow_adapter import flow_schema
-from booley.runtime.filesystem_utils import safe_rmtree
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution

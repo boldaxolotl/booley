@@ -32,12 +32,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.memory_admission import job_thread_count
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import current_job
 from booley.runtime.pid import is_pid_alive
 from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records
-from booley.runtime.timefmt import utc_now_rfc3339
 
 if TYPE_CHECKING:
     import resource
@@ -1100,7 +1100,7 @@ def _append_to_history(make_records: Callable[[], list[dict[str, Any]]]) -> None
         return
     booley_dir = _common_booley_dir.get()
     if booley_dir is None:
-        from booley.runtime.booley_dir import resolve_common_booley_dir
+        from booley.core.booley_dir import resolve_common_booley_dir
 
         try:
             booley_dir = resolve_common_booley_dir()

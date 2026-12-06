@@ -240,8 +240,8 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
     lands afterwards (an automatic Doctor still in flight).
     """
     from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+    from booley.core.booley_dir import reset_cache
     from booley.runtime import health
-    from booley.runtime.booley_dir import reset_cache
 
     booley_dir = sandbox.project / ".booley"
     booley_dir.mkdir(exist_ok=True)

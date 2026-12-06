@@ -129,7 +129,7 @@ Machine timestamps are second-resolution UTC RFC 3339 with a `Z` suffix:
 seconds, but new persisted values use the canonical form.
 
 Human-visible dates use uppercase English three-letter months regardless of
-process locale: `10 AUG 2026`. Use `booley.runtime.timefmt`; do not hand-roll
+process locale: `10 AUG 2026`. Use `booley.core.timefmt`; do not hand-roll
 another format string. Persisted diagnostic log prefixes, and the same
 prefixes echoed to the terminal, use the machine form instead, so events can be
 correlated across files.

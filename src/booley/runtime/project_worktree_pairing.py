@@ -9,10 +9,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.directories import safe_rmtree
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
-from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.docs_links import sandbox_doc_path
-from booley.runtime.filesystem_utils import safe_rmtree
 from booley.runtime.incontainer_git_identity import (
     GitIdentityError,
     apply_git_identity,

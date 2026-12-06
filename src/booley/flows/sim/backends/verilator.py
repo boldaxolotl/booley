@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.bwave.waveform_store import StreamingConversion
+from booley.core.directories import make_directories
 from booley.flows.run_log import write_run_log
 from booley.flows.sim.adapter_contract import (
     VERILATOR_CAPABILITIES,
@@ -51,7 +52,6 @@ from booley.flows.sim.config import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.result import format_infra_error
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.trace_session import TraceSession
-from booley.runtime.filesystem_utils import make_directories
 
 _publish_adapter_result = publish_native_adapter_result
 ADAPTER_CAPABILITIES = VERILATOR_CAPABILITIES

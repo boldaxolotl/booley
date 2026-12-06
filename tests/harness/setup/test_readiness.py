@@ -7,12 +7,12 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
+from booley.core.booley_dir import reset_cache, resolve_booley_dir
 from booley.core.host_shell import quote_arg
 from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.harness.setup.project_origin import record_scaffold_origin
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
-from booley.runtime.booley_dir import reset_cache, resolve_booley_dir
 from booley.runtime.paths import skills_dir
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot

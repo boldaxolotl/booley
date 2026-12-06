@@ -590,8 +590,8 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
     In the Sandbox ``BOOLEY_DIR`` selects the Main Booley Directory, but the
     baseline of a worktree must still be built from the worktree's own files.
     """
+    from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
     from booley.evidence.acceptance import PairedProjectBaseline
-    from booley.runtime.booley_dir import reset_cache, resolve_checkout_booley_dir
     from booley.runtime.worktree_evidence import untracked_common_paths
     from tests.booley_checkouts_support import linked_worktree
 
@@ -626,7 +626,7 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
 
 
 def test_nonstealth_ignored_project_baseline_keeps_live_tests_resolution(tmp_path: Path) -> None:
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
+    from booley.core.booley_dir import resolve_checkout_booley_dir
 
     _init_repo(tmp_path)
     (tmp_path / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
@@ -769,7 +769,7 @@ def test_standalone_project_baseline_failure_cleans_worktree(tmp_path, monkeypat
 
 
 def _link_project_checkout(tmp_path: Path, project: Path) -> None:
-    from booley.runtime.filesystem_utils import safe_rmtree
+    from booley.core.directories import safe_rmtree
 
     source = tmp_path / "paired-owner"
     _git(project, "clone", "-q", "-c", "core.symlinks=true", str(project), str(source))

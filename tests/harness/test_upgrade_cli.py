@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.harness import incontainer_register, upgrade_cli, upgrade_review
 from booley.runtime import sandbox_apply
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.sandbox_venue_fake import place

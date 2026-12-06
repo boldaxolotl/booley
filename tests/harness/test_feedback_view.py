@@ -6,10 +6,10 @@ import sys
 
 import pytest
 
+from booley.core import booley_dir as booley_dir_mod
 from booley.feedback.findings import Finding, append, read_log
 from booley.harness import booley
 from booley.presentation import colors
-from booley.runtime import booley_dir as booley_dir_mod
 
 _CREATED = "2026-01-01T00:00:00Z"
 _EMOJI = "🔴🟡🔵💬📣✅"

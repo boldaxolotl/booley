@@ -8,8 +8,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core.booley_dir import resolve_common_booley_dir
 from booley.harness import upgrade_review
-from booley.runtime.booley_dir import resolve_common_booley_dir
 from booley.runtime.sandbox_apply import in_sandbox_steps
 
 

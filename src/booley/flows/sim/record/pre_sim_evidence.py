@@ -9,12 +9,12 @@ from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim import faults
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.execution.contract import PreSimEvidence, PreSimScopeStoppedError
 from booley.flows.sim.execution.pre_sim_reporting import pre_sim_document
 from booley.runtime.supervised_execution import current_supervised_execution
-from booley.runtime.timefmt import utc_now_rfc3339
 
 from .codec import MANIFEST_MAX_BYTES, SimulationRecordIntegrityError, canonical_json_bytes
 from .model import FrozenJson, SimulationRecordDocument

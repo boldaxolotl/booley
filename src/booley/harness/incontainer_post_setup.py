@@ -9,8 +9,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.harness import worktree_cmd
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
 # Names the log beside those of the prepared worktrees.
 MAIN_CHECKOUT_LOG = "main-checkout"

@@ -5,7 +5,7 @@ status: accepted
 # Use `.booley/` as the Booley Directory
 
 The Booley Directory is `.booley/`; its selection variable is `BOOLEY_DIR` and
-its Python interface is `booley.runtime.booley_dir`. Project Root retains its
+its Python interface is `booley.core.booley_dir`. Project Root retains its
 name. Aligning the on-disk name with the shared vocabulary avoids confusing
 Project Root with the directory holding Booley inputs and local state (#1361).
 

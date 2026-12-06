@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.core.boundary import as_int
+from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
     RUNTIME_EXECUTION_ENV,
@@ -34,7 +35,6 @@ from booley.runtime.pid import (
     observe_process,
 )
 from booley.runtime.process_tree import descendant_pids
-from booley.runtime.timefmt import utc_now_rfc3339
 
 _POLL_SECONDS = 0.05
 _PF_KTHREAD = 0x00200000

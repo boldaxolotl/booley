@@ -24,9 +24,9 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.directories import safe_rmtree
 from booley.core.process_identity import ProcessIdentity
 
-from .filesystem_utils import safe_rmtree
 from .pid import DEAD, REUSED, ZOMBIE, capture_process_identity, observe_process
 
 logger = logging.getLogger(__name__)

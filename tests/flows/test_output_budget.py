@@ -36,10 +36,9 @@ def test_stream_budgets_match_actual_mcp_server(monkeypatch, value, expected):
         else:
             monkeypatch.setenv(variable, value)
     assert mcp_stdout_budget() == expected
-    # Private seam: the MCP server's limits are module internals of report
-    # encoding; this sync check (#1120) compares both readers on one environment.
-    assert mcp_stderr_budget() == report_encoding._max_stderr_bytes()
-    assert mcp_stdout_budget() == report_encoding._max_stdout_bytes()
+    # Sync check (#1120): both readers must agree on one environment.
+    assert mcp_stderr_budget() == report_encoding.max_stderr_bytes()
+    assert mcp_stdout_budget() == report_encoding.max_stdout_bytes()
 
 
 @pytest.mark.parametrize(

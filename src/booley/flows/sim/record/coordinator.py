@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
-from booley.core.booley_dir import main_booley_dir_of
+from booley.core.booley_dir import main_booley_dir_of, resolve_checkout_booley_dir
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.sim import faults
 from booley.flows.sim.build_session import SimulationBuildLeaseStoppedError
@@ -31,7 +31,6 @@ from booley.flows.sim.record_reports import (
     target_report_directory,
 )
 from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.endpoint_execution import (
     note_final_work_item_oom_kill,
     work_item_attempt_requeues,

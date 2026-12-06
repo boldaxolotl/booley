@@ -19,9 +19,9 @@ from typing import cast
 
 from booley.config.feature_flags import feature_enabled, readable_features
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
 from booley.flows.sim.record_reports import is_report_link, simulation_record_invocation_lock
-from booley.runtime.filesystem_utils import make_directories
 
 from .codec import SimulationRecordIntegrityError, canonical_json_bytes
 from .model import SimulationRecordManifest

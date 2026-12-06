@@ -12,9 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.booley_layout import require_current_layout
-from booley.runtime.booley_dir import BOOLEY_DIR_NAME
-from booley.runtime.filesystem_utils import safe_rmtree
+from booley.core.directories import safe_rmtree
 from booley.runtime.project_repositories import (
     GitDirectoryInspectionError,
     git_directories,

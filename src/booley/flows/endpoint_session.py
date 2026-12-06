@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from booley.core.directories import run_roots
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.endpoint_cli import runtime_report_root
 from booley.flows.endpoint_reporting import (
@@ -28,7 +29,6 @@ from booley.runtime.exception_diagnostics import (
     print_exception_diagnostic,
     write_exception_diagnostic,
 )
-from booley.runtime.filesystem_utils import run_roots
 
 if TYPE_CHECKING:
     from booley.flows.endpoint_state import EndpointState
@@ -56,7 +56,7 @@ def _apply_pre_state_gate(endpoint: EndpointState) -> EndpointOutcome | None:
 
 
 def _booley_dir_report_root(endpoint_kind: str, work_dir: Path) -> Path:
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
+    from booley.core.booley_dir import resolve_checkout_booley_dir
 
     leaf = "flow-reports" if endpoint_kind == "flow" else "mcp-tool-reports"
     return resolve_checkout_booley_dir(work_dir) / leaf
@@ -110,7 +110,7 @@ def _prepare_endpoint_report_root(endpoint: EndpointState) -> EndpointOutcome | 
 
 def _record_run_roots(endpoint: EndpointState) -> None:
     """Remember the checkout and its existing Booley Directory, which the run must not recreate."""
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
+    from booley.core.booley_dir import resolve_checkout_booley_dir
 
     checkout = Path(endpoint.args.work_dir).absolute()
     booley_dir: Path | None

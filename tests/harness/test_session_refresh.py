@@ -459,7 +459,7 @@ def test_start_failure_names_what_is_left_then_rerun_converges(
 @pytest.fixture
 def project_local_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     """Drop the harness-wide BOOLEY_DIR so ``issued`` uses its own Project data."""
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     monkeypatch.delenv("BOOLEY_DIR")
     reset_cache()
@@ -796,7 +796,7 @@ def test_image_gc_deferral_does_not_block_completed_refresh(
 def test_finalization_reconciles_git_excludes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, excluded: list[str]
 ) -> None:
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     project = repository(tmp_path / "project")
     source = project / ".booley"

@@ -60,6 +60,7 @@ from pathlib import Path
 
 from booley.config.tests_toml_rules import VERILATOR_SEED_OPTION
 from booley.core.boundary import BoundaryError
+from booley.core.directories import make_directories
 from booley.flows.run_log import write_run_log
 from booley.flows.sim.adapter_contract import (
     COCOTB_CAPABILITIES,
@@ -111,7 +112,6 @@ from booley.flows.sim.result import (
 )
 from booley.flows.sim.run_guard import DEFAULT_SIM_TIME_GRACE_S, find_sim_time_stall
 from booley.flows.sim.trace_session import TraceSession
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.python_artifacts import python_artifact_root, relocate_python_artifacts
 
 ADAPTER_CAPABILITIES = COCOTB_CAPABILITIES

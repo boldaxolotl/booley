@@ -32,9 +32,9 @@ from pathlib import Path
 
 from booley.core.boundary import as_int
 from booley.core.sandbox_detection import inside_session_runtime
+from booley.core.timefmt import format_human_date, format_human_datetime_safe
 from booley.feedback import redact as redact_mod
 from booley.feedback.findings import BUCKET_TITLE, Finding, FindingsLog, read_log
-from booley.runtime.timefmt import format_human_date, format_human_datetime_safe
 
 #: The local report of entries logged by a setup run.
 SETUP_REPORT_NAME = "SETUP-REPORT.md"

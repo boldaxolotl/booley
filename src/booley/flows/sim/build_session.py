@@ -24,6 +24,7 @@ import yaml
 
 from booley.core.boundary import as_dict
 from booley.core.build_paths import work_root_for
+from booley.core.directories import make_directories
 from booley.core.file_hash import file_sha256
 from booley.core.file_lock import (
     LockTimeoutError,
@@ -37,7 +38,6 @@ from booley.flows.run_log import RUN_LOG_NAME
 from booley.flows.terminal_progress import announce_unit
 from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.stealth_cores import stealth_cores_enabled
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle

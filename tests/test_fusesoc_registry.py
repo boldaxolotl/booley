@@ -1211,7 +1211,7 @@ class TestResolveTargetHandleMocked:
 
     def test_fusesoc_setup_sees_the_checkouts_booley_dir(self, tmp_path, monkeypatch):
         """Generators run by ``fusesoc run --setup`` read the checkout's inputs, not Main's."""
-        from booley.runtime import booley_dir
+        from booley.core import booley_dir
 
         project = tmp_path / "proj"
         _write_core(project / "ip")

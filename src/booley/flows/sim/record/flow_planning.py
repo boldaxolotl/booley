@@ -10,6 +10,7 @@ from typing import cast
 from booley.config.project_config import load_test_configuration, lookup_target_section
 from booley.config.tests_toml_rules import parse_test_variants
 from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.config import (
     configured_run_cwd,
     own_run_cwd,
@@ -23,7 +24,6 @@ from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.execution.contract import SimulationPreview
 from booley.flows.sim.record_files import document_digest
 from booley.flows.test_runs import TestRun, TestRunLimitError, test_run_document
-from booley.runtime.timefmt import utc_now_rfc3339
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 
 from .codec import (

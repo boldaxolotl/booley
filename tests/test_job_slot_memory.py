@@ -13,6 +13,7 @@ from typing import Any, cast
 import pytest
 
 from booley.core.sharing_retry import read_file_bytes, write_file_text
+from booley.core.timefmt import rfc3339_from_epoch
 from booley.runtime import job_slots
 from booley.runtime.job_slots import (
     HOLDING,
@@ -23,7 +24,6 @@ from booley.runtime.job_slots import (
     SlotStore,
     TokenState,
 )
-from booley.runtime.timefmt import rfc3339_from_epoch
 from tests.job_slot_steps import held_gate
 from tests.sharing_error_support import hold_opens
 from tests.test_job_slots import (

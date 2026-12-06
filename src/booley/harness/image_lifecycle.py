@@ -18,6 +18,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NoReturn
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.timefmt import format_duration
 from booley.harness.setup.common import err, hint, info, warn
 from booley.harness.setup.docker_image import (
     DOCKER_IMAGE,
@@ -26,7 +28,6 @@ from booley.harness.setup.docker_image import (
 )
 from booley.runtime import image_lifecycle as runtime_lifecycle
 from booley.runtime import project_image
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.build_stamp import (
     embedded_official_release,
     embedded_payload_fingerprint,
@@ -76,7 +77,6 @@ from booley.runtime.image_provenance import (
 from booley.runtime.paths import docker_data_dir
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_resources import own_tag_snapshot, record_superseded_images
-from booley.runtime.timefmt import format_duration
 from booley.runtime.version_attribution import VersionOrigin
 
 logger = logging.getLogger(__name__)

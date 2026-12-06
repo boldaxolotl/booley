@@ -15,11 +15,12 @@ import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 
+from booley.core.booley_dir import resolve_booley_dir
+
 # ---------------------------------------------------------------------------
 # Predefined configurations (single source of truth)
 # ---------------------------------------------------------------------------
 from booley.core.config_paths import main_repository_root, resolve_toml
-from booley.runtime.booley_dir import resolve_booley_dir
 
 logger = logging.getLogger(__name__)
 

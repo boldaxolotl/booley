@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import importlib.util
 import re
 from pathlib import Path
@@ -276,6 +277,8 @@ def _resolved_import_from(module: str, is_package: bool, node: ast.ImportFrom) -
     if node.level == 0:
         return node.module
     package = module if is_package else module.rpartition(".")[0]
+    if not package:
+        return None
     parts = package.split(".")
     parents = node.level - 1
     if parents >= len(parts):
@@ -597,8 +600,37 @@ def test_contract_docstring_names_only_existing_functions(
     assert sorted(named - set(production_source.findings(_FUNCTION_SCAN))) == []
 
 
-def _is_retired_shim_module(target: str) -> bool:
-    return any(target == shim or target.startswith(f"{shim}.") for shim in _RETIRED_SHIM_MODULES)
+def _is_retired_module(target: str, retired_modules: frozenset[str]) -> bool:
+    return any(
+        target == retired or target.startswith(f"{retired}.") for retired in retired_modules
+    )
+
+
+def _retired_module_import_hits(
+    tree: ast.Module, module: str, is_package: bool, retired_modules: frozenset[str]
+) -> list[tuple[int, str]]:
+    """Flag imports targeting retired modules without requiring the files to exist."""
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            hits.extend(
+                (node.lineno, f"import {alias.name}")
+                for alias in node.names
+                if _is_retired_module(alias.name, retired_modules)
+            )
+        elif isinstance(node, ast.ImportFrom):
+            imported_from = _resolved_import_from(module, is_package, node)
+            if imported_from is None:
+                continue
+            if _is_retired_module(imported_from, retired_modules):
+                hits.append((node.lineno, f"from {imported_from}"))
+                continue
+            hits.extend(
+                (node.lineno, f"from {imported_from} import {alias.name}")
+                for alias in node.names
+                if _is_retired_module(f"{imported_from}.{alias.name}", retired_modules)
+            )
+    return hits
 
 
 def _retired_shim_import_scan(module: SourceModule, tree: ast.Module) -> list[str]:
@@ -607,27 +639,12 @@ def _retired_shim_import_scan(module: SourceModule, tree: ast.Module) -> list[st
 
 def _retired_shim_import_violations(tree: ast.Module, module: str, is_package: bool) -> list[str]:
     """Flag imports targeting a retired shim without requiring the shim file to exist."""
-    violations: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            violations.extend(
-                f"{module}:{node.lineno}: import {alias.name}"
-                for alias in node.names
-                if _is_retired_shim_module(alias.name)
-            )
-        elif isinstance(node, ast.ImportFrom):
-            imported_from = _resolved_import_from(module, is_package, node)
-            if imported_from is None:
-                continue
-            if _is_retired_shim_module(imported_from):
-                violations.append(f"{module}:{node.lineno}: from {imported_from}")
-                continue
-            violations.extend(
-                f"{module}:{node.lineno}: from {imported_from} import {alias.name}"
-                for alias in node.names
-                if _is_retired_shim_module(f"{imported_from}.{alias.name}")
-            )
-    return violations
+    return [
+        f"{module}:{lineno}: {detail}"
+        for lineno, detail in _retired_module_import_hits(
+            tree, module, is_package, _RETIRED_SHIM_MODULES
+        )
+    ]
 
 
 def _retired_shim_text_references() -> list[str]:
@@ -710,3 +727,90 @@ def test_retired_reexport_shim_import_gate(
     violations = _retired_shim_import_violations(ast.parse(source), module, is_package)
 
     assert bool(violations) is flagged
+
+
+def _module_identity_for_path(
+    path: Path, root: Path, package_root: str | None
+) -> tuple[str, bool]:
+    if package_root is None:
+        return "", False
+    rel_parts = path.relative_to(root).with_suffix("").parts
+    if rel_parts[-1] == "__init__":
+        return ".".join((package_root, *rel_parts[:-1])), True
+    return ".".join((package_root, *rel_parts)), False
+
+
+def _files_importing_retired_runtime_module(
+    root: Path, short_name: str, *, package_root: str | None = None
+) -> list[str]:
+    retired = frozenset({f"booley.runtime.{short_name}"})
+    importers: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        module, is_package = _module_identity_for_path(path, root, package_root)
+        rel_posix = path.relative_to(root).as_posix()
+        lines = dict.fromkeys(
+            lineno for lineno, _ in _retired_module_import_hits(tree, module, is_package, retired)
+        )
+        importers.extend(f"{rel_posix}:{lineno}" for lineno in lines)
+    return importers
+
+
+def test_retired_runtime_module_scanner_catches_seeded_imports(tmp_path: Path) -> None:
+    """The retired-module AST scanner catches absolute, package, and relative imports."""
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    (runtime_dir / "caller.py").write_text(
+        "import booley.runtime.timefmt\n"
+        "from booley.runtime import timefmt\n"
+        "from .timefmt import utc_now_rfc3339\n"
+        "from . import timefmt as tf\n",
+        encoding="utf-8",
+    )
+    assert _files_importing_retired_runtime_module(tmp_path, "timefmt", package_root="booley") == [
+        "runtime/caller.py:1",
+        "runtime/caller.py:2",
+        "runtime/caller.py:3",
+        "runtime/caller.py:4",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("short_name", "core_exports"),
+    [
+        pytest.param(
+            "timefmt",
+            (("booley.core.timefmt", ("utc_now_rfc3339", "format_human_date")),),
+            id="timefmt",
+        ),
+        pytest.param(
+            "booley_dir",
+            (("booley.core.booley_dir", ("contains", "runtime_dir", "checkout_runtime_dir")),),
+            id="booley_dir",
+        ),
+        pytest.param(
+            "filesystem_utils",
+            (
+                ("booley.core.directories", ("safe_rmtree",)),
+                ("booley.core.atomic_files", ("keep_unreadable",)),
+            ),
+            id="filesystem_utils",
+        ),
+    ],
+)
+def test_moved_core_utilities_have_no_runtime_shims_or_imports(
+    short_name: str, core_exports: tuple[tuple[str, tuple[str, ...]], ...]
+) -> None:
+    """Moved Core utilities have no Runtime shim modules or production/test imports."""
+    retired = f"booley.runtime.{short_name}"
+    assert importlib.util.find_spec(retired) is None, f"{retired} must be retired"
+    for owner_module, symbols in core_exports:
+        owner = importlib.import_module(owner_module)
+        missing = [name for name in symbols if not hasattr(owner, name)]
+        assert not missing, f"{owner_module} missing moved symbols: {missing}"
+    prod_importers = _files_importing_retired_runtime_module(
+        _SOURCE_ROOT, short_name, package_root="booley"
+    )
+    assert not prod_importers, f"Production code still imports {retired}: {prod_importers}"
+    test_importers = _files_importing_retired_runtime_module(_TESTS_ROOT, short_name)
+    assert not test_importers, f"Test code still imports {retired}: {test_importers}"

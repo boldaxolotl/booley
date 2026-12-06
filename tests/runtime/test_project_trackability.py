@@ -11,9 +11,9 @@ from tests.conftest import reset_git_command_config
 from tests.git_support import git
 from tests.sandbox_venue_fake import place
 
+from booley.core.booley_dir import reset_cache
 from booley.core.host_shell import quote_arg
 from booley.runtime import project_trackability as pt
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 
 

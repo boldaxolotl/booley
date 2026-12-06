@@ -7,10 +7,10 @@ import json
 
 import pytest
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows import job_resources
 from booley.harness import resources_cli
 from booley.runtime import resource_history
-from booley.runtime.timefmt import utc_now_rfc3339
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 
 SAMPLE = {

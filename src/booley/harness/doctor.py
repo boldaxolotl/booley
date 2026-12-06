@@ -63,6 +63,14 @@ from booley.config.gateway import (
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
 from booley.core import docker_cli
+from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
+    contains,
+    is_main_checkout,
+    resolve_authoritative_booley_dir,
+    resolve_checkout_booley_dir,
+    resolve_common_booley_dir,
+)
 from booley.core.booley_dir_parts import (
     RETIRED_GOALS_DIR,
     RETIRED_GOALSETS_DIR,
@@ -86,6 +94,7 @@ from booley.core.sandbox_layout import (
     T3_BROWSER_VERSION_RECORD,
     WORK_DIR,
 )
+from booley.core.timefmt import format_duration
 from booley.flows import runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.fpga import vivado_startup
@@ -140,14 +149,6 @@ from booley.runtime import handles as handle_maps
 from booley.runtime import host_docker as idk
 from booley.runtime import project_image as pi
 from booley.runtime.agent_errors import ModelUnavailableError
-from booley.runtime.booley_dir import (
-    BOOLEY_DIR_NAME,
-    contains,
-    is_main_checkout,
-    resolve_authoritative_booley_dir,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-)
 from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
 from booley.runtime.image_lifecycle import ImageLifecycleError, ProjectImageScope
 from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
@@ -160,7 +161,6 @@ from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.session_argv import exec_argv
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
-from booley.runtime.timefmt import format_duration
 from booley.runtime.worktree_evidence import untracked_common_paths
 from booley.runtime.worktree_snapshot import unclassified_paths
 from booley.targets.catalog import TargetCatalog
@@ -832,12 +832,12 @@ def record_manual_result(
 
 def run_doctor(args: argparse.Namespace, project_root: Path) -> int:
     """Run setup health checks."""
+    from booley.core.booley_dir import require_supported_layout
     from booley.core.booley_layout import (
         BOOLEY_DIR_NAME,
         BooleyLayoutError,
         SymlinkedBooleyDirError,
     )
-    from booley.runtime.booley_dir import require_supported_layout
 
     try:
         require_supported_layout(project_root)

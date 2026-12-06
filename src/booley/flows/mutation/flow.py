@@ -42,6 +42,7 @@ from urllib.parse import quote
 from booley.config.project_config import load_test_configuration_field
 from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
+from booley.core.directories import make_directories
 from booley.flows import artifacts as _artifacts
 from booley.flows import tool_runs
 from booley.flows.base import BuiltinFlow, SubprocessResult
@@ -119,7 +120,6 @@ from booley.runtime.endpoint_execution import (
     EXIT_SUCCESS,
     EndpointOutcome,
 )
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.platform_paths import posix_relpath
 from booley.runtime.python_artifacts import python_artifact_root, relocate_python_artifacts
 from booley.targets.catalog import TargetCatalog
