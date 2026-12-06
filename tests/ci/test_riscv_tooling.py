@@ -458,7 +458,10 @@ def test_shipped_contract_renders_tooling_checks() -> None:
 
     assert "tooling check failed: RISC-V tooling shared libraries resolve" in script
     assert "find /opt/riscv -type f" in script
-    assert "test -e /opt/riscv/lib/libriscv.so" in script
+    assert "test -e /opt/riscv/bin/spike" in script
+    assert "test -e /opt/riscv/bin/spike-dasm" in script
+    assert "tooling check failed: Spike payload pruned and binaries verified" in script
+    assert "test -e /opt/riscv/lib/libriscv.so" not in script
 
 
 def _resolve_cli(
