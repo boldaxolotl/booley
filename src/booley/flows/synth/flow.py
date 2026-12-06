@@ -19,7 +19,7 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
@@ -98,6 +98,7 @@ from booley.flows.synth.backends.yosys.core import (
     load_timing_config,
     resolve_frontend,
 )
+from booley.flows.synth.backends.yosys.discovery import DEFAULT_LIBERTY
 from booley.flows.synth.backends.yosys.parsing import parse_stat
 from booley.flows.synth.cli import SynthArguments
 from booley.flows.synth.mode import SynthMode, runs_openroad
@@ -120,6 +121,7 @@ from booley.targets.flow_names import config_section
 
 from .. import artifacts, edam
 from ..base import SubprocessResult
+from ..baseline_reuse import snapshot_matches_common
 from ..baseline_worktree import BaselineWorktreeError, baseline_worktree, git_full_sha
 from ..implementation_comparison import (
     ImplementationComparisonError,
@@ -138,9 +140,14 @@ from ..invocation import resolve_timeout_ms
 from ..run_evidence import build_flow_run_evidence
 from ..target_parameters import vlogdefine_args as _vlogdefine_args
 from ..target_parameters import vlogparam_specs
-from .implementation_report import build_synth_implementation_report
+from .implementation_report import (
+    build_synth_implementation_report,
+    synth_metrics_from_baseline_payload,
+)
 from .recipe import (
+    effective_ppa_settings,
     resolve_synth_mode,
+    synth_technology_snapshot,
     synthesis_recipe_args,
     synthesis_recipe_snapshot,
     synthesis_recipe_snapshot_fingerprint,
@@ -938,10 +945,18 @@ def _report_qor_detail(metrics: SynthMetrics) -> dict[str, Any]:
     }
 
 
-def _baseline_report_detail(metrics: SynthMetrics, baseline_ref: str) -> dict[str, Any]:
+def _baseline_report_detail(
+    metrics: SynthMetrics,
+    baseline_ref: str,
+    *,
+    reused: bool = False,
+    measurement_run_id: str | None = None,
+) -> dict[str, Any]:
     """Return the baseline subset used by per-target JSON reports."""
     return {
         "ref": baseline_ref,
+        "reused": reused,
+        "measurement_run_id": measurement_run_id,
         **_select_present(metrics.qor_detail(), _REPORT_BASELINE_FIELDS),
         **metrics.warning_detail(),
     }
@@ -1000,6 +1015,9 @@ def _aggregate_detail(
     current_results: dict[str, SynthMetrics],
     baseline_results: dict[str, SynthMetrics] | None = None,
     baseline_sha: str | None = None,
+    *,
+    baseline_reused: bool = False,
+    baseline_measurement_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Detail for the run-level ``asic_synthesize.json`` (SETUP-F-29b).
 
@@ -1020,6 +1038,8 @@ def _aggregate_detail(
         detail[tgt] = _target_summary(current_results[tgt], baseline_results.get(tgt))
     if baseline_sha:
         detail["baseline_ref"] = baseline_sha
+        detail["baseline_reused"] = baseline_reused
+        detail["baseline_measurement_run_id"] = baseline_measurement_run_id
     return detail
 
 
@@ -1108,6 +1128,9 @@ def _build_report_dict(
     baseline_ref: str | None,
     compute_delta: Any,
     eda_tool: str | None = None,
+    *,
+    baseline_reused: bool = False,
+    baseline_measurement_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the per-target report dict for JSON serialization.
 
@@ -1129,13 +1152,162 @@ def _build_report_dict(
     if metrics.openroad_reuse:
         report["openroad_reuse"] = dict(metrics.openroad_reuse)
     if baseline_metrics and baseline_ref:
-        report["baseline"] = _baseline_report_detail(baseline_metrics, baseline_ref)
+        report["baseline"] = _baseline_report_detail(
+            baseline_metrics,
+            baseline_ref,
+            reused=baseline_reused,
+            measurement_run_id=baseline_measurement_run_id,
+        )
         _add_report_deltas(report, metrics, baseline_metrics, compute_delta)
     if metrics.failure_output:
         report["failure_output"] = metrics.failure_output
     report["conditions"] = metrics.structural_detail()
     report.update(metrics.warning_detail())
     return report
+
+
+_SYNTH_SNAPSHOT_REQUIRED_KEYS = frozenset(
+    {
+        "schema",
+        "flow",
+        "target",
+        "vlnv",
+        "toplevel",
+        "parameters",
+        "recipe_args",
+        "effective_ppa_settings",
+        "constraints",
+        "technology",
+    }
+)
+_SYNTH_SNAPSHOT_OPTIONAL_KEYS = frozenset({"parameter_transport_revision"})
+_SYNTH_BOOL_FLAGS = frozenset(
+    {
+        "--flatten",
+        "--no-flatten",
+        "--generic-abc-before-mapping",
+        "--no-generic-abc-before-mapping",
+        "--repair-setup",
+        "--no-repair-setup",
+        "--repair-hold",
+        "--no-repair-hold",
+        "--gate-cloning",
+        "--no-gate-cloning",
+    }
+)
+_SYNTH_VALUE_FLAGS = frozenset(
+    {
+        "--ppa-profile",
+        "--abc-recipe",
+        "--abc-delay-ps",
+        "--utilization-pct",
+        "--placement-density",
+        "--setup-margin-ns",
+        "--repair-tns-percent",
+        "--synth-mode",
+        "--frontend",
+    }
+)
+_ALLOWED_SLANG_OPTIONS = frozenset({"--single-unit"})
+
+
+def _synth_recipe_args_eligible(recipe_args: Any) -> bool:
+    if not isinstance(recipe_args, list) or not all(isinstance(tok, str) for tok in recipe_args):
+        return False
+    idx = 0
+    while idx < len(recipe_args):
+        tok = recipe_args[idx]
+        if tok == "--abc-script" or tok.startswith("--abc-script="):
+            return False
+        if tok.startswith("--slang-option="):
+            if tok.removeprefix("--slang-option=") not in _ALLOWED_SLANG_OPTIONS:
+                return False
+            idx += 1
+        elif tok == "--slang-option":
+            if idx + 1 >= len(recipe_args) or recipe_args[idx + 1] not in _ALLOWED_SLANG_OPTIONS:
+                return False
+            idx += 2
+        elif tok in _SYNTH_BOOL_FLAGS:
+            idx += 1
+        elif tok in _SYNTH_VALUE_FLAGS and idx + 1 < len(recipe_args):
+            idx += 2
+        else:
+            return False
+    return True
+
+
+def _synth_physical_pdk_matches(
+    technology: Mapping[str, Any], current_tech: Mapping[str, Any]
+) -> bool:
+    if (
+        technology.get("physical_pdk") != "nangate45"
+        or technology.get("physical_fanout_policy") != "openroad-defaults-v2"
+    ):
+        return False
+    return all(
+        isinstance(val := technology.get(key), str) and bool(val) and current_tech.get(key) == val
+        for key in ("tech_lef_sha256", "stdcell_lef_sha256", "layer_rc_sha256")
+    )
+
+
+def _synth_technology_matches(technology: Any, mode: SynthMode) -> bool:
+    if not isinstance(technology, Mapping):
+        return False
+    stored_liberty = technology.get("liberty")
+    stored_lib_sha = technology.get("liberty_sha256")
+    if (
+        not isinstance(stored_liberty, str)
+        or not stored_liberty
+        or not isinstance(stored_lib_sha, str)
+        or not stored_lib_sha
+    ):
+        return False
+    current_tech = synth_technology_snapshot(mode)
+    if (
+        current_tech["liberty"] != stored_liberty
+        or current_tech["liberty_sha256"] != stored_lib_sha
+    ):
+        return False
+    env_dir = os.environ.get("PRJ_LIB_DIR")
+    if (
+        env_dir
+        and (Path(env_dir) / "cell" / "lib" / DEFAULT_LIBERTY.name).as_posix() != stored_liberty
+    ):
+        return False
+    if mode.runs_openroad:
+        return _synth_physical_pdk_matches(technology, current_tech)
+    return technology.get("physical_pdk") is None
+
+
+def _synth_payload_matches(payload: Mapping[str, Any], plan: TargetPairPlan) -> bool:
+    mode = SynthMode(payload["metrics"]["synth_mode"])
+    snapshot = snapshot_matches_common(
+        payload,
+        plan,
+        flow="synth",
+        allowed_schemas=frozenset({5 if mode.runs_openroad else 4}),
+        required_keys=_SYNTH_SNAPSHOT_REQUIRED_KEYS,
+        optional_keys=_SYNTH_SNAPSHOT_OPTIONAL_KEYS,
+        require_constraints=mode.runs_openroad,
+    )
+    if snapshot is None:
+        return False
+    recipe_args = snapshot.get("recipe_args")
+    eff = snapshot.get("effective_ppa_settings")
+    if (
+        not isinstance(recipe_args, list)
+        or not _synth_recipe_args_eligible(recipe_args)
+        or not isinstance(eff, Mapping)
+    ):
+        return False
+    yosys_eff = eff.get("yosys")
+    if not isinstance(yosys_eff, Mapping) or yosys_eff.get("abc_script") is not None:
+        return False
+    if mode.runs_openroad and not isinstance(eff.get("openroad"), Mapping):
+        return False
+    if effective_ppa_settings(list(recipe_args), mode) != eff:
+        return False
+    return _synth_technology_matches(snapshot.get("technology"), mode)
 
 
 # ---------------------------------------------------------------------------
@@ -1245,6 +1417,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     )
     code_modifying: bool = False
     _self_compare_verb: ClassVar[str] = "synthesized"
+    _baseline_reuse_tools: ClassVar[frozenset[str]] = frozenset({"sv2v", "yosys", "openroad"})
     # ``[flows.synth].timing_report_paths``, latched by ``_run_policy_error``.
     _report_path_count: int | None = None
     # Candidate selector -> published baseline timing dir (None: publishing failed).
@@ -2081,6 +2254,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             baseline_ref,
             self._compute_delta_pct,
             eda_tool=self._eda_tool,
+            baseline_reused=self._baseline_reused,
+            baseline_measurement_run_id=self._baseline_measurement_run_id,
         )
         plan = self._target_plan(target)
         report["baseline_target"] = plan.baseline.selector
@@ -2120,6 +2295,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         elif published is None:
             report["baseline"]["timing_unavailable"] = (
                 "baseline timing reports could not be published"
+            )
+        elif (reused := getattr(self, "_reused_baseline", None)) is not None:
+            report["baseline"]["timing_unavailable"] = (
+                f"baseline reused from Measurement Run {reused.run_id}"
             )
         else:
             report["baseline"]["timing_unavailable"] = "baseline run produced no timing reports"
@@ -2207,7 +2386,14 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         /,
     ) -> dict[str, Any]:
         return self._implementation_aggregate_detail(
-            targets, current, baseline, short_sha, reports, aggregate
+            targets,
+            current,
+            baseline,
+            short_sha,
+            reports,
+            aggregate,
+            baseline_reused=self._baseline_reused,
+            baseline_measurement_run_id=self._baseline_measurement_run_id,
         )
 
     def _display_lines(self, targets: list[str], current: dict[str, SynthMetrics], /) -> list[str]:
@@ -2314,20 +2500,32 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 errors.append(f"candidate {target}: {exc}")
 
         baseline_ref = self.args.baseline
+        disclosures = [
+            "FuseSoC setup may run in invocation-owned disposable scratch; "
+            "EDA commands are not executed."
+        ]
         if baseline_ref:
-            baseline_units, baseline_errors = self._plan_synth_baselines(baseline_ref)
+            baseline_units, baseline_errors, reuse_disclosures = self._plan_baseline_or_reuse(
+                baseline_ref, self._plan_synth_baselines
+            )
             errors.extend(baseline_errors)
+            disclosures.extend(reuse_disclosures)
         self._recipe_evidence = {}
         return FlowPlan(
             flow="synth",
             mode="implementation",
             work_units=(*baseline_units, *candidate_units),
             aggregate_errors=tuple(errors),
-            planning_disclosures=(
-                "FuseSoC setup may run in invocation-owned disposable scratch; "
-                "EDA commands are not executed.",
-            ),
+            planning_disclosures=tuple(disclosures),
         )
+
+    def _reconstruct_baseline_metrics(self, payload: Mapping[str, Any], /) -> SynthMetrics | None:
+        return synth_metrics_from_baseline_payload(payload)
+
+    def _baseline_payload_matches(
+        self, payload: Mapping[str, Any], plan: TargetPairPlan, /
+    ) -> bool:
+        return _synth_payload_matches(payload, plan)
 
     def _plan_synth_baselines(self, baseline_ref: str) -> tuple[list[WorkUnitPlan], list[str]]:
         """Resolve each unique baseline Target in a disposable commit export."""
@@ -2478,8 +2676,18 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         baseline_ref: str | None,
         reports: dict[str, ImplementationReport],
         aggregate: ImplementationAggregate,
+        *,
+        baseline_reused: bool = False,
+        baseline_measurement_run_id: str | None = None,
     ) -> dict[str, Any]:
-        detail = _aggregate_detail(targets, current, baseline, baseline_ref)
+        detail = _aggregate_detail(
+            targets,
+            current,
+            baseline,
+            baseline_ref,
+            baseline_reused=baseline_reused,
+            baseline_measurement_run_id=baseline_measurement_run_id,
+        )
         detail["passed"] = aggregate.exit_code == EXIT_SUCCESS
         for target, report in reports.items():
             detail[target]["passed"] = report.passed

@@ -3286,6 +3286,389 @@ class TestBaselineFlow:
         assert synth_cli.flow is not None
         assert Path(synth_cli.flow.args.work_dir) == synth_cli.project
 
+    @staticmethod
+    def _init_reuse_synth_repo(
+        synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[str, dict[str, Path], dict[str, Any]]:
+        from booley.evidence.timing import make_clock_timing
+        from booley.flows.synth.implementation_report import synth_baseline_payload
+        from tests.flows.baseline_reuse_support import (
+            clean_reuse_env,
+            commit_all,
+            git_run,
+            pdk_technology_snapshot,
+        )
+
+        env = clean_reuse_env(monkeypatch, tmp_path, with_pdk=True)
+        project = synth_cli.project
+        synth_cli.config('synth_mode = "physical"\n')
+        (project / ".gitignore").write_bytes(
+            b".booley/.runtime/\n.booley/measurements/\nreports/\n"
+        )
+        (project / "rtl.v").write_bytes(b"module dut; endmodule\n")
+        (project / "syn_demo.core").write_bytes(
+            b"CAPI=2:\nname: '::syn_demo:0'\nfilesets:\n  rtl:\n    files:\n"
+            b"      - rtl.v: {file_type: verilogSource}\ntargets:\n  lite:\n"
+            b"    filesets: [rtl]\n    toplevel: dut\n    flow: generic\n"
+            b"    flow_options:\n      tool: yosys\n      synth_mode: physical\n"
+        )
+        git_run(project, "init", "-q")
+        commit_all(project, "baseline")
+        sha = git_run(project, "rev-parse", "--short", "HEAD")
+
+        resolved = _with_synth_mode(_fake_synth_resolved(project), "physical")
+        synth_cli.resolution.resolve = _resolving(
+            lambda root: _with_synth_mode(_fake_synth_resolved(root), "physical")
+        )
+        snapshot = synthesis_recipe_snapshot(resolved, default_recipe_args(), target="lite")
+        snapshot["technology"] = pdk_technology_snapshot(env, physical=True)
+        fp = synthesis_recipe_snapshot_fingerprint(snapshot)
+        baseline_metrics = SynthMetrics(
+            area_um2=7000.0,
+            area_source="openroad_post_optimization",
+            area_kge=7000.0 / (0.798 * 1000.0),
+            cells=100,
+            cell_count_source="openroad_post_optimization",
+            wire_count=0,
+            wns_ns=2.0,
+            per_clock={"clk": make_clock_timing("clk", 4.0, 2.0, 0.1)},
+            synth_mode=SynthMode.PHYSICAL,
+            ppa_complete=True,
+            structural_checks_complete=True,
+            elapsed_s=1.0,
+            recipe_fingerprint=fp,
+            recipe_snapshot=snapshot,
+        )
+        payload = synth_baseline_payload(baseline_metrics)
+        managed = synth_cli.project / ".booley" / ".managed" / "project-git-hooks.pyz"
+        managed.parent.mkdir(parents=True, exist_ok=True)
+        managed.write_bytes(b"zip")
+        return sha, env, payload
+
+    @pytest.mark.parametrize("verdict", ["met", "unmet"])
+    def test_baseline_reuses_stored_measurement_run(
+        self, synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdict: str
+    ) -> None:
+        from tests.flows.baseline_reuse_support import (
+            track_baseline_worktrees,
+            write_stored_measurement,
+        )
+
+        sha, _env, payload = self._init_reuse_synth_repo(synth_cli, tmp_path, monkeypatch)
+        run_id = f"measure-{verdict}-1"
+        write_stored_measurement(
+            synth_cli.project,
+            run_id=run_id,
+            flow="synth",
+            identity="::syn_demo:0#lite",
+            payload=payload,
+            verdict=verdict,
+        )
+
+        def sta(wns: float, area: float) -> dict[str, str]:
+            return {
+                "openroad.log": f"STA_WORST_SLACK_NS: {wns:.6f}\n"
+                + _STA_CLOCK.format(wns=f"{wns:.6f}", whs="0.1")
+                + f"Design area {area} u^2 50% utilization.\n"
+            }
+
+        roles = _baseline_then_candidate(
+            synth_cli,
+            baseline=(_ok(""), {**_stat_files(51200.0, 100), **sta(2.0, 7000.0)}),
+            candidate=(_ok(""), {**_stat_files(52480.0, 110), **sta(1.5, 7175.0)}),
+        )
+        created = track_baseline_worktrees(monkeypatch)
+
+        dry = synth_cli.run("--baseline", "HEAD", "--dry-run")
+        assert dry.exit_code == EXIT_SUCCESS
+        assert created == []
+        assert not [u for u in synth_cli.run_plan.work_units if u.role == "baseline"]
+
+        reused = synth_cli.run("--baseline", "HEAD", "--report-dir", "reports_reused")
+        assert reused.exit_code == EXIT_SUCCESS
+        assert created == []
+        assert set(roles) == {"candidate"}
+        assert f"baseline: {sha} (reused from Measurement Run {run_id})" in reused.report_text
+        reused_rep = json.loads(
+            (synth_cli.project / "reports_reused/synth_lite.json").read_text("utf-8")
+        )
+        assert reused_rep["baseline"]["reused"] is True
+        assert reused_rep["baseline"]["measurement_run_id"] == run_id
+        assert run_id in reused_rep["baseline"]["timing_unavailable"]
+        comp = reused_rep["implementation"]["comparison"]
+        assert comp["baseline_reused"] is True
+        assert comp["baseline_measurement_run_id"] == run_id
+        assert reused.detail["baseline_reused"] is True
+        assert reused.detail["baseline_measurement_run_id"] == run_id
+        assert reused.detail["implementation"]["baseline_reused"] is True
+        assert reused.detail["implementation"]["baseline_measurement_run_id"] == run_id
+
+        fresh = synth_cli.run("--baseline", "HEAD", "--no-cache", "--report-dir", "reports_fresh")
+        assert fresh.exit_code == EXIT_SUCCESS
+        assert len(created) >= 1
+        assert f"baseline: {sha} (fresh)" in fresh.report_text
+        fresh_rep = json.loads(
+            (synth_cli.project / "reports_fresh/synth_lite.json").read_text("utf-8")
+        )
+        assert fresh_rep["baseline"]["reused"] is False
+        assert fresh_rep["baseline"]["measurement_run_id"] is None
+        assert reused_rep["delta_pct"] == fresh_rep["delta_pct"]
+        assert reused_rep["timing_delta_pct"] == fresh_rep["timing_delta_pct"]
+        assert reused_rep["baseline"]["cell_count"] == fresh_rep["baseline"]["cell_count"]
+        assert comp["deltas"] == fresh_rep["implementation"]["comparison"]["deltas"]
+
+    @staticmethod
+    def _apply_synth_fallback_case(
+        case: str,
+        *,
+        project: Path,
+        tmp_path: Path,
+        env: dict[str, Path],
+        monkeypatch: pytest.MonkeyPatch,
+        identity: str,
+        payload: dict[str, Any],
+        store_path: Path,
+    ) -> list[str]:
+        from tests.flows.baseline_reuse_support import (
+            SHARED_FALLBACK_CASES,
+            apply_shared_fallback_case,
+            commit_all,
+            write_stored_measurement,
+            write_temp_pdk,
+        )
+
+        def rehash(p: dict[str, Any]) -> dict[str, Any]:
+            p["recipe"]["fingerprint"] = synthesis_recipe_snapshot_fingerprint(
+                p["recipe"]["snapshot"]
+            )
+            return p
+
+        if case in SHARED_FALLBACK_CASES:
+            return apply_shared_fallback_case(
+                case,
+                project=project,
+                tmp_path=tmp_path,
+                env=env,
+                monkeypatch=monkeypatch,
+                flow="synth",
+                identity=identity,
+                payload=payload,
+                store_path=store_path,
+                rehash_snapshot=rehash,
+            )
+        cli_map = {
+            "cli_ppa_profile": ["--ppa-profile", "compact"],
+            "cli_frontend": ["--frontend", "slang"],
+            "cli_no_flatten": ["--no-flatten"],
+            "cli_abc_recipe": ["--abc-recipe", "fast"],
+        }
+        if case in cli_map:
+            return cli_map[case]
+        if case == "prj_lib_dir_mismatch":
+            monkeypatch.setenv("PRJ_LIB_DIR", str(write_temp_pdk(tmp_path / "_alt_pdk")["root"]))
+        elif case == "same_path_liberty_changed":
+            env["liberty"].write_bytes(b"library(NangateOpenCellLibrary) { /* mutated */ }\n")
+        elif case == "env_dependent_sdc":
+            (project / "dut.sdc").write_bytes(
+                b"create_clock -name clk -period $::env(BASELINE_CLK_NS) [get_ports clk]\n"
+            )
+            commit_all(project, "env sdc")
+            write_stored_measurement(
+                project, run_id="measure-sdc", flow="synth", identity=identity, payload=payload
+            )
+        else:
+            doc = json.loads(store_path.read_text("utf-8"))
+            snap = doc["tables"][0]["implementation_baseline"]["recipe"]["snapshot"]
+            if case == "missing_tech_digest":
+                snap["technology"].pop("liberty_sha256", None)
+                rehash(doc["tables"][0]["implementation_baseline"])
+            elif case == "abc_script_authored":
+                snap["recipe_args"] = [*snap["recipe_args"], "--abc-script", "custom.abc"]
+                snap["effective_ppa_settings"]["yosys"]["abc_script"] = "custom.abc"
+                rehash(doc["tables"][0]["implementation_baseline"])
+            elif case == "slang_option_external":
+                snap["recipe_args"] = [
+                    *snap["recipe_args"],
+                    f"--slang-option=-I{tmp_path.as_posix()}",
+                ]
+                rehash(doc["tables"][0]["implementation_baseline"])
+            elif case == "malformed_snapshot_tech":
+                snap["technology"] = None
+            store_path.write_text(json.dumps(doc), encoding="utf-8")
+        return []
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "errored_latest",
+            "missing_payload",
+            "no_cache",
+            "cli_ppa_profile",
+            "cli_frontend",
+            "cli_no_flatten",
+            "cli_abc_recipe",
+            "toolchain_mismatch",
+            "prj_lib_dir_mismatch",
+            "same_path_liberty_changed",
+            "missing_tech_digest",
+            "abc_script_authored",
+            "slang_option_external",
+            "malformed_snapshot_tech",
+            "missing_store",
+            "corrupt_json",
+            "deep_recursion_json",
+            "nested_600_snapshot",
+            "malformed_key_newer",
+            "overflow_elapsed",
+            "malformed_verdict_list",
+            "malformed_verdict_unknown",
+            "live_snapshot_addition",
+            "committed_hook",
+            "symlinked_hook_dir",
+            "core_generators",
+            "core_provider",
+            "core_external_file",
+            "core_files_append_external",
+            "core_filters_append",
+            "core_escaping_relpath",
+            "hdl_external_include",
+            "hdl_nested_inc_external",
+            "hdl_symlink_payload_include",
+            "hdl_readmemh_external",
+            "hdl_macro_readmemh",
+            "core_vlogdefine_default",
+            "target_param_override",
+            "target_param_append_override",
+            "snapshot_unsafe_vlogdefine",
+            "snapshot_unsafe_file_param",
+            "duplicate_table_key",
+            "malformed_core_non_string_key",
+            "env_dependent_sdc",
+            "xdg_fusesoc_conf",
+            "committed_malformed_fusesoc_conf",
+            "committed_library_fusesoc_conf",
+            "bash_env",
+        ],
+    )
+    def test_baseline_reuse_falls_back_to_fresh_worktree(
+        self, synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        from tests.flows.baseline_reuse_support import (
+            git_run,
+            track_baseline_worktrees,
+            write_stored_measurement,
+        )
+
+        sha, env, payload = self._init_reuse_synth_repo(synth_cli, tmp_path, monkeypatch)
+        identity = "::syn_demo:0#lite"
+        store_path = write_stored_measurement(
+            synth_cli.project,
+            run_id="measure-base",
+            flow="synth",
+            identity=identity,
+            payload=payload,
+        )
+        created = track_baseline_worktrees(monkeypatch)
+        control = synth_cli.run("--baseline", "HEAD", "--dry-run")
+        assert control.exit_code == EXIT_SUCCESS
+        assert not [u for u in synth_cli.run_plan.work_units if u.role == "baseline"]
+        assert created == []
+
+        extra_args = self._apply_synth_fallback_case(
+            case,
+            project=synth_cli.project,
+            tmp_path=tmp_path,
+            env=env,
+            monkeypatch=monkeypatch,
+            identity=identity,
+            payload=payload,
+            store_path=store_path,
+        )
+        sha = git_run(synth_cli.project, "rev-parse", "--short", "HEAD")
+        sta_files = {
+            "openroad.log": "STA_WORST_SLACK_NS: 2.000000\n"
+            + _STA_CLOCK.format(wns="2.000000", whs="0.1")
+            + "Design area 7000.0 u^2 50% utilization.\n"
+        }
+        roles = _baseline_then_candidate(
+            synth_cli,
+            baseline=(_ok(""), {**_stat_files(51200.0, 100), **sta_files}),
+            candidate=(_ok(""), {**_stat_files(52480.0, 110), **sta_files}),
+        )
+        outcome = synth_cli.run("--baseline", "HEAD", "--report-dir", "reports", *extra_args)
+        assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+        assert len(created) >= 1
+        assert "baseline" in roles
+        assert f"baseline: {sha} (fresh)" in outcome.report_text
+        rep = json.loads((synth_cli.project / "reports/synth_lite.json").read_text("utf-8"))
+        assert rep["baseline"]["reused"] is False
+        assert rep["baseline"]["measurement_run_id"] is None
+        assert rep["implementation"]["comparison"]["baseline_reused"] is False
+        assert rep["implementation"]["comparison"]["baseline_measurement_run_id"] is None
+
+    def test_baseline_reuse_rechecks_after_candidate_setup_mutates_liberty(
+        self, synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A candidate-only generator mutating PRJ_LIB_DIR during planning must cancel reuse."""
+        from tests.flows.baseline_reuse_support import (
+            commit_all,
+            track_baseline_worktrees,
+            write_stored_measurement,
+        )
+
+        baseline_sha, env, payload = self._init_reuse_synth_repo(synth_cli, tmp_path, monkeypatch)
+        write_stored_measurement(
+            synth_cli.project,
+            run_id="measure-base",
+            flow="synth",
+            identity="::syn_demo:0#lite",
+            payload=payload,
+        )
+        original_liberty = env["liberty"].read_bytes()
+        created = track_baseline_worktrees(monkeypatch)
+        control = synth_cli.run("--baseline", baseline_sha, "--dry-run")
+        assert control.exit_code == EXIT_SUCCESS
+        assert not [u for u in synth_cli.run_plan.work_units if u.role == "baseline"]
+        assert created == []
+
+        (synth_cli.project / "candidate.txt").write_bytes(b"candidate-only change\n")
+        commit_all(synth_cli.project, "candidate")
+        project_resolved = synth_cli.project.resolve()
+
+        def resolve_with_candidate_mutation(root: Path) -> fusesoc_registry.ResolvedTarget:
+            if root.resolve() == project_resolved:
+                env["liberty"].write_bytes(b"library(NangateOpenCellLibrary) { /* mutated */ }\n")
+            return _with_synth_mode(_fake_synth_resolved(root), "physical")
+
+        synth_cli.resolution.resolve = _resolving(resolve_with_candidate_mutation)
+        dry = synth_cli.run("--baseline", baseline_sha, "--dry-run")
+        assert dry.exit_code == EXIT_SUCCESS
+        assert [u for u in synth_cli.run_plan.work_units if u.role == "baseline"]
+        assert len(created) >= 1
+
+        env["liberty"].write_bytes(original_liberty)
+        created.clear()
+        sta_files = {
+            "openroad.log": "STA_WORST_SLACK_NS: 2.000000\n"
+            + _STA_CLOCK.format(wns="2.000000", whs="0.1")
+            + "Design area 7000.0 u^2 50% utilization.\n"
+        }
+        roles = _baseline_then_candidate(
+            synth_cli,
+            baseline=(_ok(""), {**_stat_files(51200.0, 100), **sta_files}),
+            candidate=(_ok(""), {**_stat_files(52480.0, 110), **sta_files}),
+        )
+        outcome = synth_cli.run("--baseline", baseline_sha, "--report-dir", "reports")
+        assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+        assert len(created) >= 1
+        assert "baseline" in roles
+        assert f"baseline: {baseline_sha} (fresh)" in outcome.report_text
+        rep = json.loads((synth_cli.project / "reports/synth_lite.json").read_text("utf-8"))
+        assert rep["baseline"]["reused"] is False
+        assert rep["baseline"]["measurement_run_id"] is None
+        assert rep["implementation"]["comparison"]["baseline_reused"] is False
+        assert rep["implementation"]["comparison"]["baseline_measurement_run_id"] is None
+
 
 # ===========================================================================
 # Build command

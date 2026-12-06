@@ -27,11 +27,14 @@ from pathlib import Path
 from typing import Any
 
 from booley.core.atomic_files import WriteOnceConflictError, atomic_write_once
-from booley.core.boundary import require_dict
-from booley.core.timefmt import parse_timestamp
+from booley.evidence.measurement_runs import (
+    MeasurementStoreError,
+    StoredMeasurement,
+    load_stored_measurement,
+    stored_measurements_for_tree,
+)
 from booley.flows.implementation_report import validate_implementation_baseline
 from booley.measurement.run_document import (
-    SCHEMA,
     MeasurementRun,
     RunStatus,
     is_measured,
@@ -41,10 +44,6 @@ from booley.measurement.run_document import (
 from booley.measurement.run_key import MeasurementKey
 
 REPORT_CAP_BYTES = 64 * 1024 * 1024
-
-
-class MeasurementStoreError(RuntimeError):
-    """A stored document cannot be read or has an unknown schema."""
 
 
 @dataclass(frozen=True)
@@ -91,24 +90,27 @@ class StoredRun:
         return None
 
 
-def _load(path: Path) -> StoredRun:
+def _from_record(record: StoredMeasurement) -> StoredRun:
     try:
-        document = require_dict(json.loads(path.read_text(encoding="utf-8")))
-        if document["schema"] != SCHEMA:
-            raise ValueError(f"unknown schema {document['schema']!r}")
-        key = document["key"]
-        return StoredRun(
-            run_id=str(document["run_id"]),
-            path=path,
-            key=MeasurementKey(str(key["project_tree"]), key["booley_tree"]),
-            status=RunStatus(document["status"]),
-            started_at=parse_timestamp(document["started_at"]),
-            finished_at=parse_timestamp(document["finished_at"]),
-            measured=is_measured(document),
-            document=document,
-        )
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        raise MeasurementStoreError(f"unreadable Measurement Run {path}: {error}") from error
+        measured = is_measured(record.document)
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise MeasurementStoreError(
+            f"unreadable Measurement Run {record.path}: {error}"
+        ) from error
+    return StoredRun(
+        run_id=record.run_id,
+        path=record.path,
+        key=record.key,
+        status=record.status,
+        started_at=record.started_at,
+        finished_at=record.finished_at,
+        measured=measured,
+        document=record.document,
+    )
+
+
+def _load(path: Path) -> StoredRun:
+    return _from_record(load_stored_measurement(path))
 
 
 def _clock_names_of(document: dict[str, Any], identity: str, flow: str) -> tuple[str, ...]:
@@ -210,10 +212,9 @@ class MeasurementStore:
         return _load(document_path)
 
     def _runs_in(self, project_tree: str) -> list[StoredRun]:
-        directory = self._root / project_tree
-        if not directory.is_dir():
-            return []
-        return sorted((_load(path) for path in directory.glob("*.json")), key=_order)
+        return [
+            _from_record(rec) for rec in stored_measurements_for_tree(self._root, project_tree)
+        ]
 
     def history(self, key: MeasurementKey) -> list[StoredRun]:
         """Every stored run of exactly this key, oldest first."""

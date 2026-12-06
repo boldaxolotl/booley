@@ -54,8 +54,8 @@ to the baseline build too:
 | `part` | none | The FPGA part. Required. |
 | `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
 | `out_of_context` | none | `true` builds the block without I/O buffers. Default: `false`. See [Out-of-context builds](#out-of-context-builds). |
-| none | `--baseline <git-ref>` | Also build the Target at that revision and add the change in percent. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
-| none | `--no-cache` | Build again even when [an earlier build could be reused](#reusing-earlier-runs). |
+| none | `--baseline <git-ref>` | Compare the Target against that revision and add the change in percent. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
+| none | `--no-cache` | Build again even when [an earlier build could be reused](#reusing-earlier-runs) and run `--baseline` fresh instead of reusing a stored [Measurement Run](METRIC-DRIVEN-DEVELOPMENT.md#measure-a-commit). |
 
 ## Reading results
 
@@ -76,8 +76,9 @@ WNS and WHS are the worst setup and hold slack over all clocks. Fmax is that
 of the slowest clock, derived from the clock period in your XDC and its setup
 slack; with several clocks, the row names that clock. Time reads `cached` when
 the build was [reused](#reusing-earlier-runs); a reused build prints no log.
-With `--baseline`, a `baseline: <commit>` line comes first and a second row
-under each Target shows the LUT, FF, BRAM and DSP changes, such as `Δ -3.7%`.
+With `--baseline`, a `baseline: <commit> (reused from Measurement Run <id>)` or
+`baseline: <commit> (fresh)` line comes first and a second row under each Target
+shows the LUT, FF, BRAM and DSP changes, such as `Δ -3.7%`.
 A failing Target also gets notes under the table: the latch, combinational-loop
 and multi-driven counts, or the end of Vivado's output.
 
@@ -86,7 +87,7 @@ The run's files are under `flow-reports/` in the Booley Directory (or
 
 | File | What it holds |
 |---|---|
-| `fpga/<N>/targets/<target>.json` | Per Target: `passed`, and under `metrics` the `lut_count`, `ff_count`, `bram_count` and `dsp_count`; `per_clock`, each clock's `period_ns`, `wns_ns`, `whs_ns`, `critical_path_ps` and `fmax_mhz`; and `latches`, `comb_loops` and `multi_driven`. On an `ERROR`, `infra_error` says why and `metrics.failure_output` holds Vivado's last output. With `--baseline`, `baseline_metrics` has the baseline's numbers and `baseline_metrics.log_path` points to the baseline run log at `.booley/.runtime/edalize/fpga/<target>-baseline/run.log`. A copy of the newest run's file is kept as `fpga_<target>.json` at the top of `flow-reports/`. |
+| `fpga/<N>/targets/<target>.json` | Per Target: `passed`, and under `metrics` the `lut_count`, `ff_count`, `bram_count` and `dsp_count`; `per_clock`, each clock's `period_ns`, `wns_ns`, `whs_ns`, `critical_path_ps` and `fmax_mhz`; and `latches`, `comb_loops` and `multi_driven`. On an `ERROR`, `infra_error` says why and `metrics.failure_output` holds Vivado's last output. With `--baseline`, `baseline_reused` and `baseline_measurement_run_id` record whether a stored Measurement Run was reused, `baseline_metrics` has the baseline's numbers, and on a fresh baseline run `baseline_metrics.log_path` points to the baseline run log at `.booley/.runtime/edalize/fpga/<target>-baseline/run.log`. A copy of the newest run's file is kept as `fpga_<target>.json` at the top of `flow-reports/`. |
 | `fpga/<N>/artifacts/fpga_<target>/run.log` | The build's output, followed by Vivado's placed utilization report and its routed timing-summary and DRC reports. |
 
 For the rest of Vivado's output, such as the full timing paths or
@@ -181,7 +182,8 @@ When every input matches an earlier passing build of this Target in this
 checkout (sources, constraints, part, profile, parameters, Target options, and
 tool versions), Booley reuses its results instead of running Vivado again; the
 row shows `cached`. Pass `--no-cache`, or ask the agent for a fresh build, to
-force a new one.
+force a new one and run `--baseline` fresh instead of reusing a stored
+Measurement Run.
 
 ## Out-of-context builds
 

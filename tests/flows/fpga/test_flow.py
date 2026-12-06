@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -2178,3 +2179,296 @@ def test_fpga_baseline_refuses_git_filter_before_build(
     assert expected_cause in outcome.report_text
     assert vivado.calls() == []
     assert list(temp_root.iterdir()) == []
+
+
+def _init_reuse_fpga_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, str, dict[str, Path], dict[str, Any]]:
+    from booley.flows.fpga.implementation_report import fpga_baseline_payload
+    from booley.flows.fpga.recipe import fpga_recipe_snapshot, fpga_recipe_snapshot_fingerprint
+    from tests.flows.baseline_reuse_support import clean_reuse_env, commit_all, git_run
+
+    env = clean_reuse_env(monkeypatch, tmp_path, with_pdk=False)
+    project = tmp_path / "proj"
+    project.mkdir()
+    _write_project_config(project)
+    (project / ".gitignore").write_bytes(
+        b".booley/.runtime/\n.booley/measurements/\nreports/\nruntime/\n"
+        b"fake_vivado.py\nrun*.json\nvivado_calls.jsonl\n"
+    )
+    (project / "fpga_demo.core").write_bytes(
+        b"CAPI=2:\nname: '::fpga_demo:0'\nfilesets:\n  rtl:\n    files:\n"
+        b"      - rtl/top.sv: {file_type: systemVerilogSource}\n"
+        b"      - constraints/timing.xdc: {file_type: xdc}\n"
+        b"targets:\n  fpga_impl:\n    filesets: [rtl]\n    toplevel: dut_top\n"
+        b"    flow: generic\n    flow_options:\n      tool: vivado\n"
+        b"      part: xc7a200tfbg484-1\n"
+    )
+    git_run(project, "init", "-q")
+    commit_all(project, "baseline")
+    sha = git_run(project, "rev-parse", "--short", "HEAD")
+
+    resolved = _fake_fpga_resolved(project, config="fpga_impl")
+    snapshot = fpga_recipe_snapshot(resolved, target="fpga_impl")
+    fp = fpga_recipe_snapshot_fingerprint(snapshot)
+    clocks = {"clk": make_clock_timing("clk", 10.0, 1.5, 0.2)}
+    baseline_metrics = FpgaMetrics(
+        lut_count=1000,
+        ff_count=200,
+        bram_count=2.0,
+        dsp_count=4,
+        wns_ns=1.5,
+        whs_ns=0.2,
+        per_clock=clocks,
+        elapsed_s=1.0,
+        route_completed=True,
+        recipe_fingerprint=fp,
+        recipe_snapshot=snapshot,
+    )
+    return project, sha, env, fpga_baseline_payload(baseline_metrics)
+
+
+@_EDALIZE_LEAKS_HANDLE
+@pytest.mark.parametrize("verdict", ["met", "unmet"])
+def test_baseline_reuses_stored_measurement_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdict: str
+) -> None:
+    from tests.flows.baseline_reuse_support import (
+        track_baseline_worktrees,
+        write_stored_measurement,
+    )
+
+    project, sha, _env, payload = _init_reuse_fpga_repo(tmp_path, monkeypatch)
+    managed = project / ".booley" / ".managed" / "project-git-hooks.pyz"
+    managed.parent.mkdir(parents=True, exist_ok=True)
+    managed.write_bytes(b"zip")
+    vivado = FakeVivado.install(monkeypatch, project, tmp_path / "vivado")
+    run_id = f"measure-{verdict}-1"
+    write_stored_measurement(
+        project,
+        run_id=run_id,
+        flow="fpga",
+        identity="::fpga_demo:0#fpga_impl",
+        payload=payload,
+        verdict=verdict,
+    )
+    clocks_json = per_clock_to_json({"clk": make_clock_timing("clk", 10.0, 1.5, 0.2)})
+    base_m = {
+        "lut_count": 1000,
+        "ff_count": 200,
+        "bram_count": 2,
+        "dsp_count": 4,
+        "wns_ns": 1.5,
+        "whs_ns": 0.2,
+        "per_clock": clocks_json,
+    }
+    cand_m = {**base_m, "lut_count": 1050, "ff_count": 220}
+    vivado.answer(metrics=[cand_m, base_m, cand_m])
+    created = track_baseline_worktrees(monkeypatch)
+
+    dry_flow = _fpga_flow(project, "--baseline", "HEAD", "--dry-run", targets="fpga_impl")
+    dry = dry_flow.execute_prepared().outcome
+    assert dry.exit_code == EXIT_SUCCESS
+    assert created == []
+    assert not [u for u in dry_flow._flow_plan.work_units if u.role == "baseline"]
+
+    reused = (
+        _fpga_flow(project, "--baseline", "HEAD", targets="fpga_impl").execute_prepared().outcome
+    )
+    reused_rep = json.loads((project / "reports" / "fpga_fpga_impl.json").read_text("utf-8"))
+    assert reused.exit_code == EXIT_SUCCESS
+    assert created == []
+    assert len(vivado.calls()) == 1
+    assert f"baseline: {sha} (reused from Measurement Run {run_id})" in reused.report_text
+    assert reused_rep["baseline_reused"] is True
+    assert reused_rep["baseline_measurement_run_id"] == run_id
+    comp = reused_rep["implementation"]["comparison"]
+    assert comp["baseline_reused"] is True
+    assert comp["baseline_measurement_run_id"] == run_id
+    assert reused.detail["implementation"]["baseline_reused"] is True
+    assert reused.detail["implementation"]["baseline_measurement_run_id"] == run_id
+
+    fresh = (
+        _fpga_flow(project, "--baseline", "HEAD", "--no-cache", targets="fpga_impl")
+        .execute_prepared()
+        .outcome
+    )
+    fresh_rep = json.loads((project / "reports" / "fpga_fpga_impl.json").read_text("utf-8"))
+    assert fresh.exit_code == EXIT_SUCCESS
+    assert len(created) >= 1
+    assert f"baseline: {sha} (fresh)" in fresh.report_text
+    assert fresh_rep["baseline_reused"] is False
+    assert fresh_rep["baseline_measurement_run_id"] is None
+    assert comp["deltas"] == fresh_rep["implementation"]["comparison"]["deltas"]
+    assert (
+        reused_rep["baseline_metrics"]["lut_count"] == fresh_rep["baseline_metrics"]["lut_count"]
+    )
+
+
+def _apply_fpga_fallback_case(
+    case: str,
+    *,
+    project: Path,
+    tmp_path: Path,
+    env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    identity: str,
+    payload: dict[str, Any],
+    store_path: Path,
+) -> list[str]:
+    from booley.flows.fpga.recipe import fpga_recipe_snapshot_fingerprint
+    from tests.flows.baseline_reuse_support import (
+        SHARED_FALLBACK_CASES,
+        apply_shared_fallback_case,
+        commit_all,
+        write_stored_measurement,
+    )
+
+    def rehash(p: dict[str, Any]) -> dict[str, Any]:
+        p["recipe"]["fingerprint"] = fpga_recipe_snapshot_fingerprint(p["recipe"]["snapshot"])
+        return p
+
+    if case in SHARED_FALLBACK_CASES:
+        return apply_shared_fallback_case(
+            case,
+            project=project,
+            tmp_path=tmp_path,
+            env=env,
+            monkeypatch=monkeypatch,
+            flow="fpga",
+            identity=identity,
+            payload=payload,
+            store_path=store_path,
+            rehash_snapshot=rehash,
+        )
+    if case == "cli_ppa_profile":
+        return ["--ppa-profile", "compact"]
+    if case == "env_dependent_xdc":
+        (project / "constraints" / "timing.xdc").write_bytes(
+            b"create_clock -name clk -period $::env(BASELINE_CLK_NS) [get_ports clk]\n"
+        )
+        commit_all(project, "env xdc")
+        write_stored_measurement(
+            project, run_id="measure-xdc", flow="fpga", identity=identity, payload=payload
+        )
+    elif case == "vivado_home_init_tcl":
+        init_tcl = env["home"] / ".Xilinx" / "Vivado" / "Vivado_init.tcl"
+        init_tcl.parent.mkdir(parents=True, exist_ok=True)
+        init_tcl.write_bytes(b"puts hello\n")
+    else:
+        doc = json.loads(store_path.read_text("utf-8"))
+        base = doc["tables"][0]["implementation_baseline"]
+        if case == "incomplete_snapshot":
+            base["recipe"]["snapshot"] = {"vlnv": "::fpga_demo:0"}
+        elif case == "mismatched_fingerprint":
+            base["recipe"]["fingerprint"] = "0" * 64
+        elif case == "mismatched_target":
+            base["recipe"]["snapshot"]["target"] = "other"
+            rehash(base)
+        elif case == "unsupported_profile":
+            base["recipe"]["snapshot"]["ppa_profile"] = {
+                "name": "custom",
+                "adapter": "vivado",
+                "mapping": {},
+            }
+            rehash(base)
+        store_path.write_text(json.dumps(doc), encoding="utf-8")
+    return []
+
+
+@_EDALIZE_LEAKS_HANDLE
+@pytest.mark.parametrize(
+    "case",
+    [
+        "errored_latest",
+        "missing_payload",
+        "no_cache",
+        "cli_ppa_profile",
+        "toolchain_mismatch",
+        "incomplete_snapshot",
+        "mismatched_fingerprint",
+        "mismatched_target",
+        "unsupported_profile",
+        "missing_store",
+        "corrupt_json",
+        "deep_recursion_json",
+        "nested_600_snapshot",
+        "malformed_key_newer",
+        "overflow_elapsed",
+        "malformed_verdict_list",
+        "malformed_verdict_unknown",
+        "live_snapshot_addition",
+        "committed_hook",
+        "symlinked_hook_dir",
+        "core_generators",
+        "core_provider",
+        "core_external_file",
+        "core_files_append_external",
+        "core_filters_append",
+        "core_escaping_relpath",
+        "hdl_external_include",
+        "hdl_nested_inc_external",
+        "hdl_symlink_payload_include",
+        "hdl_readmemh_external",
+        "hdl_macro_readmemh",
+        "core_vlogdefine_default",
+        "target_param_override",
+        "target_param_append_override",
+        "snapshot_unsafe_vlogdefine",
+        "snapshot_unsafe_file_param",
+        "duplicate_table_key",
+        "malformed_core_non_string_key",
+        "env_dependent_xdc",
+        "vivado_home_init_tcl",
+        "xdg_fusesoc_conf",
+        "committed_malformed_fusesoc_conf",
+        "committed_library_fusesoc_conf",
+        "bash_env",
+    ],
+)
+def test_baseline_reuse_falls_back_to_fresh_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from tests.flows.baseline_reuse_support import (
+        git_run,
+        track_baseline_worktrees,
+        write_stored_measurement,
+    )
+
+    project, sha, env, payload = _init_reuse_fpga_repo(tmp_path, monkeypatch)
+    vivado = FakeVivado.install(monkeypatch, project, tmp_path / "vivado")
+    identity = "::fpga_demo:0#fpga_impl"
+    store_path = write_stored_measurement(
+        project, run_id="measure-base", flow="fpga", identity=identity, payload=payload
+    )
+    created = track_baseline_worktrees(monkeypatch)
+    ctrl_flow = _fpga_flow(project, "--baseline", "HEAD", "--dry-run", targets="fpga_impl")
+    assert ctrl_flow.execute_prepared().outcome.exit_code == EXIT_SUCCESS
+    assert not [u for u in ctrl_flow._flow_plan.work_units if u.role == "baseline"]
+    assert created == []
+
+    extra_args = _apply_fpga_fallback_case(
+        case,
+        project=project,
+        tmp_path=tmp_path,
+        env=env,
+        monkeypatch=monkeypatch,
+        identity=identity,
+        payload=payload,
+        store_path=store_path,
+    )
+    sha = git_run(project, "rev-parse", "--short", "HEAD")
+    outcome = (
+        _fpga_flow(project, "--baseline", "HEAD", *extra_args, targets="fpga_impl")
+        .execute_prepared()
+        .outcome
+    )
+    rep = json.loads((project / "reports" / "fpga_fpga_impl.json").read_text("utf-8"))
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert len(created) >= 1
+    assert len(vivado.calls()) >= 2
+    assert f"baseline: {sha} (fresh)" in outcome.report_text
+    assert rep["baseline_reused"] is False
+    assert rep["baseline_measurement_run_id"] is None
+    assert rep["implementation"]["comparison"]["baseline_reused"] is False
+    assert rep["implementation"]["comparison"]["baseline_measurement_run_id"] is None

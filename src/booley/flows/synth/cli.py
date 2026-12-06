@@ -35,7 +35,8 @@ class SynthArguments(BuiltinArguments):
                 PPA_HELP,
                 HelpOption(
                     "no_cache",
-                    "When omitted, reuse the stored OpenROAD result when every OpenROAD input matches.",
+                    "When omitted, reuse the stored OpenROAD result when every OpenROAD input matches, "
+                    "and reuse a matching stored Measurement Run for --baseline.",
                 ),
             ),
         ),

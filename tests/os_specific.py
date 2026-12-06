@@ -194,6 +194,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/flows/synth/test_openroad_reuse.py",
     "tests/flows/synth/test_profile_characterization.py",
     "tests/flows/test_artifacts.py",
+    "tests/flows/test_baseline_reuse.py",
     "tests/flows/test_baseline_worktree.py",
     "tests/flows/test_builtin_invocation.py",
     "tests/flows/test_cli_help.py",

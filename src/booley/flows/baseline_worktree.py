@@ -94,8 +94,8 @@ def baseline_worktree(
 ) -> Iterator[Path]:
     """Yield a clean commit export for *ref* in system temp, then remove it."""
     project_root = Path(project_root)
-    commit = _resolve_baseline_commit(project_root, ref)
-    booley_dir_commit = _resolve_paired_booley_commit(
+    commit = resolve_baseline_commit(project_root, ref)
+    booley_dir_commit = resolve_paired_booley_commit(
         project_root, paired_project or PairedProjectBaseline.standalone()
     )
     short = git_short_sha(commit, project_root)
@@ -131,7 +131,7 @@ def _main_booley_dir(project_root: Path) -> Path | None:
         return None
 
 
-def _resolve_baseline_commit(project_root: Path, ref: str) -> str:
+def resolve_baseline_commit(project_root: Path, ref: str) -> str:
     result = _git(
         project_root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", timeout=30
     )
@@ -143,7 +143,9 @@ def _resolve_baseline_commit(project_root: Path, ref: str) -> str:
     return result.stdout.strip()
 
 
-def _resolve_paired_booley_commit(project_root: Path, policy: PairedProjectBaseline) -> str | None:
+def resolve_paired_booley_commit(
+    project_root: Path, policy: PairedProjectBaseline, *, announce: bool = True
+) -> str | None:
     """Resolve the Paired Checkout commit to export, or ``None`` when none applies."""
     try:
         paired = paired_project_repository(project_root)
@@ -155,7 +157,11 @@ def _resolve_paired_booley_commit(project_root: Path, policy: PairedProjectBasel
         return None
     if policy.mode is PairedBaselineMode.ABSENT:
         raise BaselineWorktreeError("unexpected Paired Checkout: the baseline policy expects none")
-    return policy.sha if policy.pinned else _paired_project_base_sha(paired.worktree)
+    return (
+        policy.sha
+        if policy.pinned
+        else _paired_project_base_sha(paired.worktree, announce=announce)
+    )
 
 
 def _cleanup_baseline_export(scratch: Path) -> None:
@@ -184,7 +190,7 @@ def _run_post_setup(wt_dir: Path, ref: str) -> None:
         )
 
 
-def _paired_project_base_sha(project_worktree: Path) -> str:
+def _paired_project_base_sha(project_worktree: Path, *, announce: bool = True) -> str:
     """Resolve and announce the standalone Paired Checkout baseline, refusing probe failures."""
     try:
         branch = _git(project_worktree, "symbolic-ref", "--quiet", "HEAD", timeout=30)
@@ -212,7 +218,8 @@ def _paired_project_base_sha(project_worktree: Path) -> str:
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BaselineWorktreeError(f"could not resolve Paired Checkout baseline: {exc}") from exc
     logger.info("Paired Checkout baseline: %s -> %s", rule, sha)
-    announce_unit(f"baseline: Paired Checkout {rule} -> {sha}")
+    if announce:
+        announce_unit(f"baseline: Paired Checkout {rule} -> {sha}")
     return sha
 
 

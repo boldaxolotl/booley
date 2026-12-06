@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -75,9 +75,11 @@ from booley.targets.parameter_integrity import validate_top_parameter_intent
 from .. import artifacts, run_evidence
 from .. import edam as edam_layer
 from ..base import SubprocessResult
+from ..baseline_reuse import snapshot_matches_common
 from ..baseline_worktree import BaselineWorktreeError, baseline_worktree, git_full_sha
 from ..implementation_comparison import (
     ImplementationComparisonError,
+    TargetPairPlan,
     baseline_execution_context,
     resolve_target_execution_ref,
 )
@@ -100,7 +102,10 @@ from .backends.vivado.metrics import (
     resolved_sources,
     unique_strings,
 )
-from .implementation_report import build_fpga_implementation_report
+from .implementation_report import (
+    build_fpga_implementation_report,
+    fpga_metrics_from_baseline_payload,
+)
 from .profiles import VIVADO_PROFILES, VivadoProfile, resolve_fpga_profile
 from .recipe import ResolvedFpgaRecipe, fpga_recipe_snapshot, fpga_recipe_snapshot_fingerprint
 
@@ -146,6 +151,45 @@ def _int_metric(data: dict[str, Any], key: str) -> int | None:
     return as_int(data.get(key), None)
 
 
+_FPGA_SNAPSHOT_REQUIRED_KEYS = frozenset(
+    {
+        "schema",
+        "flow",
+        "target",
+        "vlnv",
+        "toplevel",
+        "eda_tool",
+        "flow_options",
+        "ppa_profile",
+        "parameters",
+        "constraints",
+    }
+)
+
+
+def _fpga_payload_matches(payload: Mapping[str, Any], plan: TargetPairPlan) -> bool:
+    snapshot = snapshot_matches_common(
+        payload,
+        plan,
+        flow="fpga",
+        allowed_schemas=frozenset({3}),
+        required_keys=_FPGA_SNAPSHOT_REQUIRED_KEYS,
+        require_constraints=True,
+    )
+    if snapshot is None:
+        return False
+    eda_tool = snapshot.get("eda_tool")
+    if eda_tool is not None and (not isinstance(eda_tool, str) or not eda_tool):
+        return False
+    flow_options = snapshot.get("flow_options")
+    if not isinstance(flow_options, Mapping) or "ppa_profile" in flow_options:
+        return False
+    part = flow_options.get("part")
+    if not isinstance(part, str) or not part:
+        return False
+    return any(snapshot.get("ppa_profile") == p.as_dict() for p in VIVADO_PROFILES.values())
+
+
 class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
     """Run FPGA implementation for one or more Targets with optional baseline comparison.
 
@@ -157,6 +201,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
 
     request_type = FpgaRequest
     argument_adapter = FpgaArguments
+    _baseline_reuse_tools: ClassVar[frozenset[str]] = frozenset({"vivado"})
 
     name: str = "fpga"
     description: str = (
@@ -293,19 +338,31 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                 errors.append(f"candidate {target}: {exc}")
 
         baseline_ref = self.args.baseline
+        disclosures = [
+            "FuseSoC setup may run in invocation-owned disposable scratch; "
+            "EDA commands are not executed."
+        ]
         if baseline_ref:
-            baseline_units, baseline_errors = self._plan_fpga_baselines(baseline_ref)
+            baseline_units, baseline_errors, reuse_disclosures = self._plan_baseline_or_reuse(
+                baseline_ref, self._plan_fpga_baselines
+            )
             errors.extend(baseline_errors)
+            disclosures.extend(reuse_disclosures)
         return FlowPlan(
             flow="fpga",
             mode="implementation",
             work_units=(*baseline_units, *candidate_units),
             aggregate_errors=tuple(errors),
-            planning_disclosures=(
-                "FuseSoC setup may run in invocation-owned disposable scratch; "
-                "EDA commands are not executed.",
-            ),
+            planning_disclosures=tuple(disclosures),
         )
+
+    def _reconstruct_baseline_metrics(self, payload: Mapping[str, Any], /) -> FpgaMetrics | None:
+        return fpga_metrics_from_baseline_payload(payload)
+
+    def _baseline_payload_matches(
+        self, payload: Mapping[str, Any], plan: TargetPairPlan, /
+    ) -> bool:
+        return _fpga_payload_matches(payload, plan)
 
     def _plan_fpga_baselines(self, baseline_ref: str) -> tuple[list[WorkUnitPlan], list[str]]:
         """Resolve each unique baseline Target in a disposable commit export."""
@@ -1195,6 +1252,8 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             "run_evidence": current.run_evidence or None,
             "cache_consumer_run_id": current.cache_consumer_run_id or None,
             "baseline_ref": baseline_ref,
+            "baseline_reused": self._baseline_reused if baseline else None,
+            "baseline_measurement_run_id": self._baseline_measurement_run_id if baseline else None,
             "baseline_metrics": metrics_detail(baseline, baseline=True) if baseline else None,
             "baseline_recipe_fingerprint": baseline.recipe_fingerprint if baseline else None,
             "baseline_recipe_snapshot": baseline.recipe_snapshot if baseline else None,

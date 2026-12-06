@@ -17,19 +17,13 @@ from enum import StrEnum
 from typing import Any
 
 from booley.core.timefmt import rfc3339_from_datetime
+from booley.evidence.measurement_runs import MEASUREMENT_SCHEMA as SCHEMA
+from booley.evidence.measurement_runs import RunStatus
 from booley.flows.implementation_report import validate_implementation_baseline
 from booley.flows.metric_declarations import FlowMetricValues
 from booley.measurement.metrics_file import MetricsRules
 from booley.measurement.run_key import KeyedCommit
 from booley.measurement.toolchain import ToolchainFingerprint
-
-SCHEMA = 1
-
-
-class RunStatus(StrEnum):
-    COMPLETED = "completed"
-    STOPPED = "stopped"
-    CANCELLED = "cancelled"
 
 
 class Verdict(StrEnum):

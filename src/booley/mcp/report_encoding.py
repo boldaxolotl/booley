@@ -287,7 +287,15 @@ def _minimum_conditions(value: Any) -> dict[str, Any]:
 
 
 def _minimum_comparison(value: dict[str, Any]) -> dict[str, Any]:
-    keep = ("requested_ref", "resolved_ref", "baseline_target", "candidate_target", "basis_valid")
+    keep = (
+        "requested_ref",
+        "resolved_ref",
+        "baseline_target",
+        "candidate_target",
+        "basis_valid",
+        "baseline_reused",
+        "baseline_measurement_run_id",
+    )
     minimum = {key: copy.deepcopy(value[key]) for key in keep if key in value}
     errors = value.get("basis_errors")
     if isinstance(errors, list):
