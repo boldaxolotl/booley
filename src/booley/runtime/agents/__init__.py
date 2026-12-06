@@ -1,13 +1,15 @@
-"""Developer Agent configuration, dispatch, fallback, error, and text-only interfaces."""
+"""Agent CLI configuration, dispatch, fallback, error, and text-only interfaces."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
-from . import _config
+from booley.core.models import AgentCallParams, AgentResult
+
+from . import _config, _dispatch
 from ._backend import AgentBackend
-from ._config import BackendConfig, configure_backend, set_backend_config
-from ._dispatch import announce_agent_dispatch, call_agent
+from ._config import BackendConfig, set_backend_config
 from ._errors import (
     AgentAuthError,
     AgentProviderError,
@@ -23,7 +25,6 @@ from ._errors import (
 )
 from ._execution import configure_agent_call, resolve_agent_artifacts
 from ._fallback import REASON_REFUSED, ModelRun, call_with_fallback, entry_skip_reason
-from ._json_extract import extract_json
 from ._text_only import prepare_codex_text_only
 
 
@@ -39,6 +40,11 @@ def get_backend_config() -> BackendConfig:
     return _config.get_backend_config()
 
 
+async def call_agent(params: AgentCallParams, *, on_event: Any = None) -> AgentResult:
+    """Call an agent via the configured backend."""
+    return await _dispatch.call_agent(params, on_event=on_event, get_config=get_backend_config)
+
+
 __all__ = [
     "REASON_REFUSED",
     "AgentAuthError",
@@ -51,13 +57,10 @@ __all__ = [
     "ModelUnavailableError",
     "TransientAPIError",
     "UsageLimitError",
-    "announce_agent_dispatch",
     "call_agent",
     "call_with_fallback",
     "configure_agent_call",
-    "configure_backend",
     "entry_skip_reason",
-    "extract_json",
     "get_backend_config",
     "is_context_exhausted",
     "is_model_refusal",

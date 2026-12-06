@@ -21,14 +21,14 @@ from booley.runtime.agents import (
     AgentProviderError,
     AgentTimeoutError,
     UsageLimitError,
-    announce_agent_dispatch,
     call_agent,
-    extract_json,
 )
 from booley.runtime.agents._codex_backend import (
     _codex_ensure_additional_properties,
     _codex_run_subprocess,
 )
+from booley.runtime.agents._dispatch import announce_agent_dispatch
+from booley.runtime.agents._json_extract import extract_json
 from tests.claude_cli_fake import replay_sdk_stream, sdk_message, sdk_result
 from tests.codex_cli_fake import replay_codex_run
 from tests.path_tool_fake import PathToolFake
@@ -780,3 +780,24 @@ class TestCallAgent:
 
         assert outcome.output == "finished"
         assert len(attempts) == 1
+
+
+@pytest.mark.asyncio
+async def test_call_agent_respects_patched_public_get_backend_config(monkeypatch):
+    """Patching booley.runtime.agents.get_backend_config must intercept public call_agent."""
+    import booley.runtime.agents as runtime_agents
+
+    calls: list[str] = []
+
+    def _forbid_backend() -> object:
+        calls.append("intercepted")
+        raise RuntimeError("public get_backend_config intercepted")
+
+    monkeypatch.setattr(  # boundary: verifies public get_backend_config seam intercepts call_agent
+        runtime_agents, "get_backend_config", _forbid_backend
+    )
+
+    with pytest.raises(RuntimeError, match="public get_backend_config intercepted"):
+        await runtime_agents.call_agent(_params())
+
+    assert calls == ["intercepted"]

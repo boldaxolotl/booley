@@ -1,4 +1,4 @@
-"""Agent backend protocol implemented by Developer Agent runtime backends."""
+"""Agent backend protocol implemented by Agent CLI runtime backends."""
 
 from __future__ import annotations
 

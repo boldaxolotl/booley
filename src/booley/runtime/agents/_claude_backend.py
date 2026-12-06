@@ -103,6 +103,18 @@ class _StreamState:
     pending_file_edits: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass
+class _AttemptContext:
+    """Per-attempt state threaded between stream execution and failure handlers."""
+
+    timeout_seconds: int
+    counters: _UsageCounters
+    stderr_buffer: deque[str]
+    stream_state: _StreamState
+    attempt: int
+    transcript_path: Path | None
+
+
 class ClaudeSDKBackend:
     """Agent backend using the Claude Agent SDK (claude-agent-sdk package).
 
@@ -259,18 +271,17 @@ class ClaudeSDKBackend:
         # Stream progress lives outside the try so it is always bound even if
         # _process_stream raises before yielding anything.
         stream_state = _StreamState()
+        ctx = _AttemptContext(
+            timeout_seconds=timeout_seconds,
+            counters=counters,
+            stderr_buffer=stderr_buffer,
+            stream_state=stream_state,
+            attempt=attempt,
+            transcript_path=transcript_path,
+        )
         try:
             await self._run_stream_with_transcript(
-                prompt,
-                options,
-                timeout_seconds,
-                counters,
-                stderr_buffer,
-                stream_state,
-                attempt=attempt,
-                transcript_path=transcript_path,
-                on_event=on_event,
-                on_start=on_start,
+                prompt, options, ctx, on_event=on_event, on_start=on_start
             )
         finally:
             write_claude_markdown(transcript_path, markdown_path=paths.transcript_markdown)
@@ -283,19 +294,14 @@ class ClaudeSDKBackend:
         self,
         prompt: str,
         options: ClaudeAgentOptions,
-        timeout_seconds: int,
-        counters: _UsageCounters,
-        stderr_buffer: deque[str],
-        stream_state: _StreamState,
+        ctx: _AttemptContext,
         *,
-        attempt: int,
-        transcript_path: Path | None,
         on_event: Any,
         on_start: Callable[[], None] | None,
     ) -> None:
         """Open the transcript file, run the SDK stream, and classify stream failures."""
         with contextlib.ExitStack() as stack:
-            transcript_file = _open_transcript(stack, transcript_path)
+            transcript_file = _open_transcript(stack, ctx.transcript_path)
             if transcript_file is not None:
                 _write_prompt_header(
                     transcript_file, getattr(options, "system_prompt", None), prompt
@@ -304,22 +310,24 @@ class ClaudeSDKBackend:
                 await self._process_stream(
                     prompt,
                     options,
-                    timeout_seconds,
-                    counters,
+                    ctx.timeout_seconds,
+                    ctx.counters,
                     transcript_file,
                     on_event,
-                    stream_state,
+                    ctx.stream_state,
                     on_start=on_start,
                 )
+            except TimeoutError as exc:
+                _handle_idle_timeout(exc, ctx)
             except Exception as exc:  # noqa: BLE001 — funnel failures into unified crash handling
-                _handle_attempt_error(
+                _handle_stream_exception(
                     exc,
-                    counters,
-                    timeout_seconds,
-                    stderr_buffer,
-                    stream_state,
-                    attempt=attempt,
-                    transcript_path=transcript_path,
+                    ctx.counters.got_result,
+                    ctx.stderr_buffer,
+                    ctx.stream_state.last_activity,
+                    ctx.stream_state.turn_count,
+                    ctx.attempt,
+                    ctx.transcript_path,
                     model=_options_model(options),
                 )
 
@@ -815,62 +823,25 @@ def _raise_expected_stop(exc: Exception, provider_message: str, context: list[st
     raise stop from exc
 
 
-def _handle_attempt_error(
-    exc: Exception,
-    counters: _UsageCounters,
-    timeout_seconds: int,
-    stderr_buffer: deque[str],
-    stream_state: _StreamState,
-    *,
-    attempt: int,
-    transcript_path: Path | None,
-    model: str,
-) -> None:
-    """Route a stream attempt failure to idle-timeout or crash-exception handling."""
-    if isinstance(exc, TimeoutError):
-        _handle_idle_timeout(
-            exc, counters, timeout_seconds, stderr_buffer, stream_state, attempt, transcript_path
-        )
-        return
-    _handle_stream_exception(
-        exc,
-        counters.got_result,
-        stderr_buffer,
-        stream_state.last_activity,
-        stream_state.turn_count,
-        attempt,
-        transcript_path,
-        model=model,
-    )
-
-
-def _handle_idle_timeout(
-    exc: TimeoutError,
-    counters: _UsageCounters,
-    timeout_seconds: int,
-    stderr_buffer: deque[str],
-    stream_state: _StreamState,
-    attempt: int,
-    transcript_path: Path | None,
-) -> None:
+def _handle_idle_timeout(exc: TimeoutError, ctx: _AttemptContext) -> None:
     """Swallow post-result SDK teardown timeouts; log context and re-raise otherwise."""
     # A ResultMessage already landed before the stall, so the turn's work is
     # complete — a stalled SDK teardown must not discard a finished result.
-    if counters.got_result:
+    if ctx.counters.got_result:
         logger.debug(
             "Swallowed post-result idle timeout (SDK teardown stalled "
             "after %ds with a result already captured)",
-            timeout_seconds,
+            ctx.timeout_seconds,
         )
         return
-    logger.error("Agent stream idle for %ds (no stream event) — timing out", timeout_seconds)
+    logger.error("Agent stream idle for %ds (no stream event) — timing out", ctx.timeout_seconds)
     _dump_crash_context(
-        stderr_buffer,
-        stream_state.last_activity,
-        stream_state.turn_count,
+        ctx.stderr_buffer,
+        ctx.stream_state.last_activity,
+        ctx.stream_state.turn_count,
         reason="idle timeout",
-        attempt=attempt,
-        transcript_path=transcript_path,
+        attempt=ctx.attempt,
+        transcript_path=ctx.transcript_path,
     )
     raise exc
 

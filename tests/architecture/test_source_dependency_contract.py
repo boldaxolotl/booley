@@ -1046,7 +1046,7 @@ _AGENTS_TEST_INTERNAL_ALLOWLIST = frozenset(
 def test_agents_subpackage_owns_agent_modules_behind_narrow_facade(
     production_source: SourceTreeAnalysis,
 ) -> None:
-    """Developer Agent modules live in booley.runtime.agents behind a narrow public facade."""
+    """Agent CLI modules live in booley.runtime.agents behind a narrow public facade."""
     spec = importlib.util.find_spec(_AGENTS_PREFIX)
     assert spec is not None and spec.submodule_search_locations is not None, (
         f"{_AGENTS_PREFIX} must be a subpackage"
@@ -1058,8 +1058,12 @@ def test_agents_subpackage_owns_agent_modules_behind_narrow_facade(
     )
     missing = [name for name in exported if not hasattr(package, name)]
     assert not missing, f"{_AGENTS_PREFIX} __all__ names missing: {missing}"
-    leaked_private = [name for name in _AGENTS_PRIVATE_SYMBOLS if name in exported]
-    assert not leaked_private, f"{_AGENTS_PREFIX} __all__ leaks private symbols: {leaked_private}"
+    leaked_private = [
+        name for name in _AGENTS_PRIVATE_SYMBOLS if name in exported or hasattr(package, name)
+    ]
+    assert not leaked_private, (
+        f"{_AGENTS_PREFIX} leaks private symbols on facade: {leaked_private}"
+    )
 
     external_internal_imports = [
         f"{dep.source} -> {dep.target} ({dep.path.name}:{dep.line})"
@@ -1084,7 +1088,7 @@ def test_agents_subpackage_owns_agent_modules_behind_narrow_facade(
 
 @pytest.mark.parametrize("short_name", _RETIRED_AGENT_RUNTIME_MODULES)
 def test_retired_agent_runtime_modules_have_no_shims_or_imports(short_name: str) -> None:
-    """Retired flat Developer Agent Runtime modules have no shims or production/test imports."""
+    """Retired flat Agent CLI Runtime modules have no shims or production/test imports."""
     retired = f"booley.runtime.{short_name}"
     assert importlib.util.find_spec(retired) is None, f"{retired} must be retired"
     prod_importers = _files_importing_retired_runtime_module(

@@ -1,4 +1,4 @@
-"""Tests for harness._cost — the usage-log formatter.
+"""Tests for booley.runtime.agents._cost — the usage-log formatter.
 
 Pricing itself is covered in tests/test_pricing.py.
 """

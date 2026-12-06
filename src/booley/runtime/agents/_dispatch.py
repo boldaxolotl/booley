@@ -1,10 +1,10 @@
-"""Wrapper around agent backends with token tracking and dispatch.
+"""Wrapper around Agent CLI backends with start-notice disclosure and dispatch.
 
-Public API:
-  - call_agent()           — dispatch to the configured backend
-  - extract_json()         — JSON extraction from agent prose (shared utility)
+Entry points:
+  - call_agent()              — dispatch to the configured backend
+  - announce_agent_dispatch() — disclose a Booley-owned agent call on stderr
 
-The actual SDK interaction lives in the backend modules (_backend.py).
+The actual SDK/CLI interaction lives in _claude_backend.py and _codex_backend.py.
 """
 
 from __future__ import annotations
@@ -57,7 +57,12 @@ def _once_start_notice(params: AgentCallParams) -> Callable[[], None]:
     return notify
 
 
-async def call_agent(params: AgentCallParams, *, on_event: Any = None) -> AgentResult:
+async def call_agent(
+    params: AgentCallParams,
+    *,
+    on_event: Any = None,
+    get_config: Callable[[], _config.BackendConfig] | None = None,
+) -> AgentResult:
     """Call an agent via the configured backend.
 
     Routes through BackendConfig: uses the backend of the call's Agent CLI (the
@@ -67,7 +72,7 @@ async def call_agent(params: AgentCallParams, *, on_event: Any = None) -> AgentR
     container-only (ADR 0028), so specialists already execute inside the
     Sandbox and the old per-call DockerSandboxBackend wrap is gone.
     """
-    cfg = _config.get_backend_config()
+    cfg = _config.get_backend_config() if get_config is None else get_config()
 
     backend = cfg.backend_for(params.agent_cli or cfg.settings.default_cli)
     return await backend.call(params, on_event=on_event, on_start=_once_start_notice(params))

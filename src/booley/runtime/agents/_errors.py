@@ -156,7 +156,7 @@ class ModelUnavailableError(AgentProviderError):
 
 def model_unavailable_error(model: str, provider: str, detail: str) -> ModelUnavailableError:
     """Build the actionable refusal error for *model*, logging the raw provider *detail*."""
-    # Function-local: _config imports the backends, which import this module.
+    # Function-local: keep lightweight error imports decoupled from booley.config.agent.
     from booley.config.agent import get_agent_settings
 
     logger.warning("Provider %s refused model %s: %s", provider, model, detail)
