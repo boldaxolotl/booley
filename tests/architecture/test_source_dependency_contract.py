@@ -673,3 +673,184 @@ def test_moved_core_utilities_have_no_runtime_shims_or_imports(
     assert not prod_importers, f"Production code still imports {retired}: {prod_importers}"
     test_importers = _files_importing_retired_runtime_module(_TESTS_ROOT, short_name)
     assert not test_importers, f"Test code still imports {retired}: {test_importers}"
+
+
+_RETIRED_WORKTREE_RUNTIME_MODULES = (
+    "primary_checkout",
+    "project_worktree_pairing",
+    "worktree_evidence",
+    "worktree_mount_repair",
+    "worktree_paths",
+    "worktree_prepare",
+    "worktree_setup",
+    "worktree_snapshot",
+)
+_WORKTREES_PREFIX = "booley.runtime.worktrees"
+_WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset(
+    {
+        "runtime/test_worktree_mount_repair.py",
+        "harness/test_worktree_cmd.py",
+        "harness/test_setup_workspace.py",
+    }
+)
+
+
+def _files_importing_internal_worktrees_submodules(root: Path) -> set[str]:
+    """Return test files relative to *root* that import an internal worktrees submodule."""
+    importers: set[str] = set()
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(root).as_posix()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Import)
+                and any(alias.name.startswith(f"{_WORKTREES_PREFIX}.") for alias in node.names)
+            ) or (
+                isinstance(node, ast.ImportFrom)
+                and node.level == 0
+                and node.module is not None
+                and (
+                    node.module.startswith(f"{_WORKTREES_PREFIX}.")
+                    or (
+                        node.module == _WORKTREES_PREFIX
+                        and any(
+                            alias.name.startswith("_") and not alias.name.startswith("__")
+                            for alias in node.names
+                        )
+                    )
+                )
+            ):
+                importers.add(rel)
+    return importers
+
+
+def _dfs_finishing_order(adjacency: dict[str, set[str]]) -> list[str]:
+    visited: set[str] = set()
+    order: list[str] = []
+    for start in sorted(adjacency):
+        if start in visited:
+            continue
+        stack: list[tuple[str, bool]] = [(start, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if expanded:
+                order.append(node)
+            elif node not in visited:
+                visited.add(node)
+                stack.append((node, True))
+                stack.extend(
+                    (nxt, False)
+                    for nxt in sorted(adjacency[node], reverse=True)
+                    if nxt not in visited
+                )
+    return order
+
+
+def _module_sccs(dependencies: tuple[Dependency, ...]) -> list[frozenset[str]]:
+    """Return multi-module strongly connected components over exact module edges."""
+    adjacency: dict[str, set[str]] = {}
+    reverse: dict[str, set[str]] = {}
+    for dep in dependencies:
+        adjacency.setdefault(dep.source, set()).add(dep.target)
+        adjacency.setdefault(dep.target, set())
+        reverse.setdefault(dep.target, set()).add(dep.source)
+        reverse.setdefault(dep.source, set())
+    assigned: set[str] = set()
+    sccs: list[frozenset[str]] = []
+    for start in reversed(_dfs_finishing_order(adjacency)):
+        if start in assigned:
+            continue
+        comp: set[str] = set()
+        pending = [start]
+        while pending:
+            node = pending.pop()
+            if node not in assigned:
+                assigned.add(node)
+                comp.add(node)
+                pending.extend(nxt for nxt in reverse[node] if nxt not in assigned)
+        if len(comp) > 1:
+            sccs.append(frozenset(comp))
+    return sccs
+
+
+def test_worktrees_subpackage_owns_worktree_modules_behind_narrow_facade(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """Worktree modules live in booley.runtime.worktrees behind a narrow public facade."""
+    assert not (_SOURCE_ROOT / "runtime" / "worktrees.py").exists(), (
+        "flat booley.runtime.worktrees.py must be retired"
+    )
+    spec = importlib.util.find_spec(_WORKTREES_PREFIX)
+    assert spec is not None and spec.submodule_search_locations is not None, (
+        f"{_WORKTREES_PREFIX} must be a subpackage"
+    )
+    package = importlib.import_module(_WORKTREES_PREFIX)
+    exported = getattr(package, "__all__", None)
+    assert isinstance(exported, (list, tuple)) and exported, (
+        f"{_WORKTREES_PREFIX} must declare a non-empty __all__"
+    )
+    missing = [name for name in exported if not hasattr(package, name)]
+    assert not missing, f"{_WORKTREES_PREFIX} __all__ names missing: {missing}"
+
+    external_internal_imports = [
+        f"{dep.source} -> {dep.target} ({dep.path.name}:{dep.line})"
+        for dep in production_source.dependencies
+        if not (dep.source == _WORKTREES_PREFIX or dep.source.startswith(f"{_WORKTREES_PREFIX}."))
+        and dep.target.startswith(f"{_WORKTREES_PREFIX}.")
+    ]
+    assert not external_internal_imports, (
+        f"Production code imports internal {_WORKTREES_PREFIX} submodules: "
+        f"{external_internal_imports}"
+    )
+
+    test_internal = _files_importing_internal_worktrees_submodules(_TESTS_ROOT)
+    unexpected_tests = sorted(test_internal - _WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST)
+    assert not unexpected_tests, (
+        f"Tests import internal {_WORKTREES_PREFIX} submodules outside fault-injection allowlist: "
+        f"{unexpected_tests}"
+    )
+
+
+@pytest.mark.parametrize("short_name", _RETIRED_WORKTREE_RUNTIME_MODULES)
+def test_retired_worktree_runtime_modules_have_no_shims_or_imports(short_name: str) -> None:
+    """Retired flat worktree Runtime modules have no shims or production/test imports."""
+    retired = f"booley.runtime.{short_name}"
+    assert importlib.util.find_spec(retired) is None, f"{retired} must be retired"
+    prod_importers = _files_importing_retired_runtime_module(
+        _SOURCE_ROOT, short_name, package_root="booley"
+    )
+    assert not prod_importers, f"Production code still imports {retired}: {prod_importers}"
+    test_importers = _files_importing_retired_runtime_module(_TESTS_ROOT, short_name)
+    assert not test_importers, f"Test code still imports {retired}: {test_importers}"
+
+
+def test_worktrees_subpackage_has_no_module_cycles_or_private_leaks(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """booley.runtime.worktrees has >1 module, zero module cycles, and zero private-name leaks."""
+    known_modules = {mod.name for mod in production_source.modules}
+    worktree_modules = {
+        name
+        for name in known_modules
+        if name == _WORKTREES_PREFIX or name.startswith(f"{_WORKTREES_PREFIX}.")
+    }
+    assert len(worktree_modules) > 1, f"{_WORKTREES_PREFIX} must be a multi-module subpackage"
+
+    cycles = [
+        sorted(scc)
+        for scc in _module_sccs(production_source.dependencies)
+        if scc & worktree_modules
+    ]
+    assert not cycles, f"Module cycles involving {_WORKTREES_PREFIX}: {cycles}"
+
+    private_leaks = [
+        f"{dep.source} -> {dep.target}.{name} ({dep.path.name}:{dep.line})"
+        for dep in production_source.dependencies
+        if (dep.source in worktree_modules or dep.target in worktree_modules)
+        and dep.source != dep.target
+        for name in dep.names
+        if name.startswith("_")
+        and not name.startswith("__")
+        and f"{dep.target}.{name}" not in known_modules
+    ]
+    assert not private_leaks, f"Private-name leaks involving {_WORKTREES_PREFIX}: {private_leaks}"

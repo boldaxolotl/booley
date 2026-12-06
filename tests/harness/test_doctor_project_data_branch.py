@@ -12,9 +12,9 @@ import pytest
 
 from booley.core.host_shell import quote_arg
 from booley.harness import doctor
-from booley.runtime import primary_checkout
+from booley.runtime import worktrees
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
-from booley.runtime.worktree_evidence import tracked_booley_paths
+from booley.runtime.worktrees import untracked_common_paths
 from tests.conftest import symlink_or_skip
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
@@ -482,7 +482,7 @@ def test_common_state_check_skips_when_listing_worktrees_fails(
     def fail(_root: Path) -> Path:
         raise _git_failure(stderr)
 
-    monkeypatch.setattr(primary_checkout, "primary_checkout", fail)
+    monkeypatch.setattr(worktrees, "primary_checkout", fail)
 
     result = _doctor(monkeypatch, tmp_path / "project")
 
@@ -492,8 +492,9 @@ def test_common_state_check_skips_when_listing_worktrees_fails(
 
 
 def test_tracked_paths_lookup_raises_with_git_stderr_on_failure(tmp_path: Path):
+    (tmp_path / ".booley" / "runtime" / "jobs").mkdir(parents=True)
     with pytest.raises(subprocess.CalledProcessError) as raised:
-        tracked_booley_paths(tmp_path, tmp_path / ".booley")
+        untracked_common_paths(tmp_path, tmp_path / ".booley")
 
     assert raised.value.stderr
 
