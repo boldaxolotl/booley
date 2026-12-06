@@ -108,7 +108,6 @@ from booley.flows.sim.config import (
     resolve_sim_build_timeout_ms,
     resolve_sim_timeout_ms,
     resolve_trace_files,
-    run_view_cwd,
     shared_literal_run_cwd,
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
@@ -4869,8 +4868,7 @@ def _effective_dump_run_cwd(root: Path) -> str:
         return "." if has_fields else configured
     own = own_run_cwd(root)
     if own is not None:
-        view = run_view_cwd(root)
-        return f"{own}/{view}" if view else own
+        return own if has_fields or configured == "." else f"{own}/{configured}"
     return configured
 
 
