@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import importlib
+import os
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
+from tests.path_tool_fake import PathToolFake
+from tests.subprocess_budget import run_bounded_child
 
 _REPO = Path(__file__).resolve().parents[2]
 _WORKFLOW = _REPO / ".github/workflows/release.yml"
-_RELEASE_WORKFLOWS = ("release.yml", "release-guard.yml", "release-review-relay.yml")
+_RELEASE_WORKFLOWS = (
+    "release.yml",
+    "release-guard.yml",
+    "release-review-relay.yml",
+    "release-post-merge.yml",
+)
 _MAIN_ONLY = "github.ref == 'refs/heads/main'"
 _NOT_DRY_RUN = "inputs.dry_run != true"
 _BASE_REFS = ("main", "${{ needs.readiness.outputs.release_base }}")
@@ -138,6 +147,18 @@ def test_app_token_only_in_release_environment_on_default_branch_code() -> None:
         "permission-statuses": "write"
     }
     assert minting_by_wf["release-review-relay.yml"] == {}
+    post_minting = minting_by_wf["release-post-merge.yml"]
+    assert set(post_minting) == {"tag", "notify", "cleanup-branch"}
+    assert _app_token_permissions(post_minting["tag"]) == {
+        "permission-contents": "write",
+        "permission-pull-requests": "read",
+        "permission-statuses": "read",
+    }
+    assert _app_token_permissions(post_minting["notify"]) == {"permission-issues": "write"}
+    assert _app_token_permissions(post_minting["cleanup-branch"]) == {
+        "permission-contents": "write",
+        "permission-pull-requests": "read",
+    }
 
 
 def test_dry_run_turns_off_every_job_that_can_write() -> None:
@@ -309,3 +330,329 @@ def test_release_guard_fails_and_notifies_on_non_mergify_commit() -> None:
     assert '--head-branch ""' in check_step["run"]
     assert '--head-branch "${RUN_HEAD_BRANCH}"' in check_step["run"]
     assert any("publish-approval" in s.get("run", "") for s in gate_job["steps"])
+
+
+def _assert_no_tag_mutation_or_rerun(workflow: dict[Any, Any]) -> None:
+    forbidden = (
+        r"\bgit\b.*\btag\b[^\n]*(?:\s|^)(-[df]|--force|--delete)\b",
+        r"\bgit\b.*\bpush\b[^\n]*(--force\b|-f\b|--delete\b|-d\b|:refs/tags/|\+refs/tags/)",
+        r"git/refs?/tags",
+        r"gh\s+release\s+delete",
+        r"workflow_dispatch|/dispatches\b|/rerun\b|gh\s+(run\s+rerun|workflow\s+run)",
+        r"dispatch-candidate-validation",
+        r"permission-actions\s*:",
+    )
+    text = yaml.safe_dump(workflow)
+    for pattern in forbidden:
+        assert re.search(pattern, text) is None, f"forbidden pattern matched: {pattern}"
+
+
+def _assert_post_merge_verify_and_notify(jobs: dict[str, dict[str, Any]]) -> None:
+    verify_job, notify_job, cleanup_job = jobs["verify"], jobs["notify"], jobs["cleanup-branch"]
+    assert verify_job["needs"] == "tag" and "environment" not in verify_job
+    assert verify_job["permissions"] == {"contents": "read", "actions": "read"}
+    assert {"!cancelled()", "needs.tag.outputs.tagged == 'true'"} <= set(_conjuncts(verify_job))
+    assert {"verdict", "published", "wait_status", "verified", "version", "reason"} <= set(
+        verify_job["outputs"]
+    )
+    verify_step = next(s for s in verify_job["steps"] if "verify-publication" in s.get("run", ""))
+    assert "!cancelled()" in str(verify_step.get("if", ""))
+    assert "gather-publication-evidence" in verify_step["run"]
+
+    assert "!cancelled()" in _conjuncts(notify_job)
+    assert "needs.tag.result != 'success'" in str(notify_job["if"])
+    tag_report = next(s for s in notify_job["steps"] if s.get("id") == "report-tag")
+    pub_report = next(s for s in notify_job["steps"] if s.get("id") == "report-publication")
+    assert str(tag_report.get("if", "")) == "${{ needs.tag.outputs.tagged != 'true' }}"
+    assert str(pub_report.get("if", "")) == "${{ needs.tag.outputs.tagged == 'true' }}"
+    for step in (tag_report, pub_report):
+        assert step["env"]["BOOLEY_LEAK_GUARD_KEY_B64"] == (
+            "${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}"
+        )
+
+    assert "!cancelled()" in _conjuncts(cleanup_job)
+    assert "github.event.pull_request.merged == true" not in _conjuncts(cleanup_job)
+    delete_step = next(s for s in cleanup_job["steps"] if "delete-branch" in s.get("run", ""))
+    assert delete_step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert '--head-sha "${HEAD_SHA}"' in delete_step["run"]
+
+
+def test_release_post_merge_structure_and_invariants() -> None:
+    """Post-merge workflow enforces tag/verify/notify/cleanup trust boundaries (AC1, AC3, AC4)."""
+    wf = _workflow("release-post-merge.yml")
+    triggers = wf[True]
+    assert set(triggers) == {"pull_request_target"}
+    assert triggers["pull_request_target"] == {"branches": ["main"], "types": ["closed"]}
+    jobs = wf["jobs"]
+    assert set(jobs) == {"tag", "verify", "notify", "cleanup-branch"}
+
+    tag_job = jobs["tag"]
+    assert tag_job["environment"] == "release"
+    assert {
+        _MAIN_ONLY,
+        "github.event.pull_request.merged == true",
+        "github.event.pull_request.user.login == 'booley-release[bot]'",
+    } <= set(_conjuncts(tag_job))
+    assert {"tagged", "version", "tag_target", "outcome", "reason", "push_outcome"} <= set(
+        tag_job["outputs"]
+    )
+    for step_id, cmd in (("prepare-tag", "prepare-tag"), ("push", "push-tag")):
+        step = next(s for s in tag_job["steps"] if s.get("id") == step_id)
+        assert "steps.decide.outputs.outcome == 'proceed'" in _conjuncts(step)
+        assert step["env"]["TAG_TARGET"] == "${{ steps.decide.outputs.tag_target }}"
+        assert cmd in step["run"] and '--commit "${TAG_TARGET}"' in step["run"]
+    reconcile = next(s for s in tag_job["steps"] if s.get("id") == "reconcile")
+    assert "--reconcile-only" in reconcile["run"]
+    assert {
+        "!cancelled()",
+        "steps.push.outcome == 'failure'",
+        "steps.push.outputs.tagged == ''",
+    } <= set(_conjuncts(reconcile))
+    _assert_post_merge_verify_and_notify(jobs)
+    _assert_no_tag_mutation_or_rerun(wf)
+
+
+def _run_notify_step(
+    step_id: str, extra_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    steps = _workflow("release-post-merge.yml")["jobs"]["notify"]["steps"]
+    step = next(s for s in steps if s.get("id") == step_id)
+    fake_py = PathToolFake.install(tmp_path / step_id, "python", monkeypatch)
+    fake_py.answer(".github/scripts/release.py", "notify", stdout="opened=ok\n")
+    env = {
+        "PATH": os.environ["PATH"],
+        "VERSION": "1.2.3",
+        "RUN_URL": "https://example.invalid/run/1",
+        "MAINTAINER": "maintainer",
+        **extra_env,
+    }
+    res = run_bounded_child(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        env=env,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    return fake_py.calls()[-1].args
+
+
+def _flag_value(args: list[str], flag: str) -> str:
+    return args[args.index(flag) + 1]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
+@pytest.mark.parametrize(
+    ("step_id", "env", "blocker", "published", "expected_job", "expected_outcome", "reason_part"),
+    [
+        (
+            "report-tag",
+            {
+                "JOB_RESULT": "success",
+                "OUTCOME": "refuse",
+                "REASON": "approval missing",
+                "TAGGED": "",
+                "PUSH_OUTCOME": "skipped",
+            },
+            False,
+            None,
+            "success",
+            "refuse",
+            "approval missing",
+        ),
+        (
+            "report-tag",
+            {
+                "JOB_RESULT": "failure",
+                "OUTCOME": "",
+                "REASON": "",
+                "TAGGED": "",
+                "PUSH_OUTCOME": "skipped",
+            },
+            False,
+            None,
+            "failure",
+            "",
+            "",
+        ),
+        (
+            "report-tag",
+            {
+                "JOB_RESULT": "success",
+                "OUTCOME": "proceed",
+                "REASON": "remote tag state unknown",
+                "TAGGED": "uncertain",
+                "PUSH_OUTCOME": "success",
+            },
+            True,
+            None,
+            "success",
+            "uncertain",
+            "remote tag state unknown",
+        ),
+        (
+            "report-tag",
+            {
+                "JOB_RESULT": "failure",
+                "OUTCOME": "proceed",
+                "REASON": "",
+                "TAGGED": "",
+                "PUSH_OUTCOME": "failure",
+            },
+            True,
+            None,
+            "failure",
+            "",
+            "",
+        ),
+        (
+            "report-tag",
+            {
+                "JOB_RESULT": "success",
+                "OUTCOME": "proceed",
+                "REASON": "",
+                "TAGGED": "",
+                "PUSH_OUTCOME": "",
+            },
+            True,
+            None,
+            "success",
+            "uncertain",
+            "did not confirm tagged=true",
+        ),
+        (
+            "report-publication",
+            {
+                "JOB_RESULT": "success",
+                "VERDICT": "pass",
+                "REASON": "still running",
+                "PUBLISHED": "PyPI",
+                "WAIT_STATUS": "timed_out",
+                "VERIFIED": "success",
+                "TAG_RESULT": "success",
+                "TAG_REASON": "",
+            },
+            True,
+            "PyPI",
+            "success",
+            "timed_out",
+            "publication wait timed out",
+        ),
+        (
+            "report-publication",
+            {
+                "JOB_RESULT": "success",
+                "VERDICT": "fail",
+                "REASON": "docker publish still queued",
+                "PUBLISHED": "PyPI",
+                "WAIT_STATUS": "timed_out",
+                "VERIFIED": "success",
+                "TAG_RESULT": "success",
+                "TAG_REASON": "",
+            },
+            True,
+            "PyPI",
+            "success",
+            "fail",
+            "docker publish still queued",
+        ),
+        (
+            "report-publication",
+            {
+                "JOB_RESULT": "failure",
+                "VERDICT": "fail",
+                "REASON": "docker image missing",
+                "PUBLISHED": "PyPI",
+                "WAIT_STATUS": "",
+                "VERIFIED": "success",
+                "TAG_RESULT": "success",
+                "TAG_REASON": "",
+            },
+            True,
+            "PyPI",
+            "success",
+            "fail",
+            "docker image missing",
+        ),
+        (
+            "report-publication",
+            {
+                "JOB_RESULT": "failure",
+                "VERDICT": "",
+                "REASON": "",
+                "PUBLISHED": "",
+                "WAIT_STATUS": "",
+                "VERIFIED": "failure",
+                "TAG_RESULT": "success",
+                "TAG_REASON": "",
+            },
+            True,
+            None,
+            "failure",
+            "",
+            "",
+        ),
+        (
+            "report-publication",
+            {
+                "JOB_RESULT": "success",
+                "VERDICT": "pass",
+                "REASON": "all good",
+                "PUBLISHED": "PyPI",
+                "WAIT_STATUS": "completed",
+                "VERIFIED": "success",
+                "TAG_RESULT": "failure",
+                "TAG_REASON": "reconciled after timeout",
+            },
+            True,
+            "PyPI",
+            "success",
+            "fail",
+            "tag job failure after tag landed",
+        ),
+        (
+            "report-publication",
+            {
+                "JOB_RESULT": "success",
+                "VERDICT": "",
+                "REASON": "",
+                "PUBLISHED": "",
+                "WAIT_STATUS": "",
+                "VERIFIED": "skipped",
+                "TAG_RESULT": "success",
+                "TAG_REASON": "",
+            },
+            True,
+            None,
+            "success",
+            "fail",
+            "did not pass",
+        ),
+    ],
+)
+def test_release_post_merge_notify_routing(
+    step_id: str,
+    env: dict[str, str],
+    blocker: bool,
+    published: str | None,
+    expected_job: str,
+    expected_outcome: str,
+    reason_part: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every post-merge notify branch passes the right blocker, published, and non-silent report args."""
+    release_github = importlib.import_module("release_github")
+    args = _run_notify_step(step_id, env, tmp_path, monkeypatch)
+    assert ("--blocker" in args) is blocker
+    if published is None:
+        assert "--published" not in args
+    else:
+        assert _flag_value(args, "--published") == published
+    job_res = _flag_value(args, "--job-result")
+    outcome = _flag_value(args, "--outcome")
+    reason = _flag_value(args, "--reason")
+    assert (job_res, outcome) == (expected_job, expected_outcome)
+    if reason_part:
+        assert reason_part in reason
+    assert (
+        release_github._report(_flag_value(args, "--stage"), job_res, outcome, reason) is not None
+    )
