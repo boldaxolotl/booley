@@ -48,31 +48,27 @@ _TARGET_SCAN = "target-mechanics"
 _RECORD_PACKAGE_IMPORT_SCAN = "simulation-record-package-imports"
 _FUNCTION_SCAN = "defined-functions"
 _RETIRED_REEXPORT_SHIM_SCAN = "retired-reexport-shim-imports"
-_RETIRED_REEXPORT_SHIMS: tuple[tuple[str, str, str], ...] = (
-    ("booley.eda.config", "eda.config", "eda/config.py"),
-    ("booley.flows.execution", "flows.execution", "flows/execution.py"),
-    ("booley.flows.synth.profiles", "flows.synth.profiles", "flows/synth/profiles.py"),
-    ("booley.harness.setup.plan", "harness.setup.plan", "harness/setup/plan.py"),
-    ("booley.runtime.checkout_role", "runtime.checkout_role", "runtime/checkout_role.py"),
-    ("booley.runtime.file_lock", "runtime.file_lock", "runtime/file_lock.py"),
-    (
-        "booley.specialists.coverage_input",
-        "specialists.coverage_input",
-        "specialists/coverage_input.py",
-    ),
+_RETIRED_SHIM_SHORTS = (
+    "eda.config",
+    "flows.execution",
+    "flows.synth.profiles",
+    "harness.setup.plan",
+    "runtime.checkout_role",
+    "runtime.file_lock",
+    "specialists.coverage_input",
 )
-_RETIRED_SHIM_MODULES = frozenset(module for module, _, _ in _RETIRED_REEXPORT_SHIMS)
+_RETIRED_SHIM_MODULES = frozenset(f"booley.{s}" for s in _RETIRED_SHIM_SHORTS)
 _RETIRED_SHIM_TEXT_PATTERN = re.compile(
     r"\b(?:"
     + "|".join(
         re.escape(token)
-        for module, _, relative in _RETIRED_REEXPORT_SHIMS
-        for token in (module, relative, relative.removesuffix(".py"))
+        for s in _RETIRED_SHIM_SHORTS
+        for token in (f"booley.{s}", f"{s.replace('.', '/')}.py", s.replace(".", "/"))
     )
     + r")\b"
 )
 _RETIRED_SHIM_SHORT_PATTERN = re.compile(
-    r"\b(?:" + "|".join(re.escape(short) for _, short, _ in _RETIRED_REEXPORT_SHIMS) + r")\b"
+    r"\b(?:" + "|".join(re.escape(s) for s in _RETIRED_SHIM_SHORTS) + r")\b"
 )
 
 
@@ -277,8 +273,6 @@ def _resolved_import_from(module: str, is_package: bool, node: ast.ImportFrom) -
     if node.level == 0:
         return node.module
     package = module if is_package else module.rpartition(".")[0]
-    if not package:
-        return None
     parts = package.split(".")
     parents = node.level - 1
     if parents >= len(parts):
@@ -600,37 +594,8 @@ def test_contract_docstring_names_only_existing_functions(
     assert sorted(named - set(production_source.findings(_FUNCTION_SCAN))) == []
 
 
-def _is_retired_module(target: str, retired_modules: frozenset[str]) -> bool:
-    return any(
-        target == retired or target.startswith(f"{retired}.") for retired in retired_modules
-    )
-
-
-def _retired_module_import_hits(
-    tree: ast.Module, module: str, is_package: bool, retired_modules: frozenset[str]
-) -> list[tuple[int, str]]:
-    """Flag imports targeting retired modules without requiring the files to exist."""
-    hits: list[tuple[int, str]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            hits.extend(
-                (node.lineno, f"import {alias.name}")
-                for alias in node.names
-                if _is_retired_module(alias.name, retired_modules)
-            )
-        elif isinstance(node, ast.ImportFrom):
-            imported_from = _resolved_import_from(module, is_package, node)
-            if imported_from is None:
-                continue
-            if _is_retired_module(imported_from, retired_modules):
-                hits.append((node.lineno, f"from {imported_from}"))
-                continue
-            hits.extend(
-                (node.lineno, f"from {imported_from} import {alias.name}")
-                for alias in node.names
-                if _is_retired_module(f"{imported_from}.{alias.name}", retired_modules)
-            )
-    return hits
+def _is_retired_shim(target: str) -> bool:
+    return any(target == shim or target.startswith(f"{shim}.") for shim in _RETIRED_SHIM_MODULES)
 
 
 def _retired_shim_import_scan(module: SourceModule, tree: ast.Module) -> list[str]:
@@ -639,12 +604,27 @@ def _retired_shim_import_scan(module: SourceModule, tree: ast.Module) -> list[st
 
 def _retired_shim_import_violations(tree: ast.Module, module: str, is_package: bool) -> list[str]:
     """Flag imports targeting a retired shim without requiring the shim file to exist."""
-    return [
-        f"{module}:{lineno}: {detail}"
-        for lineno, detail in _retired_module_import_hits(
-            tree, module, is_package, _RETIRED_SHIM_MODULES
-        )
-    ]
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            violations.extend(
+                f"{module}:{node.lineno}: import {alias.name}"
+                for alias in node.names
+                if _is_retired_shim(alias.name)
+            )
+        elif isinstance(node, ast.ImportFrom):
+            imported_from = _resolved_import_from(module, is_package, node)
+            if imported_from is None:
+                continue
+            if _is_retired_shim(imported_from):
+                violations.append(f"{module}:{node.lineno}: from {imported_from}")
+                continue
+            violations.extend(
+                f"{module}:{node.lineno}: from {imported_from} import {alias.name}"
+                for alias in node.names
+                if _is_retired_shim(f"{imported_from}.{alias.name}")
+            )
+    return violations
 
 
 def _retired_shim_text_references() -> list[str]:
@@ -669,28 +649,27 @@ def _retired_shim_text_references() -> list[str]:
 
 def test_retired_reexport_shims_are_deleted() -> None:
     existing_files = [
-        relative
-        for _, _, relative in _RETIRED_REEXPORT_SHIMS
-        if (_SOURCE_ROOT / relative).exists()
+        rel
+        for s in _RETIRED_SHIM_SHORTS
+        if (_SOURCE_ROOT / (rel := f"{s.replace('.', '/')}.py")).exists()
     ]
     importable = [
-        module
-        for module, _, _ in _RETIRED_REEXPORT_SHIMS
-        if importlib.util.find_spec(module) is not None
+        mod
+        for s in _RETIRED_SHIM_SHORTS
+        if importlib.util.find_spec(mod := f"booley.{s}") is not None
     ]
-
     assert existing_files == [], f"Retired re-export shim files still exist: {existing_files}"
     assert importable == [], f"Retired re-export shims are still importable: {importable}"
 
 
 def test_retired_reexport_shims_have_no_references(production_source: SourceTreeAnalysis) -> None:
     prod_imports = list(production_source.findings(_RETIRED_REEXPORT_SHIM_SCAN))
-    tests_analysis = analyze_source_tree(
-        _TESTS_ROOT, {_RETIRED_REEXPORT_SHIM_SCAN: _retired_shim_import_scan}
+    test_imports = list(
+        analyze_source_tree(
+            _TESTS_ROOT, {_RETIRED_REEXPORT_SHIM_SCAN: _retired_shim_import_scan}
+        ).findings(_RETIRED_REEXPORT_SHIM_SCAN)
     )
-    test_imports = list(tests_analysis.findings(_RETIRED_REEXPORT_SHIM_SCAN))
     text_hits = _retired_shim_text_references()
-
     assert not prod_imports, "Production code imports retired shims:\n" + "\n".join(prod_imports)
     assert not test_imports, "Tests import retired shims:\n" + "\n".join(test_imports)
     assert not text_hits, "References to retired shims remain:\n" + "\n".join(text_hits)
@@ -704,12 +683,7 @@ def test_retired_reexport_shims_have_no_references(production_source: SourceTree
         ("from .file_lock import try_file_lock\n", "booley.runtime.health", False, True),
         ("from . import checkout_role\n", "booley.runtime", True, True),
         ("from ..flows import execution\n", "booley.harness.doctor", False, True),
-        (
-            "from booley.runtime.checkout_role import SourceCheckoutProjectError\n",
-            "booley.mcp.server",
-            False,
-            True,
-        ),
+        ("from booley.runtime.checkout_role import X\n", "booley.mcp.server", False, True),
         ("import booley.eda.config\n", "booley.harness.doctor", False, True),
         (
             "from booley.core.file_lock import try_file_lock\n",
@@ -724,35 +698,51 @@ def test_retired_reexport_shim_import_gate(
     source: str, module: str, is_package: bool, flagged: bool
 ) -> None:
     """Parent-package, relative, and dotted shim imports are flagged even after files are gone."""
-    violations = _retired_shim_import_violations(ast.parse(source), module, is_package)
-
-    assert bool(violations) is flagged
+    assert bool(_retired_shim_import_violations(ast.parse(source), module, is_package)) is flagged
 
 
-def _module_identity_for_path(
-    path: Path, root: Path, package_root: str | None
-) -> tuple[str, bool]:
+def _resolved_import_from_module(
+    path: Path, root: Path, node: ast.ImportFrom, package_root: str | None
+) -> str | None:
+    if node.level == 0:
+        return node.module
     if package_root is None:
-        return "", False
+        return None
     rel_parts = path.relative_to(root).with_suffix("").parts
-    if rel_parts[-1] == "__init__":
-        return ".".join((package_root, *rel_parts[:-1])), True
-    return ".".join((package_root, *rel_parts)), False
+    pkg_parts = (package_root, *rel_parts[:-1])
+    ascend = node.level - 1
+    if ascend > len(pkg_parts):
+        return None
+    base_parts = pkg_parts[: len(pkg_parts) - ascend]
+    if node.module:
+        return ".".join((*base_parts, node.module))
+    return ".".join(base_parts)
 
 
 def _files_importing_retired_runtime_module(
     root: Path, short_name: str, *, package_root: str | None = None
 ) -> list[str]:
-    retired = frozenset({f"booley.runtime.{short_name}"})
+    retired = f"booley.runtime.{short_name}"
     importers: list[str] = []
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        module, is_package = _module_identity_for_path(path, root, package_root)
-        rel_posix = path.relative_to(root).as_posix()
-        lines = dict.fromkeys(
-            lineno for lineno, _ in _retired_module_import_hits(tree, module, is_package, retired)
-        )
-        importers.extend(f"{rel_posix}:{lineno}" for lineno in lines)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import) and any(
+                alias.name == retired or alias.name.startswith(f"{retired}.")
+                for alias in node.names
+            ):
+                importers.append(f"{path.relative_to(root).as_posix()}:{node.lineno}")
+            elif isinstance(node, ast.ImportFrom):
+                resolved = _resolved_import_from_module(path, root, node, package_root)
+                if resolved is not None and (
+                    resolved == retired
+                    or resolved.startswith(f"{retired}.")
+                    or (
+                        resolved == "booley.runtime"
+                        and any(alias.name == short_name for alias in node.names)
+                    )
+                ):
+                    importers.append(f"{path.relative_to(root).as_posix()}:{node.lineno}")
     return importers
 
 
