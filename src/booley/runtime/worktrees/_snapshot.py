@@ -15,7 +15,6 @@ from __future__ import annotations
 import os
 import shutil
 import stat
-import subprocess
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
@@ -28,16 +27,13 @@ from booley.core.booley_dir_parts import (
     with_versioned_directory,
 )
 from booley.core.config_paths import resolve_toml
-from booley.runtime.git_environment import inherited_git_environment
-from booley.runtime.platform_paths import run_captured_bounded
+from booley.runtime.project_repositories import git_ls_files
+from booley.runtime.worktrees._errors import WorktreeError
 
 SKIPPED_PREFIX = "Snapshot skipped "
 
 # Nested repositories and tool caches inside copied configuration stay behind.
 _LEFT_OUT_NAMES = frozenset({".git", ".venv", "__pycache__"})
-
-
-_GIT_TIMEOUT_SECONDS = 30
 
 
 def _waiver_directory(source: Path) -> str | None:
@@ -52,30 +48,6 @@ def _waiver_directory(source: Path) -> str | None:
     if waivers is None or waivers.anchor != "project_data_repository":
         return None
     return waivers.directory
-
-
-def git_ls_files(source: Path, flags: list[str], paths: list[str]) -> list[str] | None:
-    """Return what ``git ls-files`` with *flags* lists of *paths*, run in *source*.
-
-    Git answers from the repository holding *source*: a Versioned Booley
-    Directory's own, or the RTL repository that tracks or ignores it. A nested
-    repository is listed as its directory. ``None`` means Git cannot answer.
-    """
-    argv = ["git", "--literal-pathspecs", "ls-files", "-z", *flags, "--", *paths]
-    try:
-        result = run_captured_bounded(
-            argv,
-            timeout=_GIT_TIMEOUT_SECONDS,
-            cwd=source,
-            env=inherited_git_environment(),
-            text=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    # A nested repository is listed as ``dir/``.
-    return [os.fsdecode(name).rstrip("/") for name in result.stdout.split(b"\0") if name]
 
 
 def _covered(paths: list[str], listed: list[str]) -> list[str]:
@@ -160,7 +132,7 @@ def skipped_line(path: str) -> str:
     )
 
 
-class SnapshotError(RuntimeError):
+class SnapshotError(WorktreeError):
     """The Snapshot could not be listed or copied."""
 
 

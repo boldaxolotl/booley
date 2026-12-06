@@ -344,7 +344,7 @@ class Launcher:
 
     def start(self, worktree: Path, kind: str, name: str, argv: tuple[str, ...]) -> str:
         """Start the Standalone Job; return its run ID. ``OSError`` if it cannot be recorded."""
-        from booley.harness.standalone_worker import StandaloneRequest, submit
+        from booley.harness.standalone_job import StandaloneRequest, submit
 
         return submit(self._booley_dir, StandaloneRequest(worktree, kind, name, argv))
 

@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 
 from booley.runtime import dockerfile_syntax
@@ -491,6 +492,107 @@ def test_openroad_uses_verified_oci_artifact() -> None:
     )
 
 
+_OPENROAD_RETAINED = [
+    "src/rsz/src/Resizer.tcl",
+    "test/regression.bzl",
+    "test/BUILD",
+    "test/CMakeLists.txt",
+    "test/helpers.tcl",
+    "src/web/test/pnpm-lock.yaml",
+    "src/dbSta/test/synthetic_linear.lib",
+    "third-party/abc/src/base/test/test.c",
+    "src/gpl/test/sample.tcl",
+    "LICENSE",
+    "src/sta/LICENSE",
+]
+_OPENROAD_EXCLUDED = [
+    "build/bin/openroad",
+    "install/bin/openroad",
+    "test/sky130hd/fixture.lib",
+    "test/upf_aes.defok",
+    "test/aes_nangate45.v",
+    "src/gpl/test/design.def",
+    "src/sta/liberty/test/cell.lib",
+]
+
+
+def _stage_openroad_runtime(
+    tmp_path: Path, src: Path, archive: Path, verify_run: str, rev: str, ver: str, case: str
+) -> tuple[str, dict[str, str], Path, Path]:
+    doc = tmp_path / "root/usr/local/share/doc/openroad"
+    ubin, lbin = tmp_path / "root/usr/bin", tmp_path / "root/usr/local/bin"
+    for d in (doc, ubin, lbin):
+        d.mkdir(parents=True)
+    shutil.copyfile(archive, doc / archive.name)
+    shutil.copyfile(src / "LICENSE", doc / "LICENSE")
+    shutil.copyfile(src / "src/sta/LICENSE", doc / "OpenSTA-LICENSE")
+    shutil.copyfile(_DOCKER_DIR / "openroad-source-manifest.json", doc / "source-manifest.json")
+    PathToolFake(ubin, "openroad").answer("-version", stdout=f"{ver}\n")
+    PathToolFake(lbin, "yosys").answer("-p", "help read_slang")
+    PathToolFake(lbin, "iverilog").answer("-V")
+    PathToolFake(lbin, "verilator").answer("--version")
+    PathToolFake(lbin, "ldd").answer(stdout="libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n")
+    (lbin / "python3").symlink_to(sys.executable)
+    sha = hashlib.sha256((src / "src/rsz/src/Resizer.tcl").read_bytes()).hexdigest()
+    cmd = (
+        verify_run.replace("/opt/or-tools", str(tmp_path / "root/opt/or-tools"))
+        .replace("/usr/bin/openroad", str(ubin / "openroad"))
+        .replace("/usr/local/bin/", f"{lbin}/")
+        .replace("/usr/local/share/doc/openroad", str(doc))
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{lbin}{os.pathsep}{ubin}{os.pathsep}{os.environ['PATH']}",
+        "OPENROAD_VERSION": "26Q4",
+        "OPENROAD_SOURCE_REF": rev,
+        "OPENROAD_BINARY_VERSION": ver,
+        "OPENROAD_SOURCE_SENTINEL_SHA256": "0" * 64 if case == "bad-sentinel" else sha,
+    }
+    return cmd, env, doc, lbin
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("xz") is None,
+    reason="OpenROAD archive check requires a POSIX shell and xz",
+)
+@pytest.mark.parametrize("case", ["good", "bad-sentinel"])
+def test_openroad_source_archive_excludes_fixtures_and_verifies_xz(
+    tmp_path: Path, case: str
+) -> None:
+    df = _BASE_DOCKERFILE.read_text(encoding="utf-8")
+    runs = [i.value for i in logical_instructions(df) if i.keyword == "RUN"]
+    pack_run = next(r for r in runs if "openroad-source-listing.txt" in r)
+    verify_run = next(r for r in runs if '"${OPENROAD_SOURCE_SENTINEL_SHA256}"' in r)
+    rev = dockerfile_syntax.argument_default(df, "OPENROAD_SOURCE_REF")
+    ver = dockerfile_syntax.argument_default(df, "OPENROAD_BINARY_VERSION")
+    src = tmp_path / "OpenROAD"
+    for rel in (*_OPENROAD_RETAINED, *_OPENROAD_EXCLUDED):
+        p = src / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"fixture:{rel}\n", encoding="utf-8", newline="\n")
+    (src / "src/cut/test").mkdir(parents=True, exist_ok=True)
+    (src / "src/cut/test/aes_nangate45.v").symlink_to("../../../test/aes_nangate45.v")
+    (src / "src/dbSta/test/helpers.tcl").symlink_to("../../../test/helpers.tcl")
+    pack_cmd = pack_run.replace("/tmp/", f"{tmp_path}/").replace(" /OpenROAD", f" {src}")
+    pack_env = {**os.environ, "OPENROAD_SOURCE_REF": rev}
+    assert run_bounded_child(["sh", "-c", pack_cmd], env=pack_env).returncode == 0
+    archive = tmp_path / f"OpenROAD-{rev}.tar.xz"
+    with tarfile.open(archive, "r:xz") as tar:
+        names = {m.name for m in tar.getmembers()}
+    assert {f"./{p}" for p in (*_OPENROAD_RETAINED, "src/dbSta/test/helpers.tcl")} <= names
+    assert not ({f"./{p}" for p in (*_OPENROAD_EXCLUDED, "src/cut/test/aes_nangate45.v")} & names)
+    cmd, env, doc, lbin = _stage_openroad_runtime(
+        tmp_path, src, archive, verify_run, rev, ver, case
+    )
+    res = run_bounded_child(["sh", "-c", cmd], env=env)
+    assert (res.returncode == 0) is (case == "good"), res.stderr
+    assert (lbin / "openroad").is_symlink() is (case == "good")
+    source_txt = doc / "BOOLEY-SOURCE.txt"
+    assert source_txt.exists() is (case == "good")
+    if case == "good":
+        assert f"Corresponding Source: {doc / archive.name}" in source_txt.read_text("utf-8")
+
+
 _GIT_FETCH_OR_CLONE = re.compile(r"\bgit\s+(?:-c\s+\S+\s+)?(?:fetch|clone)\b")
 
 
@@ -623,3 +725,409 @@ def test_agent_policy_probe_derives_node_and_npm_from_the_packaged_recipe() -> N
         dockerfile_syntax.argument_default(base, "NODE_VERSION"),
         dockerfile_syntax.argument_default(base, "NPM_VERSION"),
     )
+
+
+_REWRITE_PATHS = re.compile(
+    r"(?<![\w.:-])(?=/(?:tmp(?:/|\b)|opt/|usr/local(?:/|\b)|etc/t3code|root/|var/lib/apt/lists))"
+)
+_CURL_STUB = (
+    'curl() { for a; do if [ "$a" = "-o" ]; then shift; break; fi; shift; done; '
+    'cp "$FIXTURE" "$1"; }; '
+)
+
+
+def _base_run_and_args(marker: str) -> tuple[str, dict[str, str]]:
+    instructions = logical_instructions(_BASE_DOCKERFILE.read_text(encoding="utf-8"))
+    args = {
+        key: value
+        for item in instructions
+        if item.keyword == "ARG" and "=" in item.value
+        for key, value in [item.value.split("=", 1)]
+    }
+    body = next(
+        item.value for item in instructions if item.keyword == "RUN" and marker in item.value
+    )
+    return body, args
+
+
+def _write_stub(directory: Path, name: str, script: str) -> None:
+    path = directory / name
+    path.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _add_tar_file(archive: tarfile.TarFile, name: str, content: str, mode: int = 0o755) -> None:
+    data = content.encode("utf-8")
+    info = tarfile.TarInfo(name)
+    info.mode = mode
+    info.size = len(data)
+    archive.addfile(info, io.BytesIO(data))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the build step needs a POSIX shell")
+def test_node_and_agent_cli_install_prunes_npm_cache_and_node_headers(tmp_path: Path) -> None:
+    body, args = _base_run_and_args("/tmp/node.tar.xz")
+    root, stubs = tmp_path / "root", tmp_path / "stubs"
+    for path in (root / "tmp", root / "root", root / "opt/agent-clis", root / "usr/local", stubs):
+        path.mkdir(parents=True)
+    npm_stub = (
+        'if [ "$1" = "--version" ]; then echo "$NPM_VERSION"; exit 0; fi\n'
+        'prefix=""; cache="$HOME/.npm"\n'
+        'while [ "$#" -gt 0 ]; do case "$1" in '
+        '--prefix) prefix="$2"; shift 2;; --cache) cache="$2"; shift 2;; *) shift;; esac; done\n'
+        'mkdir -p "$cache/_cacache" "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64" '
+        '"$prefix/node_modules/@anthropic-ai/claude-code/bin" '
+        '"$prefix/node_modules/@anthropic-ai/claude-code-linux-x64-musl" "$prefix/node_modules/.bin"\n'
+        'printf cached > "$cache/_cacache/entry"\n'
+        'printf bin > "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64/claude"\n'
+        'ln "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64/claude" '
+        '"$prefix/node_modules/@anthropic-ai/claude-code/bin/claude.exe"\n'
+        'touch "$prefix/node_modules/.bin/claude" "$prefix/node_modules/.bin/codex"'
+    )
+    tarball = tmp_path / "node.tar.xz"
+    prefix = f"node-v{args['NODE_VERSION']}-linux-x64"
+    with tarfile.open(tarball, "w:xz") as archive:
+        _add_tar_file(archive, f"{prefix}/bin/node", "#!/bin/sh\necho v24\n")
+        _add_tar_file(archive, f"{prefix}/bin/npm", f"#!/bin/sh\n{npm_stub}\n")
+        _add_tar_file(archive, f"{prefix}/include/node/node.h", "/* header */\n", mode=0o644)
+    for tool in ("apt-get", "bwrap"):
+        _write_stub(stubs, tool, "exit 0")
+    env = {
+        **os.environ,
+        **args,
+        "NODE_SHA256": hashlib.sha256(tarball.read_bytes()).hexdigest(),
+        "FIXTURE": str(tarball),
+        "HOME": str(root / "root"),
+        "PATH": f"{root / 'usr/local/bin'}{os.pathsep}{stubs}{os.pathsep}{os.environ['PATH']}",
+    }
+    result = run_bounded_child(
+        ["sh", "-c", _CURL_STUB + _REWRITE_PATHS.sub(str(root), body)], env=env
+    )
+    assert result.returncode == 0, result.stderr
+    for absent in ("root/.npm", "tmp/npm-cache", "usr/local/include/node"):
+        assert not (root / absent).exists(), absent
+    assert not (
+        root / "opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64-musl"
+    ).exists()
+    for cli in ("claude", "codex"):
+        assert (root / "usr/local/bin" / cli).resolve().is_file(), cli
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the build step needs a POSIX shell")
+def test_verilator_build_removes_debug_binaries_before_copy(tmp_path: Path) -> None:
+    body, args = _base_run_and_args("Building Verilator")
+    root, stubs, strip_log = tmp_path / "root", tmp_path / "stubs", tmp_path / "strip.log"
+    for rel in ("tmp", "usr/local/bin", "usr/local/share/verilator/bin"):
+        (root / rel).mkdir(parents=True)
+    stubs.mkdir()
+    _write_stub(stubs, "apt-get", "exit 0")
+    _write_stub(stubs, "booley-retry", 'exec "$@"')
+    _write_stub(
+        stubs, "git", 'case "$1" in init) mkdir -p "$2";; rev-parse) echo "$VERILATOR_REF";; esac'
+    )
+    _write_stub(
+        stubs, "autoconf", 'printf "#!/bin/sh\\nexit 0\\n" > ./configure && chmod +x ./configure'
+    )
+    _write_stub(
+        stubs, "strip", 'for a; do case "$a" in -*) ;; *) echo "$a" >> "$STRIP_LOG";; esac; done'
+    )
+    make_install = (
+        '[ "$1" = "install" ] || exit 0\n'
+        "for t in verilator verilator_coverage; do\n"
+        '  printf "#!/bin/sh\\necho Verilator %s\\n" "${VERILATOR_VERSION#v}" > "$R/usr/local/bin/$t"\n'
+        '  chmod +x "$R/usr/local/bin/$t"\n'
+        "done\n"
+        "for b in verilator_bin verilator_bin_dbg verilator_coverage_bin verilator_coverage_bin_dbg; do\n"
+        '  printf elf > "$R/usr/local/bin/$b"\n'
+        "done\n"
+        'for b in verilator_bin_dbg verilator_coverage_bin_dbg; do printf w > "$R/usr/local/share/verilator/bin/$b"; done'
+    )
+    _write_stub(stubs, "make", make_install)
+    env = {
+        **os.environ,
+        **args,
+        "R": str(root),
+        "STRIP_LOG": str(strip_log),
+        "PATH": f"{root / 'usr/local/bin'}{os.pathsep}{stubs}{os.pathsep}{os.environ['PATH']}",
+    }
+    result = run_bounded_child(["sh", "-c", _REWRITE_PATHS.sub(str(root), body)], env=env)
+    assert result.returncode == 0, result.stderr
+    stripped = {Path(line).name for line in strip_log.read_text(encoding="utf-8").splitlines()}
+    assert {"verilator_bin", "verilator_coverage_bin"} <= stripped
+    for base_dir in ("usr/local/bin", "usr/local/share/verilator/bin"):
+        for dbg in ("verilator_bin_dbg", "verilator_coverage_bin_dbg"):
+            assert not (root / base_dir / dbg).exists(), f"{base_dir}/{dbg}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the build step needs a POSIX shell")
+def test_verible_install_ships_only_lint_and_format(tmp_path: Path) -> None:
+    body, args = _base_run_and_args("/tmp/verible.tar.gz")
+    root, stubs = tmp_path / "root", tmp_path / "stubs"
+    for path in (root / "tmp", root / "usr/local/bin", stubs):
+        path.mkdir(parents=True)
+    tools = (
+        "verible-patch-tool",
+        "verible-verilog-diff",
+        "verible-verilog-format",
+        "verible-verilog-kythe-extractor",
+        "verible-verilog-kythe-kzip-writer",
+        "verible-verilog-lint",
+        "verible-verilog-ls",
+        "verible-verilog-obfuscate",
+        "verible-verilog-preprocessor",
+        "verible-verilog-project",
+        "verible-verilog-syntax",
+    )
+    tarball = tmp_path / "verible.tar.gz"
+    with tarfile.open(tarball, "w:gz") as archive:
+        for tool in tools:
+            _add_tar_file(
+                archive,
+                f"verible-{args['VERIBLE_VERSION']}/bin/{tool}",
+                f"#!/bin/sh\necho {tool} {args['VERIBLE_VERSION']}\n",
+            )
+    _write_stub(stubs, "strip", "exit 0")
+    env = {
+        **os.environ,
+        **args,
+        "VERIBLE_SHA256": hashlib.sha256(tarball.read_bytes()).hexdigest(),
+        "FIXTURE": str(tarball),
+        "PATH": f"{root / 'usr/local/bin'}{os.pathsep}{stubs}{os.pathsep}{os.environ['PATH']}",
+    }
+    result = run_bounded_child(
+        ["sh", "-c", _CURL_STUB + _REWRITE_PATHS.sub(str(root), body)], env=env
+    )
+    assert result.returncode == 0, result.stderr
+    assert sorted(p.name for p in (root / "usr/local/bin").glob("verible*")) == [
+        "verible-verilog-format",
+        "verible-verilog-lint",
+    ]
+
+
+def _setup_spike_build_stubs(
+    tmp_path: Path, case: str, spike_ref: str
+) -> tuple[dict[str, str], Path, Path]:
+    stubs, opt = tmp_path / "stubs", tmp_path / "opt/riscv"
+    strip_log, ldd_log = tmp_path / "strip.log", tmp_path / "ldd.log"
+    stubs.mkdir(parents=True, exist_ok=True)
+    libs = "libriscv.so libcustomext.so libdisasm.a libfesvr.a" + (
+        "" if case == "missing-artifact" else " libsoftfloat.so"
+    )
+    ldd_out = "libriscv.so => not found" if case == "missing-lib" else "libc.so.6 => /lib/libc"
+    spike_cmd = (
+        "printf '#!/bin/sh\\nexit 1\\n' "
+        if case == "broken-spike"
+        else "printf '#!/bin/sh\\ntest \"${1:-}\" = --help && echo ok >&2\\n' "
+    )
+    dasm_cmd = (
+        "printf '#!/bin/sh\\necho bad\\n' "
+        if case == "broken-spike-dasm"
+        else 'printf \'#!/bin/sh\\nIFS= read -r l\\ntest "$l" = "DASM(00000013)" && echo nop\\n\' '
+    )
+    scripts = {
+        "booley-retry": 'exec "$@"',
+        "git": 'case "$1" in init) mkdir -p "$2"; '
+        'printf "#!/bin/sh\\nexit 0\\n" > "$2/configure"; chmod +x "$2/configure";; '
+        f'rev-parse) echo "{spike_ref}";; esac',
+        "make": f'test "$1" = install || exit 0\nmkdir -p "{opt}/bin" "{opt}/lib"\n'
+        f'{spike_cmd}> "{opt}/bin/spike"\n{dasm_cmd}> "{opt}/bin/spike-dasm"\n'
+        f'chmod +x "{opt}/bin/spike" "{opt}/bin/spike-dasm"\n'
+        f'for b in xspike termios-xspike spike-log-parser; do : > "{opt}/bin/$b"; done\n'
+        f'for l in {libs}; do : > "{opt}/lib/$l"; done',
+        "strip": 'for a in "$@"; do case "$a" in -*) continue;; esac; '
+        f'test -f "$a" || exit 1; printf "%s\\n" "$a" >> "{strip_log}"; done',
+        "ldd": f'printf "%s\\n" "$1" >> "{ldd_log}"\necho "{ldd_out}"',
+    }
+    for name, body in scripts.items():
+        _write_stub(stubs, name, body)
+    env = {
+        **os.environ,
+        "SPIKE_REF": spike_ref,
+        "PATH": f"{stubs}{os.pathsep}{opt / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+    return env, strip_log, ldd_log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Spike install requires POSIX shell")
+@pytest.mark.parametrize(
+    "case", ["good", "missing-lib", "missing-artifact", "broken-spike", "broken-spike-dasm"]
+)
+def test_riscv_spike_install_prunes_unused_artifacts_and_verifies_kept_binaries(
+    tmp_path: Path, case: str
+) -> None:
+    dockerfile = (_DOCKER_DIR / "Dockerfile.riscv").read_text(encoding="utf-8")
+    spike_ref = dockerfile_syntax.argument_default(dockerfile, "SPIKE_REF")
+    install = next(
+        i.value
+        for i in logical_instructions(dockerfile)
+        if i.keyword == "RUN" and "Building Spike" in i.value
+    )
+    opt, spike_dir = tmp_path / "opt/riscv", tmp_path / "spike"
+    script = install.replace("/tmp/spike", str(spike_dir)).replace("/opt/riscv", str(opt))
+    env, strip_log, ldd_log = _setup_spike_build_stubs(tmp_path, case, spike_ref)
+    result = run_bounded_child(["sh", "-c", script], env=env, check=False)
+    assert (result.returncode == 0) is (case == "good"), result.stderr
+    if case != "good":
+        return
+    assert sorted(p.name for p in (opt / "bin").iterdir()) == ["spike", "spike-dasm"]
+    assert list((opt / "lib").iterdir()) == []
+    kept = {str(opt / "bin/spike"), str(opt / "bin/spike-dasm")}
+    assert set(strip_log.read_text(encoding="utf-8").splitlines()) == kept
+    assert set(ldd_log.read_text(encoding="utf-8").splitlines()) == kept
+    assert not spike_dir.exists()
+
+
+def _add_tar_bytes(tar: tarfile.TarFile, name: str, data: bytes, mode: int = 0o644) -> None:
+    info = tarfile.TarInfo(f"xpack-riscv-none-elf-gcc/{name}")
+    info.size = len(data)
+    info.mode = mode
+    tar.addfile(info, io.BytesIO(data))
+
+
+_H = ("ar", "as", "ld", "ld.bfd", "nm", "objcopy", "objdump", "ranlib", "readelf", "strip")
+_XPACK_PY_PRUNED = ("test", "idlelib", "tkinter", "ensurepip")
+
+
+def _write_xpack_fixture(
+    tarball: Path,
+    gcc_version: str,
+    *,
+    omit_py_subdir: str | None = None,
+    dangling_bin_link: str | None = None,
+) -> None:
+    libexec = f"libexec/gcc/riscv-none-elf/{gcc_version}"
+    libgcc = f"lib/gcc/riscv-none-elf/{gcc_version}"
+    bins = ("gcc", f"gcc-{gcc_version}", "c++", "g++", "gdb", "gdb-py3", "gfortran", "lto-dump")
+    with tarfile.open(tarball, "w:gz") as tar:
+        for name in bins:
+            _add_tar_bytes(tar, f"bin/riscv-none-elf-{name}", b"#!/bin/sh\necho gcc\n", 0o755)
+        for helper in _H:
+            tag = "ld" if helper == "ld.bfd" else helper
+            body = f"#!/bin/sh\n# {tag}\n".encode()
+            _add_tar_bytes(tar, f"bin/riscv-none-elf-{helper}", body, 0o755)
+            _add_tar_bytes(tar, f"riscv-none-elf/bin/{helper}", body, 0o755)
+        if dangling_bin_link is not None:
+            info = tarfile.TarInfo(f"xpack-riscv-none-elf-gcc/bin/{dangling_bin_link}")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "missing-target"
+            tar.addfile(info)
+        for idx in range(32):
+            sub = f"m{idx:02d}"
+            for base, dup, diff in (
+                ("libc.a", "libg.a", False),
+                ("libc_nano.a", "libg_nano.a", idx >= 22),
+            ):
+                data = f"{base}-{idx}".encode()
+                _add_tar_bytes(tar, f"riscv-none-elf/lib/{sub}/{base}", data)
+                _add_tar_bytes(tar, f"riscv-none-elf/lib/{sub}/{dup}", b"diff" if diff else data)
+            for rel in (
+                f"riscv-none-elf/lib/{sub}/libgfortran.a",
+                f"riscv-none-elf/lib/{sub}/libgfortran.spec",
+                f"{libgcc}/{sub}/finclude/m.mod",
+                f"{libgcc}/{sub}/libcaf_single.a",
+            ):
+                _add_tar_bytes(tar, rel, b"gf")
+        for rel in (
+            f"{libexec}/f951",
+            f"{libexec}/plugin/gengtype",
+            f"{libexec}/liblto_plugin.so",
+            f"{libgcc}/include/ISO_Fortran_binding.h",
+            f"{libgcc}/plugin/include/gcc-plugin.h",
+            f"{libgcc}/plugin/gtype.state",
+            f"{libgcc}/plugin/libcc1plugin.so",
+            "lib/python3.13/os.pyc",
+            *(
+                f"lib/python3.13/{name}/x.py"
+                for name in _XPACK_PY_PRUNED
+                if name != omit_py_subdir
+            ),
+        ):
+            _add_tar_bytes(tar, rel, b"payload")
+
+
+def _xpack_expected_paths(gcc_version: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    libexec, libgcc = (
+        f"libexec/gcc/riscv-none-elf/{gcc_version}",
+        f"lib/gcc/riscv-none-elf/{gcc_version}",
+    )
+    triples = ("riscv-none-elf", "riscv32-unknown-elf", "riscv64-unknown-elf")
+    absent = (
+        *(f"bin/{t}-{tool}" for t in triples for tool in ("gfortran", "lto-dump")),
+        f"{libexec}/f951",
+        f"{libexec}/plugin/gengtype",
+        f"{libgcc}/include/ISO_Fortran_binding.h",
+        f"{libgcc}/plugin/include",
+        f"{libgcc}/plugin/gtype.state",
+        *(f"lib/python3.13/{name}" for name in _XPACK_PY_PRUNED),
+    )
+    kept = (
+        "bin/riscv-none-elf-gdb",
+        "bin/riscv-none-elf-gdb-py3",
+        f"{libexec}/liblto_plugin.so",
+        f"{libgcc}/plugin/libcc1plugin.so",
+        "lib/python3.13/os.pyc",
+    )
+    return absent, kept
+
+
+def _run_xpack_install(
+    text: str, release: str, tarball: Path, opt_riscv: Path, dl_path: Path
+) -> int:
+    install = (
+        next(
+            item.value
+            for item in logical_instructions(text)
+            if item.keyword == "RUN" and "Installing xPack RISC-V GNU toolchain" in item.value
+        )
+        .replace("/opt/riscv", str(opt_riscv))
+        .replace("/tmp/riscv-toolchain.tar.gz", str(dl_path))
+    )
+    env = {
+        **os.environ,
+        "XPACK_GCC_VERSION": release,
+        "XPACK_GCC_SHA256": hashlib.sha256(tarball.read_bytes()).hexdigest(),
+        "FIXTURE_TAR": str(tarball),
+    }
+    curl = 'curl() { for arg; do if [ "$arg" = "-o" ]; then shift; break; fi; shift; done; cp "$FIXTURE_TAR" "$1"; }; '
+    return run_bounded_child(["sh", "-c", curl + install], env=env, check=False).returncode
+
+
+@pytest.mark.skipif(os.name == "nt", reason="xPack install requires POSIX shell and tar")
+def test_riscv_xpack_install_prunes_unused_components_and_hardlinks_nano(tmp_path: Path) -> None:
+    text = (_DOCKER_DIR / "Dockerfile.riscv").read_text(encoding="utf-8")
+    release = dockerfile_syntax.argument_default(text, "XPACK_GCC_VERSION")
+    gcc_version = release.rsplit("-", 1)[0]
+    tarball, opt_riscv = tmp_path / "xpack.tar.gz", tmp_path / "opt-riscv"
+    _write_xpack_fixture(tarball, gcc_version)
+    assert _run_xpack_install(text, release, tarball, opt_riscv, tmp_path / "dl.tar.gz") == 0
+    absent, kept = _xpack_expected_paths(gcc_version)
+    for rel in absent:
+        assert not (opt_riscv / rel).exists() and not (opt_riscv / rel).is_symlink(), rel
+    assert all((opt_riscv / rel).exists() for rel in kept)
+    assert not [p for p in (opt_riscv / "bin").iterdir() if p.is_symlink() and not p.exists()]
+    for idx in range(32):
+        sub = opt_riscv / "riscv-none-elf/lib" / f"m{idx:02d}"
+        gcc_sub = opt_riscv / f"lib/gcc/riscv-none-elf/{gcc_version}/m{idx:02d}"
+        assert not (sub / "libgfortran.a").exists() and not (sub / "libgfortran.spec").exists()
+        assert not (gcc_sub / "finclude").exists() and not (gcc_sub / "libcaf_single.a").exists()
+        assert ((sub / "libc_nano.a").stat().st_ino == (sub / "libg_nano.a").stat().st_ino) is (
+            idx < 22
+        ), idx
+
+
+@pytest.mark.skipif(os.name == "nt", reason="xPack install requires POSIX shell and tar")
+def test_riscv_xpack_install_aborts_on_missing_python_subdir_or_dangling_symlink(
+    tmp_path: Path,
+) -> None:
+    text = (_DOCKER_DIR / "Dockerfile.riscv").read_text(encoding="utf-8")
+    release = dockerfile_syntax.argument_default(text, "XPACK_GCC_VERSION")
+    gcc_version = release.rsplit("-", 1)[0]
+    for label, kwargs in (
+        ("missing-py", {"omit_py_subdir": "ensurepip"}),
+        ("dangling-bin", {"dangling_bin_link": "aaa-broken"}),
+    ):
+        case = tmp_path / label
+        case.mkdir()
+        tarball = case / "xpack.tar.gz"
+        _write_xpack_fixture(tarball, gcc_version, **kwargs)
+        assert _run_xpack_install(text, release, tarball, case / "opt", case / "dl.tar.gz") != 0

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 import tarfile
 import threading
@@ -57,6 +59,21 @@ def test_repository_contract_distinguishes_standard_and_riscv_capabilities() -> 
     assert "riscv32-unknown-elf riscv64-unknown-elf" in multilib_probe["command"]
 
 
+_PRUNED_SPIKE_PATHS = (
+    *(f"/opt/riscv/bin/{b}" for b in ("xspike", "termios-xspike", "spike-log-parser")),
+    *(
+        f"/opt/riscv/lib/{lib}"
+        for lib in (
+            "libriscv.so",
+            "libcustomext.so",
+            "libdisasm.a",
+            "libfesvr.a",
+            "libsoftfloat.so",
+        )
+    ),
+)
+
+
 def test_repository_contract_preserves_slimmed_image_payload() -> None:
     standard = image_contract.load_contract(CONTRACT, "standard")
     riscv = image_contract.load_contract(CONTRACT, "riscv")
@@ -69,19 +86,20 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     for path in (
         "/usr/local/bin/iverilog",
         "/usr/local/bin/verilator_bin",
-        "/usr/local/bin/verilator_bin_dbg",
+        "/usr/local/bin/verilator_coverage_bin",
         "/usr/local/bin/verible-verilog-lint",
     ):
         assert path in standard["stripped_elf"]
-    for path in (
-        "/opt/riscv/bin/spike",
-        "/opt/riscv/bin/spike-log-parser",
-        "/opt/riscv/bin/termios-xspike",
-        "/opt/riscv/bin/xspike",
-        "/opt/riscv/lib/libcustomext.so",
-        "/opt/riscv/lib/libriscv.so",
-    ):
-        assert path in riscv["stripped_elf"]
+    for binary in ("spike", "spike-dasm"):
+        assert binary in riscv["required_commands"]
+        assert f"/opt/riscv/bin/{binary}" in riscv["required_paths"]
+        assert f"/opt/riscv/bin/{binary}" in riscv["stripped_elf"]
+    for binary in ("xspike", "termios-xspike", "spike-log-parser"):
+        assert binary not in riscv["required_commands"]
+    for path in _PRUNED_SPIKE_PATHS:
+        assert path in riscv["absent_paths"]
+        assert path not in riscv["required_paths"]
+        assert path not in riscv["stripped_elf"]
     assert any(probe["name"] == "xPack duplicate files share storage" for probe in riscv["probes"])
     spike_probe = next(
         probe
@@ -96,6 +114,8 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     for contract in (standard, riscv):
         assert f"/usr/local/libexec/booley/{retired_hook}.py" in contract["absent_paths"]
         assert f"/usr/local/libexec/booley/{retired_hook}.py" not in contract["required_paths"]
+        assert "/opt/or-tools" in contract["absent_paths"]
+        assert not any(path.startswith("/opt/or-tools") for path in contract["required_paths"])
     for policy in ("claude-managed-settings.json", "codex-requirements.toml", "Dockerfile.base"):
         assert retired_hook not in (DOCKER_DIR / policy).read_text(encoding="utf-8"), policy
 
@@ -103,9 +123,77 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
 def test_openroad_source_archive_contract_matches_runtime_base() -> None:
     dockerfile = (DOCKER_DIR / "Dockerfile.base").read_text(encoding="utf-8")
     revision = dockerfile_syntax.argument_default(dockerfile, "OPENROAD_SOURCE_REF")
-    archive = f"/usr/local/share/doc/openroad/OpenROAD-{revision}.tar.gz"
+    xz_archive = f"/usr/local/share/doc/openroad/OpenROAD-{revision}.tar.xz"
+    gz_archive = f"/usr/local/share/doc/openroad/OpenROAD-{revision}.tar.gz"
     for flavor in ("standard", "riscv"):
-        assert archive in image_contract.load_contract(CONTRACT, flavor)["required_paths"]
+        contract = image_contract.load_contract(CONTRACT, flavor)
+        assert xz_archive in contract["required_paths"]
+        assert gz_archive in contract["absent_paths"]
+        assert "/usr/bin/openroad" not in contract["stripped_elf"]
+    notices = (Path(__file__).parents[2] / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    assert xz_archive in notices
+    assert gz_archive not in notices
+
+
+def _stage_openroad_probe(tmp_path: Path, rev: str, case: str) -> tuple[Path, Path, Path]:
+    doc, bin_dir = tmp_path / "openroad", tmp_path / "bin"
+    doc.mkdir()
+    bin_dir.mkdir()
+    archive = doc / f"OpenROAD-{rev}.tar.xz"
+    entries = [
+        ("./src/rsz/src/Resizer.tcl", b"bad\n" if case == "bad-sentinel" else b"good\n"),
+        ("./test/BUILD", b""),
+        ("./LICENSE", b""),
+        ("./src/sta/LICENSE", b""),
+    ]
+    if case != "missing-regression-bzl":
+        entries.append(("./test/regression.bzl", b""))
+    with tarfile.open(archive, "w:gz" if case == "gzip-archive" else "w:xz") as tar:
+        for member, data in entries:
+            info = tarfile.TarInfo(member)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    (doc / "BOOLEY-SOURCE.txt").write_text(f"Corresponding Source: {archive}\n", encoding="utf-8")
+    (doc / "LICENSE").write_text("BSD\n", encoding="utf-8")
+    (doc / "OpenSTA-LICENSE").write_text("GPL\n", encoding="utf-8")
+    shutil.copyfile(DOCKER_DIR / "openroad-source-manifest.json", doc / "source-manifest.json")
+    fake_bin = tmp_path / "openroad-bin"
+    (bin_dir / "python3").symlink_to(sys.executable)
+    status = "stripped" if case == "stripped-binary" else "not stripped"
+    PathToolFake(bin_dir, "file").answer("-b", str(fake_bin), stdout=f"ELF 64-bit, {status}\n")
+    return doc, bin_dir, fake_bin
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("xz") is None,
+    reason="OpenROAD archive probe requires Linux bash and xz",
+)
+@pytest.mark.parametrize(
+    "case", ["valid", "bad-sentinel", "missing-regression-bzl", "stripped-binary", "gzip-archive"]
+)
+def test_openroad_contract_probe_enforces_xz_archive_and_unstripped_binary(
+    tmp_path: Path, case: str
+) -> None:
+    probes = [
+        p
+        for f in ("standard", "riscv")
+        for p in image_contract.load_contract(CONTRACT, f)["probes"]
+        if p["name"] == "OpenROAD Corresponding Source archive and unstripped binary"
+    ]
+    assert len(probes) == 2 and probes[0] == probes[1], "missing shared OpenROAD probe"
+    df = (DOCKER_DIR / "Dockerfile.base").read_text(encoding="utf-8")
+    rev = dockerfile_syntax.argument_default(df, "OPENROAD_SOURCE_REF")
+    sha = dockerfile_syntax.argument_default(df, "OPENROAD_SOURCE_SENTINEL_SHA256")
+    doc, bin_dir, fake_bin = _stage_openroad_probe(tmp_path, rev, case)
+    cmd = (
+        probes[0]["command"]
+        .replace("/usr/local/share/doc/openroad", str(doc))
+        .replace("/usr/bin/openroad", str(fake_bin))
+        .replace(sha, hashlib.sha256(b"good\n").hexdigest())
+    )
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    res = run_bounded_child(["bash", "-euo", "pipefail", "-c", cmd], env=env, check=False)
+    assert (res.returncode == 0) is (case == "valid"), res.stderr
 
 
 def test_retired_editor_extensions_are_absent_from_the_image() -> None:
@@ -594,6 +682,124 @@ def test_package_inventory_probe_changes_contract_status(
     assert (result.returncode == 0) is passes, result.stderr
 
 
+_RUNTIME_LOADER_BINARIES = (
+    "/usr/bin/openroad",
+    "/usr/local/bin/yosys",
+    "/usr/local/bin/iverilog",
+    "/usr/local/bin/vvp",
+    "/usr/local/bin/verilator_bin",
+    "/opt/chrome-headless-shell/chrome-headless-shell",
+)
+_REQUIRED_RUNTIME_PACKAGES = (
+    "libdbus-1-3",
+    "libfontconfig1",
+    "libgbm1",
+    "libice6",
+    "libpixman-1-0",
+    "libsm6",
+    "libx11-6",
+    "libx11-xcb1",
+    "libxcb1",
+    "libxcb-cursor0",
+    "libxcb-icccm4",
+    "libxcb-image0",
+    "libxcb-keysyms1",
+    "libxcb-randr0",
+    "libxcb-render0",
+    "libxcb-render-util0",
+    "libxcb-shape0",
+    "libxcb-shm0",
+    "libxcb-sync1",
+    "libxcb-util1",
+    "libxcb-xfixes0",
+    "libxcb-xkb1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+)
+
+
+def _prepare_runtime_loader_probe(
+    tmp_path: Path, command: str, case: str, monkeypatch: pytest.MonkeyPatch
+) -> tuple[str, PathToolFake, list[str]]:
+    root = tmp_path / "root"
+    stub_paths: list[str] = []
+    for binary in _RUNTIME_LOADER_BINARIES:
+        stub = root / binary.lstrip("/")
+        stub.parent.mkdir(parents=True, exist_ok=True)
+        stub.write_bytes(b"#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+        stub_paths.append(str(stub))
+        command = command.replace(binary, str(stub))
+    packages: list[str] = list(_REQUIRED_RUNTIME_PACKAGES)
+    if case == "unused-package":
+        packages.append("libqt5core5t64")
+    elif case == "missing-required-package":
+        packages.remove("libgbm1")
+    fixture = tmp_path / "base-package-inventory.json"
+    fixture.write_bytes(
+        json.dumps(
+            {
+                "schema": 1,
+                "scope": "runtime-base",
+                "python": {"version": "3.14.0", "pip_version": "26.0"},
+                "packages": [
+                    {"name": name, "version": "1", "architecture": "amd64"} for name in packages
+                ],
+            }
+        ).encode("utf-8")
+    )
+    ldd = PathToolFake.install(tmp_path / "bin", "ldd", monkeypatch)
+    if case == "missing-shared-lib":
+        ldd.answer(
+            stub_paths[-1],
+            stdout=(
+                "libgbm.so.1 => not found\nlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n"
+            ),
+        )
+    ldd.answer(stdout="libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n")
+    command = command.replace(_INVENTORY_PATH, str(fixture)).replace(
+        "python3 -I", f"{sys.executable} -I"
+    )
+    return command, ldd, stub_paths
+
+
+@pytest.mark.parametrize("flavor", ["standard", "riscv"])
+@pytest.mark.parametrize(
+    "case", ["clean", "unused-package", "missing-required-package", "missing-shared-lib"]
+)
+@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
+def test_runtime_loader_and_pruned_packages_probe_enforces_ldd_and_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flavor: str, case: str
+) -> None:
+    contract = image_contract.load_contract(CONTRACT, flavor)
+    probe = next(
+        (
+            p
+            for p in contract["probes"]
+            if p["name"] == "runtime dynamic loader and pruned packages"
+        ),
+        None,
+    )
+    assert probe is not None, "missing runtime dynamic loader and pruned packages probe"
+
+    command, ldd, stub_paths = _prepare_runtime_loader_probe(
+        tmp_path, probe["command"], case, monkeypatch
+    )
+    result = run_bounded_child(["bash", "-euo", "pipefail", "-c", command], check=False)
+
+    expected_error = {
+        "unused-package": "unused runtime packages still installed",
+        "missing-required-package": "required runtime packages missing",
+        "missing-shared-lib": "libgbm.so.1 => not found",
+    }.get(case)
+    if expected_error is None:
+        assert result.returncode == 0, result.stderr
+        assert [call.args for call in ldd.calls()] == [[path] for path in stub_paths]
+    else:
+        assert result.returncode != 0
+        assert expected_error in result.stderr
+
+
 def test_images_install_same_verible_source_under_both_flow_module_names():
     docker = SCRIPT.parents[2] / "src/booley/data/docker"
     text = (docker / "Dockerfile.substrate").read_text(encoding="utf-8")
@@ -617,3 +823,267 @@ def test_riscv_runtime_contract_requires_both_offline_isa_volumes() -> None:
     for volume in ("unprivileged", "privileged"):
         for extension in ("pdf", "html"):
             assert f"/opt/riscv-docs/riscv-isa-{volume}.{extension}" in docs
+
+
+_PRUNED_VERIBLE = (
+    "verible-patch-tool",
+    "verible-verilog-diff",
+    "verible-verilog-kythe-extractor",
+    "verible-verilog-kythe-kzip-writer",
+    "verible-verilog-ls",
+    "verible-verilog-obfuscate",
+    "verible-verilog-preprocessor",
+    "verible-verilog-project",
+    "verible-verilog-syntax",
+)
+_PRUNED_VERILATOR_DBG = ("verilator_bin_dbg", "verilator_coverage_bin_dbg")
+_PRUNED_BASE_PATHS = (
+    "/root/.npm",
+    "/usr/local/include/node",
+    *(f"/usr/local/bin/{tool}" for tool in (*_PRUNED_VERIBLE, *_PRUNED_VERILATOR_DBG)),
+    *(f"/usr/local/share/verilator/bin/{tool}" for tool in _PRUNED_VERILATOR_DBG),
+)
+
+
+def test_repository_contract_prunes_base_cache_headers_dbg_and_unused_verible() -> None:
+    for flavor in ("standard", "riscv"):
+        contract = image_contract.load_contract(CONTRACT, flavor)
+        assert set(_PRUNED_BASE_PATHS) <= set(contract["absent_paths"]), flavor
+        for tool in (*_PRUNED_VERIBLE, *_PRUNED_VERILATOR_DBG):
+            assert tool not in contract["required_commands"], (flavor, tool)
+            assert f"/usr/local/bin/{tool}" not in contract["stripped_elf"], (flavor, tool)
+        for kept in ("verilator_coverage_bin", "verible-verilog-lint", "verible-verilog-format"):
+            assert kept in contract["required_commands"], (flavor, kept)
+            assert f"/usr/local/bin/{kept}" in contract["stripped_elf"], (flavor, kept)
+        probes = {probe["name"]: probe["command"] for probe in contract["probes"]}
+        eda = probes["EDA command diagnostics"]
+        assert "verilator_coverage --version" in eda
+        assert "verible-verilog-format\\nverible-verilog-lint" in eda
+        assert "verible-verilog-format --version" in eda
+        agent = probes["agent client offline diagnostics"]
+        assert "node --version" in agent and "npm --version" in agent
+
+
+@posix_only
+def test_validate_rejects_absent_path_in_intermediate_layer_and_marks_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    unreadable = locked / ".npm"
+    exact_file = tmp_path / "verilator_bin_dbg"
+    unreadable_rel = str(unreadable).lstrip("/")
+    exact_rel = str(exact_file).lstrip("/")
+    archive = _archive(
+        [
+            (
+                [
+                    (f"{unreadable_rel}/_cacache/entry", "file", ""),
+                    (exact_rel, "file", ""),
+                    (f"{unreadable_rel}rc", "file", ""),
+                ],
+                "gzip",
+            ),
+            (
+                [
+                    (f"{unreadable_rel}/.wh..wh..opq", "file", ""),
+                    (f"{str(locked).lstrip('/')}/.wh..npm", "file", ""),
+                ],
+                "gzip",
+            ),
+        ]
+    )
+    extra = f"absent_paths = {json.dumps([str(unreadable), str(exact_file)])}\n"
+    _docker(tmp_path, monkeypatch, save=_save_answer(tmp_path, archive), probe=_RUN_PROBE)
+    locked.chmod(0o000)
+    try:
+        evidence = image_contract.validate("img", "standard", _contract(tmp_path, [], extra), None)
+    finally:
+        locked.chmod(0o700)
+
+    absent_rows = {row["path"]: row for row in evidence["assertions"]["absent_paths"]}
+    assert absent_rows[str(unreadable)] == {
+        "path": str(unreadable),
+        "absent": None,
+        "unreadable": True,
+    }
+    assert absent_rows[str(exact_file)] == {"path": str(exact_file), "absent": True}
+    assert evidence["errors"] == [
+        f"forbidden payload is present in exported layer 0: {path}"
+        for path in sorted((str(unreadable), str(exact_file)))
+    ]
+
+
+def _setup_spike_probe_env(tmp_path: Path, case: str) -> dict[str, str]:
+    rbin, rlib, stubs = tmp_path / "opt/riscv/bin", tmp_path / "opt/riscv/lib", tmp_path / "stubs"
+    for d in (rbin, rlib, stubs):
+        d.mkdir(parents=True, exist_ok=True)
+    ok_dasm = "IFS= read -r l\ntest \"$l\" = 'DASM(00000013)' && echo nop"
+    bad_file = 'case "$2" in *spike-dasm) echo "not stripped";; *) echo "stripped";; esac'
+    files = {
+        rbin / "spike": "exit 1" if case == "broken-spike" else 'test "${1:-}" = --help',
+        rbin / "spike-dasm": "echo bad" if case == "broken-spike-dasm" else ok_dasm,
+        stubs / "file": bad_file if case == "unstripped-spike-dasm" else 'echo "ELF, stripped"',
+        stubs / "ldd": 'echo "libriscv.so => not found"' if case == "unresolved-ldd" else "true",
+    }
+    for path, body in files.items():
+        path.write_bytes(f"#!/bin/sh\n{body}\n".encode())
+        path.chmod(0o755)
+    leftovers = {"leftover-xspike": rbin / "xspike", "leftover-lib": rlib / "libriscv.so"}
+    if case in leftovers:
+        leftovers[case].write_bytes(b"stub")
+    return {**os.environ, "PATH": os.pathsep.join((str(stubs), str(rbin), os.environ["PATH"]))}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
+@pytest.mark.parametrize(
+    "case",
+    (
+        "conforming",
+        "leftover-xspike",
+        "leftover-lib",
+        "unstripped-spike-dasm",
+        "unresolved-ldd",
+        "broken-spike",
+        "broken-spike-dasm",
+    ),
+)
+def test_riscv_spike_probe_enforces_pruning_stripping_ldd_and_cli_smoke(
+    tmp_path: Path, case: str
+) -> None:
+    riscv = image_contract.load_contract(CONTRACT, "riscv")
+    probe = next(
+        (p for p in riscv["probes"] if p["name"] == "Spike payload pruned and binaries verified"),
+        None,
+    )
+    assert probe is not None, "missing Spike payload pruned and binaries verified probe"
+    cmd = probe["command"].replace("/opt/riscv", str(tmp_path / "opt/riscv"))
+    result = run_bounded_child(
+        ["bash", "-euo", "pipefail", "-c", cmd], env=_setup_spike_probe_env(tmp_path, case)
+    )
+    assert (result.returncode == 0) is (case == "conforming"), result.stderr
+
+
+def _make_riscv_contract_tree(root: Path, gcc_version: str) -> None:
+    bin_dir, target_bin = root / "bin", root / "riscv-none-elf/bin"
+    bin_dir.mkdir(parents=True)
+    target_bin.mkdir(parents=True)
+    for left, right in (("c++", "g++"), ("gcc", f"gcc-{gcc_version}"), ("ld", "ld.bfd")):
+        orig = bin_dir / f"riscv-none-elf-{left}"
+        orig.write_bytes(left.encode())
+        os.link(orig, bin_dir / f"riscv-none-elf-{right}")
+    h = ("ar", "as", "ld", "ld.bfd", "nm", "objcopy", "objdump", "ranlib", "readelf", "strip")
+    for helper in h:
+        orig = bin_dir / f"riscv-none-elf-{helper}"
+        if not orig.exists():
+            orig.write_bytes(helper.encode())
+        os.link(orig, target_bin / helper)
+    (bin_dir / "riscv32-unknown-elf-gcc").symlink_to(bin_dir / "riscv-none-elf-gcc")
+    for idx in range(32):
+        sub = root / "riscv-none-elf/lib" / f"m{idx:02d}"
+        sub.mkdir(parents=True)
+        (sub / "libc.a").write_bytes(f"c-{idx}".encode())
+        os.link(sub / "libc.a", sub / "libg.a")
+        (sub / "libc_nano.a").write_bytes(f"n-{idx}".encode())
+        if idx < 22:
+            os.link(sub / "libc_nano.a", sub / "libg_nano.a")
+        else:
+            (sub / "libg_nano.a").write_bytes(f"diff-{idx}".encode())
+    for rel in (
+        "lib/python3.13",
+        f"lib/gcc/riscv-none-elf/{gcc_version}/plugin",
+        f"libexec/gcc/riscv-none-elf/{gcc_version}",
+    ):
+        (root / rel).mkdir(parents=True)
+    (root / "lib/python3.13/os.pyc").write_bytes(b"pyc")
+
+
+def _run_probe(command: str, env: dict[str, str] | None = None) -> int:
+    return run_bounded_child(
+        ["bash", "-euo", "pipefail", "-c", command], env=env, check=False
+    ).returncode
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
+def test_riscv_xpack_contract_probes_enforce_pruning_symlinks_and_nano_links(
+    tmp_path: Path,
+) -> None:
+    standard = image_contract.load_contract(CONTRACT, "standard")
+    riscv = image_contract.load_contract(CONTRACT, "riscv")
+    probes = {probe["name"]: probe["command"] for probe in riscv["probes"]}
+    prune_name = "xPack unused components pruned and bin symlinks resolve"
+    assert prune_name in probes, f"missing probe: {prune_name}"
+    df = (DOCKER_DIR / "Dockerfile.riscv").read_text(encoding="utf-8")
+    ver = dockerfile_syntax.argument_default(df, "XPACK_GCC_VERSION").rsplit("-", 1)[0]
+    root = tmp_path / "opt-riscv"
+    _make_riscv_contract_tree(root, ver)
+    dup_cmd = probes["xPack duplicate files share storage"].replace("/opt/riscv", str(root))
+    prune_cmd = probes[prune_name].replace("/opt/riscv", str(root))
+    assert _run_probe(dup_cmd) == 0 and _run_probe(prune_cmd) == 0
+    nano_dup = root / "riscv-none-elf/lib/m00/libg_nano.a"
+    nano_dup.unlink()
+    nano_dup.write_bytes((root / "riscv-none-elf/lib/m00/libc_nano.a").read_bytes())
+    assert _run_probe(dup_cmd) != 0
+    bad_entries = (
+        root / "bin/riscv-none-elf-lto-dump",
+        root / "lib/python3.13/test/x.py",
+        root / f"libexec/gcc/riscv-none-elf/{ver}/f951",
+        root / f"lib/gcc/riscv-none-elf/{ver}/plugin/include/x.h",
+        root / f"libexec/gcc/riscv-none-elf/{ver}/plugin/gengtype",
+    )
+    for bad in bad_entries:
+        created_parent = not bad.parent.exists()
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b"bad")
+        assert _run_probe(prune_cmd) != 0, bad
+        bad.unlink()
+        if created_parent:
+            bad.parent.rmdir()
+    dangling = root / "bin/riscv32-unknown-elf-broken"
+    dangling.symlink_to(root / "bin/missing")
+    assert _run_probe(prune_cmd) != 0
+    dangling.unlink()
+    riscv_groups = [g for g in riscv["hard_link_groups"] if g not in standard["hard_link_groups"]]
+    assert riscv_groups and all(
+        len(g) == 2
+        and Path(g[0]).name == "libc_nano.a"
+        and Path(g[1]).name == "libg_nano.a"
+        and Path(g[0]).parent == Path(g[1]).parent
+        for g in riscv_groups
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
+def test_riscv_multilib_probe_exercises_nano_lto_and_gdb_across_triples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    riscv = image_contract.load_contract(CONTRACT, "riscv")
+    probe = next(
+        p["command"] for p in riscv["probes"] if p["name"] == "RISC-V multilib C and C++ links"
+    )
+    stub_bin = tmp_path / "bin"
+    triples = ("riscv-none-elf", "riscv32-unknown-elf", "riscv64-unknown-elf")
+    gdb_tools = ("riscv-none-elf-gdb", "riscv-none-elf-gdb-py3")
+    fakes: dict[str, PathToolFake] = {}
+    for name in (*(f"{t}-{c}" for t in triples for c in ("gcc", "g++")), *gdb_tools):
+        fake = PathToolFake.install(stub_bin, name, monkeypatch)
+        if name == "riscv-none-elf-gcc":
+            fake.answer("-print-multi-lib", stdout="".join(f"{i}\n" for i in range(1, 33)))
+        fake.answer(output=b"" if name not in gdb_tools else None)
+        fakes[name] = fake
+    assert _run_probe(probe) == 0
+    for triple in triples:
+        for compiler in ("gcc", "g++"):
+            assert any(
+                "--specs=nano.specs" in call.args and "-flto" in call.args
+                for call in fakes[f"{triple}-{compiler}"].calls()
+            ), f"missing nano+lto call for {triple}-{compiler}"
+    assert any(
+        "-g" in call.args and "--specs=nano.specs" in call.args
+        for call in fakes["riscv-none-elf-gcc"].calls()
+    )
+    assert fakes["riscv-none-elf-gdb"].calls()
+    assert fakes["riscv-none-elf-gdb-py3"].calls()
+    fakes["riscv-none-elf-gdb-py3"].rules = []
+    fakes["riscv-none-elf-gdb-py3"].answer(returncode=1)
+    assert _run_probe(probe) != 0

@@ -82,33 +82,78 @@ RUN echo ">>> Installing xPack RISC-V GNU toolchain ${XPACK_GCC_VERSION} (multil
     && echo "${XPACK_GCC_SHA256}  /tmp/riscv-toolchain.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/riscv-toolchain.tar.gz -C /opt/riscv --strip-components=1 \
     && rm -f /tmp/riscv-toolchain.tar.gz \
+    && gcc_version="${XPACK_GCC_VERSION%-*}" \
+    && test -f /opt/riscv/bin/riscv-none-elf-gfortran \
+    && test -f /opt/riscv/bin/riscv-none-elf-lto-dump \
+    && test -f "/opt/riscv/libexec/gcc/riscv-none-elf/${gcc_version}/f951" \
+    && test -d "/opt/riscv/lib/gcc/riscv-none-elf/${gcc_version}/plugin/include" \
+    && rm -rf \
+        /opt/riscv/bin/riscv-none-elf-gfortran \
+        /opt/riscv/bin/riscv-none-elf-lto-dump \
+        "/opt/riscv/libexec/gcc/riscv-none-elf/${gcc_version}/f951" \
+        "/opt/riscv/libexec/gcc/riscv-none-elf/${gcc_version}/plugin/gengtype" \
+        "/opt/riscv/lib/gcc/riscv-none-elf/${gcc_version}/include/ISO_Fortran_binding.h" \
+        "/opt/riscv/lib/gcc/riscv-none-elf/${gcc_version}/plugin/include" \
+        "/opt/riscv/lib/gcc/riscv-none-elf/${gcc_version}/plugin/gtype.state" \
+    && set -- $(find /opt/riscv/riscv-none-elf/lib -type f -name libgfortran.a) \
+    && test "$#" -eq 32 \
+    && rm -f "$@" \
+    && find /opt/riscv/riscv-none-elf/lib -type f -name libgfortran.spec -delete \
+    && find "/opt/riscv/lib/gcc/riscv-none-elf/${gcc_version}" -depth \
+        \( -type d -name finclude -o -type f -name libcaf_single.a \) -exec rm -rf {} + \
+    && set -- /opt/riscv/lib/python3.* \
+    && test "$#" -eq 1 \
+    && py_dir="$1" \
+    && test -d "$py_dir" \
+    && for subdir in test idlelib tkinter ensurepip; do \
+           if ! test -d "${py_dir}/${subdir}"; then exit 1; fi; \
+           if ! rm -rf "${py_dir}/${subdir}"; then exit 1; fi; \
+       done \
     && set -- $(find /opt/riscv/riscv-none-elf/lib -type f -name libg.a) \
     && test "$#" -eq 32 \
     && for duplicate do \
            original="${duplicate%/libg.a}/libc.a"; \
-           cmp -s "$original" "$duplicate"; \
-           rm -f "$duplicate"; \
-           ln "$original" "$duplicate"; \
+           if ! cmp -s "$original" "$duplicate"; then exit 1; fi; \
+           if ! rm -f "$duplicate"; then exit 1; fi; \
+           if ! ln "$original" "$duplicate"; then exit 1; fi; \
        done \
-    && for names in 'c++ g++' "gcc gcc-${XPACK_GCC_VERSION%-*}" 'ld ld.bfd'; do \
+    && set -- $(find /opt/riscv/riscv-none-elf/lib -type f -name libg_nano.a) \
+    && test "$#" -eq 32 \
+    && linked_nano=0 \
+    && for duplicate do \
+           original="${duplicate%/libg_nano.a}/libc_nano.a"; \
+           if ! test -f "$original"; then exit 1; fi; \
+           if cmp -s "$original" "$duplicate"; then \
+               if ! rm -f "$duplicate"; then exit 1; fi; \
+               if ! ln "$original" "$duplicate"; then exit 1; fi; \
+               linked_nano=$((linked_nano + 1)); \
+           fi; \
+       done \
+    && test "$linked_nano" -gt 0 \
+    && for names in 'c++ g++' "gcc gcc-${gcc_version}" 'ld ld.bfd'; do \
            set -- $names; \
            original="/opt/riscv/bin/riscv-none-elf-$1"; \
            duplicate="/opt/riscv/bin/riscv-none-elf-$2"; \
-           cmp -s "$original" "$duplicate"; \
-           rm -f "$duplicate"; \
-           ln "$original" "$duplicate"; \
+           if ! cmp -s "$original" "$duplicate"; then exit 1; fi; \
+           if ! rm -f "$duplicate"; then exit 1; fi; \
+           if ! ln "$original" "$duplicate"; then exit 1; fi; \
        done \
     && for helper in ar as ld ld.bfd nm objcopy objdump ranlib readelf strip; do \
            original="/opt/riscv/bin/riscv-none-elf-${helper}"; \
            duplicate="/opt/riscv/riscv-none-elf/bin/${helper}"; \
-           cmp -s "$original" "$duplicate"; \
-           rm -f "$duplicate"; \
-           ln "$original" "$duplicate"; \
+           if ! cmp -s "$original" "$duplicate"; then exit 1; fi; \
+           if ! rm -f "$duplicate"; then exit 1; fi; \
+           if ! ln "$original" "$duplicate"; then exit 1; fi; \
        done \
     && for f in /opt/riscv/bin/riscv-none-elf-*; do \
            helper_executable="$(basename "$f" | sed 's/^riscv-none-elf-//')"; \
-           ln -sf "$f" "/opt/riscv/bin/riscv32-unknown-elf-${helper_executable}"; \
-           ln -sf "$f" "/opt/riscv/bin/riscv64-unknown-elf-${helper_executable}"; \
+           if ! ln -sf "$f" "/opt/riscv/bin/riscv32-unknown-elf-${helper_executable}"; then exit 1; fi; \
+           if ! ln -sf "$f" "/opt/riscv/bin/riscv64-unknown-elf-${helper_executable}"; then exit 1; fi; \
+       done \
+    && for entry in /opt/riscv/bin/*; do \
+           if test -L "$entry"; then \
+               if ! test -e "$entry"; then exit 1; fi; \
+           fi; \
        done \
     && /opt/riscv/bin/riscv-none-elf-gcc --version
 ENV PATH="/opt/riscv/bin:${PATH}"
@@ -144,15 +189,30 @@ RUN echo ">>> Building Spike (riscv-isa-sim) ${SPIKE_REF} from source..." \
     && make -j"$(nproc)" \
     && make check \
     && make install \
+    && for artifact in \
+           /opt/riscv/bin/xspike \
+           /opt/riscv/bin/termios-xspike \
+           /opt/riscv/bin/spike-log-parser \
+           /opt/riscv/lib/libriscv.so \
+           /opt/riscv/lib/libcustomext.so \
+           /opt/riscv/lib/libdisasm.a \
+           /opt/riscv/lib/libfesvr.a \
+           /opt/riscv/lib/libsoftfloat.so; do \
+           test -f "$artifact" && test ! -L "$artifact" || exit 1; \
+           rm -f "$artifact" || exit 1; \
+       done \
     && test -x /opt/riscv/bin/spike \
+    && test -x /opt/riscv/bin/spike-dasm \
     && strip --strip-all \
         /opt/riscv/bin/spike \
-        /opt/riscv/bin/spike-log-parser \
-        /opt/riscv/bin/termios-xspike \
-        /opt/riscv/bin/xspike \
-        /opt/riscv/lib/libcustomext.so \
-        /opt/riscv/lib/libriscv.so \
-    && spike --help >/dev/null \
+        /opt/riscv/bin/spike-dasm \
+    && for binary in /opt/riscv/bin/spike /opt/riscv/bin/spike-dasm; do \
+           ldd_out="$(ldd "$binary" 2>&1)" || { echo "$ldd_out" >&2; exit 1; }; \
+           case "$ldd_out" in *'not found'*) echo "$ldd_out" >&2; exit 1 ;; esac; \
+       done \
+    && /opt/riscv/bin/spike --help >/dev/null 2>&1 \
+    && dasm_out="$(printf 'DASM(00000013)\n' | /opt/riscv/bin/spike-dasm)" \
+    && test "$dasm_out" = nop \
     && rm -rf /tmp/spike
 
 # ---------------------------------------------------------------------------
@@ -261,7 +321,9 @@ ENV BOOLEY_RISCV_DOCS=/opt/riscv-docs
 RUN riscv-none-elf-gcc --version >/dev/null \
     && riscv32-unknown-elf-gcc --version >/dev/null \
     && riscv64-unknown-elf-gcc --version >/dev/null \
-    && spike --help >/dev/null \
+    && spike --help >/dev/null 2>&1 \
+    && dasm_out="$(printf 'DASM(00000013)\n' | spike-dasm)" \
+    && test "$dasm_out" = nop \
     && echo ">>> RISC-V toolchain on PATH: $(riscv-none-elf-gcc -dumpversion)"
 
 # Marks the image variant so utility scripts and Doctor can detect the RISC-V flavour.

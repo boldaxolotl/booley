@@ -20,7 +20,7 @@ from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
 from booley.flows.sim.config import sim_runs_root
-from booley.runtime.worktree_snapshot import git_ls_files
+from booley.runtime.project_repositories import git_ls_files
 
 from .model import SimulationRecordManifest
 

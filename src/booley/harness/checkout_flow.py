@@ -51,14 +51,13 @@ Limit: the child selects the checkout with the outer ``booley --project``, which
 only endpoints on the shared CLI honour (built-in Flows and ``BooleyFlow`` Project
 Flows); a Project Flow that overrides ``main`` is refused by the CLI with exit 2.
 
-The child half (:func:`child_main`) runs with the checkout as its working
+The child half (:func:`booley.harness.checkout_flow_child.child_main`) runs with the checkout as its working
 directory, so the checkout path is never part of the child's exec argv.
 """
 
 from __future__ import annotations
 
 import contextlib
-import io
 import json
 import math
 import os
@@ -90,9 +89,7 @@ from booley.flows.implementation_publication import read_implementation_baseline
 from booley.flows.metric_declarations import FlowMetricValues, MetricsUnavailable
 from booley.flows.sim.metrics import coverage_run_sim_metric_values
 from booley.harness.standalone_job import (
-    RUN_ID_ENV,
     STANDALONE_TIMEOUT_S,
-    StandaloneJob,
     standalone_jobs_dir,
     standalone_log_path,
 )
@@ -123,7 +120,7 @@ _FLOW_NAME = re.compile(r"[A-Za-z0-9_-]+")
 # The slot claim records this process's argv, so the bootstrap stays one short line.
 _BOOTSTRAP = (
     "import sys;sys.path.insert(0,sys.argv.pop(1));"
-    "from booley.harness.checkout_flow import child_main;raise SystemExit(child_main())"
+    "from booley.harness.checkout_flow_child import child_main;raise SystemExit(child_main())"
 )
 _PREFLIGHT_BOOTSTRAP = (
     "import sys;sys.path.insert(0,sys.argv.pop(1));"
@@ -1013,29 +1010,3 @@ def run_checkout_flow(request: CheckoutFlowRequest) -> CheckoutFlowResult:
         return result
     finally:
         prepared.discard()
-
-
-def _run_flow_cli(flow: str, flow_argv: list[str]) -> int:
-    """Run ``booley flow`` with the working directory as the explicitly selected Project Root."""
-    from booley.harness import booley as booley_cli
-
-    sys.argv = ["booley", "--project", str(Path.cwd()), "flow", flow, *flow_argv]
-    return booley_cli.main()
-
-
-def child_main(argv: list[str] | None = None) -> int:
-    """The child half: adopt the Job record the parent wrote and run the Flow in the cwd.
-
-    *argv* is ``<main booley dir> <run id> <flow> [flow arguments...]``.
-    """
-    main_dir, run_id, flow, *flow_argv = sys.argv[1:] if argv is None else argv
-    job = StandaloneJob.adopt(Path(main_dir), run_id)
-    if job is None:
-        print(f"ERROR: Checkout Flow record not found: {run_id}", file=sys.stderr)
-        return _START_FAILURE_EXIT_CODE
-    # Its own run id: the CLI then sees a nested run and writes no second record.
-    os.environ[RUN_ID_ENV] = run_id
-    # fd 1 is the block-buffered ``job.log``: a live log would stay empty.
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(line_buffering=True)
-    return job.run(lambda: _run_flow_cli(flow, flow_argv))

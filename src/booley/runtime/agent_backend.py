@@ -48,10 +48,4 @@ class AgentBackend(Protocol):
 # --- Re-exports (preserve all existing import paths) ---
 
 from ._claude_backend import ClaudeSDKBackend  # noqa: F401 — re-exported as public API of harness.agent_backend
-from ._codex_backend import (  # noqa: F401 — re-exported as public API of harness.agent_backend
-    CodexBackend,
-    _codex_build_prompt,
-    _codex_parse_events,
-    _codex_sandbox_mode,
-    _codex_write_transcript,
-)
+from ._codex_backend import CodexBackend  # noqa: F401 — re-exported as public API of agent_backend

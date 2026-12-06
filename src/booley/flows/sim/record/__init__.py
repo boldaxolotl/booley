@@ -28,7 +28,6 @@ from .inspection import (
     SimulationRecordWorkItemEvidence,
     authenticate_work_item,
     collect_pre_sim_firings,
-    read_durable_results,
 )
 from .manifest_view import ManifestTarget, SimulationRecordManifestView
 from .model import SimulationRecordManifest, SimulationRecordPlan
@@ -71,7 +70,6 @@ __all__ = [
     "decode_simulation_record_manifest",
     "encode_artifact_reference",
     "encode_simulation_record_manifest",
-    "read_durable_results",
     "resolve_artifact_reference",
     "validate_resume_manifest",
 ]
