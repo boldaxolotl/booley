@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from booley.runtime.timefmt import format_duration
+from booley.core.timefmt import format_duration
 
 if TYPE_CHECKING:
     from booley.harness.dashboard.launch import RunFacts, SpecialistFacts

@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 
 from booley.core.file_lock import acquire_file_lock
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext, AdmissionGate
 from booley.flows.endpoint_session import _attach_memory_warning
@@ -70,7 +71,6 @@ from booley.runtime.job_slots import (
 )
 from booley.runtime.resource_history import SCHEMA
 from booley.runtime.supervised_execution import current_supervised_execution
-from booley.runtime.timefmt import utc_now_rfc3339
 from tests.flows.sim.simulation_record_test_support import (
     _PARALLEL_SYNC_TIMEOUT_S,
     _failed_shared_outcome,

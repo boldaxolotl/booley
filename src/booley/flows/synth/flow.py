@@ -35,6 +35,7 @@ from booley.core.boundary import (
     require_positive_int,
 )
 from booley.core.build_paths import work_root_for
+from booley.core.timefmt import format_clock, format_duration, rfc3339_from_epoch, utc_now_rfc3339
 from booley.evidence.timing import (
     ClockTiming,
     make_clock_timing,
@@ -113,12 +114,6 @@ from booley.fusesoc import fusesoc_registry
 from booley.presentation.terminal_table import render_table
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.platform_paths import posix_relpath
-from booley.runtime.timefmt import (
-    format_clock,
-    format_duration,
-    rfc3339_from_epoch,
-    utc_now_rfc3339,
-)
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from booley.targets.flow_names import config_section

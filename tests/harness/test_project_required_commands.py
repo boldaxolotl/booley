@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.harness import booley as cli
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.docs_links import SITE_URL
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.harness.test_session_runtime import _linked_project
@@ -170,7 +170,7 @@ def test_project_selection_permission_error_is_clean(tmp_path, monkeypatch, caps
     def refuse(_root):
         raise PermissionError("Booley Directory is not readable")
 
-    monkeypatch.setattr("booley.runtime.booley_dir.resolve_checkout_booley_dir", refuse)
+    monkeypatch.setattr("booley.core.booley_dir.resolve_checkout_booley_dir", refuse)
     assert cli.main() == 2
     assert capsys.readouterr().err == (
         "ERROR: cannot access Booley Directory: Booley Directory is not readable\n"

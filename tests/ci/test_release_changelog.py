@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime.timefmt import format_human_date
+from booley.core.timefmt import format_human_date
 
 SCRIPT = Path(__file__).parents[2] / ".github" / "scripts" / "release_changelog.py"
 

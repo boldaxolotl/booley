@@ -58,6 +58,7 @@ from booley.bwave.waveform_store import (
     waveform_cache_dir,
 )
 from booley.core.host_shell import quote_arg
+from booley.core.timefmt import parse_timestamp
 from booley.runtime import runtime_context
 
 # ---------------------------------------------------------------------------
@@ -65,7 +66,6 @@ from booley.runtime import runtime_context
 # ---------------------------------------------------------------------------
 from booley.runtime.paths import native_bwave_binary
 from booley.runtime.platform_paths import cargo_bin
-from booley.runtime.timefmt import parse_timestamp
 
 logger = logging.getLogger(__name__)
 

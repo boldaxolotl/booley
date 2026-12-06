@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.file_lock import active_child_lease_fd
 from booley.flows.eda_failures import find_missing_executable
 from booley.flows.job_resources import (
@@ -20,7 +21,6 @@ from booley.flows.job_resources import (
 from booley.flows.sim.config import resolve_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
 from booley.flows.test_runs import TestRun
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.endpoint_execution import OOM_STOPPED_MESSAGE, job_stopped_after_oom
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV
 from booley.runtime.platform_paths import bash_bin, kill_process_tree, popen_new_group_kwargs

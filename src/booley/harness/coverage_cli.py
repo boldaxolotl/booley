@@ -105,9 +105,9 @@ def _waiver_project() -> tuple[CoverageWaiverConfig, CoverageRepositoryRoots] | 
     import tomllib
 
     from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
+    from booley.core.booley_dir import resolve_checkout_booley_dir
     from booley.core.config_paths import resolve_toml
     from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
     from booley.runtime.project_discovery import discover_project_root
 
     project_root = discover_project_root(resolve_booley_dir(cache_result=False))

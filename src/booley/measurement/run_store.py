@@ -28,6 +28,7 @@ from typing import Any
 
 from booley.core.atomic_files import WriteOnceConflictError, atomic_write_once
 from booley.core.boundary import require_dict
+from booley.core.timefmt import parse_timestamp
 from booley.flows.implementation_report import validate_implementation_baseline
 from booley.measurement.run_document import (
     SCHEMA,
@@ -38,7 +39,6 @@ from booley.measurement.run_document import (
     tables_in_rules_order,
 )
 from booley.measurement.run_key import MeasurementKey
-from booley.runtime.timefmt import parse_timestamp
 
 REPORT_CAP_BYTES = 64 * 1024 * 1024
 

@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import booley.flows.sim.build as build_module
+from booley.core.booley_dir import reset_cache
 from booley.core.file_lock import acquire_file_lock
 from booley.flows import job_resources
 from booley.flows.base import SubprocessResult
@@ -34,7 +35,6 @@ from booley.flows.terminal_progress import current_progress
 from booley.fusesoc.fusesoc_registry import ResolvedFile
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
-from booley.runtime.booley_dir import reset_cache
 from booley.targets.catalog import TargetCatalog
 from tests.memory_budget_support import fail_budget
 from tests.subprocess_budget import run_bounded_child

@@ -21,8 +21,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from booley.core.booley_dir import resolve_booley_dir
 from booley.core.checkout_role import SourceCheckoutProjectError
-from booley.runtime.booley_dir import resolve_booley_dir
 from booley.runtime.session_paths import session_jobs_dir
 
 

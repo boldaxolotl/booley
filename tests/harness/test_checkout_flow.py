@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from booley.core import booley_dir
 from booley.flows.metric_declarations import FlowMetricValues
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.standalone_job import (
@@ -31,7 +32,7 @@ from booley.harness.standalone_job import (
     standalone_jobs_dir,
     standalone_log_path,
 )
-from booley.runtime import booley_dir, job_records, job_slots
+from booley.runtime import job_records, job_slots
 from booley.runtime.commit_export import export_commit
 from booley.runtime.resource_history import load_records
 from booley.runtime.runtime_context import RuntimeLocation

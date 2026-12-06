@@ -16,10 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from booley.core.booley_dir import resolve_booley_dir
 from booley.mcp.call_context import CallContext
 from booley.mcp.report_encoding import max_stderr_bytes, max_stdout_bytes
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, REVIEW_ENDPOINT
-from booley.runtime.booley_dir import resolve_booley_dir
 from booley.runtime.process_group import (
     ProcessGroup,
     capture_process_group,

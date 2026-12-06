@@ -18,11 +18,11 @@ from unittest.mock import Mock
 import pytest
 import tomli
 
-from booley.core import sandbox_layout
+from booley.core import booley_dir, sandbox_layout
 from booley.harness import incontainer_register as entry
 from booley.harness import incontainer_t3
 from booley.mcp import catalog
-from booley.runtime import auth_token, booley_dir, mount_history, paths, worktree_mount_repair
+from booley.runtime import auth_token, mount_history, paths, worktree_mount_repair
 from booley.runtime import devcontainer as dc
 from booley.runtime import incontainer_setup as reg
 from booley.runtime.worktree_mount_repair import MountRepair, RegistrationProblem

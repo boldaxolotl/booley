@@ -13,12 +13,12 @@ from tests.project_runtime_git_support import (
 )
 from tests.subprocess_budget import run_bounded_child
 
+from booley.core import booley_dir
 from booley.feedback.findings import Finding, append, rewrite
 
 # The public `initialize_project` also writes skeletons, hooks and Sandbox files,
 # which would hide whether only the tracked evidence changed.
 from booley.harness.init_cmd import InitContext, _backfill_project_gitignore
-from booley.runtime import booley_dir
 
 # Audit policy owners, including interrupted publications. Concrete writer calls
 # below complement these path fixtures; these are deliberately Git-policy tests.
@@ -184,10 +184,10 @@ def _publish_ticket(root, data, repo):
 
 def _publish_logs_and_cache(root, data, repo):
     """Build/trace logs, mutation proposals, diagnostics, MCP transcripts."""
+    from booley.core.booley_dir import runtime_dir
     from booley.flows.mutation import workspace as mutation_workspace
     from booley.flows.run_log import write_run_log
     from booley.flows.sim.trace_session import TraceSession
-    from booley.runtime.booley_dir import runtime_dir
 
     runtime = runtime_dir(root)
     outputs = []

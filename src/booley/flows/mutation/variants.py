@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from booley.runtime.filesystem_utils import make_directories
+from booley.core.directories import make_directories
 
 
 class MutationProposal(Protocol):

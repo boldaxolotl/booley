@@ -21,7 +21,7 @@ from booley.core.boundary import (
     require_list,
     require_str,
 )
-from booley.runtime.timefmt import utc_now_rfc3339
+from booley.core.timefmt import utc_now_rfc3339
 
 
 @dataclass(frozen=True)

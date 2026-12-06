@@ -22,6 +22,7 @@ import pytest
 from booley.audit import design_size, eda_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.config.agent import AgentSettings
+from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
@@ -50,7 +51,6 @@ from booley.runtime import (
 )
 from booley.runtime import devcontainer as dc
 from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.targets.catalog import TargetCatalog

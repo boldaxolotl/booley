@@ -18,11 +18,11 @@ from unittest.mock import MagicMock
 import pytest
 
 import tests.mcp_runner_fake as fake
+from booley.core.booley_dir import reset_cache
 from booley.flows.lint.flow import LintFlow
 from booley.mcp import catalog, endpoint_process, job_results, report_encoding, server
 from booley.mcp.application import McpRequestContext
 from booley.mcp.report_encoding import ReportEncoder
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.pid import is_pid_alive
 from tests.target_test_support import write_sim_preview_project
 from tests.time_budget import hang_guard_s, scaled
@@ -1518,7 +1518,7 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from booley.runtime.timefmt import utc_now_rfc3339
+    from booley.core.timefmt import utc_now_rfc3339
     from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
 
     run_id = "gated-record-sim"

@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.harness import doctor
 from booley.mcp.endpoint_validation import validate_custom_endpoints
-from booley.runtime.booley_dir import reset_cache
 
 
 @pytest.fixture

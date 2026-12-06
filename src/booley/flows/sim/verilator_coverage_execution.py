@@ -18,6 +18,7 @@ from typing import Any, cast
 
 from fusesoc.vlnv import Vlnv
 
+from booley.core.directories import make_directories
 from booley.flows import source_paths
 from booley.flows.base import DEFAULT_TIMEOUT_S, SubprocessResult
 from booley.flows.job_estimates import sim_resource_flags
@@ -65,7 +66,6 @@ from booley.fusesoc.fusesoc_registry import (
     core_target_coverage_errors,
     coverage_target_metadata_errors,
 )
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection

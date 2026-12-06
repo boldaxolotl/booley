@@ -16,10 +16,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from booley.core.build_paths import work_root_for
 from booley.core.hdl import declared_module_names, strip_comments
+from booley.core.timefmt import format_duration
 from booley.flows.eda_parsers import extract_error_gist
 from booley.flows.sim.live_progress import attempt_scope, observe_stage
 from booley.fusesoc import fusesoc_registry
-from booley.runtime.timefmt import format_duration
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetInspection
 

@@ -35,23 +35,22 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
-from booley.core.booley_dir import main_booley_dir_of
+from booley.core.booley_dir import BOOLEY_DIR_NAME, main_booley_dir_of, resolve_checkout_booley_dir
 from booley.core.booley_dir_parts import (
     BooleyDirClass,
     UnclassifiedBooleyPathError,
     booley_dir_class,
 )
+from booley.core.directories import safe_rmtree
 from booley.evidence.acceptance import PairedBaselineMode, PairedProjectBaseline
 from booley.flows import job_resources
 from booley.flows.terminal_progress import announce_unit
-from booley.runtime.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.runtime.commit_export import (
     CommitExportError,
     export_commit,
     require_real_placement,
     versioned_booley_dir,
 )
-from booley.runtime.filesystem_utils import safe_rmtree
 from booley.runtime.project_gitignore import is_project_transient_path
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
 from booley.runtime.project_repositories import RepositoryCheckoutError, paired_project_repository

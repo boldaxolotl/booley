@@ -2,8 +2,8 @@
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.flows.source_fingerprint import compute_source_fingerprint
-from booley.runtime.booley_dir import reset_cache
 from booley.targets.domain import UnknownTargetError
 
 

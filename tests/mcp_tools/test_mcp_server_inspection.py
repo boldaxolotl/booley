@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
-from booley.runtime.booley_dir import reset_cache
+from booley.core.booley_dir import reset_cache
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 
 _ALL_TOOLS = ["bwave", "lint", "mutation", "reviewer", "sim", "synth"]

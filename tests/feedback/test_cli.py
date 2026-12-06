@@ -11,10 +11,10 @@ import json
 
 import pytest
 
+from booley.core import booley_dir as booley_dir_mod
 from booley.feedback import cli, render
 from booley.feedback.findings import read_log
 from booley.feedback.storage import feedback_storage_dir
-from booley.runtime import booley_dir as booley_dir_mod
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.subprocess_budget import run_bounded_child
 

@@ -7,9 +7,9 @@ from pathlib import Path
 
 from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
 from booley.config.project_config import load_test_configuration_field
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import require_dict
 from booley.core.config_paths import resolve_toml
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
 from .coverage_invocation import CoverageProjectContext
 

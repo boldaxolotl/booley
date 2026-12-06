@@ -24,8 +24,8 @@ from booley.core.boundary import (
     require_positive_int,
     require_str_value,
 )
+from booley.core.timefmt import rfc3339_from_datetime
 from booley.runtime.changelog import StableVersion, parse_stable_version
-from booley.runtime.timefmt import rfc3339_from_datetime
 
 _MAX_SCHEDULED_AGE = timedelta(hours=26)
 COMMIT = re.compile(r"[0-9a-f]{40}")

@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import reset_cache, resolve_booley_dir
 from booley.flows.sim import coverage_flow_context
-from booley.runtime.booley_dir import reset_cache, resolve_booley_dir
 
 
 def test_context_uses_checkout_local_legacy_config_over_cached_override(

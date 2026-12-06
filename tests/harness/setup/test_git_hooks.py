@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from booley.core.booley_dir import init_booley_dir_scope, reset_cache, resolve_booley_dir
 from booley.core.host_shell import quote_arg
 from booley.harness import init_cmd
 from booley.harness.setup import git_hooks, line_endings
@@ -46,7 +47,6 @@ from booley.harness.setup.line_endings import LineEndingObservationCode as Obser
 from booley.harness.setup.plan import InitPlan
 from booley.harness.setup.project_git_hook_bundle import BUNDLE_NAME, build_project_git_hook_bundle
 from booley.harness.setup.project_git_hook_reconcile import step_project_git_hooks
-from booley.runtime.booley_dir import init_booley_dir_scope, reset_cache, resolve_booley_dir
 from booley.runtime.sandbox_apply import shell_command
 from tests.conftest import symlink_or_skip
 from tests.harness.booley_dir_support import select_booley_dir

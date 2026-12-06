@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.flows import progress_lifecycle
 from booley.flows.sim.flow import SimulateFlow
 from booley.mcp import catalog, catalog_worker, endpoint_process, job_lifecycle
@@ -24,7 +25,6 @@ from booley.mcp.application import McpApplication, McpToolPayload
 from booley.mcp.job_lifecycle import JobPoll
 from booley.mcp.registry import discover_mcp_tools
 from booley.mcp.report_encoding import ReportEncoder
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot

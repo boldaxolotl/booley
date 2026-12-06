@@ -13,8 +13,8 @@ from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, CallToolRequestParams
 from starlette.requests import Request
 
 import tests.mcp_runner_fake as fake
+from booley.core.booley_dir import reset_cache
 from booley.mcp import server as mcp_server
-from booley.runtime.booley_dir import reset_cache
 from tests.time_budget import hang_guard_s, scaled
 
 

@@ -39,6 +39,7 @@ from booley.core.sandbox_layout import (
     T3_BASE_DIR_ENV,
     t3_project_base_dir,
 )
+from booley.core.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
 from booley.runtime import auth_token
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.guarded_write import replace_regular_file
@@ -49,7 +50,6 @@ from booley.runtime.incontainer_git_identity import (
     load_git_identity,
 )
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
-from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
 
 # --- Supported agent apps (mirrors the init wizard's app selection) ---
 APP_CLAUDE = "claude"

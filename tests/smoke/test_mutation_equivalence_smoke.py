@@ -18,10 +18,10 @@ import pytest
 import yaml
 from tests.time_budget import hang_guard_s
 
+from booley.core.booley_dir import reset_cache
 from booley.flows.mutation.flow import MutationFlow
 from booley.flows.mutation.generator import generate_mutants
 from booley.flows.mutation.request import MutationRequest
-from booley.runtime.booley_dir import reset_cache
 
 pytestmark = [
     pytest.mark.skipif(

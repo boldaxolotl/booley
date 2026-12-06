@@ -7,8 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+from booley.core.booley_dir import resolve_common_booley_dir
 from booley.runtime import resource_history
-from booley.runtime.booley_dir import resolve_common_booley_dir
 
 
 def add_subparser(sub: argparse._SubParsersAction) -> None:

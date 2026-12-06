@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import resolve_checkout_booley_dir
 
 logger = logging.getLogger(__name__)
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime.booley_dir import reset_cache
+from booley.core.booley_dir import reset_cache
 from booley.runtime.worktree_paths import worktree_creation_config
 from tests.git_command_fake import answer_git_version
 

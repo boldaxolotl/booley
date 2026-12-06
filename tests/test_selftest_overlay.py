@@ -432,8 +432,8 @@ def test_sim_doctor_overlay_reads_the_checkouts_selftest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The bad fixture comes from the checkout's ``selftest/``, not from ``$BOOLEY_DIR``."""
+    from booley.core import booley_dir
     from booley.flows.sim import build
-    from booley.runtime import booley_dir
 
     checkout = tmp_path / "checkout"
     _write_overlay(checkout / ".booley", "bad.hex")
@@ -459,8 +459,8 @@ def test_prepared_group_runtime_view_reads_the_checkouts_selftest(
     """The Doctor view of a prepared group mirrors the checkout's ``selftest/``, not ``$BOOLEY_DIR``'s."""
     from types import SimpleNamespace
 
+    from booley.core import booley_dir
     from booley.flows.sim.execution.engine import PreparedOrdinaryGroup
-    from booley.runtime import booley_dir
 
     checkout = tmp_path / "checkout"
     _write_overlay(checkout / ".booley", "bad.hex")

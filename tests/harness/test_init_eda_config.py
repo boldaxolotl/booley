@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.eda.provisioning import configuration as eda_config
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
-from booley.runtime.booley_dir import reset_cache
 
 
 def test_init_rejects_host_provisioning_on_windows(

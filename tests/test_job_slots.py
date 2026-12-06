@@ -19,9 +19,9 @@ from pathlib import Path
 
 import pytest
 
+from booley.core import booley_dir as runtime_booley_dir
 from booley.core.atomic_files import atomic_write_json
 from booley.core.sharing_retry import read_file_bytes, write_file_text
-from booley.runtime import booley_dir as runtime_booley_dir
 from booley.runtime import execution_records, job_slots
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
@@ -955,7 +955,8 @@ class TestGhostReaping:
         if case == "project-unresolvable":
             # No file-level setup makes project resolution fail; the patch is the only route.
 
-            def fail_project_resolution():
+            def fail_project_resolution(_start=None, *, cache_result=True):
+                del cache_result
                 raise RuntimeError("project unavailable")
 
             monkeypatch.setattr(runtime_booley_dir, "resolve_booley_dir", fail_project_resolution)
@@ -1387,7 +1388,7 @@ class TestSlotsDir:
     this path, so "deduping" the two would have gone green."""
 
     def test_is_project_scoped_and_dotless(self, tmp_path, monkeypatch):
-        from booley.runtime.booley_dir import reset_cache
+        from booley.core.booley_dir import reset_cache
 
         monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))

@@ -75,7 +75,7 @@ def test_captured_hook_output_that_is_not_utf8_does_not_abort(tmp_path: Path, rc
 _REPORT_ROOTS = """\
 import json, os, sys
 from booley.runtime import job_slots
-from booley.runtime.booley_dir import resolve_common_booley_dir
+from booley.core.booley_dir import resolve_common_booley_dir
 
 with open(sys.argv[1], "w", encoding="utf-8") as out:
     json.dump(
@@ -96,7 +96,7 @@ def test_booley_commands_from_checkout_hooks_reach_main_common_state(
     """A worktree hook sees the worktree's directory yet shares main's slots and handles."""
     from tests.booley_checkouts_support import linked_worktree
 
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout="snapshot", runtime="sandbox")
     request.addfinalizer(reset_cache)  # also on failure: no stale resolver cache
