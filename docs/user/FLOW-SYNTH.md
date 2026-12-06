@@ -69,7 +69,7 @@ RESULT: PASS
 
 | Column | Meaning |
 |---|---|
-| Area | Cell area in kGE (thousands of NAND2 gates of the same area) and exact µm². |
+| Area | Cell area in kGE (thousands of NAND2 gates of the same area) and µm². |
 | Crit path | Delay of the worst path on the slowest clock that has one, in ps. |
 | Fmax | Highest frequency that clock's worst path would meet; the clock is named when there are several. |
 | Setup slack | Worst setup slack across clocks; negative means the constraints are not met. |
