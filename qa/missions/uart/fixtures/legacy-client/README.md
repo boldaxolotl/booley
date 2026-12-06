@@ -8,7 +8,8 @@ start a Sandbox.
 
 ## Setup
 
-Use a disposable copy of an otherwise Doctor-clean Project with no Sandbox
+Copy the Project to a disposable directory and run `booley init` at that path
+so the copy is initialized and Doctor-clean with no Sandbox
 (`booley session status` reports `absent`). Neither VS Code nor Dev Containers
 is required: Booley detects a Dev Containers container by its
 `booley.role=interactive` and `devcontainer.local_folder` labels. Start one
@@ -38,6 +39,7 @@ Record the container name and ID in `resources.md` and save command output and
 
 ## Cleanup
 
-Stop the disposable Project's Sandbox with `booley session down`, confirm
-`<run-owned-name>` is absent from `docker ps -a`, and release only the
+Stop the disposable Project's Sandbox with `booley session down`, remove it
+from Project Inventory with `booley projects forget --purge <project-root>`,
+confirm `<run-owned-name>` is absent from `docker ps -a`, and release only the
 run-owned entries listed in `resources.md`.
