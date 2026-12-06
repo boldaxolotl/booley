@@ -19,14 +19,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.bwave.cli", "booley.bwave.gui_view", "booley.bwave.sessions")),
     frozenset(("booley.config.agent", "booley.config.agent_app")),
     frozenset(("booley.config.jobs", "booley.config.retired")),
-    frozenset(
-        (
-            "booley.core.atomic_files",
-            "booley.core.booley_layout",
-            "booley.core.directories",
-            "booley.core.private_store",
-        )
-    ),
     frozenset(("booley.flows.mutation.flow", "booley.flows.mutation.memory_claims")),
     frozenset(("booley.flows.sim.config", "booley.flows.sim.record.own_run_directory")),
     frozenset(("booley.flows.sim.coverage_invocation", "booley.flows.sim.coverage_provenance")),
@@ -52,25 +44,8 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.flows.sim.record.codec", "booley.flows.sim.record.model")),
     frozenset(("booley.flows.synth.backends.pipeline", "booley.flows.synth.backends.yosys.core")),
     frozenset(("booley.flows.synth.flow", "booley.flows.synth.implementation_report")),
-    frozenset(
-        (
-            "booley.harness.dashboard.launch",
-            "booley.harness.dashboard.review",
-            "booley.harness.dashboard.run_form",
-            "booley.harness.dashboard.specialist_form",
-        )
-    ),
     frozenset(("booley.mcp.application", "booley.mcp.live_catalog")),
     frozenset(("booley.mcp.endpoint_config", "booley.mcp.registry")),
-    frozenset(
-        (
-            "booley.runtime._claude_backend",
-            "booley.runtime._codex_backend",
-            "booley.runtime.agent",
-            "booley.runtime.agent_backend",
-            "booley.runtime.agent_config",
-        )
-    ),
     frozenset(("booley.runtime.auth_token", "booley.runtime.incontainer_setup")),
     frozenset(("booley.runtime.build_stamp", "booley.runtime.image_build_contracts")),
     frozenset(

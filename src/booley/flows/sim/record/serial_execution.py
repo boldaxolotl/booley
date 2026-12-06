@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import stat
 import threading
 import time
@@ -20,16 +21,10 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, cast
 
+from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
-from booley.flows.artifact_durability import (
-    durable_copy,
-    durable_create,
-    durable_directory,
-    durable_in_place,
-    fsync_directory,
-)
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.job_resources import judged_commands_failing_on_error
 from booley.flows.sim import faults
@@ -55,7 +50,7 @@ from booley.flows.sim.execution.engine import (
 )
 from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
 from booley.flows.sim.live_progress import attempt_scope, end_phase
-from booley.flows.sim.record.bundle import verify_bundle_in_place
+from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
 from booley.flows.sim.record_files import document_digest
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputBinding,
@@ -136,6 +131,7 @@ class _ReadyLaunch:
     build: tuple[BundleBuildResult, SimulatorBundle, object]
     simulation: tuple[object, tuple[str, ...], SimulationOptions]
     policy: tuple[str, RunDirectory, float]
+    verification_cache: BundleVerificationCache | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +142,7 @@ class _SharedReady:
     build_execution: Mapping[str, object]
     # The retained launch preparation every other lane of this build derives from.
     preparation: _OrdinaryGroup | None = None
+    verification_cache: BundleVerificationCache | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,7 +255,7 @@ def publish_private_build_attempt(
 ) -> tuple[Path, BundleBuildAttempt]:
     """Create the attempt's private build directory and publish its build attempt."""
     directory = request.attempt_directory / "private-build"
-    durable_directory(directory)
+    make_directories(directory)
     directory.chmod(0o700)
     return directory, publish_build_attempt(request, directory, BuildScope.private(request))
 
@@ -408,10 +405,11 @@ class VerifiedBundle:
     result: BundleBuildResult
     bundle: SimulatorBundle
     pre_launch_sha256: str
+    cache: BundleVerificationCache | None = None
 
     def verify(self) -> str:
         """Check the bundle in place; return its inventory digest."""
-        return verify_bundle_in_place(self.bundle, self.result, self.directory)
+        return verify_bundle_in_place(self.bundle, self.result, self.directory, self.cache)
 
     def after_exit(self) -> dict[str, object]:
         """Check again once the process tree is dead; return the Result's record."""
@@ -419,11 +417,15 @@ class VerifiedBundle:
 
 
 def verified_before_launch(
-    directory: Path, result: BundleBuildResult, bundle: SimulatorBundle
+    directory: Path,
+    result: BundleBuildResult,
+    bundle: SimulatorBundle,
+    cache: BundleVerificationCache | None = None,
 ) -> VerifiedBundle:
     """Verify the bundle in place before anything launches from it."""
-    pre_launch = verify_bundle_in_place(bundle, result, directory)
-    return VerifiedBundle(directory, result, bundle, pre_launch)
+    active_cache = cache if cache is not None else BundleVerificationCache()
+    pre_launch = verify_bundle_in_place(bundle, result, directory, active_cache)
+    return VerifiedBundle(directory, result, bundle, pre_launch, active_cache)
 
 
 class _OrdinaryGroup(Protocol):
@@ -566,10 +568,20 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             (ready.result, ready.bundle, launch_group),
             inputs,
             started,
+            verification_cache=ready.verification_cache,
         )
 
     def _claim_and_launch(
-        self, request, run_directory, build_directory, build, inputs, started, claimed=None
+        self,
+        request,
+        run_directory,
+        build_directory,
+        build,
+        inputs,
+        started,
+        claimed=None,
+        *,
+        verification_cache: BundleVerificationCache | None = None,
     ) -> SimulationResult:
         """Launch *build* (a ``(result, bundle, group)``) in the run directory.
 
@@ -579,6 +591,7 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             build,
             (inputs.handle, inputs.names, inputs.options),
             (inputs.access, run_directory, started),
+            verification_cache=verification_cache,
         )
         if claimed is not None:
             return self._run_ready_group(request, build_directory, claimed, ready)
@@ -604,9 +617,14 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
         assert recovered.bundle is not None and recovered.build_execution is not None
         # Reuse authenticates the bundle in place before runtime inputs are copied
         # from it (ADR 0064).
-        verify_bundle_in_place(recovered.bundle, recovered.result, recovered.directory)
+        cache = BundleVerificationCache()
+        verify_bundle_in_place(recovered.bundle, recovered.result, recovered.directory, cache)
         ready = _SharedReady(
-            recovered.directory, recovered.result, recovered.bundle, recovered.build_execution
+            recovered.directory,
+            recovered.result,
+            recovered.bundle,
+            recovered.build_execution,
+            verification_cache=cache,
         )
         self._shared_ready[key] = ready
         return ready
@@ -632,7 +650,11 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
             captured.execution_ref,
             time.monotonic() - started,
         )
-        ready = _SharedReady(directory, result, bundle, captured.build_execution, group)
+        cache = BundleVerificationCache()
+        verify_bundle_in_place(bundle, result, directory, cache)
+        ready = _SharedReady(
+            directory, result, bundle, captured.build_execution, group, verification_cache=cache
+        )
         self._shared_ready[key] = ready
         return ready, group
 
@@ -885,7 +907,15 @@ class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
                 return failure
             link_hook_entries(request, run_directory.path)
             return _launch_bundle(
-                request, build_directory, build_result, bundle, group, run_cwd, bindings, started
+                request,
+                build_directory,
+                build_result,
+                bundle,
+                group,
+                run_cwd,
+                bindings,
+                started,
+                cache=ready.verification_cache,
             )
 
 
@@ -1524,9 +1554,11 @@ def _launch_bundle(
     run_cwd: Path,
     bindings: tuple[RuntimeInputBinding, ...],
     started: float,
+    *,
+    cache: BundleVerificationCache | None = None,
 ) -> SimulationResult:
     """Launch the record's bundle in place, verifying it before launch and after exit."""
-    checked = verified_before_launch(build_directory, build_result, bundle)
+    checked = verified_before_launch(build_directory, build_result, bundle, cache)
     evidence_root = request.attempt_directory / "execution-evidence"
     # The run's recorded outcome waits for the post-exit check: a bundle changed
     # by the run is refused there, after the run's own verdict.
@@ -1947,8 +1979,8 @@ def capture_private_image(
         authenticated = _regular_child(source_root, source.relative_to(source_root).as_posix())
         target = destination / authenticated.relative_to(source_root)
         make_directories(target.parent)
-        durable_copy(authenticated, target, mode=_ARTIFACT_MODES[kind])
-        raw = target.read_bytes()
+        raw = authenticated.read_bytes()
+        _create_immutable(target, raw, mode=_ARTIFACT_MODES[kind])
         records.append(
             {
                 "path": target.relative_to(destination).as_posix(),
@@ -1964,7 +1996,7 @@ def _capture_outcome_evidence(
     request: WorkExecutionRequest, outcome: SimulationTargetOutcome, run_cwd: Path
 ) -> list[dict[str, object]]:
     evidence_root = request.attempt_directory / "evidence"
-    durable_directory(evidence_root)
+    make_directories(evidence_root)
     evidence_root.chmod(0o700)
     references = []
     seen: set[Path] = set()
@@ -2040,12 +2072,13 @@ def _declared_output_evidence(
                 continue
             taken.add(real)
             destination = evidence_root / f"{len(references) + len(kept) + 1:04d}-{source.name}"
-            durable_copy(source, destination)
+            raw = source.read_bytes()
+            _create_immutable(destination, raw)
             kept.append(
                 record_reference(
                     destination,
                     request.attempt_directory,
-                    destination.read_bytes(),
+                    raw,
                     "declared_output",
                     request.attempt_id,
                 )
@@ -2060,7 +2093,7 @@ def _outcome_artifact_reference(
     destination: Path,
     live_root: Path,
 ) -> dict[str, object]:
-    """Make one outcome artifact durable and reference it.
+    """Publish one outcome artifact atomically without fsync and reference it.
 
     A file already inside the attempt's ``execution-evidence/`` is referenced
     where it is, so the attempt keeps one copy; a file outside the attempt is
@@ -2087,16 +2120,13 @@ def _outcome_artifact_reference(
         )
         _create_immutable(destination, raw)
     elif source.resolve().is_relative_to(live_root.resolve()):
-        durable_in_place(source)
+        if os.name != "nt":
+            source.chmod(0o600)
         raw = source_raw
         destination = live_root / source.resolve().relative_to(live_root.resolve())
-        for directory in destination.parents:  # a nested file's new folders, up to the attempt
-            if not directory.is_relative_to(live_root.parent):
-                break
-            fsync_directory(directory)
     else:
-        durable_copy(source, destination)
-        raw = destination.read_bytes()
+        _create_immutable(destination, source_raw)
+        raw = source_raw
     return record_reference(destination, request.attempt_directory, raw, kind, request.attempt_id)
 
 
@@ -2171,8 +2201,14 @@ def _regular_child(root: Path, relative: str) -> Path:
     return path
 
 
-def _create_immutable(path: Path, raw: bytes) -> None:
-    durable_create(path, raw)
+def _create_immutable(path: Path, raw: bytes, *, mode: int = 0o600) -> None:
+    if os.path.lexists(path):
+        raise FileExistsError(path)
+    if os.name == "nt" and not (mode & stat.S_IWRITE):
+        atomic_replace_bytes(path, raw, mode=0o600, durability=Durability.NONE)
+        path.chmod(mode)
+        return
+    atomic_replace_bytes(path, raw, mode=mode, durability=Durability.NONE)
 
 
 def _now() -> str:

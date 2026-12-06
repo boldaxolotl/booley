@@ -31,6 +31,7 @@ from booley.core.sandbox_detection import container_marker_file, inside_session_
 from ._codex_live_usage import CodexLiveUsage
 from ._codex_transcript_md import parse_codex_events, write_codex_markdown
 from ._cost import estimate_cost, format_usage_log
+from ._json_extract import extract_json
 from ._retry import (
     MAX_API_RETRIES,
     compute_backoff,
@@ -171,8 +172,6 @@ def _codex_extract_structured(output: str) -> tuple[dict | None, bool]:
 
     Returns (structured_dict_or_None, is_fallback).
     """
-    from .agent import extract_json
-
     try:
         return json.loads(output), False
     except (json.JSONDecodeError, ValueError):

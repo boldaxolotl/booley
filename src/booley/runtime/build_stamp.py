@@ -325,7 +325,7 @@ def embedded_official_release() -> bool:
     return OFFICIAL_RELEASE is True
 
 
-def _iter_development_context_files(booley_root: Path) -> Iterator[Path]:
+def iter_development_context_files(booley_root: Path) -> Iterator[Path]:
     for relative in _DEVELOPMENT_CONTEXT_TREES:
         root = booley_root / relative
         if not root.is_dir():
@@ -347,7 +347,7 @@ def _iter_development_context_files(booley_root: Path) -> Iterator[Path]:
 
 
 def _write_development_context(booley_root: Path, target: Path) -> str:
-    files = sorted(set(_iter_development_context_files(booley_root)))
+    files = sorted(set(iter_development_context_files(booley_root)))
     if len(files) > _MAX_CONTEXT_MEMBERS:
         raise ValueError("development build context has too many files")
     total = sum(path.stat().st_size for path in files)

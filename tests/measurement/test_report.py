@@ -21,8 +21,8 @@ from booley.measurement.run_document import RunStatus, Verdict
 from booley.measurement.run_store import FlowReport, MeasurementStore, StoredRun
 from booley.presentation import colors
 from booley.runtime.pinned_history import FileCommitError
+from tests.measurement.metrics_project_support import AREA, SYNTH, versioned_case
 from tests.measurement.test_base_run import Entry, Table, build_run, values
-from tests.measurement.test_rules_diff import AREA, SYNTH, versioned_case
 from tests.measurement.test_run_store import (
     fingerprint,
     in_tree_repository,
@@ -233,24 +233,20 @@ def test_identical_tree_commit_reports_measured_as_and_its_own_base(tmp_path: Pa
     assert (seen["commit"]["sha"], seen["commit"]["tree"]) == (second, tree_of(repo, first))
     assert seen["base"]["commit"] == new_base
     assert [f["path"] for f in seen["changed"]["files"]] == [".booley/metrics.toml"]
-    (change,) = seen["rules_diff"]["changes"]
-    assert (change["old"], change["new"], change["kind"]) == (70, 80, "maximum raised")
+    assert seen["amber"] == ["metrics.toml changed"]
     assert mine["commit"]["measured_as"] is None
     assert mine["base"]["commit"] == base_a
     assert sorted(f["path"] for f in mine["changed"]["files"]) == [".booley/metrics.toml", "rtl.v"]
-    (own_change,) = mine["rules_diff"]["changes"]
-    assert (own_change["old"], own_change["new"]) == (60, 80)
+    assert mine["amber"] == ["metrics.toml changed"]
 
     assert f"measured as `{first}`, identical tree" in other
     assert f"Base `{new_base}`" in other
     assert "1 file changed (1 modified), 0 submodules" in other
-    assert "- M .booley/metrics.toml" in other
+    assert "- M .booley/metrics.toml (protected)" in other
     assert "- M rtl.v" not in other
-    assert "synth_core synth area_kge_max: maximum raised (loosened), 70 → 80" in other
     assert "measured as" not in own
     assert f"Base `{base_a}`" in own
     assert "- M rtl.v" in own
-    assert "maximum raised (loosened), 60 → 80" in own
 
 
 def test_two_bases_give_two_base_sections_and_the_same_verdicts(tmp_path: Path) -> None:
@@ -306,21 +302,15 @@ def test_loosened_rule_turns_header_amber_and_lists_its_note(
     markdown = markdown_report(view)
 
     summary = agent_summary(view).splitlines()
-    assert summary[:2] == ["2 of 2 enforced met", "Run r1: rules loosened"]
-    assert "Run r1: rules loosened" in markdown
-    assert markdown.splitlines()[2] == "**Amber: needs review (rules loosened)**"
-    rules = section(markdown, "Rules changes")
-    assert (
-        "synth_core synth area_kge_max: maximum raised (loosened), 60 → 80 — after DSP sharing"
-        in rules
-    )
-    assert "maximum lowered (tightened), 100 → 90" in rules
-    assert rules.index("maximum raised") < rules.index("maximum lowered")  # loosened first
-    assert "- rules loosened" in section(markdown, "Warnings")
+    assert summary[:2] == ["2 of 2 enforced met", "Run r1: metrics.toml changed"]
+    assert "Run r1: metrics.toml changed" in markdown
+    assert markdown.splitlines()[2] == "**Amber: needs review (metrics.toml changed)**"
+    assert "- metrics.toml changed" in section(markdown, "Warnings")
+    assert "- protected edits: .booley/metrics.toml" in section(markdown, "Changed files")
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
     terminal = terminal_report(view)
-    assert colors.amber("Run r1: rules loosened") in terminal
-    assert colors.green("Run r1: rules loosened") not in terminal
+    assert colors.amber("Run r1: metrics.toml changed") in terminal
+    assert colors.green("Run r1: metrics.toml changed") not in terminal
     assert "Amber:" not in terminal
     assert colors.green("2 of 2 enforced met") not in terminal  # not an all-green verdict
     assert colors.amber("2 of 2 enforced met") in terminal
@@ -331,12 +321,10 @@ def test_thirty_changed_files_show_twenty_and_a_remainder(tmp_path: Path) -> Non
     for index in range(27):
         write(repo / f"f{index:02d}.v", "module m; endmodule\n")
     write(repo / "z.sdc", "create_clock\n")
-    write(repo / "zz_protected.v", "module p; endmodule\n")
+    write(repo / ".booley" / "metrics.toml", SYNTH + AREA)
     head = commit_all(repo, "many")
     store = MeasurementStore(repo / ".booley")
-    run = replace(
-        make_run(key_of(repo, head), "r1", flow="synth"), protected_paths=("zz_protected.v",)
-    )
+    run = make_run(key_of(repo, head), "r1", flow="synth")
     stored = store.write(run, [])
 
     changed = section(markdown_report(view_of(repo, store, stored, head)), "Changed files")
@@ -348,8 +336,7 @@ def test_thirty_changed_files_show_twenty_and_a_remainder(tmp_path: Path) -> Non
     )
     assert "- ... and 10 more" in lines
     assert "- constraint edits: z.sdc" in lines
-    assert "- protected edits: zz_protected.v" in lines
-    assert "zz_protected.v (protected)" not in changed  # past the cap, so only the edits line
+    assert "- protected edits: .booley/metrics.toml" in lines
 
 
 def test_delta_reads_no_base_run_then_no_base_value(tmp_path: Path) -> None:
@@ -395,7 +382,6 @@ def test_delta_reads_no_base_run_then_no_base_value(tmp_path: Path) -> None:
     alone = markdown_report(own_view)
     assert metric_row(alone, "cell_count")[6] == "no base"
     assert "- no base: the measured commit" in alone
-    assert "- rules not compared: the measured commit" in alone
     assert "create it with" not in alone
 
 
@@ -527,11 +513,8 @@ def test_versioned_booley_directory_names_the_rules_base(tmp_path: Path) -> None
 
     main = git(booley, "rev-parse", "main")
     assert view["rules_base"]["commit"] == main
-    (change,) = view["rules_diff"]["changes"]
-    kept = [change[name] for name in ("kind", "old", "new", "direction", "note")]
-    assert kept == ["maximum raised", 60, 80, "loosened", "(no note)"]
-    assert view["protected_edits"]["booley_directory"] == [".booley/metrics.toml"]
-    assert (view["amber"], view["rules_diff"]["not_compared"]) == (["rules loosened"], None)
+    assert view["protected_edits"]["booley_directory"] == ["booley.toml", "metrics.toml"]
+    assert view["amber"] == ["metrics.toml changed"]
     commit = view["commit"]
     assert commit["booley_commit"] == git(booley, "rev-parse", "HEAD")
     header = section(markdown, "Run")
@@ -540,16 +523,13 @@ def test_versioned_booley_directory_names_the_rules_base(tmp_path: Path) -> None
         in header
     )
     assert f"rules Base `{main}` (" in header
-    assert "Run r1: rules loosened" in header
-    assert "protected edits in the Booley Directory: .booley/metrics.toml" in markdown
-    assert (
-        "synth_core synth area_kge_max: maximum raised (loosened), 60 → 80 — (no note)" in markdown
-    )
+    assert "Run r1: metrics.toml changed" in header
+    assert "protected edits in the Booley Directory: booley.toml, metrics.toml" in markdown
     # A later paired commit moves HEAD; the stored one still decides.
     write(booley / "metrics.toml", SYNTH + "area_kge_max = 999\n")
     git(booley, "commit", "-q", "-m", "later", "--", "metrics.toml")
     later = view_of(checkout, store, stored, head)["view"]
-    assert later["rules_diff"] == view["rules_diff"]
+    assert later["protected_edits"] == view["protected_edits"]
 
     # No Base for the paired commit: say why instead of an empty rules diff.
     checkout, booley, store, stored = stored_in_versioned_case(tmp_path / "b")
@@ -558,11 +538,9 @@ def test_versioned_booley_directory_names_the_rules_base(tmp_path: Path) -> None
     reason = "neither origin/HEAD nor local main exists"
     bare_view = view_of(checkout, store, stored, git(checkout, "rev-parse", "HEAD"))
     bare, text = bare_view["view"], markdown_report(bare_view)
-    diff = bare["rules_diff"]
-    assert (bare["rules_base"]["no_base"], diff["not_compared"]) == (reason, reason)
-    assert (diff["changes"], bare["amber"]) == ([], [])  # nothing compared, nothing loosened
+    assert bare["rules_base"]["no_base"] == reason
+    assert bare["amber"] == []  # nothing compared, nothing amber
     assert f"- rules: no base: {reason}" in text
-    assert f"- rules not compared: {reason}" in text
 
     # A paired commit that no longer exists is not a "shares no history" case.
     checkout, _, store, stored = stored_in_versioned_case(tmp_path / "c")
@@ -626,28 +604,28 @@ def test_submodules_tests_diff_and_failing_tests_render(tmp_path: Path) -> None:
     terminal = terminal_report(view, width=120)
 
     changed = section(markdown, "Changed files")
-    assert f"- submodule ip/sub {'a' * 7}..{'b' * 7} (protected)" in changed
+    assert f"- submodule ip/sub {'a' * 7}..{'b' * 7}" in changed
     assert f"- submodule ip/new added {'c' * 7}" in changed
     assert f"- submodule ip/gone removed {'d' * 7}" in changed
-    assert "- protected edits: .booley/tests.toml, ip/sub" in changed
+    assert "- protected edits: .booley/metrics.toml, .booley/tests.toml" in changed
     assert "- constraint edits: top.sdc" in changed
     assert "- 3 files changed (2 added, 1 modified), 3 submodules" in changed
     data = view["view"]["changed"]
     rows = [(f["path"], f["status"], f["protected"], f["constraint"]) for f in data["files"]]
     assert rows == [
-        (".booley/metrics.toml", "A", False, False),
+        (".booley/metrics.toml", "A", True, False),
         (".booley/tests.toml", "M", True, False),
         ("top.sdc", "A", False, True),
     ]
     (bumped,) = [s for s in data["submodules"] if s["path"] == "ip/sub"]
     assert (bumped["old"], bumped["new"]) == ("a" * 40, "b" * 40)
-    assert (bumped["files"], bumped["protected"]) == (None, True)
+    assert (bumped["files"], bumped["protected"]) == (None, False)
     assert (data["file_count"], data["submodule_count"]) == (3, 3)
-    assert view["view"]["protected_edits"]["repository"] == [".booley/tests.toml", "ip/sub"]
-    rules = section(markdown, "Rules changes")
-    assert "- rules file unreadable:" in rules
-    assert "- tests changed" in rules
-    assert "a = 2" in rules
+    assert view["view"]["protected_edits"]["repository"] == [
+        ".booley/metrics.toml",
+        ".booley/tests.toml",
+    ]
+    assert view["view"]["amber"] == ["metrics.toml changed", "tests.toml changed"]
     assert "````\n" in markdown  # the body's fence is shorter than the one around it
     assert "body with a fence" in section(markdown, "Run")
     assert "- core sim: 2 failed of 9 tests" in section(markdown, "Failing tests")
@@ -659,7 +637,8 @@ def test_submodules_tests_diff_and_failing_tests_render(tmp_path: Path) -> None:
     assert "rX.json" in header
     assert "image sha256:img" in header
     assert "dev install" in header
-    assert "    +a = 2" in terminal
+    assert "metrics.toml changed" in terminal
+    assert "tests.toml changed" in terminal
     assert "ip/sub" in terminal
     assert "not started" in terminal
 
@@ -799,20 +778,6 @@ def test_wordings_numbers_and_markdown_escaping_of_user_text(tmp_path: Path) -> 
     unmet["value"] = 1234567  # 7 digits
     (bound,) = [b for b in view["rules"][0]["bounds"] if b["key"] == "area_um2_max"]
     bound["value"] = 1234566
-    template = {"target": "core", "flow": "synth", "key": "k", "old": None, "new": None}
-    view["view"]["rules_diff"]["changes"] = [
-        {**template, "kind": "bound added", "direction": "tightened", "new": 5, "note": None},
-        {**template, "kind": "bound removed", "direction": "loosened", "old": 7, "note": None},
-        {**template, "kind": "table removed", "direction": "loosened", "key": None, "note": None},
-        {
-            **template,
-            "kind": "note edited",
-            "direction": "neutral",
-            "old": 80,
-            "new": 80,
-            "note": "why <b>",
-        },
-    ]
 
     markdown = markdown_report(view)
 
@@ -821,12 +786,6 @@ def test_wordings_numbers_and_markdown_escaping_of_user_text(tmp_path: Path) -> 
     assert "- Commit message: \\<!-- hide \\* the rest" in section(markdown, "Run")
     assert "A tests/\\_\\_init\\_\\_.py" in section(markdown, "Changed files")
     assert "1234567 vs ≤ 1234566, unmet" in section(markdown, "Failing")
-    rules = section(markdown, "Rules changes")
-    assert "core synth k: bound added (tightened), new 5" in rules
-    assert "core synth k: bound removed (loosened), was 7" in rules
-    assert "core synth: table removed (loosened)" in rules
-    assert "core synth k: note edited (neutral) — why \\<b\\>" in rules
-    assert "→ 80" not in rules
 
 
 def test_a_target_run_is_never_reported_as_measured(

@@ -409,10 +409,42 @@ esac
 # VERSION = "1.2.3.4"
 """
 _SANDBOX_PATHS = re.compile(r"(?<![\w.:-])(?=/(?:tmp/|opt/|usr/local/|etc/t3code))")
+_AGENT_CLI_PATHS = re.compile(r"(?<![\w.:-])(?=/(?:tmp/|opt/|usr/local(?:/|\b)|var/lib/|root/))")
+
+
+def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
+    files: dict[str, tuple[bytes, int]] = {
+        "t3-9.9.9-linux-x64/t3": (_T3_STUB.encode(), 0o755),
+        "t3-9.9.9-linux-x64/node_modules/@transcribe-cpp/index.js": (
+            b"module.exports = {};\n",
+            0o644,
+        ),
+        "t3-9.9.9-linux-x64/node_modules/@cursor/index.js": (b"module.exports = {};\n", 0o644),
+        "t3-9.9.9-linux-x64/client/assets/demo.wasm": (b"\x00asm", 0o644),
+        "t3-9.9.9-linux-x64/client/assets/demo.ttf": (b"font", 0o644),
+    }
+    if case != "missing-gnu":
+        files["t3-9.9.9-linux-x64/node_modules/@ff-labs/fff-bin-linux-x64-gnu/libfff_c.so"] = (
+            b"gnu-fff",
+            0o644,
+        )
+    if case != "missing-musl":
+        files["t3-9.9.9-linux-x64/node_modules/@ff-labs/fff-bin-linux-x64-musl/libfff_c.so"] = (
+            b"musl-fff",
+            0o644,
+        )
+    with tarfile.open(tarball, "w:gz") as archive:
+        for name, (data, mode) in files.items():
+            info = tarfile.TarInfo(name)
+            info.mode = mode
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the build steps need a POSIX shell")
-@pytest.mark.parametrize("case", ["good", "checksum", "policy-refused"])
+@pytest.mark.parametrize(
+    "case", ["good", "checksum", "policy-refused", "missing-gnu", "missing-musl"]
+)
 def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> None:
     """Run the shipped install and policy steps against a fixture manifest and tarball."""
     runs = [
@@ -425,11 +457,7 @@ def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> 
     assert install, "Dockerfile.base never installs T3 Code"
     assert policy, "Dockerfile.base never checks the T3 Code policy"
     tarball = tmp_path / "fixture.tar.gz"
-    with tarfile.open(tarball, "w:gz") as archive:
-        stub = tarfile.TarInfo("t3-9.9.9-linux-x64/t3")
-        stub.mode = 0o755
-        stub.size = len(_T3_STUB)
-        archive.addfile(stub, io.BytesIO(_T3_STUB.encode()))
+    _write_t3code_fixture_tarball(tarball, case)
     digest = "0" * 64 if case == "checksum" else hashlib.sha256(tarball.read_bytes()).hexdigest()
     root = tmp_path / "root"
     manifest = root / "opt/agent-clis/package.json"
@@ -464,13 +492,126 @@ def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> 
         "good": (True, True),
         "checksum": (False, False),
         "policy-refused": (True, False),
+        "missing-gnu": (False, False),
+        "missing-musl": (False, False),
     }[case]
-    assert (root / "opt/t3code").exists() == installed
+    assert (root / "opt/t3code").exists() == (case != "checksum")
     if case == "good":
         url = (tmp_path / "url").read_text().strip()
         assert url.endswith("/v9.9.9/t3-9.9.9-linux-x64.tar.gz")
         assert f"1 policy check {policy_file}" in (tmp_path / "t3.log").read_text().splitlines()
         assert (root / "opt/t3code/preview-browser-version").read_text() == "1.2.3.4\n"
+        assert not (root / "opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-musl").exists()
+        assert (
+            root / "opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-gnu/libfff_c.so"
+        ).is_file()
+        assert (root / "opt/t3code/node_modules/@transcribe-cpp/index.js").is_file()
+        assert (root / "opt/t3code/node_modules/@cursor/index.js").is_file()
+        assert (root / "opt/t3code/client/assets/demo.wasm").is_file()
+        assert (root / "opt/t3code/client/assets/demo.ttf").is_file()
+
+
+_NPM_STUB = """#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "$NPM_VERSION"
+  exit 0
+fi
+prefix=""; cache="$HOME/.npm"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --prefix) prefix="$2"; shift 2;;
+    --cache) cache="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+nm="$prefix/node_modules"
+mkdir -p "$cache/_cacache" \
+  "$nm/@anthropic-ai/claude-code-linux-x64" \
+  "$nm/@anthropic-ai/claude-code/bin" \
+  "$nm/@anthropic-ai/claude-code-linux-x64-musl" \
+  "$nm/.bin" \
+  "$nm/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-resources/voice/bin" \
+  "$nm/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path"
+printf 'cached' > "$cache/_cacache/entry"
+printf 'glibc' > "$nm/@anthropic-ai/claude-code-linux-x64/claude"
+ln -s "../../claude-code-linux-x64/claude" "$nm/@anthropic-ai/claude-code/bin/claude.exe"
+printf 'musl' > "$nm/@anthropic-ai/claude-code-linux-x64-musl/claude"
+printf '#!/bin/sh\\n' > "$nm/.bin/claude"
+printf '#!/bin/sh\\n' > "$nm/.bin/codex"
+chmod 0755 "$nm/.bin/claude" "$nm/.bin/codex"
+vendor="$nm/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl"
+printf '{}' > "$vendor/codex-resources/voice/config.json"
+if [ "$CASE" != "missing-voice-host" ]; then
+  printf 'voice' > "$vendor/codex-resources/voice/bin/codex-voice-host"
+fi
+if [ "$CASE" != "missing-rg" ]; then
+  printf '#!/bin/sh\\n' > "$vendor/codex-path/rg"
+  chmod 0755 "$vendor/codex-path/rg"
+fi
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the build steps need a POSIX shell")
+@pytest.mark.parametrize("case", ["good", "missing-voice-host", "missing-rg"])
+def test_agent_cli_install_prunes_codex_voice_host_and_keeps_rg(tmp_path: Path, case: str) -> None:
+    """Run the shipped Node/Agent-CLI install layer against a stubbed npm tree."""
+    runs = [
+        instruction.value
+        for instruction in logical_instructions(_BASE_DOCKERFILE.read_text(encoding="utf-8"))
+        if instruction.keyword == "RUN"
+    ]
+    install = next((run for run in runs if "npm ci --prefix /opt/agent-clis" in run), "")
+    assert install, "Dockerfile.base never installs agent CLIs"
+    node_tar = tmp_path / "node.tar.xz"
+    with tarfile.open(node_tar, "w:xz") as archive:
+        _add_tar_file(archive, "node-v1.0.0-linux-x64/README.txt", "node", mode=0o644)
+        _add_tar_file(
+            archive, "node-v1.0.0-linux-x64/include/node/node.h", "/* h */\n", mode=0o644
+        )
+    root = tmp_path / "root"
+    bin_dir = root / "usr/local/bin"
+    for path in (
+        bin_dir,
+        root / "root",
+        root / "tmp",
+        root / "opt/agent-clis",
+        root / "var/lib/apt/lists",
+    ):
+        path.mkdir(parents=True)
+    for name, text in (
+        ("npm", _NPM_STUB),
+        ("bwrap", "#!/bin/sh\nexit 0\n"),
+        ("apt-get", "#!/bin/sh\nexit 0\n"),
+    ):
+        stub = bin_dir / name
+        stub.write_text(text, encoding="utf-8", newline="\n")
+        stub.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "HOME": str(root / "root"),
+        "NODE_VERSION": "1.0.0",
+        "NPM_VERSION": "9.9.9",
+        "NODE_SHA256": hashlib.sha256(node_tar.read_bytes()).hexdigest(),
+        "FIXTURE": str(node_tar),
+        "CASE": case,
+    }
+    stubs = 'curl() { for a; do out="$a"; done; cp "$FIXTURE" "$out"; }; '
+    body = _AGENT_CLI_PATHS.sub(str(root), install)
+    result = run_bounded_child(["sh", "-c", stubs + body], env=env)
+    assert (result.returncode == 0) == (case == "good"), result.stderr
+    vendor = (
+        root
+        / "opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl"
+    )
+    if case == "good":
+        assert not (vendor / "codex-resources/voice/bin/codex-voice-host").exists()
+        assert (vendor / "codex-resources/voice/config.json").is_file()
+        rg = vendor / "codex-path/rg"
+        assert rg.is_file() and os.access(rg, os.X_OK)
+        assert not (
+            root / "opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64-musl"
+        ).exists()
 
 
 def test_openroad_uses_verified_oci_artifact() -> None:
@@ -770,25 +911,11 @@ def test_node_and_agent_cli_install_prunes_npm_cache_and_node_headers(tmp_path: 
     root, stubs = tmp_path / "root", tmp_path / "stubs"
     for path in (root / "tmp", root / "root", root / "opt/agent-clis", root / "usr/local", stubs):
         path.mkdir(parents=True)
-    npm_stub = (
-        'if [ "$1" = "--version" ]; then echo "$NPM_VERSION"; exit 0; fi\n'
-        'prefix=""; cache="$HOME/.npm"\n'
-        'while [ "$#" -gt 0 ]; do case "$1" in '
-        '--prefix) prefix="$2"; shift 2;; --cache) cache="$2"; shift 2;; *) shift;; esac; done\n'
-        'mkdir -p "$cache/_cacache" "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64" '
-        '"$prefix/node_modules/@anthropic-ai/claude-code/bin" '
-        '"$prefix/node_modules/@anthropic-ai/claude-code-linux-x64-musl" "$prefix/node_modules/.bin"\n'
-        'printf cached > "$cache/_cacache/entry"\n'
-        'printf bin > "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64/claude"\n'
-        'ln "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64/claude" '
-        '"$prefix/node_modules/@anthropic-ai/claude-code/bin/claude.exe"\n'
-        'touch "$prefix/node_modules/.bin/claude" "$prefix/node_modules/.bin/codex"'
-    )
     tarball = tmp_path / "node.tar.xz"
     prefix = f"node-v{args['NODE_VERSION']}-linux-x64"
     with tarfile.open(tarball, "w:xz") as archive:
         _add_tar_file(archive, f"{prefix}/bin/node", "#!/bin/sh\necho v24\n")
-        _add_tar_file(archive, f"{prefix}/bin/npm", f"#!/bin/sh\n{npm_stub}\n")
+        _add_tar_file(archive, f"{prefix}/bin/npm", _NPM_STUB)
         _add_tar_file(archive, f"{prefix}/include/node/node.h", "/* header */\n", mode=0o644)
     for tool in ("apt-get", "bwrap"):
         _write_stub(stubs, tool, "exit 0")
@@ -902,6 +1029,79 @@ def test_verible_install_ships_only_lint_and_format(tmp_path: Path) -> None:
         "verible-verilog-format",
         "verible-verilog-lint",
     ]
+
+
+def _setup_spike_build_stubs(
+    tmp_path: Path, case: str, spike_ref: str
+) -> tuple[dict[str, str], Path, Path]:
+    stubs, opt = tmp_path / "stubs", tmp_path / "opt/riscv"
+    strip_log, ldd_log = tmp_path / "strip.log", tmp_path / "ldd.log"
+    stubs.mkdir(parents=True, exist_ok=True)
+    libs = "libriscv.so libcustomext.so libdisasm.a libfesvr.a" + (
+        "" if case == "missing-artifact" else " libsoftfloat.so"
+    )
+    ldd_out = "libriscv.so => not found" if case == "missing-lib" else "libc.so.6 => /lib/libc"
+    spike_cmd = (
+        "printf '#!/bin/sh\\nexit 1\\n' "
+        if case == "broken-spike"
+        else "printf '#!/bin/sh\\ntest \"${1:-}\" = --help && echo ok >&2\\n' "
+    )
+    dasm_cmd = (
+        "printf '#!/bin/sh\\necho bad\\n' "
+        if case == "broken-spike-dasm"
+        else 'printf \'#!/bin/sh\\nIFS= read -r l\\ntest "$l" = "DASM(00000013)" && echo nop\\n\' '
+    )
+    scripts = {
+        "booley-retry": 'exec "$@"',
+        "git": 'case "$1" in init) mkdir -p "$2"; '
+        'printf "#!/bin/sh\\nexit 0\\n" > "$2/configure"; chmod +x "$2/configure";; '
+        f'rev-parse) echo "{spike_ref}";; esac',
+        "make": f'test "$1" = install || exit 0\nmkdir -p "{opt}/bin" "{opt}/lib"\n'
+        f'{spike_cmd}> "{opt}/bin/spike"\n{dasm_cmd}> "{opt}/bin/spike-dasm"\n'
+        f'chmod +x "{opt}/bin/spike" "{opt}/bin/spike-dasm"\n'
+        f'for b in xspike termios-xspike spike-log-parser; do : > "{opt}/bin/$b"; done\n'
+        f'for l in {libs}; do : > "{opt}/lib/$l"; done',
+        "strip": 'for a in "$@"; do case "$a" in -*) continue;; esac; '
+        f'test -f "$a" || exit 1; printf "%s\\n" "$a" >> "{strip_log}"; done',
+        "ldd": f'printf "%s\\n" "$1" >> "{ldd_log}"\necho "{ldd_out}"',
+    }
+    for name, body in scripts.items():
+        _write_stub(stubs, name, body)
+    env = {
+        **os.environ,
+        "SPIKE_REF": spike_ref,
+        "PATH": f"{stubs}{os.pathsep}{opt / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+    return env, strip_log, ldd_log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Spike install requires POSIX shell")
+@pytest.mark.parametrize(
+    "case", ["good", "missing-lib", "missing-artifact", "broken-spike", "broken-spike-dasm"]
+)
+def test_riscv_spike_install_prunes_unused_artifacts_and_verifies_kept_binaries(
+    tmp_path: Path, case: str
+) -> None:
+    dockerfile = (_DOCKER_DIR / "Dockerfile.riscv").read_text(encoding="utf-8")
+    spike_ref = dockerfile_syntax.argument_default(dockerfile, "SPIKE_REF")
+    install = next(
+        i.value
+        for i in logical_instructions(dockerfile)
+        if i.keyword == "RUN" and "Building Spike" in i.value
+    )
+    opt, spike_dir = tmp_path / "opt/riscv", tmp_path / "spike"
+    script = install.replace("/tmp/spike", str(spike_dir)).replace("/opt/riscv", str(opt))
+    env, strip_log, ldd_log = _setup_spike_build_stubs(tmp_path, case, spike_ref)
+    result = run_bounded_child(["sh", "-c", script], env=env, check=False)
+    assert (result.returncode == 0) is (case == "good"), result.stderr
+    if case != "good":
+        return
+    assert sorted(p.name for p in (opt / "bin").iterdir()) == ["spike", "spike-dasm"]
+    assert list((opt / "lib").iterdir()) == []
+    kept = {str(opt / "bin/spike"), str(opt / "bin/spike-dasm")}
+    assert set(strip_log.read_text(encoding="utf-8").splitlines()) == kept
+    assert set(ldd_log.read_text(encoding="utf-8").splitlines()) == kept
+    assert not spike_dir.exists()
 
 
 def _add_tar_bytes(tar: tarfile.TarFile, name: str, data: bytes, mode: int = 0o644) -> None:

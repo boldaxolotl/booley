@@ -59,6 +59,21 @@ def test_repository_contract_distinguishes_standard_and_riscv_capabilities() -> 
     assert "riscv32-unknown-elf riscv64-unknown-elf" in multilib_probe["command"]
 
 
+_PRUNED_SPIKE_PATHS = (
+    *(f"/opt/riscv/bin/{b}" for b in ("xspike", "termios-xspike", "spike-log-parser")),
+    *(
+        f"/opt/riscv/lib/{lib}"
+        for lib in (
+            "libriscv.so",
+            "libcustomext.so",
+            "libdisasm.a",
+            "libfesvr.a",
+            "libsoftfloat.so",
+        )
+    ),
+)
+
+
 def test_repository_contract_preserves_slimmed_image_payload() -> None:
     standard = image_contract.load_contract(CONTRACT, "standard")
     riscv = image_contract.load_contract(CONTRACT, "riscv")
@@ -75,15 +90,16 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
         "/usr/local/bin/verible-verilog-lint",
     ):
         assert path in standard["stripped_elf"]
-    for path in (
-        "/opt/riscv/bin/spike",
-        "/opt/riscv/bin/spike-log-parser",
-        "/opt/riscv/bin/termios-xspike",
-        "/opt/riscv/bin/xspike",
-        "/opt/riscv/lib/libcustomext.so",
-        "/opt/riscv/lib/libriscv.so",
-    ):
-        assert path in riscv["stripped_elf"]
+    for binary in ("spike", "spike-dasm"):
+        assert binary in riscv["required_commands"]
+        assert f"/opt/riscv/bin/{binary}" in riscv["required_paths"]
+        assert f"/opt/riscv/bin/{binary}" in riscv["stripped_elf"]
+    for binary in ("xspike", "termios-xspike", "spike-log-parser"):
+        assert binary not in riscv["required_commands"]
+    for path in _PRUNED_SPIKE_PATHS:
+        assert path in riscv["absent_paths"]
+        assert path not in riscv["required_paths"]
+        assert path not in riscv["stripped_elf"]
     assert any(probe["name"] == "xPack duplicate files share storage" for probe in riscv["probes"])
     spike_probe = next(
         probe
@@ -98,6 +114,21 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     for contract in (standard, riscv):
         assert f"/usr/local/libexec/booley/{retired_hook}.py" in contract["absent_paths"]
         assert f"/usr/local/libexec/booley/{retired_hook}.py" not in contract["required_paths"]
+        for pruned in (
+            "/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-resources/voice/bin/codex-voice-host",
+            "/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-musl",
+        ):
+            assert pruned in contract["absent_paths"], pruned
+        for kept in (
+            "/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path/rg",
+            "/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-gnu/libfff_c.so",
+            "/opt/t3code/node_modules/@transcribe-cpp",
+            "/opt/t3code/node_modules/@cursor",
+        ):
+            assert kept in contract["required_paths"], kept
+        assert any(
+            probe["name"] == "T3 Code and Codex retained helpers" for probe in contract["probes"]
+        )
         assert "/opt/or-tools" in contract["absent_paths"]
         assert not any(path.startswith("/opt/or-tools") for path in contract["required_paths"])
     for policy in ("claude-managed-settings.json", "codex-requirements.toml", "Dockerfile.base"):
@@ -666,6 +697,44 @@ def test_package_inventory_probe_changes_contract_status(
     assert (result.returncode == 0) is passes, result.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the probe runs in bash")
+@pytest.mark.parametrize("missing", [None, "rg", "transcribe", "cursor", "wasm", "font"])
+def test_retained_helpers_probe_enforces_assets(tmp_path: Path, missing: str | None) -> None:
+    contract = image_contract.load_contract(CONTRACT, "standard")
+    probe = next(
+        probe
+        for probe in contract["probes"]
+        if probe["name"] == "T3 Code and Codex retained helpers"
+    )
+    root = tmp_path / "root"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    t3_stub = bin_dir / "t3"
+    t3_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+    t3_stub.chmod(0o755)
+    assets = {
+        "rg": (
+            root
+            / "opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path/rg",
+            "#!/bin/sh\nexit 0\n",
+            0o755,
+        ),
+        "transcribe": (root / "opt/t3code/node_modules/@transcribe-cpp/index.js", "", 0o644),
+        "cursor": (root / "opt/t3code/node_modules/@cursor/index.js", "", 0o644),
+        "wasm": (root / "opt/t3code/client/assets/demo.wasm", "", 0o644),
+        "font": (root / "opt/t3code/client/assets/demo.woff2", "", 0o644),
+    }
+    for key, (path, text, mode) in assets.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if key != missing:
+            path.write_text(text, encoding="utf-8", newline="\n")
+            path.chmod(mode)
+    command = probe["command"].replace("/opt/", f"{root}/opt/")
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    result = run_bounded_child(["bash", "-euo", "pipefail", "-c", command], env=env, check=False)
+    assert (result.returncode == 0) is (missing is None), result.stderr
+
+
 _RUNTIME_LOADER_BINARIES = (
     "/usr/bin/openroad",
     "/usr/local/bin/yosys",
@@ -896,6 +965,56 @@ def test_validate_rejects_absent_path_in_intermediate_layer_and_marks_unreadable
         f"forbidden payload is present in exported layer 0: {path}"
         for path in sorted((str(unreadable), str(exact_file)))
     ]
+
+
+def _setup_spike_probe_env(tmp_path: Path, case: str) -> dict[str, str]:
+    rbin, rlib, stubs = tmp_path / "opt/riscv/bin", tmp_path / "opt/riscv/lib", tmp_path / "stubs"
+    for d in (rbin, rlib, stubs):
+        d.mkdir(parents=True, exist_ok=True)
+    ok_dasm = "IFS= read -r l\ntest \"$l\" = 'DASM(00000013)' && echo nop"
+    bad_file = 'case "$2" in *spike-dasm) echo "not stripped";; *) echo "stripped";; esac'
+    files = {
+        rbin / "spike": "exit 1" if case == "broken-spike" else 'test "${1:-}" = --help',
+        rbin / "spike-dasm": "echo bad" if case == "broken-spike-dasm" else ok_dasm,
+        stubs / "file": bad_file if case == "unstripped-spike-dasm" else 'echo "ELF, stripped"',
+        stubs / "ldd": 'echo "libriscv.so => not found"' if case == "unresolved-ldd" else "true",
+    }
+    for path, body in files.items():
+        path.write_bytes(f"#!/bin/sh\n{body}\n".encode())
+        path.chmod(0o755)
+    leftovers = {"leftover-xspike": rbin / "xspike", "leftover-lib": rlib / "libriscv.so"}
+    if case in leftovers:
+        leftovers[case].write_bytes(b"stub")
+    return {**os.environ, "PATH": os.pathsep.join((str(stubs), str(rbin), os.environ["PATH"]))}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
+@pytest.mark.parametrize(
+    "case",
+    (
+        "conforming",
+        "leftover-xspike",
+        "leftover-lib",
+        "unstripped-spike-dasm",
+        "unresolved-ldd",
+        "broken-spike",
+        "broken-spike-dasm",
+    ),
+)
+def test_riscv_spike_probe_enforces_pruning_stripping_ldd_and_cli_smoke(
+    tmp_path: Path, case: str
+) -> None:
+    riscv = image_contract.load_contract(CONTRACT, "riscv")
+    probe = next(
+        (p for p in riscv["probes"] if p["name"] == "Spike payload pruned and binaries verified"),
+        None,
+    )
+    assert probe is not None, "missing Spike payload pruned and binaries verified probe"
+    cmd = probe["command"].replace("/opt/riscv", str(tmp_path / "opt/riscv"))
+    result = run_bounded_child(
+        ["bash", "-euo", "pipefail", "-c", cmd], env=_setup_spike_probe_env(tmp_path, case)
+    )
+    assert (result.returncode == 0) is (case == "conforming"), result.stderr
 
 
 def _make_riscv_contract_tree(root: Path, gcc_version: str) -> None:

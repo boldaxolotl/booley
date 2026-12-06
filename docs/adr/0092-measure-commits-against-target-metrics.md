@@ -81,9 +81,11 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 - **Fail closed.** A value that could not be produced is an error, and any
   error blocks, for tracked metrics too. A **Measured Commit** is one whose
   tree's latest full run met every enforced metric with no error.
-- **Loosened rules are shown, not refused.** The report compares the rules
-  with the Base's and marks a loosened rule, or any change to the declared
-  tests, prominently. It never blocks on it.
+- **Changed rules and waivers are shown, not refused.** The report lists
+  changed Booley configuration and coverage waiver files from the Git diff
+  against the Base and marks the header amber when `metrics.toml`,
+  `tests.toml`, or coverage waivers changed. It never blocks on them; exact
+  diffs are left to `git diff` and pull request review.
 - **One parent Job.** A running `booley measure` is one Job that holds no
   admission of its own. Each declared Flow runs as a child that is admitted
   like any other Flow Job, so measurement competes fairly with interactive

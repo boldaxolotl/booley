@@ -67,7 +67,6 @@ from booley.measurement.metrics_file import (
     MetricsRules,
     load_metrics_rules,
 )
-from booley.measurement.protected_set import protected_set
 from booley.measurement.report import agent_summary, terminal_report, write_markdown_report
 from booley.measurement.run_document import MeasurementRun, RunStatus
 from booley.measurement.run_key import (
@@ -274,7 +273,6 @@ class _Preflight:
 
     rules: MetricsRules  # scoped to the Target when ``--target`` is given
     scope: str | None  # the identity of the ``--target`` Target
-    protected: tuple[str, ...]
     toolchain: ToolchainFingerprint
     targets: list[str]
     prepared: list[tuple[ChildPlan, PreparedChild]]
@@ -330,7 +328,6 @@ def _preflight(
         scope = None
         if target is not None:
             rules, scope = _scoped(catalog, rules, target)
-        protected = protected_set(checkout)
         toolchain = collect_toolchain_fingerprint()
         targets = [handle.identity for handle in catalog.list()] if scope is None else [scope]
         prepared = prepare_children(
@@ -343,9 +340,9 @@ def _preflight(
             client=hooks.client,
             thread=hooks.thread,
         )
-    except (ValueError, FuseSocError) as exc:  # includes CheckoutFlowError, unpinnable inputs
+    except (ValueError, FuseSocError) as exc:  # includes CheckoutFlowError
         raise MeasureRefusedError(str(exc)) from exc
-    return _Preflight(rules, scope, protected, toolchain, targets, prepared)
+    return _Preflight(rules, scope, toolchain, targets, prepared)
 
 
 def _measure(
@@ -528,7 +525,7 @@ def _measure_commit(
             time.monotonic() - started,
             rules,
             preflight.toolchain,
-            preflight.protected,
+            (),
             tuple(table.run for table in outcome.tables),
             tuple(preflight.targets),
         )

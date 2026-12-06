@@ -6,12 +6,51 @@ Pure text building, so the wording of each line has one owner.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from booley.core.timefmt import format_duration
 
-if TYPE_CHECKING:
-    from booley.harness.dashboard.launch import RunFacts, SpecialistFacts
+
+@dataclass(frozen=True)
+class SpecialistFacts:
+    """What the check child resolved for a Specialist run, for the review screen.
+
+    ``model``, ``cli`` and ``policy`` are empty when the settings could not be read
+    (``refusal`` then says why). ``timeout_ms`` is what each model call will use and
+    ``asked_ms`` what the form asked for. ``refusal`` is a failed auth check or an error
+    the check could not evaluate (empty: the run may launch); ``warning`` is the sign-in
+    fix shown when the visitor mode (shown as ``auto``) found no credential (empty: none).
+    """
+
+    model: str
+    cli: str
+    policy: str
+    timeout_ms: int
+    asked_ms: int
+    refusal: str = ""
+    warning: str = ""
+
+
+@dataclass(frozen=True)
+class RunFacts:
+    """What the child's parse says about the run, for the review screen.
+
+    ``job_class`` is the admission class (``None``: no slot); ``timeout_ms`` is
+    set only for Flows with a long default budget, and ``timeout_problem`` says
+    why the configured value cannot be resolved; ``timeout_whole_run`` says the budget
+    covers the whole run, not each work unit. ``specialist`` is set for a Specialist.
+    """
+
+    job_class: str | None
+    dry_run: bool
+    timeout_ms: int | None = None
+    timeout_problem: str = ""
+    specialist: SpecialistFacts | None = None
+    timeout_whole_run: bool = False
+
+    @property
+    def takes_slot(self) -> bool:
+        """True when admission would queue this run: a classed Flow that is not a dry run."""
+        return self.job_class is not None and not self.dry_run
 
 
 @dataclass(frozen=True)

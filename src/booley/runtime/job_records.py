@@ -353,7 +353,7 @@ def validate_record(record: JobRecord, *, now: float | None = None) -> None:
             raise BoundaryError("Job run_started_at precedes started_at")
 
 
-def _proc_cmdline(pid: int) -> list[str] | None:
+def proc_cmdline(pid: int) -> list[str] | None:
     """argv of a live process from /proc, or None when unavailable.
 
     None (non-Linux, permission, or a raced exit) means "cannot judge" — the
@@ -373,7 +373,7 @@ def derive_status(
     is_pid_alive: Callable[[int], bool],
     *,
     now: float | None = None,
-    read_cmdline: Callable[[int], list[str] | None] = _proc_cmdline,
+    read_cmdline: Callable[[int], list[str] | None] = proc_cmdline,
 ) -> str:
     """Best-effort status for a record whose in-memory task is gone.
 

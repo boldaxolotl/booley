@@ -159,7 +159,7 @@ class _DockerPort(Protocol):
 class _DockerCli:
     def run(self, args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
         try:
-            return legacy._run_docker(args, timeout=timeout)
+            return legacy.run_docker(args, timeout=timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             raise SidecarError(f"Docker command failed: {exc}") from exc
 

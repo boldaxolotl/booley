@@ -27,7 +27,7 @@ from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.tool_runs import OomKill, ToolRun
 from booley.runtime import job_slots, resource_history
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
-from booley.runtime.job_records import _proc_cmdline
+from booley.runtime.job_records import proc_cmdline
 from booley.runtime.oom_priority import COORDINATOR_GAP, tool_adj
 from tests.flows.mutation.test_flow import (
     _SCOPE,
@@ -78,15 +78,13 @@ class _Managed:
             [_record("sim_prepare", 100), _record("sim_build", 400), _record("sim_run", 200)],
         )
 
-    # Private seam: the slot store matches an entry to the live process's argv and
-    # `job_records` has no public argv reader (production reads it the same way).
     def context(self, job: job_slots.JobLabel | None = None) -> AdmissionContext:
         pid = os.getpid()
         # The coordinating Job: a memory-class companion claim that reserves nothing.
         coordinator = self.store.acquire(
             job_slots.CLASS_MEMORY,
             pid=pid,
-            argv=_proc_cmdline(pid) or [],
+            argv=proc_cmdline(pid) or [],
             memory=job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=0.0, companion=True),
             job=job,
         )

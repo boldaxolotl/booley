@@ -322,7 +322,7 @@ class TestTokenSeedMount:
             policy="api_key",
         )
         assert "sk-synthetic" not in json.dumps(spec)
-        assert any(dc._APP_TOKEN_SEED_TARGET[dc.APP_CODEX] in m for m in spec["mounts"])
+        assert any(dc.APP_TOKEN_SEED_TARGET[dc.APP_CODEX] in m for m in spec["mounts"])
 
 
 class TestStateVolume:
