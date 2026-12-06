@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 from dataclasses import replace
 from fractions import Fraction
@@ -37,76 +38,6 @@ from tests.flows.sim.test_coverage_record import _TESTBENCH_POINT_ID as _SECOND_
 _CONFIG = CoverageWaiverConfig("project_data_repository", "coverage-waivers")
 _RTL_BYTES = b"module counter;\n" * 9 + b"  logic a;\nendmodule\n"
 _SECOND_RTL_BYTES = b"module counter_tb;\n" * 19 + b"  logic b;\nendmodule\n"
-
-# The public `SecureTree` picks `_WindowsSecureTree` only when `os.name == "nt"`; on POSIX
-# hosts the Windows open path is reachable only through this class.
-_WINDOWS_OPEN = coverage_waiver_files._WindowsSecureTree._open
-
-
-def _fake_pywin32(
-    monkeypatch: pytest.MonkeyPatch,
-    win32file: object,
-    error: type[Exception],
-    **extra_constants: int,
-) -> None:
-    constants = SimpleNamespace(
-        FILE_ATTRIBUTE_DIRECTORY=0x10,
-        FILE_ATTRIBUTE_REPARSE_POINT=0x400,
-        FILE_FLAG_BACKUP_SEMANTICS=0x02000000,
-        FILE_SHARE_READ=1,
-        GENERIC_READ=0x80000000,
-        OPEN_EXISTING=3,
-        **extra_constants,
-    )
-    monkeypatch.setitem(sys.modules, "pywintypes", SimpleNamespace(error=error))
-    monkeypatch.setitem(sys.modules, "win32con", constants)
-    monkeypatch.setitem(sys.modules, "win32file", win32file)
-
-
-def test_windows_open_does_not_require_missing_pywin32_constant(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    handle = SimpleNamespace(Close=lambda: None, handle=7)
-    observed: dict[str, int] = {}
-
-    def create_file(*args: object) -> object:
-        observed["flags"] = cast(int, args[5])
-        return handle
-
-    def file_information(handle_value: object) -> tuple[int]:
-        observed["queried_handle"] = cast(int, handle_value)
-        return (0,)
-
-    win32file = SimpleNamespace(
-        CreateFile=create_file, GetFileInformationByHandle=file_information
-    )
-    _fake_pywin32(monkeypatch, win32file, OSError)
-
-    opened = _WINDOWS_OPEN(tmp_path / "waiver.toml", expected_directory=False)
-
-    assert opened is handle
-    assert observed["queried_handle"] == 7
-    assert observed["flags"] == 0x02200000
-
-
-def test_windows_open_normalizes_pywintypes_missing_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    class FakePyWinError(Exception):
-        def __init__(self, winerror: int) -> None:
-            self.winerror = winerror
-
-    def create_file(*_args: object) -> object:
-        raise FakePyWinError(2)
-
-    _fake_pywin32(
-        monkeypatch, SimpleNamespace(CreateFile=create_file), FakePyWinError, FILE_SHARE_WRITE=2
-    )
-
-    with pytest.raises(coverage_waiver_files.SecurePathError) as raised:
-        _WINDOWS_OPEN(tmp_path / "missing", expected_directory=True)
-
-    assert raised.value.kind == "missing"
 
 
 def _load(roots: CoverageRepositoryRoots, known: tuple[DurableTargetIdentity, ...] = (_TARGET,)):
@@ -237,15 +168,34 @@ def test_invalid_anchor_and_unsafe_directory_are_aggregated_before_access(tmp_pa
     ]
 
 
-def test_configured_directory_symlink_is_rejected_without_following_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize("link_scope", ["outside", "in_tree", "intermediate_in_tree"])
+def test_configured_directory_symlink_is_rejected_without_following_it(
+    tmp_path: Path, link_scope: str
+) -> None:
     roots = _roots(tmp_path)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    symlink_or_skip(roots.project_data_repository / "coverage-waivers", outside)
+    config = _CONFIG
+    if link_scope == "outside":
+        target = tmp_path / "outside"
+        target.mkdir()
+        symlink_or_skip(
+            roots.project_data_repository / "coverage-waivers", target, target_is_directory=True
+        )
+    elif link_scope == "in_tree":
+        target = roots.project_data_repository / "real-waivers"
+        target.mkdir()
+        symlink_or_skip(
+            roots.project_data_repository / "coverage-waivers", target, target_is_directory=True
+        )
+    else:
+        target = roots.project_data_repository / "real-nested"
+        (target / "waivers").mkdir(parents=True)
+        symlink_or_skip(roots.project_data_repository / "nested", target, target_is_directory=True)
+        config = CoverageWaiverConfig("project_data_repository", "nested/waivers")
 
-    findings = _refusal(roots, ())
+    with pytest.raises(CoverageWaiverValidationError) as raised:
+        load_approved_waiver_set(config, roots, known_targets=())
 
-    assert [(item.code, item.pointer) for item in findings] == [
+    assert [(item.code, item.pointer) for item in raised.value.findings] == [
         ("COV_WAIVER_DIRECTORY_SYMLINK", "/directory")
     ]
 
@@ -287,53 +237,213 @@ def test_unreadable_configured_directory_is_rejected(tmp_path: Path) -> None:
     ("link_kind", "expected_code"),
     [("directory", "COV_WAIVER_DIRECTORY_SYMLINK"), ("file", "COV_WAIVER_FILE_SYMLINK")],
 )
+@pytest.mark.parametrize("target_scope", ["outside", "in_tree"])
 def test_nested_symlinks_are_rejected_without_loading_targets(
-    tmp_path: Path, link_kind: str, expected_code: str
+    tmp_path: Path, link_kind: str, expected_code: str, target_scope: str
 ) -> None:
     roots = _roots(tmp_path)
     waiver_directory = roots.project_data_repository / "coverage-waivers"
     waiver_directory.mkdir()
-    outside = tmp_path / "outside"
+    target = (
+        tmp_path / "outside"
+        if target_scope == "outside"
+        else roots.project_data_repository / "in-tree-target"
+    )
     if link_kind == "directory":
-        outside.mkdir()
-        symlink_or_skip(waiver_directory / "rtl", outside, target_is_directory=True)
+        target.mkdir()
+        symlink_or_skip(waiver_directory / "rtl", target, target_is_directory=True)
     else:
-        outside.write_text('schema = "booley.coverage-waivers/v2"\n', encoding="utf-8")
+        target.write_text('schema = "booley.coverage-waivers/v2"\n', encoding="utf-8")
         (waiver_directory / "rtl").mkdir()
-        symlink_or_skip(waiver_directory / "rtl" / "counter.sv.toml", outside)
+        symlink_or_skip(waiver_directory / "rtl" / "counter.sv.toml", target)
 
     findings = _refusal(roots, ())
 
     assert [item.code for item in findings] == [expected_code]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows locks verified directory handles")
-def test_open_directory_replacement_cannot_redirect_enumeration(
+def test_waiver_loading_uses_path_based_validation_without_descriptor_chains(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     roots = _roots(tmp_path)
     _write_valid_waiver(roots)
-    waiver_directory = roots.project_data_repository / "coverage-waivers"
-    retained_directory = roots.project_data_repository / "retained-waivers"
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "bad.toml").write_text('schema = "invalid"\n', encoding="utf-8")
-    real_listdir = os.listdir
-    replaced = False
 
-    def replace_before_enumeration(path: int | str | bytes | os.PathLike[str]) -> list[str]:
-        nonlocal replaced
-        if not replaced:
-            replaced = True
-            waiver_directory.rename(retained_directory)
-            symlink_or_skip(waiver_directory, outside, target_is_directory=True)
-        return real_listdir(path)
+    def forbid_os_open(*_args: object, **_kwargs: object) -> int:
+        raise AssertionError("descriptor-chain os.open must not be used")
 
-    monkeypatch.setattr(coverage_waiver_files.os, "listdir", replace_before_enumeration)
+    monkeypatch.setattr(os, "open", forbid_os_open)
 
     loaded = _load(roots)
 
     assert [item.point_id for item in loaded.entries] == [_POINT_ID]
+
+
+@pytest.mark.parametrize(
+    "target_kind", ["root", "configured_dir", "nested_dir", "waiver_file", "rtl_file"]
+)
+def test_reparse_point_components_are_rejected_without_following(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_kind: str
+) -> None:
+    roots = _roots(tmp_path)
+    waiver_file = _write_valid_waiver(roots)
+    targets = {
+        "root": roots.project_data_repository,
+        "configured_dir": roots.project_data_repository / "coverage-waivers",
+        "nested_dir": roots.project_data_repository / "coverage-waivers" / "rtl",
+        "waiver_file": waiver_file,
+        "rtl_file": roots.rtl_repository / "rtl" / "counter.sv",
+    }
+    target = targets[target_kind]
+    matched_paths = {target, target.resolve()}
+    reparse_attr = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    real_lstat = Path.lstat
+
+    def fake_lstat(self: Path) -> os.stat_result:
+        info = real_lstat(self)
+        if self in matched_paths:
+            return cast(
+                os.stat_result,
+                SimpleNamespace(st_mode=info.st_mode, st_file_attributes=reparse_attr),
+            )
+        return info
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+
+    if target_kind == "rtl_file":
+        with (
+            coverage_waiver_files.SecureTree(roots.rtl_repository) as tree,
+            pytest.raises(coverage_waiver_files.SecurePathError) as raised,
+        ):
+            tree.read_file("rtl/counter.sv")
+        assert (raised.value.relative_path, raised.value.kind, raised.value.entry_kind) == (
+            "rtl/counter.sv",
+            "symlink",
+            "file",
+        )
+        return
+
+    expected = {
+        "root": [("COV_WAIVER_DIRECTORY_SYMLINK", "/directory")],
+        "configured_dir": [("COV_WAIVER_DIRECTORY_SYMLINK", "/directory")],
+        "nested_dir": [("COV_WAIVER_DIRECTORY_SYMLINK", "/files/rtl")],
+        "waiver_file": [("COV_WAIVER_FILE_SYMLINK", "/files/rtl/counter.sv.toml")],
+    }[target_kind]
+    assert [(item.code, item.pointer) for item in _refusal(roots)] == expected
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        pytest.param(".", id="dot"),
+        pytest.param("../escape", id="parent-dotdot"),
+        pytest.param("rtl/../../escape", id="nested-dotdot"),
+        pytest.param("/etc/passwd", id="absolute"),
+        pytest.param("..\\escape", id="backslash-escape"),
+        pytest.param("C:escape", id="windows-drive"),
+        pytest.param("rtl/C:escape", id="nested-windows-drive"),
+        pytest.param("rtl/D:..", id="nested-drive-dotdot"),
+        pytest.param("rtl/\x00bad", id="nul-byte"),
+    ],
+)
+def test_escaping_paths_are_rejected_as_invalid(tmp_path: Path, relative: str) -> None:
+    roots = _roots(tmp_path)
+    (roots.rtl_repository / "rtl").mkdir()
+    with coverage_waiver_files.SecureTree(roots.rtl_repository) as tree:
+        with pytest.raises(coverage_waiver_files.SecurePathError) as scan_raised:
+            tree.scan_files(relative)
+        with pytest.raises(coverage_waiver_files.SecurePathError) as read_raised:
+            tree.read_file(relative)
+
+    assert (scan_raised.value.kind, scan_raised.value.entry_kind) == ("invalid", "directory")
+    assert (read_raised.value.kind, read_raised.value.entry_kind) == ("invalid", "file")
+
+
+def test_non_regular_files_and_invalid_roots_are_rejected(tmp_path: Path) -> None:
+    roots = _roots(tmp_path)
+    file_root = tmp_path / "file-root"
+    file_root.write_bytes(b"")
+    with (
+        pytest.raises(coverage_waiver_files.SecurePathError) as file_root_err,
+        coverage_waiver_files.SecureTree(file_root),
+    ):
+        pass
+    assert (file_root_err.value.relative_path, file_root_err.value.kind) == (".", "invalid")
+
+    with (
+        pytest.raises(coverage_waiver_files.SecurePathError) as missing_root_err,
+        coverage_waiver_files.SecureTree(tmp_path / "missing-root"),
+    ):
+        pass
+    assert (missing_root_err.value.relative_path, missing_root_err.value.kind) == (".", "missing")
+
+    (roots.rtl_repository / "rtl").mkdir()
+    with (
+        coverage_waiver_files.SecureTree(roots.rtl_repository) as tree,
+        pytest.raises(coverage_waiver_files.SecurePathError) as dir_read_err,
+    ):
+        tree.read_file("rtl")
+    assert (dir_read_err.value.relative_path, dir_read_err.value.kind) == ("rtl", "invalid")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX non-root chmod(0) enforcement",
+)
+def test_unreadable_rtl_file_is_rejected(tmp_path: Path) -> None:
+    roots = _roots(tmp_path)
+    locked = roots.rtl_repository / "rtl" / "locked.sv"
+    locked.parent.mkdir()
+    locked.write_bytes(b"module locked; endmodule\n")
+    locked.chmod(0)
+    try:
+        with (
+            coverage_waiver_files.SecureTree(roots.rtl_repository) as tree,
+            pytest.raises(coverage_waiver_files.SecurePathError) as locked_err,
+        ):
+            tree.read_file("rtl/locked.sv")
+    finally:
+        locked.chmod(0o600)
+    assert (locked_err.value.relative_path, locked_err.value.kind) == (
+        "rtl/locked.sv",
+        "unreadable",
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs require POSIX os.mkfifo")
+def test_fifo_entries_are_rejected_without_blocking(tmp_path: Path) -> None:
+    roots = _roots(tmp_path)
+    (roots.rtl_repository / "rtl").mkdir()
+    waiver_dir = roots.project_data_repository / "coverage-waivers" / "rtl"
+    waiver_dir.mkdir(parents=True)
+    os.mkfifo(waiver_dir / "pipe.sv.toml")
+    os.mkfifo(roots.rtl_repository / "rtl" / "pipe.sv")
+    assert [(item.code, item.pointer) for item in _refusal(roots)] == [
+        ("COV_WAIVER_FILE_INVALID", "/files/rtl/pipe.sv.toml")
+    ]
+    with (
+        coverage_waiver_files.SecureTree(roots.rtl_repository) as tree,
+        pytest.raises(coverage_waiver_files.SecurePathError) as fifo_err,
+    ):
+        tree.read_file("rtl/pipe.sv")
+    assert (fifo_err.value.relative_path, fifo_err.value.kind) == ("rtl/pipe.sv", "invalid")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="NTFS junctions are Windows-only")
+def test_windows_junction_is_rejected_without_following(tmp_path: Path) -> None:
+    assert sys.platform == "win32"
+    import _winapi
+
+    roots = _roots(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    junction = roots.project_data_repository / "coverage-waivers"
+    _winapi.CreateJunction(str(outside), str(junction))
+    try:
+        assert [(item.code, item.pointer) for item in _refusal(roots, ())] == [
+            ("COV_WAIVER_DIRECTORY_SYMLINK", "/directory")
+        ]
+    finally:
+        junction.rmdir()
 
 
 def test_discovery_returns_lexical_missing_and_symlinked_directories(tmp_path: Path) -> None:
