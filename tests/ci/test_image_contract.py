@@ -117,40 +117,20 @@ def test_openroad_source_archive_contract_matches_runtime_base() -> None:
     assert gz_archive not in notices
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("xz") is None,
-    reason="OpenROAD archive probe requires Linux bash and xz",
-)
-@pytest.mark.parametrize(
-    "case", ["valid", "bad-sentinel", "missing-regression-bzl", "stripped-binary"]
-)
-def test_openroad_contract_probe_enforces_xz_archive_and_unstripped_binary(
-    tmp_path: Path, case: str
-) -> None:
-    probes = [
-        p
-        for flavor in ("standard", "riscv")
-        for p in image_contract.load_contract(CONTRACT, flavor)["probes"]
-        if p["name"] == "OpenROAD Corresponding Source archive and unstripped binary"
-    ]
-    assert len(probes) == 2 and probes[0] == probes[1], "missing shared OpenROAD probe"
-    df = (DOCKER_DIR / "Dockerfile.base").read_text(encoding="utf-8")
-    rev = dockerfile_syntax.argument_default(df, "OPENROAD_SOURCE_REF")
-    sha = dockerfile_syntax.argument_default(df, "OPENROAD_SOURCE_SENTINEL_SHA256")
+def _stage_openroad_probe(tmp_path: Path, rev: str, case: str) -> tuple[Path, Path, Path]:
     doc, bin_dir = tmp_path / "openroad", tmp_path / "bin"
     doc.mkdir()
     bin_dir.mkdir()
-    resizer = b"bad\n" if case == "bad-sentinel" else b"good\n"
     archive = doc / f"OpenROAD-{rev}.tar.xz"
     entries = [
-        ("./src/rsz/src/Resizer.tcl", resizer),
+        ("./src/rsz/src/Resizer.tcl", b"bad\n" if case == "bad-sentinel" else b"good\n"),
         ("./test/BUILD", b""),
         ("./LICENSE", b""),
         ("./src/sta/LICENSE", b""),
     ]
     if case != "missing-regression-bzl":
         entries.append(("./test/regression.bzl", b""))
-    with tarfile.open(archive, "w:xz") as tar:
+    with tarfile.open(archive, "w:gz" if case == "gzip-archive" else "w:xz") as tar:
         for member, data in entries:
             info = tarfile.TarInfo(member)
             info.size = len(data)
@@ -160,12 +140,33 @@ def test_openroad_contract_probe_enforces_xz_archive_and_unstripped_binary(
     (doc / "OpenSTA-LICENSE").write_text("GPL\n", encoding="utf-8")
     shutil.copyfile(DOCKER_DIR / "openroad-source-manifest.json", doc / "source-manifest.json")
     fake_bin = tmp_path / "openroad-bin"
-    fake_bin.write_bytes(b"")
     (bin_dir / "python3").symlink_to(sys.executable)
     status = "stripped" if case == "stripped-binary" else "not stripped"
-    stub = bin_dir / "file"
-    stub.write_text(f"#!/bin/sh\necho 'ELF 64-bit LSB executable, {status}'\n", encoding="utf-8")
-    stub.chmod(0o755)
+    PathToolFake(bin_dir, "file").answer("-b", str(fake_bin), stdout=f"ELF 64-bit, {status}\n")
+    return doc, bin_dir, fake_bin
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("xz") is None,
+    reason="OpenROAD archive probe requires Linux bash and xz",
+)
+@pytest.mark.parametrize(
+    "case", ["valid", "bad-sentinel", "missing-regression-bzl", "stripped-binary", "gzip-archive"]
+)
+def test_openroad_contract_probe_enforces_xz_archive_and_unstripped_binary(
+    tmp_path: Path, case: str
+) -> None:
+    probes = [
+        p
+        for f in ("standard", "riscv")
+        for p in image_contract.load_contract(CONTRACT, f)["probes"]
+        if p["name"] == "OpenROAD Corresponding Source archive and unstripped binary"
+    ]
+    assert len(probes) == 2 and probes[0] == probes[1], "missing shared OpenROAD probe"
+    df = (DOCKER_DIR / "Dockerfile.base").read_text(encoding="utf-8")
+    rev = dockerfile_syntax.argument_default(df, "OPENROAD_SOURCE_REF")
+    sha = dockerfile_syntax.argument_default(df, "OPENROAD_SOURCE_SENTINEL_SHA256")
+    doc, bin_dir, fake_bin = _stage_openroad_probe(tmp_path, rev, case)
     cmd = (
         probes[0]["command"]
         .replace("/usr/local/share/doc/openroad", str(doc))
