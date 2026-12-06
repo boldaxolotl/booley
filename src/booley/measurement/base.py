@@ -1,27 +1,32 @@
-"""The Base of a measured commit: how it is chosen, what changed since, which edits are protected.
+"""The Base of a measured commit: how it is chosen, what changed since, and config edits.
 
 Contract for the caller (``booley measure``, #3507; rendering is #3505): resolve the
 Base with :func:`resolve_base` (a Versioned Booley Directory's rules Base:
 :func:`resolve_rules_base`), list what the commit changed since it with
-:func:`changed_files`, then report which of those changes touch the measured tree's
-protected set (:func:`protected_edits`, built from ``protected_set``). Everything
-reads Git objects of the live RTL repository, never its working tree, and only
-reports: nothing here blocks a measurement.
+:func:`changed_files`, then report which of those changes touch Booley configuration or
+waiver files (:func:`config_edits`). Everything reads Git objects of the live RTL
+repository, never its working tree, and only reports: nothing here blocks a measurement.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Collection
+import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from booley.runtime.commit_export import has_commit
-from booley.runtime.pinned_history import FileCommitError, raw_git
+from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
+from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.runtime.commit_export import has_commit, versioned_booley_dir
+from booley.runtime.pinned_history import FileCommitError, commit_file, raw_git
 
 _GITLINK_MODE = "160000"
 _CONSTRAINT_SUFFIXES = (".sdc", ".xdc")
+_CONFIG_FILES = frozenset(
+    ("booley.toml", "pipeline.toml", "tests.toml", "metrics.toml", "reviews.toml")
+)
+_WAIVER_DIR = "waivers/"
 
 
 def is_constraint(path: str) -> bool:
@@ -243,30 +248,112 @@ def changed_files(repository: Path, base: str, commit: str) -> ChangedFiles:
     return ChangedFiles(tuple(files), tuple(submodules))
 
 
-def is_protected(path: str, protected: Collection[str]) -> bool:
-    """Whether *path* is a protected file, or lies under a protected ``dir/`` prefix."""
-    return any(
-        path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in protected
+def waiver_prefix_for(repository: Path, commit: str, *, versioned_booley: bool) -> str | None:
+    """Configured waiver directory prefix for *commit*, or None if unset or unreadable."""
+    candidates = (
+        ("booley.toml",) if versioned_booley else (f"{BOOLEY_DIR_NAME}/booley.toml", "booley.toml")
     )
+    raw: bytes | None = None
+    for name in candidates:
+        try:
+            raw = commit_file(repository, commit, name)
+        except FileCommitError:
+            return None
+        if raw is not None:
+            break
+    if raw is None:
+        return None
+    try:
+        config = parse_coverage_waiver_config(tomllib.loads(raw.decode("utf-8")))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if config is None:
+        return None
+    expected_anchor = "project_data_repository" if versioned_booley else "rtl_repository"
+    if config.anchor != expected_anchor:
+        return None
+    return f"{config.directory.rstrip('/')}/"
 
 
-def _submodule_is_protected(change: SubmoduleChange, protected: Collection[str]) -> bool:
-    if is_protected(change.path, protected):
+def _is_waiver_path(
+    path: str, *, versioned_booley: bool, waiver_prefix: str | None = None
+) -> bool:
+    if waiver_prefix is not None and path.startswith(waiver_prefix):
         return True
-    if change.files is None:
-        # The changed files are unknown, so any protected entry inside could have changed.
-        return any(entry.startswith(f"{change.path}/") for entry in protected)
-    # A changed path that is itself a nested submodule is one name for the files under it.
-    return any(
-        is_protected(name, protected) or any(entry.startswith(f"{name}/") for entry in protected)
-        for name in change.files
+    if path.startswith(_WAIVER_DIR):
+        return True
+    return not versioned_booley and path.startswith(f"{BOOLEY_DIR_NAME}/{_WAIVER_DIR}")
+
+
+def is_config_or_waiver(
+    path: str, *, versioned_booley: bool = False, waiver_prefix: str | None = None
+) -> bool:
+    """Whether *path* is a Booley config file or coverage waiver path."""
+    if _is_waiver_path(path, versioned_booley=versioned_booley, waiver_prefix=waiver_prefix):
+        return True
+    if not versioned_booley and path == "booley.toml":
+        return True
+    relative = path
+    if not versioned_booley:
+        prefix = f"{BOOLEY_DIR_NAME}/"
+        if not path.startswith(prefix):
+            return False
+        relative = path.removeprefix(prefix)
+    return relative in _CONFIG_FILES
+
+
+def config_edits(
+    changed: ChangedFiles, *, versioned_booley: bool = False, waiver_prefix: str | None = None
+) -> tuple[str, ...]:
+    """Changed Booley config or waiver paths, in diff order."""
+    return tuple(
+        file.path
+        for file in changed.files
+        if is_config_or_waiver(
+            file.path, versioned_booley=versioned_booley, waiver_prefix=waiver_prefix
+        )
     )
 
 
-def protected_edits(changed: ChangedFiles, protected: Collection[str]) -> tuple[str, ...]:
-    """Changed paths that are protected: files in diff order, then submodule paths."""
-    edits = [file.path for file in changed.files if is_protected(file.path, protected)]
-    edits.extend(
-        change.path for change in changed.submodules if _submodule_is_protected(change, protected)
+def amber_reasons(
+    repo_edits: tuple[str, ...],
+    booley_edits: tuple[str, ...],
+    *,
+    repo_waiver_prefix: str | None = None,
+    booley_waiver_prefix: str | None = None,
+) -> list[str]:
+    """Concise amber reasons when rules, tests, or waivers changed since Base."""
+    touched = (*repo_edits, *booley_edits)
+    reasons: list[str] = []
+    if any(path == "metrics.toml" or path.endswith("/metrics.toml") for path in touched):
+        reasons.append("metrics.toml changed")
+    if any(path == "tests.toml" or path.endswith("/tests.toml") for path in touched):
+        reasons.append("tests.toml changed")
+    waiver_changed = any(
+        _is_waiver_path(path, versioned_booley=False, waiver_prefix=repo_waiver_prefix)
+        for path in repo_edits
+    ) or any(
+        _is_waiver_path(path, versioned_booley=True, waiver_prefix=booley_waiver_prefix)
+        for path in booley_edits
     )
-    return tuple(edits)
+    if waiver_changed:
+        reasons.append("coverage waivers changed")
+    return reasons
+
+
+def rules_base_tree(
+    repository: Path, booley_commit: str | None, booley_tree: str | None, rules_base: Base | None
+) -> str | None:
+    """The tree of the paired rules Base, or None when rules live in the RTL repository."""
+    if booley_commit is None:
+        return None
+    if rules_base is None or rules_base.commit is None:
+        return booley_tree
+    paired = versioned_booley_dir(repository)
+    if paired is None:
+        return booley_tree
+    return (
+        raw_git(paired, "rev-parse", "--verify", f"{rules_base.commit}^{{tree}}")
+        .decode("ascii")
+        .strip()
+    )

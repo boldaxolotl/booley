@@ -529,7 +529,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.harness.dashboard": InterfaceCeiling(1, 1),
     "booley.harness.setup": InterfaceCeiling(44, 12),
     "booley.mcp": InterfaceCeiling(17, 5),
-    "booley.measurement": InterfaceCeiling(59, 18),
+    "booley.measurement": InterfaceCeiling(59, 15),
     "booley.presentation": InterfaceCeiling(32, 6),
     "booley.projects": InterfaceCeiling(12, 3),
     "booley.review": InterfaceCeiling(30, 4),

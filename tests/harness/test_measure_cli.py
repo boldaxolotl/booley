@@ -817,9 +817,8 @@ def test_the_waiver_section_never_changes_the_exit_code(
     document = json.loads(capsys.readouterr().out)
     verdicts = [result["verdict"] for table in document["tables"] for result in table["results"]]
     assert verdicts == ["met" if code == 0 else "unmet"]
-    assert "coverage waivers added" in document["view"]["amber"]
-    added = document["view"]["waiver_diff"]["added"]
-    assert [entry["point_id"] for entry in added] == [_POINT_ID]
+    assert "coverage waivers changed" in document["view"]["amber"]
+    assert document["view"]["protected_edits"]["repository"] == ["waivers/top.sv.toml"]
 
 
 @pytest.mark.parametrize("later", ["unmet", "error", "stopped", "cancelled"])

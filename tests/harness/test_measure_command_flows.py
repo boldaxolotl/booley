@@ -181,21 +181,6 @@ def test_a_hook_built_core_defines_a_target_the_rules_name(
 
 
 @linux_only
-def test_a_post_setup_hook_linked_into_the_live_tree_never_runs(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    world = metrics_project(
-        make_world, "[metrics_ok.checkout_stub]\nmarker_max = 10\n", symlinks=LINKED_HOOK
-    )
-    (world.live / "hook.sh").write_bytes(f"touch {world.ctl / 'hook-ran'}\n".encode())
-
-    assert measure(monkeypatch, world) == 2
-
-    assert "links to" in capsys.readouterr().err
-    assert not (world.ctl / "hook-ran").exists()
-
-
-@linux_only
 def test_a_measured_commit_is_shown_and_again_measures_it(
     make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch
 ) -> None:

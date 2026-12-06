@@ -17,8 +17,8 @@ from booley.measurement.run_document import Verdict
 from booley.measurement.run_key import resolve_measurement_key
 from booley.measurement.run_store import FlowReport, MeasurementStore, StoredRun
 from booley.measurement.run_view import TreeMismatchError, run_view
+from tests.measurement.metrics_project_support import push_origin, versioned_case
 from tests.measurement.test_base_run import Entry, Table, build_run
-from tests.measurement.test_rules_diff import push_origin, versioned_case
 from tests.measurement.test_run_store import (
     IDENTITY,
     in_tree_repository,
@@ -131,10 +131,8 @@ def test_stealth_rules_base_follows_unpushed_main_and_picks_its_base_run(tmp_pat
     view, main, _ = stealth_view(tmp_path / "a", {"main": 1, "feature": 2})
     assert view["rules_base"]["commit"] == main
     assert view["rules_base"]["choice"] == "merge-base with local main"
-    (change,) = view["rules_diff"]["changes"]
-    assert (change["kind"], change["old"], change["new"]) == ("maximum raised", 60, 80)
-    assert change["note"] == "(no note)"
-    assert view["amber"] == ["rules loosened"]
+    assert view["protected_edits"]["booley_directory"] == ["booley.toml", "metrics.toml"]
+    assert view["amber"] == ["metrics.toml changed"]
     assert view["base_run"]["base_run_id"] == "under-main"
     assert view["base_run"]["rules_differ"] is False
 

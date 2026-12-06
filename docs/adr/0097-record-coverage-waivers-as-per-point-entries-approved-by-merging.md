@@ -29,8 +29,8 @@ visibly without taking other waivers with it.
   changed, is reported by name and ignored. Only that entry is lost; every
   other waiver of the Target stays in force. A waiver file that cannot be
   read, or that does not have the entry shape, is an error.
-- **Measurement Report.** The report lists waivers added and removed against
-  the Base, marked like a loosened rule. It never blocks on them.
+- **Measurement Report.** The report lists coverage waiver files changed
+  against the Base and marks the header amber. It never blocks on them.
 - **Coverage Analyst.** It stays a Specialist. Its Waiver Candidates are
   advice that a person or the Developer Agent turns into entries.
 - **Conversion.** A one-time command converts approval-record files, whose

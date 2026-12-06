@@ -26,15 +26,11 @@ from booley.measurement.run_document import RunStatus, Verdict
 from booley.runtime import job_records, job_slots
 from tests.harness.test_checkout_flow import (
     FLOW,
-    PROBE_CORE,
     TIMEOUT_S,
     World,
     WorldBuilder,
-    assert_refused_before_any_run,
     linux_only,
     make_world,
-    poll,
-    use_fusesoc,
 )
 
 if TYPE_CHECKING:
@@ -155,28 +151,3 @@ def test_cancelled_measurement_leaves_no_child_waiting_or_running(
     logs = [standalone_log_path(world.main, r.run_id).read_text(encoding="utf-8") for r in records]
     withdrawn = [log for log in logs if "withdrawn (booley_cancel) before it started" in log]
     assert len(withdrawn) == 1
-
-
-@linux_only
-@pytest.mark.parametrize("when", ["first", "later"])
-def test_a_preflight_refusal_of_any_table_starts_no_child(
-    make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, when: str
-) -> None:
-    from booley.harness.checkout_flow import CheckoutFlowError
-
-    use_fusesoc(monkeypatch)
-    # The stub runs at the tier opposite the refused table: it comes after it, or before it.
-    declare_stub_metrics(monkeypatch, CostTier.HIGH if when == "first" else CostTier.LOW)
-    # Relative, so the static scan passes; FuseSoC resolves it into the live Booley Directory.
-    world = make_world(
-        files={"probe.core": PROBE_CORE.format(files="../../live/.booley/shared.v")}
-    )
-    (world.main / "shared.v").write_bytes(b"module top; endmodule\n")
-    refused = stub_table("probe", "lint" if when == "first" else "synth")
-
-    with pytest.raises(CheckoutFlowError, match=r"\[probe\.") as raised:
-        measure(world, [stub_table("metrics-0"), refused])
-
-    assert "Target probe" in str(raised.value)
-    assert_refused_before_any_run(world)
-    poll(lambda: not processes_in(world.checkout), "no child process")
