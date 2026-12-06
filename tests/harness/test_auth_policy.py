@@ -20,7 +20,7 @@ import pytest
 from booley.config import agent as bc
 from booley.core.models import AgentCallParams
 from booley.runtime import auth_token
-from booley.runtime._claude_backend import ClaudeSDKBackend
+from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 from tests.claude_cli_fake import record_sdk_options
 from tests.harness.agent_auth_support import credential_findings, install_agent_clis, pin_venue
 from tests.path_tool_fake import PathToolFake
@@ -156,7 +156,7 @@ def test_claude_child_env_follows_the_policy(clean_env, monkeypatch, mode, env, 
 def test_health_check_fails_loud_without_the_policy_credential(
     clean_env, monkeypatch, backend, mode, env, fragment
 ):
-    from booley.runtime import _codex_backend
+    from booley.runtime.agents import _codex_backend
 
     monkeypatch.delenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", raising=False)
     for name, value in env.items():
@@ -538,7 +538,8 @@ async def test_registrar_and_child_policy_matrix(
     clean_env, monkeypatch, app, policy, key, stored, login
 ):
     """Registrar results and captured native child env cannot bypass pinned billing."""
-    from booley.runtime import _claude_backend, incontainer_setup
+    from booley.runtime import incontainer_setup
+    from booley.runtime.agents import _claude_backend
 
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", policy)
     pin_venue(monkeypatch, inside=False)
@@ -577,7 +578,7 @@ async def test_registrar_and_child_policy_matrix(
 async def _captured_codex_child(root, monkeypatch, policy, key, stored, login):
     import asyncio
 
-    from booley.runtime import _codex_backend
+    from booley.runtime.agents import _codex_backend
 
     captured = {}
 

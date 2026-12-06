@@ -106,7 +106,7 @@ class ModelUnavailableError(AgentProviderError):
     the raw provider text, which stays out of the message shown to people.
 
     ``attempts`` is set only by a ``[models]`` fallback list that ran out of entries
-    (``booley.runtime.model_fallback``): every ``(model, reason)`` it skipped or saw
+    (``booley.runtime.agents._fallback``): every ``(model, reason)`` it skipped or saw
     refused, in list order. ``model`` is then the list's first entry.
     """
 
@@ -156,7 +156,7 @@ class ModelUnavailableError(AgentProviderError):
 
 def model_unavailable_error(model: str, provider: str, detail: str) -> ModelUnavailableError:
     """Build the actionable refusal error for *model*, logging the raw provider *detail*."""
-    # Function-local: agent_config imports the backends, which import this module.
+    # Function-local: _config imports the backends, which import this module.
     from booley.config.agent import get_agent_settings
 
     logger.warning("Provider %s refused model %s: %s", provider, model, detail)
@@ -178,12 +178,3 @@ class ContextExhaustedError(Exception):
     def __init__(self, message: str, provider: str) -> None:
         self.provider = provider
         super().__init__(message)
-
-
-class BlockingError(Exception):
-    """A workflow step cannot proceed without corrective action."""
-
-    def __init__(self, reason: str, questions: list[str] | None = None) -> None:
-        self.reason = reason
-        self.questions = questions
-        super().__init__(reason)

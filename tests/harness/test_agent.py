@@ -17,12 +17,18 @@ import pytest
 from booley.core.models import AgentCallParams
 
 # Private imports: see the comments at their uses (strict schema file, process lifecycle).
-from booley.runtime._codex_backend import (
+from booley.runtime.agents import (
+    AgentProviderError,
+    AgentTimeoutError,
+    UsageLimitError,
+    announce_agent_dispatch,
+    call_agent,
+    extract_json,
+)
+from booley.runtime.agents._codex_backend import (
     _codex_ensure_additional_properties,
     _codex_run_subprocess,
 )
-from booley.runtime.agent import announce_agent_dispatch, call_agent, extract_json
-from booley.runtime.agent_errors import AgentProviderError, AgentTimeoutError, UsageLimitError
 from tests.claude_cli_fake import replay_sdk_stream, sdk_message, sdk_result
 from tests.codex_cli_fake import replay_codex_run
 from tests.path_tool_fake import PathToolFake
@@ -146,14 +152,14 @@ def _agent_message(text: str) -> dict:
 async def test_codex_structured_output_prefers_the_last_message(
     monkeypatch, tmp_path, caplog, texts, structured, fallback
 ):
-    from booley.runtime.agent_backend import CodexBackend
+    from booley.runtime.agents._codex_backend import CodexBackend
 
     replay_codex_run(monkeypatch, events=[_agent_message(text) for text in texts])
     params = AgentCallParams(
         prompt="p", model="gpt-5", cwd=tmp_path, output_format={"type": "object"}
     )
 
-    with caplog.at_level(logging.INFO, logger="booley.runtime._codex_backend"):
+    with caplog.at_level(logging.INFO, logger="booley.runtime.agents._codex_backend"):
         result = await CodexBackend(auth_mode="visitor").call(params)
 
     assert (result.structured, result.structured_fallback) == (structured, fallback)
@@ -168,7 +174,7 @@ async def test_codex_structured_output_prefers_the_last_message(
 class TestCodexBackend:
     @pytest.mark.parametrize("on_path", [True, False])
     def test_health_check_reports_a_missing_cli(self, monkeypatch, tmp_path, on_path):
-        from booley.runtime.agent_backend import CodexBackend
+        from booley.runtime.agents._codex_backend import CodexBackend
 
         bin_dir = tmp_path / "bin"
         if on_path:
@@ -190,7 +196,7 @@ class TestCodexBackend:
         # A timeout needs a child that outlives the deadline; the shared fake's
         # runner only returns output, so this replaces the single attempt to show
         # call does not retry it.
-        from booley.runtime.agent_backend import CodexBackend
+        from booley.runtime.agents._codex_backend import CodexBackend
 
         backend = CodexBackend()
         params = AgentCallParams(prompt="task", model="gpt-5", cwd=tmp_path)
@@ -223,11 +229,11 @@ class TestCodexBackend:
 
         with (
             patch(
-                "booley.runtime._codex_backend._codex_spawn",
+                "booley.runtime.agents._codex_backend._codex_spawn",
                 new_callable=AsyncMock,
                 return_value=(process, tmp_path),
             ),
-            patch("booley.runtime._codex_backend.asyncio.wait_for", new=force_timeout),
+            patch("booley.runtime.agents._codex_backend.asyncio.wait_for", new=force_timeout),
             pytest.raises(AgentTimeoutError, match="7200s"),
         ):
             await _codex_run_subprocess([], params, full_prompt="task", on_event=None)
@@ -252,7 +258,7 @@ class TestCodexBackend:
 
         with (
             patch(
-                "booley.runtime._codex_backend._codex_spawn",
+                "booley.runtime.agents._codex_backend._codex_spawn",
                 new_callable=AsyncMock,
                 return_value=(process, tmp_path),
             ),
@@ -275,7 +281,7 @@ class TestCodexBackend:
         process.wait = AsyncMock(return_value=-9)
 
         with patch(
-            "booley.runtime._codex_backend._codex_spawn",
+            "booley.runtime.agents._codex_backend._codex_spawn",
             new_callable=AsyncMock,
             return_value=(process, tmp_path),
         ):
@@ -296,7 +302,7 @@ class TestCodexMarkdownTranscript:
     async def test_codex_transcript_markdown_shows_tools_and_hides_structured_messages(
         self, monkeypatch, tmp_path: Path
     ):
-        from booley.runtime.agent_backend import CodexBackend
+        from booley.runtime.agents._codex_backend import CodexBackend
 
         tool_call = {
             "type": "item.completed",
@@ -383,8 +389,8 @@ class TestCallAgent:
     def _disable_docker_sandbox(self):
         """Disable Docker sandbox so call_agent routes through ClaudeSDKBackend."""
         from booley.config.agent import AgentSettings
-        from booley.runtime.agent_backend import ClaudeSDKBackend
-        from booley.runtime.agent_config import BackendConfig, set_backend_config
+        from booley.runtime.agents import BackendConfig, set_backend_config
+        from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 
         cfg = BackendConfig(
             settings=AgentSettings(), active_backend=ClaudeSDKBackend(auth_mode="visitor")
@@ -588,7 +594,7 @@ class TestCallAgent:
     async def test_rejected_rate_limit_waits_inside_the_budget_then_stops(
         self, monkeypatch, no_backoff, resets_at, timeout_seconds, low, high
     ):
-        monkeypatch.setattr("booley.runtime._claude_backend.wall_clock", lambda: 1000)
+        monkeypatch.setattr("booley.runtime.agents._claude_backend.wall_clock", lambda: 1000)
         attempts = replay_sdk_stream(monkeypatch, _rate_limit("rejected", resets_at))
 
         with pytest.raises(UsageLimitError, match="still limited after 5 attempts"):
@@ -618,8 +624,8 @@ class TestCallAgent:
     def _use_codex_backend():
         """Switch the class fixture's Claude backend to a real Codex backend."""
         from booley.config.agent import AgentSettings
-        from booley.runtime.agent_backend import CodexBackend
-        from booley.runtime.agent_config import BackendConfig, set_backend_config
+        from booley.runtime.agents import BackendConfig, set_backend_config
+        from booley.runtime.agents._codex_backend import CodexBackend
 
         set_backend_config(
             BackendConfig(
@@ -715,9 +721,13 @@ class TestCallAgent:
         spawn = AsyncMock(side_effect=[(process, tmp_path) for process in processes])
 
         with (
-            patch("booley.runtime._codex_backend.shutil.which", return_value="/usr/bin/codex"),
-            patch("booley.runtime._codex_backend._codex_spawn", spawn),
-            patch("booley.runtime._codex_backend.anyio.sleep", new_callable=AsyncMock) as sleep,
+            patch(
+                "booley.runtime.agents._codex_backend.shutil.which", return_value="/usr/bin/codex"
+            ),
+            patch("booley.runtime.agents._codex_backend._codex_spawn", spawn),
+            patch(
+                "booley.runtime.agents._codex_backend.anyio.sleep", new_callable=AsyncMock
+            ) as sleep,
         ):
             result = await call_agent(
                 AgentCallParams(prompt="task", model="gpt-5", cwd=tmp_path, label="reviewer")
@@ -730,15 +740,17 @@ class TestCallAgent:
 
     @pytest.mark.asyncio
     async def test_codex_spawn_failure_prints_no_start_notice(self, tmp_path: Path, capsys):
-        from booley.runtime.agent_errors import AgentAuthError
+        from booley.runtime.agents import AgentAuthError
 
         self._use_codex_backend()
         params = AgentCallParams(prompt="task", model="gpt-5", cwd=tmp_path, label="reviewer")
 
         with (
-            patch("booley.runtime._codex_backend.shutil.which", return_value="/usr/bin/codex"),
             patch(
-                "booley.runtime._codex_backend._codex_spawn",
+                "booley.runtime.agents._codex_backend.shutil.which", return_value="/usr/bin/codex"
+            ),
+            patch(
+                "booley.runtime.agents._codex_backend._codex_spawn",
                 new_callable=AsyncMock,
                 side_effect=AgentAuthError("no credential", provider="codex"),
             ),

@@ -148,7 +148,7 @@ from booley.runtime import devcontainer as dc
 from booley.runtime import handles as handle_maps
 from booley.runtime import host_docker as idk
 from booley.runtime import project_image as pi
-from booley.runtime.agent_errors import ModelUnavailableError
+from booley.runtime.agents import ModelUnavailableError
 from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
 from booley.runtime.image_lifecycle import ImageLifecycleError, ProjectImageScope
 from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
@@ -2386,7 +2386,7 @@ def _probe_model_list(
     whether the next list may be probed (``False`` after an inconclusive probe).
     """
     from booley.harness import developer_probe
-    from booley.runtime.model_fallback import REASON_REFUSED, entry_skip_reason
+    from booley.runtime.agents import REASON_REFUSED, entry_skip_reason
 
     key = f"[models] {name}"
     passed_over: list[tuple[str, str]] = []
@@ -4012,7 +4012,7 @@ def _check_agent_backend_health(
     _warn = _warning_sink(_warn, "agent.backend-health")
     try:
         from booley.config.agent import RetiredAuthError
-        from booley.runtime.agent_config import get_backend_config, load_backend_config
+        from booley.runtime.agents import get_backend_config, load_backend_config
 
         try:
             load_backend_config(project_root)

@@ -7,8 +7,7 @@ from pathlib import Path
 import pytest
 from tests.git_support import git, no_live_git_processes, repository
 
-from booley.runtime.agent_errors import BlockingError
-from booley.runtime.git import commit_scope
+from booley.runtime.git import BlockingError, commit_scope
 
 _EXPLICIT = 'banned_words = ["quokka"]\nbanned_substrings = ["zorb"]\n'
 

@@ -55,8 +55,8 @@ from booley.evidence.review_vocabulary import (
 from booley.flows.cli_help import CliHelp, SurfaceHelp
 from booley.flows.endpoint_diff import read_source_dirs_from_toml
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
+from booley.runtime.agents import ModelRun
 from booley.runtime.exception_diagnostics import exception_report_text, log_exception
-from booley.runtime.model_fallback import ModelRun
 from booley.runtime.paths import refs_dir
 from booley.targets.flow_names import config_section
 

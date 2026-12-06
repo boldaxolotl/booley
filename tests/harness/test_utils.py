@@ -9,8 +9,12 @@ from unittest.mock import patch
 import pytest
 
 from booley.core.scope_matching import scope_matches_file
-from booley.runtime.agent_errors import BlockingError
-from booley.runtime.git import commit_scope, expand_scope_globs, scope_matches_dirty_file
+from booley.runtime.git import (
+    BlockingError,
+    commit_scope,
+    expand_scope_globs,
+    scope_matches_dirty_file,
+)
 
 
 @pytest.mark.parametrize("status", ["??", "A ", " M", "M ", "AM", " D", "D ", "MD"])

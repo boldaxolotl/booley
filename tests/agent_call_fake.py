@@ -1,5 +1,5 @@
 """The shared fake of the agent call: one scripted agent behind
-``booley.runtime.agent.call_agent``."""
+``booley.runtime.agents.call_agent``."""
 
 from __future__ import annotations
 
@@ -74,5 +74,5 @@ def install_agent(
 ) -> ScriptedAgent:
     """Answer every agent call with an *agent_type* playing *script*."""
     agent = agent_type(script)
-    monkeypatch.setattr("booley.runtime.agent.call_agent", agent)  # boundary: provider CLI
+    monkeypatch.setattr("booley.runtime.agents.call_agent", agent)  # boundary: provider CLI
     return agent

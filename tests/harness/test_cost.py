@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from booley.runtime._cost import format_usage_log
+from booley.runtime.agents._cost import format_usage_log
 
 
 @pytest.mark.parametrize(

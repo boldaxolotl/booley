@@ -1,11 +1,4 @@
-"""Agent backend protocol and implementations.
-
-Thin facade — re-exports from focused submodules:
-  - _retry: transient error detection, backoff computation
-  - _cost: model pricing, cost estimation, usage formatting
-  - _claude_backend: ClaudeSDKBackend (Claude Agent SDK)
-  - _codex_backend: CodexBackend (Codex CLI subprocess)
-"""
+"""Agent backend protocol implemented by Developer Agent runtime backends."""
 
 from __future__ import annotations
 
@@ -43,9 +36,3 @@ class AgentBackend(Protocol):
         Must be fast: no CLI launch or network calls.
         """
         ...
-
-
-# --- Re-exports (preserve all existing import paths) ---
-
-from ._claude_backend import ClaudeSDKBackend  # noqa: F401 — re-exported as public API of harness.agent_backend
-from ._codex_backend import CodexBackend  # noqa: F401 — re-exported as public API of agent_backend
