@@ -21,14 +21,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.config.jobs", "booley.config.retired")),
     frozenset(
         (
-            "booley.core.atomic_files",
-            "booley.core.booley_layout",
-            "booley.core.directories",
-            "booley.core.private_store",
-        )
-    ),
-    frozenset(
-        (
             "booley.flows.base",
             "booley.flows.builtin_cli",
             "booley.flows.endpoint_admission",
