@@ -25,6 +25,7 @@ from booley.flows.sim.build_session import simulation_build_slot
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from tests.flows.sim.test_verilator_build_reuse_engine import (
+    _clear_ambient_toolchain_env,
     _edit_keeping_mtime,
     _isolate_native_cores,
     _select,
@@ -50,8 +51,7 @@ def flow_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = os.pathsep.join((str(verilator_bin), str(tmp_path / "toolbin"), os.environ["PATH"]))
     monkeypatch.setenv("PATH", path)
     monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", "sha256:test-sandbox-image")
-    for name in ("VERILATOR_ROOT", "MAKEFLAGS", "MFLAGS", "EDALIZE_LAUNCHER"):
-        monkeypatch.delenv(name, raising=False)
+    _clear_ambient_toolchain_env(monkeypatch)
     # The adapter runs as ``python -m``; it must import this checkout's source.
     python_path = os.pathsep.join(
         part for part in (str(_SRC_ROOT), os.environ.get("PYTHONPATH", "")) if part

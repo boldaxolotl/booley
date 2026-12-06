@@ -122,8 +122,7 @@ def coverage_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = os.pathsep.join((str(verilator_bin), str(tmp_path / "toolbin"), os.environ["PATH"]))
     monkeypatch.setenv("PATH", path)
     monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", "sha256:test-sandbox-image")
-    for name in ("VERILATOR_ROOT", "MAKEFLAGS", "MFLAGS", "EDALIZE_LAUNCHER"):
-        monkeypatch.delenv(name, raising=False)
+    engine._clear_ambient_toolchain_env(monkeypatch)
     # The fake installation is written moments before the first build; the
     # production race guard would (correctly) refuse to trust its files.
     monkeypatch.setattr(build_reuse, "RACE_MARGIN_NS", 0)

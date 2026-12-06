@@ -958,7 +958,13 @@ def test_previous_schema_entries_are_invalidated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _root, environment = _fake_install(tmp_path / "install")
-    for name in ("VERILATOR_ROOT", "MAKEFLAGS", "MFLAGS", "EDALIZE_LAUNCHER"):
+    for name in (
+        "VERILATOR_ROOT",
+        "MAKEFLAGS",
+        "MFLAGS",
+        "EDALIZE_LAUNCHER",
+        *_DECLINING_SEARCH_ENV_CASES.values(),
+    ):
         monkeypatch.delenv(name, raising=False)
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
