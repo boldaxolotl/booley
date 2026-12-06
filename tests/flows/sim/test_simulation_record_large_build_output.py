@@ -20,7 +20,7 @@ import pytest
 
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record.codec import RECORD_MAX_BYTES, canonical_json_bytes
-from booley.flows.sim.record.serial_execution import (
+from booley.flows.sim.record.store_records import (
     BUILD_EXECUTION_TEXT_HEAD_CHARS,
     BUILD_EXECUTION_TEXT_TAIL_CHARS,
     bounded_build_execution_document,

@@ -26,6 +26,7 @@ from booley.flows.sim.build import classify_build_outcome
 from booley.flows.sim.execution import SimulationOptions
 from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.execution.engine import SimulationExecution
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record.codec import MAX_DETAIL_BYTES, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -33,7 +34,6 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.source_paths import ProjectSourcePaths
@@ -313,13 +313,13 @@ def _first_build_result(store: SimulationRecordStore) -> dict[str, object]:
     return json.loads(path.read_text())
 
 
-def _shared_executor(root: Path, outcome) -> OrdinaryHdlSerialExecutor:
+def _shared_executor(root: Path, outcome) -> SimulationRecordExecutor:
     class Execution:
         @contextmanager
         def ordinary_group(self, _handle, _names, _test_runs=None):
             yield _InfrastructureGroup(root, outcome)
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: Execution(),  # type: ignore[arg-type,return-value]
     )
@@ -333,7 +333,7 @@ def _run_shared_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     handle = _shared_handle(project)
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
     root = tmp_path / "engine-build"

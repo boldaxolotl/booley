@@ -271,3 +271,21 @@ def written_paths(
                 if match.is_dir()
             )
     return frozenset(paths)
+
+
+def own_run_directory(
+    directory: Path,
+    project_root: Path,
+    destinations: Iterable[str],
+    trace_files: Iterable[str],
+    cwd: PurePosixPath,
+) -> OwnRunDirectory:
+    """Build the :class:`OwnRunDirectory` mirroring *project_root* for one attempt."""
+    root = project_root.resolve()
+    return OwnRunDirectory(
+        directory=directory,
+        project_root=root,
+        booley_dir=resolve_checkout_booley_dir(project_root),
+        written=written_paths(root / cwd, destinations, trace_files),
+        cwd=cwd,
+    )
