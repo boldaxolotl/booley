@@ -32,24 +32,14 @@ required_commands = [
   "vvp",
   "verilator",
   "verilator_bin",
-  "verilator_bin_dbg",
   "verilator_coverage",
-  "verilator_coverage_bin_dbg",
+  "verilator_coverage_bin",
   "yosys",
   "yosys-abc",
   "openroad",
   "sv2v",
-  "verible-patch-tool",
-  "verible-verilog-diff",
   "verible-verilog-format",
-  "verible-verilog-kythe-extractor",
-  "verible-verilog-kythe-kzip-writer",
   "verible-verilog-lint",
-  "verible-verilog-ls",
-  "verible-verilog-obfuscate",
-  "verible-verilog-preprocessor",
-  "verible-verilog-project",
-  "verible-verilog-syntax",
   "chrome-headless-shell",
 ]
 required_paths = [
@@ -110,31 +100,36 @@ absent_paths = [
   "/home/agent/.cargo/bin/rustc",
   "/opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64-musl",
   "/opt/or-tools",
-  "/usr/local/cargo",
-  "/usr/local/libexec/booley/live-server-0.4.20.vsix",
-  "/usr/local/libexec/booley/session_activity_hook.py",
-  "/usr/local/libexec/booley/veriloghdl-1.29.1.vsix",
-  "/usr/local/rustup",
-  "/usr/local/share/booley/licenses",
-  "/usr/local/lib/python3.14/dist-packages/claude_agent_sdk/_bundled/claude",
-]
-stripped_elf = [
-  "/usr/local/bin/iverilog",
-  "/usr/local/bin/sv2v",
+  "/root/.npm",
   "/usr/local/bin/verible-patch-tool",
   "/usr/local/bin/verible-verilog-diff",
-  "/usr/local/bin/verible-verilog-format",
   "/usr/local/bin/verible-verilog-kythe-extractor",
   "/usr/local/bin/verible-verilog-kythe-kzip-writer",
-  "/usr/local/bin/verible-verilog-lint",
   "/usr/local/bin/verible-verilog-ls",
   "/usr/local/bin/verible-verilog-obfuscate",
   "/usr/local/bin/verible-verilog-preprocessor",
   "/usr/local/bin/verible-verilog-project",
   "/usr/local/bin/verible-verilog-syntax",
-  "/usr/local/bin/verilator_bin",
   "/usr/local/bin/verilator_bin_dbg",
   "/usr/local/bin/verilator_coverage_bin_dbg",
+  "/usr/local/cargo",
+  "/usr/local/include/node",
+  "/usr/local/lib/python3.14/dist-packages/claude_agent_sdk/_bundled/claude",
+  "/usr/local/libexec/booley/live-server-0.4.20.vsix",
+  "/usr/local/libexec/booley/session_activity_hook.py",
+  "/usr/local/libexec/booley/veriloghdl-1.29.1.vsix",
+  "/usr/local/rustup",
+  "/usr/local/share/booley/licenses",
+  "/usr/local/share/verilator/bin/verilator_bin_dbg",
+  "/usr/local/share/verilator/bin/verilator_coverage_bin_dbg",
+]
+stripped_elf = [
+  "/usr/local/bin/iverilog",
+  "/usr/local/bin/sv2v",
+  "/usr/local/bin/verible-verilog-format",
+  "/usr/local/bin/verible-verilog-lint",
+  "/usr/local/bin/verilator_bin",
+  "/usr/local/bin/verilator_coverage_bin",
   "/usr/local/bin/vvp",
   "/usr/local/lib/ivl/blif.tgt",
   "/usr/local/lib/ivl/ivl",
@@ -228,6 +223,10 @@ command = '''
 iverilog -V >/dev/null 2>&1
 test "$(verilator --version | awk '{print $2}')" = "5.054"
 grep -Fx 'Verilator source revision: bbb60a403932a9f695cb6ff001ceb73de6ad9234' /usr/local/share/verilator/BOOLEY-SOURCE.txt
+test "$(verilator_coverage --version | awk '{print $2}')" = "$(verilator --version | awk '{print $2}')"
+verible_bins="$(find /usr/local/bin -maxdepth 1 -name 'verible*' -printf '%f\n' | LC_ALL=C sort)"
+test "$verible_bins" = "$(printf 'verible-verilog-format\nverible-verilog-lint')"
+verible-verilog-format --version >/dev/null
 yosys -V >/dev/null
 openroad -version >/dev/null
 sv2v --version >/dev/null
@@ -240,6 +239,8 @@ test -e "$(cocotb-config --lib-name-path vpi icarus)"
 name = "agent client offline diagnostics"
 timeout_seconds = 120
 command = '''
+node --version >/dev/null
+npm --version >/dev/null
 claude --version
 claude --help >/dev/null
 claude doctor >/dev/null

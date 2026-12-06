@@ -109,7 +109,7 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D13", "booley.fusesoc.registry", "booley.flows.fpga.flow", "seed.py"),
         ("D13", "booley.fusesoc.registry", "booley.flows.lint.flow", "seed.py"),
         ("D41", "booley.runtime.agent", "booley.flows.sim.flow", "seed.py"),
-        ("D19", "booley.eda.policy", "booley.flows.execution", "seed.py"),
+        ("D19", "booley.eda.policy", "booley.flows.base", "seed.py"),
         ("D20", "booley.eda.policy", "booley.runtime.session_issuance", "seed.py"),
         ("D20", "booley.eda.policy", "booley.runtime.issuance_invalidation", "seed.py"),
         ("D25", "booley.core.atomic_files", "booley.runtime.platform_paths", "seed.py"),

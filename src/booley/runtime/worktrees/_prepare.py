@@ -12,20 +12,39 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.booley_dir import BOOLEY_DIR_NAME, require_supported_layout
 from booley.core.booley_layout import require_current_layout
 from booley.core.directories import safe_rmtree
+from booley.core.worktree_lock import worktree_mutation_lock
+from booley.runtime.mount_history import MountHistoryError
 from booley.runtime.project_repositories import (
     GitDirectoryInspectionError,
     git_directories,
     run_git,
 )
-from booley.runtime.project_worktree_pairing import pair_project_worktree, rollback_project_pairing
-from booley.runtime.worktree_snapshot import copy_snapshot
+from booley.runtime.worktrees._errors import WorktreeError
+from booley.runtime.worktrees._mount_repair import repair_mount_registrations
+from booley.runtime.worktrees._pairing import (
+    pair_project_worktree,
+    project_pairing_source,
+    prune_missing_checkouts,
+    rollback_project_pairing,
+)
+from booley.runtime.worktrees._paths import worktree_booley_dir
+from booley.runtime.worktrees._setup import (
+    configure_worktree_git,
+    copy_root_fusesoc_ignore,
+    mark_fusesoc_ignore,
+)
+from booley.runtime.worktrees._snapshot import copy_snapshot
 
 
-class WorktreePrepareError(RuntimeError):
+class WorktreePrepareError(WorktreeError):
     """A worktree cannot be prepared; the message names the cause."""
+
+
+class WorktreeMountRepairError(WorktreeError):
+    """A worktree registration naming a former mount point cannot be repaired."""
 
 
 @dataclass(frozen=True)
@@ -180,3 +199,71 @@ def remove_booley_dir(target: PrepareTarget, made: WorktreeBooleyDir, source: Pa
         rollback_project_pairing(source, target.worktree, target.name)
     else:
         safe_rmtree(made.path)
+
+
+@dataclass(frozen=True)
+class PreparedWorktree:
+    """A prepared linked worktree, its Booley Directory, and its pairing source."""
+
+    main: Path
+    worktree: Path
+    booley_dir: WorktreeBooleyDir
+    source: Path | None
+
+    @property
+    def name(self) -> str:
+        """The worktree's folder name."""
+        return self.worktree.name
+
+
+def _repair_mount_registrations(project_root: Path) -> None:
+    """Repair registrations naming a former mount before a prune can delete them."""
+    try:
+        result = repair_mount_registrations(project_root)
+    except MountHistoryError as exc:
+        raise WorktreeMountRepairError(
+            f"cannot check worktree registrations after a Sandbox mount point change: {exc}"
+        ) from exc
+    if result.problems:
+        raise WorktreeMountRepairError(
+            "worktree registrations name a former Sandbox mount point and cannot be repaired; "
+            "nothing was created:\n" + "\n".join(p.message() for p in result.problems)
+        )
+
+
+def _prepare_locked(target: PrepareTarget) -> tuple[WorktreeBooleyDir, Path | None]:
+    """Run the prepare steps that need the worktree mutation lock."""
+    main_dir = target.main / BOOLEY_DIR_NAME
+    _repair_mount_registrations(target.main)
+    source = project_pairing_source(target.main)
+    check_booley_dir(target, source)  # refuse before anything is written
+    if source is not None:
+        prune_missing_checkouts(source)
+    mark_fusesoc_ignore(main_dir, paired=source is not None)
+    configure_worktree_git(target.main, target.worktree, booley_dir=main_dir)
+    copy_root_fusesoc_ignore(target.main, target.worktree)
+    return give_booley_dir(target, source), source
+
+
+def prepare_worktree(path: Path) -> PreparedWorktree | None:
+    """Prepare the linked worktree at *path* under the worktree mutation lock.
+
+    Returns ``None`` outside a Booley Project.
+    """
+    target = prepare_target(path)
+    if target is None:
+        return None
+    require_supported_layout(target.main)
+    worktree_booley_dir(target.main)
+    with worktree_mutation_lock(target.main):
+        made, source = _prepare_locked(target)
+    return PreparedWorktree(
+        main=target.main, worktree=target.worktree, booley_dir=made, source=source
+    )
+
+
+def rollback_prepared_worktree(prepared: PreparedWorktree) -> None:
+    """Undo :func:`prepare_worktree` under the worktree mutation lock."""
+    target = PrepareTarget(prepared.main, prepared.worktree)
+    with worktree_mutation_lock(prepared.main):
+        remove_booley_dir(target, prepared.booley_dir, prepared.source)

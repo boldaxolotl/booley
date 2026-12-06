@@ -54,8 +54,12 @@ from booley.runtime.commit_export import (
 from booley.runtime.project_gitignore import is_project_transient_path
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
 from booley.runtime.project_repositories import RepositoryCheckoutError, paired_project_repository
-from booley.runtime.worktree_setup import copy_root_fusesoc_ignore
-from booley.runtime.worktree_snapshot import SnapshotError, copy_snapshot, skipped_line
+from booley.runtime.worktrees import (
+    WorktreeError,
+    copy_root_fusesoc_ignore,
+    copy_snapshot,
+    skipped_line,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -291,7 +295,7 @@ def _populate_snapshot_booley_dir(src: Path, dst: Path, scratch: Path) -> None:
             skipped = copy_snapshot(src, staging)
             _merge_missing_entries(staging, dst)
             safe_rmtree(staging, protect_git_root=False)
-    except (SnapshotError, OSError) as exc:
+    except (WorktreeError, OSError) as exc:
         raise BaselineWorktreeError(
             f"copying Booley Directory Snapshot from {src} into baseline export failed: {exc}"
         ) from exc

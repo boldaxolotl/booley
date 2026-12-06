@@ -50,6 +50,7 @@ from booley.audit.doctor_waivers import (
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
 from booley.config.feature_flags import feature_enabled, readable_features
+from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import (
     GATEWAY_AUTH,
     GATEWAY_EFFORT_ENV,
@@ -85,6 +86,7 @@ from booley.core.boundary import (
     require_str,
     require_str_value,
 )
+from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
@@ -93,7 +95,7 @@ from booley.core.sandbox_layout import (
     WORK_DIR,
 )
 from booley.core.timefmt import format_duration
-from booley.flows import execution, runtime_reality, target_test_plan_inspection
+from booley.flows import runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.fpga import vivado_startup
 from booley.flows.invocation import default_timeout_ms
@@ -147,7 +149,6 @@ from booley.runtime import handles as handle_maps
 from booley.runtime import host_docker as idk
 from booley.runtime import project_image as pi
 from booley.runtime.agent_errors import ModelUnavailableError
-from booley.runtime.checkout_role import SourceCheckoutProjectError
 from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
 from booley.runtime.image_lifecycle import ImageLifecycleError, ProjectImageScope
 from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
@@ -160,8 +161,7 @@ from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.session_argv import exec_argv
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
-from booley.runtime.worktree_evidence import untracked_common_paths
-from booley.runtime.worktree_snapshot import unclassified_paths
+from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
     LINT_EDA_TOOL_FAMILIES,
@@ -178,7 +178,7 @@ if TYPE_CHECKING:
     from booley.config.agent import AgentSettings, DeclaredAgent
     from booley.config.agent_app import AgentAppChoice
     from booley.harness import developer_probe
-    from booley.runtime.worktrees import WorktreeEntry
+    from booley.runtime.worktrees import PairedCheckoutLeftovers
     from booley.targets.domain import TargetInput
 
 _DRY_RUN_TIMEOUT_S = 60
@@ -1160,7 +1160,7 @@ def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> N
     its commits read the copy's live files instead of versioned ones.
     """
     from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.primary_checkout import primary_checkout
+    from booley.runtime.worktrees import primary_checkout
 
     local = Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
     is_copy = local.is_dir() and not (local / ".git").exists()
@@ -1193,46 +1193,38 @@ def _check_paired_checkout_leftovers(project_root: Path, reporter: _Reporter) ->
     """
     from booley.core.booley_dir import resolve_main_checkout_root
     from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.project_worktree_pairing import (
-        ProjectPairingError,
-        kept_paired_branches,
-        project_pairing_source,
-        prunable_registrations,
-    )
-    from booley.runtime.worktree_setup import has_absolute_missing_link
+    from booley.runtime.worktrees import WorktreeError, inspect_paired_leftovers
 
     try:
-        source = project_pairing_source(resolve_main_checkout_root(project_root))
-        if source is None:
-            return
-        branches = kept_paired_branches(source)
-        prunable = prunable_registrations(source)
-        absolute_missing = has_absolute_missing_link(source)
-    except (ProjectPairingError, BooleyLayoutError, OSError):
+        leftovers = inspect_paired_leftovers(
+            resolve_main_checkout_root(project_root),
+            check_relative_policy=not runtime_context.inside_session_runtime(),
+        )
+    except (WorktreeError, BooleyLayoutError, OSError):
         return  # Git layout problems are reported by the Git state checks.
-    _warn_deleted_paired_checkouts(source, prunable, absolute_missing, reporter)
-    repository = f"git -C {quote_arg(str(source))}"
-    for branch in branches:
+    if leftovers is None:
+        return
+    _warn_deleted_paired_checkouts(leftovers, reporter)
+    repository = f"git -C {quote_arg(str(leftovers.source))}"
+    for branch in leftovers.kept_branches:
         _warning_sink(reporter.warn_, "project-data.worktree-branch-kept", subject=branch)(
-            f"{branch} in {source} has no worktree",
+            f"{branch} in {leftovers.source} has no worktree",
             f"merge it with `{repository} merge {quote_arg(branch)}` or delete it with "
             f"`{repository} branch -D {quote_arg(branch)}`",
         )
 
 
 def _warn_deleted_paired_checkouts(
-    source: Path, prunable: list[WorktreeEntry], absolute_missing: bool, reporter: _Reporter
+    leftovers: PairedCheckoutLeftovers, reporter: _Reporter
 ) -> None:
     """Warn about each ``booley-worktree/*`` registration whose folder is gone.
 
     On the host, absolute links to Sandbox paths make live checkouts look deleted,
-    so the check runs there only when *source* asks Git for relative links and no
-    missing checkout is linked by an absolute path (*absolute_missing*).
+    so the check runs there only when ``leftovers.source`` asks Git for relative links
+    and no missing checkout is linked by an absolute path (``leftovers.absolute_missing``).
     """
-    from booley.runtime.worktree_setup import relative_paths_policy
-
     if not runtime_context.inside_session_runtime() and (
-        absolute_missing or not relative_paths_policy(source)
+        leftovers.absolute_missing or not leftovers.uses_relative_paths
     ):
         reporter.skip_(
             "deleted Paired Checkouts not checked on the host - the Booley Directory's "
@@ -1240,19 +1232,19 @@ def _warn_deleted_paired_checkouts(
             "run Doctor in the Sandbox"
         )
         return
-    prune = f"`git -C {quote_arg(str(source))} worktree prune`"
+    prune = f"`git -C {quote_arg(str(leftovers.source))} worktree prune`"
     fix = f"drop the registration with {prune}"
-    cut_short = [str(entry.path) for entry in prunable if entry.path.exists()]
+    cut_short = [str(entry.path) for entry in leftovers.prunable if entry.path.exists()]
     if cut_short:
         fix = (
             f"first remove each of {', '.join(cut_short)} or restore its .git file, because "
             f"{prune} would drop that registration and its index too; then {fix}"
         )
-    for entry in prunable:
+    for entry in leftovers.prunable:
         branch = (entry.branch or "").removeprefix("refs/heads/")
         if branch.startswith("booley-worktree/") and not entry.path.exists():
             _warning_sink(reporter.warn_, "project-data.worktree-prunable", subject=branch)(
-                f"{entry.path} is gone but still registered in {source}, "
+                f"{entry.path} is gone but still registered in {leftovers.source}, "
                 f"so {branch} counts as checked out",
                 fix,
             )
@@ -1270,8 +1262,7 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
     it. Paths Git tracks there arrive by checkout and are not reported.
     """
     from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.primary_checkout import primary_checkout
-    from booley.runtime.worktrees import list_worktrees
+    from booley.runtime.worktrees import list_worktrees, primary_checkout
 
     try:
         main_dir = resolve_common_booley_dir(project_root).resolve()
@@ -1780,7 +1771,7 @@ def _check_worktree_core_shadow_guard(
     this; catch a project that predates the fix (or whose marker was removed),
     escalating the message when a live shadowing ``.core`` is already present.
     """
-    from booley.runtime.worktree_paths import worktree_state_dir
+    from booley.runtime.worktrees import worktree_state_dir
 
     _warn = _warning_sink(_warn, "fusesoc.worktree-core-shadow")
     marker = booley_dir / "FUSESOC_IGNORE"
@@ -5617,7 +5608,7 @@ def _run_one_selftest(
 
 def _flow_enabled(project: ProjectAudit, flow_name: str) -> bool:
     """Return *flow_name*'s enablement from parsed booley.toml."""
-    return execution.flow_enabled_from_config(flow_name, project.booley_toml)
+    return flow_enabled_from_config(flow_name, project.booley_toml)
 
 
 def _fpga_doctor_applicable(project: ProjectAudit) -> bool:

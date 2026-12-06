@@ -11,8 +11,8 @@ from pathlib import Path
 
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.directories import safe_rmtree
+from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.runtime.docs_links import sandbox_doc_path
-from booley.runtime.file_lock import release_file_lock, wait_for_file_lock
 from booley.runtime.incontainer_git_identity import (
     GitIdentityError,
     apply_git_identity,
@@ -26,14 +26,27 @@ from booley.runtime.project_repositories import (
     parse_porcelain_z,
     run_git,
 )
-from booley.runtime.worktree_paths import worktree_creation_config
-from booley.runtime.worktrees import WorktreeEntry, parse_worktree_porcelain
+from booley.runtime.worktrees._errors import WorktreeError
+from booley.runtime.worktrees._listing import WorktreeEntry, parse_worktree_porcelain
+from booley.runtime.worktrees._paths import worktree_creation_config
+from booley.runtime.worktrees._setup import has_absolute_missing_link, relative_paths_policy
 
 _REMOVAL_DOC = f'{sandbox_doc_path("WORKTREES.md")} → "Removing a worktree"'
 
 
-class ProjectPairingError(RuntimeError):
+class ProjectPairingError(WorktreeError):
     """A user worktree cannot preserve committed Project inputs."""
+
+
+@dataclass(frozen=True)
+class PairedCheckoutLeftovers:
+    """Leftover Paired Checkout registrations and branches in a Versioned Booley Directory."""
+
+    source: Path
+    kept_branches: tuple[str, ...]
+    prunable: tuple[WorktreeEntry, ...]
+    absolute_missing: bool
+    uses_relative_paths: bool
 
 
 @dataclass(frozen=True)
@@ -332,3 +345,30 @@ def prune_missing_checkouts(source: Path) -> None:
         for branch, merged in _paired_branches_without_checkout(source).items():
             if merged:
                 run_git(source, "branch", "-d", branch)
+
+
+def inspect_paired_leftovers(
+    main_root: Path, *, check_relative_policy: bool = True
+) -> PairedCheckoutLeftovers | None:
+    """Inspect leftover Paired Checkout branches and registrations for *main_root*.
+
+    Returns ``None`` when *main_root* has no Versioned Booley Directory.
+    ``uses_relative_paths`` is queried only when *check_relative_policy* is true and
+    no missing checkout is linked by an absolute path.
+    """
+    source = project_pairing_source(main_root)
+    if source is None:
+        return None
+    kept_branches = tuple(kept_paired_branches(source))
+    prunable = tuple(prunable_registrations(source))
+    absolute_missing = has_absolute_missing_link(source)
+    uses_relative_paths = (
+        relative_paths_policy(source) if check_relative_policy and not absolute_missing else False
+    )
+    return PairedCheckoutLeftovers(
+        source=source,
+        kept_branches=kept_branches,
+        prunable=prunable,
+        absolute_missing=absolute_missing,
+        uses_relative_paths=uses_relative_paths,
+    )

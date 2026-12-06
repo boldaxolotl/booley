@@ -11,13 +11,13 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from booley.config.flow_enablement import flow_enabled
 from booley.dev_support.demo_contract_codec import (
     DemoContract,
     DemoContractError,
     GeneratedInput,
     load_contract,
 )
-from booley.flows.execution import flow_enabled
 from booley.fusesoc import fusesoc_registry
 from booley.runtime.project_prepare import prepare_project
 from booley.targets.catalog import TargetCatalog

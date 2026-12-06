@@ -69,7 +69,7 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     for path in (
         "/usr/local/bin/iverilog",
         "/usr/local/bin/verilator_bin",
-        "/usr/local/bin/verilator_bin_dbg",
+        "/usr/local/bin/verilator_coverage_bin",
         "/usr/local/bin/verible-verilog-lint",
     ):
         assert path in standard["stripped_elf"]
@@ -737,3 +737,92 @@ def test_riscv_runtime_contract_requires_both_offline_isa_volumes() -> None:
     for volume in ("unprivileged", "privileged"):
         for extension in ("pdf", "html"):
             assert f"/opt/riscv-docs/riscv-isa-{volume}.{extension}" in docs
+
+
+_PRUNED_VERIBLE = (
+    "verible-patch-tool",
+    "verible-verilog-diff",
+    "verible-verilog-kythe-extractor",
+    "verible-verilog-kythe-kzip-writer",
+    "verible-verilog-ls",
+    "verible-verilog-obfuscate",
+    "verible-verilog-preprocessor",
+    "verible-verilog-project",
+    "verible-verilog-syntax",
+)
+_PRUNED_VERILATOR_DBG = ("verilator_bin_dbg", "verilator_coverage_bin_dbg")
+_PRUNED_BASE_PATHS = (
+    "/root/.npm",
+    "/usr/local/include/node",
+    *(f"/usr/local/bin/{tool}" for tool in (*_PRUNED_VERIBLE, *_PRUNED_VERILATOR_DBG)),
+    *(f"/usr/local/share/verilator/bin/{tool}" for tool in _PRUNED_VERILATOR_DBG),
+)
+
+
+def test_repository_contract_prunes_base_cache_headers_dbg_and_unused_verible() -> None:
+    for flavor in ("standard", "riscv"):
+        contract = image_contract.load_contract(CONTRACT, flavor)
+        assert set(_PRUNED_BASE_PATHS) <= set(contract["absent_paths"]), flavor
+        for tool in (*_PRUNED_VERIBLE, *_PRUNED_VERILATOR_DBG):
+            assert tool not in contract["required_commands"], (flavor, tool)
+            assert f"/usr/local/bin/{tool}" not in contract["stripped_elf"], (flavor, tool)
+        for kept in ("verilator_coverage_bin", "verible-verilog-lint", "verible-verilog-format"):
+            assert kept in contract["required_commands"], (flavor, kept)
+            assert f"/usr/local/bin/{kept}" in contract["stripped_elf"], (flavor, kept)
+        probes = {probe["name"]: probe["command"] for probe in contract["probes"]}
+        eda = probes["EDA command diagnostics"]
+        assert "verilator_coverage --version" in eda
+        assert "verible-verilog-format\\nverible-verilog-lint" in eda
+        assert "verible-verilog-format --version" in eda
+        agent = probes["agent client offline diagnostics"]
+        assert "node --version" in agent and "npm --version" in agent
+
+
+@posix_only
+def test_validate_rejects_absent_path_in_intermediate_layer_and_marks_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    unreadable = locked / ".npm"
+    exact_file = tmp_path / "verilator_bin_dbg"
+    unreadable_rel = str(unreadable).lstrip("/")
+    exact_rel = str(exact_file).lstrip("/")
+    archive = _archive(
+        [
+            (
+                [
+                    (f"{unreadable_rel}/_cacache/entry", "file", ""),
+                    (exact_rel, "file", ""),
+                    (f"{unreadable_rel}rc", "file", ""),
+                ],
+                "gzip",
+            ),
+            (
+                [
+                    (f"{unreadable_rel}/.wh..wh..opq", "file", ""),
+                    (f"{str(locked).lstrip('/')}/.wh..npm", "file", ""),
+                ],
+                "gzip",
+            ),
+        ]
+    )
+    extra = f"absent_paths = {json.dumps([str(unreadable), str(exact_file)])}\n"
+    _docker(tmp_path, monkeypatch, save=_save_answer(tmp_path, archive), probe=_RUN_PROBE)
+    locked.chmod(0o000)
+    try:
+        evidence = image_contract.validate("img", "standard", _contract(tmp_path, [], extra), None)
+    finally:
+        locked.chmod(0o700)
+
+    absent_rows = {row["path"]: row for row in evidence["assertions"]["absent_paths"]}
+    assert absent_rows[str(unreadable)] == {
+        "path": str(unreadable),
+        "absent": None,
+        "unreadable": True,
+    }
+    assert absent_rows[str(exact_file)] == {"path": str(exact_file), "absent": True}
+    assert evidence["errors"] == [
+        f"forbidden payload is present in exported layer 0: {path}"
+        for path in sorted((str(unreadable), str(exact_file)))
+    ]

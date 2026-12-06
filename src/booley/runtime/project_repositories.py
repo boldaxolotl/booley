@@ -240,6 +240,26 @@ def run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(["git", *args], 1, "", str(exc))
 
 
+def git_ls_files(source: Path, flags: list[str], paths: list[str]) -> list[str] | None:
+    """Return what ``git ls-files`` with *flags* lists of *paths*, run in *source*.
+
+    Git answers from the repository holding *source*: a Versioned Booley
+    Directory's own, or the RTL repository that tracks or ignores it. A nested
+    repository is listed as its directory. ``None`` means Git cannot answer.
+    """
+    argv = ["git", "--literal-pathspecs", "ls-files", "-z", *flags, "--", *paths]
+    try:
+        result = platform_paths.run_captured_bounded(
+            argv, timeout=30, cwd=source, env=inherited_git_environment(), text=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    # A nested repository is listed as ``dir/``.
+    return [os.fsdecode(name).rstrip("/") for name in result.stdout.split(b"\0") if name]
+
+
 def run_identity_query(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """:func:`run_git` for a checkout identity query a ``repository_facts`` scope remembers."""
     return run_remembered(

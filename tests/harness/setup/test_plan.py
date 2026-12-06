@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.harness.setup.plan import (
+from booley.runtime.init_plan import (
     InitFilesystemRequest,
     InitPlanBlockedError,
     InitPreconditionError,

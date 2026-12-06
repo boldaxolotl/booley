@@ -46,6 +46,7 @@ from booley.core.boundary import (
     require_opt_str,
     require_str,
 )
+from booley.core.checkout_role import is_booley_qa_skill_path
 from booley.core.config_paths import BooleyTomlError, resolve_toml
 from booley.core.differences import format_differences
 from booley.core.egress_modes import declared_egress
@@ -69,7 +70,6 @@ from booley.runtime import auth_token, host_docker, mount_history, platform_path
 from booley.runtime import devcontainer as dc
 from booley.runtime import project_image as pi
 from booley.runtime.auth_token import WORKSPACE_ID_ENV
-from booley.runtime.checkout_role import is_booley_qa_skill_path
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.devcontainer import (
     BOOLEY_DIR_TARGET,

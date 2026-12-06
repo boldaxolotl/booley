@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim import record
-from tests.architecture import booley_contract, import_graph
+from tests.architecture import booley_contract, import_graph, test_private_name_ratchet
 from tests.architecture import contract as contract_module
 from tests.architecture.booley_contract import BOOLEY_SOURCE_DEPENDENCY_CONTRACT
 from tests.architecture.contract import evaluate_contract, format_problems
@@ -47,6 +47,29 @@ _SIMULATION_RECORD_SCAN = "simulation-record-storage-types"
 _TARGET_SCAN = "target-mechanics"
 _RECORD_PACKAGE_IMPORT_SCAN = "simulation-record-package-imports"
 _FUNCTION_SCAN = "defined-functions"
+_RETIRED_REEXPORT_SHIM_SCAN = "retired-reexport-shim-imports"
+_RETIRED_SHIM_SHORTS = (
+    "eda.config",
+    "flows.execution",
+    "flows.synth.profiles",
+    "harness.setup.plan",
+    "runtime.checkout_role",
+    "runtime.file_lock",
+    "specialists.coverage_input",
+)
+_RETIRED_SHIM_MODULES = frozenset(f"booley.{s}" for s in _RETIRED_SHIM_SHORTS)
+_RETIRED_SHIM_TEXT_PATTERN = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(token)
+        for s in _RETIRED_SHIM_SHORTS
+        for token in (f"booley.{s}", f"{s.replace('.', '/')}.py", s.replace(".", "/"))
+    )
+    + r")\b"
+)
+_RETIRED_SHIM_SHORT_PATTERN = re.compile(
+    r"\b(?:" + "|".join(re.escape(s) for s in _RETIRED_SHIM_SHORTS) + r")\b"
+)
 
 
 @pytest.fixture(scope="module")
@@ -59,6 +82,7 @@ def production_source() -> SourceTreeAnalysis:
             _TARGET_SCAN: _target_mechanics_scan,
             _RECORD_PACKAGE_IMPORT_SCAN: _simulation_record_package_imports,
             _FUNCTION_SCAN: _defined_functions,
+            _RETIRED_REEXPORT_SHIM_SCAN: _retired_shim_import_scan,
         },
     )
 
@@ -570,6 +594,113 @@ def test_contract_docstring_names_only_existing_functions(
     assert sorted(named - set(production_source.findings(_FUNCTION_SCAN))) == []
 
 
+def _is_retired_shim(target: str) -> bool:
+    return any(target == shim or target.startswith(f"{shim}.") for shim in _RETIRED_SHIM_MODULES)
+
+
+def _retired_shim_import_scan(module: SourceModule, tree: ast.Module) -> list[str]:
+    return _retired_shim_import_violations(tree, module.name, module.is_package)
+
+
+def _retired_shim_import_violations(tree: ast.Module, module: str, is_package: bool) -> list[str]:
+    """Flag imports targeting a retired shim without requiring the shim file to exist."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            violations.extend(
+                f"{module}:{node.lineno}: import {alias.name}"
+                for alias in node.names
+                if _is_retired_shim(alias.name)
+            )
+        elif isinstance(node, ast.ImportFrom):
+            imported_from = _resolved_import_from(module, is_package, node)
+            if imported_from is None:
+                continue
+            if _is_retired_shim(imported_from):
+                violations.append(f"{module}:{node.lineno}: from {imported_from}")
+                continue
+            violations.extend(
+                f"{module}:{node.lineno}: from {imported_from} import {alias.name}"
+                for alias in node.names
+                if _is_retired_shim(f"{imported_from}.{alias.name}")
+            )
+    return violations
+
+
+def _retired_shim_text_references() -> list[str]:
+    this_file = Path(__file__).resolve()
+    arch_root = (_TESTS_ROOT / "architecture").resolve()
+    repo_root = _SOURCE_ROOT.parents[1]
+    hits: list[str] = []
+    for root in (_SOURCE_ROOT, _TESTS_ROOT):
+        for path in sorted(root.rglob("*.py")):
+            if path.resolve() == this_file:
+                continue
+            in_arch = path.resolve().is_relative_to(arch_root)
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if _RETIRED_SHIM_TEXT_PATTERN.search(line) or (
+                    in_arch and _RETIRED_SHIM_SHORT_PATTERN.search(line)
+                ):
+                    hits.append(
+                        f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
+                    )
+    return hits
+
+
+def test_retired_reexport_shims_are_deleted() -> None:
+    existing_files = [
+        rel
+        for s in _RETIRED_SHIM_SHORTS
+        if (_SOURCE_ROOT / (rel := f"{s.replace('.', '/')}.py")).exists()
+    ]
+    importable = [
+        mod
+        for s in _RETIRED_SHIM_SHORTS
+        if importlib.util.find_spec(mod := f"booley.{s}") is not None
+    ]
+    assert existing_files == [], f"Retired re-export shim files still exist: {existing_files}"
+    assert importable == [], f"Retired re-export shims are still importable: {importable}"
+
+
+def test_retired_reexport_shims_have_no_references(production_source: SourceTreeAnalysis) -> None:
+    prod_imports = list(production_source.findings(_RETIRED_REEXPORT_SHIM_SCAN))
+    test_imports = list(
+        analyze_source_tree(
+            _TESTS_ROOT, {_RETIRED_REEXPORT_SHIM_SCAN: _retired_shim_import_scan}
+        ).findings(_RETIRED_REEXPORT_SHIM_SCAN)
+    )
+    text_hits = _retired_shim_text_references()
+    assert not prod_imports, "Production code imports retired shims:\n" + "\n".join(prod_imports)
+    assert not test_imports, "Tests import retired shims:\n" + "\n".join(test_imports)
+    assert not text_hits, "References to retired shims remain:\n" + "\n".join(text_hits)
+
+
+@pytest.mark.parametrize(
+    ("source", "module", "is_package", "flagged"),
+    [
+        ("from booley.flows import execution\n", "booley.flows.base", False, True),
+        ("from booley.runtime import file_lock as fl\n", "booley.flows.edam", False, True),
+        ("from .file_lock import try_file_lock\n", "booley.runtime.health", False, True),
+        ("from . import checkout_role\n", "booley.runtime", True, True),
+        ("from ..flows import execution\n", "booley.harness.doctor", False, True),
+        ("from booley.runtime.checkout_role import X\n", "booley.mcp.server", False, True),
+        ("import booley.eda.config\n", "booley.harness.doctor", False, True),
+        (
+            "from booley.core.file_lock import try_file_lock\n",
+            "booley.runtime.health",
+            False,
+            False,
+        ),
+        ("from .init_plan import InitPlan\n", "booley.runtime.health", False, False),
+    ],
+)
+def test_retired_reexport_shim_import_gate(
+    source: str, module: str, is_package: bool, flagged: bool
+) -> None:
+    """Parent-package, relative, and dotted shim imports are flagged even after files are gone."""
+    assert bool(_retired_shim_import_violations(ast.parse(source), module, is_package)) is flagged
+
+
 def _resolved_import_from_module(
     path: Path, root: Path, node: ast.ImportFrom, package_root: str | None
 ) -> str | None:
@@ -673,3 +804,148 @@ def test_moved_core_utilities_have_no_runtime_shims_or_imports(
     assert not prod_importers, f"Production code still imports {retired}: {prod_importers}"
     test_importers = _files_importing_retired_runtime_module(_TESTS_ROOT, short_name)
     assert not test_importers, f"Test code still imports {retired}: {test_importers}"
+
+
+_RETIRED_WORKTREE_RUNTIME_MODULES = (
+    "primary_checkout",
+    "project_worktree_pairing",
+    "worktree_evidence",
+    "worktree_mount_repair",
+    "worktree_paths",
+    "worktree_prepare",
+    "worktree_setup",
+    "worktree_snapshot",
+)
+_WORKTREES_PREFIX = "booley.runtime.worktrees"
+_WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset(
+    {
+        "runtime/test_worktree_mount_repair.py",
+        "harness/test_worktree_cmd.py",
+        "harness/test_setup_workspace.py",
+    }
+)
+
+
+def _imports_internal_worktrees_submodule(tree: ast.AST) -> bool:
+    """Return whether *tree* imports an internal ``booley.runtime.worktrees`` submodule."""
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Import)
+            and any(alias.name.startswith(f"{_WORKTREES_PREFIX}.") for alias in node.names)
+        ) or (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module is not None
+            and (
+                node.module.startswith(f"{_WORKTREES_PREFIX}.")
+                or (
+                    node.module == _WORKTREES_PREFIX
+                    and any(
+                        alias.name.startswith("_") and not alias.name.startswith("__")
+                        for alias in node.names
+                    )
+                )
+            )
+        ):
+            return True
+    return False
+
+
+def _files_importing_internal_worktrees_submodules(root: Path) -> set[str]:
+    """Return test files relative to *root* that import an internal worktrees submodule."""
+    importers: set[str] = set()
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        if _imports_internal_worktrees_submodule(tree):
+            importers.add(path.relative_to(root).as_posix())
+    return importers
+
+
+def test_worktrees_subpackage_owns_worktree_modules_behind_narrow_facade(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """Worktree modules live in booley.runtime.worktrees behind a narrow public facade."""
+    assert not (_SOURCE_ROOT / "runtime" / "worktrees.py").exists(), (
+        "flat booley.runtime.worktrees.py must be retired"
+    )
+    spec = importlib.util.find_spec(_WORKTREES_PREFIX)
+    assert spec is not None and spec.submodule_search_locations is not None, (
+        f"{_WORKTREES_PREFIX} must be a subpackage"
+    )
+    package = importlib.import_module(_WORKTREES_PREFIX)
+    exported = getattr(package, "__all__", None)
+    assert isinstance(exported, (list, tuple)) and exported, (
+        f"{_WORKTREES_PREFIX} must declare a non-empty __all__"
+    )
+    missing = [name for name in exported if not hasattr(package, name)]
+    assert not missing, f"{_WORKTREES_PREFIX} __all__ names missing: {missing}"
+
+    assert _imports_internal_worktrees_submodule(ast.parse(f"import {_WORKTREES_PREFIX}._paths\n"))
+    assert _imports_internal_worktrees_submodule(
+        ast.parse(f"from {_WORKTREES_PREFIX} import _paths\n")
+    )
+    assert not _imports_internal_worktrees_submodule(
+        ast.parse(f"from {_WORKTREES_PREFIX} import prepare_worktree\n")
+    )
+
+    external_internal_imports = [
+        f"{dep.source} -> {dep.target} ({dep.path.name}:{dep.line})"
+        for dep in production_source.dependencies
+        if not (dep.source == _WORKTREES_PREFIX or dep.source.startswith(f"{_WORKTREES_PREFIX}."))
+        and dep.target.startswith(f"{_WORKTREES_PREFIX}.")
+    ]
+    assert not external_internal_imports, (
+        f"Production code imports internal {_WORKTREES_PREFIX} submodules: "
+        f"{external_internal_imports}"
+    )
+
+    test_internal = _files_importing_internal_worktrees_submodules(_TESTS_ROOT)
+    unexpected_tests = sorted(test_internal - _WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST)
+    assert not unexpected_tests, (
+        f"Tests import internal {_WORKTREES_PREFIX} submodules outside fault-injection allowlist: "
+        f"{unexpected_tests}"
+    )
+    stale_allowlist = sorted(_WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST - test_internal)
+    assert not stale_allowlist, (
+        f"Remove stale entries from _WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST: {stale_allowlist}"
+    )
+
+
+@pytest.mark.parametrize("short_name", _RETIRED_WORKTREE_RUNTIME_MODULES)
+def test_retired_worktree_runtime_modules_have_no_shims_or_imports(short_name: str) -> None:
+    """Retired flat worktree Runtime modules have no shims or production/test imports."""
+    retired = f"booley.runtime.{short_name}"
+    assert importlib.util.find_spec(retired) is None, f"{retired} must be retired"
+    prod_importers = _files_importing_retired_runtime_module(
+        _SOURCE_ROOT, short_name, package_root="booley"
+    )
+    assert not prod_importers, f"Production code still imports {retired}: {prod_importers}"
+    test_importers = _files_importing_retired_runtime_module(_TESTS_ROOT, short_name)
+    assert not test_importers, f"Test code still imports {retired}: {test_importers}"
+
+
+def test_worktrees_subpackage_has_no_module_cycles_or_private_leaks(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """booley.runtime.worktrees has >1 module, zero module cycles, and zero private-name leaks."""
+    known_modules = {mod.name for mod in production_source.modules}
+    worktree_modules = {
+        name
+        for name in known_modules
+        if name == _WORKTREES_PREFIX or name.startswith(f"{_WORKTREES_PREFIX}.")
+    }
+    assert len(worktree_modules) > 1, f"{_WORKTREES_PREFIX} must be a multi-module subpackage"
+
+    cycles = [
+        list(scc)
+        for scc in import_graph.module_sccs(production_source.dependencies)
+        if len(scc) > 1 and set(scc) & worktree_modules
+    ]
+    assert not cycles, f"Module cycles involving {_WORKTREES_PREFIX}: {cycles}"
+
+    private_leaks = [
+        f"{user}:{line} -> {owner}.{name}"
+        for user, line, name, owner in test_private_name_ratchet._source_sites()
+        if user in worktree_modules or owner in worktree_modules
+    ]
+    assert not private_leaks, f"Private-name leaks involving {_WORKTREES_PREFIX}: {private_leaks}"
