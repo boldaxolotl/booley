@@ -92,7 +92,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
         (
             "booley.runtime._claude_backend",
             "booley.runtime._codex_backend",
-            "booley.runtime._codex_transcript_md",
             "booley.runtime.agent",
             "booley.runtime.agent_backend",
             "booley.runtime.agent_config",
