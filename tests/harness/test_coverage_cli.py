@@ -559,7 +559,14 @@ def test_uncovered_uses_bounded_query_interface_across_pages(
         {n for _, n in imported} & {"read_coverage_record", "uncovered_points", "UncoveredPoints"}
     )
     run_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run")
-    assert any(isinstance(n, ast.With) for n in ast.walk(run_fn))
+    assert any(
+        isinstance(n, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Name) and item.context_expr.id == "query"
+            for item in n.items
+        )
+        for n in ast.walk(run_fn)
+    )
     assert not any(
         isinstance(n, ast.While) and isinstance(n.test, ast.Constant) and n.test.value is True
         for n in ast.walk(tree)
@@ -602,17 +609,21 @@ class _FakePagedQuery(cpq.StoreCoveragePointQuery):
     """Protocol-conforming fake; no real StoreCoveragePointQuery can stall or runaway."""
 
     def __init__(
-        self, metadata: cpq.CoverageRecordMetadata, pages: list[cpq.CoveragePointPage]
+        self,
+        record: coverage_record.CoverageRecord,
+        metadata: cpq.CoverageRecordMetadata,
+        pages: list[cpq.CoveragePointPage],
     ) -> None:
-        self._fake_meta, self._pages, self._calls = metadata, pages, 0
+        super().__init__(record)
+        self._fake_meta, self._pages, self.offsets = metadata, pages, []
 
     @property
     def metadata(self) -> cpq.CoverageRecordMetadata:
         return self._fake_meta
 
-    def points(self, *_args: object, **_kwargs: object) -> cpq.CoveragePointPage:
-        page = self._pages[min(self._calls, len(self._pages) - 1)]
-        self._calls += 1
+    def points(self, *_args: object, offset: int = 0, **_kwargs: object) -> cpq.CoveragePointPage:
+        page = self._pages[min(len(self.offsets), len(self._pages) - 1)]
+        self.offsets.append(offset)
         return page
 
 
@@ -627,16 +638,21 @@ def test_uncovered_pagination_guard_rejects_stalled_or_runaway_query() -> None:
         meta = replace(real_query.metadata, total_points=2)
     p0 = cpq.IndexedCoveragePoint(0, rec.points[0])
     p1 = cpq.IndexedCoveragePoint(1, rec.points[1])
-    for bad in (
-        [cpq.CoveragePointPage(2, (), 0, True)],
-        [cpq.CoveragePointPage(99, (p0,), 0, True)],
-    ):
-        with pytest.raises(RuntimeError, match="did not terminate"):
-            list(_iter_uncovered_points(_FakePagedQuery(meta, bad), metric=None, source=None))
+    stalled = _FakePagedQuery(rec, meta, [cpq.CoveragePointPage(2, (), 0, True)])
+    with pytest.raises(RuntimeError, match="did not terminate"):
+        list(_iter_uncovered_points(stalled, metric=None, source=None))
+    assert stalled.offsets == [0]
+    runaway = _FakePagedQuery(rec, meta, [cpq.CoveragePointPage(99, (p0,), 0, True)])
+    with pytest.raises(RuntimeError, match="did not terminate"):
+        list(_iter_uncovered_points(runaway, metric=None, source=None))
+    assert runaway.offsets == [0, 1, 2]
     short = _FakePagedQuery(
-        meta, [cpq.CoveragePointPage(2, (p0,), 0, True), cpq.CoveragePointPage(2, (p1,), 1, False)]
+        rec,
+        meta,
+        [cpq.CoveragePointPage(2, (p0,), 0, True), cpq.CoveragePointPage(2, (p1,), 1, False)],
     )
     assert [p.id for p in _iter_uncovered_points(short, metric=None, source=None)] == [
         rec.points[0].id,
         rec.points[1].id,
     ]
+    assert short.offsets == [0, 1]
