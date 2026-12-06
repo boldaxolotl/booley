@@ -2,13 +2,13 @@
   "name": "booley-agent-clis",
   "private": true,
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.329",
-    "@anthropic-ai/claude-code-linux-x64": "2.1.329",
-    "@openai/codex": "0.171.0",
-    "@openai/codex-linux-x64": "npm:@openai/codex@0.171.0-linux-x64"
+    "@anthropic-ai/claude-code": "2.1.337",
+    "@anthropic-ai/claude-code-linux-x64": "2.1.337",
+    "@openai/codex": "0.174.0",
+    "@openai/codex-linux-x64": "npm:@openai/codex@0.174.0-linux-x64"
   },
   "t3code": {
-    "version": "0.1.11",
-    "sha256": "2b691c07f5bcb5adea4a863d5324aae7db21bd6d82280cec7787836dcaa013e1"
+    "version": "0.1.13",
+    "sha256": "64e0f8446d3f618b157d4e5a0a6808ab3c8bf1a1b3e44eab3100e554be05e5d7"
   }
 }
